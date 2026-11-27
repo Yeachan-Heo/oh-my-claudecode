@@ -520,10 +520,19 @@ describe('the cost of following the directory', () => {
       bash('cat a', { text: () => 'plain line\n'.repeat(80_000) }),
       bash('cd x;'.repeat(20_000)),
       bash(`cd /work\n${'cd deeper-and-deeper\ncat a b c\n'.repeat(5_000)}`),
+      bash('cd /tmp', { after: `\nShell cwd was reset to ${' '.repeat(200_000)}x\ny` }),
+    ];
+    const started = Date.now();
+    const run = await compact(calls);
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(Date.now() - started).toBeLessThan(5000);
+  }, 20000);
+
+  it('keeps a long directory stack and reads a long agent prompt in time linear in their length', async () => {
+    const calls = [
       bash(`${'pushd /tmp;'.repeat(20_000)}${'pushd +1;cd -;'.repeat(10_000)}`),
       ...Array.from({ length: 200 }, () => bash('pushd /tmp')),
       call('Agent', { description: 'x', prompt: 'read the file clients. '.repeat(40_000) }),
-      bash('cd /tmp', { after: `\nShell cwd was reset to ${' '.repeat(200_000)}x\ny` }),
     ];
     const started = Date.now();
     const run = await compact(calls);
