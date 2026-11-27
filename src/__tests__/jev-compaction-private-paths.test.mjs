@@ -7,7 +7,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { register } from '../../hooks/jev-compaction.mjs';
+import { floorPrediction, register } from '../../hooks/jev-compaction.mjs';
 
 const ENV = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', HOME: '/home/u', OMC_JEV_COMPACT_TARGET: '0.9', OMC_JEV_COMPACT_PRIVATE_PATHS: '~/vault, /data/clients' };
 const mark = (i) => `MARK-${i}-END`;
@@ -15,18 +15,27 @@ const mark = (i) => `MARK-${i}-END`;
 const bash = (command, extra = {}) => ({ tool: 'Bash', input: { command }, ...extra });
 const call = (tool, input, extra = {}) => ({ tool, input, ...extra });
 
-// The calls under test, then reads of absolute paths (they depend on no directory) before the tail, so that a request is always made. The result of
-// call i holds MARK-i-END, unless the case writes its own result with `text(mark)`; `after` is text the host adds at its end.
-function conversation(calls) {
-  const m = [{ role: 'user', text: 'Task: review the work.', toolUses: [] }];
-  const fillers = Array.from({ length: 8 }, (_, k) => call('Read', { file_path: `/work/app/filler-${k}.txt` }));
-  [...calls, ...fillers].forEach((c, i) => {
-    m.push({ role: 'assistant', text: `Step ${i}.`, toolUses: [{ tool_use_id: `t${i}`, tool: c.tool, input: c.input }] });
+// The rows of the calls: a call row and its result row each (a case may give a row of its own, `row`). The result of call i (counted from `from`) holds
+// MARK-i-END, unless the case writes its own result with `text(mark)`; `after` is text the host adds at its end.
+function turns(calls, from = 0) {
+  return calls.flatMap((c, k) => {
+    if (c.row) return [c.row];
+    const i = from + k;
     const text = c.text ? c.text(mark(i)) : `${mark(i)} ${'v'.repeat(600)}${c.after ?? ''}`;
-    m.push({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: `t${i}`, text, isError: c.isError === true }] });
+    return [
+      { role: 'assistant', text: `Step ${i}.`, toolUses: [{ tool_use_id: `t${i}`, tool: c.tool, input: c.input }] },
+      { role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: `t${i}`, text, isError: c.isError === true }] },
+    ];
   });
-  m.push({ role: 'user', text: 'Go on.', toolUses: [] }, { role: 'assistant', text: 'Done.', toolUses: [] });
-  return m.map((x, k) => Object.freeze({ ...x, handle: `h${k}` }));
+}
+
+const handled = (rows) => rows.map((x, k) => Object.freeze({ ...x, handle: x.handle ?? `h${k}` }));
+const tail = () => [{ role: 'user', text: 'Go on.', toolUses: [] }, { role: 'assistant', text: 'Done.', toolUses: [] }];
+
+// The calls under test, then reads of absolute paths (they depend on no directory) before the tail, so that a request is always made.
+function conversation(calls) {
+  const fillers = Array.from({ length: 8 }, (_, k) => call('Read', { file_path: `/work/app/filler-${k}.txt` }));
+  return handled([{ role: 'user', text: 'Task: review the work.', toolUses: [] }, ...turns([...calls, ...fillers]), ...tail()]);
 }
 
 // The API form of the transcript, which the notifications of background tasks need.
@@ -37,27 +46,46 @@ const apiForm = (messages) => messages.map((m) => ({
     : [...(m.toolResults || []).map((r) => ({ type: 'tool_result', tool_use_id: r.tool_use_id, content: r.text })), ...(m.text ? [{ type: 'text', text: m.text }] : [])],
 }));
 
-// `start` is the directory (or the directories, in order) the host reports with session.start before the compaction.
-async function compact(calls, { env = {}, cwd = '/work/app', start = [], messages = conversation(calls), score = 3 } = {}) {
+// One process of the host: register(on) once, then any number of compactions, each of the messages it is given. `start` is the directory (or the
+// directories, in order) the host reports with session.start before the first one; `cwd` may be changed between compactions; null makes the host throw,
+// 'hang' makes it never answer.
+async function host({ env = {}, cwd = '/work/app', start = [], score = 3, tokens = 30000 } = {}) {
   const e = { ...ENV, ...env };
   const files = new Map();
   const bodies = [];
-  const cwdRead = vi.fn(async () => { if (cwd === null) throw new Error('no directory'); return cwd; });
+  let messages = [];
+  let current = cwd;
+  const cwdRead = vi.fn(async () => {
+    if (current === null) throw new Error('no directory');
+    if (current === 'hang') return new Promise(() => {});
+    return current;
+  });
   const $ = {
     env: { get: async (n) => e[n] },
     settings: { read: async () => undefined },
     fs: { read: async (p) => { if (!files.has(p)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); return files.get(p); }, exists: async (p) => files.has(p), stat: async () => ({ kind: 'file', size: 1, mtimeMs: Date.now(), isLink: false }), write: async (p, t) => { files.set(p, t); }, list: async () => [] },
     http: { fetch: async (url, init) => { bodies.push(init.body); const b = JSON.parse(init.body); return { ok: true, status: 200, headers: {}, text: JSON.stringify({ answers: Object.fromEntries(Object.keys(b.questions).map((q) => [q, { type: 'score', score, confidence: 0.9 }])) }) }; } },
     clock: { after: (ms, fn) => { const t = setTimeout(fn, ms); return { cancel: () => clearTimeout(t) }; }, sleep: async () => { throw new Error('sleep'); } },
-    session: { id: async () => 'sess-paths', usage: async () => ({ context: { tokens: 30000, window: 200000 } }), messages: async (o) => (o?.as === 'api' ? apiForm(messages) : messages), compact: async () => ({}), cwd: cwdRead },
+    session: { id: async () => 'sess-paths', usage: async () => ({ context: { tokens, window: 200000 } }), messages: async (o) => (o?.as === 'api' ? apiForm(messages) : messages), compact: async () => ({}), cwd: cwdRead },
     ui: { log: () => {}, toast: () => {} },
   };
   const handlers = {};
   register((event, hook) => { handlers[event] = hook; });
-  for (const dir of [start].flat()) await handlers['session.start']($, Object.freeze({ cwd: dir, surface: 'terminal', isInteractive: true }), async (event) => ({ cwd: event.cwd }));
-  const out = await handlers['session.compact']($, Object.freeze({ trigger: 'manual', messages }), async () => ({ messages: [] }));
-  const record = [...files.entries()].filter(([p]) => p.includes('compaction-spool')).map(([, t]) => JSON.parse(t)).find((r) => r.event === 'compact');
-  return { out, record, body: bodies.join('\n'), written: [...files.values()].join('\n'), messages, cwdRead };
+  const started = [];
+  for (const dir of [start].flat()) started.push(await handlers['session.start']($, Object.freeze({ cwd: dir, surface: 'terminal', isInteractive: true }), async (event) => ({ cwd: event.cwd, passedOn: true })));
+  const compactRows = async (rows, { agentId, summary = { messages: [] } } = {}) => {
+    messages = rows;
+    const from = bodies.length;
+    const seen = new Set(files.keys());
+    const out = await handlers['session.compact']($, Object.freeze({ trigger: 'manual', messages, ...(agentId ? { agentId } : {}) }), async () => summary);
+    const record = [...files.entries()].filter(([p]) => !seen.has(p) && p.includes('compaction-spool')).map(([, t]) => JSON.parse(t)).find((r) => r.event === 'compact');
+    return { out, record, body: bodies.slice(from).join('\n'), written: [...files.entries()].filter(([p]) => !seen.has(p)).map(([, t]) => t).join('\n'), messages, cwdRead };
+  };
+  return { compact: compactRows, started, setCwd: (dir) => { current = dir; } };
+}
+
+async function compact(calls, { messages = conversation(calls), ...options } = {}) {
+  return (await host(options)).compact(messages);
 }
 
 // Compacts the calls and expects the results of `held` in no request and no file, and the results of every other call under test in a request.
@@ -439,6 +467,12 @@ describe('agents and background calls started in a private directory', () => {
     background.input.run_in_background = true;
     await expectHeld([bash('cd /data/clients'), background, bash('cd /work/app'), call('Read', { file_path: '/tmp/tasks/bkq1x2z3.output' })], [0, 1, 3]);
   });
+
+  it('holds a read of the output file of an agent started in the background there', async () => {
+    const started = { text: (m) => `${m} Async agent launched in the background with ID: a1b2c3d4. Output is being written to: /tmp/tasks/a1b2c3d4.output` };
+    const agent = call('Agent', { description: 'count', prompt: 'count the rows', run_in_background: true }, started);
+    await expectHeld([bash('cd /data/clients'), agent, bash('cd /work/app'), call('Read', { file_path: '/tmp/tasks/a1b2c3d4.output' })], [0, 1, 3], { score: 0 });
+  });
 });
 
 describe('the trace of a call held for its directory', () => {
@@ -450,7 +484,7 @@ describe('the trace of a call held for its directory', () => {
     expect(traceOf(run, 'cat today.md')).toBe('[compacted] Bash(cat today.md [private path /home/u/vault]) - result of 611 chars removed');
     expect(traceOf(run, 'wc -l')).toContain('a [private path /home/u/vault]) - result of');
     expect(traceOf(run, 'wc -l').indexOf(')') - '[compacted] Bash('.length).toBe(200);
-    expect(traceOf(run, 'cd /home/u/vault')).toBe('[compacted] Bash(cd /home/u/vault) - result of 611 chars removed');
+    expect(traceOf(run, 'cd /home/u/vault')).toMatch(/^\[compacted\] Bash\(cd \/home\/u\/vault\) - result of 611 chars removed \[dir [a-z0-9]+\]$/);
   });
 });
 
@@ -461,6 +495,17 @@ describe('without OMC_JEV_COMPACT_PRIVATE_PATHS', () => {
     expect(run.cwdRead).not.toHaveBeenCalled();
     expect(run.record).toMatchObject({ secret_skipped: 0, secret_held: 0 });
     expect(run.written).not.toContain('private path');
+  });
+
+  it('writes no mark in a trace and reads no directory when the host summarizes', async () => {
+    const session = await host({ score: 0, env: { OMC_JEV_COMPACT_PRIVATE_PATHS: undefined, OMC_JEV_COMPACT_TARGET: '0.1' } });
+    await session.compact(handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...tail()]));
+    const run = await session.compact(conversation([bash('cd /data/clients && ls'), bash('cd /work/app')]));
+    expect(run.record).toMatchObject({ result: 'jev' });
+    const traces = run.out.messages.flatMap((m) => (m.text || '').split('\n')).filter((l) => l.startsWith('[compacted] Bash(cd'));
+    expect(traces).toHaveLength(2);
+    for (const line of traces) expect(line).toMatch(/ chars removed$/);
+    expect(run.cwdRead).not.toHaveBeenCalled();
   });
 });
 
@@ -475,6 +520,9 @@ describe('the cost of following the directory', () => {
       bash('cat a', { text: () => 'plain line\n'.repeat(80_000) }),
       bash('cd x;'.repeat(20_000)),
       bash(`cd /work\n${'cd deeper-and-deeper\ncat a b c\n'.repeat(5_000)}`),
+      bash(`${'pushd /tmp;'.repeat(20_000)}${'pushd +1;cd -;'.repeat(10_000)}`),
+      ...Array.from({ length: 200 }, () => bash('pushd /tmp')),
+      call('Agent', { description: 'x', prompt: 'read the file clients. '.repeat(40_000) }),
       bash('cd /tmp', { after: `\nShell cwd was reset to ${' '.repeat(200_000)}x\ny` }),
     ];
     const started = Date.now();
@@ -482,4 +530,440 @@ describe('the cost of following the directory', () => {
     expect(run.record).toMatchObject({ result: 'jev' });
     expect(Date.now() - started).toBeLessThan(5000);
   }, 20000);
+});
+
+// Score 0 and a low target: the public results before the tail give way to traces.
+const TRACING = { score: 0, env: { OMC_JEV_COMPACT_TARGET: '0.1' } };
+
+// The conversation after a compaction: the rows it installed (without the old tail), the new calls with ids from `from`, reads of public files and a new tail.
+const followed = (run, calls, from, rows = run.out.messages) => {
+  const fillers = Array.from({ length: 8 }, (_, k) => call('Read', { file_path: `/work/app/filler-${from}-${k}.txt` }));
+  return handled([...rows.slice(0, -2), ...turns([...calls, ...fillers], from), ...tail()]);
+};
+
+// The result of call i is in no request and no file when `held` names it, else in a request.
+const expectSent = (run, calls, from, held) => {
+  expect(run.record).toMatchObject({ result: 'jev' });
+  calls.forEach((c, k) => {
+    if (c.row) return;
+    const label = `call ${from + k}: ${c.tool} ${JSON.stringify(c.input)}`;
+    if (held.includes(k)) {
+      expect(run.body, label).not.toContain(mark(from + k));
+      expect(run.written, label).not.toContain(mark(from + k));
+    } else expect(run.body, label).toContain(mark(from + k));
+  });
+};
+
+const reply = (text) => ({ row: { role: 'assistant', text, toolUses: [] } });
+const typedByUser = (text) => ({ row: { role: 'user', text, toolUses: [] } });
+const traceRows = (run) => run.out.messages.filter((m) => m.role === 'assistant' && m.text.includes('[compacted] '));
+const rowWith = (run, part) => traceRows(run).find((m) => m.text.includes(part))?.text;
+const lineWith = (run, part) => rowWith(run, part)?.split('\n').find((l) => l.includes(part));
+
+describe('the directory of the shell at the next compactions', () => {
+  const visit = [bash('cd /data/clients && ls'), bash('cat list.csv'), bash('cd /work/app && npm test')];
+
+  it('scores the calls again after a traced change out of a private directory, at a second and a third compaction', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const one = await session.compact(conversation(visit));
+    expectSent(one, visit, 0, [0, 1]);
+    expect(lineWith(one, 'npm test')).toMatch(/^\[compacted\] Bash\(cd \/work\/app && npm test\) - result of \d+ chars removed \[dir [a-z0-9]+\]$/);
+    const second = [bash('npm run build'), bash('cat src/a.js'), call('Read', { file_path: 'README.md' }), bash('cd /data/clients && ls'), bash('cat other.csv'), bash('cd /work/app && make'), bash('git status')];
+    const two = await session.compact(followed(one, second, 100));
+    expectSent(two, second, 100, [3, 4]);
+    expect(two.record).toMatchObject({ secret_skipped: 2 });
+    expect(lineWith(two, 'git status')).not.toContain('private path');
+    const third = [bash('npm test'), bash('cd /home/u/vault'), bash('cat today.md'), bash('cd /work/app && ls'), bash('cat build.log')];
+    const three = await session.compact(followed(two, third, 200));
+    expectSent(three, third, 200, [1, 2]);
+  });
+
+  it('keeps the directory a traced change left the shell in', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const first = [bash('cd /data/clients'), bash('cd /data && ls')];
+    const one = await session.compact(conversation(first));
+    const second = [bash('cat clients/list.csv'), bash('cat build.log')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
+  });
+
+  it('keeps the directory a traced change left it in when another change came between two compactions', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const one = await session.compact(conversation(visit));
+    const second = [bash('cd /data && ls'), bash('cat build.log')];
+    const two = await session.compact(followed(one, second, 100));
+    expectSent(two, second, 100, []);
+    const third = [bash('cat clients/list.csv'), bash('cat notes.log')];
+    expectSent(await session.compact(followed(two, third, 200)), third, 200, [0]);
+  });
+
+  it.each([
+    ['popd', bash('cd /data/clients && pushd /tmp'), [bash('cat a.log'), bash('popd'), bash('cat list.csv')], [1, 2]],
+    ['cd -', bash('cd /data/clients && cd /work/app'), [bash('cat a.log'), bash('cd - && ls'), bash('cat list.csv')], [1, 2]],
+  ])('keeps the way back of %s to the directory of an earlier compaction', async (_label, leave, second, held) => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const one = await session.compact(conversation([leave]));
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, held);
+  });
+
+  // The result row between a traced change out of a private directory and a later change back goes with its result, so the two rows are one message at
+  // the next compaction. The later call (a turn of the stack, with next to no output) stays in the conversation.
+  it('keeps a later change into a private directory when its row is joined to the row of an earlier mark', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const fillers = Array.from({ length: 8 }, (_, k) => call('Read', { file_path: `/work/app/filler-${k}.txt` }));
+    const calls = [bash('cd /data/clients && pushd /tmp'), ...fillers, bash('cd /work/app && npm test'), bash('pushd +1', { text: () => 'ok' }), bash('git status')];
+    const one = await session.compact(handled([{ role: 'user', text: 'Task: review the work.', toolUses: [] }, ...turns(calls), ...tail()]));
+    expect(lineWith(one, 'npm test')).toContain('[dir ');
+    expect(one.out.messages.some((m) => m.toolUses?.some((u) => u.tool_use_id === 't10'))).toBe(true);
+    const second = [bash('cat a.txt')];
+    const two = await session.compact(followed(one, second, 100));
+    expectSent(two, second, 100, [0]);
+    expect(rowWith(two, 'npm test')).toBeDefined();
+    expect(two.out.messages.find((m) => m.text === rowWith(two, 'npm test')).toolUses.map((u) => u.tool_use_id)).toContain('t10');
+    const third = [bash('cat b.txt')];
+    expectSent(await session.compact(followed(two, third, 200)), third, 200, [0]);
+  });
+
+  it('keeps an agent report of a private directory back when the changes into and out of it stood in the same message', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const use = (id, c) => ({ role: 'assistant', text: `Step ${id}.`, toolUses: [{ tool_use_id: id, tool: c.tool, input: c.input }] });
+    const result = (id, text) => ({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: id, text, isError: false }] });
+    const long = (name) => `${name} ${'v'.repeat(600)}`;
+    const first = conversation([bash('cd /data && ls')]);
+    const parallel = [
+      use('p0', bash('cd clients')), use('p1', call('Task', { description: 'count', prompt: 'count the rows' })), use('p2', bash('cd /work/app && ls')),
+      result('p0', long('ENTER')), result('p1', 'AGENT-REPORT'), result('p2', long('LEAVE')),
+    ];
+    const one = await session.compact(handled([...first.slice(0, 3), ...parallel, ...first.slice(3)]));
+    expect(resultOf(one.out.messages, 'p1')?.text).toBe('AGENT-REPORT');
+    const second = [bash('cat build.log')];
+    const two = await session.compact(followed(one, second, 100));
+    expectSent(two, second, 100, []);
+    expect(two.body).not.toContain('AGENT-REPORT');
+    expect(two.record).toMatchObject({ secret_held: 1 });
+  });
+
+  it.each([
+    ['a search that listed a private file', call('Grep', { pattern: 'x' }, { text: () => 'clients/a.csv:3:HELD-RESULT' })],
+    ['an agent whose prompt led into a private directory', call('Task', { description: 'count', prompt: 'count clients/a.csv' }, { text: () => 'HELD-RESULT' })],
+  ])('keeps %s back when the change of its directory stood in the same message', async (_label, kept) => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const use = (id, c) => ({ role: 'assistant', text: `Step ${id}.`, toolUses: [{ tool_use_id: id, tool: c.tool, input: c.input }] });
+    const result = (id, text) => ({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: id, text, isError: false }] });
+    const first = conversation([bash('cd /tmp && ls')]);
+    const parallel = [use('p0', bash('cd /data')), use('p1', kept), result('p0', `ENTER ${'v'.repeat(600)}`), result('p1', kept.text())];
+    const one = await session.compact(handled([...first.slice(0, 3), ...parallel, ...first.slice(3)]));
+    expect(one.body).not.toContain('HELD-RESULT');
+    expect(resultOf(one.out.messages, 'p1')).toBeDefined();
+    const two = await session.compact(followed(one, [bash('cat build.log')], 100));
+    expect(two.record).toMatchObject({ result: 'jev', secret_held: 1 });
+    expect(two.body).not.toContain('HELD-RESULT');
+    const three = await session.compact(followed(two, [bash('cat other.log')], 200));
+    expect(three.body).not.toContain('HELD-RESULT');
+  });
+
+  // Without session.start the calls are read from the directory the session stands in, which may be another one at the next compaction.
+  it('keeps a result back that the directory of the session held, after the session left it', async () => {
+    const session = await host({ ...TRACING, cwd: '/data' });
+    const calls = [call('Grep', { pattern: 'x' }, { text: () => 'clients/a.csv:3:HELD-RESULT' })];
+    const one = await session.compact(conversation(calls));
+    expect(one.body).not.toContain('HELD-RESULT');
+    expect(resultOf(one.out.messages, 't0')).toBeDefined();
+    session.setCwd('/work/app');
+    const two = await session.compact(followed(one, [bash('cat build.log')], 100));
+    expect(two.record).toMatchObject({ result: 'jev' });
+    expect(two.body).not.toContain('HELD-RESULT');
+  });
+
+  it('traces a call of the tail that the directory of the session held, at the compaction after the session left it', async () => {
+    const session = await host({ ...TRACING, start: '/work/app', cwd: '/data/clients' });
+    const messages = conversation([]);
+    const one = await session.compact(handled([...messages.slice(0, -2), ...turns([bash('cat list.csv')], 50), ...tail()]));
+    expect(resultOf(one.out.messages, 't50')).toBeDefined();
+    session.setCwd('/work/app');
+    const two = await session.compact(followed(one, [bash('cat build.log')], 100));
+    expect(two.record).toMatchObject({ result: 'jev', secret_skipped: 1 });
+    expect(two.body).not.toContain(mark(50));
+    expect(two.written).not.toContain(mark(50));
+  });
+
+  // A cleared conversation in a private directory: the change cannot be followed, so the reading from the directory of the session stays private.
+  it('keeps what the reading from the directory of the session left in a row with a mark', async () => {
+    const session = await host({ ...TRACING, start: '/work/app', cwd: '/data/clients' });
+    const one = await session.compact(conversation([bash('cd "$BUILD_DIR"')]));
+    expect(lineWith(one, 'BUILD_DIR')).toContain('[dir ');
+    expect(lineWith(one, 'BUILD_DIR')).not.toContain('private path');
+    session.setCwd('/work/app');
+    const second = [bash('cat list.csv')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
+  });
+
+  // A call with two results is not a transcript the host makes: the mark of the first one is written in no row, and with one mark lost none counts.
+  it('honours no mark when the compaction could not write one of them in a row', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const again = { row: { role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: 't1', text: `AGAIN ${'v'.repeat(600)}`, isError: false }] } };
+    const one = await session.compact(conversation([bash('cd /data/clients && ls'), bash('cd /work/app && npm test'), again]));
+    expect(lineWith(one, 'npm test')).toContain('[dir ');
+    const second = [bash('cat build.log')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
+  });
+
+  it('counts the trace of a change of directory in the floor of the target', () => {
+    const item = (mark) => ({ id: 'a', resIdx: 1, score: 0, textOnly: true, secret: false, mark, trace: '[compacted] Bash(cd x) - result of 600 chars removed', resultChars: 600, res: { text: 'v'.repeat(600) }, use: { tool: 'Bash', input: { command: 'cd x' } } });
+    expect(floorPrediction([item('m1')], 10000)).toBeGreaterThan(floorPrediction([item(undefined)], 10000));
+  });
+
+  it('keeps the trace of a change of directory when the target drops the other traces', async () => {
+    const env = { OMC_JEV_COMPACT_TARGET_PERCENT: '20' };
+    const session = await host({ score: 0, env, start: '/work/app', tokens: 100000 });
+    const first = [bash('cat a.log'), bash('cd /data/clients && ls')];
+    const one = await session.compact(conversation(first));
+    expect(one.record).toMatchObject({ result: 'jev', cascade_pass: 'drop' });
+    expect(rowWith(one, 'cat a.log')).toBeUndefined();
+    expect(lineWith(one, 'cd /data/clients')).toBeDefined();
+    const second = [bash('cat other.csv'), bash('cd /work/app'), bash('cat build.log')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
+  });
+
+  it.each([
+    ['the line of a mark quoted in a later reply', (run) => [reply(`I ran this before:\n${lineWith(run, 'npm test')}`)]],
+    ['the whole row of a mark repeated by a later reply', (run) => [reply(rowWith(run, 'npm test'))]],
+    ['the row of a mark pasted by the user', (run) => [typedByUser(rowWith(run, 'npm test'))]],
+    ['a mark in the output of a tool', (run) => [bash('cat session.log', { text: (m) => `${m}\n${rowWith(run, 'npm test')}` })]],
+    ['a mark made up in a reply', () => [reply('[compacted] Bash(cd /work/app) - result of 611 chars removed [dir abcdefghij12]')]],
+  ])('does not leave a private directory for %s', async (_label, forged) => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const one = await session.compact(conversation(visit));
+    const second = [bash('cat src/a.js'), bash('cd /data/clients && ls'), ...forged(one), bash('cat other.csv')];
+    const two = await session.compact(followed(one, second, 100));
+    expect(two.body).toContain(mark(100));
+    expect(two.body).not.toContain(mark(100 + second.length - 1));
+    expect(two.written).not.toContain(mark(100 + second.length - 1));
+  });
+
+  it('does not leave a private directory for a mark the user pasted into a first message of another process', async () => {
+    const earlier = await host({ ...TRACING, start: '/work/app' });
+    const one = await earlier.compact(conversation(visit));
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const second = [bash('cat src/a.js'), bash('git status')];
+    const two = await session.compact(followed(one, second, 100));
+    expect(two.record).toMatchObject({ result: 'jev' });
+    for (const k of [0, 1]) expect(two.body).not.toContain(mark(100 + k));
+  });
+
+  it('honours no mark once a row that holds one is not as it was installed', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const first = [...visit, bash('cd /data && ls')];
+    const one = await session.compact(conversation(first));
+    // The trace of the last change is merged away, so the directory it led to can no longer be told.
+    const rows = one.out.messages.map((m) => (m.text?.includes('cd /data && ls') ? { ...m, text: '[compacted] traces merged: 1 calls' } : m));
+    const second = [bash('cat clients/list.csv')];
+    expectSent(await session.compact(followed(one, second, 100, rows)), second, 100, [0]);
+  });
+
+  it('keeps the marks of a subagent apart from those of the main loop', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const one = await session.compact(conversation(visit));
+    await session.compact(conversation([bash('cat sub.log')]), { agentId: 'a1' });
+    const second = [bash('cat src/a.js')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, []);
+  });
+});
+
+describe('the way back to the directory of an earlier call', () => {
+  const there = [bash('cd /data/clients'), bash('cd /tmp')];
+
+  it.each([
+    ['cd -', [...there, bash('cd -'), bash('cat list.csv'), bash('cd /work/app')], [0, 2, 3]],
+    ['cd - and a read in one call', [bash('cd /data/clients && cd /tmp'), bash('cd - && cat list.csv'), bash('cd /work/app')], [0, 1]],
+    ['cd "$OLDPWD"', [...there, bash('cd "$OLDPWD"'), bash('cat list.csv'), bash('cd /work/app')], [0, 2, 3]],
+    ['cd ${OLDPWD}', [...there, bash('cd ${OLDPWD}'), bash('cat list.csv'), bash('cd /work/app')], [0, 2, 3]],
+    ['cd ~-', [...there, bash('cd ~-'), bash('cat list.csv'), bash('cd /work/app')], [0, 2, 3]],
+    ['a directory under $OLDPWD', [...there, bash('cd "$OLDPWD/2026"'), bash('cat list.csv'), bash('cd /work/app')], [0, 2, 3]],
+    ['a file under $OLDPWD', [...there, bash('cat "$OLDPWD/list.csv"'), bash('head ~-/list.csv'), bash('cat build.log')], [0, 2, 3]],
+  ])('leads back into a private directory by %s', async (_label, calls, held) => {
+    await expectHeld(calls, held, { start: '/work/app' });
+  });
+
+  it.each([
+    ['a change that failed', [bash('cd /nope', { isError: true }), bash('cd -'), bash('cat list.csv')], [0, 3, 4]],
+    ['a change the shell reported as failed, in one call with the way back', [bash('cd /nope; cd - && cat list.csv', { text: (m) => `${m} bash: line 1: cd: /nope: No such file or directory` })], [0, 2]],
+    ['a change that may not have run', [bash('true || cd /tmp'), bash('cd -'), bash('cat list.csv')], [0, 3, 4]],
+  ])('is not replaced by %s', async (_label, calls, held) => {
+    await expectHeld([...there.slice(0, 1), bash('cd /work/app'), ...calls], held, { start: '/work/app' });
+  });
+
+  it('is not told by a way back that leads to no private directory', async () => {
+    await expectHeld([bash('cd /work/lib'), bash('cd /work/app'), bash('cd -'), bash('cat build.log'), bash('cat "$OLDPWD/a.log"')], [], { start: '/work/app' });
+  });
+});
+
+describe('the transcript after a summary of the host', () => {
+  const short = (calls) => handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...turns(calls, 50), ...tail()]);
+  const after = [bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
+
+  it.each([
+    ['the directory the session stands in', '/data/clients', [bash('ls')]],
+    ['the commands before the summary, when the host cannot tell the directory', null, [bash('cd /data/clients && ls')]],
+  ])('is read from %s', async (_label, cwd, before) => {
+    const session = await host({ start: '/work/app', cwd });
+    const one = await session.compact(short(before));
+    expect(one.record).toMatchObject({ result: 'fallback', reason: 'too_few_messages' });
+    session.setCwd('/work/app');
+    expectSent(await session.compact(conversation(after)), after, 0, [0]);
+  });
+
+  it('is read from the public directory the host tells, where a relative path leads into a private one', async () => {
+    const session = await host({ start: '/work/app', cwd: '/data' });
+    await session.compact(short([bash('ls')]));
+    session.setCwd('/work/app');
+    const calls = [bash('cat clients/list.csv'), bash('cat build.log')];
+    expectSent(await session.compact(conversation(calls)), calls, 0, [0]);
+  });
+
+  it('is read from there after a compaction in the shadow mode as well', async () => {
+    const session = await host({ start: '/work/app', cwd: '/data/clients', env: { OMC_JEV: 'compaction:shadow' } });
+    const one = await session.compact(conversation([bash('ls')]));
+    expect(one.record).toMatchObject({ result: 'shadow' });
+    session.setCwd('/work/app');
+    const two = await session.compact(conversation(after));
+    expect(two.body).not.toContain(mark(0));
+    expect(two.body).toContain(mark(2));
+  });
+
+  it('is read from the public directory the session stands in after a start in a private one', async () => {
+    const session = await host({ start: '/data/clients', cwd: '/work/app' });
+    await session.compact(short([bash('cd /work/app')]));
+    const calls = [bash('cat build.log')];
+    expectSent(await session.compact(conversation(calls)), calls, 0, []);
+  });
+
+  it('keeps its start when the summary is skipped, as the transcript stays', async () => {
+    const session = await host({ start: '/work/app', cwd: '/data/clients' });
+    await session.compact(short([bash('ls')]), { summary: { skip: 'not now' } });
+    session.setCwd('/work/app');
+    const calls = [bash('cat build.log')];
+    expectSent(await session.compact(conversation(calls)), calls, 0, []);
+  });
+
+  it('is read from the commands of a subagent for its own compaction only', async () => {
+    const session = await host({ start: '/work/app' });
+    await session.compact(short([bash('cd /data/clients && ls')]), { agentId: 'a1' });
+    const calls = [bash('cat list.csv')];
+    expectSent(await session.compact(conversation(calls), { agentId: 'a1' }), calls, 0, [0]);
+    expectSent(await session.compact(conversation(calls)), calls, 0, []);
+  });
+});
+
+describe('a directory is inside an entry only from a whole segment', () => {
+  const ordinary = [bash('cat src/index.ts'), bash('npm test'), call('Read', { file_path: 'README.md' }), bash('git diff'), call('Grep', { pattern: 'export' })];
+
+  it.each([
+    ['a sibling that only starts with the name', '~/notes', '/home/u/notes-app'],
+    ['a sibling of an entry written in full', '/data/clients', '/data/clients-old/app'],
+    ['a name that only holds an entry without a slash', 'secrets', '/home/u/secrets-manager'],
+    ['a name that only ends like an entry of two segments', 'team/secrets', '/srv/myteam/secrets'],
+    ['the same names under another root', '/data/clients', '/mnt/data/clients'],
+    ['a sibling on a Windows drive', '/data/clients', 'C:\\data\\clients-old'],
+  ])('sends the results of %s', async (_label, entry, cwd) => {
+    await expectHeld(ordinary, [], { start: cwd, cwd, env: { OMC_JEV_COMPACT_PRIVATE_PATHS: entry } });
+  });
+
+  it.each([
+    ['the directory of an entry', '~/notes', '/home/u/notes'],
+    ['a directory under it', '/data/clients', '/data/clients/2026'],
+    ['a segment that is an entry without a slash', 'secrets', '/home/u/secrets/prod'],
+    ['the segments of an entry of two', 'team/secrets', '/srv/team/secrets'],
+    ['the same path on a Windows drive', '/data/clients', 'C:\\Data\\Clients\\2026'],
+    ['the same path on a drive in the shell of Git for Windows', '/data/clients', '/c/data/clients'],
+    ['the same path on a mounted drive', '/data/clients', '/mnt/c/data/clients/2026'],
+    ['every directory when the entry is the root', '/', '/work/app'],
+    ['a drive', 'C:\\', 'C:\\Work'],
+  ])('holds the results of %s', async (_label, entry, cwd) => {
+    await expectHeld([bash('cat index')], [0], { start: cwd, cwd, env: { OMC_JEV_COMPACT_PRIVATE_PATHS: entry } });
+  });
+
+  it('reads a relative path by whole segments too, and still takes a path named in the text as before', async () => {
+    await expectHeld([bash('cd /mnt/data'), bash('cat clients/a.csv')], [], { start: '/work/app' });
+    await expectHeld([bash('cd /srv/myteam'), bash('cat secrets/a')], [], { start: '/work/app', env: { OMC_JEV_COMPACT_PRIVATE_PATHS: 'team/secrets' } });
+    await expectHeld([bash('cd /srv/x/team'), bash('cat secrets/a')], [1], { start: '/work/app', env: { OMC_JEV_COMPACT_PRIVATE_PATHS: 'team/secrets' } });
+    await expectHeld([bash('cd C:/'), bash('cat data/clients/a.csv')], [1], { start: '/work/app' });
+    await expectHeld([bash('cat /data/clients-old/a')], [0], { start: '/work/app' });
+  });
+});
+
+describe('relative paths in the prose of an agent, message or task call', () => {
+  it('keeps the report of a call whose prose leads into a private directory out of every request', async () => {
+    const calls = [
+      bash('cd /data'),
+      call('Agent', { description: 'sum', prompt: 'Read clients/list.csv and report the totals' }),
+      call('Task', { description: 'sum', prompt: 'cd clients and summarize every csv' }),
+      call('Agent', { description: 'sum', prompt: 'Summarize every file in clients.' }),
+      call('SendMessage', { to: 'worker', message: 'look at (./clients): it is new' }),
+      call('Agent', { description: 'read ../data/clients/a.csv', prompt: 'go' }),
+      call('Agent', { description: 'count', prompt: 'count the rows of build.log, not the clients-old ones.' }),
+    ];
+    const run = await expectHeld(calls, [1, 2, 3, 4, 5], { score: 0 });
+    expect(run.record).toMatchObject({ secret_held: 5, secret_skipped: 0 });
+    expect(resultOf(run.out.messages, 't1')).toBeDefined();
+    expect(run.written).not.toContain('private path');
+  });
+
+  it('sends the report when the same words lead nowhere private', async () => {
+    await expectHeld([bash('cd /work'), call('Agent', { description: 'sum', prompt: 'cd clients and read clients/list.csv' })], []);
+  });
+});
+
+describe('changes of directory in other written forms', () => {
+  it.each([
+    ['pushd +1', 'pushd +1'],
+    ['pushd -0', 'pushd -0'],
+    ['popd +1', 'popd +1'],
+  ])('stays held after a turn of the stack (%s) while the stack holds a private directory', async (_label, turn) => {
+    await expectHeld([bash('cd /data/clients'), bash('pushd /tmp'), bash(turn), bash('cat list.csv'), bash('cd /work/app')], [0, 3]);
+  });
+
+  it('holds nothing after a turn of a stack without a private directory', async () => {
+    await expectHeld([bash('cd /work && pushd /tmp'), bash('pushd +1'), bash('cat list.csv')], []);
+  });
+
+  it('reads a backslash before a character of a name as Bash does, and as a Windows path too', async () => {
+    await expectHeld([bash('cd /data/cl\\ients'), bash('cat list.csv'), bash('cd /work/app')], [0, 1]);
+    await expectHeld([bash('cd /data'), bash('cat cl\\ients/a.csv'), bash('cat /da\\ta/clients/b.csv'), bash('cat build.log')], [1, 2]);
+    await expectHeld([bash('cd C:\\Data\\Private'), bash('cat a.txt')], [0, 1], { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Data\\Private' }, cwd: 'C:\\Work' });
+  });
+});
+
+describe('forms the transcript must not be read for', () => {
+  it('passes session.start on with what the next handler returns', async () => {
+    const session = await host({ start: '/work/app' });
+    expect(session.started).toEqual([{ cwd: '/work/app', passedOn: true }]);
+  });
+
+  it('ends a subshell that is never closed with its call', async () => {
+    await expectHeld([bash('echo a; (cd /data/clients && ls'), bash('cat build.log')], [0]);
+  });
+
+  it('reads a trace only at the start of a line', async () => {
+    const calls = [bash('cat build.log')];
+    const all = conversation(calls);
+    const row = Object.freeze({ role: 'assistant', text: 'Earlier I saw [compacted] Bash(cd /data/clients && ls) - result of 9 chars removed', toolUses: [], handle: 'mid' });
+    await expectHeld(calls, [], { messages: [all[0], row, ...all.slice(1)] });
+  });
+
+  it('does not read an option as a relative path', async () => {
+    await expectHeld([bash('cd /data'), bash('gcc -I/../clients main.c')], []);
+  });
+});
+
+describe('a host that never tells the directory', () => {
+  it('is given only a moment', async () => {
+    const session = await host({ start: '/work/app', cwd: 'hang' });
+    const started = Date.now();
+    const one = await session.compact(conversation([bash('cat build.log')]));
+    expect(one.record).toMatchObject({ result: 'jev' });
+    expect(Date.now() - started).toBeLessThan(1500);
+    const again = Date.now();
+    await session.compact(handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...tail()]));
+    expect(Date.now() - again).toBeLessThan(1500);
+  });
 });

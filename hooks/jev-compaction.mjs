@@ -269,6 +269,8 @@ const tailEnd = (cfg, keepFrom, length) => (cfg.tailByLoop ? keepFrom : Math.min
 // Cap on the host call for the API form of the conversation: a call that never settles must not hold
 // the compaction.
 const HOST_MS = 2000;
+// Cap on the host call for the session's directory, read only with a private path: it comes out of the time the compaction has for Jev.
+const CWD_MS = 200;
 // Up to BATCH * MAX_REQUESTS = 240 results are scored per compaction. A 40-question request took
 // 1.4-2.9 s against the production endpoint; the deadlines leave room for a slow answer and keep the
 // whole decision under TOTAL_MS, after which the built-in summary runs instead.
@@ -785,6 +787,9 @@ function positiveInt(raw, fallback) {
 // Session state. A Claude Code process loads the module once per session and calls register once.
 function freshState() {
   return {
+    // Following the private paths (privateByDirectory): the directory the session started in, and by loop (an agent id, undefined for the main loop) where
+    // the shell stood at the last summary of the host and what the last compaction of the module installed (its rows with marks, the calls it held).
+    startCwd: undefined, restarts: new Map(), dirRows: new Map(), dirCalls: new Map(),
     sharedQueue: Promise.resolve(), compacting: 0, pausedUntil: 0, pauseReason: null, failedInRow: 0, noResponseAt: [], requests: 0,
     turnCount: 0, lastAttempt: -Infinity, hostCannot: false, compactWindow: undefined, windowTurn: -Infinity,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
@@ -1797,9 +1802,19 @@ function typedCommands(text) {
   return out;
 }
 
-const privateEntry = (path, privatePaths) => {
-  const v = path.replace(/[\\/]+/g, '/').toLowerCase();
+// The private path a text names, as the names in a command or a line are matched: a part of a longer name counts.
+const privateName = (text, privatePaths) => {
+  const v = text.replace(/[\\/]+/g, '/').toLowerCase();
   return privatePaths.find((p) => v.includes(p));
+};
+// A directory without the drive of a Windows path (c:/x, /c/x, /mnt/c/x): an entry from a root that names no drive (/x) is a start of it as well.
+const undriven = (path) => path.replace(/^(?:[a-z]:|(?:\/mnt)?\/[a-z](?=\/))/, '');
+// The private path a directory is, or is inside, by whole segments. An entry from a root (/x, ~/x, c:/x) is the start of such a directory; any other entry
+// stands for its segments anywhere in it. The entry of the root itself (kept as '') holds every directory.
+const privateEntry = (dir, privatePaths) => {
+  const v = dir.replace(/[\\/]+/g, '/').toLowerCase();
+  const starts = [v, undriven(v)];
+  return privatePaths.find((p) => !p || (isAbsolutePath(p) ? starts.some((x) => x === p || x.startsWith(`${p}/`)) : `/${v}/`.includes(`/${p}/`)));
 };
 // A path as the entries are kept (one slash for a run of slashes and backslashes, lower case), a leading ~, $HOME or $env:USERPROFILE as the home directory.
 const shellPath = (text, home) => text.replace(/[\\/]+/g, '/').toLowerCase().replace(/^(?:~|\$\{?home\}?|\$env:userprofile)(?=$|\/)/, () => home?.toLowerCase() ?? '~');
@@ -1823,8 +1838,14 @@ function resolvePath(dir, text, home) {
 // What a relative path written in `dir` starts with when it reaches a private path: [rest, entry] for each entry whose start, up to one of its slashes, ends `dir`.
 function relativeTails(dir, privatePaths) {
   const tails = [];
-  // The slash that opens an absolute entry stands for the root alone.
-  if (dir !== undefined) for (const p of privatePaths) for (let k = p.indexOf('/'); k >= 0; k = p.indexOf('/', k + 1)) if (k ? dir.endsWith(p.slice(0, k)) : dir === '') tails.push([p.slice(k + 1), p]);
+  if (dir === undefined) return tails;
+  // The start of an entry from a root is the whole of `dir` (the slash that opens such an entry stands for the root alone); that of another entry ends it,
+  // by whole segments.
+  const bare = undriven(dir);
+  for (const p of privatePaths) for (let k = p.indexOf('/'); k >= 0; k = p.indexOf('/', k + 1)) {
+    const head = p.slice(0, k);
+    if (dir === head || bare === head || (!isAbsolutePath(p) && dir.endsWith(`/${head}`))) tails.push([p.slice(k + 1), p]);
+  }
   return tails;
 }
 // The private path a word of a command or a pattern reaches from `dir`: an absolute one (also by ~ or $HOME), one with . or .. segments, or a relative one
@@ -1918,21 +1939,50 @@ function shellCommands(command, powershell) {
   cut('');
   return out;
 }
-// Runs a command from the directory `from`: the directory it leaves the shell in (`to`), the private path it reaches (`hit`: a command runs in one, a
-// change of directory leads into one, a word reaches one), and the directories its commands ran in. A change of directory that cannot be followed keeps
-// the private state, and takes it when the command names a private path; a change out of a private directory that may not have happened (after ||, in a
-// branch, in a failed call) does not leave it. A change in a subshell, a pipeline or a background command does not carry (PowerShell has neither of the
-// first two).
-function runShell(command, from, pushed, result, powershell, privatePaths, home) {
-  const named = privateEntry(command, privatePaths);
+// A word that stands for the directory before the last change, at the start of a path ($OLDPWD, ${OLDPWD}, ~-), and anywhere in a word.
+const OLD_START = /^(?:~-|\$\{?oldpwd\}?)(?=$|[\\/])/i;
+const OLD_WORD = /(?:^|[\s"'`()=,;<>|&@])(?:~-(?![\w.-])|\$\{?oldpwd(?!\w))/i;
+// Bash drops a backslash before a character of a name; elsewhere in the module such a backslash is the separator of a Windows path.
+const unescaped = (word) => word.replace(/\\(?=[\w.-])/g, '');
+// The stack of pushd as a linked list, so that a snapshot of the shell costs nothing; `held` of its top is a private path of a directory anywhere in it.
+const shellStack = (top) => ({
+  top,
+  push(x) { this.top = { x, below: this.top, held: x.held ?? this.top?.held }; },
+  pop() { const was = this.top; this.top = was?.below; return was?.x; },
+});
+// Runs a command in the shell `shell` ({ at, oldpwd, stack }: its directory, the one before the last change and the stack of pushd, which the command
+// changes): the directory it leaves the shell in (`at`, `oldpwd`), the private path it reaches (`hit`: a command runs in one, a change of directory leads
+// into one, a word reaches one), the directories its commands ran in, and whether it changes the directory at all (`moved`). A change of directory that
+// cannot be followed keeps the private state, and takes it when the command names a private path; a change out of a private directory that may not have
+// happened (after ||, in a branch, in a failed call, back to the directory of an earlier call) does not leave it. A change in a subshell, a pipeline or a
+// background command does not carry (PowerShell has neither of the first two).
+function runShell(command, shell, result, powershell, privatePaths, home) {
+  const from = shell.at;
+  const named = privateName(command, privatePaths);
   const dirs = [];
   const subshells = [];
   let now = from;
-  let previous;
+  let previous; // the directory before the last change of this command
   let hit;
+  let moved = false;
+  const text = String(result?.text ?? '');
+  const failed = result?.isError || /\b(?:cd|pushd|popd|set-location|push-location|pop-location) ?: /i.test(text);
+  // The way back: within the command it is known. The one of an earlier call may not have been kept by the shell of the host, so it leads into a
+  // private directory and never out of one.
+  const back = () => previous ?? (shell.oldpwd?.held !== undefined || now.held === undefined ? shell.oldpwd : undefined);
   const enter = (target) => {
-    const dir = /[*?[{]/.test(target) ? undefined : resolvePath(now.dir, target, home);
-    return { dir, held: dir === undefined ? now.held ?? named ?? privateEntry(shellPath(target, home), privatePaths) : privateEntry(dir, privatePaths) };
+    const old = OLD_START.exec(target)?.[0];
+    const base = old === undefined ? now : back();
+    const path = old === undefined ? target : target.slice(old.length).replace(/^[\\/]+/, '');
+    if (old !== undefined && !path) return base;
+    const dir = /[*?[{]/.test(path) || (old !== undefined && base?.dir === undefined) ? undefined : resolvePath(base?.dir, path, home);
+    return { dir, held: dir === undefined ? base?.held ?? now.held ?? named ?? privateName(shellPath(target, home), privatePaths) : privateEntry(dir, privatePaths) };
+  };
+  // In Bash a target with a backslash is read as Bash does and as a Windows path (first the reading its start suggests); a private reading stands.
+  const change = (target) => {
+    if (powershell || !target.includes('\\')) return enter(target);
+    const readings = /^[/~$]/.test(target) ? [unescaped(target), target] : [target, unescaped(target)];
+    return readings.map(enter).find((x) => x?.held !== undefined) ?? enter(readings[0]);
   };
   for (const { words, before, after } of shellCommands(command, powershell)) {
     const entering = now;
@@ -1940,28 +1990,40 @@ function runShell(command, from, pushed, result, powershell, privatePaths, home)
     let branch = before === '||';
     for (; k < words.length && (SHELL_PREFIXES.has(words[k]) || /^\w+=/.test(words[k])); k++) branch ||= BRANCH_PREFIXES.has(words[k]);
     const verb = words[k]?.replace(/^\\/, '').toLowerCase();
-    const change = (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(verb);
+    const changes = (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(verb);
     if (k < words.length) {
-      if (!change) {
+      if (!changes) {
         dirs.push(now.dir);
         hit ??= now.held;
       }
       const tails = hit === undefined ? relativeTails(now.dir, privatePaths) : [];
-      for (let w = change ? k + 1 : 0; hit === undefined && w < words.length; w++) hit = privateWord(words[w], now.dir, tails, privatePaths, home);
+      const old = previous ?? shell.oldpwd;
+      for (let w = changes ? k + 1 : 0; hit === undefined && w < words.length; w++) {
+        hit = privateWord(words[w], now.dir, tails, privatePaths, home);
+        if (hit === undefined && !powershell && words[w].includes('\\')) hit = privateWord(unescaped(words[w]), now.dir, tails, privatePaths, home);
+        if (old?.held !== undefined && OLD_WORD.test(words[w])) hit ??= old.held;
+      }
     }
-    if (change && (powershell || (before !== '|' && after !== '|' && after !== '&'))) {
+    if (changes && (powershell || (before !== '|' && after !== '|' && after !== '&'))) {
       // A target the parentheses or backquotes hold cannot be told, and is no `cd` without a target.
       const target = words.slice(k + 1).find((w) => w === '-' || !w.startsWith('-')) ?? (after === '(' ? '$' : undefined);
       const push = verb.startsWith('push');
+      const pop = verb.startsWith('pop');
+      // A turn of the stack (pushd +1, popd -0) cannot be followed: it keeps a private state, and takes the one of any directory in the stack.
+      const turn = !powershell && (push || pop) && words.slice(k + 1).some((w) => /^[+-]\d+$/.test(w));
       let to;
+      if (turn) to = { dir: undefined, held: now.held ?? shell.stack.top?.held ?? named };
       // A pushd without a target brings the top of the stack back (in PowerShell it stays).
-      if (verb.startsWith('pop') || (push && target === undefined && !powershell)) to = pushed.pop();
-      else if (target === '-') to = previous;
-      else if (target !== undefined || !push) to = enter(target ?? '~');
-      if (push) pushed.push(now);
+      else if (pop || (push && target === undefined && !powershell)) to = shell.stack.pop();
+      else if (target === '-') to = back();
+      else if (target !== undefined || !push) to = change(target ?? '~');
+      if (push && !turn) shell.stack.push(now);
       to ??= { dir: undefined, held: now.held ?? named };
       if (to.dir !== undefined) hit ??= to.held;
-      previous = now;
+      // A private way back stays when the change may not have happened.
+      const way = previous ?? shell.oldpwd;
+      previous = (branch || failed) && way?.held !== undefined && now.held === undefined ? way : now;
+      moved = true;
       if (!(branch && now.held !== undefined && to.held === undefined)) now = to;
     }
     // The commands of a substitution that is the target of a change run before it, in the directory the change starts from.
@@ -1970,83 +2032,170 @@ function runShell(command, from, pushed, result, powershell, privatePaths, home)
       now = entering;
     } else if (!powershell && after === ')' && subshells.length) [now, previous] = subshells.pop();
   }
-  if (subshells.length) [now] = subshells[0];
-  const text = String(result?.text ?? '');
-  const failed = result?.isError || /\b(?:cd|pushd|popd|set-location|push-location|pop-location) ?: /i.test(text);
+  if (subshells.length) [now, previous] = subshells[0];
   if (failed && from.held !== undefined && now.held === undefined) now = from;
   // The host's note that it put the shell back, at the end of the result of the call that changed the directory.
   const note = now === from ? -1 : text.lastIndexOf(RESET_NOTE);
-  const back = note < 0 || (note > 0 && text[note - 1] !== '\n') ? '' : text.slice(note + RESET_NOTE.length).trimEnd();
-  if (back && !back.includes('\n')) now = { dir: resolvePath(undefined, back, home), held: privateEntry(shellPath(back, home), privatePaths) };
-  return { to: now, hit, dirs };
+  const reset = note < 0 || (note > 0 && text[note - 1] !== '\n') ? '' : text.slice(note + RESET_NOTE.length).trimEnd();
+  if (reset && !reset.includes('\n')) {
+    const dir = resolvePath(undefined, reset, home);
+    now = { dir, held: dir === undefined ? privateName(shellPath(reset, home), privatePaths) : privateEntry(dir, privatePaths) };
+  }
+  return { at: now, oldpwd: previous ?? shell.oldpwd, hit, dirs, moved };
+}
+// The punctuation of prose that ends a word, taken off before the word is read as a path.
+const PROSE_END = /(?<=[\w/])[.:!?\]}]+(?=\s|$)/g;
+// The private path a word of the prose of an agent, message or task call reaches from `dir`.
+function privateProse(input, dir, privatePaths, home) {
+  const tails = relativeTails(dir, privatePaths);
+  let found;
+  JSON.stringify(input ?? {}, (_k, v) => {
+    if (found === undefined && typeof v === 'string') v.replace(PROSE_END, '').split(/\s+/).some((word) => (found = privateWord(word, dir, tails, privatePaths, home)) !== undefined);
+    return v;
+  });
+  return found;
+}
+// A shell that stands in the directory `path` the host tells, with nothing known of its earlier changes.
+function standingIn(path, privatePaths, home) {
+  const dir = typeof path === 'string' ? resolvePath(undefined, path, home) : undefined;
+  return { at: { dir, held: dir === undefined ? undefined : privateEntry(dir, privatePaths) } };
 }
 // The calls that reach a private path through their directory: `secret` (traced and never sent, like a call that names the path) and `held` (never
-// sent, like an agent's report that may have read it), each id with the path. `start` is the directory the session started in, when the module saw it;
-// `cwd` is the one it stands in now.
-function privateByDirectory(messages, privatePaths, start, cwd, home) {
+// sent, like an agent's report that may have read it), each id with the path. For the next compaction: the shell calls that change the directory
+// (`moves`, each id with its row), the marks read (`tokens`, each with its row), the shell after each assistant row (`trail`, by row) and the shell at the
+// end of the transcript (`end`). `start` is the shell at the start of the transcript, when the module knows it; `cwd` is the directory it stands in now;
+// `rows` are the rows with marks that the last compaction installed (directoryRows), `earlier` the calls it held ({ secret, held }).
+function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, earlier }) {
   const results = new Map();
   for (const m of messages) if (m.role === 'user') for (const r of m.toolResults || []) results.set(r.tool_use_id, r);
+  // The marks count only while every row that holds one still stands in the transcript as it was installed: a row that is gone or changed may hold a
+  // change that can no longer be told.
+  const standing = new Set(messages.map((m) => (m.role === 'assistant' ? m.text : undefined)));
+  const marked = rows && [...rows.keys()].every((text) => standing.has(text)) ? rows : undefined;
   const walk = (from) => {
-    const secret = new Map();
-    const held = new Map();
-    let at = from;
-    const pushed = []; // the stack of pushd, kept across calls: a popd may bring the shell back to a private directory
+    // What the last compaction held stays held: a call it kept may rest on a directory that can no longer be told.
+    const secret = new Map(earlier?.secret);
+    const held = new Map(earlier?.held);
+    // The stack of pushd is kept across calls: a popd may bring the shell back to a private directory.
+    const shell = { at: from.at, oldpwd: from.oldpwd, stack: shellStack(from.top) };
+    const snapshot = () => ({ at: shell.at, oldpwd: shell.oldpwd, top: shell.stack.top });
+    const read = new Set(); // the marked rows read: only the first row of a text is the installed one
+    const tokens = new Map(); // each mark read, with its row
+    const trail = []; // by row, for the assistant rows: the shell after the row
+    const moves = []; // [id, row] of each shell call that changes the directory
     const opened = (path) => {
-      const full = resolvePath(at.dir, path, home);
-      return full === undefined ? at.held : privateEntry(full, privatePaths);
+      const full = resolvePath(shell.at.dir, path, home);
+      return full === undefined ? shell.at.held : privateEntry(full, privatePaths);
     };
-    for (const m of messages) {
+    for (const [i, m] of messages.entries()) {
       // A change into a private directory that the text shows: the trace an earlier compaction left of a shell call (the directory it started from is not
       // known, so the private path the trace names tells), or a command the user ran with `!`. Text never takes the shell out of one: it may be quoted.
       for (const [, tool, command] of (m.text || '').matchAll(SHELL_TRACE)) {
-        const { to } = runShell(command, {}, [], undefined, tool === 'PowerShell', privatePaths, home);
-        if (to.held !== undefined) at = to;
+        const { at } = runShell(command, { at: {}, stack: shellStack() }, undefined, tool === 'PowerShell', privatePaths, home);
+        if (at.held !== undefined) shell.at = at;
       }
       if (m.role === 'user') for (const command of typedCommands(m.text || '')) {
-        const { to } = runShell(command, at, [], undefined, false, privatePaths, home);
-        if (to.held !== undefined) at = to;
+        const { at } = runShell(command, { ...shell, stack: shellStack() }, undefined, false, privatePaths, home);
+        if (at.held !== undefined) shell.at = at;
       }
       if (m.role !== 'assistant') continue;
+      // A row the module installed with marks of its own is the one text that takes the shell out of a private directory: after the row the shell is as
+      // the compaction that wrote it found it.
+      const mark = marked && !read.has(m.text) ? marked.get(m.text) : undefined;
+      if (mark) read.add(m.text);
       for (const { tool, input, tool_use_id: id } of m.toolUses || []) {
         const result = results.get(id);
         let hit;
         let dirs;
         if (SHELL_TOOLS.has(tool) && typeof input?.command === 'string') {
-          const run = runShell(input.command, at, pushed, result, tool === 'PowerShell', privatePaths, home);
+          const run = runShell(input.command, shell, result, tool === 'PowerShell', privatePaths, home);
           ({ hit, dirs } = run);
+          if (run.moved && tool !== 'Monitor') moves.push([id, i]);
           // A monitor and a background command run apart from the shell: their changes of directory do not carry.
-          if (tool !== 'Monitor' && input.run_in_background !== true) at = run.to;
+          if (tool !== 'Monitor' && input.run_in_background !== true) { shell.at = run.at; shell.oldpwd = run.oldpwd; }
         } else if (Object.hasOwn(FILE_PATH_FIELDS, tool)) {
           const path = input?.[FILE_PATH_FIELDS[tool]];
           if (typeof path === 'string') hit = opened(path);
         } else if (SEARCH_TOOLS.has(tool)) {
           const path = typeof input?.path === 'string' && input.path ? input.path : '.';
-          const under = resolvePath(at.dir, path, home);
+          const under = resolvePath(shell.at.dir, path, home);
           hit = opened(path);
           const pattern = tool === 'Glob' ? input?.pattern : input?.glob;
           if (hit === undefined && typeof pattern === 'string') hit = privateWord(pattern, under, relativeTails(under, privatePaths), privatePaths, home);
-          dirs = [at.dir, under];
-        } else if ((tool === 'Agent' || tool === 'Task') && at.held !== undefined) held.set(id, at.held);
+          dirs = [shell.at.dir, under];
+        } else if (PROSE_TOOLS.has(tool)) {
+          // The report of an agent started in a private directory may hold what it read there, as may one whose prose leads there by a relative path.
+          const reached = ((tool === 'Agent' || tool === 'Task') ? shell.at.held : undefined) ?? privateProse(input, shell.at.dir, privatePaths, home);
+          if (reached !== undefined) held.set(id, reached);
+        }
         if (hit !== undefined) secret.set(id, hit);
         else if (dirs) {
           const listed = privateListing(result?.text, dirs, privatePaths);
           if (listed !== undefined) held.set(id, listed);
         }
       }
+      if (mark) {
+        shell.at = mark.end.at;
+        shell.oldpwd = mark.end.oldpwd;
+        shell.stack = shellStack(mark.end.top);
+        for (const token of mark.tokens) tokens.set(token, i);
+      }
+      trail[i] = snapshot();
     }
-    return { secret, held, end: at };
+    return { secret, held, moves: new Map(moves), tokens, trail, end: snapshot() };
   };
-  const place = (path) => {
-    const dir = typeof path === 'string' ? resolvePath(undefined, path, home) : undefined;
-    return { dir, held: dir === undefined ? undefined : privateEntry(dir, privatePaths) };
-  };
-  const now = place(cwd);
-  const first = walk(start === undefined ? now : place(start));
+  const now = standingIn(cwd, privatePaths, home);
+  const first = walk(start ?? now);
   // A session may stand in a private directory the walk does not arrive at (a cleared conversation, a change the transcript does not show, no start
   // seen): the calls are then read from that directory as well, and what either reading holds is held.
-  if (now.held === undefined || start === undefined || first.end.held !== undefined) return first;
+  if (now.at.held === undefined || start === undefined || first.end.at.held !== undefined) return { ...first, rows: marked };
   const second = walk(now);
-  return { secret: new Map([...first.secret, ...second.secret]), held: new Map([...first.held, ...second.held]) };
+  const either = (a, b) => (a.at.held === undefined && b.at.held !== undefined ? b : a); // the private one of two shells
+  return {
+    ...first, rows: marked,
+    secret: new Map([...first.secret, ...second.secret]), held: new Map([...first.held, ...second.held]),
+    trail: first.trail.map((shell, i) => either(shell, second.trail[i])),
+    end: either(first.end, second.end),
+  };
+}
+// The mark in the trace of a shell call that changes the directory (traceLine).
+const DIR_MARK = / \[dir ([a-z0-9]+)\]/g;
+// The assistant rows of an installed list that carry marks of the directory, by their text, which is all the module knows them by when it reads them
+// again: a mark is a random token and its row counts only word for word, so no text of the conversation can stand for one. The marks are those of the rows
+// this compaction read and of the traces it wrote; when one of them stands in no row, none is kept, since a change of directory may be lost with it.
+function directoryRows(built, candidates, walk, group, keepFrom) {
+  const standsIn = new Map(walk.tokens); // each mark with the row of the transcript it stands in
+  for (const c of candidates) if (c.mark && (c.keep === 'trace' || c.keep === 'drop')) standsIn.set(c.mark, walk.moves.get(c.id));
+  // build puts the rows of a group before keepFrom into one row: the shell after it is the one after the last of them.
+  const joined = new Map();
+  walk.trail.forEach((shell, i) => { if (i < keepFrom) joined.set(group[i], shell); });
+  const rows = new Map();
+  const placed = new Set();
+  for (const m of built) {
+    if (m.role !== 'assistant') continue;
+    const tokens = [...(m.text || '').matchAll(DIR_MARK)].map((found) => found[1]).filter((token) => standsIn.has(token) && !placed.has(token));
+    if (!tokens.length) continue;
+    for (const token of tokens) placed.add(token);
+    const i = standsIn.get(tokens[0]);
+    rows.set(m.text, { end: i < keepFrom ? joined.get(group[i]) : walk.trail[i], tokens });
+  }
+  return placed.size === standsIn.size ? rows : undefined;
+}
+// The walk of this compaction (privateByDirectory), from the start of the session or from where the shell stood at the last summary of the host for this
+// loop, with the directory it stands in now, which the host gets CWD_MS to tell.
+async function directoryWalk($, e, cfg, messages, deadline) {
+  const cwd = await hostValue($, () => $.session.cwd(), Math.min(deadline, Date.now() + CWD_MS));
+  const start = session.restarts.get(e.agentId) ?? (session.startCwd === undefined ? undefined : standingIn(session.startCwd, cfg.privatePaths, cfg.privateHome));
+  const kept = { rows: session.dirRows.get(e.agentId), earlier: session.dirCalls.get(e.agentId) };
+  return { cwd, walk: privateByDirectory(messages, cfg.privatePaths, { start, cwd, home: cfg.privateHome, ...kept }) };
+}
+// The start of the transcript after a summary of the host, read before it replaces the messages: the shell as the commands leave it and, for the main loop,
+// in the directory the host tells. A private one of the two stands.
+async function restartAfterSummary($, e, cfg) {
+  const { cwd, walk } = await directoryWalk($, e, cfg, e.messages, Date.now() + HOST_MS);
+  if (walk.end.at.held !== undefined || e.agentId !== undefined) return walk.end;
+  const { at } = standingIn(cwd, cfg.privatePaths, cfg.privateHome);
+  return at.dir === undefined ? walk.end : { ...walk.end, at };
 }
 // The trace of a call marked for its directory names the private path, so that every later check that reads the trace holds it too.
 function markedSummary(summary, path, privatePaths) {
@@ -2682,7 +2831,9 @@ function markMentioned(candidates, user) {
 function traceLine(c) {
   if (c.note) return `[compacted] ${NOTE_LABEL} (${clip(c.summary, TRACE_INPUT_CHARS)}) - ${c.resultChars} chars removed${archiveSuffix(c.archivePath)}`;
   const what = !c.textOnly ? 'non-text result (image or file) removed' : `${c.res.isError ? 'error' : 'result'} of ${c.resultChars} chars removed`;
-  return `[compacted] ${c.use.tool}(${clip(c.summary, TRACE_INPUT_CHARS)}) - ${what}${archiveSuffix(c.archivePath)}`;
+  // The mark of a change of directory (c.mark), by which the next compaction knows where the call left the shell (directoryRows).
+  const mark = c.mark ? ` [dir ${c.mark}]` : '';
+  return `[compacted] ${c.use.tool}(${clip(c.summary, TRACE_INPUT_CHARS)}) - ${what}${mark}${archiveSuffix(c.archivePath)}`;
 }
 
 // A notification's cut keeps its summary and the first SHORT_CHARS of its <result> body (the part before it is the same fixed text in every
@@ -2871,6 +3022,7 @@ function findCandidates(messages, privatePaths, notifications = false, { blockTr
         textOnly: textOnlyResult(r),
         score: 0, asked: false, answered: false,
       };
+      if (marks?.moves.has(r.tool_use_id)) c.mark = randomId();
       c.trace = traceLine(c);
       c.fullCost = c.inputChars + c.resultChars;
       c.traceCost = c.trace.length + 1; // the newline that joins it to the assistant text
@@ -2951,7 +3103,8 @@ export function cascade(candidates, tokensBefore, target, rates = DEFAULT_RATES,
   }
   if (!reached()) {
     pass = 'drop';
-    for (const c of candidates.filter((x) => x.keep === 'trace').sort((a, b) => a.score - b.score || a.resIdx - b.resIdx)) {
+    // The trace of a change of directory stays (c.mark): without it the next compaction would read the calls after it from the wrong directory.
+    for (const c of candidates.filter((x) => x.keep === 'trace' && !x.mark).sort((a, b) => a.score - b.score || a.resIdx - b.resIdx)) {
       if (reached()) break;
       setKeep(c, 'drop');
     }
@@ -2959,10 +3112,12 @@ export function cascade(candidates, tokensBefore, target, rates = DEFAULT_RATES,
   return { pass, target, predicted: Math.max(0, Math.round(left())) };
 }
 
-// The floor of the cascade: the predicted tokens when every removable result (every candidate but the pinned ones) is gone with its call.
+// The floor of the cascade: the predicted tokens when every removable result (every candidate but the pinned ones) is gone with its call (the trace of
+// a change of directory stays).
 export function floorPrediction(candidates, tokensBefore, rates = DEFAULT_RATES, shape = undefined) {
   const free = candidates.filter((c) => !isPinned(c, rates, shape));
-  return tokensBefore - free.reduce((s, c) => s + itemTokens(c, rates).full - itemTokens(c, rates).drop, 0) - (shape ? shape.shed(free, 'drop') : 0);
+  const end = (c) => (c.mark ? 'trace' : 'drop');
+  return tokensBefore - free.reduce((s, c) => s + itemTokens(c, rates).full - itemTokens(c, rates)[end(c)], 0) - (shape ? shape.shed(free, end) : 0);
 }
 
 // A manual compaction at or below the usual target: only the scores decide. Every forced result goes to a trace, and so does every free result
@@ -4101,8 +4256,8 @@ async function* firstRequest($, e, next) {
   return result;
 }
 
-// session.start: keeps the directory the session starts in, which the private paths are followed from (privateByDirectory). The event alone is read, and
-// the first one is kept.
+// session.start: keeps the directory the session starts in, which the private paths are followed from (privateByDirectory) until a summary of the host.
+// The event alone is read, and the first one is kept.
 function sessionStart($, e, next) {
   session.startCwd ??= e?.cwd;
   return next(e);
@@ -7170,7 +7325,7 @@ async function decide($, e, cfg, record, started, pending) {
   const attachTokens = attachmentTokens(hostAtt, cfg.rates);
   // Results of the calls that keep their handles stay whole (a built row may not stand among them).
   // Calls that reach a private path through their directory, followed from the session's; nothing is read or followed without a private path.
-  const marks = cfg.privatePaths.length ? privateByDirectory(messages, cfg.privatePaths, session.startCwd, await hostValue($, () => $.session.cwd(), deadline), cfg.privateHome) : undefined;
+  const marks = cfg.privatePaths.length ? (await directoryWalk($, e, cfg, messages, deadline)).walk : undefined;
   // With the tail by the open loop every row is looked at; the filter below leaves the loop out.
   const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined, marks }).filter((c) => (c.note ? c.resIdx : c.useIdx) < keepFrom);
   record.candidates = candidates.length;
@@ -7630,7 +7785,8 @@ async function decide($, e, cfg, record, started, pending) {
   if (repliesInstalled) record.replies.installed = true;
   if (blockEdits.size) record.blocks.installed = true;
   if (seriesEdits.size) record.series.installed = true;
-  return { messages: built, before, after, predicted: record.tokens_after_pred, tokensBefore: tokens?.tokens, tokensAfter: record.tokens_after_pred };
+  const followed = marks && { rows: directoryRows(built, candidates, marks, group, keepFrom), calls: { secret: marks.secret, held: marks.held } };
+  return { messages: built, before, after, predicted: record.tokens_after_pred, tokensBefore: tokens?.tokens, tokensAfter: record.tokens_after_pred, followed };
 }
 
 async function compact($, e, next) {
@@ -7710,7 +7866,14 @@ async function compact($, e, next) {
       if (e.agentId === undefined) { session.growthArmed = true; session.growthBase = undefined; session.skipBase = decision.tokensBefore; }
       return { skip: decision.skipText ?? `${OWN_SKIP_PREFIX} cut under ${Math.round(HOST_MIN_CUT * 100)} % of the tokens, nothing replaced` };
     }
-    if (decision.fallback || cfg.mode !== 'active') return armGrowthGate(await next(e));
+    if (decision.fallback || cfg.mode !== 'active') {
+      // The summary of the host replaces the transcript the private paths are followed through: where the next one starts is read before it runs.
+      const restart = cfg.privatePaths.length ? await restartAfterSummary($, e, cfg).catch(() => undefined) : undefined;
+      const out = armGrowthGate(await next(e));
+      if (restart && !out?.skip) { session.restarts.set(e.agentId, restart); session.dirRows.delete(e.agentId); session.dirCalls.delete(e.agentId); }
+      return out;
+    }
+    if (decision.followed) { session.dirRows.set(e.agentId, decision.followed.rows); session.dirCalls.set(e.agentId, decision.followed.calls); }
     if (cfg.toast) { try { $.ui.toast(`Jev compaction: ${decision.before} -> ${decision.after} chars`); } catch { /* optional */ } }
     // Host handoff (OMC_JEV_COMPACT_HOST_HANDOFF=1, opt-in with caution): the host also gets the tokens before and after this compaction. The
     // host's contract for these keys is not documented in this repository, so the switch is off by default. Off, it gets the messages only.
