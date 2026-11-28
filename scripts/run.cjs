@@ -941,6 +941,10 @@ function unrefGivenUpStdinPort() {
   const stdin = process.stdin;
   if (!stdin || stdin.readableEnded) return true;
   if (!stdin.destroyed) return false;
+  // Node internals, not public API: found under a symbol on process.stdin.
+  // Verified on Node 20.19.2, 20.20.2 and 22.18. If a future Node moves it,
+  // portSymbol is undefined and the port stays referenced: no crash, but the
+  // worker waits for the runner budget to expire, as before the fix.
   const portSymbol = Object.getOwnPropertySymbols(stdin).find((s) => stdin[s] instanceof MessagePort);
   if (portSymbol) {
     try { stdin[portSymbol].unref(); } catch { /* already released */ }
