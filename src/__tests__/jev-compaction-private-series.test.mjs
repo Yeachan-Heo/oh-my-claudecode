@@ -2,7 +2,7 @@
 /**
  * Tests for hooks/jev-compaction.mjs where two changes meet: the mark of a change of directory (OMC_JEV_COMPACT_PRIVATE_PATHS; `[dir ...]` at the end of the trace of a shell
  * call, which the next compaction reads the directory of the shell from) and the stages that merge traces (OMC_JEV_COMPACT_BLOCKS: a series of traces; OMC_JEV_COMPACT_ARCHIVE:
- * neighbouring traces of one identical call). Each case runs the
+ * neighbouring traces of one identical call); and the candidate search of the own threshold's estimate with a list of private paths and the block traces both on. Each case runs the
  * module through register(on) in the active mode and reads the whole body of every request to Jev; no network, files are a map in memory.
  */
 
@@ -174,5 +174,20 @@ describe('the mark in the conversation a compaction installs', () => {
     const two = await session.compact(followed(one, 100));
     expect(two.record).toMatchObject({ result: 'jev', secret_held: 0 });
     expectSent(two, 100);
+  }, 20000);
+});
+
+
+describe('the estimate the own threshold makes before it asks the host to compact', () => {
+  // The search for the candidates takes the block traces in one object of options, and the marks of the directories in the same object: with a list of private paths set and
+  // the blocks on, both are passed at once.
+  it('asks the host to compact with a list of private paths and the block traces on', async () => {
+    const session = await host({ env: { OMC_JEV_COMPACT_BLOCKS: 'active', OMC_JEV_COMPACT_AT_PERCENT: '60' } });
+    const compacts = [];
+    session.$.session.compact = async () => { compacts.push(true); return {}; };
+    session.load(handled([TASK, ...turn([['t0', ...bash('cd /data/clients && ls')]]), ...steps(40, 1, 5000), { role: 'user', text: 'Good, now sum up the results.', toolUses: [] }, { role: 'assistant', text: 'Summary: done.', toolUses: [] }]));
+    const out = await session.handlers['turn.complete'](session.$, { isAborted: false }, async () => 'ok');
+    expect(out).toBe('ok');
+    expect(compacts).toHaveLength(1);
   }, 20000);
 });
