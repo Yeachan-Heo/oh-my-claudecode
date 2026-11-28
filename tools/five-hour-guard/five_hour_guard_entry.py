@@ -41,6 +41,13 @@ def handler_problems(handler):
     return found
 
 
+def handler_timeout(handler):
+    """The timeout of a hook handler when it covers a pause (timeout_ok), else None: the value the guard writes into the
+    version 3 pause document as the hold cap the hook honours."""
+    timeout = handler.get('timeout')
+    return timeout if timeout_ok(timeout) else None
+
+
 def entry_command(pause_file, hook, python, hook_log=None):
     """The command of the hook entry. The shell pre-check keeps the cost outside a pause at ~2 ms per tool call (python alone ~35 ms);
     a missing or unreadable hook file or a missing interpreter file is fail-open too (exec of a missing file would exit 127 or 2, and

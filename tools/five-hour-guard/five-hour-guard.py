@@ -44,13 +44,18 @@ LOCKING = fcntl is not None or msvcrt is not None   # without any lock the pid a
 HOOK_NAME = 'five-hour-guard-hook.py'
 MAX_RESET_AHEAD_S = 5 * 3600 + 900   # a window is 5 h long: a reset time further ahead is not believed (15 min of slack)
 MAX_MARGIN_S = 1800
+WEEK_MAX_RESET_AHEAD_S = 7 * 86400 + MAX_MARGIN_S   # a weekly limit resets once a week: a reset further ahead than 7 days plus the margin is not believed
 MAX_HEARTBEAT_S = 1800               # the hook ignores a valid_until more than 3600 s ahead
 MAX_TEST_PAUSE_S = 1800
 HEARTBEAT_SLACK_S = 1                 # --heartbeat must exceed two intervals by this much: a failed tick takes time and the retry is a whole interval later
 STATE_MAX_AHEAD_S = 21600            # a stored pause (or its start) further ahead than the hook honours is not ours
+STATE_WEEK_MAX_AHEAD_S = WEEK_MAX_RESET_AHEAD_S + 900   # a stored weekly pause: a weekly reset time can sit 7 days ahead, plus the hook grace
 FUTURE_SKEW_S = 120                  # a cache timestamp further ahead than this is not believed
 MIN_INTERVAL_S = 0.1
 DEFAULT_HEARTBEAT_S = 300
+DEFAULT_WEEKLY_THRESHOLD = 99        # both weekly modules pause at 99 percent when they are enabled without a threshold
+CAP_MARGIN_S = 30                    # the hook stops waiting this long before the hold cap, so Claude Code does not cancel it first
+USAGE_SNAPSHOT_MAX_FILES = 40        # usage snapshots kept next to the log (the oldest is deleted past this)
 
 
 def finite_float(text):
@@ -70,6 +75,14 @@ ap.add_argument('--settings', default=None, help='settings.json checked for the 
 ap.add_argument('--exclude', default=None, help='comma separated session id prefixes whose tool calls are never held (config: exclude)')
 ap.add_argument('--threshold', type=finite_float, default=97)
 ap.add_argument('--resume-below', type=finite_float, default=None, help='early resume when the fresh cache shows less than this percent (default: 10 under the threshold, but at least half of it)')
+ap.add_argument('--weekly-pause', action='store_true', default=None, help='watch the weekly limit too (config: weekly_pause; off by default)')
+ap.add_argument('--weekly-threshold', type=finite_float, default=None, help=f'weekly threshold in percent (default {DEFAULT_WEEKLY_THRESHOLD} when the weekly module is on)')
+ap.add_argument('--weekly-resume-below', type=finite_float, default=None, help='resume the weekly pause early when a fresh cache shows less than this percent (default: 10 under the weekly threshold, but at least half of it)')
+ap.add_argument('--weekly-action', default=None, help='what the weekly module does at its threshold: pause (default) or warn')
+ap.add_argument('--model-weekly-pause', action='store_true', default=None, help='watch the weekly model buckets too: the weekly percentage of Sonnet, of Opus and of every scoped bucket (config: model_weekly_pause; off by default)')
+ap.add_argument('--model-weekly-threshold', type=finite_float, default=None, help=f'weekly model bucket threshold in percent (default {DEFAULT_WEEKLY_THRESHOLD} when the model weekly module is on)')
+ap.add_argument('--model-weekly-resume-below', type=finite_float, default=None, help='resume a model bucket pause early when a fresh cache shows less than this percent (default: 10 under the bucket threshold, but at least half of it)')
+ap.add_argument('--model-weekly-action', default=None, help='what the model weekly module does at its threshold: pause (default) with the same rules as the weekly one (config: model_weekly_action)')
 ap.add_argument('--max-age', type=finite_float, default=180, help='data older than this many seconds is not acted on (keep it above the status line usage poll interval, 90 s by default)')
 ap.add_argument('--margin', type=finite_float, default=150, help=f'resume this many seconds after the reset time (0 to {MAX_MARGIN_S})')
 ap.add_argument('--interval', type=finite_float, default=30, help=f'seconds between ticks (at least {MIN_INTERVAL_S:g})')
@@ -1045,6 +1058,58 @@ def default_resume_below(threshold):
 
 
 RESUME_BELOW = A.resume_below if A.resume_below is not None else default_resume_below(A.threshold)
+
+
+def module_option(cli, key, check):
+    """(value, explicit) of a module option: the command line wins over the configuration file; explicit tells whether it
+    was set anywhere (the credits rule turns a not explicitly set pause into a warning when the usage cache shows credits).
+    check(key, value) must hold for every value that is set, else the guard exits 2."""
+    v = cli if cli is not None else CFG.get(key)
+    if v is None:
+        return None, False
+    check(key, v)
+    return v, True
+
+
+def check_percent(key, v):
+    if isinstance(v, bool) or type(v) not in (int, float) or not math.isfinite(v):
+        fail(f'"{key}" must be a percentage (a finite number), not {v!r}')
+
+
+def check_action(key, v):
+    if v not in ('pause', 'warn'):
+        fail(f'"{key}" must be "pause" or "warn", not {v!r}')
+
+
+def check_bool(key, v):
+    if type(v) is not bool:
+        fail(f'"{key}" must be a boolean, not {v!r}')
+
+
+WEEKLY_ENABLED = bool(module_option(A.weekly_pause, 'weekly_pause', check_bool)[0])
+WEEKLY_THRESHOLD, _WEEKLY_THRESHOLD_EXPLICIT = module_option(A.weekly_threshold, 'weekly_threshold', check_percent)
+WEEKLY_RESUME_BELOW, _WEEKLY_RESUME_EXPLICIT = module_option(A.weekly_resume_below, 'weekly_resume_below', check_percent)
+WEEKLY_ACTION, WEEKLY_ACTION_EXPLICIT = module_option(A.weekly_action, 'weekly_action', check_action)
+MODEL_WEEKLY_ENABLED = bool(module_option(A.model_weekly_pause, 'model_weekly_pause', check_bool)[0])
+MODEL_WEEKLY_THRESHOLD, _MODEL_THRESHOLD_EXPLICIT = module_option(A.model_weekly_threshold, 'model_weekly_threshold', check_percent)
+MODEL_WEEKLY_RESUME_BELOW, _MODEL_RESUME_EXPLICIT = module_option(A.model_weekly_resume_below, 'model_weekly_resume_below', check_percent)
+MODEL_WEEKLY_ACTION, MODEL_WEEKLY_ACTION_EXPLICIT = module_option(A.model_weekly_action, 'model_weekly_action', check_action)
+
+if WEEKLY_ENABLED and WEEKLY_THRESHOLD is None:
+    WEEKLY_THRESHOLD = DEFAULT_WEEKLY_THRESHOLD
+if MODEL_WEEKLY_ENABLED and MODEL_WEEKLY_THRESHOLD is None:
+    MODEL_WEEKLY_THRESHOLD = DEFAULT_WEEKLY_THRESHOLD
+for _name, _th, _rb, _action, _enabled in (('weekly', WEEKLY_THRESHOLD, WEEKLY_RESUME_BELOW, WEEKLY_ACTION, WEEKLY_ENABLED),
+                                           ('model_weekly', MODEL_WEEKLY_THRESHOLD, MODEL_WEEKLY_RESUME_BELOW, MODEL_WEEKLY_ACTION, MODEL_WEEKLY_ENABLED)):
+    if _th is not None and not 0 < _th <= 100:
+        fail(f'{_name}_threshold must be greater than 0 and at most 100 percent, not {_th:g}')
+    if _rb is not None and not 0 <= _rb <= (_th if _th is not None else DEFAULT_WEEKLY_THRESHOLD):
+        fail(f'{_name}_resume_below must be between 0 and the {_name} threshold ({(_th if _th is not None else DEFAULT_WEEKLY_THRESHOLD):g}) percent, not {_rb:g}')
+    if _action is not None and _action not in ('pause', 'warn'):
+        fail(f'{_name}_action must be "pause" or "warn", not {_action!r}')
+# the early resume cutoff of each module, when the module is on and none is set: as for the five-hour pause
+WEEKLY_RESUME_BELOW = WEEKLY_RESUME_BELOW if WEEKLY_RESUME_BELOW is not None else (default_resume_below(WEEKLY_THRESHOLD) if WEEKLY_ENABLED and WEEKLY_THRESHOLD is not None else None)
+MODEL_WEEKLY_RESUME_BELOW = MODEL_WEEKLY_RESUME_BELOW if MODEL_WEEKLY_RESUME_BELOW is not None else (default_resume_below(MODEL_WEEKLY_THRESHOLD) if MODEL_WEEKLY_ENABLED and MODEL_WEEKLY_THRESHOLD is not None else None)
 STOP = False
 
 
@@ -1328,18 +1393,48 @@ def write_json(path, obj, no_clobber=False, replaces=None):
 
 
 def load_state():
-    """The stored state, or a fresh one when the file is missing or does not have the shape this guard writes."""
+    """The stored state, or a fresh one when the file is missing or does not have the shape this guard writes. Every
+    pause kind is validated on its own (a weekly reset time can sit seven days ahead; the five-hour one not) and is kept
+    only when it has the shape this guard writes."""
     try:
         with open(STATE) as f:
             st = load_json(f)
-        if st.get('paused') is not True:
-            return {'paused': False}
         now = time.time()
-        # times the guard could have written: positive, and not further ahead than a pause ever lasts
-        if all(type(st.get(k)) in (int, float) and math.isfinite(st[k]) and 0 < st[k] <= now + STATE_MAX_AHEAD_S for k in ('since', 'resume_at')):
-            # enter_pause() stamps `since` with the clock of that moment and resume_at lies after it
-            if st['since'] <= now + FUTURE_SKEW_S and st['since'] <= st['resume_at']:
-                return st
+        out = {'paused': False}
+
+        def times_ok(d, max_ahead):
+            """(since, resume_at) of a stored pause the guard could have written."""
+            if not all(type(d.get(k)) in (int, float) and math.isfinite(d[k]) and 0 < d[k] <= now + max_ahead for k in ('since', 'resume_at')):
+                return None
+            # enter_*() stamps `since` with the clock of that moment and resume_at lies after it
+            if d['since'] <= now + FUTURE_SKEW_S and d['since'] <= d['resume_at']:
+                return d['since'], d['resume_at']
+            return None
+
+        if st.get('paused') is True:
+            ok = times_ok(st, STATE_MAX_AHEAD_S)
+            if ok:
+                out.update(paused=True, since=ok[0], resume_at=ok[1])
+        weekly = st.get('weekly')
+        if isinstance(weekly, dict):
+            ok = times_ok(weekly, STATE_WEEK_MAX_AHEAD_S)
+            if ok:
+                out['weekly'] = {'since': ok[0], 'resume_at': ok[1], 'percent': weekly.get('percent') if type(weekly.get('percent')) in (int, float) and not isinstance(weekly.get('percent'), bool) and math.isfinite(weekly.get('percent')) else None}
+        model = st.get('model_weekly')
+        if isinstance(model, dict):
+            kept = {}
+            for bid, b in model.items():
+                if not isinstance(b, dict) or not bid:   # a bucket without an id is contained in every model id: no pause of this guard
+                    continue
+                ok = times_ok(b, STATE_WEEK_MAX_AHEAD_S)
+                if ok:
+                    family = b.get('family')
+                    kept[str(bid)] = {'since': ok[0], 'resume_at': ok[1], 'family': family if isinstance(family, str) and family else str(bid), 'percent': b.get('percent') if type(b.get('percent')) in (int, float) and not isinstance(b.get('percent'), bool) and math.isfinite(b.get('percent')) else None}
+            if kept:
+                out['model_weekly'] = kept
+        if st.get('unlink_pending') is True:
+            out['unlink_pending'] = True   # a removal that failed: the next tick (and a restart) tries it again
+        return out
     except Exception:
         pass
     return {'paused': False}
@@ -1386,44 +1481,98 @@ def load_cache():
             time.sleep(CACHE_RETRY_S)
 
 
-def read_cache():
-    """(percent, reset_epoch, age_s, problem); percent is None when there is none. problem is None or (kind, text). Never raises.
+def percent_of(v):
+    """A JSON number 0-100, else None ("99" and true are not percentages: invalid, not coerced)."""
+    if isinstance(v, bool) or type(v) not in (int, float):
+        return None
+    return float(v) if math.isfinite(v) and 0 <= v <= 100 else None
 
-    A refresh that was rate limited or failed rewrites the entry with a fresh `timestamp` but keeps the data of the last
-    successful fetch (`lastSuccessAt`): the age of the data is then the age of that fetch, not of the rewrite."""
+
+def reset_epoch_of(v):
+    """ISO 8601 reset time as epoch seconds, None when absent or not a readable ISO string."""
+    if not isinstance(v, str) or not v:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(v.replace('Z', '+00:00')).timestamp()
+    except Exception:
+        return None
+
+
+def read_usage():
+    """Every field the guard reads from one reading of the usage cache, at the age rules of the five-hour reading.
+
+    Returns a dict: age, problem (the five-hour cache problems, as read_cache gave them; None when the cache is fresh and
+    ours), five (percent, reset_epoch), weekly (percent, reset_epoch), sonnet and opus (percent, reset_epoch each),
+    buckets ([{id, family, percent, reset}] of the weekly model buckets: Sonnet and Opus when the cache shows them, and
+    every scopedWeeklyBuckets entry), credits (whether the cache shows extra usage or enterprise credits), raw (the
+    document itself, for the usage snapshot) and fresh (whether the weekly modules may act on this reading: the cache
+    is ours and its age is neither in the future nor too old, whatever the five-hour percentage says). Never raises."""
     try:
         d = load_cache()
         copy_of_old_data = bool(d.get('error') or d.get('rateLimited'))
         seen_ms = d.get('lastSuccessAt') if copy_of_old_data else d.get('timestamp')
         age = time.time() - (seen_ms / 1000 if type(seen_ms) in (int, float) and math.isfinite(seen_ms) else 0)   # text, a boolean or infinity is not a time: the entry is stale
         x = d.get('data') or {}
-        reset = x.get('fiveHourResetsAt')
-        reset_ts = datetime.datetime.fromisoformat(reset.replace('Z', '+00:00')).timestamp() if reset else None
-        pct = x.get('fiveHourPercent')
-        if pct is not None:
-            pct = float(pct) if type(pct) in (int, float) else float('nan')   # "99" and true are not percentages: invalid, not coerced
+        five_pct_raw = x.get('fiveHourPercent')
+        five_pct = float(five_pct_raw) if type(five_pct_raw) in (int, float) and not isinstance(five_pct_raw, bool) else (float('nan') if five_pct_raw is not None else None)   # "99" and true are not percentages: invalid, not coerced
+        five_reset = reset_epoch_of(x.get('fiveHourResetsAt'))
     except FileNotFoundError:
-        return None, None, 1e9, ('cache-missing', f'the usage cache {CACHE} does not exist: {NEEDS}')
+        return {'age': 1e9, 'problem': ('cache-missing', f'the usage cache {CACHE} does not exist: {NEEDS}'), 'five': (None, None), 'weekly': (None, None), 'sonnet': (None, None), 'opus': (None, None), 'buckets': [], 'credits': False, 'raw': None, 'fresh': False}
     except Exception as e:
-        return None, None, 1e9, ('cache-unreadable', f'cannot read the usage cache {CACHE}: {e!r}')
+        return {'age': 1e9, 'problem': ('cache-unreadable', f'cannot read the usage cache {CACHE}: {e!r}'), 'five': (None, None), 'weekly': (None, None), 'sonnet': (None, None), 'opus': (None, None), 'buckets': [], 'credits': False, 'raw': None, 'fresh': False}
     problem = None
     source = d.get('source')
     if source is not None and source != 'anthropic':   # OMC writes the provider next to the data: another provider's cache is not this account's window
-        return None, None, age, ('cache-source', f'the usage cache {CACHE} has the source {source!r}, not "anthropic" (a cache of another provider?): it is not acted on, check "usage_cache"')
-    if pct is None:
-        problem = ('cache-no-percent', f'the usage cache {CACHE} has no fiveHourPercent (no five-hour window on this account?): {NEEDS}')
-    elif not math.isfinite(pct) or not 0 <= pct <= 100:   # OMC clamps the field to 0-100 when it writes it
-        pct = None
-        problem = ('cache-invalid-percent', f'the usage cache {CACHE} has a fiveHourPercent that is not a percentage (not a number, not finite, below 0 or above 100): it is not acted on')
+        return {'age': age, 'problem': ('cache-source', f'the usage cache {CACHE} has the source {source!r}, not "anthropic" (a cache of another provider?): it is not acted on, check "usage_cache"'), 'five': (None, None), 'weekly': (None, None), 'sonnet': (None, None), 'opus': (None, None), 'buckets': [], 'credits': False, 'raw': d, 'fresh': False}
+    five_problem = None
+    if five_pct is None:
+        five_problem = ('cache-no-percent', f'the usage cache {CACHE} has no fiveHourPercent (no five-hour window on this account?): {NEEDS}')
+    elif not math.isfinite(five_pct) or not 0 <= five_pct <= 100:   # OMC clamps the field to 0-100 when it writes it
+        five_pct = None
+        five_problem = ('cache-invalid-percent', f'the usage cache {CACHE} has a fiveHourPercent that is not a percentage (not a number, not finite, below 0 or above 100): it is not acted on')
     elif age < -FUTURE_SKEW_S:
-        pct = None
-        problem = ('cache-future', f'the usage data is stamped {-age:.0f} s in the future (the clock of the writer is not this one, or the file is not OMC\'s): it is not acted on')
+        five_pct = None
+        five_problem = ('cache-future', f'the usage data is stamped {-age:.0f} s in the future (the clock of the writer is not this one, or the file is not OMC\'s): it is not acted on')
     elif not age <= A.max_age:   # not "age > max": a timestamp that is not a number gives an age that is neither
-        problem = ('cache-stale', f'the usage data is {age:.0f} s old, older than --max-age ({A.max_age:g} s), so it is not acted on: {NEEDS}')
-    return pct, reset_ts, age, problem
+        five_problem = ('cache-stale', f'the usage data is {age:.0f} s old, older than --max-age ({A.max_age:g} s), so it is not acted on: {NEEDS}')
+    # the weekly and model bucket fields of the same reading, at the same age rules
+    weekly_pct = percent_of(x.get('weeklyPercent'))
+    weekly_reset = reset_epoch_of(x.get('weeklyResetsAt'))
+    sonnet_pct, sonnet_reset = percent_of(x.get('sonnetWeeklyPercent')), reset_epoch_of(x.get('sonnetWeeklyResetsAt'))
+    opus_pct, opus_reset = percent_of(x.get('opusWeeklyPercent')), reset_epoch_of(x.get('opusWeeklyResetsAt'))
+    buckets = []
+    for label, p, r in (('sonnet', sonnet_pct, sonnet_reset), ('opus', opus_pct, opus_reset)):
+        if p is not None:
+            buckets.append({'id': label, 'family': label, 'percent': p, 'reset': r})
+    for b in x.get('scopedWeeklyBuckets') if isinstance(x.get('scopedWeeklyBuckets'), list) else []:
+        if not isinstance(b, dict):
+            continue
+        bid = b.get('id')
+        pct_b = percent_of(b.get('percent'))
+        if not isinstance(bid, str) or not bid or pct_b is None:
+            continue
+        family = b.get('label')
+        buckets.append({'id': bid, 'family': family if isinstance(family, str) and family else bid, 'percent': pct_b, 'reset': reset_epoch_of(b.get('resetsAt'))})
+    credits = any(isinstance(x.get(k), (int, float)) and not isinstance(x.get(k), bool) or isinstance(x.get(k), str) and x.get(k) for k in (
+        'extraUsageSpentUsd', 'extraUsageLimitUsd', 'extraUsagePercent', 'extraUsageResetsAt',
+        'enterpriseSpentUsd', 'enterpriseLimitUsd', 'enterpriseUtilization', 'enterpriseCurrency', 'enterpriseDecimalPlaces')) or x.get('enterpriseCurrency') is not None
+    # whether the weekly modules may act on the reading: the cache is ours and its age is neither in the future nor too old. A missing
+    # five-hour percentage (a plan without a five-hour window) says nothing against it; one that is not a percentage is a document not as
+    # OMC writes it, and the five-hour problem of a timestamp in the future is judged by the age itself
+    fresh = (five_problem is None or five_problem[0] != 'cache-invalid-percent') and not age < -FUTURE_SKEW_S and age <= A.max_age
+    return {'age': age, 'problem': five_problem, 'five': (five_pct, five_reset), 'weekly': (weekly_pct, weekly_reset),
+            'sonnet': (sonnet_pct, sonnet_reset), 'opus': (opus_pct, opus_reset), 'buckets': buckets, 'credits': bool(credits), 'raw': d, 'fresh': fresh}
 
 
 LAST_WIRING_CHECK = [None]   # time.monotonic() of the last hook_check
+HOLD_CAP = [None]   # the smallest timeout of the hook entries the wiring check last saw; None: the entry module's minimum
+
+
+def hold_cap():
+    """How long the hook may hold one call, written into the version 3 pause document: the smallest timeout of the hook
+    entries in settings.json (the wiring check reads it), or the minimum timeout the settings tool writes when no entry
+    carries a usable one."""
+    return HOLD_CAP[0] if HOLD_CAP[0] else ENTRY.MIN_TIMEOUT_S
 
 
 def hook_check(where):
@@ -1457,6 +1606,9 @@ def check_wiring(where):
     for handler in handlers:
         for problem in ENTRY.handler_problems(handler) + ENTRY.file_problems(handler['command']):
             log(f'WARNING ({where}): the hook entry in {SETTINGS}: {problem}. Run five-hour-guard-settings.py add again')
+    timeouts = [ENTRY.handler_timeout(h) for h in handlers]
+    timeouts = [t for t in timeouts if t]
+    HOLD_CAP[0] = min(timeouts) if timeouts else None
     runtime = configured_files()
     registered = registered_runtime_files()
     for la, pa, lb, pb in collisions(runtime + registered):
@@ -1528,14 +1680,44 @@ def check_pause_path():
 
 
 def publish(state, pct=None, only=None):
-    """(Re)write the pause file the hook reads. Atomic; called every tick while paused."""
+    """(Re)write the pause file the hook reads. Atomic; called every tick while any pause is in force. The document is
+    version 2 (today's exact shape) while only the five-hour pause is in force, and version 3 with a pauses list (one
+    entry per pause: five_hour, weekly, model_weekly with id and family) and the hold cap of the hook entry while a
+    weekly or model weekly pause is in force too. The top-level resume_at stays the latest resume time of the pauses
+    that hold every session (what pause_command reads; with buckets only it is the latest bucket resume time)."""
     now = time.time()
-    doc = {'v': 2, 'paused': True, 'since': state['since'], 'resume_at': state['resume_at'],
-           'valid_until': now + A.heartbeat, 'exclude': EXCLUDE, 'percent': pct, 'pid': os.getpid()}
-    if only:
-        doc['only'] = only
+    if state.get('weekly') or state.get('model_weekly'):
+        doc = v3_document(state, pct, now)
+    else:
+        doc = {'v': 2, 'paused': True, 'since': state['since'], 'resume_at': state['resume_at'],
+               'valid_until': now + A.heartbeat, 'exclude': EXCLUDE, 'percent': pct, 'pid': os.getpid()}
+        if only:
+            doc['only'] = only
     seen = check_pause_path()
     write_json(PAUSE_FILE, doc, no_clobber=seen is None, replaces=seen)
+
+
+def v3_document(state, pct5, now):
+    """The version 3 pause document: the same outer fields plus a pauses list and hold_cap."""
+    pauses, everyone = [], []
+    if state.get('paused'):
+        pauses.append({'kind': 'five_hour', 'resume_at': state['resume_at'], 'percent': pct5})
+        everyone.append(state['resume_at'])
+    weekly = state.get('weekly')
+    if weekly:
+        pauses.append({'kind': 'weekly', 'resume_at': weekly['resume_at'], 'percent': weekly.get('percent')})
+        everyone.append(weekly['resume_at'])
+    buckets = state.get('model_weekly') or {}
+    bucket_resumes = []
+    for bid, st in sorted(buckets.items()):
+        pauses.append({'kind': 'model_weekly', 'id': bid, 'family': st.get('family') or bid, 'resume_at': st['resume_at'], 'percent': st.get('percent')})
+        bucket_resumes.append(st['resume_at'])
+    since = min([st['since'] for st in (state.get('paused') and [state] or []) + ([weekly] if weekly else []) + list(buckets.values())] or [now])
+    return {'v': 3, 'paused': True,
+            'since': since,
+            'resume_at': max(everyone) if everyone else (max(bucket_resumes) if bucket_resumes else now),
+            'valid_until': now + A.heartbeat, 'exclude': EXCLUDE, 'percent': pct5, 'pid': os.getpid(),
+            'pauses': pauses, 'hold_cap': hold_cap()}
 
 
 def unpublish(strict=False):
@@ -1644,29 +1826,34 @@ def enter_pause(state, pct, reset_ts):
 
 
 def leave_pause(state, why):
-    """Leave the pause in this order: the state is written first, the pause file removed after. When the write fails the pause stays
-    as it is (in memory, on disk and as a file) and the next tick tries again; pause_command is ended all the same, since the failed
-    tick does not renew the pause file and the sessions are released when it lapses. When the removal fails
-    the state is already unpaused and the removal is retried by the next tick (and by the next start, as a leftover). Where no lock names the
-    owner, a pause file of a live process that is not this one is its pause (see live_owner): the state is not written then and the file is
-    left alone, since a state of "not paused" under a live pause would have the next start remove that pause as a leftover. The locks are looked at
-    again first, right before anything is written or removed (the tick looked at them before it read the cache, and another guard may have taken
-    new lock files since): where another guard holds them, its pause and state are left alone and the next tick stops this guard."""
+    """Leave the five-hour pause: the state is written first, then the pause file is renewed for the pauses that stay
+    (a weekly or model weekly pause in force keeps the file in force, version 3) or removed when none stays. When the
+    state write fails the pause stays as it is (in memory, on disk and as a file) and the next tick tries again. When the
+    file cannot be renewed and no other pause stays, the removal is retried at the next tick. Where no lock names the
+    owner, a pause file of a live process that is not this one is its pause (see live_owner): the state is not written
+    then and the file is left alone. The locks are looked at again first, right before anything is written or removed."""
     if not keep_locks():
         raise OSError('a lock file of this guard was removed or replaced and another guard holds the new one: no state is written and no pause is removed')
     owner = live_owner()
     if owner is not None:
-        state.update(paused=False, since=None, resume_at=None)   # this guard has no pause to keep any more
+        state.update(paused=False, since=None, resume_at=None)   # this guard has no five-hour pause to keep any more
         state.pop('unlink_pending', None)
         log(f'the pause file {PAUSE_FILE} belongs to the running process {owner}: the state is left as it is and the pause is left alone')
-        end_pause_command()
+        if not (state.get('weekly') or state.get('paused')):
+            end_pause_command()
         return
     try:
         write_json(STATE, {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'paused': False, 'since': None, 'resume_at': None})
     except Exception:
-        end_pause_command()
+        end_pause_command()   # the failed tick does not renew the pause file: the sessions are released when it lapses
         raise
     state.update(paused=False, since=None, resume_at=None)
+    if state.get('weekly') or state.get('model_weekly'):
+        publish(state)   # the pause file is renewed for the pauses that stay
+        log(f'RESUMED ({why}); the pause file stays in force for the remaining pause(s)')
+        if not state.get('weekly'):
+            end_pause_command()   # only model buckets stay, and they never run pause_command
+        return
     removed = unpublish()   # the waiting calls first, then pause_command, which may take a moment to end
     end_pause_command()
     if not removed:
@@ -1676,13 +1863,311 @@ def leave_pause(state, why):
     log(f'RESUMED ({why}): pause file removed, waiting tool calls continue')
 
 
+def latest_resume(state):
+    """The latest resume time of the pauses in force, None when none is: the start names it, also when only model
+    buckets are in force (their resume time, not the hour of the start)."""
+    pauses = [st for st in [state.get('paused') and state, state.get('weekly')] + list((state.get('model_weekly') or {}).values()) if st]
+    return max(st['resume_at'] for st in pauses) if pauses else None
+
+
+def usage_line(usage):
+    """One log line with the weekly and model bucket values of a reading (the trace the README promises), None when the
+    reading has none of them."""
+    parts = []
+    if usage['weekly'][0] is not None:
+        parts.append(f'weekly {usage["weekly"][0]:g} % (reset {ts(usage["weekly"][1]) if usage["weekly"][1] else "unknown"})')
+    for b in usage['buckets']:
+        parts.append(f'{b["family"]} {b["percent"]:g} % (reset {ts(b["reset"]) if b["reset"] else "unknown"})')
+    if usage['credits']:
+        parts.append('credits visible')
+    return 'USAGE: ' + ', '.join(parts) if parts else None
+
+
+def read_values(usage, fresh):
+    """The weekly and bucket values of a reading, for the RESUMED lines of the weekly modules (the trace the README
+    promises): the values themselves, with a note when the cache is not fresh; '' when the reading has none."""
+    line = usage_line(usage)
+    return f'; read: {line[len("USAGE: "):]}' + ('' if fresh else ' (cache not fresh)') if line else ''
+
+
+IDENTITY_KEY = re.compile(r'(?i)(credential|identity|token|secret|api[._-]?key|auth|profile)')
+
+
+def strip_identity(obj):
+    """The document without the fields that identify the credentials (credentialIdentity, the token hash and the like):
+    the usage snapshot keeps no field whose name matches."""
+    if isinstance(obj, dict):
+        return {k: strip_identity(v) for k, v in obj.items() if not IDENTITY_KEY.match(str(k))}
+    if isinstance(obj, list):
+        return [strip_identity(x) for x in obj]
+    return obj
+
+
+def snapshot_usage(doc):
+    """Write a copy of the usage cache read at the moment a weekly or model pause begins, next to the log (or next to the
+    state file where no log is set), rotated: at most USAGE_SNAPSHOT_MAX_FILES files, the oldest deleted. Nothing is
+    written where neither a log nor a state file names a writable directory, and a failure is logged, not raised."""
+    if A.dry_run or not isinstance(doc, dict):
+        return
+    anchor = LOG or STATE
+    if not anchor:
+        return
+    directory = os.path.dirname(os.path.abspath(anchor))
+    try:
+        os.makedirs(directory, exist_ok=True)
+        text = json.dumps(strip_identity(doc), indent=2)
+        name = f'usage-snapshot-{time.strftime("%Y%m%d-%H%M%S")}-{os.getpid()}-{os.urandom(4).hex()}'
+        tmp = f'{directory}/{name}.tmp'
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), 'w') as f:
+            f.write(text)
+        os.replace(tmp, f'{directory}/{name}.json')
+        snapshots = sorted(glob.glob(f'{directory}/usage-snapshot-*.json'))
+        for old in snapshots[:-USAGE_SNAPSHOT_MAX_FILES] if len(snapshots) > USAGE_SNAPSHOT_MAX_FILES else []:
+            try:
+                os.unlink(old)
+            except OSError:
+                pass
+    except Exception as e:
+        log(f'WARNING (usage snapshot): cannot write the usage snapshot next to {anchor}: {e!r}')
+
+
+def weekly_enter(state, pct, reset_ts, raw_doc=None):
+    """Enter the weekly pause, in the same order as the five-hour one: the checks of the pause path and of the programs
+    of the settings, the log, the state file, the pause file (and the usage snapshot), pause_command."""
+    if not A.dry_run:
+        check_pause_path()   # before anything is stored: a pause that cannot be published must not be remembered
+        for label, path, out_label in program_collisions():
+            raise OSError(f'the {label} {path} is the {out_label} of this guard: a pause would replace the program, so none is stored ({fix_hint(label)})')
+        refuse_program_overwrite(*[x for x in (STATE, PAUSE_FILE) if x])
+    state['weekly'] = {'since': time.time(), 'resume_at': reset_ts + A.margin, 'percent': pct}
+    log(f'THRESHOLD: weekly {pct:g} %, reset {ts(reset_ts)}; pause until {ts(state["weekly"]["resume_at"])}')
+    hook_check('pause start')
+    if A.dry_run:
+        return
+    write_json(STATE, state)   # the durable state first
+    publish(state)
+    snapshot_usage(raw_doc)
+    run_pause_command(state['weekly']['since'])
+
+
+def weekly_leave(state, why, read=''):
+    """End the weekly pause: the state is written first (weekly: null), then the pause file is renewed for the pauses
+    that stay (the five-hour pause, the model buckets) or removed when none stays. pause_command keeps running while a
+    pause that holds every session (the five-hour one) stays in force; it ends when none does. `read` (the values of
+    the reading the leave is based on, see read_values) ends each RESUMED line."""
+    if not keep_locks():
+        raise OSError('a lock file of this guard was removed or replaced and another guard holds the new one: no state is written and no pause is removed')
+    kept = state.get('weekly')
+    state.pop('weekly', None)
+    try:
+        write_json(STATE, {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'weekly': None})
+    except Exception:
+        if kept is not None:
+            state['weekly'] = kept
+        raise
+    if state.get('paused') or state.get('model_weekly'):
+        publish(state)
+        log(f'RESUMED (weekly {why}); the pause file stays in force for the remaining pause(s){read}')
+        if not state.get('paused'):
+            end_pause_command()   # only model buckets stay, and they never run pause_command
+        return
+    removed = unpublish()
+    end_pause_command()
+    if not removed:
+        state['unlink_pending'] = True
+        raise OSError(f'the pause file {PAUSE_FILE} could not be removed: the removal is tried again at the next tick')
+    state.pop('unlink_pending', None)
+    log(f'RESUMED (weekly {why}): pause file removed, waiting tool calls continue{read}')
+
+
+def weekly_leave_buckets(state, why):
+    """End every model bucket pause at once (the guard stops): the state is written first, then the pause file is renewed
+    for the pauses that stay or removed when none stays."""
+    if not keep_locks():
+        raise OSError('a lock file of this guard was removed or replaced and another guard holds the new one: no state is written and no pause is removed')
+    kept = state.get('model_weekly')
+    state.pop('model_weekly', None)
+    try:
+        write_json(STATE, {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'model_weekly': None})
+    except Exception:
+        if kept is not None:
+            state['model_weekly'] = kept
+        raise
+    if state.get('paused') or state.get('weekly'):
+        publish(state)
+        log(f'RESUMED ({why}): the pause file stays in force for the remaining pause(s)')
+        return
+    removed = unpublish()
+    end_pause_command()
+    if not removed:
+        state['unlink_pending'] = True
+        raise OSError(f'the pause file {PAUSE_FILE} could not be removed: the removal is tried again at the next tick')
+    state.pop('unlink_pending', None)
+    log(f'RESUMED ({why}): pause file removed, waiting tool calls continue')
+
+
+def weekly_tick(state, usage):
+    """The weekly limit module (off unless enabled): the same rules as the five-hour pause, on the weekly percentage and
+    reset time of a fresh cache, with a reset time accepted up to a week plus the margin ahead. At its threshold it
+    pauses (holding every session, with pause_command) or only warns, and when the usage cache shows credits and the
+    action was not set explicitly it warns instead of pausing, saying why. A stale cache ends the pause (fail-open). A
+    pause stored while the module was on, or while the action was set, ends the usual way when the module is off or
+    only warns: switched off, set to "warn", or (the action not set explicitly) credits shown by a fresh cache."""
+    st = state.get('weekly')
+    if st and (not WEEKLY_ENABLED or WEEKLY_ACTION == 'warn'):
+        # the state first, then the pause file: the module was switched off or set to warn to let the sessions go, also across a restart
+        weekly_leave(state, 'module off' if not WEEKLY_ENABLED else 'weekly_action is "warn"')
+        return
+    if not WEEKLY_ENABLED:
+        return
+    now = time.time()
+    pct, reset_ts = usage['weekly']
+    fresh = usage['fresh']
+    read = read_values(usage, fresh)   # the values of this reading end the RESUMED lines
+    if st:
+        if fresh and usage['credits'] and not WEEKLY_ACTION_EXPLICIT:
+            weekly_leave(state, 'credits visible in the usage cache and the action was not set explicitly: the module warns only', read)
+            return
+        if fresh and pct is not None and pct < WEEKLY_RESUME_BELOW:
+            weekly_leave(state, f'week reset seen early: weekly {pct:g} %', read)
+            return
+        if now >= st['resume_at']:
+            if fresh and pct is not None and pct >= WEEKLY_THRESHOLD and reset_ts and now < reset_ts <= now + WEEK_MAX_RESET_AHEAD_S and reset_ts + A.margin > st['resume_at']:
+                st['resume_at'] = reset_ts + A.margin
+                st['percent'] = pct
+                log(f'weekly reset slipped: weekly still {pct:g} %, new resume time {ts(st["resume_at"])}{read}')
+            else:
+                weekly_leave(state, 'reset time reached' + ('' if fresh else ' (cache stale, fail-open)'), read)
+            return
+        return   # in force and not over yet: nothing else happens at this tick, the pause is not entered again
+    if not fresh or pct is None:
+        if fresh and pct is None and not st:
+            warn_data('weekly-no-data', 'the usage cache has no weekly percentage (no weekly limit on this account, an API key, another plan or provider?): the weekly pause module does nothing')
+        return
+    if reset_ts is None or reset_ts <= now:
+        if pct >= WEEKLY_THRESHOLD:   # at the threshold with nothing to pause on: said once per --warn-every seconds
+            if reset_ts is None:
+                warn_data('weekly-reset-missing', f'weekly {pct:g} %, but the usage cache has no weekly reset time: no pause')
+            else:
+                warn_data('weekly-reset-past', f'weekly {pct:g} %, but the weekly reset time {ts(reset_ts)} lies in the past (the week that just ended, or a cache not refreshed yet): no pause')
+        return   # a reset time in the past is the week that just ended: never pause on it
+    if reset_ts > now + WEEK_MAX_RESET_AHEAD_S:
+        warn_data('weekly-reset-too-far', f'weekly {pct:g} %, but the reset time {ts(reset_ts)} is more than {WEEK_MAX_RESET_AHEAD_S // 86400} days ahead (a week plus the margin): the data is not believed, no pause')
+        return
+    if pct >= WEEKLY_THRESHOLD:
+        if WEEKLY_ACTION == 'warn':
+            warn_data('weekly-threshold', f'weekly {pct:g} % at or above the threshold {WEEKLY_THRESHOLD:g} %: warning only (weekly_action is "warn")')
+        elif usage['credits'] and not WEEKLY_ACTION_EXPLICIT:
+            warn_data('weekly-credits', f'weekly {pct:g} % at or above the threshold {WEEKLY_THRESHOLD:g} %, but the usage cache shows credits (extra usage or enterprise billing): warning instead of pausing; '
+                      'set "weekly_action": "pause" to pause anyway')
+        else:
+            if A.dry_run:
+                log(f'[dry run] weekly {pct:g} %, reset {ts(reset_ts)}: would pause every session until {ts(reset_ts + A.margin)}')
+            else:
+                weekly_enter(state, pct, reset_ts, usage['raw'])
+
+
+def model_weekly_tick(state, usage):
+    """The weekly model buckets module (off unless enabled): the weekly percentage of Sonnet, of Opus and of every scoped
+    bucket, each pausing independently. A bucket pause holds only the sessions whose current model belongs to the bucket
+    (the hook decides per call, from the model of the last assistant entry of the transcript); it does not run
+    pause_command, and while only bucket pauses are in force the top-level resume_at of the pause file is the latest
+    bucket resume time (a pause that holds every session sets it whenever one is in force). Same threshold, resume and
+    reset rules as the weekly pause, and the same ends of a stored pause: the module off, set to "warn", or (the action
+    not set explicitly) credits shown by a fresh cache."""
+    active = state.get('model_weekly') or {}
+    if active and (not MODEL_WEEKLY_ENABLED or MODEL_WEEKLY_ACTION == 'warn'):
+        weekly_leave_buckets(state, 'model buckets module off' if not MODEL_WEEKLY_ENABLED else 'model_weekly_action is "warn"')
+        return
+    if not MODEL_WEEKLY_ENABLED:
+        return
+    now = time.time()
+    fresh = usage['fresh']
+    read = read_values(usage, fresh)   # the values of this reading end the RESUMED lines
+    # what the reading does, decided first and applied below (after the checks of the pause path): the pauses that end,
+    # the extensions, and the buckets whose pause begins
+    leaves = []   # [(id, the stored pause, why it ends)]
+    entering = []   # the buckets whose pause begins at this reading
+    for bid, st in list(active.items()):
+        current = next((b for b in usage['buckets'] if b['id'] == bid or (st.get('family') and b['family'].lower() == st['family'].lower())), None)
+        if fresh and usage['credits'] and not MODEL_WEEKLY_ACTION_EXPLICIT:
+            leaves.append((bid, st, 'credits visible in the usage cache and the action was not set explicitly: the module warns only'))
+        elif now >= st['resume_at']:
+            if fresh and current and current['percent'] >= MODEL_WEEKLY_THRESHOLD and current['reset'] and now < current['reset'] <= now + WEEK_MAX_RESET_AHEAD_S and current['reset'] + A.margin > st['resume_at']:
+                st['resume_at'] = current['reset'] + A.margin
+                st['percent'] = current['percent']
+                log(f'model bucket {st["family"]} reset slipped: still {current["percent"]:g} %, new resume time {ts(st["resume_at"])}{read}')
+            else:
+                leaves.append((bid, st, 'reset time reached' + ('' if fresh else ' (cache stale, fail-open)')))
+        elif fresh and current and current['percent'] < MODEL_WEEKLY_RESUME_BELOW:
+            leaves.append((bid, st, f'week reset seen early: {current["percent"]:g} %'))
+    ending = {bid for bid, _st, _why in leaves}
+    # the enters, per bucket, each on its own
+    if fresh and not usage['buckets'] and not active:
+        warn_data('model-weekly-no-data', 'the usage cache has no weekly model buckets (no weekly limit on this account, an API key, another plan or provider?): the model buckets module does nothing')
+    for b in usage['buckets']:
+        if b['id'] in active and b['id'] not in ending:
+            continue
+        if fresh and b['percent'] >= MODEL_WEEKLY_THRESHOLD and b['reset'] and now < b['reset'] <= now + WEEK_MAX_RESET_AHEAD_S:
+            if MODEL_WEEKLY_ACTION == 'warn':
+                warn_data('model-weekly-threshold', f'model bucket {b["family"]} {b["percent"]:g} % at or above the threshold {MODEL_WEEKLY_THRESHOLD:g} %: warning only (model_weekly_action is "warn")')
+            elif usage['credits'] and not MODEL_WEEKLY_ACTION_EXPLICIT:
+                warn_data('model-weekly-credits', f'model bucket {b["family"]} {b["percent"]:g} % at or above the threshold {MODEL_WEEKLY_THRESHOLD:g} %, but the usage cache shows credits (extra usage or enterprise billing): warning instead of pausing; '
+                          'set "model_weekly_action": "pause" to pause anyway')
+            elif A.dry_run:
+                log(f'[dry run] model bucket {b["family"]} {b["percent"]:g} %, reset {ts(b["reset"])}: would pause the sessions on that model until {ts(b["reset"] + A.margin)}')
+            else:
+                entering.append(b)
+        elif fresh and b['percent'] >= MODEL_WEEKLY_THRESHOLD:
+            # at the threshold with nothing to pause on: said once per --warn-every seconds, like the weekly one
+            if not b['reset']:
+                warn_data('model-weekly-reset-missing', f'model bucket {b["family"]} {b["percent"]:g} %, but the usage cache has no reset time for it: no pause')
+            elif b['reset'] <= now:
+                warn_data('model-weekly-reset-past', f'model bucket {b["family"]} {b["percent"]:g} %, but the reset time {ts(b["reset"])} lies in the past (the week that just ended, or a cache not refreshed yet): no pause')
+            else:
+                warn_data('model-weekly-reset-too-far', f'model bucket {b["family"]} {b["percent"]:g} %, but the reset time {ts(b["reset"])} is more than {WEEK_MAX_RESET_AHEAD_S // 86400} days ahead (a week plus the margin): the data is not believed, no pause')
+    if entering and not A.dry_run:
+        # before anything is stored, the same checks as for the two other pauses: a pause that cannot be published must not be remembered
+        check_pause_path()
+        for label, path, out_label in program_collisions():
+            raise OSError(f'the {label} {path} is the {out_label} of this guard: a pause would replace the program, so none is stored ({fix_hint(label)})')
+        refuse_program_overwrite(*[x for x in (STATE, PAUSE_FILE) if x])
+    for bid, _st, _why in leaves:
+        del active[bid]
+    for b in entering:
+        active[b['id']] = {'since': now, 'resume_at': b['reset'] + A.margin, 'family': b['family'], 'percent': b['percent']}
+        log(f'THRESHOLD: model bucket {b["family"]} {b["percent"]:g} %, reset {ts(b["reset"])}; pause until {ts(active[b["id"]]["resume_at"])}')
+        snapshot_usage(usage['raw'])
+    if leaves or entering:
+        if active:
+            state['model_weekly'] = active
+        else:
+            state.pop('model_weekly', None)
+        write_json(STATE, state)
+    stays = bool(state.get('paused') or state.get('weekly') or active)   # whether the pause file stays in force after the leaves
+    if active:
+        publish(state)
+    elif leaves and not any_active(state):
+        removed = unpublish()   # the waiting calls first, then pause_command, as in the two other paths
+        end_pause_command()
+        if not removed:
+            state['unlink_pending'] = True
+            raise OSError(f'the pause file {PAUSE_FILE} could not be removed: the removal is tried again at the next tick')
+        state.pop('unlink_pending', None)
+    end_line = '; the pause file stays in force for the remaining pause(s)' if stays else ': pause file removed, waiting tool calls continue'
+    for _bid, st, why in leaves:
+        log(f'RESUMED (model bucket {st["family"]}, {why}){end_line}' + read)
+
+
 def tick(state):
     if state.get('unlink_pending'):
         if not unpublish():
-            raise OSError(f'the pause file {PAUSE_FILE} could not be removed: the removal is tried again at the next tick')
+            raise OSError(f'the pause file {PAUSE_FILE} could not be removed: the removal is at the next tick tried again')
         state.pop('unlink_pending', None)
         log('RESUMED (pause file removed on retry): waiting tool calls continue')
-    pct, reset_ts, age, problem = read_cache()
+    usage = read_usage()
+    pct, reset_ts, age = usage['five'][0], usage['five'][1], usage['age']
+    problem = usage['problem']
     if problem:
         warn_data(*problem)
     fresh = pct is not None and age <= A.max_age
@@ -1700,27 +2185,38 @@ def tick(state):
                           f'(a window is 5 hours): the data is not believed, no pause')
         if A.dry_run:
             log(f'[dry run] 5h {pct} %, cache age {age:.0f} s: no action')
-        return
-    # paused: the hook, its interpreter or the settings entry can be removed while a pause lasts for hours
-    if LAST_WIRING_CHECK[0] is None or time.monotonic() - LAST_WIRING_CHECK[0] >= A.warn_every:
-        hook_check('pause')
-    if fresh and pct < RESUME_BELOW:
-        leave_pause(state, f'window reset seen early: 5h {pct} %')
-        return
-    if now >= state['resume_at']:
-        if fresh and pct >= A.threshold and reset_ts and reset_ts <= now + MAX_RESET_AHEAD_S and reset_ts + A.margin > now:
-            state['resume_at'] = reset_ts + A.margin
-            log(f'reset slipped: 5h still {pct} %, new resume time {ts(state["resume_at"])}')
-            if state['resume_at'] - state['since'] > ENTRY.MIN_TIMEOUT_S:
-                # a held call is bounded by the timeout of the hook entry, whatever the guard does: no cap here (it would let the calls that arrive later through)
-                warn_data('pause-beyond-timeout', f'the pause now lasts {state["resume_at"] - state["since"]:.0f} s, longer than the {ENTRY.MIN_TIMEOUT_S} s minimum timeout of the hook entry: '
-                          f'Claude Code releases a call that has been waiting longer than the timeout of the entry, calls that arrive later are still held. Raise the timeout with five-hour-guard-settings.py add --timeout')
-        else:
-            leave_pause(state, 'reset time reached' + ('' if fresh else ' (cache stale, fail-open)'))
+            weekly_tick(state, usage)   # in a dry run the weekly modules only say what they would do
+            model_weekly_tick(state, usage)
             return
-    write_json(STATE, state)   # also here: a first write that failed has not stored the pause yet
-    publish(state, pct)
-    run_pause_command(state['since'])
+    else:
+        # paused: the hook, its interpreter or the settings entry can be removed while a pause lasts for hours
+        if LAST_WIRING_CHECK[0] is None or time.monotonic() - LAST_WIRING_CHECK[0] >= A.warn_every:
+            hook_check('pause')
+        if fresh and pct < RESUME_BELOW:
+            leave_pause(state, f'window reset seen early: 5h {pct} %')
+            return
+        if now >= state['resume_at']:
+            if fresh and pct >= A.threshold and reset_ts and reset_ts <= now + MAX_RESET_AHEAD_S and reset_ts + A.margin > now:
+                state['resume_at'] = reset_ts + A.margin
+                log(f'reset slipped: 5h still {pct} %, new resume time {ts(state["resume_at"])}')
+                if state['resume_at'] - state['since'] > ENTRY.MIN_TIMEOUT_S:
+                    warn_data('pause-beyond-timeout', f'the pause now lasts {state["resume_at"] - state["since"]:.0f} s, longer than the {ENTRY.MIN_TIMEOUT_S} s minimum timeout of the hook entry: '
+                              f'Claude Code releases a call that has been waiting longer than the timeout of the entry, calls that arrive later are still held. Raise the timeout with five-hour-guard-settings.py add --timeout')
+            else:
+                leave_pause(state, 'reset time reached' + ('' if fresh else ' (cache stale, fail-open)'))
+                return
+    weekly_tick(state, usage)
+    model_weekly_tick(state, usage)
+    if any_active(state):
+        write_json(STATE, state)   # also here: a first write that failed has not stored the pause yet
+        publish(state, pct)
+        if state.get('paused') or state.get('weekly'):
+            run_pause_command(state['since'] if state.get('paused') else state['weekly']['since'])
+
+
+def any_active(state):
+    """Whether any pause (five-hour, weekly or a model bucket) is in force: the pause file is published while one is."""
+    return bool(state.get('paused')) or bool(state.get('weekly')) or bool(state.get('model_weekly'))
 
 
 def safe_tick(state):
@@ -1754,8 +2250,9 @@ def pid_alive(pid):
 
 
 def is_guard_pause(path):
-    """True when the file is a regular file (not a link, whatever it points to) with the shape publish() writes. Anything else is somebody else's file.
-    The file is opened without following a link and the opened descriptor is checked, so a regular file that is swapped for a link
+    """True when the file is a regular file (not a link, whatever it points to) with the shape publish() writes, version
+    2 (the five-hour pause alone) or version 3 (the pauses list). Anything else is somebody else's file. The file is
+    opened without following a link and the opened descriptor is checked, so a regular file that is swapped for a link
     after the first look is not read through the link."""
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
@@ -1765,8 +2262,18 @@ def is_guard_pause(path):
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 return False
             d = load_json(f)
-        return (isinstance(d, dict) and d.get('v') == 2 and type(d.get('v')) is int and d.get('paused') is True and type(d.get('pid')) is int
-                and all(type(d.get(k)) in (int, float) and math.isfinite(d[k]) for k in ('since', 'resume_at', 'valid_until')))
+        if not (isinstance(d, dict) and d.get('paused') is True and type(d.get('pid')) is int
+                and type(d.get('v')) is int
+                and all(type(d.get(k)) in (int, float) and math.isfinite(d[k]) for k in ('since', 'valid_until'))):
+            return False
+        if d['v'] == 2:
+            return type(d.get('resume_at')) in (int, float) and math.isfinite(d['resume_at'])
+        if d['v'] == 3:
+            pauses = d.get('pauses')
+            return isinstance(pauses, list) and bool(pauses) and all(
+                isinstance(p, dict) and isinstance(p.get('kind'), str) and p.get('kind') and
+                type(p.get('resume_at')) in (int, float) and math.isfinite(p['resume_at']) for p in pauses)
+        return False
     except Exception:
         return False
 
@@ -1915,9 +2422,15 @@ def main():
             except Exception as e:   # the pause file stays (the state keeps the pause, the next tick tries again) or the state file cannot be written
                 log(f'ERROR: cannot leave the stored pause cleanly at start, the next tick tries again: {e!r}')
     else:
-        log(f'guard start (threshold {A.threshold} %, margin {A.margin:.0f} s, exclude {EXCLUDE})')
+        log(f'guard start (threshold {A.threshold:g} %, margin {A.margin:.0f} s, exclude {EXCLUDE})')
+        if WEEKLY_ENABLED or MODEL_WEEKLY_ENABLED:
+            line = usage_line(read_usage())
+            if line:
+                log(line)   # the trace the README promises: the weekly and bucket values at the start
         hook_check('start')
-        if not drop_leftover_pause():   # a leftover pause file without state must not hold anything
+        if any_active(state):   # a weekly or model pause in force across the restart: the pause file stays
+            log(f'start during a pause (weekly or model buckets), resume at {ts(latest_resume(state))}')
+        elif not drop_leftover_pause():   # a leftover pause file without state must not hold anything
             log(f'ERROR: cannot remove the leftover pause file {PAUSE_FILE}: stopping, the service manager starts the guard again')
             return 1
     try:
@@ -1936,20 +2449,27 @@ def main():
                     log('ERROR: a lock file of this guard was removed or replaced and another guard holds the new one: stopping, the pause file is left alone')
             except OSError:
                 pass   # the directory of a lock file is gone: cleanup goes on as it did, a write that fails is logged
-        if not (A.once or A.dry_run or LOCK_LOST[0]) and (state.get('paused') or state.get('unlink_pending')):
-            # orderly exit never leaves sessions waiting; a restart re-enters the pause from the first fresh reading of the cache
+        if not (A.once or A.dry_run or LOCK_LOST[0]) and (any_active(state) or state.get('unlink_pending')):
+            # orderly exit never leaves sessions waiting; a restart re-enters each pause from the first fresh reading of the cache
             try:
                 if state.get('paused'):
                     leave_pause(state, 'guard stopping')
-                elif unpublish():   # the state is already unpaused and only the removal of the file is pending: one last try
-                    state.pop('unlink_pending', None)
-                    log('RESUMED (guard stopping): pause file removed')
+                if state.get('weekly'):
+                    weekly_leave(state, 'guard stopping')
+                if state.get('model_weekly'):
+                    weekly_leave_buckets(state, 'guard stopping')
+                if not any_active(state) and state.get('unlink_pending'):
+                    # the state is already unpaused and only the removal of the file is pending: one last try (a pause that left
+                    # cleanly above removed its file and said so: no second line then)
+                    if unpublish():
+                        state.pop('unlink_pending', None)
+                        log('RESUMED (guard stopping): pause file removed')
             except Exception as e:
                 log(f'ERROR: cannot clean up on exit: {e!r}')
-            if (state.get('paused') or state.get('unlink_pending')) and not LOCK_LOST[0] and unpublish():
+            if (any_active(state) or state.get('unlink_pending')) and not LOCK_LOST[0] and unpublish():
                 # the unpaused state could not be written, or the first removal failed: the sessions are still released (a restart
                 # reads a stored pause and keeps it only while it lasts)
-                log('RESUMED (guard stopping, state not saved): pause file removed' if state.get('paused') else 'RESUMED (guard stopping, second try): pause file removed')
+                log('RESUMED (guard stopping, state not saved): pause file removed' if any_active(state) else 'RESUMED (guard stopping, second try): pause file removed')
         end_pause_command()   # also on an exit that leaves the pause file (--once, a lost lock): the command of this guard ends with it
     return 1 if LOCK_LOST[0] else 0
 
