@@ -22,8 +22,9 @@
 // OMC_JEV_SESSION_MODE, the entry `session-routing[:shadow|:active|:off]` of OMC_JEV (the point is named-only: `all` never enables it);
 // `off` starts without any query. Jev failing (no key, error, timeout, no usable answer) never stops the start: the session starts with the default
 // model and the log row says `degraded`. The text sent to Jev and the paths of the log row are masked here, by maskJevState below (secrets, and the paths
-// of OMC_JEV_COMPACT_PRIVATE_PATHS when it is set); the same private paths are hidden in the working directory of the log context, in the session name of
-// the log rows and in the name of the settings file. The session itself gets its name as it is.
+// of OMC_JEV_COMPACT_PRIVATE_PATHS when it is set); the same private paths are hidden in the working directory of the log context, and the session
+// name of the log rows and of the settings file goes through the shared mask of the Jev logs (lib/jev-private-paths.mjs). The session itself gets
+// its name as it is.
 // The log: <Jev log directory>/sessions.jsonl, one row per start (the directory of the other Jev logs: OMC_JEV_LOG_DIR, else state/jev under the state
 // root of the working directory); the query itself is in shadow.jsonl (point session-routing).
 // The session pool (OMC_JEV_POOL=1, OMC_JEV_POOL_MAX_SESSIONS, scripts/lib/jev-pool.mjs): at the ceiling the start is refused; off by default.
@@ -36,6 +37,7 @@ import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { maskSecrets } from './lib/jev-mask.mjs';
+import { privatePathMask as sharedPrivatePathMask } from './lib/jev-private-paths.mjs';
 import { capEffort, decideRoutingFromAnswers, getModelRoutingQuestions, parseUseMarker, resolveMaxEffort, ROUTING_TIERS } from './lib/jev-routing.mjs';
 import { recordJevShadow, setJevHookContext } from './lib/jev-shadow.mjs';
 import { resolveJevLogDir, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
@@ -260,6 +262,9 @@ async function launch(argv, env, held) {
 
   const logDir = await resolveJevLogDir(env);
   const hidePrivate = privatePathMask(process.env) ?? ((text) => text); // built once for the whole launch
+  // The session name of the rows and of the settings file name goes through the shared mask of the Jev logs (lib/jev-private-paths.mjs): it also
+  // reads a relative entry of the list after a separator ("docs/name/a"), which the mask above leaves as it is.
+  const maskSessionName = sharedPrivatePathMask(env) ?? ((text) => text);
   const refusalMessage = (gate) => `jev-session: refused: the session pool is full (${gate.sessions}/${gate.limit}). No session was started; a slot frees up when a running session ends. Do not delegate further: do the work yourself with the tools you have.`;
 
   // Resume of a background session (--resume): the same path as a regular start (start dir and trust, the pool gate, the starter, a row
@@ -273,7 +278,7 @@ async function launch(argv, env, held) {
     }
     if (!args.prompt) { console.error(`jev-session: --resume needs --prompt (the text of the resume turn)\n${usageResume}`); return 2; }
     const askedName = args.name || `resume-${String(args.resume).slice(0, 8)}`;
-    const name = hidePrivate(askedName); // the rows and the settings file name only: a resume passes no --name
+    const name = maskSessionName(askedName); // the rows and the settings file name only: a resume passes no --name
     const { dir: cwd, source: cwdSource } = resolveStartDir({ cwdArg: args.cwd, env });
     if (!existsSync(cwd)) { console.error(`jev-session: directory ${cwd} does not exist`); return 2; }
     const trust = checkTrust(cwd, env);
@@ -332,7 +337,7 @@ async function launch(argv, env, held) {
   const trust = checkTrust(cwd, env);
   if (trust.verdict === 'untrusted') { console.error(`jev-session: directory ${cwd} (source: ${cwdSource}) is not trusted by Claude Code (no trust in ${trust.configFile} for it, its parent directories or its repository); a background session would not start. Pass --cwd <a trusted project directory> or run \`claude\` once in this directory and accept the trust. Nothing was started.`); return 2; }
 
-  const loggedName = hidePrivate(args.name); // the rows and the settings file name; the session gets args.name
+  const loggedName = maskSessionName(args.name); // the rows and the settings file name; the session gets args.name
   // The handoff gate (lib/jev-handoff.mjs) finds the rows of its handoff file by `brief`. Where a listed private path hides that value, the row also
   // holds a digest of the full path, which the gate compares instead. The digest confirms a guessed path, so it is written only with
   // OMC_JEV_HANDOFF=1 in the environment of the launcher, the one mode that reads it.

@@ -46,7 +46,7 @@ describe('launcher of background sessions', () => {
   let briefFile;
   let server;
   let port;
-  let received;
+  let received = []; // the requests of the fake Jev server, also before a start() ran (a case may call run() directly)
   let handler;
   let counter = 0;
 
@@ -944,6 +944,65 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
       await run(['--resume', 'pth000003', '--prompt', 'p', '--cwd', project, '--name', name, '--no-advisor'], launcherEnv({ logs, extra: env }));
       assert.equal(rowsOf(logs, 'sessions.jsonl').at(-1).name, name, String(value));
       assert.match(basename(valueOf(readArgv(), '--settings')), slug);
+    }
+  }, SLOW);
+
+  // A relative entry of the list after a separator ("docs/kappa-box/plan"): the session name of the rows and of the settings file name goes
+  // through the shared mask of the Jev logs (scripts/lib/jev-private-paths.mjs), which reads an entry there too.
+  it('with OMC_JEV_COMPACT_PRIVATE_PATHS a relative entry of the list is hidden in the session name also after a separator (a slash, "./", a backslash, another letter case): the row and the settings file name; the session gets the name as it is', async () => {
+    const listed = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'kappa-box' };
+    for (const [name, masked, slug] of [
+      ['Track docs/kappa-box/plan', 'Track docs/[private path]', 'track-docs-private-path'],
+      ['Track ./kappa-box/plan', 'Track ./[private path]', 'track-private-path'],
+      ['Track docs\\kappa-box\\plan', 'Track docs\\[private path]', 'track-docs-private-path'],
+      ['Track DOCS/Kappa-Box/plan', 'Track DOCS/[private path]', 'track-docs-private-path'],
+    ]) {
+      const r = await start({ args: ['--name', name], env: listed });
+      assert.equal(r.result.code, 0, `${name}: ${r.result.stderr.slice(0, 300)}`);
+      assert.equal(r.row.name, masked, `${name}: ${js(r.row)}`);
+      const file = valueOf(r.argv, '--settings');
+      assert.match(basename(file), new RegExp(`^${slug}-\\d+-[0-9a-f]{8}\\.json$`), `${name}: ${file}`);
+      // The start itself works with the real name.
+      assert.equal(valueOf(r.argv, '--name'), name, `${name}: ${js(r.argv)}`);
+      assert.equal(JSON.parse(readFileSync(file, 'utf8')).env.OMC_SESSION_NAME, name);
+    }
+  }, SLOW);
+
+  it('with OMC_JEV_COMPACT_PRIVATE_PATHS a refused start, a dry run and every kind of resume hide a relative entry after a separator in the session name', async () => {
+    const sessionsFile = join(tmp, 'sessions-private-relative');
+    writeFileSync(sessionsFile, '25\n');
+    const listed = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'kappa-box' };
+    const full = poolEnv({ FAKE_SESSIONS_FILE: sessionsFile, ...listed });
+    const named = ['--name', 'Track docs/kappa-box/plan'];
+    const refused = await start({ env: full, args: named });
+    assert.ok(refused.row.result === 'pool-refused' && refused.row.name === 'Track docs/[private path]', js(refused.row));
+    const dry = await start({ env: listed, args: [...named, '--dry-run'] });
+    assert.ok(dry.row.result === 'dry-run' && dry.row.name === 'Track docs/[private path]', js(dry.row));
+    // The command a dry run prints is the one a start would run: the name as it is, the settings file name without the path.
+    assert.match(dry.result.stdout, /--name "Track docs\/kappa-box\/plan" --settings \S+track-docs-private-path-/);
+    const logs = join(logsRoot, `s${++counter}`);
+    mkdirSync(logs, { recursive: true });
+    const resume = ['--resume', 'pth000004', '--prompt', 'p', '--cwd', project, ...named, '--no-advisor'];
+    for (const [extra, flags, result] of [[listed, [], 'resume'], [listed, ['--dry-run'], 'dry-run'], [full, [], 'pool-refused']]) {
+      const done = await run([...resume, ...flags], launcherEnv({ logs, extra }));
+      const row = rowsOf(logs, 'sessions.jsonl').at(-1);
+      assert.ok(row.mode === 'resume' && row.result === result && row.name === 'Track docs/[private path]', js(row));
+      if (result === 'resume') assert.match(basename(valueOf(readArgv(), '--settings')), /^track-docs-private-path-\d+-[0-9a-f]{8}\.json$/);
+      if (result === 'dry-run') assert.match(done.stdout, /--settings \S+track-docs-private-path-/);
+    }
+    const files = readdirSync(join(logs, 'session-settings')); // only the resume that ran wrote a file
+    assert.equal(files.length, 1, js(files));
+    assert.match(files[0], /^track-docs-private-path-\d+-[0-9a-f]{8}\.json$/);
+  }, SLOW);
+
+  it('without an entry of OMC_JEV_COMPACT_PRIVATE_PATHS that names it, a relative path in the session name stays in the rows and in the settings file name', async () => {
+    const name = 'Track docs/kappa-box/plan';
+    const slug = /^track-docs-kappa-box-plan-\d+-[0-9a-f]{8}\.json$/;
+    for (const value of [undefined, '', 'ab, /,C:\\', '/vol/acme-ledger']) {
+      const env = value === undefined ? {} : { OMC_JEV_COMPACT_PRIVATE_PATHS: value };
+      const r = await start({ args: ['--name', name], env });
+      assert.equal(r.row.name, name, `${value}: ${js(r.row)}`);
+      assert.match(basename(valueOf(r.argv, '--settings')), slug, String(value));
     }
   }, SLOW);
 
