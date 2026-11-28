@@ -133,7 +133,7 @@
  * counted as `masked_tool` in what Jev is told); then the mask of a series (scripts/lib/jev-series-mask.mjs; the file keeps the paths of the module's own files whose files can be
  * read), and a series that keeps a line the mask cannot clear stays whole; then the same
  * check reads both masked texts, and a hit, a text beyond what it reads or no time left keeps the series whole too (not sent, not written, not counted). What leaves has the shared
- * mask of the other stages under the mask of a series. The series count in the floor like the blocks. In a direct reply the trace of a reply, of a block or of an agent's message is never merged. The record gets `series` (the merge) and
+ * mask of the other stages under the mask of a series. The series count in the floor like the blocks. In a direct reply the trace of a reply, of a block or of an agent's message is never merged, nor is the trace of a shell call that ends in the mark of a change of directory (OMC_JEV_COMPACT_PRIVATE_PATHS): the next compaction reads the directory of the shell from that mark. The record gets `series` (the merge) and
  * `f2.series_question`; `shadow` counts the candidates (`f2.candidates.series`).
  *
  * Archive of calls and results (OMC_JEV_COMPACT_ARCHIVE=off|shadow|active; off when unset or anything else; needs a state directory). With `active`, while the point itself is active and the compaction has
@@ -145,7 +145,7 @@
  * compaction cut (its trace keeps pointing at the first file, which is reused). The files are written ARCHIVE_PARALLEL at a time, none starts after ARCHIVE_BUDGET_MS from the start of the batch or
  * after the compaction's own deadline, and after one host call that hit its cap none starts at all. Neighbouring traces of one identical call (same tool, same whole input) inside one API message,
  * with nothing between them in the built conversation, merge into one line with a counter, `[compacted] Tool(input) x<n> - results of <chars> chars removed; full calls and results: <dir> (<files>)`;
- * different calls of one target never merge. `shadow` (and `active` in a compaction that is not active) only counts what `active` would archive and merge: no file, no path, the conversation is
+ * different calls of one target never merge, nor does a trace that ends in the mark of a change of directory (OMC_JEV_COMPACT_PRIVATE_PATHS): the next compaction reads the directory of the shell from that mark, so it stays in a line of its own. `shadow` (and `active` in a compaction that is not active) only counts what `active` would archive and merge: no file, no path, the conversation is
  * built as with the switch off. The record gets `archive_mode`, the counts (`archive_written`, `archive_reused`, `archive_rewritten`, `archive_bytes`, `archive_skipped` by reason, `archive_errors`,
  * `archive_timed_out`, `archive_ms`, `archive_marker`; `archive_planned` in shadow) and `merged_traces`, `merged_items`. A marker file in the session directory is touched by every compaction
  * that archives; scripts/lib/jev-compaction-state.mjs removes session directories whose newest file is older than OMC_JEV_ARCHIVE_DAYS days.
@@ -2160,6 +2160,9 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
 }
 // The mark in the trace of a shell call that changes the directory (traceLine).
 const DIR_MARK = / \[dir ([a-z0-9]+)\]/g;
+// The trace of a call that ends in such a mark (traceLine writes it after what was removed and before the path of the archive): the next compaction reads the directory of
+// the shell from it, so it stays a line of its own, a member of no series, and never merges with the traces of identical calls.
+const DIR_TRACE = new RegExp(`^\\[compacted\\] [^\\n]*${DIR_MARK.source}(?=;|$)`);
 // The assistant rows of an installed list that carry marks of the directory, by their text, which is all the module knows them by when it reads them
 // again: a mark is a random token and its row counts only word for word, so no text of the conversation can stand for one. The marks are those of the rows
 // this compaction read and of the traces it wrote; when one of them stands in no row, none is kept, since a change of directory may be lost with it.
@@ -6136,13 +6139,18 @@ const seriesRowOk = (m) => typeof m.text === 'string' && m.text.trim() && !(m.to
 
 // The traces of the module in a text, one per line, from the first character of the line to its end: a removed call (`[compacted] `), a reply moved to a file, an agent's
 // message moved to a file and a block moved to a file. The trace of a pasted text stands inside a line and is no span, so it ends a series like any other text.
+// The trace of a change of directory (DIR_TRACE) is fixed in every row: the mark in its end must stay in the conversation.
 function seriesSpans(text, protect = false) {
   const spans = [];
   for (let at = 0; at < text.length;) {
     const nl = text.indexOf('\n', at);
     const end = nl < 0 ? text.length : nl;
     const kind = text.startsWith('[compacted] ', at) ? 'call' : text.startsWith(REPLY_TRACE_PREFIX, at) ? 'reply' : text.startsWith(AGENT_TRACE_PREFIX, at) || text.startsWith(BLOCK_TRACE_PREFIX, at) ? 'other' : undefined;
-    if (kind) spans.push({ start: at, end, kind, ...(protect && kind !== 'call' ? { fixed: true } : {}) }); // in a direct reply (protect) the trace of a reply or of a message stays as it is
+    if (kind) {
+      // In a direct reply (protect) the trace of a reply or of a message stays as it is, as does the trace of a change of directory in every row.
+      const fixed = (protect && kind !== 'call') || (kind === 'call' && DIR_TRACE.test(text.slice(at, end)));
+      spans.push({ start: at, end, kind, ...(fixed ? { fixed: true } : {}) });
+    }
     at = end + 1;
   }
   return spans;
@@ -6150,8 +6158,8 @@ function seriesSpans(text, protect = false) {
 
 /**
  * The series of a text: runs of at least SERIES_MIN neighbouring traces. [{start, end, text, stats}]; stats: traces, calls, replies, others, tools (calls by tool), errors, file
- * (some trace names a file). A line merged by an earlier compaction joins a new series with its own counts. In a direct reply (`protect`) a trace that stays fixed
- * is no member of a series and ends the one beside it.
+ * (some trace names a file). A line merged by an earlier compaction joins a new series with its own counts. A trace that stays fixed is no member of a series and ends the one
+ * beside it: in a direct reply (`protect`) the trace of a reply or of a message, in every row the trace of a change of directory (its mark is read by the next compaction).
  */
 export function seriesRuns(text, protect = false, archive = false) {
   const runs = [];
@@ -6635,7 +6643,8 @@ function traceEntryOf(c, msg) {
   };
 }
 
-const mergeable = (e) => e && e.kind === 'trace' && !e.note && e.textOnly !== false;
+// The trace of a notification never merges (it parts its neighbours), nor does the trace of a change of directory (its mark is read by the next compaction).
+const mergeable = (e) => e && e.kind === 'trace' && !e.note && e.textOnly !== false && !DIR_TRACE.test(e.line ?? '');
 const mergeBreaks = (e) => !(e && e.kind === 'text' && !String(e.text ?? '').trim());
 
 function mergedLine(run) {
@@ -6697,7 +6706,7 @@ export function mergeTraceEntries(entries) {
 // The entries for mergeTraceEntries from the rows before keepFrom, in the order build writes them: per assistant row its text, the traces of its calls, then a break per kept call; per
 // result row a break per kept result, then its text; a traced notification as a trace that never merges (it parts its neighbours), a kept or cut one as text; a removed call or
 // notification leaves nothing (unless a delivered message is carried in its place); every other row is text. A trace carries the API message of its row (`group` of groupsOf), so traces of two
-// messages never merge.
+// messages never merge; the trace of a change of directory (a mark at its end) never merges either (mergeable).
 export function archTraceEntries(rows, candidates, keepFrom, group, queued = new Map()) {
   const byId = new Map();
   const notes = new Map();
