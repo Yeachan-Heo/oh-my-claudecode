@@ -5662,11 +5662,13 @@ function quoteIndex(texts) {
   };
 }
 
-// The texts of the results a private path withholds: the candidates `withList` holds and the same search without the list (`bare`) does not, so a result that a secret path holds on its
-// own is none. What a block of text may quote (quoteIndex).
+// The texts of the results a private path withholds: the candidates `withList` holds and the same search without the list (`bare`, made only when something is held) does not, so a
+// result that a secret path holds on its own is none. What a block of text may quote (quoteIndex).
 function withheldTexts(withList, bare) {
-  const secret = new Set(bare.filter((c) => c.secret || c.proseSecret).map((c) => c.id));
-  return withList.filter((c) => (c.secret || c.proseSecret) && !secret.has(c.id)).map((c) => c.res.text || '').filter(Boolean);
+  const held = withList.filter((c) => c.secret || c.proseSecret);
+  if (!held.length) return [];
+  const secret = new Set(bare().filter((c) => c.secret || c.proseSecret).map((c) => c.id));
+  return held.filter((c) => !secret.has(c.id)).map((c) => c.res.text || '').filter(Boolean);
 }
 
 // The verdicts of the blocks of `plan` (blockRows): the ones the process or the files hold, and Jev's for the rest, within `ctx.deadline`. Sets plan.verdicts. A block is asked only when it
@@ -5839,11 +5841,12 @@ async function fillBlockVerdicts($, cfg, messages, ctx) {
     }
     const extra = blockSignals(cfg.rates, prefix + listTokens(api, cfg.rates), plan.items, prefix, limit);
     pending = cfg.jevUsage ? newJevUsagePending() : undefined;
-    // The results a private path withholds in this conversation, as decide finds them: the directories are walked and the candidates are searched with and without the list, when a block is there to check.
+    // The results a private path withholds in this conversation, as decide finds them: the directories are walked and the candidates are searched with the list, and without it
+    // when one is held, all when a block is there to check.
     const withheld = cfg.privatePaths.length
       ? async () => {
         const search = { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined };
-        return withheldTexts(findCandidates(messages, cfg.privatePaths, cfg.notifications, { ...search, marks: (await directoryWalk($, { agentId: undefined }, cfg, messages, ctx.deadline)).walk }), findCandidates(messages, [], cfg.notifications, search));
+        return withheldTexts(findCandidates(messages, cfg.privatePaths, cfg.notifications, { ...search, marks: (await directoryWalk($, { agentId: undefined }, cfg, messages, ctx.deadline)).walk }), () => findCandidates(messages, [], cfg.notifications, search));
       }
       : undefined;
     const stats = await ensureBlockVerdicts($, cfg.jevUsage ? { ...cfg, usageRecord: used, usagePending: pending } : cfg, plan, { ...ctx, user, extra, withheld });
@@ -7621,7 +7624,7 @@ async function decide($, e, cfg, record, started, pending) {
     const prefix = known?.detail ? prefixTokens(known.detail) : 0;
     const extra = blockSignals(cfg.rates, tokens ? tokens.tokens : prefix + listTokens(api, cfg.rates), blockPlan.items, prefix, ruleTarget ?? null);
     // The results a private path withholds: the candidates beside the same search without the list (withheldTexts). A block that quotes one stays word for word.
-    const withheld = cfg.privatePaths.length ? () => withheldTexts(candidates, findCandidates(messages, [], cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined })) : undefined;
+    const withheld = cfg.privatePaths.length ? () => withheldTexts(candidates, () => findCandidates(messages, [], cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined })) : undefined;
     blocksAsk = blockOn
       ? ensureBlockVerdicts($, cfg, blockPlan, { user: blockUser, deadline, requestMs: REQUEST_MS, extra, withheld })
       : readBlockVerdicts($, cfg, record.session_id, blockPlan.items.map((it) => it.key), deadline).then((known0) => { for (const [key, v] of known0) blockPlan.verdicts.set(key, v); return { known: known0.size }; }, () => ({ error: 1 }));
