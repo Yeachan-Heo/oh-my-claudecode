@@ -169,18 +169,51 @@ export const pauseDoc = (over: Record<string, unknown> = {}) => ({
   v: 2, paused: true, since: now(), resume_at: now() + 600, valid_until: now() + 60, exclude: [], percent: 97, pid: 1, ...over,
 });
 export const writePause = (f: Fixture, over: Record<string, unknown> = {}) => writeFileSync(f.pause, JSON.stringify(pauseDoc(over)), 'utf8');
-export const hookInput = (sid: string) => JSON.stringify({ session_id: sid, tool_name: 'Bash' });
+/** A version 3 pause document (a pauses list and the hold cap) for the hook tests. */
+export const pauseDocV3 = (pauses: unknown[], over: Record<string, unknown> = {}) => ({
+  v: 3, paused: true, since: now(), resume_at: now() + 600, valid_until: now() + 60, exclude: [], percent: null, pid: 1, pauses, hold_cap: 21600, ...over,
+});
+export const writePauseV3 = (f: Fixture, pauses: unknown[], over: Record<string, unknown> = {}) => writeFileSync(f.pause, JSON.stringify(pauseDocV3(pauses, over)), 'utf8');
+export const hookInput = (sid: string, extra: Record<string, unknown> = {}) => JSON.stringify({ session_id: sid, tool_name: 'Bash', ...extra });
+/** A two-line transcript JSONL: the last assistant entry names the model of the session. */
+export const writeTranscript = (path: string, model: string): void => {
+  writeFileSync(path, JSON.stringify({ type: 'user', message: { content: 'hi' } }) + '\n'
+    + JSON.stringify({ type: 'assistant', message: { model } }) + '\n', 'utf8');
+};
+
+/** A usage cache entry with the full `data` object (the weekly and bucket fields the five-hour helper does not know),
+ * plus optional root fields of the entry (credentialIdentity and the like). */
+export function writeCacheFull(f: Fixture, data: Record<string, unknown>, { root = {} as Record<string, unknown>, ageMs = 0 }: { root?: Record<string, unknown>; ageMs?: number } = {}): void {
+  const timestamp = Date.now() - ageMs;
+  writeFileSync(f.cache, JSON.stringify({ timestamp, data, source: 'anthropic', lastSuccessAt: timestamp, ...root }), 'utf8');
+}
+
+export const GOLDEN = join(dirname(fileURLToPath(import.meta.url)), 'five-hour-guard-golden');
+
+/** The real usage cache (credentialIdentity removed) or one of its derived files, with its dates shifted to the day of
+ * the run: the distances between the timestamp of the entry and its reset times stay what they were (about two hours for
+ * the five-hour window, six days for the week). */
+export function writeGoldenCache(f: Fixture, name: string): void {
+  const doc = JSON.parse(readFileSync(join(GOLDEN, `${name}.json`), 'utf8')) as { timestamp: number; lastSuccessAt?: number; data: Record<string, unknown> };
+  const delta = Date.now() - doc.timestamp;
+  doc.timestamp += delta;
+  if (typeof doc.lastSuccessAt === 'number') doc.lastSuccessAt += delta;
+  const shift = (v: unknown): unknown => (typeof v === 'string' && v.endsWith('Z') ? new Date(Date.parse(v) + delta).toISOString() : v);
+  const walk = (x: unknown): unknown => (Array.isArray(x) ? x.map(walk) : x && typeof x === 'object' ? Object.fromEntries(Object.entries(x as Record<string, unknown>).map(([k, v]) => [k, shift(v)])) : x);
+  doc.data = walk(doc.data) as Record<string, unknown>;
+  writeFileSync(f.cache, JSON.stringify(doc, null, 2), 'utf8');
+}
 
 let hookRuns = 0;
-export function startHook(f: Fixture, sid: string, { env = ENV, args = [] as string[] } = {}): Proc & { log: string } {
+export function startHook(f: Fixture, sid: string, { env = ENV, args = [] as string[], input }: { env?: NodeJS.ProcessEnv; args?: string[]; input?: string } = {}): Proc & { log: string } {
   const log = join(f.dir, `hook-run-${++hookRuns}.log`);
-  const h = spawnPy(HOOK, ['--pause-file', f.pause, '--log', log, '--poll', '0.1', ...args], { env, input: hookInput(sid) }) as Proc & { log: string };
+  const h = spawnPy(HOOK, ['--pause-file', f.pause, '--log', log, '--poll', '0.1', ...args], { env, input: input ?? hookInput(sid) }) as Proc & { log: string };
   h.log = log;
   return h;
 }
 
 /** The hook is held when it has logged hold-start and is still running 400 ms later. */
-export async function hookHeld(f: Fixture, sid: string, opts?: { env?: NodeJS.ProcessEnv; args?: string[] }): Promise<boolean> {
+export async function hookHeld(f: Fixture, sid: string, opts?: { env?: NodeJS.ProcessEnv; args?: string[]; input?: string }): Promise<boolean> {
   const h = startHook(f, sid, opts);
   let held = false;
   try {
@@ -195,7 +228,7 @@ export async function hookHeld(f: Fixture, sid: string, opts?: { env?: NodeJS.Pr
 }
 
 /** The hook passes when it exits 0 without output. */
-export async function hookPasses(f: Fixture, sid: string, opts?: { env?: NodeJS.ProcessEnv; args?: string[] }): Promise<boolean> {
+export async function hookPasses(f: Fixture, sid: string, opts?: { env?: NodeJS.ProcessEnv; args?: string[]; input?: string }): Promise<boolean> {
   const h = startHook(f, sid, opts);
   await Promise.race([h.done, sleep(20000)]);
   const passed = h.exited && h.code === 0 && h.out === '';

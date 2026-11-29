@@ -30,17 +30,26 @@ Three scripts and one small module they share, Python 3 standard library only:
    threshold, from data younger than `--max-age` (180 s), and a reset time in the future, it writes the pause file
    atomically: `v`, `paused`, `since`, `resume_at` (reset time plus `--margin`, 150 s), `valid_until` (now plus
    `--heartbeat`, 300 s), `exclude`, `percent`, `pid`. While paused it rewrites the file on every tick, which renews
-   `valid_until`.
+   `valid_until`. With a weekly or model bucket pause in force the document is version 3: the same outer fields plus a
+   `pauses` list (one entry per pause in force, `kind`, `resume_at`, `percent`, and `id` and `family` for a bucket) and
+   `hold_cap` (see "The weekly limit and the model buckets"). The top-level `resume_at` stays the latest resume time of
+   the pauses that hold every session (the five-hour and weekly ones); a program that reads `resume_at` of the pause file
+   (for example one started by `pause_command`) is not moved by a bucket pause: while only a bucket pause is in force the
+   file says version 3, the outer `resume_at` is the latest bucket resume time, and `pause_command` does not run.
 2. The hook is registered once in `settings.json` (matcher `*`). On every tool call it checks the pause file. When the
    file says "paused" and is valid, the hook waits (it polls every 2 s; a hand-written `--poll` is kept between 0.1 and 5 s, so a call is released within a few seconds of the end of the pause) without printing anything and without denying the
    call, so the model has no reason to retry and makes no extra request. When the file is gone or no longer valid, the
-   hook exits 0 and the tool call proceeds.
+   hook exits 0 and the tool call proceeds. A version 3 document is judged per session: the five_hour and weekly entries
+   hold every session, a model_weekly entry holds the sessions whose current model belongs to the bucket (the bucket id
+   or family contained in the model id); the model comes from the last assistant entry of the transcript the event names
+   (read from the tail of the file only), and a model that cannot be determined (no transcript, an unreadable one,
+   `<synthetic>`) is held by nothing.
 3. At `resume_at` the guard removes the pause file. Before that it resumes early when a fresh cache shows less than
    `threshold - 10` percent (the window was reset sooner than the cache said), and it extends the pause while the cache
    still shows the threshold with a later reset time. A held call lasts at most the `timeout` of the hook entry (21600 s unless
    raised): when such extensions take a pause beyond that minimum the guard logs a WARNING once (`pause-beyond-timeout`) and goes on, because Claude
    Code releases a call that has waited longer than the timeout whatever the guard does, and ending the pause early would let the calls that
-   arrive later through; raise the timeout with `five-hour-guard-settings.py add --timeout` if pauses that long are expected.
+   arrive later through; raise the timeout with `five-hour-guard-settings.py add --timeout` if pauses that long are expected. In a version 3 document the guard also writes `hold_cap`, the smallest timeout of the hook entries it checks: the hook stops holding that many seconds before its own timeout and lets the call through, logging `hold-capped`; the pause file stays and the next tool call waits again (see "The weekly limit and the model buckets").
 
 The guard never publishes a pause over a file that is not a pause of this guard (one that appeared after the start, for example on a shared or mistyped path): the tick reports it and nothing is stored or published; a first publication is made with a hard link (where links are not supported, with an exclusive reservation of the destination that the pause file is then exchanged with, only while it is still the file at the path; a publication that fails removes that reservation the way the end of a pause removes the pause file, moved aside in one step and compared, so a file that took its place is put back or kept under its new name and the log says so), so a file that appears in that instant is kept too (whether the file exists is looked at once, and that look decides between the exclusive write, which is also the one of a renewal that finds the file gone since it was validated (a file that comes in then is kept and the tick reports it), and the replacing write; a renewal puts the new file in place by exchanging it with the file at the path (Linux `renameat2` with `RENAME_EXCHANGE`) and looks at the file it got: the path is never empty, which the hook would read as no pause, and a file that came in after the look is exchanged back and kept, and the tick reports it; where the system, the C library or the file system cannot exchange two paths, the file is looked at once more and replaced by a plain replace while it is still the one that was validated (Windows refuses a replace while another process holds the file open, as the hook does while it reads it: the replace is then tried again for about a fifth of a second, each time after a new look), and the tick reports an `ERROR` and replaces nothing when it is not; a second file that comes in between the exchange and the exchange back stays under the temporary name of the write and the error names it; so does the file that came in when the exchange back itself fails, and the new file then stays at the path, where it is a pause that is in force: the error says both). The pause is stored in the state file before its pause file is published, so a pause file never exists without a stored pause behind it (a failing state write delays the pause to the next tick that can write). The state file is put in place the same way: a write replaces the file that is at the path when the write starts, by an exchange, or is a first publication where there is none, so a file that comes in at its path after the check of the settings is kept and the write fails with an `ERROR` (where two paths cannot be exchanged, a plain replace after one more look, as for the pause file). Paths are compared with the case rules of the platform (Windows, macOS), also for files that do not exist yet. The wiring check compares the registered entry with the entry the guard generates (the same command `add` writes, built by `five_hour_guard_entry.py` from the pause file and `hook_log_file` of the guard, the hook next to it and the interpreter that runs it, so an entry written with `--hook`, `--python` of other paths is reported too): an entry other than the generated one produces a warning with the correct entry to paste (a hand-written entry is never an error). It also warns about a handler that runs in the background (`async`) or has a `timeout` missing, not a finite number (an integer too large for a float counts: JavaScript reads it as Infinity) or below 21600 s, and, for a command of the shape that `add` writes, when the hook it runs is missing or cannot be read, or the interpreter is missing or cannot be run (absolute paths without a `$`, since only the session knows what another path names; the shell test of the command ends with status 0 then, so the entry holds nothing, for example after the directory of the scripts was moved or removed). A check of the entry that fails on something it did not expect is reported as a warning and never stops the guard from starting or from entering a pause. At every wiring check (also after the start, when settings were rewritten) it warns about an entry whose `--log` is one of the runtime files or programs of the guard (including the hook, interpreter and scripts the entry names), and the entry it offers to paste does not copy such a log, and no pause is published or renewed while such a log is a runtime file or a program (the hook would append its lines to it; the error names the entry, and the refusal stays until the guard is restarted, like the protection of a program that a rewrite removed); it also warns when the hook, interpreter or launcher a registered entry names is the pause file, state file, log or lock file of the guard (a pause that would replace the program is refused, and so is every later write of the state file and of the pause file: the entry into a pause, each renewal and the end of a pause check the registered entries again). Every word of the commands of every other hook (of any event) and of the status line in `settings.json` counts too, without the guard knowing what the command does with it (see False alarms): a word with a directory part is that path (a relative one, `./prog` or `sub/prog`, is also that path in each existing directory that another word of the whole command names), a word without one is the file of that name in the working directory of the guard in each directory of the `PATH` of its simple command (a `PATH=dir` assignment in front of it, filled in with the values of its parameters before it is split, else the `PATH` of the guard; a relative entry, also of the `PATH` of the guard and of the `env` of `settings.json`, is also looked up from each directory that the command names, `cd /dir; PATH=bin prog`), and in each existing directory that any other word of the whole command names (`cd DIR; prog`, `env -C DIR prog`, `--directory DIR`: the shell may run the word from there, and no command is recognised; the same for the words of a quoted command inside it, `env -C DIR sh -c 'prog x'`); a `$NAME` or `${NAME}` in a word is also filled in with each value that a `NAME=value` word of the whole command gives it (the word of a `${NAME:=word}` or `${NAME=word}` anywhere in the command is such a value too, since it assigns NAME for the words that follow), in any order and none expanded by another, a value that fills in a parameter is also split at its blanks and each word of it is a candidate too, as the shell splits an unquoted expansion (the guard does not tell whether the expansion was quoted), and a variable that neither the command nor the guard has stays as written; the text values of the top-level `env` object of the same `settings.json` count as values too, and its `PATH` is also a list of directories where a word without a directory part is looked up (the hook processes get that environment and the guard does not; the `env` of other settings files, project and local ones, is not read); `${NAME:-word}`, `${NAME-word}`, `${NAME:=word}` and `${NAME=word}` are filled in with the values of `NAME` (those of the command, the one of the guard) and with the word, `${NAME:+word}` and `${NAME+word}` with the word and with nothing (the guard does not decide which one the shell takes; a word that holds a parameter is filled in innermost first, pass after pass until a pass changes nothing, and parameters that refer to each other in a cycle (`A=$B B=$A`) are a command that is not read to its end; `${NAME%pattern}`, `%%`, `#` and `##` are filled in with the value and with every cut of it that the pattern can make, from the end or from the start, the shortest and the longest not told apart, after the pattern itself is filled in like any word (`${NAME%$SUFFIX}`) and its backslash escapes are read as a shell reads them (`${NAME%\.py}`); `${NAME?word}` and `${NAME:?word}` with the values only; `${#NAME}` with the length of each value; the forms that only Bash has, `${NAME/x/y}`, `${NAME:off:len}`, `${NAME^^}`, `${NAME,,}` and `${!NAME}`, are not filled in); the words of a quoted argument (that of `-c` or `-S`), the part of a word after `=` and the value glued to a short option (`-oFILE`) are words too. A word with `*`, `?` or `[` is also every file that the shell expands it to (at most 4096; more is a command that is not read to its end). A word with a brace expression that has a comma or a `..` range (`{a,b}`, `{1..3}`, nested ones too) is also every word that Bash makes of it, as the shell may do that before any other expansion (more than 4096 is a command that is not read to its end; `{}` and `{a}` stay as written, so `find -exec cmd {} \;` is no reason to refuse). A Bash quote `$'...'` is also read as the text that Bash makes of it (hex, octal and Unicode escapes, `\n` and the other one-character escapes; an unknown escape keeps its backslash), `$"..."` is the same word without its dollar sign, and the words as written stay candidates too, as in a shell that has no such quote. The text is read as the settings tool reads it (a backslash and newline that is not an escaped backslash are removed first, as the shell does, also inside single quotes, where the shell keeps them (the quotes are not told apart); an unquoted `#` that starts a word comments out the rest of its line (except the comment that is the marker of the entry of this guard: what stands after it stays read); a `#` inside a word, in quotes or after a backslash is text, so is every `#` in a command with `$'...'`, a backtick or `<<` (a here document), and in the text of a quoted word that is read as a command (`sh -c '...'`), where a file named after it is a false alarm; a newline ends a command as `;` does), never run (a command that is longer than 64 KiB or has more than 4096 words or more than 4096 named files, or that nests quoted commands three levels deep, is not read to its end: see False alarms). The commands next to the hook in an entry of this guard count too, except the files that the entry names itself (hook, interpreter, launcher, pause file, hook log and the files of its tests). A hook of another tool is as much a file the guard must not write to as ours, so a file that any such word names is refused as `state_file`, `pause_file` or `log_file` at the start and at every write. The command of an entry is read with its quoting, so a quoted hook, interpreter or log path that ends in `;` stays that path. A relative hook, or an interpreter given with a directory part, counts as the file it names from the working directory of the guard in these checks (a session resolves it from its own directory, which the guard cannot know); an interpreter given by its bare name counts as the file the `PATH` of the guard resolves it to, as in the wiring check, and a launcher as the file that the `PATH` of its entry (a `PATH=dir` assignment before it, also after `env`; assignments in front of the command are expanded in the order of the shell, so `PATH=dir PATH=$PATH:/usr/bin cmd` keeps `dir`) resolves it to, else of the guard. Nothing is appended to a `log_file` that a registered hook, interpreter or launcher occupies (the notice goes to stdout only; `settings.json` is read at most once per tick for this, and once more when a scan has found a program that no earlier scan found, not for every line). The programs found in `settings.json` stay in force until the guard is restarted: a file that cannot be read (a rewrite in progress, a broken edit) does not open a write, and neither does a rewrite that removes an entry, since a running session keeps the entry it loaded (so a program that was once named there cannot be the state, pause or log file of the guard until it is restarted); the wiring check warns that the file cannot be read. A guard that has not read the file to its end even once since its start (it is damaged at that moment) writes nothing, naming the file in the error, until one read succeeds (the next tick after the file is repaired); a settings file that does not exist is a read that succeeded, with no hook in it. `add` refuses a value of the wrong type for the keys `state_file`, `log_file` and `usage_cache` as the guard does, and treats the bundled hook and the entry module as protected files even when another hook is registered. Neither the guard nor the hook reads a document larger than 1 MiB (the pause file, the state file, the usage cache, the configuration and `settings.json`): a mistaken path or a file replaced by a huge one is read like a document that cannot be decoded, not to its end. The guard and the hook append to their logs without following a symbolic link at the last component and only to a regular file (a link
 in a shared directory cannot redirect the write; where Python has no `O_NOFOLLOW`, on Windows, each of them refuses a path that is a link or a reparse point before it opens the log). The guard removes the pause file on SIGTERM and SIGINT and on every orderly exit (also when an earlier removal of the file failed and is still
@@ -72,17 +81,20 @@ other's pause (the lock on the pause file stops the second one).
 | the pause file is larger than 1 MiB (the guard writes about 200 bytes plus `exclude`, which it keeps under 64 KiB; the hook reads at most 1 MiB plus one byte, so a mistaken path that holds a huge file does not stall the call) | the tool call passes |
 | `valid_until` or `resume_at` missing, not a JSON number (a string or a boolean is not one), NaN or infinite; `exclude` or `only` present and not a list of strings | the tool call passes |
 | `valid_until` in the past (the guard is dead: it renews the file every tick) | the tool call passes |
-| `valid_until` more than 3600 s ahead, or `resume_at` more than 21600 s ahead (the guard writes `valid_until` at most 1800 s ahead and believes no reset time further than 5 h 15 min, plus a margin of at most 1800 s) | the tool call passes |
-| `resume_at` more than 900 s in the past | the tool call passes |
+| `valid_until` more than 3600 s ahead (the guard writes it at most 1800 s ahead), or `resume_at` more than 21600 s ahead in a version 2 document (the five-hour pause believes no reset time further than 5 h 15 min, plus a margin of at most 1800 s) | the tool call passes |
+| `resume_at` more than 900 s in the past, in a version 2 document | the tool call passes |
+| in a version 3 document a `resume_at` far ahead or far in the past (the document of a weekly or bucket pause carries no bound of its own) | the call waits no longer than to `valid_until` or to the hold cap: the guard renews `valid_until` every tick, at most 1800 s ahead, and the hook stops 30 s before `hold_cap` |
 | the hook runs longer than its `timeout` in `settings.json` (21600 s, longer than a window plus margin) | Claude Code cancels the hook and, on `PreToolUse`, the tool call goes on, according to its [hooks documentation](https://code.claude.com/docs/en/hooks) ("Timeouts", read on 2026-11-21) |
 | the session id starts with a prefix of `exclude` | the tool call passes |
-| the pause file has no `v` equal to the integer 2 (the version the guard publishes) | the tool call passes |
+| the pause file has no `v` equal to the integer 2 or 3 (the versions the guard publishes) | the tool call passes |
+| in a version 3 document: `pauses` missing, not a list or empty, an entry without a kind or without a numeric finite `resume_at`, or a `hold_cap` that is neither missing nor a positive number | the tool call passes |
 | the pause names `only` prefixes and the session id starts with none of them | the tool call passes |
 | `ANTHROPIC_BASE_URL` is set to a host outside `anthropic.com`, or `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` or `CLAUDE_CODE_USE_FOUNDRY` is `1` or `true` (any case), or the model of the session is a Bedrock or Vertex model id (the rule of `src/config/models.ts`: the first of `CLAUDE_MODEL`, `ANTHROPIC_MODEL` that is not blank decides; only when neither is set, the tier variables `OMC_MODEL_MEDIUM`, `OMC_MODEL_HIGH`, `OMC_MODEL_LOW` and their `CLAUDE_CODE_BEDROCK_*_MODEL` and `ANTHROPIC_DEFAULT_*_MODEL` counterparts; an id such as `us.anthropic.claude-sonnet-4-6-v1:0`, `anthropic.claude-...`, an inference-profile ARN of a Claude model, or `vertex_ai/...`), or `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is not blank | the tool call passes: that session does not use the Anthropic subscription window. The hook sees only the environment of the session: a session that has `ANTHROPIC_API_KEY` set but runs on the subscription (the key was declined at the prompt) is not held either, so leave the variable unset in subscription sessions you want to protect |
 | any exception inside the hook | exit 0 |
 
 A dead guard therefore releases the sessions within `--heartbeat` seconds (300 by default, more with a long `--interval`, 1800 at most), and a pause file
-written with absurd times holds nobody for longer than 6 hours.
+written with absurd times holds nobody for longer than 6 hours (a version 2 file) or for longer than its `valid_until` lies ahead, 1800 s at most
+(a version 3 file).
 
 ## Input: the usage cache
 
@@ -101,6 +113,10 @@ This is the default of `usage_cache`. Fields used:
 | `data.fiveHourPercent` | utilization of the five-hour window, 0 to 100 |
 | `data.fiveHourResetsAt` | end of the window, an ISO 8601 string |
 | `error`, `rateLimited`, `lastSuccessAt` | a refresh that failed or was rate limited rewrites the entry with a fresh `timestamp` but keeps the old `data`; the age of the data is then counted from `lastSuccessAt` (milliseconds), and from `timestamp` otherwise |
+| `data.weeklyPercent`, `data.weeklyResetsAt` | utilization of the weekly limit and its reset time; present only where the plan has one. The weekly module (off by default) reads these |
+| `data.sonnetWeeklyPercent`, `data.sonnetWeeklyResetsAt`, `data.opusWeeklyPercent`, `data.opusWeeklyResetsAt` | weekly quotas of the Sonnet and Opus families; optional |
+| `data.scopedWeeklyBuckets` | weekly quotas of further model families (`id`, `label`, `percent`, `resetsAt`, `isActive`), for example Fable; optional |
+| `data.extraUsage*`, `data.enterprise*` | extra usage or enterprise credits fields. Their presence tells the guard that this account pays with credits (see "Credits") |
 
 While the usage API answers with a rate limit, OMC waits longer before each next try, up to 5 minutes, and the data keeps its age
 since the last successful fetch: it grows older than `--max-age` (180 s), and the guard does not act on it (`cache-stale`) until a
@@ -172,9 +188,18 @@ older than `--max-age` (`cache-stale`), has no `fiveHourPercent` (`cache-no-perc
    | `settings_file` | none | `settings.json` the guard checks for the hook entry, with a loud warning in its log when it is missing |
    | `exclude` | `[]` | session id prefixes whose tool calls are never held |
    | `pause_command` | none | a program (absolute path) and its arguments, run for as long as a pause lasts (see "Other work during a pause") |
+   | `weekly_pause` | `false` | watch the weekly limit too. Off by default: most plans and API keys have no weekly percentage in the cache, and OMC ships the modules off for every user |
+   | `weekly_threshold` | 99 when on | weekly percentage at or above this (0 to 100) pauses or warns |
+   | `weekly_resume_below` | threshold minus 10, at least half | resume the weekly pause early when a fresh cache shows less |
+   | `weekly_action` | `pause` | what the weekly module does at its threshold: `pause` (holds every session, like the five-hour one) or `warn` |
+   | `model_weekly_pause` | `false` | watch the weekly model buckets (Sonnet, Opus, every scoped bucket) too |
+   | `model_weekly_threshold` | 99 when on | bucket percentage at or above this pauses or warns |
+   | `model_weekly_resume_below` | threshold minus 10, at least half | resume a bucket pause early when a fresh cache shows less |
+   | `model_weekly_action` | `pause` | what the buckets module does at its threshold: `pause` (holds only the sessions on the bucket's model) or `warn` |
 
    The configuration file comes from `--config <file>` or the `OMC_FIVE_HOUR_GUARD_CONFIG` variable. A command line option
-   of the same meaning wins over the file. No path is built into the scripts except the default of `usage_cache`.
+   of the same meaning wins over the file, with one limit: `--weekly-pause` and `--model-weekly-pause` only switch a
+   module on; one that the file switches on is switched off in the file. No path is built into the scripts except the default of `usage_cache`.
 3. Register the hook (it is safe to do this before the guard runs: without a pause file the hook does nothing):
 
    ```
@@ -203,6 +228,21 @@ older than `--max-age` (`cache-stale`), has no `fiveHourPercent` (`cache-no-perc
    without a pause file that costs nothing); only sessions started afterwards load the new entry.
 4. Check the installation without waiting for a real limit (see "Try it").
 5. Run the guard.
+
+When the scripts replace those of an earlier version (one without the weekly modules):
+
+1. Replace the hook file (`five-hour-guard-hook.py`) first and restart the guard only after that. A session keeps the
+   hook it started with, so restart the sessions as well: a session still on the old hook lets a version 3 pause
+   document through and is held by nothing while a weekly or bucket pause lasts.
+2. Set `weekly_action` and `model_weekly_action` to `pause` when the modules are to pause also on an account that
+   shows credits (see "Credits"): left out, each module turns to warning only as soon as the cache shows credit fields.
+3. Going back to the earlier version: stop the guard and remove its pause file before the old guard starts. The old
+   guard exits with status 2 on a version 3 file, and a service is not restarted after status 2, so nothing would pause
+   until the file is removed by hand. The old guard reads a state file with the weekly keys and ignores them.
+4. A program that reads the pause file or the state file of the guard (a `pause_command`, a wrapper around sessions)
+   has to read version 3: the top-level `resume_at` of a version 3 document is the latest resume time of the pauses
+   that hold every session, or of the bucket pauses while only they are in force, and the `pauses` list names each
+   pause with its own resume time. While only the five-hour pause is in force the document is the one it always was.
 
 ### Run the guard
 
@@ -251,7 +291,15 @@ python3 -I ~/.claude/five-hour-guard/five-hour-guard.py --config ~/.claude/five-
 | `--config <file>` | `$OMC_FIVE_HOUR_GUARD_CONFIG` | configuration file |
 | `--cache`, `--pause-file`, `--state`, `--log`, `--settings`, `--exclude` | from the file | the keys above (`--exclude` takes comma separated prefixes; `--settings ""` turns the hook entry check off) |
 | `--threshold <percent>` | 97 | pause at or above this five-hour percentage; above 0 and at most 100 |
-| `--resume-below <percent>` | threshold minus 10, but at least half the threshold | resume early when a fresh cache shows less; from 0 up to the threshold (a higher value would enter and leave the pause on alternate ticks). The default never falls to 0 or below, which no percentage can undercut (a threshold of 10 or less would otherwise never end a pause early); an explicit 0 turns the early resume off |
+| `--resume-below <percent>` | threshold minus 10, but at least half the threshold | resume early when a fresh cache shows less; from 0 up to the threshold (a higher value would enter and leave the pause on alternate ticks). The default never falls to 0 or below, which no percentage can undercut (a threshold of 10 or below would otherwise never end a pause early); an explicit 0 turns the early resume off |
+| `--weekly-pause` | off | watch the weekly limit too (configuration key `weekly_pause`) |
+| `--weekly-threshold <percent>` | 99 when on | the threshold of the weekly module |
+| `--weekly-resume-below <percent>` | threshold minus 10, at least half | the early resume cutoff of the weekly pause |
+| `--weekly-action <pause\|warn>` | pause | what the weekly module does at its threshold |
+| `--model-weekly-pause` | off | watch the weekly model buckets too (configuration key `model_weekly_pause`) |
+| `--model-weekly-threshold <percent>` | 99 when on | the threshold of the buckets module |
+| `--model-weekly-resume-below <percent>` | threshold minus 10, at least half | the early resume cutoff of a bucket pause |
+| `--model-weekly-action <pause\|warn>` | pause | what the buckets module does at its threshold |
 | `--max-age <seconds>` | 180 | data older than this is not acted on; at least 1 |
 | `--margin <seconds>` | 150 | resume this long after the reset time; 0 to 1800 |
 | `--interval <seconds>` | 30 | seconds between checks; at least 0.1 |
@@ -285,6 +333,78 @@ answer during a pause, for example the one in which you stop the guard. Without 
 that would release it. Prefixes are matched against the `session_id` that Claude Code puts in the hook event. A change
 of `exclude` in the file takes effect when the guard is restarted (a call that is already held is released as soon as it reads the new pause document that excludes it). Sessions routed to another provider are never held
 (see the table above).
+
+## The weekly limit and the model buckets
+
+Two further modules watch the weekly percentage the cache shows, both off by default (a plan or API key without the
+weekly fields in the cache leaves them idle; OMC ships them off, so nothing changes for users who do not turn them on):
+
+- **The weekly limit** (`weekly_pause`) treats the weekly percentage like the five-hour one: at or above
+  `weekly_threshold` (99 by default), from a fresh cache, with a reset time up to seven days plus the margin ahead, it
+  pauses every session until the reset time plus `--margin`, with the same session exceptions, the same other-provider
+  rule and the same `pause_command` as the five-hour pause. It resumes early when a fresh cache shows less than
+  `weekly_resume_below` (10 under the threshold, at least half of it), extends the pause while the cache still shows the
+  threshold with a later reset time, and ends the pause on a stale cache at the resume time (fail-open). A reset time
+  more than seven days plus the margin ahead is not believed (`weekly-reset-too-far`); one that is missing or lies in
+  the past gives no pause either. Each is said once per `--warn-every` seconds (`weekly-reset-missing`,
+  `weekly-reset-past`), so a pause that cannot begin leaves a trace. The cache is fresh by its own age and source: a
+  plan without a five-hour window, whose cache has no `fiveHourPercent`, gets its weekly pause all the same.
+- **The weekly model buckets** (`model_weekly_pause`) watch the weekly percentage of the Sonnet family, of the Opus
+  family and of every entry of `scopedWeeklyBuckets` (for example Fable). Each bucket pauses independently: a bucket
+  pause holds only the sessions whose current model belongs to that bucket, decided per tool call by the hook from the
+  model of the last assistant entry of the transcript the hook event names (read from the tail of the file only). The
+  bucket belongs to the session when the bucket id or family, as text, is contained in the model id; `claude-fable-5`
+  belongs to a bucket whose id or family is Fable. A model that cannot be determined (no transcript or a transcript
+  that cannot be read, no assistant entry with a model, `<synthetic>`) is held by nothing: the hook errs open. The last
+  assistant entry decides, also when it is a long one (the hook reads the tail of the transcript in growing pieces, up to
+  4 MiB; a longer entry is not found). A bucket pause does not run `pause_command`. While only bucket pauses are in
+  force, the top-level `resume_at` of the pause file is the latest bucket resume time (the pauses that hold every
+  session set it whenever one is in force): a program that reads that field, for example one started by
+  `pause_command`, never runs then and sees only the pauses that hold every session. A bucket pauses only from a fresh
+  cache, and the same three warnings exist per bucket (`model-weekly-reset-missing`, `model-weekly-reset-past`,
+  `model-weekly-reset-too-far`).
+
+Several pauses run side by side: every pause (five-hour, weekly, a model bucket) has its own percent and its own resume
+time and ends on its own, and each survives a restart of the guard. While only the five-hour pause is in force the pause
+file is the document of one pause it has always been (version 2, the same fields); a weekly or bucket pause in force
+makes the file a version 3 document that carries a `pauses` list. A hook that reads version 3 documents (this one)
+judges every entry on its own; a hook of an earlier version of this guard reads version 2 only and lets every call
+through a version 3 file, which holds nobody for longer than the five-hour pause ever held. A guard of an earlier
+version does not start with a version 3 file: going back to it means removing the pause file first (see "Install",
+replacing the scripts of an earlier version).
+
+At its threshold a module with `weekly_action` or `model_weekly_action` of `warn` only logs a `WARNING` (limited by
+`--warn-every` like every warning) and holds nothing. A pause that is in force is not entered again at every tick. A
+pause stored while its module was on, or while its action was `pause`, ends at the first tick in the usual order (the
+state first, then the pause file) when the guard runs with that module off or set to `warn`: that is the way to let the
+sessions go, also across a restart. The guard logs the weekly and bucket values of the reading at
+start (`USAGE: ...`), at every threshold crossing (`THRESHOLD: ...`) and at every resume (each `RESUMED` line of these
+modules ends with the values of the reading it is based on, `; read: ...`); `--dry-run` says what the modules would
+pause (`[dry run] weekly ...`, `[dry run] model bucket ...`) and writes nothing. Where a weekly or bucket pause
+begins it also writes a copy of the usage cache it read next to its log (or next to the state file where no log is set),
+rotated to the newest 40 files, with the fields that identify the credentials (credentialIdentity, the token hash and
+the like) removed.
+
+### Credits
+
+When the usage cache shows credits (the `extraUsage...` or `enterprise...` fields are present), an account may pay for
+its usage beyond the subscription with credits that another person can consume. Then a module whose action was not set
+explicitly only warns at its threshold, saying why in its log (`weekly-credits`, `model-weekly-credits`), and holds
+nothing; an explicit `weekly_action` or `model_weekly_action` of `pause` wins over this. The same ends a pause that is
+already in force: a fresh cache that shows credits, with the action not set explicitly, ends a stored weekly or bucket
+pause at the next tick. An account without the weekly
+fields in the cache (an API key, another plan, another provider) leaves the modules idle, with one `WARNING`
+(`weekly-no-data`, `model-weekly-no-data`) per `--warn-every` seconds, like the five-hour one.
+
+The pause outlasts the hook timeout: the hook cannot hold a call longer than the `timeout` of its entry in
+`settings.json` (21600 s as the settings tool writes it), because Claude Code cancels a hook that runs longer. A weekly
+pause easily lasts days, so the version 3 document carries `hold_cap`, the smallest timeout of the hook entries the
+guard checks: the hook stops holding that many seconds before its own timeout (`hold-capped` in the hook log), lets the
+call through, and the next tool call of the session waits again. The price: with a pause longer than the hook timeout a
+session performs one tool call per such cycle, and the pause holds the sessions only while their tool calls keep
+arriving. The guard never raises the timeout of the entry; the [hooks documentation](https://code.claude.com/docs/en/hooks)
+(read on 2026-11-28, field `timeout`) sets no upper bound on it: the settings tool refuses values below 21600 s and
+writes whatever larger value it is given.
 
 ## Other work during a pause
 
@@ -338,7 +458,12 @@ The guard writes the state file (unpaused) first and removes the pause file afte
   stale at that moment ends the pause at `resume_at` (fail-open).
 - Not checked: whether the OMC status line keeps refreshing the usage cache while every session waits in the hook. The
   early resume and the extension of a pause need a fresh cache; a running `omc wait` keeps it fresh in any case.
-- Only the Anthropic five-hour window is watched. The weekly limit is not.
+- A limit whose values the usage cache does not show gives no pause (a known blindness): the API can deny requests with
+  "You've hit your weekly limit" while the cache still shows, say, a weekly percentage of 63 and no bucket for the model
+  of the session, and no module can act on data it does not have.
+- The weekly modules are off by default; on, they act only on what the cache shows. The hook reads the model of the
+  session from the tail of the transcript: a transcript the session has not written (or has written somewhere the hook
+  cannot read) is held by no bucket pause.
 - The unit file is Linux only. The scripts were tested on Linux only.
 
 ## False alarms
@@ -404,3 +529,10 @@ npx vitest run tests/tools/five-hour-guard.test.ts tests/tools/five-hour-guard-s
 The tests run the scripts with `python3 -I` on a fake usage cache, a fake pause file and a copy of `settings.json` in
 a temporary directory; `HOME` and `CLAUDE_CONFIG_DIR` point there too, so nothing outside it is read or written. In CI
 the tests fail when `python3` is missing.
+
+The weekly limit and the model buckets are tested on real data from `tests/tools/five-hour-guard-golden/`: the usage
+cache of one morning of an account that had hit its weekly limit (with the field that identifies the credentials
+removed), six files derived from it in which only percentages or credit fields differ, and two real API denials of
+that morning which document a known blindness (a limit the cache does not show gives no pause). The dates of these
+files are shifted to the day of the run, so the distances to their reset times stay what they were; the README of the
+directory says what each file is.

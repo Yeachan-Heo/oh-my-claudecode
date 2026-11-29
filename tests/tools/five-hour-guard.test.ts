@@ -8,7 +8,7 @@ import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSyn
 import { join, relative } from 'node:path';
 import {
   ENV, CONFIG_DIR, HOME_DIR, ENTRY_MODULE, GUARD, HOOK, SETTINGS_TOOL, UNIT, PYBIN, generatedCommand, HAS_PYTHON3, cleanup, fixture, hookHeld, hookInput, hookPasses, now, pauseDoc,
-  readJson, readText, runPyCode, runSync, shellQuote, sleep, spawnPy, spawnPyCode, startHook, waitFor, writeCache, writePause, type Fixture, type Proc,
+  readJson, readText, runPyCode, runSync, shellQuote, sleep, spawnPy, spawnPyCode, startHook, waitFor, writeCache, writeCacheFull, writeGoldenCache, writePause, writePauseV3, writeTranscript, GOLDEN, type Fixture, type Proc,
 } from './five-hour-guard-support.js';
 
 afterAll(cleanup);
@@ -2221,7 +2221,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     // [the value of FHG_A, the expression, the file it makes]; what a shell makes of each is asked of sh below
     const cases: Array<[string, string, string]> = [
       [`${hooks}/audit.py`, '${FHG_A%.py}', join(hooks, 'audit')], [`${hooks}/audit.tar.gz`, '${FHG_A%.*}', join(hooks, 'audit.tar')],
-      [`${hooks}/audit.tar.gz`, '${FHG_A%%.*}', join(hooks, 'audit')], [`${hooks}/audit`, '${FHG_A%.zzz}', join(hooks, 'audit')],
+      // the longest cut is anchored to the end of the file name, not to the first dot: the temporary directory may have a dot in its path
+      [`${hooks}/audit.tar.gz`, '${FHG_A%%.tar*}', join(hooks, 'audit')], [`${hooks}/audit`, '${FHG_A%.zzz}', join(hooks, 'audit')],
       [`${hooks}/sub/audit`, '${FHG_A#*/hooks/}', join(hooks, 'sub', 'audit')], [`${hooks}/sub/audit`, '${FHG_A##*/}', join(hooks, 'audit')],
       [`${hooks}/audit`, '${FHG_A?missing}', join(hooks, 'audit')], [`${hooks}/audit`, '${FHG_A:?missing}', join(hooks, 'audit')],
     ];
@@ -2830,7 +2831,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     // [the value of FHG_A, the expression, the file it makes]; what a shell makes of each is asked of sh below
     const cases: Array<[string, string, string]> = [
       [`${hooks}/audit.py`, '${FHG_A%\\.py}', join(hooks, 'audit')], [`${hooks}/audit*`, '${FHG_A%\\*}', join(hooks, 'audit')], [`${hooks}/audit?`, '${FHG_A%\\?}', join(hooks, 'audit')],
-      [`${hooks}/audit[`, '${FHG_A%\\[}', join(hooks, 'audit')], [`${hooks}/audit.tar.gz`, '${FHG_A%%\\.*}', join(hooks, 'audit')], [`${hooks}/audit.tar.gz`, '${FHG_A%%\\.t*z}', join(hooks, 'audit')],
+      // the longest cuts are anchored to the end of the file name, not to the first dot: the temporary directory may have a dot in its path
+      [`${hooks}/audit[`, '${FHG_A%\\[}', join(hooks, 'audit')], [`${hooks}/audit.tar.gz`, '${FHG_A%%\\.tar*}', join(hooks, 'audit')], [`${hooks}/audit.tar.gz`, '${FHG_A%%\\.tar.g?}', join(hooks, 'audit')],
       [`${hooks}/audit`, '${FHG_A##\\/*\\/}', join(hooks, 'audit')], [`${hooks}/audit.py`, '${FHG_A%\\.p\\y}', join(hooks, 'audit')], [`${hooks}/audit.py\\`, '${FHG_A%.py\\\\}', join(hooks, 'audit')],
     ];
     for (const [value, expression, file] of cases) {
@@ -6127,15 +6129,14 @@ const PAUSE_PROGRAM = [
   '    time.sleep(6)',
   "note('left')",
 ].join('\n');
+const pauseProgram = (f: Fixture, mode: string) => {
+  const program = join(f.dir, 'pause-program.py');
+  writeFileSync(program, PAUSE_PROGRAM, 'utf8');
+  const report = join(f.dir, `report-${mode}.txt`);
+  return { report, command: [PYBIN, '-I', program, mode, report] };
+};
+const starts = (report: string) => readText(report).match(/^start /gm)?.length ?? 0;
 describe.skipIf(!HAS_PYTHON3)('five-hour guard pause_command', { timeout: 90000 }, () => {
-  const pauseProgram = (f: Fixture, mode: string) => {
-    const program = join(f.dir, 'pause-program.py');
-    writeFileSync(program, PAUSE_PROGRAM, 'utf8');
-    const report = join(f.dir, `report-${mode}.txt`);
-    return { report, command: [PYBIN, '-I', program, mode, report] };
-  };
-  const starts = (report: string) => readText(report).match(/^start /gm)?.length ?? 0;
-
   it('pause_command runs for as long as a pause lasts, once, and reads the end of its input when the pause is over', async () => {
     const f = nearLimit('pause-command', 50);
     const p = pauseProgram(f, 'wait');
@@ -6365,7 +6366,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard where a replace or a rename is re
     let before = readJson(f.pause).valid_until;
     const brief = run(f, 'replace', 3);
     expect(brief.stdout, `${brief.stdout}${brief.stderr}`).not.toMatch(/ERROR/);
-    expect(readJson(f.pause).valid_until, 'renewed after the refusals').toBeGreaterThan(before);
+    expect(readJson(f.pause).valid_until, 'renewed next time').toBeGreaterThan(before);
     before = readJson(f.pause).valid_until;
     const lasting = run(f, 'replace', 1000);
     expect(lasting.stdout).toMatch(/ERROR: tick failed.*PermissionError/);
@@ -6380,5 +6381,790 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard where a replace or a rename is re
     const late = run(g, 'replace', 1, 'arrival');
     expect(late.stdout).toMatch(/ERROR: tick failed.*cannot be put in place/);
     expect(readText(g.pause), 'the file that came in between two tries is kept').toBe('foreign file\n');
+  });
+});
+
+describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (golden)', { timeout: 120000 }, () => {
+  const weekly = (f: Fixture, extra: Record<string, unknown> = {}) => writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, weekly_pause: true, model_weekly_pause: true, ...extra }), 'utf8');
+
+  it('the real cache of 2026-11-28 (credentialIdentity removed) holds nothing at the thresholds of 99, with both modules on', () => {
+    const f = fixture('golden-real');
+    writeGoldenCache(f, 'usage-cache-anthropic-20261128-0933');
+    weekly(f);
+    const r = guardOnce(f);
+    expect(existsSync(f.pause), '63 % and 9 % at a threshold of 99: no pause').toBe(false);
+    expect(existsSync(f.state)).toBe(false);
+    expect(r.stdout).toMatch(/USAGE: weekly 63 % \(reset .*\), Fable 9 % \(reset .*\)$/m);
+    expect(r.stdout).not.toMatch(/WARNING/);
+  });
+
+  it('a derived cache of 98.9 % weekly holds nothing, 99 % pauses every session until the reset of the real cache, six days out (accepted, the five-hour bound would have refused it)', () => {
+    const below = fixture('golden-weekly-below');
+    writeGoldenCache(below, 'derived-weekly-98.9');
+    weekly(below);
+    const rb = guardOnce(below);
+    expect(existsSync(below.pause), '98.9 % is under the threshold of 99: no pause').toBe(false);
+    expect(rb.stdout).not.toMatch(/THRESHOLD: weekly/);
+
+    const f = fixture('golden-weekly-99');
+    writeGoldenCache(f, 'derived-weekly-99');
+    weekly(f);
+    guardOnce(f);
+    const p = readJson(f.pause);
+    expect(p.v, 'the weekly pause publishes version 3').toBe(3);
+    expect(p.pauses).toEqual([expect.objectContaining({ kind: 'weekly', percent: 99 })]);
+    expect(p.resume_at, 'six days out, the reset of the real cache plus the margin (accepted for a week)').toBeGreaterThan(now() + 5 * 86400e3 / 1000);
+    expect(readJson(f.state).weekly, 'the weekly pause is stored across a restart').toEqual(expect.objectContaining({ resume_at: p.resume_at }));
+    expect(readText(f.log)).toMatch(/THRESHOLD: weekly 99 %/);
+    expect(readText(f.log)).not.toMatch(/ERROR/);
+    // the early resume: a fresh reading under the cutoff (89) ends the weekly pause
+    const f2 = fixture('golden-weekly-99-early');
+    writeGoldenCache(f2, 'derived-weekly-99');
+    weekly(f2);
+    guardOnce(f2);
+    writeCacheFull(f2, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + 3600e3).toISOString(), weeklyPercent: 10, weeklyResetsAt: new Date(Date.now() + 6 * 86400e3).toISOString() });
+    guardOnce(f2);
+    expect(existsSync(f2.pause), 'a weekly percentage under the cutoff ends the weekly pause').toBe(false);
+    expect(readJson(f2.state).weekly ?? null, 'the weekly channel is cleared in the state').toBeFalsy();
+    expect(readText(f2.log)).toMatch(/RESUMED \(weekly week reset seen early: weekly 10 %\)/);
+  });
+
+  it('both modules off (the default): a 99 % weekly cache holds nothing; the same cache with the module on pauses', () => {
+    const f = fixture('golden-weekly-off');
+    writeGoldenCache(f, 'derived-weekly-99');
+    guardOnce(f);   // no weekly_pause in the configuration: the default
+    expect(existsSync(f.pause), 'off by default: no pause at 99 % weekly').toBe(false);
+    expect(existsSync(f.state)).toBe(false);
+    expect(readText(f.log)).not.toMatch(/USAGE: weekly/);
+    const g = fixture('golden-weekly-off-contrast');
+    writeGoldenCache(g, 'derived-weekly-99');
+    weekly(g);   // the module on: the same cache pauses, so the silence above is the default, not the data
+    guardOnce(g);
+    expect(readJson(g.pause).v, 'the same cache with the weekly module on pauses').toBe(3);
+  });
+
+  it('Fable at 99 % pauses only the sessions whose model contains fable; a Sonnet session, an unknown model and <synthetic> pass, pause_command does not run', async () => {
+    const f = fixture('golden-fable-99');
+    writeGoldenCache(f, 'derived-fable-99');
+    const program = join(f.dir, 'pause-command-report');
+    writeFileSync(program, '#!/bin/sh\necho started >> pause-command-report.txt\n', { mode: 0o755 });
+    weekly(f, { pause_command: [program] });
+    guardOnce(f, ['--heartbeat', '300']);   // long heartbeat: a held hook stays held while the assertions run
+    const p = readJson(f.pause);
+    expect(p.v).toBe(3);
+    expect(p.pauses).toEqual([expect.objectContaining({ kind: 'model_weekly', id: 'fable', family: 'Fable' })]);
+    expect(p.resume_at, 'no pause holds every session: the top-level resume_at is the bucket resume time').toBeGreaterThan(now() + 5 * 86400e3 / 1000);
+    expect(existsSync(join(f.dir, 'pause-command-report.txt')), 'pause_command does not run for a bucket pause').toBe(false);
+    const tr = (model: string) => { const path = join(f.dir, `${model.replace(/[^a-z0-9]/gi, '')}.jsonl`); writeTranscript(path, model); return path; };
+    const fableSession = tr('claude-fable-5');
+    const sonnetSession = tr('claude-sonnet-4-5');
+    writeTranscript(join(f.dir, 'synthetic.jsonl'), '<synthetic>');
+    expect(await hookHeld(f, 'sess-fable-01', { input: hookInput('sess-fable-01', { transcript_path: fableSession }) }), 'the Fable session is held').toBe(true);
+    expect(await hookPasses(f, 'sess-sonnet-01', { input: hookInput('sess-sonnet-01', { transcript_path: sonnetSession }) }), 'a Sonnet session passes').toBe(true);
+    expect(await hookPasses(f, 'sess-unknown-01', { input: hookInput('sess-unknown-01', { transcript_path: join(f.dir, 'no-such-transcript.jsonl') }) }), 'a session without a readable transcript passes').toBe(true);
+    expect(await hookPasses(f, 'sess-synth-01', { input: hookInput('sess-synth-01', { transcript_path: join(f.dir, 'synthetic.jsonl') }) }), 'a <synthetic> model is held by nothing').toBe(true);
+  });
+
+  it('Sonnet at 99 % pauses the Sonnet sessions and not the Opus ones', async () => {
+    const f = fixture('golden-sonnet-99');
+    writeGoldenCache(f, 'derived-sonnet-99');
+    weekly(f);
+    guardOnce(f, ['--heartbeat', '300']);   // long heartbeat: a held hook stays held while the assertions run
+    const p = readJson(f.pause);
+    expect(p.pauses).toEqual([expect.objectContaining({ kind: 'model_weekly', id: 'sonnet', family: 'sonnet' })]);
+    const tr = (model: string) => { const path = join(f.dir, `${model.replace(/[^a-z0-9]/gi, '')}.jsonl`); writeTranscript(path, model); return path; };
+    expect(await hookHeld(f, 'sess-sonnet-11', { input: hookInput('sess-sonnet-11', { transcript_path: tr('claude-sonnet-4-5') }) }), 'the Sonnet session is held').toBe(true);
+    expect(await hookPasses(f, 'sess-opus-11', { input: hookInput('sess-opus-11', { transcript_path: tr('claude-opus-4-8') }) }), 'an Opus session passes').toBe(true);
+  });
+
+  it('a weekly 99 % cache with credit fields and no explicit action only warns; an explicit pause wins', () => {
+    const f = fixture('golden-credits');
+    writeGoldenCache(f, 'derived-weekly-99-credits');
+    weekly(f);
+    const r = guardOnce(f);
+    expect(existsSync(f.pause), 'credits without an explicit action: no pause').toBe(false);
+    expect(r.stdout).toMatch(/WARNING \(weekly-credits\): weekly 99 % at or above the threshold 99 %, but the usage cache shows credits/);
+    const g = fixture('golden-credits-explicit');
+    writeGoldenCache(g, 'derived-weekly-99-credits');
+    weekly(g, { weekly_action: 'pause' });
+    guardOnce(g);
+    expect(readJson(g.pause).pauses, 'an explicit weekly_action of pause wins over the credits rule').toEqual([expect.objectContaining({ kind: 'weekly' })]);
+  });
+
+  it('weekly_action of warn only warns at the threshold and holds nothing', () => {
+    const f = fixture('golden-weekly-warn');
+    writeGoldenCache(f, 'derived-weekly-99');
+    weekly(f, { weekly_action: 'warn' });
+    const r = guardOnce(f);
+    expect(existsSync(f.pause)).toBe(false);
+    expect(r.stdout).toMatch(/WARNING \(weekly-threshold\): weekly 99 % at or above the threshold 99 %: warning only/);
+  });
+
+  it('the five-hour pause and the weekly pause side by side: two independent resume times, the top-level resume_at is the weekly one, and the five-hour resume leaves the weekly pause in force', async () => {
+    const f = fixture('golden-both');
+    writeGoldenCache(f, 'derived-five-hour-97-weekly-99');
+    weekly(f);
+    const g = startGuard(f);
+    try {
+      await waitFor(() => existsSync(f.pause) && readJson(f.pause).v === 3 && readJson(f.pause).pauses.length === 2, 20000, 'both pauses in a version 3 document');
+      const doc = readJson(f.pause);
+      expect(doc.pauses.map((e: { kind: string }) => e.kind)).toEqual(['five_hour', 'weekly']);
+      expect(doc.resume_at, 'the latest resume time of the pauses that hold every session: the weekly one, six days out').toBeGreaterThan(now() + 5 * 86400e3 / 1000);
+      expect(readJson(f.state).paused, 'both pauses in the state').toBe(true);
+      expect(readJson(f.state).weekly).toEqual(expect.objectContaining({ resume_at: doc.resume_at }));
+      // the five-hour window resets: its leave leaves the weekly pause in force (version 3, weekly only)
+      writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + 3600e3).toISOString(), weeklyPercent: 99, weeklyResetsAt: new Date(Date.now() + 6 * 86400e3).toISOString() });
+      await waitFor(() => /RESUMED \(window reset seen early: 5h 10\.0 %\); the pause file stays in force for the remaining pause\(s\)/.test(readText(f.log)), 20000, 'the five-hour leave');
+      expect(existsSync(f.pause), 'the weekly pause keeps the file').toBe(true);
+      const after = readJson(f.pause);
+      expect(after.pauses.map((e: { kind: string }) => e.kind)).toEqual(['weekly']);
+      expect(readJson(f.state).paused, 'the five-hour channel is cleared').toBe(false);
+      expect(readJson(f.state).weekly, 'the weekly channel stays').toEqual(expect.objectContaining({ percent: 99 }));
+      // the weekly early resume then removes the file
+      writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + 3600e3).toISOString(), weeklyPercent: 10, weeklyResetsAt: new Date(Date.now() + 6 * 86400e3).toISOString() });
+      await waitFor(() => /RESUMED \(weekly week reset seen early: weekly 10 %\): pause file removed/.test(readText(f.log)), 20000, 'the weekly leave');
+      expect(existsSync(f.pause), 'nothing holds any more: the file is removed').toBe(false);
+    } finally { await stopGuard(g); }
+  });
+
+  it('a weekly reset time more than seven days plus the margin ahead is not believed', () => {
+    const f = fixture('golden-weekly-too-far');
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + 3600e3).toISOString(), weeklyPercent: 99, weeklyResetsAt: new Date(Date.now() + 8 * 86400e3).toISOString() });
+    weekly(f);
+    const r = guardOnce(f);
+    expect(existsSync(f.pause), 'no weekly pause').toBe(false);
+    expect(r.stdout).toMatch(/WARNING \(weekly-reset-too-far\): weekly 99 %, but the reset time .* is more than 7 days ahead/);
+  });
+
+  it('a weekly threshold other than the default: 60 pauses at the 63 % of the real cache, 63.1 does not', () => {
+    const f = fixture('golden-weekly-threshold-90');
+    writeGoldenCache(f, 'usage-cache-anthropic-20261128-0933');
+    weekly(f, { weekly_threshold: 60 });
+    guardOnce(f);
+    expect(readJson(f.pause).pauses, '63 % at a threshold of 60: the weekly pause').toEqual([expect.objectContaining({ kind: 'weekly', percent: 63 })]);
+    const g = fixture('golden-weekly-threshold-89.9');
+    writeGoldenCache(g, 'usage-cache-anthropic-20261128-0933');
+    weekly(g, { weekly_threshold: 63.1 });
+    guardOnce(g);
+    expect(existsSync(g.pause), '63 % at a threshold of 63.1: no pause').toBe(false);
+  });
+
+  it('the usage snapshot beside the log keeps no credentialIdentity, and the rotation keeps at most 40 files', () => {
+    const f = fixture('golden-snapshot');
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + 3600e3).toISOString(), weeklyPercent: 99, weeklyResetsAt: new Date(Date.now() + 6 * 86400e3).toISOString() }, { root: { credentialIdentity: 'abc123' } });
+    weekly(f);
+    for (let i = 0; i < 45; i++) writeFileSync(join(f.dir, `usage-snapshot-2020${String(i).padStart(2, '0')}-0101-000000-1-0000000000.json`), '{}', 'utf8');
+    guardOnce(f);   // the enter writes the snapshot and rotates: 45 old ones + this one
+    expect(readJson(f.pause).paused, 'the weekly pause is in force').toBe(true);
+    const snaps = readdirSync(f.dir).filter((n) => n.startsWith('usage-snapshot-')).sort();
+    expect(snaps.length, 'the rotation keeps at most 40').toBe(40);
+    expect(JSON.stringify(readJson(join(f.dir, snaps[snaps.length - 1]))), 'no credentialIdentity in the snapshot').not.toContain('credentialIdentity');
+    expect(readJson(join(f.dir, snaps[snaps.length - 1])).data.weeklyPercent).toBe(99);
+    expect(snaps[0], 'the oldest of the seeded files is deleted, the next one stays').toBe('usage-snapshot-202006-0101-000000-1-0000000000.json');
+  });
+
+  it('a version 3 document holds only what its entries name, and the hold cap lets the call through before the hook timeout', async () => {
+    const f = fixture('v3-hold-cap');
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'fable', family: 'Fable', resume_at: now() + 6 * 86400, percent: 99 }], { hold_cap: 3 });
+    const tr = (model: string) => { const path = join(f.dir, `${model.replace(/[^a-z0-9]/gi, '')}.jsonl`); writeTranscript(path, model); return path; };
+    const h = startHook(f, 'sess-cap-01', { input: hookInput('sess-cap-01', { transcript_path: tr('claude-fable-5') }) });
+    try {
+      await waitFor(() => /hold-start/.test(readText(h.log)), 20000, 'hold-start');
+      await waitFor(() => /hold-capped/.test(readText(h.log)) && h.exited, 20000, 'hold-capped');
+      expect(h.exited && h.code === 0, `exit 0 after the cap, ${h.code}`).toBe(true);
+      expect(readText(h.log)).toMatch(/hold-capped sess-cap Bash waited=\d+s \(the pause outlasts the timeout of the hook entry: this call goes on and the next one waits again\)/);
+    } finally { await h.stop(); }
+    // control: without the cap the same session is held to the end of the document
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'fable', family: 'Fable', resume_at: now() + 6 * 86400, percent: 99 }], { hold_cap: 21600 });
+    expect(await hookHeld(f, 'sess-cap-02', { input: hookInput('sess-cap-02', { transcript_path: tr('claude-fable-5') }) }), 'without an imminent cap the session is held').toBe(true);
+  });
+
+  it('the version 3 document names the smallest hook timeout as its hold cap, and the outer resume_at follows the pauses that hold every session', () => {
+    const f = fixture('v3-hold-cap-settings');
+    writeGoldenCache(f, 'derived-weekly-99');
+    weekly(f, { settings_file: f.settings });
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [
+      { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] },
+      { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 50000 }] },
+    ] } }), 'utf8');
+    guardOnce(f);
+    const doc = readJson(f.pause);
+    expect(doc.hold_cap, 'the smallest timeout of the entries').toBe(21600);
+    expect(doc.resume_at, 'the weekly pause holds every session').toBeGreaterThan(now() + 5 * 86400e3 / 1000);
+    // a bucket pause alone: the outer resume_at is the bucket resume time
+    const g = fixture('v3-bucket-resume-at');
+    writeGoldenCache(g, 'derived-fable-99');
+    weekly(g, { settings_file: g.settings });
+    guardOnce(g);
+    expect(readJson(g.pause).resume_at, 'the bucket resume time (pause_command reads it only while a pause holds every session)').toBeGreaterThan(now() + 5 * 86400e3 / 1000);
+  });
+
+  it('the real denials of the morning document the known blindness: a weekly limit the cache does not show gives no pause', async () => {
+    const f = fixture('golden-blindness');
+    const denials = readText(join(GOLDEN, 'denials-429-weekly-20261128.jsonl'));
+    const lines = denials.trim().split('\n').map((l) => JSON.parse(l));
+    expect(lines.length).toBe(2);
+    for (const line of lines) {
+      expect(line.model).toBe('<synthetic>');
+      expect(line.text).toMatch(/You've hit your weekly limit · resets Dec 4, 10am/);
+      expect(line.error).toBe('rate_limit');
+    }
+    writeGoldenCache(f, 'usage-cache-anthropic-20261128-0933');
+    weekly(f);
+    const r = guardOnce(f);
+    expect(existsSync(f.pause), 'the cache of 09:33 (63 % weekly, no Sonnet bucket) holds the Sonnet sessions by nothing').toBe(false);
+    expect(r.stdout, 'the guard logs the weekly values of the same reading').toMatch(/USAGE: weekly 63 % \(reset .*\), Fable 9 %/);
+  });
+
+  const FABLE_99 = { id: 'fable', label: 'Fable', percent: 99, resetsAt: new Date(Date.now() + 6 * 86400e3).toISOString() };
+  const inSixDays = () => new Date(Date.now() + 6 * 86400e3).toISOString();
+  const modules = (f: Fixture, extra: Record<string, unknown> = {}) => writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, weekly_pause: true, model_weekly_pause: true, settings_file: '', ...extra }), 'utf8');
+  const lines = (text: string, re: RegExp) => text.match(re)?.length ?? 0;
+
+  it.each([['five-hour', 97, /RESUMED \(window reset seen early: 5h 10\.0 %\); the pause file stays in force/], ['weekly', 99, /RESUMED \(weekly week reset seen early: weekly 10 %\); the pause file stays in force/]])(
+    'pause_command ends when the %s pause ends and only a model bucket pause stays; the bucket pause goes on and it is not run again',
+    async (kind, at, left) => {
+      const f = fixture(`bucket-only-${kind}`);
+      const p = pauseProgram(f, 'wait');
+      // the pause that holds every session (the five-hour one or the weekly one) and the Fable bucket, both on
+      const data = (common: number, bucket = FABLE_99) => ({ fiveHourPercent: kind === 'five-hour' ? common : 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(),
+        weeklyPercent: kind === 'weekly' ? common : 10, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [bucket] });
+      writeCacheFull(f, data(at));
+      modules(f, { pause_command: p.command });
+      const g = startGuard(f);
+      try {
+        await waitFor(() => starts(p.report) === 1, 20000, 'the start of pause_command');
+        await waitFor(() => existsSync(f.pause) && readJson(f.pause).pauses?.length === 2, 20000, 'both pauses in the pause file');
+        expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind).sort()).toEqual([kind === 'five-hour' ? 'five_hour' : 'weekly', 'model_weekly'].sort());
+        writeCacheFull(f, data(10));
+        await waitFor(() => left.test(readText(f.log)), 20000, 'the pause that held every session ends');
+        await waitFor(() => /end of input/.test(readText(p.report)), 20000, 'pause_command reads the end of its input: only a bucket pause stays');
+        await waitFor(() => /pause_command ended \(status 0\)/.test(readText(f.log)), 20000, 'the line in the log');
+        expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind), 'the bucket pause stays in force').toEqual(['model_weekly']);
+        expect(readText(p.report), 'not run again while only the bucket pause lasts').not.toMatch(/start[\s\S]*end of input[\s\S]*start/);
+        writeCacheFull(f, data(10, { ...FABLE_99, percent: 10 }));
+        await waitFor(() => /RESUMED \(model bucket Fable, week reset seen early: 10 %/.test(readText(f.log)), 20000, 'the bucket pause ends');
+        expect(existsSync(f.pause), 'no pause is in force any more').toBe(false);
+        expect(starts(p.report), 'pause_command ran once for the whole time').toBe(1);
+        expect(lines(readText(f.log), /pause_command ended \(status/g), 'ended once').toBe(1);
+      } finally { await stopGuard(g); }
+    });
+
+  it('a weekly pause in force is not entered again at every tick: one THRESHOLD line, one usage snapshot, one start of pause_command, and the pause keeps its start time', async () => {
+    const f = fixture('weekly-entered-once');
+    const p = pauseProgram(f, 'quit');   // ends at once: a guard that entered the pause again would log a first start at every tick
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 99, weeklyResetsAt: inSixDays() });
+    modules(f, { pause_command: p.command });
+    const g = startGuard(f);
+    try {
+      await waitFor(() => /THRESHOLD: weekly 99 %/.test(readText(f.log)), 20000, 'the entry');
+      const since = readJson(f.state).weekly.since;
+      await sleep(1500);   // several ticks of 0.2 s while the cache still shows 99 %
+      expect(lines(readText(f.log), /THRESHOLD: weekly/g), 'entered once').toBe(1);
+      expect(readdirSync(f.dir).filter((n) => n.startsWith('usage-snapshot-')).length, 'one usage snapshot: the one of the entry').toBe(1);
+      expect(readJson(f.state).weekly.since, 'the pause keeps its start time').toBe(since);
+      expect(lines(readText(f.log), /pause_command started \(pid/g), 'pause_command started once').toBe(1);
+      expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind), 'the pause is in force').toEqual(['weekly']);
+    } finally { await stopGuard(g); }
+  });
+
+  const storedBuckets = (f: Fixture) => (existsSync(f.state) ? readJson(f.state).model_weekly ?? null : null);
+  /** No bucket pause is published or stored, and the output of the guard names the warning `problem` when one is given. */
+  const noBucketPause = (f: Fixture, out: string, why: string, problem?: string) => {
+    expect(existsSync(f.pause), `${why}: no bucket pause is published`).toBe(false);
+    expect(storedBuckets(f), `${why}: no bucket pause is stored`).toBeFalsy();
+    if (problem) expect(out, `${why}: the warning of the guard`).toMatch(new RegExp(`WARNING \\(${problem}\\)`));
+  };
+  const kinds = (f: Fixture) => readJson(f.pause).pauses.map((e: { kind: string }) => e.kind);
+
+  it.each([[600, 'cache-stale'], [3 * 86400, 'cache-stale'], [-300, 'cache-future']])('a model bucket pauses only from a fresh cache: a reading %s s off gives no bucket pause, the five-hour module says why (%s)', (ageS, problem) => {
+    const f = fixture(`bucket-fresh-${ageS}`);
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), scopedWeeklyBuckets: [FABLE_99] }, { ageMs: ageS * 1000 });
+    modules(f);
+    noBucketPause(f, guardOnce(f).stdout, `a reading ${ageS} s off`, problem);
+  });
+
+  const REMOVED = ': pause file removed, waiting tool calls continue';
+  const restartCases: Array<[string, string, string, Record<string, unknown>, string]> = [
+    ['the weekly module off', 'weekly', 'derived-weekly-99', { weekly_pause: false }, 'RESUMED (weekly module off)'],
+    ['weekly_action set to warn', 'weekly', 'derived-weekly-99', { weekly_action: 'warn' }, 'RESUMED (weekly weekly_action is "warn")'],
+    ['the buckets module off', 'model_weekly', 'derived-fable-99', { model_weekly_pause: false }, 'RESUMED (model buckets module off)'],
+    ['model_weekly_action set to warn', 'model_weekly', 'derived-fable-99', { model_weekly_action: 'warn' }, 'RESUMED (model_weekly_action is "warn")'],
+  ];
+  it.each(restartCases)('a stored pause ends at the first tick after a restart with %s: the state first, then the pause file', (_name, channel, golden, over, line) => {
+    const f = fixture(`stored-restart-${channel}-${Object.keys(over)[0]}`);
+    writeGoldenCache(f, golden);
+    modules(f);
+    guardOnce(f, ['--heartbeat', '300']);   // a long heartbeat: the file would hold the sessions across the restart
+    expect(kinds(f)).toHaveLength(1);
+    modules(f, over);
+    const r = guardOnce(f);
+    expect(existsSync(f.pause), 'the pause file is removed').toBe(false);
+    expect(readJson(f.state)[channel] ?? null, 'the stored pause is cleared in the state').toBeFalsy();
+    expect(readText(f.log) + r.stdout).toContain(`${line}${REMOVED}`);
+  });
+
+  it('a stored pause ends when credits appear in a fresh cache and the action was not set explicitly (the module warns only); with an explicit pause it stays in force', () => {
+    const base = { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyResetsAt: inSixDays() };
+    const fable = (percent: number) => [{ ...FABLE_99, percent }];
+    const credits = { extraUsageSpentUsd: 4.2, extraUsageLimitUsd: 35, extraUsagePercent: 12 };
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ['weekly', { ...base, weeklyPercent: 99, scopedWeeklyBuckets: fable(9) }, 'RESUMED (weekly credits visible'],
+      ['model_weekly', { ...base, weeklyPercent: 63, scopedWeeklyBuckets: fable(99) }, 'RESUMED (model bucket Fable, credits visible'],
+    ];
+    for (const [channel, data, line] of cases) {
+      const f = fixture(`stored-credits-${channel}`);
+      writeCacheFull(f, data);
+      modules(f);
+      guardOnce(f, ['--heartbeat', '300']);
+      expect(kinds(f)).toEqual([channel]);
+      writeCacheFull(f, { ...data, ...credits });
+      const r = guardOnce(f);
+      expect(existsSync(f.pause), `${channel}: the pause file is removed`).toBe(false);
+      expect(readJson(f.state)[channel] ?? null, `${channel}: the stored pause is cleared`).toBeFalsy();
+      expect(readText(f.log) + r.stdout, `${channel}: the line in the log`).toContain(line);
+      // the same with the action set to pause: the pause stays
+      const g = fixture(`stored-credits-explicit-${channel}`);
+      writeCacheFull(g, { ...data, ...credits });
+      modules(g, channel === 'weekly' ? { weekly_action: 'pause' } : { model_weekly_action: 'pause' });
+      guardOnce(g, ['--heartbeat', '300']);
+      writeCacheFull(g, { ...data, ...credits, extraUsagePercent: 13 });   // a new reading, credits still visible
+      guardOnce(g);
+      expect(kinds(g), `${channel}: an explicit pause is not ended by credits`).toEqual([channel]);
+    }
+  });
+
+  /** A transcript whose last assistant entry has `chars` characters of content (a big tool call), then a small user entry. */
+  const longEntry = (dir: string, chars: number) => {
+    const path = join(dir, `long-${chars}.jsonl`);
+    writeFileSync(path, JSON.stringify({ type: 'assistant', message: { model: 'claude-fable-5', content: [{ type: 'tool_use', input: { text: 'x'.repeat(chars) } }] } }) + '\n'
+      + JSON.stringify({ type: 'user', message: { content: 'ok' } }) + '\n', 'utf8');
+    return path;
+  };
+
+  it('the hook finds the model of the last assistant entry also when that entry is longer than the first piece of the tail it reads; an entry longer than the most it reads is not found', async () => {
+    const f = fixture('long-assistant-entry');
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'fable', family: 'Fable', resume_at: now() + 6 * 86400, percent: 99 }]);
+    for (const chars of [70000, 1000000]) {
+      expect(await hookHeld(f, `sess-long-${chars}`, { input: hookInput(`sess-long-${chars}`, { transcript_path: longEntry(f.dir, chars) }) }), `an assistant entry of ${chars} characters: the session is held`).toBe(true);
+    }
+    expect(await hookPasses(f, 'sess-long-bound', { input: hookInput('sess-long-bound', { transcript_path: longEntry(f.dir, 5 * 1024 * 1024) }) }), 'an entry longer than the most the hook reads: its model is not found and the call passes').toBe(true);
+  });
+
+  /** A reading with the Fable bucket at 99 %, the week at 63 % and the five-hour window at 10 %. */
+  const reading = (extra: Record<string, unknown> = {}) => ({ fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 63, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [FABLE_99], ...extra });
+  /** The Fable bucket at `percent`; `resetsAt` undefined keeps the reset time of six days ahead, null removes it. */
+  const bucket = (percent: number, resetsAt?: string | null) => [{ ...FABLE_99, percent, ...(resetsAt === undefined ? {} : { resetsAt }) }];
+  const transcriptOf = (dir: string, model: string) => { const path = join(dir, `${model}.jsonl`); writeTranscript(path, model); return path; };
+  /** The stored weekly (or Fable bucket) pause of the state file with its times moved into the past: its resume time is over. */
+  const overdue = (f: Fixture, channel: 'weekly' | 'model_weekly') => {
+    const st = readJson(f.state);
+    const at = channel === 'weekly' ? st.weekly : st.model_weekly.fable;
+    at.since = now() - 5;
+    at.resume_at = now() - 1;
+    writeFileSync(f.state, JSON.stringify(st), 'utf8');
+  };
+
+  it.each(['five_hour', 'weekly'])('a version 3 document with a %s entry holds every session, with or without a transcript', async (kind) => {
+    const f = fixture(`v3-holds-${kind}`);
+    writePauseV3(f, [{ kind, resume_at: now() + 600, percent: 99 }]);
+    expect(await hookHeld(f, `sess-${kind}-1`), `a ${kind} entry holds a session`).toBe(true);
+    expect(await hookHeld(f, `sess-${kind}-2`, { input: hookInput(`sess-${kind}-2`, { transcript_path: join(f.dir, 'no-transcript.jsonl') }) }), 'also a session without a transcript').toBe(true);
+  });
+
+  it('the weekly pause the guard publishes holds a session', async () => {
+    const f = fixture('weekly-holds');
+    writeGoldenCache(f, 'derived-weekly-99');
+    modules(f);
+    guardOnce(f, ['--heartbeat', '300']);
+    expect(kinds(f)).toEqual(['weekly']);
+    expect(await hookHeld(f, 'sess-weekly-01'), 'held while the pause file carries the weekly pause').toBe(true);
+  });
+
+  it('a bucket holds a session by its family when the model id does not contain the bucket id, and by its id when it does not contain the family', async () => {
+    const f = fixture('bucket-family');
+    const held = (sid: string, model: string) => hookHeld(f, sid, { input: hookInput(sid, { transcript_path: transcriptOf(f.dir, model) }) });
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'scope-7f3a', family: 'opus', resume_at: now() + 600, percent: 99 }]);
+    expect(await held('sess-family-1', 'claude-opus-4-8'), 'the family is in the model id').toBe(true);
+    expect(await hookPasses(f, 'sess-family-2', { input: hookInput('sess-family-2', { transcript_path: transcriptOf(f.dir, 'claude-sonnet-4-5') }) }), 'neither the id nor the family is in the model id').toBe(true);
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'opus', family: 'Claude Opus', resume_at: now() + 600, percent: 99 }]);
+    expect(await held('sess-family-3', 'claude-opus-4-8'), 'only the id is in the model id').toBe(true);
+  });
+
+  it('the hook lets a call through 30 s before the hold cap: with a cap of 20 s the call ends at its first poll, with a line of its own in the hook log', async () => {
+    const f = fixture('v3-cap-margin');
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'fable', family: 'Fable', resume_at: now() + 600, percent: 99 }], { hold_cap: 20 });
+    const h = startHook(f, 'sess-margin-1', { input: hookInput('sess-margin-1', { transcript_path: transcriptOf(f.dir, 'claude-fable-5') }) });
+    try {
+      await waitFor(() => /hold-capped/.test(readText(h.log)) && h.exited, 8000, 'hold-capped within seconds');
+      expect(h.code).toBe(0);
+      expect(readText(h.log)).toMatch(/hold-start sess-mar Bash[\s\S]*hold-capped sess-mar Bash waited=\d+s/);
+    } finally { await h.stop(); }
+  });
+
+  it('a bucket pause ends when a fresh cache shows its bucket under the cutoff; of two buckets the other one stays in force, and when the last one is over the file is removed', () => {
+    const sonnet = { id: 'sonnet', label: 'sonnet', percent: 99, resetsAt: inSixDays() };
+    const f = fixture('bucket-early-resume');
+    writeCacheFull(f, reading({ scopedWeeklyBuckets: [FABLE_99, sonnet] }));
+    modules(f);
+    guardOnce(f, ['--heartbeat', '300']);
+    expect(kinds(f)).toEqual(['model_weekly', 'model_weekly']);
+    writeCacheFull(f, reading({ scopedWeeklyBuckets: [...bucket(10), sonnet] }));
+    let r = guardOnce(f);
+    expect(readJson(f.pause).pauses.map((e: { id: string }) => e.id), 'the Sonnet pause stays in force').toEqual(['sonnet']);
+    expect(readText(f.log) + r.stdout).toMatch(/RESUMED \(model bucket Fable, week reset seen early: 10 %/);
+    writeCacheFull(f, reading({ scopedWeeklyBuckets: [...bucket(10), { ...sonnet, percent: 88 }] }));
+    r = guardOnce(f);
+    expect(existsSync(f.pause), 'the last bucket pause is over: the file is removed').toBe(false);
+    expect(storedBuckets(f), 'no bucket pause is stored').toBeFalsy();
+  });
+
+  it('a bucket pause ends when its resume time is reached and the cache offers no later reset time', () => {
+    const f = fixture('bucket-over');
+    writeCacheFull(f, reading());
+    modules(f);
+    guardOnce(f, ['--heartbeat', '300']);
+    overdue(f, 'model_weekly');
+    writeCacheFull(f, reading({ scopedWeeklyBuckets: bucket(99, new Date(Date.now() - 60e3).toISOString()) }));   // still 99 %, but the reset time lies in the past
+    const r = guardOnce(f);
+    expect(existsSync(f.pause), 'no pause is in force any more').toBe(false);
+    expect(storedBuckets(f)).toBeFalsy();
+    expect(readText(f.log) + r.stdout).toMatch(/RESUMED \(model bucket Fable, reset time reached\)/);
+  });
+
+  it('a bucket pause is extended when, at its resume time, a fresh cache still shows the bucket at the threshold with a later reset time', () => {
+    const f = fixture('bucket-extended');
+    writeCacheFull(f, reading());
+    modules(f);
+    guardOnce(f);
+    overdue(f, 'model_weekly');
+    const r = guardOnce(f);
+    expect(kinds(f), 'the pause goes on').toEqual(['model_weekly']);
+    expect(readJson(f.state).model_weekly.fable.resume_at, 'to the new reset time plus the margin').toBeGreaterThan(now() + 5 * 86400);
+    expect(readText(f.log) + r.stdout).toMatch(/model bucket Fable reset slipped: still 99 %, new resume time/);
+  });
+
+  it('a weekly pause is extended when, at its resume time, a fresh cache still shows the week at the threshold with a later reset time', () => {
+    const f = fixture('weekly-extended');
+    writeCacheFull(f, reading({ weeklyPercent: 99, scopedWeeklyBuckets: bucket(9) }));
+    modules(f);
+    guardOnce(f);
+    overdue(f, 'weekly');
+    const r = guardOnce(f);
+    expect(kinds(f), 'the pause goes on').toEqual(['weekly']);
+    expect(readJson(f.state).weekly.resume_at, 'to the new reset time plus the margin').toBeGreaterThan(now() + 5 * 86400);
+    expect(readText(f.log) + r.stdout).toMatch(/weekly reset slipped: weekly still 99 %, new resume time/);
+  });
+
+  it.each([['weekly', 'derived-weekly-99'], ['model_weekly', 'derived-fable-99']])('a restart keeps the pause file of a stored %s pause in force, and the hook holds a session', async (channel, golden) => {
+    const f = fixture(`restart-keeps-${channel}`);
+    writeGoldenCache(f, golden);
+    modules(f);
+    guardOnce(f, ['--heartbeat', '300']);
+    const r = guardOnce(f);   // the restart: the stored pause is published again, not removed as a leftover
+    expect(kinds(f)).toEqual([channel]);
+    expect(readText(f.log) + r.stdout).toMatch(/start during a pause/);
+    expect(await hookHeld(f, `sess-restart-${channel}`, { input: hookInput(`sess-restart-${channel}`, { transcript_path: transcriptOf(f.dir, 'claude-fable-5') }) }), 'held after the restart').toBe(true);
+  });
+
+  const bounds: Array<[string, number | undefined, boolean]> = [
+    ['no reset time', undefined, false], ['a reset time in the past', -60, false], ['a reset time eight days ahead', 8 * 86400, false],
+    ['a reset time seven days and 31 minutes ahead', 7 * 86400 + 31 * 60, false], ['a reset time seven days and 29 minutes ahead', 7 * 86400 + 29 * 60, true],
+  ];
+  it.each(bounds)('a bucket at the threshold with %s (%s s ahead): a bucket pause follows = %s', (name, seconds, pauses) => {
+    const f = fixture(`bucket-bound-${seconds ?? 'none'}`);
+    writeCacheFull(f, reading({ scopedWeeklyBuckets: bucket(99, seconds === undefined ? null : new Date(Date.now() + seconds * 1000).toISOString()) }));
+    modules(f);
+    guardOnce(f);
+    expect(existsSync(f.pause), name).toBe(pauses);
+  });
+
+  it('enterprise credit fields alone also turn a pause into a warning, for the week and for a bucket', () => {
+    const enterprise = { enterpriseSpentUsd: 12.5, enterpriseLimitUsd: 400, enterpriseUtilization: 3, enterpriseCurrency: 'EUR', enterpriseDecimalPlaces: 2 };
+    const cases: Array<[string, Record<string, unknown>, string]> = [['weekly', reading({ weeklyPercent: 99, scopedWeeklyBuckets: bucket(9) }), 'weekly-credits'], ['model_weekly', reading(), 'model-weekly-credits']];
+    for (const [channel, data, warning] of cases) {
+      const f = fixture(`credits-enterprise-${channel}`);
+      writeCacheFull(f, { ...data, ...enterprise });
+      modules(f);
+      const r = guardOnce(f);
+      expect(existsSync(f.pause), `${channel}: no pause`).toBe(false);
+      expect(r.stdout, `${channel}: the warning names the credits`).toContain(`WARNING (${warning})`);
+    }
+  });
+
+  it('model_weekly_action of warn only warns at the threshold of a bucket and holds nothing', () => {
+    const f = fixture('bucket-warn');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f, { model_weekly_action: 'warn' });
+    const r = guardOnce(f);
+    expect(existsSync(f.pause)).toBe(false);
+    expect(r.stdout).toMatch(/WARNING \(model-weekly-threshold\): model bucket Fable 99 % at or above the threshold 99 %: warning only/);
+  });
+
+  it('a bucket at 99 % with credit fields and no explicit action only warns; an explicit model_weekly_action of pause wins', () => {
+    const credits = { extraUsageSpentUsd: 4.2, extraUsageLimitUsd: 35 };
+    const f = fixture('bucket-credits');
+    writeCacheFull(f, reading(credits));
+    modules(f);
+    const r = guardOnce(f);
+    expect(existsSync(f.pause), 'no bucket pause').toBe(false);
+    expect(r.stdout).toMatch(/WARNING \(model-weekly-credits\): model bucket Fable 99 % at or above the threshold 99 %, but the usage cache shows credits/);
+    const g = fixture('bucket-credits-explicit');
+    writeCacheFull(g, reading(credits));
+    modules(g, { model_weekly_action: 'pause' });
+    guardOnce(g);
+    expect(kinds(g), 'the explicit pause wins over the credits rule').toEqual(['model_weekly']);
+  });
+
+  it('the default threshold of the buckets module is 99: a bucket at 98.9 % holds nothing', () => {
+    const f = fixture('bucket-under');
+    writeCacheFull(f, reading({ scopedWeeklyBuckets: bucket(98.9) }));
+    modules(f);
+    guardOnce(f);
+    expect(existsSync(f.pause), '98.9 % is under the threshold of 99').toBe(false);
+  });
+
+  it('a limit at its threshold without a usable reset time is said in the log, once per kind and per --warn-every seconds: none, one in the past, one too far ahead', async () => {
+    const hour = new Date(Date.now() + HOUR_MS).toISOString();
+    const past = new Date(Date.now() - 60e3).toISOString();
+    const future = new Date(Date.now() + 8 * 86400e3).toISOString();
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ['week without a reset time', { fiveHourPercent: 10, fiveHourResetsAt: hour, weeklyPercent: 99 }, 'weekly-reset-missing'],
+      ['week with a reset time in the past', { fiveHourPercent: 10, fiveHourResetsAt: hour, weeklyPercent: 99, weeklyResetsAt: past }, 'weekly-reset-past'],
+      ['week with a reset time too far ahead', { fiveHourPercent: 10, fiveHourResetsAt: hour, weeklyPercent: 99, weeklyResetsAt: future }, 'weekly-reset-too-far'],
+      ['bucket without a reset time', reading({ scopedWeeklyBuckets: bucket(99, null) }), 'model-weekly-reset-missing'],
+      ['bucket with a reset time in the past', reading({ scopedWeeklyBuckets: bucket(99, past) }), 'model-weekly-reset-past'],
+      ['bucket with a reset time too far ahead', reading({ scopedWeeklyBuckets: bucket(99, future) }), 'model-weekly-reset-too-far'],
+    ];
+    for (const [name, data, warning] of cases) {
+      const f = fixture(`no-reset-${warning}`);
+      writeCacheFull(f, data);
+      modules(f);
+      const r = guardOnce(f);
+      expect(existsSync(f.pause), `${name}: no pause`).toBe(false);
+      expect(r.stdout, `${name}: the warning`).toContain(`WARNING (${warning}): `);
+    }
+    const g = fixture('no-reset-limited');
+    writeCacheFull(g, { fiveHourPercent: 10, fiveHourResetsAt: hour, weeklyPercent: 99 });
+    modules(g);
+    const proc = startGuard(g);
+    try {
+      await waitFor(() => /WARNING \(weekly-reset-missing\)/.test(readText(g.log)), 20000, 'the warning');
+      await sleep(1000);   // several ticks of 0.2 s
+      expect(lines(readText(g.log), /WARNING \(weekly-reset-missing\)/g), 'said once, not at every tick').toBe(1);
+    } finally { await stopGuard(proc); }
+  });
+
+  it('the buckets module says once when a fresh cache has no model buckets, and nothing when the cache has them', () => {
+    const f = fixture('buckets-no-data');
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 63, weeklyResetsAt: inSixDays() });
+    modules(f);
+    expect(guardOnce(f).stdout).toMatch(/WARNING \(model-weekly-no-data\): the usage cache has no weekly model buckets/);
+    const g = fixture('buckets-data');
+    writeGoldenCache(g, 'usage-cache-anthropic-20261128-0933');
+    modules(g);
+    expect(guardOnce(g).stdout, 'the real cache has the Fable bucket').not.toMatch(/model-weekly-no-data/);
+  });
+
+  /** What the hook's session_model() returns for a transcript file (argv: the hook, the file). */
+  const modelSeen = (file: string) => runPyCode([
+    'import importlib.util, sys',
+    "spec = importlib.util.spec_from_file_location('hook', sys.argv[1])",
+    'hook = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(hook)',
+    'print(hook.session_model(sys.argv[2]))',
+  ].join('\n'), [HOOK, file]).stdout.trim();
+
+  it('the last assistant entry decides: one with <synthetic>, or without a model, is a model nobody is held by, also after an entry of the bucket model', async () => {
+    const f = fixture('synthetic-last');
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'fable', family: 'Fable', resume_at: now() + 600, percent: 99 }]);
+    const after = (name: string, last: Record<string, unknown>) => {
+      const path = join(f.dir, `${name}.jsonl`);
+      writeTranscript(path, 'claude-fable-5');
+      writeFileSync(path, readText(path) + JSON.stringify(last) + '\n', 'utf8');
+      return path;
+    };
+    const synthetic = after('synthetic-after-fable', { type: 'assistant', message: { model: '<synthetic>' } });
+    expect(modelSeen(synthetic), 'session_model of a transcript whose last assistant entry is <synthetic>').toBe('None');
+    expect(await hookPasses(f, 'sess-synth-last', { input: hookInput('sess-synth-last', { transcript_path: synthetic }) }), 'a <synthetic> entry after a Fable one: the session passes').toBe(true);
+    const bare = after('no-model-after-fable', { type: 'assistant', message: { content: [] } });
+    expect(modelSeen(bare), 'session_model of a transcript whose last assistant entry has no model').toBe('None');
+    expect(await hookPasses(f, 'sess-bare-last', { input: hookInput('sess-bare-last', { transcript_path: bare }) }), 'an entry without a model after a Fable one: the session passes').toBe(true);
+    expect(modelSeen(transcriptOf(f.dir, 'claude-fable-5')), 'the model of the last assistant entry otherwise').toBe('claude-fable-5');
+  });
+
+  it('a start during a stored pause names its resume time: that of the week, and that of the bucket when only a bucket pause is in force', () => {
+    const local = (t: number) => { const d = new Date(t * 1000); const p = (n: number) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
+    type Stored = { weekly?: { resume_at: number }; model_weekly?: Record<string, { resume_at: number }> };   // the shape of the state file these cases read
+    const cases: Array<[string, string, (st: Stored) => number]> = [
+      ['weekly', 'derived-weekly-99', (st) => st.weekly!.resume_at],
+      ['model_weekly', 'derived-fable-99', (st) => st.model_weekly!.fable.resume_at],
+    ];
+    for (const [channel, golden, resumeOf] of cases) {
+      const f = fixture(`start-time-${channel}`);
+      writeGoldenCache(f, golden);
+      modules(f);
+      guardOnce(f, ['--heartbeat', '300']);
+      const resumeAt = resumeOf(readJson(f.state));
+      const r = guardOnce(f);   // the restart
+      const line = (readText(f.log) + r.stdout).match(/start during a pause \(weekly or model buckets\), resume at (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)/);
+      expect(line, `${channel}: the start line names a resume time`).not.toBeNull();
+      expect(line![1], `${channel}: the resume time of the stored pause, days out`).toBe(local(resumeAt));
+      expect(resumeAt - now(), 'the stored pause lies days ahead, so the current hour would not do').toBeGreaterThan(5 * 86400);
+    }
+  });
+
+  it('the RESUMED lines of the weekly modules carry the weekly and bucket values of the reading they are based on', () => {
+    const past = new Date(Date.now() - 60e3).toISOString();
+    const f = fixture('resumed-values-weekly');
+    writeCacheFull(f, reading({ weeklyPercent: 99, scopedWeeklyBuckets: bucket(9) }));
+    modules(f);
+    guardOnce(f);
+    overdue(f, 'weekly');
+    writeCacheFull(f, reading({ weeklyPercent: 99, weeklyResetsAt: past, scopedWeeklyBuckets: bucket(9) }));
+    let m = (readText(f.log) + guardOnce(f).stdout).match(/RESUMED \(weekly reset time reached\): pause file removed, waiting tool calls continue; read: weekly (\d+) % \(reset [^)]*\), Fable (\d+) % \(reset [^)]*\)/);
+    expect(m, 'the weekly line with the values of the reading').not.toBeNull();
+    expect(m!.slice(1), 'weekly 99 %, Fable 9 %: the reading of the tick').toEqual(['99', '9']);
+    const g = fixture('resumed-values-bucket');
+    writeCacheFull(g, reading());
+    modules(g);
+    guardOnce(g);
+    overdue(g, 'model_weekly');
+    writeCacheFull(g, reading({ scopedWeeklyBuckets: bucket(99, past) }));
+    m = (readText(g.log) + guardOnce(g).stdout).match(/RESUMED \(model bucket Fable, reset time reached\): pause file removed, waiting tool calls continue; read: weekly (\d+) % \(reset [^)]*\), Fable (\d+) % \(reset [^)]*\)/);
+    expect(m, 'the bucket line with the values of the reading').not.toBeNull();
+    expect(m!.slice(1)).toEqual(['63', '99']);
+  });
+
+  it('a dry run says what the weekly modules would do, and writes nothing', () => {
+    const f = fixture('dry-weekly');
+    writeCacheFull(f, reading({ weeklyPercent: 99, scopedWeeklyBuckets: bucket(9) }));   // under the five-hour threshold: a dry run at it ends in the five-hour entry
+    modules(f);
+    const r = guardOnce(f, ['--dry-run']);
+    expect(r.stdout).toMatch(/\[dry run\] 5h 10\.0 %, cache age \d+ s: no action\n.*\[dry run\] weekly 99 %, reset .+: would pause every session until /);
+    expect(existsSync(f.pause)).toBe(false);
+    expect(existsSync(f.state)).toBe(false);
+    const g = fixture('dry-bucket');
+    writeGoldenCache(g, 'derived-fable-99');
+    modules(g);
+    const r2 = guardOnce(g, ['--dry-run']);
+    expect(r2.stdout).toMatch(/\[dry run\] model bucket Fable 99 %, reset .+: would pause the sessions on that model until /);
+    expect(existsSync(g.pause)).toBe(false);
+    expect(existsSync(g.state)).toBe(false);
+  });
+
+  it('a bucket pause is not stored when the pause path cannot be published over: a file of somebody else appears there after the start', async () => {
+    const f = fixture('bucket-foreign-pause-path');
+    writeCacheFull(f, reading({ scopedWeeklyBuckets: bucket(9) }));
+    modules(f);
+    const g = startGuard(f);
+    try {
+      await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
+      writeFileSync(f.pause, 'not a pause file of this guard', 'utf8');
+      writeCacheFull(f, reading());
+      await waitFor(() => /ERROR: tick failed/.test(readText(f.log) + g.out), 20000, 'the refused tick');
+      expect(storedBuckets(f), 'the bucket pause is not remembered').toBeFalsy();
+      expect(readText(f.pause), 'the foreign file is left as it is').toBe('not a pause file of this guard');
+    } finally { await stopGuard(g); }
+  });
+
+  it('a removal of the pause file that fails when the last bucket pause ends is tried again at the next tick and is not reported as done before', async () => {
+    const f = fixture('bucket-unlink-fails');
+    writeCacheFull(f, reading());
+    modules(f);
+    const flag = join(f.dir, 'deny-unlink');
+    // the guard with a rename of the pause file that is refused for as long as the flag file exists (a refused rename is tried again at once)
+    const code = ['import os, runpy, sys', 'real = os.rename', 'flag = sys.argv[1]', 'target = sys.argv[2]',
+      'def maybe(p, *a, **k):', '    if str(p) == target and os.path.exists(flag):', '        raise OSError(1, "Operation not permitted")', '    return real(p, *a, **k)',
+      'os.rename = maybe', 'sys.argv = sys.argv[3:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
+    const g = spawnPyCode(code, [flag, f.pause, GUARD, ...guardArgs(f)]);
+    try {
+      await waitFor(() => existsSync(f.pause) && kinds(f).length === 1, 20000, 'the bucket pause');
+      writeFileSync(flag, '', 'utf8');
+      writeCacheFull(f, reading({ scopedWeeklyBuckets: bucket(10) }));
+      const out = () => readText(f.log) + g.out;
+      await waitFor(() => /ERROR: tick failed[^\n]*could not be removed: the removal is tried again at the next tick/.test(out()), 20000, 'the refused removal');
+      expect(existsSync(f.pause), 'the pause file is still there: its removal was refused').toBe(true);
+      expect(lines(out(), /RESUMED \(model bucket/g), 'the leave is not reported while the file holds the sessions').toBe(0);
+      rmSync(flag);
+      await waitFor(() => /RESUMED \(pause file removed on retry\)/.test(out()), 20000, 'the removal on retry');
+      expect(existsSync(f.pause), 'the pause file is gone').toBe(false);
+      expect(storedBuckets(f)).toBeFalsy();
+      expect(lines(readText(f.log), /RESUMED \(/g), 'one RESUMED line for the whole leave, as for the five-hour pause (the log file; stdout repeats it)').toBe(1);
+    } finally { await stopGuard(g); }
+  });
+
+  it('a bucket entry without an id and without a family holds no session, and a bucket stored without an id is no pause in force', async () => {
+    const f = fixture('bucket-unnamed');
+    writePauseV3(f, [{ kind: 'model_weekly', id: '', family: '', resume_at: now() + 600, percent: 99 }]);
+    for (const model of ['claude-sonnet-4-5', 'glm-5-4']) {
+      expect(await hookPasses(f, `sess-unnamed-${model}`, { input: hookInput(`sess-unnamed-${model}`, { transcript_path: transcriptOf(f.dir, model) }) }), `${model}: an empty id and an empty family hold no session`).toBe(true);
+    }
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'fable', resume_at: now() + 600, percent: 99 }]);
+    expect(await hookHeld(f, 'sess-id-only', { input: hookInput('sess-id-only', { transcript_path: transcriptOf(f.dir, 'claude-fable-5') }) }), 'an entry with an id and no family holds by its id').toBe(true);
+    rmSync(f.pause);
+    writeFileSync(f.state, JSON.stringify({ paused: false, since: null, resume_at: null, model_weekly: { '': { since: now() - 5, resume_at: now() + 600, family: '', percent: 99 } } }), 'utf8');
+    writeCacheFull(f, reading({ scopedWeeklyBuckets: bucket(9) }));
+    modules(f);
+    const r = guardOnce(f);
+    expect(existsSync(f.pause), 'no pause file is published for a bucket without an id').toBe(false);
+    expect(readText(f.log) + r.stdout).not.toMatch(/start during a pause/);
+  });
+
+  const stops: Array<[string, { pct: number; resetMs: number } | undefined, string | undefined, RegExp]> = [
+    ['a five-hour pause', { pct: 98, resetMs: Date.now() + HOUR_MS }, undefined, /RESUMED \(guard stopping\): pause file removed, waiting tool calls continue/],
+    ['a weekly pause', undefined, 'derived-weekly-99', /RESUMED \(weekly guard stopping\): pause file removed, waiting tool calls continue/],
+  ];
+  it.each(stops)('a stop during %s reports the removal of the pause file once', async (_name, cache, golden, line) => {
+    const f = golden ? fixture('stop-once-weekly') : fixture('stop-once-five-hour', { cache });
+    if (golden) {
+      writeGoldenCache(f, golden);
+      modules(f);
+    }
+    const g = startGuard(f);
+    try {
+      await waitFor(() => existsSync(f.pause), 20000, 'the pause');
+      await stopGuard(g);
+    } finally { await g.stop(); }
+    expect(existsSync(f.pause)).toBe(false);
+    expect(readText(f.log)).toMatch(line);
+    expect(lines(readText(f.log), /RESUMED \(/g), 'one RESUMED line for the stop (the log file; stdout repeats it)').toBe(1);
+  });
+
+  it('the weekly modules act on a cache without a five-hour percentage (a plan without a five-hour window): the five-hour module says it, the week and the bucket pause, and the age rules still hold', () => {
+    const data = { weeklyPercent: 99, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [FABLE_99] };
+    const f = fixture('no-five-hour');
+    writeCacheFull(f, data);
+    modules(f);
+    const r = guardOnce(f);
+    expect(r.stdout, 'the five-hour module has nothing to act on and says so').toMatch(/WARNING \(cache-no-percent\)/);
+    expect(kinds(f).sort(), 'the week and the Fable bucket pause').toEqual(['model_weekly', 'weekly']);
+    for (const [name, ageMs] of [['three days old', 3 * 86400e3], ['stamped 300 s ahead', -300e3]] as Array<[string, number]>) {
+      const g = fixture(`no-five-hour-${ageMs}`);
+      writeCacheFull(g, data, { ageMs });
+      modules(g);
+      guardOnce(g);
+      expect(existsSync(g.pause), `the same cache ${name}: no pause`).toBe(false);
+    }
+    const h = fixture('no-five-hour-invalid');
+    writeCacheFull(h, { ...data, fiveHourPercent: 150 });
+    modules(h);
+    const r2 = guardOnce(h);
+    expect(existsSync(h.pause), 'a five-hour percentage that is not one: a document not as OMC writes it, no pause').toBe(false);
+    expect(r2.stdout).toMatch(/WARNING \(cache-invalid-percent\)/);
+  });
+
+  it('pause_command ends when the weekly pause ends and no other pause stays', async () => {
+    const f = fixture('weekly-only-pause-command');
+    const p = pauseProgram(f, 'wait');
+    writeCacheFull(f, reading({ weeklyPercent: 99, scopedWeeklyBuckets: bucket(9) }));
+    modules(f, { pause_command: p.command });
+    const g = startGuard(f);
+    try {
+      await waitFor(() => starts(p.report) === 1, 20000, 'the start of pause_command');
+      writeCacheFull(f, reading({ weeklyPercent: 10, scopedWeeklyBuckets: bucket(9) }));
+      await waitFor(() => /RESUMED \(weekly week reset seen early: weekly 10 %\): pause file removed/.test(readText(f.log)), 20000, 'the weekly leave');
+      await waitFor(() => /end of input/.test(readText(p.report)) && /pause_command ended \(status 0\)/.test(readText(f.log)), 20000, 'pause_command ends with the pause');
+    } finally { await stopGuard(g); }
   });
 });
