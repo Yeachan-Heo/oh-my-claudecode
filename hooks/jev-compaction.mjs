@@ -5723,7 +5723,7 @@ async function ensureBlockVerdicts($, cfg, plan, ctx) {
 // The runs of the blocks that Jev took off (level 0 or 1) and the files they go to; writes the files (within `deadline`) and returns {edits: Map row -> rebuilt row, stats}. A run stays
 // whole when its file could not be written and read back in time, when a secret stands at the joint of its blocks, or when its trace would not pay in tokens. `shadow` counts what
 // would move and writes nothing. Never rejects.
-async function moveBlocks($, cfg, plan, deadline, mode = 'active', hold = new Set()) {
+async function moveBlocks($, cfg, plan, deadline, mode = 'active', hold = new Set(), withheld = undefined) {
   const stats = { rows: plan.rows.size, blocks: 0, no_verdict: 0, levels: [0, 0, 0, 0], runs: 0, secret: 0, too_short: 0, written: 0, reused: 0, write_failed: 0, timed_out: 0, held_rows: 0, moved: 0, moved_chars: 0, moved_tokens: 0, trace_chars: 0 };
   const edits = new Map();
   try {
@@ -5742,6 +5742,8 @@ async function moveBlocks($, cfg, plan, deadline, mode = 'active', hold = new Se
       }
     }
     stats.runs = jobs.length;
+    // The texts the private paths withhold in this conversation (the same texts the verdict pass compares with): built once, only when a run stands to be moved.
+    const quotes = jobs.length && withheld ? quoteIndex(await withheld()) : undefined;
     const ready = [];
     for (const job of jobs) {
       const text = plan.messages[job.row].text;
@@ -5752,6 +5754,8 @@ async function moveBlocks($, cfg, plan, deadline, mode = 'active', hold = new Se
         return namesSecretPath(around, cfg.privatePaths) || maskSecrets(around) !== around;
       });
       if (joint) { stats.secret++; continue; }
+      // A verdict left by an earlier pass says nothing of what the block quotes now: the file it quotes may have been read again since. A block that quotes a result this compaction withholds stays word for word, as one that names a secret path.
+      if (quotes?.(job.text)) { stats.secret++; continue; }
       const hash = (await sha256Hex(job.text)).slice(0, 32);
       job.path = `${blockDir(cfg, plan.sessionId)}/${hash}.txt`;
       job.trace = blockTrace(job.text.length, job.text, blockFileOf(hash), job.floor ? 'floor' : job.bare ? 'bare' : 'start', job.author === 'g');
@@ -7619,12 +7623,12 @@ async function decide($, e, cfg, record, started, pending) {
   // The questions about the blocks go out next to the scoring requests (the verdict files are read when none is asked: shadow, the verdicts off, a point that is not active).
   let blocksAsk;
   let blockUser = user;
+  // The results the private paths withhold in this conversation (withheldTexts over the candidates of this compaction): the verdict pass compares with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
+  const withheld = blockPlan && cfg.privatePaths.length ? () => withheldTexts(candidates, () => findCandidates(messages, [], cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined })) : undefined;
   if (blockPlan) {
     blockUser = cfg.fullInput ? userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, cfg.notUserPrefixes, ownerLimitsOf(cfg)) : user;
     const prefix = known?.detail ? prefixTokens(known.detail) : 0;
     const extra = blockSignals(cfg.rates, tokens ? tokens.tokens : prefix + listTokens(api, cfg.rates), blockPlan.items, prefix, ruleTarget ?? null);
-    // The results a private path withholds: the candidates beside the same search without the list (withheldTexts). A block that quotes one stays word for word.
-    const withheld = cfg.privatePaths.length ? () => withheldTexts(candidates, () => findCandidates(messages, [], cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined })) : undefined;
     blocksAsk = blockOn
       ? ensureBlockVerdicts($, cfg, blockPlan, { user: blockUser, deadline, requestMs: REQUEST_MS, extra, withheld })
       : readBlockVerdicts($, cfg, record.session_id, blockPlan.items.map((it) => it.key), deadline).then((known0) => { for (const [key, v] of known0) blockPlan.verdicts.set(key, v); return { known: known0.size }; }, () => ({ error: 1 }));
@@ -7696,7 +7700,7 @@ async function decide($, e, cfg, record, started, pending) {
   // A row another stage changes is not carried out a second time by the blocks: the rows the agent messages moved, and, with a token target, the ones the reply and paste stages move.
   const moveBlockRows = async (hold) => {
     if (!blockPlan) return;
-    const moved = await moveBlocks($, cfg, blockPlan, deadline, blocksMode, hold);
+    const moved = await moveBlocks($, cfg, blockPlan, deadline, blocksMode, hold, withheld);
     record.blocks = { mode: blocksMode, ...blockPlan.stats, verdicts: blockAsked, ...moved.stats, installed: false };
     if (moved.edits.size) { blockEdits = moved.edits; blockSaved = blockSavedTokens(moved.stats, cfg.rates); }
   };

@@ -1004,3 +1004,44 @@ describe('a private path in the text of Jev and of the host', () => {
     expect([...session.files.entries()].filter(([p]) => !seen.has(p)).map(([, t]) => t).join('\n')).not.toContain('/data/clients');
   }, 20000);
 });
+
+describe('a verdict of an earlier pass with the verdicts off', () => {
+  const allText = (out) => (out?.messages ?? []).map((m) => m.text ?? '').join('\n');
+  const digits = '48291305'; // a run of 8 with a digit, the shortest quotation the comparison recognizes
+  const body = `Report: ${'w'.repeat(2400)} PIN ${digits} ${'w'.repeat(2600)}`;
+  const calls = [
+    bash('cd /home/u/vault'),
+    { ...bash('cat today.md'), text: () => `today: PIN ${digits} ${'v'.repeat(600)}` },
+    { row: Object.freeze({ role: 'assistant', text: body, toolUses: [], handle: 'blk' }) },
+  ];
+  const withBlocks = { ...ENV, OMC_JEV_COMPACT_BLOCKS: 'active' };
+
+  it('a first compaction without the list asks about the block and writes its verdict file', async () => {
+    const s = await host({ score: 1 });
+    s.$.env.get = async (n) => ({ ...withBlocks, OMC_JEV_COMPACT_PRIVATE_PATHS: '' })[n];
+    const first = await s.compact(conversation(calls));
+    expect(first.record).toMatchObject({ result: 'jev' });
+    const verdicts = [...s.files.entries()].filter(([p]) => p.includes('/verdict-block-'));
+    expect(verdicts.length).toBeGreaterThan(0);
+    expect(verdicts.some(([, t]) => t.includes('"level":1'))).toBe(true);
+    expect(first.written).toContain('"level":1');
+  });
+
+  it('a second compaction with the verdicts off does not move a block that quotes a result this compaction withholds', async () => {
+    const s = await host({ score: 1 });
+    const list = ENV.OMC_JEV_COMPACT_PRIVATE_PATHS;
+    s.$.env.get = async (n) => ({ ...withBlocks, OMC_JEV_COMPACT_PRIVATE_PATHS: list })[n];
+    // The first compaction sees no withheld result: the block is asked about and its verdict file is written (under this list).
+    await s.compact(conversation([calls[2]]));
+    const verdicts = [...s.files.entries()].filter(([p]) => p.includes('/verdict-block-'));
+    expect(verdicts.length).toBeGreaterThan(0);
+    expect(verdicts.some(([, t]) => t.includes('"level":1'))).toBe(true);
+    // The second compaction adds the calls that read the vault file: the result is withheld, the stale verdict file names the block again, and the block quotes the result.
+    s.$.env.get = async (n) => ({ ...withBlocks, OMC_JEV_COMPACT_PRIVATE_PATHS: list, OMC_JEV_COMPACT_VERDICTS: 'off' })[n];
+    const second = await s.compact(conversation(calls));
+    expect(second.record).toMatchObject({ result: 'jev' });
+    expect(second.record.blocks).toMatchObject({ moved: 0, secret: 1 });
+    expect(second.written).not.toContain(digits); // no file holds the quoted result
+    expect(allText(second.out)).toContain(`PIN ${digits}`); // the block stays word for word in the conversation
+  });
+});
