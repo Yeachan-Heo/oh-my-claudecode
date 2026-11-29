@@ -1,0 +1,1711 @@
+// Behaviour tests of the memory guard (tools/memory-guard/memory-guard.py). Everything runs on fake process tables and
+// fake meminfo inside temporary directories; the only real processes signaled are children the tests started themselves
+// (sleep, short python); no real /proc of another session is touched.
+// MEMORY_GUARD_TOOLS_DIR=<dir> runs the tests against another copy of the script (mutation checks).
+import { afterAll, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const REPO = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const TOOLS = process.env.MEMORY_GUARD_TOOLS_DIR || join(REPO, 'tools', 'memory-guard');
+const GUARD = join(TOOLS, 'memory-guard.py');
+const GOLDEN = join(dirname(fileURLToPath(import.meta.url)), 'memory-guard-golden');
+
+const probe = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' });
+const HAS_PYTHON3 = probe.status === 0;
+if (!HAS_PYTHON3) console.warn('memory guard tests are skipped: python3 is not available');
+const PYBIN = HAS_PYTHON3 ? probe.stdout.trim() : 'python3';
+
+const TMP = mkdtempSync(join(tmpdir(), 'memory-guard-'));
+const ENV: NodeJS.ProcessEnv = { ...process.env };
+// the tests are run with the session variables of the host detached (OMC_*, TYPESAFE_*, ANTHROPIC_*, CLAUDE*); this is
+// a second line of defence so none of them changes a guard decision or leaks into a config document
+for (const key of Object.keys(ENV)) {
+  if (/^(OMC_|TYPESAFE_|ANTHROPIC_|CLAUDE)/.test(key)) delete ENV[key];
+}
+
+afterAll(() => rmSync(TMP, { recursive: true, force: true }));
+
+// ---------- python harness: the module plus a fake System the snippets share
+
+const LOADER = [
+  "import importlib.machinery, importlib.util, json, os, sys",
+  "loader = importlib.machinery.SourceFileLoader('memory_guard', sys.argv[1])",
+  "spec = importlib.util.spec_from_loader('memory_guard', loader)",
+  "mg = importlib.util.module_from_spec(spec)",
+  "loader.exec_module(mg)",
+  "ARGS = sys.argv[2:]",
+].join('\n');
+
+const PRELUDE = [
+  'SESSION = "/claude.slice/run-p100-i200.scope"',
+  'HC = "/user.slice/user-0.slice/user@0.service/app.slice/hc-hold.service"',
+  'TESTSCOPE = "/system.slice/run-p300-i400.scope"',
+  'OLD = 10000',
+  'YOUNG = 99500',
+  'KIB = 1024',
+  'GIB = 1024 * 1024',
+  'counter = [1000]',
+  '',
+  'def proc(name="python", mem_gib=1.0, adj=100, cgroup=SESSION, exe="/usr/bin/python3.13", pid=None, ppid=500, start=OLD, script=""):',
+  '    if pid is None:',
+  '        counter[0] += 1',
+  '        pid = counter[0]',
+  '    return mg.Proc(pid, ppid, name, exe, adj, int(mem_gib * GIB), cgroup, start, script)',
+  '',
+  'def cli(*options):',
+  '    a = mg.parse_args(list(options))',
+  '    c, w = mg.build_config(a)',
+  '    return c',
+  '',
+  'def meminfo(pct, swap_free=5.0, total_mib=30000):',
+  '    avail = int(total_mib * pct / 100) * KIB',
+  '    return avail, total_mib * KIB - avail, 4 * GIB, int(4 * GIB * swap_free / 100)',
+  '',
+  'class Fake(mg.System):',
+  '    def __init__(self, procs, mem, uptime=1000.0, t=100.0):',
+  '        mg.System.__init__(self)',
+  '        self.procs, self.mem, self.up, self.t = list(procs), mem, uptime, t',
+  '        self.ticks = 100',
+  '        self.killed, self.lines, self.errors, self.slept, self.collect_calls = [], [], [], [], 0',
+  '        self.result = None',
+  '        self.locked = False',
+  '        self.described = {}',
+  '    def now(self): return self.t',
+  '    def sleep(self, s): self.slept.append(s); self.t += s',
+  '    def read_memory(self): return self.mem',
+  '    def uptime(self): return self.up + (self.t - 100.0)',
+  '    def collect(self, cfg): self.collect_calls += 1; return list(self.procs)',
+  '    def kill(self, victims, wait_s):',
+  '        self.killed.append([p.pid for p in victims])',
+  '        return self.result or mg.KillResult(len(victims), True, 12.0, tuple(victims))',
+  '    def describe(self, pid): return self.described.get(pid, ("/home/ops/project-alpha", "test_x.py"))',
+  '    def write(self, text): self.lines.append(text)',
+  '    def write_error(self, text): self.errors.append(text)',
+  '    def lock_memory(self): self.locked = True',
+].join('\n');
+
+// a snippet run: load the module, run the python body, parse the single JSON document it prints
+function runJson<T>(code: string, args: string[] = []): T {
+  const r = spawnSync(PYBIN, ['-I', '-c', LOADER + '\n' + PRELUDE + '\n' + code, GUARD, ...args], {
+    encoding: 'utf8', env: ENV, timeout: 120000,
+  });
+  if (r.status !== 0) throw new Error(`snippet exited ${r.status}: ${r.stderr}`);
+  return JSON.parse(r.stdout) as T;
+}
+
+const readGolden = (name: string): string => readFileSync(join(GOLDEN, name), 'utf8');
+
+describe('python3', () => {
+  it.skipIf(!process.env.CI)('is available when the tests run in CI, so that none of them is skipped', () => {
+    expect(spawnSync('python3', ['--version'], { encoding: 'utf8' }).status).toBe(0);
+  });
+});
+
+describe('membership', () => {
+  it('a python work process in /claude.slice with adj 0 is a member (the ssh session case)', () => {
+    expect(runJson<boolean>(`print(json.dumps(bool(mg.is_member(proc(adj=0), cli()))))`)).toBe(true);
+  });
+
+  it('the session main and a version-number executable are not members', () => {
+    expect(runJson<boolean>(`print(json.dumps(bool(mg.is_member(proc("claude", 1.0, adj=0), cli()))))`)).toBe(false);
+    expect(runJson<boolean>(`print(json.dumps(bool(mg.is_member(proc("x", 1.0, adj=0, exe="/home/ops/.local/share/claude/versions/2.1.332"), cli()))))`)).toBe(false);
+  });
+
+  it('user.slice and a run scope need oom_score_adj at least session_adj_min and a session main ancestor', () => {
+    expect(runJson<string>(`
+cfg = cli()
+main = proc("claude", 0.5, pid=900, ppid=1, cgroup=HC)
+table = {900: main}
+out = {}
+for cg in (HC, TESTSCOPE):
+    out[cg] = [bool(mg.is_member(proc(adj=a, cgroup=cg, pid=901, ppid=900), cfg, procs=table)) for a in (100, 300, 0, 99)]
+print(json.dumps(out))`)).toEqual({
+      '/user.slice/user-0.slice/user@0.service/app.slice/hc-hold.service': [true, true, false, false],
+      '/system.slice/run-p300-i400.scope': [true, true, false, false],
+    });
+  });
+
+  it('adj 100 in user.slice or a run scope without a session main ancestor is never a member', () => {
+    expect(runJson<string>(`
+cfg = cli()
+out = [bool(mg.is_member(proc(adj=100, cgroup=cg, pid=902), cfg, procs={})) for cg in (HC, TESTSCOPE)]
+print(json.dumps(out))`)).toEqual([false, false]);
+  });
+
+  it('only a session main ancestor counts; tmux, ssh and systemd ancestors do not, and a read gap decides no', () => {
+    expect(runJson<string>(`
+cfg = cli()
+tmux = proc("tmux: server", 0.1, pid=803, ppid=1, cgroup=HC)
+sshd = proc("sshd", 0.1, pid=804, ppid=803, cgroup=HC)
+systemd = proc("systemd", 0.1, pid=805, ppid=804, cgroup=HC)
+under = proc("python", 1.0, pid=806, ppid=805, adj=100, cgroup=HC)
+main_ver = proc("2.7.1", 0.5, pid=807, ppid=805, cgroup=HC)
+under_main = proc("python", 1.0, pid=808, ppid=807, adj=100, cgroup=HC)
+table = {803: tmux, 804: sshd, 805: systemd, 806: under, 807: main_ver, 808: under_main}
+out = [
+    bool(mg.is_member(under, cfg, procs=table)),
+    bool(mg.is_member(under_main, cfg, procs=table)),
+]
+print(json.dumps(out))`)).toEqual([false, true]);
+  });
+
+  it('services, containers, a session scope of ssh and adj-0 user scopes are never members', () => {
+    expect(runJson<string>(`
+cfg = cli()
+cases = [
+    (500, "/system.slice/worker-a.service"), (300, "/system.slice/web-b.service"), (100, "/system.slice/bot-c.service"),
+    (0, "/system.slice/docker-c371961029c2.scope"), (100, "/system.slice/docker-c371961029c2.scope"),
+    (0, "/user.slice/user-0.slice/session-1.scope"), (100, "/system.slice/run-lock.mount"), (100, "/"), (100, ""),
+]
+print(json.dumps([bool(mg.is_member(proc("python", 17.0, adj=a, cgroup=cg), cfg)) for a, cg in cases]))`)).toEqual(Array(9).fill(false));
+  });
+
+  it('protected names inside a session cgroup are never members', () => {
+    expect(runJson<string>(`
+cfg = cli()
+names = ["claude", "codex", "opencode", "gemini", "2.1.332", "rclone", "dockerd", "docker", "containerd-shim", "tmux: server", "ssh", "sshd-session", "ssh-agent", "systemd", "dbus-daemon", "earlyoom", "memory-guard", "(sd-pam)"]
+out = [bool(mg.is_member(proc(n, 20.0, cgroup=HC), cfg)) or bool(mg.is_member(proc(n, 20.0, adj=0, cgroup=SESSION), cfg)) for n in names]
+print(json.dumps(out))`)).toEqual(Array(18).fill(false));
+  });
+
+  it('the claude executable is protected under another name and with a deleted file', () => {
+    expect(runJson<string>(`
+cfg = cli()
+exes = ["/home/ops/.local/share/claude/versions/2.1.332", "/home/ops/.local/bin/claude", "/home/ops/.local/bin/claude (deleted)"]
+print(json.dumps([bool(mg.is_member(proc("other-name", 20.0, exe=e, cgroup=HC), cfg)) for e in exes]))`)).toEqual(Array(3).fill(false));
+  });
+
+  it('session_main_ancestor_required false brings the wider adj-only membership back', () => {
+    expect(runJson<string>(`
+import tempfile
+with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    f.write('{"session_main_ancestor_required": false}')
+    name = f.name
+cfg = cli('--config', name)
+table = {}
+out = [
+    bool(mg.is_member(proc("python", 17.0, adj=100, cgroup=HC, pid=910), cfg, procs=table)),
+    bool(mg.is_member(proc("python", 17.0, adj=100, cgroup=TESTSCOPE, pid=911), cfg, procs=table)),
+    bool(mg.is_member(proc("python", 17.0, adj=0, cgroup=HC, pid=912), cfg, procs=table)),
+    bool(mg.is_member(proc("claude", 0.5, adj=0, cgroup=HC, pid=913), cfg, procs=table)),
+]
+import os as _os
+_os.unlink(name)
+print(json.dumps(out))`)).toEqual([true, true, false, false]);
+  });
+
+  it('pid 1, pid 2, a kernel thread child and the own pid are never members', () => {
+    expect(runJson<string>(`
+cfg = cli()
+own = proc("python3", 5.0, pid=4242)
+out = [bool(mg.is_member(proc("python", pid=1), cfg)), bool(mg.is_member(proc("python", pid=2), cfg)),
+       bool(mg.is_member(proc("kworker", ppid=2), cfg)), bool(mg.is_member(own, cfg, own_pid=4242)),
+       bool(mg.is_member(own, cfg))]
+print(json.dumps(out))`)).toEqual([false, false, false, false, true]);
+  });
+});
+
+describe('trees', () => {
+  it('a single process is a tree of one, keyed by pid and start time', () => {
+    expect(runJson<string>(`
+p = proc("python", 17.0)
+(d,) = mg.build_trees([p], cli())
+print(json.dumps([d.root is p, list(d.members) == [p], d.mem_kib == p.mem_kib, list(d.key) == [p.pid, p.start]]))`)).toEqual([true, true, true, true]);
+  });
+
+  it('the tree memory is the sum of three processes under one protected parent', () => {
+    expect(runJson<string>(`
+cfg = cli()
+parent = proc("rclone", 0.1, pid=10, ppid=1, cgroup=HC)
+root = proc("python", 0.1, pid=11, ppid=10)
+children = [proc("python", 0.9, pid=12 + i, ppid=11) for i in range(3)]
+(d,) = mg.build_trees([parent, root, *children], cfg)
+print(json.dumps([d.root.pid == 11, sorted(p.pid for p in d.members) == [11, 12, 13, 14], d.mem_kib == root.mem_kib + sum(x.mem_kib for x in children), d.mem_kib >= 2 * GIB]))`)).toEqual([true, true, true, true]);
+  });
+
+  it('children of a protected parent form separate trees', () => {
+    expect(runJson<string>(`
+cfg = cli()
+claude_main = proc("claude", 0.5, pid=10, ppid=1, cgroup=HC)
+a = proc("python", 1.5, pid=11, ppid=10)
+b = proc("python", 1.5, pid=12, ppid=10)
+trees = mg.build_trees([claude_main, a, b], cfg)
+print(json.dumps([sorted(t.root.pid for t in trees) == [11, 12], all(t.mem_kib == int(1.5 * GIB) for t in trees)]))`)).toEqual([true, true]);
+  });
+
+  it('a descendant of a protected process inside a tree is its own root', () => {
+    expect(runJson<string>(`
+cfg = cli()
+root = proc("python", 1.0, pid=11, ppid=1)
+protected = proc("tmux: server", 0.1, pid=12, ppid=11)
+below = proc("python", 3.0, pid=13, ppid=12)
+trees = {t.root.pid: t for t in mg.build_trees([root, protected, below], cfg)}
+print(json.dumps([sorted(trees) == [11, 13], [p.pid for p in trees[11].members] == [11]]))`)).toEqual([true, true]);
+  });
+
+  it('each process appears at most once and protected or off-session processes are absent', () => {
+    expect(runJson<string>(`
+cfg = cli()
+procs = [proc("claude", pid=10, ppid=1), proc("python", pid=11, ppid=10), proc("node", pid=12, ppid=11), proc("bash", pid=13, ppid=12),
+         proc("python", pid=14, ppid=13), proc("python", pid=15, ppid=1, adj=0, cgroup="/system.slice/x.service"), proc("rclone", pid=16, ppid=11)]
+pids = [p.pid for t in mg.build_trees(procs, cfg) for p in t.members]
+print(json.dumps(sorted(pids)))`)).toEqual([11, 12, 13, 14]);
+  });
+
+  it('an orphan is a root', () => {
+    expect(runJson<string>(`
+(d,) = mg.build_trees([proc("python", 3.0, pid=11, ppid=1)], cli())
+print(json.dumps(d.root.pid))`)).toBe(11);
+  });
+
+  it('the kill list is from the largest and spares a small shell', () => {
+    expect(runJson<string>(`
+cfg = cli()
+shell = proc("bash", 0.02, pid=11, ppid=1)
+big = proc("python", 2.0, pid=12, ppid=11)
+small = proc("python", 0.5, pid=13, ppid=11)
+(d,) = mg.build_trees([shell, big, small], cfg)
+print(json.dumps([p.pid for p in mg.kill_list(d, cfg)]))`)).toEqual([12, 13]);
+  });
+
+  it('a big shell is signaled and a protected process never appears in the list', () => {
+    expect(runJson<string>(`
+cfg = cli()
+shell = proc("bash", 0.3, pid=11, ppid=1)
+(d,) = mg.build_trees([shell, proc("rclone", 5.0, pid=12, ppid=11)], cfg)
+print(json.dumps([p.pid for p in mg.kill_list(d, cfg)]))`)).toEqual([11]);
+  });
+});
+
+describe('decisions', () => {
+  // a tree of one process of mem_gib GiB, a young or old root, with samples in the history
+  const treeOf = (start: string): string => `
+d = mg.build_trees([proc("python", 2.5, start=${start})], cli())[0]
+h = mg.History()`;
+
+  it('a growth of 1 GiB in the window kills at the growth threshold', () => {
+    expect(runJson<string>(`${treeOf('OLD')}
+h.data[d.key] = [(90.0, 1 * GIB), (95.0, 2 * GIB), (100.0, d.mem_kib)]
+r = mg.pick_decision([d], 15.0, 5.0, h, 100.0, 1000.0, 100, cli())
+print(json.dumps([r.tree is d, r.reason, r.growth_kib == d.mem_kib - 1 * GIB]))`)).toEqual([true, 'growth', true]);
+  });
+
+  it('a growth below 1 GiB does not kill', () => {
+    expect(runJson<string>(`${treeOf('OLD')}
+h.data[d.key] = [(90.0, int(1.6 * GIB)), (100.0, d.mem_kib)]
+print(json.dumps(mg.pick_decision([d], 15.0, 5.0, h, 100.0, 1000.0, 100, cli()) is None))`)).toBe(true);
+  });
+
+  it('the largest candidate without growth survives at the growth threshold', () => {
+    expect(runJson<string>(`${treeOf('OLD')}
+h.data[d.key] = [(90.0, d.mem_kib), (95.0, d.mem_kib), (100.0, d.mem_kib)]
+print(json.dumps(mg.pick_decision([d], 15.0, 5.0, h, 100.0, 1000.0, 100, cli()) is None))`)).toBe(true);
+  });
+
+  it('a measure equal to the threshold is not below it', () => {
+    expect(runJson<string>(`${treeOf('YOUNG')}
+cfg = cli()
+print(json.dumps([mg.pick_decision([d], 20.0, 5.0, h, 100.0, 1000.0, 100, cfg) is None,
+                  (mg.pick_decision([d], 19.99, 5.0, h, 100.0, 1000.0, 100, cfg) or mg.Decision(None, "", 0)).reason]))`)).toEqual([true, 'growth']);
+  });
+
+  it('a young root counts its whole memory as growth', () => {
+    expect(runJson<string>(`${treeOf('YOUNG')}
+r = mg.pick_decision([d], 15.0, 5.0, h, 100.0, 1000.0, 100, cli())
+print(json.dumps([r.reason, r.growth_kib == d.mem_kib]))`)).toEqual(['growth', true]);
+  });
+
+  it('the root age boundary is the growth window itself', () => {
+    expect(runJson<string>(`
+young = mg.build_trees([proc("python", 2.5, start=99000 + 1)], cli())[0]
+old = mg.build_trees([proc("python", 2.5, start=99000)], cli())[0]
+cfg = cli()
+print(json.dumps([mg.pick_decision([young], 15.0, 5.0, mg.History(), 100.0, 1000.0, 100, cfg).reason,
+                  mg.pick_decision([old], 15.0, 5.0, mg.History(), 100.0, 1000.0, 100, cfg) is None]))`)).toEqual(['growth', true]);
+  });
+
+  it('a short history and an old root: only the hard threshold protects the candidate', () => {
+    expect(runJson<string>(`${treeOf('OLD')}
+h.data[d.key] = [(99.0, 1 * GIB), (100.0, d.mem_kib)]
+cfg = cli()
+print(json.dumps([mg.pick_decision([d], 15.0, 5.0, h, 100.0, 1000.0, 100, cfg) is None,
+                  (mg.pick_decision([d], 11.0, 5.0, h, 100.0, 1000.0, 100, cfg) or mg.Decision(None, "", 0)).reason]))`)).toEqual([true, 'hard']);
+  });
+
+  it('exactly 2 s of history judges growth, 1 s does not', () => {
+    expect(runJson<string>(`${treeOf('OLD')}
+h.data[d.key] = [(98.0, 1 * GIB), (100.0, d.mem_kib)]
+print(json.dumps((mg.pick_decision([d], 15.0, 5.0, h, 100.0, 1000.0, 100, cli()) or mg.Decision(None, "", 0)).reason))`)).toBe('growth');
+  });
+
+  it('the hard threshold kills the largest candidate without growth', () => {
+    expect(runJson<string>(`
+small = mg.build_trees([proc("python", 2.2, pid=21)], cli())[0]
+big = mg.build_trees([proc("python", 6.0, pid=22)], cli())[0]
+cfg = cli()
+r = mg.pick_decision([small, big], 11.0, 5.0, mg.History(), 100.0, 1000.0, 100, cfg)
+print(json.dumps([r.tree is big, r.reason]))`)).toEqual([true, 'hard']);
+  });
+
+  it('the hard threshold acts only with free swap below swap_free_max_percent', () => {
+    expect(runJson<string>(`${treeOf('OLD')}
+cfg = cli()
+print(json.dumps([mg.pick_decision([d], 11.0, 60.0, h, 100.0, 1000.0, 100, cfg) is None,
+                  mg.pick_decision([d], 11.0, 50.0, h, 100.0, 1000.0, 100, cfg) is None,
+                  (mg.pick_decision([d], 11.0, 49.9, h, 100.0, 1000.0, 100, cfg) or mg.Decision(None, "", 0)).reason,
+                  mg.pick_decision([d], 12.0, 0.0, h, 100.0, 1000.0, 100, cfg) is None]))`)).toEqual([true, true, 'hard', true]);
+  });
+
+  it('between the hard and the growth threshold a candidate without growth dies not', () => {
+    expect(runJson<string>(`${treeOf('OLD')}
+h.data[d.key] = [(90.0, d.mem_kib), (100.0, d.mem_kib)]
+print(json.dumps(mg.pick_decision([d], 15.0, 5.0, h, 100.0, 1000.0, 100, cli()) is None))`)).toBe(true);
+  });
+
+  it('of several growers the largest growth dies', () => {
+    expect(runJson<string>(`
+a = mg.build_trees([proc("python", 5.0, pid=31)], cli())[0]
+b = mg.build_trees([proc("python", 3.0, pid=32)], cli())[0]
+h = mg.History()
+h.data[a.key] = [(90.0, 4 * GIB), (100.0, a.mem_kib)]
+h.data[b.key] = [(90.0, 1 * GIB), (100.0, b.mem_kib)]
+cfg = cli()
+r = mg.pick_decision([a, b], 15.0, 5.0, h, 100.0, 1000.0, 100, cfg)
+print(json.dumps(r.tree is b))`)).toBe(true);
+  });
+
+  it('a tree below min_candidate_mib is never a candidate', () => {
+    expect(runJson<string>(`
+small = mg.build_trees([proc("python", 1.99, start=YOUNG)], cli())[0]
+ok = mg.build_trees([proc("python", 2.0, start=YOUNG)], cli())[0]
+cfg = cli()
+print(json.dumps([mg.pick_decision([small], 5.0, 5.0, mg.History(), 100.0, 1000.0, 100, cfg) is None,
+                  mg.pick_decision([ok], 5.0, 5.0, mg.History(), 100.0, 1000.0, 100, cfg) is not None]))`)).toEqual([true, true]);
+  });
+
+  it('options change the thresholds', () => {
+    expect(runJson<string>(`${treeOf('YOUNG')}
+cfg = cli('--growth-threshold-percent', '10', '--min-candidate-mib', '9000')
+print(json.dumps([mg.pick_decision([d], 15.0, 5.0, h, 100.0, 1000.0, 100, cfg) is None,
+                  mg.pick_decision([d], 9.0, 5.0, h, 100.0, 1000.0, 100, cfg) is None]))`)).toEqual([true, true]);
+  });
+
+  it('exactly 1 GiB of growth is enough, one KiB less is not', () => {
+    expect(runJson<string>(`${treeOf('OLD')}
+h.data[d.key] = [(90.0, d.mem_kib - GIB), (100.0, d.mem_kib)]
+cfg = cli()
+print(json.dumps([(mg.pick_decision([d], 15.0, 5.0, h, 100.0, 1000.0, 100, cfg) or mg.Decision(None, "", 0)).reason]))`)).toEqual(['growth']);
+  });
+
+  it('growth is counted from the smallest sample of the window, not from the oldest one', () => {
+    expect(runJson<string>(`${treeOf('OLD')}
+h.data[d.key] = [(90.0, 3 * GIB), (95.0, 1 * GIB), (100.0, d.mem_kib)]
+r = mg.pick_decision([d], 15.0, 5.0, h, 100.0, 1000.0, 100, cli())
+print(json.dumps(r.growth_kib == d.mem_kib - 1 * GIB))`)).toBe(true);
+  });
+
+  it('the history records, judges growth and cleans up', () => {
+    expect(runJson<string>(`
+d = mg.build_trees([proc("python", 2.0)], cli())[0]
+h = mg.History()
+h.record([d], 0.0, 10.0, 128 * KIB)
+print(json.dumps([h.growth_kib(d.key, 0.0, d.mem_kib, 2.0) is None,
+                  (h.record([d._replace(mem_kib=d.mem_kib + GIB)], 3.0, 10.0, 128 * KIB) or h.growth_kib(d.key, 3.0, d.mem_kib + GIB, 2.0)) == GIB]))`)).toEqual([true, true]);
+  });
+
+  it('the history ignores small trees and drops keys of trees that are gone', () => {
+    expect(runJson<string>(`
+d = mg.build_trees([proc("python", 0.05)], cli())[0]
+h = mg.History()
+h.record([d], 0.0, 10.0, 128 * KIB)
+h.record([], 13.0, 10.0, 128 * KIB)
+print(json.dumps([h.data == {}, h.growth_kib(d.key, 5.0, d.mem_kib, 2.0) is None]))`)).toEqual([true, true]);
+  });
+});
+describe('step: zones', () => {
+  it('above the sampling zone the guard does not scan', () => {
+    expect(runJson<string>(`
+env = Fake([proc("python", 17.0, start=YOUNG)], meminfo(50.0))
+st = mg.State()
+r = mg.step(cli(), env, st, 999999)
+print(json.dumps([r, env.collect_calls, env.killed, env.lines]))`)).toEqual(['outside_zone', 0, [], []]);
+  });
+
+  it('leaving the zone clears the history', () => {
+    expect(runJson<string>(`
+env = Fake([proc("python", 1.0)], meminfo(30.0))
+st = mg.State()
+mg.step(cli(), env, st, 999999)
+had = bool(st.history.data)
+env.mem = meminfo(50.0)
+mg.step(cli(), env, st, 999999)
+print(json.dumps([had, st.history.data == {}]))`)).toEqual([true, true]);
+  });
+});
+describe('step: sampling', () => {
+  it('in the zone above the thresholds only samples are taken', () => {
+    expect(runJson<string>(`
+env = Fake([proc("python", 17.0, start=YOUNG)], meminfo(30.0))
+st = mg.State()
+r = mg.step(cli(), env, st, 999999)
+print(json.dumps([r, env.collect_calls, env.killed, bool(st.history.data)]))`)).toEqual(['zone', 1, [], true]);
+  });
+
+  it('a measure equal to the zone is outside the zone', () => {
+    expect(runJson<string>(`
+env = Fake([], meminfo(35.0))
+st = mg.State()
+r1 = mg.step(cli(), env, st, 999999)
+c1 = env.collect_calls
+env.mem = meminfo(34.9)
+r2 = mg.step(cli(), env, st, 999999)
+print(json.dumps([r1, c1, r2, env.collect_calls]))`)).toEqual(['outside_zone', 0, 'zone', 1]);
+  });
+});
+describe('step: killing', () => {
+  it('the kill line confirms without a command line', () => {
+    expect(runJson<string>(`
+env = Fake([proc("python", 17.0, start=YOUNG, pid=71, ppid=1)], meminfo(10.0))
+env.described = {71: ("/home/ops/project-alpha", "test_x.py")}
+st = mg.State()
+r = mg.step(cli(), env, st, 999999)
+line = env.lines[0]
+frags = ["KILLED-CONFIRMED", "pid=71", "ppid=1", 'name="python"', 'cwd="/home/ops/project-alpha"', 'cgroup="/claude.slice', "mem_mib=17408", "growth_mib=17408", "threshold=hard", "processes=1", "avail_mib=3000", 'script="test_x.py"', "after_ms=12"]
+print(json.dumps([r, env.killed, [f in line for f in frags], "--token" in line and "command" in line]))`)).toEqual(['killed', [[71]], Array(13).fill(true), false]);
+  });
+
+  it('a growth across steps kills once it passes 2 GiB', () => {
+    expect(runJson<string>(`
+state = {"m": 0.8}
+class G(Fake):
+    def collect(self, cfg): return [proc("python", state["m"], start=OLD, pid=81, ppid=1)]
+env = Fake([], meminfo(15.0))
+env.__class__ = G
+st = mg.State()
+out = []
+for m in (0.8, 1.2, 1.6, 2.0, 2.4, 2.8):
+    state["m"] = m
+    out.append(mg.step(cli(), env, st, 999999))
+    env.t += 0.5
+print(json.dumps([out[:4], out[4], env.killed, env.lines[-1].find("threshold=growth") >= 0]))`)).toEqual([['no_candidate', 'no_candidate', 'no_candidate', 'no_candidate'], 'killed', [[81]], true]);
+  });
+
+  it('the largest candidate without growth survives at 20 but dies at 11', () => {
+    expect(runJson<string>(`
+class G(Fake):
+    def collect(self, cfg): return [proc("python", 8.0, start=OLD, pid=81, ppid=1)]
+env = Fake([], meminfo(15.0))
+env.__class__ = G
+st = mg.State()
+for _ in range(8):
+    mg.step(cli(), env, st, 999999)
+    env.t += 0.5
+survived = env.killed == []
+env.mem = meminfo(11.0)
+r = mg.step(cli(), env, st, 999999)
+print(json.dumps([survived, r, env.killed]))`)).toEqual([true, 'killed', [[81]]]);
+  });
+
+  it('a desktop user service without a session main ancestor is never a candidate, also below the hard threshold', () => {
+    expect(runJson<string>(`
+env = Fake([proc("xdg-document-portal", 17.0, adj=100, cgroup="/user.slice/user-1000.slice/user@1000.service/app.slice/xdg-desktop-portal.service", start=YOUNG, pid=191, ppid=999)], meminfo(10.0))
+st = mg.State()
+r = mg.step(cli(), env, st, 999999)
+print(json.dumps([r, env.killed, st.history.data == {}]))`)).toEqual(['no_candidate', [], true]);
+  });
+
+  it('a work process under a session main in /user.slice is still a member and dies at the hard threshold', () => {
+    expect(runJson<string>(`
+main = proc("claude", 0.5, pid=920, ppid=1, cgroup=HC, adj=0)
+work = proc("python", 17.0, pid=921, ppid=920, adj=100, cgroup=HC, start=YOUNG)
+env = Fake([main, work], meminfo(10.0))
+st = mg.State()
+r = mg.step(cli(), env, st, 999999)
+print(json.dumps([r, env.killed]))`)).toEqual(['killed', [[921]]]);
+  });
+});
+describe('step: limits and rates', () => {
+  it('at least 5 s between kills', () => {
+    expect(runJson<string>(`
+class G(Fake):
+    def collect(self, cfg): return [proc("python", 3.0, start=YOUNG, pid=91, ppid=1), proc("python", 2.5, start=YOUNG, pid=92, ppid=1)]
+env = Fake([], meminfo(10.0))
+env.__class__ = G
+st = mg.State()
+r1 = mg.step(cli(), env, st, 999999)
+env.t += 4.9
+r2 = mg.step(cli(), env, st, 999999)
+env.t += 0.2
+r3 = mg.step(cli(), env, st, 999999)
+print(json.dumps([r1, r2, r3, len(env.killed)]))`)).toEqual(['killed', 'interval', 'killed', 2]);
+  });
+
+  it('three kills per 60 s end in a KILL-LIMIT line and a hold', () => {
+    expect(runJson<string>(`
+class G(Fake):
+    def collect(self, cfg): return [proc("python", 3.0, start=YOUNG, pid=100 + i, ppid=1) for i in range(6)]
+env = Fake([], meminfo(10.0))
+env.__class__ = G
+st = mg.State()
+out = []
+for _ in range(5):
+    out.append(mg.step(cli(), env, st, 999999))
+    env.t += 6.0
+n = sum("KILL-LIMIT" in l for l in env.lines)
+after_loop = len(env.killed)
+env.t += 70.0
+r = mg.step(cli(), env, st, 999999)
+print(json.dumps([out, after_loop, n, r, len(env.killed)]))`)).toEqual([['killed', 'killed', 'killed', 'limit', 'hold'], 3, 1, 'killed', 4]);
+  });
+
+  it('an unconfirmed victim is not signaled again for 20 s and does not block others', () => {
+    expect(runJson<string>(`
+class G(Fake):
+    def collect(self, cfg): return [proc("python", 3.0, start=YOUNG, pid=111, ppid=1), proc("python", 2.5, start=YOUNG, pid=112, ppid=1)]
+    def kill(self, victims, wait_s):
+        self.killed.append([p.pid for p in victims])
+        return mg.KillResult(len(victims), False, 5000.0, tuple(victims))
+env = Fake([], meminfo(10.0))
+env.__class__ = G
+st = mg.State()
+mg.step(cli(), env, st, 999999)
+first_line = env.lines[0]
+env.t += 6.0
+mg.step(cli(), env, st, 999999)
+second = [z[0] for z in env.killed]
+env.t += 6.0
+env.mem = meminfo(10.0)
+mg.step(cli('--max-kills', '9'), env, st, 999999)
+after = len(env.killed)
+env.t += 31.0
+mg.step(cli('--max-kills', '9'), env, st, 999999)
+print(json.dumps([first_line.find("KILLED-NOT-CONFIRMED") >= 0, second, after, len(env.killed)]))`)).toEqual([true, [111, 112], 2, 3]);
+  });
+});
+describe('step: no kill and dry run', () => {
+  it('a vanished victim prints NO-KILL-PROCESS-GONE and counts toward no budget', () => {
+    expect(runJson<string>(`
+class G(Fake):
+    def collect(self, cfg): return [proc("python", 3.0, start=YOUNG, pid=121, ppid=1)]
+env = Fake([], meminfo(10.0))
+env.__class__ = G
+env.result = mg.KillResult(0, False, 1.0)
+st = mg.State()
+r = mg.step(cli(), env, st, 999999)
+print(json.dumps([r, env.lines[0].find("NO-KILL-PROCESS-GONE") >= 0, st.kills == [], st.last_kill == float("-inf")]))`)).toEqual(['no_kill', true, true, true]);
+  });
+
+  it('dry run prints one would-kill line per tree per 30 s and never signals', () => {
+    expect(runJson<string>(`
+class G(Fake):
+    def collect(self, cfg): return [proc("python", 3.0, start=YOUNG, pid=131, ppid=1)]
+env = Fake([], meminfo(10.0))
+env.__class__ = G
+st = mg.State()
+out = []
+for _ in range(5):
+    out.append(mg.step(cli('--dry-run'), env, st, 999999))
+    env.t += 1.0
+n = len(env.lines)
+env.t += 30.0
+mg.step(cli('--dry-run'), env, st, 999999)
+print(json.dumps([sorted(set(out)), env.killed, n, len(env.lines), env.lines[0].find("DRY-RUN-WOULD-KILL") >= 0]))`)).toEqual([['dry_run'], [], 1, 2, true]);
+  });
+
+  it('no candidate is one line per 30 s', () => {
+    expect(runJson<string>(`
+class G(Fake):
+    def collect(self, cfg): return [proc("python", 0.5, start=YOUNG, pid=141, ppid=1)]
+env = Fake([], meminfo(10.0))
+env.__class__ = G
+st = mg.State()
+states = []
+for _ in range(4):
+    states.append(mg.step(cli(), env, st, 999999))
+    env.t += 1.0
+print(json.dumps([states, len(env.lines), env.killed]))`)).toEqual([['no_candidate', 'no_candidate', 'no_candidate', 'no_candidate'], 1, []]);
+  });
+
+  it('the own pid is never a candidate', () => {
+    expect(runJson<string>(`
+env = Fake([proc("python3", 9.0, start=YOUNG, pid=999999, ppid=1)], meminfo(10.0))
+st = mg.State()
+print(json.dumps(mg.step(cli(), env, st, 999999)))`)).toBe('no_candidate');
+  });
+
+  it('the victims exclude a protected process and a small shell', () => {
+    expect(runJson<string>(`
+env = Fake([proc("rclone", 0.1, pid=150, ppid=1, cgroup=HC), proc("bash", 0.02, pid=151, ppid=150), proc("python", 3.0, start=YOUNG, pid=152, ppid=151)], meminfo(10.0))
+st = mg.State()
+mg.step(cli(), env, st, 999999)
+print(json.dumps(env.killed))`)).toEqual([[152]]);
+  });
+});
+describe('memory reading', () => {
+  it('the earlyoom measure matches the incident numbers', () => {
+    expect(runJson<string>(`
+print(json.dumps([round(mg.available_percent(2341 * 1024, (30320 - 2341) * 1024), 2),
+                  round(mg.available_percent(1491 * 1024, (30414 - 1491) * 1024), 2),
+                  mg.available_percent(0, 0)]))`)).toEqual([7.72, 4.9, 100.0]);
+  });
+
+  it('swap free and a host without swap', () => {
+    expect(runJson<string>(`
+print(json.dumps([mg.swap_free_percent(4 * GIB, 1 * GIB), mg.swap_free_percent(0, 0)]))`)).toEqual([25.0, 0.0]);
+  });
+
+  it('meminfo parsing from a file', () => {
+    expect(runJson<string>(`
+import tempfile
+f = tempfile.NamedTemporaryFile("w", suffix=".meminfo", delete=False)
+f.write("MemTotal: 32869548 kB\\nMemAvailable: 16100700 kB\\nAnonPages: 12109048 kB\\nSwapTotal: 4194300 kB\\nSwapFree: 265076 kB\\nShmem: 69720 kB\\n")
+f.close()
+vals = mg.read_memory(f.name)
+import os as _os
+_os.unlink(f.name)
+print(json.dumps(list(vals)))`)).toEqual([16100700, 12109048, 4194300, 265076]);
+  });
+
+  it('process memory is RssAnon plus VmSwap, without file pages', () => {
+    expect(runJson<string>(`
+t = "Name:\\tx\\nVmRSS:\\t900000 kB\\nRssAnon:\\t100000 kB\\nRssFile:\\t800000 kB\\nVmSwap:\\t3000000 kB\\n"
+print(json.dumps([mg.memory_from_status(t), mg.memory_from_status("RssAnon:\\t5 kB\\n"), mg.memory_from_status("Name:\\tx\\nState:\\tZ (zombie)\\n") is None]))`)).toEqual([3100000, 5, true]);
+  });
+
+  it('collect sees the own process of the test with anon memory, ppid, start time and a cgroup', () => {
+    expect(runJson<string>(`
+b = bytearray(80 * 1024 * 1024)
+for i in range(0, len(b), 4096):
+    b[i] = 1
+cfg = cli()
+me = {p.pid: p for p in mg.collect_procs({}, mg.System().now(), cfg)}[os.getpid()]
+print(json.dumps([me.mem_kib >= 80 * KIB, me.mem_kib < 400 * KIB, me.ppid == os.getppid(), me.start == mg.start_time(os.getpid()), me.cgroup.startswith("/")]))`)).toEqual(Array(5).fill(true));
+  });
+
+  it('a process swapped out with a small RSS is not filtered out of the scan', () => {
+    expect(runJson<string>(`
+from unittest import mock
+bodies = {"oom_score_adj": "100\\n", "cgroup": "0::/claude.slice/x.scope\\n", "status": "RssAnon:\\t1000 kB\\nVmSwap:\\t3000000 kB\\n", "cmdline": ""}
+def fake_read(path): return bodies[path.rsplit("/", 1)[1]]
+with mock.patch.object(os, "listdir", return_value=["4242"]), \\
+     mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 3 << 30, 100)), \\
+     mock.patch.object(mg, "_read", side_effect=fake_read), \\
+     mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
+    (p,) = mg.collect_procs({}, 0.0, cli())
+small = None
+with mock.patch.object(os, "listdir", return_value=["4242"]), \\
+     mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 100 << 20, 100)), \\
+     mock.patch.object(mg, "_read", side_effect=fake_read), \\
+     mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
+    (small,) = mg.collect_procs({}, 0.0, cli())
+page = os.sysconf("SC_PAGE_SIZE") // 1024
+print(json.dumps([p.mem_kib == 3001000, small.mem_kib == 100 * page]))`)).toEqual([true, true]);
+  });
+});
+describe('killing real children of the test', () => {
+  it('kills through pidfd and never through os.kill', () => {
+    expect(runJson<string>(`
+import signal as _signal
+from unittest import mock
+import subprocess, time as _time
+d = subprocess.Popen(["sleep", "60"])
+try:
+    p = proc("sleep", pid=d.pid)._replace(start=mg.start_time(d.pid))
+    sent = []
+    real = _signal.pidfd_send_signal
+    def record(fd, sig, *args):
+        sent.append(sig)
+        return real(fd, sig, *args)
+    with mock.patch.object(_signal, "pidfd_send_signal", record), mock.patch.object(os, "kill", side_effect=AssertionError("os.kill")):
+        w = mg.kill_procs([p], 5.0)
+    code = d.wait(timeout=5)
+finally:
+    if d.poll() is None:
+        d.kill(); d.wait()
+print(json.dumps([sent == [_signal.SIGKILL], w.sent == 1 and w.confirmed, code == -9]))`)).toEqual([true, true, true]);
+  });
+
+  it('no signal when the pid has another start time (a reused pid)', () => {
+    expect(runJson<string>(`
+import subprocess, time
+d = subprocess.Popen(["sleep", "60"])
+try:
+    p = proc("sleep", pid=d.pid)._replace(start=mg.start_time(d.pid) + 1)
+    w = mg.kill_procs([p], 1.0)
+    time.sleep(0.1)
+    alive = d.poll() is None
+finally:
+    if d.poll() is None:
+        d.kill(); d.wait()
+print(json.dumps([w.sent == 0, w.confirmed is False, alive]))`)).toEqual([true, true, true]);
+  });
+
+  it('a pid that no longer exists sends nothing', () => {
+    expect(runJson<string>(`
+import subprocess
+d = subprocess.Popen(["sleep", "60"])
+try:
+    pid, start = d.pid, mg.start_time(d.pid)
+    d.kill(); d.wait()
+    w = mg.kill_procs([proc("sleep", pid=pid)._replace(start=start)], 1.0)
+finally:
+    if d.poll() is None:
+        d.kill(); d.wait()
+print(json.dumps(w.sent == 0))`)).toBe(true);
+  });
+
+  it('a tree of three children dies in full, one signal each', () => {
+    expect(runJson<string>(`
+import subprocess
+kids = [subprocess.Popen(["sleep", "60"]) for _ in range(3)]
+try:
+    victims = [proc("sleep", 0.9, pid=k.pid)._replace(start=mg.start_time(k.pid)) for k in kids]
+    w = mg.kill_procs(victims, 5.0)
+    codes = [k.wait(timeout=5) for k in kids]
+finally:
+    for k in kids:
+        if k.poll() is None:
+            k.kill(); k.wait()
+print(json.dumps([w.sent == 3, w.confirmed, codes == [-9, -9, -9]]))`)).toEqual([true, true, true]);
+  });
+
+  it('a zero wait confirms nothing though the signal went out', () => {
+    expect(runJson<string>(`
+import subprocess
+d = subprocess.Popen(["sleep", "60"])
+try:
+    p = proc("sleep", pid=d.pid)._replace(start=mg.start_time(d.pid))
+    w = mg.kill_procs([p], 0.0)
+    code = d.wait(timeout=5)
+finally:
+    if d.poll() is None:
+        d.kill(); d.wait()
+print(json.dumps([w.sent == 1, w.confirmed is False, code == -9]))`)).toEqual([true, true, true]);
+  });
+});
+describe('zombie leader', () => {
+  it('a zombie leader with live threads keeps its memory visible through a thread status', () => {
+    expect(runJson<string>(`
+import subprocess, time, ctypes
+code = "import ctypes, threading, time\\n"
+code += "b = bytearray(120*1024*1024)\\n"
+code += "for i in range(0, len(b), 4096): b[i] = 1\\n"
+code += "threading.Thread(target=lambda: time.sleep(30)).start()\\n"
+code += "ctypes.CDLL(None).pthread_exit(None)\\n"
+d = subprocess.Popen([sys.executable, "-I", "-c", code])
+try:
+    state = None
+    for _ in range(100):
+        time.sleep(0.05)
+        if mg._stat_fields(d.pid)[1] == "Z":
+            state = mg._stat_fields(d.pid)[1]
+            break
+    z_rss = mg._stat_fields(d.pid)[5]
+    cfg = cli()
+    mem = {p.pid: p for p in mg.collect_procs({}, mg.System().now(), cfg)}[d.pid].mem_kib
+finally:
+    if d.poll() is None:
+        d.kill(); d.wait()
+print(json.dumps([state == "Z", z_rss == 0, mem >= 100 * KIB]))`)).toEqual([true, true, true]);
+  });
+});
+
+describe('process description', () => {
+  it('the script name only when an argument is an existing file, without secrets from the command line', () => {
+    expect(runJson<string>(`
+import subprocess, time, tempfile
+with tempfile.TemporaryDirectory() as d:
+    with open(os.path.join(d, "some_test.py"), "w") as f:
+        f.write("import time\\ntime.sleep(30)\\n")
+    p1 = subprocess.Popen([sys.executable, "-I", os.path.join(d, "some_test.py"), "--token=abc", "https://u:p@host/x", "KEY=zzz", "missing_file.py"], cwd=d)
+    try:
+        time.sleep(0.3)
+        cwd, script = mg.describe_proc(p1.pid)
+        check = [cwd == os.path.realpath(d), script == "some_test.py"]
+    finally:
+        p1.kill(); p1.wait()
+    p2 = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)"], cwd=d)
+    try:
+        time.sleep(0.3)
+        script2 = mg.describe_proc(p2.pid)[1]
+    finally:
+        p2.kill(); p2.wait()
+print(json.dumps(check + [script2 == ""]))`)).toEqual([true, true, true]);
+  });
+
+  it('arguments with = and URLs are never the script name', () => {
+    expect(runJson<string>(`
+import subprocess, time, tempfile
+with tempfile.TemporaryDirectory() as d:
+    with open(os.path.join(d, "a=b.py"), "w") as f:
+        f.write("import time\\ntime.sleep(30)\\n")
+    with open(os.path.join(d, "-flag.py"), "w") as f:
+        f.write("x")
+    os.mkdir(os.path.join(d, "https:"))
+    with open(os.path.join(d, "https:", "x"), "w") as f:
+        f.write("x")
+    p = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)", "a=b.py", "-flag.py", "https://x"], cwd=d)
+    try:
+        time.sleep(0.3)
+        script = mg.describe_proc(p.pid)[1]
+    finally:
+        p.kill(); p.wait()
+print(json.dumps(script == ""))`)).toBe(true);
+  });
+
+  it('the kill line of a step holds no command line, only the script name', () => {
+    expect(runJson<string>(`
+env = Fake([proc("python", 3.0, start=YOUNG, pid=181, ppid=1)], meminfo(10.0))
+env.described = {181: ("/home/ops/other", "script.py")}
+st = mg.State()
+mg.step(cli(), env, st, 999999)
+line = env.lines[0]
+print(json.dumps(["--token" in line, 'script="script.py"' in line]))`)).toEqual([false, true]);
+  });
+});
+describe('script arguments', () => {
+  it('interpreter option values are skipped: the launcher wins over the loaded file', () => {
+    expect(runJson<string>(`
+import tempfile
+with tempfile.TemporaryDirectory() as d:
+    shim = os.path.join(d, "claude")
+    with open(shim, "w") as f: f.write("#!/usr/bin/env node\\n")
+    preload = os.path.join(d, "preload.js")
+    with open(preload, "w") as f: f.write("// preload\\n")
+    envfile = os.path.join(d, ".env")
+    with open(envfile, "w") as f: f.write("X=1\\n")
+    node = os.path.join(d, "node")
+    out = []
+    for argv in (
+        [node, "--require", preload, shim],
+        [node, "-r", preload, shim],
+        [node, "--import", preload, shim],
+        [node, "--env-file", envfile, shim],
+        [node, "--loader", preload, shim],
+        [node, "--experimental-loader", preload, shim],
+        [node, "--preload", preload, shim],
+        [node, "--require=" + preload, shim],
+        [node, shim],
+    ):
+        out.append(os.path.basename(mg.script_arg(argv, d)))
+print(json.dumps(out))`)).toEqual(["claude", "claude", "claude", "claude", "claude", "claude", "claude", "claude", "claude"]);
+  });
+
+  it('a main started with --require keeps its recognition (a real child of the test)', () => {
+    expect(runJson<string>(`
+import subprocess, time, tempfile
+with tempfile.TemporaryDirectory() as d:
+    shim = os.path.join(d, "claude")
+    with open(shim, "w") as f: f.write("#!/usr/bin/env node\\n")
+    preload = os.path.join(d, "preload.js")
+    with open(preload, "w") as f: f.write("//\\n")
+    p = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)", "--require", preload, shim], cwd=d)
+    try:
+        time.sleep(0.3)
+        script = mg.describe_proc(p.pid)[1]
+    finally:
+        p.kill(); p.wait()
+print(json.dumps(script == "claude"))`)).toBe(true);
+  });
+
+  it('a relative script argument with an unreadable working directory resolves to nothing', () => {
+    expect(runJson<string>(`
+import tempfile
+with tempfile.TemporaryDirectory() as w:
+    with open(os.path.join(w, "claude"), "w") as f: f.write("x")
+    with open(os.path.join(w, "entry.js"), "w") as f: f.write("x")
+    r = [
+        mg.script_arg(["/usr/bin/node", "./claude"], ""),
+        mg.script_arg(["/usr/bin/node", os.path.join(w, "entry.js"), "./claude"], ""),
+        mg.script_arg(["/usr/bin/node", "./claude"], w),
+    ]
+    initial = os.getcwd()
+    os.chdir(w)
+    fourth = mg.script_arg(["/usr/bin/node", "./claude"], "")
+    os.chdir(initial)
+    print(json.dumps([r[0] == "", r[1] == os.path.join(w, "entry.js"), r[2] == os.path.join(w, "claude"), fourth == ""]))`)).toEqual([true, true, true, true]);
+  });
+});
+describe('platform and configuration', () => {
+  it('a platform that is not Linux gets one readable message and exit 2', () => {
+    expect(runJson<string>(`
+import sys as _sys
+old = _sys.platform
+_sys.platform = "darwin"
+try:
+    p = mg.platform_problem()
+finally:
+    _sys.platform = old
+print(json.dumps([p is not None, "cgroup v2" in p, "nothing is watched" in p]))`)).toEqual([true, true, true]);
+  });
+
+  it('a host without the unified hierarchy gets the message and exit 2 via main', () => {
+    expect(runJson<string>(`
+from unittest import mock
+import io, contextlib
+def no_v2(path, *a, **kw):
+    class F:
+        def __enter__(self): return io.BytesIO(b"10:cpu:/docker\\n")
+        def __exit__(self, *a): return None
+    return F()
+class Dead(mg.System):
+    def now(self): raise OSError("no meminfo here")
+with mock.patch("builtins.open", side_effect=no_v2), \\
+     contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+    p = mg.platform_problem()
+    code = mg.main(["--once"], system=Dead())
+print(json.dumps([p is not None, code == 2, "cgroup v2" in err.getvalue()]))`)).toEqual([true, true, true]);
+  });
+
+  it('a config document of the wrong kind ends with status 2 naming the key', () => {
+    expect(runJson<string>(`
+import tempfile, io, contextlib
+with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    f.write('{"min_candidate_mib": "big"}')
+    name = f.name
+a = mg.parse_args(["--config", name, "--once"])
+out = io.StringIO(); err = io.StringIO()
+with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    code = mg.main(["--config", name, "--once"])
+import os as _os; _os.unlink(name)
+print(json.dumps([code == 2, "min_candidate_mib" in err.getvalue()]))`)).toEqual([true, true]);
+  });
+
+  it('an unknown key is a warning and its default stays in force', () => {
+    expect(runJson<string>(`
+import tempfile, io, contextlib
+with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    f.write('{"min_candidat_mib": 9000}')
+    name = f.name
+out = io.StringIO(); err = io.StringIO()
+with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    code = mg.main(["--once", "--config", name])
+import os as _os; _os.unlink(name)
+print(json.dumps([code == 0, "WARNING" in err.getvalue(), "unknown configuration key min_candidat_mib" in err.getvalue()]))`)).toEqual([true, true, true]);
+  });
+
+  it('the config file overrides defaults and the command line overrides the file', () => {
+    expect(runJson<string>(`
+import tempfile
+with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    f.write('{"min_candidate_mib": 512, "growth_threshold_percent": 15}')
+    name = f.name
+cfg = cli('--config', name, '--growth-threshold-percent', '25')
+import os as _os; _os.unlink(name)
+print(json.dumps([cfg.min_candidate_mib == 512, cfg.growth_threshold_percent == 25, cfg.zone_percent == 35.0]))`)).toEqual([true, true, true]);
+  });
+});
+
+describe('golden: the earlyoom incident of the field logs', () => {
+  const MEM = /mem avail:\s+(\d+) of (\d+) MiB \(\s*([\d.]+)%\), swap free:\s+(\d+) of\s+(\d+) MiB/;
+  const KILL = /sending SIGTERM to process (\d+) uid \d+ "([^"]+)": oom_score -?\d+, VmRSS (\d+) MiB, cmdline "(.*)"/;
+  const incident = (): { mems: string[][]; session: string[]; test: string[] } => {
+    const text = readGolden('earlyoom-20261128.txt');
+    const mems = [...text.matchAll(new RegExp(MEM.source, 'g'))].map((m) => m.slice(1));
+    const kills = [...text.matchAll(new RegExp(KILL.source, 'g'))].map((m) => m.slice(1));
+    expect(mems).toHaveLength(3);
+    expect(kills).toHaveLength(3);
+    const session = kills.find((k) => /^\d+(\.\d+)+$/.test(k[1]))!;
+    const test = kills.find((k) => k[3].includes('unittest'))!;
+    return { mems, session, test };
+  };
+  // the parsed log goes into the snippet as a JSON payload (ARGS[0]); the snippet rebuilds the processes and meminfo
+  const payload = ({ mems, session, test, memIndex = 0, victimMem, victimPpid = -1 }: {
+    memIndex?: number; victimMem?: string; victimPpid?: number;
+  } & { mems: string[][]; session: string[]; test: string[] }) =>
+    JSON.stringify({ mems, session, test, memIndex, victimMem, victimPpid });
+  const state = `
+load = json.loads(ARGS[0])
+m = load["mems"][load["memIndex"]]
+avail, total, swtot, swfree = int(m[0]) * KIB, int(m[1]) * KIB, int(m[3]) * KIB, int(m[4]) * KIB
+s = load["session"]
+main = mg.Proc(int(s[0]), 1, s[1], "/home/ops/.local/share/claude/versions/" + s[1], 0, int(s[2]) * KIB, SESSION, OLD)
+v = load["test"]
+vpid = int(v[0])
+ppid = load.get("victimPpid", -1)
+ppid = main.pid if ppid < 0 else ppid
+vmem = int(load.get("victimMem") or v[2]) * KIB
+victim = mg.Proc(vpid, ppid, v[1], v[3].split()[0], 100, vmem, SESSION, OLD)
+env = Fake([], (avail, total - avail, swtot, swfree))
+env.procs = [main, victim] if load["victimPpid"] != -2 else [main]
+st = mg.State()
+`;
+  it('the source data: the session main is 2.1.332 at 568 MiB, the test is python at 17272 MiB', () => {
+    const { session, test } = incident();
+    expect([session[1], session[2]]).toEqual(['2.1.332', '568']);
+    expect([test[1], test[2]]).toEqual(['python', '17272']);
+  });
+
+  it('the measure of the first snapshot is 7.72 percent with swap full', () => {
+    const { mems } = incident();
+    expect(mems[0][2]).toBe('7.72');
+    expect([mems[0][3], mems[0][4]]).toEqual(['0', '4095']);
+  });
+
+  it('at the 07:59:18 state the dry run names the test tree, not the session', () => {
+    const inc = incident();
+    expect(runJson<string>(`${state}
+cfg = cli('--dry-run', '--once')
+r = mg.step(cfg, env, st, 1)
+line = env.lines[0]
+frags = ["DRY-RUN-WOULD-KILL", "pid=" + str(vpid), "ppid=" + str(main.pid), 'name="python"',
+         'cwd="/home/ops/project-alpha"', 'cgroup="/claude.slice', "mem_mib=17272", "threshold=hard",
+         "processes=1", "avail_mib=2341", "avail_percent=7.7"]
+# no journal line names the session main as an end target: an end-action line carries the target pid right after the
+# action word (tree_line), so " pid=<main pid> " with spaces on both sides can only mark the session main
+print(json.dumps([r, env.killed, [f in line for f in frags],
+                  not any(l.startswith(("DRY-RUN-WOULD-KILL", "DRY-RUN-OTHER-CANDIDATE", "KILLED-CONFIRMED",
+                                        "KILLED-NOT-CONFIRMED", "NO-KILL-PROCESS-GONE"))
+                          and " pid=" + str(main.pid) + " " in l for l in env.lines)]))`,
+      [payload(inc)])).toEqual(['dry_run', [], Array(11).fill(true), true]);
+  });
+
+  it('without dry run the test tree dies with one signal and the session is not touched', () => {
+    const inc = incident();
+    expect(runJson<string>(`${state}
+cfg = cli()
+r = mg.step(cfg, env, st, 1)
+line = env.lines[0]
+print(json.dumps([r, env.killed, line.startswith("KILLED-CONFIRMED pid=" + str(vpid) + " ppid=" + str(main.pid) + ' name="python" '),
+                  "mem_mib=17272 " in line, " threshold=hard " in line, "signals=1 after_ms=12" in line,
+                  any("unittest" in l for l in env.lines)]))`,
+      [payload(inc)])).toEqual(['killed', [[4117448]], true, true, true, true, false]);
+  });
+
+  it('the next journal events of 07:59:19 and 08:01:49 name the test tree with its ppid 1', () => {
+    for (const [pid, memMib, availMib, totalMib, swapFreeMib, pct] of [
+      [4117448, '17272', '1491', '30414', '0', '4.9'], [4130148, '17638', '2368', '29827', '21', '7.9']] as const) {
+      expect(runJson<string>(`
+victim = mg.Proc(${pid}, 1, "python", "/home/ops/project-alpha/worktrees/work-a/.venv/bin/python", 100, ${memMib} * KIB, SESSION, OLD)
+env = Fake([], (${availMib} * KIB, ${totalMib} * KIB - ${availMib} * KIB, 4095 * KIB, ${swapFreeMib} * KIB))
+env.procs = [victim]
+st = mg.State()
+cfg = cli('--dry-run', '--once')
+r = mg.step(cfg, env, st, 1)
+line = env.lines[0]
+print(json.dumps([r, env.killed, line.startswith('DRY-RUN-WOULD-KILL pid=${pid} ppid=1 name="python" '),
+                  "mem_mib=${memMib} " in line, "threshold=hard" in line,
+                  "avail_mib=${availMib} " in line, "avail_percent=${pct}" in line]))`)).toEqual(['dry_run', [], true, true, true, true, true]);
+    }
+  });
+
+  it('the session alone, however large, is never a candidate', () => {
+    const inc = incident();
+    expect(runJson<string>(`${state}
+cfg = cli('--dry-run', '--once')
+r = mg.step(cfg, env, st, 1)
+print(json.dumps([r, env.killed, "no candidate" in env.lines[0]]))`,
+      [payload({ ...inc, victimPpid: -2 })])).toEqual(['no_candidate', [], true]);
+  });
+});
+describe('golden: the guard journal of the field logs', () => {
+  const START = /start pid=(\d+) growth=(\d+) hard=(\d+) zone=(\d+) min_candidate_mib=(\d+) interval_s=([\d.]+) mode=(\w+)/;
+  const NO_CANDIDATE = /memory below threshold \(available ([\d.]+) %\), no candidate/;
+  const text = readGolden('memory-guard-20261128.txt');
+  const startLine = START.exec(text)!.slice(1);
+  const noCandidates = [...text.matchAll(new RegExp(NO_CANDIDATE.source, 'g'))].map((m) => m[1]);
+  const percents = [18.6, 17.7, 19.8];
+
+  it('the start line of the journal carries the defaults of the module', () => {
+    expect(runJson<string>(`
+cfg = cli()
+print(json.dumps([cfg.growth_threshold_percent == ${startLine[1]}, cfg.hard_threshold_percent == ${startLine[2]},
+                  cfg.zone_percent == ${startLine[3]}, cfg.min_candidate_mib == ${startLine[4]},
+                  cfg.interval_s == ${startLine[5]}]))`)).toEqual(Array(5).fill(true));
+  });
+
+  it('the journal mode is the loop', () => {
+    expect(startLine[6]).toBe('loop');
+  });
+
+  it('each no-candidate state of the journal produces the same line and nothing else', () => {
+    expect(noCandidates).toEqual(['18.6', '17.7', '19.8']);
+    for (const p of percents) {
+      expect(runJson<string>(`
+env = Fake([], meminfo(${p}))
+st = mg.State()
+r = mg.step(cli(), env, st, 1)
+print(json.dumps([r, env.killed, env.lines == ["memory below threshold (available ${p} %), no candidate (earlyoom policy stays in force)"]]))`,
+      )).toEqual(['no_candidate', [], true]);
+    }
+  });
+
+  it('two lines of the journal are 30 s apart, the quiet window of the guard', () => {
+    const hours = [...text.matchAll(/Nov 28 (\d\d:\d\d:\d\d)/g)].map((m) => m[1]);
+    expect(hours).toContain('10:31:42');
+    expect(hours).toContain('10:32:12');
+    expect(runJson<string>(`
+env = Fake([], meminfo(18.6))
+st = mg.State()
+mg.step(cli(), env, st, 1)
+env.sleep(15)
+mg.step(cli(), env, st, 1)
+first = len(env.lines)
+env.sleep(15)
+mg.step(cli(), env, st, 1)
+print(json.dumps([first, len(env.lines)]))`)).toEqual([1, 2]);
+  });
+});
+describe('main modes', () => {
+  it('once with a quiet host prints result=outside_zone and exits 0', () => {
+    expect(runJson<string>(`
+import io, contextlib
+class Q(mg.System):
+    def __init__(self):
+        mg.System.__init__(self)
+        self.t = 100.0; self.ticks = 100
+        self.mem = meminfo(50.0)
+        self.lines = []; self.errors = []; self.locked = False
+    def now(self): return self.t
+    def read_memory(self): return self.mem
+    def uptime(self): return 1000.0
+    def collect(self, cfg): return []
+    def write(self, x): self.lines.append(x)
+    def write_error(self, x): self.errors.append(x)
+    def lock_memory(self): self.locked = True
+env = Q()
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    code = mg.main(['--once'], system=env)
+print(json.dumps([code, any("result=outside_zone" in l for l in env.lines), env.locked is False]))`)).toEqual([0, true, true]);
+  });
+
+  it('once with a read error exits 1 and names the error', () => {
+    expect(runJson<string>(`
+import io, contextlib
+class Dead(mg.System):
+    def now(self): raise OSError("meminfo")
+    def write(self, x): pass
+    def write_error(self, x): self.errors.append(x)
+    def __init__(self):
+        mg.System.__init__(self)
+        self.errors = []
+env = Dead()
+err = io.StringIO()
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+    code = mg.main(['--once'], system=env)
+print(json.dumps([code, any("OSError" in e for e in env.errors)]))`)).toEqual([1, true]);
+  });
+
+  it('the loop runs after a kill with a 2 s pause, otherwise 0.5 s', () => {
+    expect(runJson<string>(`
+class G(Fake):
+    def collect(self, cfg): return [proc("python", 3.0, start=YOUNG, pid=161, ppid=1)]
+env = Fake([], meminfo(10.0))
+env.__class__ = G
+st = mg.State()
+code = mg.loop(cli(), env, st, 999999, max_steps=2)
+print(json.dumps([code, env.slept[0] == 2.0, env.slept[1] == 0.5, env.killed == [[161]]]))`)).toEqual([0, true, true, true]);
+  });
+
+  it('a read error in the loop is survived and rate limited, 20 in a row give exit 3', () => {
+    expect(runJson<string>(`
+class Dead(mg.System):
+    def __init__(self):
+        mg.System.__init__(self)
+        self.t = 100.0; self.ticks = 100
+        self.errors = []; self.slept = []
+    def now(self): return self.t
+    def sleep(self, s): self.slept.append(s); self.t += s
+    def read_memory(self): raise OSError("meminfo")
+    def uptime(self): return 1000.0
+    def write(self, x): pass
+    def write_error(self, x): self.errors.append(x)
+    def lock_memory(self): pass
+env = Dead()
+st = mg.State()
+c1 = mg.loop(cli(), env, st, 1, max_steps=19)
+rate = len(env.errors)
+env2 = Dead()
+st2 = mg.State()
+c2 = mg.loop(cli(), env2, st2, 1, max_steps=100)
+print(json.dumps([c1, rate, c2, len(env2.slept)]))`)).toEqual([0, 1, 3, 19]);
+  });
+
+  it('the loop locks memory while once does not, and dry run never signals', () => {
+    expect(runJson<string>(`
+import io, contextlib
+locked = []
+class L(mg.System):
+    def __init__(self, mem):
+        mg.System.__init__(self)
+        self.mem = mem; self.t = 100.0; self.ticks = 100
+        self.lines = []; self.errors = []; self.locked = False
+    def now(self): return self.t
+    def read_memory(self): return self.mem
+    def uptime(self): return 1000.0
+    def collect(self, cfg): return []
+    def write(self, x): self.lines.append(x)
+    def write_error(self, x): self.errors.append(x)
+    def lock_memory(self): self.locked = True
+once_env = L(meminfo(50.0))
+mg.main(['--once'], system=once_env)
+from unittest import mock
+loop_env = L(meminfo(50.0))
+with mock.patch.object(mg, "loop", return_value=0) as loops:
+    mg.main([], system=loop_env)
+looped = bool(loops.called)
+import itertools
+class Kill(mg.System):
+    def __init__(self):
+        mg.System.__init__(self)
+        self.t = 100.0; self.ticks = 100
+        self.lines = []; self.errors = []; self.locked = False; self.killed = []
+        self.mem = meminfo(5.0)
+    def now(self): return self.t
+    def read_memory(self): return self.mem
+    def uptime(self): return 1000.0
+    def collect(self, cfg): return [proc("python", 17.0, start=YOUNG, pid=171, ppid=1)]
+    def kill(self, victims, w):
+        self.killed.append([p.pid for p in victims])
+        return mg.KillResult(len(victims), True, 12.0)
+    def describe(self, pid): return ("/home/ops/x", "")
+    def write(self, x): self.lines.append(x)
+    def write_error(self, x): self.errors.append(x)
+    def lock_memory(self): self.locked = True
+dry_env = Kill()
+code = mg.main(['--once', '--dry-run'], system=dry_env)
+print(json.dumps([once_env.locked is False, loop_env.locked, looped, dry_env.killed == [],
+                  any("DRY-RUN-WOULD-KILL" in l for l in dry_env.lines)]))`)).toEqual([true, true, true, true, true]);
+  });
+});
+describe('interpreter-run session main', () => {
+  it('recognizes an interpreter-run session main by name, executable or script argument', () => {
+    expect(runJson<string>(`
+r = []
+for n, e, s in [
+    ("node", "/usr/bin/node", "/usr/local/bin/claude"),
+    ("node", "/usr/bin/node", "/home/ops/.npm-global/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
+    ("bun", "/home/ops/.bun/bin/bun", "/home/ops/.bun/bin/claude"),
+    ("node", "/usr/bin/node", "/home/ops/.npm-global/lib/node_modules/@anthropic-ai/claude-agent-sdk/vendor/claude-cli.js"),
+    ("node", "/usr/bin/node", "/home/ops/.npm-global/lib/node_modules/@google/gemini-cli/bundle/gemini.js"),
+    ("node", "/usr/bin/node", "/home/ops/.npm-global/bin/gemini"),
+    ("node", "/usr/bin/node", "/home/ops/.npm-global/bin/codex"),
+    ("codex-x86_64-u", "/home/ops/.npm-global/lib/node_modules/@openai/codex/bin/codex-x86_64-unknown-linux-musl", ""),
+    ("opencode-linux-x64", "/home/ops/.npm-global/lib/node_modules/opencode-ai/bin/opencode-linux-x64", ""),
+    ("claude", "/home/ops/.local/bin/claude", ""),
+    ("node", "/usr/bin/node", "/home/ops/.npm-global/lib/node_modules/npm/bin/npx-cli.js"),
+    ("python", "/usr/bin/python3.13", "test_x.py"),
+]:
+    r.append(bool(mg.session_main(proc(n, 0.4, adj=0, exe=e, script=s), cli())))
+print(json.dumps(r))`)).toEqual(
+      [true, true, true, true, true, true, true, true, true, true, false, false]);
+  });
+
+  it('an interpreter-run main in /claude.slice is not a member; the work stays a separate tree', () => {
+    expect(runJson<string>(`
+main = proc("node", 0.4, adj=0, exe="/usr/bin/node", script="/usr/local/bin/claude", pid=800, ppid=1)
+mcp = proc("node", 0.5, adj=0, exe="/usr/bin/node", script="/home/ops/.npm-global/lib/node_modules/@modelcontextprotocol/server-a/dist/index.js", pid=801, ppid=800)
+work = proc("python", 17.0, adj=0, start=YOUNG, pid=803, ppid=800)
+cfg = cli()
+trees = mg.build_trees([main, mcp, work], cfg)
+print(json.dumps([bool(mg.is_member(main, cfg)), sorted(t.root.pid for t in trees) == [801, 803],
+                  [p.pid for p in [t for t in trees if t.root.pid == 803][0].members] == [803],
+                  mg.session_main(main, cfg)]))`)).toEqual([false, true, true, true]);
+  });
+
+  it('a work process under an interpreter-run main in /user.slice counts it as the session-main ancestor', () => {
+    expect(runJson<string>(`
+main = proc("node", 0.4, adj=0, exe="/usr/bin/node", script="/usr/local/bin/claude", pid=810, ppid=1, cgroup=HC)
+work = proc("python", 17.0, adj=100, start=YOUNG, pid=811, ppid=810, cgroup=HC)
+cfg = cli()
+table = {810: main, 811: work}
+trees = mg.build_trees([main, work], cfg)
+print(json.dumps([bool(mg.is_member(work, cfg, procs=table)), sorted(t.root.pid for t in trees) == [811]]))`)).toEqual([true, true]);
+  });
+
+  it('with session_main_ancestor_required false the interpreter-run main is still never a member', () => {
+    expect(runJson<string>(`
+import tempfile
+with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    f.write('{"session_main_ancestor_required": false}')
+    name = f.name
+cfg = cli('--config', name)
+import os as _os
+_os.unlink(name)
+main = proc("node", 0.4, adj=100, exe="/usr/bin/node", script="/usr/local/bin/claude", pid=820, ppid=1, cgroup=HC)
+work = proc("python", 17.0, adj=100, start=YOUNG, pid=821, ppid=820, cgroup=HC)
+out = [
+    bool(mg.is_member(main, cfg)),
+    [p.pid for p in mg.build_trees([main, work], cfg)[0].members] == [821],
+]
+print(json.dumps(out))`)).toEqual([false, true]);
+  });
+
+  it('recognition lists are configuration: a marker or basename from the file protects the main', () => {
+    expect(runJson<string>(`
+import tempfile
+with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    f.write('{"protected_exe_markers": ["/my-runtime/"], "protected_exe_basenames": ["my-agent"]}')
+    name = f.name
+cfg = cli('--config', name)
+import os as _os
+_os.unlink(name)
+out = [
+    bool(mg.session_main(proc("node", 0.4, adj=0, exe="/opt/my-runtime/bin/node", script="/opt/my-runtime/start.js"), cfg)),
+    bool(mg.session_main(proc("my-agent", 0.4, adj=0, exe="/opt/other/bin/my-agent"), cfg)),
+]
+print(json.dumps(out))`)).toEqual([true, true]);
+  });
+
+  it('the kill never includes the interpreter-run main process', () => {
+    expect(runJson<string>(`
+main = proc("node", 0.4, adj=0, exe="/usr/bin/node", script="/usr/local/bin/claude", pid=800, ppid=1)
+mcp = proc("node", 0.5, adj=0, exe="/usr/bin/node", script="/home/ops/.npm-global/lib/node_modules/@modelcontextprotocol/server-a/dist/index.js", pid=801, ppid=800)
+work = proc("python", 17.0, adj=0, start=YOUNG, pid=803, ppid=800)
+env = Fake([main, mcp, work], meminfo(10.0))
+st = mg.State()
+r = mg.step(cli(), env, st, 999999)
+line = env.lines[0]
+print(json.dumps([r, env.killed == [[803]], " pid=800 " not in line]))`)).toEqual(['killed', true, true]);
+  });
+});
+describe('session-main ancestor recognition', () => {
+  it('a process that merely looks like the session main passes no membership to its children', () => {
+    expect(runJson<string>(`
+cfg = cli()
+USER_SERVICE = "/user.slice/user-1000.slice/user@1000.service/app.slice/editor.service"
+lookalikes = [
+    ("python3", "/usr/bin/python3", "/home/ops/notes/claude"),
+    ("python3", "/usr/bin/python3", "/home/ops/versions/2.1.0"),
+    ("esbuild", "/usr/bin/esbuild", "/proj/node_modules/@openai/codex/README.md"),
+]
+out = []
+for name, exe, file in lookalikes:
+    lookalike = proc(name, 0.1, adj=100, pid=20, ppid=1, exe=exe, cgroup=USER_SERVICE, script=file)
+    child = proc("node", 17.0, adj=100, pid=21, ppid=20, cgroup=USER_SERVICE, start=YOUNG, script="/proj/server.js")
+    table = {20: lookalike, 21: child}
+    out.append(bool(mg.is_member(child, cfg, procs=table)))
+print(json.dumps(out))`)).toEqual([false, false, false]);
+  });
+
+  it('the children of a lookalike main are never a candidate, also below the hard threshold', () => {
+    expect(runJson<string>(`
+class G(Fake):
+    def collect(self, cfg): return [
+        proc("python3", 0.1, adj=100, pid=20, ppid=1, exe="/usr/bin/python3", cgroup=HC, script="/home/ops/notes/claude"),
+        proc("node", 17.0, adj=100, pid=21, ppid=20, cgroup=HC, start=YOUNG, script="/proj/server.js"),
+    ]
+env = Fake([], meminfo(10.0))
+env.__class__ = G
+st = mg.State()
+r = mg.step(cli(), env, st, 999999)
+print(json.dumps([r, env.killed]))`)).toEqual(['no_candidate', []]);
+  });
+
+  it('a real interpreter-run main still counts as the ancestor for its work', () => {
+    expect(runJson<string>(`
+cfg = cli()
+out = []
+for i, script in enumerate(("/usr/local/bin/claude", "/proj/node_modules/@openai/codex/vendor/entry.js", "/home/ops/versions/2.1.0")):
+    main = proc("node", 0.4, adj=100, pid=30 + 2*i, ppid=1, exe="/usr/bin/node", cgroup=HC, script=script)
+    work = proc("python", 17.0, adj=100, pid=31 + 2*i, ppid=30 + 2*i, cgroup=HC, start=YOUNG)
+    table = {30 + 2*i: main, 31 + 2*i: work}
+    out.append(bool(mg.is_member(work, cfg, procs=table)))
+print(json.dumps(out))`)).toEqual([true, true, true]);
+  });
+
+  it('a main recognized by its executable under another comm counts as the ancestor', () => {
+    expect(runJson<string>(`
+cfg = cli()
+main = proc("agent-x", 0.4, adj=100, pid=40, ppid=1, exe="/home/ops/.local/share/claude/versions/2.1.332", cgroup=HC)
+work = proc("python", 17.0, adj=100, pid=41, ppid=40, cgroup=HC, start=YOUNG)
+table = {40: main, 41: work}
+print(json.dumps(bool(mg.is_member(work, cfg, procs=table))))`)).toBe(true);
+  });
+});
+describe('ancestor walk', () => {
+  it('the ancestor walk passes a protected-named ancestor (sudo) and finds the main behind it', () => {
+    expect(runJson<string>(`
+cfg = cli()
+def row(pid, ppid, name="python", mem=17.0, adj=100):
+    return proc(name, mem, adj=adj, cgroup=HC, pid=pid, ppid=ppid)
+main = row(830, 1, "claude", 0.5, 0)
+sudo = row(831, 830, "sudo", 0.1, 0)
+under = row(832, 831)
+table = {830: main, 831: sudo, 832: under}
+print(json.dumps([bool(mg.is_member(under, cfg, procs=table))]))`)).toEqual([true]);
+  });
+
+  it('the ancestor walk goes deeper than the direct parent', () => {
+    expect(runJson<string>(`
+cfg = cli()
+def row(pid, ppid, name="python", mem=17.0, adj=100):
+    return proc(name, mem, adj=adj, cgroup=HC, pid=pid, ppid=ppid)
+main = row(840, 1, "claude", 0.5, 0)
+mid = row(841, 840, "watch", 0.1, 0)
+under = row(842, 841)
+table = {840: main, 841: mid, 842: under}
+print(json.dumps([bool(mg.is_member(under, cfg, procs=table))]))`)).toEqual([true]);
+  });
+});
+describe('unconfirmed backoff follows the victim', () => {
+  it('the backoff follows the victim when the root dies and a child survives re-parented to pid 1', () => {
+    expect(runJson<string>(`
+class G(Fake):
+    def collect(self, cfg):
+        if self.t < 101.0:
+            a = proc("python", 0.1, pid=700, ppid=1, adj=0, cgroup=SESSION)
+            b = proc("python", 3.0, pid=701, ppid=700, adj=0, cgroup=SESSION)
+            return [a, b]
+        c = proc("python", 3.0, pid=701, ppid=1, adj=0, cgroup=SESSION)
+        d = proc("python", 2.5, pid=702, ppid=1, adj=0, cgroup=SESSION)
+        return [c, d]
+    def kill(self, victims, wait_s):
+        self.killed.append([p.pid for p in victims])
+        return mg.KillResult(len(victims), False, 5.0, tuple(victims))
+    def describe(self, pid): return ("/home/ops/x", "")
+env = Fake([], meminfo(10.0))
+env.__class__ = G
+st = mg.State()
+r1 = mg.step(cli('--max-kills', '9'), env, st, 999999)
+env.t += 6.0
+r2 = mg.step(cli('--max-kills', '9'), env, st, 999999)
+env.t += 15.0
+r3 = mg.step(cli('--max-kills', '9'), env, st, 999999)
+print(json.dumps([r1, r2, r3, env.killed]))`)).toEqual(['killed', 'killed', 'killed', [[701, 700], [702], [701]]]);
+  });
+});
+describe('configuration validation', () => {
+  it('an unreadable config file ends with status 2, not a traceback', () => {
+    expect(runJson<string>(`
+import io, contextlib
+out = io.StringIO()
+err = io.StringIO()
+with contextlib.redirect_stdout(out):
+    with contextlib.redirect_stderr(err):
+        code = mg.main(['--config', '/nonexistent/guard.json', '--once'])
+print(json.dumps([code == 2, "cannot be read" in err.getvalue()]))`)).toEqual([true, true]);
+  });
+
+  it('a config file that is not valid UTF-8 ends with status 2 and one message', () => {
+    expect(runJson<string>(`
+import io, contextlib, tempfile
+with tempfile.NamedTemporaryFile("wb", suffix=".json", delete=False) as f:
+    f.write(b'{"min_candidate_mib": 9000, "note": "\\xff"}')
+    name = f.name
+err = io.StringIO()
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+    code = mg.main(['--config', name, '--once'])
+import os as _os; _os.unlink(name)
+print(json.dumps([code == 2, "not valid UTF-8" in err.getvalue(), err.getvalue().count(chr(10)) == 1]))`)).toEqual([true, true, true]);
+  });
+
+  it('a value of the wrong kind for a regex key ends with status 2', () => {
+    expect(runJson<string>(`
+import tempfile
+with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    f.write('{"protected_names": 5}')
+    name = f.name
+raised = ""
+try:
+    cli('--config', name)
+except mg.ConfigError as e:
+    raised = str(e)
+print(json.dumps([raised != "", "protected_names" in raised]))`)).toEqual([true, true]);
+  });
+
+  it('an empty cgroup prefix cannot widen the member set', () => {
+    expect(runJson<string>(`
+import tempfile
+with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    f.write('{"session_cgroups": [""]}')
+    name = f.name
+raised = ""
+try:
+    cli('--config', name)
+except mg.ConfigError as e:
+    raised = str(e)
+print(json.dumps([raised != "", "session_cgroups" in raised]))`)).toEqual([true, true]);
+  });
+
+  it('list elements of the wrong kind end with status 2', () => {
+    expect(runJson<string>(`
+import tempfile
+import os as _os
+d1 = '{"session_cgroups": [5]}'
+d2 = '{"protected_exe_markers": [null]}'
+d3 = '{"session_cgroups_require_adj": [7]}'
+docs = [d1, d2, d3]
+raised = []
+for body in docs:
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        f.write(body)
+        name = f.name
+    got = ""
+    try:
+        cli('--config', name)
+    except mg.ConfigError as e:
+        got = str(e)
+    raised.append(got != "")
+    _os.unlink(name)
+print(json.dumps(raised))`)).toEqual([true, true, true]);
+  });
+
+  it('a require-adj entry must be a string or a prefix/suffix object, valid forms load', () => {
+    expect(runJson<string>(`
+import tempfile
+import os as _os
+b1 = '{"session_cgroups_require_adj": [{"prefix": ""}]}'
+b2 = '{"session_cgroups_require_adj": [{"prefix": 5}]}'
+b3 = '{"session_cgroups_require_adj": [{"prefix": "/x/", "suffix": 7}]}'
+ok = '{"session_cgroups_require_adj": ["/a/", {"prefix": "/b/", "suffix": ".scope"}]}'
+raised = []
+for body in [b1, b2, b3]:
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        f.write(body)
+        name = f.name
+    got = ""
+    try:
+        cli('--config', name)
+    except mg.ConfigError as e:
+        got = str(e)
+    raised.append(got != "")
+    _os.unlink(name)
+with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    f.write(ok)
+    name = f.name
+cfg = cli('--config', name)
+_os.unlink(name)
+good = [e["prefix"] + "|" + e["suffix"] for e in cfg.session_cgroups_require_adj]
+print(json.dumps(raised + [good]))`)).toEqual([true, true, true, ["/a/|", "/b/|.scope"]]);
+  });
+
+  it('session_cgroups_require_adj from the file narrows the require-adj cgroups', () => {
+    expect(runJson<string>(`
+import tempfile
+import os as _os
+with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    f.write('{"session_cgroups_require_adj": ["/system.slice/run-p300-i400.scope"]}')
+    name = f.name
+cfg = cli('--config', name)
+_os.unlink(name)
+main = proc("claude", 0.5, pid=860, ppid=1, cgroup=HC, adj=0)
+w1 = proc("python", 17.0, adj=100, pid=861, ppid=860, cgroup=HC)
+w2 = proc("python", 17.0, adj=100, pid=862, ppid=860, cgroup=TESTSCOPE)
+table = {860: main, 861: w1, 862: w2}
+print(json.dumps([bool(mg.is_member(w1, cfg, procs=table)),
+                  bool(mg.is_member(w2, cfg, procs=table))]))`)).toEqual([false, true]);
+  });
+});
+describe('platform: pidfd and clean stop', () => {
+  it('a kernel or Python without pidfd is a platform problem and --once ends with status 2', () => {
+    expect(runJson<string>(`
+from unittest import mock
+import io, contextlib
+def broken(pid):
+    raise OSError(38, "pidfd_open not supported")
+class Dead(mg.System):
+    def __init__(self):
+        mg.System.__init__(self)
+        self.errors = []
+    def now(self): raise OSError("no meminfo here")
+    def write(self, x): pass
+    def write_error(self, x): self.errors.append(x)
+env = Dead()
+err = io.StringIO()
+with mock.patch.object(mg.os, "pidfd_open", side_effect=broken), contextlib.redirect_stdout(io.StringIO()):
+    with contextlib.redirect_stderr(err):
+        p = mg.platform_problem()
+        code = mg.main(['--once'], system=env)
+print(json.dumps([p is not None, "pidfd" in p, code == 2]))`)).toEqual([true, true, true]);
+  });
+
+  it('SIGTERM stops the loop with exit 0 (a clean stop)', () => {
+    expect(runJson<string>(`
+import threading
+env = mg.System()
+env.read_memory = lambda: (25000 * KIB, 5000 * KIB, 4 * GIB, 2 * GIB)
+st = mg.State()
+def stopper():
+    os.kill(os.getpid(), mg.signal.SIGTERM)
+t = threading.Timer(0.4, stopper)
+t.start()
+code = mg.loop(cli(), env, st, 999999)
+t.join()
+print(json.dumps([code == 0]))`)).toEqual([true]);
+  });
+});
+describe('log line quoting and help', () => {
+  it('the log fields name, cwd, cgroup and script are quoted and escaped', () => {
+    expect(runJson<string>(`
+root = proc("python cwd=/fa", 17.0, start=YOUNG, pid=201, ppid=1)
+tree = mg.build_trees([root], cli())[0]
+q = chr(34)
+b = chr(92)
+desc = ("/home/ops/di" + q + "r", "my notes 2026.txt")
+line = mg.tree_line("KILLED-CONFIRMED", tree, "hard", 0, 3000, 10.0, desc, "signals=1 after_ms=12")
+print(json.dumps([
+    'name=' + q + "python cwd=/fa" + q in line,
+    'cwd=' + q + "/home/ops/di" + b + q + 'r"' in line,
+    'cgroup=' + q + SESSION + q in line,
+    'script=' + q + "my notes 2026.txt" + q in line,
+]))`)).toEqual([true, true, true, true]);
+  });
+
+  it('control characters cannot break the log line', () => {
+    expect(runJson<string>(`
+nl = chr(10)
+cr = chr(13)
+tab = chr(9)
+esc = chr(27)
+bs = chr(92)
+root = proc("py" + nl + "KILL pid=999", 17.0, start=YOUNG, pid=201, ppid=1)
+tree = mg.build_trees([root], cli())[0]
+line = mg.tree_line("KILLED-CONFIRMED", tree, "hard", 0, 3000, 10.0, ("/home/ops/new" + nl + "line", "tab" + tab + "sep"))
+line_cr = mg.tree_line("KILLED-CONFIRMED", tree, "hard", 0, 3000, 10.0, ("a" + cr + "b", "c"))
+line_esc = mg.tree_line("KILLED-CONFIRMED", tree, "hard", 0, 3000, 10.0, ("x" + esc + "y", "s"))
+print(json.dumps([
+    line.count(nl) == 0,
+    bs + "n" in line,
+    bs + "t" in line,
+    bs + "r" in line_cr,
+    bs + "u001b" in line_esc,
+    'name="py' + bs + 'nKILL pid=999"' in line,
+]))`)).toEqual([true, true, true, true, true, true]);
+  });
+
+  it('the help lists every numeric flag', () => {
+    expect(runJson<string>(`
+import io, contextlib
+out = io.StringIO()
+code = 1
+try:
+    with contextlib.redirect_stdout(out):
+        mg.parse_args(['--help'])
+except SystemExit as e:
+    code = e.code
+flags = [f for f, _, _ in mg.NUMERIC_FLAGS]
+print(json.dumps([code == 0, all(f in out.getvalue() for f in flags), len(flags) == 23]))`)).toEqual([true, true, true]);
+  });
+
+  it('min_status_read_mib is the key and the flag; the MiB boundary holds in collect', () => {
+    expect(runJson<string>(`
+from unittest import mock
+import tempfile
+import os as _os
+bodies = {"oom_score_adj": "100\\n", "cgroup": "0::/claude.slice/x.scope\\n",
+          "status": "RssAnon:\\t1000 kB\\nVmSwap:\\t3000000 kB\\n", "cmdline": ""}
+def fake_read(path): return bodies[path.rsplit("/", 1)[1]]
+def snap(rss_pages):
+    with mock.patch.object(os, "listdir", return_value=["4242"]), \\
+         mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 100 << 20, rss_pages)), \\
+         mock.patch.object(mg, "_read", side_effect=fake_read), \\
+         mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
+        (p,) = mg.collect_procs({}, 0.0, cli('--min-status-read-mib', '9'))
+    return p
+big = snap(9 * 256)
+small = snap(7 * 256)
+page = os.sysconf("SC_PAGE_SIZE") // 1024
+with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    f.write('{"min_status_read_mib": 9}')
+    name = f.name
+cfg2 = cli('--config', name)
+_os.unlink(name)
+print(json.dumps([cfg2.min_status_read_mib == 9, big.mem_kib == 3001000, small.mem_kib == 7 * 256 * page]))`)).toEqual([true, true, true]);
+  });
+});

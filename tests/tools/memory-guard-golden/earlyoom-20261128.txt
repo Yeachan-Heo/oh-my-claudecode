@@ -1,0 +1,17 @@
+Nov 28 07:59:18 host-a earlyoom[988]: mem avail:  2341 of 30320 MiB ( 7.72%), swap free:    0 of 4095 MiB ( 0.00%)
+Nov 28 07:59:18 host-a earlyoom[988]: low memory! at or below SIGTERM limits: mem  8.00%, swap  5.00%
+Nov 28 07:59:18 host-a earlyoom[988]: sending SIGTERM to process 1721217 uid 0 "2.1.332": oom_score 744, VmRSS 568 MiB, cmdline "claude bg-spare --bg-spare /tmp/guard-fixture-daemon-0/1a2b3c4d/spare/5e6f7081.claim.sock"
+Nov 28 07:59:18 host-a earlyoom[988]: kill_release: pid=1721217: process_mrelease pidfd=4 failed: Invalid argument
+Nov 28 07:59:19 host-a earlyoom[988]: escalating to SIGKILL after 1.405 seconds
+Nov 28 07:59:19 host-a earlyoom[988]: kill_release: pid=1721217: process_mrelease pidfd=4 success
+Nov 28 07:59:19 host-a earlyoom[988]: process 1721217 exited after 1.557 seconds
+Nov 28 07:59:19 host-a earlyoom[988]: mem avail:  1491 of 30414 MiB ( 4.90%), swap free:    0 of 4095 MiB ( 0.00%)
+Nov 28 07:59:19 host-a earlyoom[988]: low memory! at or below SIGTERM limits: mem  8.00%, swap  5.00%
+Nov 28 07:59:19 host-a earlyoom[988]: sending SIGTERM to process 4117448 uid 0 "python": oom_score 752, VmRSS 17272 MiB, cmdline "/home/ops/project-alpha/worktrees/work-a/.venv/bin/python -m unittest tests.test_parser"
+Nov 28 07:59:21 host-a earlyoom[988]: kill_release: pid=4117448: process_mrelease pidfd=4 success
+Nov 28 07:59:21 host-a earlyoom[988]: process 4117448 exited after 0.100 seconds
+Nov 28 08:01:49 host-a earlyoom[988]: mem avail:  2368 of 29827 MiB ( 7.94%), swap free:   21 of 4095 MiB ( 0.52%)
+Nov 28 08:01:49 host-a earlyoom[988]: low memory! at or below SIGTERM limits: mem  8.00%, swap  5.00%
+Nov 28 08:01:49 host-a earlyoom[988]: sending SIGTERM to process 4130148 uid 0 "python": oom_score 758, VmRSS 17638 MiB, cmdline "/home/ops/project-alpha/worktrees/work-a/.venv/bin/python -m unittest tests.test_parser"
+Nov 28 08:01:49 host-a earlyoom[988]: kill_release: pid=4130148: process_mrelease pidfd=4 success
+Nov 28 08:01:50 host-a earlyoom[988]: process 4130148 exited after 0.100 seconds

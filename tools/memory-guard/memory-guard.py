@@ -1,0 +1,967 @@
+#!/usr/bin/python3
+"""memory-guard: when the host runs out of memory, the grown work tree of a session dies before earlyoom, not the session itself.
+
+Why: earlyoom picks the process with the highest oom_score, and its --avoid list shields processes by name (python among
+them), so a grown work process of a session is shielded like a service process, while the session main process dies first
+and takes the session's work with it. This guard runs before earlyoom without changing it: it kills the session work tree
+that grows or is largest. Without a candidate it does nothing: the earlyoom policy stays in force.
+Threshold measure like earlyoom 1.8.2 (meminfo.c): MemAvailable / (MemAvailable + AnonPages), not MemAvailable / MemTotal.
+Field numbers: on a 30 GB host an incident put the available memory at 7.72 % with swap full, a test process of a session
+held 17 GB (17272 MiB); earlyoom killed the session main (568 MiB) first, then the test.
+
+Who is a session member (all conditions together):
+- a cgroup prefix from session_cgroups (default /claude.slice/) no matter what the oom_score_adj is, or
+- oom_score_adj at least session_adj_min (100) and a cgroup starting /user.slice/ or /system.slice/run-*.scope (the scope
+  a systemd-run --scope makes) and, by default, a session main process (session_main_names: claude, codex, opencode,
+  gemini, version numbers) among the ancestors; tmux, ssh or systemd ancestors do not make a session main, and a
+  user-manager service (adj 100 by default on desktop hosts) is not a session member; session_main_ancestor_required
+  false (default true) drops the ancestor requirement: every process with the adj counts as a session member, a
+  user-manager service included;
+- the name does not match protected_names (one place for the list: session mains of the agent tools claude, codex,
+  opencode, gemini; version-number mains; rclone, docker, containerd, ssh, tmux, systemd, dbus, earlyoom, the guard
+  itself) and the executable is not the session main under another name (basename "claude" or a path holding
+  /claude/versions/), and the process is not the session main itself: a session main is recognized by its name, by its
+  executable, or by the script argument an interpreter (npm, bun, SDK) runs it from (the script basename matches a
+  session main name or the script path holds a marker); the main is never session work, and a work process counts the
+  main among its ancestors even when the main runs under an interpreter.
+Services (/system.slice/*.service), containers (docker-*.scope) and processes with adj 0 outside session cgroups are
+never candidates.
+
+Work trees, growth and the hard threshold:
+- the root of a tree is a member whose parent is not a member; a tree is the root and its member descendants, each
+  process in one tree only;
+- process memory is RssAnon + VmSwap (file pages are dropped without a signal; a zombie leader with live threads keeps
+  its address space in a thread status);
+- a candidate is a tree from min_candidate_mib (2048); a grower is a candidate that grew by growth_mib (1 GiB) in the
+  growth window (10 s); a young root counts its whole memory as growth;
+- killing a tree sends SIGKILL per process via pidfd after a start-time identity check, from the largest; shells with
+  own memory below min_shell_mib (256 MiB) get no signal (they end with the tree, and the interactive shell of the user
+  is not one of the victims).
+
+Thresholds (earlyoom acts at 8 % memory and 5 % free swap):
+- sampling zone below 35 %: tree memory sampled every 0.5 s (trees from 128 MiB), window 10 s;
+- growth threshold at 20 %: the grower dies (the largest growth wins). A candidate without growth does not die, however
+  large it is at 20 %;
+- hard threshold at 12 % with free swap below 50 %: the largest candidate dies no matter what its growth. A candidate
+  with a history shorter than 2 s and a root older than the window has no judged growth (only the hard threshold
+  protects it).
+
+After a kill: up to 5 s waiting for the victims to disappear (a KILLED-CONFIRMED line carries the time in ms, else
+KILLED-NOT-CONFIRMED; an unconfirmed victim is not signaled again for unconfirmed_backoff_s (20 s): the backoff
+follows the victim process, so it holds even when the tree root is gone and a child survives re-parented to pid 1),
+a 2 s pause, at least 5 s after a kill, at most 3 kills per 60 s (then a KILL-LIMIT line and 60 s of no killing).
+A kill line holds no command line (it can hold secrets): pid, ppid, name, working directory, cgroup, memory, growth,
+the threshold that fired, the process count, and at most the name of an argument that is an existing file (a script
+or another file such as a key file); the fields name, cwd, cgroup and script are quoted and escaped.
+Modes: --dry-run prints what it would do, no signals (at most one line per tree per 30 s); --once makes one evaluation
+and ends (exit 1 on a bad read).
+Consecutive loop errors: a line at most once per 30 s, after 20 in a row the loop ends with exit code 3.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import math
+import os
+import re
+import select
+import signal
+import sys
+import time
+from types import SimpleNamespace
+from typing import Any, NamedTuple, Optional
+
+# ---------------------------------------------------------------- configuration
+
+SESSION_CGROUPS = ["/claude.slice/"]
+SESSION_CGROUPS_REQUIRE_ADJ = [
+    {"prefix": "/user.slice/", "suffix": ""},
+    {"prefix": "/system.slice/run-", "suffix": ".scope"},
+]
+SESSION_ADJ_MIN = 100
+# names of session main processes (comm); a work process under one is a session member, the list is configuration
+SESSION_MAIN_NAMES = r"^(claude|codex|opencode|gemini|\d+(\.\d+)+)$"
+PROTECTED_NAMES = (
+    r"^(claude|codex|opencode|gemini|\d+(\.\d+)+|systemd.*|\(sd-pam\)|dbus.*|rclone.*|aria2c|docker.*|containerd.*|ssh.*"
+    r"|tmux.*|earlyoom|memory-guard.*|init|login|sudo|cron)$"
+)
+PROTECTED_EXE_BASENAMES = ["claude"]
+PROTECTED_EXE_MARKERS = [
+    "/claude/versions/",
+    "/@anthropic-ai/claude-code/",
+    "/@anthropic-ai/claude-agent-sdk/",
+    "/@openai/codex/",
+    "/opencode-ai/",
+    "/@google/gemini-cli/",
+]
+SHELLS = ["bash", "sh", "dash", "zsh", "fish"]
+
+# everything a machine can want differently sits in the configuration; these are the neutral defaults
+DEFAULT_CONFIG = {
+    "session_cgroups": SESSION_CGROUPS,
+    "session_main_names": SESSION_MAIN_NAMES,
+    "session_main_ancestor_required": True,
+    "session_cgroups_require_adj": SESSION_CGROUPS_REQUIRE_ADJ,
+    "session_adj_min": 100,
+    "protected_names": PROTECTED_NAMES,
+    "protected_exe_basenames": PROTECTED_EXE_BASENAMES,
+    "protected_exe_markers": PROTECTED_EXE_MARKERS,
+    "shells": SHELLS,
+    "min_shell_mib": 256,
+    "min_candidate_mib": 2048,
+    "min_history_mib": 128,
+    "min_history_s": 2.0,
+    "min_status_read_mib": 8,
+    "min_status_read_vsize_mib": 256,
+    "growth_threshold_percent": 20.0,
+    "hard_threshold_percent": 12.0,
+    "zone_percent": 35.0,
+    "growth_mib": 1024,
+    "growth_window_s": 10.0,
+    "swap_free_max_percent": 50.0,
+}
+
+# runtime knobs, not machine dependent: they can come from the config file or the command line, merged like the
+# configuration
+RUNTIME_DEFAULTS = {
+    "interval_s": 0.5,
+    "pause_after_kill_s": 2.0,
+    "min_kill_interval_s": 5.0,
+    "max_kills": 3,
+    "kill_window_s": 60.0,
+    "kill_wait_s": 5.0,
+    "cache_ttl_s": 30.0,
+    "quiet_s": 30.0,
+    "unconfirmed_backoff_s": 20.0,
+    "max_consecutive_errors": 20,
+}
+
+# numeric configuration keys: (key, type, minimum); int keys take JSON integers, num keys int or float
+NUMERIC_KEYS = [
+    ("session_adj_min", "int", 0),
+    ("min_shell_mib", "int", 0),
+    ("min_candidate_mib", "int", 0),
+    ("min_history_mib", "int", 0),
+    ("min_status_read_mib", "int", 0),
+    ("min_status_read_vsize_mib", "int", 0),
+    ("growth_mib", "int", 0),
+    ("max_kills", "int", 0),
+    ("max_consecutive_errors", "int", 1),
+    ("min_history_s", "num", 0),
+    ("growth_threshold_percent", "num", 0),
+    ("hard_threshold_percent", "num", 0),
+    ("zone_percent", "num", 0),
+    ("growth_window_s", "num", 0),
+    ("swap_free_max_percent", "num", 0),
+    ("interval_s", "num", 0),
+    ("pause_after_kill_s", "num", 0),
+    ("min_kill_interval_s", "num", 0),
+    ("kill_window_s", "num", 0),
+    ("kill_wait_s", "num", 0),
+    ("cache_ttl_s", "num", 0),
+    ("quiet_s", "num", 0),
+    ("unconfirmed_backoff_s", "num", 0),
+]
+
+# list-valued configuration keys (the cgroups and names a machine can want differently)
+LIST_KEYS = ["session_cgroups", "session_cgroups_require_adj", "protected_exe_basenames", "protected_exe_markers", "shells"]
+
+# boolean configuration keys
+BOOL_KEYS = ["session_main_ancestor_required"]
+
+
+class ConfigError(ValueError):
+    """A configuration document or value of the wrong kind; the message names the key."""
+
+
+def _check_number(key: str, value: Any, kind: str, minimum: float) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{key} must be a number, got {type(value).__name__}")
+    if kind == "int" and not isinstance(value, int):
+        raise ConfigError(f"{key} must be an integer, got {value!r}")
+    if not math.isfinite(value) or value < minimum:
+        raise ConfigError(f"{key} must be finite and at least {minimum}, got {value!r}")
+
+
+def config_from_document(doc: Any, source: str) -> tuple[dict, list]:
+    """A validated copy of a configuration document plus warnings for unknown keys; raises ConfigError naming the key."""
+    if not isinstance(doc, dict):
+        raise ConfigError(f"{source} is not a JSON object")
+    out: dict = {}
+    warnings: list = []
+    numeric = {k: (t, m) for k, t, m in NUMERIC_KEYS}
+    for key, value in doc.items():
+        if key not in numeric and key not in LIST_KEYS and key not in BOOL_KEYS and key not in ("protected_names", "session_main_names"):
+            warnings.append(f"unknown configuration key {key}: the default stays in force")
+            continue
+        if key in numeric:
+            _check_number(key, value, numeric[key][0], numeric[key][1])
+            out[key] = value
+        elif key in ("protected_names", "session_main_names"):
+            try:
+                re.compile(value)
+            except (re.error, TypeError) as e:
+                raise ConfigError(f"{key} must be a valid regular expression: {e}")
+            out[key] = value
+        elif key in BOOL_KEYS:
+            if not isinstance(value, bool):
+                raise ConfigError(f"{key} must be a boolean, got {type(value).__name__}")
+            out[key] = value
+        else:  # list keys
+            out[key] = _checked_list(key, value)
+    return out, warnings
+
+
+def _checked_list(key: str, value: list) -> list:
+    """A validated copy of a list-valued key: entries are non-empty strings, a require-adj entry is also a
+    prefix/suffix object; an entry of the wrong kind raises ConfigError naming the key: a wrong entry must not
+    widen the member set."""
+    if not isinstance(value, list):
+        raise ConfigError(f"{key} must be a list")
+    out = []
+    for i, e in enumerate(value):
+        if isinstance(e, str):
+            if not e:
+                raise ConfigError(f"{key}[{i}] must not be an empty string")
+            if key == "session_cgroups_require_adj":
+                out.append({"prefix": e, "suffix": ""})
+            else:
+                out.append(e)
+        elif isinstance(e, dict) and key == "session_cgroups_require_adj":
+            prefix = e.get("prefix")
+            suffix = e.get("suffix", "")
+            if not isinstance(prefix, str) or not prefix:
+                raise ConfigError(f"{key}[{i}] must hold a non-empty string prefix")
+            if not isinstance(suffix, str):
+                raise ConfigError(f"{key}[{i}] must hold a string suffix")
+            out.append({"prefix": prefix, "suffix": suffix})
+        else:
+            raise ConfigError(f"{key}[{i}] must be a string or a prefix/suffix object, got {type(e).__name__}")
+    return out
+
+
+# ---------------------------------------------------------------- pure classification
+
+class Proc(NamedTuple):
+    pid: int
+    ppid: int
+    name: str
+    exe: str
+    adj: int
+    mem_kib: int
+    cgroup: str
+    start: int
+    script: str = ""
+
+
+class Tree(NamedTuple):
+    root: Proc
+    members: tuple
+    mem_kib: int
+
+    @property
+    def key(self) -> tuple:
+        return (self.root.pid, self.root.start)
+
+
+class Decision(NamedTuple):
+    tree: Tree
+    reason: str  # "growth" or "hard"
+    growth_kib: int
+
+
+class KillResult(NamedTuple):
+    sent: int
+    confirmed: bool
+    ms: float
+    victims: tuple = ()
+
+
+def available_percent(avail_kib: int, anon_kib: int) -> float:
+    """The earlyoom 1.8.2 measure: MemAvailable / (MemAvailable + AnonPages) * 100."""
+    total = avail_kib + anon_kib
+    return 100.0 * avail_kib / total if total > 0 else 100.0
+
+
+def swap_free_percent(swap_total_kib: int, swap_free_kib: int) -> float:
+    """Free swap in percent; no swap counts as full (0 free)."""
+    return 100.0 * swap_free_kib / swap_total_kib if swap_total_kib > 0 else 0.0
+
+
+def session_main(p: Proc, cfg: SimpleNamespace) -> bool:
+    """A session main process: by name (session_main_names), by executable (protected_exe_basenames/markers) or by
+    the script argument an interpreter (npm, bun, SDK) runs the main from: the script basename matches a session main
+    name or the script path holds a marker. In doubt, it is a session main and the guard protects it."""
+    return session_main_solid(p, cfg) or session_main_script(p, cfg)
+
+
+def session_main_solid(p: Proc, cfg: SimpleNamespace) -> bool:
+    """A session main recognized from solid process data: its name or its executable. This part also grants the
+    session-main ancestor role."""
+    if cfg.session_main_names_re.match(p.name):
+        return True
+    clean = p.exe.replace(" (deleted)", "")
+    if os.path.basename(clean) in cfg.protected_exe_basenames:
+        return True
+    return any(m in p.exe for m in cfg.protected_exe_markers)
+
+
+def session_main_script(p: Proc, cfg: SimpleNamespace) -> bool:
+    """A session main recognized by the script argument an interpreter (npm, bun, SDK) runs the main from: the script
+    basename matches a session main name or the script path holds a marker."""
+    if not p.script:
+        return False
+    if cfg.session_main_names_re.match(os.path.basename(p.script)):
+        return True
+    return any(m in p.script for m in cfg.protected_exe_markers)
+
+
+def is_interpreter(p: Proc) -> bool:
+    """A node or bun interpreter process (by name or executable); a script-argument recognition counts as the
+    session-main ancestor only here, because an interpreter actually runs that file, while an editor or a pager merely
+    holds it open."""
+    return p.name in ("node", "bun") or os.path.basename(p.exe.replace(" (deleted)", "")) in ("node", "bun")
+
+
+def has_session_main_ancestor(p: Proc, procs: dict, cfg: SimpleNamespace) -> bool:
+    """A session main among the ancestors of p; the walk stops at a read gap or pid 1, a cycle cannot loop it.
+    A main recognized by name or executable counts as the ancestor everywhere; a script-argument recognition counts
+    only under the interpreter that actually runs the file, so a process that merely looks like the session main (an
+    editor on a file named like the tool, a version number, a package path) passes nothing to its children."""
+    seen = set()
+    pid = p.ppid
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        q = procs.get(pid)
+        if q is None:
+            return False
+        if session_main_solid(q, cfg) or (session_main_script(q, cfg) and is_interpreter(q)):
+            return True
+        pid = q.ppid
+    return False
+
+
+def session_cgroup(p: Proc, cfg: SimpleNamespace, procs: Optional[dict] = None) -> bool:
+    """session_cgroups hold no matter the adj; the require-adj entries need adj >= session_adj_min and, by default, a
+    session main among the ancestors (a user-manager service with the same adj is not a session member)."""
+    if any(p.cgroup.startswith(c) for c in cfg.session_cgroups):
+        return True
+    if p.adj < cfg.session_adj_min:
+        return False
+    if not any(p.cgroup.startswith(e["prefix"]) and p.cgroup.endswith(e["suffix"])
+               for e in cfg.session_cgroups_require_adj):
+        return False
+    if not cfg.session_main_ancestor_required:
+        return True
+    return procs is not None and has_session_main_ancestor(p, procs, cfg)
+
+
+def is_member(p: Proc, cfg: SimpleNamespace, own_pid: Optional[int] = None, procs: Optional[dict] = None) -> bool:
+    """A session member: in the session cgroups, or with the adj and a session main among the ancestors; never the
+    session main itself (by name, executable or script argument), never a protected name, never the guard's own pid
+    and the kernel threads."""
+    if p.pid <= 2 or p.ppid == 2 or p.pid == own_pid:
+        return False
+    if session_main(p, cfg):
+        return False
+    if cfg.protected_names_re.match(p.name):
+        return False
+    return session_cgroup(p, cfg, procs)
+
+
+def build_trees(procs: list, cfg: SimpleNamespace, own_pid: Optional[int] = None) -> list:
+    """All session work trees (any size); each process appears at most once."""
+    by_pid = {p.pid: p for p in procs}
+    members = {p.pid: p for p in procs if is_member(p, cfg, own_pid, by_pid)}
+    children = {}
+    for p in members.values():
+        if p.ppid in members:
+            children.setdefault(p.ppid, []).append(p.pid)
+    trees = []
+    for p in members.values():
+        if p.ppid in members:
+            continue
+        collected, stack = [], [p.pid]
+        while stack:
+            pid = stack.pop()
+            collected.append(members[pid])
+            stack.extend(children.get(pid, []))
+        trees.append(Tree(p, tuple(collected), sum(x.mem_kib for x in collected)))
+    return trees
+
+
+def kill_list(tree: Tree, cfg: SimpleNamespace) -> list:
+    """Tree processes from the largest; small shells spared."""
+    kept = [p for p in tree.members if not (p.name in cfg.shells and p.mem_kib < cfg.min_shell_mib * 1024)]
+    return sorted(kept, key=lambda p: (-p.mem_kib, p.pid))
+
+
+class History:
+    """Tree memory samples of the last growth window (the sampling zone only)."""
+
+    def __init__(self) -> None:
+        self.data: dict = {}
+
+    def clear(self) -> None:
+        self.data.clear()
+
+    def record(self, trees: list, now_s: float, window_s: float, min_kib: int) -> None:
+        alive = set()
+        for t in trees:
+            if t.mem_kib >= min_kib:
+                alive.add(t.key)
+                self.data.setdefault(t.key, []).append((now_s, t.mem_kib))
+        for key in list(self.data):
+            if key not in alive:
+                del self.data[key]
+            else:
+                self.data[key] = [(t, m) for t, m in self.data[key] if now_s - t <= window_s]
+
+    def growth_kib(self, key: tuple, now_s: float, mem_kib: int, min_history_s: float) -> Optional[int]:
+        samples = self.data.get(key)
+        if not samples or now_s - samples[0][0] < min_history_s:
+            return None
+        return mem_kib - min(m for _, m in samples)
+
+
+def tree_growth(tree: Tree, history: History, now_s: float, uptime_s: float, ticks: int, cfg: SimpleNamespace) -> Optional[int]:
+    """Growth in the window; a root younger than the window: the whole tree memory; None when it cannot be judged."""
+    if uptime_s - tree.root.start / ticks < cfg.growth_window_s:
+        return tree.mem_kib
+    return history.growth_kib(tree.key, now_s, tree.mem_kib, cfg.min_history_s)
+
+
+def pick_decision(trees: list, avail_pct: float, swap_free_pct: float, history: History, now_s: float, uptime_s: float, ticks: int, cfg: SimpleNamespace) -> Optional[Decision]:
+    """The tree to kill and why: a grower at the growth threshold, the largest at the hard threshold."""
+    candidates = [t for t in trees if t.mem_kib >= cfg.min_candidate_mib * 1024]
+    if not candidates:
+        return None
+    growths = {t.key: tree_growth(t, history, now_s, uptime_s, ticks, cfg) for t in candidates}
+    if avail_pct < cfg.hard_threshold_percent and swap_free_pct < cfg.swap_free_max_percent:
+        best = max(candidates, key=lambda t: (t.mem_kib, -t.root.pid))
+        return Decision(best, "hard", growths[best.key] or 0)
+    if avail_pct < cfg.growth_threshold_percent:
+        matches = [(g, -t.root.pid, t) for t in candidates if (g := growths[t.key]) is not None and g >= cfg.growth_mib * 1024]
+        if matches:
+            g, _, best = max(matches, key=lambda x: (x[0], x[1]))
+            return Decision(best, "growth", g)
+    return None
+
+
+# ---------------------------------------------------------------- reading /proc
+
+def _read(path: str) -> str:
+    with open(path, "rb") as f:
+        return f.read().decode("utf-8", "replace")
+
+
+def read_memory(path: str = "/proc/meminfo") -> tuple:
+    """(MemAvailable, AnonPages, SwapTotal, SwapFree) in KiB."""
+    values = {}
+    with open(path, "rb") as f:
+        for line in f:
+            if line.startswith((b"MemAvailable:", b"AnonPages:", b"SwapTotal:", b"SwapFree:")):
+                key, rest = line.split(b":", 1)
+                values[key] = int(rest.split()[0])
+    return values[b"MemAvailable"], values[b"AnonPages"], values[b"SwapTotal"], values[b"SwapFree"]
+
+
+def memory_from_status(text: str) -> Optional[int]:
+    """RssAnon + VmSwap from a /proc/PID/status body; None when there is no RssAnon (a zombie without an address space)."""
+    anon = swap = None
+    for line in text.splitlines():
+        if line.startswith("RssAnon:"):
+            anon = int(line.split()[1])
+        elif line.startswith("VmSwap:"):
+            swap = int(line.split()[1])
+    return None if anon is None else anon + (swap or 0)
+
+
+def _zombie_memory(pid: int) -> int:
+    """A zombie leader with live threads: the address space shows in the status of one of the threads."""
+    try:
+        for tid in os.listdir(f"/proc/{pid}/task"):
+            try:
+                mem = memory_from_status(_read(f"/proc/{pid}/task/{tid}/status"))
+            except OSError:
+                continue
+            if mem is not None:
+                return mem
+    except OSError:
+        pass
+    return 0
+
+
+def _stat_fields(pid: int) -> tuple:
+    """(name, state, ppid, start, vsize, rss in pages); the name can hold spaces and parentheses."""
+    text = _read(f"/proc/{pid}/stat")
+    close = text.rindex(")")
+    fields = text[close + 2:].split()
+    return text[text.index("(") + 1:close], fields[0], int(fields[1]), int(fields[19]), int(fields[20]), int(fields[21])
+
+
+def start_time(pid: int) -> Optional[int]:
+    try:
+        return _stat_fields(pid)[3]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def read_uptime() -> float:
+    return float(_read("/proc/uptime").split()[0])
+
+
+def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace) -> list:
+    """User processes (no kernel threads). One stat read per process; adj, cgroup and exe from the cache (TTL cache_ttl_s);
+    the status body (RssAnon + VmSwap) only for processes of min_status_read_kib or a large virtual size (memory in swap)."""
+    page_kib = os.sysconf("SC_PAGE_SIZE") // 1024
+    out, seen = [], set()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) <= 2:
+            continue
+        pid = int(entry)
+        try:
+            name, state, ppid, start, vsize, rss_pages = _stat_fields(pid)
+            if ppid == 2:
+                continue
+            key = (pid, start)
+            seen.add(key)
+            w = cache.get(key)
+            if w is None or w[0] < now_s:
+                try:
+                    exe = os.readlink(f"/proc/{pid}/exe")
+                except OSError:
+                    exe = ""
+                try:
+                    cwd = os.readlink(f"/proc/{pid}/cwd")
+                except OSError:
+                    cwd = ""
+                adj = int(_read(f"/proc/{pid}/oom_score_adj"))
+                cgroup = _read(f"/proc/{pid}/cgroup").strip().rsplit("::", 1)[-1]
+                script = script_arg(_read(f"/proc/{pid}/cmdline").split("\0"), cwd)
+                w = (now_s + cfg.cache_ttl_s, adj, cgroup, exe, script)
+                cache[key] = w
+            rss_kib = rss_pages * page_kib
+            if state == "Z":
+                mem = _zombie_memory(pid)
+            elif rss_kib >= cfg.min_status_read_mib * 1024 or vsize >= cfg.min_status_read_vsize_mib * 1024 * 1024:
+                mem = memory_from_status(_read(f"/proc/{pid}/status"))
+                mem = rss_kib if mem is None else mem
+            else:
+                mem = rss_kib
+            out.append(Proc(pid, ppid, name, w[3], w[1], mem, w[2], start, w[4]))
+        except (OSError, ValueError, IndexError):
+            continue  # the process went away mid-read
+    for key in [k for k in cache if k not in seen]:
+        del cache[key]
+    return out
+
+
+# interpreter options whose value is a separate file argument: the interpreter loads that file before the session
+# main script, so the value must not be taken for the script
+INTERPRETER_FILE_OPTS = ("--require", "-r", "--import", "--env-file", "--loader", "--experimental-loader", "--preload")
+
+
+def script_arg(argv: list, cwd: str) -> str:
+    """The first argument that is an existing file (no options, no =, no URLs, at most 255 characters): the launcher
+    an interpreter runs the session main from. Values of interpreter options that name a separate file
+    (`--require`, `--import`, `--env-file`, `--loader` and the rest of this shape) are skipped, so a session main
+    started with such an option keeps its recognition. Relative paths resolve against the process working directory;
+    when the working directory cannot be read, relative arguments are skipped (a relative argument is never resolved
+    against the working directory of the guard itself). No command line is logged, it can hold secrets."""
+    skip_value = False
+    for a in argv[1:]:
+        if skip_value:
+            skip_value = False
+            continue
+        if a in INTERPRETER_FILE_OPTS:
+            skip_value = True
+            continue
+        if not a or len(a) > 255 or a.startswith("-") or "=" in a or "://" in a:
+            continue
+        if not os.path.isabs(a):
+            if not cwd:
+                continue
+            a = os.path.normpath(os.path.join(cwd, a))
+        if os.path.isfile(a):
+            return a
+    return ""
+
+
+def describe_proc(pid: int) -> tuple:
+    """(working directory, name of the first argument that is an existing file, a script or another file such as a
+    key file); no command line is logged, it can hold secrets."""
+    try:
+        cwd = os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        cwd = ""
+    try:
+        argv = _read(f"/proc/{pid}/cmdline").split("\0")
+    except OSError:
+        return cwd, ""
+    script = script_arg(argv, cwd)
+    return cwd, os.path.basename(script) if script else ""
+
+
+# ---------------------------------------------------------------- killing
+
+def send_kill(p: Proc) -> Optional[int]:
+    """SIGKILL through pidfd after a start-time identity check; returns the pidfd (for the wait), or None when the
+    process is gone or the PID belongs to another process now."""
+    try:
+        fd = os.pidfd_open(p.pid)
+    except OSError:
+        return None
+    try:
+        if start_time(p.pid) != p.start:
+            os.close(fd)
+            return None
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def kill_procs(victims: list, wait_s: float) -> KillResult:
+    """SIGKILL for each victim (largest first), then up to wait_s for all of them to disappear. The result carries
+    the victims the signal reached (a per-victim unconfirmed backoff holds even when the root dies and a child
+    survives re-parented to pid 1)."""
+    t0 = time.monotonic()
+    fds, hit = [], []
+    for p in victims:
+        fd = send_kill(p)
+        if fd is not None:
+            fds.append(fd)
+            hit.append(p)
+    remaining = len(fds)
+    try:
+        if fds:
+            poller = select.poll()
+            for fd in fds:
+                poller.register(fd, select.POLLIN)
+            deadline = t0 + wait_s
+            while remaining and deadline - time.monotonic() > 0:
+                for fd, _ in poller.poll(max(1, int((deadline - time.monotonic()) * 1000))):
+                    poller.unregister(fd)
+                    remaining -= 1
+    finally:
+        for fd in fds:
+            os.close(fd)
+    return KillResult(len(fds), bool(fds) and remaining == 0, (time.monotonic() - t0) * 1000.0, tuple(hit))
+
+
+# ---------------------------------------------------------------- system interface and loop
+
+class System:
+    """Everything that touches the system; tests replace it with a subclass."""
+
+    def __init__(self) -> None:
+        self.cache: dict = {}
+        self.ticks = os.sysconf("SC_CLK_TCK")
+
+    def now(self) -> float:
+        return time.monotonic()
+
+    def sleep(self, s: float) -> None:
+        time.sleep(s)
+
+    def read_memory(self) -> tuple:
+        return read_memory()
+
+    def uptime(self) -> float:
+        return read_uptime()
+
+    def collect(self, cfg: SimpleNamespace) -> list:
+        return collect_procs(self.cache, self.now(), cfg)
+
+    def kill(self, victims: list, wait_s: float) -> KillResult:
+        return kill_procs(victims, wait_s)
+
+    def describe(self, pid: int) -> tuple:
+        return describe_proc(pid)
+
+    def write(self, text: str) -> None:
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}", flush=True)
+
+    def write_error(self, text: str) -> None:
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} memory-guard: {text}", file=sys.stderr, flush=True)
+
+    def lock_memory(self) -> None:
+        """mlockall: the guard itself must not be swapped out when it is needed most."""
+        try:
+            if ctypes.CDLL(None, use_errno=True).mlockall(1 | 2) != 0:
+                self.write_error(f"mlockall failed (errno {ctypes.get_errno()}), running without the lock")
+        except OSError as e:
+            self.write_error(f"mlockall unavailable: {e}")
+
+
+class State:
+    def __init__(self) -> None:
+        self.history = History()
+        self.kills: list = []
+        self.last_kill = float("-inf")
+        self.hold_until = float("-inf")
+        self.skipped_until: dict = {}
+        self.quiet: dict = {}
+
+    def may_write(self, key: object, now_s: float, quiet_s: float) -> bool:
+        if now_s - self.quiet.get(key, float("-inf")) < quiet_s:
+            return False
+        self.quiet[key] = now_s
+        return True
+
+
+def _q(text: str) -> str:
+    """A log field as a double-quoted, escaped token (backslash, quote and control characters escaped), so a process
+    cannot forge fields in its own kill line by choosing its name, arguments or working directory."""
+    out = []
+    for ch in text:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
+def tree_line(action: str, tree: Tree, reason: str, growth_kib: int, avail_mib: int, avail_pct: float, desc: tuple, extra: str = "") -> str:
+    cwd, script = desc
+    k = tree.root
+    return (
+        f"{action} pid={k.pid} ppid={k.ppid} name={_q(k.name)} cwd={_q(cwd)} cgroup={_q(k.cgroup)} mem_mib={tree.mem_kib // 1024} "
+        f"growth_mib={growth_kib // 1024} threshold={reason} processes={len(tree.members)} avail_mib={avail_mib} "
+        f"avail_percent={avail_pct:.1f}" + (f" script={_q(script)}" if script else "") + (f" {extra}" if extra else "")
+    )
+
+
+def describe_tree(tree: Tree, env: System) -> tuple:
+    """(working directory, script) of the largest member; read before the signal, /proc/PID is gone after."""
+    return env.describe(max(tree.members, key=lambda p: p.mem_kib).pid)
+
+
+def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
+    """One evaluation; returns one of: outside_zone, zone, hold, interval, no_candidate, dry_run, limit, killed, no_kill."""
+    now_s = env.now()
+    avail_kib, anon_kib, swap_total_kib, swap_free_kib = env.read_memory()
+    pct = available_percent(avail_kib, anon_kib)
+    if pct >= cfg.zone_percent:
+        st.history.clear()
+        return "outside_zone"
+    trees = build_trees(env.collect(cfg), cfg, own_pid)
+    st.history.record(trees, now_s, cfg.growth_window_s, cfg.min_history_mib * 1024)
+    if pct >= max(cfg.growth_threshold_percent, cfg.hard_threshold_percent):
+        return "zone"
+    if now_s < st.hold_until:
+        return "hold"
+    if now_s - st.last_kill < cfg.min_kill_interval_s:
+        return "interval"
+    eligible = [t for t in trees if not any(st.skipped_until.get((p.pid, p.start), 0.0) > now_s for p in t.members)]
+    decision = pick_decision(eligible, pct, swap_free_percent(swap_total_kib, swap_free_kib), st.history, now_s, env.uptime(), env.ticks, cfg)
+    if decision is None:
+        if st.may_write("no-candidate", now_s, cfg.quiet_s):
+            env.write(f"memory below threshold (available {pct:.1f} %), no candidate (earlyoom policy stays in force)")
+        return "no_candidate"
+    tree = decision.tree
+    avail_mib = avail_kib // 1024
+    if cfg.dry_run:
+        if st.may_write(tree.key, now_s, cfg.quiet_s):
+            env.write(tree_line("DRY-RUN-WOULD-KILL", tree, decision.reason, decision.growth_kib, avail_mib, pct, describe_tree(tree, env)))
+            if cfg.once:
+                others = [x for x in eligible if x is not tree and x.mem_kib >= cfg.min_candidate_mib * 1024]
+                for other in sorted(others, key=lambda x: -x.mem_kib)[:4]:
+                    env.write(tree_line("DRY-RUN-OTHER-CANDIDATE", other, "-", 0, avail_mib, pct, describe_tree(other, env)))
+        return "dry_run"
+    st.kills = [t for t in st.kills if now_s - t < cfg.kill_window_s]
+    if len(st.kills) >= cfg.max_kills:
+        st.hold_until = now_s + cfg.kill_window_s
+        env.write(f"KILL-LIMIT {len(st.kills)} kills in {cfg.kill_window_s:g} s, no killing for {cfg.kill_window_s:g} s (earlyoom policy stays in force)")
+        return "limit"
+    victims = kill_list(tree, cfg)
+    desc = describe_tree(tree, env)
+    w = env.kill(victims, cfg.kill_wait_s)
+    line = lambda action, extra="": tree_line(action, tree, decision.reason, decision.growth_kib, avail_mib, pct, desc, extra)
+    if w.sent == 0:
+        env.write(line("NO-KILL-PROCESS-GONE"))
+        return "no_kill"
+    st.last_kill = now_s
+    st.kills.append(now_s)
+    if w.confirmed:
+        env.write(line("KILLED-CONFIRMED", f"signals={w.sent} after_ms={w.ms:.0f}"))
+    else:
+        for p in w.victims:
+            st.skipped_until[(p.pid, p.start)] = now_s + cfg.unconfirmed_backoff_s
+        env.write(line("KILLED-NOT-CONFIRMED", f"signals={w.sent} waited_ms={w.ms:.0f}"))
+    return "killed"
+
+
+def loop(cfg: SimpleNamespace, env: System, st: State, own_pid: int, max_steps: Optional[int] = None) -> int:
+    """The loop: evaluate, sleep, repeat; SIGTERM and SIGINT end it with exit 0 (a clean stop). Test loops with a
+    step bound install no signal handlers."""
+    stop = [False]
+    previous = []
+    if max_steps is None:
+        def on_stop(signum, frame):
+            stop[0] = True
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous.append((sig, signal.signal(sig, on_stop)))
+    try:
+        errors, last_error, steps = 0, float("-inf"), 0
+        while (max_steps is None or steps < max_steps) and not stop[0]:
+            steps += 1
+            pause = cfg.interval_s
+            try:
+                if step(cfg, env, st, own_pid) in ("killed", "no_kill"):
+                    pause = cfg.pause_after_kill_s
+                errors = 0
+            except Exception as e:  # the loop survives a read error; a lasting failure ends with exit code 3
+                errors += 1
+                if env.now() - last_error >= cfg.quiet_s:
+                    last_error = env.now()
+                    env.write_error(f"step error ({errors} in a row): {type(e).__name__}: {e}")
+                if errors >= cfg.max_consecutive_errors:
+                    env.write_error(f"{errors} errors in a row, giving up with exit code 3")
+                    return 3
+            env.sleep(pause)
+    finally:
+        for sig, handler in previous:
+            signal.signal(sig, handler)
+    return 0
+
+
+def platform_problem() -> Optional[str]:
+    """None when this machine can run the guard; a readable message where it cannot (Linux, cgroup v2, pidfd)."""
+    if sys.platform != "linux":
+        return "needs Linux with cgroup v2 and pidfd; this platform is not Linux, nothing is watched and nothing is signaled"
+    try:
+        with open("/proc/self/cgroup", "rb") as f:
+            body = f.read().decode("utf-8", "replace")
+    except OSError:
+        return "needs Linux with cgroup v2 and pidfd; /proc is not readable here, nothing is watched and nothing is signaled"
+    if not any(line.startswith("0::") for line in body.splitlines()):
+        return "needs Linux with cgroup v2 and pidfd; no unified hierarchy (no 0:: line in /proc/self/cgroup), nothing is watched and nothing is signaled"
+    try:
+        os.close(os.pidfd_open(os.getpid()))
+    except (AttributeError, OSError) as e:
+        return f"needs Linux with cgroup v2 and pidfd; this kernel or Python cannot open a pidfd ({e}), nothing is watched and nothing is signaled"
+    return None
+
+
+# ---------------------------------------------------------------- command line
+
+NUMERIC_FLAGS = [
+    ("--growth-threshold-percent", "growth_threshold_percent", float),
+    ("--hard-threshold-percent", "hard_threshold_percent", float),
+    ("--zone-percent", "zone_percent", float),
+    ("--growth-mib", "growth_mib", int),
+    ("--growth-window-s", "growth_window_s", float),
+    ("--swap-free-max-percent", "swap_free_max_percent", float),
+    ("--min-candidate-mib", "min_candidate_mib", int),
+    ("--min-shell-mib", "min_shell_mib", int),
+    ("--min-history-mib", "min_history_mib", int),
+    ("--min-history-s", "min_history_s", float),
+    ("--min-status-read-mib", "min_status_read_mib", int),
+    ("--min-status-read-vsize-mib", "min_status_read_vsize_mib", int),
+    ("--session-adj-min", "session_adj_min", int),
+    ("--cache-ttl-s", "cache_ttl_s", float),
+    ("--quiet-s", "quiet_s", float),
+    ("--unconfirmed-backoff-s", "unconfirmed_backoff_s", float),
+    ("--interval-s", "interval_s", float),
+    ("--pause-after-kill-s", "pause_after_kill_s", float),
+    ("--min-kill-interval-s", "min_kill_interval_s", float),
+    ("--max-kills", "max_kills", int),
+    ("--kill-window-s", "kill_window_s", float),
+    ("--kill-wait-s", "kill_wait_s", float),
+    ("--max-consecutive-errors", "max_consecutive_errors", int),
+]
+
+
+def parse_args(argv: list) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="memory-guard: kills the grown session work tree before earlyoom does")
+    parser.add_argument("--config", help="JSON configuration file for machine-dependent values (session cgroups, protected names, thresholds, minimum candidate size)")
+    parser.add_argument("--dry-run", action="store_true", help="print what the guard would do, no signals")
+    parser.add_argument("--once", action="store_true", help="one evaluation and exit (exit 1 on a read error)")
+    for flag, dest, kind in NUMERIC_FLAGS:
+        parser.add_argument(flag, dest=dest, type=kind, default=None, help=f"command-line override of the configuration key {dest}")
+    return parser.parse_args(argv)
+
+
+def build_config(args: argparse.Namespace) -> tuple:
+    """(config, warnings): defaults, then the --config document, then the command line."""
+    merged = {**DEFAULT_CONFIG, **RUNTIME_DEFAULTS}
+    if args.config:
+        try:
+            with open(args.config, "rb") as f:
+                doc = json.load(f)
+        except OSError as e:
+            raise ConfigError(f"the configuration file {args.config} cannot be read: {e}")
+        except UnicodeDecodeError as e:
+            raise ConfigError(f"the configuration file {args.config} is not valid UTF-8 ({e.reason})")
+        except json.JSONDecodeError as e:
+            raise ConfigError(f"the configuration file {args.config} is not valid JSON: {e}")
+        valid, warnings = config_from_document(doc, args.config)
+        merged.update(valid)
+    else:
+        warnings = []
+    for _, dest, kind in NUMERIC_FLAGS:
+        value = getattr(args, dest)
+        if value is not None:
+            kind_name = "int" if kind is int else "num"
+            numeric = {k: (t, m) for k, t, m in NUMERIC_KEYS}
+            _check_number(dest, value, kind_name, numeric[dest][1])
+            merged[dest] = value
+    ns = SimpleNamespace(**merged)
+    ns.dry_run = args.dry_run
+    ns.once = args.once
+    ns.protected_names_re = re.compile(merged["protected_names"])
+    ns.session_main_names_re = re.compile(merged["session_main_names"])
+    return ns, warnings
+
+
+def start_line(cfg: SimpleNamespace, pid: int) -> str:
+    mode = "once" if cfg.once else "loop"
+    return (f"start pid={pid} growth={cfg.growth_threshold_percent:g} hard={cfg.hard_threshold_percent:g} zone={cfg.zone_percent:g} "
+            f"min_candidate_mib={cfg.min_candidate_mib} interval_s={cfg.interval_s:g} mode={mode}{' dry-run' if cfg.dry_run else ''}")
+
+
+def main(argv: list, system: Optional[System] = None) -> int:
+    args = parse_args(argv)
+    try:
+        cfg, warnings = build_config(args)
+    except ConfigError as e:
+        print(f"memory-guard: {e}", file=sys.stderr, flush=True)
+        return 2
+    for w in warnings:
+        print(f"memory-guard: WARNING {w}", file=sys.stderr, flush=True)
+    problem = platform_problem()
+    if problem:
+        print(f"memory-guard: {problem}", file=sys.stderr, flush=True)
+        return 2
+    env = system or System()
+    env.write(start_line(cfg, os.getpid()))
+    st = State()
+    if cfg.once:
+        try:
+            result = step(cfg, env, st, os.getpid())
+        except Exception as e:
+            env.write_error(f"read error: {type(e).__name__}: {e}")
+            return 1
+        env.write(f"result={result}")
+        return 0
+    env.lock_memory()
+    return loop(cfg, env, st, os.getpid())
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
