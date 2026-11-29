@@ -1,9 +1,10 @@
 /* global setTimeout, clearTimeout */
 /**
  * Tests for hooks/jev-compaction.mjs where two changes meet: the mark of a change of directory (OMC_JEV_COMPACT_PRIVATE_PATHS; `[dir ...]` at the end of the trace of a shell
- * call, which the next compaction reads the directory of the shell from) and the stages that merge traces (OMC_JEV_COMPACT_BLOCKS: a series of traces; OMC_JEV_COMPACT_ARCHIVE:
- * neighbouring traces of one identical call); and the candidate search of the own threshold's estimate with a list of private paths and the block traces both on. Each case runs the
- * module through register(on) in the active mode and reads the whole body of every request to Jev; no network, files are a map in memory.
+ * call, which the next compaction reads the directory of the shell from) and the stages that merge or lower traces (OMC_JEV_COMPACT_BLOCKS: a series of traces, and the second
+ * round of the token cascade, OMC_JEV_COMPACT_TARGET_PERCENT; OMC_JEV_COMPACT_ARCHIVE: neighbouring traces of one identical call); and the candidate search of the own
+ * threshold's estimate with a list of private paths and the block traces both on. Each case runs the module through register(on) in the active mode and reads the whole body of
+ * every request to Jev; no network, files are a map in memory.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -74,8 +75,9 @@ const apiForm = (messages) => messages.map((m) => ({
 }));
 
 // One process of the host: register(on) once, then any number of compactions, each of the messages it is given. `start` is the directory the host reports with
-// session.start before the first one. The answers of Jev: the score set with setScore for a result, 3 for a block of text, 0 for a series of traces.
-async function host({ env = {}, start = [], tokens = 190000 } = {}) {
+// session.start before the first one. The answers of Jev: the score set with setScore for a result, 3 for a block of text, 0 for a series of traces; `answer`
+// (state, question, item) gives the score of every question instead.
+async function host({ env = {}, start = [], tokens = 190000, answer } = {}) {
   const e = { ...ENV, ...env };
   const state = { score: 0 };
   const files = new Map();
@@ -91,7 +93,7 @@ async function host({ env = {}, start = [], tokens = 190000 } = {}) {
         const b = JSON.parse(init.body);
         const answers = Object.fromEntries(Object.keys(b.questions).map((q) => {
           const item = b.state.items?.[q];
-          return [q, { type: 'score', score: item ? (item.kind === 'trace_series' ? 0 : state.score) : b.state.blocks ? 3 : 0.6, confidence: 0.9 }];
+          return [q, { type: 'score', score: answer ? answer(b.state, q, item) : item ? (item.kind === 'trace_series' ? 0 : state.score) : b.state.blocks ? 3 : 0.6, confidence: 0.9 }];
         }));
         return { ok: true, status: 200, headers: {}, text: JSON.stringify({ answers }) };
       },
@@ -112,7 +114,7 @@ async function host({ env = {}, start = [], tokens = 190000 } = {}) {
     return { out, record, body: bodies.slice(from).join('\n'), written: [...files.entries()].filter(([p]) => !seen.has(p)).map(([, t]) => t).join('\n') };
   };
   return {
-    $, handlers, compact,
+    $, handlers, compact, bodies, files,
     load: (rows) => { messages = rows; },
     setEnv: (patch) => { for (const [k, v] of Object.entries(patch)) { if (v === undefined) delete e[k]; else e[k] = v; } },
     setScore: (score) => { state.score = score; },
@@ -174,6 +176,164 @@ describe('the mark in the conversation a compaction installs', () => {
     const two = await session.compact(followed(one, 100));
     expect(two.record).toMatchObject({ result: 'jev', secret_held: 0 });
     expectSent(two, 100);
+  }, 20000);
+});
+
+describe('the second round of the token cascade and the mark', () => {
+  const leaving = 'cd /work/app && npm test';
+  // A step of the work done in the public directory: a note of 3500 characters and the read of a public file by a relative name.
+  const step = (id) => [
+    { role: 'assistant', text: `Note ${id}. ${'r'.repeat(3500)}`, toolUses: [{ tool_use_id: id, tool: 'Bash', input: { command: `cat notes-${id}.txt` } }] },
+    { role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: id, text: `${id.toUpperCase()}-END ${'v'.repeat(600)}`, isError: false }] },
+  ];
+  // The shell starts in the public directory, the first call leads into the private one, and the call that leaves it stands before the work done there.
+  const first = () => handled([TASK, ...turn([['t0', ...bash('cd /data/clients && ls')]]), ...turn([[`p0`, ...bash(leaving)]]), ...Array.from({ length: 60 }, (_, k) => step(`w${k}`)).flat(), ...tail()]);
+  // After that compaction: thirty new calls in the public directory, before a new tail.
+  const later = (run) => handled([...run.out.messages.slice(0, -2), ...Array.from({ length: 30 }, (_, k) => turn([[`n${k}`, ...bash(`cat build-${k}.log`)]], 5000)).flat(), ...tail()]);
+  // The answers of Jev: the top level for a block of text, 0 for the call that leaves the private directory, 0.4 for every other result.
+  const rating = (state, _question, item) => (state.blocks ? 3 : String(item?.input ?? '').includes(leaving) ? 0 : 0.4);
+
+  it('keeps the trace with the mark when the second round reaches its target, so the next compaction sends the results of the public directory', async () => {
+    const session = await host({ env: { OMC_JEV_COMPACT_TARGET: undefined, OMC_JEV_COMPACT_TARGET_PERCENT: '60', OMC_JEV_COMPACT_BLOCKS: 'active' }, start: '/work/app', tokens: 170000, answer: rating });
+    const one = await session.compact(first());
+    expect(one.record).toMatchObject({ result: 'jev', cascade_pass: 'F2', f2: { reason: 'goal_reached' } });
+    expect(traceLines(one, leaving)).toEqual([expect.stringMatching(/^\[compacted\] Bash\(cd \/work\/app && npm test\) - result of \d+ chars removed \[dir [a-z0-9]+\]$/)]);
+    // Without the mark the next compaction reads the shell as still in the private directory the first call leads into, and holds every result after it.
+    session.setEnv({ OMC_JEV_COMPACT_TARGET: '0.1', OMC_JEV_COMPACT_TARGET_PERCENT: undefined, OMC_JEV_COMPACT_BLOCKS: undefined });
+    session.setScore(0);
+    const two = await session.compact(later(one));
+    expect(two.record).toMatchObject({ result: 'jev', secret_skipped: 0, secret_held: 0 });
+    // The results of the two calls before the new tail are no candidates.
+    for (let k = 0; k < 28; k++) expect(two.body, `call n${k}`).toContain(`N${k}-END`);
+  }, 20000);
+
+  it('keeps it as before when the second round is not needed', async () => {
+    const session = await host({ env: { OMC_JEV_COMPACT_TARGET: undefined, OMC_JEV_COMPACT_TARGET_PERCENT: '60', OMC_JEV_COMPACT_BLOCKS: 'active' }, start: '/work/app', tokens: 100000, answer: rating });
+    const one = await session.compact(first());
+    expect(traceLines(one, leaving)).toEqual([expect.stringMatching(/^\[compacted\] Bash\(cd \/work\/app && npm test\) - result of \d+ chars removed \[dir [a-z0-9]+\]$/)]);
+  }, 20000);
+});
+
+describe('a block of text that quotes a result a private path withholds', () => {
+  // A file of the private directory: a listing with identifiers and a sentence of an offer; its last line has the hash of another run of 32 characters (see below).
+  const file = ['id,name,city,contact', 'ZIRKA-4471-qm,"Zirka Sp. z o.o.",Warszawa,biuro@zirka.example', '', 'The offer covers the delivery of forty pallets to the warehouse in Warszawa by the end of March and the insurance of the goods on the way.', '.r,uh,fesfa.lxmmqxbxcwu,iijojdqy'].join('\n');
+  const call = (id, command) => ({ role: 'assistant', text: 'Step.', toolUses: [{ tool_use_id: id, tool: 'Bash', input: { command } }] });
+  const result = (id, text) => ({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: id, text, isError: false }] });
+  const reply = (text) => ({ role: 'assistant', text, toolUses: [] });
+  // The shell enters the private directory, a call there reads the file, the assistant answers, and the shell leaves the directory again.
+  const quoting = (text) => handled([TASK, call('t0', 'cd /data/clients && ls'), result('t0', 'T0-END vvv'), call('t1', 'cat list.csv'), result('t1', file), reply(text), call('t2', 'cd /work/app && npm test'), result('t2', 'T2-END vvv'), ...steps(8, 10, 3000), ...tail()]);
+  // The answer stays in the conversation word for word, and its quoted words reach neither Jev nor a file.
+  const expectHeld = (run, quoted) => {
+    expect(run.record.blocks.verdicts).toMatchObject({ eligible: 1, secret: 1, asked: 0 });
+    expect(run.body).not.toContain(quoted);
+    expect(run.written).not.toContain(quoted);
+    expect(run.out.messages.some((m) => m.role === 'assistant' && m.text.includes(quoted))).toBe(true);
+  };
+  const expectAsked = (run, quoted) => {
+    expect(run.record.blocks.verdicts).toMatchObject({ eligible: 1, secret: 0, asked: 1 });
+    expect(run.body).toContain(quoted);
+  };
+
+  // The start of the sentence of the offer, `n` characters long: a run of letters alone.
+  const words = (n) => file.slice(file.indexOf('The offer'), file.indexOf('The offer') + n);
+
+  it.each([
+    ['an identifier of a row', `Notes. The first row of the client list is ZIRKA-4471-qm, the rest is as before. ${'q'.repeat(2500)}`, 'ZIRKA-4471-qm'],
+    ['a run of its words', `Notes from the file: The offer covers the delivery of forty pallets to the warehouse in Warszawa, and nothing else changed since then. ${'q'.repeat(2500)}`, 'The offer covers the delivery of forty pallets to the warehouse in Warszawa'],
+    ['a run of exactly 32 of its letters', `Notes from the file: ${words(32)}, and nothing else changed since then. ${'q'.repeat(2500)}`, words(32)],
+    ['a run of exactly 8 of its characters with a digit', `Notes. The identifier ends in 4471-qm, as the file writes it. ${'q'.repeat(2500)}`, '4471-qm,'],
+  ])('is neither asked about nor moved to a file when it quotes %s, whatever Jev would say', async (_label, text, quoted) => {
+    for (const level of [0, 3]) {
+      const session = await host({ env: { OMC_JEV_COMPACT_BLOCKS: 'active' }, start: '/work/app', answer: (state) => (state.blocks ? level : 0.6) });
+      expectHeld(await session.compact(quoting(text)), quoted);
+    }
+  }, 20000);
+
+  it.each([
+    ['the same matter in other words', `Notes. Zirka has to get forty pallets to its Warszawa warehouse before April, and the goods are insured on the way. ${'q'.repeat(2500)}`, 'forty pallets to its Warszawa warehouse'],
+    ['a short run of its words', `Notes. The file also speaks about the insurance of the goods. ${'q'.repeat(2500)}`, 'the insurance of the goods'],
+    ['a run of 31 of its letters', `Notes from the file: ${words(31)}, and nothing else changed since then. ${'q'.repeat(2500)}`, words(31)],
+    ['a run of 7 of its characters with a digit', `Notes. The identifier ends in 4471-qm as the file writes it. ${'q'.repeat(2500)}`, '4471-qm'],
+    // The two runs of the last line of the file and of this answer have the same hash and not one word in common.
+    ['another run with the same hash as a run of the file', `Roll of the file: jjfacdvadhuqe pc.hsvcodkfluzqb n, as far as the hash goes. ${'q'.repeat(2500)}`, 'jjfacdvadhuqe pc.hsvcodkfluzqb n'],
+  ])('is asked about as before when it holds %s', async (_label, text, quoted) => {
+    const session = await host({ env: { OMC_JEV_COMPACT_BLOCKS: 'active' }, start: '/work/app' });
+    expectAsked(await session.compact(quoting(text)), quoted);
+  }, 20000);
+
+  it('is not told by the words of a result that a secret path alone withholds', async () => {
+    const session = await host({ env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '/data/none', OMC_JEV_COMPACT_BLOCKS: 'active' }, start: '/work/app' });
+    const rows = handled([TASK, call('t1', 'cat /home/u/.ssh/id_ed25519'), result('t1', file), reply(`Notes. The first row is ZIRKA-4471-qm. ${'q'.repeat(2500)}`), ...steps(8, 10, 3000), ...tail()]);
+    const run = await session.compact(rows);
+    expect(run.record).toMatchObject({ secret_skipped: 1 }); // the result itself is withheld, as before
+    expect(run.body).not.toContain('biuro@zirka.example');
+    expectAsked(run, 'ZIRKA-4471-qm');
+  }, 20000);
+
+  // Five answers of common words in a conversation of public calls only.
+  const common = () => handled([TASK, ...steps(2, 1, 600), reply(`The build finished without errors, and the tests of the changed files pass. ${'c'.repeat(300)}`), ...steps(2, 10, 600), reply(`I read the notes and compared them with the results of the last run. ${'d'.repeat(300)}`), ...steps(2, 20, 600), reply(`The list of open points is shorter now, the rest waits for the review. ${'e'.repeat(300)}`), ...steps(2, 30, 600), reply(`Nothing else changed in the configuration of the project. ${'f'.repeat(300)}`), ...steps(2, 40, 600), reply(`The next step is the documentation of the new option. ${'g'.repeat(300)}`), ...steps(2, 50, 600), ...tail()]);
+
+  it.each([
+    ['a list of private paths', { OMC_JEV_COMPACT_BLOCKS: 'active' }],
+    ['no list of private paths', { OMC_JEV_COMPACT_BLOCKS: 'active', OMC_JEV_COMPACT_PRIVATE_PATHS: undefined }],
+  ])('asks about the same blocks of common words with %s and no call on a private path', async (_label, env) => {
+    const session = await host({ env, start: '/work/app' });
+    const run = await session.compact(common());
+    expect(run.record.blocks.verdicts).toMatchObject({ eligible: 5, known: 0, secret: 0, unchecked: 0, asked: 5 });
+    expect(run.record.blocks.verdicts.ask).toMatchObject({ items: 5, answered: 5 });
+  }, 20000);
+
+  it('is asked about at a later compaction once the result is a trace', async () => {
+    const session = await host({ env: { OMC_JEV_COMPACT_BLOCKS: 'active' }, start: '/work/app', answer: (state) => (state.blocks ? 3 : 0.6) });
+    const text = `Notes. The first row of the client list is ZIRKA-4471-qm, the rest is as before. ${'q'.repeat(2500)}`;
+    const one = await session.compact(quoting(text));
+    expectHeld(one, 'ZIRKA-4471-qm');
+    // The result of the call is a trace now: nothing is left to compare the words of the block with.
+    const later = await session.compact(handled([...one.out.messages.slice(0, -2), ...steps(8, 100, 3000), ...tail()]));
+    expectAsked(later, 'ZIRKA-4471-qm');
+  }, 20000);
+
+  it('loses a verdict made while no such result was in the conversation, so that the second round asks about it no more', async () => {
+    const session = await host({ env: { OMC_JEV_COMPACT_BLOCKS: 'active' }, start: '/work/app', tokens: 170000 });
+    const text = `Notes. The first row of the client list is ZIRKA-4471-qm, the rest is as before. ${'q'.repeat(2500)}`;
+    // Jev kept the block while the file was not read in this conversation: its verdict stands. A message of the user follows it, so no trace joins its row.
+    const one = await session.compact(handled([TASK, reply(text), { role: 'user', text: 'Thanks, go on.', toolUses: [] }, ...steps(8, 10, 3000), ...tail()]));
+    expect(one.record.blocks.verdicts).toMatchObject({ eligible: 1, known: 0, asked: 1 });
+    // The file is read afterwards, and a conversation above its target brings the second round, which asks about the blocks Jev kept.
+    session.setEnv({ OMC_JEV_COMPACT_TARGET: undefined, OMC_JEV_COMPACT_TARGET_PERCENT: '60' });
+    const notes = Array.from({ length: 60 }, (_, k) => [{ role: 'assistant', text: `Note ${k}. ${'r'.repeat(3500)}`, toolUses: [{ tool_use_id: `w${k}`, tool: 'Bash', input: { command: `cat notes-${k}.txt` } }] }, result(`w${k}`, `W${k}-END ${'v'.repeat(600)}`)]).flat();
+    const two = await session.compact(handled([...one.out.messages.slice(0, -2), call('r1', 'cat /data/clients/list.csv'), result('r1', file), ...notes, ...tail()]));
+    expect(two.record).toMatchObject({ result: 'jev', f2: { ties: { asked: 1, group_items: 56 } }, blocks: { verdicts: { eligible: 59, known: 0, secret: 1, unchecked: 2, asked: 56 } } });
+    expect(two.body).not.toContain('ZIRKA-4471-qm');
+  }, 20000);
+
+  const noted = `Summary. The first row of the client list is ZIRKA-4471-qm, the rest is as before. ${'q'.repeat(2500)}`;
+
+  it('is held back by the pass before the own request to compact', async () => {
+    const session = await host({ env: { OMC_JEV_COMPACT_BLOCKS: 'active', OMC_JEV_COMPACT_AT_PERCENT: '60' } });
+    const compacts = [];
+    session.$.session.compact = async () => { compacts.push(true); return {}; };
+    session.load(handled([TASK, call('t0', 'cd /data/clients && ls'), result('t0', 'T0-END vvv'), call('t1', 'cat list.csv'), result('t1', file), reply(noted), ...steps(40, 10, 5000), { role: 'user', text: 'Good, now sum up the results.', toolUses: [] }, { role: 'assistant', text: 'Summary: done.', toolUses: [] }]));
+    const out = await session.handlers['turn.complete'](session.$, { isAborted: false }, async () => 'ok');
+    expect(out).toBe('ok');
+    expect(compacts).toHaveLength(1);
+    expect(session.bodies.join('\n')).not.toContain('ZIRKA-4471-qm');
+  }, 20000);
+
+  it('is held back by the pass in the background at the end of a turn', async () => {
+    const session = await host({ env: { OMC_JEV_COMPACT_BLOCKS: 'active', OMC_JEV_COMPACT_AT_PERCENT: '60' }, tokens: 100000 });
+    // The answer lived a turn: a message of the user came after it.
+    session.load(handled([TASK, call('t0', 'cd /data/clients && ls'), result('t0', 'T0-END vvv'), call('t1', 'cat list.csv'), result('t1', file), reply(noted), { role: 'user', text: 'Go on.', toolUses: [] }, ...steps(6, 10, 3000), ...tail()]));
+    const turn = () => session.handlers['turn.complete'](session.$, { isAborted: false }, async () => 'ok');
+    expect(await turn()).toBe('ok'); // the first turn reads the configuration
+    // The pass runs beside the turn and nothing awaits it: it has ended when no call of the host came for a moment.
+    let last = Date.now();
+    for (const part of ['fs', 'http', 'session', 'env', 'settings', 'clock']) {
+      for (const [name, fn] of Object.entries(session.$[part])) if (typeof fn === 'function') session.$[part][name] = (...args) => { last = Date.now(); return fn(...args); };
+    }
+    expect(await turn()).toBe('ok');
+    while (Date.now() - last < 400) await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(session.bodies.join('\n')).not.toContain('ZIRKA-4471-qm');
   }, 20000);
 });
 

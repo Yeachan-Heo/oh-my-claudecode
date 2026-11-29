@@ -4081,7 +4081,7 @@ async function askJev($, cfg, state, questions) {
     invalid.invalid = true;
     throw invalid;
   }
-  return cfg.jevUsage ? withJevMeta(body.answers, { usage: sanitizeJevUsage(body.usage), raw: body.usage, model: usageModel(body.model) }) : body.answers;
+  return cfg.jevUsage ? withJevMeta(body.answers, { usage: sanitizeJevUsage(body.usage), raw: body.usage, model: usageModel(body.model, cfg.privatePaths) }) : body.answers;
 }
 
 // Usage of Jev's requests (OMC_JEV_COMPACT_JEV_USAGE). The usage and the model of an answer ride along with the answers as a non-enumerable property: spread,
@@ -4092,11 +4092,11 @@ function withJevMeta(answers, meta) {
   return answers;
 }
 const jevMetaOf = (answers) => answers?.[JEV_META_KEY];
-// The model name is text of the server and goes into the record: through both masks (the shared one under the mask of a series), on one line, and cut. The masks
-// read a bounded start of it.
+// The model name is text of the server and goes into the record: through both masks (the shared one under the mask of a series), with a line that names a path of
+// OMC_JEV_COMPACT_PRIVATE_PATHS left out (omitSecretLines), on one line, and cut. The masks read a bounded start of it.
 const JEV_MODEL_MAX_CHARS = 100;
 const JEV_MODEL_SCAN_CHARS = 600;
-const usageModel = (model) => (typeof model === 'string' ? clip(oneLine(cleanForJevLong(maskSecrets(model.slice(0, JEV_MODEL_SCAN_CHARS)))), JEV_MODEL_MAX_CHARS) : null);
+const usageModel = (model, privatePaths) => (typeof model === 'string' ? clip(oneLine(cleanForJevLong(maskSecrets(omitSecretLines(model.slice(0, JEV_MODEL_SCAN_CHARS), privatePaths)))), JEV_MODEL_MAX_CHARS) : null);
 // Only finite token counts of zero or more; anything else is no data.
 function sanitizeJevUsage(usage) {
   const isCount = (n) => Number.isFinite(n) && n >= 0;
@@ -5617,9 +5617,62 @@ async function askBlockVerdicts($, cfg, items, opts) {
   return { verdicts, stats };
 }
 
+// A block of text may hold what a result that a private path withholds (OMC_JEV_COMPACT_PRIVATE_PATHS) holds: the paths its own words name say nothing about where the words come
+// from. A block quotes such a result when the two share a run of QUOTE_CHARS characters, or a shorter run with a digit in it (an identifier, an amount, a date): common words make
+// shorter runs by chance. Every run of the withheld results stands in the index once, the long ones by a 32-bit hash of their characters (a hit is checked against the words
+// themselves), so a block is read in time linear in its own length and theirs. The results are indexed up to QUOTE_MAX_CHARS together; beyond that every block counts as quoting one.
+const QUOTE_CHARS = 32;
+const QUOTE_DIGIT_CHARS = 8;
+const QUOTE_MAX_CHARS = 500000;
+// The roll of the hash: h' = h * QUOTE_BASE - c(out) * QUOTE_POWER + c(in), all in 32 bits.
+const QUOTE_BASE = 131;
+const QUOTE_POWER = (() => { let p = 1; for (let k = 0; k < QUOTE_CHARS; k++) p = Math.imul(p, QUOTE_BASE); return p; })();
+const DIGIT = /\d/g;
+// The starts in `text` of its runs of QUOTE_DIGIT_CHARS characters that hold a digit: each digit stands in up to QUOTE_DIGIT_CHARS runs, repeated starts are none of the caller's concern.
+function* digitRunStarts(text) {
+  for (const found of text.matchAll(DIGIT)) for (let i = Math.max(0, found.index - QUOTE_DIGIT_CHARS + 1); i <= found.index; i++) yield i;
+}
+// Says of a block of text whether it quotes one of the `texts` (see above); undefined when there is nothing they could share.
+function quoteIndex(texts) {
+  if (texts.reduce((n, t) => n + t.length, 0) > QUOTE_MAX_CHARS) return () => true;
+  const runs = new Set();
+  const short = new Set();
+  for (const t of texts) {
+    let h = 0;
+    for (let i = 0; i < QUOTE_CHARS; i++) h = (Math.imul(h, QUOTE_BASE) + (t.charCodeAt(i) || 0)) >>> 0;
+    for (let i = QUOTE_CHARS; t.length >= QUOTE_CHARS; i++) {
+      runs.add(h | 0);
+      if (i >= t.length) break;
+      h = (Math.imul(h, QUOTE_BASE) - Math.imul(t.charCodeAt(i - QUOTE_CHARS), QUOTE_POWER) + t.charCodeAt(i)) >>> 0;
+    }
+    for (const i of digitRunStarts(t)) if (i + QUOTE_DIGIT_CHARS <= t.length) short.add(t.slice(i, i + QUOTE_DIGIT_CHARS));
+  }
+  if (!runs.size && !short.size) return undefined;
+  return (text) => {
+    let h = 0;
+    for (let i = 0; i < QUOTE_CHARS; i++) h = (Math.imul(h, QUOTE_BASE) + (text.charCodeAt(i) || 0)) >>> 0;
+    for (let i = QUOTE_CHARS; text.length >= QUOTE_CHARS; i++) {
+      // The hash of another run may be the same: the words themselves decide.
+      if (runs.has(h | 0) && texts.some((t) => t.includes(text.slice(i - QUOTE_CHARS, i)))) return true;
+      if (i >= text.length) break;
+      h = (Math.imul(h, QUOTE_BASE) - Math.imul(text.charCodeAt(i - QUOTE_CHARS), QUOTE_POWER) + text.charCodeAt(i)) >>> 0;
+    }
+    for (const i of digitRunStarts(text)) if (short.has(text.slice(i, i + QUOTE_DIGIT_CHARS))) return true;
+    return false;
+  };
+}
+
+// The texts of the results a private path withholds: the candidates `withList` holds and the same search without the list (`bare`) does not, so a result that a secret path holds on its
+// own is none. What a block of text may quote (quoteIndex).
+function withheldTexts(withList, bare) {
+  const secret = new Set(bare.filter((c) => c.secret || c.proseSecret).map((c) => c.id));
+  return withList.filter((c) => (c.secret || c.proseSecret) && !secret.has(c.id)).map((c) => c.res.text || '').filter(Boolean);
+}
+
 // The verdicts of the blocks of `plan` (blockRows): the ones the process or the files hold, and Jev's for the rest, within `ctx.deadline`. Sets plan.verdicts. A block is asked only when it
-// can be moved at all: not beyond the scan limits, with a trace shorter than its text in tokens, naming no secret path and unchanged by masking. ctx: user (userTask), deadline, requestMs,
-// minAge (only blocks that lived this many turns), low, cancel, writeDeadline, extra (fields of the header). Returns the counts; never rejects.
+// can be moved at all: not beyond the scan limits, with a trace shorter than its text in tokens, naming no secret path, unchanged by masking and quoting no result a private path
+// withholds (ctx.withheld: a function that gives their texts when a block is there to check; such a block loses a verdict made earlier, so no question and no file gets its words).
+// ctx: user (userTask), deadline, requestMs, minAge (only blocks that lived this many turns), low, cancel, writeDeadline, extra (fields of the header). Returns the counts; never rejects.
 async function ensureBlockVerdicts($, cfg, plan, ctx) {
   const sessionId = plan.sessionId;
   const stats = { items: plan.items.length, aged: 0, eligible: 0, known: 0, secret: 0, unchecked: 0, too_long: 0, too_short: 0 };
@@ -5638,12 +5691,20 @@ async function ensureBlockVerdicts($, cfg, plan, ctx) {
     const known = await readBlockVerdicts($, cfg, sessionId, eligible.map((it) => it.key), ctx.deadline, unread);
     for (const [key, v] of known) plan.verdicts.set(key, v);
     stats.known = known.size;
-    // The checks for a secret run on the blocks to ask about, the largest first (masking has quadratic patterns), within the budget of the check.
+    // The checks for a secret and for a quotation run on the blocks to ask about, the largest first (masking has quadratic patterns), within the budget of the check: a block
+    // past the budget stays word for word as one that quotes does.
     const budget = { left: BLOCK_SCAN_BUDGET_CHARS, deadline: ctx.deadline };
+    const quotes = eligible.length && ctx.withheld ? quoteIndex(await ctx.withheld()) : undefined;
     const toAsk = [];
     for (const it of eligible.filter((x) => !known.has(x.key) && !unread.has(x.key)).sort((a, b) => b.chars - a.chars)) {
       const why = secretCheck(it.body, cfg.privatePaths, budget, cfg.pasteMaxChars);
-      if (why === 'secret') { held.add(it.key); stats.secret++; } else if (why) stats.unchecked++; else toAsk.push(it);
+      if (why === 'secret') { held.add(it.key); stats.secret++; } else if (why) stats.unchecked++;
+      else if (quotes?.(it.body)) stats.secret++;
+      else toAsk.push(it);
+    }
+    // A block with a verdict of an earlier pass is compared too: the file it quotes may have been read again since.
+    for (const it of eligible) {
+      if (known.has(it.key) && quotes?.(it.body)) { known.delete(it.key); plan.verdicts.delete(it.key); stats.known--; stats.secret++; }
     }
     stats.asked = toAsk.length;
     if (!toAsk.length) return stats;
@@ -5778,7 +5839,14 @@ async function fillBlockVerdicts($, cfg, messages, ctx) {
     }
     const extra = blockSignals(cfg.rates, prefix + listTokens(api, cfg.rates), plan.items, prefix, limit);
     pending = cfg.jevUsage ? newJevUsagePending() : undefined;
-    const stats = await ensureBlockVerdicts($, cfg.jevUsage ? { ...cfg, usageRecord: used, usagePending: pending } : cfg, plan, { ...ctx, user, extra });
+    // The results a private path withholds in this conversation, as decide finds them: the directories are walked and the candidates are searched with and without the list, when a block is there to check.
+    const withheld = cfg.privatePaths.length
+      ? async () => {
+        const search = { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined };
+        return withheldTexts(findCandidates(messages, cfg.privatePaths, cfg.notifications, { ...search, marks: (await directoryWalk($, { agentId: undefined }, cfg, messages, ctx.deadline)).walk }), findCandidates(messages, [], cfg.notifications, search));
+      }
+      : undefined;
+    const stats = await ensureBlockVerdicts($, cfg.jevUsage ? { ...cfg, usageRecord: used, usagePending: pending } : cfg, plan, { ...ctx, user, extra, withheld });
     return { rows: plan.stats.rows, blocks: plan.stats.blocks, ...stats, ...used };
   } catch (error) {
     // The requests still tracked wait for their answers (each ends by its own timeout) and their entries go into the record this pass writes; without
@@ -5852,8 +5920,9 @@ function resultEntries(candidates, rates, shape) {
     const t = itemTokens(c, rates);
     const now = t[c.keep ?? 'full'];
     if (c.keep !== 'trace' && now - t.trace > 0) entries.push({ id: `w:${c.id}`, kind: 'result', score: c.score, gain: now - t.trace, tokens: t.full, c, to: 'trace' });
+    // The trace of a change of directory stays (c.mark), as in the pass `drop` of the cascade: without it the next compaction would read the calls after it from the wrong directory.
     const dropGain = Math.min(now, t.trace) - t.drop;
-    if (dropGain > 0) entries.push({ id: `w:${c.id}:drop`, kind: 'result', score: c.score, gain: dropGain, tokens: t.full, c, to: 'drop', ...(c.keep !== 'trace' ? { requires: `w:${c.id}` } : {}) });
+    if (dropGain > 0 && !c.mark) entries.push({ id: `w:${c.id}:drop`, kind: 'result', score: c.score, gain: dropGain, tokens: t.full, c, to: 'drop', ...(c.keep !== 'trace' ? { requires: `w:${c.id}` } : {}) });
   }
   return entries;
 }
@@ -7551,8 +7620,10 @@ async function decide($, e, cfg, record, started, pending) {
     blockUser = cfg.fullInput ? userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, cfg.notUserPrefixes, ownerLimitsOf(cfg)) : user;
     const prefix = known?.detail ? prefixTokens(known.detail) : 0;
     const extra = blockSignals(cfg.rates, tokens ? tokens.tokens : prefix + listTokens(api, cfg.rates), blockPlan.items, prefix, ruleTarget ?? null);
+    // The results a private path withholds: the candidates beside the same search without the list (withheldTexts). A block that quotes one stays word for word.
+    const withheld = cfg.privatePaths.length ? () => withheldTexts(candidates, findCandidates(messages, [], cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined })) : undefined;
     blocksAsk = blockOn
-      ? ensureBlockVerdicts($, cfg, blockPlan, { user: blockUser, deadline, requestMs: REQUEST_MS, extra })
+      ? ensureBlockVerdicts($, cfg, blockPlan, { user: blockUser, deadline, requestMs: REQUEST_MS, extra, withheld })
       : readBlockVerdicts($, cfg, record.session_id, blockPlan.items.map((it) => it.key), deadline).then((known0) => { for (const [key, v] of known0) blockPlan.verdicts.set(key, v); return { known: known0.size }; }, () => ({ error: 1 }));
   }
   const [results, , blockAsked] = await Promise.all([Promise.all(runs), pasted?.asks, blocksAsk]);
@@ -8041,7 +8112,7 @@ async function ownThreshold($, e, next) {
       try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
       await writeRecord($, cfg, {
         ts: isoNow(), point: POINT, event: 'own_threshold', session_id: sessionId ?? null, agent_id: null, result: 'rejected',
-        reason, tokens, window, at_percent: cfg.atPercent, detail: clip(oneLine(maskSecrets(detailText)), 200),
+        reason, tokens, window, at_percent: cfg.atPercent, detail: clip(oneLine(maskSecrets(omitSecretLines(detailText, cfg.privatePaths))), 200),
       });
     }
   } catch { /* the threshold never breaks a turn */ }

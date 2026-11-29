@@ -48,8 +48,8 @@ const apiForm = (messages) => messages.map((m) => ({
 
 // One process of the host: register(on) once, then any number of compactions, each of the messages it is given. `start` is the directory (or the
 // directories, in order) the host reports with session.start before the first one; `cwd` may be changed between compactions; null makes the host throw,
-// 'hang' makes it never answer.
-async function host({ env = {}, cwd = '/work/app', start = [], score = 3, tokens = 30000 } = {}) {
+// 'hang' makes it never answer. `jev.model` and `jev.usage` are fields of every answer of Jev besides its scores.
+async function host({ env = {}, cwd = '/work/app', start = [], score = 3, tokens = 30000, jev = {} } = {}) {
   const e = { ...ENV, ...env };
   const files = new Map();
   const bodies = [];
@@ -64,7 +64,7 @@ async function host({ env = {}, cwd = '/work/app', start = [], score = 3, tokens
     env: { get: async (n) => e[n] },
     settings: { read: async () => undefined },
     fs: { read: async (p) => { if (!files.has(p)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); return files.get(p); }, exists: async (p) => files.has(p), stat: async () => ({ kind: 'file', size: 1, mtimeMs: Date.now(), isLink: false }), write: async (p, t) => { files.set(p, t); }, list: async () => [] },
-    http: { fetch: async (url, init) => { bodies.push(init.body); const b = JSON.parse(init.body); return { ok: true, status: 200, headers: {}, text: JSON.stringify({ answers: Object.fromEntries(Object.keys(b.questions).map((q) => [q, { type: 'score', score, confidence: 0.9 }])) }) }; } },
+    http: { fetch: async (url, init) => { bodies.push(init.body); const b = JSON.parse(init.body); return { ok: true, status: 200, headers: {}, text: JSON.stringify({ answers: Object.fromEntries(Object.keys(b.questions).map((q) => [q, { type: 'score', score, confidence: 0.9 }])), ...(jev.model !== undefined ? { model: jev.model } : {}), ...(jev.usage ? { usage: jev.usage } : {}) }) }; } },
     clock: { after: (ms, fn) => { const t = setTimeout(fn, ms); return { cancel: () => clearTimeout(t) }; }, sleep: async () => { throw new Error('sleep'); } },
     session: { id: async () => 'sess-paths', usage: async () => ({ context: { tokens, window: 200000 } }), messages: async (o) => (o?.as === 'api' ? apiForm(messages) : messages), compact: async () => ({}), cwd: cwdRead },
     ui: { log: () => {}, toast: () => {} },
@@ -81,7 +81,7 @@ async function host({ env = {}, cwd = '/work/app', start = [], score = 3, tokens
     const record = [...files.entries()].filter(([p]) => !seen.has(p) && p.includes('compaction-spool')).map(([, t]) => JSON.parse(t)).find((r) => r.event === 'compact');
     return { out, record, body: bodies.slice(from).join('\n'), written: [...files.entries()].filter(([p]) => !seen.has(p)).map(([, t]) => t).join('\n'), messages, cwdRead };
   };
-  return { compact: compactRows, started, setCwd: (dir) => { current = dir; } };
+  return { compact: compactRows, started, setCwd: (dir) => { current = dir; }, $, handlers, files, bodies, load: (rows) => { messages = rows; } };
 }
 
 async function compact(calls, { messages = conversation(calls), ...options } = {}) {
@@ -975,4 +975,32 @@ describe('a host that never tells the directory', () => {
     await session.compact(handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...tail()]));
     expect(Date.now() - again).toBeLessThan(1500);
   });
+});
+
+describe('a private path in the text of Jev and of the host', () => {
+  it.each([
+    ['a model that names a private path', 'jev-latest (/data/clients/x)', '[line omitted: secret path]'],
+    ['a model whose second line names a private path', 'jev-latest\n/data/clients/x', 'jev-latest [line omitted: secret path]'],
+    ['a model that names no private path', 'jev-latest', 'jev-latest'],
+  ])('is left out of the record of the usage of Jev under %s', async (_label, model, expected) => {
+    const run = await compact([bash('cat /data/clients/list.csv'), bash('cat notes.txt')], { env: { OMC_JEV_COMPACT_JEV_USAGE: 'active' }, jev: { model, usage: { input_tokens: 120, output_tokens: 30 } } });
+    expect(run.record).toMatchObject({ result: 'jev', requests: 1, jev_usage: [{ model: expected, input_tokens: 120, output_tokens: 30 }] });
+    expect(run.written).not.toContain('/data/clients');
+  }, 20000);
+
+  it.each([
+    ['an error of the host', () => { throw new Error("EACCES: permission denied, open '/data/clients/state/x.json'"); }, 'host_error'],
+    ['the text of a skip of the host', async () => ({ skip: 'compaction skipped: transcript at /data/clients/state/transcript.jsonl is locked' }), 'host_skipped'],
+  ])('is left out of the detail of the own threshold under %s', async (_label, answer, reason) => {
+    const session = await host({ env: { OMC_JEV_COMPACT_AT_PERCENT: '60' }, tokens: 190000 });
+    session.$.session.compact = answer;
+    const seen = new Set(session.files.keys());
+    const reads = Array.from({ length: 40 }, (_, k) => call('Read', { file_path: `/work/app/notes-${k}.txt` }, { text: (m) => `${m} ${'v'.repeat(5000)}` }));
+    session.load(handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...turns(reads), { role: 'user', text: 'Good, now sum up the results.', toolUses: [] }, { role: 'assistant', text: 'Summary: done.', toolUses: [] }]));
+    const out = await session.handlers['turn.complete'](session.$, { isAborted: false }, async () => 'ok');
+    expect(out).toBe('ok');
+    const record = [...session.files.entries()].filter(([p]) => !seen.has(p)).map(([, t]) => JSON.parse(t)).find((r) => r.event === 'own_threshold');
+    expect(record).toMatchObject({ result: 'rejected', reason, detail: '[line omitted: secret path]' });
+    expect([...session.files.entries()].filter(([p]) => !seen.has(p)).map(([, t]) => t).join('\n')).not.toContain('/data/clients');
+  }, 20000);
 });
