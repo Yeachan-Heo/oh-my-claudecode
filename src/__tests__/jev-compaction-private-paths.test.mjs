@@ -1045,3 +1045,34 @@ describe('a verdict of an earlier pass with the verdicts off', () => {
     expect(allText(second.out)).toContain(`PIN ${digits}`); // the block stays word for word in the conversation
   });
 });
+
+describe('withheld results past the quotation limit', () => {
+  const allText = (out) => (out?.messages ?? []).map((m) => m.text ?? '').join('\n');
+  // QUOTE_MAX_CHARS of hooks/jev-compaction.mjs, which the module does not export, so the number stands here; the cases at and below it show the boundary the branch turns on.
+  const LIMIT = 500000;
+  // The block shares no character with the withheld results (letters only, no digits): only the branch over the limit itself may hold it.
+  const body = `Report: ${'u'.repeat(2400)} overview ${'u'.repeat(2600)}`;
+  const bulk = (len) => ({ ...bash('cat bulk-0.txt'), text: () => 'x'.repeat(len) });
+  // the empty result of the change of directory keeps the withheld total at the length of the bulk result alone (a default result would add its own 601 chars)
+  const callsOf = (len) => [{ ...bash('cd /home/u/vault'), text: () => '' }, bulk(len), { row: Object.freeze({ role: 'assistant', text: body, toolUses: [], handle: 'blk' }) }];
+
+  it.each([
+    // past the limit every block counts as quoting one of the withheld results, whatever its words: an unrelated block is held like one that quotes.
+    ['holds an unrelated block past the limit', LIMIT + 1000, false],
+    // at and below the limit the comparison runs for real: an unrelated block goes to Jev for its verdict.
+    ['still asks about an unrelated block at the limit itself', LIMIT, true],
+    ['still asks about an unrelated block just below the limit', LIMIT - 1, true],
+  ])('%s', async (_label, len, movable) => {
+    const s = await host({ score: 1, env: { OMC_JEV_COMPACT_BLOCKS: 'active' } });
+    const run = await s.compact(conversation(callsOf(len)));
+    expect(run.record).toMatchObject({ result: 'jev' });
+    // The verdict pass decides: past the limit the block is never asked about and moves nowhere; at and below the limit it goes to Jev and moves to its file.
+    expect(run.record.blocks).toMatchObject({ moved: movable ? 1 : 0 });
+    // Held past the limit: never asked about, no verdict file, stays word for word; at and below the limit: asked about, its verdict file written.
+    const verdictFiles = [...s.files.entries()].filter(([p]) => p.includes('/verdict-block-'));
+    expect(verdictFiles.length > 0).toBe(movable);
+    expect(verdictFiles.some(([, t]) => t.includes('"level":1'))).toBe(movable); // a real verdict of Jev, not the hold
+    if (movable) expect(run.written).toContain('Report: uu'); // the block moved to its file
+    if (!movable) expect(allText(run.out)).toContain('Report: uu'); // the block stays word for word in the conversation
+  }, 20000);
+});
