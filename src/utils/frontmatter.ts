@@ -292,7 +292,12 @@ function stripTrailingComment(value: string): string {
       continue;
     }
     // A verbatim tag (`!<tag:example.com,2026:a'b> `) may hold quotes, so skip it whole.
-    if (char === "!" && value[i + 1] === "<" && (i === 0 || /[\s[{,]/.test(value[i - 1]))) {
+    // It may also sit right after the `:` of a quoted key, as in `{"k":!<tag> 'v'}`.
+    if (
+      char === "!" &&
+      value[i + 1] === "<" &&
+      (i === 0 || /[\s[{,]/.test(value[i - 1]) || keyColon === i - 1)
+    ) {
       if (tagScan < i + 2) {
         tagScan = i + 2;
         while (tagScan < value.length && value[tagScan] !== ">" && !isSpace(value[tagScan])) {

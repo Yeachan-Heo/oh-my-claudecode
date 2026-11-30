@@ -672,6 +672,12 @@ describe("parseFrontmatter trailing comments", () => {
     expect(parse('aliases: [a:", "b # c", working]').aliases).toBe('[a:", "b # c", working]');
   });
 
+  it("skips a verbatim tag right after the colon of a quoted key", () => {
+    expect(
+      parse(`metadata: {"k":!<tag:example.com,2026:foo,'bar> 'v # z'} # c`).metadata,
+    ).toBe(`{"k":!<tag:example.com,2026:foo,'bar> 'v # z'}`);
+  });
+
   it("reads a long value with many quotes and a run of `!` in linear time", () => {
     const value = `prose ${"!".repeat(20000)} x ${Array(5000).fill('"word"').join(" ")}`;
     const started = performance.now();
