@@ -2053,7 +2053,8 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       const way = previous ?? shell.oldpwd;
       previous = (branch || failed) && way?.held !== undefined && now.held === undefined ? way : now;
       moved = true;
-      if (!(branch && now.held !== undefined && to.held === undefined)) now = to;
+      // In a call that failed a change may not have happened, so the commands after it in the same call stay in a private directory too.
+      if (!((branch || failed) && now.held !== undefined && to.held === undefined)) now = to;
     }
     // The commands of a substitution that is the target of a change run before it, in the directory the change starts from. A subshell leaves the
     // directory and the stack of pushd as it found them.

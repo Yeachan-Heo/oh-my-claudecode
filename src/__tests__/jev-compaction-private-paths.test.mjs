@@ -1312,3 +1312,12 @@ describe('a pasted tag that quotes a withheld result', () => {
     expect(allText(run.out)).not.toContain('agenda');
   });
 });
+
+describe('a failed change of directory in the same call', () => {
+  it.each([
+    ['after ||', 'cd /work/missing || cat list.csv'],
+    ['after ;', 'cd /work/missing; cat list.csv'],
+  ])('holds the command after it in the private directory (%s)', async (_label, command) => {
+    await expectHeld([bash('cd /data/clients'), bash(command, { text: (m) => `${m} bash: line 1: cd: /work/missing: No such file or directory` })], [0, 1]);
+  });
+});
