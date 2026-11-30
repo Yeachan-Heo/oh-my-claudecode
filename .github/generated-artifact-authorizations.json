@@ -79708,6 +79708,2690 @@
           "previousFilename": null
         }
       ]
+    },
+    {
+      "pullNumber": 5195,
+      "targetRef": "main",
+      "mergeBaseSha": "b8fe8682ae5b3696d96ef43225c06b7461327a26",
+      "headSha": "01c80673c756ef62255fb8f512675dd180c5800f",
+      "owner": "Yeachan-Heo",
+      "expiresAt": "2026-12-31T23:59:59.999Z",
+      "generatedDelta": {
+        "count": 445,
+        "sha256": "6499b6a8d688efb2311f7f260ae8f73547aee8fdbc918cd137dfb7f3cb73c76c"
+      },
+      "generatedFiles": [
+        {
+          "status": "modified",
+          "filename": "bridge/claude-md-coordinator.cjs",
+          "sha": "6875bdf1a0f7cd8932407ccd6e5394ad845a9ea3",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "bridge/cli.cjs",
+          "sha": "0a55eaba59d35430e3ac2a8153700f418a4f0b9d",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "bridge/mcp-server.cjs",
+          "sha": "507d751467c7a12f4d66454ed8042211fe0070fa",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "bridge/runtime-cli.cjs",
+          "sha": "6dbab3a305a15f95ac6203c767d36201cecf4161",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "bridge/team-mcp.cjs",
+          "sha": "affdfa7e9037904ee3e604ea58c371b938d6c68d",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "bridge/team.js",
+          "sha": "7c5b376492371a0f50a8cadf41d9ce1656652aee",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/agent-and-skill-prompt-tightening.test.d.ts",
+          "sha": "4be886b73b709869c2403d0c1200372eed9f1404",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/agent-and-skill-prompt-tightening.test.d.ts.map",
+          "sha": "c51a3ae5d7c9537646e046be6c1d1c9de0e8cbdf",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/agent-and-skill-prompt-tightening.test.js",
+          "sha": "036378f8c42c5514290ed84859ace285dcead5e2",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/agent-and-skill-prompt-tightening.test.js.map",
+          "sha": "65180808190d917a7b0f427b7bf33373ca48b4a1",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/agent-desktop-tool-patterns.test.d.ts",
+          "sha": "30f69688890ad4af3b85489d6441380bc70dfcd9",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/agent-desktop-tool-patterns.test.d.ts.map",
+          "sha": "c22c95c2105acce25203aaee860bfd3b991f2e1e",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/agent-desktop-tool-patterns.test.js",
+          "sha": "3d32c7a3ff638da6a7ee29c64680fb90795db4fe",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/agent-desktop-tool-patterns.test.js.map",
+          "sha": "02a4988bd9d4d7fd75c5a1b00e97d08b040230fa",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/agent-extra-disallowed-tools.test.js",
+          "sha": "c8f3b7062f8ea8a29c78799fbdb7f05df534528e",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/agent-extra-disallowed-tools.test.js.map",
+          "sha": "ae4effae617ee5813ce95d50ec9c0562ea0ad7fa",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/auto-update.test.js",
+          "sha": "6a896426acc18d4f2980ef947efaa2c65edbe6aa",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/auto-update.test.js.map",
+          "sha": "69f669a47fbbabb1cd5bf579438c242d6510842c",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/context-guard-stop.test.js",
+          "sha": "0c220162f9c672ba5d218f14751e180e3d5d3e33",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/context-guard-stop.test.js.map",
+          "sha": "90a2dae04dfae8c84cd59d3f62345464017cbcfc",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/helpers/omc-doctor-cache-fixture.d.ts",
+          "sha": "4203f02c57f80d2d5b99ccbf8acadfcea8fee712",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/helpers/omc-doctor-cache-fixture.d.ts.map",
+          "sha": "1a19a0b7470d449269c4ad9507f5fd024465acd8",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/helpers/omc-doctor-cache-fixture.js",
+          "sha": "7504447a5d989fb132c7bbdc2bf349ea57939af6",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/helpers/omc-doctor-cache-fixture.js.map",
+          "sha": "60fcf283ba1432a8935ff1744c96385af52d0562",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/helpers/omc-doctor-occupancy-fixture.d.ts",
+          "sha": "37b32b28ecdc4a9a3f8527ade8e80cb502781890",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/helpers/omc-doctor-occupancy-fixture.d.ts.map",
+          "sha": "34d89196492362c654ad8e5b45d074215cfe01a9",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/helpers/omc-doctor-occupancy-fixture.js",
+          "sha": "cd0e5f88569ed4e08bd7087c69d2d4ae7dc7ce3a",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/helpers/omc-doctor-occupancy-fixture.js.map",
+          "sha": "4b4e26ccd745eecc711ca1977fc384f934a027ff",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/helpers/omc-doctor-step1.d.ts",
+          "sha": "31d03d5da8c64a66c5a05a608c17f2bd5d4b154b",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/helpers/omc-doctor-step1.d.ts.map",
+          "sha": "c774655a7bb7f2bb969376d38fa127045ab00635",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/helpers/omc-doctor-step1.js",
+          "sha": "06f719d05b4138ea225281cad00bb5685383ee9f",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/helpers/omc-doctor-step1.js.map",
+          "sha": "b8314d933ab90fbaf79b381c0d15e15b5cb116b0",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/hooks/session-end-cleanup.test.js",
+          "sha": "4ce89376eb3b4c510bbf6066234e1ed9d661913e",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/hooks/session-end-cleanup.test.js.map",
+          "sha": "ee2b059ee656d2afc8e9c0cf5d375b7a2d677483",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/hud-windows.test.js",
+          "sha": "3acf423129dad4ecd24fa39e1a26bd46c3b70564",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/hud-windows.test.js.map",
+          "sha": "e755777cea580ce7a7fd59621d13d85d4cd13815",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/hud/transcript-call-counts.test.d.ts",
+          "sha": "b1fd483f3c344ac210efa8083d902c1dde20de8f",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/hud/transcript-call-counts.test.d.ts.map",
+          "sha": "7db3caf59b040ade7c01fb3c3bc69c9617493145",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/hud/transcript-call-counts.test.js",
+          "sha": "8f1d6d620ad99406c19ca55a00b7c876ae6bbb65",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/hud/transcript-call-counts.test.js.map",
+          "sha": "d4d623339007f399762874a9b163f76a75e303b2",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/hud/watch-mode-init.test.js",
+          "sha": "aa9c9787011eb86ce687d73c4bf2d3f4cb4a2e72",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/hud/watch-mode-init.test.js.map",
+          "sha": "116d8ea0b262d835bd537c376196c1c20b50d3a2",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/jev-progress.test.d.ts",
+          "sha": "bc8ba600dea20e878cd88981abd17bf6121ab80e",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/jev-progress.test.d.ts.map",
+          "sha": "b47eb4c81c7a7a46dc527feefb2190457951ec05",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/jev-progress.test.js",
+          "sha": "9699d096a2cabad0df39b5f3e12ad5104d76413b",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/jev-progress.test.js.map",
+          "sha": "f3cb85bfd727334e08546f3d6cb15ece9890384e",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/keyword-detector-linear-time.test.d.ts",
+          "sha": "e103728ccfe77bac7a2b8071049c89f49fea0357",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/keyword-detector-linear-time.test.d.ts.map",
+          "sha": "315a045a45f348a82ef6e8a861baf0fbc8b86eb8",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/keyword-detector-linear-time.test.js",
+          "sha": "5af3c82fcc9fb19213353eb65d67e7373e20aca2",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/keyword-detector-linear-time.test.js.map",
+          "sha": "f8b1dd1c9f6f4d3a7a5d404a166cd82307929961",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-backup-destination.test.d.ts",
+          "sha": "44b8afe87b934871d511a248bb8b74f01f1e2521",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-backup-destination.test.d.ts.map",
+          "sha": "d785888d2e0f11dc934108cbc22356e319449040",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-backup-destination.test.js",
+          "sha": "1769e384594bbdc47f414e5e68fc3fb45edbeba0",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-backup-destination.test.js.map",
+          "sha": "a95e18f220f0be5458900d9227076ec52595f012",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-backup-skills.test.d.ts",
+          "sha": "780d4ebb75a8c1affb9eda095eb0f61cb493be82",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-backup-skills.test.d.ts.map",
+          "sha": "c104a509d86b300f25e1c10780d32d88e7b32b6d",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-backup-skills.test.js",
+          "sha": "d810b49d4d9c1beb1efca09e902decaa48fd6cb8",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-backup-skills.test.js.map",
+          "sha": "714ea04b33303f768e05570da7a0bbfa404cbd8c",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-dotdot-links.test.d.ts",
+          "sha": "cdf8c3cc850c352ac52452eaad54bdb3a3603262",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-dotdot-links.test.d.ts.map",
+          "sha": "54cb464a5a8a40e14e317bad1d4b69a15ff3aaae",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-dotdot-links.test.js",
+          "sha": "21165a101108fa9d55a89943c7acfee40f5b22c3",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-dotdot-links.test.js.map",
+          "sha": "b8e31a0e2f73974cebd87b1cdcd615eebb6590f6",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-identity.test.d.ts",
+          "sha": "3a948bba878cb31835b7efc54288d261e938a514",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-identity.test.d.ts.map",
+          "sha": "7f738221cfd62c065167ac3d0d7498605fef352c",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-identity.test.js",
+          "sha": "9b181955de023ed3e531bab1b5e61e02aeb110f1",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-identity.test.js.map",
+          "sha": "2688a66009031b6fa773de61e0ff690bd6dc974a",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-link-dating.test.d.ts",
+          "sha": "8e2634830da28bb25752c8b8dadf940ed8c31fb1",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-link-dating.test.d.ts.map",
+          "sha": "cc92ff072276be6dd7f4c7b3a1a99309eb64c4a9",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-link-dating.test.js",
+          "sha": "17fe816a1caace8180dbac164f84984cd4da3da3",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-link-dating.test.js.map",
+          "sha": "61aeb8d356ca2a688730cb02a688e2e05ba1b50a",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-links-occupancy.test.d.ts",
+          "sha": "cad422005deacc0a0fb53e4051d410003c2c5eb1",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-links-occupancy.test.d.ts.map",
+          "sha": "d8191ac8686f7307b0b52075c47ff65f3937c116",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-links-occupancy.test.js",
+          "sha": "bb15009445ea677ce10cf108058d9d4a7b93e4e8",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-links-occupancy.test.js.map",
+          "sha": "4e72379e8119f91b0a5bcaff4de01a7cb7c830c2",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-names.test.d.ts",
+          "sha": "129ab2211a107542f37229a63ef71abde84f593a",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-names.test.d.ts.map",
+          "sha": "b4d15563abe431783d33cdca941e60d40aa1e322",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-names.test.js",
+          "sha": "6e643c9dbd77b1ef495655c73297a8923017ef72",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-names.test.js.map",
+          "sha": "3c8227ef6ecb8f14d6b65339536d3d51800f0801",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-namespace.test.d.ts",
+          "sha": "4bacd2c4286c4dc7ca649020c6d8474463686fc5",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-namespace.test.d.ts.map",
+          "sha": "2f3c979316d18a7a263e3e74d4ca3b6a4bc4a014",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-namespace.test.js",
+          "sha": "66e136ba04890fd641e6e7641dc65041a15617b8",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-namespace.test.js.map",
+          "sha": "466416a041c85113c7b7b55ff7f87971624870be",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-occupancy-records.test.d.ts",
+          "sha": "28cd91afbd453620b8298ff425f9d488af85fc32",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-occupancy-records.test.d.ts.map",
+          "sha": "47c006a5a28104b650cd481ba26f416faed360cd",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-occupancy-records.test.js",
+          "sha": "2ab02a083ccdb208c886c0cd5c07b62e5445e87e",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-occupancy-records.test.js.map",
+          "sha": "eb5614b7de961ebb558c7b8569954d889bad8c8e",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-pins.test.d.ts",
+          "sha": "9c386330614d4c9026c8e58e3e09f2349969d066",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-pins.test.d.ts.map",
+          "sha": "069750686d88dec86858e2202d2251dd999eb34d",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-pins.test.js",
+          "sha": "6abba53edd4d9421bf68ee6482f66fa03d3e6ff9",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-pins.test.js.map",
+          "sha": "7d92ce7dcfd886d25cc9b6d232e8374986fe6326",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-redirect.test.d.ts",
+          "sha": "c0370adee8bcc6ffc64bc4a7219ee22289734e64",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-redirect.test.d.ts.map",
+          "sha": "63ada828dc7f4fca7fb65e27c46d8eeaa09beece",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-redirect.test.js",
+          "sha": "e12f3d38dd83d294a9bc37a10930f205e45ce293",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-redirect.test.js.map",
+          "sha": "fe4d1f91edcb195b84f3a30a02954aa2ce033a59",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-refusals.test.d.ts",
+          "sha": "147d4897f8828a1a5d559ce967c11b915902d172",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-refusals.test.d.ts.map",
+          "sha": "5e35e43e23b06dae1739a8ea2f6dd8473d33b60c",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-refusals.test.js",
+          "sha": "d03a05244a9aa3d86b07073697817d2d2a0839e0",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-refusals.test.js.map",
+          "sha": "c374230cf1c42c5fd7d4b28701af880552167e10",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-registry-order.test.d.ts",
+          "sha": "b5d2cca6fa434c9412d8b9842cbba9e41469e5c4",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-registry-order.test.d.ts.map",
+          "sha": "6c4523535f27fdfb6d1db7d2fa16d7bb41146e2c",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-registry-order.test.js",
+          "sha": "b29601d2db6b63183df9e91fd114dc2756c748e5",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-registry-order.test.js.map",
+          "sha": "13abe4771baf99d5e30d8fc32ef5b66d8d12e8db",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-registry-shapes.test.d.ts",
+          "sha": "48c416d607ab86db5ac6635575557814704e6c8e",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-registry-shapes.test.d.ts.map",
+          "sha": "09a4b25eedabac601234f295a280f874aedb381e",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-registry-shapes.test.js",
+          "sha": "aee8e141fc691b309cc26920ee22eb1eee74d065",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-cache-registry-shapes.test.js.map",
+          "sha": "62f3a2d3198e977bec76fed9963237fb749fcca7",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-case-sensitive-volume.test.d.ts",
+          "sha": "65883a403c1efe8ed653c27c3709a490707e9e16",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-case-sensitive-volume.test.d.ts.map",
+          "sha": "61ba8696658f5858637b96b1bfc25b89df49d6d2",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-case-sensitive-volume.test.js",
+          "sha": "e56289c8be42d367391d1cfc81d76a34222ffeb4",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-case-sensitive-volume.test.js.map",
+          "sha": "2882177c52c8faaa40986e31147cd075730534c6",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-config-dir-lexical.test.d.ts",
+          "sha": "8daef39b09c50cefe77579b75e206030938ff27c",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-config-dir-lexical.test.d.ts.map",
+          "sha": "3e3b8d09921345daed5666e282e1ed33b1053f1f",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-config-dir-lexical.test.js",
+          "sha": "c916c693cd6b857e83c0f324a029dbb3583325bf",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-config-dir-lexical.test.js.map",
+          "sha": "677b71aaab5788c71e0adc27bb6bcc232a45277a",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-config-dir-tilde.test.d.ts",
+          "sha": "89adc6333bb33897796024d7888f910e268ec1de",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-config-dir-tilde.test.d.ts.map",
+          "sha": "fd664de57ab6bcc1830f48ef75019b412f8e466f",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-config-dir-tilde.test.js",
+          "sha": "563ef775b45d1ac47f3259421af3744a8a458360",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-config-dir-tilde.test.js.map",
+          "sha": "74d4698ddf4bc29e097a70ca7fd98466d4f13502",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-dangling-links.test.d.ts",
+          "sha": "1bf960a8191812a652caf8284664358bf2242536",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-dangling-links.test.d.ts.map",
+          "sha": "a6a50cb15f83c9d26e6d44edaa8b3d835238f9c6",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-dangling-links.test.js",
+          "sha": "94d85c98726c861abc201576dcb9928a03a528b1",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-dangling-links.test.js.map",
+          "sha": "ca12d8b2790a32f8255f61a1a03722a30d00742e",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-explicit-root.test.d.ts",
+          "sha": "85317a36e0ce8e28a19bf8f7aa51c90d57cc4144",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-explicit-root.test.d.ts.map",
+          "sha": "16d45ca9db91fe1ebdc4b5f35f2cb230f9f86058",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-explicit-root.test.js",
+          "sha": "13dddf3af71c230c31af1f2982b6cf98e3c3aefd",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-explicit-root.test.js.map",
+          "sha": "6dcc128e2fe4802c78df3e4243179696c3317e1c",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-guide.test.d.ts",
+          "sha": "d14b3ed8ecc2d03ae61fba2119dcbf74399cd569",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-guide.test.d.ts.map",
+          "sha": "046ec6d6fa04ac5a3215a4449abb1b74f31a6066",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-guide.test.js",
+          "sha": "d2e0b922ac70c9595827a37dfdc64fbf70ff0fb9",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-guide.test.js.map",
+          "sha": "0e7cdc86eb2a47d7985efbd34c94385567fdb847",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-large-version-parts.test.d.ts",
+          "sha": "f2850f4c058a210e605a90529e3b2d0916968147",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-large-version-parts.test.d.ts.map",
+          "sha": "6f27740e61cb4705c2cae858b549abb9dcc7f46a",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-large-version-parts.test.js",
+          "sha": "1201cea1ecc2efa134248fd43957b818a35c7c61",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-large-version-parts.test.js.map",
+          "sha": "73eb2102b89279c6443dd8b25713df044d769ed4",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-npm-latest.test.d.ts",
+          "sha": "349213bbfe9054d4d36c944a07a448adf83399e6",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-npm-latest.test.d.ts.map",
+          "sha": "ae9ed73c14e227876b85eac650563ea8e427a0a2",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-npm-latest.test.js",
+          "sha": "fb99f7e8ce9298e6492be5124ed41ba111a63493",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-npm-latest.test.js.map",
+          "sha": "8c068f103c3f9bc26c6f80fc9ea6dcfb30fe7c54",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-plugin-dir-diagnosis.test.d.ts",
+          "sha": "b0edd576a2d3ac7503b87c110a74dfde8dc93351",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-plugin-dir-diagnosis.test.d.ts.map",
+          "sha": "68d6309796bb097c7b9ef49ab5c37019524b592c",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-plugin-dir-diagnosis.test.js",
+          "sha": "fd625f4ee21c63dabc2b44a380edb95ce0faf239",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-plugin-dir-diagnosis.test.js.map",
+          "sha": "fe1d95df864fed1c096c0bc46f8fc80bd1ce5418",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-registry-version-grammar.test.d.ts",
+          "sha": "00cd58954dc0283115338fcc460c24d05407136c",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-registry-version-grammar.test.d.ts.map",
+          "sha": "489b0dbda60be32455dd0a98d8637edd89f6ecce",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-registry-version-grammar.test.js",
+          "sha": "560e38b7e305bb09d725085b4edbb17401c31cc9",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-registry-version-grammar.test.js.map",
+          "sha": "28959364c8b19dda97550303c6fb2fe0867d6d92",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-runtime-parity.test.d.ts",
+          "sha": "8ef802095cbb953b0d96182be7b9f747813bb5b3",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-runtime-parity.test.d.ts.map",
+          "sha": "e799331bfcc6098cc257136d74102fc6e897a109",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-runtime-parity.test.js",
+          "sha": "20855526c5c8bdc75f0b4cd425a975ba813d0643",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-runtime-parity.test.js.map",
+          "sha": "958128d3916f987344dba0019de2ca21848f4408",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-shared-sections.test.d.ts",
+          "sha": "c09dfe3c1501273ab6114eba2c56e4ac86fe068c",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-shared-sections.test.d.ts.map",
+          "sha": "8fef34b76b190089b7a9b10f1fc3b598b7b6b201",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-shared-sections.test.js",
+          "sha": "48989ebd6c3628062f2786f8e7d5d3fb6ef262f9",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-shared-sections.test.js.map",
+          "sha": "56a2708dd20c63be50eaf3e62cd70995be6fac85",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-skill-guide.test.d.ts",
+          "sha": "1e65e6a782fd07b3173353a2c80deb970e2ca1cb",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-skill-guide.test.d.ts.map",
+          "sha": "7a6247ee1399a24e80f993b1a254ade12658f0ac",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-skill-guide.test.js",
+          "sha": "2f2a5c9e1e679b2886a08b0b9a2e93da69f51eee",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-skill-guide.test.js.map",
+          "sha": "7810d2800c1b5dff84966e0b3126ccd04e97d5b1",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-step4-special-files.test.d.ts",
+          "sha": "71371fcea3c39c4ff908049f4eb74d18a4dd7503",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-step4-special-files.test.d.ts.map",
+          "sha": "d9f0579658ef034a51b5a6f4c4a995467a3f22e6",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-step4-special-files.test.js",
+          "sha": "4082b5ba4584cc1c2735b318511d1b3f65c10f87",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-step4-special-files.test.js.map",
+          "sha": "d85ce403105ca02e6979771235781881d10dd1bd",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-version-check-scopes.test.d.ts",
+          "sha": "66c2e9ada47e7e1aff6bf963aa18030f0c5cc34c",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-version-check-scopes.test.d.ts.map",
+          "sha": "f5c5e5bb2499315dac6909ea1ecb96bfe6a803e8",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-version-check-scopes.test.js",
+          "sha": "d20cab058edaf9d9a5409a7022ebb02f2a86595b",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-version-check-scopes.test.js.map",
+          "sha": "918b7e7a1d199d73a8087d2e54ce7b269e8fbed1",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-version-check.test.d.ts",
+          "sha": "cdf4a8ff301a7d28da790151500209d98377c117",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-version-check.test.d.ts.map",
+          "sha": "4180825f6a7da381f1a20d84a144dbdf331e4585",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-version-check.test.js",
+          "sha": "803686e9f590b1e1f68a8abf1967ae181572e0e2",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-version-check.test.js.map",
+          "sha": "595f2e1b8229aa35fd6d948adb7a77070f8b9521",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-version-prefix.test.d.ts",
+          "sha": "ec6b428f08a06df43d609136b4a8aa886ffca4db",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-version-prefix.test.d.ts.map",
+          "sha": "f25b307e644ddbc4a3b79053fba74c2a31bcd4c6",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-version-prefix.test.js",
+          "sha": "65c5fbc0640e27ee2f1b49ecc6ae2c554141d65f",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/omc-doctor-version-prefix.test.js.map",
+          "sha": "b8829dcd0c34be371649c3beaa321738b9d179a7",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/persistent-mode-stop-progress.test.d.ts",
+          "sha": "39d52faf9cac221c528ae280edaf5f9730802715",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/persistent-mode-stop-progress.test.d.ts.map",
+          "sha": "32dc8a2a9318601b8d421e342df4b60ed98b5e73",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/persistent-mode-stop-progress.test.js",
+          "sha": "8dccf28288a025f1164e18b86ed96a69fa31b993",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/persistent-mode-stop-progress.test.js.map",
+          "sha": "c4ae64495c210e3171f7319968e0bda21d9b49f4",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/pre-compact-context-text.test.d.ts",
+          "sha": "8042a62fe97b3c67468d4ec7713d55bce2cc9fa9",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/pre-compact-context-text.test.d.ts.map",
+          "sha": "d8d5d09b2fea92f206ee9a2e4ccbf1eb180842f1",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/pre-compact-context-text.test.js",
+          "sha": "eebccd3e71fab77aae02c7298e84a77f1af481ee",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/pre-compact-context-text.test.js.map",
+          "sha": "5025f9ff6081672332c8d60bd88d62ab3621b341",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/psm-launch-trust.test.js",
+          "sha": "612b948dddc3180f9be8289d187c296cafbea099",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/psm-launch-trust.test.js.map",
+          "sha": "5ae0bf5a186ed0fb1fcf57c36d77c37a099b0c0c",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/purge-stale-cache-symlink.integration.test.js",
+          "sha": "080eadcfffeb9cc8ead7f97759b0ce9f34e5423c",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/purge-stale-cache-symlink.integration.test.js.map",
+          "sha": "26e50989b204b901a7f0b29fd986e1ee16cd9e17",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/release-boundary.test.js",
+          "sha": "9636dfd27cd94c99008bb5b5b5d95d8fa9eecf7e",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/release-boundary.test.js.map",
+          "sha": "308e96f00bd3a73d56998f98d4a9248c08307458",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/run-cjs-hook-timing.test.d.ts",
+          "sha": "308d53dc934258617f1b8ddd19a27638c45989fc",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/run-cjs-hook-timing.test.d.ts.map",
+          "sha": "73b983f3604d96907f6ae6dbd8026064cb76059f",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/run-cjs-hook-timing.test.js",
+          "sha": "303fa470b9b16aee8c3a809ff6260d3b408ec6ce",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/run-cjs-hook-timing.test.js.map",
+          "sha": "67bc529d0f65d23c7773c697b6ab6e9de1903f8a",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/session-end-open-stdin.test.d.ts",
+          "sha": "30099490045a234766efc52a0f6899aec2187371",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/session-end-open-stdin.test.d.ts.map",
+          "sha": "a8446e79b341998b0e2647833afb82515b5b95c9",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/session-end-open-stdin.test.js",
+          "sha": "778d79d4cdb9fc4c1ec549861c1f4689513bb80d",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/session-end-open-stdin.test.js.map",
+          "sha": "9808ab48129999871901fc912c0895434796f520",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/session-end-process-exit.test.js",
+          "sha": "f07d87ade4fd2ff3ccdc51e9c48c51e3189ec160",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/session-end-process-exit.test.js.map",
+          "sha": "6d863d2f2e9c24ed489ef2f92fba515da90e4fb0",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/session-start-cache-cleanup.test.js",
+          "sha": "fbef4c5a78e909ddef1622e8038f567c266572bf",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/session-start-cache-cleanup.test.js.map",
+          "sha": "2f58abd04e845873c997944f90de43528c203150",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/session-start-script-context.test.js",
+          "sha": "4014cd3ba004182e6d2d3271e997399f2d3684e5",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/session-start-script-context.test.js.map",
+          "sha": "0bb346ee7dd272500148591a6e377c6fa4374fcf",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/skills.test.js",
+          "sha": "eb87f56a0be7f7085a5fdd15f49194eed42758ca",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/skills.test.js.map",
+          "sha": "c0005d128abf7d0b680f7d9988817890157ecaff",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/ssrf-guard.test.js",
+          "sha": "0826edcbcb00e4f3a9bcbc83d23e010f0e1cc6cb",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/__tests__/ssrf-guard.test.js.map",
+          "sha": "b14337751e6eec2a6c80938a96abc4b474456ca7",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/task-list-tool.test.d.ts",
+          "sha": "dadb9e5acfc9f7c269feb306da5870acf741d108",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/task-list-tool.test.d.ts.map",
+          "sha": "83c4848157e4333f7c8c15f3686f05921be2b447",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/task-list-tool.test.js",
+          "sha": "794325a8f23c345a5f6514da8996752f367d7822",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/__tests__/task-list-tool.test.js.map",
+          "sha": "049671606cc72971cd390593e12597c8beb62bfd",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/alias-retirement/__tests__/registry.test.js",
+          "sha": "6e278a0e452b40aad6ce51641d1600b818ef6f73",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/cli/__tests__/ask.test.js",
+          "sha": "281baceeb1e10a00bc069736d72bba33c09018a0",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/cli/__tests__/ask.test.js.map",
+          "sha": "d67ffe4f7dffa28b2600d811f96e3ea9e0be49a7",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/cli/commands/ultragoal.d.ts",
+          "sha": "d1ae002f5d901cc6b895cfc634a7b1db2c1f584c",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/cli/commands/ultragoal.d.ts.map",
+          "sha": "9e1c8c556fabb78b3af01f7a3abf3b93c24c116e",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/cli/commands/ultragoal.js",
+          "sha": "fd542b11730a7f4256def4e370bd0cd9f8f233e9",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/cli/commands/ultragoal.js.map",
+          "sha": "780ffa859375a859ef8e72e6503385f62212e4ee",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/config/__tests__/models.test.js",
+          "sha": "b99884c0d83655e5c42a9f481b0e5239548aad40",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/config/__tests__/models.test.js.map",
+          "sha": "e85b009d4c0d0908ee4f4ad1f3d91e72ae486859",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/config/models.d.ts",
+          "sha": "59ab92e5fc16653beaee7594e17eaa99969e6fe8",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/config/models.d.ts.map",
+          "sha": "283f50e29ce40a8f4709c66d60acee97589a9b31",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/config/models.js",
+          "sha": "4ec78f2164df3d181a940d3211941b6a682bfd3e",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/config/models.js.map",
+          "sha": "324aa018a8eb2b6b9c1709e71b83a5429710da16",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/constants/names.d.ts",
+          "sha": "25404b73e16932847bf16fbe3a79502a04e67191",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/constants/names.d.ts.map",
+          "sha": "a122313610e398cddc9e6a9bda304403d9716723",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/constants/names.js",
+          "sha": "d7cf5542f68d9f8900b84510f54066d56e3dd649",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/constants/names.js.map",
+          "sha": "08dd795c819a2cbad010426ddbf84a18fb02889a",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/features/auto-update.d.ts.map",
+          "sha": "d8fdb155d2f6dbed23f7d4641a6b4781f6dcf113",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/features/auto-update.js",
+          "sha": "9bcf13b49acdb309ffe042c21cb7244d187d1006",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/features/auto-update.js.map",
+          "sha": "5dac2731b3279782bf3746d3779ed560ef3887a6",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/agent-usage-reminder/constants.d.ts",
+          "sha": "e75b3cb32ac711f8a9a1c3d7b9c5771e9d8bd40a",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/agent-usage-reminder/constants.d.ts.map",
+          "sha": "c03ded6dbb94cdcaf7f9134b34cec3219b5d69a3",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/agent-usage-reminder/constants.js",
+          "sha": "d4cf4d76db95760c6a7d2654b30224adb9887db3",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/agent-usage-reminder/constants.js.map",
+          "sha": "f85dfa01439f3ed9af67a512a873b181854e91a6",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/agent-usage-reminder/storage.d.ts.map",
+          "sha": "ef027439ac2f770756bf282b9d6bf069d83bc0c4",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/agent-usage-reminder/storage.js",
+          "sha": "f2deeeeae42b74ea503ed878a43ef609fec83705",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/agent-usage-reminder/storage.js.map",
+          "sha": "e3352d0434a89b7728650bd7b84b8765a72af99a",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/autopilot/enforcement.js",
+          "sha": "03900d49eb5562f4c0fbe4442741e621ed366602",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/autopilot/enforcement.js.map",
+          "sha": "88b1baa5aad27200017d55a72244ca0ec3bacad7",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/directory-readme-injector/constants.d.ts",
+          "sha": "8ac13776ec0059e97db6e144dacd3b3dcea62d9c",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/directory-readme-injector/constants.d.ts.map",
+          "sha": "da3a8eccc311901272261d095c43aa5c3b57a06a",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/directory-readme-injector/constants.js",
+          "sha": "0b293706402c19e1fc16145f3560274446f1bab1",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/directory-readme-injector/constants.js.map",
+          "sha": "0795c1af168e1e755815940851a5ec48ff90cb26",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/directory-readme-injector/storage.d.ts.map",
+          "sha": "70d7ef95b9645886df259794b2f68faec9beaa3d",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/directory-readme-injector/storage.js",
+          "sha": "e81dc19bd384063797717fed58f3ded57ed0f75f",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/directory-readme-injector/storage.js.map",
+          "sha": "9ed6fcf9385720bab3051977c9a2650a60d14a85",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/index.d.ts",
+          "sha": "cdb69599e7bf114701ff264471bf35080fe42b84",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/index.d.ts.map",
+          "sha": "b880848aaf954b15686552e1517acde076c5bbc6",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/index.js",
+          "sha": "21ecd5d0e27520325fb89ef88daf5c63ff529459",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/index.js.map",
+          "sha": "1df8e51516b6e65a979e7021c80fade232fa2b28",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hooks/jev/__tests__/resolver-mask.test.d.ts",
+          "sha": "8a5e793b9c3ef27796fdb35ac94af485283f4d42",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hooks/jev/__tests__/resolver-mask.test.d.ts.map",
+          "sha": "5555c47bf2280dd6c609bda51f53201b113db581",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hooks/jev/__tests__/resolver-mask.test.js",
+          "sha": "29aee36abb328390957068ae9166d2ff189f3fee",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hooks/jev/__tests__/resolver-mask.test.js.map",
+          "sha": "1fcdefafeedb67a8015f34209adbd5760bae5e7e",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/jev/config.d.ts",
+          "sha": "b4a819d8433b8a3a1d999f9d4b45768e6cdb50b7",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/jev/config.d.ts.map",
+          "sha": "af8762708172532636c449935225642f29193215",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/jev/config.js",
+          "sha": "c1900c8326992e1fecb33f6f821e956b7c691e00",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/jev/config.js.map",
+          "sha": "a924c930a2ad93279c741045f6978cf1285c2e6f",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/jev/resolver.d.ts",
+          "sha": "8c0959940719c4ca9abce6ced8ff2101361a704b",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/jev/resolver.d.ts.map",
+          "sha": "d1710a2517cd344b962949d5bf50c75990fdce1a",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/jev/resolver.js",
+          "sha": "3db836f3c1b5a7a9bea738cf0b1eb542d9a23c1a",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/jev/resolver.js.map",
+          "sha": "9a6f044db82288638b733302bd78a57a55a5447c",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/keyword-detector/index.d.ts.map",
+          "sha": "c6080d73d46f02251790e49c59abbb1eb0b348ae",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/keyword-detector/index.js",
+          "sha": "1d759912d057ecf4cae74df41abd3a46d2bd7221",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/keyword-detector/index.js.map",
+          "sha": "6a48d5682e9fbe5e32f7c44051609d7a61c4a528",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/learner/auto-invoke.d.ts",
+          "sha": "ee8e7193c1e80ea5d6ee4a9b6c7642cac529e220",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/learner/auto-invoke.d.ts.map",
+          "sha": "a5211a89c1e30cd51dbf070b494db45621eec439",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/learner/auto-invoke.js",
+          "sha": "18c9563d19e2792fc06579add4cb0c360b451a62",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/learner/auto-invoke.js.map",
+          "sha": "77e520f82a05a3cd1378804c23647b9230bbadbf",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/learner/bridge.d.ts.map",
+          "sha": "737f80eba7cd829d74f5ee9a1b23c789e2f22810",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/learner/bridge.js",
+          "sha": "660382bca72c988a60b7acd766085c4d135dd444",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/learner/bridge.js.map",
+          "sha": "1faa3799897251e1198c6456b71e340f54d46e74",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/learner/constants.d.ts",
+          "sha": "251e89b240b4e9860b6f3e5040fc83fbcd3d898d",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/learner/constants.d.ts.map",
+          "sha": "1c02c0ed030132c732541d14e62393de9de9c01a",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/learner/constants.js",
+          "sha": "390a8a131f8ad7223ffcb6292913a1d3fc66da02",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/learner/constants.js.map",
+          "sha": "7ab7bf74714bacc03e0c19a6576772af1329084a",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/learner/finder.js",
+          "sha": "90de6ce5ceee4ca27240580bd5e46839885b5c82",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/learner/finder.js.map",
+          "sha": "a7f7bd31434a263cfd27f231569006cd7b730dcf",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/permission-handler/__tests__/index.test.js",
+          "sha": "85f966f2694ee96b9fbee3ac9931201849d7b4a0",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/permission-handler/__tests__/index.test.js.map",
+          "sha": "fc018734b4a99284aca083d9bfc3d925518d54b1",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/permission-handler/index.d.ts.map",
+          "sha": "6ce6c8c28e5a22525a894de37b62f39075e73fef",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/permission-handler/index.js",
+          "sha": "821c5592203fad0fb10b6ff2cab785ae0f19bfe3",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/permission-handler/index.js.map",
+          "sha": "fbda8603cfccec1692b7a4531279956610fde6a5",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hooks/persistent-mode/__tests__/tool-error-session-callers.test.d.ts",
+          "sha": "f2028fddb1108e30d9a295c4f38687ff2bb5a925",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hooks/persistent-mode/__tests__/tool-error-session-callers.test.d.ts.map",
+          "sha": "3e268f16dba4ad68caa31a8d2e4c57b07d86f097",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hooks/persistent-mode/__tests__/tool-error-session-callers.test.js",
+          "sha": "e98719c5df42f9d7bda62e64628730bf26c88710",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hooks/persistent-mode/__tests__/tool-error-session-callers.test.js.map",
+          "sha": "0d27fd1917a75052280c60bc6331d4d67fc2edd0",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/persistent-mode/__tests__/tool-error.test.js",
+          "sha": "f7d5e3494f39b849c766777c37e5ededfaa3626c",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/persistent-mode/__tests__/tool-error.test.js.map",
+          "sha": "799f4780ec61524577d662475f27dc1d1e976315",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/persistent-mode/index.d.ts",
+          "sha": "c0a02510ec0a2096c12735fffcd539c67439e7d8",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/persistent-mode/index.d.ts.map",
+          "sha": "4c24005324f0d137f7ab6e57ca89f4f62ae6a97a",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/persistent-mode/index.js",
+          "sha": "9cc6aa8faa7efc870b4e32e1c7a2b68314d10965",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/persistent-mode/index.js.map",
+          "sha": "29e8f180f1b19cf301b3fd1c9597569b9ce90a36",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/persistent-mode/stop-hook-blocking.test.js",
+          "sha": "513b9e824e24c921d4d8ad7c104b527389c5f6f6",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/persistent-mode/stop-hook-blocking.test.js.map",
+          "sha": "998971d32ce71f704b65a2e591f6798f94031293",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/pre-compact/index.d.ts",
+          "sha": "c3b953c0ca617be82ca05222fa546c092daeed2f",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/pre-compact/index.d.ts.map",
+          "sha": "0abdd81a70b3de6241bb7d4635c16e7effcf6f4b",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/pre-compact/index.js",
+          "sha": "26889541ea6f9a11b6f897b214b93a68dbb08eca",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/pre-compact/index.js.map",
+          "sha": "00936dd78c97b6dc893d0199bc1498c6bc787969",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/rules-injector/constants.d.ts",
+          "sha": "85e12789b557fa1e04b40263eba164815db2f0db",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/rules-injector/constants.d.ts.map",
+          "sha": "ab5054dabcebb73f0fcf947d0e33c8137cc67eb2",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/rules-injector/constants.js",
+          "sha": "41038419c1358f1a302c3d4e0c99a0112a017c03",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/rules-injector/constants.js.map",
+          "sha": "b064f353ca48869d11a407058ec528e77337eee4",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hooks/rules-injector/finder-github-instructions.test.d.ts",
+          "sha": "eae5b49c2cb36c9cf2549ceb1018f12305c43c8d",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hooks/rules-injector/finder-github-instructions.test.d.ts.map",
+          "sha": "73fadd8598ba8efd9b11ff58e77082d139ce0ded",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hooks/rules-injector/finder-github-instructions.test.js",
+          "sha": "3e66e00e48b92e49166158c59a8dbcdfdfc6e592",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hooks/rules-injector/finder-github-instructions.test.js.map",
+          "sha": "52acf3faf062282308281af21c75795dba42df2a",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/rules-injector/finder.d.ts.map",
+          "sha": "6d5bc6770eb2977dd373e0ab848377940a448be3",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/rules-injector/finder.js",
+          "sha": "3abc8a641665950c5a0066166ec5ca771c482e98",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/rules-injector/finder.js.map",
+          "sha": "57e846b2d81ccabe23b0335d7a554a4770482cca",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/rules-injector/storage.d.ts.map",
+          "sha": "c6dd46f934b39ef1775413a5c0ea44fe7853242c",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/rules-injector/storage.js",
+          "sha": "e10477efc3b8e853b08cec57d237af953dab1e7b",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/rules-injector/storage.js.map",
+          "sha": "4bd5fa56158900609f45bf2d0fbb93adadd15377",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/session-end/index.d.ts.map",
+          "sha": "059f1a815055d28f97d1c4e59c6cd1559b8c7469",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/session-end/index.js",
+          "sha": "7a7f28bc111eb261e1e01e22ad8f6abf04f9a30d",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/session-end/index.js.map",
+          "sha": "7a936c4353131132a19ab7cb8c995d89d9604a4a",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/skill-bridge.cjs",
+          "sha": "275b1853a97f608e005b75e9c15d5d5a5bfe9658",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hud/call-counter.d.ts",
+          "sha": "d732e24acb0879655a43b1d60991cc19de7ea543",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hud/call-counter.d.ts.map",
+          "sha": "f34e02590f835091acc150fff5d5691a153620c0",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hud/call-counter.js",
+          "sha": "0d383274fe231d4eee44282f5cbbf19c28823527",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hud/call-counter.js.map",
+          "sha": "c54a889fc84614792abe432c8e216e7b2d695b91",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hud/index.d.ts.map",
+          "sha": "7f691192343e5594b3dabd3bfd37aafece15b923",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hud/index.js",
+          "sha": "2de23dde3e99a21cdd9cf1faac8b75235b7c1e9d",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hud/index.js.map",
+          "sha": "5233b0b7dc2c50137acb82a747c8feb22405b0c2",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hud/transcript.d.ts",
+          "sha": "39a0118b2a9254e08c545f5a506e554d2a9297e2",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hud/transcript.d.ts.map",
+          "sha": "1f3013a7c3b3bca22f9892bd8da3ad18e84f8f1e",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hud/transcript.js",
+          "sha": "62b9b5040ec43d796847003c98adf7a9cd381a38",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hud/transcript.js.map",
+          "sha": "b204faeb8ccc3d3060e5911d41a5025d6ddfbccc",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/mcp/disable-tools.d.ts.map",
+          "sha": "ac71903cf61d667a43210a05ba4b71362f65fccc",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/mcp/disable-tools.js",
+          "sha": "c5f7a30e8a96047852567ccd43ed61a3e99839c5",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/mcp/disable-tools.js.map",
+          "sha": "71287d78d819d1fe5eb0cc4e3ffd289ba9902491",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/mcp/omc-tools-server.d.ts",
+          "sha": "d76e15984b8a9323adfed061a6bc652cd6c6f6f8",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/mcp/omc-tools-server.d.ts.map",
+          "sha": "85c46e232a31f897f837c9c659b3575670796aaa",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/mcp/omc-tools-server.js",
+          "sha": "6310890ea2211de2f4b6f6f460504e1a85e50a59",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/mcp/omc-tools-server.js.map",
+          "sha": "0adc15c44989e84d948460831928ef86d8381885",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/mcp/tool-registry.d.ts.map",
+          "sha": "e5223d11b99eb342cc22b8455ed1130991e56e56",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/mcp/tool-registry.js",
+          "sha": "978245267871cac2cdd224702f26eb33cbbf178e",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/mcp/tool-registry.js.map",
+          "sha": "b37ee627521e8b46e07c8ef68e68785fea801ed6",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/notifications/__tests__/redact.test.js",
+          "sha": "ed1c97b7ff4d1602f818270db183168ac8f13c41",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/notifications/__tests__/redact.test.js.map",
+          "sha": "365f01b1094018b04b848de19f3b57c55cd5c489",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/notifications/redact.js",
+          "sha": "5faf286385f52240aeb5577eab4486e81d4b962e",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/notifications/redact.js.map",
+          "sha": "81e511df33af8552892786341bef1e9a5b291c4c",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/skills/__tests__/omc-doctor-skill.test.js",
+          "sha": "647430b9636b5e2c3d4ff83dafdefedfecebf202",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/skills/__tests__/omc-doctor-skill.test.js.map",
+          "sha": "88dfa094d98096e3fe8ec78d4b77999fe6dba0ce",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/__tests__/index.compat-exports.test.js",
+          "sha": "4261f0ea05077cd1a0b7e9c3eef52c0c899c02e9",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/__tests__/index.compat-exports.test.js.map",
+          "sha": "c8d35666d2b6436c12858eaa136d4ad0399ed97e",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/__tests__/pane-tree-read.test.d.ts",
+          "sha": "bd20a24459c840af7c42ac4d79cf456b99caba57",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/__tests__/pane-tree-read.test.d.ts.map",
+          "sha": "6ca65cde8a2fb098e2b0dad20defb93a4314937c",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/__tests__/pane-tree-read.test.js",
+          "sha": "1ee88c3e19a5744c222ed72d7044bb29496d9b1c",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/__tests__/pane-tree-read.test.js.map",
+          "sha": "7fa3a9b8faa9a9e6f003ba2a2b39fd90b9ceb43b",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/__tests__/recovery-pane-rollback.test.js",
+          "sha": "2de37484dea98778c7a297f5dd62c5ce0b0a4be8",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/__tests__/recovery-pane-rollback.test.js.map",
+          "sha": "1646e2e887b4460e52a0df99870fbced1b4fc1e0",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/__tests__/runtime-v2.dispatch.test.js",
+          "sha": "403f06b3dc6871709cb4be1505f6fd95634db048",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/__tests__/runtime-v2.dispatch.test.js.map",
+          "sha": "6a6342d194512710ed64d7d4d4360a048fcbf3b9",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/__tests__/runtime-v2.shutdown-pane-tree.test.d.ts",
+          "sha": "8cd91dabb36b77c3f16c56bde15c6cdcf5648acf",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/__tests__/runtime-v2.shutdown-pane-tree.test.d.ts.map",
+          "sha": "889cb64ec21828d76c1cd1baf6089fcf33b03443",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/__tests__/runtime-v2.shutdown-pane-tree.test.js",
+          "sha": "6bb6abf76cea2481d4abfc5958f40cf167e545c1",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/__tests__/runtime-v2.shutdown-pane-tree.test.js.map",
+          "sha": "b0436a51c6ca1f38242fd2b8b4176ceb6594375c",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/__tests__/scaling-launch-config.test.js",
+          "sha": "fffa637e109368e1f36edb368b5680346c4a34d4",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/__tests__/scaling-launch-config.test.js.map",
+          "sha": "a1315d374a080ac9661e35b2f0b86bf58df7b6e7",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/__tests__/scaling.test.js",
+          "sha": "0c9b2e25369c234af1834a253f9f8db15cb67507",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/__tests__/scaling.test.js.map",
+          "sha": "00e1026a4ab351ba24e893a1eec3b837f4863860",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/__tests__/task-escalation-marker.test.d.ts",
+          "sha": "31056006da692c990a8ff44bb89f734ec8fa01b8",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/__tests__/task-escalation-marker.test.d.ts.map",
+          "sha": "4aeb7a69f64a3cd9883adb63a2aaed3a7bd667b0",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/__tests__/task-escalation-marker.test.js",
+          "sha": "aad3402fbb5ab7def09f293646c83d69916f694b",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/__tests__/task-escalation-marker.test.js.map",
+          "sha": "8707f500770a4e5fda22136e3f4fa94b4562a19a",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/__tests__/tmux-session.kill-pane-tree.test.d.ts",
+          "sha": "fa840a921bbbedb61e67adb67f7eee685eee6b6f",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/__tests__/tmux-session.kill-pane-tree.test.d.ts.map",
+          "sha": "0ae169c6a3ac7b2aaf6d359d614530f7e34fc7ac",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/__tests__/tmux-session.kill-pane-tree.test.js",
+          "sha": "6fee705d113d676161f4c1245338ccf898c8b0be",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/__tests__/tmux-session.kill-pane-tree.test.js.map",
+          "sha": "fe3947435f473bca10da801d4dd8ff438f9b8302",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/__tests__/tmux-session.startup.test.js",
+          "sha": "64ef4b4d8456d5536dda9d1f93864fa8544c0d49",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/__tests__/tmux-session.startup.test.js.map",
+          "sha": "99e43630b9fa5524436941db2b616d1446e2632b",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/__tests__/worker-commit-cadence.test.js",
+          "sha": "35bef95dcc092ac88a30a4cfb1e1050578d18303",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/__tests__/worker-commit-cadence.test.js.map",
+          "sha": "73d53d965e524177afadbc111374005b38ca4eae",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/__tests__/worker-launch-ack.test.js",
+          "sha": "e4c7784b2a15eb823fb8f7b719d8025cd187d994",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/__tests__/worker-launch-ack.test.js.map",
+          "sha": "bc7f4e5fb520268e0270c5f7ddbd0ad98e9a9e07",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/followup-planner.js",
+          "sha": "4e7fc1e425b02c26ebc4426da47fd91f06d3073e",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/followup-planner.js.map",
+          "sha": "df05cc19d6cdad59d99dc2377e9b18bf3ae0d063",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/index.d.ts",
+          "sha": "bfba583da4620ae5d89023aa142b8f5a2c59e32f",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/index.d.ts.map",
+          "sha": "1fd1aaa42f32a326ce2a85b9b31b4c0a869c1494",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/index.js.map",
+          "sha": "b9b622c446aecb6aa6c9a6ec247599830350430f",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/pane-tree-read.d.ts",
+          "sha": "e6d6878b3785f48146659286d6aa4e8c390ae31b",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/pane-tree-read.d.ts.map",
+          "sha": "3bc94e106ab8b4df71d49f9a2f6bdc1a1c39bb9e",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/pane-tree-read.js",
+          "sha": "8d8de6e606da223f74ceb942022de004187774c2",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/team/pane-tree-read.js.map",
+          "sha": "51490a215504af8f1681056a0b0ae5d9a94e7afe",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/runtime-v2.d.ts.map",
+          "sha": "319a47850e04c4dd9d44871b569cd85649692d2e",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/runtime-v2.js",
+          "sha": "9c428ad8ad4be1dddac4c3b7a53e314e11458827",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/runtime-v2.js.map",
+          "sha": "bd305479d7ed4f8932d033c2a7914fc270a9aa69",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/scaling.d.ts.map",
+          "sha": "7590f6cdc45d5b0eca16da91170478cec6b212da",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/scaling.js",
+          "sha": "cd5c42640fa2380cddd88e52921e286c60f628dc",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/scaling.js.map",
+          "sha": "ba0fd024fb618e1928b0c66b0cac363b4945eec0",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/state/tasks.d.ts.map",
+          "sha": "5dfc4a7c4b5d73d155de32e0d1b88cc0524954c6",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/state/tasks.js",
+          "sha": "16eee9a2ace439dc5d96204813dea9d4589f61b6",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/state/tasks.js.map",
+          "sha": "e29370a3f0a238ce984f713b5f5a94ddc64cad60",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/tmux-session.d.ts",
+          "sha": "aa04196942d2020e7f7ec20467fc902fc9e312c1",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/tmux-session.d.ts.map",
+          "sha": "7a7140f2431dee1326fa7551a6f2535af28f6728",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/tmux-session.js",
+          "sha": "31faea44073ab2129d413a9c2b36cff00e9f9535",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/tmux-session.js.map",
+          "sha": "dc308a34c3b47c2c8a18f8a94633c4211e4977a4",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/types.d.ts",
+          "sha": "eba1e946f63f0bc92ffa73246fad8d323df5d7fe",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/types.d.ts.map",
+          "sha": "207433bfbf7fe9cc10a0aa7eca3bc6c1dafbeaab",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/types.js.map",
+          "sha": "80b019eb15dce9d54d65a73be61c594c01b802a2",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/worker-commit-cadence.d.ts.map",
+          "sha": "71c843d58788477c6c0872ada95b468b180684fe",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/worker-commit-cadence.js",
+          "sha": "696496830be0116ff6401661c51bed6686aa0134",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/worker-commit-cadence.js.map",
+          "sha": "c0deea714ee76fd61984c57e4e2675f83149d430",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/worker-launch-ack.d.ts",
+          "sha": "48f53fdd23dd52b103cb04dc1358e6d7a5abea16",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/worker-launch-ack.d.ts.map",
+          "sha": "ce522958fd306cf6d605209e6ef35a424f90459e",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/worker-launch-ack.js",
+          "sha": "5e5a4299f073c994867472fa95e82ee57e52b9a8",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/team/worker-launch-ack.js.map",
+          "sha": "6b28c3fdf745717724308ab7421653f8c6c7858a",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/tools/index.d.ts.map",
+          "sha": "1113127146c631ee934661105b16b5ae863d7dde",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/tools/index.js",
+          "sha": "0e7a855cfbee783c017ff0b7f845e562b8a73c81",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/tools/index.js.map",
+          "sha": "c6cd8ddfc8d7c831bce34df756ea7b1216f37a65",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/tools/task-list-tools.d.ts",
+          "sha": "08b8a1d8b40f03aae04d14f5cb19864161f91d89",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/tools/task-list-tools.d.ts.map",
+          "sha": "11251e23929ae7799c53ea5274e320f920c77396",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/tools/task-list-tools.js",
+          "sha": "6b2b1168c3fea4f982db8dfb903b0b88ee198c10",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/tools/task-list-tools.js.map",
+          "sha": "ac6b92cc11784999e1f0ca5a7e17b5a77537c8f9",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/ultragoal/__tests__/artifacts.atomic-and-limit.test.d.ts",
+          "sha": "eeafb57a0dbf467d485786bf66ed71a207c3896a",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/ultragoal/__tests__/artifacts.atomic-and-limit.test.d.ts.map",
+          "sha": "148b4cba202f411fc2064f91596bc123ab927a86",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/ultragoal/__tests__/artifacts.atomic-and-limit.test.js",
+          "sha": "25890763886843beb694394d75cd392d3e5e1a06",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/ultragoal/__tests__/artifacts.atomic-and-limit.test.js.map",
+          "sha": "ae6b289c6a7c67bcc623b907560f1cf3418e2318",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/ultragoal/artifacts.d.ts.map",
+          "sha": "b7f9816dd646f416546e1c21ff10bc7b7002fb25",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/ultragoal/artifacts.js",
+          "sha": "bfe0a9729dc0c050cc8e0b78cdda902570d11a4f",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/ultragoal/artifacts.js.map",
+          "sha": "ccbe2b2baf3df99b2b5595314ff29aa1a5406a94",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/utils/__tests__/cache-occupancy-probe-gate.test.d.ts",
+          "sha": "5c354db2b52b7bb55ef3fa6be3c3a656dac9dae0",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/utils/__tests__/cache-occupancy-probe-gate.test.d.ts.map",
+          "sha": "d4d2757cd6092d92f7b69f6a42c7102df827a3e7",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/utils/__tests__/cache-occupancy-probe-gate.test.js",
+          "sha": "ebc5cf66e0c8ac4c3a1d16e6e8f178839bfe9a16",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/utils/__tests__/cache-occupancy-probe-gate.test.js.map",
+          "sha": "5a7b11a82189f2596414912dfefb8651cc935ce3",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/utils/__tests__/cache-occupancy.test.js",
+          "sha": "e7aba298729137bea38a7dd56643fbbff9f82cde",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/utils/__tests__/cache-occupancy.test.js.map",
+          "sha": "00d9b470e3aa55a1bf9f565dba35e4bf92d0bef1",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/utils/cache-occupancy.d.ts",
+          "sha": "9559c710ebb74f8df45b9d1d6d928ee182103123",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/utils/cache-occupancy.d.ts.map",
+          "sha": "3e78b61fddd8dc4d68f9b033666f363be0e491f0",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/utils/cache-occupancy.js",
+          "sha": "ae14ad80464014b748b55566c56035be0f7fc863",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/utils/cache-occupancy.js.map",
+          "sha": "60cd4ff64f84ba8b73e18916410b581c87d80f6f",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/utils/paths.d.ts.map",
+          "sha": "b83ec9f8c0e0f668ea21850c851e8188473353d1",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/utils/paths.js",
+          "sha": "533ed2c7c95eb431b41bd50fcdabd868161d606e",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/utils/paths.js.map",
+          "sha": "6297232036b0cf64b2e632c2ba6f4dcb491d7823",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/utils/ssrf-guard.d.ts",
+          "sha": "5dc1b8d781f6777e093fd5a55f8422ff253b7c94",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/utils/ssrf-guard.d.ts.map",
+          "sha": "f0f4b5ad2da7189a27cccc92af3568d3c1119972",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/utils/ssrf-guard.js",
+          "sha": "b16fe99af2067704ee21bd309e0139ac19bd2da0",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/utils/ssrf-guard.js.map",
+          "sha": "509c99bdc53f9ada9a0eea5e3807fc2c9a1c5ffc",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/workflow/__tests__/projections.test.js",
+          "sha": "1e9edd3db5d95e47ca76e1ee3bea35fa246f130c",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/workflow/__tests__/projections.test.js.map",
+          "sha": "e6e242e893dab1808c7c9b3e7705a4defd25f19d",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/workflow/__tests__/registry.test.js",
+          "sha": "a4e98ef43f8df06ea187e3c01115c4777f5a457e",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/workflow/registry.d.ts.map",
+          "sha": "051d38258536d0daf6b06677e2234855665cbf2a",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/workflow/registry.js",
+          "sha": "676d1f69d00869839c590dbb2ade5e658cfa4d66",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/workflow/registry.js.map",
+          "sha": "dcfb05840ec52385cbc45d1c9dabfb80efd35c0d",
+          "previousFilename": null
+        }
+      ]
     }
   ]
 }
