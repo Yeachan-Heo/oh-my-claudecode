@@ -1211,6 +1211,21 @@ describe('a user message that quotes a withheld result in the task of a request'
     expect(run.body).toContain(PLAIN);
   });
 
+  it.each([
+    ['read in the private directory', [bash('cd /data/clients'), { ...bash('cat .env'), text: () => `KEY=${IDENT} ${'v'.repeat(600)}` }]],
+    ['named under the private path', [{ ...bash('cat /data/clients/.env'), text: () => `KEY=${IDENT} ${'v'.repeat(600)}` }]],
+  ])('holds a quotation back when a secret-path rule withholds the private result as well (%s)', async (_label, calls) => {
+    const messages = handled([
+      ...conversation(calls).slice(0, -2),
+      { role: 'user', text: `The number I meant is ${IDENT}. Go on from there.`, toolUses: [], handle: 'quote' },
+      { role: 'user', text: PLAIN, toolUses: [], handle: 'plain' },
+    ]);
+    const run = await compact(calls, { score: 1, messages });
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.body).not.toContain(IDENT);
+    expect(run.body).toContain(PLAIN);
+  });
+
   it('holds the /compact instructions back when they quote the result', async () => {
     const run = await compact(calls, { score: 1, env: { OMC_JEV_COMPACT_BLOCKS: 'active' }, messages: rows(), instructions: `Summarize the work. The number I meant is ${IDENT}.` });
     expect(run.record).toMatchObject({ result: 'jev' });

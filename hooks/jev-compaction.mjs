@@ -3061,6 +3061,8 @@ function findCandidates(messages, privatePaths, notifications = false, { blockTr
         secret: touchesSecretPath(found.u.tool, found.u.input, privatePaths) || Boolean(marks?.secret.has(r.tool_use_id)) || readsFile(found.u.input, outputs.secret),
         proseSecret: (PROSE_TOOLS.has(found.u.tool) && anySecretPath(found.u.input, privatePaths)) || Boolean(marks?.held.has(r.tool_use_id)) || readsFile(found.u.input, outputs.held) || readsUnknownOutput(found.u.input, outputs.known),
         taskOutput: OUTPUT_TOOLS.has(found.u.tool),
+        // A cause of its own for a private path (its directory, or a private path its input names), whatever other rule withholds it as well.
+        privateCause: Boolean(marks?.secret.has(r.tool_use_id) || marks?.held.has(r.tool_use_id)) || namesPrivatePath(inputJson(found.u.input), privatePaths),
         textOnly: textOnlyResult(r),
         score: 0, asked: false, answered: false,
       };
@@ -5704,12 +5706,13 @@ function quoteIndex(texts) {
 }
 
 // The texts of the results a private path withholds: the candidates `withList` holds and the same search without the list (`bare`, made only when something is held) does not, so a
-// result that a secret path holds on its own is none. What a block of text may quote (quoteIndex).
+// result that a secret path holds on its own is none, unless it has a private cause of its own as well (privateCause: its directory or a private path its input names,
+// as `cat .env` in a private directory). What a block of text may quote (quoteIndex).
 function withheldTexts(withList, bare) {
   const held = withList.filter((c) => c.secret || c.proseSecret);
   if (!held.length) return [];
   const secret = new Set(bare().filter((c) => c.secret || c.proseSecret).map((c) => c.id));
-  return held.filter((c) => !secret.has(c.id)).map((c) => c.res.text || '').filter(Boolean);
+  return held.filter((c) => c.privateCause || !secret.has(c.id)).map((c) => c.res.text || '').filter(Boolean);
 }
 
 // The verdicts of the blocks of `plan` (blockRows): the ones the process or the files hold, and Jev's for the rest, within `ctx.deadline`. Sets plan.verdicts. A block is asked only when it
