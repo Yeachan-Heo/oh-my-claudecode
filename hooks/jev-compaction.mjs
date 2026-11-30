@@ -2910,11 +2910,14 @@ function userTask(messages, instructions, queued = new Map(), privatePaths = [],
   return { task: picked, instructions: instr, mention: mention.join('\n').toLowerCase() };
 }
 // The task and the instructions a request sends (userTask): a part that quotes a result a private path withholds (quoteIndex) drops out, as a block that quotes one is never asked about and a line that names a secret path is omitted. `withheld` gives their texts (withheldTexts); without it, or without a quotation, the task goes out as userTask read it.
-async function userTaskWithoutWithheldQuotes(user, withheld) {
+async function userTaskWithoutWithheldQuotes(user, withheld, privatePaths = []) {
   if (!withheld) return user;
-  // The task is masked (maskSecrets) before it is compared: the withheld texts are compared both as they are and masked the same way.
+  // The task is cleaned (omitSecretLines, then maskSecrets) before it is compared: the withheld texts are compared both as they are and cleaned the same way, so a line the
+  // cleaning replaced cannot break the runs a quotation shares with them.
   const texts = await withheld();
-  const quotes = quoteIndex([...texts, ...texts.map(maskSecrets).filter((m, i) => m !== texts[i])]);
+  const variants = new Set(texts);
+  for (const x of texts) for (const v of [maskSecrets(x), maskSecrets(omitSecretLines(x, privatePaths))]) variants.add(v);
+  const quotes = quoteIndex([...variants]);
   if (!quotes) return user;
   return { ...user, task: user.task.filter((part) => !quotes(part)), instructions: user.instructions && !quotes(user.instructions) ? user.instructions : undefined };
 }
@@ -5806,11 +5809,15 @@ function withheldTexts(withList, bare) {
   return held.filter((c) => c.privateCause || !secret.has(c.id)).map((c) => c.res.text || '').filter(Boolean);
 }
 
-// The strings of an input as a copy is compared (quoteIndex): each one as it is (a copy keeps its line breaks, which JSON would escape), its path words left out (a directory with
-// a digit in its name, such as a temporary directory of the host, would match by itself).
+// The strings of an input as a copy is compared (quoteIndex): each value and each property name (sentInputJson sends both) as it is (a copy keeps its line breaks, which JSON
+// would escape), its path words left out (a directory with a digit in its name, such as a temporary directory of the host, would match by itself).
 function inputStrings(input) {
   const out = [];
-  JSON.stringify(input ?? {}, (_k, v) => { if (typeof v === 'string') out.push(withoutPathWords(v)); return v; });
+  JSON.stringify(input ?? {}, function keep(k, v) {
+    if (k && !Array.isArray(this)) out.push(withoutPathWords(k));
+    if (typeof v === 'string') out.push(withoutPathWords(v));
+    return v;
+  });
   return out;
 }
 
@@ -5844,7 +5851,8 @@ export function withheldWithCopies(messages, cfg, marks, deadline) {
     const pending = messages.flatMap((m) => (m.role === 'assistant' ? (m.toolUses || []) : []))
       .filter((u) => !answered.has(u.tool_use_id) && !held.has(u.tool_use_id))
       .map((u) => ({ c: { id: u.tool_use_id }, strings: inputStrings(u.input) }));
-    let left = [...all.filter((c) => !c.note && !c.secret && !c.proseSecret && c.textOnly).map((c) => ({ c, strings: inputStrings(c.use.input) })), ...pending];
+    // A call whose result is no text (an image, a file) is compared too: its input is sent and traced like any other.
+    let left = [...all.filter((c) => !c.note && !c.secret && !c.proseSecret).map((c) => ({ c, strings: inputStrings(c.use.input) })), ...pending];
     while (fresh.length && left.length && total <= QUOTE_MAX_CHARS) {
       const copies = quoteIndex(fresh);
       if (!copies) break;
@@ -6039,7 +6047,7 @@ async function fillBlockVerdicts($, cfg, messages, ctx) {
         return found.texts;
       })())
       : undefined;
-    const user = await userTaskWithoutWithheldQuotes(userTask(messages, undefined, queued, cfg.privatePaths, cfg.notUserPrefixes, ownerLimitsOf(cfg)), withheld);
+    const user = await userTaskWithoutWithheldQuotes(userTask(messages, undefined, queued, cfg.privatePaths, cfg.notUserPrefixes, ownerLimitsOf(cfg)), withheld, cfg.privatePaths);
     let prefix = 0;
     let limit = null;
     const detail = early ? early.detail : await hostValue($, () => $.session.usage({ breakdown: 'summary' }), ctx.deadline);
@@ -7780,7 +7788,7 @@ async function decide($, e, cfg, record, started, pending) {
   let asked = askable.slice(0, BATCH * Math.min(MAX_REQUESTS, left));
   record.asked = asked.length;
 
-  const user = await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, cfg.notUserPrefixes), withheld);
+  const user = await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, cfg.notUserPrefixes), withheld, cfg.privatePaths);
   // Agent messages to files run next to the scoring requests (no request of their own); their result comes before the plan.
   const agentsRun = agentOpts ? moveAgentMessages($, cfg, trimmed, { ...agentOpts, write: cfg.mode === 'active', deadline }) : undefined;
   const runs = [];
@@ -7836,7 +7844,7 @@ async function decide($, e, cfg, record, started, pending) {
   let blockUser = user;
   // The results the private paths withhold in this conversation are read once above: the verdict pass compares its blocks with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
   if (blockPlan) {
-    blockUser = cfg.fullInput ? await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, cfg.notUserPrefixes, ownerLimitsOf(cfg)), withheld) : user;
+    blockUser = cfg.fullInput ? await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, cfg.notUserPrefixes, ownerLimitsOf(cfg)), withheld, cfg.privatePaths) : user;
     const prefix = known?.detail ? prefixTokens(known.detail) : 0;
     const extra = blockSignals(cfg.rates, tokens ? tokens.tokens : prefix + listTokens(api, cfg.rates), blockPlan.items, prefix, ruleTarget ?? null);
     blocksAsk = blockOn

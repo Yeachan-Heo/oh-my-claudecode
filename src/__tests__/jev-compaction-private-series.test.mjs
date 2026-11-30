@@ -379,6 +379,28 @@ describe('a call held for copying a withheld result', () => {
     expect(two.written).not.toContain(IDENT);
   }, 20000);
 
+  it('holds a copy also in a call whose result is an image, and in a property name', async () => {
+    for (const input of [{ prompt: `draw ${IDENT} as a chart` }, { memory: { [IDENT]: 'report' } }]) {
+      const image = input.prompt !== undefined;
+      const rows = first().map((m) => {
+        if (m.role === 'assistant' && m.toolUses?.[0]?.tool_use_id === 'c0') return { ...m, toolUses: [{ ...m.toolUses[0], tool: image ? 'mcp__img__render' : 'project_memory_write', input }] };
+        if (image && m.role === 'user' && m.toolResults?.[0]?.tool_use_id === 'c0') return { ...m, toolResults: [{ ...m.toolResults[0], result: [{ type: 'image', source: { type: 'base64', data: 'AAAA' } }] }] };
+        return m;
+      });
+      const session = await host({ env: TRACING, start: '/work/app' });
+      const one = await session.compact(handled(rows));
+      expect(one.record).toMatchObject({ result: 'jev' });
+      expect(one.body, JSON.stringify(input)).not.toContain(IDENT);
+      expect(one.out.messages.map((m) => m.text ?? '').join('\n'), JSON.stringify(input)).not.toContain(IDENT);
+      session.setEnv({ OMC_JEV_COMPACT_TARGET: undefined, OMC_JEV_COMPACT_TARGET_PERCENT: '60', OMC_JEV_COMPACT_BLOCKS: 'active' });
+      session.setScore(3);
+      const two = await session.compact(followed(one, 100, 40, 5000));
+      expect(two.record).toMatchObject({ result: 'jev' });
+      expect(two.body, JSON.stringify(input)).not.toContain(IDENT);
+      expect(two.written, JSON.stringify(input)).not.toContain(IDENT);
+    }
+  }, 30000);
+
   it('leaves such a trace also when the call was kept whole at the compaction that held it', async () => {
     const session = await host({ start: '/work/app' });
     session.setScore(3);

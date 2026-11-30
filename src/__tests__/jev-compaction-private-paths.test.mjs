@@ -1430,6 +1430,26 @@ describe('a user message that quotes a withheld result in the task of a request'
     expect(run.body).toContain(PLAIN);
   });
 
+  it.each([
+    ['a secret file', 'leftprivatecharsXX\n.env\nrightprivatecharsYY'],
+    ['a private directory', 'leftprivatecharsXX\n/data/clients/x\nrightprivatecharsYY'],
+  ])('holds a quotation back when the task omits a line of it that names %s', async (_label, quoted) => {
+    const calls = [bash('cd /home/u/vault'), { ...bash('cat today.md'), text: () => `${quoted} ${'v'.repeat(600)}` }, bash('grep -c r /work/app/a.txt'), bash('grep -c s /work/app/b.txt')];
+    const messages = handled([
+      ...conversation(calls).slice(0, -2),
+      { role: 'user', text: quoted, toolUses: [], handle: 'quote' },
+      { role: 'user', text: PLAIN, toolUses: [], handle: 'plain' },
+    ]);
+    const plain = handled([...conversation(calls).slice(0, -2), { role: 'user', text: PLAIN, toolUses: [], handle: 'plain' }]);
+    for (const [label, sent, instructions] of [['message', messages, undefined], ['instructions', plain, `Summarize.\n${quoted}`]]) {
+      const run = await compact(calls, { score: 1, messages: sent, instructions });
+      expect(run.record, label).toMatchObject({ result: 'jev' });
+      expect(run.body, label).not.toContain('leftprivatecharsXX');
+      expect(run.body, label).not.toContain('rightprivatecharsYY');
+      expect(run.body, label).toContain(PLAIN);
+    }
+  });
+
   it('holds the /compact instructions back when they quote the result', async () => {
     const run = await compact(calls, { score: 1, env: { OMC_JEV_COMPACT_BLOCKS: 'active' }, messages: rows(), instructions: `Summarize the work. The number I meant is ${IDENT}.` });
     expect(run.record).toMatchObject({ result: 'jev' });
@@ -1451,6 +1471,28 @@ describe('a user message that quotes a withheld result in the task of a request'
     const fill = [...s.files.entries()].filter(([p]) => p.includes('compaction-spool')).map(([, t]) => JSON.parse(t)).find((r) => r.event === 'verdicts_fill');
     expect(fill?.asked ?? 0).toBeGreaterThan(0); // a question about the block went out, with the task of the pass in its header
     expect(s.bodies.join('\n')).not.toContain(IDENT);
+  }, 20000);
+
+  it.each([
+    ['the pass that fills the verdicts', { OMC_JEV_COMPACT_BLOCKS: 'active', OMC_JEV_COMPACT_AT_PERCENT: '60' }],
+    ['a compaction with the full input', { OMC_JEV_COMPACT_BLOCKS: 'active', OMC_JEV_COMPACT_FULL_INPUT: 'active' }],
+  ])('holds a quotation with a line the task omits out of %s', async (label, env) => {
+    const quoted = 'leftprivatecharsXX\n/data/clients/x\nrightprivatecharsYY';
+    const source = [bash('cd /home/u/vault'), { ...bash('cat today.md'), text: () => `${quoted} ${'v'.repeat(600)}` }, { row: Object.freeze({ role: 'assistant', text: block, toolUses: [], handle: 'blk' }) }];
+    const big = Array.from({ length: 40 }, (_, k) => call('Read', { file_path: `/work/app/notes-${k}.txt` }, { text: (m) => `${m} ${'v'.repeat(5000)}` }));
+    const s = await host({ env, tokens: 190000 });
+    s.$.session.compact = async () => ({});
+    const rowsOf = handled([{ role: 'user', text: 'Task: review the work.', toolUses: [] }, ...turns([...source, ...big]),
+      Object.freeze({ role: 'user', text: quoted, toolUses: [], handle: 'quote' }),
+      Object.freeze({ role: 'user', text: PLAIN, toolUses: [], handle: 'plain' })]);
+    if (env.OMC_JEV_COMPACT_FULL_INPUT) await s.compact(rowsOf);
+    else {
+      s.load(rowsOf);
+      expect(await s.handlers['turn.complete'](s.$, { isAborted: false }, async () => 'ok')).toBe('ok');
+    }
+    const all = s.bodies.join('\n');
+    expect(all, label).toContain(PLAIN);
+    expect(all, label).not.toContain('leftprivatecharsXX');
   }, 20000);
 
   it('holds a message that quotes what a copy derived from the withheld result out of the pass that fills the verdicts', async () => {
