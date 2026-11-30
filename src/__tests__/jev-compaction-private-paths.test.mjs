@@ -689,6 +689,32 @@ describe('the cost of following the directory', () => {
   }, 20000);
 });
 
+describe('copied text in long inputs', () => {
+  it('leaves the path words of an input out of the copy comparison', async () => {
+    const path = '/work/app/build-2026-11-30-artifacts/report-final.txt';
+    const calls = [
+      { ...bash('cat /data/clients/today.md'), text: () => `see ${path} ${'v'.repeat(600)}` },
+      bash(`wc -l ${path}`),
+    ];
+    const run = await compact(calls, { score: 1 });
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.body).toContain(mark(1));
+  });
+
+  it('compares a long input word without a slash in linear time', async () => {
+    const IDENT = 'ZIRKA-4471-qm';
+    const calls = [
+      { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
+      call('Write', { file_path: '/work/app/big.txt', content: 'a'.repeat(100_000) }),
+      bash('grep -c r /work/app/a.txt'),
+    ];
+    const started = Date.now();
+    const run = await compact(calls, { score: 1 });
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(Date.now() - started).toBeLessThan(5000);
+  }, 30000);
+});
+
 // Score 0 and a low target: the public results before the tail give way to traces.
 const TRACING = { score: 0, env: { OMC_JEV_COMPACT_TARGET: '0.1' } };
 
@@ -733,6 +759,22 @@ describe('the directory of the shell at the next compactions', () => {
     const third = [bash('npm test'), bash('cd /home/u/vault'), bash('cat today.md'), bash('cd /work/app && ls'), bash('cat build.log')];
     const three = await session.compact(followed(two, third, 200));
     expectSent(three, third, 200, [1, 2]);
+  });
+
+  it('keeps a call held for copying a withheld result held in the next compaction', async () => {
+    const IDENT = 'ZIRKA-4471-qm';
+    const session = await host({ env: { OMC_JEV_COMPACT_ARCHIVE: 'active' } });
+    const first = [
+      { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(6000)}` },
+      { ...call('Write', { file_path: '/work/app/copy.md', content: `today: ${IDENT}` }), text: () => `File written ${IDENT}` },
+    ];
+    const one = await session.compact(conversation(first));
+    expect(one.record).toMatchObject({ result: 'jev' });
+    expect(one.body).not.toContain(IDENT);
+    const two = await session.compact(followed(one, [bash('grep -c r /work/app/a.txt')], 100));
+    expect(two.record).toMatchObject({ result: 'jev' });
+    expect(two.body).not.toContain(IDENT);
+    expect(two.written).not.toContain(IDENT);
   });
 
   it('keeps the directory a traced change left the shell in', async () => {

@@ -5744,8 +5744,13 @@ async function askBlockVerdicts($, cfg, items, opts) {
 // from. A block quotes such a result when the two share a run of QUOTE_CHARS characters, or a shorter run with a digit in it (an identifier, an amount, a date): common words make
 // shorter runs by chance. Every run of the withheld results stands in the index once, the long ones by a 32-bit hash of their characters (a hit is checked against the words
 // themselves), so a block is read in time linear in its own length and theirs. The results are indexed up to QUOTE_MAX_CHARS together; beyond that every block counts as quoting one.
-// A word of an input that holds a slash: a path, compared as a path by the other rules, not as copied text.
-const INPUT_PATH_WORD = /[^\s"']*[\\/][^\s"']*/g;
+// A word of an input that holds a slash: a path, compared as a path by the other rules, not as copied text. Each word is matched once and then
+// tested, so a long word without a slash costs time linear in its length (a pattern that searched for the slash inside the word would rescan it
+// from every character).
+const INPUT_WORD = /[^\s"']+/g;
+const withoutPathWords = (s) => s.replace(INPUT_WORD, (w) => (w.includes('/') || w.includes('\\') ? ' ' : w));
+// The label a call held for copying a withheld result keeps in later compactions (followed.calls), where the copied result may be gone.
+const COPY_HOLD = 'a copy of a withheld result';
 const QUOTE_CHARS = 32;
 const QUOTE_DIGIT_CHARS = 8;
 const QUOTE_MAX_CHARS = 500000;
@@ -7557,11 +7562,11 @@ async function decide($, e, cfg, record, started, pending) {
   // Each string of the input is compared as it is (a copy keeps its line breaks, which JSON would escape), its path words left out.
   const copiesInput = (input) => {
     let found = false;
-    JSON.stringify(input ?? {}, (_k, v) => { if (!found && typeof v === 'string' && copies(v.replace(INPUT_PATH_WORD, ' '))) found = true; return v; });
+    JSON.stringify(input ?? {}, (_k, v) => { if (!found && typeof v === 'string' && copies(withoutPathWords(v))) found = true; return v; });
     return found;
   };
   // Before the archive plans its files: a call held for a copy is never archived either (archiveSkip remembers its first answer).
-  if (copies) for (const c of candidates) if (!c.secret && !c.proseSecret && c.textOnly && copiesInput(c.use.input)) c.proseSecret = true;
+  if (copies) for (const c of candidates) if (!c.secret && !c.proseSecret && c.textOnly && copiesInput(c.use.input)) { c.proseSecret = true; c.copyHeld = true; }
   // Archive: the planned path goes into every trace and cut before the floor and the cascade count their lengths (active only).
   const archMode = archiveModeIn(cfg, record);
   if (archMode === 'active') for (const c of candidates) { const path = archivePlannedPath(cfg, record.session_id, c); if (path) { c.archivePath = path; archiveCosts(c); } }
@@ -8019,7 +8024,10 @@ async function decide($, e, cfg, record, started, pending) {
   if (repliesInstalled) record.replies.installed = true;
   if (blockEdits.size) record.blocks.installed = true;
   if (seriesEdits.size) record.series.installed = true;
-  const followed = marks && { rows: directoryRows(built, candidates, marks, group, keepFrom), calls: { secret: marks.secret, held: marks.held } };
+  // A call held for a copy stays held in later compactions, which may no longer see the result it copied.
+  const heldCalls = new Map(marks?.held);
+  for (const c of candidates) if (c.copyHeld && !heldCalls.has(c.id)) heldCalls.set(c.id, COPY_HOLD);
+  const followed = marks && { rows: directoryRows(built, candidates, marks, group, keepFrom), calls: { secret: marks.secret, held: heldCalls } };
   return { messages: built, before, after, predicted: record.tokens_after_pred, tokensBefore: tokens?.tokens, tokensAfter: record.tokens_after_pred, followed };
 }
 
