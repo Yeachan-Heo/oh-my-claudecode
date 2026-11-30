@@ -2057,13 +2057,14 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     let branch = constructs > 0 || before === '&&' || before === '||' || after === '||';
     // An opening word counts on every word of the chain of prefixes, not only as the first one (`for`, `case` and `select` are none of the prefixes, so the chain reads them); the first word is counted above, and no word counts twice.
     for (; k < words.length && (SHELL_PREFIXES.has(words[k]) || CONSTRUCT_OPEN.has(words[k]) || /^\w+=/.test(words[k]) || (k > 0 && OPTION_PREFIXES.has(words[k - 1]) && /^-/.test(words[k]))); k++) {
-      // Options of a prefix are passed over like the prefix, so `command -p cd` is read as the change it is (`command -v cd` then counts as one
-      // too: a description read as a change can only hold more back).
+      // Options of a prefix are passed over like the prefix, so `command -p cd` is read as the change it is (`command -v cd` is marked uncertain below).
       if (k > 0 && CONSTRUCT_OPEN.has(words[k])) constructs++;
       branch ||= BRANCH_PREFIXES.has(words[k]);
     }
+    // `command -v cd` and `command -V cd` only describe the command: no change, a command that runs in the directory.
+    const describes = words.slice(0, k).some((w, i) => i > 0 && words[i - 1] === 'command' && /^-[a-z]*[vV]/i.test(w));
     const verb = words[k]?.replace(/^\\/, '').toLowerCase();
-    const changes = (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(verb);
+    const changes = !describes && (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(verb);
     if (changes) changed++;
     if (k < words.length) {
       if (!changes) {
@@ -7541,6 +7542,26 @@ async function decide($, e, cfg, record, started, pending) {
   // With the tail by the open loop every row is looked at; the filter below leaves the loop out.
   const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined, marks }).filter((c) => (c.note ? c.resIdx : c.useIdx) < keepFrom);
   record.candidates = candidates.length;
+  // The results the private paths withhold in this conversation (withheldTexts over the candidates of this compaction), read once: the task and the instructions of every outgoing request are held against them, the verdict pass compares its blocks with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
+  // They are searched in the whole transcript, the tail too: a result the tail keeps is not a candidate, yet a later message may quote it.
+  let withheldRead;
+  const withheld = cfg.privatePaths.length
+    ? () => (withheldRead ??= withheldTexts(findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: messages.length, marks }), () => findCandidates(messages, [], cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: messages.length })))
+    : undefined;
+  // A later call whose input copies a withheld result word for word (quoteIndex) is held like a prose call that names a secret path. Results are not compared:
+  // unrelated output shares runs with a withheld result too often (repeated lines, dates), and a copy of private text starts in the input that writes it.
+  // The path words of an input are left out (a directory with a digit in its name, such as a temporary directory of the host, would match by itself).
+  // Beyond QUOTE_MAX_CHARS of withheld text the index takes everything for a quote: inputs are then not compared, or no call could be scored.
+  const copyTexts = withheld ? await withheld() : [];
+  const copies = copyTexts.reduce((n, x) => n + x.length, 0) <= QUOTE_MAX_CHARS ? quoteIndex(copyTexts) : undefined;
+  // Each string of the input is compared as it is (a copy keeps its line breaks, which JSON would escape), its path words left out.
+  const copiesInput = (input) => {
+    let found = false;
+    JSON.stringify(input ?? {}, (_k, v) => { if (!found && typeof v === 'string' && copies(v.replace(INPUT_PATH_WORD, ' '))) found = true; return v; });
+    return found;
+  };
+  // Before the archive plans its files: a call held for a copy is never archived either (archiveSkip remembers its first answer).
+  if (copies) for (const c of candidates) if (!c.secret && !c.proseSecret && c.textOnly && copiesInput(c.use.input)) c.proseSecret = true;
   // Archive: the planned path goes into every trace and cut before the floor and the cascade count their lengths (active only).
   const archMode = archiveModeIn(cfg, record);
   if (archMode === 'active') for (const c of candidates) { const path = archivePlannedPath(cfg, record.session_id, c); if (path) { c.archivePath = path; archiveCosts(c); } }
@@ -7678,19 +7699,6 @@ async function decide($, e, cfg, record, started, pending) {
     return { fallback: blocked };
   }
 
-  // The results the private paths withhold in this conversation (withheldTexts over the candidates of this compaction), read once: the task and the instructions of every outgoing request are held against them, the verdict pass compares its blocks with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
-  // They are searched in the whole transcript, the tail too: a result the tail keeps is not a candidate, yet a later message may quote it.
-  let withheldRead;
-  const withheld = cfg.privatePaths.length
-    ? () => (withheldRead ??= withheldTexts(findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: messages.length, marks }), () => findCandidates(messages, [], cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: messages.length })))
-    : undefined;
-  // A later call whose input copies a withheld result word for word (quoteIndex) is held like a prose call that names a secret path. Results are not compared:
-  // unrelated output shares runs with a withheld result too often (repeated lines, dates), and a copy of private text starts in the input that writes it.
-  // The path words of an input are left out (a directory with a digit in its name, such as a temporary directory of the host, would match by itself).
-  // Beyond QUOTE_MAX_CHARS of withheld text the index takes everything for a quote: inputs are then not compared, or no call could be scored.
-  const copyTexts = withheld ? await withheld() : [];
-  const copies = copyTexts.reduce((n, x) => n + x.length, 0) <= QUOTE_MAX_CHARS ? quoteIndex(copyTexts) : undefined;
-  if (copies) for (const c of candidates) if (!c.secret && !c.proseSecret && c.textOnly && copies(inputJson(c.use.input).replace(INPUT_PATH_WORD, ' '))) c.proseSecret = true;
   // Newest results first; only text results of calls outside secret paths are asked about.
   const askable = [...candidates].sort((a, b) => b.resIdx - a.resIdx).filter((c) => !c.secret && !c.proseSecret && !c.taskOutput && c.textOnly);
   record.secret_skipped = candidates.filter((c) => c.secret).length;

@@ -174,6 +174,8 @@ describe('private paths reached through the shell directory', () => {
     ['a change on a line of its own before another command, whose status that command hides', 'cd /work/app\ncat build.log'],
     ['a change whose error is redirected and whose status a later command hides', 'cd /work/missing 2>/dev/null; true'],
     ['a change whose status ! inverts', '! cd /work/missing 2>/dev/null && cat list.csv'],
+    ['a change that command -v only describes', 'command -v cd /work/app'],
+    ['a change that command -V only describes', 'command -V cd /work/app'],
   ])('stays in it through a call it does not model exactly (%s)', async (_label, change) => {
     await expectHeld([bash('cd /data/clients'), bash(change), bash('cat list.csv')], [0, 1, 2]);
   });
@@ -1295,6 +1297,31 @@ describe('a user message that quotes a withheld result in the task of a request'
     expect(run.record).toMatchObject({ result: 'jev' });
     expect(run.body).not.toContain(IDENT);
     expect(run.body).toContain(mark(2)); // the unrelated public call is still scored
+  });
+
+  it('does not archive a later public call that copies the withheld result', async () => {
+    const calls = [
+      { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
+      { ...bash(`printf '%s' ${IDENT}`), text: () => `${IDENT} ${'p'.repeat(20000)}` },
+      bash('grep -c r /work/app/a.txt'),
+    ];
+    const run = await compact(calls, { score: 3, env: { OMC_JEV_COMPACT_ARCHIVE: 'active' } });
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.written).not.toContain(IDENT);
+    expect(run.body).not.toContain(IDENT);
+  });
+
+  it('holds back a later call that copies a withheld result of short lines without digits, line breaks and all', async () => {
+    const lines = ['alpha bravo charlie delta', 'echo foxtrot golf hotel', 'india juliet kilo lima', 'mike november oscar papa'];
+    const calls = [
+      { ...bash('cat /data/clients/notes.md'), text: () => `${lines.join('\n')}\n${'v'.repeat(600)}` },
+      { ...call('Write', { file_path: '/work/app/copy.md', content: lines.join('\n') }), text: () => `File written ${'p'.repeat(400)}` },
+      bash('grep -c r /work/app/a.txt'),
+    ];
+    const run = await compact(calls, { score: 1 });
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.body).not.toContain('foxtrot');
+    expect(run.body).toContain(mark(2));
   });
 
   it('holds a quotation back when the task masks a secret-shaped part of it', async () => {
