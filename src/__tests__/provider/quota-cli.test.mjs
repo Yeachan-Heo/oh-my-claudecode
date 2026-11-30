@@ -152,6 +152,24 @@ describe.skipIf(process.platform === 'win32')('provider quota reads', () => {
     }
   }, 60_000);
 
+  it('(16e) HTTP 200 with JSON null, a number or a string is a read error: no throw, fail-open start allowed, nothing cached, no breaker written', async () => {
+    for (const body of [null, 42, 'ok']) {
+      const srv = await serve((req, res) => answer(res, 200, body));
+      try {
+        const p = profileIn(`q16e-${String(body)}`);
+        const env = { ...p.env, OMC_PROVIDER_QUOTA_URL: srv.origin };
+        const profile = loadProfile(env).profile;
+        const read = await readQuota(profile, env, PLACEHOLDER_KEY, { fresh: true });
+        expect(read, String(body)).toEqual({ error: 'quota endpoint answer (HTTP 200) is not a valid object', status: 200 });
+        expect(existsSync(join(p.dir, 'state', 'quota-cache.json')), String(body)).toBe(false);
+        expect((await gate(profile, env, PLACEHOLDER_KEY)).refuse, String(body)).toBe(false);
+        expect(readBreaker(profile, env)).toBeNull();
+      } finally {
+        await srv.close();
+      }
+    }
+  }, 60_000);
+
   it('(opt-in) profile without a quota adapter (the default): the gate refuses nothing, reads nothing and writes no breaker or cache file', async () => {
     const srv = await serve((req, res) => answer(res, 200, { success: true, data: { level: 'lite', limits: [limit5h(100), limitWeek(100)] } }));
     try {
