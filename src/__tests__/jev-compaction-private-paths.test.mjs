@@ -609,6 +609,23 @@ describe('agents and background calls started in a private directory', () => {
     expect(run.written).not.toContain('NOTE-PRIVATE');
   });
 
+  it('keeps the notification of a background call that copies a withheld result out of every request', async () => {
+    const IDENT = 'ZIRKA-4471-qm';
+    const started = (id) => ({ text: (m) => `${m} Command running in background with ID: ${id}. Output is being written to: /tmp/tasks/${id}.output` });
+    const background = (id, command) => ({ ...bash(command, started(id)), input: { command, run_in_background: true } });
+    const notice = (id, body) => Object.freeze({ role: 'user', toolUses: [], handle: `n-${id}`, text: `<task-notification>\n<task-id>${id}</task-id>\n<output-file>/tmp/tasks/${id}.output</output-file>\n<summary>Task done</summary>\n<result>${body} ${'s'.repeat(7000)}</result>\n</task-notification>` });
+    const calls = [{ ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` }, background('bcopy123', `printf '%s' ${IDENT}`), background('bpublic11', 'cat list.csv')];
+    const all = conversation(calls);
+    const at = 1 + calls.length * 2;
+    const messages = [...all.slice(0, at), notice('bcopy123', 'NOTE-COPY'), notice('bpublic11', 'NOTE-PUBLIC'), ...all.slice(at)];
+    const run = await compact(calls, { messages, env: { OMC_JEV_COMPACT_NOTIFICATIONS: '1', OMC_JEV_COMPACT_TARGET_PERCENT: '20' } });
+    expect(run.record).toMatchObject({ result: 'jev', notifications: 2 });
+    expect(run.body).toContain('NOTE-PUBLIC');
+    expect(run.body).not.toContain('NOTE-COPY');
+    expect(run.written).not.toContain('NOTE-COPY');
+    expect(run.body).not.toContain(IDENT);
+  });
+
   it('holds a read of the output file of a background call that ran there', async () => {
     const started = { text: (m) => `${m} Command running in background with ID: bkq1x2z3. Output is being written to: /tmp/tasks/bkq1x2z3.output` };
     const background = bash('cat list.csv', started);

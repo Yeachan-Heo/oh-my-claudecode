@@ -378,4 +378,24 @@ describe('a call held for copying a withheld result', () => {
     expect(two.body).not.toContain(IDENT);
     expect(two.written).not.toContain(IDENT);
   }, 20000);
+
+  it('leaves such a trace also when the call was kept whole at the compaction that held it', async () => {
+    const session = await host({ start: '/work/app' });
+    session.setScore(3);
+    const one = await session.compact(first());
+    expect(one.record).toMatchObject({ result: 'jev' });
+    expect(traceLines(one, 'printf')).toEqual([]); // the call stays whole, its hold goes on to the next compaction
+    session.setEnv(TRACING);
+    session.setScore(0);
+    const two = await session.compact(followed(one, 100));
+    expect(two.record).toMatchObject({ result: 'jev' });
+    expect(two.out.messages.map((m) => m.text ?? '').join('\n')).not.toContain(IDENT);
+    expect(traceLines(two, 'a copy of')).toEqual([expect.stringMatching(/^\[compacted\] Bash\(a copy of a withheld result\) - result of \d+ chars removed$/)]);
+    session.setEnv({ OMC_JEV_COMPACT_TARGET: undefined, OMC_JEV_COMPACT_TARGET_PERCENT: '60', OMC_JEV_COMPACT_BLOCKS: 'active' });
+    session.setScore(3);
+    const three = await session.compact(followed(two, 200, 40, 5000));
+    expect(three.record).toMatchObject({ result: 'jev' });
+    expect(three.body).not.toContain(IDENT);
+    expect(three.written).not.toContain(IDENT);
+  }, 30000);
 });
