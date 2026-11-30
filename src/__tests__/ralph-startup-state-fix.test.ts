@@ -13,14 +13,14 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-// Import the functions being tested
-// Note: Using dynamic import because ralph-startup.mjs is not built as TypeScript
 const getInitializeRalphStateForSkill = async () => {
+  // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
   const { initializeRalphStateForSkill } = await import('../../scripts/lib/ralph-startup.mjs');
   return initializeRalphStateForSkill;
 };
 
 const getResolveSessionStatePathsForHook = async () => {
+  // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
   const { resolveSessionStatePathsForHook } = await import('../../scripts/lib/state-root.mjs');
   return resolveSessionStatePathsForHook;
 };
@@ -29,7 +29,6 @@ describe.sequential('ralph-startup.mjs: initializeRalphStateForSkill', () => {
   let tempDir: string;
   let sessionId: string;
   let omcRoot: string;
-  let oldEnv: string | undefined;
 
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'ralph-startup-test-'));
