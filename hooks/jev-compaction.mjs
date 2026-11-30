@@ -2147,8 +2147,11 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   if (reset && !reset.includes('\n')) {
     const dir = resolvePath(undefined, reset, home);
     const told = { dir, held: dir === undefined ? privateName(shellPath(reset, home), privatePaths) : privateEntry(dir, privatePaths) };
-    // The note is text in the result, which the command itself may have printed: it may lead into a private directory, never out of one.
-    if (now.held === undefined || told.held !== undefined) now = told;
+    // The note is text in the result, which the command itself may have printed: it may lead into a private directory, never out of one,
+    // and from one private directory it leads into another only as a directory not known (a later `cd ..` could otherwise climb out of
+    // the real one, which may stand deeper than the note says).
+    if (now.held === undefined) now = told;
+    else if (told.held !== undefined && told.dir !== now.dir) now = { dir: undefined, held: now.held };
   }
   return { at: now, oldpwd: previous ?? shell.oldpwd, hit, dirs, moved };
 }
@@ -5835,7 +5838,13 @@ export function withheldWithCopies(messages, cfg, marks, deadline) {
     const before = copyHeld.size;
     let total = texts.reduce((n, x) => n + x.length, 0);
     let fresh = texts;
-    let left = all.filter((c) => !c.note && !c.secret && !c.proseSecret && c.textOnly).map((c) => ({ c, strings: inputStrings(c.use.input) }));
+    // The calls still awaiting their result are compared too (findCandidates yields none of them): held now, their hold goes on to the
+    // compaction that finds their result, when the text they copied may be gone.
+    const answered = new Set(messages.flatMap((m) => (m.role === 'user' ? (m.toolResults || []).map((r) => r.tool_use_id) : [])));
+    const pending = messages.flatMap((m) => (m.role === 'assistant' ? (m.toolUses || []) : []))
+      .filter((u) => !answered.has(u.tool_use_id) && !held.has(u.tool_use_id))
+      .map((u) => ({ c: { id: u.tool_use_id }, strings: inputStrings(u.input) }));
+    let left = [...all.filter((c) => !c.note && !c.secret && !c.proseSecret && c.textOnly).map((c) => ({ c, strings: inputStrings(c.use.input) })), ...pending];
     while (fresh.length && left.length && total <= QUOTE_MAX_CHARS) {
       const copies = quoteIndex(fresh);
       if (!copies) break;

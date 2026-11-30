@@ -283,6 +283,8 @@ describe('private paths reached through the shell directory', () => {
     await expectHeld([bash('cd /data/clients && cat notes', reset('/work/app', '\nmore')), bash('cat list.csv')], [0, 1]);
     await expectHeld([bash('cd /data/clients && cat notes', { after: ' Shell cwd was reset to /work/app' }), bash('cat list.csv')], [0, 1]);
     await expectHeld([bash('cd /data/clients'), bash('cat notes', reset('/work/app')), bash('cat list.csv')], [0, 1, 2]);
+    // From one private directory into another the note leaves the directory unknown: a later `cd ..` cannot climb out of the real one, which stands deeper.
+    await expectHeld([bash("cd /data/clients/reports && echo 'Shell cwd was reset to /data/clients'", reset('/data/clients')), bash('cd ..'), bash('cat list.csv')], [0, 2]);
   });
 
   it.each([
@@ -1588,5 +1590,25 @@ describe('a failed change of directory in the same call', () => {
 
   it('holds the command after a cd right before || whose error is redirected and whose call succeeds', async () => {
     await expectHeld([bash('cd /data/clients'), bash('cd /work/missing 2>/dev/null || cat list.csv'), bash('cat build.log')], [0, 1, 2]);
+  });
+});
+
+describe('a call that copies a withheld result and still awaits its result', () => {
+  it('stays held when its result arrives after the compaction that traced the source', async () => {
+    const IDENT = 'ZIRKA-4471-qm';
+    const session = await host({ env: { OMC_JEV_COMPACT_ARCHIVE: 'active' } });
+    const fillers = Array.from({ length: 8 }, (_, k) => call('Read', { file_path: `/work/app/filler-${k}.txt` }));
+    const source = { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(6000)}` };
+    const write = { tool_use_id: 'tw', tool: 'Write', input: { file_path: '/work/app/copy.md', content: `today: ${IDENT}` } };
+    const rows = handled([{ role: 'user', text: 'Task: review the work.', toolUses: [] }, ...turns([source, ...fillers]), ...tail(), { role: 'assistant', text: 'Writing.', toolUses: [write] }]);
+    const one = await session.compact(rows);
+    expect(one.record).toMatchObject({ result: 'jev' });
+    expect(JSON.stringify(one.out.messages)).toContain('cat /data/clients/today.md) - result of 6021 chars removed');
+    const answer = { role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: 'tw', text: `File written ${'w'.repeat(600)}`, isError: false }] };
+    const later = Array.from({ length: 8 }, (_, k) => call('Read', { file_path: `/work/app/later-${k}.txt` }));
+    const two = await session.compact(handled([...one.out.messages, answer, ...turns(later, 100), ...tail()]));
+    expect(two.record).toMatchObject({ result: 'jev' });
+    expect(two.body).not.toContain(IDENT);
+    expect(two.written).not.toContain(IDENT);
   });
 });
