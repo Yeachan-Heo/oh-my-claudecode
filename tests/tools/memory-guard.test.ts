@@ -18,6 +18,8 @@ const probe = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], 
 const HAS_PYTHON3 = probe.status === 0;
 if (!HAS_PYTHON3) console.warn('memory guard tests are skipped: python3 is not available');
 const PYBIN = HAS_PYTHON3 ? probe.stdout.trim() : 'python3';
+// every suite below the python3 one runs the guard in python: without python3 they are skipped, not failed
+const pyDescribe = describe.skipIf(!HAS_PYTHON3);
 
 const TMP = mkdtempSync(join(tmpdir(), 'memory-guard-'));
 const ENV: NodeJS.ProcessEnv = { ...process.env };
@@ -105,7 +107,7 @@ describe('python3', () => {
   });
 });
 
-describe('membership', () => {
+pyDescribe('membership', () => {
   it('a python work process in /claude.slice with adj 0 is a member (the ssh session case)', () => {
     expect(runJson<boolean>(`print(json.dumps(bool(mg.is_member(proc(adj=0), cli()))))`)).toBe(true);
   });
@@ -209,7 +211,7 @@ print(json.dumps(out))`)).toEqual([false, false, false, false, true]);
   });
 });
 
-describe('trees', () => {
+pyDescribe('trees', () => {
   it('a single process is a tree of one, keyed by pid and start time', () => {
     expect(runJson<string>(`
 p = proc("python", 17.0)
@@ -281,7 +283,7 @@ print(json.dumps([p.pid for p in mg.kill_list(d, cfg)]))`)).toEqual([11]);
   });
 });
 
-describe('decisions', () => {
+pyDescribe('decisions', () => {
   // a tree of one process of mem_gib GiB, a young or old root, with samples in the history
   const treeOf = (start: string): string => `
 d = mg.build_trees([proc("python", 2.5, start=${start})], cli())[0]
@@ -426,7 +428,7 @@ h.record([], 13.0, 10.0, 128 * KIB)
 print(json.dumps([h.data == {}, h.growth_kib(d.key, 5.0, d.mem_kib, 2.0) is None]))`)).toEqual([true, true]);
   });
 });
-describe('step: zones', () => {
+pyDescribe('step: zones', () => {
   it('above the sampling zone the guard does not scan', () => {
     expect(runJson<string>(`
 env = Fake([proc("python", 17.0, start=YOUNG)], meminfo(50.0))
@@ -446,7 +448,7 @@ mg.step(cli(), env, st, 999999)
 print(json.dumps([had, st.history.data == {}]))`)).toEqual([true, true]);
   });
 });
-describe('step: sampling', () => {
+pyDescribe('step: sampling', () => {
   it('in the zone above the thresholds only samples are taken', () => {
     expect(runJson<string>(`
 env = Fake([proc("python", 17.0, start=YOUNG)], meminfo(30.0))
@@ -466,7 +468,7 @@ r2 = mg.step(cli(), env, st, 999999)
 print(json.dumps([r1, c1, r2, env.collect_calls]))`)).toEqual(['outside_zone', 0, 'zone', 1]);
   });
 });
-describe('step: killing', () => {
+pyDescribe('step: killing', () => {
   it('the kill line confirms without a command line', () => {
     expect(runJson<string>(`
 env = Fake([proc("python", 17.0, start=YOUNG, pid=71, ppid=1)], meminfo(10.0))
@@ -528,7 +530,7 @@ r = mg.step(cli(), env, st, 999999)
 print(json.dumps([r, env.killed]))`)).toEqual(['killed', [[921]]]);
   });
 });
-describe('step: limits and rates', () => {
+pyDescribe('step: limits and rates', () => {
   it('at least 5 s between kills', () => {
     expect(runJson<string>(`
 class G(Fake):
@@ -586,7 +588,7 @@ mg.step(cli('--max-kills', '9'), env, st, 999999)
 print(json.dumps([first_line.find("KILLED-NOT-CONFIRMED") >= 0, second, after, len(env.killed)]))`)).toEqual([true, [111, 112], 2, 3]);
   });
 });
-describe('step: no kill and dry run', () => {
+pyDescribe('step: no kill and dry run', () => {
   it('a vanished victim prints NO-KILL-PROCESS-GONE and counts toward no budget', () => {
     expect(runJson<string>(`
 class G(Fake):
@@ -645,7 +647,7 @@ mg.step(cli(), env, st, 999999)
 print(json.dumps(env.killed))`)).toEqual([[152]]);
   });
 });
-describe('memory reading', () => {
+pyDescribe('memory reading', () => {
   it('the earlyoom measure matches the incident numbers', () => {
     expect(runJson<string>(`
 print(json.dumps([round(mg.available_percent(2341 * 1024, (30320 - 2341) * 1024), 2),
@@ -706,7 +708,7 @@ page = os.sysconf("SC_PAGE_SIZE") // 1024
 print(json.dumps([p.mem_kib == 3001000, small.mem_kib == 100 * page]))`)).toEqual([true, true]);
   });
 });
-describe('killing real children of the test', () => {
+pyDescribe('killing real children of the test', () => {
   it('kills through pidfd and never through os.kill', () => {
     expect(runJson<string>(`
 import signal as _signal
@@ -787,7 +789,7 @@ finally:
 print(json.dumps([w.sent == 1, w.confirmed is False, code == -9]))`)).toEqual([true, true, true]);
   });
 });
-describe('zombie leader', () => {
+pyDescribe('zombie leader', () => {
   it('a zombie leader with live threads keeps its memory visible through a thread status', () => {
     expect(runJson<string>(`
 import subprocess, time, ctypes
@@ -814,7 +816,7 @@ print(json.dumps([state == "Z", z_rss == 0, mem >= 100 * KIB]))`)).toEqual([true
   });
 });
 
-describe('process description', () => {
+pyDescribe('process description', () => {
   it('the script name only when an argument is an existing file, without secrets from the command line', () => {
     expect(runJson<string>(`
 import subprocess, time, tempfile
@@ -867,7 +869,7 @@ line = env.lines[0]
 print(json.dumps(["--token" in line, 'script="script.py"' in line]))`)).toEqual([false, true]);
   });
 });
-describe('script arguments', () => {
+pyDescribe('script arguments', () => {
   it('interpreter option values are skipped: the launcher wins over the loaded file', () => {
     expect(runJson<string>(`
 import tempfile
@@ -930,7 +932,7 @@ with tempfile.TemporaryDirectory() as w:
     print(json.dumps([r[0] == "", r[1] == os.path.join(w, "entry.js"), r[2] == os.path.join(w, "claude"), fourth == ""]))`)).toEqual([true, true, true, true]);
   });
 });
-describe('platform and configuration', () => {
+pyDescribe('platform and configuration', () => {
   it('a platform that is not Linux gets one readable message and exit 2', () => {
     expect(runJson<string>(`
 import sys as _sys
@@ -1000,7 +1002,7 @@ print(json.dumps([cfg.min_candidate_mib == 512, cfg.growth_threshold_percent == 
   });
 });
 
-describe('golden: the earlyoom incident of the field logs', () => {
+pyDescribe('golden: the earlyoom incident of the field logs', () => {
   const MEM = /mem avail:\s+(\d+) of (\d+) MiB \(\s*([\d.]+)%\), swap free:\s+(\d+) of\s+(\d+) MiB/;
   const KILL = /sending SIGTERM to process (\d+) uid \d+ "([^"]+)": oom_score -?\d+, VmRSS (\d+) MiB, cmdline "(.*)"/;
   const incident = (): { mems: string[][]; session: string[]; test: string[] } => {
@@ -1102,7 +1104,7 @@ print(json.dumps([r, env.killed, "no candidate" in env.lines[0]]))`,
       [payload({ ...inc, victimPpid: -2 })])).toEqual(['no_candidate', [], true]);
   });
 });
-describe('golden: the guard journal of the field logs', () => {
+pyDescribe('golden: the guard journal of the field logs', () => {
   const START = /start pid=(\d+) growth=(\d+) hard=(\d+) zone=(\d+) min_candidate_mib=(\d+) interval_s=([\d.]+) mode=(\w+)/;
   const NO_CANDIDATE = /memory below threshold \(available ([\d.]+) %\), no candidate/;
   const text = readGolden('memory-guard-20261128.txt');
@@ -1150,7 +1152,7 @@ mg.step(cli(), env, st, 1)
 print(json.dumps([first, len(env.lines)]))`)).toEqual([1, 2]);
   });
 });
-describe('main modes', () => {
+pyDescribe('main modes', () => {
   it('once with a quiet host prints result=outside_zone and exits 0', () => {
     expect(runJson<string>(`
 import io, contextlib
@@ -1273,7 +1275,7 @@ print(json.dumps([once_env.locked is False, loop_env.locked, looped, dry_env.kil
                   any("DRY-RUN-WOULD-KILL" in l for l in dry_env.lines)]))`)).toEqual([true, true, true, true, true]);
   });
 });
-describe('interpreter-run session main', () => {
+pyDescribe('interpreter-run session main', () => {
   it('recognizes an interpreter-run session main by name, executable or script argument', () => {
     expect(runJson<string>(`
 r = []
@@ -1364,7 +1366,7 @@ line = env.lines[0]
 print(json.dumps([r, env.killed == [[803]], " pid=800 " not in line]))`)).toEqual(['killed', true, true]);
   });
 });
-describe('session-main ancestor recognition', () => {
+pyDescribe('session-main ancestor recognition', () => {
   it('a process that merely looks like the session main passes no membership to its children', () => {
     expect(runJson<string>(`
 cfg = cli()
@@ -1418,7 +1420,7 @@ table = {40: main, 41: work}
 print(json.dumps(bool(mg.is_member(work, cfg, procs=table))))`)).toBe(true);
   });
 });
-describe('ancestor walk', () => {
+pyDescribe('ancestor walk', () => {
   it('the ancestor walk passes a protected-named ancestor (sudo) and finds the main behind it', () => {
     expect(runJson<string>(`
 cfg = cli()
@@ -1443,7 +1445,7 @@ table = {840: main, 841: mid, 842: under}
 print(json.dumps([bool(mg.is_member(under, cfg, procs=table))]))`)).toEqual([true]);
   });
 });
-describe('unconfirmed backoff follows the victim', () => {
+pyDescribe('unconfirmed backoff follows the victim', () => {
   it('the backoff follows the victim when the root dies and a child survives re-parented to pid 1', () => {
     expect(runJson<string>(`
 class G(Fake):
@@ -1470,7 +1472,7 @@ r3 = mg.step(cli('--max-kills', '9'), env, st, 999999)
 print(json.dumps([r1, r2, r3, env.killed]))`)).toEqual(['killed', 'killed', 'killed', [[701, 700], [702], [701]]]);
   });
 });
-describe('configuration validation', () => {
+pyDescribe('configuration validation', () => {
   it('an unreadable config file ends with status 2, not a traceback', () => {
     expect(runJson<string>(`
 import io, contextlib
@@ -1592,7 +1594,7 @@ print(json.dumps([bool(mg.is_member(w1, cfg, procs=table)),
                   bool(mg.is_member(w2, cfg, procs=table))]))`)).toEqual([false, true]);
   });
 });
-describe('platform: pidfd and clean stop', () => {
+pyDescribe('platform: pidfd and clean stop', () => {
   it('a kernel or Python without pidfd is a platform problem and --once ends with status 2', () => {
     expect(runJson<string>(`
 from unittest import mock
@@ -1630,7 +1632,7 @@ t.join()
 print(json.dumps([code == 0]))`)).toEqual([true]);
   });
 });
-describe('log line quoting and help', () => {
+pyDescribe('log line quoting and help', () => {
   it('the log fields name, cwd, cgroup and script are quoted and escaped', () => {
     expect(runJson<string>(`
 root = proc("python cwd=/fa", 17.0, start=YOUNG, pid=201, ppid=1)
@@ -1707,5 +1709,28 @@ with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
 cfg2 = cli('--config', name)
 _os.unlink(name)
 print(json.dumps([cfg2.min_status_read_mib == 9, big.mem_kib == 3001000, small.mem_kib == 7 * 256 * page]))`)).toEqual([true, true, true]);
+  });
+
+  it('a process that execs another program within the cache TTL is read again: pid and start time stay, the name changes', () => {
+    expect(runJson<string>(`
+from unittest import mock
+def scan(cache, name, exe, cmdline, t):
+    bodies = {"oom_score_adj": "100\\n", "cgroup": "0::/claude.slice/x.scope\\n", "status": "", "cmdline": cmdline}
+    with mock.patch.object(os, "listdir", return_value=["4242"]), \\
+         mock.patch.object(mg, "_stat_fields", return_value=(name, "S", 1, 5, 1 << 20, 10)), \\
+         mock.patch.object(mg, "_read", side_effect=lambda path: bodies[path.rsplit("/", 1)[1]]), \\
+         mock.patch.object(os, "readlink", side_effect=lambda path: exe if path.endswith("/exe") else "/home/ops/project-alpha"):
+        (p,) = mg.collect_procs(cache, t, cli())
+    return p
+import shutil, tempfile
+d = tempfile.mkdtemp()
+script = os.path.join(d, "cli.js")
+open(script, "w").close()
+cache = {}
+before = scan(cache, "bash", "/usr/bin/bash", "bash\\0-c\\0node cli.js\\0", 0.0)
+after = scan(cache, "node", "/usr/bin/node", "node\\0" + script + "\\0", 1.0)
+same = scan(cache, "node", "/usr/bin/bash", "bash\\0", 2.0)
+shutil.rmtree(d)
+print(json.dumps([before.exe, before.script, after.exe, after.script == script, same.exe]))`)).toEqual(['/usr/bin/bash', '', '/usr/bin/node', true, '/usr/bin/node']);
   });
 });

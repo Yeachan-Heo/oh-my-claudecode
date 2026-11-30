@@ -515,7 +515,9 @@ def read_uptime() -> float:
 
 def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace) -> list:
     """User processes (no kernel threads). One stat read per process; adj, cgroup and exe from the cache (TTL cache_ttl_s);
-    the status body (RssAnon + VmSwap) only for processes of min_status_read_kib or a large virtual size (memory in swap)."""
+    the status body (RssAnon + VmSwap) only for processes of min_status_read_kib or a large virtual size (memory in swap).
+    The cache key holds the name from stat besides pid and start time: an exec keeps both, and the name it changes (the
+    comm of the new program, or the title a launcher sets) makes the identity be read again at once instead of after the TTL."""
     page_kib = os.sysconf("SC_PAGE_SIZE") // 1024
     out, seen = [], set()
     for entry in os.listdir("/proc"):
@@ -526,7 +528,7 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace) -> list:
             name, state, ppid, start, vsize, rss_pages = _stat_fields(pid)
             if ppid == 2:
                 continue
-            key = (pid, start)
+            key = (pid, start, name)
             seen.add(key)
             w = cache.get(key)
             if w is None or w[0] < now_s:

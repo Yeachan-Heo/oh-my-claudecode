@@ -50,6 +50,9 @@ For a host that starts the guard at boot, a systemd unit of this shape (a plain 
 [Unit]
 Description=Memory guard: ends the grown session work tree before earlyoom
 After=local-fs.target
+# the start limit belongs to [Unit] (systemd ignores it in [Service]); see the comment of [Service] for the numbers
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 ExecStart=/usr/bin/python3 /usr/local/lib/memory-guard.py --config /etc/memory-guard.json
@@ -62,8 +65,6 @@ OOMScoreAdjust=-900
 # five StartLimitBurst starts land inside the 60 s StartLimitIntervalSec window: a lasting failure ends the unit
 # as failed. This holds while a step fails fast (the measured run failed on the first read); a slowly failing
 # step (say 1 s per read) stretches the cycle beyond the window and the unit keeps restarting instead
-StartLimitIntervalSec=60
-StartLimitBurst=5
 
 [Install]
 WantedBy=multi-user.target
@@ -103,7 +104,7 @@ A key of the wrong kind ends the start with status 2; an unknown key is a `WARNI
 | `growth_window_s` | 10 | the growth window and the age of a young root |
 | `swap_free_max_percent` | 50 | the hard threshold acts only with free swap below this |
 | `interval_s`, `pause_after_kill_s`, `min_kill_interval_s`, `max_kills`, `kill_window_s`, `kill_wait_s`, `quiet_s`, `unconfirmed_backoff_s`, `max_consecutive_errors` | 0.5, 2, 5, 3, 60, 5, 30, 20, 20 | runtime knobs; settable from the config file or the command line (`--interval-s`, `--pause-after-kill-s`, ...) |
-| `cache_ttl_s` | 30 | how long adj, cgroup, exe and the script argument of a process are cached |
+| `cache_ttl_s` | 30 | how long adj, cgroup, exe and the script argument of a process are cached; a process that execs a program of another name is read again at once |
 | `max_consecutive_errors` | 20 | after this many step errors in a row the loop gives up with exit code 3 |
 
 Every numeric key has a command-line twin (`--growth-threshold-percent`, `--min-candidate-mib`, ...), run
