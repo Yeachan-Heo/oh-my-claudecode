@@ -80,6 +80,7 @@
  *   flagged isMeta, or one that opens with a prefix of HOOK_ROW_PREFIXES or OMC_JEV_COMPACT_HOOK_ROW_PREFIXES), lies before the last
  *   KEEP_LAST messages and the open tool loop, and holds no image or file block (the API form of the conversation has to be available to tell);
  * - it names no secret or private path and masking leaves it unchanged (it goes neither to Jev nor to a file otherwise);
+ * - it quotes no result a private path withholds (the comparison a block of text undergoes: it is counted in `secret` and goes neither to Jev nor to a file);
  * - it carries none of the user's own style as OMC_JEV_COMPACT_OWNER_MARKERS describes it (comma separated texts looked for as they
  *   stand, in any case; empty by default, so no tag is held back by it);
  * - Jev, who gets the whole tag (one request per tag, at most PASTE_MAX_ASKS of the largest, so every removed character was
@@ -1782,6 +1783,9 @@ const CD_COMMANDS = new Set(['cd', 'pushd', 'popd']);
 const POWERSHELL_CD_COMMANDS = new Set([...CD_COMMANDS, 'chdir', 'set-location', 'sl', 'push-location', 'pop-location']);
 const SHELL_PREFIXES = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{', 'time', 'command', 'builtin']);
 const BRANCH_PREFIXES = new Set(['then', 'elif', 'else', 'do']);
+// The word that opens a conditional construct or a loop (`if`, `while`, `until`, `for`, `case`, `select`) and the word that closes it: no command of the body of one is certain to run. The opening is read wherever it stands in the chain of prefixes of a command, so `for`, `case` and `select` are read even though they are none of the prefixes.
+const CONSTRUCT_OPEN = new Set(['if', 'while', 'until', 'for', 'case', 'select']);
+const CONSTRUCT_CLOSE = new Set(['fi', 'done', 'esac']);
 const HEREDOC = /<<-?[ \t]*(["']?)\\?([A-Za-z_][\w.-]*)\1/y;
 const RESET_NOTE = 'Shell cwd was reset to ';
 // The longest path followed (PATH_MAX of Linux): it keeps the work for each command bounded.
@@ -1954,14 +1958,16 @@ const shellStack = (top) => ({
 // changes): the directory it leaves the shell in (`at`, `oldpwd`), the private path it reaches (`hit`: a command runs in one, a change of directory leads
 // into one, a word reaches one), the directories its commands ran in, and whether it changes the directory at all (`moved`). A change of directory that
 // cannot be followed keeps the private state, and takes it when the command names a private path; a change out of a private directory that may not have
-// happened (after ||, in a branch, in a failed call, back to the directory of an earlier call) does not leave it. A change in a subshell, a pipeline or a
-// background command does not carry (PowerShell has neither of the first two).
+// happened (after && or ||, anywhere in the body of a conditional construct or a loop (the construct counts from wherever its opening word stands in the command, so also behind `then`, `do`, `else`, `!`, `time` or an assignment), in a failed call, back to the directory of an earlier call) does
+// not leave it. A change in a subshell, a pipeline or a background command does not carry, and a subshell leaves the stack of pushd as it found it
+// (PowerShell has neither of the first two).
 function runShell(command, shell, result, powershell, privatePaths, home) {
   const from = shell.at;
   const named = privateName(command, privatePaths);
   const dirs = [];
   const subshells = [];
   let now = from;
+  let constructs = 0; // the conditional constructs and loops the command stands in: no command of their body is certain to run
   let previous; // the directory before the last change of this command
   let hit;
   let moved = false;
@@ -1987,8 +1993,14 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   for (const { words, before, after } of shellCommands(command, powershell)) {
     const entering = now;
     let k = 0;
-    let branch = before === '||';
-    for (; k < words.length && (SHELL_PREFIXES.has(words[k]) || /^\w+=/.test(words[k])); k++) branch ||= BRANCH_PREFIXES.has(words[k]);
+    if (CONSTRUCT_CLOSE.has(words[0])) constructs = Math.max(0, constructs - 1);
+    if (CONSTRUCT_OPEN.has(words[0])) constructs++;
+    let branch = constructs > 0 || before === '&&' || before === '||';
+    // An opening word counts on every word of the chain of prefixes, not only as the first one (`for`, `case` and `select` are none of the prefixes, so the chain reads them); the first word is counted above, and no word counts twice.
+    for (; k < words.length && (SHELL_PREFIXES.has(words[k]) || CONSTRUCT_OPEN.has(words[k]) || /^\w+=/.test(words[k])); k++) {
+      if (k > 0 && CONSTRUCT_OPEN.has(words[k])) constructs++;
+      branch ||= BRANCH_PREFIXES.has(words[k]);
+    }
     const verb = words[k]?.replace(/^\\/, '').toLowerCase();
     const changes = (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(verb);
     if (k < words.length) {
@@ -2026,13 +2038,14 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       moved = true;
       if (!(branch && now.held !== undefined && to.held === undefined)) now = to;
     }
-    // The commands of a substitution that is the target of a change run before it, in the directory the change starts from.
+    // The commands of a substitution that is the target of a change run before it, in the directory the change starts from. A subshell leaves the
+    // directory and the stack of pushd as it found them.
     if (!powershell && after === '(') {
-      subshells.push([now, previous]);
+      subshells.push([now, previous, shell.stack.top]);
       now = entering;
-    } else if (!powershell && after === ')' && subshells.length) [now, previous] = subshells.pop();
+    } else if (!powershell && after === ')' && subshells.length) [now, previous, shell.stack.top] = subshells.pop();
   }
-  if (subshells.length) [now, previous] = subshells[0];
+  if (subshells.length) [now, previous, shell.stack.top] = subshells[0];
   if (failed && from.held !== undefined && now.held === undefined) now = from;
   // The host's note that it put the shell back, at the end of the result of the call that changed the directory.
   const note = now === from ? -1 : text.lastIndexOf(RESET_NOTE);
@@ -2108,11 +2121,12 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
         let hit;
         let dirs;
         if (SHELL_TOOLS.has(tool) && typeof input?.command === 'string') {
-          const run = runShell(input.command, shell, result, tool === 'PowerShell', privatePaths, home);
+          // A monitor and a background command run apart from the shell: their changes of directory do not carry, and their stack of pushd stays their own.
+          const apart = tool === 'Monitor' || input.run_in_background === true;
+          const run = runShell(input.command, apart ? { ...shell, stack: shellStack(shell.stack.top) } : shell, result, tool === 'PowerShell', privatePaths, home);
           ({ hit, dirs } = run);
           if (run.moved && tool !== 'Monitor') moves.push([id, i]);
-          // A monitor and a background command run apart from the shell: their changes of directory do not carry.
-          if (tool !== 'Monitor' && input.run_in_background !== true) { shell.at = run.at; shell.oldpwd = run.oldpwd; }
+          if (!apart) { shell.at = run.at; shell.oldpwd = run.oldpwd; }
         } else if (Object.hasOwn(FILE_PATH_FIELDS, tool)) {
           const path = input?.[FILE_PATH_FIELDS[tool]];
           if (typeof path === 'string') hit = opened(path);
@@ -2794,6 +2808,13 @@ function userTask(messages, instructions, queued = new Map(), privatePaths = [],
     }
   }
   return { task: picked, instructions: instr, mention: mention.join('\n').toLowerCase() };
+}
+// The task and the instructions a request sends (userTask): a part that quotes a result a private path withholds (quoteIndex) drops out, as a block that quotes one is never asked about and a line that names a secret path is omitted. `withheld` gives their texts (withheldTexts); without it, or without a quotation, the task goes out as userTask read it.
+async function userTaskWithoutWithheldQuotes(user, withheld) {
+  if (!withheld) return user;
+  const quotes = quoteIndex(await withheld());
+  if (!quotes) return user;
+  return { ...user, task: user.task.filter((part) => !quotes(part)), instructions: user.instructions && !quotes(user.instructions) ? user.instructions : undefined };
 }
 
 // Results the user names: a file (by its name) or a URL the call opened that one of the last user
@@ -4417,9 +4438,10 @@ function ownerRows(messages, prefixes, blockTraces = false) {
 }
 
 // The tags to ask about, the largest PASTE_MAX_ASKS that pass every check: [{row, tag, text, inner}]. What stays, and why, is counted in
-// `stats`; a reason says that nothing can move. A row that holds tool results or that a delivered block is anchored to is never rebuilt here: the
+// `stats`; a reason says that nothing can move. A tag that quotes a result a private path withholds (`quotes`, the comparison a block undergoes)
+// stays like one that names a secret path. A row that holds tool results or that a delivered block is anchored to is never rebuilt here: the
 // replacement is a plain user row, so it would lose the results, or the delivery that only the row's handle brings back.
-function planPastes(messages, api, keepFrom, cfg, sessionId, stats, queued = new Map(), deadline = undefined) {
+function planPastes(messages, api, keepFrom, cfg, sessionId, stats, queued = new Map(), deadline = undefined, quotes = undefined) {
   if (!cfg.pasteDir) { stats.reason = 'no_state_dir'; return []; }
   if (!sessionId) { stats.reason = 'no_session'; return []; }
   if (!api) { stats.reason = 'no_api_form'; return []; }
@@ -4449,6 +4471,7 @@ function planPastes(messages, api, keepFrom, cfg, sessionId, stats, queued = new
       const whole = text.slice(tag.start, tag.end);
       if (namesSecretPath(whole, cfg.privatePaths)) { stats.secret++; continue; }
       if (ownerMarked(whole, cfg.ownerMarkers)) { stats.owner_marked++; continue; }
+      if (quotes?.(whole)) { stats.secret++; continue; }
       found.push({ row, tag, text: whole, inner: text.slice(tag.from, tag.to) });
     }
   }
@@ -4501,13 +4524,13 @@ async function askPastes($, cfg, jobs, sessionId, stats, deadline) {
   }));
 }
 
-// Plans the tags and starts the requests about them; `record.pastes` holds the counts from here on. `active` needs the point itself active.
-function startPastes($, cfg, record, messages, api, keepFrom, deadline, queued) {
+// Plans the tags and starts the requests about them; `record.pastes` holds the counts from here on. `active` needs the point itself active. `withheld` gives the texts the private paths hold back (withheldTexts), and a tag that quotes one is never asked about.
+function startPastes($, cfg, record, messages, api, keepFrom, deadline, queued, withheld) {
   const mode = cfg.pastes === 'active' && cfg.mode === 'active' ? 'active' : 'shadow';
   const stats = { mode, tags: 0, small: 0, kept_whole: 0, too_long: 0, secret: 0, owner_marked: 0, result_rows: 0, queued_anchor: 0, unchecked: 0, too_short: 0, unasked: 0, asked: 0, held: 0, yes: 0, no: 0, unanswered: 0, written: 0, reused: 0, write_failed: 0, timed_out: 0, moved: 0, moved_chars: 0, trace_chars: 0, answers: [], ...(mode === 'active' ? { installed: false } : {}) };
   record.pastes = stats;
   let jobs = [];
-  try { jobs = planPastes(messages, api, keepFrom, cfg, record.session_id, stats, queued, deadline); } catch { stats.error = 1; }
+  try { jobs = planPastes(messages, api, keepFrom, cfg, record.session_id, stats, queued, deadline, withheld ? quoteIndex(withheld()) : undefined); } catch { stats.error = 1; }
   return { stats, jobs, asks: askPastes($, cfg, jobs, record.session_id, stats, deadline) };
 }
 
@@ -5833,7 +5856,16 @@ async function fillBlockVerdicts($, cfg, messages, ctx) {
     const stage = agentStageOf($, cfg, undefined, messages, api, queued, keepFrom, sessionId, ctx.deadline);
     const plan = planBlocks(cfg, messages, stage.trimmed, api, queued, keepFrom, sessionId);
     if (!plan.items.length) return { items: 0 };
-    const user = userTask(messages, undefined, queued, cfg.privatePaths, cfg.notUserPrefixes, ownerLimitsOf(cfg));
+    // The results a private path withholds in this conversation, as decide finds them: the directories are walked and the candidates are searched with the list, and without it
+    // when one is held, all when a block is there to check. Read once: the task of the request is held against them too, and the blocks of the pass compare with them.
+    let withheldRead;
+    const withheld = cfg.privatePaths.length
+      ? () => (withheldRead ??= (async () => {
+        const search = { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined };
+        return withheldTexts(findCandidates(messages, cfg.privatePaths, cfg.notifications, { ...search, marks: (await directoryWalk($, { agentId: undefined }, cfg, messages, ctx.deadline)).walk }), () => findCandidates(messages, [], cfg.notifications, search));
+      })())
+      : undefined;
+    const user = await userTaskWithoutWithheldQuotes(userTask(messages, undefined, queued, cfg.privatePaths, cfg.notUserPrefixes, ownerLimitsOf(cfg)), withheld);
     let prefix = 0;
     let limit = null;
     const detail = early ? early.detail : await hostValue($, () => $.session.usage({ breakdown: 'summary' }), ctx.deadline);
@@ -5845,14 +5877,6 @@ async function fillBlockVerdicts($, cfg, messages, ctx) {
     }
     const extra = blockSignals(cfg.rates, prefix + listTokens(api, cfg.rates), plan.items, prefix, limit);
     pending = cfg.jevUsage ? newJevUsagePending() : undefined;
-    // The results a private path withholds in this conversation, as decide finds them: the directories are walked and the candidates are searched with the list, and without it
-    // when one is held, all when a block is there to check.
-    const withheld = cfg.privatePaths.length
-      ? async () => {
-        const search = { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined };
-        return withheldTexts(findCandidates(messages, cfg.privatePaths, cfg.notifications, { ...search, marks: (await directoryWalk($, { agentId: undefined }, cfg, messages, ctx.deadline)).walk }), () => findCandidates(messages, [], cfg.notifications, search));
-      }
-      : undefined;
     const stats = await ensureBlockVerdicts($, cfg.jevUsage ? { ...cfg, usageRecord: used, usagePending: pending } : cfg, plan, { ...ctx, user, extra, withheld });
     return { rows: plan.stats.rows, blocks: plan.stats.blocks, ...stats, ...used };
   } catch (error) {
@@ -7569,7 +7593,12 @@ async function decide($, e, cfg, record, started, pending) {
   let asked = askable.slice(0, BATCH * Math.min(MAX_REQUESTS, left));
   record.asked = asked.length;
 
-  const user = userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, cfg.notUserPrefixes);
+  // The results the private paths withhold in this conversation (withheldTexts over the candidates of this compaction), read once: the task and the instructions of every outgoing request are held against them, the verdict pass compares its blocks with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
+  let withheldRead;
+  const withheld = cfg.privatePaths.length
+    ? () => (withheldRead ??= withheldTexts(candidates, () => findCandidates(messages, [], cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined })))
+    : undefined;
+  const user = await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, cfg.notUserPrefixes), withheld);
   // Agent messages to files run next to the scoring requests (no request of their own); their result comes before the plan.
   const agentsRun = agentOpts ? moveAgentMessages($, cfg, trimmed, { ...agentOpts, write: cfg.mode === 'active', deadline }) : undefined;
   const runs = [];
@@ -7619,14 +7648,13 @@ async function decide($, e, cfg, record, started, pending) {
   }
   record.requests = runs.length;
   // Pasted text: the requests go out next to the scoring ones; the files wait for the result (below), or for the plan with a token target.
-  const pasted = cfg.pastes === 'off' || e.agentId !== undefined ? undefined : startPastes($, cfg, record, messages, api, keepFrom, deadline, queued);
+  const pasted = cfg.pastes === 'off' || e.agentId !== undefined ? undefined : startPastes($, cfg, record, messages, api, keepFrom, deadline, queued, withheld);
   // The questions about the blocks go out next to the scoring requests (the verdict files are read when none is asked: shadow, the verdicts off, a point that is not active).
   let blocksAsk;
   let blockUser = user;
-  // The results the private paths withhold in this conversation (withheldTexts over the candidates of this compaction): the verdict pass compares with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
-  const withheld = blockPlan && cfg.privatePaths.length ? () => withheldTexts(candidates, () => findCandidates(messages, [], cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined })) : undefined;
+  // The results the private paths withhold in this conversation are read once above: the verdict pass compares its blocks with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
   if (blockPlan) {
-    blockUser = cfg.fullInput ? userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, cfg.notUserPrefixes, ownerLimitsOf(cfg)) : user;
+    blockUser = cfg.fullInput ? await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, cfg.notUserPrefixes, ownerLimitsOf(cfg)), withheld) : user;
     const prefix = known?.detail ? prefixTokens(known.detail) : 0;
     const extra = blockSignals(cfg.rates, tokens ? tokens.tokens : prefix + listTokens(api, cfg.rates), blockPlan.items, prefix, ruleTarget ?? null);
     blocksAsk = blockOn

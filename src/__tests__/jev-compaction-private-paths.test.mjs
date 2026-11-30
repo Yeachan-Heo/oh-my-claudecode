@@ -73,11 +73,11 @@ async function host({ env = {}, cwd = '/work/app', start = [], score = 3, tokens
   register((event, hook) => { handlers[event] = hook; });
   const started = [];
   for (const dir of [start].flat()) started.push(await handlers['session.start']($, Object.freeze({ cwd: dir, surface: 'terminal', isInteractive: true }), async (event) => ({ cwd: event.cwd, passedOn: true })));
-  const compactRows = async (rows, { agentId, summary = { messages: [] } } = {}) => {
+  const compactRows = async (rows, { agentId, summary = { messages: [] }, instructions } = {}) => {
     messages = rows;
     const from = bodies.length;
     const seen = new Set(files.keys());
-    const out = await handlers['session.compact']($, Object.freeze({ trigger: 'manual', messages, ...(agentId ? { agentId } : {}) }), async () => summary);
+    const out = await handlers['session.compact']($, Object.freeze({ trigger: 'manual', messages, ...(instructions !== undefined ? { instructions } : {}), ...(agentId ? { agentId } : {}) }), async () => summary);
     const record = [...files.entries()].filter(([p]) => !seen.has(p) && p.includes('compaction-spool')).map(([, t]) => JSON.parse(t)).find((r) => r.event === 'compact');
     return { out, record, body: bodies.slice(from).join('\n'), written: [...files.entries()].filter(([p]) => !seen.has(p)).map(([, t]) => t).join('\n'), messages, cwdRead };
   };
@@ -85,7 +85,7 @@ async function host({ env = {}, cwd = '/work/app', start = [], score = 3, tokens
 }
 
 async function compact(calls, { messages = conversation(calls), ...options } = {}) {
-  return (await host(options)).compact(messages);
+  return (await host(options)).compact(messages, options);
 }
 
 // Compacts the calls and expects the results of `held` in no request and no file, and the results of every other call under test in a request.
@@ -108,6 +108,7 @@ describe('private paths reached through the shell directory', () => {
   it.each([
     ['a change into the directory, then a read in the next call', [bash('cd ~/vault'), bash('cat today.md')]],
     ['a change and a listing in one call, then a read', [bash('cd /home/u/vault && ls'), bash('cat today.md')]],
+    ['a change into the directory joined by &&, with a read after it', [bash('cd /data/clients && cat list.csv')]],
     ['a read of an absolute path from inside the directory', [bash('cd /data/clients'), bash('cat /etc/hosts')]],
     ['a later command of the same shell, however many calls later', [bash('cd /data/clients'), bash('cd 2026'), bash('cd .'), bash('wc -l list.csv')]],
     ['a change step by step through the parent', [bash('cd /data'), bash('cd clients'), bash('cat list.csv')], [1, 2]],
@@ -141,9 +142,11 @@ describe('private paths reached through the shell directory', () => {
     ['cd with no target, to the home directory', [bash('cd /data/clients'), bash('cd'), bash('cat build.log')]],
     ['a change out and a command in one call', [bash('cd /data/clients'), bash('cd /work/app && cat build.log'), bash('ls')]],
     ['a change out on a new line', [bash('cd /data/clients'), bash('cd /work/app\ncat build.log'), bash('ls')]],
-    ['cd - within one call', [bash('cd /data/clients && cd /work/app && cd - && cd - && true'), bash('cat build.log')]],
-  ])('leaves it after %s', async (_label, calls) => {
-    await expectHeld(calls, [0]);
+    ['a change out joined by &&, with a read after it', [bash('cd /data/clients'), bash('cd /work/app && cat x'), bash('cat build.log')]],
+    // The result of the middle call is held of itself (a change in it reaches the listed path); the pin is the read after `cd -`, which the shell ran outside.
+    ['cd - with the way back of an earlier change in the same call', [bash('cd /data/clients'), bash('cd /tmp; cd /data/clients; cd -'), bash('cat build.log')], [0, 1]],
+  ])('leaves it after %s', async (_label, calls, held = [0]) => {
+    await expectHeld(calls, held);
   });
 
   it.each([
@@ -179,9 +182,38 @@ describe('private paths reached through the shell directory', () => {
     ['after || on a new line', bash('test -d /nope ||\ncd /work/app')],
     ['in a branch', bash('if false; then cd /work/app; fi')],
     ['in a failed call', bash('false && cd /work/app', { isError: true })],
+    ['after && in the same list', bash('false && cd /work/app; true')],
+    ['in a branch after another command of the body', bash('if false; then true; cd /work/app; fi')],
+    ['in the body of an else branch', bash('if true; then true; else true; cd /work/app; fi')],
+    ['in the body of an elif chain', bash('if false; then true; elif false; then true; else true; cd /work/app; fi')],
+    ['in the body of a while loop', bash('while false; do true; cd /work/app; done')],
+    ['in the body of an until loop', bash('until true; do true; cd /work/app; done')],
+    ['in the body of a for loop', bash('for d in a b; do true; cd /work/app; done')],
+    ['in a body of a case', bash('case a in a) true;; *) true; cd /work/app;; esac')],
+    ['after &&, with a later cd -', bash('cd /data/clients && cd /work/app && cd - && cd - && true')],
     ['reported as failed by the shell', bash('cd /nope; true', { text: (m) => `${m} bash: line 1: cd: /nope: No such file or directory` })],
   ])('stays in it after a change out that may not have happened (%s)', async (_label, change) => {
     const run = await compact([bash('cd /data/clients'), change, bash('cat list.csv')]);
+    expect(run.body).not.toContain(mark(2));
+  });
+
+  it.each([
+    ['an if opened behind then', bash('if false; then if false; then :; fi; cd /work/app; fi')],
+    ['an until opened behind do', bash('while false; do until false; do :; done; cd /work/app; done')],
+    ['a for opened behind do, the list of the outer loop empty', bash('for d in $EMPTY; do for e in a; do :; done; cd /work/app; done')],
+    ['a case opened behind then', bash('if false; then case a in a) :;; cd /work/app;; esac; fi')],
+    ['an if opened behind !', bash('! if false; then cd /work/app; fi')],
+    ['a for opened behind time', bash('time for d in a; do true; cd /work/app; done')],
+    ['a select opened as the first word', bash('select d in a; do true; cd /work/app; done')],
+    ['an if behind !, closed before the change', bash('! if false; then if false; then :; fi; cd /work/app; fi')],
+    ['a case closed before the change of the branch', bash('if false; then case a in a) :;; esac; cd /work/app; fi')],
+  ])('stays in it when a construct or loop opens %s', async (_label, change) => {
+    const run = await compact([bash('cd /data/clients'), change, bash('cat list.csv')]);
+    expect(run.body).not.toContain(mark(2));
+  });
+
+  it('stays in it when the construct opens with then on its own line', async () => {
+    const run = await compact([bash('cd /data/clients'), bash('if false\nthen\ncd /work/app\nfi'), bash('cat list.csv')]);
     expect(run.body).not.toContain(mark(2));
   });
 
@@ -269,6 +301,32 @@ describe('a change of directory an earlier compaction replaced by its trace', ()
   it('is not followed from the trace of another tool', async () => {
     const calls = [bash('cat build.log')];
     await expectHeld(calls, [], { messages: withTrace(calls, traced('Agent(cd /data/clients)')) });
+  });
+});
+
+describe('the stack of pushd across subshells and calls that run apart', () => {
+  it('keeps a subshell popd from emptying the stack of the shell', async () => {
+    await expectHeld([bash('cd /data/clients && pushd /work/app'), bash('(popd)'), bash('popd'), bash('cat list.csv')], [0, 1, 2, 3]);
+  });
+
+  it('keeps a background popd from emptying the stack of the shell', async () => {
+    const apart = bash('popd');
+    apart.input.run_in_background = true;
+    await expectHeld([bash('cd /data/clients && pushd /work/app'), apart, bash('popd'), bash('cat list.csv')], [0, 1, 2, 3]);
+  });
+
+  it('keeps the stack when the shell certainly left the directory and a subshell pops it', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('pushd /work/app'), bash('(popd)'), bash('popd'), bash('cat list.csv')], [0, 2, 3, 4]);
+  });
+
+  it('keeps the stack when the shell certainly left the directory and a background call pops it', async () => {
+    const apart = bash('popd');
+    apart.input.run_in_background = true;
+    await expectHeld([bash('cd /data/clients'), bash('pushd /work/app'), apart, bash('popd'), bash('cat list.csv')], [0, 2, 3, 4]);
+  });
+
+  it('keeps the stack when the shell certainly left the directory and a monitor pops it', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('pushd /work/app'), call('Monitor', { command: 'popd' }), bash('popd'), bash('cat list.csv')], [0, 2, 3, 4]);
   });
 });
 
@@ -606,11 +664,12 @@ describe('the directory of the shell at the next compactions', () => {
   });
 
   it.each([
-    ['popd', bash('cd /data/clients && pushd /tmp'), [bash('cat a.log'), bash('popd'), bash('cat list.csv')], [1, 2]],
-    ['cd -', bash('cd /data/clients && cd /work/app'), [bash('cat a.log'), bash('cd - && ls'), bash('cat list.csv')], [1, 2]],
+    // Two certain calls, since the joined form may not leave the directory at all under the rule above.
+    ['popd', [bash('cd /data/clients'), bash('pushd /tmp')], [bash('cat a.log'), bash('popd'), bash('cat list.csv')], [1, 2]],
+    ['cd -', [bash('cd /data/clients'), bash('cd /work/app')], [bash('cat a.log'), bash('cd - && ls'), bash('cat list.csv')], [1, 2]],
   ])('keeps the way back of %s to the directory of an earlier compaction', async (_label, leave, second, held) => {
     const session = await host({ ...TRACING, start: '/work/app' });
-    const one = await session.compact(conversation([leave]));
+    const one = await session.compact(conversation(leave));
     expectSent(await session.compact(followed(one, second, 100)), second, 100, held);
   });
 
@@ -1075,4 +1134,118 @@ describe('withheld results past the quotation limit', () => {
     if (movable) expect(run.written).toContain('Report: uu'); // the block moved to its file
     if (!movable) expect(allText(run.out)).toContain('Report: uu'); // the block stays word for word in the conversation
   }, 20000);
+});
+
+describe('a user message that quotes a withheld result in the task of a request', () => {
+  const IDENT = 'ZIRKA-4471-qm';
+  const PLAIN = 'Keep the whole overview as the base of the plan.';
+  const block = `Report: ${'w'.repeat(2400)} summary ${'w'.repeat(2600)}`;
+  const calls = [
+    bash('cd /home/u/vault'),
+    { ...bash('cat today.md'), text: (m) => `today: ${IDENT} ${'v'.repeat(600)}` },
+    { row: Object.freeze({ role: 'assistant', text: block, toolUses: [], handle: 'blk' }) },
+    bash('grep -c r /work/app/a.txt'),
+    bash('grep -c s /work/app/b.txt'),
+  ];
+  // The rows of the conversation with the quoting message and a plain one as the last two rows, so that userTask copies both into the task of the requests.
+  const rows = () => handled([
+    ...conversation(calls).slice(0, -2),
+    Object.freeze({ role: 'user', text: `The number I meant is ${IDENT}. Go on from there.`, toolUses: [], handle: 'quote' }),
+    Object.freeze({ role: 'user', text: PLAIN, toolUses: [], handle: 'plain' }),
+  ]);
+
+  it('goes out in no request and no file, and a message that quotes nothing stays in the task', async () => {
+    const run = await compact(calls, { score: 1, env: { OMC_JEV_COMPACT_BLOCKS: 'active' }, messages: rows() });
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.record.blocks?.verdicts?.asked ?? 0).toBeGreaterThan(0); // a question about the block went out, with the task in its header
+    expect(run.body).not.toContain(IDENT);
+    expect(run.written).not.toContain(IDENT);
+    expect(run.body).toContain(PLAIN);
+  });
+
+  it('holds the /compact instructions back when they quote the result', async () => {
+    const run = await compact(calls, { score: 1, env: { OMC_JEV_COMPACT_BLOCKS: 'active' }, messages: rows(), instructions: `Summarize the work. The number I meant is ${IDENT}.` });
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.body).not.toContain(IDENT);
+    expect(run.written).not.toContain(IDENT);
+    expect(run.body).toContain(PLAIN); // the message that quotes nothing stays in the task beside the dropped instructions
+  });
+
+  it('holds the quoting message out of the pass that fills the verdicts before the own request to compact', async () => {
+    // A transcript whose removable results are worth a compaction (the own threshold asks), with the withheld result of the vault read in it.
+    const big = Array.from({ length: 40 }, (_, k) => call('Read', { file_path: `/work/app/notes-${k}.txt` }, { text: (m) => `${m} ${'v'.repeat(5000)}` }));
+    const s = await host({ env: { OMC_JEV_COMPACT_BLOCKS: 'active', OMC_JEV_COMPACT_AT_PERCENT: '60' }, tokens: 190000 });
+    const compacts = [];
+    s.$.session.compact = async () => { compacts.push(true); return {}; };
+    s.load(handled([{ role: 'user', text: 'Task: review the work.', toolUses: [] }, ...turns([...calls, ...big]), ...rows().slice(-2)]));
+    const out = await s.handlers['turn.complete'](s.$, { isAborted: false }, async () => 'ok');
+    expect(out).toBe('ok');
+    expect(compacts).toHaveLength(1); // the own threshold asked the host, so the pass ran before it
+    const fill = [...s.files.entries()].filter(([p]) => p.includes('compaction-spool')).map(([, t]) => JSON.parse(t)).find((r) => r.event === 'verdicts_fill');
+    expect(fill?.asked ?? 0).toBeGreaterThan(0); // a question about the block went out, with the task of the pass in its header
+    expect(s.bodies.join('\n')).not.toContain(IDENT);
+  }, 20000);
+
+  it('past the quotation limit sends an empty task and the identifier in nothing', async () => {
+    // QUOTE_MAX_CHARS: the bulk result of `cat bulk-0.txt` is withheld alone over it (the empty result of the change of directory adds nothing).
+    const over = [{ ...bash('cd /home/u/vault'), text: () => '' }, { ...bash('cat bulk-0.txt'), text: () => 'x'.repeat(501000) }];
+    const s = await host({ score: 1 });
+    const run = await s.compact(handled([...conversation(over).slice(0, -2),
+      Object.freeze({ role: 'user', text: `The number I meant is ${IDENT}. Go on from there.`, toolUses: [], handle: 'quote' }),
+      Object.freeze({ role: 'user', text: PLAIN, toolUses: [], handle: 'plain' }),
+      ...tail()]));
+    expect(run.record).toMatchObject({ result: 'jev' });
+    const tasks = s.bodies.map((b) => JSON.parse(b).state?.task).filter(Array.isArray);
+    expect(tasks.length).toBeGreaterThan(0); // a request with the task went out
+    for (const t of tasks) expect(t, JSON.stringify(t)).toEqual([]); // every part counts as quoting one beyond the limit
+    expect(run.body).not.toContain(IDENT);
+  }, 30000);
+});
+
+describe('a pasted tag that quotes a withheld result', () => {
+  const IDENT = 'ZIRKA-4471-qm';
+  const PASTES = { OMC_JEV_COMPACT_PASTES: 'active', OMC_JEV_COMPACT_PASTE_MIN_CHARS: '400', OMC_JEV_COMPACT_PASTE_YES: '0.7' };
+  const quoted = `Report of the client: ${IDENT} stands for the account of March.\n${'w'.repeat(2400)} summary ${'w'.repeat(2600)}`;
+  const clean = `Notes of the meeting.\n${'c'.repeat(2400)} agenda ${'c'.repeat(2600)}`;
+  const calls = [bash('cd /home/u/vault'), { ...bash('cat today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` }, bash('grep -c r /work/app/a.txt')];
+  // The rows of the conversation with a message of the user that holds one tag in the middle of the calls: neither the first nor the newest message of the user, and outside the last six messages.
+  const rows = (tag) => handled([...conversation(calls).slice(0, 7), Object.freeze({ role: 'user', text: `Please read it yourself.\n\n<pasted_content id="7">${tag}</pasted_content>`, toolUses: [], handle: 'pasted' }), ...conversation(calls).slice(7)]);
+  // Jev answers the question about the paste with the probability that none of it is the user's own writing.
+  const asksAboutPastes = async (session, noul = 0.95) => {
+    const inner = session.$.http.fetch;
+    session.$.http.fetch = async (url, init) => {
+      const r = await inner(url, init);
+      if (JSON.parse(init.body).questions?.pasted) {
+        const a = JSON.parse(r.text);
+        a.answers.pasted = { type: 'noul', noul };
+        return { ...r, text: JSON.stringify(a) };
+      }
+      return r;
+    };
+  };
+
+  it('goes to no request and no file', async () => {
+    const s = await host({ score: 1, env: PASTES });
+    await asksAboutPastes(s);
+    const run = await s.compact(rows(quoted));
+    expect(run.record).toMatchObject({ result: 'jev' });
+    // The tag was not asked about and moved nowhere: the row stays whole in the conversation.
+    const allText = (out) => (out?.messages ?? []).map((m) => m.text ?? '').join('\n');
+    expect(allText(run.out)).toContain('Please read it yourself.');
+    expect(run.record.pastes).toMatchObject({ secret: 1, asked: 0 });
+    expect(run.body).not.toContain(IDENT);
+    expect(run.written).not.toContain(IDENT);
+  });
+
+  it('a tag that quotes nothing is asked about as before', async () => {
+    const s = await host({ score: 1, env: PASTES });
+    await asksAboutPastes(s);
+    const run = await s.compact(rows(clean));
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.record.pastes).toMatchObject({ secret: 0, asked: 1, yes: 1, moved: 1 });
+    expect(run.written).toContain('agenda'); // the file holds the tag
+    // The trace keeps the first 200 and the last 300 characters only, so the middle of the tag is gone from the conversation.
+    const allText = (out) => (out?.messages ?? []).map((m) => m.text ?? '').join('\n');
+    expect(allText(run.out)).not.toContain('agenda');
+  });
 });
