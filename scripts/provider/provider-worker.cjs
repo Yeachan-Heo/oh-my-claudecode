@@ -195,8 +195,8 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   const strip = (args, flag) => { const k = args.indexOf(flag); if (k >= 0) args.splice(k, 2); return args; };
   // Provider role: argv without --dangerously-skip-permissions (OMC adds it), with an explicit tool list, dontAsk mode and the git rule in
   // --append-system-prompt; --disallowedTools AskUserQuestion goes before `--` (defence in depth next to the AskUserQuestion hook: a provider worker never asks a human).
-  const base = onProvider ? withFlag(settingsLib.workerArgs([...argv], profile), '--disallowedTools', 'AskUserQuestion') : [...argv];
-  if (sessionId) base.push('--session-id', sessionId);
+  let base = onProvider ? withFlag(settingsLib.workerArgs([...argv], profile), '--disallowedTools', 'AskUserQuestion') : [...argv];
+  if (sessionId) base = withFlag(base, '--session-id', sessionId);
   // No MCP for a provider worker (profile.worker.mcp = none): --strict-mcp-config with an empty --mcp-config, before `--` and only without an own --mcp-config of the caller.
   const beforeDashes = (() => { const k = base.indexOf('--'); return k < 0 ? base : base.slice(0, k); })();
   const noMcp = !onProvider || profile.worker.mcp !== 'none' || beforeDashes.includes('--mcp-config') || beforeDashes.some((a) => a.startsWith('--mcp-config=')) ? [] : ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
@@ -239,14 +239,14 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     addRescue(settings, { env: rescueEnv, team, script: join(__dirname, 'provider-hook-rescue.cjs'), profile });
     writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     chmodSync(file, 0o600);
-    base.push('--settings', file);
+    base = withSettings(base, file);
     // The worker rule is appended to the existing --append-system-prompt (one flag: claude may not accumulate repeated flags and would drop the git rule), or becomes its own.
-    if (rule && advisorPresent) { const k = base.indexOf('--append-system-prompt'); if (k >= 0) base[k + 1] += `\n${rule}`; else base.push('--append-system-prompt', rule); }
+    if (rule && advisorPresent) { const k = base.indexOf('--append-system-prompt'); if (k >= 0) base[k + 1] += `\n${rule}`; else base = withFlag(base, '--append-system-prompt', rule); }
   }
-  const finalArgs = [...base];
+  let finalArgs = [...base];
   if (onProvider) {
-    strip(finalArgs, '--model'); finalArgs.push('--model', profile.worker.model);
-    strip(finalArgs, '--effort'); finalArgs.push('--effort', profile.worker.effort);
+    strip(finalArgs, '--model'); finalArgs = withFlag(finalArgs, '--model', profile.worker.model);
+    strip(finalArgs, '--effort'); finalArgs = withFlag(finalArgs, '--effort', profile.worker.effort);
   }
   // The variable of an `env` key source (apiKey.env) reaches every pane, because provider-team forwards it so that a provider role can read the key; the
   // roles that stay on Claude must not keep it (the key stays away from them). A provider role gets the key only as ANTHROPIC_AUTH_TOKEN, from the allow-list env.
