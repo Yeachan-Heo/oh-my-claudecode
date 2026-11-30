@@ -8,7 +8,7 @@
  * - scripts/keyword-detector.mjs
  */
 
-import { existsSync, writeFileSync, mkdirSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
 import { basename, join, dirname } from 'path';
 import { execFileSync } from 'child_process';
 import { resolveSessionStatePathsForHook } from './state-root.mjs';
@@ -115,7 +115,6 @@ export function createPrdScaffold(directory, sessionId) {
  * It ensures consistent state initialization matching what src/hooks/bridge.ts does.
  * 
  * Note: Does not overwrite existing ralph state if it's already active from keyword detection.
- * Uses resolveSessionStatePathsForHook to ensure the canonical state file path is used.
  */
 export async function initializeRalphStateForSkill(
   directory,
@@ -171,13 +170,17 @@ export async function initializeRalphStateForSkill(
       prd_mode: true, // CRITICAL: This flag enables PRD mode
     };
 
-    // Use canonical path resolution instead of manual path construction
     const { writePath } = await resolveSessionStatePathsForHook(directory, 'ralph', sessionId);
-    
-    // Create parent directories
+    // A loop already running in this session (keyword detection, an earlier Skill call) keeps its
+    // iteration, workflow markers and links; Skill(ralph) only starts a loop that does not exist.
+    if (existsSync(writePath)) {
+      try {
+        if (JSON.parse(readFileSync(writePath, 'utf-8'))?.active === true) return true;
+      } catch {
+        // unreadable state: replaced below
+      }
+    }
     mkdirSync(dirname(writePath), { recursive: true });
-
-    // Write ralph state to the canonical path (ralph-state.json)
     writeFileSync(writePath, JSON.stringify(state, null, 2), { mode: 0o600 });
 
     return true;

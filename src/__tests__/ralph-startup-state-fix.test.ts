@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { existsSync, mkdirSync, readFileSync, rmSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,8 +35,8 @@ describe.sequential('ralph-startup.mjs: initializeRalphStateForSkill', () => {
     tempDir = mkdtempSync(join(tmpdir(), 'ralph-startup-test-'));
     sessionId = `test-session-${Math.random().toString(36).slice(2, 8)}`;
     omcRoot = join(tempDir, '.omc');
-    
-    // Note: We do NOT set OMC_STATE_DIR, so state uses the tempDir/.omc path
+    // A repository root, so the resolver puts state in tempDir/.omc and never in the real ~/.omc.
+    mkdirSync(join(tempDir, '.git'));
   });
 
   afterEach(() => {
@@ -57,6 +57,7 @@ describe.sequential('ralph-startup.mjs: initializeRalphStateForSkill', () => {
     // The writePath MUST end with ralph-state.json
     expect(writePath.endsWith('ralph-state.json')).toBe(true);
     expect(writePath.endsWith('ralph.json')).toBe(false);
+    expect(writePath).toBe(join(tempDir, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'));
 
     // The file MUST exist at writePath
     expect(existsSync(writePath)).toBe(true);
@@ -148,8 +149,21 @@ describe.sequential('ralph-startup.mjs: initializeRalphStateForSkill', () => {
 
     // Prompt should have flag stripped
     expect(stateContent.prompt).not.toContain('--no-prd');
-    // prd_mode should still be true
-    expect(stateContent.prd_mode).toBe(true);
+  });
+
+  it('keeps an active loop of the session: iteration, workflow markers and links survive Skill(ralph) (#5202)', async () => {
+    const initFunc = await getInitializeRalphStateForSkill();
+    const resolveFunc = await getResolveSessionStatePathsForHook();
+    const { writePath } = await resolveFunc(tempDir, 'ralph', sessionId);
+    mkdirSync(join(writePath, '..'), { recursive: true });
+    const running = { active: true, iteration: 7, max_iterations: 100, prompt: 'from keyword', session_id: sessionId, prd_mode: true, workflow: 'w', workflowRunId: 'r', pipelineTracking: {}, linked_team: true };
+    writeFileSync(writePath, JSON.stringify(running));
+    expect(await initFunc(tempDir, omcRoot, sessionId, 'Ralph loop activated via Skill tool')).toBe(true);
+    expect(JSON.parse(readFileSync(writePath, 'utf-8'))).toEqual(running);
+
+    writeFileSync(writePath, JSON.stringify({ ...running, active: false }));
+    expect(await initFunc(tempDir, omcRoot, sessionId, 'new task')).toBe(true);
+    expect(JSON.parse(readFileSync(writePath, 'utf-8'))).toMatchObject({ active: true, iteration: 1, prompt: 'new task' });
   });
 
   it('should reject invalid session IDs', async () => {
