@@ -7557,16 +7557,29 @@ async function decide($, e, cfg, record, started, pending) {
   // unrelated output shares runs with a withheld result too often (repeated lines, dates), and a copy of private text starts in the input that writes it.
   // The path words of an input are left out (a directory with a digit in its name, such as a temporary directory of the host, would match by itself).
   // Beyond QUOTE_MAX_CHARS of withheld text the index takes everything for a quote: inputs are then not compared, or no call could be scored.
-  const copyTexts = withheld ? await withheld() : [];
-  const copies = copyTexts.reduce((n, x) => n + x.length, 0) <= QUOTE_MAX_CHARS ? quoteIndex(copyTexts) : undefined;
   // Each string of the input is compared as it is (a copy keeps its line breaks, which JSON would escape), its path words left out.
-  const copiesInput = (input) => {
+  const copiesInput = (copies, input) => {
     let found = false;
     JSON.stringify(input ?? {}, (_k, v) => { if (!found && typeof v === 'string' && copies(withoutPathWords(v))) found = true; return v; });
     return found;
   };
+  // The calls of the whole transcript are compared, the tail too (a call the tail keeps now is a candidate later, when the result it copied may be gone),
+  // until no new call is held: the result of a held call joins the withheld texts, so a call that copies what a copy derived is held as well.
+  const copyHeld = new Set();
+  if (withheld) {
+    const texts = [...await withheld()];
+    const all = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: messages.length, marks });
+    for (;;) {
+      const copies = texts.reduce((n, x) => n + x.length, 0) <= QUOTE_MAX_CHARS ? quoteIndex(texts) : undefined;
+      if (!copies) break;
+      const added = all.filter((c) => !c.note && !c.secret && !c.proseSecret && c.textOnly && !copyHeld.has(c.id) && copiesInput(copies, c.use.input));
+      if (!added.length) break;
+      for (const c of added) { copyHeld.add(c.id); if (c.res?.text) texts.push(c.res.text); }
+    }
+    withheldRead = texts;
+  }
   // Before the archive plans its files: a call held for a copy is never archived either (archiveSkip remembers its first answer).
-  if (copies) for (const c of candidates) if (!c.secret && !c.proseSecret && c.textOnly && copiesInput(c.use.input)) { c.proseSecret = true; c.copyHeld = true; }
+  for (const c of candidates) if (copyHeld.has(c.id) && !c.secret && !c.proseSecret) { c.proseSecret = true; c.copyHeld = true; }
   // Archive: the planned path goes into every trace and cut before the floor and the cascade count their lengths (active only).
   const archMode = archiveModeIn(cfg, record);
   if (archMode === 'active') for (const c of candidates) { const path = archivePlannedPath(cfg, record.session_id, c); if (path) { c.archivePath = path; archiveCosts(c); } }
@@ -8026,7 +8039,7 @@ async function decide($, e, cfg, record, started, pending) {
   if (seriesEdits.size) record.series.installed = true;
   // A call held for a copy stays held in later compactions, which may no longer see the result it copied.
   const heldCalls = new Map(marks?.held);
-  for (const c of candidates) if (c.copyHeld && !heldCalls.has(c.id)) heldCalls.set(c.id, COPY_HOLD);
+  for (const id of copyHeld) if (!heldCalls.has(id)) heldCalls.set(id, COPY_HOLD);
   const followed = marks && { rows: directoryRows(built, candidates, marks, group, keepFrom), calls: { secret: marks.secret, held: heldCalls } };
   return { messages: built, before, after, predicted: record.tokens_after_pred, tokensBefore: tokens?.tokens, tokensAfter: record.tokens_after_pred, followed };
 }

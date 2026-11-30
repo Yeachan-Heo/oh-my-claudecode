@@ -690,6 +690,21 @@ describe('the cost of following the directory', () => {
 });
 
 describe('copied text in long inputs', () => {
+  it('holds a call that copies what a held copy derived from a withheld result', async () => {
+    const IDENT = 'ZIRKA-4471-qm';
+    const derived = 'c0ffee1234567890deadbeef5555aaaa';
+    const calls = [
+      { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
+      { ...bash(`printf %s ${IDENT} | sha256sum`), text: () => `${derived}  - ${'p'.repeat(400)}` },
+      { ...bash(`echo ${derived}`), text: () => `${derived} ${'q'.repeat(400)}` },
+      bash('grep -c r /work/app/a.txt'),
+    ];
+    const run = await compact(calls, { score: 1 });
+    expect(run.record).toMatchObject({ result: 'jev', secret_held: 2 });
+    expect(run.body).not.toContain(derived);
+    expect(run.body).toContain(mark(3));
+  });
+
   it('leaves the path words of an input out of the copy comparison', async () => {
     const path = '/work/app/build-2026-11-30-artifacts/report-final.txt';
     const calls = [
@@ -771,6 +786,22 @@ describe('the directory of the shell at the next compactions', () => {
     const one = await session.compact(conversation(first));
     expect(one.record).toMatchObject({ result: 'jev' });
     expect(one.body).not.toContain(IDENT);
+    const two = await session.compact(followed(one, [bash('grep -c r /work/app/a.txt')], 100));
+    expect(two.record).toMatchObject({ result: 'jev' });
+    expect(two.body).not.toContain(IDENT);
+    expect(two.written).not.toContain(IDENT);
+  });
+
+  it('keeps a copying call held that stood in the tail when its source was traced', async () => {
+    const IDENT = 'ZIRKA-4471-qm';
+    const session = await host({ env: { OMC_JEV_COMPACT_ARCHIVE: 'active' } });
+    const fillers = Array.from({ length: 8 }, (_, k) => call('Read', { file_path: `/work/app/filler-${k}.txt` }));
+    const source = { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(6000)}` };
+    const copy = { ...call('Write', { file_path: '/work/app/copy.md', content: `today: ${IDENT}` }), text: () => `File written ${IDENT}` };
+    const rows = handled([{ role: 'user', text: 'Task: review the work.', toolUses: [] }, ...turns([source, ...fillers]), ...turns([copy], 50), ...tail()]);
+    const one = await session.compact(rows);
+    expect(one.record).toMatchObject({ result: 'jev' });
+    expect(JSON.stringify(one.out.messages)).toContain('cat /data/clients/today.md) - result of 6021 chars removed');
     const two = await session.compact(followed(one, [bash('grep -c r /work/app/a.txt')], 100));
     expect(two.record).toMatchObject({ result: 'jev' });
     expect(two.body).not.toContain(IDENT);
