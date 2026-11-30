@@ -563,9 +563,9 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
                 except OSError:
                     cwd = ""
                 adj = int(_read(f"/proc/{pid}/oom_score_adj"))
-                cgroup = _read(f"/proc/{pid}/cgroup").strip().rsplit("::", 1)[-1]
+                cgroup = cgroup_path(_read(f"/proc/{pid}/cgroup"))
                 argv = _read(f"/proc/{pid}/cmdline").split("\0")
-                w = (now_s + cfg.cache_ttl_s, adj, cgroup, exe, script_arg(argv, cwd), file_args(argv, cwd, tuple(cfg.protected_exe_markers)))
+                w = (now_s + cfg.cache_ttl_s, adj, cgroup, exe, script_arg(argv, cwd, exe, name), file_args(argv, cwd, tuple(cfg.protected_exe_markers)))
                 cache[key] = w
             rss_kib = rss_pages * page_kib
             if state == "Z":
@@ -684,15 +684,35 @@ def _eval_opt(a: str, bun: bool) -> bool:
     return a.split("=", 1)[0] in EVAL_OPTS or (not a.startswith("--") and EVAL_CLUSTER.fullmatch(a) is not None)
 
 
-def script_arg(argv: list, cwd: str) -> str:
-    """The first argument that is an existing file (no options; a path with = in a directory name counts, a file: URL as
-    its path): the launcher
+def cgroup_path(text: str) -> str:
+    """The cgroup-v2 path of a /proc/PID/cgroup body: the record of the unified hierarchy (`0::PATH`), split at its first two
+    colons only, since the path itself may hold any; with no such record, the path of the last record."""
+    path = ""
+    for line in text.splitlines():
+        fields = line.split(":", 2)
+        if len(fields) < 3:
+            continue
+        path = fields[2]
+        if fields[0] == "0" and fields[1] == "":
+            return path
+    return path
+
+
+def _is_bun(argv: list, exe: str, name: str) -> bool:
+    """Bun by its executable or comm, or by argv[0]: a symlink or a custom argv[0] does not hide it."""
+    return "bun" in (os.path.basename(exe.replace(" (deleted)", "")), name, os.path.basename(argv[0]) if argv else "")
+
+
+def script_arg(argv: list, cwd: str, exe: str = "", name: str = "") -> str:
+    """The first argument that is an existing file or is written as a path (it holds a slash: a launcher an upgrade
+    unlinked is still the entry of the running main); no options; a path with = in a directory name counts, a file: URL as
+    its path. It is the launcher
     an interpreter runs the session main from. Values of interpreter options that name a separate file
     (`--require`, `--import`, `--env-file`, `--redirect-warnings` and every other option that takes a separate value) are skipped, so a session main
     started with such an option keeps its recognition. Relative paths resolve against the process working directory;
     when the working directory cannot be read, relative arguments are skipped (a relative argument is never resolved
     against the working directory of the guard itself). No command line is logged, it can hold secrets."""
-    bun = bool(argv) and os.path.basename(argv[0]) == "bun"
+    bun = _is_bun(argv, exe, name)
     value_opts = BUN_VALUE_OPTS if bun else INTERPRETER_FILE_OPTS
     skip_value = False
     for i, a in enumerate(argv[1:], 1):
@@ -705,14 +725,14 @@ def script_arg(argv: list, cwd: str) -> str:
             # the end of the options: the next argument is the entry, or stdin
             nxt = argv[i + 1] if i + 1 < len(argv) else ""
             f = _path_arg(nxt, cwd, equals=True)  # "-" (stdin) is no path
-            return f if f and os.path.isfile(f) else ""
+            return f if f and ("/" in nxt or os.path.isfile(f)) else ""
         if _eval_opt(a, bun):
             return ""  # eval mode: the code comes from the command line, a later path is data
         if a in value_opts:
             skip_value = True
             continue
         f = _path_arg(a, cwd, equals=True)
-        if f and os.path.isfile(f):
+        if f and ("/" in a or a[:5].lower() == "file:" or os.path.isfile(f)):
             return f
     return ""
 
@@ -728,7 +748,11 @@ def describe_proc(pid: int) -> tuple:
         argv = _read(f"/proc/{pid}/cmdline").split("\0")
     except OSError:
         return cwd, ""
-    script = script_arg(argv, cwd)
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        exe = ""
+    script = script_arg(argv, cwd, exe)
     return cwd, os.path.basename(script) if script else ""
 
 

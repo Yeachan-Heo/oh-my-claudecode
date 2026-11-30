@@ -637,6 +637,18 @@ with mock.patch.object(os, "listdir", return_value=["4242"]), \\
 print(json.dumps(p.mem_kib == 100 * (os.sysconf("SC_PAGE_SIZE") // 1024)))`)).toEqual(true);
   });
 
+  it('a cgroup path that holds :: is read whole, from the unified record', () => {
+    expect(runJson<unknown>(`
+from unittest import mock
+bodies = {"oom_score_adj": "100\\n", "cgroup": "0::/claude.slice/foo::bar.scope\\n", "cmdline": "", "statm": "0 100 0 0 0 0 0\\n"}
+with mock.patch.object(os, "listdir", return_value=["4243"]), \\
+     mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 1 << 20, 100)), \\
+     mock.patch.object(mg, "_read", side_effect=lambda path: bodies[path.rsplit("/", 1)[1]]), \\
+     mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
+    (p,) = mg.collect_procs({}, 0.0, cli())
+print(json.dumps([p.cgroup, mg.cgroup_path("0::/claude.slice/c::d.scope\\n1:name=systemd:/user.slice/a::b\\n"), mg.cgroup_path("2:cpu:/x\\n")]))`)).toEqual(['/claude.slice/foo::bar.scope', '/claude.slice/c::d.scope', '/x']);
+  });
+
   it('a small process whose non-resident part could hold swap is read from its status body', () => {
     expect(runJson<unknown>(`
 from unittest import mock
@@ -1929,6 +1941,35 @@ with tempfile.TemporaryDirectory() as d:
       'node_modules/@anthropic-ai/claude-code/cli.js', 'node_modules/@anthropic-ai/claude-code/cli.js', '',
       'node_modules/@anthropic-ai/claude-code/cli.js', '', '',
     ]);
+  });
+
+  it('a main whose launcher an upgrade unlinked keeps the ancestor role', () => {
+    expect(runJson<unknown>(`
+import tempfile
+cfg = cli()
+with tempfile.TemporaryDirectory() as d:
+    gone = os.path.join(d, "lib", "node_modules", "@anthropic-ai", "claude-code", "cli.js")
+    argv = ["/usr/bin/node", "--max-old-space-size", "8192", gone, "--resume"]
+    main = proc("node", 0.4, adj=100, pid=70, ppid=1, exe="/usr/bin/node", cgroup=HC, script=mg.script_arg(argv, d))._replace(files=mg.file_args(argv, d))
+    work = proc("python", 17.0, adj=100, pid=71, ppid=70, cgroup=HC, start=YOUNG)
+    print(json.dumps([main.script == gone, bool(mg.is_member(work, cfg, procs={70: main, 71: work}))]))`)).toEqual([true, true]);
+  });
+
+  it('Bun is told by its executable, so a symlinked runtime keeps its -c configuration and its entry', () => {
+    expect(runJson<unknown>(`
+import tempfile
+cfg = cli()
+with tempfile.TemporaryDirectory() as d:
+    entry = os.path.join(d, "node_modules", "@anthropic-ai", "claude-code", "cli.js")
+    os.makedirs(os.path.dirname(entry))
+    conf = os.path.join(d, "bunfig.toml")
+    for f in (entry, conf):
+        with open(f, "w") as h: h.write("x")
+    argv = ["runtime", "-c=" + conf, entry]
+    script = mg.script_arg(argv, d, "/home/ops/.bun/bin/bun", "runtime")
+    main = proc("runtime", 0.4, adj=100, pid=72, ppid=1, exe="/home/ops/.bun/bin/bun", cgroup=HC, script=script)._replace(files=mg.file_args(argv, d))
+    work = proc("python", 17.0, adj=100, pid=73, ppid=72, cgroup=HC, start=YOUNG)
+    print(json.dumps([script == entry, mg.script_arg(argv, d) == entry, bool(mg.is_member(work, cfg, procs={72: main, 73: work}))]))`)).toEqual([true, false, true]);
   });
 
   it('a main recognized by its executable under another comm counts as the ancestor', () => {
