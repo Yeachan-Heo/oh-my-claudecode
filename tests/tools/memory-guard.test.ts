@@ -1111,6 +1111,20 @@ r = mg.step(cli(), env, mg.State(), 999999)
 print(json.dumps([r, [l.split()[0] for l in env.lines]]))`)).toEqual(['no_kill', ['NO-KILL-SIGNAL-FAILED']]);
   });
 
+  it('a signal the kernel refuses is an error, not a vanished victim', () => {
+    expect(runJson<unknown>(`
+import errno, subprocess
+from unittest import mock
+d = subprocess.Popen(["sleep", "60"])
+try:
+    p = proc("sleep", pid=d.pid)._replace(start=mg.start_time(d.pid))
+    with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=PermissionError(errno.EPERM, "Operation not permitted")):
+        w = mg.kill_procs([p], 1.0)
+finally:
+    d.kill(); d.wait()
+print(json.dumps([w.sent, w.confirmed, w.errors]))`)).toEqual([0, false, 1]);
+  });
+
   it('a zero wait confirms nothing though the signal went out', () => {
     expect(runJson<string>(`
 import subprocess
@@ -1175,7 +1189,7 @@ with tempfile.TemporaryDirectory() as d:
 print(json.dumps(check + [script2 == ""]))`)).toEqual([true, true, true]);
   });
 
-  it('arguments with = and URLs are never the script name', () => {
+  it('options and URLs are never the script name; an existing file with = in its name is', () => {
     expect(runJson<string>(`
 import subprocess, time, tempfile
 with tempfile.TemporaryDirectory() as d:
@@ -1186,13 +1200,14 @@ with tempfile.TemporaryDirectory() as d:
     os.mkdir(os.path.join(d, "https:"))
     with open(os.path.join(d, "https:", "x"), "w") as f:
         f.write("x")
-    p = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)", "a=b.py", "-flag.py", "https://x"], cwd=d)
+    p = subprocess.Popen([sys.executable, "-I", "-", "-flag.py", "https://x", "KEY=zzz", "a=b.py"], cwd=d, stdin=subprocess.PIPE)
+    p.stdin.write(b"import time; time.sleep(30)\\n"); p.stdin.close()
     try:
         time.sleep(0.3)
         script = mg.describe_proc(p.pid)[1]
     finally:
         p.kill(); p.wait()
-print(json.dumps(script == ""))`)).toBe(true);
+print(json.dumps(script))`)).toBe('a=b.py');
   });
 
   it('the kill line of a step holds no command line, only the script name', () => {
@@ -1337,7 +1352,9 @@ with tempfile.TemporaryDirectory() as d:
     with open(shim, "w") as f: f.write("#!/usr/bin/env node\\n")
     preload = os.path.join(d, "preload.js")
     with open(preload, "w") as f: f.write("//\\n")
-    p = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)", "--require", preload, shim], cwd=d)
+    # the code comes from stdin ("-"), so the rest of the command line is argv, as for an interpreter-run main
+    p = subprocess.Popen([sys.executable, "-I", "-", "--require", preload, shim], cwd=d, stdin=subprocess.PIPE)
+    p.stdin.write(b"import time; time.sleep(30)\\n"); p.stdin.close()
     try:
         time.sleep(0.3)
         script = mg.describe_proc(p.pid)[1]
@@ -1851,6 +1868,37 @@ svc = proc("node", 0.4, adj=100, pid=50, ppid=1, exe="/usr/bin/node", cgroup=HC,
 work = proc("python", 17.0, adj=100, pid=51, ppid=50, cgroup=HC, start=YOUNG)
 table = {50: svc, 51: work}
 print(json.dumps([mg.session_main(svc, cfg), bool(mg.is_member(work, cfg, procs=table))]))`)).toEqual([true, false]);
+  });
+
+  it('a node main whose entry path holds = still passes membership to its work', () => {
+    expect(runJson<unknown>(`
+import tempfile
+cfg = cli()
+with tempfile.TemporaryDirectory() as d:
+    entry = os.path.join(d, "a=b", "node_modules", "@anthropic-ai", "claude-code", "cli.js")
+    os.makedirs(os.path.dirname(entry))
+    with open(entry, "w") as f: f.write("x")
+    argv = ["/usr/bin/node", entry]
+    main = proc("node", 0.4, adj=100, pid=60, ppid=1, exe="/usr/bin/node", cgroup=HC, script=mg.script_arg(argv, d))._replace(files=mg.file_args(argv, d))
+    work = proc("python", 17.0, adj=100, pid=61, ppid=60, cgroup=HC, start=YOUNG)
+    print(json.dumps(bool(mg.is_member(work, cfg, procs={60: main, 61: work}))))`)).toBe(true);
+  });
+
+  it('eval mode names no entry script, so a later marker path passes no membership', () => {
+    expect(runJson<unknown>(`
+import tempfile
+cfg = cli()
+with tempfile.TemporaryDirectory() as d:
+    data = os.path.join(d, "@anthropic-ai", "claude-code", "input")
+    os.makedirs(os.path.dirname(data))
+    with open(data, "w") as f: f.write("x")
+    out = []
+    for opts in (["-e", "setInterval(() => 0, 1000)"], ["--eval=setInterval(() => 0, 1000)"], ["-pe", "1"], ["-c"], ["--print", "1"]):
+        argv = ["/usr/bin/node", *opts, data]
+        svc = proc("node", 0.4, adj=100, pid=62, ppid=1, exe="/usr/bin/node", cgroup=HC, script=mg.script_arg(argv, d))._replace(files=mg.file_args(argv, d))
+        work = proc("python", 17.0, adj=100, pid=63, ppid=62, cgroup=HC, start=YOUNG)
+        out.append([svc.script, bool(mg.is_member(work, cfg, procs={62: svc, 63: work}))])
+    print(json.dumps(out))`)).toEqual([['', false], ['', false], ['', false], ['', false], ['', false]]);
   });
 
   it('a main recognized by its executable under another comm counts as the ancestor', () => {

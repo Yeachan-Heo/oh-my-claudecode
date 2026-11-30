@@ -633,12 +633,6 @@ def _path_arg(a: str, cwd: str, equals: bool = False) -> str:
     return a
 
 
-def _existing_file(a: str, cwd: str) -> str:
-    """The argument as the path of an existing file (_path_arg), else ""."""
-    a = _path_arg(a, cwd)
-    return a if a and os.path.isfile(a) else ""
-
-
 # arguments looked at for file_args: a command line longer than this is protected or not by its first ones only
 MAX_FILE_ARGS = 64
 
@@ -659,8 +653,19 @@ def file_args(argv: list, cwd: str, markers: tuple = ()) -> tuple:
     return tuple(out)
 
 
+# options that make an interpreter run code from its command line (node -e/-p, python and shells -c) or only check a file
+# (node -c): no later argument is an entry script then, it is only data in argv
+EVAL_OPTS = ("-e", "--eval", "-p", "--print", "-c", "--check")
+EVAL_CLUSTER = re.compile(r"-[a-zA-Z]*[epc][a-zA-Z]*")
+
+
+def _eval_opt(a: str) -> bool:
+    return a in EVAL_OPTS or a.split("=", 1)[0] in EVAL_OPTS or (not a.startswith("--") and EVAL_CLUSTER.fullmatch(a) is not None)
+
+
 def script_arg(argv: list, cwd: str) -> str:
-    """The first argument that is an existing file (_existing_file: no options, no =, a file: URL as its path): the launcher
+    """The first argument that is an existing file (no options; a path with = in a directory name counts, a file: URL as
+    its path): the launcher
     an interpreter runs the session main from. Values of interpreter options that name a separate file
     (`--require`, `--import`, `--env-file`, `--redirect-warnings` and every other option that takes a separate value) are skipped, so a session main
     started with such an option keeps its recognition. Relative paths resolve against the process working directory;
@@ -671,11 +676,13 @@ def script_arg(argv: list, cwd: str) -> str:
         if skip_value:
             skip_value = False
             continue
+        if _eval_opt(a):
+            return ""  # eval mode: the code comes from the command line, a later path is data
         if a in INTERPRETER_FILE_OPTS:
             skip_value = True
             continue
-        f = _existing_file(a, cwd)
-        if f:
+        f = _path_arg(a, cwd, equals=True)
+        if f and os.path.isfile(f):
             return f
     return ""
 
@@ -711,9 +718,12 @@ def send_kill(p: Proc) -> Optional[int]:
             return None
         signal.pidfd_send_signal(fd, signal.SIGKILL)
         return fd
-    except OSError:
+    except ProcessLookupError:
         os.close(fd)
         return None
+    except OSError:  # EPERM and the like: not an end of the process, the caller counts it as an error
+        os.close(fd)
+        raise
 
 
 def kill_procs(victims: list, wait_s: float) -> KillResult:
