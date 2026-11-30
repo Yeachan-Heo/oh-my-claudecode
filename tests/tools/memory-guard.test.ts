@@ -60,6 +60,10 @@ const PRELUDE = [
   '        pid = counter[0]',
   '    return mg.Proc(pid, ppid, name, exe, adj, int(mem_gib * GIB), cgroup, start, script)',
   '',
+  'def live(pid, **change):',
+  '    # the process as the scan reads it, so the check before a signal finds its role unchanged',
+  '    return [q for q in mg.collect_procs({}, 0.0, cli(), fresh=True) if q.pid == pid][0]._replace(**change)',
+  '',
   'def cli(*options):',
   '    a = mg.parse_args(list(options))',
   '    c, w = mg.build_config(a)',
@@ -1033,7 +1037,7 @@ from unittest import mock
 import subprocess, time as _time
 d = subprocess.Popen(["sleep", "60"])
 try:
-    p = proc("sleep", pid=d.pid)._replace(start=mg.start_time(d.pid))
+    p = live(d.pid)
     sent = []
     real = _signal.pidfd_send_signal
     def record(fd, sig, *args):
@@ -1053,7 +1057,7 @@ print(json.dumps([sent == [_signal.SIGKILL], w.sent == 1 and w.confirmed, code =
 import subprocess, time
 d = subprocess.Popen(["sleep", "60"])
 try:
-    p = proc("sleep", pid=d.pid)._replace(start=mg.start_time(d.pid) + 1)
+    p = live(d.pid, start=mg.start_time(d.pid) + 1)
     w = mg.kill_procs([p], 1.0)
     time.sleep(0.1)
     alive = d.poll() is None
@@ -1068,9 +1072,9 @@ print(json.dumps([w.sent == 0, w.confirmed is False, alive]))`)).toEqual([true, 
 import subprocess
 d = subprocess.Popen(["sleep", "60"])
 try:
-    pid, start = d.pid, mg.start_time(d.pid)
+    p = live(d.pid)
     d.kill(); d.wait()
-    w = mg.kill_procs([proc("sleep", pid=pid)._replace(start=start)], 1.0)
+    w = mg.kill_procs([p], 1.0)
 finally:
     if d.poll() is None:
         d.kill(); d.wait()
@@ -1082,7 +1086,7 @@ print(json.dumps(w.sent == 0))`)).toBe(true);
 import subprocess
 kids = [subprocess.Popen(["sleep", "60"]) for _ in range(3)]
 try:
-    victims = [proc("sleep", 0.9, pid=k.pid)._replace(start=mg.start_time(k.pid)) for k in kids]
+    victims = [live(k.pid) for k in kids]
     w = mg.kill_procs(victims, 5.0)
     codes = [k.wait(timeout=5) for k in kids]
 finally:
@@ -1103,7 +1107,7 @@ def opener(pid, *a):
         raise OSError(errno.EMFILE, "Too many open files")
     return real(pid, *a)
 try:
-    p = proc("sleep", pid=d.pid)._replace(start=mg.start_time(d.pid))
+    p = live(d.pid)
     q = proc("sleep", pid=4242)
     with mock.patch.object(os, "pidfd_open", side_effect=opener):
         w = mg.kill_procs([p, q], 5.0)
@@ -1129,7 +1133,7 @@ import errno, subprocess
 from unittest import mock
 d = subprocess.Popen(["sleep", "60"])
 try:
-    p = proc("sleep", pid=d.pid)._replace(start=mg.start_time(d.pid))
+    p = live(d.pid)
     with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=PermissionError(errno.EPERM, "Operation not permitted")):
         w = mg.kill_procs([p], 1.0)
 finally:
@@ -1144,7 +1148,7 @@ from unittest import mock
 d = subprocess.Popen(["sleep", "60"])
 env = mg.System()
 try:
-    p = proc("sleep", pid=d.pid)._replace(start=mg.start_time(d.pid))
+    p = live(d.pid)
     threading.Timer(0.3, env.wake).start()
     t0 = time.monotonic()
     with mock.patch.object(mg.signal, "pidfd_send_signal"):  # the victim stays, as one in uninterruptible sleep would
@@ -1162,7 +1166,7 @@ d = subprocess.Popen(["sleep", "60"])
 soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
 held = []
 try:
-    p = proc("sleep", pid=d.pid)._replace(start=mg.start_time(d.pid))
+    p = live(d.pid)
     resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
     try:
         while True:
@@ -1180,12 +1184,61 @@ finally:
 print(json.dumps([w.sent, w.errors, w.confirmed, alive]))`)).toEqual([0, 1, false, true]);
   });
 
+  it('no signal to a process that changed its role after the scan: an exec, a move to another cgroup', () => {
+    expect(runJson<unknown>(`
+import subprocess, time
+from unittest import mock
+code = "import os, sys, time; time.sleep(0.6); os.execv(sys.executable, [sys.executable, '-c', 'import time; time.sleep(60)'])"
+d = subprocess.Popen([sys.executable, "-c", code])
+e = subprocess.Popen(["sleep", "60"])
+try:
+    time.sleep(0.2)
+    p = live(d.pid)  # the same name and executable after the exec, another command line
+    deadline = time.monotonic() + 10
+    while "execv" in mg._read(f"/proc/{d.pid}/cmdline") and time.monotonic() < deadline:
+        time.sleep(0.05)
+    w = mg.kill_procs([p], 1.0)
+    q = live(e.pid)
+    real = mg.cgroup_path
+    with mock.patch.object(mg, "cgroup_path", side_effect=lambda text: real(text) + "/moved"):
+        m = mg.kill_procs([q], 1.0)
+    alive = [d.poll() is None, e.poll() is None]
+finally:
+    for k in (d, e):
+        k.kill(); k.wait()
+print(json.dumps([w.sent, w.errors, m.sent, m.errors, alive]))`)).toEqual([0, 0, 0, 0, [true, true]]);
+  });
+
+  it('a stop request that arrives while the victims are signalled leaves the rest unsignalled', () => {
+    expect(runJson<unknown>(`
+import subprocess
+from unittest import mock
+kids = [subprocess.Popen(["sleep", "60"]) for _ in range(3)]
+env = mg.System()
+real = mg.send_kill
+def first_then_stop(p):
+    fd = real(p)
+    env.wake()
+    return fd
+try:
+    victims = [live(k.pid) for k in kids]
+    with mock.patch.object(mg, "send_kill", side_effect=first_then_stop):
+        w = env.kill(victims, 5.0)
+    kids[0].wait(timeout=5)
+    alive = [k.poll() is None for k in kids]
+finally:
+    for k in kids:
+        if k.poll() is None:
+            k.kill(); k.wait()
+print(json.dumps([w.sent, alive]))`)).toEqual([1, [false, true, true]]);
+  });
+
   it('a zero wait confirms nothing though the signal went out', () => {
     expect(runJson<string>(`
 import subprocess
 d = subprocess.Popen(["sleep", "60"])
 try:
-    p = proc("sleep", pid=d.pid)._replace(start=mg.start_time(d.pid))
+    p = live(d.pid)
     w = mg.kill_procs([p], 0.0)
     code = d.wait(timeout=5)
 finally:
@@ -2054,6 +2107,28 @@ print(json.dumps(out))`)).toEqual([
       '', '', 'node_modules/@anthropic-ai/claude-code/cli.js', 'node_modules/@anthropic-ai/claude-code/cli.js',
       'node_modules/@anthropic-ai/claude-code/cli.js', 'node_modules/@anthropic-ai/claude-code/cli.js', '',
       'node_modules/@anthropic-ai/claude-code/cli.js',
+    ]);
+  });
+
+  it('a single-dash V8 flag of Node is no eval cluster, its -e, -p, -c and -pe are', () => {
+    expect(runJson<unknown>(`
+import tempfile
+with tempfile.TemporaryDirectory() as d:
+    main = os.path.join(d, "node_modules", "@anthropic-ai", "claude-code", "cli.js")
+    os.makedirs(os.path.dirname(main))
+    with open(main, "w") as h: h.write("x")
+    out = [os.path.relpath(s, d) if s else "" for s in (mg.script_arg(argv, d, exe) for argv, exe in (
+        (["/usr/bin/node", "-prof", main], ""),
+        (["/usr/bin/node", "-expose-gc", main], ""),
+        (["claude", "-prof", main], "/usr/bin/node"),
+        (["/usr/bin/node", "-pe", "1", main], ""),
+        (["/usr/bin/node", "-p", "1", main], ""),
+        (["/usr/bin/node", "-e=1", main], ""),
+        (["/usr/bin/node", "-c", main], ""),
+    ))]
+print(json.dumps(out))`)).toEqual([
+      'node_modules/@anthropic-ai/claude-code/cli.js', 'node_modules/@anthropic-ai/claude-code/cli.js',
+      'node_modules/@anthropic-ai/claude-code/cli.js', '', '', '', '',
     ]);
   });
 

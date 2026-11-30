@@ -264,6 +264,7 @@ class Proc(NamedTuple):
     start: int
     script: str = ""
     files: tuple = ()  # every argument that is an existing file (file_args): a launcher marker in any of them protects
+    argv_hash: int = 0  # the hash of the command line as the scan read it: an exec that keeps name and exe changes it
 
 
 class Tree(NamedTuple):
@@ -532,6 +533,15 @@ def read_uptime() -> float:
     return float(_read("/proc/uptime").split()[0])
 
 
+def _exe_of(pid: int) -> str:
+    """The executable of a process, "" when it cannot be read (a zombie leader, another user's process): the scan and the
+    check before a signal read it the same way."""
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return ""
+
+
 def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool = False) -> list:
     """User processes (no kernel threads). One stat read per process; adj, cgroup and exe from the cache (TTL cache_ttl_s);
     the status body (RssAnon + VmSwap) only for processes of min_status_read_kib or a large virtual size (memory in swap).
@@ -554,18 +564,17 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
             seen.add(key)
             w = cache.get(key)
             if fresh or w is None or w[0] < now_s:
-                try:
-                    exe = os.readlink(f"/proc/{pid}/exe")
-                except OSError:
-                    exe = ""
+                exe = _exe_of(pid)
                 try:
                     cwd = os.readlink(f"/proc/{pid}/cwd")
                 except OSError:
                     cwd = ""
                 adj = int(_read(f"/proc/{pid}/oom_score_adj"))
                 cgroup = cgroup_path(_read(f"/proc/{pid}/cgroup"))
-                argv = _read(f"/proc/{pid}/cmdline").split("\0")
-                w = (now_s + cfg.cache_ttl_s, adj, cgroup, exe, script_arg(argv, cwd, exe, name), file_args(argv, cwd, tuple(cfg.protected_exe_markers)))
+                cmdline = _read(f"/proc/{pid}/cmdline")
+                argv = cmdline.split("\0")
+                w = (now_s + cfg.cache_ttl_s, adj, cgroup, exe, script_arg(argv, cwd, exe, name), file_args(argv, cwd, tuple(cfg.protected_exe_markers)),
+                     hash(cmdline))
                 cache[key] = w
             rss_kib = rss_pages * page_kib
             if state == "Z":
@@ -579,7 +588,7 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
                 # resident pages less the shared (file-backed and shmem) ones: the anonymous part, without the status body
                 fields = _read(f"/proc/{pid}/statm").split()
                 mem = max(0, int(fields[1]) - int(fields[2])) * page_kib
-            out.append(Proc(pid, ppid, name, w[3], w[1], mem, w[2], start, w[4], w[5]))
+            out.append(Proc(pid, ppid, name, w[3], w[1], mem, w[2], start, w[4], w[5], w[6]))
         except (OSError, ValueError, IndexError):
             continue  # the process went away mid-read
     for key in [k for k in cache if k not in seen]:
@@ -675,17 +684,22 @@ def file_args(argv: list, cwd: str, markers: tuple = ()) -> tuple:
 # Bun's -c is its configuration file, so Bun has its own set.
 EVAL_OPTS = ("-e", "--eval", "-p", "--print", "-c", "--check", "--run")
 BUN_EVAL_OPTS = ("-e", "--eval", "-p", "--print")
+# Node's short eval forms (`node --help` of v24; `-pe` is its one accepted cluster)
+NODE_EVAL_SHORT = ("-e", "-p", "-c", "-pe")
 # a Bun word that runs the file after it
 BUN_SUBCOMMANDS = ("run",)
 
 
-def _eval_opt(a: str, bun: bool) -> bool:
+def _eval_opt(a: str, bun: bool, node: bool = False) -> bool:
     """A long eval option (with or without =), or a short cluster holding an eval letter before any letter that takes a
     value: `-pe`, `-e=CODE` and the attached `-eCODE` (Bun and Python run it, `bun -econsole.log(1) DATA`)."""
     if a.startswith("--"):
         return a.split("=", 1)[0] in (BUN_EVAL_OPTS if bun else EVAL_OPTS)
     if not a.startswith("-"):
         return False
+    if node:
+        # Node takes no attached code and no clusters but -pe: any other single-dash word is a V8 flag (-prof, -expose-gc)
+        return a.split("=", 1)[0] in NODE_EVAL_SHORT
     evals = "ep" if bun else "epc"
     values = BUN_VALUE_OPTS if bun else INTERPRETER_FILE_OPTS
     for ch in a[1:]:
@@ -715,6 +729,11 @@ def _is_bun(argv: list, exe: str, name: str) -> bool:
     return "bun" in (os.path.basename(exe.replace(" (deleted)", "")), name, os.path.basename(argv[0]) if argv else "")
 
 
+def _is_node(argv: list, exe: str, name: str) -> bool:
+    """Node by its executable, comm or argv[0] (nodejs too)."""
+    return any(n in ("node", "nodejs") for n in (os.path.basename(exe.replace(" (deleted)", "")), name, os.path.basename(argv[0]) if argv else ""))
+
+
 def script_arg(argv: list, cwd: str, exe: str = "", name: str = "") -> str:
     """The first positional argument, as a path whether its file exists or not (a launcher an upgrade unlinked is still the
     entry of the running main); a path with = in a directory name counts, a file: URL as its path. It is the launcher
@@ -724,6 +743,7 @@ def script_arg(argv: list, cwd: str, exe: str = "", name: str = "") -> str:
     when the working directory cannot be read, relative arguments are skipped (a relative argument is never resolved
     against the working directory of the guard itself). No command line is logged, it can hold secrets."""
     bun = _is_bun(argv, exe, name)
+    node = not bun and _is_node(argv, exe, name)
     value_opts = BUN_VALUE_OPTS if bun else INTERPRETER_FILE_OPTS
     skip_value = False
     for i, a in enumerate(argv[1:], 1):
@@ -736,7 +756,7 @@ def script_arg(argv: list, cwd: str, exe: str = "", name: str = "") -> str:
             # the end of the options: the next argument is the entry (existing or unlinked), or stdin
             nxt = argv[i + 1] if i + 1 < len(argv) else ""
             return _path_arg(nxt, cwd, equals=True)  # "-" (stdin) is no path
-        if _eval_opt(a, bun):
+        if _eval_opt(a, bun, node):
             return ""  # eval mode: the code comes from the command line, a later path is data
         if a in value_opts:
             skip_value = True
@@ -773,7 +793,8 @@ def describe_proc(pid: int) -> tuple:
 
 def send_kill(p: Proc) -> Optional[int]:
     """SIGKILL through pidfd after a start-time identity check; returns the pidfd (for the wait), or None when the
-    process is gone or the PID belongs to another process now. Any other failure to open the pidfd or to read the identity
+    process is gone, the PID belongs to another process now, or the process changed its role since the scan (its name,
+    executable, oom_score_adj, cgroup or command line: an exec or a move). Any other failure to open the pidfd or to read the identity
     (EMFILE, ENFILE) raises, so the caller does not take it for an end of the process."""
     try:
         fd = os.pidfd_open(p.pid)
@@ -781,10 +802,14 @@ def send_kill(p: Proc) -> Optional[int]:
         return None
     try:
         try:
-            start = _stat_fields(p.pid)[3]
+            # the role too, read after the pidfd pins the process: an exec (into a session main, say) or a move to another
+            # cgroup between the scan and here keeps the start time, and the process it made is not the one chosen
+            name, _state, _ppid, start, _vsize, _rss = _stat_fields(p.pid)
+            now = (name, _exe_of(p.pid), int(_read(f"/proc/{p.pid}/oom_score_adj")),
+                   cgroup_path(_read(f"/proc/{p.pid}/cgroup")), hash(_read(f"/proc/{p.pid}/cmdline")))
         except (FileNotFoundError, ProcessLookupError, ValueError, IndexError):
             start = None  # the process is gone (or its stat is a zombie's leftover)
-        if start != p.start:
+        if start != p.start or now != (p.name, p.exe, p.adj, p.cgroup, p.argv_hash):
             os.close(fd)
             return None
         signal.pidfd_send_signal(fd, signal.SIGKILL)
@@ -804,7 +829,12 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None) -> K
     t0 = time.monotonic()
     fds, hit = [], []
     errors = 0
+    stop = select.poll()
+    if wake_fd is not None:
+        stop.register(wake_fd, select.POLLIN)
     for p in victims:
+        if wake_fd is not None and stop.poll(0):
+            break  # a stop request: no further victim gets the signal
         try:
             fd = send_kill(p)
         except OSError:

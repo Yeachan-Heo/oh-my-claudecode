@@ -134,7 +134,9 @@ on the same memory picture of the host.
   signaled. A marker in any other file argument shields the process itself, but only the entry script makes an interpreter the
   session-main ancestor of its children.
 - No signal without the identity check: every kill re-reads the start time of the process from `/proc/PID/stat` and
-  signals through pidfd, so a reused PID cannot receive the signal meant for its predecessor.
+  signals through pidfd, so a reused PID cannot receive the signal meant for its predecessor; with the pidfd open it
+  also re-reads the role (name, executable, `oom_score_adj`, cgroup, command line), so a process that exec'd or moved
+  since the scan gets no signal. A stop request ends the signalling of a victim list where it stands.
 - A session below the minimum candidate size is invisible to the guard (many average jobs at once), as is growth outside
   processes (page cache, tmpfs) and an allocator faster than the headroom to the growth threshold reaches the kernel's
   limits first.
