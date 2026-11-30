@@ -8,9 +8,10 @@
  * - scripts/keyword-detector.mjs
  */
 
-import { existsSync, writeFileSync, mkdirSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
 import { basename, join, dirname } from 'path';
 import { execFileSync } from 'child_process';
+import { resolveSessionStatePathsForHook } from './state-root.mjs';
 
 const SESSION_ID_ALLOWLIST = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 
@@ -115,7 +116,7 @@ export function createPrdScaffold(directory, sessionId) {
  * 
  * Note: Does not overwrite existing ralph state if it's already active from keyword detection.
  */
-export function initializeRalphStateForSkill(
+export async function initializeRalphStateForSkill(
   directory,
   omcRoot,
   sessionId,
@@ -155,15 +156,6 @@ export function initializeRalphStateForSkill(
       return false;
     }
 
-    // Get session state directory
-    const sessionStateDir = getSessionStateDir(omcRoot, sessionId);
-    if (!sessionStateDir) {
-      return false;
-    }
-
-    // Create parent directories
-    mkdirSync(sessionStateDir, { recursive: true });
-
     // Create ralph state with prd_mode: true
     const now = new Date().toISOString();
     const state = {
@@ -178,9 +170,18 @@ export function initializeRalphStateForSkill(
       prd_mode: true, // CRITICAL: This flag enables PRD mode
     };
 
-    // Write ralph state
-    const ralphStatePath = join(sessionStateDir, 'ralph.json');
-    writeFileSync(ralphStatePath, JSON.stringify(state, null, 2), { mode: 0o600 });
+    const { writePath } = await resolveSessionStatePathsForHook(directory, 'ralph', sessionId);
+    // A loop already running in this session (keyword detection, an earlier Skill call) keeps its
+    // iteration, workflow markers and links; Skill(ralph) only starts a loop that does not exist.
+    if (existsSync(writePath)) {
+      try {
+        if (JSON.parse(readFileSync(writePath, 'utf-8'))?.active === true) return true;
+      } catch {
+        // unreadable state: replaced below
+      }
+    }
+    mkdirSync(dirname(writePath), { recursive: true });
+    writeFileSync(writePath, JSON.stringify(state, null, 2), { mode: 0o600 });
 
     return true;
   } catch (e) {
