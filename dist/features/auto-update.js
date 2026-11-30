@@ -25,13 +25,15 @@ export const GITHUB_API_URL = `https://api.github.com/repos/${REPO_OWNER}/${REPO
 export const GITHUB_RAW_URL = `https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}`;
 const CLAUDE_CODE_NPM_PACKAGE = '@anthropic-ai/claude-code';
 const UPDATE_RECONCILE_TIMEOUT_MS = 600000;
+const NPM_INSTALL_TIMEOUT_MS = 600000;
 // The unattended path runs inside the SessionStart hook process, which stays alive until the synchronous child exits.
 const UNATTENDED_UPDATE_RECONCILE_TIMEOUT_MS = 60000;
-function npmExecOptions(verbose = false) {
+const UNATTENDED_NPM_INSTALL_TIMEOUT_MS = 120000;
+function npmExecOptions(verbose, timeoutMs) {
     return {
         encoding: 'utf-8',
         stdio: verbose ? 'inherit' : 'pipe',
-        timeout: 120000,
+        timeout: timeoutMs,
         ...(process.platform === 'win32' ? { windowsHide: true } : {}),
     };
 }
@@ -40,13 +42,13 @@ function assertSafeNpmPackageSpec(packageSpec) {
         throw new Error(`Unsafe npm package spec: ${packageSpec}`);
     }
 }
-function npmInstallGlobalPackage(packageSpec, verbose = false) {
+function npmInstallGlobalPackage(packageSpec, verbose, timeoutMs) {
     assertSafeNpmPackageSpec(packageSpec);
     if (process.platform === 'win32') {
-        execSync(`npm install -g ${packageSpec}`, npmExecOptions(verbose));
+        execSync(`npm install -g ${packageSpec}`, npmExecOptions(verbose, timeoutMs));
         return;
     }
-    execFileSync('npm', ['install', '-g', packageSpec], npmExecOptions(verbose));
+    execFileSync('npm', ['install', '-g', packageSpec], npmExecOptions(verbose, timeoutMs));
 }
 function parseClaudeCodeVersion(output) {
     const trimmed = output.trim();
@@ -157,7 +159,7 @@ function detectGlobalClaudeCodeInstall() {
         };
     }
 }
-function restoreGlobalClaudeCodeIfNeeded(beforeUpdate, verbose = false) {
+function restoreGlobalClaudeCodeIfNeeded(beforeUpdate, verbose, npmTimeoutMs) {
     if (beforeUpdate.status !== 'present' || beforeUpdate.installMethod !== 'npm') {
         return { restored: false };
     }
@@ -169,7 +171,7 @@ function restoreGlobalClaudeCodeIfNeeded(beforeUpdate, verbose = false) {
     if (verbose) {
         console.log(`[omc update] Restoring global ${packageSpec} after npm update...`);
     }
-    npmInstallGlobalPackage(packageSpec, verbose);
+    npmInstallGlobalPackage(packageSpec, verbose, npmTimeoutMs);
     const afterRestore = detectGlobalClaudeCodeInstall();
     if (afterRestore.status !== 'present') {
         throw new Error(`Global ${CLAUDE_CODE_NPM_PACKAGE} was present before update but is still missing after restore`);
@@ -811,11 +813,14 @@ export async function performUpdate(options) {
         const release = await fetchLatestRelease();
         const newVersion = release.tag_name.replace(/^v/, '');
         const claudeCodeBeforeUpdate = detectGlobalClaudeCodeInstall();
+        const npmTimeoutMs = options?.unattended ? UNATTENDED_NPM_INSTALL_TIMEOUT_MS : NPM_INSTALL_TIMEOUT_MS;
+        let npmInstallFinished = false;
         // Use npm for updates on all platforms (install.sh was removed)
         try {
-            execSync('npm install -g oh-my-claude-sisyphus@latest', npmExecOptions(options?.verbose ?? false));
+            execSync('npm install -g oh-my-claude-sisyphus@latest', npmExecOptions(options?.verbose ?? false, npmTimeoutMs));
+            npmInstallFinished = true;
             try {
-                restoreGlobalClaudeCodeIfNeeded(claudeCodeBeforeUpdate, options?.verbose ?? false);
+                restoreGlobalClaudeCodeIfNeeded(claudeCodeBeforeUpdate, options?.verbose ?? false, npmTimeoutMs);
             }
             catch (restoreError) {
                 return {
@@ -915,7 +920,10 @@ export async function performUpdate(options) {
             }
         }
         catch (npmError) {
-            throw new Error('Auto-update via npm failed. Please run manually:\n' +
+            const headline = !npmInstallFinished && npmError?.code === 'ETIMEDOUT'
+                ? `Auto-update via npm timed out after ${npmTimeoutMs / 1000} seconds.`
+                : 'Auto-update via npm failed.';
+            throw new Error(`${headline} Please run manually:\n` +
                 '  npm install -g oh-my-claude-sisyphus@latest\n' +
                 'Or use: /plugin install oh-my-claudecode\n' +
                 `Error: ${npmError instanceof Error ? npmError.message : npmError}`);

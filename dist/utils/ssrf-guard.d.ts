@@ -18,9 +18,19 @@ export interface SSRFValidationResult {
  * @returns SSRFValidationResult indicating if URL is safe
  */
 export declare function validateUrlForSSRF(urlString: string): SSRFValidationResult;
+export interface AnthropicBaseUrlOptions {
+    /**
+     * A single loopback port that may be used as ANTHROPIC_BASE_URL (for example a
+     * local forwarding proxy started by the user). Integer 1-65535.
+     */
+    allowLoopbackPort?: number;
+}
 /**
  * Validate ANTHROPIC_BASE_URL for safe usage
- * This is a convenience function that also enforces HTTPS preference
+ * This is a convenience function that also enforces HTTPS preference.
+ *
+ * With `options.allowLoopbackPort` a plain-HTTP loopback address on exactly that port is
+ * accepted (and not warned about); every other input is validated as without the option.
  */
-export declare function validateAnthropicBaseUrl(urlString: string): SSRFValidationResult;
+export declare function validateAnthropicBaseUrl(urlString: string, options?: AnthropicBaseUrlOptions): SSRFValidationResult;
 //# sourceMappingURL=ssrf-guard.d.ts.map
