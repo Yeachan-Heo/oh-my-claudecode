@@ -263,6 +263,13 @@ function opensScalar(before: string): boolean {
   return false;
 }
 
+/** Whether `text[colon]` is the `:` right after a flow collection key, as in `[k]:` or `{a: 1}:`. */
+function isColonAfterCollectionKey(text: string, colon: number): boolean {
+  if (text[colon] !== ":") return false;
+  const keyEnd = trimEndIndex(text, colon);
+  return keyEnd > 0 && "]}".includes(text[keyEnd - 1]);
+}
+
 /**
  * Drop a trailing YAML comment from a one-line value. A `#` starts a comment only
  * at the start of the value or after whitespace, and never inside a quoted scalar,
@@ -292,11 +299,15 @@ function stripTrailingComment(value: string): string {
       continue;
     }
     // A verbatim tag (`!<tag:example.com,2026:a'b> `) may hold quotes, so skip it whole.
-    // It may also sit right after the `:` of a quoted key, as in `{"k":!<tag> 'v'}`.
+    // It may also sit right after the `:` of a quoted or collection key, as in
+    // `{"k":!<tag> 'v'}` or `{[k]:!<tag> 'v'}`.
     if (
       char === "!" &&
       value[i + 1] === "<" &&
-      (i === 0 || /[\s[{,]/.test(value[i - 1]) || keyColon === i - 1)
+      (i === 0 ||
+        /[\s[{,]/.test(value[i - 1]) ||
+        keyColon === i - 1 ||
+        isColonAfterCollectionKey(value, i - 1))
     ) {
       if (tagScan < i + 2) {
         tagScan = i + 2;

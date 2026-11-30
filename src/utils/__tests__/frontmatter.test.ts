@@ -678,6 +678,16 @@ describe("parseFrontmatter trailing comments", () => {
     ).toBe(`{"k":!<tag:example.com,2026:foo,'bar> 'v # z'}`);
   });
 
+  it("skips a verbatim tag right after the colon of a collection key", () => {
+    for (const value of [
+      `{[label]:!<tag:example.com,2026:foo,'bar> 'v # z'}`,
+      `{{a: 1}:!<tag:x,'y> 'v # z'}`,
+      `{[label] :!<tag:x,'y> 'v # z'}`,
+    ]) {
+      expect(parse(`metadata: ${value} # c`).metadata).toBe(value);
+    }
+  });
+
   it("reads a long value with many quotes and a run of `!` in linear time", () => {
     const value = `prose ${"!".repeat(20000)} x ${Array(5000).fill('"word"').join(" ")}`;
     const started = performance.now();
