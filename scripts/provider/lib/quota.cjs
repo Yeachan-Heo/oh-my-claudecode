@@ -97,7 +97,9 @@ async function readQuota(profile, env = process.env, key, { fresh = false } = {}
   try { data = await response.json(); } catch {
     return { error: `quota endpoint answer (HTTP ${response.status}) is not JSON`, status: response.status };
   }
-  if (data === null || typeof data !== 'object') {
+  // A refusal is told by the status first, whatever the shape of the body (a 401 with a JSON string is still a refused key).
+  const isObject = data !== null && typeof data === 'object';
+  if (response.ok && !isObject) {
     return { error: `quota endpoint answer (HTTP ${response.status}) is not a valid object`, status: response.status };
   }
   if (!response.ok || data.success === false) {

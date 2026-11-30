@@ -170,6 +170,23 @@ describe.skipIf(process.platform === 'win32')('provider quota reads', () => {
     }
   }, 60_000);
 
+  it('(16f) HTTP 401 or 403 with a JSON body that is not an object (a string, a number, null) is still an authentication refusal: the gate refuses the start', async () => {
+    for (const [status, body] of [[401, 'unauthorized'], [403, 42], [401, null]]) {
+      const srv = await serve((req, res) => answer(res, status, body));
+      try {
+        const p = profileIn(`q16f-${status}-${String(body)}`);
+        const env = { ...p.env, OMC_PROVIDER_QUOTA_URL: srv.origin };
+        const profile = loadProfile(env).profile;
+        const read = await readQuota(profile, env, PLACEHOLDER_KEY, { fresh: true });
+        expect(read.error, `${status} ${String(body)}`).toMatch(/quota endpoint refused/);
+        expect(read.auth, `${status} ${String(body)}`).toBe(true);
+        expect((await gate(profile, env, PLACEHOLDER_KEY)).refuse, `${status} ${String(body)}`).toBe(true);
+      } finally {
+        await srv.close();
+      }
+    }
+  }, 60_000);
+
   it('(opt-in) profile without a quota adapter (the default): the gate refuses nothing, reads nothing and writes no breaker or cache file', async () => {
     const srv = await serve((req, res) => answer(res, 200, { success: true, data: { level: 'lite', limits: [limit5h(100), limitWeek(100)] } }));
     try {
