@@ -87,9 +87,11 @@ const PRELUDE = [
   '    def read_memory(self): return self.mem',
   '    def uptime(self): return self.up + (self.t - 100.0)',
   '    def collect(self, cfg, fresh=False): self.collect_calls += 1; return list(self.procs)',
-  '    def kill(self, victims, wait_s, guards=()):',
+  '    def kill(self, victims, wait_s, guards=(), ready=None):',
   '        self.killed.append([p.pid for p in victims])',
   '        self.guards = [p.pid for p in guards]',
+  '        if ready is not None and not ready():',
+  '            return mg.KillResult(0, False, 0.0, (), 0, False, 0.0, True)',
   '        return self.result or mg.KillResult(len(victims), True, 12.0, tuple(victims))',
   '    def describe(self, pid): return self.described.get(pid, ("/home/ops/project-alpha", "test_x.py"))',
   '    def write(self, text): self.lines.append(text)',
@@ -550,7 +552,8 @@ class O(Fake):
     def read_memory(self): self.order.append("memory"); return self.mem
 env = O([proc("python", 17.0, start=YOUNG, pid=75, ppid=1)], meminfo(10.0))
 r = mg.step(cli(), env, mg.State(), 999999)
-print(json.dumps([r, env.order[-2:]]))`)).toEqual(['killed', ['collect', 'memory']]);
+# the last read is the one after the victims were pinned
+print(json.dumps([r, env.order[-3:]]))`)).toEqual(['killed', ['collect', 'memory', 'memory']]);
   });
 
   it('an expired backoff of an unconfirmed victim is dropped from the table', () => {
@@ -578,7 +581,7 @@ print(json.dumps([r, env.killed, any(l.startswith("STOP-NO-KILL") for l in env.l
   it('the throttles count from the signal, not from the end of the wait for its confirmation', () => {
     expect(runJson<unknown>(`
 class W(Fake):
-    def kill(self, victims, wait_s, guards=()):
+    def kill(self, victims, wait_s, guards=(), ready=None):
         self.t += wait_s
         return mg.KillResult(len(victims), False, wait_s * 1000, tuple(victims))
 env = W([proc("python", 17.0, start=YOUNG, pid=79, ppid=1)], meminfo(10.0))
@@ -890,7 +893,7 @@ print(json.dumps([out, after_loop, n, r, len(env.killed)]))`)).toEqual([['killed
     expect(runJson<string>(`
 class G(Fake):
     def collect(self, cfg, fresh=False): return [proc("python", 3.0, start=YOUNG, pid=111, ppid=1), proc("python", 2.5, start=YOUNG, pid=112, ppid=1)]
-    def kill(self, victims, wait_s, guards=()):
+    def kill(self, victims, wait_s, guards=(), ready=None):
         self.killed.append([p.pid for p in victims])
         return mg.KillResult(len(victims), False, 5000.0, tuple(victims))
 env = Fake([], meminfo(10.0))
@@ -1443,6 +1446,91 @@ finally:
             x.kill()
         x.wait()
 print(json.dumps(out))`)).toEqual([2, true, true]);
+  });
+
+  it('a pressure that recovered while the victims were pinned sends no signal', () => {
+    expect(runJson<unknown>(`
+class Slow(Fake):
+    def kill(self, victims, wait_s, guards=(), ready=None):
+        self.mem = meminfo(80.0)  # another workload ended during the pinning
+        return Fake.kill(self, victims, wait_s, guards, ready)
+env = Slow([proc("python", 17.0, start=YOUNG, pid=90, ppid=1)], meminfo(10.0))
+st = mg.State()
+r = mg.step(cli(), env, st, 999999)
+import subprocess
+k = subprocess.Popen(["sleep", "60"])
+try:
+    w = mg.kill_procs([live(k.pid)], 1.0, ready=lambda: False)
+    alive = k.poll() is None
+finally:
+    k.kill(); k.wait()
+# out of the zone the growth history goes, as at the second look
+print(json.dumps([r, [l.split()[0] for l in env.lines], st.history.data, w.sent, w.withdrawn, alive]))`)).toEqual(['recovered', ['RECHECK-NO-KILL'], {}, 0, true, true]);
+  });
+
+  it('a pressure still high after the pinning lets the kill go on', () => {
+    expect(runJson<unknown>(`
+env = Fake([proc("python", 17.0, start=YOUNG, pid=90, ppid=1)], meminfo(10.0))
+r = mg.step(cli(), env, mg.State(), 999999)
+print(json.dumps([r, env.lines[-1].split()[0]]))`)).toEqual(['killed', 'KILLED-CONFIRMED']);
+  });
+
+  it('a victim whose parent exited by itself after the pinning gets no signal, one whose parent the batch signalled does', () => {
+    expect(runJson<unknown>(`
+import subprocess, time
+from unittest import mock
+code = "import subprocess, sys, time; c = subprocess.Popen(['sleep', '60']); print(c.pid, flush=True); sys.stdin.readline()"
+d = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+child = int(d.stdout.readline())
+try:
+    victims = [live(child)]
+    real = mg.pin_victim
+    def then_exit(p):
+        fd = real(p)
+        d.stdin.write("x\\n"); d.stdin.flush(); d.wait()  # the parent ends by itself, its child goes to pid 1
+        deadline = time.monotonic() + 10
+        while mg._stat_fields(child)[2] == d.pid and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return fd
+    with mock.patch.object(mg, "pin_victim", side_effect=then_exit):
+        w = mg.kill_procs(victims, 1.0)
+    alive = mg._stat_fields(child)[1] != "Z"
+finally:
+    if d.poll() is None:
+        d.kill(); d.wait()
+    try:
+        os.kill(child, 9)
+    except ProcessLookupError:
+        pass
+print(json.dumps([w.sent, alive]))`)).toEqual([0, true]);
+  });
+
+  it('the confirmation wait starts after the last signal', () => {
+    expect(runJson<unknown>(`
+import subprocess, time
+from unittest import mock
+k = subprocess.Popen(["sleep", "60"])
+try:
+    real = mg.pin_victim
+    def slow(p):
+        fd = real(p)
+        time.sleep(0.6)  # the pinning takes longer than the whole wait
+        return fd
+    with mock.patch.object(mg, "pin_victim", side_effect=slow):
+        w = mg.kill_procs([live(k.pid)], 0.5)
+finally:
+    if k.poll() is None:
+        k.kill()
+    k.wait()
+print(json.dumps([w.sent, w.confirmed]))`)).toEqual([1, true]);
+  });
+
+  it('Bun takes the rest of a -c word as its configuration file, so eval letters in it are no eval', () => {
+    expect(runJson<unknown>(`
+out = [mg.script_arg(["bun", "-cep", "/opt/x/cli.js"], "/", "/usr/bin/bun", "bun"),
+       mg.script_arg(["bun", "-csettings", "/opt/x/cli.js"], "/", "/usr/bin/bun", "bun"),
+       mg.script_arg(["bun", "-e", "/opt/x/cli.js"], "/", "/usr/bin/bun", "bun")]
+print(json.dumps(out))`)).toEqual(['/opt/x/cli.js', '/opt/x/cli.js', '']);
   });
 
   it('a relative file: URL entry is resolved against the launch directory as well', () => {
@@ -2466,7 +2554,7 @@ class G(Fake):
         c = proc("python", 3.0, pid=701, ppid=1, adj=0, cgroup=SESSION)
         d = proc("python", 2.5, pid=702, ppid=1, adj=0, cgroup=SESSION)
         return [c, d]
-    def kill(self, victims, wait_s, guards=()):
+    def kill(self, victims, wait_s, guards=(), ready=None):
         self.killed.append([p.pid for p in victims])
         return mg.KillResult(len(victims), False, 5.0, tuple(victims))
     def describe(self, pid): return ("/home/ops/x", "")

@@ -140,11 +140,13 @@ on the same memory picture of the host.
   also re-reads the role (name, parent, executable, `oom_score_adj`, cgroup, command line), so a process that exec'd,
   moved or lost its parent since the scan gets no signal. Every victim of a tree is pinned and checked before the first
   signal (a parent's death cannot reparent a child out of its own check) and again right before its own signal (a victim
-  that exec'd meanwhile gets none). The ancestors the tree was chosen under, with their entry script, are read again
+  that exec'd meanwhile, or whose parent exited by itself rather than by a signal of the batch, gets none). The ancestors the tree was chosen under, with their entry script, are read again
   before every signal: a change in any of them (an exec of the session main, a chdir that moves its relative entry, an
   exit) ends the signalling there (`NO-KILL-ROLE-CHANGED` before the first signal, `role_changed=1` on an unconfirmed
-  kill after it). The kill throttles count from the first signal, not from the start of these checks. A stop request
-  ends the signalling of a victim list where it stands.
+  kill after it). Once the victims are pinned, the memory is read and the decision made once more, so a pressure that
+  recovered during a long pinning sends no signal (`RECHECK-NO-KILL`). The kill throttles count from the first signal,
+  and the confirmation wait starts after the last one, not from the start of these checks. A stop request ends the
+  signalling of a victim list where it stands.
 - A session below the minimum candidate size is invisible to the guard (many average jobs at once), as is growth outside
   processes (page cache, tmpfs) and an allocator faster than the headroom to the growth threshold reaches the kernel's
   limits first.

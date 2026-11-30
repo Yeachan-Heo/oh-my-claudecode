@@ -74,7 +74,7 @@ import time
 import unicodedata
 import urllib.parse
 from types import SimpleNamespace
-from typing import Any, NamedTuple, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 # ---------------------------------------------------------------- configuration
 
@@ -291,6 +291,7 @@ class KillResult(NamedTuple):
     errors: int = 0  # victims a signal could not be sent to for another reason than their end (EMFILE, EPERM)
     changed: bool = False  # an ancestor the tree was chosen under changed its role: the signalling stopped there
     lead_ms: float = 0.0  # from the call to the first signal (the pinning and checks before it)
+    withdrawn: bool = False  # the pressure read again after the pinning no longer called for this kill: none was sent
 
 
 def available_percent(avail_kib: int, anon_kib: int) -> float:
@@ -750,6 +751,8 @@ def _eval_opt(a: str, bun: bool, node: bool = False) -> bool:
     evals = "ep" if bun else "epc"
     values = BUN_VALUE_OPTS if bun else INTERPRETER_FILE_OPTS
     for ch in a[1:]:
+        if bun and ch == "c":
+            return False  # Bun's -c takes the rest of the word as its configuration file (`-csettings`, `-cep`)
         if ch in evals:
             return True
         if not ch.isalpha() or "-" + ch in values:
@@ -882,10 +885,13 @@ def _guards_hold(guards: tuple) -> bool:
     return True
 
 
-def _same_program(p: Proc, now: Optional[tuple]) -> bool:
-    """_same_role but for the parent: right before its signal a victim was already checked with its parent at pinning, and a
-    signal to that parent reparents it."""
-    return now is not None and now[0] == p.start and now[1][:1] + now[1][2:] == (p.name, p.exe, p.adj, p.cgroup, p.argv_hash)
+def _same_program(p: Proc, now: Optional[tuple], signalled: set) -> bool:
+    """_same_role right before the signal of a victim, except for a new parent when the old one is among the `signalled` (the
+    signal to it reparents the victim); a parent that exited by itself still makes the victim another one than chosen."""
+    if now is None or now[0] != p.start:
+        return False
+    name, ppid, exe, adj, cgroup, argv_hash = now[1]
+    return (name, exe, adj, cgroup, argv_hash) == (p.name, p.exe, p.adj, p.cgroup, p.argv_hash) and (ppid == p.ppid or p.ppid in signalled)
 
 
 def pin_victim(p: Proc) -> Optional[int]:
@@ -907,14 +913,17 @@ def pin_victim(p: Proc) -> Optional[int]:
     return fd
 
 
-def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guards: tuple = ()) -> KillResult:
+def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guards: tuple = (),
+               ready: Optional[Callable[[], bool]] = None) -> KillResult:
     """SIGKILL for the victims (largest first), then up to wait_s for all of them to disappear. Every victim is pinned and
     checked before the first signal, so a victim a signal to its parent reparents is still the one chosen, and checked again
     right before its own signal (a victim that exec'd while later ones were pinned gets none). The `guards` (the ancestors
     the tree was chosen under) are read again before every signal: a change in any of them (an exec of the session main, a
     chdir that moves its relative entry, an exit that reparents the tree) ends the signalling there (`changed`). A stop request (a byte on wake_fd)
-    ends the signalling where it stands and the wait at once. The result carries the victims the signal reached (a
-    per-victim unconfirmed backoff holds even when the root dies and a child survives re-parented to pid 1)."""
+    ends the signalling where it stands and the wait at once. `ready`, called once all victims are pinned, reads the pressure
+    again: False sends no signal (`withdrawn`), since the pinning may have taken long. The wait for the confirmation starts
+    after the last signal. The result carries the victims the signal reached (a per-victim unconfirmed backoff holds even
+    when the root dies and a child survives re-parented to pid 1)."""
     t0 = time.monotonic()
     pinned, fds, hit = [], [], []
     errors = 0
@@ -931,6 +940,8 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                 continue
             if fd is not None:
                 pinned.append((fd, p))
+        if pinned and ready is not None and not ready():
+            return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors, False, 0.0, True)
         changed = False
         lead_ms = 0.0
         for fd, p in pinned:
@@ -940,7 +951,7 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                 changed = True
                 break
             try:
-                if not _same_program(p, _role_now(p.pid)):
+                if not _same_program(p, _role_now(p.pid), {q.pid for q in hit}):
                     continue  # the pidfd follows the process across an exec: the program it runs now is not the one chosen
             except OSError:
                 errors += 1
@@ -963,7 +974,7 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                 poller.register(fd, select.POLLIN)
             if wake_fd is not None:
                 poller.register(wake_fd, select.POLLIN)  # a stop request ends the wait, the kill stays unconfirmed
-            deadline = t0 + wait_s
+            deadline = time.monotonic() + wait_s  # the full wait after the last signal, whatever the checks before it took
             woken = False
             while remaining and not woken and deadline - time.monotonic() > 0:
                 for fd, _ in poller.poll(max(1, int((deadline - time.monotonic()) * 1000))):
@@ -1014,8 +1025,8 @@ class System:
     def collect(self, cfg: SimpleNamespace, fresh: bool = False) -> list:
         return collect_procs(self.cache, self.now(), cfg, fresh)
 
-    def kill(self, victims: list, wait_s: float, guards: tuple = ()) -> KillResult:
-        return kill_procs(victims, wait_s, self.wake_r, guards)
+    def kill(self, victims: list, wait_s: float, guards: tuple = (), ready: Optional[Callable[[], bool]] = None) -> KillResult:
+        return kill_procs(victims, wait_s, self.wake_r, guards, ready)
 
     def describe(self, pid: int) -> tuple:
         return describe_proc(pid)
@@ -1195,7 +1206,21 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
         return "stopped"
     victims = kill_list(tree, cfg)
     signal_s = env.now()  # the throttles count from the signal, not from the end of the wait for its confirmation
-    w = env.kill(victims, cfg.kill_wait_s, ancestors(tree.root, {q.pid: q for q in procs2}))
+    def ready() -> bool:
+        # the pressure and the decision read again once the victims are pinned, which can take long on a large tree
+        a3, n3, st3, sf3 = env.read_memory()
+        pct3 = available_percent(a3, n3)
+        if pct3 >= cfg.zone_percent:
+            st.history.clear()
+        elif (third := pick_decision(fresh, pct3, swap_free_percent(st3, sf3), st.history, env.now(), env.uptime(), env.ticks, cfg)) is not None \
+                and third.tree.key == tree.key:
+            return True
+        env.write(f"RECHECK-NO-KILL memory read again after the victims were pinned: available {pct3:.1f} % (was {pct2:.1f} %); "
+                  "no signal sent")
+        return False
+    w = env.kill(victims, cfg.kill_wait_s, ancestors(tree.root, {q.pid: q for q in procs2}), ready)
+    if w.withdrawn:
+        return "recovered"
     line = lambda action, extra="": tree_line(action, tree, again.reason, again.growth_kib, avail_mib, pct2, desc, extra)
     if w.changed and w.sent == 0:
         env.write(line("NO-KILL-ROLE-CHANGED", "an ancestor of the tree changed before the signal"))
