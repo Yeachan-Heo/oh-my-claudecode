@@ -641,6 +641,14 @@ code = mg.loop(cfg, env, mg.State(), 999999)
 print(json.dumps([code, _time.monotonic() - t0 < 5]))`)).toEqual([0, true]);
   });
 
+  it('a tree of small shells only keeps its descendants as victims and spares the root', () => {
+    expect(runJson<unknown>(`
+root = proc("bash", 0.2, start=YOUNG, pid=90, ppid=1)
+kids = [proc("bash", 0.24, start=YOUNG, pid=91 + k, ppid=90) for k in range(9)]
+tree = mg.build_trees([root] + kids, cli(), 999999)[0]
+print(json.dumps(sorted(p.pid for p in mg.kill_list(tree, cli()))))`)).toEqual([91, 92, 93, 94, 95, 96, 97, 98, 99]);
+  });
+
   it('a growth across steps kills once it passes 2 GiB', () => {
     expect(runJson<string>(`
 state = {"m": 0.8}
@@ -1088,6 +1096,28 @@ argv = ["/usr/bin/node", gone]
 p = proc("node", 3.0, exe="/usr/bin/node", script=mg.script_arg(argv, d))._replace(files=mg.file_args(argv, d))
 word = proc("python", 3.0, script="")._replace(files=mg.file_args(["/usr/bin/python3", "claude"], d))
 print(json.dumps([os.path.exists(gone), mg.session_main_script(p, cli()), word.files]))`)).toEqual([false, true, []]);
+  });
+
+  it('a launcher under a directory with = in its name, and a bare relative launcher that was unlinked, still protect their main', () => {
+    expect(runJson<unknown>(`
+import tempfile
+d = tempfile.mkdtemp()
+eq = os.path.join(d, "a=b", "node_modules", "@anthropic-ai", "claude-code")
+os.makedirs(eq)
+launcher = os.path.join(eq, "cli.js")
+open(launcher, "w").close()
+cfg = cli()
+markers = tuple(cfg.protected_exe_markers)
+def main(argv, cwd):
+    return proc("node", 3.0, exe="/usr/bin/node", script=mg.script_arg(argv, cwd))._replace(files=mg.file_args(argv, cwd, markers))
+gone_dir = os.path.join(d, "x", "node_modules", "@anthropic-ai", "claude-code")
+plain = os.path.join(d, "work")
+os.makedirs(plain)
+print(json.dumps([
+    mg.session_main_script(main(["/usr/bin/node", launcher], d), cfg),
+    mg.session_main_script(main(["/usr/bin/node", "cli.js"], gone_dir), cfg),
+    mg.session_main_script(main(["/usr/bin/node", "cli.js"], plain), cfg),
+]))`)).toEqual([true, true, false]);
   });
 
   it('a launcher path longer than 255 characters is read, the limit is one of each component', () => {

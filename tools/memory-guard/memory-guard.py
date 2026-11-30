@@ -399,8 +399,11 @@ def build_trees(procs: list, cfg: SimpleNamespace, own_pid: Optional[int] = None
 
 
 def kill_list(tree: Tree, cfg: SimpleNamespace) -> list:
-    """Tree processes from the largest; small shells spared."""
+    """Tree processes from the largest; small shells spared. A tree of small shells only keeps its descendants as victims
+    (the root, the interactive one, is spared), so a candidate chosen for its sum is never one with nothing to signal."""
     kept = [p for p in tree.members if not (p.name in cfg.shells and p.mem_kib < cfg.min_shell_mib * 1024)]
+    if not kept:
+        kept = [p for p in tree.members if p is not tree.root]
     return sorted(kept, key=lambda p: (-p.mem_kib, p.pid))
 
 
@@ -552,7 +555,7 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
                 adj = int(_read(f"/proc/{pid}/oom_score_adj"))
                 cgroup = _read(f"/proc/{pid}/cgroup").strip().rsplit("::", 1)[-1]
                 argv = _read(f"/proc/{pid}/cmdline").split("\0")
-                w = (now_s + cfg.cache_ttl_s, adj, cgroup, exe, script_arg(argv, cwd), file_args(argv, cwd))
+                w = (now_s + cfg.cache_ttl_s, adj, cgroup, exe, script_arg(argv, cwd), file_args(argv, cwd, tuple(cfg.protected_exe_markers)))
                 cache[key] = w
             rss_kib = rss_pages * page_kib
             if state == "Z":
@@ -598,14 +601,15 @@ INTERPRETER_FILE_OPTS = (
 MAX_PATH_ARG = 4096
 
 
-def _path_arg(a: str, cwd: str) -> str:
+def _path_arg(a: str, cwd: str, equals: bool = False) -> str:
     """The argument as a path (an absolute path, one relative to cwd, or a file: URL in any spelling Node's --entry-url
     takes: file:/x, file:///x, FILE://localhost/x, percent-encoded), else "" (an option, a value with =, another URL, an
-    argument longer than PATH_MAX, a relative argument without a readable cwd). The file need not exist."""
+    argument longer than PATH_MAX, a relative argument without a readable cwd). The file need not exist. With `equals` an
+    argument with = is a path too (a directory name may hold one), not only an option value."""
     if a[:5].lower() == "file:":
         url = urllib.parse.urlsplit(a)
         a = urllib.parse.unquote(url.path) if url.netloc.lower() in ("", "localhost") else ""
-    if not a or len(a) > MAX_PATH_ARG or a.startswith("-") or "=" in a or "://" in a:
+    if not a or len(a) > MAX_PATH_ARG or a.startswith("-") or ("=" in a and not equals) or "://" in a:
         return ""
     if not os.path.isabs(a):
         if not cwd:
@@ -624,16 +628,18 @@ def _existing_file(a: str, cwd: str) -> str:
 MAX_FILE_ARGS = 64
 
 
-def file_args(argv: list, cwd: str) -> tuple:
+def file_args(argv: list, cwd: str, markers: tuple = ()) -> tuple:
     """Every argument that is an existing file or is written as a path (it holds a slash or is a file: URL), option
     values included (no option list can be complete across interpreter versions), whether the file still exists or not
     (an upgrade can unlink the launcher of a running main): a session main is recognized by a launcher marker or a
     session main name in any of them, which fails closed (a work process that names a launcher is protected too, and
-    earlyoom still covers it)."""
+    earlyoom still covers it). An argument with = counts as a path as well (a directory name may hold one), and a bare
+    relative name whose resolved path holds one of `markers` counts whether the file exists or not (`node cli.js` run
+    from the package directory, its file unlinked by an upgrade)."""
     out = []
     for a in argv[1:MAX_FILE_ARGS + 1]:
-        f = _path_arg(a, cwd)
-        if f and ("/" in a or a[:5].lower() == "file:" or os.path.isfile(f)):
+        f = _path_arg(a, cwd, equals=True)
+        if f and ("/" in a or a[:5].lower() == "file:" or os.path.isfile(f) or any(m in f for m in markers)):
             out.append(f)
     return tuple(out)
 
