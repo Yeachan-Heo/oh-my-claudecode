@@ -592,17 +592,53 @@ st.may_write(("tree", 999), 131.0, 30.0)
 print(json.dumps(sorted(k[1] for k in st.quiet)))`)).toEqual([999]);
   });
 
-  it('the log line of a kill describes the largest member of the tree the signal goes to, from the second scan', () => {
+  it('the description is taken before the second scan, and names no process when the largest member changed between the scans', () => {
     expect(runJson<unknown>(`
 class D(Fake):
     def collect(self, cfg, fresh=False):
         child = 83 if fresh else 82
         return [proc("python", 1.0, start=YOUNG, pid=81, ppid=1), proc("python", 16.0, start=YOUNG, pid=child, ppid=81)]
+    def describe(self, pid):
+        self.order.append("describe")
+        return Fake.describe(self, pid)
 env = D([], meminfo(10.0))
+env.order = []
+_collect = env.collect
+def collect(cfg, fresh=False):
+    env.order.append("collect")
+    return _collect(cfg, fresh)
+env.collect = collect
 env.described = {82: ("/home/ops/a", "gone_x82.py"), 83: ("/home/ops/a", "now_x83.py")}
 r = mg.step(cli(), env, mg.State(), 999999)
 line = [l for l in env.lines if l.startswith("KILLED")][0]
-print(json.dumps([r, "now_x83.py" in line, "gone_x82.py" in line]))`)).toEqual(['killed', true, false]);
+print(json.dumps([r, env.order, "now_x83.py" in line, "gone_x82.py" in line]))`)).toEqual(['killed', ['collect', 'describe', 'collect'], false, false]);
+  });
+
+  it('a small process is counted by its resident pages less the shared ones, without the status body', () => {
+    expect(runJson<unknown>(`
+from unittest import mock
+bodies = {"oom_score_adj": "100\\n", "cgroup": "0::/claude.slice/x.scope\\n", "cmdline": "", "statm": "5000 1000 900 0 0 0 0\\n"}
+with mock.patch.object(os, "listdir", return_value=["4242"]), \\
+     mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 100 << 20, 1000)), \\
+     mock.patch.object(mg, "_read", side_effect=lambda path: bodies[path.rsplit("/", 1)[1]]), \\
+     mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
+    (p,) = mg.collect_procs({}, 0.0, cli())
+print(json.dumps(p.mem_kib == 100 * (os.sysconf("SC_PAGE_SIZE") // 1024)))`)).toEqual(true);
+  });
+
+  it('a stop signal ends the pause of the loop at once', () => {
+    expect(runJson<unknown>(`
+import threading, time as _time, signal as _signal
+class Z(Fake):
+    sleep = mg.System.sleep
+    wake = mg.System.wake
+env = Z([], meminfo(50.0))
+threading.Timer(0.3, lambda: os.kill(os.getpid(), _signal.SIGTERM)).start()
+t0 = _time.monotonic()
+cfg = cli()
+cfg.interval_s = 30.0
+code = mg.loop(cfg, env, mg.State(), 999999)
+print(json.dumps([code, _time.monotonic() - t0 < 5]))`)).toEqual([0, true]);
   });
 
   it('a growth across steps kills once it passes 2 GiB', () => {
@@ -816,7 +852,7 @@ print(json.dumps([me.mem_kib >= 80 * KIB, me.mem_kib < 400 * KIB, me.ppid == os.
   it('a process swapped out with a small RSS is not filtered out of the scan', () => {
     expect(runJson<string>(`
 from unittest import mock
-bodies = {"oom_score_adj": "100\\n", "cgroup": "0::/claude.slice/x.scope\\n", "status": "RssAnon:\\t1000 kB\\nVmSwap:\\t3000000 kB\\n", "cmdline": ""}
+bodies = {"oom_score_adj": "100\\n", "cgroup": "0::/claude.slice/x.scope\\n", "status": "RssAnon:\\t1000 kB\\nVmSwap:\\t3000000 kB\\n", "cmdline": "", "statm": "0 100 0 0 0 0 0\\n"}
 def fake_read(path): return bodies[path.rsplit("/", 1)[1]]
 with mock.patch.object(os, "listdir", return_value=["4242"]), \\
      mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 3 << 30, 100)), \\
@@ -1036,11 +1072,22 @@ launcher = os.path.join(pkg, "cli.js")
 open(launcher, "w").close()
 cfg = cli()
 out = []
-for url in ("file://" + launcher, "file://" + urllib.parse.quote(launcher), "file://localhost" + launcher, "file://otherhost" + launcher):
+for url in ("file://" + launcher, "file://" + urllib.parse.quote(launcher), "file://localhost" + launcher, "file:" + launcher, "FILE://" + launcher, "File://LOCALHOST" + launcher, "file://otherhost" + launcher):
     argv = ["/usr/bin/node", "--entry-url", url]
     p = proc("node", 3.0, exe="/usr/bin/node", script=mg.script_arg(argv, d))._replace(files=mg.file_args(argv, d))
     out.append(mg.session_main_script(p, cfg))
-print(json.dumps(out))`)).toEqual([true, true, true, false]);
+print(json.dumps(out))`)).toEqual([true, true, true, true, true, true, false]);
+  });
+
+  it('a launcher that was unlinked while its main runs still protects it', () => {
+    expect(runJson<unknown>(`
+import tempfile
+d = tempfile.mkdtemp()
+gone = os.path.join(d, "node_modules", "@anthropic-ai", "claude-code", "cli.js")
+argv = ["/usr/bin/node", gone]
+p = proc("node", 3.0, exe="/usr/bin/node", script=mg.script_arg(argv, d))._replace(files=mg.file_args(argv, d))
+word = proc("python", 3.0, script="")._replace(files=mg.file_args(["/usr/bin/python3", "claude"], d))
+print(json.dumps([os.path.exists(gone), mg.session_main_script(p, cli()), word.files]))`)).toEqual([false, true, []]);
   });
 
   it('a launcher path longer than 255 characters is read, the limit is one of each component', () => {
@@ -1867,7 +1914,7 @@ from unittest import mock
 import tempfile
 import os as _os
 bodies = {"oom_score_adj": "100\\n", "cgroup": "0::/claude.slice/x.scope\\n",
-          "status": "RssAnon:\\t1000 kB\\nVmSwap:\\t3000000 kB\\n", "cmdline": ""}
+          "status": "RssAnon:\\t1000 kB\\nVmSwap:\\t3000000 kB\\n", "cmdline": "", "statm": "0 1792 0 0 0 0 0\\n"}
 def fake_read(path): return bodies[path.rsplit("/", 1)[1]]
 def snap(rss_pages):
     with mock.patch.object(os, "listdir", return_value=["4242"]), \\
@@ -1891,7 +1938,7 @@ print(json.dumps([cfg2.min_status_read_mib == 9, big.mem_kib == 3001000, small.m
     expect(runJson<string>(`
 from unittest import mock
 def scan(cache, name, exe, cmdline, t):
-    bodies = {"oom_score_adj": "100\\n", "cgroup": "0::/claude.slice/x.scope\\n", "status": "", "cmdline": cmdline}
+    bodies = {"oom_score_adj": "100\\n", "cgroup": "0::/claude.slice/x.scope\\n", "status": "", "cmdline": cmdline, "statm": "0 10 0 0 0 0 0\\n"}
     with mock.patch.object(os, "listdir", return_value=["4242"]), \\
          mock.patch.object(mg, "_stat_fields", return_value=(name, "S", 1, 5, 1 << 20, 10)), \\
          mock.patch.object(mg, "_read", side_effect=lambda path: bodies[path.rsplit("/", 1)[1]]), \\
@@ -1914,7 +1961,7 @@ print(json.dumps([before.exe, before.script, after.exe, after.script == script, 
     expect(runJson<unknown>(`
 from unittest import mock
 def scan(cache, exe, cmdline, cgroup, t, fresh):
-    bodies = {"oom_score_adj": "100\\n", "cgroup": cgroup, "status": "", "cmdline": cmdline}
+    bodies = {"oom_score_adj": "100\\n", "cgroup": cgroup, "status": "", "cmdline": cmdline, "statm": "0 10 0 0 0 0 0\\n"}
     with mock.patch.object(os, "listdir", return_value=["4242"]), \\
          mock.patch.object(mg, "_stat_fields", return_value=("MainThread", "S", 1, 5, 1 << 20, 10)), \\
          mock.patch.object(mg, "_read", side_effect=lambda path: bodies[path.rsplit("/", 1)[1]]), \\

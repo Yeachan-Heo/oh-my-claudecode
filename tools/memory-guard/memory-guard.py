@@ -69,6 +69,7 @@ import re
 import select
 import signal
 import sys
+import threading
 import time
 import urllib.parse
 from types import SimpleNamespace
@@ -560,7 +561,9 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
                 mem = memory_from_status(_read(f"/proc/{pid}/status"))
                 mem = rss_kib if mem is None else mem
             else:
-                mem = rss_kib
+                # resident pages less the shared (file-backed and shmem) ones: the anonymous part, without the status body
+                fields = _read(f"/proc/{pid}/statm").split()
+                mem = max(0, int(fields[1]) - int(fields[2])) * page_kib
             out.append(Proc(pid, ppid, name, w[3], w[1], mem, w[2], start, w[4], w[5]))
         except (OSError, ValueError, IndexError):
             continue  # the process went away mid-read
@@ -595,20 +598,26 @@ INTERPRETER_FILE_OPTS = (
 MAX_PATH_ARG = 4096
 
 
-def _existing_file(a: str, cwd: str) -> str:
-    """The argument as an existing file path (an absolute path, one relative to cwd, or a file: URL such as Node's
-    --entry-url takes), else "" (an option, a value with =, another URL, an argument longer than PATH_MAX, a relative
-    argument without a readable cwd, no such file)."""
-    if a.startswith("file://"):
+def _path_arg(a: str, cwd: str) -> str:
+    """The argument as a path (an absolute path, one relative to cwd, or a file: URL in any spelling Node's --entry-url
+    takes: file:/x, file:///x, FILE://localhost/x, percent-encoded), else "" (an option, a value with =, another URL, an
+    argument longer than PATH_MAX, a relative argument without a readable cwd). The file need not exist."""
+    if a[:5].lower() == "file:":
         url = urllib.parse.urlsplit(a)
-        a = urllib.parse.unquote(url.path) if url.netloc in ("", "localhost") else ""
+        a = urllib.parse.unquote(url.path) if url.netloc.lower() in ("", "localhost") else ""
     if not a or len(a) > MAX_PATH_ARG or a.startswith("-") or "=" in a or "://" in a:
         return ""
     if not os.path.isabs(a):
         if not cwd:
             return ""
         a = os.path.normpath(os.path.join(cwd, a))
-    return a if os.path.isfile(a) else ""
+    return a
+
+
+def _existing_file(a: str, cwd: str) -> str:
+    """The argument as the path of an existing file (_path_arg), else ""."""
+    a = _path_arg(a, cwd)
+    return a if a and os.path.isfile(a) else ""
 
 
 # arguments looked at for file_args: a command line longer than this is protected or not by its first ones only
@@ -616,10 +625,17 @@ MAX_FILE_ARGS = 64
 
 
 def file_args(argv: list, cwd: str) -> tuple:
-    """Every argument that is an existing file, option values included (no option list can be complete across
-    interpreter versions): a session main is recognized by a launcher marker in any of them, which fails closed (a work
-    process that names a launcher file is protected too, and earlyoom still covers it)."""
-    return tuple(f for f in (_existing_file(a, cwd) for a in argv[1:MAX_FILE_ARGS + 1]) if f)
+    """Every argument that is an existing file or is written as a path (it holds a slash or is a file: URL), option
+    values included (no option list can be complete across interpreter versions), whether the file still exists or not
+    (an upgrade can unlink the launcher of a running main): a session main is recognized by a launcher marker or a
+    session main name in any of them, which fails closed (a work process that names a launcher is protected too, and
+    earlyoom still covers it)."""
+    out = []
+    for a in argv[1:MAX_FILE_ARGS + 1]:
+        f = _path_arg(a, cwd)
+        if f and ("/" in a or a[:5].lower() == "file:" or os.path.isfile(f)):
+            out.append(f)
+    return tuple(out)
 
 
 def script_arg(argv: list, cwd: str) -> str:
@@ -714,12 +730,17 @@ class System:
     def __init__(self) -> None:
         self.cache: dict = {}
         self.ticks = os.sysconf("SC_CLK_TCK")
+        self.woken = threading.Event()
 
     def now(self) -> float:
         return time.monotonic()
 
     def sleep(self, s: float) -> None:
-        time.sleep(s)
+        # a wait that a stop signal ends (wake), so a long pause does not outlast the stop timeout of the service manager
+        self.woken.wait(s)
+
+    def wake(self) -> None:
+        self.woken.set()
 
     def read_memory(self) -> tuple:
         return read_memory()
@@ -843,13 +864,17 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     # again, the processes are collected again and the decision is made again on both; a host that recovered, or a decision that no
     # longer names this tree, sends no signal. The victims, the log line and the throttles come from that second look.
     # The processes first, the memory last: a scan that stalls cannot leave the reading the signal rests on old.
-    # The tree of the same key in that second scan is described before the memory is read, so the log line names the processes the
-    # signal goes to and the reading stays the last thing taken.
+    # The description (which can stall on a file probe) comes before the second scan, so no decision rests on sizes older than it. It
+    # names the largest member of the first scan; when the second scan has another largest member, the line names none, rather than a
+    # process that may no longer be in the tree.
+    desc = describe_tree(tree, env)
+    described = max(tree.members, key=lambda p: p.mem_kib).pid
     procs2 = env.collect(cfg, fresh=True)
     now2 = env.now()
     fresh = [t for t in build_trees(procs2, cfg, own_pid) if not any(st.skipped_until.get((p.pid, p.start), 0.0) > now2 for p in t.members)]
     same = next((t for t in fresh if t.key == tree.key), None)
-    desc = describe_tree(same, env) if same is not None else ("", "")
+    if same is None or max(same.members, key=lambda p: p.mem_kib).pid != described:
+        desc = ("", "")
     avail_kib, anon_kib, swap_total_kib, swap_free_kib = env.read_memory()
     pct2 = available_percent(avail_kib, anon_kib)
     again = pick_decision(fresh, pct2, swap_free_percent(swap_total_kib, swap_free_kib), st.history, now2, env.uptime(), env.ticks, cfg)
@@ -898,6 +923,7 @@ def loop(cfg: SimpleNamespace, env: System, st: State, own_pid: int, max_steps: 
     if max_steps is None:
         def on_stop(signum, frame):
             st.stopping = True
+            env.wake()
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous.append((sig, signal.signal(sig, on_stop)))
     try:
@@ -917,7 +943,8 @@ def loop(cfg: SimpleNamespace, env: System, st: State, own_pid: int, max_steps: 
                 if errors >= cfg.max_consecutive_errors:
                     env.write_error(f"{errors} errors in a row, giving up with exit code 3")
                     return 3
-            env.sleep(pause)
+            if not st.stopping:
+                env.sleep(pause)
     finally:
         for sig, handler in previous:
             signal.signal(sig, handler)
