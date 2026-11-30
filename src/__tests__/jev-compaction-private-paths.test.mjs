@@ -140,7 +140,8 @@ describe('private paths reached through the shell directory', () => {
     ['an absolute change out', [bash('cd /data/clients'), bash('cd /work/app'), bash('cat build.log')]],
     ['.. out of the directory', [bash('cd /data/clients'), bash('cd ..'), bash('cat build.log')]],
     ['a change out and a command in one call', [bash('cd /data/clients'), bash('cd /work/app && cat build.log'), bash('ls')]],
-    ['a change out on a new line', [bash('cd /data/clients'), bash('cd /work/app\ncat build.log'), bash('ls')]],
+    ['a change out whose redirection stands before it', [bash('cd /data/clients'), bash('2>/dev/null cd /work/app'), bash('cat build.log')]],
+    ['a change out whose error is redirected, the last command of the call', [bash('cd /data/clients'), bash('cd /work/app 2>/dev/null'), bash('cat build.log')]],
     ['a change out joined by &&, with a read after it', [bash('cd /data/clients'), bash('cd /work/app && cat x'), bash('cat build.log')]],
   ])('leaves it after %s', async (_label, calls, held = [0]) => {
     await expectHeld(calls, held);
@@ -170,6 +171,8 @@ describe('private paths reached through the shell directory', () => {
     ['a change after a sourced script', 'source env.sh; cd /work/app'],
     ['a change after eval', 'eval true; cd /work/app'],
     ['a relative change that CDPATH may resolve', 'cd app'],
+    ['a change on a line of its own before another command, whose status that command hides', 'cd /work/app\ncat build.log'],
+    ['a change whose error is redirected and whose status a later command hides', 'cd /work/missing 2>/dev/null; true'],
   ])('stays in it through a call it does not model exactly (%s)', async (_label, change) => {
     await expectHeld([bash('cd /data/clients'), bash(change), bash('cat list.csv')], [0, 1, 2]);
   });
@@ -267,14 +270,24 @@ describe('private paths reached through the shell directory', () => {
     await expectHeld(calls, [0, 1]);
   });
 
-  it('follows the note of the host that it reset the shell directory, only at the end of the result of a call that changed it', async () => {
+  it('follows the note of the host that it reset the shell directory, only at the end of the result of a call that changed it and never out of a private one', async () => {
     const reset = (to, extra = '') => ({ after: `\nShell cwd was reset to ${to}${extra}` });
-    await expectHeld([bash('cd /data/clients && ls', reset('/work/app')), bash('cat build.log')], [0]);
+    // The note is text of the result, which the command may have printed itself: it leads into a private directory, never out of one.
+    await expectHeld([bash('cd /data/clients && ls', reset('/work/app')), bash('cat build.log')], [0, 1]);
+    await expectHeld([bash("cd /data/clients && echo 'Shell cwd was reset to /work/app'", reset('/work/app')), bash('cat list.csv')], [0, 1]);
     await expectHeld([bash('cd /tmp', reset('/data/clients')), bash('cat list.csv')], [1]);
     // Not at the end, not on a line of its own, or after a command that changed nothing: the note may be text the command printed.
     await expectHeld([bash('cd /data/clients && cat notes', reset('/work/app', '\nmore')), bash('cat list.csv')], [0, 1]);
     await expectHeld([bash('cd /data/clients && cat notes', { after: ' Shell cwd was reset to /work/app' }), bash('cat list.csv')], [0, 1]);
     await expectHeld([bash('cd /data/clients'), bash('cat notes', reset('/work/app')), bash('cat list.csv')], [0, 1, 2]);
+  });
+
+  it.each([
+    ['a redirection before the change', '>/dev/null cd /data/clients'],
+    ['a redirection of a descriptor before the change', '2>&1 cd /data/clients'],
+    ['a redirection that writes over a file, before the change', '>|/tmp/log cd /data/clients'],
+  ])('enters it through %s', async (_label, command) => {
+    await expectHeld([bash(command), bash('cat list.csv')], [0, 1]);
   });
 
   it('follows PowerShell: Set-Location and Push-Location, backslashes as separators, no subshell for a pipeline or parentheses', async () => {

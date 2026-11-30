@@ -1885,18 +1885,28 @@ function privateListing(text, dirs, privatePaths) {
   }
   return undefined;
 }
-// A command as simple commands: the words of each (quotes removed, the lines of a here-document as words) and the operator before and after it. A
-// parenthesis or backtick is an operator of its own.
+// A command as simple commands: the words of each (quotes removed, the lines of a here-document as words), the operands of its redirections apart
+// (`redirects`: they may stand anywhere in a simple command, also before its verb) and the operator before and after it. A parenthesis or backtick is
+// an operator of its own.
 function shellCommands(command, powershell) {
   const out = [];
   const heredocs = [];
   const escape = powershell ? '`' : '\\';
   let words = [];
+  let redirects = [];
   let word;
   let before = '';
   let backquoted = false;
-  const endWord = () => { if (word !== undefined) words.push(word); word = undefined; };
-  const cut = (after) => { endWord(); out.push({ words, before, after }); words = []; before = after; };
+  let redirecting = false; // the next word is the operand of a redirection
+  const endWord = () => {
+    if (word !== undefined) {
+      if (redirecting) redirects.push(word);
+      else words.push(word);
+      redirecting = false;
+    }
+    word = undefined;
+  };
+  const cut = (after) => { endWord(); redirecting = false; out.push({ words, redirects, before, after }); words = []; redirects = []; before = after; };
   for (let i = 0; i < command.length; i++) {
     const c = command[i];
     const next = command[i + 1] ?? '';
@@ -1941,10 +1951,16 @@ function shellCommands(command, powershell) {
       i = at - 1;
     } else if (c === ';' || c === '(' || c === ')') cut(c);
     else if (c === '`' && !powershell) { cut(backquoted ? ')' : '('); backquoted = !backquoted; }
+    else if (c === '|' && command[i - 1] === '>' && !powershell) continue; // >| writes over a file
     else if (c === '|') { const twice = next === '|'; cut(twice ? '||' : '|'); if (twice || next === '&') i++; }
     else if (c === '&' && next === '&') { cut('&&'); i++; }
     else if (c === '&' && next !== '>' && command[i - 1] !== '>') cut('&');
-    else if (' \t\r<>&'.includes(c)) endWord();
+    else if (c === '<' || c === '>') {
+      // A file descriptor right before the operator (2>, {fd}>) is part of it.
+      if (word !== undefined && /^(?:\d+|\{\w+\})$/.test(word)) word = undefined;
+      endWord();
+      redirecting = true;
+    } else if (' \t\r&'.includes(c)) endWord();
     else word = (word ?? '') + c;
   }
   cut('');
@@ -2009,7 +2025,20 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   const opaque = commands.some(({ words, before, after }) => [before, after].some((op) => op === '(' || op === ')' || op === '&')
     || words.some((w) => /[{}]/.test(w))
     || (powershell ? OPAQUE_POWERSHELL_WORDS : OPAQUE_SHELL_WORDS).has(words.find((w) => !SHELL_PREFIXES.has(w) && !CONSTRUCT_OPEN.has(w) && !/^\w+=/.test(w))?.replace(/^\\/, '').toLowerCase()));
-  for (const { words, before, after } of commands) {
+  // Whether the status of the command `j` is the status of the call: it is the last one, or every command after it follows it by && (so a failure
+  // of it ends the call with its status, and the call is an error). A command whose status a later command hides (`cd /missing 2>/dev/null; true`) may
+  // have failed unseen.
+  const decides = new Array(commands.length);
+  // Read from the end: `chained` is whether every command after this one but the last follows by &&, `later` whether there is a command after it.
+  for (let j = commands.length - 1, chained = true, later = false; j >= 0; j--) {
+    const c = commands[j];
+    decides[j] = !later || (c.after === '&&' && chained);
+    if (c.words.length || c.redirects.length) {
+      chained = !later || (c.after === '&&' && chained);
+      later = true;
+    }
+  }
+  for (const [j, { words, redirects, before, after }] of commands.entries()) {
     const entering = now;
     if (listStarts) lists[subshells.length] = [now, previous, shell.stack.top];
     listStarts = SEPARATORS.has(after);
@@ -2038,6 +2067,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
         if (old?.held !== undefined && OLD_WORD.test(words[w])) hit ??= old.held;
       }
     }
+    for (const r of redirects) if (hit === undefined) hit = privateWord(r, now.dir, relativeTails(now.dir, privatePaths), privatePaths, home);
     if (changes && (powershell || (before !== '|' && after !== '|' && after !== '&'))) {
       // A target the parentheses or backquotes hold cannot be told, and is no `cd` without a target.
       const target = words.slice(k + 1).find((w) => w === '-' || !w.startsWith('-')) ?? (after === '(' ? '$' : undefined);
@@ -2079,9 +2109,10 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       previous = (branch || failed) && way?.held !== undefined && now.held === undefined ? way : now;
       moved = true;
       // Out of a private directory only a plain `cd` (in PowerShell also Set-Location, sl, chdir) to a literal path, absolute or starting with . or ..
-      // (no variable, glob, ~, - or CDPATH lookup), that is certain to run, at the top level of a call that did not fail and holds no opaque construct.
+      // (no variable, glob, ~, - or CDPATH lookup), that is certain to run and whose status is the status of the call (decides), at the top level of a
+      // call that did not fail and holds no opaque construct.
       // Anything else (pushd and popd included) keeps the private state: holding back a result too many costs some compaction, a leak discloses data.
-      const plain = !opaque && !branch && !failed && !subshells.length && (powershell ? POWERSHELL_PLAIN_CD : PLAIN_CD).has(verb)
+      const plain = !opaque && !branch && !failed && !subshells.length && decides[j] && (powershell ? POWERSHELL_PLAIN_CD : PLAIN_CD).has(verb)
         && (powershell ? LITERAL_POWERSHELL_TARGET : LITERAL_SHELL_TARGET).test(target ?? '');
       if (now.held === undefined || to.held !== undefined || (plain && to.dir !== undefined)) now = to;
     }
@@ -2100,7 +2131,9 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   const reset = note < 0 || (note > 0 && text[note - 1] !== '\n') ? '' : text.slice(note + RESET_NOTE.length).trimEnd();
   if (reset && !reset.includes('\n')) {
     const dir = resolvePath(undefined, reset, home);
-    now = { dir, held: dir === undefined ? privateName(shellPath(reset, home), privatePaths) : privateEntry(dir, privatePaths) };
+    const told = { dir, held: dir === undefined ? privateName(shellPath(reset, home), privatePaths) : privateEntry(dir, privatePaths) };
+    // The note is text in the result, which the command itself may have printed: it may lead into a private directory, never out of one.
+    if (now.held === undefined || told.held !== undefined) now = told;
   }
   return { at: now, oldpwd: previous ?? shell.oldpwd, hit, dirs, moved };
 }
