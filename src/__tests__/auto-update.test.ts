@@ -1931,7 +1931,7 @@ describe('auto-update reconciliation', () => {
       });
       const readFile = mockedReadFileSync.getMockImplementation()!;
       mockedReadFileSync.mockImplementation(((path: Parameters<typeof readFileSync>[0], options?: Parameters<typeof readFileSync>[1]) =>
-        String(path) === CLAUDE_CODE_PACKAGE_JSON
+        String(path).replace(/\\/g, '/') === CLAUDE_CODE_PACKAGE_JSON
           ? JSON.stringify({ version: '1.2.3' })
           : readFile(path, options)) as typeof readFileSync);
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
