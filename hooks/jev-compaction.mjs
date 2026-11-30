@@ -5802,6 +5802,48 @@ function withheldTexts(withList, bare) {
   return held.filter((c) => c.privateCause || !secret.has(c.id)).map((c) => c.res.text || '').filter(Boolean);
 }
 
+// The strings of an input as a copy is compared (quoteIndex): each one as it is (a copy keeps its line breaks, which JSON would escape), its path words left out (a directory with
+// a digit in its name, such as a temporary directory of the host, would match by itself).
+function inputStrings(input) {
+  const out = [];
+  JSON.stringify(input ?? {}, (_k, v) => { if (typeof v === 'string') out.push(withoutPathWords(v)); return v; });
+  return out;
+}
+
+// The results a private path withholds in the whole transcript, the tail too (a result the tail keeps is no candidate, yet a later message may quote it), with their copies: a call
+// whose input copies a withheld result word for word is held like a prose call that names a secret path, and its result joins the withheld texts, so a call that copies what a
+// copy derived is held as well. Results are not compared: unrelated output shares runs with a withheld result too often (repeated lines, dates), and a copy of private text starts
+// in the input that writes it. Every call of the transcript is compared, the tail too (a call the tail keeps now is a candidate later, when the result it copied may be gone).
+// Each pass indexes only the texts the pass before it added and compares only the calls not held yet, so a chain of copies costs time linear in its texts and calls times its
+// length, never a new index of everything. Beyond QUOTE_MAX_CHARS of withheld text inputs are not compared (the index would take every input for a copy, and no call could be
+// scored). Returns {texts, copyHeld} (the ids of the calls held), or undefined when `deadline` passed before the copies were all found.
+export function withheldWithCopies(messages, cfg, marks, deadline) {
+  const search = { blockTraces: cfg.blockTraces, tailFrom: messages.length };
+  const all = findCandidates(messages, cfg.privatePaths, cfg.notifications, { ...search, marks });
+  const texts = withheldTexts(all, () => findCandidates(messages, [], cfg.notifications, search));
+  const copyHeld = new Set();
+  let total = texts.reduce((n, x) => n + x.length, 0);
+  let fresh = texts;
+  let left = all.filter((c) => !c.note && !c.secret && !c.proseSecret && c.textOnly).map((c) => ({ c, strings: inputStrings(c.use.input) }));
+  while (fresh.length && left.length && total <= QUOTE_MAX_CHARS) {
+    const copies = quoteIndex(fresh);
+    if (!copies) break;
+    const added = [];
+    const rest = [];
+    for (const it of left) {
+      if (Date.now() >= deadline) return undefined;
+      (it.strings.some(copies) ? added : rest).push(it);
+    }
+    fresh = [];
+    for (const { c } of added) {
+      copyHeld.add(c.id);
+      if (c.res?.text) { fresh.push(c.res.text); texts.push(c.res.text); total += c.res.text.length; }
+    }
+    left = rest;
+  }
+  return { texts, copyHeld };
+}
+
 // The verdicts of the blocks of `plan` (blockRows): the ones the process or the files hold, and Jev's for the rest, within `ctx.deadline`. Sets plan.verdicts. A block is asked only when it
 // can be moved at all: not beyond the scan limits, with a trace shorter than its text in tokens, naming no secret path, unchanged by masking and quoting no result a private path
 // withholds (ctx.withheld: a function that gives their texts when a block is there to check; such a block loses a verdict made earlier, so no question and no file gets its words).
@@ -5970,8 +6012,10 @@ async function fillBlockVerdicts($, cfg, messages, ctx) {
     let withheldRead;
     const withheld = cfg.privatePaths.length
       ? () => (withheldRead ??= (async () => {
-        const search = { blockTraces: cfg.blockTraces, tailFrom: messages.length };
-        return withheldTexts(findCandidates(messages, cfg.privatePaths, cfg.notifications, { ...search, marks: (await directoryWalk($, { agentId: undefined }, cfg, messages, ctx.deadline)).walk }), () => findCandidates(messages, [], cfg.notifications, search));
+        // The copies too, as decide finds them: a message may quote what a copy derived. Without them in time nothing is asked (the error ends the pass).
+        const found = withheldWithCopies(messages, cfg, (await directoryWalk($, { agentId: undefined }, cfg, messages, ctx.deadline)).walk, ctx.deadline);
+        if (!found) throw new Error('copies_timed_out');
+        return found.texts;
       })())
       : undefined;
     const user = await userTaskWithoutWithheldQuotes(userTask(messages, undefined, queued, cfg.privatePaths, cfg.notUserPrefixes, ownerLimitsOf(cfg)), withheld);
@@ -7547,39 +7591,25 @@ async function decide($, e, cfg, record, started, pending) {
   // With the tail by the open loop every row is looked at; the filter below leaves the loop out.
   const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined, marks }).filter((c) => (c.note ? c.resIdx : c.useIdx) < keepFrom);
   record.candidates = candidates.length;
-  // The results the private paths withhold in this conversation (withheldTexts over the candidates of this compaction), read once: the task and the instructions of every outgoing request are held against them, the verdict pass compares its blocks with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
-  // They are searched in the whole transcript, the tail too: a result the tail keeps is not a candidate, yet a later message may quote it.
+  // The results the private paths withhold in this conversation and the copies of them (withheldWithCopies), read once: the task and the instructions of every outgoing request are held against them, the verdict pass compares its blocks with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
+  // A deadline that passes before the copies are traced hands the compaction to the summary.
   let withheldRead;
-  const withheld = cfg.privatePaths.length
-    ? () => (withheldRead ??= withheldTexts(findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: messages.length, marks }), () => findCandidates(messages, [], cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: messages.length })))
-    : undefined;
-  // A later call whose input copies a withheld result word for word (quoteIndex) is held like a prose call that names a secret path. Results are not compared:
-  // unrelated output shares runs with a withheld result too often (repeated lines, dates), and a copy of private text starts in the input that writes it.
-  // The path words of an input are left out (a directory with a digit in its name, such as a temporary directory of the host, would match by itself).
-  // Beyond QUOTE_MAX_CHARS of withheld text the index takes everything for a quote: inputs are then not compared, or no call could be scored.
-  // Each string of the input is compared as it is (a copy keeps its line breaks, which JSON would escape), its path words left out.
-  const copiesInput = (copies, input) => {
-    let found = false;
-    JSON.stringify(input ?? {}, (_k, v) => { if (!found && typeof v === 'string' && copies(withoutPathWords(v))) found = true; return v; });
-    return found;
-  };
-  // The calls of the whole transcript are compared, the tail too (a call the tail keeps now is a candidate later, when the result it copied may be gone),
-  // until no new call is held: the result of a held call joins the withheld texts, so a call that copies what a copy derived is held as well.
-  const copyHeld = new Set();
-  if (withheld) {
-    const texts = [...await withheld()];
-    const all = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: messages.length, marks });
-    for (;;) {
-      const copies = texts.reduce((n, x) => n + x.length, 0) <= QUOTE_MAX_CHARS ? quoteIndex(texts) : undefined;
-      if (!copies) break;
-      const added = all.filter((c) => !c.note && !c.secret && !c.proseSecret && c.textOnly && !copyHeld.has(c.id) && copiesInput(copies, c.use.input));
-      if (!added.length) break;
-      for (const c of added) { copyHeld.add(c.id); if (c.res?.text) texts.push(c.res.text); }
-    }
-    withheldRead = texts;
+  let copyHeld = new Set();
+  if (cfg.privatePaths.length) {
+    const found = withheldWithCopies(messages, cfg, marks, deadline);
+    if (!found) return { fallback: 'timeout' };
+    ({ texts: withheldRead, copyHeld } = found);
   }
+  const withheld = cfg.privatePaths.length ? () => withheldRead : undefined;
   // Before the archive plans its files: a call held for a copy is never archived either (archiveSkip remembers its first answer).
-  for (const c of candidates) if (copyHeld.has(c.id) && !c.secret && !c.proseSecret) { c.proseSecret = true; c.copyHeld = true; }
+  // Its trace names no input either: a trace is text, which a series of traces may send and write, and no rule of a series knows the copy.
+  for (const c of candidates) {
+    if (!copyHeld.has(c.id) || c.secret || c.proseSecret) continue;
+    c.proseSecret = true;
+    c.copyHeld = true;
+    c.summary = COPY_HOLD;
+    archiveCosts(c);
+  }
   // Archive: the planned path goes into every trace and cut before the floor and the cascade count their lengths (active only).
   const archMode = archiveModeIn(cfg, record);
   if (archMode === 'active') for (const c of candidates) { const path = archivePlannedPath(cfg, record.session_id, c); if (path) { c.archivePath = path; archiveCosts(c); } }

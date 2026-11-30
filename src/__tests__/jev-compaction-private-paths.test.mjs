@@ -7,7 +7,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { floorPrediction, register } from '../../hooks/jev-compaction.mjs';
+import { floorPrediction, register, withheldWithCopies } from '../../hooks/jev-compaction.mjs';
 
 const ENV = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', HOME: '/home/u', OMC_JEV_COMPACT_TARGET: '0.9', OMC_JEV_COMPACT_PRIVATE_PATHS: '~/vault, /data/clients' };
 const mark = (i) => `MARK-${i}-END`;
@@ -1434,6 +1434,31 @@ describe('a user message that quotes a withheld result in the task of a request'
     expect(s.bodies.join('\n')).not.toContain(IDENT);
   }, 20000);
 
+  it('holds a message that quotes what a copy derived from the withheld result out of the pass that fills the verdicts', async () => {
+    const DERIVED = 'KOVA-8815-zt';
+    const copied = [
+      { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
+      { row: Object.freeze({ role: 'assistant', text: block, toolUses: [], handle: 'blk' }) },
+      { ...bash(`printf '%s' ${IDENT}`), text: () => `${DERIVED} ${'p'.repeat(400)}` },
+    ];
+    const big = Array.from({ length: 40 }, (_, k) => call('Read', { file_path: `/work/app/notes-${k}.txt` }, { text: (m) => `${m} ${'v'.repeat(5000)}` }));
+    const s = await host({ env: { OMC_JEV_COMPACT_BLOCKS: 'active', OMC_JEV_COMPACT_AT_PERCENT: '60' }, tokens: 190000 });
+    const compacts = [];
+    s.$.session.compact = async () => { compacts.push(true); return {}; };
+    s.load(handled([{ role: 'user', text: 'Task: review the work.', toolUses: [] }, ...turns([...copied, ...big]),
+      Object.freeze({ role: 'user', text: `The number I meant is ${DERIVED}. Go on from there.`, toolUses: [], handle: 'quote' }),
+      Object.freeze({ role: 'user', text: PLAIN, toolUses: [], handle: 'plain' })]));
+    const out = await s.handlers['turn.complete'](s.$, { isAborted: false }, async () => 'ok');
+    expect(out).toBe('ok');
+    expect(compacts).toHaveLength(1);
+    const fill = [...s.files.entries()].filter(([p]) => p.includes('compaction-spool')).map(([, t]) => JSON.parse(t)).find((r) => r.event === 'verdicts_fill');
+    expect(fill?.asked ?? 0).toBeGreaterThan(0); // a question about the block went out, with the task of the pass in its header
+    const all = s.bodies.join('\n');
+    expect(all).toContain(PLAIN);
+    expect(all).not.toContain(DERIVED);
+    expect(all).not.toContain(IDENT);
+  }, 20000);
+
   it('past the quotation limit sends an empty task and the identifier in nothing', async () => {
     // QUOTE_MAX_CHARS: the bulk result of `cat bulk-0.txt` is withheld alone over it (the empty result of the change of directory adds nothing).
     const over = [{ ...bash('cd /home/u/vault'), text: () => '' }, { ...bash('cat bulk-0.txt'), text: () => 'x'.repeat(501000) }];
@@ -1448,6 +1473,44 @@ describe('a user message that quotes a withheld result in the task of a request'
     for (const t of tasks) expect(t, JSON.stringify(t)).toEqual([]); // every part counts as quoting one beyond the limit
     expect(run.body).not.toContain(IDENT);
   }, 30000);
+});
+
+describe('a chain of calls, each copying what the call before it derived from a withheld result', () => {
+  const N = 150;
+  // A private result of 400000 characters, then N calls: the first copies its identifier, each later one the identifier the call before it printed.
+  const chain = [
+    { ...bash('cat /data/clients/seed.md'), text: () => `seed: ZK-1000-q ${'v'.repeat(400000)}` },
+    ...Array.from({ length: N }, (_, k) => ({ ...bash(`echo ZK-${1000 + k}-q`), text: () => `ZK-${1001 + k}-q ${'p'.repeat(400)}` })),
+  ];
+  const cfg = { privatePaths: ['/data/clients'], notifications: false, blockTraces: false };
+
+  it('holds every link within the deadline of the compaction, and the calls after it are scored', async () => {
+    const run = await compact(chain, { score: 1 });
+    expect(run.record).toMatchObject({ result: 'jev', secret_held: N });
+    expect(run.body).toContain(mark(N + 1)); // the first public read after the chain
+    expect(run.body).not.toMatch(/ZK-1\d{3}-q/);
+  }, 60000);
+
+  it('hands a chain it cannot follow before the deadline to the summary, without running past the deadline', async () => {
+    // Long inputs: each pass compares every call not held yet, so 400 links of 20000 characters take longer than the compaction may.
+    const long = [
+      { ...bash('cat /data/clients/seed.md'), text: () => `seed: ZK-1000-q ${'v'.repeat(1000)}` },
+      ...Array.from({ length: 400 }, (_, k) => ({ ...bash(`echo ZK-${1000 + k}-q ${'q'.repeat(20000)}`), text: () => `ZK-${1001 + k}-q ${'p'.repeat(400)}` })),
+    ];
+    const started = Date.now();
+    const run = await compact(long, { score: 1 });
+    expect(run.record).toMatchObject({ result: 'fallback', reason: 'timeout' });
+    expect(Date.now() - started).toBeLessThan(11000); // the deadline of 8 seconds, and time for what runs before the search
+    expect(run.body).toBe(''); // no request went out
+  }, 120000);
+
+  it('gives up once the deadline passed, so the caller does not go on without the copies', () => {
+    const messages = conversation(chain);
+    expect(withheldWithCopies(messages, cfg, undefined, Date.now() - 1)).toBeUndefined();
+    const found = withheldWithCopies(messages, cfg, undefined, Date.now() + 60000);
+    expect(found.copyHeld.size).toBe(N);
+    expect(found.texts).toHaveLength(N + 1);
+  });
 });
 
 describe('a pasted tag that quotes a withheld result', () => {

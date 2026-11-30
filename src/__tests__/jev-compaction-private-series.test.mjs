@@ -351,3 +351,31 @@ describe('the estimate the own threshold makes before it asks the host to compac
     expect(compacts).toHaveLength(1);
   }, 20000);
 });
+
+describe('a call held for copying a withheld result', () => {
+  const IDENT = 'ZIRKA-4471-qm';
+  // The read of a private file whose result holds the identifier, then a row of public calls whose first one copies it in its input: that row becomes a series of traces.
+  const first = () => handled([
+    TASK,
+    { role: 'assistant', text: 'Step.', toolUses: [{ tool_use_id: 's0', tool: 'Bash', input: { command: 'cat /data/clients/today.md' } }] },
+    { role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: 's0', text: `today: ${IDENT} ${'v'.repeat(600)}`, isError: false }] },
+    ...turn([['c0', ...bash(`printf '%s' ${IDENT}`)], ...['build.log', 'notes.log', 'a.txt', 'b.txt', 'c.txt'].map((name, k) => [`p${k + 1}`, ...bash(`cat ${name}`)])]),
+    ...steps(8, 1),
+    ...tail(),
+  ]);
+
+  it('leaves a trace that names no copied word, so no series of traces sends or writes it', async () => {
+    const session = await host({ env: TRACING, start: '/work/app' });
+    const one = await session.compact(first());
+    expect(one.record).toMatchObject({ result: 'jev' });
+    expect(one.out.messages.map((m) => m.text ?? '').join('\n')).not.toContain(IDENT);
+    expect(traceLines(one, 'a copy of')).toEqual([expect.stringMatching(/^\[compacted\] Bash\(a copy of a withheld result\) - result of \d+ chars removed$/)]);
+    session.setEnv({ OMC_JEV_COMPACT_TARGET: undefined, OMC_JEV_COMPACT_TARGET_PERCENT: '60', OMC_JEV_COMPACT_BLOCKS: 'active' });
+    session.setScore(3);
+    const two = await session.compact(followed(one, 100, 40, 5000));
+    // The row of the copy is a series of six traces, sent to Jev and written to its file.
+    expect(two.record).toMatchObject({ result: 'jev', series: { series: 1, traces: 6, installed: true } });
+    expect(two.body).not.toContain(IDENT);
+    expect(two.written).not.toContain(IDENT);
+  }, 20000);
+});
