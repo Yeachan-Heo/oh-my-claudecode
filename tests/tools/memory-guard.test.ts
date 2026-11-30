@@ -649,6 +649,36 @@ tree = mg.build_trees([root] + kids, cli(), 999999)[0]
 print(json.dumps(sorted(p.pid for p in mg.kill_list(tree, cli()))))`)).toEqual([91, 92, 93, 94, 95, 96, 97, 98, 99]);
   });
 
+  it('a growth whose low sample left the window while the description stalled sends no signal', () => {
+    expect(runJson<unknown>(`
+state = {"m": 0.8}
+class S(Fake):
+    def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=OLD, pid=84, ppid=1)]
+    def describe(self, pid):
+        self.t += 30.0
+        return Fake.describe(self, pid)
+env = S([], meminfo(15.0))
+st = mg.State()
+out = []
+for m in (0.8, 1.2, 1.6, 2.0, 2.4, 2.8):
+    state["m"] = m
+    out.append(mg.step(cli(), env, st, 999999))
+    env.t += 0.5
+print(json.dumps([out[:4], out[4], env.killed]))`)).toEqual([['no_candidate', 'no_candidate', 'no_candidate', 'no_candidate'], 'recovered', []]);
+  });
+
+  it('the kill interval counts to the end of a scan that stalled', () => {
+    expect(runJson<unknown>(`
+class L(Fake):
+    def collect(self, cfg, fresh=False):
+        if not fresh: self.t += 10.0
+        return list(self.procs)
+env = L([proc("python", 17.0, start=YOUNG, pid=85, ppid=1)], meminfo(10.0))
+st = mg.State()
+st.last_kill = env.t - 3.0
+print(json.dumps([mg.step(cli(), env, st, 999999), env.killed]))`)).toEqual(['killed', [[85]]]);
+  });
+
   it('a growth across steps kills once it passes 2 GiB', () => {
     expect(runJson<string>(`
 state = {"m": 0.8}
@@ -1118,6 +1148,18 @@ print(json.dumps([
     mg.session_main_script(main(["/usr/bin/node", "cli.js"], gone_dir), cfg),
     mg.session_main_script(main(["/usr/bin/node", "cli.js"], plain), cfg),
 ]))`)).toEqual([true, true, false]);
+  });
+
+  it('a malformed file URL is no path and does not drop the process from the scan', () => {
+    expect(runJson<unknown>(`
+from unittest import mock
+bodies = {"oom_score_adj": "100\\n", "cgroup": "0::/claude.slice/x.scope\\n", "cmdline": "python\\0file://[\\0", "statm": "0 10 0 0 0 0 0\\n"}
+with mock.patch.object(os, "listdir", return_value=["4242"]), \\
+     mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 1 << 20, 10)), \\
+     mock.patch.object(mg, "_read", side_effect=lambda path: bodies[path.rsplit("/", 1)[1]]), \\
+     mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
+    procs = mg.collect_procs({}, 0.0, cli())
+print(json.dumps([len(procs), mg.file_args(["python", "file://["], "/")]))`)).toEqual([1, []]);
   });
 
   it('a launcher path longer than 255 characters is read, the limit is one of each component', () => {

@@ -607,7 +607,10 @@ def _path_arg(a: str, cwd: str, equals: bool = False) -> str:
     argument longer than PATH_MAX, a relative argument without a readable cwd). The file need not exist. With `equals` an
     argument with = is a path too (a directory name may hold one), not only an option value."""
     if a[:5].lower() == "file:":
-        url = urllib.parse.urlsplit(a)
+        try:
+            url = urllib.parse.urlsplit(a)
+        except ValueError:  # a malformed URL (file://[) is no path, and must not drop the process from the scan
+            return ""
         a = urllib.parse.unquote(url.path) if url.netloc.lower() in ("", "localhost") else ""
     if not a or len(a) > MAX_PATH_ARG or a.startswith("-") or ("=" in a and not equals) or "://" in a:
         return ""
@@ -847,6 +850,7 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
         st.history.clear()
         return "outside_zone"
     trees = build_trees(env.collect(cfg), cfg, own_pid)
+    now_s = env.now()  # a scan can stall: the history, the throttles and the decision count from its end
     st.history.record(trees, now_s, cfg.growth_window_s, cfg.min_history_mib * 1024)
     if pct >= max(cfg.growth_threshold_percent, cfg.hard_threshold_percent):
         return "zone"
@@ -883,6 +887,9 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
         desc = ("", "")
     avail_kib, anon_kib, swap_total_kib, swap_free_kib = env.read_memory()
     pct2 = available_percent(avail_kib, anon_kib)
+    # The history is recorded again at the second look, which also drops the samples that left the growth window while the
+    # description or the scans stalled, so a growth is judged over the window that ends now.
+    st.history.record(fresh, now2, cfg.growth_window_s, cfg.min_history_mib * 1024)
     again = pick_decision(fresh, pct2, swap_free_percent(swap_total_kib, swap_free_kib), st.history, now2, env.uptime(), env.ticks, cfg)
     if again is None or again.tree.key != tree.key:
         env.write(f"RECHECK-NO-KILL memory and processes read again before the signal: available {pct2:.1f} % (was {pct:.1f} %), "
