@@ -139,12 +139,9 @@ describe('private paths reached through the shell directory', () => {
   it.each([
     ['an absolute change out', [bash('cd /data/clients'), bash('cd /work/app'), bash('cat build.log')]],
     ['.. out of the directory', [bash('cd /data/clients'), bash('cd ..'), bash('cat build.log')]],
-    ['cd with no target, to the home directory', [bash('cd /data/clients'), bash('cd'), bash('cat build.log')]],
     ['a change out and a command in one call', [bash('cd /data/clients'), bash('cd /work/app && cat build.log'), bash('ls')]],
     ['a change out on a new line', [bash('cd /data/clients'), bash('cd /work/app\ncat build.log'), bash('ls')]],
     ['a change out joined by &&, with a read after it', [bash('cd /data/clients'), bash('cd /work/app && cat x'), bash('cat build.log')]],
-    // The result of the middle call is held of itself (a change in it reaches the listed path); the pin is the read after `cd -`, which the shell ran outside.
-    ['cd - with the way back of an earlier change in the same call', [bash('cd /data/clients'), bash('cd /tmp; cd /data/clients; cd -'), bash('cat build.log')], [0, 1]],
   ])('leaves it after %s', async (_label, calls, held = [0]) => {
     await expectHeld(calls, held);
   });
@@ -155,8 +152,26 @@ describe('private paths reached through the shell directory', () => {
     ['the directory of another user', 'cd ~other'],
     ['cd - of an earlier call', 'cd -'],
     ['popd with nothing pushed', 'popd'],
+    ['cd with no target, to the home directory', 'cd'],
+    ['a pushd to a public directory', 'pushd /work/app'],
+    ['a change into a path under the home directory', 'cd ~/app'],
   ])('stays in it after a change it cannot follow (%s)', async (_label, change) => {
     await expectHeld([bash('cd /data/clients'), bash(change), bash('cat list.csv')], [0, 2]);
+  });
+
+  // Fail closed: only a plain cd to a literal path, certain to run, in a call without a construct the tracker does not model exactly, leaves it. The
+  // call itself is held as well (it runs a command there, or names a path under it).
+  it.each([
+    ['cd - with the way back of an earlier change in the same call', 'cd /tmp; cd /data/clients; cd -'],
+    ['a change in a call with a list that runs in the background', 'cd /work/app; sleep 1 &'],
+    ['a change in a brace group', '{ cd /work/app; }'],
+    ['a change in a function that is called', 'f() { cd /work/app; }; f'],
+    ['a change in a call that holds a substitution', 'cd /work/app; echo $(date)'],
+    ['a change after a sourced script', 'source env.sh; cd /work/app'],
+    ['a change after eval', 'eval true; cd /work/app'],
+    ['a relative change that CDPATH may resolve', 'cd app'],
+  ])('stays in it through a call it does not model exactly (%s)', async (_label, change) => {
+    await expectHeld([bash('cd /data/clients'), bash(change), bash('cat list.csv')], [0, 1, 2]);
   });
 
   it.each([
@@ -266,7 +281,8 @@ describe('private paths reached through the shell directory', () => {
     const ps = (command) => call('PowerShell', { command });
     const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Data\\Private' };
     await expectHeld([ps('Set-Location -Path C:\\Data'), ps('Get-Content Private\\a.txt'), ps('sl .\\Private | Out-Null'), ps('Get-Content a.txt')], [1, 2, 3], { env });
-    await expectHeld([ps('(Push-Location C:\\Data\\Private)'), ps('Get-Content a.txt'), ps('Pop-Location'), ps('Get-Content b.txt')], [0, 1], { env, cwd: 'C:\\Work' });
+    // Pop-Location out of the private directory is no plain change, so it stays; a Set-Location to a literal path leaves it.
+    await expectHeld([ps('(Push-Location C:\\Data\\Private)'), ps('Get-Content a.txt'), ps('Pop-Location'), ps('Get-Content b.txt'), ps('Set-Location C:\\Work'), ps('Get-Content c.txt')], [0, 1, 3], { env, cwd: 'C:\\Work' });
     await expectHeld([ps('chdir "C:\\Data\\Private"; Get-Content a.txt'), ps('Get-ChildItem')], [0, 1], { env });
     // The backtick escapes a quote, so the change after the string is read.
     await expectHeld([ps('Write-Output "5`" long"; sl C:\\Data\\Private'), ps('Get-Content a.txt')], [0, 1], { env, cwd: 'C:\\Work' });
@@ -335,7 +351,8 @@ describe('the stack of pushd across subshells and calls that run apart', () => {
     ['a pushd without a target after &&', 'false && pushd', [0, 1, 2, 3]],
     ['a pushd in a branch', 'if false; then pushd /tmp; fi', [0, 2, 3]],
   ])('keeps the private entry of the stack through %s that may not have run', async (_label, command, held) => {
-    await expectHeld([bash('cd /data/clients; pushd /work/app'), bash(command), bash('popd'), bash('cat list.csv')], held);
+    // pushd does not leave a private directory, so the cd after it does; the private entry stays on the stack.
+    await expectHeld([bash('cd /data/clients; pushd /work/app; cd /work/app'), bash(command), bash('popd'), bash('cat list.csv')], held);
   });
 
   it('keeps the stack of the shell from a list that runs in the background', async () => {
@@ -350,8 +367,8 @@ describe('the stack of pushd across subshells and calls that run apart', () => {
     await expectHeld([bash('cd /data/clients'), bash('(cd /work/app && true & cat list.csv)'), bash('cat build.log')], [0, 1, 2]);
   });
 
-  it('keeps a certain change made before a list that runs in the background', async () => {
-    await expectHeld([bash('cd /data/clients'), bash('cd /work/app; sleep 1 &'), bash('cat build.log')], [0]);
+  it('keeps a certain change made before a list that runs in the background, from a public directory', async () => {
+    await expectHeld([bash('cd /work'), bash('cd /data/clients; sleep 1 &'), bash('cat build.log')], [1, 2]);
   });
 
   it('keeps the stack when the shell certainly left the directory and a monitor pops it', async () => {
@@ -694,7 +711,7 @@ describe('the directory of the shell at the next compactions', () => {
 
   it.each([
     // Two certain calls, since the joined form may not leave the directory at all under the rule above.
-    ['popd', [bash('cd /data/clients'), bash('pushd /tmp')], [bash('cat a.log'), bash('popd'), bash('cat list.csv')], [1, 2]],
+    ['popd', [bash('cd /data/clients'), bash('pushd /tmp; cd /tmp')], [bash('cat a.log'), bash('popd'), bash('cat list.csv')], [1, 2]],
     ['cd -', [bash('cd /data/clients'), bash('cd /work/app')], [bash('cat a.log'), bash('cd - && ls'), bash('cat list.csv')], [1, 2]],
   ])('keeps the way back of %s to the directory of an earlier compaction', async (_label, leave, second, held) => {
     const session = await host({ ...TRACING, start: '/work/app' });

@@ -1783,6 +1783,13 @@ const CD_COMMANDS = new Set(['cd', 'pushd', 'popd']);
 const POWERSHELL_CD_COMMANDS = new Set([...CD_COMMANDS, 'chdir', 'set-location', 'sl', 'push-location', 'pop-location']);
 const SHELL_PREFIXES = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{', 'time', 'command', 'builtin']);
 const BRANCH_PREFIXES = new Set(['then', 'elif', 'else', 'do']);
+// The changes that may leave a private directory (runShell), the literal targets they may name, and the commands after which a call never leaves one.
+const PLAIN_CD = new Set(['cd']);
+const POWERSHELL_PLAIN_CD = new Set(['cd', 'chdir', 'set-location', 'sl']);
+const LITERAL_SHELL_TARGET = /^(?:\/|\.\.?(?:\/|$))[^$`*?[\]{}~\\'"!]*$/;
+const LITERAL_POWERSHELL_TARGET = /^(?:[a-z]:[\\/]|[\\/]|\.\.?(?:[\\/]|$))[^$`*?[\]{}~'"!]*$/i;
+const OPAQUE_SHELL_WORDS = new Set(['function', 'eval', 'source', '.', 'exec', 'alias', 'unalias', 'trap', 'coproc', 'enable', 'declare', 'typeset']);
+const OPAQUE_POWERSHELL_WORDS = new Set(['function', 'filter', '.', '&', 'iex', 'invoke-expression', 'invoke-command', 'icm', 'set-alias', 'new-alias', 'start-job']);
 // The word that opens a conditional construct or a loop (`if`, `while`, `until`, `for`, `case`, `select`) and the word that closes it: no command of the body of one is certain to run. The opening is read wherever it stands in the chain of prefixes of a command, so `for`, `case` and `select` are read even though they are none of the prefixes.
 const CONSTRUCT_OPEN = new Set(['if', 'while', 'until', 'for', 'case', 'select']);
 const CONSTRUCT_CLOSE = new Set(['fi', 'done', 'esac']);
@@ -1996,7 +2003,13 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     const readings = /^[/~$]/.test(target) ? [unescaped(target), target] : [target, unescaped(target)];
     return readings.map(enter).find((x) => x?.held !== undefined) ?? enter(readings[0]);
   };
-  for (const { words, before, after } of shellCommands(command, powershell)) {
+  const commands = shellCommands(command, powershell);
+  // Fail closed: a private directory is left only by a plain change that the tracker models exactly (leavesPrivate), and only in a command with none of
+  // the constructs it does not model: a subshell, a substitution, a function, a background list, a brace group, and the words that run other code.
+  const opaque = commands.some(({ words, before, after }) => [before, after].some((op) => op === '(' || op === ')' || op === '&')
+    || words.some((w) => /[{}]/.test(w))
+    || (powershell ? OPAQUE_POWERSHELL_WORDS : OPAQUE_SHELL_WORDS).has(words.find((w) => !SHELL_PREFIXES.has(w) && !CONSTRUCT_OPEN.has(w) && !/^\w+=/.test(w))?.replace(/^\\/, '').toLowerCase()));
+  for (const { words, before, after } of commands) {
     const entering = now;
     if (listStarts) lists[subshells.length] = [now, previous, shell.stack.top];
     listStarts = SEPARATORS.has(after);
@@ -2054,8 +2067,12 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       const way = previous ?? shell.oldpwd;
       previous = (branch || failed) && way?.held !== undefined && now.held === undefined ? way : now;
       moved = true;
-      // In a call that failed a change may not have happened, so the commands after it in the same call stay in a private directory too.
-      if (!((branch || failed) && now.held !== undefined && to.held === undefined)) now = to;
+      // Out of a private directory only a plain `cd` (in PowerShell also Set-Location, sl, chdir) to a literal path, absolute or starting with . or ..
+      // (no variable, glob, ~, - or CDPATH lookup), that is certain to run, at the top level of a call that did not fail and holds no opaque construct.
+      // Anything else (pushd and popd included) keeps the private state: holding back a result too many costs some compaction, a leak discloses data.
+      const plain = !opaque && !branch && !failed && !subshells.length && (powershell ? POWERSHELL_PLAIN_CD : PLAIN_CD).has(verb)
+        && (powershell ? LITERAL_POWERSHELL_TARGET : LITERAL_SHELL_TARGET).test(target ?? '');
+      if (now.held === undefined || to.held !== undefined || (plain && to.dir !== undefined)) now = to;
     }
     // The commands of a substitution that is the target of a change run before it, in the directory the change starts from. A subshell leaves the
     // directory and the stack of pushd as it found them.
