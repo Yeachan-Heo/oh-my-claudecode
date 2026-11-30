@@ -2095,8 +2095,15 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     }
     // `command -v cd` and `command -V cd` only describe the command: no change, a command that runs in the directory.
     const describes = options.some(([prefix, w]) => prefix === 'command' && /^-[a-z]*[vV]/i.test(w));
-    const verb = words[k]?.replace(/^\\/, '').toLowerCase();
-    const changes = !describes && (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(verb);
+    // A backslash keeps the character after it in Bash (`c\d` is `cd`); in PowerShell only a leading one is passed over.
+    const verb = (powershell ? words[k]?.replace(/^\\/, '') : words[k] && unescaped(words[k]))?.toLowerCase();
+    // In PowerShell -WhatIf (or its alias -wi) only tells what a change would do: no change, so a private directory is not left (and one named is taken as
+    // entered, like any word of a change not read as one).
+    const whatIf = powershell && words.slice(k + 1).some((w) => {
+      const name = w.startsWith('-') ? w.slice(1).split(':')[0].toLowerCase() : '';
+      return name === 'wi' || (name.length >= 2 && 'whatif'.startsWith(name));
+    });
+    const changes = !describes && !whatIf && (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(verb);
     if (changes) changed++;
     if (k < words.length) {
       if (!changes) {
@@ -5854,6 +5861,7 @@ function inputStrings(input) {
   JSON.stringify(input ?? {}, function keep(k, v) {
     if (k && !Array.isArray(this)) out.push(withoutPathWords(k));
     if (typeof v === 'string') out.push(withoutPathWords(v));
+    else if (typeof v === 'number' && Number.isFinite(v)) out.push(JSON.stringify(v)); // a number goes out as its digits too
     return v;
   });
   return out;

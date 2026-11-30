@@ -304,6 +304,7 @@ describe('private paths reached through the shell directory', () => {
     ['a here-string', '<<<x cd clients'],
     ['an option of command', 'command -p cd clients'],
     ['options of command ended by --', 'command -p -- cd clients'],
+    ['a backslash inside the command name', 'c\\d clients'],
     ['two options of command', 'command -p -p cd clients'],
     ['an option of time', 'time -p cd clients'],
   ])('enters it by a relative change after %s', async (_label, command) => {
@@ -320,6 +321,10 @@ describe('private paths reached through the shell directory', () => {
     // A parameter that takes a value (a common one such as -ErrorAction) is passed over with its value, so the path after it is the target.
     for (const change of ['Set-Location -ErrorAction Stop -Path C:\\Data\\Private', 'Set-Location -ErrorAction:Stop C:\\Data\\Private', 'Set-Location -PassThru -LiteralPath:C:\\Data\\Private', 'sl -ea Stop -Verbose C:\\Data\\Private', 'Set-Location -ErrorAction Stop -- C:\\Data\\Private']) {
       await expectHeld([ps(change), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
+    }
+    // -WhatIf only tells what the change would do: the private directory is not left.
+    for (const change of ['Set-Location -WhatIf C:\\Work', 'sl -wi C:\\Work', 'Set-Location C:\\Work -WhatIf:$true']) {
+      await expectHeld([ps('Set-Location C:\\Data\\Private'), ps(change), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Data\\Private' });
     }
     // The backtick escapes a quote, so the change after the string is read.
     await expectHeld([ps('Write-Output "5`" long"; sl C:\\Data\\Private'), ps('Get-Content a.txt')], [0, 1], { env, cwd: 'C:\\Work' });
@@ -1693,5 +1698,19 @@ describe('a call that copies a withheld result through a call held for another r
     expect(two.record).toMatchObject({ result: 'jev' });
     expect(two.body).not.toContain(IDENT);
     expect(two.written).not.toContain(IDENT);
+  });
+});
+
+describe('a call that copies a number of a withheld result', () => {
+  it('is held, its input and its result', async () => {
+    const calls = [
+      { ...bash('cat /data/clients/today.md'), text: () => `customer 44711234 ${'v'.repeat(600)}` },
+      { ...call('mcp__crm__lookup', { customer_id: 44711234 }), text: () => `found ${'p'.repeat(400)}` },
+      bash('grep -c r /work/app/a.txt'),
+    ];
+    const run = await compact(calls, { score: 1 });
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.body).not.toContain('44711234');
+    expect(run.body).toContain(mark(2)); // the unrelated public call is still scored
   });
 });
