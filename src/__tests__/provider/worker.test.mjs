@@ -1271,6 +1271,20 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       expect(prompt.endsWith(readFileSync(RULE_FILE, 'utf8').trim())).toBe(true);
     });
 
+    it('(worker-hooks-5b) with -p -- PROMPT every generated option (--settings, --session-id, --model, --effort, --append-system-prompt) stays before --, and -- PROMPT ends the argv', () => {
+      const f = fixture({ worker: { ruleFile: RULE_FILE } });
+      const copy = copyScripts();
+      const r = f.run({ ...TEAM }, ['--dangerously-skip-permissions', '--model', 'sonnet', '-p', '--', 'PROMPT'], { script: join(copy, 'provider-worker.cjs') });
+      expect(r.status, r.stderr).toBe(0);
+      const dash = r.argv.indexOf('--');
+      expect(r.argv.slice(dash), JSON.stringify(r.argv)).toEqual(['--', 'PROMPT']);
+      for (const flag of ['--settings', '--session-id', '--model', '--effort', '--append-system-prompt']) {
+        expect(r.argv.filter((x) => x === flag).length, flag).toBe(1);
+        expect(r.argv.indexOf(flag), `${flag}: ${JSON.stringify(r.argv)}`).toBeLessThan(dash);
+      }
+      expect(r.argv[r.argv.indexOf('--model') + 1]).not.toBe('sonnet');
+    });
+
     it('(worker-hooks-6) registration of the counter: team team-a without a limit: only the AskUserQuestion hook; a limit of 4: the counter plus the value in the settings env; a team ptask-0123abcd-2 without a limit: the counter is registered', () => {
       const f = fixture();
       const none = f.run({ ...TEAM });
