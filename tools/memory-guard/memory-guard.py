@@ -754,7 +754,7 @@ def describe_tree(tree: Tree, env: System) -> tuple:
 
 
 def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
-    """One evaluation; returns one of: outside_zone, zone, hold, interval, no_candidate, dry_run, limit, killed, no_kill."""
+    """One evaluation; returns one of: outside_zone, zone, hold, interval, no_candidate, dry_run, limit, recovered, killed, no_kill."""
     now_s = env.now()
     avail_kib, anon_kib, swap_total_kib, swap_free_kib = env.read_memory()
     pct = available_percent(avail_kib, anon_kib)
@@ -792,6 +792,15 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
         return "limit"
     victims = kill_list(tree, cfg)
     desc = describe_tree(tree, env)
+    # The scan and the description can outlast a short drop: memory is read again right before the signal, and the decision
+    # made again on that reading; a host that recovered, or a decision that no longer names this tree, sends no signal.
+    avail_kib, anon_kib, swap_total_kib, swap_free_kib = env.read_memory()
+    now_pct = available_percent(avail_kib, anon_kib)
+    again = pick_decision(eligible, now_pct, swap_free_percent(swap_total_kib, swap_free_kib), st.history, now_s, env.uptime(), env.ticks, cfg)
+    if again is None or again.tree.key != tree.key:
+        env.write(f"RECHECK-NO-KILL memory read again before the signal: available {now_pct:.1f} % (was {pct:.1f} %), "
+                  f"{'no candidate' if again is None else 'another candidate'}; no signal sent")
+        return "recovered"
     w = env.kill(victims, cfg.kill_wait_s)
     line = lambda action, extra="": tree_line(action, tree, decision.reason, decision.growth_kib, avail_mib, pct, desc, extra)
     if w.sent == 0:

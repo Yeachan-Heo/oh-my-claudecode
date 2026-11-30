@@ -14,12 +14,14 @@ const TOOLS = process.env.MEMORY_GUARD_TOOLS_DIR || join(REPO, 'tools', 'memory-
 const GUARD = join(TOOLS, 'memory-guard.py');
 const GOLDEN = join(dirname(fileURLToPath(import.meta.url)), 'memory-guard-golden');
 
-const probe = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' });
-const HAS_PYTHON3 = probe.status === 0;
-if (!HAS_PYTHON3) console.warn('memory guard tests are skipped: python3 is not available');
+// The guard supports Linux with pidfd only: the probe exits 4 on another platform or a Python without os.pidfd_open.
+const probe = spawnSync('python3', ['-c', 'import os, sys; print(sys.executable); sys.exit(0 if sys.platform.startswith("linux") and hasattr(os, "pidfd_open") else 4)'], { encoding: 'utf8' });
+const HAS_PYTHON3 = probe.status === 0 || probe.status === 4;
+const HAS_PLATFORM = process.platform === 'linux' && probe.status === 0;
+if (!HAS_PLATFORM) console.warn(`memory guard tests are skipped: ${HAS_PYTHON3 ? 'the guard needs Linux with pidfd' : 'python3 is not available'}`);
 const PYBIN = HAS_PYTHON3 ? probe.stdout.trim() : 'python3';
-// every suite below the python3 one runs the guard in python: without python3 they are skipped, not failed
-const pyDescribe = describe.skipIf(!HAS_PYTHON3);
+// every suite below the python3 one runs the guard: without python3, or off Linux with pidfd, they are skipped, not failed
+const pyDescribe = describe.skipIf(!HAS_PLATFORM);
 
 const TMP = mkdtempSync(join(tmpdir(), 'memory-guard-'));
 const ENV: NodeJS.ProcessEnv = { ...process.env };
@@ -102,8 +104,8 @@ function runJson<T>(code: string, args: string[] = []): T {
 const readGolden = (name: string): string => readFileSync(join(GOLDEN, name), 'utf8');
 
 describe('python3', () => {
-  it.skipIf(!process.env.CI)('is available when the tests run in CI, so that none of them is skipped', () => {
-    expect(spawnSync('python3', ['--version'], { encoding: 'utf8' }).status).toBe(0);
+  it.skipIf(!process.env.CI || process.platform !== 'linux')('is available with pidfd when the tests run in Linux CI, so that none of them is skipped', () => {
+    expect(probe.status).toBe(0);
   });
 });
 
@@ -478,6 +480,20 @@ r = mg.step(cli(), env, st, 999999)
 line = env.lines[0]
 frags = ["KILLED-CONFIRMED", "pid=71", "ppid=1", 'name="python"', 'cwd="/home/ops/project-alpha"', 'cgroup="/claude.slice', "mem_mib=17408", "growth_mib=17408", "threshold=hard", "processes=1", "avail_mib=3000", 'script="test_x.py"', "after_ms=12"]
 print(json.dumps([r, env.killed, [f in line for f in frags], "--token" in line and "command" in line]))`)).toEqual(['killed', [[71]], Array(13).fill(true), false]);
+  });
+
+  it('memory read again right before the signal: a host that recovered during the scan sends no signal, one still low does', () => {
+    expect(runJson<string>(`
+class R(Fake):
+    def __init__(self, procs, readings):
+        Fake.__init__(self, procs, readings[0])
+        self.readings = list(readings)
+    def read_memory(self): return self.readings.pop(0) if len(self.readings) > 1 else self.readings[0]
+recovered = R([proc("python", 17.0, start=YOUNG, pid=71, ppid=1)], [meminfo(10.0), meminfo(40.0)])
+r1 = mg.step(cli(), recovered, mg.State(), 999999)
+low = R([proc("python", 17.0, start=YOUNG, pid=72, ppid=1)], [meminfo(10.0), meminfo(10.5)])
+r2 = mg.step(cli(), low, mg.State(), 999999)
+print(json.dumps([r1, recovered.killed, recovered.lines[-1].startswith("RECHECK-NO-KILL"), r2, low.killed]))`)).toEqual(['recovered', [], true, 'killed', [[72]]]);
   });
 
   it('a growth across steps kills once it passes 2 GiB', () => {

@@ -166,6 +166,7 @@ configuration file that is not valid UTF-8), `3` the loop gave up after `--max-c
 | in the sampling zone, above the growth and hard thresholds | the scan runs and the history is sampled, nothing else |
 | no candidate | one `no candidate` line per `--quiet-s`, nothing is signaled (the earlyoom policy stays in force) |
 | a victim that disappeared between the decision and the signal | `NO-KILL-PROCESS-GONE`, it counts toward no kill budget |
+| memory that recovered while the tree was scanned and described | memory is read again right before the signal and the decision is made again on that reading; when it names no candidate or another tree, `RECHECK-NO-KILL` and no signal |
 | a victim without kill confirmation | not signaled again for `unconfirmed_backoff_s`, other candidates stay eligible |
 | a read error in the loop | a line at most once per `--quiet-s`, the tick is skipped and retried; after 20 in a row exit 3 |
 | a mlockall that fails | a warning line, the loop runs unlocked |
