@@ -630,11 +630,56 @@ print(json.dumps([r, env.order, "now_x83.py" in line, "gone_x82.py" in line]))`)
 from unittest import mock
 bodies = {"oom_score_adj": "100\\n", "cgroup": "0::/claude.slice/x.scope\\n", "cmdline": "", "statm": "5000 1000 900 0 0 0 0\\n"}
 with mock.patch.object(os, "listdir", return_value=["4242"]), \\
-     mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 100 << 20, 1000)), \\
+     mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 1000 * os.sysconf("SC_PAGE_SIZE") + (1 << 20), 1000)), \\
      mock.patch.object(mg, "_read", side_effect=lambda path: bodies[path.rsplit("/", 1)[1]]), \\
      mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
     (p,) = mg.collect_procs({}, 0.0, cli())
 print(json.dumps(p.mem_kib == 100 * (os.sysconf("SC_PAGE_SIZE") // 1024)))`)).toEqual(true);
+  });
+
+  it('a small process whose non-resident part could hold swap is read from its status body', () => {
+    expect(runJson<unknown>(`
+from unittest import mock
+bodies = {"oom_score_adj": "100\\n", "cgroup": "0::/claude.slice/x.scope\\n", "cmdline": "", "statm": "0 100 0 0 0 0 0\\n",
+          "status": "RssAnon:\\t400 kB\\nVmSwap:\\t225280 kB\\n"}
+with mock.patch.object(os, "listdir", return_value=["4242"]), \\
+     mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 230 << 20, 100)), \\
+     mock.patch.object(mg, "_read", side_effect=lambda path: bodies[path.rsplit("/", 1)[1]]), \\
+     mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
+    (p,) = mg.collect_procs({}, 0.0, cli())
+print(json.dumps(p.mem_kib))`)).toEqual(225680);
+  });
+
+  it('a process that moved into a session cgroup within the TTL is found by a fresh scan before no candidate is accepted', () => {
+    expect(runJson<unknown>(`
+class M(Fake):
+    def collect(self, cfg, fresh=False):
+        return [proc("python", 17.0, start=YOUNG, pid=87, ppid=1, cgroup=SESSION if fresh else "/system.slice/x.service")]
+env = M([], meminfo(10.0))
+print(json.dumps([mg.step(cli(), env, mg.State(), 999999), env.killed]))`)).toEqual(['killed', [[87]]]);
+  });
+
+  it('a mixed tree signals its small leaf shells too and spares the root and a wrapper shell', () => {
+    expect(runJson<unknown>(`
+root = proc("runner", 0.01, start=YOUNG, pid=100, ppid=1)
+wrap = proc("bash", 0.01, start=YOUNG, pid=101, ppid=100)
+work = proc("python", 0.5, start=YOUNG, pid=102, ppid=101)
+leaves = [proc("bash", 0.24, start=YOUNG, pid=110 + k, ppid=100) for k in range(9)]
+tree = mg.build_trees([root, wrap, work] + leaves, cli(), 999999)[0]
+print(json.dumps(sorted(p.pid for p in mg.kill_list(tree, cli()))))`)).toEqual([100, 102, 110, 111, 112, 113, 114, 115, 116, 117, 118]);
+  });
+
+  it('a sampling zone below a threshold is refused', () => {
+    expect(runJson<unknown>(`
+out = []
+for opts in (('--growth-threshold-percent', '40'), ('--hard-threshold-percent', '40')):
+    try:
+        cli(*opts)
+        out.append("loaded")
+    except mg.ConfigError as e:
+        out.append("zone_percent" in str(e))
+cli('--zone-percent', '45', '--growth-threshold-percent', '40')
+print(json.dumps(out))`)).toEqual([true, true]);
   });
 
   it('a stop signal ends the pause of the loop at once', () => {
@@ -910,7 +955,7 @@ with mock.patch.object(os, "listdir", return_value=["4242"]), \\
     (p,) = mg.collect_procs({}, 0.0, cli())
 small = None
 with mock.patch.object(os, "listdir", return_value=["4242"]), \\
-     mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 100 << 20, 100)), \\
+     mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 1 << 20, 100)), \\
      mock.patch.object(mg, "_read", side_effect=fake_read), \\
      mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
     (small,) = mg.collect_procs({}, 0.0, cli())
@@ -2028,7 +2073,7 @@ bodies = {"oom_score_adj": "100\\n", "cgroup": "0::/claude.slice/x.scope\\n",
 def fake_read(path): return bodies[path.rsplit("/", 1)[1]]
 def snap(rss_pages):
     with mock.patch.object(os, "listdir", return_value=["4242"]), \\
-         mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 100 << 20, rss_pages)), \\
+         mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, rss_pages * os.sysconf("SC_PAGE_SIZE") + (1 << 20), rss_pages)), \\
          mock.patch.object(mg, "_read", side_effect=fake_read), \\
          mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
         (p,) = mg.collect_procs({}, 0.0, cli('--min-status-read-mib', '9'))

@@ -25,7 +25,7 @@ and, below the sampling zone (35 %), scans `/proc` once per tick and rebuilds th
 | trees | the root of a tree is a member whose parent is not a member; a tree is the root and its member descendants, each process in one tree only; tree memory is the sum over processes, and process memory is RssAnon + VmSwap (file pages are dropped without a signal; a zombie leader with live threads is read from a thread status) |
 | growth | in the sampling zone the tree memory is sampled every tick (trees from `min_history_mib`, 128 MiB); a young root (younger than the growth window, 10 s) counts its whole memory as growth; an older root is judged from the samples: growth = current memory minus the smallest sample in the window |
 | decision | below the growth threshold (20 %) the candidate (a tree from `min_candidate_mib`, 2048 MiB) that grew by at least `growth_mib` (1 GiB) in the window dies, the largest growth wins; below the hard threshold (12 %) with free swap below `swap_free_max_percent` (50 %) the largest candidate dies no matter what its growth. A candidate without growth does not die at 20 %, however large it is |
-| kill | SIGKILL per process via pidfd after a start-time identity check, from the largest; shells with own memory below `min_shell_mib` (256 MiB) get no signal, except in a tree of such shells only, where every descendant of the root does |
+| kill | SIGKILL per process via pidfd after a start-time identity check, from the largest; shells with own memory below `min_shell_mib` (256 MiB) get no signal when they are the root or have a child in the tree (a wrapper ends with its child); a small shell that is a leaf is signaled |
 | after a kill | up to `--kill-wait-s` (5 s) waiting for the victims to disappear: `KILLED-CONFIRMED` with the time in ms, or `KILLED-NOT-CONFIRMED`; an unconfirmed victim is not signaled again for `unconfirmed_backoff_s` (20 s) and does not block the other candidates; a 2 s pause, at least 5 s between kills, at most `--max-kills` (3) kills per `--kill-window-s` (60 s), then a `KILL-LIMIT` line and 60 s of no killing |
 | log lines | a kill line holds no command line (it can hold secrets): pid, ppid, name, working directory, cgroup, memory, growth, the threshold that fired, the process count, and at most the name of an argument that is an existing file (a script or another file, such as a key file); the fields name, cwd, cgroup and script are quoted and escaped, so a process cannot forge fields in its own line |
 
@@ -96,10 +96,10 @@ A key of the wrong kind ends the start with status 2; an unknown key is a `WARNI
 | `min_candidate_mib` | 2048 | the smallest candidate tree |
 | `min_history_mib` | 128 | trees below this are not sampled |
 | `min_history_s` | 2.0 | a history shorter than this judges no growth |
-| `min_status_read_mib` / `min_status_read_vsize_mib` | 8 / 256 | the status body (RssAnon + VmSwap) is read for processes of at least this RSS (MiB) or this virtual size; a smaller process counts its resident pages less the shared ones (`statm`), so file-backed pages do not add up to a candidate |
+| `min_status_read_mib` / `min_status_read_vsize_mib` | 8 / 256 | the status body (RssAnon + VmSwap) is read for processes of at least this RSS (MiB) or this virtual size, or whose non-resident virtual size (which holds any swap) is at least `min_status_read_mib`; a smaller process counts its resident pages less the shared ones (`statm`), so file-backed pages do not add up to a candidate |
 | `growth_threshold_percent` | 20 | growth threshold (earlyoom measure, see below) |
 | `hard_threshold_percent` | 12 | hard threshold (with free swap below `swap_free_max_percent`) |
-| `zone_percent` | 35 | sampling zone: above it, only `/proc/meminfo` is read each tick |
+| `zone_percent` | 35 | sampling zone: above it, only `/proc/meminfo` is read each tick; at least both thresholds, or the configuration is refused |
 | `growth_mib` | 1024 | the growth that makes a candidate die at the growth threshold |
 | `growth_window_s` | 10 | the growth window and the age of a young root |
 | `swap_free_max_percent` | 50 | the hard threshold acts only with free swap below this |

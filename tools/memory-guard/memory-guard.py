@@ -406,11 +406,12 @@ def build_trees(procs: list, cfg: SimpleNamespace, own_pid: Optional[int] = None
 
 
 def kill_list(tree: Tree, cfg: SimpleNamespace) -> list:
-    """Tree processes from the largest; small shells spared. A tree of small shells only keeps its descendants as victims
-    (the root, the interactive one, is spared), so a candidate chosen for its sum is never one with nothing to signal."""
-    kept = [p for p in tree.members if not (p.name in cfg.shells and p.mem_kib < cfg.min_shell_mib * 1024)]
-    if not kept:
-        kept = [p for p in tree.members if p is not tree.root]
+    """Tree processes from the largest. A small shell is spared when it is the root (the interactive one) or has a child in
+    the tree (a wrapper, which ends with its child); a small shell that is a leaf holds memory of its own and is signaled, so
+    no memory stays behind in children a SIGKILL of their parent does not reach."""
+    parents = {p.ppid for p in tree.members}
+    kept = [p for p in tree.members
+            if not (p.name in cfg.shells and p.mem_kib < cfg.min_shell_mib * 1024 and (p is tree.root or p.pid in parents))]
     return sorted(kept, key=lambda p: (-p.mem_kib, p.pid))
 
 
@@ -567,7 +568,9 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
             rss_kib = rss_pages * page_kib
             if state == "Z":
                 mem = _zombie_memory(pid)
-            elif rss_kib >= cfg.min_status_read_mib * 1024 or vsize >= cfg.min_status_read_vsize_mib * 1024 * 1024:
+            elif (rss_kib >= cfg.min_status_read_mib * 1024 or vsize >= cfg.min_status_read_vsize_mib * 1024 * 1024
+                  or vsize // 1024 - rss_kib >= cfg.min_status_read_mib * 1024):
+                # the status body also when the non-resident part could hold swap of min_status_read_mib or more
                 mem = memory_from_status(_read(f"/proc/{pid}/status"))
                 mem = rss_kib if mem is None else mem
             else:
@@ -873,6 +876,12 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     eligible = [t for t in trees if not any(st.skipped_until.get((p.pid, p.start), 0.0) > now_s for p in t.members)]
     decision = pick_decision(eligible, pct, swap_free_percent(swap_total_kib, swap_free_kib), st.history, now_s, env.uptime(), env.ticks, cfg)
     if decision is None:
+        # The cached identity of a process that moved into a session cgroup or changed its adj is no member: before giving up
+        # under pressure, the processes are read again without the cache.
+        trees = build_trees(env.collect(cfg, fresh=True), cfg, own_pid)
+        eligible = [t for t in trees if not any(st.skipped_until.get((p.pid, p.start), 0.0) > now_s for p in t.members)]
+        decision = pick_decision(eligible, pct, swap_free_percent(swap_total_kib, swap_free_kib), st.history, now_s, env.uptime(), env.ticks, cfg)
+    if decision is None:
         if st.may_write("no-candidate", now_s, cfg.quiet_s):
             env.write(f"memory below threshold (available {pct:.1f} %), no candidate (earlyoom policy stays in force)")
         return "no_candidate"
@@ -1057,6 +1066,10 @@ def build_config(args: argparse.Namespace) -> tuple:
             numeric = {k: (t, m) for k, t, m in NUMERIC_KEYS}
             _check_number(dest, value, kind_name, numeric[dest][1])
             merged[dest] = value
+    # the sampling zone holds both thresholds: above it nothing is collected, so a threshold above it would never be reached
+    if merged["zone_percent"] < max(merged["growth_threshold_percent"], merged["hard_threshold_percent"]):
+        raise ConfigError(f"zone_percent ({merged['zone_percent']:g}) must be at least growth_threshold_percent "
+                          f"({merged['growth_threshold_percent']:g}) and hard_threshold_percent ({merged['hard_threshold_percent']:g})")
     ns = SimpleNamespace(**merged)
     ns.dry_run = args.dry_run
     ns.once = args.once
