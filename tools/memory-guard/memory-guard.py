@@ -513,11 +513,14 @@ def read_uptime() -> float:
     return float(_read("/proc/uptime").split()[0])
 
 
-def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace) -> list:
+def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool = False) -> list:
     """User processes (no kernel threads). One stat read per process; adj, cgroup and exe from the cache (TTL cache_ttl_s);
     the status body (RssAnon + VmSwap) only for processes of min_status_read_kib or a large virtual size (memory in swap).
     The cache key holds the name from stat besides pid and start time: an exec keeps both, and the name it changes (the
-    comm of the new program, or the title a launcher sets) makes the identity be read again at once instead of after the TTL."""
+    comm of the new program, or the title a launcher sets) makes the identity be read again at once instead of after the TTL.
+    With `fresh` the cache is not trusted at all: adj, cgroup, exe and script are read again for every process (and stored
+    for the next scan). The scan right before a signal is fresh, so an exec that keeps the name or a move to another cgroup
+    within the TTL cannot leave a stale identity in the decision to kill."""
     page_kib = os.sysconf("SC_PAGE_SIZE") // 1024
     out, seen = [], set()
     for entry in os.listdir("/proc"):
@@ -531,7 +534,7 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace) -> list:
             key = (pid, start, name)
             seen.add(key)
             w = cache.get(key)
-            if w is None or w[0] < now_s:
+            if fresh or w is None or w[0] < now_s:
                 try:
                     exe = os.readlink(f"/proc/{pid}/exe")
                 except OSError:
@@ -561,15 +564,30 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace) -> list:
     return out
 
 
-# interpreter options whose value is a separate file argument: the interpreter loads that file before the session
-# main script, so the value must not be taken for the script
-INTERPRETER_FILE_OPTS = ("--require", "-r", "--import", "--env-file", "--env-file-if-exists", "--openssl-config", "--loader", "--experimental-loader", "--preload")
+# interpreter options that take a separate value: the value can name an existing file (a preload, an environment or
+# configuration file, a log or report target) and must not be taken for the session main script. The Node part is every
+# option `node --help` lists with a required value (Node v24), so none of them can hide the launcher.
+INTERPRETER_FILE_OPTS = (
+    "-C", "-e",
+    "--require", "-r", "--import", "--env-file", "--env-file-if-exists", "--openssl-config", "--redirect-warnings",
+    "--loader", "--experimental-loader", "--preload", "--allow-fs-read", "--allow-fs-write", "--build-snapshot-config",
+    "--conditions", "--cpu-prof-dir", "--cpu-prof-interval", "--cpu-prof-name", "--diagnostic-dir", "--disable-proto",
+    "--disable-warning", "--dns-result-order", "--eval", "--experimental-default-type", "--experimental-policy",
+    "--experimental-sea-config", "--heap-prof-dir", "--heap-prof-interval", "--heap-prof-name",
+    "--heapsnapshot-near-heap-limit", "--heapsnapshot-signal", "--icu-data-dir", "--input-type",
+    "--inspect-publish-uid", "--max-http-header-size", "--network-family-autoselection-attempt-timeout",
+    "--policy-integrity", "--report-filename", "--report-signal", "--secure-heap", "--secure-heap-min",
+    "--snapshot-blob", "--test-concurrency", "--test-name-pattern", "--test-reporter", "--test-reporter-destination",
+    "--test-shard", "--test-timeout", "--title", "--tls-cipher-list", "--tls-keylog", "--trace-event-categories",
+    "--trace-event-file-pattern", "--trace-require-module", "--unhandled-rejections", "--use-largepages",
+    "--v8-pool-size", "--watch-path",
+)
 
 
 def script_arg(argv: list, cwd: str) -> str:
     """The first argument that is an existing file (no options, no =, no URLs, at most 255 characters): the launcher
     an interpreter runs the session main from. Values of interpreter options that name a separate file
-    (`--require`, `--import`, `--env-file`, `--loader` and the rest of this shape) are skipped, so a session main
+    (`--require`, `--import`, `--env-file`, `--redirect-warnings` and every other option that takes a separate value) are skipped, so a session main
     started with such an option keeps its recognition. Relative paths resolve against the process working directory;
     when the working directory cannot be read, relative arguments are skipped (a relative argument is never resolved
     against the working directory of the guard itself). No command line is logged, it can hold secrets."""
@@ -676,8 +694,8 @@ class System:
     def uptime(self) -> float:
         return read_uptime()
 
-    def collect(self, cfg: SimpleNamespace) -> list:
-        return collect_procs(self.cache, self.now(), cfg)
+    def collect(self, cfg: SimpleNamespace, fresh: bool = False) -> list:
+        return collect_procs(self.cache, self.now(), cfg, fresh)
 
     def kill(self, victims: list, wait_s: float) -> KillResult:
         return kill_procs(victims, wait_s)
@@ -798,7 +816,7 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     # again, the processes are collected again and the decision is made again on both; a host that recovered, or a decision that no
     # longer names this tree, sends no signal. The victims, the log line and the throttles come from that second look.
     # The processes first, the memory last: a scan that stalls cannot leave the reading the signal rests on old.
-    procs2 = env.collect(cfg)
+    procs2 = env.collect(cfg, fresh=True)
     avail_kib, anon_kib, swap_total_kib, swap_free_kib = env.read_memory()
     pct2 = available_percent(avail_kib, anon_kib)
     now2 = env.now()
