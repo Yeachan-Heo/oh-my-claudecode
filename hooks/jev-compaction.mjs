@@ -2062,6 +2062,17 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
         else if (was) shell.stack.top = { x, below: was.below, held: x.held ?? was.below?.held };
       } else if (push && !turn) shell.stack.push(now);
       to ??= { dir: undefined, held: now.held ?? named };
+      // A stack the tracker cannot follow exactly (a turn, an option such as -n, a call that failed and may have left the stack as it was) is replaced
+      // by one that never ends and holds the private state of the shell, of the stack before and of the target in every entry: any popd after it
+      // leads into a private directory (fail closed), until a plain cd leaves it and no pushd or popd follows.
+      if (!powershell && (push || pop) && (turn || failed || words.slice(k + 1).some((w) => /^[-+]./.test(w)))) {
+        const unsure = now.held ?? was?.held ?? to.held ?? named;
+        if (unsure !== undefined) {
+          const endless = { x: { dir: undefined, held: unsure }, held: unsure };
+          endless.below = endless;
+          shell.stack.top = endless;
+        }
+      }
       if (to.dir !== undefined) hit ??= to.held;
       // A private way back stays when the change may not have happened.
       const way = previous ?? shell.oldpwd;

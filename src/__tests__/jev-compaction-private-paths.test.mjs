@@ -355,6 +355,21 @@ describe('the stack of pushd across subshells and calls that run apart', () => {
     await expectHeld([bash('cd /data/clients; pushd /work/app; cd /work/app'), bash(command), bash('popd'), bash('cat list.csv')], held);
   });
 
+  it('returns to the private entry of the stack after a pushd that failed', async () => {
+    const failed = bash('pushd /missing', { isError: true });
+    await expectHeld([bash('cd /data/clients; pushd /work/app; cd /work/app'), failed, bash('popd'), bash('cat list.csv')], [0, 3]);
+  });
+
+  it.each([
+    ['a turn of the stack', 'pushd +1', [0, 4]],
+    ['pushd -n', 'pushd -n /tmp', [0, 4]],
+    // popd -n drops an entry below the top and stays: the tracker reads it as a change it cannot follow, so its own call is held as well.
+    ['popd -n', 'popd -n', [0, 1, 4]],
+  ])('takes every entry of the stack for private after %s, through a later plain cd', async (_label, command, held) => {
+    // The popd itself prints the stack only; the read after it is the pin.
+    await expectHeld([bash('cd /data/clients; pushd /work/app; pushd /tmp; cd /work/app'), bash(command), bash('cd /work/other'), bash('popd'), bash('cat list.csv')], held);
+  });
+
   it('keeps the stack of the shell from a list that runs in the background', async () => {
     await expectHeld([bash('cd /data/clients'), bash('pushd /work/app'), bash('popd && true &'), bash('popd'), bash('cat list.csv')], [0, 2, 3, 4]);
   });
