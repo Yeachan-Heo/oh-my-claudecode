@@ -878,7 +878,12 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     if decision is None:
         # The cached identity of a process that moved into a session cgroup or changed its adj is no member: before giving up
         # under pressure, the processes are read again without the cache.
+        # That scan can stall as well: the time, the memory and the history are taken again after it.
         trees = build_trees(env.collect(cfg, fresh=True), cfg, own_pid)
+        now_s = env.now()
+        avail_kib, anon_kib, swap_total_kib, swap_free_kib = env.read_memory()
+        pct = available_percent(avail_kib, anon_kib)
+        st.history.record(trees, now_s, cfg.growth_window_s, cfg.min_history_mib * 1024)
         eligible = [t for t in trees if not any(st.skipped_until.get((p.pid, p.start), 0.0) > now_s for p in t.members)]
         decision = pick_decision(eligible, pct, swap_free_percent(swap_total_kib, swap_free_kib), st.history, now_s, env.uptime(), env.ticks, cfg)
     if decision is None:
@@ -886,11 +891,6 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
             env.write(f"memory below threshold (available {pct:.1f} %), no candidate (earlyoom policy stays in force)")
         return "no_candidate"
     tree = decision.tree
-    st.kills = [t for t in st.kills if now_s - t < cfg.kill_window_s]
-    if not cfg.dry_run and len(st.kills) >= cfg.max_kills:
-        st.hold_until = now_s + cfg.kill_window_s
-        env.write(f"KILL-LIMIT {len(st.kills)} kills in {cfg.kill_window_s:g} s, no killing for {cfg.kill_window_s:g} s (earlyoom policy stays in force)")
-        return "limit"
     # The scan and the description can outlast a short drop or a change of the tree: right before the signal the memory is read
     # again, the processes are collected again and the decision is made again on both; a host that recovered, or a decision that no
     # longer names this tree, sends no signal. The victims, the log line and the throttles come from that second look.
@@ -917,6 +917,12 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
                   f"{'no candidate' if again is None else 'another candidate'}; no signal sent")
         return "recovered"
     tree = again.tree
+    # The kill limit is judged only for a candidate the second look confirmed, so a stale one cannot start a hold.
+    st.kills = [t for t in st.kills if now2 - t < cfg.kill_window_s]
+    if not cfg.dry_run and len(st.kills) >= cfg.max_kills:
+        st.hold_until = now2 + cfg.kill_window_s
+        env.write(f"KILL-LIMIT {len(st.kills)} kills in {cfg.kill_window_s:g} s, no killing for {cfg.kill_window_s:g} s (earlyoom policy stays in force)")
+        return "limit"
     avail_mib = avail_kib // 1024
     # A dry run reports what the live mode would do after the same second look, so the preview matches it.
     if cfg.dry_run:

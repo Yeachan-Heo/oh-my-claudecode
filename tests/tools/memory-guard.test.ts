@@ -659,6 +659,37 @@ env = M([], meminfo(10.0))
 print(json.dumps([mg.step(cli(), env, mg.State(), 999999), env.killed]))`)).toEqual(['killed', [[87]]]);
   });
 
+  it('memory that falls below the hard threshold during the no-candidate rescan is acted on in the same step', () => {
+    expect(runJson<unknown>(`
+class S(Fake):
+    def collect(self, cfg, fresh=False):
+        if fresh:
+            self.t += 5.0
+            self.mem = meminfo(10.0)
+        return [proc("python", 3.0, pid=88, ppid=1)]
+env = S([], meminfo(19.0))
+st = mg.State()
+print(json.dumps([mg.step(cli(), env, st, 999999), env.killed]))`)).toEqual(['killed', [[88]]]);
+  });
+
+  it('a candidate that left the session by the second look starts no KILL-LIMIT hold', () => {
+    expect(runJson<unknown>(`
+class L(Fake):
+    def collect(self, cfg, fresh=False):
+        gone = fresh and not self.real
+        if fresh and self.real:
+            self.t += 1.0  # the second look ends after the oldest kill left the window
+        return [proc("python", 3.0, pid=89, ppid=1, cgroup="/system.slice/x.service" if gone else SESSION)]
+env = L([], meminfo(10.0))
+env.real = False
+st = mg.State()
+st.kills = [env.t - 59.5, env.t - 30.0, env.t - 20.0]
+r1 = mg.step(cli(), env, st, 999999)
+env.real = True
+r2 = mg.step(cli(), env, st, 999999)
+print(json.dumps([r1, r2, sum("KILL-LIMIT" in l for l in env.lines), env.killed]))`)).toEqual(['recovered', 'killed', 0, [[89]]]);
+  });
+
   it('a mixed tree signals its small leaf shells too and spares the root and a wrapper shell', () => {
     expect(runJson<unknown>(`
 root = proc("runner", 0.01, start=YOUNG, pid=100, ppid=1)
