@@ -199,7 +199,8 @@ export function writeGoldenCache(f: Fixture, name: string): void {
   doc.timestamp += delta;
   if (typeof doc.lastSuccessAt === 'number') doc.lastSuccessAt += delta;
   const shift = (v: unknown): unknown => (typeof v === 'string' && v.endsWith('Z') ? new Date(Date.parse(v) + delta).toISOString() : v);
-  const walk = (x: unknown): unknown => (Array.isArray(x) ? x.map(walk) : x && typeof x === 'object' ? Object.fromEntries(Object.entries(x as Record<string, unknown>).map(([k, v]) => [k, shift(v)])) : x);
+  // every date of the cache, nested ones included (the resetsAt of each scopedWeeklyBuckets entry)
+  const walk = (x: unknown): unknown => (Array.isArray(x) ? x.map(walk) : x && typeof x === 'object' ? Object.fromEntries(Object.entries(x as Record<string, unknown>).map(([k, v]) => [k, walk(v)])) : shift(x));
   doc.data = walk(doc.data) as Record<string, unknown>;
   writeFileSync(f.cache, JSON.stringify(doc, null, 2), 'utf8');
 }
