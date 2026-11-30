@@ -1155,6 +1155,31 @@ finally:
 print(json.dumps([w.sent, w.confirmed, took < 5.0]))`)).toEqual([1, false, true]);
   });
 
+  it('an identity read that runs out of descriptors is an error, not a gone victim', () => {
+    expect(runJson<unknown>(`
+import subprocess, resource
+d = subprocess.Popen(["sleep", "60"])
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+held = []
+try:
+    p = proc("sleep", pid=d.pid)._replace(start=mg.start_time(d.pid))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+    try:
+        while True:
+            held.append(os.open("/dev/null", os.O_RDONLY))
+    except OSError:
+        pass
+    os.close(held.pop())  # one free descriptor: the pidfd takes it, the stat read finds none
+    w = mg.kill_procs([p], 1.0)
+finally:
+    for fd in held:
+        os.close(fd)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    alive = d.poll() is None
+    d.kill(); d.wait()
+print(json.dumps([w.sent, w.errors, w.confirmed, alive]))`)).toEqual([0, 1, false, true]);
+  });
+
   it('a zero wait confirms nothing though the signal went out', () => {
     expect(runJson<string>(`
 import subprocess
@@ -1217,6 +1242,19 @@ with tempfile.TemporaryDirectory() as d:
     finally:
         p2.kill(); p2.wait()
 print(json.dumps(check + [script2 == ""]))`)).toEqual([true, true, true]);
+  });
+
+  it('a native program with a positional word that is no file is described without it', () => {
+    expect(runJson<string>(`
+import subprocess, time, tempfile
+with tempfile.TemporaryDirectory() as d:
+    p = subprocess.Popen(["sleep", "60"], cwd=d)
+    try:
+        time.sleep(0.3)
+        script = mg.describe_proc(p.pid)[1]
+    finally:
+        p.kill(); p.wait()
+print(json.dumps(script))`)).toBe('');
   });
 
   it('an existing file with = in its name is the script name', () => {
@@ -1992,6 +2030,31 @@ with tempfile.TemporaryDirectory() as d:
     main = proc("runtime", 0.4, adj=100, pid=72, ppid=1, exe="/home/ops/.bun/bin/bun", cgroup=HC, script=script)._replace(files=mg.file_args(argv, d))
     work = proc("python", 17.0, adj=100, pid=73, ppid=72, cgroup=HC, start=YOUNG)
     print(json.dumps([script == entry, mg.script_arg(argv, d) == entry, bool(mg.is_member(work, cfg, procs={72: main, 73: work}))]))`)).toEqual([true, false, true]);
+  });
+
+  it('Bun runs an attached -eCODE and -pCODE, and its bare inspector flags leave the next word the entry', () => {
+    expect(runJson<unknown>(`
+import tempfile
+with tempfile.TemporaryDirectory() as d:
+    main = os.path.join(d, "node_modules", "@anthropic-ai", "claude-code", "cli.js")
+    os.makedirs(os.path.dirname(main))
+    with open(main, "w") as h: h.write("x")
+    bun = "/usr/local/bin/bun"
+    out = [os.path.relpath(s, d) if s else "" for s in (mg.script_arg(argv, d) for argv in (
+        [bun, "-esetInterval(() => 0, 1000)", main],
+        [bun, "-pprocess.argv", main],
+        [bun, "--inspect-wait", main],
+        [bun, "--inspect-brk", main],
+        [bun, "--inspect-wait=9229", main],
+        [bun, "-rexpress", main],
+        ["/usr/bin/python3", "-cimport time", main],
+        ["/usr/bin/node", "-rexpress", main],
+    ))]
+print(json.dumps(out))`)).toEqual([
+      '', '', 'node_modules/@anthropic-ai/claude-code/cli.js', 'node_modules/@anthropic-ai/claude-code/cli.js',
+      'node_modules/@anthropic-ai/claude-code/cli.js', 'node_modules/@anthropic-ai/claude-code/cli.js', '',
+      'node_modules/@anthropic-ai/claude-code/cli.js',
+    ]);
   });
 
   it('an unlinked bare entry ends the scan: a later marker path is data, an unlinked file: URL after -- is the entry', () => {

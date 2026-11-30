@@ -614,10 +614,10 @@ INTERPRETER_FILE_OPTS = (
 )
 
 # Bun's options that take a separate value (`bun --help` of Bun 1.3, each checked to take one); `-c`/`--config` and
-# `--inspect` take theirs only after =
+# `--inspect`, `--inspect-wait`, `--inspect-brk` take theirs only after =
 BUN_VALUE_OPTS = (
     "--elide-lines", "-F", "--filter", "--shell", "--watch-kill-signal", "-r", "--preload", "--require", "--import",
-    "--inspect-wait", "--inspect-brk", "--cpu-prof-name", "--cpu-prof-dir", "--cpu-prof-interval", "--heap-prof-name",
+    "--cpu-prof-name", "--cpu-prof-dir", "--cpu-prof-interval", "--heap-prof-name",
     "--heap-prof-dir", "--heap-prof-interval", "--install", "--port", "--conditions", "--fetch-preconnect",
     "--max-http-header-size", "--dns-result-order", "--redirect-warnings", "--disable-warning", "--title",
     "--unhandled-rejections", "--console-depth", "--user-agent", "--cron-title", "--cron-period", "--main-fields",
@@ -674,16 +674,26 @@ def file_args(argv: list, cwd: str, markers: tuple = ()) -> tuple:
 # (node -c) or run a package script (node --run): no later argument is an entry script then, it is only data in argv.
 # Bun's -c is its configuration file, so Bun has its own set.
 EVAL_OPTS = ("-e", "--eval", "-p", "--print", "-c", "--check", "--run")
-EVAL_CLUSTER = re.compile(r"-[a-zA-Z]*[epc][a-zA-Z]*")
 BUN_EVAL_OPTS = ("-e", "--eval", "-p", "--print")
 # a Bun word that runs the file after it
 BUN_SUBCOMMANDS = ("run",)
 
 
 def _eval_opt(a: str, bun: bool) -> bool:
-    if bun:
-        return a.split("=", 1)[0] in BUN_EVAL_OPTS
-    return a.split("=", 1)[0] in EVAL_OPTS or (not a.startswith("--") and EVAL_CLUSTER.fullmatch(a) is not None)
+    """A long eval option (with or without =), or a short cluster holding an eval letter before any letter that takes a
+    value: `-pe`, `-e=CODE` and the attached `-eCODE` (Bun and Python run it, `bun -econsole.log(1) DATA`)."""
+    if a.startswith("--"):
+        return a.split("=", 1)[0] in (BUN_EVAL_OPTS if bun else EVAL_OPTS)
+    if not a.startswith("-"):
+        return False
+    evals = "ep" if bun else "epc"
+    values = BUN_VALUE_OPTS if bun else INTERPRETER_FILE_OPTS
+    for ch in a[1:]:
+        if ch in evals:
+            return True
+        if not ch.isalpha() or "-" + ch in values:
+            return False  # the rest is the value of the option before it
+    return False
 
 
 def cgroup_path(text: str) -> str:
@@ -755,21 +765,26 @@ def describe_proc(pid: int) -> tuple:
     except OSError:
         exe = ""
     script = script_arg(argv, cwd, exe)
-    return cwd, os.path.basename(script) if script else ""
+    # only an existing file is named: a positional argument that is no file (of a native program) can be a secret
+    return cwd, os.path.basename(script) if script and os.path.isfile(script) else ""
 
 
 # ---------------------------------------------------------------- killing
 
 def send_kill(p: Proc) -> Optional[int]:
     """SIGKILL through pidfd after a start-time identity check; returns the pidfd (for the wait), or None when the
-    process is gone or the PID belongs to another process now. Any other failure to open the pidfd (EMFILE, ENFILE)
-    raises, so the caller does not take it for an end of the process."""
+    process is gone or the PID belongs to another process now. Any other failure to open the pidfd or to read the identity
+    (EMFILE, ENFILE) raises, so the caller does not take it for an end of the process."""
     try:
         fd = os.pidfd_open(p.pid)
     except ProcessLookupError:
         return None
     try:
-        if start_time(p.pid) != p.start:
+        try:
+            start = _stat_fields(p.pid)[3]
+        except (FileNotFoundError, ProcessLookupError, ValueError, IndexError):
+            start = None  # the process is gone (or its stat is a zombie's leftover)
+        if start != p.start:
             os.close(fd)
             return None
         signal.pidfd_send_signal(fd, signal.SIGKILL)
