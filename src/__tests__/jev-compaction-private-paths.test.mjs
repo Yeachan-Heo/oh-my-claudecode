@@ -1226,6 +1226,32 @@ describe('a user message that quotes a withheld result in the task of a request'
     expect(run.body).toContain(PLAIN);
   });
 
+  it('holds back a later public call that copies the withheld result, its input and its result', async () => {
+    const calls = [
+      { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
+      { ...bash(`printf '%s' ${IDENT}`), text: () => `${IDENT} ${'p'.repeat(400)}` },
+      bash('grep -c r /work/app/a.txt'),
+    ];
+    const run = await compact(calls, { score: 1 });
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.body).not.toContain(IDENT);
+    expect(run.body).toContain(mark(2)); // the unrelated public call is still scored
+  });
+
+  it('holds a quotation back when the task masks a secret-shaped part of it', async () => {
+    const quoted = `leftprivatecharsXX api_key=ABCD1234 rightprivatecharsYY`;
+    const calls = [bash('cd /home/u/vault'), { ...bash('cat today.md'), text: () => `${quoted} ${'v'.repeat(600)}` }, bash('grep -c r /work/app/a.txt'), bash('grep -c s /work/app/b.txt')];
+    const messages = handled([
+      ...conversation(calls).slice(0, -2),
+      { role: 'user', text: `See: ${quoted}`, toolUses: [], handle: 'quote' },
+      { role: 'user', text: PLAIN, toolUses: [], handle: 'plain' },
+    ]);
+    const run = await compact(calls, { score: 1, messages });
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.body).not.toContain('leftprivatecharsXX');
+    expect(run.body).toContain(PLAIN);
+  });
+
   it('holds the /compact instructions back when they quote the result', async () => {
     const run = await compact(calls, { score: 1, env: { OMC_JEV_COMPACT_BLOCKS: 'active' }, messages: rows(), instructions: `Summarize the work. The number I meant is ${IDENT}.` });
     expect(run.record).toMatchObject({ result: 'jev' });
@@ -1319,5 +1345,9 @@ describe('a failed change of directory in the same call', () => {
     ['after ;', 'cd /work/missing; cat list.csv'],
   ])('holds the command after it in the private directory (%s)', async (_label, command) => {
     await expectHeld([bash('cd /data/clients'), bash(command, { text: (m) => `${m} bash: line 1: cd: /work/missing: No such file or directory` })], [0, 1]);
+  });
+
+  it('holds the command after a cd right before || whose error is redirected and whose call succeeds', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('cd /work/missing 2>/dev/null || cat list.csv'), bash('cat build.log')], [0, 1, 2]);
   });
 });

@@ -2003,7 +2003,8 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     let k = 0;
     if (CONSTRUCT_CLOSE.has(words[0])) constructs = Math.max(0, constructs - 1);
     if (CONSTRUCT_OPEN.has(words[0])) constructs++;
-    let branch = constructs > 0 || before === '&&' || before === '||';
+    // A command right before || may fail with its error redirected, and the call still succeed: its change of directory is uncertain as well.
+    let branch = constructs > 0 || before === '&&' || before === '||' || after === '||';
     // An opening word counts on every word of the chain of prefixes, not only as the first one (`for`, `case` and `select` are none of the prefixes, so the chain reads them); the first word is counted above, and no word counts twice.
     for (; k < words.length && (SHELL_PREFIXES.has(words[k]) || CONSTRUCT_OPEN.has(words[k]) || /^\w+=/.test(words[k])); k++) {
       if (k > 0 && CONSTRUCT_OPEN.has(words[k])) constructs++;
@@ -2831,7 +2832,9 @@ function userTask(messages, instructions, queued = new Map(), privatePaths = [],
 // The task and the instructions a request sends (userTask): a part that quotes a result a private path withholds (quoteIndex) drops out, as a block that quotes one is never asked about and a line that names a secret path is omitted. `withheld` gives their texts (withheldTexts); without it, or without a quotation, the task goes out as userTask read it.
 async function userTaskWithoutWithheldQuotes(user, withheld) {
   if (!withheld) return user;
-  const quotes = quoteIndex(await withheld());
+  // The task is masked (maskSecrets) before it is compared: the withheld texts are compared both as they are and masked the same way.
+  const texts = await withheld();
+  const quotes = quoteIndex([...texts, ...texts.map(maskSecrets).filter((m, i) => m !== texts[i])]);
   if (!quotes) return user;
   return { ...user, task: user.task.filter((part) => !quotes(part)), instructions: user.instructions && !quotes(user.instructions) ? user.instructions : undefined };
 }
@@ -5665,6 +5668,8 @@ async function askBlockVerdicts($, cfg, items, opts) {
 // from. A block quotes such a result when the two share a run of QUOTE_CHARS characters, or a shorter run with a digit in it (an identifier, an amount, a date): common words make
 // shorter runs by chance. Every run of the withheld results stands in the index once, the long ones by a 32-bit hash of their characters (a hit is checked against the words
 // themselves), so a block is read in time linear in its own length and theirs. The results are indexed up to QUOTE_MAX_CHARS together; beyond that every block counts as quoting one.
+// A word of an input that holds a slash: a path, compared as a path by the other rules, not as copied text.
+const INPUT_PATH_WORD = /[^\s"']*[\\/][^\s"']*/g;
 const QUOTE_CHARS = 32;
 const QUOTE_DIGIT_CHARS = 8;
 const QUOTE_MAX_CHARS = 500000;
@@ -7598,6 +7603,19 @@ async function decide($, e, cfg, record, started, pending) {
     return { fallback: blocked };
   }
 
+  // The results the private paths withhold in this conversation (withheldTexts over the candidates of this compaction), read once: the task and the instructions of every outgoing request are held against them, the verdict pass compares its blocks with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
+  // They are searched in the whole transcript, the tail too: a result the tail keeps is not a candidate, yet a later message may quote it.
+  let withheldRead;
+  const withheld = cfg.privatePaths.length
+    ? () => (withheldRead ??= withheldTexts(findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: messages.length, marks }), () => findCandidates(messages, [], cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: messages.length })))
+    : undefined;
+  // A later call whose input copies a withheld result word for word (quoteIndex) is held like a prose call that names a secret path. Results are not compared:
+  // unrelated output shares runs with a withheld result too often (repeated lines, dates), and a copy of private text starts in the input that writes it.
+  // The path words of an input are left out (a directory with a digit in its name, such as a temporary directory of the host, would match by itself).
+  // Beyond QUOTE_MAX_CHARS of withheld text the index takes everything for a quote: inputs are then not compared, or no call could be scored.
+  const copyTexts = withheld ? await withheld() : [];
+  const copies = copyTexts.reduce((n, x) => n + x.length, 0) <= QUOTE_MAX_CHARS ? quoteIndex(copyTexts) : undefined;
+  if (copies) for (const c of candidates) if (!c.secret && !c.proseSecret && c.textOnly && copies(inputJson(c.use.input).replace(INPUT_PATH_WORD, ' '))) c.proseSecret = true;
   // Newest results first; only text results of calls outside secret paths are asked about.
   const askable = [...candidates].sort((a, b) => b.resIdx - a.resIdx).filter((c) => !c.secret && !c.proseSecret && !c.taskOutput && c.textOnly);
   record.secret_skipped = candidates.filter((c) => c.secret).length;
@@ -7616,12 +7634,6 @@ async function decide($, e, cfg, record, started, pending) {
   let asked = askable.slice(0, BATCH * Math.min(MAX_REQUESTS, left));
   record.asked = asked.length;
 
-  // The results the private paths withhold in this conversation (withheldTexts over the candidates of this compaction), read once: the task and the instructions of every outgoing request are held against them, the verdict pass compares its blocks with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
-  // They are searched in the whole transcript, the tail too: a result the tail keeps is not a candidate, yet a later message may quote it.
-  let withheldRead;
-  const withheld = cfg.privatePaths.length
-    ? () => (withheldRead ??= withheldTexts(findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: messages.length, marks }), () => findCandidates(messages, [], cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: messages.length })))
-    : undefined;
   const user = await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, cfg.notUserPrefixes), withheld);
   // Agent messages to files run next to the scoring requests (no request of their own); their result comes before the plan.
   const agentsRun = agentOpts ? moveAgentMessages($, cfg, trimmed, { ...agentOpts, write: cfg.mode === 'active', deadline }) : undefined;
