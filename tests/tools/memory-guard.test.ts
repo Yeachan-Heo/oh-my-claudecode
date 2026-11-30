@@ -1189,19 +1189,18 @@ with tempfile.TemporaryDirectory() as d:
 print(json.dumps(check + [script2 == ""]))`)).toEqual([true, true, true]);
   });
 
-  it('options and URLs are never the script name; an existing file with = in its name is', () => {
+  it('an existing file with = in its name is the script name', () => {
     expect(runJson<string>(`
 import subprocess, time, tempfile
 with tempfile.TemporaryDirectory() as d:
     with open(os.path.join(d, "a=b.py"), "w") as f:
-        f.write("import time\\ntime.sleep(30)\\n")
+        f.write("setTimeout(() => {}, 30000)\\n")
     with open(os.path.join(d, "-flag.py"), "w") as f:
         f.write("x")
     os.mkdir(os.path.join(d, "https:"))
     with open(os.path.join(d, "https:", "x"), "w") as f:
         f.write("x")
-    p = subprocess.Popen([sys.executable, "-I", "-", "-flag.py", "https://x", "KEY=zzz", "a=b.py"], cwd=d, stdin=subprocess.PIPE)
-    p.stdin.write(b"import time; time.sleep(30)\\n"); p.stdin.close()
+    p = subprocess.Popen([${JSON.stringify(process.execPath)}, "a=b.py", "-flag.py", "https://x", "KEY=zzz"], cwd=d)
     try:
         time.sleep(0.3)
         script = mg.describe_proc(p.pid)[1]
@@ -1349,12 +1348,10 @@ print(json.dumps([os.path.basename(p.script), mg.session_main_script(p, cfg), mg
 import subprocess, time, tempfile
 with tempfile.TemporaryDirectory() as d:
     shim = os.path.join(d, "claude")
-    with open(shim, "w") as f: f.write("#!/usr/bin/env node\\n")
+    with open(shim, "w") as f: f.write("setTimeout(() => {}, 30000)\\n")
     preload = os.path.join(d, "preload.js")
     with open(preload, "w") as f: f.write("//\\n")
-    # the code comes from stdin ("-"), so the rest of the command line is argv, as for an interpreter-run main
-    p = subprocess.Popen([sys.executable, "-I", "-", "--require", preload, shim], cwd=d, stdin=subprocess.PIPE)
-    p.stdin.write(b"import time; time.sleep(30)\\n"); p.stdin.close()
+    p = subprocess.Popen([${JSON.stringify(process.execPath)}, "--require", preload, shim], cwd=d)
     try:
         time.sleep(0.3)
         script = mg.describe_proc(p.pid)[1]
@@ -1899,6 +1896,39 @@ with tempfile.TemporaryDirectory() as d:
         work = proc("python", 17.0, adj=100, pid=63, ppid=62, cgroup=HC, start=YOUNG)
         out.append([svc.script, bool(mg.is_member(work, cfg, procs={62: svc, 63: work}))])
     print(json.dumps(out))`)).toEqual([['', false], ['', false], ['', false], ['', false], ['', false]]);
+  });
+
+  it('the entry script is parsed per interpreter: stdin, the end of options, Bun -c and Node value options', () => {
+    expect(runJson<unknown>(`
+import tempfile
+with tempfile.TemporaryDirectory() as d:
+    main = os.path.join(d, "node_modules", "@anthropic-ai", "claude-code", "cli.js")
+    os.makedirs(os.path.dirname(main))
+    data = os.path.join(d, "data", "@anthropic-ai", "claude-code", "input")
+    os.makedirs(os.path.dirname(data))
+    store = os.path.join(d, "store.db")
+    conf = os.path.join(d, "bunfig.toml")
+    for f in (main, data, store, conf):
+        with open(f, "w") as h: h.write("x")
+    cases = [
+        ["/usr/bin/node", "-", data],
+        ["/usr/bin/node", "--", "-", data],
+        ["/usr/bin/node", "--", main],
+        ["/usr/bin/node", "--localstorage-file", store, main],
+        ["/usr/bin/node", "--test-global-setup", store, main],
+        ["/usr/local/bin/bun", "-c=" + conf, main],
+        ["/usr/local/bin/bun", "--config", main],
+        ["/usr/local/bin/bun", "-e", "1", data],
+        ["/usr/local/bin/bun", "--tsconfig-override", store, main],
+        ["/usr/bin/node", "-c", data],
+        ["/usr/bin/node", "--", "missing.js", data],
+    ]
+    print(json.dumps([os.path.relpath(mg.script_arg(a, d), d) if mg.script_arg(a, d) else "" for a in cases]))`)).toEqual([
+      '', '', 'node_modules/@anthropic-ai/claude-code/cli.js',
+      'node_modules/@anthropic-ai/claude-code/cli.js', 'node_modules/@anthropic-ai/claude-code/cli.js',
+      'node_modules/@anthropic-ai/claude-code/cli.js', 'node_modules/@anthropic-ai/claude-code/cli.js', '',
+      'node_modules/@anthropic-ai/claude-code/cli.js', '', '',
+    ]);
   });
 
   it('a main recognized by its executable under another comm counts as the ancestor', () => {

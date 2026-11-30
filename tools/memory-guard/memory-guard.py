@@ -589,8 +589,8 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
 
 # interpreter options that take a separate value: the value can name an existing file (a preload, an environment or
 # configuration file, a log or report target) and must not be taken for the session main script that a process is
-# described by. The Node part is every option `node --help` of Node v20 lists with a required value, and the ones of
-# later versions known to take a file. Recognition of a session main does not rest on this list: file_args protects on a
+# described by. The Node part is every option `node --help` of Node v20 and v24 lists with a required value (each checked
+# to take a separate one on v24). Recognition of a session main does not rest on this list: file_args protects on a
 # launcher marker in any file argument, so an option missing here cannot expose the main to a signal.
 INTERPRETER_FILE_OPTS = (
     "-C", "-e",
@@ -606,6 +606,23 @@ INTERPRETER_FILE_OPTS = (
     "--test-shard", "--test-timeout", "--title", "--tls-cipher-list", "--tls-keylog", "--trace-event-categories",
     "--trace-event-file-pattern", "--trace-require-module", "--unhandled-rejections", "--use-largepages",
     "--v8-pool-size", "--watch-path",
+    "--debug-port", "--experimental-package-map", "--experimental-test-isolation", "--experimental-test-tag-filter",
+    "--inspect-port", "--localstorage-file", "--max-old-space-size-percentage", "--report-dir", "--report-directory",
+    "--test-coverage-branches", "--test-coverage-exclude", "--test-coverage-functions", "--test-coverage-include",
+    "--test-coverage-lines", "--test-global-setup", "--test-isolation", "--test-random-seed", "--test-rerun-failures",
+    "--test-skip-pattern", "--watch-kill-signal",
+)
+
+# Bun's options that take a separate value (`bun --help` of Bun 1.3, each checked to take one); `-c`/`--config` and
+# `--inspect` take theirs only after =
+BUN_VALUE_OPTS = (
+    "--elide-lines", "-F", "--filter", "--shell", "--watch-kill-signal", "-r", "--preload", "--require", "--import",
+    "--inspect-wait", "--inspect-brk", "--cpu-prof-name", "--cpu-prof-dir", "--cpu-prof-interval", "--heap-prof-name",
+    "--heap-prof-dir", "--heap-prof-interval", "--install", "--port", "--conditions", "--fetch-preconnect",
+    "--max-http-header-size", "--dns-result-order", "--redirect-warnings", "--disable-warning", "--title",
+    "--unhandled-rejections", "--console-depth", "--user-agent", "--cron-title", "--cron-period", "--main-fields",
+    "--extension-order", "--tsconfig-override", "-d", "--define", "--drop", "--feature", "-l", "--loader",
+    "--jsx-factory", "--jsx-fragment", "--jsx-import-source", "--jsx-runtime", "--env-file", "--cwd",
 )
 
 
@@ -653,14 +670,18 @@ def file_args(argv: list, cwd: str, markers: tuple = ()) -> tuple:
     return tuple(out)
 
 
-# options that make an interpreter run code from its command line (node -e/-p, python and shells -c) or only check a file
-# (node -c): no later argument is an entry script then, it is only data in argv
-EVAL_OPTS = ("-e", "--eval", "-p", "--print", "-c", "--check")
+# options that make an interpreter run code from its command line (node -e/-p, python and shells -c), only check a file
+# (node -c) or run a package script (node --run): no later argument is an entry script then, it is only data in argv.
+# Bun's -c is its configuration file, so Bun has its own set.
+EVAL_OPTS = ("-e", "--eval", "-p", "--print", "-c", "--check", "--run")
 EVAL_CLUSTER = re.compile(r"-[a-zA-Z]*[epc][a-zA-Z]*")
+BUN_EVAL_OPTS = ("-e", "--eval", "-p", "--print")
 
 
-def _eval_opt(a: str) -> bool:
-    return a in EVAL_OPTS or a.split("=", 1)[0] in EVAL_OPTS or (not a.startswith("--") and EVAL_CLUSTER.fullmatch(a) is not None)
+def _eval_opt(a: str, bun: bool) -> bool:
+    if bun:
+        return a.split("=", 1)[0] in BUN_EVAL_OPTS
+    return a.split("=", 1)[0] in EVAL_OPTS or (not a.startswith("--") and EVAL_CLUSTER.fullmatch(a) is not None)
 
 
 def script_arg(argv: list, cwd: str) -> str:
@@ -671,14 +692,23 @@ def script_arg(argv: list, cwd: str) -> str:
     started with such an option keeps its recognition. Relative paths resolve against the process working directory;
     when the working directory cannot be read, relative arguments are skipped (a relative argument is never resolved
     against the working directory of the guard itself). No command line is logged, it can hold secrets."""
+    bun = bool(argv) and os.path.basename(argv[0]) == "bun"
+    value_opts = BUN_VALUE_OPTS if bun else INTERPRETER_FILE_OPTS
     skip_value = False
-    for a in argv[1:]:
+    for i, a in enumerate(argv[1:], 1):
         if skip_value:
             skip_value = False
             continue
-        if _eval_opt(a):
+        if a == "-":
+            return ""  # the script is read from stdin, a later path is data
+        if a == "--":
+            # the end of the options: the next argument is the entry, or stdin
+            nxt = argv[i + 1] if i + 1 < len(argv) else ""
+            f = _path_arg(nxt, cwd, equals=True)  # "-" (stdin) is no path
+            return f if f and os.path.isfile(f) else ""
+        if _eval_opt(a, bun):
             return ""  # eval mode: the code comes from the command line, a later path is data
-        if a in INTERPRETER_FILE_OPTS:
+        if a in value_opts:
             skip_value = True
             continue
         f = _path_arg(a, cwd, equals=True)
