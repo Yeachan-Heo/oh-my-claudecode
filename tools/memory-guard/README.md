@@ -131,7 +131,8 @@ on the same memory picture of the host.
   path (the guard skips relative arguments instead of resolving them against its own directory), and install layouts
   outside the default marker list; on such hosts extend `protected_exe_basenames` and `protected_exe_markers` in the
   configuration file. In doubt the guard protects: a process that merely looks like the session main is shielded, not
-  signaled.
+  signaled. A marker in any other file argument shields the process itself, but only the entry script makes an interpreter the
+  session-main ancestor of its children.
 - No signal without the identity check: every kill re-reads the start time of the process from `/proc/PID/stat` and
   signals through pidfd, so a reused PID cannot receive the signal meant for its predecessor.
 - A session below the minimum candidate size is invisible to the guard (many average jobs at once), as is growth outside
@@ -166,7 +167,8 @@ configuration file that is not valid UTF-8), `3` the loop gave up after `--max-c
 | in the sampling zone, above the growth and hard thresholds | the scan runs and the history is sampled, nothing else |
 | no candidate | one `no candidate` line per `--quiet-s`, nothing is signaled (the earlyoom policy stays in force) |
 | a victim that disappeared between the decision and the signal | `NO-KILL-PROCESS-GONE`, it counts toward no kill budget |
-| memory that recovered while the tree was scanned and described | memory is read again right before the signal (after the processes are collected again, with the identity cache bypassed so adj, cgroup, executable and script are read anew, and the reading is the last thing taken), and the decision is made again on both; the victims, the kill line and the throttles come from that second look; when it names no candidate or another tree, `RECHECK-NO-KILL` and no signal |
+| a signal that could not be sent for another reason (no file descriptor left for a pidfd) | the kill is not confirmed and the line carries `errors=N`; with no signal sent at all, `NO-KILL-SIGNAL-FAILED` |
+| memory that recovered while the tree was scanned and described | memory is read again right before the signal (after the processes are collected again, with the identity cache bypassed so adj, cgroup, executable and script are read anew, and the reading is the last thing taken), and the decision is made again on both; the victims, the kill line and the throttles come from that second look; when it names no candidate or another tree, `RECHECK-NO-KILL` and no signal; any reread above `zone_percent` clears the growth history like the first reading |
 | a victim without kill confirmation | not signaled again for `unconfirmed_backoff_s`, other candidates stay eligible |
 | a read error in the loop | a line at most once per `--quiet-s`, the tick is skipped and retried; after 20 in a row exit 3 |
 | a mlockall that fails | a warning line, the loop runs unlocked |

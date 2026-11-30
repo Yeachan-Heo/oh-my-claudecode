@@ -690,6 +690,25 @@ r2 = mg.step(cli(), env, st, 999999)
 print(json.dumps([r1, r2, sum("KILL-LIMIT" in l for l in env.lines), env.killed]))`)).toEqual(['recovered', 'killed', 0, [[89]]]);
   });
 
+  it('a reread after the scan that leaves the sampling zone clears the growth history', () => {
+    expect(runJson<unknown>(`
+class Z(Fake):
+    def collect(self, cfg, fresh=False):
+        if self.leave:
+            self.mem = meminfo(50.0)
+        return list(self.procs)
+env = Z([proc("python", 3.0, start=YOUNG, pid=91, ppid=1)], meminfo(30.0))
+env.leave = False
+st = mg.State()
+r1 = mg.step(cli(), env, st, 999999)
+had = bool(st.history.data)
+env.leave = True
+env.mem = meminfo(30.0)
+env.t += 1.0
+r2 = mg.step(cli(), env, st, 999999)
+print(json.dumps([r1, had, r2, bool(st.history.data)]))`)).toEqual(['zone', true, 'outside_zone', false]);
+  });
+
   it('a mixed tree signals its small leaf shells too and spares the root and a wrapper shell', () => {
     expect(runJson<unknown>(`
 root = proc("runner", 0.01, start=YOUNG, pid=100, ppid=1)
@@ -1059,6 +1078,37 @@ finally:
         if k.poll() is None:
             k.kill(); k.wait()
 print(json.dumps([w.sent == 3, w.confirmed, codes == [-9, -9, -9]]))`)).toEqual([true, true, true]);
+  });
+
+  it('a pidfd that cannot be opened for lack of descriptors is an error, not a vanished victim', () => {
+    expect(runJson<unknown>(`
+import errno, subprocess
+from unittest import mock
+d = subprocess.Popen(["sleep", "60"])
+real = os.pidfd_open
+def opener(pid, *a):
+    if pid == 4242:
+        raise OSError(errno.EMFILE, "Too many open files")
+    return real(pid, *a)
+try:
+    p = proc("sleep", pid=d.pid)._replace(start=mg.start_time(d.pid))
+    q = proc("sleep", pid=4242)
+    with mock.patch.object(os, "pidfd_open", side_effect=opener):
+        w = mg.kill_procs([p, q], 5.0)
+        none = mg.kill_procs([q], 1.0)
+    d.wait(timeout=5)
+finally:
+    if d.poll() is None:
+        d.kill(); d.wait()
+print(json.dumps([w.sent, w.confirmed, w.errors, none.sent, none.errors]))`)).toEqual([1, false, 1, 0, 1]);
+  });
+
+  it('a signal that failed for every victim is logged as such, not as a vanished process', () => {
+    expect(runJson<unknown>(`
+env = Fake([proc("python", 17.0, start=YOUNG, pid=90, ppid=1)], meminfo(10.0))
+env.result = mg.KillResult(0, False, 1.0, (), 1)
+r = mg.step(cli(), env, mg.State(), 999999)
+print(json.dumps([r, [l.split()[0] for l in env.lines]]))`)).toEqual(['no_kill', ['NO-KILL-SIGNAL-FAILED']]);
   });
 
   it('a zero wait confirms nothing though the signal went out', () => {
@@ -1791,6 +1841,16 @@ for i, script in enumerate(("/usr/local/bin/claude", "/proj/node_modules/@openai
     table = {30 + 2*i: main, 31 + 2*i: work}
     out.append(bool(mg.is_member(work, cfg, procs=table)))
 print(json.dumps(out))`)).toEqual([true, true, true]);
+  });
+
+  it('a node service with a later marker path argument shields itself but passes no membership to its children', () => {
+    expect(runJson<unknown>(`
+cfg = cli()
+svc = proc("node", 0.4, adj=100, pid=50, ppid=1, exe="/usr/bin/node", cgroup=HC, script="/srv/app/server.js")._replace(
+    files=("/srv/app/server.js", "/tmp/@anthropic-ai/claude-code/input"))
+work = proc("python", 17.0, adj=100, pid=51, ppid=50, cgroup=HC, start=YOUNG)
+table = {50: svc, 51: work}
+print(json.dumps([mg.session_main(svc, cfg), bool(mg.is_member(work, cfg, procs=table))]))`)).toEqual([true, false]);
   });
 
   it('a main recognized by its executable under another comm counts as the ancestor', () => {

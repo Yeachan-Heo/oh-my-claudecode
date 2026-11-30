@@ -287,6 +287,7 @@ class KillResult(NamedTuple):
     confirmed: bool
     ms: float
     victims: tuple = ()
+    errors: int = 0  # victims a signal could not be sent to for another reason than their end (EMFILE, EPERM)
 
 
 def available_percent(avail_kib: int, anon_kib: int) -> float:
@@ -318,10 +319,11 @@ def session_main_solid(p: Proc, cfg: SimpleNamespace) -> bool:
     return any(m in p.exe for m in cfg.protected_exe_markers)
 
 
-def session_main_script(p: Proc, cfg: SimpleNamespace) -> bool:
+def session_main_script(p: Proc, cfg: SimpleNamespace, files: bool = True) -> bool:
     """A session main recognized by the script argument an interpreter (npm, bun, SDK) runs the main from: the script
-    basename matches a session main name or the script path holds a marker."""
-    for script in (p.script, *p.files):
+    basename matches a session main name or the script path holds a marker. With files, any file argument counts too
+    (it protects the process itself); the ancestor role rests on the entry script alone."""
+    for script in (p.script, *(p.files if files else ())):
         if not script:
             continue
         if cfg.session_main_names_re.match(os.path.basename(script)):
@@ -350,7 +352,7 @@ def has_session_main_ancestor(p: Proc, procs: dict, cfg: SimpleNamespace) -> boo
         q = procs.get(pid)
         if q is None:
             return False
-        if session_main_solid(q, cfg) or (session_main_script(q, cfg) and is_interpreter(q)):
+        if session_main_solid(q, cfg) or (session_main_script(q, cfg, files=False) and is_interpreter(q)):
             return True
         pid = q.ppid
     return False
@@ -697,10 +699,11 @@ def describe_proc(pid: int) -> tuple:
 
 def send_kill(p: Proc) -> Optional[int]:
     """SIGKILL through pidfd after a start-time identity check; returns the pidfd (for the wait), or None when the
-    process is gone or the PID belongs to another process now."""
+    process is gone or the PID belongs to another process now. Any other failure to open the pidfd (EMFILE, ENFILE)
+    raises, so the caller does not take it for an end of the process."""
     try:
         fd = os.pidfd_open(p.pid)
-    except OSError:
+    except ProcessLookupError:
         return None
     try:
         if start_time(p.pid) != p.start:
@@ -719,8 +722,13 @@ def kill_procs(victims: list, wait_s: float) -> KillResult:
     survives re-parented to pid 1)."""
     t0 = time.monotonic()
     fds, hit = [], []
+    errors = 0
     for p in victims:
-        fd = send_kill(p)
+        try:
+            fd = send_kill(p)
+        except OSError:
+            errors += 1
+            continue
         if fd is not None:
             fds.append(fd)
             hit.append(p)
@@ -738,7 +746,7 @@ def kill_procs(victims: list, wait_s: float) -> KillResult:
     finally:
         for fd in fds:
             os.close(fd)
-    return KillResult(len(fds), bool(fds) and remaining == 0, (time.monotonic() - t0) * 1000.0, tuple(hit))
+    return KillResult(len(fds), bool(fds) and remaining == 0 and errors == 0, (time.monotonic() - t0) * 1000.0, tuple(hit), errors)
 
 
 # ---------------------------------------------------------------- system interface and loop
@@ -866,6 +874,10 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     # and so does the pressure: the memory is read again after the scan, so a drop during it is acted on in this step
     avail_kib, anon_kib, swap_total_kib, swap_free_kib = env.read_memory()
     pct = available_percent(avail_kib, anon_kib)
+    if pct >= cfg.zone_percent:
+        # a reread out of the sampling zone resets the growth history like the first reading does
+        st.history.clear()
+        return "outside_zone"
     st.history.record(trees, now_s, cfg.growth_window_s, cfg.min_history_mib * 1024)
     if pct >= max(cfg.growth_threshold_percent, cfg.hard_threshold_percent):
         return "zone"
@@ -883,6 +895,9 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
         now_s = env.now()
         avail_kib, anon_kib, swap_total_kib, swap_free_kib = env.read_memory()
         pct = available_percent(avail_kib, anon_kib)
+        if pct >= cfg.zone_percent:
+            st.history.clear()
+            return "outside_zone"
         st.history.record(trees, now_s, cfg.growth_window_s, cfg.min_history_mib * 1024)
         eligible = [t for t in trees if not any(st.skipped_until.get((p.pid, p.start), 0.0) > now_s for p in t.members)]
         decision = pick_decision(eligible, pct, swap_free_percent(swap_total_kib, swap_free_kib), st.history, now_s, env.uptime(), env.ticks, cfg)
@@ -910,6 +925,11 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     pct2 = available_percent(avail_kib, anon_kib)
     # The history is recorded again at the second look, which also drops the samples that left the growth window while the
     # description or the scans stalled, so a growth is judged over the window that ends now.
+    if pct2 >= cfg.zone_percent:
+        st.history.clear()
+        env.write(f"RECHECK-NO-KILL memory read again before the signal: available {pct2:.1f} % (was {pct:.1f} %), "
+                  "out of the sampling zone; no signal sent")
+        return "recovered"
     st.history.record(fresh, now2, cfg.growth_window_s, cfg.min_history_mib * 1024)
     again = pick_decision(fresh, pct2, swap_free_percent(swap_total_kib, swap_free_kib), st.history, now2, env.uptime(), env.ticks, cfg)
     if again is None or again.tree.key != tree.key:
@@ -942,7 +962,7 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     w = env.kill(victims, cfg.kill_wait_s)
     line = lambda action, extra="": tree_line(action, tree, again.reason, again.growth_kib, avail_mib, pct2, desc, extra)
     if w.sent == 0:
-        env.write(line("NO-KILL-PROCESS-GONE"))
+        env.write(line("NO-KILL-SIGNAL-FAILED", f"errors={w.errors}") if w.errors else line("NO-KILL-PROCESS-GONE"))
         return "no_kill"
     killed_s = signal_s
     st.last_kill = killed_s
@@ -952,7 +972,7 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     else:
         for p in w.victims:
             st.skipped_until[(p.pid, p.start)] = killed_s + cfg.unconfirmed_backoff_s
-        env.write(line("KILLED-NOT-CONFIRMED", f"signals={w.sent} waited_ms={w.ms:.0f}"))
+        env.write(line("KILLED-NOT-CONFIRMED", f"signals={w.sent} waited_ms={w.ms:.0f}" + (f" errors={w.errors}" if w.errors else "")))
     return "killed"
 
 
