@@ -552,8 +552,8 @@ class O(Fake):
     def read_memory(self): self.order.append("memory"); return self.mem
 env = O([proc("python", 17.0, start=YOUNG, pid=75, ppid=1)], meminfo(10.0))
 r = mg.step(cli(), env, mg.State(), 999999)
-# the last read is the one after the victims were pinned
-print(json.dumps([r, env.order[-3:]]))`)).toEqual(['killed', ['collect', 'memory', 'memory']]);
+# the last look is the one after the victims were pinned: the processes again, then the memory
+print(json.dumps([r, env.order[-4:]]))`)).toEqual(['killed', ['collect', 'memory', 'collect', 'memory']]);
   });
 
   it('an expired backoff of an unconfirmed victim is dropped from the table', () => {
@@ -630,7 +630,7 @@ env.collect = collect
 env.described = {82: ("/home/ops/a", "gone_x82.py"), 83: ("/home/ops/a", "now_x83.py")}
 r = mg.step(cli(), env, mg.State(), 999999)
 line = [l for l in env.lines if l.startswith("KILLED")][0]
-print(json.dumps([r, env.order, "now_x83.py" in line, "gone_x82.py" in line]))`)).toEqual(['killed', ['collect', 'describe', 'collect'], false, false]);
+print(json.dumps([r, env.order, "now_x83.py" in line, "gone_x82.py" in line]))`)).toEqual(['killed', ['collect', 'describe', 'collect', 'collect'], false, false]);
   });
 
   it('a small process is counted by its resident pages less the shared ones, without the status body', () => {
@@ -1466,6 +1466,73 @@ finally:
     k.kill(); k.wait()
 # out of the zone the growth history goes, as at the second look
 print(json.dumps([r, [l.split()[0] for l in env.lines], st.history.data, w.sent, w.withdrawn, alive]))`)).toEqual(['recovered', ['RECHECK-NO-KILL'], {}, 0, true, true]);
+  });
+
+  it('a growth whose low sample left the window while the victims were pinned sends no signal', () => {
+    expect(runJson<unknown>(`
+state = {"m": 0.8, "slow": 0.0}
+class P(Fake):
+    def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=OLD, pid=86, ppid=1)]
+    def kill(self, victims, wait_s, guards=(), ready=None):
+        self.t += state["slow"]  # the pinning of the victims
+        return Fake.kill(self, victims, wait_s, guards, ready)
+out = []
+for slow in (0.0, cli().growth_window_s):
+    env = P([], meminfo(15.0))
+    st = mg.State()
+    state["slow"] = slow
+    r = []
+    for m in (0.8, 1.2, 1.6, 2.0, 2.4):
+        state["m"] = m
+        r.append(mg.step(cli(), env, st, 999999))
+        env.t += 0.5
+    out.append([r[-1], len(env.killed), env.lines[-1].split()[0]])
+print(json.dumps(out))`)).toEqual([['killed', 1, 'KILLED-CONFIRMED'], ['recovered', 1, 'RECHECK-NO-KILL']]);
+  });
+
+  it('a tree that shrank while the victims were pinned sends no signal', () => {
+    expect(runJson<unknown>(`
+state = {"m": 17.0}
+class P(Fake):
+    def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=YOUNG, pid=87, ppid=1)]
+    def kill(self, victims, wait_s, guards=(), ready=None):
+        state["m"] = 0.5  # the tree gave its memory back during the pinning, the pressure stays
+        return Fake.kill(self, victims, wait_s, guards, ready)
+env = P([], meminfo(10.0))
+r = mg.step(cli(), env, mg.State(), 999999)
+print(json.dumps([r, env.lines[-1].split()[0]]))`)).toEqual(['recovered', 'RECHECK-NO-KILL']);
+  });
+
+  it('a stop while the victims are pinned ends the kill with no signal', () => {
+    expect(runJson<unknown>(`
+import subprocess
+from unittest import mock
+a = subprocess.Popen(["sleep", "60"])
+b = subprocess.Popen(["sleep", "60"])
+r, wfd = os.pipe()
+try:
+    victims = [live(a.pid), live(b.pid)]
+    real = mg.pin_victim
+    pinned = []
+    def then_stop(p):
+        pinned.append(p.pid)
+        fd = real(p)
+        os.write(wfd, b"x")  # the stop arrives during the first pin
+        return fd
+    with mock.patch.object(mg, "pin_victim", side_effect=then_stop):
+        w = mg.kill_procs(victims, 1.0, r)
+    alive = [a.poll() is None, b.poll() is None]
+finally:
+    for x in (a, b):
+        x.kill(); x.wait()
+class S(Fake):
+    def kill(self, victims, wait_s, guards=(), ready=None):
+        st.stopping = True
+        return mg.KillResult(0, False, 1.0, ())
+env = S([proc("python", 17.0, start=YOUNG, pid=90, ppid=1)], meminfo(10.0))
+st = mg.State()
+res = mg.step(cli(), env, st, 999999)
+print(json.dumps([w.sent, len(pinned), alive, res, env.lines[-1].split()[0]]))`)).toEqual([0, 1, [true, true], 'stopped', 'STOP-NO-KILL']);
   });
 
   it('a pressure still high after the pinning lets the kill go on', () => {
@@ -2890,6 +2957,6 @@ class F(Fake):
     def collect(self, cfg, fresh=False): self.fresh.append(fresh); return list(self.procs)
 env = F([proc("python", 17.0, start=YOUNG, pid=77, ppid=1)], meminfo(10.0))
 r = mg.step(cli(), env, mg.State(), 999999)
-print(json.dumps([r, env.fresh]))`)).toEqual(['killed', [false, true]]);
+print(json.dumps([r, env.fresh]))`)).toEqual(['killed', [false, true, true]]);
   });
 });

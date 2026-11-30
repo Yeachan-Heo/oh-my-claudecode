@@ -933,6 +933,8 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
     stopped = lambda: wake_fd is not None and bool(stop.poll(0))
     try:
         for p in victims:
+            if stopped():
+                return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors)  # a stop request: no signal at all
             try:
                 fd = pin_victim(p)
             except OSError:
@@ -1207,20 +1209,30 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     victims = kill_list(tree, cfg)
     signal_s = env.now()  # the throttles count from the signal, not from the end of the wait for its confirmation
     def ready() -> bool:
-        # the pressure and the decision read again once the victims are pinned, which can take long on a large tree
+        # a third look once the victims are pinned, which can take long on a large tree: the processes collected again, the history
+        # recorded at that time (a sample that left the growth window during the pinning goes), the memory read last, the decision
+        # made again on them
+        procs3 = env.collect(cfg, fresh=True)
+        now3 = env.now()
+        trees3 = [t for t in build_trees(procs3, cfg, own_pid) if not any(st.skipped_until.get((p.pid, p.start), 0.0) > now3 for p in t.members)]
         a3, n3, st3, sf3 = env.read_memory()
         pct3 = available_percent(a3, n3)
         if pct3 >= cfg.zone_percent:
             st.history.clear()
-        elif (third := pick_decision(fresh, pct3, swap_free_percent(st3, sf3), st.history, env.now(), env.uptime(), env.ticks, cfg)) is not None \
-                and third.tree.key == tree.key:
-            return True
+        else:
+            st.history.record(trees3, now3, cfg.growth_window_s, cfg.min_history_mib * 1024)
+            third = pick_decision(trees3, pct3, swap_free_percent(st3, sf3), st.history, now3, env.uptime(), env.ticks, cfg)
+            if third is not None and third.tree.key == tree.key:
+                return True
         env.write(f"RECHECK-NO-KILL memory read again after the victims were pinned: available {pct3:.1f} % (was {pct2:.1f} %); "
                   "no signal sent")
         return False
     w = env.kill(victims, cfg.kill_wait_s, ancestors(tree.root, {q.pid: q for q in procs2}), ready)
     if w.withdrawn:
         return "recovered"
+    if w.sent == 0 and st.stopping:
+        env.write("STOP-NO-KILL stop requested while the victims were pinned; no signal sent")
+        return "stopped"
     line = lambda action, extra="": tree_line(action, tree, again.reason, again.growth_kib, avail_mib, pct2, desc, extra)
     if w.changed and w.sent == 0:
         env.write(line("NO-KILL-ROLE-CHANGED", "an ancestor of the tree changed before the signal"))
