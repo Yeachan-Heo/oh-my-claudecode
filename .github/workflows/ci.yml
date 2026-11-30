@@ -39,6 +39,9 @@ jobs:
         run: npx tsc --noEmit
 
       - name: Lint
+        # eslint src peaks near 2 GB of heap: the default limit on the runner aborts it (heap out of memory, exit 134).
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: npm run lint --if-present
 
   test:
