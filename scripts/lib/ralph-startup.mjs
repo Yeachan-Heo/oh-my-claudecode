@@ -11,6 +11,7 @@
 import { existsSync, writeFileSync, mkdirSync } from 'fs';
 import { basename, join, dirname } from 'path';
 import { execFileSync } from 'child_process';
+import { resolveSessionStatePathsForHook } from './state-root.mjs';
 
 const SESSION_ID_ALLOWLIST = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 
@@ -114,8 +115,9 @@ export function createPrdScaffold(directory, sessionId) {
  * It ensures consistent state initialization matching what src/hooks/bridge.ts does.
  * 
  * Note: Does not overwrite existing ralph state if it's already active from keyword detection.
+ * Uses resolveSessionStatePathsForHook to ensure the canonical state file path is used.
  */
-export function initializeRalphStateForSkill(
+export async function initializeRalphStateForSkill(
   directory,
   omcRoot,
   sessionId,
@@ -155,15 +157,6 @@ export function initializeRalphStateForSkill(
       return false;
     }
 
-    // Get session state directory
-    const sessionStateDir = getSessionStateDir(omcRoot, sessionId);
-    if (!sessionStateDir) {
-      return false;
-    }
-
-    // Create parent directories
-    mkdirSync(sessionStateDir, { recursive: true });
-
     // Create ralph state with prd_mode: true
     const now = new Date().toISOString();
     const state = {
@@ -178,9 +171,14 @@ export function initializeRalphStateForSkill(
       prd_mode: true, // CRITICAL: This flag enables PRD mode
     };
 
-    // Write ralph state
-    const ralphStatePath = join(sessionStateDir, 'ralph.json');
-    writeFileSync(ralphStatePath, JSON.stringify(state, null, 2), { mode: 0o600 });
+    // Use canonical path resolution instead of manual path construction
+    const { writePath } = await resolveSessionStatePathsForHook(directory, 'ralph', sessionId);
+    
+    // Create parent directories
+    mkdirSync(dirname(writePath), { recursive: true });
+
+    // Write ralph state to the canonical path (ralph-state.json)
+    writeFileSync(writePath, JSON.stringify(state, null, 2), { mode: 0o600 });
 
     return true;
   } catch (e) {
