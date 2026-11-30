@@ -14,11 +14,11 @@ const TOOLS = process.env.MEMORY_GUARD_TOOLS_DIR || join(REPO, 'tools', 'memory-
 const GUARD = join(TOOLS, 'memory-guard.py');
 const GOLDEN = join(dirname(fileURLToPath(import.meta.url)), 'memory-guard-golden');
 
-// The guard supports Linux with pidfd only: the probe exits 4 on another platform or a Python without os.pidfd_open.
-const probe = spawnSync('python3', ['-c', 'import os, sys; print(sys.executable); sys.exit(0 if sys.platform.startswith("linux") and hasattr(os, "pidfd_open") else 4)'], { encoding: 'utf8' });
+// The guard supports Linux with pidfd and cgroup v2 only: the probe exits 4 on another platform, a Python without os.pidfd_open or a cgroup v1 host.
+const probe = spawnSync('python3', ['-c', 'import os, sys; print(sys.executable); v2 = any(l.startswith("0::") for l in open("/proc/self/cgroup")) if os.path.exists("/proc/self/cgroup") else False; sys.exit(0 if sys.platform.startswith("linux") and hasattr(os, "pidfd_open") and v2 else 4)'], { encoding: 'utf8' });
 const HAS_PYTHON3 = probe.status === 0 || probe.status === 4;
 const HAS_PLATFORM = process.platform === 'linux' && probe.status === 0;
-if (!HAS_PLATFORM) console.warn(`memory guard tests are skipped: ${HAS_PYTHON3 ? 'the guard needs Linux with pidfd' : 'python3 is not available'}`);
+if (!HAS_PLATFORM) console.warn(`memory guard tests are skipped: ${HAS_PYTHON3 ? 'the guard needs Linux with pidfd and cgroup v2' : 'python3 is not available'}`);
 const PYBIN = HAS_PYTHON3 ? probe.stdout.trim() : 'python3';
 // every suite below the python3 one runs the guard: without python3, or off Linux with pidfd, they are skipped, not failed
 const pyDescribe = describe.skipIf(!HAS_PLATFORM);
@@ -104,7 +104,7 @@ function runJson<T>(code: string, args: string[] = []): T {
 const readGolden = (name: string): string => readFileSync(join(GOLDEN, name), 'utf8');
 
 describe('python3', () => {
-  it.skipIf(!process.env.CI || process.platform !== 'linux')('is available with pidfd when the tests run in Linux CI, so that none of them is skipped', () => {
+  it.skipIf(!process.env.CI || process.platform !== 'linux')('is available with pidfd and cgroup v2 when the tests run in Linux CI, so that none of them is skipped', () => {
     expect(probe.status).toBe(0);
   });
 });
@@ -524,6 +524,29 @@ line = env.lines[-1]
 print(json.dumps([r, "avail_percent=11.0" in line, "avail_mib=3300" in line, st.last_kill == env.t, st.kills == [env.t]]))`)).toEqual(['killed', true, true, true, true]);
   });
 
+  it('the memory used for the signal is read after the second scan of the processes', () => {
+    expect(runJson<string>(`
+class O(Fake):
+    def __init__(self, procs, mem):
+        Fake.__init__(self, procs, mem)
+        self.order = []
+    def collect(self, cfg): self.order.append("collect"); return list(self.procs)
+    def read_memory(self): self.order.append("memory"); return self.mem
+env = O([proc("python", 17.0, start=YOUNG, pid=75, ppid=1)], meminfo(10.0))
+r = mg.step(cli(), env, mg.State(), 999999)
+print(json.dumps([r, env.order[-2:]]))`)).toEqual(['killed', ['collect', 'memory']]);
+  });
+
+  it('an expired backoff of an unconfirmed victim is dropped from the table', () => {
+    expect(runJson<string>(`
+env = Fake([proc("python", 1.0, start=OLD, pid=76, ppid=1)], meminfo(50.0))
+st = mg.State()
+st.skipped_until[(900, 1)] = env.t - 1.0
+st.skipped_until[(901, 1)] = env.t + 60.0
+mg.step(cli(), env, st, 999999)
+print(json.dumps(sorted(k[0] for k in st.skipped_until)))`)).toEqual([901]);
+  });
+
   it('a growth across steps kills once it passes 2 GiB', () => {
     expect(runJson<string>(`
 state = {"m": 0.8}
@@ -932,6 +955,7 @@ with tempfile.TemporaryDirectory() as d:
         [node, "--import", preload, shim],
         [node, "--env-file", envfile, shim],
         [node, "--env-file-if-exists", envfile, shim],
+        [node, "--openssl-config", envfile, shim],
         [node, "--loader", preload, shim],
         [node, "--experimental-loader", preload, shim],
         [node, "--preload", preload, shim],
@@ -939,7 +963,7 @@ with tempfile.TemporaryDirectory() as d:
         [node, shim],
     ):
         out.append(os.path.basename(mg.script_arg(argv, d)))
-print(json.dumps(out))`)).toEqual(Array(10).fill("claude"));
+print(json.dumps(out))`)).toEqual(Array(11).fill("claude"));
   });
 
   it('a main started with --require keeps its recognition (a real child of the test)', () => {

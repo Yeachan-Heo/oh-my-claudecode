@@ -563,7 +563,7 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace) -> list:
 
 # interpreter options whose value is a separate file argument: the interpreter loads that file before the session
 # main script, so the value must not be taken for the script
-INTERPRETER_FILE_OPTS = ("--require", "-r", "--import", "--env-file", "--env-file-if-exists", "--loader", "--experimental-loader", "--preload")
+INTERPRETER_FILE_OPTS = ("--require", "-r", "--import", "--env-file", "--env-file-if-exists", "--openssl-config", "--loader", "--experimental-loader", "--preload")
 
 
 def script_arg(argv: list, cwd: str) -> str:
@@ -756,6 +756,9 @@ def describe_tree(tree: Tree, env: System) -> tuple:
 def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     """One evaluation; returns one of: outside_zone, zone, hold, interval, no_candidate, dry_run, limit, recovered, killed, no_kill."""
     now_s = env.now()
+    # An expired backoff is dropped, so the table holds only victims still waited for (it stays bounded on a long run).
+    for k in [k for k, until in st.skipped_until.items() if until <= now_s]:
+        del st.skipped_until[k]
     avail_kib, anon_kib, swap_total_kib, swap_free_kib = env.read_memory()
     pct = available_percent(avail_kib, anon_kib)
     if pct >= cfg.zone_percent:
@@ -794,10 +797,12 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     # The scan and the description can outlast a short drop or a change of the tree: right before the signal the memory is read
     # again, the processes are collected again and the decision is made again on both; a host that recovered, or a decision that no
     # longer names this tree, sends no signal. The victims, the log line and the throttles come from that second look.
+    # The processes first, the memory last: a scan that stalls cannot leave the reading the signal rests on old.
+    procs2 = env.collect(cfg)
     avail_kib, anon_kib, swap_total_kib, swap_free_kib = env.read_memory()
     pct2 = available_percent(avail_kib, anon_kib)
     now2 = env.now()
-    fresh = [t for t in build_trees(env.collect(cfg), cfg, own_pid) if not any(st.skipped_until.get((p.pid, p.start), 0.0) > now2 for p in t.members)]
+    fresh = [t for t in build_trees(procs2, cfg, own_pid) if not any(st.skipped_until.get((p.pid, p.start), 0.0) > now2 for p in t.members)]
     again = pick_decision(fresh, pct2, swap_free_percent(swap_total_kib, swap_free_kib), st.history, now2, env.uptime(), env.ticks, cfg)
     if again is None or again.tree.key != tree.key:
         env.write(f"RECHECK-NO-KILL memory and processes read again before the signal: available {pct2:.1f} % (was {pct:.1f} %), "
