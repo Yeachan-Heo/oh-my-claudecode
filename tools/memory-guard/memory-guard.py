@@ -70,6 +70,7 @@ import select
 import signal
 import sys
 import time
+import urllib.parse
 from types import SimpleNamespace
 from typing import Any, NamedTuple, Optional
 
@@ -590,10 +591,18 @@ INTERPRETER_FILE_OPTS = (
 )
 
 
+# the longest argument read as a path (PATH_MAX of Linux); the 255-byte limit is one of each component, not of the path
+MAX_PATH_ARG = 4096
+
+
 def _existing_file(a: str, cwd: str) -> str:
-    """The argument as an existing file path (an absolute path, or one relative to cwd), else "" (an option, a value with
-    =, a URL, an overlong argument, a relative argument without a readable cwd, no such file)."""
-    if not a or len(a) > 255 or a.startswith("-") or "=" in a or "://" in a:
+    """The argument as an existing file path (an absolute path, one relative to cwd, or a file: URL such as Node's
+    --entry-url takes), else "" (an option, a value with =, another URL, an argument longer than PATH_MAX, a relative
+    argument without a readable cwd, no such file)."""
+    if a.startswith("file://"):
+        url = urllib.parse.urlsplit(a)
+        a = urllib.parse.unquote(url.path) if url.netloc in ("", "localhost") else ""
+    if not a or len(a) > MAX_PATH_ARG or a.startswith("-") or "=" in a or "://" in a:
         return ""
     if not os.path.isabs(a):
         if not cwd:
@@ -614,7 +623,7 @@ def file_args(argv: list, cwd: str) -> tuple:
 
 
 def script_arg(argv: list, cwd: str) -> str:
-    """The first argument that is an existing file (no options, no =, no URLs, at most 255 characters): the launcher
+    """The first argument that is an existing file (_existing_file: no options, no =, a file: URL as its path): the launcher
     an interpreter runs the session main from. Values of interpreter options that name a separate file
     (`--require`, `--import`, `--env-file`, `--redirect-warnings` and every other option that takes a separate value) are skipped, so a session main
     started with such an option keeps its recognition. Relative paths resolve against the process working directory;
@@ -755,6 +764,9 @@ class State:
     def may_write(self, key: object, now_s: float, quiet_s: float) -> bool:
         if now_s - self.quiet.get(key, float("-inf")) < quiet_s:
             return False
+        # keys past their quiet time are dropped, so a long run over changing trees keeps the table small
+        for k in [k for k, t in self.quiet.items() if now_s - t >= quiet_s]:
+            del self.quiet[k]
         self.quiet[key] = now_s
         return True
 
@@ -827,16 +839,19 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
         st.hold_until = now_s + cfg.kill_window_s
         env.write(f"KILL-LIMIT {len(st.kills)} kills in {cfg.kill_window_s:g} s, no killing for {cfg.kill_window_s:g} s (earlyoom policy stays in force)")
         return "limit"
-    desc = describe_tree(tree, env)
     # The scan and the description can outlast a short drop or a change of the tree: right before the signal the memory is read
     # again, the processes are collected again and the decision is made again on both; a host that recovered, or a decision that no
     # longer names this tree, sends no signal. The victims, the log line and the throttles come from that second look.
     # The processes first, the memory last: a scan that stalls cannot leave the reading the signal rests on old.
+    # The tree of the same key in that second scan is described before the memory is read, so the log line names the processes the
+    # signal goes to and the reading stays the last thing taken.
     procs2 = env.collect(cfg, fresh=True)
-    avail_kib, anon_kib, swap_total_kib, swap_free_kib = env.read_memory()
-    pct2 = available_percent(avail_kib, anon_kib)
     now2 = env.now()
     fresh = [t for t in build_trees(procs2, cfg, own_pid) if not any(st.skipped_until.get((p.pid, p.start), 0.0) > now2 for p in t.members)]
+    same = next((t for t in fresh if t.key == tree.key), None)
+    desc = describe_tree(same, env) if same is not None else ("", "")
+    avail_kib, anon_kib, swap_total_kib, swap_free_kib = env.read_memory()
+    pct2 = available_percent(avail_kib, anon_kib)
     again = pick_decision(fresh, pct2, swap_free_percent(swap_total_kib, swap_free_kib), st.history, now2, env.uptime(), env.ticks, cfg)
     if again is None or again.tree.key != tree.key:
         env.write(f"RECHECK-NO-KILL memory and processes read again before the signal: available {pct2:.1f} % (was {pct:.1f} %), "

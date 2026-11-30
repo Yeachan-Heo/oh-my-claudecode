@@ -584,6 +584,27 @@ r = mg.step(cli('--dry-run'), env, mg.State(), 999999)
 print(json.dumps([r, env.fresh, env.killed]))`)).toEqual(['dry_run', [false, true], []]);
   });
 
+  it('the quiet table drops keys past their quiet time', () => {
+    expect(runJson<unknown>(`
+st = mg.State()
+for k in range(50): st.may_write(("tree", k), 100.0, 30.0)
+st.may_write(("tree", 999), 131.0, 30.0)
+print(json.dumps(sorted(k[1] for k in st.quiet)))`)).toEqual([999]);
+  });
+
+  it('the log line of a kill describes the largest member of the tree the signal goes to, from the second scan', () => {
+    expect(runJson<unknown>(`
+class D(Fake):
+    def collect(self, cfg, fresh=False):
+        child = 83 if fresh else 82
+        return [proc("python", 1.0, start=YOUNG, pid=81, ppid=1), proc("python", 16.0, start=YOUNG, pid=child, ppid=81)]
+env = D([], meminfo(10.0))
+env.described = {82: ("/home/ops/a", "gone_x82.py"), 83: ("/home/ops/a", "now_x83.py")}
+r = mg.step(cli(), env, mg.State(), 999999)
+line = [l for l in env.lines if l.startswith("KILLED")][0]
+print(json.dumps([r, "now_x83.py" in line, "gone_x82.py" in line]))`)).toEqual(['killed', true, false]);
+  });
+
   it('a growth across steps kills once it passes 2 GiB', () => {
     expect(runJson<string>(`
 state = {"m": 0.8}
@@ -1003,6 +1024,36 @@ with tempfile.TemporaryDirectory() as d:
     ):
         out.append(os.path.basename(mg.script_arg(argv, d)))
 print(json.dumps(out))`)).toEqual(Array(13).fill("claude"));
+  });
+
+  it('a launcher given as a file URL, plain or percent-encoded, is a session main', () => {
+    expect(runJson<unknown>(`
+import tempfile, urllib.parse
+d = tempfile.mkdtemp()
+pkg = os.path.join(d, "node modules", "@anthropic-ai", "claude-code")
+os.makedirs(pkg)
+launcher = os.path.join(pkg, "cli.js")
+open(launcher, "w").close()
+cfg = cli()
+out = []
+for url in ("file://" + launcher, "file://" + urllib.parse.quote(launcher), "file://localhost" + launcher, "file://otherhost" + launcher):
+    argv = ["/usr/bin/node", "--entry-url", url]
+    p = proc("node", 3.0, exe="/usr/bin/node", script=mg.script_arg(argv, d))._replace(files=mg.file_args(argv, d))
+    out.append(mg.session_main_script(p, cfg))
+print(json.dumps(out))`)).toEqual([true, true, true, false]);
+  });
+
+  it('a launcher path longer than 255 characters is read, the limit is one of each component', () => {
+    expect(runJson<unknown>(`
+import tempfile
+d = tempfile.mkdtemp()
+deep = os.path.join(d, *(["n" * 60] * 5), "node_modules", "@anthropic-ai", "claude-code")
+os.makedirs(deep)
+launcher = os.path.join(deep, "cli.js")
+open(launcher, "w").close()
+argv = ["/usr/bin/node", launcher]
+p = proc("node", 3.0, exe="/usr/bin/node", script=mg.script_arg(argv, d))._replace(files=mg.file_args(argv, d))
+print(json.dumps([len(launcher) > 255, mg.session_main_script(p, cli())]))`)).toEqual([true, true]);
   });
 
   it('a launcher behind an option the list does not know is still a session main: every file argument is looked at', () => {

@@ -142,7 +142,7 @@ on the same memory picture of the host.
   expensive operations of one session while the host is busy; it never ends a process): the memory guard acts on the
   processes that already run, so the two do not duplicate each other.
 - The scan reads the command-line arguments of a process once per process (a file existence check for every argument
-  that is neither an option nor a URL); a process with many file-named arguments whose working directory sits on an
+  that is neither an option nor a URL other than a `file:` URL); a process with many file-named arguments whose working directory sits on an
   unavailable filesystem can slow a scan step, and a very slow step only delays the tick without an error line.
 
 ## Modes and exit codes
