@@ -191,6 +191,9 @@ describe('private paths reached through the shell directory', () => {
     ['in the body of a for loop', bash('for d in a b; do true; cd /work/app; done')],
     ['in a body of a case', bash('case a in a) true;; *) true; cd /work/app;; esac')],
     ['after &&, with a later cd -', bash('cd /data/clients && cd /work/app && cd - && cd - && true')],
+    ['in a list that runs in the background', bash('cd /work/app && true &')],
+    ['in a list that runs in the background, before another command', bash('cd /work/app && true & sleep 1')],
+    ['in a list that runs in the background, after a subshell', bash('(true); cd /work/app && true &')],
     ['reported as failed by the shell', bash('cd /nope; true', { text: (m) => `${m} bash: line 1: cd: /nope: No such file or directory` })],
   ])('stays in it after a change out that may not have happened (%s)', async (_label, change) => {
     const run = await compact([bash('cd /data/clients'), change, bash('cat list.csv')]);
@@ -323,6 +326,32 @@ describe('the stack of pushd across subshells and calls that run apart', () => {
     const apart = bash('popd');
     apart.input.run_in_background = true;
     await expectHeld([bash('cd /data/clients'), bash('pushd /work/app'), apart, bash('popd'), bash('cat list.csv')], [0, 2, 3, 4]);
+  });
+
+  it.each([
+    ['a pushd after &&', 'false && pushd /tmp', [0, 2, 3]],
+    ['a pushd after ||', 'true || pushd /tmp', [0, 2, 3]],
+    // The pushd without a target may bring the private directory back, so its own call is held too.
+    ['a pushd without a target after &&', 'false && pushd', [0, 1, 2, 3]],
+    ['a pushd in a branch', 'if false; then pushd /tmp; fi', [0, 2, 3]],
+  ])('keeps the private entry of the stack through %s that may not have run', async (_label, command, held) => {
+    await expectHeld([bash('cd /data/clients; pushd /work/app'), bash(command), bash('popd'), bash('cat list.csv')], held);
+  });
+
+  it('keeps the stack of the shell from a list that runs in the background', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('pushd /work/app'), bash('popd && true &'), bash('popd'), bash('cat list.csv')], [0, 2, 3, 4]);
+  });
+
+  it('reads the commands of a list that runs in the background in the directory its change leads to', async () => {
+    await expectHeld([bash('cd /data/clients && cat list.csv &'), bash('cat build.log')], [0]);
+  });
+
+  it('reads the command after a list that runs in the background in the directory before the list, also inside a subshell', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('(cd /work/app && true & cat list.csv)'), bash('cat build.log')], [0, 1, 2]);
+  });
+
+  it('keeps a certain change made before a list that runs in the background', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('cd /work/app; sleep 1 &'), bash('cat build.log')], [0]);
   });
 
   it('keeps the stack when the shell certainly left the directory and a monitor pops it', async () => {
@@ -1142,7 +1171,7 @@ describe('a user message that quotes a withheld result in the task of a request'
   const block = `Report: ${'w'.repeat(2400)} summary ${'w'.repeat(2600)}`;
   const calls = [
     bash('cd /home/u/vault'),
-    { ...bash('cat today.md'), text: (m) => `today: ${IDENT} ${'v'.repeat(600)}` },
+    { ...bash('cat today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
     { row: Object.freeze({ role: 'assistant', text: block, toolUses: [], handle: 'blk' }) },
     bash('grep -c r /work/app/a.txt'),
     bash('grep -c s /work/app/b.txt'),
@@ -1158,6 +1187,25 @@ describe('a user message that quotes a withheld result in the task of a request'
     const run = await compact(calls, { score: 1, env: { OMC_JEV_COMPACT_BLOCKS: 'active' }, messages: rows() });
     expect(run.record).toMatchObject({ result: 'jev' });
     expect(run.record.blocks?.verdicts?.asked ?? 0).toBeGreaterThan(0); // a question about the block went out, with the task in its header
+    expect(run.body).not.toContain(IDENT);
+    expect(run.written).not.toContain(IDENT);
+    expect(run.body).toContain(PLAIN);
+  });
+
+  it('holds a quotation back when the tail keeps the withheld result, while older results are scored', async () => {
+    const early = Array.from({ length: 8 }, (_, k) => call('Read', { file_path: `/work/app/early-${k}.txt` }));
+    const late = [bash('cd /home/u/vault'), { ...bash('cat today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` }];
+    // The read of the vault and the two messages after it are the last six rows: the tail keeps the result, so it is no candidate.
+    const messages = handled([
+      { role: 'user', text: 'Task: review the work.', toolUses: [] },
+      ...turns(early),
+      ...turns(late, early.length),
+      { role: 'user', text: `The number I meant is ${IDENT}. Go on from there.`, toolUses: [], handle: 'quote' },
+      { role: 'user', text: PLAIN, toolUses: [], handle: 'plain' },
+    ]);
+    const run = await compact([], { score: 1, messages });
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.body).toContain(mark(0)); // an older result went out to be scored
     expect(run.body).not.toContain(IDENT);
     expect(run.written).not.toContain(IDENT);
     expect(run.body).toContain(PLAIN);

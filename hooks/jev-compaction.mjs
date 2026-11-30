@@ -1954,18 +1954,24 @@ const shellStack = (top) => ({
   push(x) { this.top = { x, below: this.top, held: x.held ?? this.top?.held }; },
   pop() { const was = this.top; this.top = was?.below; return was?.x; },
 });
+// The operators after which a new list starts.
+const SEPARATORS = new Set([';', '&', '', '(']);
 // Runs a command in the shell `shell` ({ at, oldpwd, stack }: its directory, the one before the last change and the stack of pushd, which the command
 // changes): the directory it leaves the shell in (`at`, `oldpwd`), the private path it reaches (`hit`: a command runs in one, a change of directory leads
 // into one, a word reaches one), the directories its commands ran in, and whether it changes the directory at all (`moved`). A change of directory that
 // cannot be followed keeps the private state, and takes it when the command names a private path; a change out of a private directory that may not have
 // happened (after && or ||, anywhere in the body of a conditional construct or a loop (the construct counts from wherever its opening word stands in the command, so also behind `then`, `do`, `else`, `!`, `time` or an assignment), in a failed call, back to the directory of an earlier call) does
-// not leave it. A change in a subshell, a pipeline or a background command does not carry, and a subshell leaves the stack of pushd as it found it
-// (PowerShell has neither of the first two).
+// not leave it. A change in a subshell, a pipeline or a background list (a list that ends with &, all its commands) does not carry, and a subshell or a
+// background list leaves the stack of pushd as it found it (PowerShell has none of the three). A pushd or popd that may not have happened leaves at the top
+// of the stack an entry that cannot be followed, private when the entry there or the one that would be there is.
 function runShell(command, shell, result, powershell, privatePaths, home) {
   const from = shell.at;
   const named = privateName(command, privatePaths);
   const dirs = [];
   const subshells = [];
+  // The shell at the start of the list at each depth of parentheses: a list that ends with & runs apart, and the shell after it is the one before it.
+  const lists = [];
+  let listStarts = true;
   let now = from;
   let constructs = 0; // the conditional constructs and loops the command stands in: no command of their body is certain to run
   let previous; // the directory before the last change of this command
@@ -1992,6 +1998,8 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   };
   for (const { words, before, after } of shellCommands(command, powershell)) {
     const entering = now;
+    if (listStarts) lists[subshells.length] = [now, previous, shell.stack.top];
+    listStarts = SEPARATORS.has(after);
     let k = 0;
     if (CONSTRUCT_CLOSE.has(words[0])) constructs = Math.max(0, constructs - 1);
     if (CONSTRUCT_OPEN.has(words[0])) constructs++;
@@ -2023,13 +2031,22 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       const pop = verb.startsWith('pop');
       // A turn of the stack (pushd +1, popd -0) cannot be followed: it keeps a private state, and takes the one of any directory in the stack.
       const turn = !powershell && (push || pop) && words.slice(k + 1).some((w) => /^[+-]\d+$/.test(w));
-      let to;
-      if (turn) to = { dir: undefined, held: now.held ?? shell.stack.top?.held ?? named };
       // A pushd without a target brings the top of the stack back (in PowerShell it stays).
-      else if (pop || (push && target === undefined && !powershell)) to = shell.stack.pop();
+      const swap = pop || (push && target === undefined && !powershell);
+      const was = shell.stack.top;
+      let to;
+      if (turn) to = { dir: undefined, held: now.held ?? was?.held ?? named };
+      else if (swap) to = branch ? was?.x : shell.stack.pop();
       else if (target === '-') to = back();
       else if (target !== undefined || !push) to = change(target ?? '~');
-      if (push && !turn) shell.stack.push(now);
+      if (branch && !turn && (push || pop)) {
+        // The stack after it is either the one before or the one it would make, so its top is either of two entries: the private one of them, or
+        // one that cannot be followed when only an entry further down the stack is private.
+        const either = (a, b) => (a?.held !== undefined ? a : b?.held !== undefined ? b : was?.held !== undefined ? { dir: undefined, held: was.held } : a ?? b);
+        const x = !swap ? either(now, was?.x) : pop ? either(was?.x, was?.below?.x) : either(was?.x, now);
+        if (!swap) shell.stack.push(x);
+        else if (was) shell.stack.top = { x, below: was.below, held: x.held ?? was.below?.held };
+      } else if (push && !turn) shell.stack.push(now);
       to ??= { dir: undefined, held: now.held ?? named };
       if (to.dir !== undefined) hit ??= to.held;
       // A private way back stays when the change may not have happened.
@@ -2044,6 +2061,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       subshells.push([now, previous, shell.stack.top]);
       now = entering;
     } else if (!powershell && after === ')' && subshells.length) [now, previous, shell.stack.top] = subshells.pop();
+    if (!powershell && after === '&' && lists[subshells.length]) [now, previous, shell.stack.top] = lists[subshells.length];
   }
   if (subshells.length) [now, previous, shell.stack.top] = subshells[0];
   if (failed && from.held !== undefined && now.held === undefined) now = from;
@@ -5857,11 +5875,12 @@ async function fillBlockVerdicts($, cfg, messages, ctx) {
     const plan = planBlocks(cfg, messages, stage.trimmed, api, queued, keepFrom, sessionId);
     if (!plan.items.length) return { items: 0 };
     // The results a private path withholds in this conversation, as decide finds them: the directories are walked and the candidates are searched with the list, and without it
-    // when one is held, all when a block is there to check. Read once: the task of the request is held against them too, and the blocks of the pass compare with them.
+    // when one is held, all when a block is there to check. Read once: the task of the request is held against them too, and the blocks of the pass compare with them. The whole
+    // transcript is searched, the tail too: a result the tail keeps may be quoted by a later message.
     let withheldRead;
     const withheld = cfg.privatePaths.length
       ? () => (withheldRead ??= (async () => {
-        const search = { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined };
+        const search = { blockTraces: cfg.blockTraces, tailFrom: messages.length };
         return withheldTexts(findCandidates(messages, cfg.privatePaths, cfg.notifications, { ...search, marks: (await directoryWalk($, { agentId: undefined }, cfg, messages, ctx.deadline)).walk }), () => findCandidates(messages, [], cfg.notifications, search));
       })())
       : undefined;
@@ -7594,9 +7613,10 @@ async function decide($, e, cfg, record, started, pending) {
   record.asked = asked.length;
 
   // The results the private paths withhold in this conversation (withheldTexts over the candidates of this compaction), read once: the task and the instructions of every outgoing request are held against them, the verdict pass compares its blocks with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
+  // They are searched in the whole transcript, the tail too: a result the tail keeps is not a candidate, yet a later message may quote it.
   let withheldRead;
   const withheld = cfg.privatePaths.length
-    ? () => (withheldRead ??= withheldTexts(candidates, () => findCandidates(messages, [], cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined })))
+    ? () => (withheldRead ??= withheldTexts(findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: messages.length, marks }), () => findCandidates(messages, [], cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: messages.length })))
     : undefined;
   const user = await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, cfg.notUserPrefixes), withheld);
   // Agent messages to files run next to the scoring requests (no request of their own); their result comes before the plan.
