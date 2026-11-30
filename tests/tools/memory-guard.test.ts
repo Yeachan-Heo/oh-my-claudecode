@@ -1137,6 +1137,24 @@ finally:
 print(json.dumps([w.sent, w.confirmed, w.errors]))`)).toEqual([0, false, 1]);
   });
 
+  it('a stop request ends the wait for a kill confirmation at once', () => {
+    expect(runJson<unknown>(`
+import subprocess, threading, time
+from unittest import mock
+d = subprocess.Popen(["sleep", "60"])
+env = mg.System()
+try:
+    p = proc("sleep", pid=d.pid)._replace(start=mg.start_time(d.pid))
+    threading.Timer(0.3, env.wake).start()
+    t0 = time.monotonic()
+    with mock.patch.object(mg.signal, "pidfd_send_signal"):  # the victim stays, as one in uninterruptible sleep would
+        w = env.kill([p], 30.0)
+    took = time.monotonic() - t0
+finally:
+    d.kill(); d.wait()
+print(json.dumps([w.sent, w.confirmed, took < 5.0]))`)).toEqual([1, false, true]);
+  });
+
   it('a zero wait confirms nothing though the signal went out', () => {
     expect(runJson<string>(`
 import subprocess
@@ -1934,12 +1952,16 @@ with tempfile.TemporaryDirectory() as d:
         ["/usr/local/bin/bun", "--tsconfig-override", store, main],
         ["/usr/bin/node", "-c", data],
         ["/usr/bin/node", "--", "missing.js", data],
+        ["/usr/bin/node", "missing.js", data],
+        ["/usr/bin/node", "--", "file:cli.js", data],
+        ["/usr/local/bin/bun", "run", main],
     ]
     print(json.dumps([os.path.relpath(mg.script_arg(a, d), d) if mg.script_arg(a, d) else "" for a in cases]))`)).toEqual([
       '', '', 'node_modules/@anthropic-ai/claude-code/cli.js',
       'node_modules/@anthropic-ai/claude-code/cli.js', 'node_modules/@anthropic-ai/claude-code/cli.js',
       'node_modules/@anthropic-ai/claude-code/cli.js', 'node_modules/@anthropic-ai/claude-code/cli.js', '',
-      'node_modules/@anthropic-ai/claude-code/cli.js', '', '',
+      'node_modules/@anthropic-ai/claude-code/cli.js', '', 'missing.js', 'missing.js', 'cli.js',
+      'node_modules/@anthropic-ai/claude-code/cli.js',
     ]);
   });
 
@@ -1949,7 +1971,7 @@ import tempfile
 cfg = cli()
 with tempfile.TemporaryDirectory() as d:
     gone = os.path.join(d, "lib", "node_modules", "@anthropic-ai", "claude-code", "cli.js")
-    argv = ["/usr/bin/node", "--max-old-space-size", "8192", gone, "--resume"]
+    argv = ["/usr/bin/node", "--max-old-space-size=8192", gone, "--resume"]
     main = proc("node", 0.4, adj=100, pid=70, ppid=1, exe="/usr/bin/node", cgroup=HC, script=mg.script_arg(argv, d))._replace(files=mg.file_args(argv, d))
     work = proc("python", 17.0, adj=100, pid=71, ppid=70, cgroup=HC, start=YOUNG)
     print(json.dumps([main.script == gone, bool(mg.is_member(work, cfg, procs={70: main, 71: work}))]))`)).toEqual([true, true]);
@@ -1970,6 +1992,24 @@ with tempfile.TemporaryDirectory() as d:
     main = proc("runtime", 0.4, adj=100, pid=72, ppid=1, exe="/home/ops/.bun/bin/bun", cgroup=HC, script=script)._replace(files=mg.file_args(argv, d))
     work = proc("python", 17.0, adj=100, pid=73, ppid=72, cgroup=HC, start=YOUNG)
     print(json.dumps([script == entry, mg.script_arg(argv, d) == entry, bool(mg.is_member(work, cfg, procs={72: main, 73: work}))]))`)).toEqual([true, false, true]);
+  });
+
+  it('an unlinked bare entry ends the scan: a later marker path is data, an unlinked file: URL after -- is the entry', () => {
+    expect(runJson<unknown>(`
+import tempfile
+cfg = cli()
+with tempfile.TemporaryDirectory() as d:
+    data = os.path.join(d, "data", "@anthropic-ai", "claude-code", "input")
+    os.makedirs(os.path.dirname(data))
+    with open(data, "w") as h: h.write("x")
+    pkg = os.path.join(d, "node_modules", "@anthropic-ai", "claude-code")
+    os.makedirs(pkg)
+    out = []
+    for argv, cwd in ((["/usr/bin/node", "server.js", data], d), (["/usr/bin/node", "--entry-url", "--", "file:cli.js"], pkg)):
+        svc = proc("node", 0.4, adj=100, pid=74, ppid=1, exe="/usr/bin/node", cgroup=HC, script=mg.script_arg(argv, cwd))._replace(files=mg.file_args(argv, cwd))
+        work = proc("python", 17.0, adj=100, pid=75, ppid=74, cgroup=HC, start=YOUNG)
+        out.append([os.path.basename(svc.script), bool(mg.is_member(work, cfg, procs={74: svc, 75: work}))])
+    print(json.dumps(out))`)).toEqual([['server.js', false], ['cli.js', true]]);
   });
 
   it('a main recognized by its executable under another comm counts as the ancestor', () => {

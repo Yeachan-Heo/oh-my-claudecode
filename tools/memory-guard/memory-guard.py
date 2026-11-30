@@ -676,6 +676,8 @@ def file_args(argv: list, cwd: str, markers: tuple = ()) -> tuple:
 EVAL_OPTS = ("-e", "--eval", "-p", "--print", "-c", "--check", "--run")
 EVAL_CLUSTER = re.compile(r"-[a-zA-Z]*[epc][a-zA-Z]*")
 BUN_EVAL_OPTS = ("-e", "--eval", "-p", "--print")
+# a Bun word that runs the file after it
+BUN_SUBCOMMANDS = ("run",)
 
 
 def _eval_opt(a: str, bun: bool) -> bool:
@@ -704,9 +706,8 @@ def _is_bun(argv: list, exe: str, name: str) -> bool:
 
 
 def script_arg(argv: list, cwd: str, exe: str = "", name: str = "") -> str:
-    """The first argument that is an existing file or is written as a path (it holds a slash: a launcher an upgrade
-    unlinked is still the entry of the running main); no options; a path with = in a directory name counts, a file: URL as
-    its path. It is the launcher
+    """The first positional argument, as a path whether its file exists or not (a launcher an upgrade unlinked is still the
+    entry of the running main); a path with = in a directory name counts, a file: URL as its path. It is the launcher
     an interpreter runs the session main from. Values of interpreter options that name a separate file
     (`--require`, `--import`, `--env-file`, `--redirect-warnings` and every other option that takes a separate value) are skipped, so a session main
     started with such an option keeps its recognition. Relative paths resolve against the process working directory;
@@ -722,18 +723,19 @@ def script_arg(argv: list, cwd: str, exe: str = "", name: str = "") -> str:
         if a == "-":
             return ""  # the script is read from stdin, a later path is data
         if a == "--":
-            # the end of the options: the next argument is the entry, or stdin
+            # the end of the options: the next argument is the entry (existing or unlinked), or stdin
             nxt = argv[i + 1] if i + 1 < len(argv) else ""
-            f = _path_arg(nxt, cwd, equals=True)  # "-" (stdin) is no path
-            return f if f and ("/" in nxt or os.path.isfile(f)) else ""
+            return _path_arg(nxt, cwd, equals=True)  # "-" (stdin) is no path
         if _eval_opt(a, bun):
             return ""  # eval mode: the code comes from the command line, a later path is data
         if a in value_opts:
             skip_value = True
             continue
-        f = _path_arg(a, cwd, equals=True)
-        if f and ("/" in a or a[:5].lower() == "file:" or os.path.isfile(f)):
-            return f
+        if a.startswith("-") or (bun and a in BUN_SUBCOMMANDS):
+            continue  # an option the lists do not hold takes no separate value here; a Bun subcommand runs the file after it
+        # the first positional argument is the entry, whether its file still exists (an upgrade may have unlinked it) or not;
+        # no later argument is looked at, it is data of the entry
+        return _path_arg(a, cwd, equals=True)
     return ""
 
 
@@ -780,7 +782,7 @@ def send_kill(p: Proc) -> Optional[int]:
         raise
 
 
-def kill_procs(victims: list, wait_s: float) -> KillResult:
+def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None) -> KillResult:
     """SIGKILL for each victim (largest first), then up to wait_s for all of them to disappear. The result carries
     the victims the signal reached (a per-victim unconfirmed backoff holds even when the root dies and a child
     survives re-parented to pid 1)."""
@@ -802,9 +804,15 @@ def kill_procs(victims: list, wait_s: float) -> KillResult:
             poller = select.poll()
             for fd in fds:
                 poller.register(fd, select.POLLIN)
+            if wake_fd is not None:
+                poller.register(wake_fd, select.POLLIN)  # a stop request ends the wait, the kill stays unconfirmed
             deadline = t0 + wait_s
-            while remaining and deadline - time.monotonic() > 0:
+            woken = False
+            while remaining and not woken and deadline - time.monotonic() > 0:
                 for fd, _ in poller.poll(max(1, int((deadline - time.monotonic()) * 1000))):
+                    if fd == wake_fd:
+                        woken = True
+                        continue
                     poller.unregister(fd)
                     remaining -= 1
     finally:
@@ -822,6 +830,8 @@ class System:
         self.cache: dict = {}
         self.ticks = os.sysconf("SC_CLK_TCK")
         self.woken = threading.Event()
+        # the same stop request for a wait on file descriptors (the confirmation of a kill): a byte in this pipe
+        self.wake_r, self.wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
 
     def now(self) -> float:
         return time.monotonic()
@@ -832,6 +842,10 @@ class System:
 
     def wake(self) -> None:
         self.woken.set()
+        try:
+            os.write(self.wake_w, b"x")
+        except BlockingIOError:
+            pass  # the pipe is full: a byte is already there
 
     def read_memory(self) -> tuple:
         return read_memory()
@@ -843,7 +857,7 @@ class System:
         return collect_procs(self.cache, self.now(), cfg, fresh)
 
     def kill(self, victims: list, wait_s: float) -> KillResult:
-        return kill_procs(victims, wait_s)
+        return kill_procs(victims, wait_s, self.wake_r)
 
     def describe(self, pid: int) -> tuple:
         return describe_proc(pid)

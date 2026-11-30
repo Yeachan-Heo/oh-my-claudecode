@@ -124,8 +124,8 @@ on the same memory picture of the host.
   decides. A session main that runs under a different comm is recognized by the basename of its executable file
   (`protected_exe_basenames`) or by a path fragment of the executable path (`protected_exe_markers`), so it still
   counts as the session-main ancestor.
-- The interpreter-run main recognition reads the first argument that is an existing file (never logged, it can hold
-  secrets). What it does not cover: a main whose arguments no longer name the launcher (a wrapper that rewrites argv
+- The interpreter-run main recognition reads the first positional argument, the entry, whether its file still exists or
+  not (never logged, it can hold secrets). What it does not cover: a main whose arguments no longer name the launcher (a wrapper that rewrites argv
   before running the real entry point), a main run from a string or a pipe (`node -e`, heredoc scripts), a launcher
   shim with an unexpected basename, a main whose working directory cannot be read and whose launcher is a relative
   path (the guard skips relative arguments instead of resolving them against its own directory), and install layouts
@@ -150,7 +150,7 @@ on the same memory picture of the host.
 
 | Mode | Behaviour |
 |---|---|
-| default | the loop: evaluate every `--interval-s`; SIGTERM and SIGINT stop it with exit 0 (a clean stop); a stop that arrives during a step sends no signal from that step (`STOP-NO-KILL`), and one during a pause ends it at once |
+| default | the loop: evaluate every `--interval-s`; SIGTERM and SIGINT stop it with exit 0 (a clean stop); a stop that arrives during a step sends no signal from that step (`STOP-NO-KILL`), and one during a pause or during the wait for a kill confirmation ends that wait at once |
 | `--dry-run` | print what the guard would do (one `DRY-RUN-WOULD-KILL` line per tree per `--quiet-s`, after the same fresh second look the live mode makes before a signal), no signals |
 | `--once` | one evaluation and exit; prints `result=<state>`; exit 1 on a read error |
 | `--once --dry-run` | additionally lists up to 4 `DRY-RUN-OTHER-CANDIDATE` trees next to the would-kill line |
