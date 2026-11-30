@@ -1326,6 +1326,143 @@ finally:
 print(json.dumps([env.killed, env.guards, w.sent, w.changed, alive]))`)).toEqual([[[90]], [80, 70], 0, true, true]);
   });
 
+  it('a victim that exec\'d while later ones were pinned gets no signal', () => {
+    expect(runJson<unknown>(`
+import subprocess, time
+from unittest import mock
+code = "import os, sys, time; time.sleep(0.4); os.execv('/bin/sleep', ['sleep', '60'])"
+a = subprocess.Popen([sys.executable, "-c", code])
+b = subprocess.Popen(["sleep", "60"])
+try:
+    time.sleep(0.1)
+    victims = [live(a.pid), live(b.pid)]
+    real = mg.pin_victim
+    def slow(p):
+        fd = real(p)
+        if p.pid == b.pid:
+            deadline = time.monotonic() + 10
+            while "execv" in mg._read(f"/proc/{a.pid}/cmdline") and time.monotonic() < deadline:
+                time.sleep(0.05)  # the first victim execs while the second is pinned
+            time.sleep(0.3)
+        return fd
+    with mock.patch.object(mg, "pin_victim", side_effect=slow):
+        w = mg.kill_procs(victims, 2.0)
+    time.sleep(0.1)
+    out = [w.sent, [p.pid == b.pid for p in w.victims], a.poll() is None, w.lead_ms >= 300.0]
+finally:
+    for x in (a, b):
+        if x.poll() is None:
+            x.kill()
+        x.wait()
+print(json.dumps(out))`)).toEqual([1, [true], true, true]);
+  });
+
+  it('an ancestor that exits while the victims are signalled stops the rest of them', () => {
+    expect(runJson<unknown>(`
+import subprocess
+from unittest import mock
+g = subprocess.Popen(["sleep", "60"])
+a = subprocess.Popen(["sleep", "60"])
+b = subprocess.Popen(["sleep", "60"])
+try:
+    guard = live(g.pid)
+    victims = [live(a.pid), live(b.pid)]
+    real = mg.signal.pidfd_send_signal
+    def first(fd, sig, *x):
+        real(fd, sig, *x)
+        if g.poll() is None:
+            g.kill(); g.wait()  # the session main exits after the first signal
+    with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=first):
+        w = mg.kill_procs(victims, 2.0, guards=(guard,))
+    out = [w.sent, w.changed, w.confirmed, b.poll() is None]
+finally:
+    for x in (g, a, b):
+        if x.poll() is None:
+            x.kill()
+        x.wait()
+env = Fake([proc("python", 17.0, start=YOUNG, pid=90, ppid=1)], meminfo(10.0))
+env.result = mg.KillResult(1, False, 1.0, (env.procs[0],), 0, True)
+r = mg.step(cli(), env, mg.State(), 999999)
+print(json.dumps(out + [r, env.lines[-1].split()[0], env.lines[-1].endswith("role_changed=1")]))`)).toEqual([1, true, false, true, 'killed', 'KILLED-NOT-CONFIRMED', true]);
+  });
+
+  it('an ancestor whose relative entry moved with a chdir since the scan stops the kill', () => {
+    expect(runJson<unknown>(`
+import subprocess, tempfile
+with tempfile.TemporaryDirectory() as d:
+    pkg = os.path.join(d, "node_modules", "@anthropic-ai", "claude-code")
+    work = os.path.join(d, "project")
+    os.makedirs(pkg)
+    os.makedirs(work)
+    with open(os.path.join(pkg, "cli.py"), "w") as h:
+        h.write("import os, sys, time\\nsys.stdin.readline()\\nos.chdir(" + repr(work) + ")\\nprint('moved', flush=True)\\ntime.sleep(60)\\n")
+    m = subprocess.Popen([sys.executable, "cli.py"], cwd=pkg, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    k = subprocess.Popen(["sleep", "60"])
+    try:
+        main = live(m.pid)
+        kept = mg.kill_procs([live(k.pid)], 1.0, guards=(main,))
+        k2 = subprocess.Popen(["sleep", "60"])
+        m.stdin.write("go\\n"); m.stdin.flush(); m.stdout.readline()
+        w = mg.kill_procs([live(k2.pid)], 1.0, guards=(main,))
+        out = [kept.sent, kept.changed, w.sent, w.changed, k2.poll() is None]
+    finally:
+        for x in (m, k, k2):
+            if x.poll() is None:
+                x.kill()
+            x.wait()
+print(json.dumps(out))`)).toEqual([1, false, 0, true, true]);
+  });
+
+  it('a kill throttle counts from the first signal, after the checks before it', () => {
+    expect(runJson<unknown>(`
+env = Fake([proc("python", 17.0, start=YOUNG, pid=90, ppid=1)], meminfo(10.0))
+env.result = mg.KillResult(1, True, 9000.0, (env.procs[0],), 0, False, 7000.0)
+st = mg.State()
+r = mg.step(cli(), env, st, 999999)
+print(json.dumps([r, st.last_kill - env.t, [k - env.t for k in st.kills]]))`)).toEqual(['killed', 7, [7]]);
+  });
+
+  it('the lead of a kill ends at its first signal, not at a later one', () => {
+    expect(runJson<unknown>(`
+import subprocess, time
+from unittest import mock
+a = subprocess.Popen(["sleep", "60"])
+b = subprocess.Popen(["sleep", "60"])
+try:
+    victims = [live(a.pid), live(b.pid)]
+    real = mg.signal.pidfd_send_signal
+    def slow(fd, sig, *x):
+        real(fd, sig, *x)
+        time.sleep(0.4)
+    with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=slow):
+        w = mg.kill_procs(victims, 2.0)
+    out = [w.sent, w.lead_ms < 300.0, w.ms >= 800.0]
+finally:
+    for x in (a, b):
+        if x.poll() is None:
+            x.kill()
+        x.wait()
+print(json.dumps(out))`)).toEqual([2, true, true]);
+  });
+
+  it('a relative file: URL entry is resolved against the launch directory as well', () => {
+    expect(runJson<unknown>(`
+import subprocess, tempfile
+cfg = cli()
+with tempfile.TemporaryDirectory() as d:
+    pkg = os.path.join(d, "node_modules", "@anthropic-ai", "claude-code")
+    os.makedirs(pkg)
+    s = subprocess.Popen(["sleep", "60"], cwd=d, env=dict(os.environ, PWD=pkg))
+    try:
+        argv = ["node", "--entry-url", "--", "file:cli.js"]
+        lc = mg.launch_cwd(s.pid, argv)
+        files = mg.file_args(argv, d, tuple(cfg.protected_exe_markers), lc)
+        out = [lc == pkg, os.path.join(pkg, "cli.js") in files, mg.launch_cwd(s.pid, ["node", "--entry-url", "file:///opt/x/cli.js"])]
+    finally:
+        s.kill(); s.wait()
+print(json.dumps(out))`)).toEqual([true, true, '']);
+  });
+
   it('a step whose ancestor changed before the signal logs that and kills nothing', () => {
     expect(runJson<unknown>(`
 env = Fake([proc("python", 17.0, start=YOUNG, pid=90, ppid=1)], meminfo(10.0))

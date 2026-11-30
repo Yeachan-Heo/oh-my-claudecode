@@ -289,7 +289,8 @@ class KillResult(NamedTuple):
     ms: float
     victims: tuple = ()
     errors: int = 0  # victims a signal could not be sent to for another reason than their end (EMFILE, EPERM)
-    changed: bool = False  # an ancestor the tree was chosen under changed its role before the signal: none was sent
+    changed: bool = False  # an ancestor the tree was chosen under changed its role: the signalling stopped there
+    lead_ms: float = 0.0  # from the call to the first signal (the pinning and checks before it)
 
 
 def available_percent(avail_kib: int, anon_kib: int) -> float:
@@ -698,10 +699,22 @@ def file_args(argv: list, cwd: str, markers: tuple = (), launch_cwd: str = "") -
     return tuple(out)
 
 
+def _relative_arg(a: str) -> bool:
+    """An argument that a path relative to a directory could be: a relative word, or a file: URL with a relative path
+    (`file:cli.js`, which Node's --entry-url runs from the working directory)."""
+    if a[:5].lower() == "file:":
+        try:
+            url = urllib.parse.urlsplit(a)
+        except ValueError:
+            return False
+        return url.netloc == "" and not urllib.parse.unquote(url.path).startswith("/")
+    return bool(a) and not a.startswith(("/", "-"))
+
+
 def launch_cwd(pid: int, argv: list) -> str:
     """PWD from the environment a process was started with, read only when an argument is relative (it may resolve against
     it); "" without one. No other variable is kept."""
-    if not any(a and not a.startswith(("/", "-")) and a[:5].lower() != "file:" for a in argv[1:MAX_FILE_ARGS + 1]):
+    if not any(_relative_arg(a) for a in argv[1:MAX_FILE_ARGS + 1]):
         return ""
     try:
         env = _read(f"/proc/{pid}/environ")
@@ -842,6 +855,39 @@ def _same_role(p: Proc, now: Optional[tuple]) -> bool:
     return now is not None and now == (p.start, (p.name, p.ppid, p.exe, p.adj, p.cgroup, p.argv_hash))
 
 
+def _entry_now(p: Proc) -> str:
+    """The entry script of a process as it reads now (script_arg over its command line and working directory, read as the
+    scan reads them), so a guard whose entry resolves elsewhere since the scan (a chdir with a relative entry) reads as
+    changed. "" when the process is gone."""
+    try:
+        argv = _read(f"/proc/{p.pid}/cmdline").split("\0")
+    except (FileNotFoundError, ProcessLookupError):
+        return ""
+    try:
+        cwd = os.readlink(f"/proc/{p.pid}/cwd")
+    except OSError:
+        cwd = ""
+    return script_arg(argv, cwd, p.exe, p.name)
+
+
+def _guards_hold(guards: tuple) -> bool:
+    """Whether every guard (an ancestor the tree was chosen under) reads as the scan read it: the same start time, role and
+    entry script. A guard that cannot be read is not known to be unchanged."""
+    for g in guards:
+        try:
+            if not (_same_role(g, _role_now(g.pid)) and _entry_now(g) == g.script):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _same_program(p: Proc, now: Optional[tuple]) -> bool:
+    """_same_role but for the parent: right before its signal a victim was already checked with its parent at pinning, and a
+    signal to that parent reparents it."""
+    return now is not None and now[0] == p.start and now[1][:1] + now[1][2:] == (p.name, p.exe, p.adj, p.cgroup, p.argv_hash)
+
+
 def pin_victim(p: Proc) -> Optional[int]:
     """A pidfd of the victim, opened and then checked against the scan (_same_role), or None when the process is gone or
     is not the one chosen any more. No signal yet. Any other failure to open the pidfd or to read the process raises, so the
@@ -863,9 +909,10 @@ def pin_victim(p: Proc) -> Optional[int]:
 
 def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guards: tuple = ()) -> KillResult:
     """SIGKILL for the victims (largest first), then up to wait_s for all of them to disappear. Every victim is pinned and
-    checked before the first signal, so a victim a signal to its parent reparents is still the one chosen; then the
-    `guards` (the ancestors the tree was chosen under) are read again, and a role change in any of them (an exec of the
-    session main, an exit that reparents the tree) sends no signal at all (`changed`). A stop request (a byte on wake_fd)
+    checked before the first signal, so a victim a signal to its parent reparents is still the one chosen, and checked again
+    right before its own signal (a victim that exec'd while later ones were pinned gets none). The `guards` (the ancestors
+    the tree was chosen under) are read again before every signal: a change in any of them (an exec of the session main, a
+    chdir that moves its relative entry, an exit that reparents the tree) ends the signalling there (`changed`). A stop request (a byte on wake_fd)
     ends the signalling where it stands and the wait at once. The result carries the victims the signal reached (a
     per-victim unconfirmed backoff holds even when the root dies and a child survives re-parented to pid 1)."""
     t0 = time.monotonic()
@@ -884,16 +931,22 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                 continue
             if fd is not None:
                 pinned.append((fd, p))
-        for g in guards:
-            try:
-                same = _same_role(g, _role_now(g.pid))
-            except OSError:
-                same = False  # an ancestor that cannot be read is not known to be unchanged
-            if not same:
-                return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors, True)
+        changed = False
+        lead_ms = 0.0
         for fd, p in pinned:
             if stopped():
                 break  # a stop request: no further victim gets the signal
+            if not _guards_hold(guards):
+                changed = True
+                break
+            try:
+                if not _same_program(p, _role_now(p.pid)):
+                    continue  # the pidfd follows the process across an exec: the program it runs now is not the one chosen
+            except OSError:
+                errors += 1
+                continue
+            if not fds:
+                lead_ms = (time.monotonic() - t0) * 1000.0
             try:
                 signal.pidfd_send_signal(fd, signal.SIGKILL)
             except ProcessLookupError:
@@ -922,7 +975,8 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
     finally:
         for fd, _p in pinned:
             os.close(fd)
-    return KillResult(len(fds), bool(fds) and remaining == 0 and errors == 0, (time.monotonic() - t0) * 1000.0, tuple(hit), errors)
+    return KillResult(len(fds), bool(fds) and remaining == 0 and errors == 0 and not changed, (time.monotonic() - t0) * 1000.0,
+                      tuple(hit), errors, changed, lead_ms)
 
 
 # ---------------------------------------------------------------- system interface and loop
@@ -1143,13 +1197,13 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     signal_s = env.now()  # the throttles count from the signal, not from the end of the wait for its confirmation
     w = env.kill(victims, cfg.kill_wait_s, ancestors(tree.root, {q.pid: q for q in procs2}))
     line = lambda action, extra="": tree_line(action, tree, again.reason, again.growth_kib, avail_mib, pct2, desc, extra)
-    if w.changed:
+    if w.changed and w.sent == 0:
         env.write(line("NO-KILL-ROLE-CHANGED", "an ancestor of the tree changed before the signal"))
         return "no_kill"
     if w.sent == 0:
         env.write(line("NO-KILL-SIGNAL-FAILED", f"errors={w.errors}") if w.errors else line("NO-KILL-PROCESS-GONE"))
         return "no_kill"
-    killed_s = signal_s
+    killed_s = signal_s + w.lead_ms / 1000.0  # the first signal, after the pinning and checks that preceded it
     st.last_kill = killed_s
     st.kills.append(killed_s)
     if w.confirmed:
@@ -1157,7 +1211,8 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     else:
         for p in w.victims:
             st.skipped_until[(p.pid, p.start)] = killed_s + cfg.unconfirmed_backoff_s
-        env.write(line("KILLED-NOT-CONFIRMED", f"signals={w.sent} waited_ms={w.ms:.0f}" + (f" errors={w.errors}" if w.errors else "")))
+        env.write(line("KILLED-NOT-CONFIRMED", f"signals={w.sent} waited_ms={w.ms:.0f}" + (f" errors={w.errors}" if w.errors else "")
+                       + (" role_changed=1" if w.changed else "")))
     return "killed"
 
 

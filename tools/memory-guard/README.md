@@ -125,7 +125,7 @@ on the same memory picture of the host.
   (`protected_exe_basenames`) or by a path fragment of the executable path (`protected_exe_markers`), so it still
   counts as the session-main ancestor.
 - The interpreter-run main recognition reads the first positional argument, the entry, whether its file still exists or
-  not (never logged, it can hold secrets). A relative argument also counts as resolved against the directory the process
+  not (never logged, it can hold secrets). A relative argument (a relative `file:` URL too) also counts as resolved against the directory the process
   was started in (`PWD` of its environment, no other variable is read), so a main that changed its directory keeps its
   protection; its children then lose the ancestor role, which keeps them out of the candidates. What it does not cover: a main whose arguments no longer name the launcher (a wrapper that rewrites argv
   before running the real entry point), a main run from a string or a pipe (`node -e`, heredoc scripts), a launcher
@@ -139,9 +139,12 @@ on the same memory picture of the host.
   signals through pidfd, so a reused PID cannot receive the signal meant for its predecessor; with the pidfd open it
   also re-reads the role (name, parent, executable, `oom_score_adj`, cgroup, command line), so a process that exec'd,
   moved or lost its parent since the scan gets no signal. Every victim of a tree is pinned and checked before the first
-  signal (a parent's death cannot reparent a child out of its own check), and the ancestors the tree was chosen under are
-  read again too: a role change in any of them (an exec of the session main, an exit) sends no signal
-  (`NO-KILL-ROLE-CHANGED`). A stop request ends the signalling of a victim list where it stands.
+  signal (a parent's death cannot reparent a child out of its own check) and again right before its own signal (a victim
+  that exec'd meanwhile gets none). The ancestors the tree was chosen under, with their entry script, are read again
+  before every signal: a change in any of them (an exec of the session main, a chdir that moves its relative entry, an
+  exit) ends the signalling there (`NO-KILL-ROLE-CHANGED` before the first signal, `role_changed=1` on an unconfirmed
+  kill after it). The kill throttles count from the first signal, not from the start of these checks. A stop request
+  ends the signalling of a victim list where it stands.
 - A session below the minimum candidate size is invisible to the guard (many average jobs at once), as is growth outside
   processes (page cache, tmpfs) and an allocator faster than the headroom to the growth threshold reaches the kernel's
   limits first.
