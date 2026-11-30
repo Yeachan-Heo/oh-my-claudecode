@@ -254,6 +254,7 @@ class Proc(NamedTuple):
     cgroup: str
     start: int
     script: str = ""
+    files: tuple = ()  # every argument that is an existing file (file_args): a launcher marker in any of them protects
 
 
 class Tree(NamedTuple):
@@ -311,11 +312,14 @@ def session_main_solid(p: Proc, cfg: SimpleNamespace) -> bool:
 def session_main_script(p: Proc, cfg: SimpleNamespace) -> bool:
     """A session main recognized by the script argument an interpreter (npm, bun, SDK) runs the main from: the script
     basename matches a session main name or the script path holds a marker."""
-    if not p.script:
-        return False
-    if cfg.session_main_names_re.match(os.path.basename(p.script)):
-        return True
-    return any(m in p.script for m in cfg.protected_exe_markers)
+    for script in (p.script, *p.files):
+        if not script:
+            continue
+        if cfg.session_main_names_re.match(os.path.basename(script)):
+            return True
+        if any(m in script for m in cfg.protected_exe_markers):
+            return True
+    return False
 
 
 def is_interpreter(p: Proc) -> bool:
@@ -545,8 +549,8 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
                     cwd = ""
                 adj = int(_read(f"/proc/{pid}/oom_score_adj"))
                 cgroup = _read(f"/proc/{pid}/cgroup").strip().rsplit("::", 1)[-1]
-                script = script_arg(_read(f"/proc/{pid}/cmdline").split("\0"), cwd)
-                w = (now_s + cfg.cache_ttl_s, adj, cgroup, exe, script)
+                argv = _read(f"/proc/{pid}/cmdline").split("\0")
+                w = (now_s + cfg.cache_ttl_s, adj, cgroup, exe, script_arg(argv, cwd), file_args(argv, cwd))
                 cache[key] = w
             rss_kib = rss_pages * page_kib
             if state == "Z":
@@ -556,7 +560,7 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
                 mem = rss_kib if mem is None else mem
             else:
                 mem = rss_kib
-            out.append(Proc(pid, ppid, name, w[3], w[1], mem, w[2], start, w[4]))
+            out.append(Proc(pid, ppid, name, w[3], w[1], mem, w[2], start, w[4], w[5]))
         except (OSError, ValueError, IndexError):
             continue  # the process went away mid-read
     for key in [k for k in cache if k not in seen]:
@@ -565,11 +569,13 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
 
 
 # interpreter options that take a separate value: the value can name an existing file (a preload, an environment or
-# configuration file, a log or report target) and must not be taken for the session main script. The Node part is every
-# option `node --help` lists with a required value (Node v24), so none of them can hide the launcher.
+# configuration file, a log or report target) and must not be taken for the session main script that a process is
+# described by. The Node part is every option `node --help` of Node v20 lists with a required value, and the ones of
+# later versions known to take a file. Recognition of a session main does not rest on this list: file_args protects on a
+# launcher marker in any file argument, so an option missing here cannot expose the main to a signal.
 INTERPRETER_FILE_OPTS = (
     "-C", "-e",
-    "--require", "-r", "--import", "--env-file", "--env-file-if-exists", "--openssl-config", "--redirect-warnings",
+    "--require", "-r", "--import", "--experimental-config-file", "--env-file", "--env-file-if-exists", "--openssl-config", "--redirect-warnings",
     "--loader", "--experimental-loader", "--preload", "--allow-fs-read", "--allow-fs-write", "--build-snapshot-config",
     "--conditions", "--cpu-prof-dir", "--cpu-prof-interval", "--cpu-prof-name", "--diagnostic-dir", "--disable-proto",
     "--disable-warning", "--dns-result-order", "--eval", "--experimental-default-type", "--experimental-policy",
@@ -582,6 +588,29 @@ INTERPRETER_FILE_OPTS = (
     "--trace-event-file-pattern", "--trace-require-module", "--unhandled-rejections", "--use-largepages",
     "--v8-pool-size", "--watch-path",
 )
+
+
+def _existing_file(a: str, cwd: str) -> str:
+    """The argument as an existing file path (an absolute path, or one relative to cwd), else "" (an option, a value with
+    =, a URL, an overlong argument, a relative argument without a readable cwd, no such file)."""
+    if not a or len(a) > 255 or a.startswith("-") or "=" in a or "://" in a:
+        return ""
+    if not os.path.isabs(a):
+        if not cwd:
+            return ""
+        a = os.path.normpath(os.path.join(cwd, a))
+    return a if os.path.isfile(a) else ""
+
+
+# arguments looked at for file_args: a command line longer than this is protected or not by its first ones only
+MAX_FILE_ARGS = 64
+
+
+def file_args(argv: list, cwd: str) -> tuple:
+    """Every argument that is an existing file, option values included (no option list can be complete across
+    interpreter versions): a session main is recognized by a launcher marker in any of them, which fails closed (a work
+    process that names a launcher file is protected too, and earlyoom still covers it)."""
+    return tuple(f for f in (_existing_file(a, cwd) for a in argv[1:MAX_FILE_ARGS + 1]) if f)
 
 
 def script_arg(argv: list, cwd: str) -> str:
@@ -599,14 +628,9 @@ def script_arg(argv: list, cwd: str) -> str:
         if a in INTERPRETER_FILE_OPTS:
             skip_value = True
             continue
-        if not a or len(a) > 255 or a.startswith("-") or "=" in a or "://" in a:
-            continue
-        if not os.path.isabs(a):
-            if not cwd:
-                continue
-            a = os.path.normpath(os.path.join(cwd, a))
-        if os.path.isfile(a):
-            return a
+        f = _existing_file(a, cwd)
+        if f:
+            return f
     return ""
 
 
@@ -726,6 +750,7 @@ class State:
         self.hold_until = float("-inf")
         self.skipped_until: dict = {}
         self.quiet: dict = {}
+        self.stopping = False  # SIGTERM or SIGINT arrived: no signal is sent any more, also from the step in flight
 
     def may_write(self, key: object, now_s: float, quiet_s: float) -> bool:
         if now_s - self.quiet.get(key, float("-inf")) < quiet_s:
@@ -772,7 +797,7 @@ def describe_tree(tree: Tree, env: System) -> tuple:
 
 
 def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
-    """One evaluation; returns one of: outside_zone, zone, hold, interval, no_candidate, dry_run, limit, recovered, killed, no_kill."""
+    """One evaluation; returns one of: outside_zone, zone, hold, interval, no_candidate, dry_run, limit, recovered, stopped, killed, no_kill."""
     now_s = env.now()
     # An expired backoff is dropped, so the table holds only victims still waited for (it stays bounded on a long run).
     for k in [k for k, until in st.skipped_until.items() if until <= now_s]:
@@ -797,17 +822,8 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
             env.write(f"memory below threshold (available {pct:.1f} %), no candidate (earlyoom policy stays in force)")
         return "no_candidate"
     tree = decision.tree
-    avail_mib = avail_kib // 1024
-    if cfg.dry_run:
-        if st.may_write(tree.key, now_s, cfg.quiet_s):
-            env.write(tree_line("DRY-RUN-WOULD-KILL", tree, decision.reason, decision.growth_kib, avail_mib, pct, describe_tree(tree, env)))
-            if cfg.once:
-                others = [x for x in eligible if x is not tree and x.mem_kib >= cfg.min_candidate_mib * 1024]
-                for other in sorted(others, key=lambda x: -x.mem_kib)[:4]:
-                    env.write(tree_line("DRY-RUN-OTHER-CANDIDATE", other, "-", 0, avail_mib, pct, describe_tree(other, env)))
-        return "dry_run"
     st.kills = [t for t in st.kills if now_s - t < cfg.kill_window_s]
-    if len(st.kills) >= cfg.max_kills:
+    if not cfg.dry_run and len(st.kills) >= cfg.max_kills:
         st.hold_until = now_s + cfg.kill_window_s
         env.write(f"KILL-LIMIT {len(st.kills)} kills in {cfg.kill_window_s:g} s, no killing for {cfg.kill_window_s:g} s (earlyoom policy stays in force)")
         return "limit"
@@ -827,14 +843,28 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
                   f"{'no candidate' if again is None else 'another candidate'}; no signal sent")
         return "recovered"
     tree = again.tree
-    victims = kill_list(tree, cfg)
     avail_mib = avail_kib // 1024
+    # A dry run reports what the live mode would do after the same second look, so the preview matches it.
+    if cfg.dry_run:
+        if st.may_write(tree.key, now2, cfg.quiet_s):
+            env.write(tree_line("DRY-RUN-WOULD-KILL", tree, again.reason, again.growth_kib, avail_mib, pct2, desc))
+            if cfg.once:
+                others = [x for x in fresh if x.key != tree.key and x.mem_kib >= cfg.min_candidate_mib * 1024]
+                for other in sorted(others, key=lambda x: -x.mem_kib)[:4]:
+                    env.write(tree_line("DRY-RUN-OTHER-CANDIDATE", other, "-", 0, avail_mib, pct2, describe_tree(other, env)))
+        return "dry_run"
+    # A stop that arrived during the scans ends the step here: no signal after the service was asked to stop.
+    if st.stopping:
+        env.write("STOP-NO-KILL stop requested during the step; no signal sent")
+        return "stopped"
+    victims = kill_list(tree, cfg)
+    signal_s = env.now()  # the throttles count from the signal, not from the end of the wait for its confirmation
     w = env.kill(victims, cfg.kill_wait_s)
     line = lambda action, extra="": tree_line(action, tree, again.reason, again.growth_kib, avail_mib, pct2, desc, extra)
     if w.sent == 0:
         env.write(line("NO-KILL-PROCESS-GONE"))
         return "no_kill"
-    killed_s = env.now()  # the throttles count from the signal, not from the start of a step a stalled scan made long
+    killed_s = signal_s
     st.last_kill = killed_s
     st.kills.append(killed_s)
     if w.confirmed:
@@ -849,16 +879,15 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
 def loop(cfg: SimpleNamespace, env: System, st: State, own_pid: int, max_steps: Optional[int] = None) -> int:
     """The loop: evaluate, sleep, repeat; SIGTERM and SIGINT end it with exit 0 (a clean stop). Test loops with a
     step bound install no signal handlers."""
-    stop = [False]
     previous = []
     if max_steps is None:
         def on_stop(signum, frame):
-            stop[0] = True
+            st.stopping = True
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous.append((sig, signal.signal(sig, on_stop)))
     try:
         errors, last_error, steps = 0, float("-inf"), 0
-        while (max_steps is None or steps < max_steps) and not stop[0]:
+        while (max_steps is None or steps < max_steps) and not st.stopping:
             steps += 1
             pause = cfg.interval_s
             try:

@@ -547,6 +547,43 @@ mg.step(cli(), env, st, 999999)
 print(json.dumps(sorted(k[0] for k in st.skipped_until)))`)).toEqual([901]);
   });
 
+  it('a stop that arrives during the scans of a step sends no signal', () => {
+    expect(runJson<unknown>(`
+st = mg.State()
+class S(Fake):
+    def collect(self, cfg, fresh=False):
+        if fresh: st.stopping = True
+        return list(self.procs)
+env = S([proc("python", 17.0, start=YOUNG, pid=78, ppid=1)], meminfo(10.0))
+r = mg.step(cli(), env, st, 999999)
+print(json.dumps([r, env.killed, any(l.startswith("STOP-NO-KILL") for l in env.lines)]))`)).toEqual(['stopped', [], true]);
+  });
+
+  it('the throttles count from the signal, not from the end of the wait for its confirmation', () => {
+    expect(runJson<unknown>(`
+class W(Fake):
+    def kill(self, victims, wait_s):
+        self.t += wait_s
+        return mg.KillResult(len(victims), False, wait_s * 1000, tuple(victims))
+env = W([proc("python", 17.0, start=YOUNG, pid=79, ppid=1)], meminfo(10.0))
+st = mg.State()
+before = env.t
+r = mg.step(cli(), env, st, 999999)
+print(json.dumps([r, st.last_kill - before, st.skipped_until[(79, YOUNG)] - before]))`)).toEqual(['killed', 0, 20]);
+  });
+
+  it('a dry run makes the same fresh second look as the live mode before it reports', () => {
+    expect(runJson<unknown>(`
+class F(Fake):
+    def __init__(self, procs, mem):
+        Fake.__init__(self, procs, mem)
+        self.fresh = []
+    def collect(self, cfg, fresh=False): self.fresh.append(fresh); return list(self.procs)
+env = F([proc("python", 17.0, start=YOUNG, pid=80, ppid=1)], meminfo(10.0))
+r = mg.step(cli('--dry-run'), env, mg.State(), 999999)
+print(json.dumps([r, env.fresh, env.killed]))`)).toEqual(['dry_run', [false, true], []]);
+  });
+
   it('a growth across steps kills once it passes 2 GiB', () => {
     expect(runJson<string>(`
 state = {"m": 0.8}
@@ -957,6 +994,7 @@ with tempfile.TemporaryDirectory() as d:
         [node, "--env-file-if-exists", envfile, shim],
         [node, "--openssl-config", envfile, shim],
         [node, "--redirect-warnings", envfile, shim],
+        [node, "--experimental-config-file", envfile, shim],
         [node, "--loader", preload, shim],
         [node, "--experimental-loader", preload, shim],
         [node, "--preload", preload, shim],
@@ -964,7 +1002,24 @@ with tempfile.TemporaryDirectory() as d:
         [node, shim],
     ):
         out.append(os.path.basename(mg.script_arg(argv, d)))
-print(json.dumps(out))`)).toEqual(Array(12).fill("claude"));
+print(json.dumps(out))`)).toEqual(Array(13).fill("claude"));
+  });
+
+  it('a launcher behind an option the list does not know is still a session main: every file argument is looked at', () => {
+    expect(runJson<unknown>(`
+import tempfile
+d = tempfile.mkdtemp()
+pkg = os.path.join(d, "node_modules", "@anthropic-ai", "claude-code")
+os.makedirs(pkg)
+launcher = os.path.join(pkg, "cli.js")
+conf = os.path.join(d, "conf.json")
+for f in (launcher, conf): open(f, "w").close()
+argv = ["/usr/bin/node", "--a-future-option", conf, launcher]
+files = mg.file_args(argv, d)
+cfg = cli()
+p = proc("node", 3.0, exe="/usr/bin/node", script=mg.script_arg(argv, d))._replace(files=files)
+plain = proc("node", 3.0, exe="/usr/bin/node", script=conf)._replace(files=(conf,))
+print(json.dumps([os.path.basename(p.script), mg.session_main_script(p, cfg), mg.session_main_script(plain, cfg)]))`)).toEqual(['conf.json', true, false]);
   });
 
   it('a main started with --require keeps its recognition (a real child of the test)', () => {
