@@ -27,7 +27,7 @@ and, below the sampling zone (35 %), scans `/proc` once per tick and rebuilds th
 | decision | below the growth threshold (20 %) the candidate (a tree from `min_candidate_mib`, 2048 MiB) that grew by at least `growth_mib` (1 GiB) in the window dies, the largest growth wins; below the hard threshold (12 %) with free swap below `swap_free_max_percent` (50 %) the largest candidate dies no matter what its growth. A candidate without growth does not die at 20 %, however large it is |
 | kill | SIGKILL per process via pidfd after a start-time identity check, from the largest; shells with own memory below `min_shell_mib` (256 MiB) get no signal when they are the root or have a child in the tree (a wrapper ends with its child); a small shell that is a leaf is signaled |
 | after a kill | up to `--kill-wait-s` (5 s) waiting for the victims to disappear: `KILLED-CONFIRMED` with the time in ms, or `KILLED-NOT-CONFIRMED`; an unconfirmed victim is not signaled again for `unconfirmed_backoff_s` (20 s) and does not block the other candidates; a 2 s pause, at least 5 s between kills, at most `--max-kills` (3) kills per `--kill-window-s` (60 s), then a `KILL-LIMIT` line and 60 s of no killing |
-| log lines | a kill line holds no command line (it can hold secrets): pid, ppid, name, working directory, cgroup, memory, growth, the threshold that fired, the process count, and at most the name of an argument that is an existing file (a script or another file, such as a key file); the fields name, cwd, cgroup and script are quoted and escaped, so a process cannot forge fields in its own line |
+| log lines | a kill line holds no command line (it can hold secrets): pid, ppid, name, working directory, cgroup, memory, growth, the threshold that fired, the process count, and at most the name of an argument that is an existing file (a script or another file, such as a key file); the fields name, cwd, cgroup and script are quoted and escaped (a path byte that is no UTF-8 too), so a process cannot forge fields in its own line |
 
 ## Enabling it
 
@@ -144,8 +144,8 @@ on the same memory picture of the host.
   before every signal: a change in any of them (an exec of the session main, a chdir that moves its relative entry, an
   exit) ends the signalling there (`NO-KILL-ROLE-CHANGED` before the first signal, `role_changed=1` on an unconfirmed
   kill after it). Once the victims are pinned, the processes are collected again, the growth history recorded at that
-  time, the memory read and the decision made once more, so a pressure that recovered, a tree that shrank or a growth
-  whose low sample left the window during a long pinning sends no signal (`RECHECK-NO-KILL`); a stop request during the
+  time, the memory read and the decision made once more, so a pressure that recovered, a tree that shrank or changed its victims (a fork) or a
+  growth whose low sample left the window during a long pinning sends no signal (`RECHECK-NO-KILL`); a stop request during the
   pinning sends none either (`STOP-NO-KILL`). The kill throttles count from the first signal,
   and the confirmation wait starts after the last one, not from the start of these checks. A stop request ends the
   signalling of a victim list where it stands.

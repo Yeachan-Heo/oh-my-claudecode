@@ -662,13 +662,15 @@ def _path_arg(a: str, cwd: str, equals: bool = False) -> str:
     takes: file:/x, file:///x, FILE://localhost/x, percent-encoded), else "" (an option, a value with =, another URL, an
     argument longer than PATH_MAX, a relative argument without a readable cwd). The file need not exist. With `equals` an
     argument with = is a path too (a directory name may hold one), not only an option value."""
-    if a[:5].lower() == "file:":
+    url = a[:5].lower() == "file:"
+    if url:
         try:
-            url = urllib.parse.urlsplit(a)
+            parts = urllib.parse.urlsplit(a)
         except ValueError:  # a malformed URL (file://[) is no path, and must not drop the process from the scan
             return ""
-        a = urllib.parse.unquote(url.path) if url.netloc.lower() in ("", "localhost") else ""
-    if not a or len(a) > MAX_PATH_ARG or a.startswith("-") or ("=" in a and not equals) or "://" in a:
+        a = urllib.parse.unquote(parts.path) if parts.netloc.lower() in ("", "localhost") else ""
+    # a file: URL is a path whatever its first character (`file:-cli.js` is no option)
+    if not a or len(a) > MAX_PATH_ARG or (a.startswith("-") and not url) or ("=" in a and not equals) or "://" in a:
         return ""
     if not os.path.isabs(a):
         if not cwd:
@@ -774,14 +776,14 @@ def cgroup_path(text: str) -> str:
     return path
 
 
-def _is_bun(argv: list, exe: str, name: str) -> bool:
-    """Bun by its executable or comm, or by argv[0]: a symlink or a custom argv[0] does not hide it."""
-    return "bun" in (os.path.basename(exe.replace(" (deleted)", "")), name, os.path.basename(argv[0]) if argv else "")
-
-
-def _is_node(argv: list, exe: str, name: str) -> bool:
-    """Node by its executable, comm or argv[0] (nodejs too)."""
-    return any(n in ("node", "nodejs") for n in (os.path.basename(exe.replace(" (deleted)", "")), name, os.path.basename(argv[0]) if argv else ""))
+def _interpreter(argv: list, exe: str, name: str) -> str:
+    """"bun", "node" or "": by the executable or comm when either names one (a custom argv[0] cannot override them), else by argv[0]."""
+    for source in (os.path.basename(exe.replace(" (deleted)", "")), name, os.path.basename(argv[0]) if argv else ""):
+        if source == "bun":
+            return "bun"
+        if source in ("node", "nodejs"):
+            return "node"
+    return ""
 
 
 def script_arg(argv: list, cwd: str, exe: str = "", name: str = "") -> str:
@@ -792,8 +794,8 @@ def script_arg(argv: list, cwd: str, exe: str = "", name: str = "") -> str:
     started with such an option keeps its recognition. Relative paths resolve against the process working directory;
     when the working directory cannot be read, relative arguments are skipped (a relative argument is never resolved
     against the working directory of the guard itself). No command line is logged, it can hold secrets."""
-    bun = _is_bun(argv, exe, name)
-    node = not bun and _is_node(argv, exe, name)
+    kind = _interpreter(argv, exe, name)
+    bun, node = kind == "bun", kind == "node"
     value_opts = BUN_VALUE_OPTS if bun else INTERPRETER_FILE_OPTS
     skip_value = False
     for i, a in enumerate(argv[1:], 1):
@@ -942,6 +944,8 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                 continue
             if fd is not None:
                 pinned.append((fd, p))
+        if pinned and stopped():
+            return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors)  # a stop during the last pin: no third look
         if pinned and ready is not None and not ready():
             return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors, False, 0.0, True)
         changed = False
@@ -1083,9 +1087,10 @@ def _q(text: str) -> str:
             out.append("\\r")
         elif ch == "\t":
             out.append("\\t")
-        elif unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+        elif unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs"):
             # every control, format (bidi) and line or paragraph separator, not only the ASCII ones: a Unicode-aware reader
-            # splits lines at NEL or U+2028, and a terminal acts on bidi controls
+            # splits lines at NEL or U+2028, and a terminal acts on bidi controls; and every surrogate, which is how a path byte
+            # that is no UTF-8 reads (surrogateescape) and would go out raw (0x9b is an 8-bit CSI) or fail to encode
             out.append(f"\\u{ord(ch):04x}" if ord(ch) <= 0xFFFF else f"\\U{ord(ch):08x}")
         else:
             out.append(ch)
@@ -1222,7 +1227,10 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
         else:
             st.history.record(trees3, now3, cfg.growth_window_s, cfg.min_history_mib * 1024)
             third = pick_decision(trees3, pct3, swap_free_percent(st3, sf3), st.history, now3, env.uptime(), env.ticks, cfg)
-            if third is not None and third.tree.key == tree.key:
+            # the same tree with the same victims: a member that appeared during the pinning (a fork) would be left out of the
+            # signals and the wait, one that went would be signalled for a tree it no longer is in
+            if third is not None and third.tree.key == tree.key and \
+                    {(p.pid, p.start) for p in kill_list(third.tree, cfg)} == {(p.pid, p.start) for p in victims}:
                 return True
         env.write(f"RECHECK-NO-KILL memory read again after the victims were pinned: available {pct3:.1f} % (was {pct2:.1f} %); "
                   "no signal sent")

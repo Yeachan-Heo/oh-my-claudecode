@@ -1503,6 +1503,55 @@ r = mg.step(cli(), env, mg.State(), 999999)
 print(json.dumps([r, env.lines[-1].split()[0]]))`)).toEqual(['recovered', 'RECHECK-NO-KILL']);
   });
 
+  it('a tree that forked a member while the victims were pinned sends no signal', () => {
+    expect(runJson<unknown>(`
+root = proc("python", 17.0, start=YOUNG, pid=88, ppid=1)
+class P(Fake):
+    def kill(self, victims, wait_s, guards=(), ready=None):
+        self.procs = [root, proc("python", 2.0, start=YOUNG, pid=89, ppid=88)]  # a child forked during the pinning
+        return Fake.kill(self, victims, wait_s, guards, ready)
+env = P([root], meminfo(10.0))
+r = mg.step(cli(), env, mg.State(), 999999)
+print(json.dumps([r, env.lines[-1].split()[0]]))`)).toEqual(['recovered', 'RECHECK-NO-KILL']);
+  });
+
+  it('a stop during the last pin sends no signal and takes no third look', () => {
+    expect(runJson<unknown>(`
+import subprocess
+from unittest import mock
+a = subprocess.Popen(["sleep", "60"])
+r, wfd = os.pipe()
+looks = []
+try:
+    real = mg.pin_victim
+    def then_stop(p):
+        fd = real(p)
+        os.write(wfd, b"x")
+        return fd
+    with mock.patch.object(mg, "pin_victim", side_effect=then_stop):
+        w = mg.kill_procs([live(a.pid)], 1.0, r, ready=lambda: looks.append(1) or True)
+    alive = a.poll() is None
+finally:
+    a.kill(); a.wait()
+print(json.dumps([w.sent, looks, alive]))`)).toEqual([0, [], true]);
+  });
+
+  it('the executable decides Node or Bun over a custom argv[0], and a file: URL entry may start with a dash', () => {
+    expect(runJson<unknown>(`
+cli_js = "/opt/n/node_modules/@anthropic-ai/claude-code/cli.js"
+out = [mg.script_arg(["bun", "-prof", cli_js], "/", "/usr/bin/node", "node"),
+       mg.script_arg(["node", "-e", cli_js], "/", "/usr/bin/bun", "bun"),
+       mg.script_arg(["node", "--entry-url", "--", "file:-cli.js"], "/pkg", "/usr/bin/node", "node"),
+       "/pkg/-cli.js" in mg.file_args(["node", "--entry-url", "--", "file:-cli.js"], "/pkg")]
+print(json.dumps(out))`)).toEqual(['/opt/n/node_modules/@anthropic-ai/claude-code/cli.js', '', '/pkg/-cli.js', true]);
+  });
+
+  it('a path byte that is no UTF-8 is escaped in a log field', () => {
+    expect(runJson<unknown>(`
+q = mg._q(os.fsdecode(b"/home/ops/a\\x9bb"))
+print(json.dumps([q, q.encode("utf-8").decode("ascii")]))`)).toEqual(['"/home/ops/a\\udc9bb"', '"/home/ops/a\\udc9bb"']);
+  });
+
   it('a stop while the victims are pinned ends the kill with no signal', () => {
     expect(runJson<unknown>(`
 import subprocess
