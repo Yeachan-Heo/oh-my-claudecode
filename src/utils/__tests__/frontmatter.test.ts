@@ -672,6 +672,14 @@ describe("parseFrontmatter trailing comments", () => {
     expect(parse('aliases: [a:", "b # c", working]').aliases).toBe('[a:", "b # c", working]');
   });
 
+  it("reads a long value with many quotes and a run of `!` in linear time", () => {
+    const value = `prose ${"!".repeat(20000)} x ${Array(5000).fill('"word"').join(" ")}`;
+    const started = performance.now();
+    expect(parse(`description: ${value} # c`).description).toBe(value);
+    // The quadratic version took seconds here, the linear one a few milliseconds.
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
   it("reads a commented alias list as a list", () => {
     expect(parseFrontmatterAliases(parse("aliases: [foo, bar] # legacy").aliases)).toEqual([
       "foo",
