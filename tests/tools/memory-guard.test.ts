@@ -1209,6 +1209,25 @@ finally:
 print(json.dumps([w.sent, w.errors, m.sent, m.errors, alive]))`)).toEqual([0, 0, 0, 0, [true, true]]);
   });
 
+  it('no signal to a child whose parent exited after the scan', () => {
+    expect(runJson<unknown>(`
+import subprocess, time
+code = "import subprocess, sys, time; c = subprocess.Popen(['sleep', '60']); print(c.pid, flush=True); time.sleep(0.6)"
+d = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+pid = int(d.stdout.readline())
+try:
+    p = live(pid)
+    d.wait(timeout=10)  # the parent is gone, the child is reparented
+    w = mg.kill_procs([p], 1.0)
+    alive = os.path.exists(f"/proc/{pid}") and mg._stat_fields(pid)[1] != "Z"
+finally:
+    try:
+        os.kill(pid, 9)
+    except ProcessLookupError:
+        pass
+print(json.dumps([p.ppid == d.pid, w.sent, w.errors, alive]))`)).toEqual([true, 0, 0, true]);
+  });
+
   it('a stop request that arrives while the victims are signalled leaves the rest unsignalled', () => {
     expect(runJson<unknown>(`
 import subprocess
@@ -2148,6 +2167,17 @@ with tempfile.TemporaryDirectory() as d:
         work = proc("python", 17.0, adj=100, pid=75, ppid=74, cgroup=HC, start=YOUNG)
         out.append([os.path.basename(svc.script), bool(mg.is_member(work, cfg, procs={74: svc, 75: work}))])
     print(json.dumps(out))`)).toEqual([['server.js', false], ['cli.js', true]]);
+  });
+
+  it('a main run by nodejs counts as the ancestor', () => {
+    expect(runJson<unknown>(`
+cfg = cli()
+out = []
+for name, exe in (("nodejs", "/usr/bin/nodejs"), ("MainThread", "/usr/bin/nodejs")):
+    main = proc(name, 0.4, adj=100, pid=40, ppid=1, exe=exe, cgroup=HC, script="/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js")
+    work = proc("python", 17.0, adj=100, pid=41, ppid=40, cgroup=HC, start=YOUNG)
+    out.append(bool(mg.is_member(work, cfg, procs={40: main, 41: work})))
+print(json.dumps(out))`)).toEqual([true, true]);
   });
 
   it('a main recognized by its executable under another comm counts as the ancestor', () => {

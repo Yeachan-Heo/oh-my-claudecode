@@ -334,11 +334,15 @@ def session_main_script(p: Proc, cfg: SimpleNamespace, files: bool = True) -> bo
     return False
 
 
+# the executables that run a session main from its script: Node (also installed as nodejs) and Bun
+INTERPRETERS = ("node", "nodejs", "bun")
+
+
 def is_interpreter(p: Proc) -> bool:
     """A node or bun interpreter process (by name or executable); a script-argument recognition counts as the
     session-main ancestor only here, because an interpreter actually runs that file, while an editor or a pager merely
     holds it open."""
-    return p.name in ("node", "bun") or os.path.basename(p.exe.replace(" (deleted)", "")) in ("node", "bun")
+    return p.name in INTERPRETERS or os.path.basename(p.exe.replace(" (deleted)", "")) in INTERPRETERS
 
 
 def has_session_main_ancestor(p: Proc, procs: dict, cfg: SimpleNamespace) -> bool:
@@ -794,7 +798,7 @@ def describe_proc(pid: int) -> tuple:
 def send_kill(p: Proc) -> Optional[int]:
     """SIGKILL through pidfd after a start-time identity check; returns the pidfd (for the wait), or None when the
     process is gone, the PID belongs to another process now, or the process changed its role since the scan (its name,
-    executable, oom_score_adj, cgroup or command line: an exec or a move). Any other failure to open the pidfd or to read the identity
+    parent (a reparented child has lost the ancestor it was chosen under), oom_score_adj, cgroup or command line: an exec or a move). Any other failure to open the pidfd or to read the identity
     (EMFILE, ENFILE) raises, so the caller does not take it for an end of the process."""
     try:
         fd = os.pidfd_open(p.pid)
@@ -802,14 +806,15 @@ def send_kill(p: Proc) -> Optional[int]:
         return None
     try:
         try:
-            # the role too, read after the pidfd pins the process: an exec (into a session main, say) or a move to another
-            # cgroup between the scan and here keeps the start time, and the process it made is not the one chosen
-            name, _state, _ppid, start, _vsize, _rss = _stat_fields(p.pid)
-            now = (name, _exe_of(p.pid), int(_read(f"/proc/{p.pid}/oom_score_adj")),
+            # the role too, read after the pidfd pins the process: an exec (into a session main, say), a move to another
+            # cgroup or the exit of its parent between the scan and here keeps the start time, and the process it made is
+            # not the one chosen
+            name, _state, ppid, start, _vsize, _rss = _stat_fields(p.pid)
+            now = (name, ppid, _exe_of(p.pid), int(_read(f"/proc/{p.pid}/oom_score_adj")),
                    cgroup_path(_read(f"/proc/{p.pid}/cgroup")), hash(_read(f"/proc/{p.pid}/cmdline")))
         except (FileNotFoundError, ProcessLookupError, ValueError, IndexError):
             start = None  # the process is gone (or its stat is a zombie's leftover)
-        if start != p.start or now != (p.name, p.exe, p.adj, p.cgroup, p.argv_hash):
+        if start != p.start or now != (p.name, p.ppid, p.exe, p.adj, p.cgroup, p.argv_hash):
             os.close(fd)
             return None
         signal.pidfd_send_signal(fd, signal.SIGKILL)
