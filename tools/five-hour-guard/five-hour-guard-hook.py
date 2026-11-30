@@ -24,6 +24,9 @@ MAX_RESUME_AHEAD_S = 21600   # a window is 5 hours; the guard believes no reset 
 MAX_PAUSE_BYTES = 1048576   # the pause document is about 200 bytes plus the exclude list, which the guard keeps under 64 KiB: a larger file is no pause, and is not read in full
 MIN_POLL_S = 0.1             # --poll 0 would spin a processor for the whole pause
 MAX_POLL_S = 5               # a call is released at most one poll after the pause file is removed or its valid_until has lapsed: --poll 3600 must not keep it for an hour
+TAIL_BYTES = 65536           # how much of a transcript tail the hook reads first to find the model of the last assistant entry
+MAX_TAIL_BYTES = 4194304     # the most it reads of a transcript: the first piece grows while it starts inside a line that can be that entry
+CAP_MARGIN_S = 30            # the hook stops waiting this long before the hold cap (the hook entry timeout), so Claude Code does not cancel it first
 
 
 def arg(name, default=None):
@@ -43,7 +46,10 @@ POLL_S = min(max(POLL_S, MIN_POLL_S), MAX_POLL_S)
 
 
 def pause_state():
-    """Return the pause dict when a pause is in force, else None (fail-open)."""
+    """Return the pause dict when a pause is in force, else None (fail-open). Version 2 is the five-hour document; version
+    3 carries a pauses list (five_hour, weekly and model_weekly entries) and the hold cap of the hook entry. An entry of
+    the pauses list without a readable kind and resume time, a hold cap that is not a positive finite number, or any
+    outer field of the wrong shape means "not a pause of this guard"."""
     try:
         if not stat.S_ISREG(os.lstat(PAUSE_FILE).st_mode):
             return None   # a link is not the file the guard writes (it can lead to the pause of another guard); the guard never owns one
@@ -61,26 +67,46 @@ def pause_state():
         return None
     now = time.time()
     try:
-        if type(p.get('v')) is not int or p['v'] != 2:
-            return None   # not the document the guard publishes (version 2)
+        if type(p.get('v')) is not int or p['v'] not in (2, 3):
+            return None   # not the document the guard publishes (version 2 or 3)
         if p.get('paused') is not True:
             return None   # "false", 1 or "true" are not a pause: only the JSON value true is
-        valid_until, resume_at = p['valid_until'], p['resume_at']
+        valid_until = p['valid_until']
         if type(p.get('pid')) is not int or type(p.get('since')) not in (int, float) or not math.isfinite(p['since']):
             return None   # not the whole document the guard writes (the guard itself would not own such a file)
-        if not all(type(x) in (int, float) and math.isfinite(x) for x in (valid_until, resume_at)):
-            return None   # a string, a boolean, NaN or infinity: NaN and infinity would compare false and hold for ever
+        if not (type(valid_until) in (int, float) and math.isfinite(valid_until)):
+            return None
         for key in ('exclude', 'only'):
             if not isinstance(p.get(key, []), list) or not all(isinstance(x, str) for x in p.get(key, [])):
                 return None   # a string would be read as a list of one-letter prefixes
         if now > valid_until:
             return None
-        if now > resume_at + DEADLINE_GRACE_S:
-            return None
         if valid_until > now + MAX_VALID_AHEAD_S:
             return None
-        if resume_at > now + MAX_RESUME_AHEAD_S:
-            return None
+        if p['v'] == 2:
+            resume_at = p['resume_at']
+            if not (type(resume_at) in (int, float) and math.isfinite(resume_at)):
+                return None
+            if now > resume_at + DEADLINE_GRACE_S:
+                return None
+            if resume_at > now + MAX_RESUME_AHEAD_S:
+                return None
+        else:
+            pauses = p.get('pauses')
+            if not isinstance(pauses, list) or not pauses:
+                return None
+            for entry in pauses:
+                if not isinstance(entry, dict) or not isinstance(entry.get('kind'), str) or not entry['kind']:
+                    return None
+                resume = entry.get('resume_at')
+                if not (type(resume) in (int, float) and math.isfinite(resume)):
+                    return None
+            cap = p.get('hold_cap')
+            if cap is not None and not (type(cap) in (int, float) and math.isfinite(cap) and cap > 0):
+                return None
+            top_resume = p.get('resume_at')
+            if top_resume is not None and not (type(top_resume) in (int, float) and math.isfinite(top_resume)):
+                return None
     except Exception:
         return None
     return p
@@ -180,6 +206,87 @@ def spared(p, sid):
     return bool(only) and not any(sid.startswith(x) for x in only)   # a test pause aimed at chosen sessions holds nobody else
 
 
+NO_ENTRY = object()   # what the search of the transcript tail returns when no whole line of it is an assistant entry
+
+
+def last_assistant_model(text):
+    """The model of the last assistant entry among the whole lines of `text`; NO_ENTRY when no line is an assistant entry.
+    The last assistant entry decides: one without a model, or with `<synthetic>` (not a model that a bucket holds, and
+    what the API leaves after a denial), gives None, whatever came before it."""
+    for line in reversed(text.splitlines()):
+        if '"assistant"' not in line:
+            continue
+        try:
+            entry = json.loads(line)
+        except Exception:
+            m = re.search(r'"model"\s*:\s*"([^"]*)"', line)
+            if m:
+                model = m.group(1)
+                return None if (not model or model == '<synthetic>') else model   # a torn last line still names the model
+            continue
+        if isinstance(entry, dict) and entry.get('type') == 'assistant':
+            message = entry.get('message')
+            model = message.get('model') if isinstance(message, dict) else None
+            return model if isinstance(model, str) and model and model != '<synthetic>' else None
+    return NO_ENTRY
+
+
+def session_model(transcript_path):
+    """The model of the last assistant entry of the session transcript (read from the tail of the file only). None when
+    it cannot be determined: no transcript, a link or a non-regular file, an unreadable tail, no assistant entry, one
+    without a model, or `<synthetic>`, which is not a model that a bucket holds.
+
+    The tail is read in growing pieces: TAIL_BYTES first, then four times as much at a time up to MAX_TAIL_BYTES. A piece
+    that starts inside a line has its first line cut, and the model field of an entry is at its start: while no whole line
+    of the piece is an assistant entry, the cut line can be the last assistant entry (a long one: a big tool call), so
+    more is read. An assistant entry longer than MAX_TAIL_BYTES is not found."""
+    if not isinstance(transcript_path, str) or not transcript_path:
+        return None
+    try:
+        if not stat.S_ISREG(os.lstat(transcript_path).st_mode):
+            return None   # a link or anything but a regular file is not a transcript the hook reads
+        fd = os.open(transcript_path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+        with os.fdopen(fd, 'rb') as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            size = os.fstat(fd).st_size
+            piece = TAIL_BYTES
+            while True:
+                start = max(0, size - piece)
+                f.seek(start)
+                text = f.read(size - start).decode('utf-8', 'replace')
+                if start:   # the first line of a piece that starts inside a line is cut, and is not looked at
+                    text = text[text.find('\n') + 1:] if '\n' in text else ''
+                model = last_assistant_model(text)
+                if model is not NO_ENTRY or not start or piece >= MAX_TAIL_BYTES:
+                    return None if model is NO_ENTRY else model
+                piece = min(piece * 4, MAX_TAIL_BYTES)
+    except Exception:
+        return None
+
+
+def holds(p, sid, model):
+    """True when this pause document holds the session: any version 2 document (the five-hour pause holds every session),
+    or, in version 3, a five_hour or weekly entry (which hold every session), or a model_weekly entry of a bucket the
+    session's current model belongs to: the bucket id or family contained in the model id. A model that is not
+    determined (no transcript, none readable, `<synthetic>`) is held by nothing: the hook errs open."""
+    if spared(p, sid):
+        return False
+    if p.get('v') != 3:
+        return True
+    pauses = p.get('pauses') or []
+    if any(e.get('kind') in ('five_hour', 'weekly') for e in pauses):
+        return True
+    for e in pauses:
+        if e.get('kind') != 'model_weekly':
+            continue
+        m = (model or '').lower()
+        # the bucket id and the bucket family as text, contained in the model id: an empty one is contained in every model and holds nobody
+        if m and any(x and x in m for x in (str(e.get('id') or '').lower(), str(e.get('family') or '').lower())):
+            return True
+    return False
+
+
 def main():
     if not PAUSE_FILE:
         return 0
@@ -192,19 +299,34 @@ def main():
     except Exception:
         ev = {}
     if not isinstance(ev, dict):
-        ev = {}   # a list or a text on stdin is no event: the call is held like any other
+        ev = {}   # a list or a text on stdin is no event: the call is judged like any other
     sid = str(ev.get('session_id') or '')
-    if spared(p, sid):
+    # the model is needed only where nothing but model buckets is in force: it is read again at every poll, so a session
+    # that switches models mid-hold is judged by its current one
+    model = session_model(ev.get('transcript_path')) if p.get('v') == 3 and not any(
+        e.get('kind') in ('five_hour', 'weekly') for e in (p.get('pauses') or [])) else None
+    if not holds(p, sid, model):
         return 0
     if foreign_provider():
         return 0
     t0 = time.time()
     who = f"{sid[:8]} {ev.get('tool_name', '?')}" + (f" agent={ev.get('agent_id')}" if ev.get('agent_id') else '')
+    version = p.get('v')
+    cap = p.get('hold_cap') if version == 3 else None
+    limit = t0 + cap - CAP_MARGIN_S if isinstance(cap, (int, float)) and math.isfinite(cap) and cap > 0 else None
     log(f'hold-start {who}')
     while True:
         current = pause_state()
-        if current is None or spared(current, sid):   # a replacement (a restart with another exclude) is judged like the first document
+        if current is None:   # a replacement (a restart with another exclude) is judged like the first document
             break
+        m = session_model(ev.get('transcript_path')) if current.get('v') == 3 and not any(
+            e.get('kind') in ('five_hour', 'weekly') for e in (current.get('pauses') or [])) else None
+        if not holds(current, sid, m):
+            break
+        if limit is not None and time.time() >= limit:
+            log(f'hold-capped {who} waited={int(time.time() - t0)}s (the pause outlasts the timeout of the hook entry: '
+                f'this call goes on and the next one waits again)')
+            return 0
         time.sleep(POLL_S)
     log(f'hold-end {who} waited={int(time.time() - t0)}s')
     return 0

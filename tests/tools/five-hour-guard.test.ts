@@ -3,18 +3,34 @@
 // (see five-hour-guard-support.ts); the guard runs with a 0.2 s tick and a 5 s heartbeat, the hook with a 0.1 s poll.
 // The budgets of the waits are generous on purpose: the tests check what happens, not how fast.
 import { afterAll, describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
-import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, openSync, truncateSync, linkSync, lstatSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs';
+import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
+import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, openSync, truncateSync, linkSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import {
   ENV, CONFIG_DIR, HOME_DIR, ENTRY_MODULE, GUARD, HOOK, SETTINGS_TOOL, UNIT, PYBIN, generatedCommand, HAS_PYTHON3, cleanup, fixture, hookHeld, hookInput, hookPasses, now, pauseDoc,
-  readJson, readText, runPyCode, runSync, sleep, spawnPy, spawnPyCode, startHook, waitFor, writeCache, writePause, type Fixture, type Proc,
+  readJson, readText, runPyCode, runSync, shellQuote, sleep, spawnPy, spawnPyCode, startHook, waitFor, writeCache, writeCacheFull, writeGoldenCache, writePause, writePauseV3, writeTranscript, GOLDEN, type Fixture, type Proc,
 } from './five-hour-guard-support.js';
 
 afterAll(cleanup);
 
 const HOUR_MS = 3600e3;
 const MAX_RESET_AHEAD_MS = 5 * HOUR_MS + 900e3; // the guard believes no reset time further ahead than a window plus 15 minutes
+// A command of another hook that is not read to its end. A state or pause file that holds something else than the guard writes there
+// stops the start; a log file of that kind does not (the guard starts and appends nothing to it). The caller checks that the file is
+// as it was.
+function expectUnread(r: SpawnSyncReturns<string>, key: string, label: string, why?: RegExp) {
+  if (key === 'log_file') {
+    expect(r.status, `${label}: ${r.stdout}${r.stderr}`).toBe(0);
+    expect(r.stdout, label).toMatch(/WARNING \(hook-unread\): \d+ command\(s\) in .* are not read to their end/);
+    expect(r.stdout, label).toMatch(/the log file .* is a program that a command in .* runs: nothing is appended to it/);
+    if (why) expect(r.stdout, label).toMatch(why);
+  } else {
+    expect(r.status, `${label}: ${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr, label).toMatch(/not read to its end/);
+    if (why) expect(r.stderr, label).toMatch(why);
+  }
+  expect(r.stderr, label).not.toMatch(/Traceback/);
+}
 // a pid that belonged to a process that has ended
 function deadPid(): number {
   for (let i = 0; i < 20; i++) {
@@ -263,8 +279,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     mkdirSync(pauseDir);
     writeFileSync(v.cfg, JSON.stringify({ usage_cache: v.cache, pause_file: join(pauseDir, 'pause.json'), state_file: v.state, log_file: v.log }), 'utf8');
     const blocked = fixture('pause-blocked', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
-    // the replace of the pause file fails (a full disk): the write fails, and a single check says so by its status
-    const once = runPyCode(['import os, runpy, sys', 'def full(*a, **k): raise OSError(28, "No space left on device")', 'os.replace = full',
+    // the temporary file of a write cannot be created (a full disk): the write fails, and a single check says so by its status
+    const once = runPyCode(['import os, runpy, sys', 'real = os.open', 'def full(path, *a, **k):', '    if str(path).endswith(".tmp"): raise OSError(28, "No space left on device")', '    return real(path, *a, **k)', 'os.open = full',
       'sys.argv = sys.argv[1:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n'), [GUARD, ...guardArgs(blocked, ['--once'])]);
     expect(once.status, 'a failed tick under --once is status 1').toBe(1);
     expect(once.stdout).toMatch(/ERROR: tick failed/);
@@ -1213,10 +1229,10 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
       writeFileSync(f.settings, entry('five-hour-guard-hook.py'), 'utf8');
       writeCache(f, { pct: 98, resetMs: Date.now() + HOUR_MS });
-      await waitFor(() => /ERROR: tick failed.*(the hook entry in .* names five-hour-guard-hook\.py, which is the state_file of this guard|command runs a file that only the session of the hook can find)/.test(readText(f.log) + g.out) || readText(state) !== 'the program\n', 20000, 'the refusal');
+      await waitFor(() => /ERROR: tick failed.*(the hook entry in .* names five-hour-guard-hook\.py, which is the state_file of this guard|the registered hook five-hour-guard-hook\.py is the state_file of this guard)/.test(readText(f.log) + g.out) || readText(state) !== 'the program\n', 20000, 'the refusal');
       await sleep(600);
     } finally { await stopGuard(g); }
-    expect(readText(f.log) + g.out, 'the pause was refused (the bare word of the entry is a program that the PATH of the session may find: the command is refused, and nothing is appended to the log, so the notice is on stdout)').toMatch(/ERROR: tick failed.*(the hook entry in .* names five-hour-guard-hook\.py, which is the state_file of this guard|command runs a file that only the session of the hook can find)/);
+    expect(readText(f.log) + g.out, 'the pause was refused').toMatch(/ERROR: tick failed.*(the hook entry in .* names five-hour-guard-hook\.py, which is the state_file of this guard|the registered hook five-hour-guard-hook\.py is the state_file of this guard)/);
     expect(readText(state), 'the program is intact').toBe('the program\n');
     expect(existsSync(f.pause), 'no pause was published').toBe(false);
     const again = runSync(GUARD, ['--config', f.cfg, '--once'], { cwd: f.dir });   // the same settings at the start
@@ -1281,7 +1297,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
       writeFileSync(f.settings, entry('python3'), 'utf8');
       writeCache(f, { pct: 98, resetMs: Date.now() + HOUR_MS });
-      await waitFor(() => /ERROR: tick failed.*is not read to its end/.test(g.out) || readText(state) !== 'the program\n', 20000, 'the refusal');   // (the log is blocked too while a command is not read to its end: the guard says it on its standard output)
+      await waitFor(() => /ERROR: tick failed.*is not read to its end/.test(g.out) || readText(state) !== 'the program\n', 20000, 'the refusal');   // (the guard says it on its standard output, beside its log)
       await sleep(600);
     } finally { await stopGuard(g); }
     expect(g.out, 'the pause was refused: the PATH of the session decides which python3 runs, which the guard does not know').toMatch(/ERROR: tick failed.*is not read to its end.*bin\/python3: nothing is written/);
@@ -1439,7 +1455,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       ';;; && || | & ( ) < >',
       `echo '' "" '' ${PYBIN} '' ''`,
     ];
-    const overLimit = [`python3 ${'a;'.repeat(30000)}`, 'x'.repeat(70000), Array.from({ length: 5000 }, (_, i) => `/tmp/script-${i}.py`).join(' '), `${'$(python3 '.repeat(2000)}`];   // a command that a limit cuts short is not read to its end: the guard refuses (see the test of the limits)
+    const overLimit = [`python3 ${'a;'.repeat(30000)}`, 'x'.repeat(70000), Array.from({ length: 5000 }, (_, i) => `/tmp/script-${i}.py`).join(' '), `${'$(python3 '.repeat(2000)}`];   // a command that a limit cuts short is not read to its end: the guard says so and goes on (see the test of the limits)
     const handlers = hostile.map((command) => ({ type: 'command', command }));
     const settings = {
       hooks: {
@@ -1465,9 +1481,11 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of overLimit) {
       writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'x', hooks: [{ type: 'command', command }] }] } }), 'utf8');
       const cut = start(f.log);
-      expect(cut.status, `a command over a limit is refused: ${cut.stdout}${cut.stderr}`).toBe(2);
-      expect(cut.stderr).toMatch(/not read to its end/);
+      expect(cut.status, `a command over a limit does not stop the guard: ${cut.stdout}${cut.stderr}`).toBe(0);
+      expect(cut.stdout).toMatch(/WARNING \(hook-unread\)/);
       expect(cut.stderr).not.toMatch(/Traceback/);
+      expectUnread(start(victim), 'log_file', 'beside a command over a limit');
+      expect(readText(victim), 'a file that holds something else is intact').toBe('# a hook of another tool\n');
     }
     writeFileSync(f.settings, JSON.stringify(settings), 'utf8');
     const ok = start(f.log);
@@ -1713,8 +1731,13 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (let i = 0; i < 4100; i++) writeFileSync(join(many, `f${i}`), '', 'utf8');
     writeFileSync(f.settings, settings(`cat ${many}/*`), 'utf8');
     const cut = start({ state_file: join(f.dir, 'elsewhere.state') });
-    expect(cut.status, `${cut.stdout.slice(0, 300)}${cut.stderr.slice(0, 300)}`).toBe(2);
-    expect(cut.stderr).toMatch(/too many files to scan/);
+    expect(cut.status, `${cut.stdout.slice(0, 300)}${cut.stderr.slice(0, 300)}`).toBe(0);
+    expect(cut.stdout).toMatch(/WARNING \(hook-unread\)[^\n]*too many files to scan/);
+    writeFileSync(join(many, 'f1'), '#!/bin/sh\n', 'utf8');
+    const kept = start({ state_file: join(many, 'f1') });
+    expect(kept.status, `${kept.stdout.slice(0, 300)}${kept.stderr.slice(0, 300)}`).toBe(2);
+    expect(kept.stderr).toMatch(/too many files to scan/);
+    expect(readText(join(many, 'f1'))).toBe('#!/bin/sh\n');
 
     // a settings rewrite after the start: the pattern now matches the log file
     const logPath = join(hooks, 'late-log.py');
@@ -1760,8 +1783,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       writeFileSync(f.settings, settings(command), 'utf8');
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: script });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(readText(script), `${command} as ${key}: the program is intact`).toBe('# the script that the command runs after cd\n');
       }
     }
@@ -1791,10 +1813,9 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(readText(logPath), 'the program of the other hook is intact').toBe(program);
     expect(existsSync(f.pause), 'no pause was published').toBe(false);
     writeFileSync(f.settings, settings(`cd ${hooks}; late`), 'utf8');   // without that PATH the program is not read to its end
-    const bare = start({ log_file: logPath });
-    expect(bare.status, `${bare.stdout}${bare.stderr}`).toBe(2);
-    expect(bare.stderr).toMatch(/not read to its end/);
+    expectUnread(start({ log_file: logPath }), 'log_file', 'without the PATH');
     expect(readText(logPath), 'still intact').toBe(program);
+    expect(existsSync(f.pause), 'and the pause is published beside it').toBe(true);
   });
 
   it('a guard that starts while settings.json cannot be read writes nothing until one read of it succeeds, and a missing settings.json is a read that succeeded', async () => {
@@ -1899,13 +1920,12 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
         expect(readText(script), `${command} as ${key}: the program is intact`).toBe(text);
       }
     }
-    // a name that is used before the assignment is the session's: the later value is not what the command runs, so the guard refuses to start (the assignments of the first list, after their use)
+    // a name that is used before the assignment is the session's: the later value is not what the command runs, so the command is not read to its end (the assignments of the first list, after their use)
     for (const command of [`python3 "$DIR/audit"; DIR=${hooks}`, `A=/x B=${hooks}; python3 "$B/$FILE"; FILE=audit`]) {
       writeFileSync(f.settings, settings(command), 'utf8');
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: script });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(readText(script), `${command} as ${key}: the program is intact`).toBe(text);
       }
     }
@@ -1913,8 +1933,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     writeFileSync(f.settings, settings(`DIR=${hooks}; cd "$DIR" && audit`), 'utf8');
     for (const key of ['log_file', 'state_file', 'pause_file']) {
       const r = start({ [key]: script });
-      expect(r.status, `a program after cd as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-      expect(r.stderr, `a program after cd as ${key}`).toMatch(/not read to its end/);
+      expectUnread(r, key, `a program after cd as ${key}`);
     }
     // a variable that nothing assigns is the session's: a word that ends the path of the file is not read to its end, a word with another ending is read as before
     writeFileSync(f.settings, settings('python3 "$DIR/audit"'), 'utf8');
@@ -1949,10 +1968,12 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
         writeFileSync(f.settings, settings(command), 'utf8');
         for (const key of ['log_file', 'state_file', 'pause_file']) {
           const r = start({ [key]: script });
-          expect(r.status, `${command} as ${key} (${where}): ${r.stdout}${r.stderr}`).toBe(2);
-          // (a name that nothing at that place gives a value to may be set in the session, so what ends the word decides: refused, not read)
-          if (where === 'the guard has no CLAUDE_CONFIG_DIR' && !form.includes('${HOME}')) expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);   // (the form with braces inside the word is read inside out, as before)
-          else expect(r.stderr, `${command} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${script}) are the same file`);
+          // (a name that nothing at that place gives a value to may be set in the session, so what ends the word decides: not read)
+          if (where === 'the guard has no CLAUDE_CONFIG_DIR' && !form.includes('${HOME}')) expectUnread(r, key, `${command} as ${key}`);   // (the form with braces inside the word is read inside out, as before)
+          else {
+            expect(r.status, `${command} as ${key} (${where}): ${r.stdout}${r.stderr}`).toBe(2);
+            expect(r.stderr, `${command} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${script}) are the same file`);
+          }
           expect(readText(script), `${command} as ${key}: the program is intact`).toBe(text);
         }
       }
@@ -2069,8 +2090,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       writeFileSync(f.settings, settings(command), 'utf8');
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: script });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(readText(script), `${command} as ${key}: the program is intact`).toBe(text);
       }
     }
@@ -2201,7 +2221,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     // [the value of FHG_A, the expression, the file it makes]; what a shell makes of each is asked of sh below
     const cases: Array<[string, string, string]> = [
       [`${hooks}/audit.py`, '${FHG_A%.py}', join(hooks, 'audit')], [`${hooks}/audit.tar.gz`, '${FHG_A%.*}', join(hooks, 'audit.tar')],
-      [`${hooks}/audit.tar.gz`, '${FHG_A%%.*}', join(hooks, 'audit')], [`${hooks}/audit`, '${FHG_A%.zzz}', join(hooks, 'audit')],
+      // the longest cut is anchored to the end of the file name, not to the first dot: the temporary directory may have a dot in its path
+      [`${hooks}/audit.tar.gz`, '${FHG_A%%.tar*}', join(hooks, 'audit')], [`${hooks}/audit`, '${FHG_A%.zzz}', join(hooks, 'audit')],
       [`${hooks}/sub/audit`, '${FHG_A#*/hooks/}', join(hooks, 'sub', 'audit')], [`${hooks}/sub/audit`, '${FHG_A##*/}', join(hooks, 'audit')],
       [`${hooks}/audit`, '${FHG_A?missing}', join(hooks, 'audit')], [`${hooks}/audit`, '${FHG_A:?missing}', join(hooks, 'audit')],
     ];
@@ -2215,9 +2236,10 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       writeFileSync(f.settings, settings(command, { FHG_A: value }), 'utf8');
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: file });
-        expect(r.status, `${expression} of ${value} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        if (made.includes('/')) expect(r.stderr, `${expression} as ${key}`).toContain(`"${key}" (${file}) and "program of another hook" (${file}) are the same file`);
-        else expect(r.stderr, `${expression} as ${key}: a bare word is a program that the PATH of the session may find`).toMatch(/not read to its end/);   // (no PATH is given: the guard refuses to read it, as it refuses a collision)
+        if (made.includes('/')) {
+          expect(r.status, `${expression} of ${value} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
+          expect(r.stderr, `${expression} as ${key}`).toContain(`"${key}" (${file}) and "program of another hook" (${file}) are the same file`);
+        } else expectUnread(r, key, `${expression} as ${key}: a bare word is a program that the PATH of the session may find`);   // (no PATH is given: the word is not read, as a collision is not written over)
         expect(readText(file), `${expression} as ${key}: the program is intact`).toBe(text);
       }
     }
@@ -2257,13 +2279,14 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       writeFileSync(f.settings, settings(made === file ? `python3 "${expression}"` : `cd ${hooks}; python3 "${expression}"`, env), 'utf8');
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: file });
-        expect(r.status, `${expression} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        if (made.includes('/')) expect(r.stderr, `${expression} as ${key}`).toContain(`"${key}" (${file}) and "program of another hook" (${file}) are the same file`);
-        else expect(r.stderr, `${expression} as ${key}: a bare word is a program that the PATH of the session may find`).toMatch(/not read to its end/);   // (no PATH is given: the guard refuses to read it, as it refuses a collision)
+        if (made.includes('/')) {
+          expect(r.status, `${expression} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
+          expect(r.stderr, `${expression} as ${key}`).toContain(`"${key}" (${file}) and "program of another hook" (${file}) are the same file`);
+        } else expectUnread(r, key, `${expression} as ${key}: a bare word is a program that the PATH of the session may find`);   // (no PATH is given: the word is not read, as a collision is not written over)
         expect(readText(file), `${expression} as ${key}: the program is intact`).toBe(text);
       }
     }
-    // a name that nobody sets in the pattern cuts nothing for the shell of the hook, but the session may set it: the scan cannot know what is cut, so the guard refuses to start
+    // a name that nobody sets in the pattern cuts nothing for the shell of the hook, but the session may set it: the scan cannot know what is cut, so the command is not read to its end
     const unknown = '${FHG_A%$FHG_NOBODY}';
     expect(spawnSync('sh', ['-c', `FHG_A='${hooks}/audit.py'; printf %s "${unknown}"`], { encoding: 'utf8' }).stdout, 'sh cuts nothing').toBe(`${hooks}/audit.py`);
     writeFileSync(f.settings, settings(`python3 "${unknown}"`, { FHG_A: `${hooks}/audit.py` }), 'utf8');
@@ -2272,7 +2295,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(refusal.stderr).toMatch(/not read to its end/);
   });
 
-  it('a command substitution in the command of another hook (a dollar and a parenthesis, or a backtick, outside single quotes) is a command that is not read to its end: the guard refuses to start; text that is no substitution is read as before', () => {
+  it('a command substitution in the command of another hook (a dollar and a parenthesis, or a backtick, outside single quotes) is a command that is not read to its end: the guard keeps the file; text that is no substitution is read as before', () => {
     const f = fixture('foreign-substitution', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -2295,8 +2318,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of substitutions) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, key);
-        expect(r.status, `${JSON.stringify(command)} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${JSON.stringify(command)} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${JSON.stringify(command)} as ${key}`);
+        expect(readText(audit), `${JSON.stringify(command)} as ${key}: the program is intact`).toBe('# the script that the command runs\n');
         expect(r.stderr).not.toMatch(/Traceback/);
       }
     }
@@ -2314,7 +2337,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(named.stderr).toContain(`"state_file" (${audit}) and "program of another hook" (${audit}) are the same file`);
   });
 
-  it('an arithmetic expansion in the command of another hook ($((...)) and $[...]) names a file like a substitution does, so the command is not read to its end: the guard refuses to start; single quotes and a backslash keep it text', () => {
+  it('an arithmetic expansion in the command of another hook ($((...)) and $[...]) names a file like a substitution does, so the command is not read to its end: the guard keeps the file; single quotes and a backslash keep it text', () => {
     const f = fixture('foreign-arithmetic', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -2342,7 +2365,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(start(`python3 "${hooks}/a$FHG_NOBODY"`, a2).status, 'a variable of the session ends the word').toBe(2);
   });
 
-  it('an extended glob pattern (@(a|b), ?(a), *(a), +(a), !(a)) outside quotes in the command of another hook is a word that the scan cannot expand, so the command is not read to its end: the guard refuses to start; a quoted pattern and the plain * and ? are read as before', () => {
+  it('an extended glob pattern (@(a|b), ?(a), *(a), +(a), !(a)) outside quotes in the command of another hook is a word that the scan cannot expand, so the command is not read to its end: the guard keeps the file; a quoted pattern and the plain * and ? are read as before', () => {
     const f = fixture('foreign-extglob', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -2377,7 +2400,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('the name of a shell option that changes what a glob pattern matches (nocaseglob, dotglob, globstar) in the command of another hook is a mode that the scan does not model, so the command is not read to its end: the guard refuses to start, whether the option is given as -O, as shopt or in BASHOPTS; a command without such a name is read as before', () => {
+  it('the name of a shell option that changes what a glob pattern matches (nocaseglob, dotglob, globstar) in the command of another hook is a mode that the scan does not model, so the command is not read to its end: the guard keeps the file, whether the option is given as -O, as shopt or in BASHOPTS; a command without such a name is read as before', () => {
     const f = fixture('foreign-glob-modes', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     const dots = join(f.dir, 'dots');
@@ -2420,7 +2443,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('a builtin that assigns to a variable it is given by name (printf -v, read, let, mapfile, readarray, getopts, declare -n) in the command of another hook leaves the variable unknown, so the command is not read to its end: the guard refuses to start, also where the builtin stands in a quoted command; a command without such a builtin is read as before', () => {
+  it('a builtin that assigns to a variable it is given by name (printf -v, read, let, mapfile, readarray, getopts, declare -n) in the command of another hook leaves the variable unknown, so the command is not read to its end: the guard keeps the file, also where the builtin stands in a quoted command; a command without such a builtin is read as before', () => {
     const f = fixture('foreign-name-setters', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -2453,6 +2476,131 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       const r = start(command, settingsEnv);
       expect(r.status, `${JSON.stringify(command)}: ${r.stdout}${r.stderr}`).toBe(0);
     }
+  });
+
+  it('a BASHOPTS in the env of settings.json that names a shell option that changes what a glob pattern matches (nocaseglob, dotglob, globstar) makes every command a command that is not read to its end: the guard keeps the file, whatever the text of the command says; a BASHOPTS with other options, and no BASHOPTS, are read as before', () => {
+    const f = fixture('foreign-inherited-bashopts', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const hooks = join(f.dir, 'hooks');
+    mkdirSync(hooks);
+    const text = '# the script that the command runs\n';
+    const audit = join(hooks, 'audit');
+    writeFileSync(audit, text, { mode: 0o755 });
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const start = (command: string, env: Record<string, unknown>) => {
+      writeFileSync(f.settings, JSON.stringify({ env, hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: audit, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    if (HAS_BASH) {   // what Bash makes of the pattern with the option in the environment
+      expect(spawnSync('bash', ['-c', `printf %s ${hooks}/AUD*`], { encoding: 'utf8', env: { ...process.env, BASHOPTS: 'nocaseglob' } }).stdout, 'BASHOPTS turns the option on').toBe(audit);
+    }
+    const command = `bash -c 'python3 ${hooks}/AUD*'`;
+    for (const value of ['nocaseglob', 'dotglob', 'globstar', 'extglob:nocaseglob', 'dotglob:globstar']) {
+      const r = start(command, { BASHOPTS: value });
+      expect(r.status, `${value}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, value).toMatch(/not read to its end/);
+      expect(r.stderr).not.toMatch(/Traceback/);
+      expect(readText(audit), `${value}: the file is intact`).toBe(text);
+    }
+    // another option, no BASHOPTS, and a value that is no text name nothing: the command is read as before (its pattern does not match the file of the other case)
+    for (const env of [{ BASHOPTS: 'extglob' }, {}, { BASHOPTS: 7 }, { OTHER: 'nocaseglob' }]) {
+      const r = start(command, env);
+      expect(r.status, `${JSON.stringify(env)}: ${r.stdout}${r.stderr}`).toBe(0);
+    }
+  });
+
+  it('an append assignment NAME+=value in a command of another hook is not modelled, so the command is not read to its end: the guard keeps the file, also where it stands in a quoted command or after export or declare; a +=, outside quotes, in the middle of a word or in a word that is quoted, is read as before', () => {
+    const f = fixture('foreign-append-assignment', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const hooks = join(f.dir, 'hooks');
+    mkdirSync(hooks);
+    const text = '#!/bin/sh\necho ran\n';
+    const audit = join(hooks, 'audit');
+    const appended = `${audit}.py`;
+    writeFileSync(appended, text, { mode: 0o755 });
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const start = (command: string) => {
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: appended, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    if (HAS_BASH) {   // what Bash makes of the append: the variable holds the two parts together
+      expect(spawnSync('bash', ['-c', 'FHG_A=/x/audit; FHG_A+=.py; printf %s "$FHG_A"'], { encoding: 'utf8' }).stdout, 'the suffix is appended').toBe('/x/audit.py');
+    }
+    const refused = [`FHG_A=${audit}; FHG_A+=.py; python3 "$FHG_A"`, `bash -c 'FHG_A=${audit}; FHG_A+=.py; python3 "$FHG_A"'`, `FHG_A=${audit}\nFHG_A+=.py\npython3 "$FHG_A"`, `export FHG_A+=.py; python3 "$FHG_A"`,
+      `declare FHG_A+=.py; python3 other`, `FHG_A+=.py python3 other`, `true && FHG_A+=x`, 'echo a+=b'];   // (the last is data to echo, which the scan cannot tell from an assignment: a false alarm)
+    for (const command of refused) {
+      const r = start(command);
+      expect(r.status, `${JSON.stringify(command)}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, JSON.stringify(command)).toMatch(/not read to its end/);
+      expect(r.stderr).not.toMatch(/Traceback/);
+      expect(readText(appended), `${JSON.stringify(command)}: the file is intact`).toBe(text);
+    }
+    // no append, or a += that is no assignment word: read as before
+    for (const command of [`FHG_A=${audit}; python3 other`, 'echo "FHG_A+=.py"', "echo 'FHG_A+=.py'", `python3 ${hooks}/dir/FHG_A+=.py`, `python3 ${hooks}/other`, 'echo x']) {
+      const r = start(command);
+      expect(r.status, `${JSON.stringify(command)}: ${r.stdout}${r.stderr}`).toBe(0);
+    }
+  });
+
+  it('a state file is put in place like a pause file: a file that comes in at its path after the check of the settings and before the state is written is kept and the write fails, whether a state file was there or not; without one coming in the state is written as before', () => {
+    // the arrival is injected when the temporary file of the write is created: after the check of the settings, before the file is put in place
+    const driver = ['import os, runpy, sys', 'state, real, arrivals = sys.argv[1], os.open, []',
+      'def late(path, *args, **kw):', '    if str(path).startswith(state + ".") and str(path).endswith(".tmp") and sys._getframe(1).f_code.co_name == "write_json" and not arrivals:',
+      '        arrivals.append(1)', '        open(state + ".a", "w").write("foreign program\\n")', '        os.replace(state + ".a", state)',
+      '    return real(path, *args, **kw)',
+      'os.open = late', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
+    const f = fixture('state-late-arrival-existing', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
+    writeFileSync(f.state, 'old state\n', 'utf8');
+    const r = runPyCode(driver, [f.state, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(r.stdout, `${r.stdout}${r.stderr}`).toMatch(/ERROR: tick failed.*changed since it was validated and is not replaced/);
+    expect(readText(f.state), 'the file that came in over the old state is kept').toBe('foreign program\n');
+    expect(readdirSync(f.dir).filter((n) => n.endsWith('.tmp')), 'no temporary file is left').toEqual([]);
+    const g = fixture('state-late-arrival-absent', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
+    const first = runPyCode(driver, [g.state, GUARD, ...guardArgs(g, ['--once'])]);
+    expect(first.stdout, `${first.stdout}${first.stderr}`).toMatch(/ERROR: tick failed.*appeared meanwhile/);
+    expect(readText(g.state), 'the file that came in where no state was is kept').toBe('foreign program\n');
+    expect(readdirSync(g.dir).filter((n) => n.endsWith('.tmp')), 'no temporary file is left').toEqual([]);
+    // nobody comes in: the first state is written, and a state that was there is replaced
+    const h = fixture('state-clean-first', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
+    guardOnce(h);
+    expect(readJson(h.state).paused, 'the first state is written').toBe(true);
+    const k = fixture('state-clean-existing', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
+    writeFileSync(k.state, 'old state\n', 'utf8');
+    guardOnce(k);
+    expect(readJson(k.state).paused, 'the old state is replaced').toBe(true);
+    expect(readdirSync(k.dir).filter((n) => n.endsWith('.tmp')), 'no temporary file is left').toEqual([]);
+  });
+
+  it('where two paths cannot be exchanged (macOS, Windows) the state file and the renewal of the pause are put in place by a plain replace after one more look at the file, and a file that came in since the look is still kept', () => {
+    // the C library cannot be loaded, so the guard has no exchange of two paths
+    const none = ['import ctypes, os, runpy, sys', 'def none(*args, **kw):', '    raise OSError("no library")', 'ctypes.CDLL = none'];
+    // a foreign file takes the path of the state file right after the look that write_json makes before it puts the file in place (the first look is the one at the start of the write)
+    const arrival = ['state, real, looks = sys.argv[1], os.lstat, []', 'def look(path, *args, **kw):', '    found = real(path, *args, **kw)',
+      '    if str(path) == state and sys._getframe(1).f_code.co_name == "write_json":', '        looks.append(1)', '        if len(looks) == 2:',
+      '            open(state + ".a", "w").write("foreign program\\n")', '            os.replace(state + ".a", state)', '    return found', 'os.lstat = look'];
+    const run = (lines: string[], f2: Fixture) => runPyCode([...none, ...lines, 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n'), [f2.state, GUARD, ...guardArgs(f2, ['--once'])]);
+    const f = fixture('no-exchange-state-existing', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
+    writeFileSync(f.state, 'old state\n', 'utf8');
+    const first = run([], f);
+    expect(first.stdout, `${first.stdout}${first.stderr}`).not.toContain('ERROR');
+    expect(readJson(f.state).paused, 'the state that was there is replaced by the new one').toBe(true);
+    expect(existsSync(f.pause), 'the first pause file is published by a hard link').toBe(true);
+    const before = readJson(f.pause).valid_until;
+    const renewal = run([], f);
+    expect(renewal.stdout, `${renewal.stdout}${renewal.stderr}`).not.toContain('ERROR');
+    expect(readJson(f.pause).valid_until, 'the pause is renewed without the exchange').toBeGreaterThan(before);
+    expect(readdirSync(f.dir).filter((n) => n.endsWith('.tmp')), 'no temporary file is left').toEqual([]);
+    const g = fixture('no-exchange-state-first', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
+    const written = run([], g);
+    expect(written.stdout, `${written.stdout}${written.stderr}`).not.toContain('ERROR');
+    expect(readJson(g.state).paused, 'the first state is written').toBe(true);
+    // the look at the file right before the plain replace keeps a file that came in after the look of write_json
+    const h = fixture('no-exchange-state-arrival', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
+    writeFileSync(h.state, 'old state\n', 'utf8');
+    const late = run(arrival, h);
+    expect(late.stdout, `${late.stdout}${late.stderr}`).toMatch(/ERROR: tick failed.*cannot be put in place/);
+    expect(readText(h.state), 'the file that came in over the old state is kept').toBe('foreign program\n');
+    expect(readdirSync(h.dir).filter((n) => n.endsWith('.tmp')), 'no temporary file is left').toEqual([]);
   });
 
   it('a relative entry of a PATH (of the command, of the env of settings.json) is looked up from each directory that the command names (cd DIR; PATH=bin audit), also with env -C, an entry of . or an empty one; a directory that does not exist adds nothing', () => {
@@ -2585,7 +2733,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
         expect(readText(script), `${command}: the program is intact`).toBe(text);
       }
     }
-    // an assignment in front of the command is not seen by the words of that command (the shell expands them first): sh makes audit0 of this word, and the guard cannot know the value, so it refuses to start
+    // an assignment in front of the command is not seen by the words of that command (the shell expands them first): sh makes audit0 of this word, and the guard cannot know the value, so the command is not read to its end
     expect(spawnSync('/bin/sh', ['-c', `X=ab true; printf %s "${hooks}/audit\${#X}"`], { encoding: 'utf8' }).stdout, 'sh does not see X').toBe(`${hooks}/audit0`);
     const scoped = start(`X=ab python3 ${hooks}/audit\${#X}`, join(hooks, 'audit2'));
     expect(scoped.status, 'a scoped assignment').toBe(2);
@@ -2683,7 +2831,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     // [the value of FHG_A, the expression, the file it makes]; what a shell makes of each is asked of sh below
     const cases: Array<[string, string, string]> = [
       [`${hooks}/audit.py`, '${FHG_A%\\.py}', join(hooks, 'audit')], [`${hooks}/audit*`, '${FHG_A%\\*}', join(hooks, 'audit')], [`${hooks}/audit?`, '${FHG_A%\\?}', join(hooks, 'audit')],
-      [`${hooks}/audit[`, '${FHG_A%\\[}', join(hooks, 'audit')], [`${hooks}/audit.tar.gz`, '${FHG_A%%\\.*}', join(hooks, 'audit')], [`${hooks}/audit.tar.gz`, '${FHG_A%%\\.t*z}', join(hooks, 'audit')],
+      // the longest cuts are anchored to the end of the file name, not to the first dot: the temporary directory may have a dot in its path
+      [`${hooks}/audit[`, '${FHG_A%\\[}', join(hooks, 'audit')], [`${hooks}/audit.tar.gz`, '${FHG_A%%\\.tar*}', join(hooks, 'audit')], [`${hooks}/audit.tar.gz`, '${FHG_A%%\\.tar.g?}', join(hooks, 'audit')],
       [`${hooks}/audit`, '${FHG_A##\\/*\\/}', join(hooks, 'audit')], [`${hooks}/audit.py`, '${FHG_A%\\.p\\y}', join(hooks, 'audit')], [`${hooks}/audit.py\\`, '${FHG_A%.py\\\\}', join(hooks, 'audit')],
     ];
     for (const [value, expression, file] of cases) {
@@ -2693,9 +2842,10 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       writeFileSync(f.settings, settings(made === file ? `python3 "${expression}"` : `cd ${hooks}; python3 "${expression}"`, { FHG_A: value }), 'utf8');
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: file });
-        expect(r.status, `${expression} of ${value} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        if (made.includes('/')) expect(r.stderr, `${expression} as ${key}`).toContain(`"${key}" (${file}) and "program of another hook" (${file}) are the same file`);
-        else expect(r.stderr, `${expression} as ${key}: a bare word is a program that the PATH of the session may find`).toMatch(/not read to its end/);   // (no PATH is given: the guard refuses to read it, as it refuses a collision)
+        if (made.includes('/')) {
+          expect(r.status, `${expression} of ${value} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
+          expect(r.stderr, `${expression} as ${key}`).toContain(`"${key}" (${file}) and "program of another hook" (${file}) are the same file`);
+        } else expectUnread(r, key, `${expression} as ${key}: a bare word is a program that the PATH of the session may find`);   // (no PATH is given: the word is not read, as a collision is not written over)
         expect(readText(file), `${expression} as ${key}: the program is intact`).toBe(text);
       }
     }
@@ -2704,7 +2854,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(start({ state_file: join(hooks, 'other') }).status, 'the escaped * is a character').toBe(0);
   });
 
-  it('a control sequence in a Bash quote (dollar, apostrophe, backslash, c) is a command that is not read to its end: the guard refuses to start, also in a quoted command; the other escapes are decoded as before, and the same text as data is no reason to refuse', () => {
+  it('a control sequence in a Bash quote (dollar, apostrophe, backslash, c) is a command that is not read to its end: the guard keeps the file, also in a quoted command; the other escapes are decoded as before, and the same text as data is no reason to refuse', () => {
     const f = fixture('foreign-ansi-c-control', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -2720,8 +2870,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of [`python3 $'${hooks}/a\\cbdit'`, `python3 x $'\\cA'`, `sh -c "python3 $'${hooks}/a\\cbdit'"`]) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, key);
-        expect(r.status, `${JSON.stringify(command)} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${JSON.stringify(command)} as ${key}`).toMatch(/control sequence in a Bash quote.*not read to its end/s);
+        expectUnread(r, key, `${JSON.stringify(command)} as ${key}`, /control sequence in a Bash quote/);
+        expect(readText(audit), `${JSON.stringify(command)} as ${key}: the program is intact`).toBe('# the script that the command runs\n');
         expect(r.stderr).not.toMatch(/Traceback/);
       }
     }
@@ -2736,7 +2886,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(decoded.stderr).toContain(`"state_file" (${audit}) and "program of another hook" (${audit}) are the same file`);
   });
 
-  it('a quote in the pattern of a trimming expression, where the shell removes it and the scan would keep it as a character ("${A%\'.py\'}"), is a command that is not read to its end: the guard refuses to start; patterns without a quote, with a backslash or with an unquoted quote are read as before', () => {
+  it('a quote in the pattern of a trimming expression, where the shell removes it and the scan would keep it as a character ("${A%\'.py\'}"), is a command that is not read to its end: the guard keeps the file; patterns without a quote, with a backslash or with an unquoted quote are read as before', () => {
     const f = fixture('foreign-trim-pattern-quotes', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -2758,8 +2908,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of [`${value} python3 "\${A%'.py'}"`, `${value} python3 "\${A%%\\"x\\"}"`, `${value} sh -c 'python3 "\${A%".py"}"'`]) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, key);
-        expect(r.status, `${JSON.stringify(command)} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${JSON.stringify(command)} as ${key}`).toMatch(/quote in the pattern of a trimming expression/);
+        expectUnread(r, key, `${JSON.stringify(command)} as ${key}`, /quote in the pattern of a trimming expression/);
+        expect(readText(audit), `${JSON.stringify(command)} as ${key}: the program is intact`).toBe('# the script that the command runs\n');
         expect(r.stderr).not.toMatch(/Traceback/);
       }
     }
@@ -2800,8 +2950,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const [command, reason] of refused) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, key);
-        expect(r.status, `${JSON.stringify(command)} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${JSON.stringify(command)} as ${key}`).toMatch(reason);
+        expectUnread(r, key, `${JSON.stringify(command)} as ${key}`, reason);
+        expect(readText(audit), `${JSON.stringify(command)} as ${key}: the program is intact`).toBe('# the script that the command runs\n');
         expect(r.stderr).not.toMatch(/Traceback/);
       }
     }
@@ -2861,7 +3011,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('a path of another hook that is relative where the command names no directory is run from the directory of the session, which the guard does not know: when it ends the path of a file the guard writes the guard refuses to start; a cd, an absolute path or a name that no file of the guard has settles it as before', () => {
+  it('a path of another hook that is relative where the command names no directory is run from the directory of the session, which the guard does not know: when it ends the path of a file the guard writes the guard keeps the file; a cd, an absolute path or a name that no file of the guard has settles it as before', () => {
     const f = fixture('foreign-session-directory', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project');   // the working directory of the session: the guard runs in another one
     mkdirSync(join(project, 'sub'), { recursive: true });
@@ -2882,8 +3032,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       for (const command of [`python3 ${word}`, `true; python3 ${word} x`, `sh -c 'python3 ${word}'`, `python3 -u --log=${word}`]) {
         for (const key of ['state_file', 'pause_file', 'log_file']) {
           const r = start(command, { [key]: file });
-          expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-          expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+          expectUnread(r, key, `${command} as ${key}`);
           expect(r.stderr).not.toMatch(/Traceback/);
           expect(readText(file), `${command} as ${key}: the file is intact`).toBe(text);
         }
@@ -2900,7 +3049,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('a directory that a word of the command only names (an argument) does not move the working directory: a relative path that ends the path of a file the guard writes is still run from the directory of the session and the guard refuses to start; a cd, pushd, -C, --directory or --chdir settles it as before', () => {
+  it('a directory that a word of the command only names (an argument) does not move the working directory: a relative path that ends the path of a file the guard writes is still run from the directory of the session and the guard keeps the file; a cd, pushd, -C, --directory or --chdir settles it as before', () => {
     const f = fixture('foreign-session-directory-argument', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project');   // the working directory of the session: the guard runs in another one
     const other = join(f.dir, 'other');   // a directory that the command names as an argument
@@ -2922,8 +3071,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       for (const command of [`python3 ${word} ${other}`, `python3 ${word} --flag ${other}`, `python3 ${other} ${word}`, `ls ${other}; python3 ${word}`, `sh -c 'python3 ${word} ${other}'`, `python3 -u --log=${word} --out ${other}`]) {
         for (const key of ['state_file', 'pause_file', 'log_file']) {
           const r = start(command, { [key]: file });
-          expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-          expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+          expectUnread(r, key, `${command} as ${key}`);
           expect(r.stderr).not.toMatch(/Traceback/);
           expect(readText(file), `${command} as ${key}: the file is intact`).toBe(text);
         }
@@ -2950,7 +3098,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('a program of another hook that the PATH of the guard does not find is looked up on the PATH of the session, which the guard does not know: when its name is that of a file the guard writes the guard refuses to start; a PATH that the guard, the command or the settings has, or a name that no file of the guard has, settles it as before', () => {
+  it('a program of another hook that the PATH of the guard does not find is looked up on the PATH of the session, which the guard does not know: when its name is that of a file the guard writes the guard keeps the file; a PATH that the guard, the command or the settings has, or a name that no file of the guard has, settles it as before', () => {
     const f = fixture('foreign-session-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -2970,8 +3118,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of ['audit', 'exec audit', 'command audit', 'env audit --flag', 'true; audit', 'if true; then audit; fi', "sh -c 'audit --flag'", 'FOO=1 audit', '[ -f x ] || audit']) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit), `${command} as ${key}: the program is intact`).toBe(text);
       }
@@ -2989,7 +3136,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(start('sh -c "exit 0"; python3 -I x', { state_file: audit }).status, 'programs of the PATH of the guard').toBe(0);
   });
 
-  it('a cd that does not move the working directory of the word after it (in a subshell, a pipe, the background, before ||, a group in a pipe) does not settle a relative path: the guard still takes the directory of the session as a candidate and refuses to start; a cd of the same chain (after ;, &&, a newline, in a group or a subshell that holds both), and -C, --directory and --chdir of the command itself settle it', () => {
+  it('a cd that does not move the working directory of the word after it (in a subshell, a pipe, the background, before ||, a group in a pipe) does not settle a relative path: the guard still takes the directory of the session as a candidate and keeps the file; a cd of the same chain (after ;, &&, a newline, in a group or a subshell that holds both), and -C, --directory and --chdir of the command itself settle it', () => {
     const f = fixture('foreign-session-directory-chain', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project');   // the working directory of the session: the guard runs in another one
     const other = join(f.dir, 'other');   // a directory that a cd names
@@ -3020,8 +3167,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of refused(other)) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: file });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(file), `${command} as ${key}: the file is intact`).toBe(text);
       }
@@ -3039,7 +3185,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('a cd that stands after then, else, elif, do or case may not run, so it moves nothing that is known: the file of the directory of the session stays a candidate and the guard refuses to start, while the directory it names is one more candidate; a cd before the branch, and one in no branch, still move the chain', () => {
+  it('a cd that stands after then, else, elif, do or case may not run, so it moves nothing that is known: the file of the directory of the session stays a candidate and the guard keeps the file, while the directory it names is one more candidate; a cd before the branch, and one in no branch, still move the chain', () => {
     const f = fixture('foreign-session-directory-branch', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project');   // the working directory of the session: the guard runs in another one
     const other = join(f.dir, 'other');   // a directory that a cd names
@@ -3064,8 +3210,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of notRun(other)) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: file });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(file), `${command} as ${key}: the file is intact`).toBe(text);
       }
@@ -3083,7 +3228,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('an option or a cd word that stands after the word a simple command runs is an argument of the program and moves nothing (python3 ./audit --chdir DIR, -C DIR, --directory=DIR, echo cd; ./audit, python3 ./audit cd DIR): the guard keeps the directory of the session as a candidate and refuses to start; a wrapper option in front of the word (env -C DIR, env --chdir DIR, env --chdir=DIR) and a cd that the shell runs settle it as before', () => {
+  it('an option or a cd word that stands after the word a simple command runs is an argument of the program and moves nothing (python3 ./audit --chdir DIR, -C DIR, --directory=DIR, echo cd; ./audit, python3 ./audit cd DIR): the guard keeps the directory of the session as a candidate and keeps the file; a wrapper option in front of the word (env -C DIR, env --chdir DIR, env --chdir=DIR) and a cd that the shell runs settle it as before', () => {
     const f = fixture('foreign-session-directory-position', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project');   // the working directory of the session: the guard runs in another one
     const other = join(f.dir, 'other');   // a directory that the command names
@@ -3111,8 +3256,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of refused(other)) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: file });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(file), `${command} as ${key}: the file is intact`).toBe('echo from-project\n');
       }
@@ -3130,7 +3274,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('a pattern of a trimming expression (%, %%, #, ##) that holds a parameter that nothing gives a value to is a pattern whose cut the scan cannot know (the session may have it), so the guard refuses to start; a pattern that the settings, the command or a default word fills in, and a pattern with no parameter, are read as before', () => {
+  it('a pattern of a trimming expression (%, %%, #, ##) that holds a parameter that nothing gives a value to is a pattern whose cut the scan cannot know (the session may have it), so the guard keeps the file; a pattern that the settings, the command or a default word fills in, and a pattern with no parameter, are read as before', () => {
     const f = fixture('foreign-trimming-pattern-parameter', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -3153,8 +3297,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of refused) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, settings, { [key]: audit });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit), `${command} as ${key}: the file is intact`).toBe(text);
       }
@@ -3169,7 +3312,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('an assignment in front of a command (NAME=x cmd, env NAME=x cmd) is that command\'s alone, and unset takes a name away: a parameter that only such an assignment or the session gives is a word the scan cannot know, so the guard refuses to start; an assignment that stands alone, after export or as ${NAME:=word}, and an assignment that a quoted command in the same simple command gets, are read as before', () => {
+  it('an assignment in front of a command (NAME=x cmd, env NAME=x cmd) is that command\'s alone, and unset takes a name away: a parameter that only such an assignment or the session gives is a word the scan cannot know, so the guard keeps the file; an assignment that stands alone, after export or as ${NAME:=word}, and an assignment that a quoted command in the same simple command gets, are read as before', () => {
     const f = fixture('foreign-assignment-scope', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -3198,8 +3341,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of refused) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit), `${command} as ${key}: the file is intact`).toBe(text);
       }
@@ -3213,7 +3355,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('a standalone assignment, an export or a default-assigning expansion gives its name a value only to the commands and words after it: a name that is used before it is the one the session has, so the guard refuses to start; an assignment before the use settles it, as unset takes it away from the next command on', () => {
+  it('a standalone assignment, an export or a default-assigning expansion gives its name a value only to the commands and words after it: a name that is used before it is the one the session has, so the guard keeps the file; an assignment before the use settles it, as unset takes it away from the next command on', () => {
     const f = fixture('foreign-assignment-order', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -3237,8 +3379,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of [...used, unsetBefore]) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
-        expect(r.status, `${JSON.stringify(command)} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${JSON.stringify(command)} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${JSON.stringify(command)} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit), `${JSON.stringify(command)} as ${key}: the file is intact`).toBe(text);
       }
@@ -3249,7 +3390,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('an assignment gives its name a value for the commands after it only where the shell has made it: one that stands first or after a semicolon or a new line and that no pipe or ampersand follows, not one after && or || (that may be notMade), in a subshell, in a pipeline or in the background: the name is then still the one the session has, so the guard refuses to start', () => {
+  it('an assignment gives its name a value for the commands after it only where the shell has made it: one that stands first or after a semicolon or a new line and that no pipe or ampersand follows, not one after && or || (that may be notMade), in a subshell, in a pipeline or in the background: the name is then still the one the session has, so the guard keeps the file', () => {
     const f = fixture('foreign-assignment-control', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -3273,8 +3414,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of [...notMade, ...afterAnd]) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
-        expect(r.status, `${JSON.stringify(command)} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${JSON.stringify(command)} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${JSON.stringify(command)} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit), `${JSON.stringify(command)} as ${key}: the file is intact`).toBe(text);
       }
@@ -3286,7 +3426,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('an assignment that stands in a branch or a loop body (after then, else, elif or do) settles no name for the commands after it, since the body may not run: the name is then still the one the session has, so the guard refuses to start; an assignment before the branch, and a command with no such word, are read as before', () => {
+  it('an assignment that stands in a branch or a loop body (after then, else, elif or do) settles no name for the commands after it, since the body may not run: the name is then still the one the session has, so the guard keeps the file; an assignment before the branch, and a command with no such word, are read as before', () => {
     const f = fixture('foreign-assignment-branch', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -3311,8 +3451,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of notMade) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
-        expect(r.status, `${JSON.stringify(command)} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${JSON.stringify(command)} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${JSON.stringify(command)} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit), `${JSON.stringify(command)} as ${key}: the file is intact`).toBe(text);
       }
@@ -3324,7 +3463,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('an assignment that stands in a case arm (after case) settles no name for the commands after it, as one in a branch does: the arm may not run, so the name is still the one the session has and the guard refuses to start; an assignment before the case, and a command with no case, are read as before', () => {
+  it('an assignment that stands in a case arm (after case) settles no name for the commands after it, as one in a branch does: the arm may not run, so the name is still the one the session has and the guard keeps the file; an assignment before the case, and a command with no case, are read as before', () => {
     const f = fixture('foreign-assignment-case', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -3348,8 +3487,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of notMade) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
-        expect(r.status, `${JSON.stringify(command)} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${JSON.stringify(command)} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${JSON.stringify(command)} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit), `${JSON.stringify(command)} as ${key}: the file is intact`).toBe(text);
       }
@@ -3361,7 +3499,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('a default or error operator (-, :-, =, :=, ?, :?) does not settle a parameter: where nothing at that place gives the name a value, the session may have one and the shell then uses it, so the guard refuses to start when the word is the whole expansion or ends the path of a file it writes; a name that the settings or an earlier assignment give, and an expansion with something else after it, are read as before', () => {
+  it('a default or error operator (-, :-, =, :=, ?, :?) does not settle a parameter: where nothing at that place gives the name a value, the session may have one and the shell then uses it, so the guard keeps the file when the word is the whole expansion or ends the path of a file it writes; a name that the settings or an earlier assignment give, and an expansion with something else after it, are read as before', () => {
     const f = fixture('foreign-default-operator', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -3381,8 +3519,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       expect(printed(command), `${command}: the shell takes the value of the session`).toBe(audit);
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit), `${command} as ${key}: the file is intact`).toBe(text);
       }
@@ -3422,8 +3559,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of [...unknown, `pushd "$FHG_DIR/other"; ./audit ${unrelated}`]) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit), `${command} as ${key}: the file is intact`).toBe(text);
       }
@@ -3463,8 +3599,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of [...relative, `cd child; python3 ./audit ${unrelated}`, `env --directory child ./audit ${unrelated}`, `pushd child; ./audit ${unrelated}`, `cd; ./audit ${unrelated}`, `cd -; ./audit ${unrelated}`]) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit), `${command} as ${key}: the file is intact`).toBe(text);
       }
@@ -3484,7 +3619,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(start(`cd child; ./other ${unrelated}`, { state_file: audit }).status).toBe(0);
   });
 
-  it('a PATH that the command or the settings give is the PATH of the hook only when no component of it holds a parameter that nothing gives a value to (PATH=$DIR:$PATH, DIR only in the session), and only in the simple command that has it (PATH=dir true; audit): the guard cannot tell which file a bare name runs, so it refuses to start; a PATH whose parameters the settings, the command or a default word fill in settles it as before', () => {
+  it('a PATH that the command or the settings give is the PATH of the hook only when no component of it holds a parameter that nothing gives a value to (PATH=$DIR:$PATH, DIR only in the session), and only in the simple command that has it (PATH=dir true; audit): the guard cannot tell which file a bare name runs, so it keeps the file; a PATH whose parameters the settings, the command or a default word fill in settles it as before', () => {
     const f = fixture('foreign-session-path-component', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project-bin');   // the directory that only the session has in FHG_DIR
     const usr = join(f.dir, 'usr-bin');   // on the PATH of the guard
@@ -3512,8 +3647,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const [command, settingsEnv] of refused) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit }, settingsEnv);
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit), `${command} as ${key}: the program is intact`).toBe(text);
       }
@@ -3529,7 +3663,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('a PATH= word that stands after the program of a simple command is an argument, not the PATH of that program: the guard cannot tell which file a bare name runs and refuses to start, while a PATH= word in front of the program, also after env, settles it as before', () => {
+  it('a PATH= word that stands after the program of a simple command is an argument, not the PATH of that program: the guard cannot tell which file a bare name runs and keeps the file, while a PATH= word in front of the program, also after env, settles it as before', () => {
     const f = fixture('foreign-path-argument', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project-bin');   // on the PATH of the session only
     const usr = join(f.dir, 'usr-bin');   // on the PATH of the guard
@@ -3553,8 +3687,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of ['audit PATH=/nonexistent/safe', `audit PATH=${usr}`, 'audit --flag PATH=/nonexistent/safe', 'true; audit PATH=/nonexistent/safe']) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit), `${command} as ${key}: the program is intact`).toBe(text);
       }
@@ -3566,7 +3699,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('a $PATH in the value that a PATH= word gives is the PATH that the session has before the assignment, not the one the guard has: where no PATH is given before it the guard cannot tell which file a bare name runs, so it refuses to start; a PATH that the settings or an earlier assignment give, and a PATH= word with no $PATH in it, settle it as before', () => {
+  it('a $PATH in the value that a PATH= word gives is the PATH that the session has before the assignment, not the one the guard has: where no PATH is given before it the guard cannot tell which file a bare name runs, so it keeps the file; a PATH that the settings or an earlier assignment give, and a PATH= word with no $PATH in it, settle it as before', () => {
     const f = fixture('foreign-path-self-reference', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project-bin');   // on the PATH of the session only
     const usr = join(f.dir, 'usr-bin');   // on the PATH of the guard only
@@ -3591,8 +3724,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       expect(spawnSync('sh', ['-c', command], { encoding: 'utf8', env: guardOnly }).stdout, `${command}: the guard has another PATH, and finds another file`).toBe('guard\n');
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit), `${command} as ${key}: the program is intact`).toBe(text);
       }
@@ -3610,7 +3742,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(start('PATH=/nonexistent/safe:$PATH other', { state_file: audit }).status, 'a name that no file of the guard has').toBe(0);
   });
 
-  it('a bare word anywhere in a simple command that has a command word is looked up on the PATH of the session as the program it may be (timeout 5 audit, nice -n 5 audit, stdbuf -oL audit, sudo audit): the guard cannot tell which words a wrapper runs, so it refuses to start when the word is the name of a file the guard writes and no PATH is given; an absolute path, a PATH of the command or a name that no file of the guard has settles it as before', () => {
+  it('a bare word anywhere in a simple command that has a command word is looked up on the PATH of the session as the program it may be (timeout 5 audit, nice -n 5 audit, stdbuf -oL audit, sudo audit): the guard cannot tell which words a wrapper runs, so it keeps the file when the word is the name of a file the guard writes and no PATH is given; an absolute path, a PATH of the command or a name that no file of the guard has settles it as before', () => {
     const f = fixture('foreign-wrapped-operand', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project-bin');   // on the PATH of the session only
     mkdirSync(project);
@@ -3631,8 +3763,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of ['timeout 5 audit', 'nice -n 5 audit', 'stdbuf -oL audit', 'sudo audit', 'setsid audit', 'xargs audit', 'timeout 5 env audit', 'true; timeout 5 audit --flag']) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit), `${command} as ${key}: the program is intact`).toBe(text);
       }
@@ -3655,7 +3786,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('an unbraced special parameter in the command of another hook (dollar and ?, $, !, #, *, @ or -), also inside double quotes, is a word that the scan cannot know, so the guard refuses to start; single quotes, a backslash, a dollar before a blank or at the end, the braced forms and the other parameters are read as before', () => {
+  it('an unbraced special parameter in the command of another hook (dollar and ?, $, !, #, *, @ or -), also inside double quotes, is a word that the scan cannot know, so the guard keeps the file; single quotes, a backslash, a dollar before a blank or at the end, the braced forms and the other parameters are read as before', () => {
     const f = fixture('foreign-special-parameter', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -3677,8 +3808,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of refused) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit1 });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit1), `${command} as ${key}: the file is intact`).toBe(text);
       }
@@ -3695,7 +3825,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('a program of another hook that the PATH of the guard does find is still looked up on the PATH of the session when the command and the settings give no PATH: a file that the guard knows does not tell which one runs, so the guard refuses to start when the name is that of a file the guard writes; a PATH of the command or of the settings settles it as before', () => {
+  it('a program of another hook that the PATH of the guard does find is still looked up on the PATH of the session when the command and the settings give no PATH: a file that the guard knows does not tell which one runs, so the guard keeps the file when the name is that of a file the guard writes; a PATH of the command or of the settings settles it as before', () => {
     const f = fixture('foreign-session-path-shadow', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project-bin');   // first on the PATH of the session
     const usr = join(f.dir, 'usr-bin');   // on the PATH of the guard and after the first on the one of the session
@@ -3720,8 +3850,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         for (const env of [guardOnly, sessionEnv]) {   // (a guard that has both directories, in either order, does not know the PATH of the session either)
           const r = start(command, { [key]: audit }, {}, env);
-          expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-          expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+          expectUnread(r, key, `${command} as ${key}`);
           expect(r.stderr).not.toMatch(/Traceback/);
           expect(readText(audit), `${command} as ${key}: the program is intact`).toBe(text);
         }
@@ -3741,7 +3870,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(start('sh -c "exit 0"; python3 -I x', { state_file: audit }).status, 'programs that are no file of the guard').toBe(0);
   });
 
-  it('a variable that only the session of the hook has (the guard, the settings and the command give it no value) is the session\'s: when the word is that variable alone or ends the path of a file the guard writes the guard refuses to start; a word with another ending, a default word and a variable that the guard, the settings or the command give a value are read as before', () => {
+  it('a variable that only the session of the hook has (the guard, the settings and the command give it no value) is the session\'s: when the word is that variable alone or ends the path of a file the guard writes the guard keeps the file; a word with another ending, a default word and a variable that the guard, the settings or the command give a value are read as before', () => {
     const f = fixture('foreign-session-variable', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -3763,8 +3892,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       'python3 ${FHG_SESSION_DIR}/audit', 'python3 -u --log=$FHG_SESSION_AUDIT', "sh -c 'python3 \"$FHG_SESSION_AUDIT\" x'", 'true; "$FHG_SESSION_AUDIT"']) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit), `${command} as ${key}: the program is intact`).toBe(text);
       }
@@ -3791,7 +3919,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('a variable that the guard has in its own environment is a candidate, not the value that the hook gets: a session that has another value (the guard has an old file, the session the file the guard writes) is not read to its end and the guard refuses to start; a value of the settings or of the command settles it, and the value of the guard stays a candidate beside it', () => {
+  it('a variable that the guard has in its own environment is a candidate, not the value that the hook gets: a session that has another value (the guard has an old file, the session the file the guard writes) is not read to its end and the guard keeps the file; a value of the settings or of the command settles it, and the value of the guard stays a candidate beside it', () => {
     const f = fixture('foreign-session-other-value', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     const old = join(f.dir, 'old');
@@ -3816,8 +3944,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of ['python3 "$FHG_OTHER_AUDIT"', 'python3 $FHG_OTHER_AUDIT', 'python3 "${FHG_OTHER_AUDIT}"', 'python3 "$FHG_OTHER_DIR/audit"', 'python3 ${FHG_OTHER_DIR}/audit', "sh -c 'python3 \"$FHG_OTHER_AUDIT\" x'", 'true; "$FHG_OTHER_AUDIT"']) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit }, {}, guardEnv);
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit), `${command} as ${key}: the file is intact`).toBe(text);
       }
@@ -3838,7 +3965,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(start('python3 "${FHG_OTHER_AUDIT:-x}"', { state_file: audit }, {}, guardEnv).status, 'the expansion alone: a default word does not settle the name').toBe(2);
   });
 
-  it('a parameter expansion that the scan does not model (replacement, case change, a transformation with @, indirection, a slice, an array) is not read to its end, so the guard refuses to start; a plain ${NAME}, the modeled operators and braces without a dollar are read as before', () => {
+  it('a parameter expansion that the scan does not model (replacement, case change, a transformation with @, indirection, a slice, an array) is not read to its end, so the guard keeps the file; a plain ${NAME}, the modeled operators and braces without a dollar are read as before', () => {
     const f = fixture('foreign-unmodeled-expansion', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -3864,8 +3991,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       for (const command of [`python3 "${expression}"`, `bash -c 'python3 "${expression}"'`, `true; python3 -u --log=${expression}`]) {
         for (const key of ['state_file', 'pause_file', 'log_file']) {
           const r = start(command, { [key]: audit });
-          expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-          expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+          expectUnread(r, key, `${command} as ${key}`);
           expect(r.stderr).not.toMatch(/Traceback/);
           expect(readText(audit), `${command} as ${key}: the file is intact`).toBe(text);
         }
@@ -3885,7 +4011,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('HOME and a leading ~ are the home directory of the session, which the guard does not know when a session has another one: the guard refuses to start when the word ends the path of a file the guard writes; another ending, and a HOME that the settings or the command give, are read as before', () => {
+  it('HOME and a leading ~ are the home directory of the session, which the guard does not know when a session has another one: the guard keeps the file when the word ends the path of a file the guard writes; another ending, and a HOME that the settings or the command give, are read as before', () => {
     const f = fixture('foreign-session-home', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const home = join(f.dir, 'home');   // the home directory of the session: the guard has another one (ENV)
     mkdirSync(join(home, 'bin'), { recursive: true });
@@ -3905,8 +4031,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of ['python3 ~/bin/audit', 'python3 $HOME/bin/audit', 'python3 "${HOME}/bin/audit"', "sh -c 'python3 ~/bin/audit x'", 'python3 -u --log=~/bin/audit']) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toMatch(/not read to its end/);
+        expectUnread(r, key, `${command} as ${key}`);
         expect(r.stderr).not.toMatch(/Traceback/);
         expect(readText(audit), `${command} as ${key}: the program is intact`).toBe(text);
       }
@@ -3923,7 +4048,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('a command of another hook that a limit cuts short is not read to its end, so the guard refuses to start and to write: more than 4096 words, 65536 characters, 4096 files or three levels of quoted commands', () => {
+  it('a command of another hook that a limit cuts short is not read to its end, so the guard does not write over a file that it may name: more than 4096 words, 65536 characters, 4096 files or three levels of quoted commands', () => {
     const words = (n: number) => Array.from({ length: n }, (_, i) => `A${i}=x`).join(' ');
     const cases: Array<[string, (audit: string) => string, RegExp]> = [
       ['words', (audit) => `env ${words(4100)} ${audit}`, /too many words to scan/],
@@ -3946,7 +4071,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('a command that grows past a limit after the start stops every write of the guard, and a command that stays within the limits does not', () => {
+  it('a command that grows past a limit after the start stops a write of the guard over a file that holds something else, and a command that stays within the limits does not', () => {
     const words = (n: number) => Array.from({ length: n }, (_, i) => `A${i}=x`).join(' ');
     const f = fixture('scan-limit-after-start', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
     const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
@@ -4293,9 +4418,9 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
   it('a stored pause that is over at start is cleared even when the state file cannot be written: an ERROR line, not a traceback', () => {
     const f = fixture('start-write-fails', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     writeFileSync(f.state, JSON.stringify({ paused: true, since: now() - 700, resume_at: now() - 10 }), 'utf8');
-    const code = ['import os, runpy, sys', 'real = os.replace',
-      'def fail_on_state(src, dst, *a, **k):', '    if str(dst).endswith("state.json"): raise OSError(30, "Read-only file system")', '    return real(src, dst, *a, **k)',
-      'os.replace = fail_on_state', 'sys.argv = sys.argv[1:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
+    const code = ['import os, runpy, sys', 'real = os.open',
+      'def fail_on_state(path, *a, **k):', '    if "state.json." in str(path) and str(path).endswith(".tmp"): raise OSError(30, "Read-only file system")', '    return real(path, *a, **k)',
+      'os.open = fail_on_state', 'sys.argv = sys.argv[1:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const r = runPyCode(code, [GUARD, ...guardArgs(f, ['--once'])]);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(1); // the tick tries again, the write fails again
     expect(r.stdout).toMatch(/ERROR: cannot leave the stored pause cleanly at start/);
@@ -4310,9 +4435,9 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
   it('a pause is left in this order: the state is written first, the pause file removed after, so a failed write leaves the pause in force (also across a restart)', async () => {
     const f = fixture('state-write-retry', { cache: { pct: 97, resetMs: Date.now() + 3000 } });
     const flag = join(f.dir, 'break-state');
-    const code = ['import os, runpy, sys', 'real = os.replace', 'flag = sys.argv[1]',
-      'def maybe_fail(src, dst, *a, **k):', '    if str(dst).endswith("state.json") and os.path.exists(flag): raise OSError(30, "Read-only file system")', '    return real(src, dst, *a, **k)',
-      'os.replace = maybe_fail', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
+    const code = ['import os, runpy, sys', 'real = os.open', 'flag = sys.argv[1]',
+      'def maybe_fail(path, *a, **k):', '    if "state.json." in str(path) and str(path).endswith(".tmp") and os.path.exists(flag): raise OSError(30, "Read-only file system")', '    return real(path, *a, **k)',
+      'os.open = maybe_fail', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const g = spawnPyCode(code, [flag, GUARD, ...guardArgs(f, ['--margin', '0.5'])]);
     try {
       await waitFor(() => existsSync(f.pause), 20000, 'pause file');
@@ -4330,9 +4455,9 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
   it('an early resume whose state write fails keeps the pause (file and disk) even when the cache turns stale; it ends when the write works and a reading shows it', async () => {
     const f = fixture('early-resume-retry', { cache: { pct: 97, resetMs: Date.now() + HOUR_MS } });
     const flag = join(f.dir, 'break-state');
-    const code = ['import os, runpy, sys', 'real = os.replace', 'flag = sys.argv[1]',
-      'def maybe_fail(src, dst, *a, **k):', '    if str(dst).endswith("state.json") and os.path.exists(flag): raise OSError(30, "Read-only file system")', '    return real(src, dst, *a, **k)',
-      'os.replace = maybe_fail', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
+    const code = ['import os, runpy, sys', 'real = os.open', 'flag = sys.argv[1]',
+      'def maybe_fail(path, *a, **k):', '    if "state.json." in str(path) and str(path).endswith(".tmp") and os.path.exists(flag): raise OSError(30, "Read-only file system")', '    return real(path, *a, **k)',
+      'os.open = maybe_fail', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const g = spawnPyCode(code, [flag, GUARD, ...guardArgs(f, ['--max-age', '3'])]);
     try {
       await waitFor(() => existsSync(f.pause), 20000, 'pause file');
@@ -4600,7 +4725,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     copyFileSync(HOOK, copy);
     chmodSync(copy, 0o644);
     const exec644 = `[ -f ${f.pause} ] && [ -f ${copy} ] || exit 0; exec ${copy} --pause-file ${f.pause} # five-hour-guard-entry`;
-    const cases: Array<{ name: string; command: string; paste: string; also?: RegExp; refused?: boolean }> = [
+    const cases: Array<{ name: string; command: string; paste: string; also?: RegExp; unread?: boolean }> = [
       { name: 'no shell check at all', command: `exec ${PYBIN} -I ${HOOK} --pause-file ${f.pause}`, paste: gen() },
       { name: 'no check of the interpreter', command: `[ -f ${f.pause} ] && [ -f ${HOOK} ] || exit 0; exec ${PYBIN} -I ${HOOK} --pause-file ${f.pause}`, paste: gen() },
       { name: 'a stale pause file in the shell check', command: gen().replace(`[ -f ${f.pause} ]`, '[ -f /old/pause.json ]'), paste: gen() },
@@ -4611,7 +4736,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       { name: 'no pause file at all', command: `exec ${PYBIN} -I ${HOOK}`, paste: gen() },
       { name: '--pause-file without a value', command: `exec ${PYBIN} -I ${HOOK} --pause-file`, paste: gen() },
       { name: 'a hook log and no pause file', command: `exec ${PYBIN} -I ${HOOK} --log ${f.dir}/hook.log`, paste: gen() },
-      { name: 'a relative pause file', command: gen({ pause: rel(f.pause) }), paste: gen(), refused: true },   // (the bare name of the pause file is a word that the PATH of the session may find: the guard refuses to read the entry, which says more than a warning)
+      { name: 'a relative pause file', command: gen({ pause: rel(f.pause) }), paste: gen(), unread: true },   // (the bare name of the pause file is a word that the PATH of the session may find: the entry is not read to its end, which is said too)
       { name: 'a poll interval written by hand', command: `${gen()} --poll 3600`, paste: gen() },
     ];
     for (const key of [false, true]) {
@@ -4628,15 +4753,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       }
       for (const c of cases) {
         put(c.command);
-        if (c.refused) {
-          const r = runSync(GUARD, guardArgs(f, ['--once']), { cwd: f.dir });
-          expect(r.status, `${c.name}: ${r.stdout}${r.stderr}`).toBe(2);
-          expect(r.stderr, c.name).toMatch(/not read to its end/);
-          put(c.paste);
-          expect(run(), `${c.name}: the pasted entry`).not.toMatch(/WARNING/);
-          continue;
-        }
         const out = run();
+        if (c.unread) expect(out, c.name).toMatch(/WARNING \(hook-unread\)/);
         const warnings = out.split('\n').filter((l) => /is not the entry this guard generates/.test(l));
         expect(warnings, `${c.name}: one drift warning`).toHaveLength(1);
         expect(warnings[0].endsWith(`: ${c.paste}`), `${c.name}: the entry to paste is ${c.paste}, got ${warnings[0]}`).toBe(true);
@@ -4754,7 +4872,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(readJson(f.pause).valid_until, 'a renewal of an unchanged file still renews it').toBeGreaterThanOrEqual(before);
   });
 
-  it('a pause file that is swapped for a foreign file right after the identity check of a renewal, before the file is put in place, is kept where it is: nothing at the path is destroyed, with the exchange of two paths and where the system cannot do it (the renewal then fails, and the pause is not renewed)', () => {
+  it('a pause file that is swapped for a foreign file right after the identity check of a renewal, before the file is put in place, is kept where it is: nothing at the path is destroyed, with the exchange of two paths and where the system cannot do it (a plain replace after one more look: the renewal goes through unless a file came in)', () => {
     const f = fixture('renewal-late-swap', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
     guardOnce(f);   // enters the pause; the next run renews it
     expect(readJson(f.pause).paused, 'the pause is in force').toBe(true);
@@ -4766,19 +4884,20 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       '    return found',
       'os.lstat = swap'];
     // the system has no exchange of two paths (the C library cannot be loaded, as on macOS and Windows, or the file system refuses it)
-    const noExchange = ['import ctypes', 'def none(*args, **kw):', '    raise OSError("no such library")', 'ctypes.CDLL = none'];
+    const noExchange = ['import ctypes', 'real_cdll, pause_path = ctypes.CDLL, sys.argv[1]', 'class NoSwap:', '    def __init__(self, library):', '        self.library = library',
+      '    def renameat2(self, *args):', '        return -1 if os.fsdecode(args[3]) == pause_path else self.library.renameat2(*args)', 'ctypes.CDLL = lambda *args, **kw: NoSwap(real_cdll(*args, **kw))'];
     const run = (lines: string[], f2: Fixture) => runPyCode(['import os, runpy, sys', ...lines, 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n'), [f2.pause, GUARD, ...guardArgs(f2, ['--once'])]);
     const r = run(swap, f);
     expect(r.stdout, `${r.stdout}${r.stderr}`).toMatch(/ERROR: tick failed.*changed since it was validated and is not replaced/);
     expect(readText(f.pause), 'the file that came in after the check is still at the path, untouched').toBe('foreign file\n');
     expect(readdirSync(f.dir).filter((n) => n.endsWith('.tmp')), 'no temporary file is left').toEqual([]);
-    // without the exchange the file is not replaced either: the renewal fails, whether a file came in or not
+    // without the exchange the renewal goes through by a plain replace while the file is the one that was validated; a file that came in is still kept
     const g = fixture('renewal-no-exchange', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
     guardOnce(g);
-    const before = readText(g.pause);
-    const refused = run(noExchange, g);
-    expect(refused.stdout, `${refused.stdout}${refused.stderr}`).toMatch(/ERROR: tick failed.*cannot be put in place without replacing a file that was not looked at/);
-    expect(readText(g.pause), 'the pause file is not touched').toBe(before);
+    const before = readJson(g.pause).valid_until;
+    const renewed = run(noExchange, g);
+    expect(renewed.stdout, `${renewed.stdout}${renewed.stderr}`).not.toContain('ERROR');
+    expect(readJson(g.pause).valid_until, 'the pause file is renewed without the exchange').toBeGreaterThan(before);
     const late = run([...noExchange, ...swap], g);
     expect(late.stdout, `${late.stdout}${late.stderr}`).toMatch(/ERROR: tick failed.*cannot be put in place/);
     expect(readText(g.pause), 'a file that came in after the check survives where the exchange is missing').toBe('foreign file\n');
@@ -4824,7 +4943,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       '        open(pause + ".a", "w").write("foreign file A\\n")', '        os.replace(pause + ".a", pause)',
       '    return found',
       'class Library:', '    def __init__(self, library):', '        self.library = library',
-      '    def renameat2(self, *args):', '        done = self.library.renameat2(*args)', '        calls.append(1)',
+      '    def renameat2(self, *args):', '        if os.fsdecode(args[3]) != pause:', '            return self.library.renameat2(*args)', '        done = self.library.renameat2(*args)', '        calls.append(1)',
       '        if len(calls) == 1:', '            open(pause + ".b", "w").write("foreign file B\\n")', '            os.replace(pause + ".b", pause)',
       '        return done',
       'os.lstat, ctypes.CDLL = swap, lambda *args, **kw: Library(real_cdll(*args, **kw))', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
@@ -4849,7 +4968,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       '        open(pause + ".a", "w").write("foreign file A\\n")', '        os.replace(pause + ".a", pause)',
       '    return found',
       'class Library:', '    def __init__(self, library):', '        self.library = library',
-      '    def renameat2(self, *args):', '        calls.append(1)', '        return self.library.renameat2(*args) if len(calls) == 1 else -1',
+      '    def renameat2(self, *args):', '        if os.fsdecode(args[3]) != pause:', '            return self.library.renameat2(*args)', '        calls.append(1)', '        return self.library.renameat2(*args) if len(calls) == 1 else -1',
       'os.lstat, ctypes.CDLL = swap, lambda *args, **kw: Library(real_cdll(*args, **kw))', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const r = runPyCode(driver, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
     const kept = readdirSync(f.dir).filter((n) => n.endsWith('.tmp'));
@@ -4950,13 +5069,17 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
 
   it('where hard links are not supported and the pause cannot be put in place, the reservation is removed only while it is still the reservation: a foreign file that takes its place in the last moment before the removal is kept', () => {
     // the cleanup that follows a failed publication looks at the path (the second look of write_json: the first is the check of the reservation) and then takes the reservation away; the foreign file comes in right after that look
-    const driver = ['import ctypes, errno, os, runpy, sys', 'target, late, real_lstat, looks = sys.argv[1], sys.argv[2] == "1", os.lstat, []',
-      'def nolink(a, b, *args, **kw):', '    raise OSError(errno.EPERM, "Operation not permitted")',
-      'def none(*args, **kw):', '    raise OSError("no such library")',
+    // there is no exchange either, so the pause would be put in place by a plain replace: that is refused too, so that the publication fails after the reservation was made
+    const driver = ['import ctypes, errno, os, runpy, sys', 'target, late, real_lstat, real_link, real_replace, real_cdll, looks = sys.argv[1], sys.argv[2] == "1", os.lstat, os.link, os.replace, ctypes.CDLL, []',
+      'def nolink(a, b, *args, **kw):', '    if str(b) != target:', '        return real_link(a, b, *args, **kw)', '    raise OSError(errno.EPERM, "Operation not permitted")',
+      'def noreplace(a, b, *args, **kw):', '    if str(b) != target:', '        return real_replace(a, b, *args, **kw)', '    raise OSError(errno.EPERM, "the file cannot be put in place")',
+      'class NoSwap:', '    def __init__(self, library):', '        self.library = library',
+      '    def renameat2(self, *args):', '        return -1 if os.fsdecode(args[3]) == target else self.library.renameat2(*args)',
+      'def none(*args, **kw):', '    return NoSwap(real_cdll(*args, **kw))',
       'def look(path, *args, **kw):', '    found = real_lstat(path, *args, **kw)',
       '    if str(path) == target and sys._getframe(1).f_code.co_name == "write_json":', '        looks.append(1)', '        if late and len(looks) == 2:', '            os.unlink(target)', '            open(target, "w").write("foreign file\\n")',
       '    return found',
-      'os.link, os.lstat, ctypes.CDLL = nolink, look, none', 'sys.argv = sys.argv[3:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
+      'os.link, os.lstat, os.replace, ctypes.CDLL = nolink, look, noreplace, none', 'sys.argv = sys.argv[3:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const f = fixture('no-link-reservation-cleanup-swap', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
     const r = runPyCode(driver, [f.pause, '1', GUARD, ...guardArgs(f, ['--once'])]);
     expect(r.stdout, `${r.stdout}${r.stderr}`).toMatch(/ERROR: tick failed.*cannot be put in place/);
@@ -5738,5 +5861,1310 @@ describe('five-hour guard unit template', () => {
     const execStart = spaced.split('\n').find((l) => l.startsWith('ExecStart=')) ?? '';
     const argv = Array.from(execStart.slice('ExecStart='.length).matchAll(/"([^"]*)"|(\S+)/g), (m) => m[1] ?? m[2]);
     expect(argv, 'the executable, the script and the configuration file are one argument each').toEqual(['/opt/my tools/bin/python3', '-I', '/opt/my tools/guard/five-hour-guard.py', '--config', '/etc/my tools/x.json']);
+  });
+});
+
+// helpers of the describe blocks below
+const PROGRAM_TEXT = '#!/bin/sh\necho a program of another tool\n';
+const guardEntry = (f: Fixture) => ({ matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] });
+const writeBeside = (f: Fixture, command: string) =>
+  writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [guardEntry(f), { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+const writeConfig = (f: Fixture, over: Record<string, unknown> = {}) =>
+  writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings, ...over }), 'utf8');
+const nearLimit = (name: string, pct = 98) => fixture(name, { cache: { pct, resetMs: Date.now() + HOUR_MS } });
+const setUsage = (f: Fixture, pct: number) => writeCache(f, { pct, resetMs: Date.now() + HOUR_MS });
+
+describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not read to its end', { timeout: 90000 }, () => {
+  const UNREAD = ['echo "$(date)" >/dev/null', 'echo `date` >/dev/null', 'read -r line', 'echo "$?"'];
+
+  it('a hook or status line whose command is not read to its end does not stop the guard: --dry-run exits 0, the guard pauses at the threshold, renews the pause, ends it and says which command it cannot read', () => {
+    const forms: Array<[string, (f: Fixture) => void]> = [
+      ...UNREAD.map((command): [string, (f: Fixture) => void] => [command, (f) => writeBeside(f, command)]),
+      ['echo "$(whoami)"', (f) => writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [guardEntry(f)] }, statusLine: { type: 'command', command: 'echo "$(whoami)"' } }), 'utf8')],
+    ];
+    forms.forEach(([command, write], i) => {
+      const f = nearLimit(`unread-start-${i}`);
+      writeConfig(f);
+      write(f);
+      const dry = runSync(GUARD, guardArgs(f, ['--dry-run']));
+      expect(dry.status, `${command}: ${dry.stdout}${dry.stderr}`).toBe(0);
+      expect(dry.stdout, command).toMatch(/WARNING \(hook-unread\): 1 command\(s\) in .*settings\.json are not read to their end/);
+      expect(dry.stdout, 'the warning shows the command').toContain(command.slice(0, 14));
+      expect(existsSync(f.pause), '--dry-run writes nothing').toBe(false);
+      const first = guardOnce(f);
+      expect(first.stdout, command).not.toMatch(/ERROR/);
+      const published = readJson(f.pause);
+      expect(published.paused, command).toBe(true);
+      expect(readJson(f.state).paused, command).toBe(true);
+      const renewal = guardOnce(f);
+      expect(renewal.stdout, command).not.toMatch(/ERROR/);
+      expect(readJson(f.pause).valid_until, `${command}: the pause is renewed`).toBeGreaterThan(published.valid_until);
+      expect(readText(f.log), 'the guard appends to its own log').toMatch(/WARNING \(hook-unread\)[\s\S]*THRESHOLD/);
+      setUsage(f, 10);
+      const end = guardOnce(f);
+      expect(end.stdout, command).not.toMatch(/ERROR/);
+      expect(existsSync(f.pause), `${command}: the pause ends`).toBe(false);
+      expect(readJson(f.state).paused, command).toBe(false);
+    });
+  });
+
+  it('such a command that appears in settings.json after the start stops neither the pause nor its renewal nor its end', async () => {
+    const f = nearLimit('unread-after-start', 50);
+    writeConfig(f);
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [guardEntry(f)] } }), 'utf8');
+    const g = startGuard(f);
+    try {
+      await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
+      writeBeside(f, 'echo "$(date)"');
+      setUsage(f, 98);
+      await waitFor(() => existsSync(f.pause), 20000, 'the pause');
+      const first = readJson(f.pause).valid_until;
+      await waitFor(() => readJson(f.pause).valid_until > first, 20000, 'the renewal');
+      setUsage(f, 10);
+      await waitFor(() => !existsSync(f.pause), 20000, 'the end of the pause');
+    } finally { await stopGuard(g); }
+    expect(g.out).not.toMatch(/ERROR/);
+    expect(g.out).toMatch(/WARNING \(hook-unread\)/);
+    expect(g.out).toMatch(/RESUMED \(window reset seen early/);
+  });
+
+  it('beside such a command a state or pause file that holds something else stops the start and stays as it is, and a log with other text is not appended to while the pause goes on', () => {
+    const foreign: Array<[string, string]> = [
+      ['state_file', PROGRAM_TEXT], ['state_file', '{"paused": "no"}'], ['state_file', '{"paused": false, "since": "yesterday"}'], ['state_file', '[true]'],
+      ['pause_file', PROGRAM_TEXT], ['pause_file', '{"paused": false}'],
+    ];
+    foreign.forEach(([key, text], i) => {
+      const f = nearLimit(`unread-foreign-${i}`);
+      const target = join(f.dir, 'program');
+      writeFileSync(target, text, 'utf8');
+      writeConfig(f, { [key]: target });
+      writeBeside(f, 'echo "$(date)"');
+      const r = runSync(GUARD, guardArgs(f, ['--once']));
+      expect(r.status, `${key} ${text}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, `${key} ${text}`).toMatch(new RegExp(`is not read to its end, and "${key}" \\(.*program\\) holds something else`));
+      expect(readText(target), `${key}: kept`).toBe(text);
+    });
+    const linked = nearLimit('unread-linked-state');
+    writeFileSync(join(linked.dir, 'real-state'), '{"paused": false}', 'utf8');
+    symlinkSync(join(linked.dir, 'real-state'), linked.state);
+    writeConfig(linked);
+    writeBeside(linked, 'echo "$(date)"');
+    const link = runSync(GUARD, guardArgs(linked, ['--once']));
+    expect(link.status, `a link is not what the guard writes: ${link.stdout}${link.stderr}`).toBe(2);
+    expect(lstatSync(linked.state).isSymbolicLink()).toBe(true);
+
+    for (const text of [PROGRAM_TEXT, 'plain notes\n']) {
+      const f = nearLimit('unread-foreign-log');
+      const target = join(f.dir, 'program');
+      writeFileSync(target, text, 'utf8');
+      writeConfig(f, { log_file: target });
+      writeBeside(f, 'echo "$(date)"');
+      const r = guardOnce(f);
+      expect(readJson(f.pause).paused, 'the pause goes on').toBe(true);
+      expect(readText(target), 'the log with other text is kept').toBe(text);
+      expect(r.stdout).toMatch(/the log file .*program is a program that a command in .*settings\.json runs: nothing is appended to it/);
+      unlinkSync(f.pause);
+      unlinkSync(f.state);
+    }
+  });
+
+  it('beside such a command the files that the guard wrote before are its own: a stored state, an empty file and a log of its lines are written', () => {
+    const states = ['{"paused": false}', '{"paused": false, "since": null, "resume_at": null}', ''];
+    states.forEach((text, i) => {
+      const f = nearLimit(`unread-own-${i}`);
+      writeFileSync(f.state, text, 'utf8');
+      writeFileSync(f.log, i === 2 ? '' : '2026-01-02 03:04:05 an earlier line\n', 'utf8');
+      writeConfig(f);
+      writeBeside(f, 'echo "$(date)"');
+      const r = guardOnce(f);
+      expect(r.stdout, JSON.stringify(text)).not.toMatch(/ERROR/);
+      expect(readJson(f.pause).paused, JSON.stringify(text)).toBe(true);
+      expect(readJson(f.state).paused, JSON.stringify(text)).toBe(true);
+      expect(readText(f.log), JSON.stringify(text)).toMatch(/THRESHOLD/);
+    });
+  });
+
+  it('beside such a command the log is looked at before every line: one that becomes something else right after a line is not appended to', () => {
+    // two lines within the second for which a look is otherwise kept (the clock of that is stopped), the log replaced between them
+    const driver = ['import os, runpy, sys, time', 'time.monotonic = lambda: 1000.0', 'guard, log, text = sys.argv[1], sys.argv[2], sys.argv[3]', 'sys.argv = [guard] + sys.argv[4:]',
+      'g = runpy.run_path(guard, run_name="guard_functions")', 'g["log"]("first line")', 'print("appended:", "first line" in open(log).read(), flush=True)',
+      'with open(log + ".new", "w") as f: f.write(text)', 'os.replace(log + ".new", log)', 'g["log"]("second line")', 'g["log"]("third line")'].join('\n');
+    const f = nearLimit('unread-log-between-lines', 50);
+    writeConfig(f);
+    writeBeside(f, 'echo "$(date)"');
+    const r = runPyCode(driver, [GUARD, f.log, PROGRAM_TEXT, ...guardArgs(f)]);
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
+    expect(r.stdout, 'the log of the guard was written').toMatch(/appended: True/);
+    expect(readText(f.log), 'the file that took its place is kept').toBe(PROGRAM_TEXT);
+    expect(r.stdout.match(/nothing is appended to it/g), 'a look that refuses is still kept: one notice').toHaveLength(1);
+  });
+
+  it('beside such a command a state file that becomes something else under a running guard is not written: the pause is refused with an error that names the command', async () => {
+    const f = nearLimit('unread-state-turns-foreign', 50);
+    writeConfig(f);
+    writeBeside(f, 'echo "$(date)"');
+    const g = startGuard(f);
+    try {
+      await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
+      writeFileSync(f.state, PROGRAM_TEXT, 'utf8');
+      setUsage(f, 98);
+      await waitFor(() => /ERROR: tick failed/.test(g.out) || readText(f.state) !== PROGRAM_TEXT, 20000, 'the refusal');
+      await sleep(600);
+    } finally { await stopGuard(g); }
+    expect(g.out).toMatch(/ERROR: tick failed.*echo "\$\(date\)".*is not read to its end and .*state\.json holds something else than what this guard writes there/);
+    expect(readText(f.state), 'the program is intact').toBe(PROGRAM_TEXT);
+    expect(existsSync(f.pause), 'no pause was published').toBe(false);
+  });
+
+  it('the hook log and the files that an entry with the marker runs stay protected when the entry is not read to its end', () => {
+    const f = nearLimit('unread-entry');
+    writeConfig(f);
+    const command = generatedCommand(f.pause, HOOK, PYBIN, f.state).replace(' # five-hour-guard-entry', ' "$(true)" # five-hour-guard-entry');
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } }), 'utf8');
+    const r = runSync(GUARD, guardArgs(f, ['--once']));
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr).toMatch(/"state_file" .* and "registered hook log" .* are the same file/);
+    expect(existsSync(f.state)).toBe(false);
+  });
+});
+
+describe.skipIf(!HAS_PYTHON3)('five-hour guard and an entry of an installation that moved', { timeout: 90000 }, () => {
+  const movedForms: Array<[string, (f: Fixture, hook: string) => string]> = [
+    ['with the checks of the hook and the interpreter, without the marker', (f, hook) => generatedCommand(f.pause, hook, PYBIN, f.hookLog).replace(' # five-hour-guard-entry', '')],
+    ['the older form without those checks', (f, hook) => `[ -f ${shellQuote(f.pause)} ] && [ -f ${shellQuote(hook)} ] || exit 0; exec ${shellQuote(PYBIN)} -I ${shellQuote(hook)} --pause-file ${shellQuote(f.pause)} --log ${shellQuote(f.hookLog)}`],
+    ['the older form without a hook log', (f, hook) => `[ -f ${shellQuote(f.pause)} ] && [ -f ${shellQuote(hook)} ] || exit 0; exec ${shellQuote(PYBIN)} -I ${shellQuote(hook)} --pause-file ${shellQuote(f.pause)}`],
+  ];
+  const installElsewhere = (f: Fixture) => {
+    const dir = join(f.dir, 'old install');
+    mkdirSync(dir, { recursive: true });
+    const hook = join(dir, 'five-hour-guard-hook.py');
+    copyFileSync(HOOK, hook);
+    return { dir, hook };
+  };
+  const onlyEntry = (f: Fixture, command: string) => writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } }), 'utf8');
+
+  it('an entry that add wrote for this pause file with the scripts in another directory is the entry of this guard: it starts and pauses, asks to replace the entry, and says so when its hook is gone', () => {
+    movedForms.forEach(([name, build], i) => {
+      const f = nearLimit(`moved-entry-${i}`);
+      const old = installElsewhere(f);
+      writeConfig(f, { hook_log_file: f.hookLog });
+      onlyEntry(f, build(f, old.hook));
+      const r = runSync(GUARD, guardArgs(f, ['--once']));
+      expect(r.status, `${name}: ${r.stdout}${r.stderr}`).toBe(0);
+      expect(readJson(f.pause).paused, name).toBe(true);
+      expect(r.stdout, name).toMatch(/is not the entry this guard generates/);
+      expect(r.stdout, name).not.toMatch(/NOT registered/);
+      expect(r.stdout, name).not.toMatch(/is missing or cannot be/);
+      rmSync(old.dir, { recursive: true });
+      unlinkSync(f.pause);
+      unlinkSync(f.state);
+      const gone = guardOnce(f);
+      expect(gone.stdout, name).toMatch(/WARNING \(start\): the hook entry in .*: its hook .*old install\/five-hour-guard-hook\.py is missing or cannot be read, so the entry lets every call through during a pause/);
+    });
+  });
+
+  it('a command that only resembles such an entry is another tool\'s: with one more word or another file name it names the pause file as a foreign hook does', () => {
+    const variants: Array<[string, (f: Fixture, hook: string) => string]> = [
+      ['one more command', (f, hook) => `${movedForms[0][1](f, hook)} ; true`],
+      ['one more word', (f, hook) => `${movedForms[1][1](f, hook)} --poll 1`],
+      ['another file name', (f, hook) => movedForms[0][1](f, `${hook}.old`)],
+    ];
+    variants.forEach(([name, build], i) => {
+      const f = nearLimit(`moved-lookalike-${i}`);
+      const old = installElsewhere(f);
+      writeConfig(f, { hook_log_file: f.hookLog });
+      onlyEntry(f, build(f, old.hook));
+      const r = runSync(GUARD, guardArgs(f, ['--once']));
+      expect(r.status, `${name}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, name).toMatch(/"pause_file" .* and "program of another hook" .* are the same file/);
+    });
+  });
+
+  it('the wiring check names a hook or an interpreter of the entry that is not there, and not one given by a relative path or with a variable', () => {
+    const f = nearLimit('entry-files-missing');
+    writeConfig(f);
+    const gone = join(f.dir, 'gone', 'five-hour-guard-hook.py');
+    onlyEntry(f, generatedCommand(f.pause, gone, PYBIN));
+    const noHook = guardOnce(f);
+    expect(noHook.stdout).toMatch(/its hook .*gone\/five-hour-guard-hook\.py is missing or cannot be read/);
+    expect(noHook.stdout).not.toMatch(/its interpreter/);
+    const plain = join(f.dir, 'not-executable');
+    writeFileSync(plain, PROGRAM_TEXT, 'utf8');
+    onlyEntry(f, generatedCommand(f.pause, HOOK, plain));
+    const noPython = guardOnce(f);
+    expect(noPython.stdout).toMatch(/its interpreter .*not-executable is missing or cannot be run/);
+    expect(noPython.stdout).not.toMatch(/its hook/);
+    for (const [hook, python] of [['hooks/five-hour-guard-hook.py', 'python3'], ['/nonexistent/$TOOLS/five-hour-guard-hook.py', '/nonexistent/${PY}/python3']]) {
+      onlyEntry(f, generatedCommand(f.pause, hook, python));
+      const unknown = guardOnce(f);
+      expect(unknown.stdout, hook).not.toMatch(/is missing or cannot be/);
+    }
+  });
+});
+
+// a program for pause_command (argv: mode, report file): it reports its start and the end of its input. "quit" ends at once with status 3,
+// "outlive" goes on after the end of its input until it is terminated, "deaf" also ignores that and has to be killed, "linger" goes on for a
+// few seconds after the end of its input and then ends by itself
+const PAUSE_PROGRAM = [
+  'import os, signal, sys, time',
+  'mode, report = sys.argv[1], sys.argv[2]',
+  'def note(text):',
+  "    with open(report, 'a') as f:",
+  "        f.write(text + '\\n')",
+  'def terminated(*args):',
+  "    note('terminated')",
+  '    sys.exit(0)',
+  "if mode == 'deaf':",
+  '    signal.signal(signal.SIGTERM, signal.SIG_IGN)',
+  "elif mode == 'outlive':",
+  '    signal.signal(signal.SIGTERM, terminated)',
+  "note('start %d' % os.getpid())",
+  "if mode == 'quit':",
+  '    sys.exit(3)',
+  'sys.stdin.read()',
+  "note('end of input')",
+  "if mode in ('outlive', 'deaf'):",
+  '    time.sleep(40)',
+  "elif mode == 'linger':",
+  '    time.sleep(6)',
+  "note('left')",
+].join('\n');
+const pauseProgram = (f: Fixture, mode: string) => {
+  const program = join(f.dir, 'pause-program.py');
+  writeFileSync(program, PAUSE_PROGRAM, 'utf8');
+  const report = join(f.dir, `report-${mode}.txt`);
+  return { report, command: [PYBIN, '-I', program, mode, report] };
+};
+const starts = (report: string) => readText(report).match(/^start /gm)?.length ?? 0;
+describe.skipIf(!HAS_PYTHON3)('five-hour guard pause_command', { timeout: 90000 }, () => {
+  it('pause_command runs for as long as a pause lasts, once, and reads the end of its input when the pause is over', async () => {
+    const f = nearLimit('pause-command', 50);
+    const p = pauseProgram(f, 'wait');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, pause_command: [...p.command, f.pause] }), 'utf8');
+    const g = startGuard(f);
+    try {
+      await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
+      await sleep(600);
+      expect(starts(p.report), 'not run while there is no pause').toBe(0);
+      setUsage(f, 98);
+      await waitFor(() => starts(p.report) === 1, 20000, 'the start of the command');
+      const first = readJson(f.pause).valid_until;
+      await waitFor(() => readJson(f.pause).valid_until > first + 0.5, 20000, 'a few renewals');
+      expect(starts(p.report), 'one process for the whole pause').toBe(1);
+      expect(readText(p.report), 'its input is open while the pause lasts').not.toMatch(/end of input/);
+      setUsage(f, 10);
+      await waitFor(() => /left/.test(readText(p.report)), 20000, 'the end of the command');
+      await waitFor(() => /pause_command ended \(status 0\)/.test(readText(f.log)), 20000, 'the line in the log');
+      expect(existsSync(f.pause)).toBe(false);
+    } finally { await stopGuard(g); }
+    expect(g.out).toMatch(/pause_command started \(pid \d+\)/);
+    expect(g.out).not.toMatch(/ERROR|WARNING \(pause-command/);
+  });
+
+  it.each([
+    ['an early resume', 0],
+    ['the resume time', 7200],
+  ])('pause_command ends with the pause also when the state cannot be written at %s, and the error is still reported', async (name, ahead) => {
+    // argv: flag file, seconds; while the flag file is there the state cannot be written and the clock of the guard is that far ahead
+    const driver = ['import os, runpy, sys, time', 'real_open, real_time, flag, ahead = os.open, time.time, sys.argv[1], int(sys.argv[2])',
+      'def broken(path, *a, **k):', '    if "state.json." in str(path) and str(path).endswith(".tmp") and os.path.exists(flag): raise OSError(30, "Read-only file system")', '    return real_open(path, *a, **k)',
+      'os.open = broken', 'time.time = lambda: real_time() + (ahead if os.path.exists(flag) else 0)', 'sys.argv = sys.argv[3:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
+    const f = nearLimit(`pause-command-unwritable-${ahead}`);
+    const p = pauseProgram(f, 'wait');
+    writeConfig(f, { pause_command: p.command, settings_file: '' });
+    const flag = join(f.dir, 'break-state');
+    const g = spawnPyCode(driver, [flag, String(ahead), GUARD, ...guardArgs(f)]);
+    try {
+      await waitFor(() => starts(p.report) === 1, 20000, 'the start of the command');
+      writeFileSync(flag, '');
+      if (!ahead) setUsage(f, 10);
+      await waitFor(() => /end of input/.test(readText(p.report)), 20000, `the end of the command at ${name}`);
+      await waitFor(() => /pause_command ended \(status 0\)[\s\S]*ERROR: tick failed.*Read-only file system/.test(g.out), 20000, 'the error of the failed write');
+      await sleep(600); // a few more tries to leave the pause
+      expect(starts(p.report), 'not run again while the end of the pause is tried again').toBe(1);
+      expect(existsSync(f.pause), 'the pause file is not removed before the state is written').toBe(true);
+      expect(readJson(f.state).paused).toBe(true);
+      expect(g.out).not.toMatch(/RESUMED/);
+      unlinkSync(flag);
+      if (ahead) {
+        await waitFor(() => starts(p.report) === 2, 20000, 'a pause that goes on runs it again');
+        setUsage(f, 10);
+      }
+      await waitFor(() => !existsSync(f.pause), 20000, 'the pause ends once the state can be written');
+    } finally { await stopGuard(g); }
+  });
+
+  it('pause_command ends with a guard that is stopped, and with one that is killed, and does not keep the locks of the guard', async () => {
+    for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
+      const f = nearLimit(`pause-command-${signal}`);
+      const p = pauseProgram(f, signal === 'SIGKILL' ? 'linger' : 'wait');
+      writeConfig(f, { pause_command: p.command, settings_file: '' });
+      const g = startGuard(f);
+      try {
+        await waitFor(() => starts(p.report) === 1, 20000, 'the start of the command');
+        g.child.kill(signal);
+        await waitFor(() => /end of input/.test(readText(p.report)), 20000, `the end of the input after ${signal}`);
+        if (signal === 'SIGKILL') {
+          expect(readText(p.report), 'the command is still running').not.toMatch(/left/);
+          const next = runSync(GUARD, guardArgs(f, ['--once']));
+          expect(next.status, `a new guard starts while the old command still runs: ${next.stdout}${next.stderr}`).toBe(0);
+        }
+      } finally { await stopGuard(g); }
+      await waitFor(() => /left/.test(readText(p.report)), 20000, 'the command ends by itself');
+    }
+  });
+
+  it('a pause_command that ends while the pause lasts is run again at the next check, with a warning, and the pause goes on', async () => {
+    const f = nearLimit('pause-command-quits');
+    const p = pauseProgram(f, 'quit');
+    writeConfig(f, { pause_command: p.command, settings_file: '' });
+    const g = startGuard(f);
+    try {
+      await waitFor(() => starts(p.report) >= 3, 30000, 'the command run again');
+      expect(readJson(f.pause).paused).toBe(true);
+    } finally { await stopGuard(g); }
+    expect(g.out).toMatch(/WARNING \(pause-command-ended\): pause_command ended with status 3 while the pause lasts: it is run again/);
+    expect(g.out).not.toMatch(/ERROR/);
+  });
+
+  it('the first start of pause_command in a pause is logged; a start again in the same pause is a warning that --warn-every limits', async () => {
+    const f = nearLimit('pause-command-started');
+    const p = pauseProgram(f, 'quit');
+    writeConfig(f, { pause_command: p.command, settings_file: '' });
+    const g = startGuard(f);
+    const first = () => g.out.match(/ pause_command started \(pid \d+\)/g)?.length ?? 0;
+    const again = () => g.out.match(/WARNING \(pause-command-started\): pause_command started again \(pid \d+\)/g)?.length ?? 0;
+    try {
+      await waitFor(() => starts(p.report) >= 4, 30000, 'the command run again and again');
+      setUsage(f, 10);
+      await waitFor(() => /RESUMED/.test(g.out), 20000, 'the end of the first pause');
+      expect(first(), g.out).toBe(1);
+      expect(again(), g.out).toBe(1);
+      const before = starts(p.report);
+      setUsage(f, 98);
+      await waitFor(() => starts(p.report) >= before + 3, 30000, 'the command of the second pause run again');
+    } finally { await stopGuard(g); }
+    expect(first(), 'the first start of the second pause is logged').toBe(2);
+    expect(again(), 'the limit holds across pauses, as for any warning').toBe(1);
+  });
+
+  it('a pause_command that goes on after the end of its input is terminated, and one that ignores that is killed', async () => {
+    for (const [mode, line] of [['outlive', /pause_command ended \(status 0\)/], ['deaf', /pause_command ended \(status -9\)/]] as const) {
+      const f = nearLimit(`pause-command-${mode}`);
+      const p = pauseProgram(f, mode);
+      writeConfig(f, { pause_command: p.command, settings_file: '' });
+      const g = startGuard(f);
+      try {
+        await waitFor(() => starts(p.report) === 1, 20000, 'the start of the command');
+        setUsage(f, 10);
+        await waitFor(() => line.test(g.out), 40000, `${mode}: the end of the command`);
+        expect(existsSync(f.pause), 'the waiting calls were released').toBe(false);
+      } finally { await stopGuard(g); }
+      expect(/terminated/.test(readText(p.report)), mode).toBe(mode === 'outlive');
+    }
+  });
+
+  it('pause_command is not run by --dry-run or --test-pause; --once runs it and ends it with the process; a program that cannot be run is a warning and the pause goes on', () => {
+    const f = nearLimit('pause-command-modes');
+    const p = pauseProgram(f, 'wait');
+    writeConfig(f, { pause_command: p.command, settings_file: '' });
+    expect(runSync(GUARD, guardArgs(f, ['--dry-run'])).status).toBe(0);
+    expect(runSync(GUARD, guardArgs(f, ['--test-pause', '0.3'])).status).toBe(0);
+    expect(starts(p.report)).toBe(0);
+    const once = guardOnce(f);
+    expect(once.stdout).toMatch(/pause_command started[\s\S]*pause_command ended/);
+    const g = nearLimit('pause-command-broken');
+    const broken = join(g.dir, 'broken');
+    writeFileSync(broken, '#!/nonexistent-interpreter\n', 'utf8');
+    chmodSync(broken, 0o755);
+    writeConfig(g, { pause_command: [broken], settings_file: '' });
+    const r = guardOnce(g);
+    expect(r.stdout).toMatch(/WARNING \(pause-command\): cannot run pause_command .*: the pause goes on without it/);
+    expect(readJson(g.pause).paused).toBe(true);
+  });
+
+  it('where no lock is available pause_command ends when the pause is found to be that of another running process, and that pause is left alone', async () => {
+    const noLocks = ['import runpy, sys', 'sys.modules["fcntl"] = None', 'sys.modules["msvcrt"] = None', 'sys.argv = sys.argv[1:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
+    const f = nearLimit('pause-command-other-owner');
+    const p = pauseProgram(f, 'wait');
+    writeConfig(f, { pause_command: p.command, settings_file: '' });
+    const g = spawnPyCode(noLocks, [GUARD, ...guardArgs(f)]);
+    const other = JSON.stringify(pauseDoc({ pid: process.pid, valid_until: now() + 3600 }));   // the process of this test: alive, with a current heartbeat
+    try {
+      await waitFor(() => starts(p.report) === 1, 20000, 'the start of the command');
+      writeFileSync(`${f.pause}.other`, other, 'utf8');
+      renameSync(`${f.pause}.other`, f.pause);
+      await waitFor(() => /ERROR: tick failed.*belongs to the running process/.test(g.out), 20000, 'the renewal that is refused');
+      expect(readText(p.report), 'its input is open while the stored pause lasts').not.toMatch(/end of input/);
+      setUsage(f, 10);
+      await waitFor(() => /end of input/.test(readText(p.report)), 20000, 'the end of the command');
+      await waitFor(() => /the state is left as it is and the pause is left alone[\s\S]*pause_command ended \(status 0\)/.test(g.out), 20000, 'the lines in the log');
+      expect(g.exited, 'the guard goes on').toBe(false);
+      expect(readText(f.pause), 'the pause of the other process').toBe(other);
+    } finally { await stopGuard(g); }
+    expect(readText(f.pause), 'also after the stop').toBe(other);
+  });
+
+  it('a pause_command that is not a list of an executable file and arguments, or that names a file the guard writes, stops the start; the pause file may be named', () => {
+    const f = nearLimit('pause-command-config', 50);
+    const plain = join(f.dir, 'not-executable');
+    writeFileSync(plain, PROGRAM_TEXT, 'utf8');
+    const bad: Array<[unknown, RegExp]> = [
+      ['/bin/true', /"pause_command" must be a list of strings/],
+      [['/bin/true', 3], /"pause_command" must be a list of strings/],
+      [['/bin/true', ''], /"pause_command" must be a list of strings/],
+      [{}, /"pause_command" must be a list of strings/],
+      [['true'], /is not the absolute path of an executable file/],
+      [[plain], /is not the absolute path of an executable file/],
+      [[join(f.dir, 'nothing-here')], /is not the absolute path of an executable file/],
+      [[PYBIN, f.state], /"pause_command" names .*state\.json, which is the state_file of this guard/],
+      [[PYBIN, f.log], /"pause_command" names .*guard\.log, which is the log_file of this guard/],
+      [[PYBIN, `${f.pause}.lock`], /which is the lock of the pause file of this guard/],
+    ];
+    for (const [value, message] of bad) {
+      writeConfig(f, { pause_command: value, settings_file: '' });
+      const r = runSync(GUARD, guardArgs(f, ['--once']));
+      expect(r.status, `${JSON.stringify(value)}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, JSON.stringify(value)).toMatch(message);
+      expect(r.stderr).not.toMatch(/Traceback/);
+    }
+    for (const value of [[], null, [PYBIN, '-c', 'pass', f.pause]]) {
+      writeConfig(f, { pause_command: value, settings_file: '' });
+      const r = runSync(GUARD, guardArgs(f, ['--once']));
+      expect(r.status, `${JSON.stringify(value)}: ${r.stdout}${r.stderr}`).toBe(0);
+    }
+  });
+});
+
+// the guard runs where two paths cannot be exchanged (macOS, Windows), and the first `count` renames or replaces of the pause file are refused as
+// Windows refuses them while another process holds the file open (argv: pause file, replace or rename, count, "arrival" to put a foreign file there)
+const HELD_OPEN_DRIVER = [
+  'import ctypes, os, runpy, sys',
+  'def none(*args, **kw):',
+  '    raise OSError("no library")',
+  'ctypes.CDLL = none',
+  'pause, what, left, arrival = sys.argv[1], sys.argv[2], [int(sys.argv[3])], sys.argv[4]',
+  'real = getattr(os, what)',
+  'def step(source, target, *args, **kw):',
+  "    if str(target if what == 'replace' else source) == pause and left[0] > 0:",
+  '        left[0] -= 1',
+  "        if arrival == 'arrival':",
+  "            open(pause + '.a', 'w').write('foreign file\\n')",
+  "            os.rename(pause + '.a', pause)",
+  "        raise PermissionError(13, 'the file is open in another process')",
+  '    return real(source, target, *args, **kw)',
+  'setattr(os, what, step)',
+  'sys.argv = sys.argv[5:]',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
+
+describe.skipIf(!HAS_PYTHON3)('five-hour guard where a replace or a rename is refused', { timeout: 90000 }, () => {
+  it('a replace or a rename of the pause file that is refused while another process holds it open is tried again, a file that came in meanwhile is kept, and a refusal that stays is an error', () => {
+    const run = (f: Fixture, what: string, count: number, arrival = '') => runPyCode(HELD_OPEN_DRIVER, [f.pause, what, String(count), arrival, GUARD, ...guardArgs(f, ['--once'])]);
+    const f = nearLimit('held-open-renewal');
+    guardOnce(f);
+    let before = readJson(f.pause).valid_until;
+    const brief = run(f, 'replace', 3);
+    expect(brief.stdout, `${brief.stdout}${brief.stderr}`).not.toMatch(/ERROR/);
+    expect(readJson(f.pause).valid_until, 'renewed next time').toBeGreaterThan(before);
+    before = readJson(f.pause).valid_until;
+    const lasting = run(f, 'replace', 1000);
+    expect(lasting.stdout).toMatch(/ERROR: tick failed.*PermissionError/);
+    expect(readJson(f.pause).valid_until, 'the pause that was there stays').toBe(before);
+    expect(readdirSync(f.dir).filter((n) => n.endsWith('.tmp')), 'no temporary file is left').toEqual([]);
+    setUsage(f, 10);
+    const end = run(f, 'rename', 3);
+    expect(end.stdout, `${end.stdout}${end.stderr}`).not.toMatch(/ERROR|cannot remove/);
+    expect(existsSync(f.pause), 'removed after the refusals').toBe(false);
+    const g = nearLimit('held-open-arrival');
+    guardOnce(g);
+    const late = run(g, 'replace', 1, 'arrival');
+    expect(late.stdout).toMatch(/ERROR: tick failed.*cannot be put in place/);
+    expect(readText(g.pause), 'the file that came in between two tries is kept').toBe('foreign file\n');
+  });
+});
+
+describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (golden)', { timeout: 120000 }, () => {
+  const weekly = (f: Fixture, extra: Record<string, unknown> = {}) => writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, weekly_pause: true, model_weekly_pause: true, ...extra }), 'utf8');
+
+  it('the real cache of 2026-11-28 (credentialIdentity removed) holds nothing at the thresholds of 99, with both modules on', () => {
+    const f = fixture('golden-real');
+    writeGoldenCache(f, 'usage-cache-anthropic-20261128-0933');
+    weekly(f);
+    const r = guardOnce(f);
+    expect(existsSync(f.pause), '63 % and 9 % at a threshold of 99: no pause').toBe(false);
+    expect(existsSync(f.state)).toBe(false);
+    expect(r.stdout).toMatch(/USAGE: weekly 63 % \(reset .*\), Fable 9 % \(reset .*\)$/m);
+    expect(r.stdout).not.toMatch(/WARNING/);
+  });
+
+  it('a derived cache of 98.9 % weekly holds nothing, 99 % pauses every session until the reset of the real cache, six days out (accepted, the five-hour bound would have refused it)', () => {
+    const below = fixture('golden-weekly-below');
+    writeGoldenCache(below, 'derived-weekly-98.9');
+    weekly(below);
+    const rb = guardOnce(below);
+    expect(existsSync(below.pause), '98.9 % is under the threshold of 99: no pause').toBe(false);
+    expect(rb.stdout).not.toMatch(/THRESHOLD: weekly/);
+
+    const f = fixture('golden-weekly-99');
+    writeGoldenCache(f, 'derived-weekly-99');
+    weekly(f);
+    guardOnce(f);
+    const p = readJson(f.pause);
+    expect(p.v, 'the weekly pause publishes version 3').toBe(3);
+    expect(p.pauses).toEqual([expect.objectContaining({ kind: 'weekly', percent: 99 })]);
+    expect(p.resume_at, 'six days out, the reset of the real cache plus the margin (accepted for a week)').toBeGreaterThan(now() + 5 * 86400e3 / 1000);
+    expect(readJson(f.state).weekly, 'the weekly pause is stored across a restart').toEqual(expect.objectContaining({ resume_at: p.resume_at }));
+    expect(readText(f.log)).toMatch(/THRESHOLD: weekly 99 %/);
+    expect(readText(f.log)).not.toMatch(/ERROR/);
+    // the early resume: a fresh reading under the cutoff (89) ends the weekly pause
+    const f2 = fixture('golden-weekly-99-early');
+    writeGoldenCache(f2, 'derived-weekly-99');
+    weekly(f2);
+    guardOnce(f2);
+    writeCacheFull(f2, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + 3600e3).toISOString(), weeklyPercent: 10, weeklyResetsAt: new Date(Date.now() + 6 * 86400e3).toISOString() });
+    guardOnce(f2);
+    expect(existsSync(f2.pause), 'a weekly percentage under the cutoff ends the weekly pause').toBe(false);
+    expect(readJson(f2.state).weekly ?? null, 'the weekly channel is cleared in the state').toBeFalsy();
+    expect(readText(f2.log)).toMatch(/RESUMED \(weekly week reset seen early: weekly 10 %\)/);
+  });
+
+  it('both modules off (the default): a 99 % weekly cache holds nothing; the same cache with the module on pauses', () => {
+    const f = fixture('golden-weekly-off');
+    writeGoldenCache(f, 'derived-weekly-99');
+    guardOnce(f);   // no weekly_pause in the configuration: the default
+    expect(existsSync(f.pause), 'off by default: no pause at 99 % weekly').toBe(false);
+    expect(existsSync(f.state)).toBe(false);
+    expect(readText(f.log)).not.toMatch(/USAGE: weekly/);
+    const g = fixture('golden-weekly-off-contrast');
+    writeGoldenCache(g, 'derived-weekly-99');
+    weekly(g);   // the module on: the same cache pauses, so the silence above is the default, not the data
+    guardOnce(g);
+    expect(readJson(g.pause).v, 'the same cache with the weekly module on pauses').toBe(3);
+  });
+
+  it('Fable at 99 % pauses only the sessions whose model contains fable; a Sonnet session, an unknown model and <synthetic> pass, pause_command does not run', async () => {
+    const f = fixture('golden-fable-99');
+    writeGoldenCache(f, 'derived-fable-99');
+    const program = join(f.dir, 'pause-command-report');
+    writeFileSync(program, '#!/bin/sh\necho started >> pause-command-report.txt\n', { mode: 0o755 });
+    weekly(f, { pause_command: [program] });
+    guardOnce(f, ['--heartbeat', '300']);   // long heartbeat: a held hook stays held while the assertions run
+    const p = readJson(f.pause);
+    expect(p.v).toBe(3);
+    expect(p.pauses).toEqual([expect.objectContaining({ kind: 'model_weekly', id: 'fable', family: 'Fable' })]);
+    expect(p.resume_at, 'no pause holds every session: the top-level resume_at is the bucket resume time').toBeGreaterThan(now() + 5 * 86400e3 / 1000);
+    expect(existsSync(join(f.dir, 'pause-command-report.txt')), 'pause_command does not run for a bucket pause').toBe(false);
+    const tr = (model: string) => { const path = join(f.dir, `${model.replace(/[^a-z0-9]/gi, '')}.jsonl`); writeTranscript(path, model); return path; };
+    const fableSession = tr('claude-fable-5');
+    const sonnetSession = tr('claude-sonnet-4-5');
+    writeTranscript(join(f.dir, 'synthetic.jsonl'), '<synthetic>');
+    expect(await hookHeld(f, 'sess-fable-01', { input: hookInput('sess-fable-01', { transcript_path: fableSession }) }), 'the Fable session is held').toBe(true);
+    expect(await hookPasses(f, 'sess-sonnet-01', { input: hookInput('sess-sonnet-01', { transcript_path: sonnetSession }) }), 'a Sonnet session passes').toBe(true);
+    expect(await hookPasses(f, 'sess-unknown-01', { input: hookInput('sess-unknown-01', { transcript_path: join(f.dir, 'no-such-transcript.jsonl') }) }), 'a session without a readable transcript passes').toBe(true);
+    expect(await hookPasses(f, 'sess-synth-01', { input: hookInput('sess-synth-01', { transcript_path: join(f.dir, 'synthetic.jsonl') }) }), 'a <synthetic> model is held by nothing').toBe(true);
+  });
+
+  it('Sonnet at 99 % pauses the Sonnet sessions and not the Opus ones', async () => {
+    const f = fixture('golden-sonnet-99');
+    writeGoldenCache(f, 'derived-sonnet-99');
+    weekly(f);
+    guardOnce(f, ['--heartbeat', '300']);   // long heartbeat: a held hook stays held while the assertions run
+    const p = readJson(f.pause);
+    expect(p.pauses).toEqual([expect.objectContaining({ kind: 'model_weekly', id: 'sonnet', family: 'sonnet' })]);
+    const tr = (model: string) => { const path = join(f.dir, `${model.replace(/[^a-z0-9]/gi, '')}.jsonl`); writeTranscript(path, model); return path; };
+    expect(await hookHeld(f, 'sess-sonnet-11', { input: hookInput('sess-sonnet-11', { transcript_path: tr('claude-sonnet-4-5') }) }), 'the Sonnet session is held').toBe(true);
+    expect(await hookPasses(f, 'sess-opus-11', { input: hookInput('sess-opus-11', { transcript_path: tr('claude-opus-4-8') }) }), 'an Opus session passes').toBe(true);
+  });
+
+  it('a weekly 99 % cache with credit fields and no explicit action only warns; an explicit pause wins', () => {
+    const f = fixture('golden-credits');
+    writeGoldenCache(f, 'derived-weekly-99-credits');
+    weekly(f);
+    const r = guardOnce(f);
+    expect(existsSync(f.pause), 'credits without an explicit action: no pause').toBe(false);
+    expect(r.stdout).toMatch(/WARNING \(weekly-credits\): weekly 99 % at or above the threshold 99 %, but the usage cache shows credits/);
+    const g = fixture('golden-credits-explicit');
+    writeGoldenCache(g, 'derived-weekly-99-credits');
+    weekly(g, { weekly_action: 'pause' });
+    guardOnce(g);
+    expect(readJson(g.pause).pauses, 'an explicit weekly_action of pause wins over the credits rule').toEqual([expect.objectContaining({ kind: 'weekly' })]);
+  });
+
+  it('weekly_action of warn only warns at the threshold and holds nothing', () => {
+    const f = fixture('golden-weekly-warn');
+    writeGoldenCache(f, 'derived-weekly-99');
+    weekly(f, { weekly_action: 'warn' });
+    const r = guardOnce(f);
+    expect(existsSync(f.pause)).toBe(false);
+    expect(r.stdout).toMatch(/WARNING \(weekly-threshold\): weekly 99 % at or above the threshold 99 %: warning only/);
+  });
+
+  it('the five-hour pause and the weekly pause side by side: two independent resume times, the top-level resume_at is the weekly one, and the five-hour resume leaves the weekly pause in force', async () => {
+    const f = fixture('golden-both');
+    writeGoldenCache(f, 'derived-five-hour-97-weekly-99');
+    weekly(f);
+    const g = startGuard(f);
+    try {
+      await waitFor(() => existsSync(f.pause) && readJson(f.pause).v === 3 && readJson(f.pause).pauses.length === 2, 20000, 'both pauses in a version 3 document');
+      const doc = readJson(f.pause);
+      expect(doc.pauses.map((e: { kind: string }) => e.kind)).toEqual(['five_hour', 'weekly']);
+      expect(doc.resume_at, 'the latest resume time of the pauses that hold every session: the weekly one, six days out').toBeGreaterThan(now() + 5 * 86400e3 / 1000);
+      expect(readJson(f.state).paused, 'both pauses in the state').toBe(true);
+      expect(readJson(f.state).weekly).toEqual(expect.objectContaining({ resume_at: doc.resume_at }));
+      // the five-hour window resets: its leave leaves the weekly pause in force (version 3, weekly only)
+      writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + 3600e3).toISOString(), weeklyPercent: 99, weeklyResetsAt: new Date(Date.now() + 6 * 86400e3).toISOString() });
+      await waitFor(() => /RESUMED \(window reset seen early: 5h 10\.0 %\); the pause file stays in force for the remaining pause\(s\)/.test(readText(f.log)), 20000, 'the five-hour leave');
+      expect(existsSync(f.pause), 'the weekly pause keeps the file').toBe(true);
+      const after = readJson(f.pause);
+      expect(after.pauses.map((e: { kind: string }) => e.kind)).toEqual(['weekly']);
+      expect(readJson(f.state).paused, 'the five-hour channel is cleared').toBe(false);
+      expect(readJson(f.state).weekly, 'the weekly channel stays').toEqual(expect.objectContaining({ percent: 99 }));
+      // the weekly early resume then removes the file
+      writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + 3600e3).toISOString(), weeklyPercent: 10, weeklyResetsAt: new Date(Date.now() + 6 * 86400e3).toISOString() });
+      await waitFor(() => /RESUMED \(weekly week reset seen early: weekly 10 %\): pause file removed/.test(readText(f.log)), 20000, 'the weekly leave');
+      expect(existsSync(f.pause), 'nothing holds any more: the file is removed').toBe(false);
+    } finally { await stopGuard(g); }
+  });
+
+  it('a weekly reset time more than seven days plus the margin ahead is not believed', () => {
+    const f = fixture('golden-weekly-too-far');
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + 3600e3).toISOString(), weeklyPercent: 99, weeklyResetsAt: new Date(Date.now() + 8 * 86400e3).toISOString() });
+    weekly(f);
+    const r = guardOnce(f);
+    expect(existsSync(f.pause), 'no weekly pause').toBe(false);
+    expect(r.stdout).toMatch(/WARNING \(weekly-reset-too-far\): weekly 99 %, but the reset time .* is more than 7 days ahead/);
+  });
+
+  it('a weekly threshold other than the default: 60 pauses at the 63 % of the real cache, 63.1 does not', () => {
+    const f = fixture('golden-weekly-threshold-90');
+    writeGoldenCache(f, 'usage-cache-anthropic-20261128-0933');
+    weekly(f, { weekly_threshold: 60 });
+    guardOnce(f);
+    expect(readJson(f.pause).pauses, '63 % at a threshold of 60: the weekly pause').toEqual([expect.objectContaining({ kind: 'weekly', percent: 63 })]);
+    const g = fixture('golden-weekly-threshold-89.9');
+    writeGoldenCache(g, 'usage-cache-anthropic-20261128-0933');
+    weekly(g, { weekly_threshold: 63.1 });
+    guardOnce(g);
+    expect(existsSync(g.pause), '63 % at a threshold of 63.1: no pause').toBe(false);
+  });
+
+  it('the usage snapshot beside the log keeps no credentialIdentity, and the rotation keeps at most 40 files', () => {
+    const f = fixture('golden-snapshot');
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + 3600e3).toISOString(), weeklyPercent: 99, weeklyResetsAt: new Date(Date.now() + 6 * 86400e3).toISOString() }, { root: { credentialIdentity: 'abc123' } });
+    weekly(f);
+    for (let i = 0; i < 45; i++) writeFileSync(join(f.dir, `usage-snapshot-2020${String(i).padStart(2, '0')}-0101-000000-1-0000000000.json`), '{}', 'utf8');
+    guardOnce(f);   // the enter writes the snapshot and rotates: 45 old ones + this one
+    expect(readJson(f.pause).paused, 'the weekly pause is in force').toBe(true);
+    const snaps = readdirSync(f.dir).filter((n) => n.startsWith('usage-snapshot-')).sort();
+    expect(snaps.length, 'the rotation keeps at most 40').toBe(40);
+    expect(JSON.stringify(readJson(join(f.dir, snaps[snaps.length - 1]))), 'no credentialIdentity in the snapshot').not.toContain('credentialIdentity');
+    expect(readJson(join(f.dir, snaps[snaps.length - 1])).data.weeklyPercent).toBe(99);
+    expect(snaps[0], 'the oldest of the seeded files is deleted, the next one stays').toBe('usage-snapshot-202006-0101-000000-1-0000000000.json');
+  });
+
+  it('a version 3 document holds only what its entries name, and the hold cap lets the call through before the hook timeout', async () => {
+    const f = fixture('v3-hold-cap');
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'fable', family: 'Fable', resume_at: now() + 6 * 86400, percent: 99 }], { hold_cap: 3 });
+    const tr = (model: string) => { const path = join(f.dir, `${model.replace(/[^a-z0-9]/gi, '')}.jsonl`); writeTranscript(path, model); return path; };
+    const h = startHook(f, 'sess-cap-01', { input: hookInput('sess-cap-01', { transcript_path: tr('claude-fable-5') }) });
+    try {
+      await waitFor(() => /hold-start/.test(readText(h.log)), 20000, 'hold-start');
+      await waitFor(() => /hold-capped/.test(readText(h.log)) && h.exited, 20000, 'hold-capped');
+      expect(h.exited && h.code === 0, `exit 0 after the cap, ${h.code}`).toBe(true);
+      expect(readText(h.log)).toMatch(/hold-capped sess-cap Bash waited=\d+s \(the pause outlasts the timeout of the hook entry: this call goes on and the next one waits again\)/);
+    } finally { await h.stop(); }
+    // control: without the cap the same session is held to the end of the document
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'fable', family: 'Fable', resume_at: now() + 6 * 86400, percent: 99 }], { hold_cap: 21600 });
+    expect(await hookHeld(f, 'sess-cap-02', { input: hookInput('sess-cap-02', { transcript_path: tr('claude-fable-5') }) }), 'without an imminent cap the session is held').toBe(true);
+  });
+
+  it('the version 3 document names the smallest hook timeout as its hold cap, and the outer resume_at follows the pauses that hold every session', () => {
+    const f = fixture('v3-hold-cap-settings');
+    writeGoldenCache(f, 'derived-weekly-99');
+    weekly(f, { settings_file: f.settings });
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [
+      { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] },
+      { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 50000 }] },
+    ] } }), 'utf8');
+    guardOnce(f);
+    const doc = readJson(f.pause);
+    expect(doc.hold_cap, 'the smallest timeout of the entries').toBe(21600);
+    expect(doc.resume_at, 'the weekly pause holds every session').toBeGreaterThan(now() + 5 * 86400e3 / 1000);
+    // a bucket pause alone: the outer resume_at is the bucket resume time
+    const g = fixture('v3-bucket-resume-at');
+    writeGoldenCache(g, 'derived-fable-99');
+    weekly(g, { settings_file: g.settings });
+    guardOnce(g);
+    expect(readJson(g.pause).resume_at, 'the bucket resume time (pause_command reads it only while a pause holds every session)').toBeGreaterThan(now() + 5 * 86400e3 / 1000);
+  });
+
+  it('the real denials of the morning document the known blindness: a weekly limit the cache does not show gives no pause', async () => {
+    const f = fixture('golden-blindness');
+    const denials = readText(join(GOLDEN, 'denials-429-weekly-20261128.jsonl'));
+    const lines = denials.trim().split('\n').map((l) => JSON.parse(l));
+    expect(lines.length).toBe(2);
+    for (const line of lines) {
+      expect(line.model).toBe('<synthetic>');
+      expect(line.text).toMatch(/You've hit your weekly limit · resets Dec 4, 10am/);
+      expect(line.error).toBe('rate_limit');
+    }
+    writeGoldenCache(f, 'usage-cache-anthropic-20261128-0933');
+    weekly(f);
+    const r = guardOnce(f);
+    expect(existsSync(f.pause), 'the cache of 09:33 (63 % weekly, no Sonnet bucket) holds the Sonnet sessions by nothing').toBe(false);
+    expect(r.stdout, 'the guard logs the weekly values of the same reading').toMatch(/USAGE: weekly 63 % \(reset .*\), Fable 9 %/);
+  });
+
+  const FABLE_99 = { id: 'fable', label: 'Fable', percent: 99, resetsAt: new Date(Date.now() + 6 * 86400e3).toISOString() };
+  const inSixDays = () => new Date(Date.now() + 6 * 86400e3).toISOString();
+  const modules = (f: Fixture, extra: Record<string, unknown> = {}) => writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, weekly_pause: true, model_weekly_pause: true, settings_file: '', ...extra }), 'utf8');
+  const lines = (text: string, re: RegExp) => text.match(re)?.length ?? 0;
+
+  it.each([['five-hour', 97, /RESUMED \(window reset seen early: 5h 10\.0 %\); the pause file stays in force/], ['weekly', 99, /RESUMED \(weekly week reset seen early: weekly 10 %\); the pause file stays in force/]])(
+    'pause_command ends when the %s pause ends and only a model bucket pause stays; the bucket pause goes on and it is not run again',
+    async (kind, at, left) => {
+      const f = fixture(`bucket-only-${kind}`);
+      const p = pauseProgram(f, 'wait');
+      // the pause that holds every session (the five-hour one or the weekly one) and the Fable bucket, both on
+      const data = (common: number, bucket = FABLE_99) => ({ fiveHourPercent: kind === 'five-hour' ? common : 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(),
+        weeklyPercent: kind === 'weekly' ? common : 10, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [bucket] });
+      writeCacheFull(f, data(at));
+      modules(f, { pause_command: p.command });
+      const g = startGuard(f);
+      try {
+        await waitFor(() => starts(p.report) === 1, 20000, 'the start of pause_command');
+        await waitFor(() => existsSync(f.pause) && readJson(f.pause).pauses?.length === 2, 20000, 'both pauses in the pause file');
+        expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind).sort()).toEqual([kind === 'five-hour' ? 'five_hour' : 'weekly', 'model_weekly'].sort());
+        writeCacheFull(f, data(10));
+        await waitFor(() => left.test(readText(f.log)), 20000, 'the pause that held every session ends');
+        await waitFor(() => /end of input/.test(readText(p.report)), 20000, 'pause_command reads the end of its input: only a bucket pause stays');
+        await waitFor(() => /pause_command ended \(status 0\)/.test(readText(f.log)), 20000, 'the line in the log');
+        expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind), 'the bucket pause stays in force').toEqual(['model_weekly']);
+        expect(readText(p.report), 'not run again while only the bucket pause lasts').not.toMatch(/start[\s\S]*end of input[\s\S]*start/);
+        writeCacheFull(f, data(10, { ...FABLE_99, percent: 10 }));
+        await waitFor(() => /RESUMED \(model bucket Fable, week reset seen early: 10 %/.test(readText(f.log)), 20000, 'the bucket pause ends');
+        expect(existsSync(f.pause), 'no pause is in force any more').toBe(false);
+        expect(starts(p.report), 'pause_command ran once for the whole time').toBe(1);
+        expect(lines(readText(f.log), /pause_command ended \(status/g), 'ended once').toBe(1);
+      } finally { await stopGuard(g); }
+    });
+
+  it('a weekly pause in force is not entered again at every tick: one THRESHOLD line, one usage snapshot, one start of pause_command, and the pause keeps its start time', async () => {
+    const f = fixture('weekly-entered-once');
+    const p = pauseProgram(f, 'quit');   // ends at once: a guard that entered the pause again would log a first start at every tick
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 99, weeklyResetsAt: inSixDays() });
+    modules(f, { pause_command: p.command });
+    const g = startGuard(f);
+    try {
+      await waitFor(() => /THRESHOLD: weekly 99 %/.test(readText(f.log)), 20000, 'the entry');
+      const since = readJson(f.state).weekly.since;
+      await sleep(1500);   // several ticks of 0.2 s while the cache still shows 99 %
+      expect(lines(readText(f.log), /THRESHOLD: weekly/g), 'entered once').toBe(1);
+      expect(readdirSync(f.dir).filter((n) => n.startsWith('usage-snapshot-')).length, 'one usage snapshot: the one of the entry').toBe(1);
+      expect(readJson(f.state).weekly.since, 'the pause keeps its start time').toBe(since);
+      expect(lines(readText(f.log), /pause_command started \(pid/g), 'pause_command started once').toBe(1);
+      expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind), 'the pause is in force').toEqual(['weekly']);
+    } finally { await stopGuard(g); }
+  });
+
+  const storedBuckets = (f: Fixture) => (existsSync(f.state) ? readJson(f.state).model_weekly ?? null : null);
+  /** No bucket pause is published or stored, and the output of the guard names the warning `problem` when one is given. */
+  const noBucketPause = (f: Fixture, out: string, why: string, problem?: string) => {
+    expect(existsSync(f.pause), `${why}: no bucket pause is published`).toBe(false);
+    expect(storedBuckets(f), `${why}: no bucket pause is stored`).toBeFalsy();
+    if (problem) expect(out, `${why}: the warning of the guard`).toMatch(new RegExp(`WARNING \\(${problem}\\)`));
+  };
+  const kinds = (f: Fixture) => readJson(f.pause).pauses.map((e: { kind: string }) => e.kind);
+
+  it.each([[600, 'cache-stale'], [3 * 86400, 'cache-stale'], [-300, 'cache-future']])('a model bucket pauses only from a fresh cache: a reading %s s off gives no bucket pause, the five-hour module says why (%s)', (ageS, problem) => {
+    const f = fixture(`bucket-fresh-${ageS}`);
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), scopedWeeklyBuckets: [FABLE_99] }, { ageMs: ageS * 1000 });
+    modules(f);
+    noBucketPause(f, guardOnce(f).stdout, `a reading ${ageS} s off`, problem);
+  });
+
+  const REMOVED = ': pause file removed, waiting tool calls continue';
+  const restartCases: Array<[string, string, string, Record<string, unknown>, string]> = [
+    ['the weekly module off', 'weekly', 'derived-weekly-99', { weekly_pause: false }, 'RESUMED (weekly module off)'],
+    ['weekly_action set to warn', 'weekly', 'derived-weekly-99', { weekly_action: 'warn' }, 'RESUMED (weekly weekly_action is "warn")'],
+    ['the buckets module off', 'model_weekly', 'derived-fable-99', { model_weekly_pause: false }, 'RESUMED (model buckets module off)'],
+    ['model_weekly_action set to warn', 'model_weekly', 'derived-fable-99', { model_weekly_action: 'warn' }, 'RESUMED (model_weekly_action is "warn")'],
+  ];
+  it.each(restartCases)('a stored pause ends at the first tick after a restart with %s: the state first, then the pause file', (_name, channel, golden, over, line) => {
+    const f = fixture(`stored-restart-${channel}-${Object.keys(over)[0]}`);
+    writeGoldenCache(f, golden);
+    modules(f);
+    guardOnce(f, ['--heartbeat', '300']);   // a long heartbeat: the file would hold the sessions across the restart
+    expect(kinds(f)).toHaveLength(1);
+    modules(f, over);
+    const r = guardOnce(f);
+    expect(existsSync(f.pause), 'the pause file is removed').toBe(false);
+    expect(readJson(f.state)[channel] ?? null, 'the stored pause is cleared in the state').toBeFalsy();
+    expect(readText(f.log) + r.stdout).toContain(`${line}${REMOVED}`);
+  });
+
+  it('a stored pause ends when credits appear in a fresh cache and the action was not set explicitly (the module warns only); with an explicit pause it stays in force', () => {
+    const base = { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyResetsAt: inSixDays() };
+    const fable = (percent: number) => [{ ...FABLE_99, percent }];
+    const credits = { extraUsageSpentUsd: 4.2, extraUsageLimitUsd: 35, extraUsagePercent: 12 };
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ['weekly', { ...base, weeklyPercent: 99, scopedWeeklyBuckets: fable(9) }, 'RESUMED (weekly credits visible'],
+      ['model_weekly', { ...base, weeklyPercent: 63, scopedWeeklyBuckets: fable(99) }, 'RESUMED (model bucket Fable, credits visible'],
+    ];
+    for (const [channel, data, line] of cases) {
+      const f = fixture(`stored-credits-${channel}`);
+      writeCacheFull(f, data);
+      modules(f);
+      guardOnce(f, ['--heartbeat', '300']);
+      expect(kinds(f)).toEqual([channel]);
+      writeCacheFull(f, { ...data, ...credits });
+      const r = guardOnce(f);
+      expect(existsSync(f.pause), `${channel}: the pause file is removed`).toBe(false);
+      expect(readJson(f.state)[channel] ?? null, `${channel}: the stored pause is cleared`).toBeFalsy();
+      expect(readText(f.log) + r.stdout, `${channel}: the line in the log`).toContain(line);
+      // the same with the action set to pause: the pause stays
+      const g = fixture(`stored-credits-explicit-${channel}`);
+      writeCacheFull(g, { ...data, ...credits });
+      modules(g, channel === 'weekly' ? { weekly_action: 'pause' } : { model_weekly_action: 'pause' });
+      guardOnce(g, ['--heartbeat', '300']);
+      writeCacheFull(g, { ...data, ...credits, extraUsagePercent: 13 });   // a new reading, credits still visible
+      guardOnce(g);
+      expect(kinds(g), `${channel}: an explicit pause is not ended by credits`).toEqual([channel]);
+    }
+  });
+
+  /** A transcript whose last assistant entry has `chars` characters of content (a big tool call), then a small user entry. */
+  const longEntry = (dir: string, chars: number) => {
+    const path = join(dir, `long-${chars}.jsonl`);
+    writeFileSync(path, JSON.stringify({ type: 'assistant', message: { model: 'claude-fable-5', content: [{ type: 'tool_use', input: { text: 'x'.repeat(chars) } }] } }) + '\n'
+      + JSON.stringify({ type: 'user', message: { content: 'ok' } }) + '\n', 'utf8');
+    return path;
+  };
+
+  it('the hook finds the model of the last assistant entry also when that entry is longer than the first piece of the tail it reads; an entry longer than the most it reads is not found', async () => {
+    const f = fixture('long-assistant-entry');
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'fable', family: 'Fable', resume_at: now() + 6 * 86400, percent: 99 }]);
+    for (const chars of [70000, 1000000]) {
+      expect(await hookHeld(f, `sess-long-${chars}`, { input: hookInput(`sess-long-${chars}`, { transcript_path: longEntry(f.dir, chars) }) }), `an assistant entry of ${chars} characters: the session is held`).toBe(true);
+    }
+    expect(await hookPasses(f, 'sess-long-bound', { input: hookInput('sess-long-bound', { transcript_path: longEntry(f.dir, 5 * 1024 * 1024) }) }), 'an entry longer than the most the hook reads: its model is not found and the call passes').toBe(true);
+  });
+
+  /** A reading with the Fable bucket at 99 %, the week at 63 % and the five-hour window at 10 %. */
+  const reading = (extra: Record<string, unknown> = {}) => ({ fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 63, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [FABLE_99], ...extra });
+  /** The Fable bucket at `percent`; `resetsAt` undefined keeps the reset time of six days ahead, null removes it. */
+  const bucket = (percent: number, resetsAt?: string | null) => [{ ...FABLE_99, percent, ...(resetsAt === undefined ? {} : { resetsAt }) }];
+  const transcriptOf = (dir: string, model: string) => { const path = join(dir, `${model}.jsonl`); writeTranscript(path, model); return path; };
+  /** The stored weekly (or Fable bucket) pause of the state file with its times moved into the past: its resume time is over. */
+  const overdue = (f: Fixture, channel: 'weekly' | 'model_weekly') => {
+    const st = readJson(f.state);
+    const at = channel === 'weekly' ? st.weekly : st.model_weekly.fable;
+    at.since = now() - 5;
+    at.resume_at = now() - 1;
+    writeFileSync(f.state, JSON.stringify(st), 'utf8');
+  };
+
+  it.each(['five_hour', 'weekly'])('a version 3 document with a %s entry holds every session, with or without a transcript', async (kind) => {
+    const f = fixture(`v3-holds-${kind}`);
+    writePauseV3(f, [{ kind, resume_at: now() + 600, percent: 99 }]);
+    expect(await hookHeld(f, `sess-${kind}-1`), `a ${kind} entry holds a session`).toBe(true);
+    expect(await hookHeld(f, `sess-${kind}-2`, { input: hookInput(`sess-${kind}-2`, { transcript_path: join(f.dir, 'no-transcript.jsonl') }) }), 'also a session without a transcript').toBe(true);
+  });
+
+  it('the weekly pause the guard publishes holds a session', async () => {
+    const f = fixture('weekly-holds');
+    writeGoldenCache(f, 'derived-weekly-99');
+    modules(f);
+    guardOnce(f, ['--heartbeat', '300']);
+    expect(kinds(f)).toEqual(['weekly']);
+    expect(await hookHeld(f, 'sess-weekly-01'), 'held while the pause file carries the weekly pause').toBe(true);
+  });
+
+  it('a bucket holds a session by its family when the model id does not contain the bucket id, and by its id when it does not contain the family', async () => {
+    const f = fixture('bucket-family');
+    const held = (sid: string, model: string) => hookHeld(f, sid, { input: hookInput(sid, { transcript_path: transcriptOf(f.dir, model) }) });
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'scope-7f3a', family: 'opus', resume_at: now() + 600, percent: 99 }]);
+    expect(await held('sess-family-1', 'claude-opus-4-8'), 'the family is in the model id').toBe(true);
+    expect(await hookPasses(f, 'sess-family-2', { input: hookInput('sess-family-2', { transcript_path: transcriptOf(f.dir, 'claude-sonnet-4-5') }) }), 'neither the id nor the family is in the model id').toBe(true);
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'opus', family: 'Claude Opus', resume_at: now() + 600, percent: 99 }]);
+    expect(await held('sess-family-3', 'claude-opus-4-8'), 'only the id is in the model id').toBe(true);
+  });
+
+  it('the hook lets a call through 30 s before the hold cap: with a cap of 20 s the call ends at its first poll, with a line of its own in the hook log', async () => {
+    const f = fixture('v3-cap-margin');
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'fable', family: 'Fable', resume_at: now() + 600, percent: 99 }], { hold_cap: 20 });
+    const h = startHook(f, 'sess-margin-1', { input: hookInput('sess-margin-1', { transcript_path: transcriptOf(f.dir, 'claude-fable-5') }) });
+    try {
+      await waitFor(() => /hold-capped/.test(readText(h.log)) && h.exited, 8000, 'hold-capped within seconds');
+      expect(h.code).toBe(0);
+      expect(readText(h.log)).toMatch(/hold-start sess-mar Bash[\s\S]*hold-capped sess-mar Bash waited=\d+s/);
+    } finally { await h.stop(); }
+  });
+
+  it('a bucket pause ends when a fresh cache shows its bucket under the cutoff; of two buckets the other one stays in force, and when the last one is over the file is removed', () => {
+    const sonnet = { id: 'sonnet', label: 'sonnet', percent: 99, resetsAt: inSixDays() };
+    const f = fixture('bucket-early-resume');
+    writeCacheFull(f, reading({ scopedWeeklyBuckets: [FABLE_99, sonnet] }));
+    modules(f);
+    guardOnce(f, ['--heartbeat', '300']);
+    expect(kinds(f)).toEqual(['model_weekly', 'model_weekly']);
+    writeCacheFull(f, reading({ scopedWeeklyBuckets: [...bucket(10), sonnet] }));
+    let r = guardOnce(f);
+    expect(readJson(f.pause).pauses.map((e: { id: string }) => e.id), 'the Sonnet pause stays in force').toEqual(['sonnet']);
+    expect(readText(f.log) + r.stdout).toMatch(/RESUMED \(model bucket Fable, week reset seen early: 10 %/);
+    writeCacheFull(f, reading({ scopedWeeklyBuckets: [...bucket(10), { ...sonnet, percent: 88 }] }));
+    r = guardOnce(f);
+    expect(existsSync(f.pause), 'the last bucket pause is over: the file is removed').toBe(false);
+    expect(storedBuckets(f), 'no bucket pause is stored').toBeFalsy();
+  });
+
+  it('a bucket pause ends when its resume time is reached and the cache offers no later reset time', () => {
+    const f = fixture('bucket-over');
+    writeCacheFull(f, reading());
+    modules(f);
+    guardOnce(f, ['--heartbeat', '300']);
+    overdue(f, 'model_weekly');
+    writeCacheFull(f, reading({ scopedWeeklyBuckets: bucket(99, new Date(Date.now() - 60e3).toISOString()) }));   // still 99 %, but the reset time lies in the past
+    const r = guardOnce(f);
+    expect(existsSync(f.pause), 'no pause is in force any more').toBe(false);
+    expect(storedBuckets(f)).toBeFalsy();
+    expect(readText(f.log) + r.stdout).toMatch(/RESUMED \(model bucket Fable, reset time reached\)/);
+  });
+
+  it('a bucket pause is extended when, at its resume time, a fresh cache still shows the bucket at the threshold with a later reset time', () => {
+    const f = fixture('bucket-extended');
+    writeCacheFull(f, reading());
+    modules(f);
+    guardOnce(f);
+    overdue(f, 'model_weekly');
+    const r = guardOnce(f);
+    expect(kinds(f), 'the pause goes on').toEqual(['model_weekly']);
+    expect(readJson(f.state).model_weekly.fable.resume_at, 'to the new reset time plus the margin').toBeGreaterThan(now() + 5 * 86400);
+    expect(readText(f.log) + r.stdout).toMatch(/model bucket Fable reset slipped: still 99 %, new resume time/);
+  });
+
+  it('a weekly pause is extended when, at its resume time, a fresh cache still shows the week at the threshold with a later reset time', () => {
+    const f = fixture('weekly-extended');
+    writeCacheFull(f, reading({ weeklyPercent: 99, scopedWeeklyBuckets: bucket(9) }));
+    modules(f);
+    guardOnce(f);
+    overdue(f, 'weekly');
+    const r = guardOnce(f);
+    expect(kinds(f), 'the pause goes on').toEqual(['weekly']);
+    expect(readJson(f.state).weekly.resume_at, 'to the new reset time plus the margin').toBeGreaterThan(now() + 5 * 86400);
+    expect(readText(f.log) + r.stdout).toMatch(/weekly reset slipped: weekly still 99 %, new resume time/);
+  });
+
+  it.each([['weekly', 'derived-weekly-99'], ['model_weekly', 'derived-fable-99']])('a restart keeps the pause file of a stored %s pause in force, and the hook holds a session', async (channel, golden) => {
+    const f = fixture(`restart-keeps-${channel}`);
+    writeGoldenCache(f, golden);
+    modules(f);
+    guardOnce(f, ['--heartbeat', '300']);
+    const r = guardOnce(f);   // the restart: the stored pause is published again, not removed as a leftover
+    expect(kinds(f)).toEqual([channel]);
+    expect(readText(f.log) + r.stdout).toMatch(/start during a pause/);
+    expect(await hookHeld(f, `sess-restart-${channel}`, { input: hookInput(`sess-restart-${channel}`, { transcript_path: transcriptOf(f.dir, 'claude-fable-5') }) }), 'held after the restart').toBe(true);
+  });
+
+  const bounds: Array<[string, number | undefined, boolean]> = [
+    ['no reset time', undefined, false], ['a reset time in the past', -60, false], ['a reset time eight days ahead', 8 * 86400, false],
+    ['a reset time seven days and 31 minutes ahead', 7 * 86400 + 31 * 60, false], ['a reset time seven days and 29 minutes ahead', 7 * 86400 + 29 * 60, true],
+  ];
+  it.each(bounds)('a bucket at the threshold with %s (%s s ahead): a bucket pause follows = %s', (name, seconds, pauses) => {
+    const f = fixture(`bucket-bound-${seconds ?? 'none'}`);
+    writeCacheFull(f, reading({ scopedWeeklyBuckets: bucket(99, seconds === undefined ? null : new Date(Date.now() + seconds * 1000).toISOString()) }));
+    modules(f);
+    guardOnce(f);
+    expect(existsSync(f.pause), name).toBe(pauses);
+  });
+
+  it('enterprise credit fields alone also turn a pause into a warning, for the week and for a bucket', () => {
+    const enterprise = { enterpriseSpentUsd: 12.5, enterpriseLimitUsd: 400, enterpriseUtilization: 3, enterpriseCurrency: 'EUR', enterpriseDecimalPlaces: 2 };
+    const cases: Array<[string, Record<string, unknown>, string]> = [['weekly', reading({ weeklyPercent: 99, scopedWeeklyBuckets: bucket(9) }), 'weekly-credits'], ['model_weekly', reading(), 'model-weekly-credits']];
+    for (const [channel, data, warning] of cases) {
+      const f = fixture(`credits-enterprise-${channel}`);
+      writeCacheFull(f, { ...data, ...enterprise });
+      modules(f);
+      const r = guardOnce(f);
+      expect(existsSync(f.pause), `${channel}: no pause`).toBe(false);
+      expect(r.stdout, `${channel}: the warning names the credits`).toContain(`WARNING (${warning})`);
+    }
+  });
+
+  it('model_weekly_action of warn only warns at the threshold of a bucket and holds nothing', () => {
+    const f = fixture('bucket-warn');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f, { model_weekly_action: 'warn' });
+    const r = guardOnce(f);
+    expect(existsSync(f.pause)).toBe(false);
+    expect(r.stdout).toMatch(/WARNING \(model-weekly-threshold\): model bucket Fable 99 % at or above the threshold 99 %: warning only/);
+  });
+
+  it('a bucket at 99 % with credit fields and no explicit action only warns; an explicit model_weekly_action of pause wins', () => {
+    const credits = { extraUsageSpentUsd: 4.2, extraUsageLimitUsd: 35 };
+    const f = fixture('bucket-credits');
+    writeCacheFull(f, reading(credits));
+    modules(f);
+    const r = guardOnce(f);
+    expect(existsSync(f.pause), 'no bucket pause').toBe(false);
+    expect(r.stdout).toMatch(/WARNING \(model-weekly-credits\): model bucket Fable 99 % at or above the threshold 99 %, but the usage cache shows credits/);
+    const g = fixture('bucket-credits-explicit');
+    writeCacheFull(g, reading(credits));
+    modules(g, { model_weekly_action: 'pause' });
+    guardOnce(g);
+    expect(kinds(g), 'the explicit pause wins over the credits rule').toEqual(['model_weekly']);
+  });
+
+  it('the default threshold of the buckets module is 99: a bucket at 98.9 % holds nothing', () => {
+    const f = fixture('bucket-under');
+    writeCacheFull(f, reading({ scopedWeeklyBuckets: bucket(98.9) }));
+    modules(f);
+    guardOnce(f);
+    expect(existsSync(f.pause), '98.9 % is under the threshold of 99').toBe(false);
+  });
+
+  it('a limit at its threshold without a usable reset time is said in the log, once per kind and per --warn-every seconds: none, one in the past, one too far ahead', async () => {
+    const hour = new Date(Date.now() + HOUR_MS).toISOString();
+    const past = new Date(Date.now() - 60e3).toISOString();
+    const future = new Date(Date.now() + 8 * 86400e3).toISOString();
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ['week without a reset time', { fiveHourPercent: 10, fiveHourResetsAt: hour, weeklyPercent: 99 }, 'weekly-reset-missing'],
+      ['week with a reset time in the past', { fiveHourPercent: 10, fiveHourResetsAt: hour, weeklyPercent: 99, weeklyResetsAt: past }, 'weekly-reset-past'],
+      ['week with a reset time too far ahead', { fiveHourPercent: 10, fiveHourResetsAt: hour, weeklyPercent: 99, weeklyResetsAt: future }, 'weekly-reset-too-far'],
+      ['bucket without a reset time', reading({ scopedWeeklyBuckets: bucket(99, null) }), 'model-weekly-reset-missing'],
+      ['bucket with a reset time in the past', reading({ scopedWeeklyBuckets: bucket(99, past) }), 'model-weekly-reset-past'],
+      ['bucket with a reset time too far ahead', reading({ scopedWeeklyBuckets: bucket(99, future) }), 'model-weekly-reset-too-far'],
+    ];
+    for (const [name, data, warning] of cases) {
+      const f = fixture(`no-reset-${warning}`);
+      writeCacheFull(f, data);
+      modules(f);
+      const r = guardOnce(f);
+      expect(existsSync(f.pause), `${name}: no pause`).toBe(false);
+      expect(r.stdout, `${name}: the warning`).toContain(`WARNING (${warning}): `);
+    }
+    const g = fixture('no-reset-limited');
+    writeCacheFull(g, { fiveHourPercent: 10, fiveHourResetsAt: hour, weeklyPercent: 99 });
+    modules(g);
+    const proc = startGuard(g);
+    try {
+      await waitFor(() => /WARNING \(weekly-reset-missing\)/.test(readText(g.log)), 20000, 'the warning');
+      await sleep(1000);   // several ticks of 0.2 s
+      expect(lines(readText(g.log), /WARNING \(weekly-reset-missing\)/g), 'said once, not at every tick').toBe(1);
+    } finally { await stopGuard(proc); }
+  });
+
+  it('the buckets module says once when a fresh cache has no model buckets, and nothing when the cache has them', () => {
+    const f = fixture('buckets-no-data');
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 63, weeklyResetsAt: inSixDays() });
+    modules(f);
+    expect(guardOnce(f).stdout).toMatch(/WARNING \(model-weekly-no-data\): the usage cache has no weekly model buckets/);
+    const g = fixture('buckets-data');
+    writeGoldenCache(g, 'usage-cache-anthropic-20261128-0933');
+    modules(g);
+    expect(guardOnce(g).stdout, 'the real cache has the Fable bucket').not.toMatch(/model-weekly-no-data/);
+  });
+
+  /** What the hook's session_model() returns for a transcript file (argv: the hook, the file). */
+  const modelSeen = (file: string) => runPyCode([
+    'import importlib.util, sys',
+    "spec = importlib.util.spec_from_file_location('hook', sys.argv[1])",
+    'hook = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(hook)',
+    'print(hook.session_model(sys.argv[2]))',
+  ].join('\n'), [HOOK, file]).stdout.trim();
+
+  it('the last assistant entry decides: one with <synthetic>, or without a model, is a model nobody is held by, also after an entry of the bucket model', async () => {
+    const f = fixture('synthetic-last');
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'fable', family: 'Fable', resume_at: now() + 600, percent: 99 }]);
+    const after = (name: string, last: Record<string, unknown>) => {
+      const path = join(f.dir, `${name}.jsonl`);
+      writeTranscript(path, 'claude-fable-5');
+      writeFileSync(path, readText(path) + JSON.stringify(last) + '\n', 'utf8');
+      return path;
+    };
+    const synthetic = after('synthetic-after-fable', { type: 'assistant', message: { model: '<synthetic>' } });
+    expect(modelSeen(synthetic), 'session_model of a transcript whose last assistant entry is <synthetic>').toBe('None');
+    expect(await hookPasses(f, 'sess-synth-last', { input: hookInput('sess-synth-last', { transcript_path: synthetic }) }), 'a <synthetic> entry after a Fable one: the session passes').toBe(true);
+    const bare = after('no-model-after-fable', { type: 'assistant', message: { content: [] } });
+    expect(modelSeen(bare), 'session_model of a transcript whose last assistant entry has no model').toBe('None');
+    expect(await hookPasses(f, 'sess-bare-last', { input: hookInput('sess-bare-last', { transcript_path: bare }) }), 'an entry without a model after a Fable one: the session passes').toBe(true);
+    expect(modelSeen(transcriptOf(f.dir, 'claude-fable-5')), 'the model of the last assistant entry otherwise').toBe('claude-fable-5');
+  });
+
+  it('a start during a stored pause names its resume time: that of the week, and that of the bucket when only a bucket pause is in force', () => {
+    const local = (t: number) => { const d = new Date(t * 1000); const p = (n: number) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
+    type Stored = { weekly?: { resume_at: number }; model_weekly?: Record<string, { resume_at: number }> };   // the shape of the state file these cases read
+    const cases: Array<[string, string, (st: Stored) => number]> = [
+      ['weekly', 'derived-weekly-99', (st) => st.weekly!.resume_at],
+      ['model_weekly', 'derived-fable-99', (st) => st.model_weekly!.fable.resume_at],
+    ];
+    for (const [channel, golden, resumeOf] of cases) {
+      const f = fixture(`start-time-${channel}`);
+      writeGoldenCache(f, golden);
+      modules(f);
+      guardOnce(f, ['--heartbeat', '300']);
+      const resumeAt = resumeOf(readJson(f.state));
+      const r = guardOnce(f);   // the restart
+      const line = (readText(f.log) + r.stdout).match(/start during a pause \(weekly or model buckets\), resume at (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)/);
+      expect(line, `${channel}: the start line names a resume time`).not.toBeNull();
+      expect(line![1], `${channel}: the resume time of the stored pause, days out`).toBe(local(resumeAt));
+      expect(resumeAt - now(), 'the stored pause lies days ahead, so the current hour would not do').toBeGreaterThan(5 * 86400);
+    }
+  });
+
+  it('the RESUMED lines of the weekly modules carry the weekly and bucket values of the reading they are based on', () => {
+    const past = new Date(Date.now() - 60e3).toISOString();
+    const f = fixture('resumed-values-weekly');
+    writeCacheFull(f, reading({ weeklyPercent: 99, scopedWeeklyBuckets: bucket(9) }));
+    modules(f);
+    guardOnce(f);
+    overdue(f, 'weekly');
+    writeCacheFull(f, reading({ weeklyPercent: 99, weeklyResetsAt: past, scopedWeeklyBuckets: bucket(9) }));
+    let m = (readText(f.log) + guardOnce(f).stdout).match(/RESUMED \(weekly reset time reached\): pause file removed, waiting tool calls continue; read: weekly (\d+) % \(reset [^)]*\), Fable (\d+) % \(reset [^)]*\)/);
+    expect(m, 'the weekly line with the values of the reading').not.toBeNull();
+    expect(m!.slice(1), 'weekly 99 %, Fable 9 %: the reading of the tick').toEqual(['99', '9']);
+    const g = fixture('resumed-values-bucket');
+    writeCacheFull(g, reading());
+    modules(g);
+    guardOnce(g);
+    overdue(g, 'model_weekly');
+    writeCacheFull(g, reading({ scopedWeeklyBuckets: bucket(99, past) }));
+    m = (readText(g.log) + guardOnce(g).stdout).match(/RESUMED \(model bucket Fable, reset time reached\): pause file removed, waiting tool calls continue; read: weekly (\d+) % \(reset [^)]*\), Fable (\d+) % \(reset [^)]*\)/);
+    expect(m, 'the bucket line with the values of the reading').not.toBeNull();
+    expect(m!.slice(1)).toEqual(['63', '99']);
+  });
+
+  it('a dry run says what the weekly modules would do, and writes nothing', () => {
+    const f = fixture('dry-weekly');
+    writeCacheFull(f, reading({ weeklyPercent: 99, scopedWeeklyBuckets: bucket(9) }));   // under the five-hour threshold: a dry run at it ends in the five-hour entry
+    modules(f);
+    const r = guardOnce(f, ['--dry-run']);
+    expect(r.stdout).toMatch(/\[dry run\] 5h 10\.0 %, cache age \d+ s: no action\n.*\[dry run\] weekly 99 %, reset .+: would pause every session until /);
+    expect(existsSync(f.pause)).toBe(false);
+    expect(existsSync(f.state)).toBe(false);
+    const g = fixture('dry-bucket');
+    writeGoldenCache(g, 'derived-fable-99');
+    modules(g);
+    const r2 = guardOnce(g, ['--dry-run']);
+    expect(r2.stdout).toMatch(/\[dry run\] model bucket Fable 99 %, reset .+: would pause the sessions on that model until /);
+    expect(existsSync(g.pause)).toBe(false);
+    expect(existsSync(g.state)).toBe(false);
+  });
+
+  it('a bucket pause is not stored when the pause path cannot be published over: a file of somebody else appears there after the start', async () => {
+    const f = fixture('bucket-foreign-pause-path');
+    writeCacheFull(f, reading({ scopedWeeklyBuckets: bucket(9) }));
+    modules(f);
+    const g = startGuard(f);
+    try {
+      await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
+      writeFileSync(f.pause, 'not a pause file of this guard', 'utf8');
+      writeCacheFull(f, reading());
+      await waitFor(() => /ERROR: tick failed/.test(readText(f.log) + g.out), 20000, 'the refused tick');
+      expect(storedBuckets(f), 'the bucket pause is not remembered').toBeFalsy();
+      expect(readText(f.pause), 'the foreign file is left as it is').toBe('not a pause file of this guard');
+    } finally { await stopGuard(g); }
+  });
+
+  it('a removal of the pause file that fails when the last bucket pause ends is tried again at the next tick and is not reported as done before', async () => {
+    const f = fixture('bucket-unlink-fails');
+    writeCacheFull(f, reading());
+    modules(f);
+    const flag = join(f.dir, 'deny-unlink');
+    // the guard with a rename of the pause file that is refused for as long as the flag file exists (a refused rename is tried again at once)
+    const code = ['import os, runpy, sys', 'real = os.rename', 'flag = sys.argv[1]', 'target = sys.argv[2]',
+      'def maybe(p, *a, **k):', '    if str(p) == target and os.path.exists(flag):', '        raise OSError(1, "Operation not permitted")', '    return real(p, *a, **k)',
+      'os.rename = maybe', 'sys.argv = sys.argv[3:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
+    const g = spawnPyCode(code, [flag, f.pause, GUARD, ...guardArgs(f)]);
+    try {
+      await waitFor(() => existsSync(f.pause) && kinds(f).length === 1, 20000, 'the bucket pause');
+      writeFileSync(flag, '', 'utf8');
+      writeCacheFull(f, reading({ scopedWeeklyBuckets: bucket(10) }));
+      const out = () => readText(f.log) + g.out;
+      await waitFor(() => /ERROR: tick failed[^\n]*could not be removed: the removal is tried again at the next tick/.test(out()), 20000, 'the refused removal');
+      expect(existsSync(f.pause), 'the pause file is still there: its removal was refused').toBe(true);
+      expect(lines(out(), /RESUMED \(model bucket/g), 'the leave is not reported while the file holds the sessions').toBe(0);
+      rmSync(flag);
+      await waitFor(() => /RESUMED \(pause file removed on retry\)/.test(out()), 20000, 'the removal on retry');
+      expect(existsSync(f.pause), 'the pause file is gone').toBe(false);
+      expect(storedBuckets(f)).toBeFalsy();
+      expect(lines(readText(f.log), /RESUMED \(/g), 'one RESUMED line for the whole leave, as for the five-hour pause (the log file; stdout repeats it)').toBe(1);
+    } finally { await stopGuard(g); }
+  });
+
+  it('a bucket entry without an id and without a family holds no session, and a bucket stored without an id is no pause in force', async () => {
+    const f = fixture('bucket-unnamed');
+    writePauseV3(f, [{ kind: 'model_weekly', id: '', family: '', resume_at: now() + 600, percent: 99 }]);
+    for (const model of ['claude-sonnet-4-5', 'glm-5-4']) {
+      expect(await hookPasses(f, `sess-unnamed-${model}`, { input: hookInput(`sess-unnamed-${model}`, { transcript_path: transcriptOf(f.dir, model) }) }), `${model}: an empty id and an empty family hold no session`).toBe(true);
+    }
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'fable', resume_at: now() + 600, percent: 99 }]);
+    expect(await hookHeld(f, 'sess-id-only', { input: hookInput('sess-id-only', { transcript_path: transcriptOf(f.dir, 'claude-fable-5') }) }), 'an entry with an id and no family holds by its id').toBe(true);
+    rmSync(f.pause);
+    writeFileSync(f.state, JSON.stringify({ paused: false, since: null, resume_at: null, model_weekly: { '': { since: now() - 5, resume_at: now() + 600, family: '', percent: 99 } } }), 'utf8');
+    writeCacheFull(f, reading({ scopedWeeklyBuckets: bucket(9) }));
+    modules(f);
+    const r = guardOnce(f);
+    expect(existsSync(f.pause), 'no pause file is published for a bucket without an id').toBe(false);
+    expect(readText(f.log) + r.stdout).not.toMatch(/start during a pause/);
+  });
+
+  const stops: Array<[string, { pct: number; resetMs: number } | undefined, string | undefined, RegExp]> = [
+    ['a five-hour pause', { pct: 98, resetMs: Date.now() + HOUR_MS }, undefined, /RESUMED \(guard stopping\): pause file removed, waiting tool calls continue/],
+    ['a weekly pause', undefined, 'derived-weekly-99', /RESUMED \(weekly guard stopping\): pause file removed, waiting tool calls continue/],
+  ];
+  it.each(stops)('a stop during %s reports the removal of the pause file once', async (_name, cache, golden, line) => {
+    const f = golden ? fixture('stop-once-weekly') : fixture('stop-once-five-hour', { cache });
+    if (golden) {
+      writeGoldenCache(f, golden);
+      modules(f);
+    }
+    const g = startGuard(f);
+    try {
+      await waitFor(() => existsSync(f.pause), 20000, 'the pause');
+      await stopGuard(g);
+    } finally { await g.stop(); }
+    expect(existsSync(f.pause)).toBe(false);
+    expect(readText(f.log)).toMatch(line);
+    expect(lines(readText(f.log), /RESUMED \(/g), 'one RESUMED line for the stop (the log file; stdout repeats it)').toBe(1);
+  });
+
+  it('the weekly modules act on a cache without a five-hour percentage (a plan without a five-hour window): the five-hour module says it, the week and the bucket pause, and the age rules still hold', () => {
+    const data = { weeklyPercent: 99, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [FABLE_99] };
+    const f = fixture('no-five-hour');
+    writeCacheFull(f, data);
+    modules(f);
+    const r = guardOnce(f);
+    expect(r.stdout, 'the five-hour module has nothing to act on and says so').toMatch(/WARNING \(cache-no-percent\)/);
+    expect(kinds(f).sort(), 'the week and the Fable bucket pause').toEqual(['model_weekly', 'weekly']);
+    for (const [name, ageMs] of [['three days old', 3 * 86400e3], ['stamped 300 s ahead', -300e3]] as Array<[string, number]>) {
+      const g = fixture(`no-five-hour-${ageMs}`);
+      writeCacheFull(g, data, { ageMs });
+      modules(g);
+      guardOnce(g);
+      expect(existsSync(g.pause), `the same cache ${name}: no pause`).toBe(false);
+    }
+    const h = fixture('no-five-hour-invalid');
+    writeCacheFull(h, { ...data, fiveHourPercent: 150 });
+    modules(h);
+    const r2 = guardOnce(h);
+    expect(existsSync(h.pause), 'a five-hour percentage that is not one: a document not as OMC writes it, no pause').toBe(false);
+    expect(r2.stdout).toMatch(/WARNING \(cache-invalid-percent\)/);
+  });
+
+  it('pause_command ends when the weekly pause ends and no other pause stays', async () => {
+    const f = fixture('weekly-only-pause-command');
+    const p = pauseProgram(f, 'wait');
+    writeCacheFull(f, reading({ weeklyPercent: 99, scopedWeeklyBuckets: bucket(9) }));
+    modules(f, { pause_command: p.command });
+    const g = startGuard(f);
+    try {
+      await waitFor(() => starts(p.report) === 1, 20000, 'the start of pause_command');
+      writeCacheFull(f, reading({ weeklyPercent: 10, scopedWeeklyBuckets: bucket(9) }));
+      await waitFor(() => /RESUMED \(weekly week reset seen early: weekly 10 %\): pause file removed/.test(readText(f.log)), 20000, 'the weekly leave');
+      await waitFor(() => /end of input/.test(readText(p.report)) && /pause_command ended \(status 0\)/.test(readText(f.log)), 20000, 'pause_command ends with the pause');
+    } finally { await stopGuard(g); }
   });
 });
