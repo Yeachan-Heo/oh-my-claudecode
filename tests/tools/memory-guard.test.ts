@@ -87,8 +87,9 @@ const PRELUDE = [
   '    def read_memory(self): return self.mem',
   '    def uptime(self): return self.up + (self.t - 100.0)',
   '    def collect(self, cfg, fresh=False): self.collect_calls += 1; return list(self.procs)',
-  '    def kill(self, victims, wait_s):',
+  '    def kill(self, victims, wait_s, guards=()):',
   '        self.killed.append([p.pid for p in victims])',
+  '        self.guards = [p.pid for p in guards]',
   '        return self.result or mg.KillResult(len(victims), True, 12.0, tuple(victims))',
   '    def describe(self, pid): return self.described.get(pid, ("/home/ops/project-alpha", "test_x.py"))',
   '    def write(self, text): self.lines.append(text)',
@@ -577,7 +578,7 @@ print(json.dumps([r, env.killed, any(l.startswith("STOP-NO-KILL") for l in env.l
   it('the throttles count from the signal, not from the end of the wait for its confirmation', () => {
     expect(runJson<unknown>(`
 class W(Fake):
-    def kill(self, victims, wait_s):
+    def kill(self, victims, wait_s, guards=()):
         self.t += wait_s
         return mg.KillResult(len(victims), False, wait_s * 1000, tuple(victims))
 env = W([proc("python", 17.0, start=YOUNG, pid=79, ppid=1)], meminfo(10.0))
@@ -889,7 +890,7 @@ print(json.dumps([out, after_loop, n, r, len(env.killed)]))`)).toEqual([['killed
     expect(runJson<string>(`
 class G(Fake):
     def collect(self, cfg, fresh=False): return [proc("python", 3.0, start=YOUNG, pid=111, ppid=1), proc("python", 2.5, start=YOUNG, pid=112, ppid=1)]
-    def kill(self, victims, wait_s):
+    def kill(self, victims, wait_s, guards=()):
         self.killed.append([p.pid for p in victims])
         return mg.KillResult(len(victims), False, 5000.0, tuple(victims))
 env = Fake([], meminfo(10.0))
@@ -1234,14 +1235,13 @@ import subprocess
 from unittest import mock
 kids = [subprocess.Popen(["sleep", "60"]) for _ in range(3)]
 env = mg.System()
-real = mg.send_kill
-def first_then_stop(p):
-    fd = real(p)
+real = mg.signal.pidfd_send_signal
+def first_then_stop(fd, sig, *a):
+    real(fd, sig, *a)
     env.wake()
-    return fd
 try:
     victims = [live(k.pid) for k in kids]
-    with mock.patch.object(mg, "send_kill", side_effect=first_then_stop):
+    with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=first_then_stop):
         w = env.kill(victims, 5.0)
     kids[0].wait(timeout=5)
     alive = [k.poll() is None for k in kids]
@@ -1250,6 +1250,88 @@ finally:
         if k.poll() is None:
             k.kill(); k.wait()
 print(json.dumps([w.sent, alive]))`)).toEqual([1, [false, true, true]]);
+  });
+
+  it('a parent signalled before its child leaves the child the one chosen, so the whole tree gets the signal', () => {
+    expect(runJson<unknown>(`
+import subprocess, time
+code = "import subprocess, sys, time; c = subprocess.Popen(['sleep', '60']); print(c.pid, flush=True); time.sleep(60)"
+d = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+child = int(d.stdout.readline())
+real = mg.signal.pidfd_send_signal
+def slow(fd, sig, *a):
+    real(fd, sig, *a)
+    time.sleep(0.3)  # the parent dies and its child is reparented before the next signal
+try:
+    victims = [live(d.pid), live(child)]
+    from unittest import mock
+    with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=slow):
+        w = mg.kill_procs(victims, 5.0)
+    gone = not os.path.exists(f"/proc/{child}") or mg._stat_fields(child)[1] == "Z"
+finally:
+    d.kill(); d.wait()
+    try:
+        os.kill(child, 9)
+    except ProcessLookupError:
+        pass
+print(json.dumps([w.sent, w.confirmed, gone]))`)).toEqual([2, true, true]);
+  });
+
+  it('no signal at all when an ancestor the tree was chosen under changed its role or exited', () => {
+    expect(runJson<unknown>(`
+import subprocess, time
+code = "import os, sys, time; time.sleep(0.6); os.execv(sys.executable, [sys.executable, '-c', 'import time; time.sleep(60)'])"
+a = subprocess.Popen([sys.executable, "-c", code])
+k = subprocess.Popen(["sleep", "60"])
+g = subprocess.Popen(["sleep", "60"])
+try:
+    time.sleep(0.2)
+    main = live(a.pid)
+    deadline = time.monotonic() + 10
+    while "execv" in mg._read(f"/proc/{a.pid}/cmdline") and time.monotonic() < deadline:
+        time.sleep(0.05)
+    w = mg.kill_procs([live(k.pid)], 1.0, guards=(main,))
+    gone = live(g.pid)
+    g.kill(); g.wait()
+    v = mg.kill_procs([live(k.pid)], 1.0, guards=(gone,))
+    kept = mg.kill_procs([live(k.pid)], 1.0, guards=(live(os.getpid()),))
+finally:
+    for x in (a, k):
+        if x.poll() is None:
+            x.kill(); x.wait()
+print(json.dumps([w.sent, w.changed, v.sent, v.changed, kept.sent, kept.changed]))`)).toEqual([0, true, 0, true, 1, false]);
+  });
+
+  it('a step hands the ancestors of the tree to the kill, and an ancestor that cannot be read stops it', () => {
+    expect(runJson<unknown>(`
+import errno, subprocess
+from unittest import mock
+shell = proc("bash", 0.01, pid=70, ppid=1, start=OLD)
+mid = proc("claude", 0.4, adj=0, pid=80, ppid=70, start=OLD)
+env = Fake([shell, mid, proc("python", 17.0, start=YOUNG, pid=90, ppid=80)], meminfo(10.0))
+mg.step(cli(), env, mg.State(), 999999)
+k = subprocess.Popen(["sleep", "60"])
+try:
+    g = live(os.getpid())
+    real = mg._role_now
+    def failing(pid):
+        if pid == g.pid:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return real(pid)
+    with mock.patch.object(mg, "_role_now", side_effect=failing):
+        w = mg.kill_procs([live(k.pid)], 1.0, guards=(g,))
+    alive = k.poll() is None
+finally:
+    k.kill(); k.wait()
+print(json.dumps([env.killed, env.guards, w.sent, w.changed, alive]))`)).toEqual([[[90]], [80, 70], 0, true, true]);
+  });
+
+  it('a step whose ancestor changed before the signal logs that and kills nothing', () => {
+    expect(runJson<unknown>(`
+env = Fake([proc("python", 17.0, start=YOUNG, pid=90, ppid=1)], meminfo(10.0))
+env.result = mg.KillResult(0, False, 1.0, (), 0, True)
+r = mg.step(cli(), env, mg.State(), 999999)
+print(json.dumps([r, [l.split()[0] for l in env.lines]]))`)).toEqual(['no_kill', ['NO-KILL-ROLE-CHANGED']]);
   });
 
   it('a zero wait confirms nothing though the signal went out', () => {
@@ -1848,7 +1930,7 @@ class Kill(mg.System):
     def read_memory(self): return self.mem
     def uptime(self): return 1000.0
     def collect(self, cfg, fresh=False): return [proc("python", 17.0, start=YOUNG, pid=171, ppid=1)]
-    def kill(self, victims, w):
+    def kill(self, victims, w, guards=()):
         self.killed.append([p.pid for p in victims])
         return mg.KillResult(len(victims), True, 12.0)
     def describe(self, pid): return ("/home/ops/x", "")
@@ -2169,6 +2251,27 @@ with tempfile.TemporaryDirectory() as d:
     print(json.dumps(out))`)).toEqual([['server.js', false], ['cli.js', true]]);
   });
 
+  it('a main started by a relative launcher keeps its protection after it changed its directory', () => {
+    expect(runJson<unknown>(`
+import subprocess, tempfile, time
+cfg = cli()
+with tempfile.TemporaryDirectory() as d:
+    pkg = os.path.join(d, "node_modules", "@anthropic-ai", "claude-code")
+    work = os.path.join(d, "project")
+    os.makedirs(pkg)
+    os.makedirs(work)
+    with open(os.path.join(pkg, "cli.py"), "w") as h:
+        h.write("import os, time\\nos.chdir(" + repr(work) + ")\\nprint('moved', flush=True)\\ntime.sleep(60)\\n")
+    m = subprocess.Popen([sys.executable, "cli.py", "--resume"], cwd=pkg, env=dict(os.environ, PWD=pkg), stdout=subprocess.PIPE, text=True)
+    try:
+        m.stdout.readline()
+        p = live(m.pid)
+        out = [os.readlink("/proc/%d/cwd" % m.pid) == os.path.realpath(work), bool(mg.session_main_script(p, cfg))]
+    finally:
+        m.kill(); m.wait()
+print(json.dumps(out))`)).toEqual([true, true]);
+  });
+
   it('a main run by nodejs counts as the ancestor', () => {
     expect(runJson<unknown>(`
 cfg = cli()
@@ -2226,7 +2329,7 @@ class G(Fake):
         c = proc("python", 3.0, pid=701, ppid=1, adj=0, cgroup=SESSION)
         d = proc("python", 2.5, pid=702, ppid=1, adj=0, cgroup=SESSION)
         return [c, d]
-    def kill(self, victims, wait_s):
+    def kill(self, victims, wait_s, guards=()):
         self.killed.append([p.pid for p in victims])
         return mg.KillResult(len(victims), False, 5.0, tuple(victims))
     def describe(self, pid): return ("/home/ops/x", "")
@@ -2511,7 +2614,7 @@ print(json.dumps([cfg2.min_status_read_mib == 9, big.mem_kib == 3001000, small.m
     expect(runJson<string>(`
 from unittest import mock
 def scan(cache, name, exe, cmdline, t):
-    bodies = {"oom_score_adj": "100\\n", "cgroup": "0::/claude.slice/x.scope\\n", "status": "", "cmdline": cmdline, "statm": "0 10 0 0 0 0 0\\n"}
+    bodies = {"oom_score_adj": "100\\n", "cgroup": "0::/claude.slice/x.scope\\n", "status": "", "cmdline": cmdline, "statm": "0 10 0 0 0 0 0\\n", "environ": ""}
     with mock.patch.object(os, "listdir", return_value=["4242"]), \\
          mock.patch.object(mg, "_stat_fields", return_value=(name, "S", 1, 5, 1 << 20, 10)), \\
          mock.patch.object(mg, "_read", side_effect=lambda path: bodies[path.rsplit("/", 1)[1]]), \\
@@ -2534,7 +2637,7 @@ print(json.dumps([before.exe, before.script, after.exe, after.script == script, 
     expect(runJson<unknown>(`
 from unittest import mock
 def scan(cache, exe, cmdline, cgroup, t, fresh):
-    bodies = {"oom_score_adj": "100\\n", "cgroup": cgroup, "status": "", "cmdline": cmdline, "statm": "0 10 0 0 0 0 0\\n"}
+    bodies = {"oom_score_adj": "100\\n", "cgroup": cgroup, "status": "", "cmdline": cmdline, "statm": "0 10 0 0 0 0 0\\n", "environ": ""}
     with mock.patch.object(os, "listdir", return_value=["4242"]), \\
          mock.patch.object(mg, "_stat_fields", return_value=("MainThread", "S", 1, 5, 1 << 20, 10)), \\
          mock.patch.object(mg, "_read", side_effect=lambda path: bodies[path.rsplit("/", 1)[1]]), \\

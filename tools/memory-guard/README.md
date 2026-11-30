@@ -125,7 +125,9 @@ on the same memory picture of the host.
   (`protected_exe_basenames`) or by a path fragment of the executable path (`protected_exe_markers`), so it still
   counts as the session-main ancestor.
 - The interpreter-run main recognition reads the first positional argument, the entry, whether its file still exists or
-  not (never logged, it can hold secrets). What it does not cover: a main whose arguments no longer name the launcher (a wrapper that rewrites argv
+  not (never logged, it can hold secrets). A relative argument also counts as resolved against the directory the process
+  was started in (`PWD` of its environment, no other variable is read), so a main that changed its directory keeps its
+  protection; its children then lose the ancestor role, which keeps them out of the candidates. What it does not cover: a main whose arguments no longer name the launcher (a wrapper that rewrites argv
   before running the real entry point), a main run from a string or a pipe (`node -e`, heredoc scripts), a launcher
   shim with an unexpected basename, a main whose working directory cannot be read and whose launcher is a relative
   path (the guard skips relative arguments instead of resolving them against its own directory), and install layouts
@@ -135,8 +137,11 @@ on the same memory picture of the host.
   session-main ancestor of its children.
 - No signal without the identity check: every kill re-reads the start time of the process from `/proc/PID/stat` and
   signals through pidfd, so a reused PID cannot receive the signal meant for its predecessor; with the pidfd open it
-  also re-reads the role (name, parent, executable, `oom_score_adj`, cgroup, command line), so a process that exec'd, moved
-  since the scan gets no signal. A stop request ends the signalling of a victim list where it stands.
+  also re-reads the role (name, parent, executable, `oom_score_adj`, cgroup, command line), so a process that exec'd,
+  moved or lost its parent since the scan gets no signal. Every victim of a tree is pinned and checked before the first
+  signal (a parent's death cannot reparent a child out of its own check), and the ancestors the tree was chosen under are
+  read again too: a role change in any of them (an exec of the session main, an exit) sends no signal
+  (`NO-KILL-ROLE-CHANGED`). A stop request ends the signalling of a victim list where it stands.
 - A session below the minimum candidate size is invisible to the guard (many average jobs at once), as is growth outside
   processes (page cache, tmpfs) and an allocator faster than the headroom to the growth threshold reaches the kernel's
   limits first.
