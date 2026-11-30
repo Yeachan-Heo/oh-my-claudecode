@@ -71,6 +71,7 @@ import signal
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 from types import SimpleNamespace
 from typing import Any, NamedTuple, Optional
@@ -174,6 +175,10 @@ LIST_KEYS = ["session_cgroups", "session_cgroups_require_adj", "protected_exe_ba
 BOOL_KEYS = ["session_main_ancestor_required"]
 
 
+# percentages: at most 100 as well (a zone or threshold above 100 would put every sample under pressure)
+PERCENT_KEYS = {"growth_threshold_percent", "hard_threshold_percent", "zone_percent", "swap_free_max_percent"}
+
+
 class ConfigError(ValueError):
     """A configuration document or value of the wrong kind; the message names the key."""
 
@@ -185,6 +190,8 @@ def _check_number(key: str, value: Any, kind: str, minimum: float) -> None:
         raise ConfigError(f"{key} must be an integer, got {value!r}")
     if not math.isfinite(value) or value < minimum:
         raise ConfigError(f"{key} must be finite and at least {minimum}, got {value!r}")
+    if key in PERCENT_KEYS and value > 100:
+        raise ConfigError(f"{key} is a percentage and must be at most 100, got {value!r}")
 
 
 def config_from_document(doc: Any, source: str) -> tuple[dict, list]:
@@ -802,7 +809,7 @@ class State:
 
 
 def _q(text: str) -> str:
-    """A log field as a double-quoted, escaped token (backslash, quote and control characters escaped), so a process
+    """A log field as a double-quoted, escaped token (backslash, quote, control and format characters and Unicode line separators escaped), so a process
     cannot forge fields in its own kill line by choosing its name, arguments or working directory."""
     out = []
     for ch in text:
@@ -816,8 +823,10 @@ def _q(text: str) -> str:
             out.append("\\r")
         elif ch == "\t":
             out.append("\\t")
-        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
-            out.append(f"\\u{ord(ch):04x}")
+        elif unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            # every control, format (bidi) and line or paragraph separator, not only the ASCII ones: a Unicode-aware reader
+            # splits lines at NEL or U+2028, and a terminal acts on bidi controls
+            out.append(f"\\u{ord(ch):04x}" if ord(ch) <= 0xFFFF else f"\\U{ord(ch):08x}")
         else:
             out.append(ch)
     return '"' + "".join(out) + '"'
@@ -851,6 +860,9 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
         return "outside_zone"
     trees = build_trees(env.collect(cfg), cfg, own_pid)
     now_s = env.now()  # a scan can stall: the history, the throttles and the decision count from its end
+    # and so does the pressure: the memory is read again after the scan, so a drop during it is acted on in this step
+    avail_kib, anon_kib, swap_total_kib, swap_free_kib = env.read_memory()
+    pct = available_percent(avail_kib, anon_kib)
     st.history.record(trees, now_s, cfg.growth_window_s, cfg.min_history_mib * 1024)
     if pct >= max(cfg.growth_threshold_percent, cfg.hard_threshold_percent):
         return "zone"

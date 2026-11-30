@@ -489,11 +489,22 @@ class R(Fake):
         Fake.__init__(self, procs, readings[0])
         self.readings = list(readings)
     def read_memory(self): return self.readings.pop(0) if len(self.readings) > 1 else self.readings[0]
-recovered = R([proc("python", 17.0, start=YOUNG, pid=71, ppid=1)], [meminfo(10.0), meminfo(40.0)])
+recovered = R([proc("python", 17.0, start=YOUNG, pid=71, ppid=1)], [meminfo(10.0), meminfo(10.0), meminfo(40.0)])
 r1 = mg.step(cli(), recovered, mg.State(), 999999)
-low = R([proc("python", 17.0, start=YOUNG, pid=72, ppid=1)], [meminfo(10.0), meminfo(10.5)])
+low = R([proc("python", 17.0, start=YOUNG, pid=72, ppid=1)], [meminfo(10.0), meminfo(10.0), meminfo(10.5)])
 r2 = mg.step(cli(), low, mg.State(), 999999)
 print(json.dumps([r1, recovered.killed, recovered.lines[-1].startswith("RECHECK-NO-KILL"), r2, low.killed]))`)).toEqual(['recovered', [], true, 'killed', [[72]]]);
+  });
+
+  it('the memory is read again after the first scan, so a drop during a stalled scan is acted on in the same step', () => {
+    expect(runJson<unknown>(`
+class R2(Fake):
+    def __init__(self, procs, mems):
+        Fake.__init__(self, procs, mems[0])
+        self.mems = list(mems)
+    def read_memory(self): return self.mems.pop(0) if len(self.mems) > 1 else self.mems[0]
+env = R2([proc("python", 17.0, start=YOUNG, pid=86, ppid=1)], [meminfo(30.0), meminfo(10.0), meminfo(10.0)])
+print(json.dumps([mg.step(cli(), env, mg.State(), 999999), env.killed]))`)).toEqual(['killed', [[86]]]);
   });
 
   it('the processes are collected again before the signal: a tree that shrank below the candidate limit meanwhile gets no signal', () => {
@@ -1928,6 +1939,33 @@ print(json.dumps([code == 0]))`)).toEqual([true]);
   });
 });
 pyDescribe('log line quoting and help', () => {
+  it('Unicode line separators and format controls in a log field are escaped', () => {
+    expect(runJson<unknown>(`
+print(json.dumps(mg._q("a\\u0085b\\u2028c\\u2029d\\u202ee\\U000e0001f")))`)).toEqual('"a\\u0085b\\u2028c\\u2029d\\u202ee\\U000e0001f"');
+  });
+
+  it('a percentage setting above 100 is refused in the file and on the command line', () => {
+    expect(runJson<unknown>(`
+import tempfile
+out = []
+for key in ("zone_percent", "hard_threshold_percent", "growth_threshold_percent", "swap_free_max_percent"):
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        f.write(json.dumps({key: 101}))
+        name = f.name
+    try:
+        cli('--config', name)
+        out.append("loaded")
+    except mg.ConfigError as e:
+        out.append("at most 100" in str(e))
+    os.unlink(name)
+try:
+    cli('--zone-percent', '101')
+    out.append("loaded")
+except (mg.ConfigError, SystemExit) as e:
+    out.append(True)
+print(json.dumps(out))`)).toEqual([true, true, true, true, true]);
+  });
+
   it('the log fields name, cwd, cgroup and script are quoted and escaped', () => {
     expect(runJson<string>(`
 root = proc("python cwd=/fa", 17.0, start=YOUNG, pid=201, ppid=1)
