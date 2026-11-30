@@ -563,7 +563,7 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace) -> list:
 
 # interpreter options whose value is a separate file argument: the interpreter loads that file before the session
 # main script, so the value must not be taken for the script
-INTERPRETER_FILE_OPTS = ("--require", "-r", "--import", "--env-file", "--loader", "--experimental-loader", "--preload")
+INTERPRETER_FILE_OPTS = ("--require", "-r", "--import", "--env-file", "--env-file-if-exists", "--loader", "--experimental-loader", "--preload")
 
 
 def script_arg(argv: list, cwd: str) -> str:
@@ -790,29 +790,35 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
         st.hold_until = now_s + cfg.kill_window_s
         env.write(f"KILL-LIMIT {len(st.kills)} kills in {cfg.kill_window_s:g} s, no killing for {cfg.kill_window_s:g} s (earlyoom policy stays in force)")
         return "limit"
-    victims = kill_list(tree, cfg)
     desc = describe_tree(tree, env)
-    # The scan and the description can outlast a short drop: memory is read again right before the signal, and the decision
-    # made again on that reading; a host that recovered, or a decision that no longer names this tree, sends no signal.
+    # The scan and the description can outlast a short drop or a change of the tree: right before the signal the memory is read
+    # again, the processes are collected again and the decision is made again on both; a host that recovered, or a decision that no
+    # longer names this tree, sends no signal. The victims, the log line and the throttles come from that second look.
     avail_kib, anon_kib, swap_total_kib, swap_free_kib = env.read_memory()
-    now_pct = available_percent(avail_kib, anon_kib)
-    again = pick_decision(eligible, now_pct, swap_free_percent(swap_total_kib, swap_free_kib), st.history, now_s, env.uptime(), env.ticks, cfg)
+    pct2 = available_percent(avail_kib, anon_kib)
+    now2 = env.now()
+    fresh = [t for t in build_trees(env.collect(cfg), cfg, own_pid) if not any(st.skipped_until.get((p.pid, p.start), 0.0) > now2 for p in t.members)]
+    again = pick_decision(fresh, pct2, swap_free_percent(swap_total_kib, swap_free_kib), st.history, now2, env.uptime(), env.ticks, cfg)
     if again is None or again.tree.key != tree.key:
-        env.write(f"RECHECK-NO-KILL memory read again before the signal: available {now_pct:.1f} % (was {pct:.1f} %), "
+        env.write(f"RECHECK-NO-KILL memory and processes read again before the signal: available {pct2:.1f} % (was {pct:.1f} %), "
                   f"{'no candidate' if again is None else 'another candidate'}; no signal sent")
         return "recovered"
+    tree = again.tree
+    victims = kill_list(tree, cfg)
+    avail_mib = avail_kib // 1024
     w = env.kill(victims, cfg.kill_wait_s)
-    line = lambda action, extra="": tree_line(action, tree, decision.reason, decision.growth_kib, avail_mib, pct, desc, extra)
+    line = lambda action, extra="": tree_line(action, tree, again.reason, again.growth_kib, avail_mib, pct2, desc, extra)
     if w.sent == 0:
         env.write(line("NO-KILL-PROCESS-GONE"))
         return "no_kill"
-    st.last_kill = now_s
-    st.kills.append(now_s)
+    killed_s = env.now()  # the throttles count from the signal, not from the start of a step a stalled scan made long
+    st.last_kill = killed_s
+    st.kills.append(killed_s)
     if w.confirmed:
         env.write(line("KILLED-CONFIRMED", f"signals={w.sent} after_ms={w.ms:.0f}"))
     else:
         for p in w.victims:
-            st.skipped_until[(p.pid, p.start)] = now_s + cfg.unconfirmed_backoff_s
+            st.skipped_until[(p.pid, p.start)] = killed_s + cfg.unconfirmed_backoff_s
         env.write(line("KILLED-NOT-CONFIRMED", f"signals={w.sent} waited_ms={w.ms:.0f}"))
     return "killed"
 

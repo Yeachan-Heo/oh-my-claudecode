@@ -496,6 +496,34 @@ r2 = mg.step(cli(), low, mg.State(), 999999)
 print(json.dumps([r1, recovered.killed, recovered.lines[-1].startswith("RECHECK-NO-KILL"), r2, low.killed]))`)).toEqual(['recovered', [], true, 'killed', [[72]]]);
   });
 
+  it('the processes are collected again before the signal: a tree that shrank below the candidate limit meanwhile gets no signal', () => {
+    expect(runJson<string>(`
+class S(Fake):
+    def collect(self, cfg):
+        self.collect_calls += 1
+        return [proc("python", 17.0 if self.collect_calls == 1 else 1.0, start=YOUNG, pid=73, ppid=1)]
+env = S([], meminfo(10.0))
+r = mg.step(cli(), env, mg.State(), 999999)
+print(json.dumps([r, env.killed, env.collect_calls]))`)).toEqual(['recovered', [], 2]);
+  });
+
+  it('the kill line carries the second reading, and the throttles count from the signal, not from the start of a stalled step', () => {
+    expect(runJson<string>(`
+class D(Fake):
+    def __init__(self, procs, readings):
+        Fake.__init__(self, procs, readings[0])
+        self.readings = list(readings)
+    def read_memory(self): return self.readings.pop(0) if len(self.readings) > 1 else self.readings[0]
+    def describe(self, pid):
+        self.t += 30.0  # a stalled description
+        return ("/home/ops/project-alpha", "test_x.py")
+env = D([proc("python", 17.0, start=YOUNG, pid=74, ppid=1)], [meminfo(10.0), meminfo(11.0)])
+st = mg.State()
+r = mg.step(cli(), env, st, 999999)
+line = env.lines[-1]
+print(json.dumps([r, "avail_percent=11.0" in line, "avail_mib=3300" in line, st.last_kill == env.t, st.kills == [env.t]]))`)).toEqual(['killed', true, true, true, true]);
+  });
+
   it('a growth across steps kills once it passes 2 GiB', () => {
     expect(runJson<string>(`
 state = {"m": 0.8}
@@ -903,6 +931,7 @@ with tempfile.TemporaryDirectory() as d:
         [node, "-r", preload, shim],
         [node, "--import", preload, shim],
         [node, "--env-file", envfile, shim],
+        [node, "--env-file-if-exists", envfile, shim],
         [node, "--loader", preload, shim],
         [node, "--experimental-loader", preload, shim],
         [node, "--preload", preload, shim],
@@ -910,7 +939,7 @@ with tempfile.TemporaryDirectory() as d:
         [node, shim],
     ):
         out.append(os.path.basename(mg.script_arg(argv, d)))
-print(json.dumps(out))`)).toEqual(["claude", "claude", "claude", "claude", "claude", "claude", "claude", "claude", "claude"]);
+print(json.dumps(out))`)).toEqual(Array(10).fill("claude"));
   });
 
   it('a main started with --require keeps its recognition (a real child of the test)', () => {
