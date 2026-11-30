@@ -1782,7 +1782,10 @@ const SEARCH_TOOLS = new Set(['Grep', 'Glob', 'LS']);
 const CD_COMMANDS = new Set(['cd', 'pushd', 'popd']);
 const POWERSHELL_CD_COMMANDS = new Set([...CD_COMMANDS, 'chdir', 'set-location', 'sl', 'push-location', 'pop-location']);
 const SHELL_PREFIXES = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{', 'time', 'command', 'builtin']);
-const BRANCH_PREFIXES = new Set(['then', 'elif', 'else', 'do']);
+// The prefixes after which a change may not have happened, or its failure may not show (`!` inverts the status).
+const BRANCH_PREFIXES = new Set(['then', 'elif', 'else', 'do', '!']);
+// The prefixes that take options before the command they run (`command -p cd`, `time -p cd`).
+const OPTION_PREFIXES = new Set(['command', 'time']);
 // The changes that may leave a private directory (runShell), the literal targets they may name, and the commands after which a call never leaves one.
 const PLAIN_CD = new Set(['cd']);
 const POWERSHELL_PLAIN_CD = new Set(['cd', 'chdir', 'set-location', 'sl']);
@@ -1934,6 +1937,8 @@ function shellCommands(command, powershell) {
       const here = command[i + 2] === '<' ? null : HEREDOC.exec(command);
       if (here) heredocs.push(here[2]);
       i += here ? here[0].length - 1 : command[i + 2] === '<' ? 2 : 1;
+      // The word of a here-string (<<< word) is the operand of a redirection, wherever it stands.
+      if (!here && command[i] === '<') redirecting = true;
     } else if (c === '\n') {
       let at = i + 1;
       while (heredocs.length) {
@@ -2028,6 +2033,9 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   // Whether the status of the command `j` is the status of the call: it is the last one, or every command after it follows it by && (so a failure
   // of it ends the call with its status, and the call is an error). A command whose status a later command hides (`cd /missing 2>/dev/null; true`) may
   // have failed unseen.
+  // The words of a change anywhere in the command, also inside a word (the string of eval or bash -c), and the ones read as the verb of a command.
+  const cdWords = commands.reduce((n, c) => n + c.words.flatMap((w) => w.split(/[\s;&|()`]+/)).filter((w) => (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(w.replace(/^\\/, '').toLowerCase())).length, 0);
+  let changed = 0;
   const decides = new Array(commands.length);
   // Read from the end: `chained` is whether every command after this one but the last follows by &&, `later` whether there is a command after it.
   for (let j = commands.length - 1, chained = true, later = false; j >= 0; j--) {
@@ -2048,12 +2056,15 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     // A command right before || may fail with its error redirected, and the call still succeed: its change of directory is uncertain as well.
     let branch = constructs > 0 || before === '&&' || before === '||' || after === '||';
     // An opening word counts on every word of the chain of prefixes, not only as the first one (`for`, `case` and `select` are none of the prefixes, so the chain reads them); the first word is counted above, and no word counts twice.
-    for (; k < words.length && (SHELL_PREFIXES.has(words[k]) || CONSTRUCT_OPEN.has(words[k]) || /^\w+=/.test(words[k])); k++) {
+    for (; k < words.length && (SHELL_PREFIXES.has(words[k]) || CONSTRUCT_OPEN.has(words[k]) || /^\w+=/.test(words[k]) || (k > 0 && OPTION_PREFIXES.has(words[k - 1]) && /^-/.test(words[k]))); k++) {
+      // Options of a prefix are passed over like the prefix, so `command -p cd` is read as the change it is (`command -v cd` then counts as one
+      // too: a description read as a change can only hold more back).
       if (k > 0 && CONSTRUCT_OPEN.has(words[k])) constructs++;
       branch ||= BRANCH_PREFIXES.has(words[k]);
     }
     const verb = words[k]?.replace(/^\\/, '').toLowerCase();
     const changes = (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(verb);
+    if (changes) changed++;
     if (k < words.length) {
       if (!changes) {
         dirs.push(now.dir);
@@ -2126,6 +2137,9 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   }
   if (subshells.length) [now, previous, shell.stack.top] = subshells[0];
   if (failed && from.held !== undefined && now.held === undefined) now = from;
+  // Fail closed into a private directory: a call that names one and holds a word of a change that was not read as one (behind syntax the tracker
+  // does not model) is taken to have entered it.
+  if (named !== undefined && now.held === undefined && cdWords > changed) now = { dir: undefined, held: named };
   // The host's note that it put the shell back, at the end of the result of the call that changed the directory.
   const note = now === from ? -1 : text.lastIndexOf(RESET_NOTE);
   const reset = note < 0 || (note > 0 && text[note - 1] !== '\n') ? '' : text.slice(note + RESET_NOTE.length).trimEnd();

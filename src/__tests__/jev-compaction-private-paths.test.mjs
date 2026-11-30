@@ -173,6 +173,7 @@ describe('private paths reached through the shell directory', () => {
     ['a relative change that CDPATH may resolve', 'cd app'],
     ['a change on a line of its own before another command, whose status that command hides', 'cd /work/app\ncat build.log'],
     ['a change whose error is redirected and whose status a later command hides', 'cd /work/missing 2>/dev/null; true'],
+    ['a change whose status ! inverts', '! cd /work/missing 2>/dev/null && cat list.csv'],
   ])('stays in it through a call it does not model exactly (%s)', async (_label, change) => {
     await expectHeld([bash('cd /data/clients'), bash(change), bash('cat list.csv')], [0, 1, 2]);
   });
@@ -286,8 +287,21 @@ describe('private paths reached through the shell directory', () => {
     ['a redirection before the change', '>/dev/null cd /data/clients'],
     ['a redirection of a descriptor before the change', '2>&1 cd /data/clients'],
     ['a redirection that writes over a file, before the change', '>|/tmp/log cd /data/clients'],
+    ['a here-string before the change', '<<<x cd /data/clients'],
+    ['an option of command before the change', 'command -p cd /data/clients'],
+    ['an option of time before the change', 'time -p cd /data/clients'],
+    ['a change behind syntax the tracker does not read, in a call that names the directory', 'eval "cd /data/clients"'],
   ])('enters it through %s', async (_label, command) => {
     await expectHeld([bash(command), bash('cat list.csv')], [0, 1]);
+  });
+
+  // A relative target names no listed path, so only the reading of the change itself leads into the directory.
+  it.each([
+    ['a here-string', '<<<x cd clients'],
+    ['an option of command', 'command -p cd clients'],
+    ['an option of time', 'time -p cd clients'],
+  ])('enters it by a relative change after %s', async (_label, command) => {
+    await expectHeld([bash('cd /data'), bash(command), bash('cat list.csv')], [1, 2]);
   });
 
   it('follows PowerShell: Set-Location and Push-Location, backslashes as separators, no subshell for a pipeline or parentheses', async () => {
