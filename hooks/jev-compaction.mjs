@@ -1789,6 +1789,27 @@ const OPTION_PREFIXES = new Set(['command', 'time']);
 // The changes that may leave a private directory (runShell), the literal targets they may name, and the commands after which a call never leaves one.
 const PLAIN_CD = new Set(['cd']);
 const POWERSHELL_PLAIN_CD = new Set(['cd', 'chdir', 'set-location', 'sl']);
+// The parameters of Set-Location (and Push-Location) that take no value, and the ones whose value is the target: every other parameter, a common one
+// such as -ErrorAction included, takes the word after it (or the part after its colon) as its value. A parameter may be shortened to any prefix.
+const POWERSHELL_SWITCHES = ['passthru', 'verbose', 'debug', 'whatif', 'confirm'];
+const POWERSHELL_PATH_PARAMETERS = ['path', 'literalpath', 'pspath', 'lp'];
+function powershellTarget(args) {
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i];
+    if (w === '-' || !w.startsWith('-')) return w;
+    if (w === '--') return args[i + 1]; // the end of the parameters: the next word is the path
+    const colon = w.indexOf(':');
+    const name = (colon < 0 ? w.slice(1) : w.slice(1, colon)).toLowerCase();
+    const path = name !== '' && POWERSHELL_PATH_PARAMETERS.some((p) => p.startsWith(name));
+    if (colon >= 0) {
+      if (path) return w.slice(colon + 1);
+      continue;
+    }
+    // the value of a path parameter is the next word, read as a positional one; the value of any other parameter is passed over
+    if (!path && !POWERSHELL_SWITCHES.some((s) => s.startsWith(name))) i++;
+  }
+  return undefined;
+}
 const LITERAL_SHELL_TARGET = /^(?:\/|\.\.?(?:\/|$))[^$`*?[\]{}~\\'"!]*$/;
 const LITERAL_POWERSHELL_TARGET = /^(?:[a-z]:[\\/]|[\\/]|\.\.?(?:[\\/]|$))[^$`*?[\]{}~'"!]*$/i;
 const OPAQUE_SHELL_WORDS = new Set(['function', 'eval', 'source', '.', 'exec', 'alias', 'unalias', 'trap', 'coproc', 'enable', 'declare', 'typeset']);
@@ -2056,13 +2077,24 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     // A command right before || may fail with its error redirected, and the call still succeed: its change of directory is uncertain as well.
     let branch = constructs > 0 || before === '&&' || before === '||' || after === '||';
     // An opening word counts on every word of the chain of prefixes, not only as the first one (`for`, `case` and `select` are none of the prefixes, so the chain reads them); the first word is counted above, and no word counts twice.
-    for (; k < words.length && (SHELL_PREFIXES.has(words[k]) || CONSTRUCT_OPEN.has(words[k]) || /^\w+=/.test(words[k]) || (k > 0 && OPTION_PREFIXES.has(words[k - 1]) && /^-/.test(words[k]))); k++) {
-      // Options of a prefix are passed over like the prefix, so `command -p cd` is read as the change it is (`command -v cd` is marked uncertain below).
-      if (k > 0 && CONSTRUCT_OPEN.has(words[k])) constructs++;
-      branch ||= BRANCH_PREFIXES.has(words[k]);
+    // Options of a prefix are passed over like the prefix, every one of them and the `--` that ends them, so `command -p cd` and `command -p -- cd` are read
+    // as the change they are (`command -v cd` is marked uncertain below).
+    let owner; // the prefix whose options are being read
+    const options = []; // [prefix, option]
+    for (; k < words.length; k++) {
+      const w = words[k];
+      if (owner !== undefined && w.startsWith('-') && w !== '-') {
+        options.push([owner, w]); // `--`, which ends them, is passed over the same way
+        continue;
+      }
+      owner = undefined;
+      if (!(SHELL_PREFIXES.has(w) || CONSTRUCT_OPEN.has(w) || /^\w+=/.test(w))) break;
+      if (k > 0 && CONSTRUCT_OPEN.has(w)) constructs++;
+      branch ||= BRANCH_PREFIXES.has(w);
+      if (OPTION_PREFIXES.has(w)) owner = w;
     }
     // `command -v cd` and `command -V cd` only describe the command: no change, a command that runs in the directory.
-    const describes = words.slice(0, k).some((w, i) => i > 0 && words[i - 1] === 'command' && /^-[a-z]*[vV]/i.test(w));
+    const describes = options.some(([prefix, w]) => prefix === 'command' && /^-[a-z]*[vV]/i.test(w));
     const verb = words[k]?.replace(/^\\/, '').toLowerCase();
     const changes = !describes && (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(verb);
     if (changes) changed++;
@@ -2082,7 +2114,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     for (const r of redirects) if (hit === undefined) hit = privateWord(r, now.dir, relativeTails(now.dir, privatePaths), privatePaths, home);
     if (changes && (powershell || (before !== '|' && after !== '|' && after !== '&'))) {
       // A target the parentheses or backquotes hold cannot be told, and is no `cd` without a target.
-      const target = words.slice(k + 1).find((w) => w === '-' || !w.startsWith('-')) ?? (after === '(' ? '$' : undefined);
+      const target = (powershell ? powershellTarget(words.slice(k + 1)) : words.slice(k + 1).find((w) => w === '-' || !w.startsWith('-'))) ?? (after === '(' ? '$' : undefined);
       const push = verb.startsWith('push');
       const pop = verb.startsWith('pop');
       // A turn of the stack (pushd +1, popd -0) cannot be followed: it keeps a private state, and takes the one of any directory in the stack.
@@ -2307,11 +2339,17 @@ async function directoryWalk($, e, cfg, messages, deadline) {
 }
 // The start of the transcript after a summary of the host, read before it replaces the messages: the shell as the commands leave it and, for the main loop,
 // in the directory the host tells. A private one of the two stands.
+// With it, the calls held for a copy of a withheld result (`copies`): a call the summary keeps open stays held when its result arrives later, when the text it
+// copied is gone; when the copies cannot be traced in time, every call still awaiting its result is held.
 async function restartAfterSummary($, e, cfg) {
-  const { cwd, walk } = await directoryWalk($, e, cfg, e.messages, Date.now() + HOST_MS);
-  if (walk.end.at.held !== undefined || e.agentId !== undefined) return walk.end;
+  const deadline = Date.now() + HOST_MS;
+  const { cwd, walk } = await directoryWalk($, e, cfg, e.messages, deadline);
+  const found = withheldWithCopies(e.messages, cfg, walk, deadline);
+  const answered = new Set(e.messages.flatMap((m) => (m.role === 'user' ? (m.toolResults || []).map((r) => r.tool_use_id) : [])));
+  const copies = found ? found.copyHeld : new Set(e.messages.flatMap((m) => (m.role === 'assistant' ? (m.toolUses || []) : [])).map((u) => u.tool_use_id).filter((id) => !answered.has(id)));
+  if (walk.end.at.held !== undefined || e.agentId !== undefined) return { start: walk.end, copies };
   const { at } = standingIn(cwd, cfg.privatePaths, cfg.privateHome);
-  return at.dir === undefined ? walk.end : { ...walk.end, at };
+  return { start: at.dir === undefined ? walk.end : { ...walk.end, at }, copies };
 }
 // The trace of a call marked for its directory names the private path, so that every later check that reads the trace holds it too.
 function markedSummary(summary, path, privatePaths) {
@@ -5852,7 +5890,9 @@ export function withheldWithCopies(messages, cfg, marks, deadline) {
       .filter((u) => !answered.has(u.tool_use_id) && !held.has(u.tool_use_id))
       .map((u) => ({ c: { id: u.tool_use_id }, strings: inputStrings(u.input) }));
     // A call whose result is no text (an image, a file) is compared too: its input is sent and traced like any other.
-    let left = [...all.filter((c) => !c.note && !c.secret && !c.proseSecret).map((c) => ({ c, strings: inputStrings(c.use.input) })), ...pending];
+    // A call held for another reason (a secret path it names) is compared too: what it derives from a copy must join the withheld texts, so a later call that copies
+    // that is held in turn.
+    let left = [...all.filter((c) => !c.note && !copyHeld.has(c.id)).map((c) => ({ c, strings: inputStrings(c.use.input) })), ...pending];
     while (fresh.length && left.length && total <= QUOTE_MAX_CHARS) {
       const copies = quoteIndex(fresh);
       if (!copies) break;
@@ -8178,7 +8218,13 @@ async function compact($, e, next) {
       // The summary of the host replaces the transcript the private paths are followed through: where the next one starts is read before it runs.
       const restart = cfg.privatePaths.length ? await restartAfterSummary($, e, cfg).catch(() => undefined) : undefined;
       const out = armGrowthGate(await next(e));
-      if (restart && !out?.skip) { session.restarts.set(e.agentId, restart); session.dirRows.delete(e.agentId); session.dirCalls.delete(e.agentId); }
+      if (restart && !out?.skip) {
+        // The summary invalidates the directory state; the copy holds stay, for the calls it keeps open.
+        session.restarts.set(e.agentId, restart.start);
+        session.dirRows.delete(e.agentId);
+        if (restart.copies.size) session.dirCalls.set(e.agentId, { secret: new Map(), held: new Map([...restart.copies].map((id) => [id, COPY_HOLD])) });
+        else session.dirCalls.delete(e.agentId);
+      }
       return out;
     }
     if (decision.followed) { session.dirRows.set(e.agentId, decision.followed.rows); session.dirCalls.set(e.agentId, decision.followed.calls); }

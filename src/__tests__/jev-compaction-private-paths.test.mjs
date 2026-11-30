@@ -303,6 +303,8 @@ describe('private paths reached through the shell directory', () => {
   it.each([
     ['a here-string', '<<<x cd clients'],
     ['an option of command', 'command -p cd clients'],
+    ['options of command ended by --', 'command -p -- cd clients'],
+    ['two options of command', 'command -p -p cd clients'],
     ['an option of time', 'time -p cd clients'],
   ])('enters it by a relative change after %s', async (_label, command) => {
     await expectHeld([bash('cd /data'), bash(command), bash('cat list.csv')], [1, 2]);
@@ -315,6 +317,10 @@ describe('private paths reached through the shell directory', () => {
     // Pop-Location out of the private directory is no plain change, so it stays; a Set-Location to a literal path leaves it.
     await expectHeld([ps('(Push-Location C:\\Data\\Private)'), ps('Get-Content a.txt'), ps('Pop-Location'), ps('Get-Content b.txt'), ps('Set-Location C:\\Work'), ps('Get-Content c.txt')], [0, 1, 3], { env, cwd: 'C:\\Work' });
     await expectHeld([ps('chdir "C:\\Data\\Private"; Get-Content a.txt'), ps('Get-ChildItem')], [0, 1], { env });
+    // A parameter that takes a value (a common one such as -ErrorAction) is passed over with its value, so the path after it is the target.
+    for (const change of ['Set-Location -ErrorAction Stop -Path C:\\Data\\Private', 'Set-Location -ErrorAction:Stop C:\\Data\\Private', 'Set-Location -PassThru -LiteralPath:C:\\Data\\Private', 'sl -ea Stop -Verbose C:\\Data\\Private', 'Set-Location -ErrorAction Stop -- C:\\Data\\Private']) {
+      await expectHeld([ps(change), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
+    }
     // The backtick escapes a quote, so the change after the string is read.
     await expectHeld([ps('Write-Output "5`" long"; sl C:\\Data\\Private'), ps('Get-Content a.txt')], [0, 1], { env, cwd: 'C:\\Work' });
   });
@@ -1649,6 +1655,41 @@ describe('a call that copies a withheld result and still awaits its result', () 
     const answer = { role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: 'tw', text: `File written ${'w'.repeat(600)}`, isError: false }] };
     const later = Array.from({ length: 8 }, (_, k) => call('Read', { file_path: `/work/app/later-${k}.txt` }));
     const two = await session.compact(handled([...one.out.messages, answer, ...turns(later, 100), ...tail()]));
+    expect(two.record).toMatchObject({ result: 'jev' });
+    expect(two.body).not.toContain(IDENT);
+    expect(two.written).not.toContain(IDENT);
+  });
+});
+
+describe('a call that copies a withheld result through a call held for another reason, and across a summary of the host', () => {
+  const IDENT = 'ZIRKA-4471-qm';
+  const DERIVED = 'KOVA-8815-zt';
+
+  it('holds a later call that copies what a call naming a secret file derived from the withheld result', async () => {
+    const calls = [
+      { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
+      { ...bash(`printf '%s' ${IDENT} > .env && echo derived`), text: () => `${DERIVED} ${'p'.repeat(400)}` },
+      { ...bash(`printf '%s' ${DERIVED}`), text: () => `ok ${'q'.repeat(400)}` },
+      bash('grep -c r /work/app/a.txt'),
+    ];
+    const run = await compact(calls, { score: 1 });
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.body).not.toContain(DERIVED);
+    expect(run.body).not.toContain(IDENT);
+    expect(run.body).toContain(mark(3)); // the unrelated public call is still scored
+  });
+
+  it('keeps holding a call the summary leaves open when its result arrives later', async () => {
+    const session = await host({ start: '/work/app' });
+    const source = { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` };
+    const write = { tool_use_id: 'tw', tool: 'Write', input: { file_path: '/work/app/copy.md', content: `today: ${IDENT}` } };
+    const open = { role: 'assistant', text: 'Writing.', toolUses: [write] };
+    const one = await session.compact(handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...turns([source], 50), ...tail(), open]));
+    expect(one.record).toMatchObject({ result: 'fallback' });
+    // The summary of the host kept the open call; its result arrives after it, with the source gone.
+    const answer = { role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: 'tw', text: `File written ${'w'.repeat(600)}`, isError: false }] };
+    const later = Array.from({ length: 8 }, (_, k) => call('Read', { file_path: `/work/app/later-${k}.txt` }));
+    const two = await session.compact(handled([{ role: 'user', text: 'Summary of the work so far.', toolUses: [] }, open, answer, ...turns(later, 100), ...tail()]));
     expect(two.record).toMatchObject({ result: 'jev' });
     expect(two.body).not.toContain(IDENT);
     expect(two.written).not.toContain(IDENT);
