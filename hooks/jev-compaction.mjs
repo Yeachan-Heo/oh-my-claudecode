@@ -1821,6 +1821,8 @@ const OPAQUE_SHELL_WORDS = new Set(['function', 'eval', 'source', '.', 'exec', '
 const OPAQUE_POWERSHELL_WORDS = new Set(['function', 'filter', '.', '&', 'iex', 'invoke-expression', 'invoke-command', 'icm', 'set-alias', 'new-alias', 'start-job',
   'return', 'exit', 'break', 'continue', 'throw', 'trap']);
 // The word that opens a conditional construct or a loop (`if`, `while`, `until`, `for`, `case`, `select`) and the word that closes it: no command of the body of one is certain to run. The opening is read wherever it stands in the chain of prefixes of a command, so `for`, `case` and `select` are read even though they are none of the prefixes.
+// A word that assigns a variable for the command after it (X=1, X+=1, a[1]=x): not the verb.
+const ASSIGNMENT = /^\w+(?:\[[^\]]*\])?\+?=/;
 const CONSTRUCT_OPEN = new Set(['if', 'while', 'until', 'for', 'case', 'select']);
 const CONSTRUCT_CLOSE = new Set(['fi', 'done', 'esac']);
 // The text of the backslash escape of $'...' at `at` and its length (bash's ANSI-C quoting).
@@ -1852,7 +1854,8 @@ function heredocAt(command, at) {
   const from = i;
   for (; i < command.length && !/[\s;&|<>()]/.test(command[i]); i++) {
     const c = command[i];
-    if (c === '\\' && i + 1 < command.length) mark += command[++i];
+    if (c === '\\' && command[i + 1] === '\n') i++; // a line continuation is removed
+    else if (c === '\\' && i + 1 < command.length) mark += command[++i];
     else if (c === '$' && command[i + 1] === '"') continue; // $"..." is quoted like "..."
     else if (c === '$' && command[i + 1] === "'") {
       // $'...' is quoted like '...', with its backslash escapes expanded
@@ -1925,6 +1928,9 @@ function resolvePath(dir, text, home) {
     if (dir === undefined || (dir !== drive[1] && !dir.startsWith(`${drive[1]}/`))) return undefined;
     path = `${dir}/${drive[2]}`;
   }
+  // A path from the root with no drive (\data, /data) is on the drive of the directory, when that names one.
+  const onDrive = /^[a-z]:/.exec(dir ?? '');
+  if (onDrive && path.startsWith('/')) path = `${onDrive[0]}${path}`;
   if (/[$`]|^~[^/]/.test(path) || (dir === undefined && !isAbsolutePath(path))) return undefined;
   const joined = isAbsolutePath(path) ? path : `${dir}/${path}`;
   if (joined.length > PATH_CHARS_MAX) return undefined;
@@ -2004,7 +2010,15 @@ function shellCommands(command, powershell) {
   for (let i = 0; i < command.length; i++) {
     const c = command[i];
     const next = command[i + 1] ?? '';
-    if (c === "'") {
+    if (c === "'" && powershell) {
+      // in PowerShell two single quotes in a row stand for one inside the quote ('Client''s')
+      let text = '';
+      for (i++; i < command.length && (command[i] !== "'" || command[i + 1] === "'"); i++) {
+        if (command[i] === "'") i++;
+        text += command[i];
+      }
+      word = (word ?? '') + text;
+    } else if (c === "'") {
       const close = command.indexOf("'", i + 1);
       const end = close < 0 ? command.length : close;
       word = (word ?? '') + command.slice(i + 1, end);
@@ -2134,7 +2148,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   // the constructs it does not model: a subshell, a substitution, a function, a background list, a brace group, and the words that run other code.
   const opaque = commands.some(({ words, before, after }) => [before, after].some((op) => op === '(' || op === ')' || op === '&')
     || words.some((w) => /[{}]/.test(w))
-    || (powershell ? OPAQUE_POWERSHELL_WORDS : OPAQUE_SHELL_WORDS).has(words.find((w) => !SHELL_PREFIXES.has(w) && !CONSTRUCT_OPEN.has(w) && !/^\w+=/.test(w))?.replace(/^\\/, '').toLowerCase()));
+    || (powershell ? OPAQUE_POWERSHELL_WORDS : OPAQUE_SHELL_WORDS).has(words.find((w) => !SHELL_PREFIXES.has(w) && !CONSTRUCT_OPEN.has(w) && !ASSIGNMENT.test(w))?.replace(/^\\/, '').toLowerCase()));
   // Whether the status of the command `j` is the status of the call: it is the last one, or every command after it follows it by && (so a failure
   // of it ends the call with its status, and the call is an error). A command whose status a later command hides (`cd /missing 2>/dev/null; true`) may
   // have failed unseen.
@@ -2174,7 +2188,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
         continue;
       }
       owner = undefined;
-      if (!(SHELL_PREFIXES.has(w) || CONSTRUCT_OPEN.has(w) || /^\w+=/.test(w))) break;
+      if (!(SHELL_PREFIXES.has(w) || CONSTRUCT_OPEN.has(w) || ASSIGNMENT.test(w))) break;
       if (k > 0 && CONSTRUCT_OPEN.has(w)) constructs++;
       branch ||= BRANCH_PREFIXES.has(w);
       if (OPTION_PREFIXES.has(w)) owner = w;

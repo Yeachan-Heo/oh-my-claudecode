@@ -338,6 +338,13 @@ describe('private paths reached through the shell directory', () => {
     await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location C:'), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Data\\Private' });
     // On another drive it is relative to the directory of that drive, which is not tracked: not the one of this drive.
     await expectHeld([ps('Set-Location C:\\Data'), ps('Set-Location D:Private'), ps('Get-Content list.csv')], [], { env, cwd: 'C:\\Work' });
+    // A path from the root with no drive is on the drive of the directory.
+    await expectHeld([ps('Set-Location C:\\Work'), call('Read', { file_path: '\\Data\\Private\\list.csv' }), call('Read', { file_path: '/Data/Private/b.csv' })], [1, 2], { env, cwd: 'C:\\Work' });
+    await expectHeld([ps('Set-Location D:\\Work'), call('Read', { file_path: '\\Data\\Private\\list.csv' })], [], { env, cwd: 'D:\\Work' });
+    // Two single quotes in a row are one inside a single-quoted word.
+    const quoted = { OMC_JEV_COMPACT_PRIVATE_PATHS: "C:\\Data\\Client's" };
+    await expectHeld([ps("Set-Location 'C:\\Data\\Client''s'"), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env: quoted, cwd: 'C:\\Work' });
+    await expectHeld([ps("Set-Location 'C:\\Data\\Client''s' -PassThru"), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env: quoted, cwd: 'C:\\Work' });
     // An explicit false -WhatIf makes the change; any other value of it makes none.
     await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location -WhatIf:$false C:\\Work'), ps('Get-Content list.csv')], [0], { env, cwd: 'C:\\Work' });
     await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location -wi:0 C:\\Work'), ps('Get-Content list.csv')], [0], { env, cwd: 'C:\\Work' });
@@ -1252,6 +1259,11 @@ describe('forms the transcript must not be read for', () => {
     }
   });
 
+  it('reads a change behind assignments of any form as the verb', async () => {
+    await expectHeld([bash('cd /data'), bash('X+=1 cd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
+    await expectHeld([bash('cd /data'), bash('a[1]=x cd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
+  });
+
   it('reads a change behind an input duplication (<&) as one command', async () => {
     await expectHeld([bash('cd /data'), bash('0<&0 cd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
     await expectHeld([bash('cd /data'), bash('cd clients <&-'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
@@ -1864,6 +1876,7 @@ describe('a here-document whose mark is any shell word', () => {
     ['a double-quoted mark with an escaped quote', 'cat <<"a\\"b"\nhello\na"b\ncd /work/app'],
     ['a mark after tabs with <<-', 'cat <<-END\n\thello\n\t\tEND\ncd /work/app'],
     ['an ANSI-C quoted mark', "cat <<$'EOF'\nhello\nEOF\ncd /work/app"],
+    ['a mark continued over a line', 'cat <<EO\\\nF\nhello\nEOF\ncd /work/app'],
     ['an ANSI-C quoted mark with escapes', "cat <<$'E\\x4f\\106 \\'\\t'\nhello\nEOF '\t\ncd /work/app"],
     ['a $"..." quoted mark', 'cat <<$"EOF"\nhello\nEOF\ncd /work/app'],
     ['an ANSI-C quoted mark with code points', "cat <<$'E\\u004f\\U00000046'\nhello\nEOF\ncd /work/app"],
