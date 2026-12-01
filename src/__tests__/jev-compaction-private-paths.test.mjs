@@ -305,10 +305,16 @@ describe('private paths reached through the shell directory', () => {
     ['an option of command', 'command -p cd clients'],
     ['options of command ended by --', 'command -p -- cd clients'],
     ['a backslash inside the command name', 'c\\d clients'],
+    ['a here-string with a descriptor', '3<<<x cd clients'],
+    ['builtin ended by --', 'builtin -- cd clients'],
     ['two options of command', 'command -p -p cd clients'],
     ['an option of time', 'time -p cd clients'],
   ])('enters it by a relative change after %s', async (_label, command) => {
     await expectHeld([bash('cd /data'), bash(command), bash('cat list.csv')], [1, 2]);
+  });
+
+  it('enters a listed directory whose name starts with a hyphen after cd --', async () => {
+    await expectHeld([bash('cd /data'), bash('cd -- -clients'), bash('cat list.csv')], [1, 2], { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '/data/-clients' } });
   });
 
   it('follows PowerShell: Set-Location and Push-Location, backslashes as separators, no subshell for a pipeline or parentheses', async () => {
@@ -1712,5 +1718,46 @@ describe('a call that copies a number of a withheld result', () => {
     expect(run.record).toMatchObject({ result: 'jev' });
     expect(run.body).not.toContain('44711234');
     expect(run.body).toContain(mark(2)); // the unrelated public call is still scored
+  });
+});
+
+describe('a list of private paths that changes between two compactions', () => {
+  it('judges the directory a traced change left the shell in under the new list', async () => {
+    const session = await host({ ...TRACING, start: '/work/app', env: { ...TRACING.env, OMC_JEV_COMPACT_PRIVATE_PATHS: '/old/private' } });
+    const one = await session.compact(conversation([bash('cd /data/new && ls'), bash('cat a.log')]));
+    const get = session.$.env.get;
+    session.$.env.get = async (n) => (n === 'OMC_JEV_COMPACT_PRIVATE_PATHS' ? '/data/new' : get(n));
+    const second = [bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
+  });
+
+  it('judges the directory a summary of the host left the shell in under the new list', async () => {
+    const session = await host({ start: '/work/app', cwd: '/data/new', env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '/old/private' } });
+    const one = await session.compact(handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...turns([bash('ls')], 50), ...tail()]));
+    expect(one.record).toMatchObject({ result: 'fallback' });
+    session.setCwd('/work/app');
+    const get = session.$.env.get;
+    session.$.env.get = async (n) => (n === 'OMC_JEV_COMPACT_PRIVATE_PATHS' ? '/data/new' : get(n));
+    const calls = [bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
+    expectSent(await session.compact(conversation(calls)), calls, 0, [0]);
+  });
+});
+
+describe('the clipped trace of a long call that changes the directory', () => {
+  it('still takes the shell into the private directory at the next compaction', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const long = bash(`echo ${'x'.repeat(300)}; cd /data/clients`);
+    const one = await session.compact(conversation([long]));
+    expect(lineWith(one, 'echo xxx')).toContain('[private path /data/clients, directory changed]');
+    // The marks of the directory are lost (as after a reload of the plugin): only the trace tells.
+    const rows = one.out.messages.map((m) => ({ ...m, text: (m.text || '').replace(/ \[dir [a-z0-9]+\]/g, '') }));
+    const second = [bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
+    expectSent(await session.compact(followed(one, second, 100, rows)), second, 100, [0]);
+  });
+
+  it('says so even when the clipped input names the private path', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const one = await session.compact(conversation([bash(`echo /data/clients ${'x'.repeat(300)}; cd /data/clients`)]));
+    expect(lineWith(one, 'echo /data/clients')).toContain('[private path /data/clients, directory changed]');
   });
 });
