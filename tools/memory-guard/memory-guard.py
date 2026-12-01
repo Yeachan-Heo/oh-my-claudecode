@@ -429,12 +429,13 @@ def build_trees(procs: list, cfg: SimpleNamespace, own_pid: Optional[int] = None
     return trees
 
 
-# The options that take the next word as their value (the short letters, also inside a cluster, one value each, and the long
-# options) and the long options that give the command to run, by the shell argv[0] names (fish has its own; the others share
-# those of bash: -o, -O, --rcfile, --init-file).
+# The options that take the next word as their value (the short letters and the long options), the long options that give the
+# command to run, and whether a short letter takes the rest of its cluster as the value when any follows (getopt: fish -C'init',
+# fish -p/tmp/profile) or each letter of a cluster the next word (bash -oO a b), by the shell argv[0] names (fish has its own;
+# the others share those of bash: -o, -O, --rcfile, --init-file).
 SHELL_VALUED = {"fish": ("Cdfop", ("--init-command", "--debug", "--debug-output", "--features", "--profile", "--profile-startup"),
-                         ("--command",))}
-SHELL_VALUED_DEFAULT = ("oO", ("--rcfile", "--init-file"), ())
+                         ("--command",), True)}
+SHELL_VALUED_DEFAULT = ("oO", ("--rcfile", "--init-file"), (), False)
 
 
 def shell_runs_script(argv: list, terminal: bool) -> bool:
@@ -443,7 +444,7 @@ def shell_runs_script(argv: list, terminal: bool) -> bool:
     `bash -s < job.sh`), which it reads its commands from, or a long option that gives the command (fish --command=job).
     `terminal` tells whether its fd 0 is a terminal (_stdin_terminal). The valued options (SHELL_VALUED) take the next word, also inside a cluster (-iO
     extglob, one value each). `argv` holds the arguments only (/proc/PID/cmdline split at NUL ends in an empty piece, which is no operand)."""
-    short, long, command = SHELL_VALUED.get(os.path.basename(argv[0]).lstrip("-") if argv else "", SHELL_VALUED_DEFAULT)
+    short, long, command, attached = SHELL_VALUED.get(os.path.basename(argv[0]).lstrip("-") if argv else "", SHELL_VALUED_DEFAULT)
     i = 1
     while i < len(argv):
         a = argv[i]
@@ -457,7 +458,11 @@ def shell_runs_script(argv: list, terminal: bool) -> bool:
             i += 2 if a in long else 1
             continue
         if a[:1] in ("-", "+") and len(a) > 1:
-            i += 1 + sum(c in short for c in a[1:])
+            if attached:  # the first valued letter takes the rest of the word, or the next word when it ends it
+                first = next((n for n, c in enumerate(a[1:], 1) if c in short), None)
+                i += 2 if first == len(a) - 1 else 1
+            else:
+                i += 1 + sum(c in short for c in a[1:])
             continue
         return True
     return not terminal
@@ -1123,6 +1128,8 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
         for _fd, p, _was in frozen:
             seen, runs[p.pid] = None, _switches(p.pid)
             while runs[p.pid] != seen and time.monotonic() < deadline + STOP_WAIT_S:
+                if stopped():
+                    return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors)  # a stop request: no kill at all
                 seen = runs[p.pid]
                 time.sleep(0.005)
                 runs[p.pid] = _switches(p.pid)
@@ -1137,9 +1144,11 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
             # one ran again while the look read them (and may have stopped again): what it did meanwhile (a fork, a chdir) is not in that look
             return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors, False, 0.0, True, True)
         changed = False
+        interrupted = False  # a stop request ended the signalling: the victims after it got none, so the kill is not confirmed
         lead_ms = 0.0
         for fd, p, _was in frozen:
             if stopped():
+                interrupted = True
                 break  # a stop request: no further victim gets the signal
             if not _guards_hold(guards):
                 changed = True
@@ -1195,7 +1204,7 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                     pass  # gone, or not ours to continue: nothing else can be done for it
         for fd, _p in pinned:
             os.close(fd)
-    return KillResult(len(fds), bool(fds) and remaining == 0 and errors == 0 and not changed and not resumed,
+    return KillResult(len(fds), bool(fds) and remaining == 0 and errors == 0 and not changed and not resumed and not interrupted,
                       (time.monotonic() - t0) * 1000.0, tuple(hit), errors, changed, lead_ms, False, False, resumed)
 
 

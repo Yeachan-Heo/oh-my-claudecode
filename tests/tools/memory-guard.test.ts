@@ -754,7 +754,8 @@ cases = [["bash"], ["-bash"], ["bash", "-i"], ["bash", "--login"], ["bash", "-o"
          ["bash", "-c", "job"], ["sh", "-ec", "job"], ["bash", "-lc", "job"], ["bash", "job.sh"], ["bash", "-o", "vi", "job.sh"], ["bash", "--", "job.sh"],
          ["bash", "--rcfile", "/tmp/custom", "job.sh"], ["bash", "-iO", "extglob", "job.sh"], ["bash", "-", "job.sh"],
          ["bash", "-C", "job.sh"], ["fish", "-C", "set x 1", "job.fish"], ["fish", "-c", "job"], ["fish", "--command=job; exec job"],
-         ["fish", "--command", "job"], ["bash", "--command=job"]]
+         ["fish", "--command", "job"], ["bash", "--command=job"], ["fish", "-C'init'", "job.fish"], ["fish", "-p/tmp/profile", "job.fish"],
+         ["fish", "-ip/tmp/profile", "job.fish"], ["fish", "-pi", "job.fish"]]
 on_tty = [mg.shell_runs_script(a, True) for a in cases]
 # with no operand, a shell whose fd 0 is no terminal reads its commands from it (a pipe, a file, bash -s < job.sh)
 stdin = [mg.shell_runs_script(["bash"], False), mg.shell_runs_script(["bash", "-s"], False),
@@ -791,7 +792,7 @@ finally:
     os.close(main); os.close(term)
 print(json.dumps([on_tty, stdin, seen(["bash", "-c", "sleep 60; exec sleep 61"]), fed, typed, null, console]))`)).toEqual([
       [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-       true, true, true, true, true, true, true, true, true, true, true, true, true, true, false],
+       true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true],
       [true, true, true, true, true, false], true, true, false, true, true]);
   });
 
@@ -1290,9 +1291,33 @@ finally:
 print(json.dumps([p.ppid == d.pid, w.sent, w.errors, alive]))`)).toEqual([true, 0, 0, true]);
   });
 
+  it('a stop request while the stopped victims settle ends the kill at once, with no signal', () => {
+    expect(runJson<unknown>(`
+import subprocess, time
+from unittest import mock
+kids = [subprocess.Popen(["sleep", "60"]) for _ in range(3)]
+env = mg.System()
+reads = [0]
+def never_settling(pid):
+    reads[0] += 1
+    env.wake()
+    return (reads[0],)  # a count that never repeats: without the stop the pass would run to its deadline for each victim
+try:
+    victims = [live(k.pid) for k in kids]
+    with mock.patch.object(mg, "_switches", side_effect=never_settling):
+        t = time.monotonic()
+        w = env.kill(victims, 5.0, ready=lambda: True)
+        took = time.monotonic() - t
+    alive = [k.poll() is None for k in kids]
+finally:
+    for k in kids:
+        k.kill(); k.wait()
+print(json.dumps([w.sent, took < mg.STOP_WAIT_S / 2, alive]))`)).toEqual([0, true, [true, true, true]]);
+  });
+
   it('a stop request that arrives while the victims are signalled leaves the rest unsignalled', () => {
     expect(runJson<unknown>(`
-import subprocess
+import subprocess, time
 from unittest import mock
 kids = [subprocess.Popen(["sleep", "60"]) for _ in range(3)]
 env = mg.System()
@@ -1300,6 +1325,9 @@ real = mg.signal.pidfd_send_signal
 def first_then_stop(fd, sig, *a):
     real(fd, sig, *a)
     if sig == mg.signal.SIGKILL:
+        # the victim signalled has ended before the stop request is read: the end of every signalled one is no confirmation
+        while mg._stat_fields(kids[0].pid)[1] != "Z":
+            time.sleep(0.005)
         env.wake()
 try:
     victims = [live(k.pid) for k in kids]
@@ -1311,7 +1339,7 @@ finally:
     for k in kids:
         if k.poll() is None:
             k.kill(); k.wait()
-print(json.dumps([w.sent, alive]))`)).toEqual([1, [false, true, true]]);
+print(json.dumps([w.sent, w.confirmed, alive]))`)).toEqual([1, false, [false, true, true]]);
   });
 
   it('a parent signalled before its child leaves the child the one chosen, so the whole tree gets the signal', () => {
