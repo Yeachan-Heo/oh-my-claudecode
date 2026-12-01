@@ -435,6 +435,8 @@ def build_trees(procs: list, cfg: SimpleNamespace, own_pid: Optional[int] = None
 # that way (fish -c'job'), by the shell names (fish has its own; the others share those of bash: -o, -O, --rcfile, --init-file).
 SHELL_VALUED = {"fish": ("Cdfop", ("--init-command", "--debug", "--debug-output", "--features", "--profile", "--profile-startup"),
                          ("--command",), True, "c")}
+# the shells whose -s takes the words after the options for positional parameters (their commands come from standard input)
+SHELL_STDIN_OPTION = ("bash", "sh", "dash", "zsh")
 SHELL_VALUED_DEFAULT = ("oO", ("--rcfile", "--init-file"), (), False, "")
 
 
@@ -443,15 +445,18 @@ def shell_runs_script(argv: list, terminal: bool, shell: str = "") -> bool:
     of -c, -ec, -lc, or a script file, bash job.sh), or with none a standard input that is no terminal (`... | bash`,
     `bash -s < job.sh`), which it reads its commands from, or a long option that gives the command (fish --command=job).
     `terminal` tells whether its fd 0 is a terminal (_stdin_terminal). The valued options (SHELL_VALUED) take the next word, also inside a cluster (-iO
-    extglob, one value each). The options are read by the grammar of `shell`, the name of the program that runs (its comm),
-    since argv[0] can be any word (exec -a fish bash); without it by argv[0]. `argv` holds the arguments only (/proc/PID/cmdline split at NUL ends in an empty piece, which is no operand)."""
+    extglob, one value each). The options are read by the grammar of `shell`, the name of the program that runs (the base name
+    of its executable, else its comm), since argv[0] and the comm can be any word (exec -a fish bash, a write to
+    /proc/self/comm); without it by argv[0]. Bash and sh read their commands from standard input after -s (not with -c): the
+    words after it are positional parameters, no script (bash -s foo). `argv` holds the arguments only (/proc/PID/cmdline split at NUL ends in an empty piece, which is no operand)."""
     name = shell or (os.path.basename(argv[0]).lstrip("-") if argv else "")
     short, long, command, attached, command_short = SHELL_VALUED.get(name, SHELL_VALUED_DEFAULT)
+    letters = set()  # the short options given so far
     i = 1
     while i < len(argv):
         a = argv[i]
         if a in ("--", "-"):  # a lone dash ends the options as well
-            if i + 1 < len(argv):
+            if i + 1 < len(argv) and not (name in SHELL_STDIN_OPTION and "s" in letters and "c" not in letters):
                 return True
             break
         if a.startswith("--"):
@@ -466,8 +471,11 @@ def shell_runs_script(argv: list, terminal: bool, shell: str = "") -> bool:
                     return True
                 i += 2 if first == len(a) - 1 else 1
             else:
+                letters.update(a[1:] if a[0] == "-" else "")
                 i += 1 + sum(c in short for c in a[1:])
             continue
+        if name in SHELL_STDIN_OPTION and "s" in letters and "c" not in letters:
+            break  # bash -s foo: foo is a positional parameter, the commands come from standard input
         return True
     return not terminal
 
@@ -652,7 +660,8 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
                 cmdline = _read(f"/proc/{pid}/cmdline")
                 argv = cmdline.split("\0")
                 w = (now_s + cfg.cache_ttl_s, adj, cgroup, exe, script_arg(argv, cwd, exe, name), file_args(argv, cwd, tuple(cfg.protected_exe_markers), launch_cwd(pid, argv)),
-                     hash(cmdline), name in cfg.shells and shell_runs_script(argv[:-1] if argv[-1:] == [""] else argv, _stdin_terminal(pid), name))
+                     hash(cmdline), name in cfg.shells and shell_runs_script(argv[:-1] if argv[-1:] == [""] else argv, _stdin_terminal(pid),
+                                                                    os.path.basename(exe.replace(" (deleted)", "")) or name))
                 cache[key] = w
             rss_kib = rss_pages * page_kib
             if state == "Z":
@@ -1461,7 +1470,12 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
         env.write(f"RECHECK-NO-KILL memory read again after the victims were pinned: available {pct3:.1f} % (was {pct2:.1f} %); "
                   "no signal sent")
         return False
-    w = env.kill(victims, cfg.kill_wait_s, ancestors(tree.root, {q.pid: q for q in procs2}), ready)
+    guards = ancestors(tree.root, {q.pid: q for q in procs2})
+    if all(p.pid != tree.root.pid for p in victims):
+        # a root shell spared (an interactive one) is read like an ancestor: a child it starts once its stopped child dies (a
+        # SIGCHLD trap) leaves the kill unconfirmed, and a change of it ends the signalling
+        guards = (tree.root,) + tuple(guards)
+    w = env.kill(victims, cfg.kill_wait_s, guards, ready)
     if w.withdrawn:
         if w.unstopped:
             env.write(f"RECHECK-NO-KILL a victim did not stop within {STOP_WAIT_S:g} s, or ran again, for the look before the signal; "

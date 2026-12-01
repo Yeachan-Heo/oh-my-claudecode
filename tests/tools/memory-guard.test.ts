@@ -755,11 +755,13 @@ cases = [["bash"], ["-bash"], ["bash", "-i"], ["bash", "--login"], ["bash", "-o"
          ["bash", "--rcfile", "/tmp/custom", "job.sh"], ["bash", "-iO", "extglob", "job.sh"], ["bash", "-", "job.sh"],
          ["bash", "-C", "job.sh"], ["fish", "-C", "set x 1", "job.fish"], ["fish", "-c", "job"], ["fish", "--command=job; exec job"],
          ["fish", "--command", "job"], ["bash", "--command=job"], ["fish", "-C'init'", "job.fish"], ["fish", "-p/tmp/profile", "job.fish"],
-         ["fish", "-ip/tmp/profile", "job.fish"], ["fish", "-pi", "job.fish"], ["fish", "-cjob; exec job"], ["fish", "-icjob"], ["fish", "-pc"]]
+         ["fish", "-ip/tmp/profile", "job.fish"], ["fish", "-pi", "job.fish"], ["fish", "-cjob; exec job"], ["fish", "-icjob"], ["fish", "-pc"],
+         ["bash", "-s", "foo"], ["sh", "-s", "foo", "bar"], ["bash", "-is", "foo"], ["bash", "-s", "--", "foo"], ["bash", "-sc", "job"], ["bash", "-s", "-c", "job"]]
 on_tty = [mg.shell_runs_script(a, True) for a in cases]
 # with no operand, a shell whose fd 0 is no terminal reads its commands from it (a pipe, a file, bash -s < job.sh)
 stdin = [mg.shell_runs_script(["bash"], False), mg.shell_runs_script(["bash", "-s"], False),
-         mg.shell_runs_script(["bash", "-i"], False), mg.shell_runs_script(["bash", "--"], False), mg.shell_runs_script(["bash", "-"], False), mg.shell_runs_script(["bash"], True)]
+         mg.shell_runs_script(["bash", "-i"], False), mg.shell_runs_script(["bash", "--"], False), mg.shell_runs_script(["bash", "-"], False), mg.shell_runs_script(["bash"], True),
+         mg.shell_runs_script(["bash", "-s", "foo"], False)]
 def seen(argv, **kw):
     d = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, **kw)
     try:
@@ -802,12 +804,26 @@ try:
         os.killpg(d.pid, 9)
         d.wait()
         os.unlink(f.name)
+    # the comm can be any word too: bash -C job.sh that wrote fish to its comm is still bash, by its executable
+    with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
+        f.write("printf fish >| /proc/self/comm\\nsleep 60\\n")
+    d = subprocess.Popen(["bash", "-C", f.name], stdin=term, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        deadline = time.monotonic() + 10
+        while mg._read(f"/proc/{d.pid}/comm").strip() != "fish" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        renamed.append(live(d.pid).runs_script)
+    finally:
+        os.killpg(d.pid, 9)
+        d.wait()
+        os.unlink(f.name)
 finally:
     os.close(main); os.close(term)
 print(json.dumps([on_tty, stdin, seen(["bash", "-c", "sleep 60; exec sleep 61"]), fed, typed, null, console, renamed, mg.shell_runs_script(["fish", "-C", "job.sh"], True, "bash")]))`)).toEqual([
       [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-       true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true, true, true, false],
-      [true, true, true, true, true, false], true, true, false, true, true, [true, false], true]);
+       true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true, true, true, false,
+       false, false, false, false, true, true],
+      [true, true, true, true, true, false, true], true, true, false, true, true, [true, false, true], true]);
   });
 
   it('a sampling zone below a threshold is refused', () => {
@@ -2118,6 +2134,20 @@ env = S([proc("python", 17.0, start=YOUNG, pid=90, ppid=1)], meminfo(10.0))
 st = mg.State()
 res = mg.step(cli(), env, st, 999999)
 print(json.dumps([w.sent, len(pinned), alive, res, env.lines[-1].split()[0]]))`)).toEqual([0, 1, [true, true], 'stopped', 'STOP-NO-KILL']);
+  });
+
+  it('a root shell spared is read like an ancestor during the kill, a root among the victims is not', () => {
+    expect(runJson<unknown>(`
+seen = []
+class P(Fake):
+    def kill(self, victims, wait_s, guards=(), ready=None):
+        seen.append(([p.pid for p in victims], [g.pid for g in guards]))
+        return Fake.kill(self, victims, wait_s, guards, ready)
+root = proc("bash", 0.01, start=YOUNG, pid=95, ppid=1)
+work = proc("python", 17.0, start=YOUNG, pid=96, ppid=95)
+mg.step(cli(), P([root, work], meminfo(10.0)), mg.State(), 999999)
+mg.step(cli(), P([root._replace(runs_script=True), work], meminfo(10.0)), mg.State(), 999999)
+print(json.dumps(seen))`)).toEqual([[[96], [95]], [[96, 95], []]]);
   });
 
   it('a pressure still high after the pinning lets the kill go on', () => {
