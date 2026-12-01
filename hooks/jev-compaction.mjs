@@ -1838,6 +1838,16 @@ const OPAQUE_POWERSHELL_WORDS = new Set(['function', 'filter', '.', '&', 'iex', 
 // A word that assigns a variable for the command after it (X=1, X+=1, a[1]=x): not the verb.
 const ASSIGNMENT = /^\w+(?:\[[^\]]*\])?\+?=/;
 const CONSTRUCT_OPEN = new Set(['if', 'while', 'until', 'for', 'case', 'select']);
+// The name of a command as its shell runs it, lower case: in Bash with the backslashes before a character of a name taken off (`c\d` is `cd`); in
+// PowerShell with a backtick before a character taken off (Set-Locati`on), a leading backslash and a module that qualifies it
+// (Microsoft.PowerShell.Management\Set-Location).
+const commandName = (word, powershell) => (powershell
+  ? word.replace(/`(.)/g, '$1').replace(/^\\/, '').replace(/^[a-z_][\w.]*\\(?=[^\\]+$)/i, '')
+  : unescaped(word)).toLowerCase();
+// Whether the word a command runs may run other code: a word of OPAQUE_SHELL_WORDS or OPAQUE_POWERSHELL_WORDS, and in Bash any word an expansion
+// builds (ex$@it, $cmd), which may be one of them.
+const opaqueWord = (word, powershell) => word !== undefined
+  && ((powershell ? OPAQUE_POWERSHELL_WORDS : OPAQUE_SHELL_WORDS).has(commandName(word, powershell)) || (!powershell && /[$`]/.test(word)));
 // The word a simple command runs, past its prefixes, the options of `command`, `time` and `builtin` (`command -p exit`), opening words and assignments,
 // as runShell reads its verb; undefined when it has none (`time ((x = 1<<2))`).
 function commandWord(words, powershell) {
@@ -2043,8 +2053,9 @@ function closingParentheses(command) {
   const out = new Map();
   const open = [];
   for (let j = 0; j < command.length; j++) {
-    // a parenthesis quoted or escaped opens or closes nothing ($(( $(: '(') << 2 )))
+    // a parenthesis quoted, escaped or in a comment opens or closes nothing ($(( $(: '(') << 2 )), $(( $(printf 1 # ( and a newline) << 2 )))
     if (command[j] === '\\') j++;
+    else if (command[j] === '#' && (j === 0 || /[\s;&|()]/.test(command[j - 1]))) j = command.indexOf('\n', j) < 0 ? command.length : command.indexOf('\n', j) - 1;
     else if (command[j] === "'") j = command.indexOf("'", j + 1) < 0 ? command.length : command.indexOf("'", j + 1);
     else if (command[j] === '"') for (j++; j < command.length && command[j] !== '"'; j++) { if (command[j] === '\\') j++; }
     else if (command[j] === '(') open.push(j);
@@ -2251,12 +2262,14 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   // the constructs it does not model: a subshell, a substitution, a function, a background list, a brace group, and the words that run other code.
   const opaque = commands.some(({ words, before, after }) => [before, after].some((op) => op === '(' || op === ')' || op === '&')
     || words.some((w) => /[{}]/.test(w))
-    || (powershell ? OPAQUE_POWERSHELL_WORDS : OPAQUE_SHELL_WORDS).has(commandWord(words, powershell)?.replace(powershell ? /^\\/ : /\\(?=[\w.-])/g, '').toLowerCase()));
+    || opaqueWord(commandWord(words, powershell), powershell));
   // Whether the status of the command `j` is the status of the call: it is the last one, or every command after it follows it by && (so a failure
   // of it ends the call with its status, and the call is an error). A command whose status a later command hides (`cd /missing 2>/dev/null; true`) may
   // have failed unseen.
   // The words of a change anywhere in the command, also inside a word (the string of eval or bash -c), and the ones read as the verb of a command.
-  const cdWords = commands.reduce((n, c) => n + c.words.flatMap((w) => w.split(/[\s;&|()`]+/)).filter((w) => (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has((powershell ? w.replace(/^\\/, '').replace(/^[a-z_][\w.]*\\(?=[^\\]+$)/i, '') : unescaped(w)).toLowerCase())).length, 0);
+  // In Bash an expansion splits a word as well (cd$IFS/data: IFS splits the expanded value).
+  const cdWords = commands.reduce((n, c) => n + c.words.flatMap((w) => w.split(powershell ? /[\s;&|()`]+/ : /[\s;&|()`$]+/))
+    .filter((w) => (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(commandName(w, powershell))).length, 0);
   let changed = 0;
   const decides = new Array(commands.length);
   // Read from the end: `chained` is whether every command after this one but the last follows by &&, `later` whether there is a command after it.
@@ -2301,7 +2314,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     // A backslash keeps the character after it in Bash (`c\d` is `cd`); in PowerShell only a leading one is passed over, and a
     // backtick keeps the character after it (Set-Locati`on).
     // In PowerShell a module may qualify the name (Microsoft.PowerShell.Management\Set-Location).
-    const verb = (powershell ? words[k]?.replace(/`(.)/g, '$1').replace(/^\\/, '').replace(/^[a-z_][\w.]*\\(?=[^\\]+$)/i, '') : words[k] && unescaped(words[k]))?.toLowerCase();
+    const verb = words[k] && commandName(words[k], powershell);
     // In PowerShell -WhatIf (or its alias -wi) only tells what a change would do: no change, so a private directory is not left (and one named is taken as
     // entered, like any word of a change not read as one).
     // An explicit false (-WhatIf:$false, -WhatIf:0) does make the change.

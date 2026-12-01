@@ -278,7 +278,8 @@ describe('private paths reached through the shell directory', () => {
 
   it('reads << and >> in a Bash arithmetic expression as shifts, not as a here-document', async () => {
     for (const shift of ['x=$((1<<2))', '(( x = 1<<2 ))', 'echo $(( (1<<2) + 1 ))', 'time (( x = 1<<2 ))', 'time -p (( x = 1<<2 ))',
-      "x=$(( $(printf '%s' 1; : '(') << 2 ))", 'x=$(( $(printf "%s" 1; : "(") << 2 ))', 'x=$(( $(printf %s 1; : \\() << 2 ))']) {
+      "x=$(( $(printf '%s' 1; : '(') << 2 ))", 'x=$(( $(printf "%s" 1; : "(") << 2 ))', 'x=$(( $(printf %s 1; : \\() << 2 ))',
+      'x=$(( $(printf 1 # (\n) << 2 ))', 'x=$(( $# << 2 ))']) {
       await expectHeld([bash('cd /data'), bash(`${shift}\ncd clients`), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
     }
   });
@@ -289,6 +290,9 @@ describe('private paths reached through the shell directory', () => {
     await expectHeld([ps('Set-Location C:\\Work'), ps('Set-Locati`on C:\\Data\\Private'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [1, 2], opts);
     await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('cmd.exe /c echo --% ; Set-Location C:\\Work'), ps('Get-Content list.csv'),
       ps('Set-Location C:\\Work')], [0, 1, 2], opts);
+    // A module-qualified Invoke-Expression runs other code: the change after it may not run.
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps("Microsoft.PowerShell.Utility\\Invoke-Expression 'exit 0'; Set-Location C:\\Work"),
+      ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1, 2], opts);
     // .. at the root of a UNC share stays there.
     await expectHeld([ps('Set-Location \\\\server\\share'), ps('Set-Location ..'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1, 2],
       { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '\\\\server\\share' }, cwd: 'C:\\Work' });
@@ -306,6 +310,10 @@ describe('private paths reached through the shell directory', () => {
   it('reads a word that runs other code past the options of a prefix (command -p exit)', async () => {
     await expectHeld([bash('cd /data/clients'), bash('command -p exit 0; cd /work/app'), bash('cat list.csv'), bash('cd /work/app')], [0, 1, 2]);
     await expectHeld([bash('cd /data/clients'), bash('e\\xit 0; cd /work/app'), bash('cat list.csv'), bash('cd /work/app')], [0, 1, 2]);
+    // A word an expansion builds may be such a word (ex$@it after set --).
+    await expectHeld([bash('cd /data/clients'), bash('set --; ex$@it 0; cd /work/app'), bash('cat list.csv'), bash('cd /work/app')], [0, 1, 2]);
+    // A change split out of a word by IFS is one that cannot be followed: it enters the listed directory the command names.
+    await expectHeld([bash('cd /work/app'), bash("IFS=' '; cd$IFS/data/clients"), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
   });
 
   it('reads ANSI-C and locale quoting of Bash in a verb and a target', async () => {
