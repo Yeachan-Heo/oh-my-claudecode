@@ -750,14 +750,15 @@ import pty, subprocess, time
 cases = [["bash"], ["-bash"], ["bash", "-i"], ["bash", "--login"], ["bash", "-o", "vi"], ["bash", "--"],
          ["bash", "--rcfile", "/tmp/custom", "-i"], ["bash", "--init-file", "/tmp/custom"], ["bash", "-s"],
          ["bash", "-iO", "extglob"], ["bash", "-Oi", "extglob"], ["bash", "-io", "vi"], ["bash", "-oO", "vi", "extglob"], ["bash", "-"],
-         ["fish", "-C", "set x 1"], ["/usr/bin/fish", "--init-command", "set x 1", "-i"], ["fish", "-iC", "set x 1"],
+         ["fish", "-C", "set x 1"], ["/usr/bin/fish", "--init-command", "set x 1", "-i"], ["fish", "-iC", "set x 1"], ["fish", "-p", "/tmp/profile"],
          ["bash", "-c", "job"], ["sh", "-ec", "job"], ["bash", "-lc", "job"], ["bash", "job.sh"], ["bash", "-o", "vi", "job.sh"], ["bash", "--", "job.sh"],
          ["bash", "--rcfile", "/tmp/custom", "job.sh"], ["bash", "-iO", "extglob", "job.sh"], ["bash", "-", "job.sh"],
-         ["bash", "-C", "job.sh"], ["fish", "-C", "set x 1", "job.fish"], ["fish", "-c", "job"]]
-on_tty = [mg.shell_runs_script(a, "/dev/pts/3") for a in cases]
+         ["bash", "-C", "job.sh"], ["fish", "-C", "set x 1", "job.fish"], ["fish", "-c", "job"], ["fish", "--command=job; exec job"],
+         ["fish", "--command", "job"], ["bash", "--command=job"]]
+on_tty = [mg.shell_runs_script(a, True) for a in cases]
 # with no operand, a shell whose fd 0 is no terminal reads its commands from it (a pipe, a file, bash -s < job.sh)
-stdin = [mg.shell_runs_script(["bash"], "pipe:[4026]"), mg.shell_runs_script(["bash", "-s"], "/home/ops/job.sh"),
-         mg.shell_runs_script(["bash", "-i"], ""), mg.shell_runs_script(["bash", "--"], "pipe:[4026]"), mg.shell_runs_script(["bash", "-"], "pipe:[4026]"), mg.shell_runs_script(["bash"], "/dev/tty1")]
+stdin = [mg.shell_runs_script(["bash"], False), mg.shell_runs_script(["bash", "-s"], False),
+         mg.shell_runs_script(["bash", "-i"], False), mg.shell_runs_script(["bash", "--"], False), mg.shell_runs_script(["bash", "-"], False), mg.shell_runs_script(["bash"], True)]
 def seen(argv, **kw):
     d = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, **kw)
     try:
@@ -769,15 +770,29 @@ def seen(argv, **kw):
         os.killpg(d.pid, 9)  # the shell and its sleep, a group of their own
         d.wait()
 fed = seen(["bash"], stdin=subprocess.PIPE)  # printf 'job; exec job' | bash
+null = seen(["bash"], stdin=subprocess.DEVNULL)  # a character device that is no terminal
+# a terminal that is no pty (a console), where the host lets one be opened; elsewhere the pty above stands for it
+console = True
+for path in ("/dev/console", "/dev/tty0", "/dev/tty1"):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError:
+        continue
+    try:
+        if os.isatty(fd):
+            console = not seen(["bash"], stdin=fd)
+            break
+    finally:
+        os.close(fd)
 main, term = pty.openpty()
 try:
     typed = seen(["bash"], stdin=term)  # a shell a person types into
 finally:
     os.close(main); os.close(term)
-print(json.dumps([on_tty, stdin, seen(["bash", "-c", "sleep 60; exec sleep 61"]), fed, typed]))`)).toEqual([
-      [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-       true, true, true, true, true, true, true, true, true, true, true, true],
-      [true, true, true, true, true, false], true, true, false]);
+print(json.dumps([on_tty, stdin, seen(["bash", "-c", "sleep 60; exec sleep 61"]), fed, typed, null, console]))`)).toEqual([
+      [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+       true, true, true, true, true, true, true, true, true, true, true, true, true, true, false],
+      [true, true, true, true, true, false], true, true, false, true, true]);
   });
 
   it('a sampling zone below a threshold is refused', () => {
@@ -1850,6 +1865,20 @@ env.result = mg.KillResult(1, False, 10.0, (proc("python", 17.0, start=YOUNG, pi
 st = mg.State()
 r = mg.step(cli(), env, st, 999999)
 print(json.dumps(out + [r, len(st.kills), "resumed=1" in env.lines[-1]]))`)).toEqual([1, false, true, 'killed', 1, true]);
+  });
+
+  it('a process that took the pid of a victim after the first stop counts as started from the victims', () => {
+    expect(runJson<unknown>(`
+import subprocess
+x = subprocess.Popen(["sleep", "60"])
+try:
+    now = live(x.pid)
+    guards = (live(os.getpid()),)
+    reused = mg._spawned_since(now.start, [now._replace(start=now.start - 5)], guards)  # the victim of that pid had ended
+    itself = mg._spawned_since(now.start, [now], guards)
+finally:
+    x.kill(); x.wait()
+print(json.dumps([reused, itself]))`)).toEqual([true, false]);
   });
 
   it('a victim run again after an earlier one was killed gets no signal, and the kill stays unconfirmed', () => {

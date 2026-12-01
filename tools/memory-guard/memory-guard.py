@@ -429,19 +429,21 @@ def build_trees(procs: list, cfg: SimpleNamespace, own_pid: Optional[int] = None
     return trees
 
 
-# The options that take the next word as their value: the short letters (also inside a cluster, one value each) and the long
-# options, by the shell argv[0] names (fish has its own; the others share those of bash: -o, -O, --rcfile, --init-file).
-SHELL_VALUED = {"fish": ("Cdfo", ("--init-command", "--debug", "--debug-output", "--features", "--profile", "--profile-startup"))}
-SHELL_VALUED_DEFAULT = ("oO", ("--rcfile", "--init-file"))
+# The options that take the next word as their value (the short letters, also inside a cluster, one value each, and the long
+# options) and the long options that give the command to run, by the shell argv[0] names (fish has its own; the others share
+# those of bash: -o, -O, --rcfile, --init-file).
+SHELL_VALUED = {"fish": ("Cdfop", ("--init-command", "--debug", "--debug-output", "--features", "--profile", "--profile-startup"),
+                         ("--command",))}
+SHELL_VALUED_DEFAULT = ("oO", ("--rcfile", "--init-file"), ())
 
 
-def shell_runs_script(argv: list, stdin: str) -> bool:
+def shell_runs_script(argv: list, terminal: bool) -> bool:
     """Whether a shell runs a script rather than being an interactive one: an operand after its options (the command string
     of -c, -ec, -lc, or a script file, bash job.sh), or with none a standard input that is no terminal (`... | bash`,
-    `bash -s < job.sh`), which it reads its commands from. `stdin` is the target of its fd 0 (empty when it cannot be read,
-    which is not known to be a terminal). The valued options (SHELL_VALUED) take the next word, also inside a cluster (-iO
+    `bash -s < job.sh`), which it reads its commands from, or a long option that gives the command (fish --command=job).
+    `terminal` tells whether its fd 0 is a terminal (_stdin_terminal). The valued options (SHELL_VALUED) take the next word, also inside a cluster (-iO
     extglob, one value each). `argv` holds the arguments only (/proc/PID/cmdline split at NUL ends in an empty piece, which is no operand)."""
-    short, long = SHELL_VALUED.get(os.path.basename(argv[0]).lstrip("-") if argv else "", SHELL_VALUED_DEFAULT)
+    short, long, command = SHELL_VALUED.get(os.path.basename(argv[0]).lstrip("-") if argv else "", SHELL_VALUED_DEFAULT)
     i = 1
     while i < len(argv):
         a = argv[i]
@@ -450,20 +452,29 @@ def shell_runs_script(argv: list, stdin: str) -> bool:
                 return True
             break
         if a.startswith("--"):
+            if a.split("=", 1)[0] in command:
+                return True
             i += 2 if a in long else 1
             continue
         if a[:1] in ("-", "+") and len(a) > 1:
             i += 1 + sum(c in short for c in a[1:])
             continue
         return True
-    return not (stdin.startswith("/dev/pts/") or stdin.startswith("/dev/tty"))
+    return not terminal
 
 
-def _stdin_of(pid: int) -> str:
+def _stdin_terminal(pid: int) -> bool:
+    """Whether fd 0 of a process is a terminal of any kind (a pty, a virtual or serial console, /dev/console): it is opened
+    through /proc without becoming a controlling terminal and without blocking, and asked. One that cannot be opened (a
+    socket, a process gone, no permission) is not known to be a terminal."""
     try:
-        return os.readlink(f"/proc/{pid}/fd/0")
+        fd = os.open(f"/proc/{pid}/fd/0", os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
     except OSError:
-        return ""
+        return False
+    try:
+        return os.isatty(fd)
+    finally:
+        os.close(fd)
 
 
 def kill_list(tree: Tree, cfg: SimpleNamespace) -> list:
@@ -632,7 +643,7 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
                 cmdline = _read(f"/proc/{pid}/cmdline")
                 argv = cmdline.split("\0")
                 w = (now_s + cfg.cache_ttl_s, adj, cgroup, exe, script_arg(argv, cwd, exe, name), file_args(argv, cwd, tuple(cfg.protected_exe_markers), launch_cwd(pid, argv)),
-                     hash(cmdline), name in cfg.shells and shell_runs_script(argv[:-1] if argv[-1:] == [""] else argv, _stdin_of(pid)))
+                     hash(cmdline), name in cfg.shells and shell_runs_script(argv[:-1] if argv[-1:] == [""] else argv, _stdin_terminal(pid)))
                 cache[key] = w
             rss_kib = rss_pages * page_kib
             if state == "Z":
@@ -1022,13 +1033,15 @@ def _spawned_since(since: int, victims: list, guards: tuple) -> bool:
     """Whether a process other than the victims started at or after the tick `since` in a cgroup of the victims, as a child
     of a victim or of where a killed victim's children are re-parented (an ancestor, a subreaper among them, or pid 1)."""
     cgroups = {p.cgroup for p in victims}
-    known = {p.pid for p in victims}
-    parents = known | {g.pid for g in guards} | {1}
+    known = {p.pid: p.start for p in victims}
+    parents = set(known) | {g.pid for g in guards} | {1}
     for entry in os.listdir("/proc"):
-        if not entry.isdigit() or int(entry) in known:
+        if not entry.isdigit():
             continue
         try:
             _name, _state, ppid, start, _vsize, _rss = _stat_fields(int(entry))
+            if known.get(int(entry)) == start:
+                continue  # a victim itself; a process that took the pid of one is another
             if start >= since and ppid in parents and cgroup_path(_read(f"/proc/{entry}/cgroup")) in cgroups:
                 return True
         except (OSError, ValueError, IndexError):
