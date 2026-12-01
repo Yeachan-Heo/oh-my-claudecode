@@ -2006,6 +2006,21 @@ function privateListing(text, dirs, privatePaths) {
 // A command as simple commands: the words of each (quotes removed), the operands of its redirections and the lines of a here-document apart
 // (`redirects`: they may stand anywhere in a simple command, also before its verb) and the operator before and after it. A parenthesis or backtick is
 // an operator of its own.
+// For each opening parenthesis of a command, the index of the one that closes it (none when it stays open), in one pass: the end of a Bash arithmetic
+// expression that opens with `((` ($((1<<2)), ((x = 1<<2))) is the one that closes its first parenthesis. Two subshells nested (((cd a); (cd b))) are
+// read as one too: a change in a subshell does not carry, and its words are searched all the same.
+function closingParentheses(command) {
+  const out = new Map();
+  const open = [];
+  for (let j = 0; j < command.length; j++) {
+    if (command[j] === '(') open.push(j);
+    else if (command[j] === ')' && open.length) out.set(open.pop(), j);
+  }
+  return out;
+}
+// Whether only blanks stand from `at` to the end of its line (read from `at` only, so a scan of each character stays linear).
+const BLANKS_TO_LINE_END = /[ \t\r]*(?:\n|$)/y;
+const lineEndsAt = (command, at) => { BLANKS_TO_LINE_END.lastIndex = at; return BLANKS_TO_LINE_END.test(command); };
 function shellCommands(command, powershell) {
   const out = [];
   const heredocs = [];
@@ -2016,6 +2031,11 @@ function shellCommands(command, powershell) {
   let before = '';
   let backquoted = false;
   let redirecting = false; // the next word is the operand of a redirection
+  let closing; // closingParentheses, read once a (( needs it
+  const arithmeticEnd = (open) => {
+    closing ??= closingParentheses(command);
+    return closing.has(open) ? closing.get(open) + 1 : -1;
+  };
   const endWord = () => {
     if (word !== undefined) {
       if (redirecting) redirects.push(word);
@@ -2028,8 +2048,20 @@ function shellCommands(command, powershell) {
   for (let i = 0; i < command.length; i++) {
     const c = command[i];
     const next = command[i + 1] ?? '';
-    const eol = command.indexOf('\n', i + 2);
-    if (powershell && c === '@' && (next === "'" || next === '"') && /^[ \t\r]*$/.test(command.slice(i + 2, eol < 0 ? command.length : eol))) {
+    if (powershell && c === '-' && word === undefined && command.startsWith('--%', i) && /^(?:[ \t\r\n|]|$)/.test(command.slice(i + 3, i + 4))) {
+      // The stop-parsing token of PowerShell: the rest of the line, up to a pipe, goes to the native command as it stands (a ; in it ends nothing).
+      const rest = command.slice(i + 3).search(/[\n|]/);
+      const end = rest < 0 ? command.length : i + 3 + rest;
+      words.push('--%', command.slice(i + 3, end));
+      i = end - 1;
+    } else if (!powershell && next === '(' && (c === '$' ? command[i + 2] === '(' : c === '(' && word === undefined && !words.length)
+      && arithmeticEnd(c === '$' ? i + 1 : i) > 0) {
+      // An arithmetic expression of Bash is one word: its << and >> are shifts, not redirections.
+      const end = arithmeticEnd(c === '$' ? i + 1 : i);
+      word = (word ?? '') + command.slice(i, end);
+      i = end - 1;
+    } else if (powershell && c === '@' && (next === "'" || next === '"') && lineEndsAt(command, i + 2)) {
+      const eol = command.indexOf('\n', i + 2);
       // A here-string of PowerShell (@' or @" at the end of a line): every line up to the one that starts with '@ or "@ is data, its quotes too.
       const close = eol < 0 ? -1 : command.indexOf(`\n${next}@`, eol);
       word = (word ?? '') + (eol < 0 ? '' : command.slice(eol + 1, close < 0 ? command.length : close));
@@ -2232,9 +2264,10 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     }
     // `command -v cd` and `command -V cd` only describe the command: no change, a command that runs in the directory.
     const describes = options.some(([prefix, w]) => prefix === 'command' && /^-[a-z]*[vV]/i.test(w));
-    // A backslash keeps the character after it in Bash (`c\d` is `cd`); in PowerShell only a leading one is passed over.
+    // A backslash keeps the character after it in Bash (`c\d` is `cd`); in PowerShell only a leading one is passed over, and a
+    // backtick keeps the character after it (Set-Locati`on).
     // In PowerShell a module may qualify the name (Microsoft.PowerShell.Management\Set-Location).
-    const verb = (powershell ? words[k]?.replace(/^\\/, '').replace(/^[a-z_][\w.]*\\(?=[^\\]+$)/i, '') : words[k] && unescaped(words[k]))?.toLowerCase();
+    const verb = (powershell ? words[k]?.replace(/`(.)/g, '$1').replace(/^\\/, '').replace(/^[a-z_][\w.]*\\(?=[^\\]+$)/i, '') : words[k] && unescaped(words[k]))?.toLowerCase();
     // In PowerShell -WhatIf (or its alias -wi) only tells what a change would do: no change, so a private directory is not left (and one named is taken as
     // entered, like any word of a change not read as one).
     // An explicit false (-WhatIf:$false, -WhatIf:0) does make the change.
@@ -2415,7 +2448,9 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
           const run = runShell(input.command, apart ? { ...shell, stack: shellStack(shell.stack.top) } : shell, result, tool === 'PowerShell', privatePaths, home);
           ({ hit, dirs } = run);
           if (run.moved && tool !== 'Monitor') moves.push([id, i]);
-          if (!apart) { shell.at = run.at; shell.oldpwd = run.oldpwd; }
+          // A call still awaiting its result may yet fail (cd /missing): a change by it out of a private directory, or within one, is not taken.
+          const unsure = !results.has(id) && shell.at.held !== undefined;
+          if (!apart && !unsure) { shell.at = run.at; shell.oldpwd = run.oldpwd; }
         } else if (Object.hasOwn(FILE_PATH_FIELDS, tool)) {
           const path = input?.[FILE_PATH_FIELDS[tool]];
           if (typeof path === 'string') hit = opened(path);

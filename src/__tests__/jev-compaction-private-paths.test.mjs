@@ -276,6 +276,26 @@ describe('private paths reached through the shell directory', () => {
     await expectHeld([bash('cd /data'), bash('cat <<$(printf EOF)\npayload\n$(printf EOF)\ncd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
   });
 
+  it('reads << and >> in a Bash arithmetic expression as shifts, not as a here-document', async () => {
+    for (const shift of ['x=$((1<<2))', '(( x = 1<<2 ))', 'echo $(( (1<<2) + 1 ))']) {
+      await expectHeld([bash('cd /data'), bash(`${shift}\ncd clients`), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
+    }
+  });
+
+  it('reads PowerShell: a backtick in a verb, and a line after the stop-parsing token as one for the native command', async () => {
+    const ps = (command) => call('PowerShell', { command });
+    const opts = { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Data\\Private' }, cwd: 'C:\\Work' };
+    await expectHeld([ps('Set-Location C:\\Work'), ps('Set-Locati`on C:\\Data\\Private'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [1, 2], opts);
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('cmd.exe /c echo --% ; Set-Location C:\\Work'), ps('Get-Content list.csv'),
+      ps('Set-Location C:\\Work')], [0, 1, 2], opts);
+    // @' with more on its line opens no here-string: the command after it runs.
+    await expectHeld([ps('Set-Location C:\\Work'), ps("$a = @'' ; Set-Location C:\\Data\\Private\n'@"), ps('Get-Content list.csv'),
+      ps('Set-Location C:\\Work')], [1, 2], opts);
+    // A pipe ends it: the command after the pipe is PowerShell's again.
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('cmd.exe /c echo --% x | Set-Location C:\\Work'), ps('Get-Content list.csv'),
+      ps('Set-Location C:\\Work')], [0, 1], opts);
+  });
+
   it('reads ANSI-C and locale quoting of Bash in a verb and a target', async () => {
     for (const change of ["$'cd' clients", "cd $'cli\\x65nts'", '$"cd" clients']) {
       await expectHeld([bash('cd /data'), bash(change), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
@@ -1219,6 +1239,18 @@ describe('the transcript after a summary of the host', () => {
     session.setCwd('/work/app');
     const calls = [bash('cat build.log')];
     expectSent(await session.compact(conversation(calls)), calls, 0, []);
+  });
+
+  it('keeps a subagent in a private directory across its summary when a change out of it still awaits its result', async () => {
+    const session = await host({ start: '/work/app' });
+    const open = { role: 'assistant', text: 'Step 51.', toolUses: [{ tool_use_id: 't51', tool: 'Bash', input: { command: 'cd /missing' } }] };
+    await session.compact(handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...turns([bash('cd /data/clients')], 50), open, ...tail()]), { agentId: 'a1' });
+    const calls = [bash('cat list.csv')];
+    expectSent(await session.compact(conversation(calls), { agentId: 'a1' }), calls, 0, [0]);
+    // A change into one that still awaits its result is taken: it may have happened.
+    const into = { role: 'assistant', text: 'Step 51.', toolUses: [{ tool_use_id: 't51', tool: 'Bash', input: { command: 'cd /data/clients' } }] };
+    await session.compact(handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...turns([bash('ls')], 50), into, ...tail()]), { agentId: 'a2' });
+    expectSent(await session.compact(conversation(calls), { agentId: 'a2' }), calls, 0, [0]);
   });
 
   it('is read from the commands of a subagent for its own compaction only', async () => {
