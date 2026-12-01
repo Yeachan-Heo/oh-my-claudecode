@@ -149,8 +149,9 @@ on the same memory picture of the host.
   memory read and the decision made once more, so a pressure that recovered, a tree that shrank or changed its victims (a
   fork, a relative entry that resolves elsewhere or a changed role) or a growth whose low sample left the window during a long pinning
   sends no kill (`RECHECK-NO-KILL`), nor does a victim that does not stop within a second or runs again (a supervisor's
-  SIGCONT) before the signals; a stop request during the pinning sends none either (`STOP-NO-KILL`). A victim found
-  running again right before its own SIGKILL gets none and ends the signalling, and a process started since the first
+  SIGCONT) before the signals, also one that stopped again since (it is told by its context switches, which a stopped
+  process makes none of); a stop request during the pinning sends none either (`STOP-NO-KILL`). A victim found to have
+  run again right before its own SIGKILL gets none and ends the signalling, and a process started since the first
   SIGSTOP in a victim's cgroup, as a child of a victim or of where its orphans go (an ancestor, pid 1), leaves the kill
   unconfirmed (`resumed=1`). Victims the kill does not reach are continued (SIGCONT), except one that
   was stopped before. The kill line records that last look, its description included. The kill throttles count from the first SIGKILL,

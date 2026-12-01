@@ -436,7 +436,8 @@ def shell_runs_script(argv: list, stdin: str) -> bool:
     """Whether a shell runs a script rather than being an interactive one: an operand after its options (the command string
     of -c, -ec, -lc, or a script file, bash job.sh), or with none a standard input that is no terminal (`... | bash`,
     `bash -s < job.sh`), which it reads its commands from. `stdin` is the target of its fd 0 (empty when it cannot be read,
-    which is not known to be a terminal). The options -o and -O take a value, and so do --rcfile and --init-file. `argv` holds
+    which is not known to be a terminal). The options -o and -O take a value, also inside a cluster (-iO extglob, one value for
+    each), and so do --rcfile and --init-file. `argv` holds
     the arguments only (/proc/PID/cmdline split at NUL ends in an empty piece, which is no operand)."""
     i = 1
     while i < len(argv):
@@ -449,7 +450,7 @@ def shell_runs_script(argv: list, stdin: str) -> bool:
             i += 2 if a in SHELL_VALUED_LONG else 1
             continue
         if a[:1] in ("-", "+") and len(a) > 1:
-            i += 2 if a[1:] in ("o", "O") else 1
+            i += 1 + sum(c in "oO" for c in a[1:])
             continue
         return True
     return not (stdin.startswith("/dev/pts/") or stdin.startswith("/dev/tty"))
@@ -987,6 +988,19 @@ def _all_stopped(pid: int) -> bool:
     return True
 
 
+def _switches(pid: int) -> Optional[tuple]:
+    """The context switches of each thread of a process (voluntary and not): a stopped process makes none, so a change
+    shows that it ran meanwhile, even when it stopped again (a SIGCONT, a chdir, a SIGSTOP to itself). None when it is gone."""
+    try:
+        out = []
+        for tid in sorted(os.listdir(f"/proc/{pid}/task")):
+            text = _read(f"/proc/{pid}/task/{tid}/status")
+            out.append((tid, tuple(line.split()[1] for line in text.splitlines() if "ctxt_switches:" in line)))
+        return tuple(out)
+    except OSError:
+        return None
+
+
 def _boot_ticks() -> int:
     """Now, in the clock ticks since boot that a process start time (field 22 of /proc/PID/stat) is counted in."""
     return int(float(_read("/proc/uptime").split()[0]) * os.sysconf("SC_CLK_TCK"))
@@ -1074,12 +1088,23 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
             if time.monotonic() >= deadline:
                 return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors, False, 0.0, True, True)
             time.sleep(0.01)
+        # what each has run so far, read again until two reads agree (the switch into the stop is counted once it is done)
+        runs = {}
+        for _fd, p, _was in frozen:
+            seen, runs[p.pid] = None, _switches(p.pid)
+            while runs[p.pid] != seen and time.monotonic() < deadline + STOP_WAIT_S:
+                seen = runs[p.pid]
+                time.sleep(0.005)
+                runs[p.pid] = _switches(p.pid)
+        def ran(p: Proc) -> bool:
+            now = _switches(p.pid)
+            return not _all_stopped(p.pid) or (now is not None and now != runs[p.pid])  # one gone is no longer to signal
         if frozen and stopped():
             return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors)  # a stop during the last stop: no third look
         if frozen and ready is not None and not ready():
             return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors, False, 0.0, True)
-        if not all(_all_stopped(p.pid) for _fd, p, _was in frozen):
-            # one ran again while the look read them: what it did meanwhile (a fork) is not in that look
+        if any(ran(p) for _fd, p, _was in frozen):
+            # one ran again while the look read them (and may have stopped again): what it did meanwhile (a fork, a chdir) is not in that look
             return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors, False, 0.0, True, True)
         changed = False
         lead_ms = 0.0
@@ -1089,8 +1114,8 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
             if not _guards_hold(guards):
                 changed = True
                 break
-            if not _all_stopped(p.pid):
-                resumed = True  # it runs again: it may have forked a child no signal reaches
+            if ran(p):
+                resumed = True  # it ran again: it may have forked a child no signal reaches, or changed what it is
                 break
             try:
                 if not _same_program(p, _role_now(p.pid), {q.pid for q in hit}):

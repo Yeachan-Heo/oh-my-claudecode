@@ -749,8 +749,9 @@ print(json.dumps([sorted(p.pid for p in mg.kill_list(tree, cli())), sorted(p.pid
 import pty, subprocess, time
 cases = [["bash"], ["-bash"], ["bash", "-i"], ["bash", "--login"], ["bash", "-o", "vi"], ["bash", "--"],
          ["bash", "--rcfile", "/tmp/custom", "-i"], ["bash", "--init-file", "/tmp/custom"], ["bash", "-s"],
+         ["bash", "-iO", "extglob"], ["bash", "-Oi", "extglob"], ["bash", "-io", "vi"], ["bash", "-oO", "vi", "extglob"],
          ["bash", "-c", "job"], ["sh", "-ec", "job"], ["bash", "-lc", "job"], ["bash", "job.sh"], ["bash", "-o", "vi", "job.sh"], ["bash", "--", "job.sh"],
-         ["bash", "--rcfile", "/tmp/custom", "job.sh"]]
+         ["bash", "--rcfile", "/tmp/custom", "job.sh"], ["bash", "-iO", "extglob", "job.sh"]]
 on_tty = [mg.shell_runs_script(a, "/dev/pts/3") for a in cases]
 # with no operand, a shell whose fd 0 is no terminal reads its commands from it (a pipe, a file, bash -s < job.sh)
 stdin = [mg.shell_runs_script(["bash"], "pipe:[4026]"), mg.shell_runs_script(["bash", "-s"], "/home/ops/job.sh"),
@@ -772,7 +773,7 @@ try:
 finally:
     os.close(main); os.close(term)
 print(json.dumps([on_tty, stdin, seen(["bash", "-c", "sleep 60; exec sleep 61"]), fed, typed]))`)).toEqual([
-      [false, false, false, false, false, false, false, false, false, true, true, true, true, true, true, true],
+      [false, false, false, false, false, false, false, false, false, false, false, false, false, true, true, true, true, true, true, true, true],
       [true, true, true, true, false], true, true, false]);
   });
 
@@ -1702,6 +1703,73 @@ finally:
     for pid in made:
         os.kill(pid, 9)
 print(json.dumps(out))`)).toEqual([0, false, true, true, true]);
+  });
+
+  it('a victim run again that changes its directory and stops itself again is told by its context switches: no signal', () => {
+    expect(runJson<unknown>(`
+import signal, subprocess, time
+from unittest import mock
+code = ("import os, signal, time\\n"
+        "def cont(*_):\\n    os.chdir('/')\\n    print('moved', flush=True)\\n    os.kill(os.getpid(), signal.SIGSTOP)\\n"
+        "signal.signal(signal.SIGCONT, cont)\\nprint('up', flush=True)\\nwhile True:\\n    time.sleep(1)\\n")
+def restop(x):
+    os.kill(x.pid, signal.SIGCONT)  # a supervisor continues it; it moves and stops itself again
+    x.stdout.readline()
+    while mg._stat_fields(x.pid)[1] != "T":
+        time.sleep(0.01)
+a = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+b = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+c = subprocess.Popen(["sleep", "60"])
+real = mg.signal.pidfd_send_signal
+def first(fd, sig, *x):
+    real(fd, sig, *x)
+    if sig == signal.SIGKILL and fd == pins[c.pid]:
+        restop(b)
+pins = {}
+def pin(p):
+    pins[p.pid] = real_pin(p)
+    return pins[p.pid]
+real_pin = mg.pin_victim
+try:
+    a.stdout.readline(); b.stdout.readline()
+    w = mg.kill_procs([live(a.pid)], 2.0, ready=lambda: restop(a) or True)
+    with mock.patch.object(mg, "pin_victim", side_effect=pin), mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=first):
+        v = mg.kill_procs([live(c.pid), live(b.pid)], 2.0, ready=lambda: True)
+    out = [w.sent, w.withdrawn, w.unstopped, a.poll() is None, v.sent, v.confirmed, v.resumed, b.poll() is None]
+finally:
+    for x in (a, b, c):
+        x.kill(); x.wait()
+print(json.dumps(out))`)).toEqual([0, true, true, true, 1, false, true, true]);
+  });
+
+  it('a victim gone before its signal ends no signalling, and a switch still counted as the stop settles is no run', () => {
+    expect(runJson<unknown>(`
+import signal, subprocess
+from unittest import mock
+a, b, c = (subprocess.Popen(["sleep", "60"]) for _ in range(3))
+real = mg.signal.pidfd_send_signal
+def first(fd, sig, *x):
+    real(fd, sig, *x)
+    if sig == signal.SIGKILL and b.poll() is None:  # another one ends the second victim meanwhile
+        b.kill(); b.wait()
+real_switches = mg._switches
+reads = {}
+def settling(pid):
+    reads[pid] = reads.get(pid, 0) + 1
+    now = real_switches(pid)
+    return now if now is None or reads[pid] > 1 else ()  # the first read is taken before the switch into the stop is counted
+try:
+    with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=first):
+        w = mg.kill_procs([live(a.pid), live(b.pid), live(c.pid)], 2.0, ready=lambda: True)
+    d = subprocess.Popen(["sleep", "60"])
+    with mock.patch.object(mg, "_switches", side_effect=settling):
+        v = mg.kill_procs([live(d.pid)], 2.0, ready=lambda: True)
+    d.wait()
+    out = [w.sent, w.confirmed, w.resumed, sorted(p.pid for p in w.victims) == sorted([a.pid, c.pid]), v.sent, v.confirmed, v.withdrawn]
+finally:
+    for x in (a, b, c):
+        x.kill(); x.wait()
+print(json.dumps(out))`)).toEqual([2, true, false, true, 1, true, false]);
   });
 
   it('a victim run again after an earlier one was killed gets no signal, and the kill stays unconfirmed', () => {
