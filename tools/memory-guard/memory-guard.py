@@ -782,8 +782,9 @@ def file_args(argv: list, cwd: str, markers: tuple = (), launch_cwd: str = "") -
     # a directory an option names for resolving the entry (bun --cwd=DIR cli.js) is a base too: the process resolves against it, not
     # against its working directory, which it may change
     bases = [cwd] + [d for d in (launch_cwd, *_cwd_options(argv)) if d and d != cwd]
-    for a in argv[1:MAX_FILE_ARGS + 1]:
-        for base in bases:
+    for arg in argv[1:MAX_FILE_ARGS + 1]:
+        # the value attached to an option (--require=/opt/.../register.js) is read as an argument of its own as well
+        for a, base in ((a, base) for a in ((arg, arg.split("=", 1)[1]) if arg.startswith("-") and "=" in arg else (arg,)) for base in bases):
             f = _path_arg(a, base, equals=True)
             if f and ("/" in a or a[:5].lower() == "file:" or os.path.isfile(f) or any(m in f for m in markers)) and f not in out:
                 out.append(f)
@@ -1139,7 +1140,11 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
     stop = select.poll()
     if wake_fd is not None:
         stop.register(wake_fd, select.POLLIN)
-    stopped = lambda: wake_fd is not None and bool(stop.poll(0))
+    def stopped() -> bool:
+        try:
+            return wake_fd is not None and bool(stop.poll(0))
+        except OSError:  # the stop requests cannot be read (ENOMEM): read as one, so the signalling ends where it stands, unconfirmed
+            return True
     since = _boot_ticks() - 1  # before any SIGSTOP: a process started from now on can be a child of a victim run again
     resumed = False
     try:
@@ -1246,6 +1251,7 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
             fds.append(fd)
             hit.append(p)
         remaining = len(fds)
+        woken = False
         if fds:
             try:
                 poller = select.poll()
@@ -1254,7 +1260,6 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                 if wake_fd is not None:
                     poller.register(wake_fd, select.POLLIN)  # a stop request ends the wait, the kill stays unconfirmed
                 deadline = time.monotonic() + wait_s  # the full wait after the last signal, whatever the checks before it took
-                woken = False
                 while remaining and not woken and deadline - time.monotonic() > 0:
                     for fd, _ in poller.poll(max(1, int((deadline - time.monotonic()) * 1000))):
                         if fd == wake_fd:
@@ -1267,10 +1272,14 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
             # an ancestor or the spared root that changed meanwhile (an exec from a trap once its child died) may run what
             # the victims would have: the kill is not confirmed
             changed = changed or not _guards_hold(guards)
-            try:
-                resumed = resumed or _spawned_since(since, [p for _fd, p, _was in frozen], guards)
-            except OSError:  # EMFILE and the like after the signals: the kill was sent, it is only not confirmed
-                resumed = True
+            # a stop request ended the wait: the kill is not confirmed, and the stop is not delayed by a walk of /proc
+            if woken:
+                interrupted = True
+            else:
+                try:
+                    resumed = resumed or _spawned_since(since, [p for _fd, p, _was in frozen], guards)
+                except OSError:  # EMFILE and the like after the signals: the kill was sent, it is only not confirmed
+                    resumed = True
     finally:
         killed = {p.pid for p in hit}
         for fd, p, was in frozen:
@@ -1532,6 +1541,9 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
                   "no signal sent")
         return False
     guards = ancestors(tree.root, {q.pid: q for q in procs2})
+    # the ancestors end at a process the scan did not read (a read error), not at pid 1: the orphans of a victim may go to it (a
+    # subreaper) where no look for a child started since reaches, so the kill is not confirmed
+    gap = (guards[-1] if guards else tree.root).ppid > 1
     spared = all(p.pid != tree.root.pid for p in victims)
     if spared:
         # a root shell spared (an interactive one) is read like an ancestor: a child it starts once its stopped child dies (a
@@ -1560,13 +1572,13 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     st.kills.append(killed_s)
     # A spared root may start a replacement any time after its child died (a SIGCHLD trap that sleeps first): no wait shows that
     # it will not, so a kill that spared one is not confirmed.
-    if w.confirmed and not spared:
+    if w.confirmed and not spared and not gap:
         env.write(line("KILLED-CONFIRMED", f"signals={w.sent} after_ms={w.ms:.0f}"))
     else:
         for p in w.victims:
             st.skipped_until[(p.pid, p.start)] = killed_s + cfg.unconfirmed_backoff_s
         env.write(line("KILLED-NOT-CONFIRMED", f"signals={w.sent} waited_ms={w.ms:.0f}" + (f" errors={w.errors}" if w.errors else "")
-                       + (" role_changed=1" if w.changed else "") + (" resumed=1" if w.resumed else "") + (" spared_root=1" if spared else "")))
+                       + (" role_changed=1" if w.changed else "") + (" resumed=1" if w.resumed else "") + (" spared_root=1" if spared else "") + (" ancestry_gap=1" if gap else "")))
     return "killed"
 
 

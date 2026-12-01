@@ -1425,6 +1425,62 @@ for fail in ("enomem", "long"):
 print(json.dumps(out))`)).toEqual([[1, false], [1, false]]);
   });
 
+  it('a stop poll that fails after the first signal ends the signalling and leaves the kill sent and unconfirmed', () => {
+    expect(runJson<unknown>(`
+import errno, signal, subprocess
+from unittest import mock
+a = subprocess.Popen(["sleep", "60"])
+b = subprocess.Popen(["sleep", "60"])
+real = mg.signal.pidfd_send_signal
+killed = []
+class Poll:
+    def __init__(self):
+        self.p = real_poll()
+    def register(self, *x):
+        self.p.register(*x)
+    def unregister(self, *x):
+        self.p.unregister(*x)
+    def poll(self, *x):
+        if killed:  # the stop requests cannot be read once the first victim got its signal
+            raise OSError(errno.ENOMEM, "Cannot allocate memory")
+        return self.p.poll(*x)
+real_poll = mg.select.poll
+def note(fd, sig, *x):
+    real(fd, sig, *x)
+    if sig == signal.SIGKILL:
+        killed.append(fd)
+r, wfd = os.pipe()
+try:
+    with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=note), mock.patch.object(mg.select, "poll", side_effect=Poll):
+        w = mg.kill_procs([live(a.pid), live(b.pid)], 2.0, r, ready=lambda: True)
+    out = [w.sent, w.confirmed, len(w.victims), [a.poll() is None, b.poll() is None].count(True)]
+finally:
+    for x in (a, b):
+        x.kill(); x.wait()
+print(json.dumps(out))`)).toEqual([1, false, 1, 1]);
+  });
+
+  it('a stop request that ends the wait after the signals leaves the kill unconfirmed without a walk of /proc', () => {
+    expect(runJson<unknown>(`
+import signal, subprocess
+from unittest import mock
+a = subprocess.Popen(["sleep", "60"])
+r, wfd = os.pipe()
+real = mg.signal.pidfd_send_signal
+def send(fd, sig, *x):
+    real(fd, sig, *x)
+    if sig == signal.SIGKILL:
+        os.write(wfd, b"x")  # the stop arrives once the signal is sent, during the wait
+walks = []
+try:
+    with mock.patch.object(mg, "_spawned_since", side_effect=lambda *x: walks.append(1) or False), \
+         mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=send):
+        w = mg.kill_procs([live(a.pid)], 5.0, r, ready=lambda: True)
+finally:
+    a.kill(); a.wait()
+print(json.dumps([w.sent, w.confirmed, walks]))`)).toEqual([1, false, []]);
+  });
+
   it('a victim run again while its role is read before the signal gets none', () => {
     expect(runJson<unknown>(`
 import signal, subprocess, time
@@ -1840,6 +1896,19 @@ for argv in (["bun", "--cwd=" + pkg, "cli.js"], ["bun", "--cwd", pkg, "cli.js"])
     out.append(pkg + "/cli.js" in files)
 out.append(pkg + "/cli.js" not in mg.file_args(["bun", "--", "--cwd=" + pkg, "cli.js"], "/home/ops/project", tuple(c.protected_exe_markers)))  # after -- it is data
 print(json.dumps(out))`)).toEqual([true, true, true]);
+  });
+
+  it('a path attached to an interpreter option (--require=FILE) is read, so a main that preloads the SDK keeps its protection', () => {
+    expect(runJson<unknown>(`
+sdk = "/opt/n/node_modules/@anthropic-ai/claude-agent-sdk/register.js"
+c = cli()
+out = []
+for opt in ("--require=", "--import=", "-r="):
+    files = mg.file_args(["node", opt + sdk, "-e", "1"], "/home/ops/project", tuple(c.protected_exe_markers))
+    out.append(sdk in files)
+main = proc("node", 2.0, adj=0, exe="/usr/bin/node")._replace(files=mg.file_args(["node", "--require=" + sdk, "-e", "1"], "/home/ops", tuple(c.protected_exe_markers)))
+out.append(bool(mg.is_member(main, c)))
+print(json.dumps(out))`)).toEqual([true, true, true, false]);
   });
 
   it('the executable decides Node or Bun over a custom argv[0], and a file: URL entry may start with a dash', () => {
@@ -2309,6 +2378,17 @@ for root in (proc("bash", 0.01, start=YOUNG, pid=95, ppid=1), proc("bash", 0.01,
     mg.step(cli(), env, st, 999999)
     out.append([env.lines[-1].split()[0], "spared_root=1" in env.lines[-1], (96, YOUNG) in st.skipped_until])
 print(json.dumps(out))`)).toEqual([['KILLED-NOT-CONFIRMED', true, true], ['KILLED-CONFIRMED', false, false]]);
+  });
+
+  it('a kill under ancestors that end at a process the scan did not read is not confirmed: an orphan may go to it', () => {
+    expect(runJson<unknown>(`
+out = []
+for ppid in (1, 77):  # 77: a subreaper whose read failed, so the scan has no entry for it
+    env = Fake([proc("bash", 0.01, start=YOUNG, pid=95, ppid=ppid, cgroup=SESSION)._replace(runs_script=True), proc("python", 17.0, start=YOUNG, pid=96, ppid=95)], meminfo(10.0))
+    st = mg.State()
+    mg.step(cli(), env, st, 999999)
+    out.append([env.lines[-1].split()[0], "ancestry_gap=1" in env.lines[-1], (96, YOUNG) in st.skipped_until])
+print(json.dumps(out))`)).toEqual([['KILLED-CONFIRMED', false, false], ['KILLED-NOT-CONFIRMED', true, true]]);
   });
 
   it('a pressure still high after the pinning lets the kill go on', () => {

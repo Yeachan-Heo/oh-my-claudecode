@@ -128,7 +128,9 @@ on the same memory picture of the host.
   not (never logged, it can hold secrets). A relative argument (a relative `file:` URL too) also counts as resolved against the directory the process
   was started in (`PWD` of its environment, no other variable is read) and against a directory given with `--cwd` (Bun
   resolves its entry there), so a main that changed its directory keeps its
-  protection and its children keep it as their session-main ancestor. What it does not cover: a main whose arguments no longer name the launcher (a wrapper that rewrites argv
+  protection and its children keep it as their session-main ancestor. A path attached to an option
+  (`node --require=/opt/.../@anthropic-ai/claude-agent-sdk/register.js -e ...`) is read as an argument too, so a
+  launcher marker in a preload protects a main run from a string. What it does not cover: a main whose arguments no longer name the launcher (a wrapper that rewrites argv
   before running the real entry point), a main run from a string or a pipe (`node -e`, heredoc scripts), a launcher
   shim with an unexpected basename, a main whose working directory cannot be read and whose launcher is a relative
   path (the guard skips relative arguments instead of resolving them against its own directory), and install layouts
@@ -156,9 +158,12 @@ on the same memory picture of the host.
   run again right before its own SIGKILL gets none and ends the signalling, and a process started since the first
   SIGSTOP in a victim's cgroup, as a child of a victim or of where its orphans go (an ancestor, pid 1), leaves the kill
   unconfirmed (`resumed=1`). A kill that spared the root shell is never confirmed (`spared_root=1`): its
-  trap may start a replacement at any time after its child died. Victims the kill does not reach are continued (SIGCONT), except one that
+  trap may start a replacement at any time after its child died. Nor is a kill under ancestors that end at a process
+  the scan could not read rather than at pid 1 (`ancestry_gap=1`): the orphans of a victim may go to that process (a
+  subreaper), where the look for a child started since does not reach. Victims the kill does not reach are continued (SIGCONT), except one that
   was stopped before. The kill line records that last look, its description included. The kill throttles count from the first SIGKILL,
-  and the confirmation wait starts after the last one, not from the start of these checks. A stop request ends the
+  and the confirmation wait starts after the last one, not from the start of these checks. A stop request that ends the confirmation wait leaves the kill unconfirmed at once,
+  without that look, and a stop request poll that fails is read as a stop request. A stop request ends the
   signalling of a victim list where it stands.
 - A session below the minimum candidate size is invisible to the guard (many average jobs at once), as is growth outside
   processes (page cache, tmpfs) and an allocator faster than the headroom to the growth threshold reaches the kernel's
