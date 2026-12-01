@@ -1971,8 +1971,9 @@ const privateEntry = (dir, privatePaths) => {
   return privatePaths.find((p) => !p || (isAbsolutePath(p) ? starts.some((x) => x === p || x.startsWith(`${p}/`)) : `/${v}/`.includes(`/${p}/`)));
 };
 // A path as the entries are kept (one slash for a run of slashes and backslashes, lower case), a leading ~, $HOME or $env:USERPROFILE as the home directory.
-// A UNC share (\\server\share) keeps its two leading slashes, so that resolvePath can keep its root; privateEntry reads it with one.
-const shellPath = (text, home) => text.replace(/^[\\/]{2}(?=[^\\/])/, '\0').replace(/[\\/]+/g, '/').replace(/^\0/, '//').toLowerCase().replace(/^(?:~|\$\{?home\}?|\$env:userprofile)(?=$|\/)/, () => home?.toLowerCase() ?? '~');
+// A UNC share (\\server\share) keeps its two leading slashes, so that resolvePath can keep its root; privateEntry reads it with one. The provider that
+// qualifies a PowerShell path (FileSystem::C:\Data) is taken off.
+const shellPath = (text, home) => text.replace(/^(?:microsoft\.powershell\.core\\)?filesystem::/i, '').replace(/^[\\/]{2}(?=[^\\/])/, '\0').replace(/[\\/]+/g, '/').replace(/^\0/, '//').toLowerCase().replace(/^(?:~|\$\{?home\}?|\$env:userprofile)(?=$|\/)/, () => home?.toLowerCase() ?? '~');
 const isAbsolutePath = (path) => /^(?:\/|~|[a-z]:)/.test(path);
 // `text` as opened from `dir`, with . and .. resolved ('' is the root); undefined when it cannot be told (a variable, ~user or ~+, a relative path from
 // an unknown directory, .. above the home or a drive, a path longer than a file system takes).
@@ -2038,7 +2039,7 @@ function privateListing(text, dirs, privatePaths) {
   if (!tails.length) return undefined;
   for (const line of String(text ?? '').split('\n')) {
     const path = line.trimStart().replace(/[\\/]+/g, '/').replace(/^(?:\.\/)+/, '').toLowerCase();
-    const found = tails.find(([t]) => path.startsWith(t) && (path[t.length] === '/' || (/\.\w+$/.test(t) ? /^(?::|-\d)/ : /^[:-]\d/).test(path.slice(t.length, t.length + 2))));
+    const found = tails.find(([t]) => path.startsWith(t) && (path[t.length] === '/' || (/\.[^/]+$/.test(t) ? /^(?::|-\d)/ : /^[:-]\d/).test(path.slice(t.length, t.length + 2))));
     if (found) return found[1];
   }
   return undefined;
@@ -2052,7 +2053,29 @@ function privateListing(text, dirs, privatePaths) {
 function closingParentheses(command) {
   const out = new Map();
   const open = [];
+  const heredocs = [];
   for (let j = 0; j < command.length; j++) {
+    // the body of a here-document is data: a quote or a parenthesis in it opens or closes nothing (<< outside a (( is no shift)
+    if (command[j] === '<' && command[j + 1] === '<' && command[j + 2] !== '<' && !open.some((o) => command[o + 1] === '(')) {
+      const here = heredocAt(command, j);
+      if (here) heredocs.push(here);
+      j += here ? here.length - 1 : 1;
+      continue;
+    }
+    if (command[j] === '\n' && heredocs.length) {
+      let at = j + 1;
+      while (heredocs.length) {
+        const { mark, tabs } = heredocs.shift();
+        while (at < command.length) {
+          const end = command.indexOf('\n', at);
+          const line = command.slice(at, end < 0 ? command.length : end);
+          at += line.length + 1;
+          if ((tabs ? line.replace(/^\t+/, '') : line) === mark) break;
+        }
+      }
+      j = at - 1;
+      continue;
+    }
     // a parenthesis quoted, escaped or in a comment opens or closes nothing ($(( $(: '(') << 2 )), $(( $(printf 1 # ( and a newline) << 2 )))
     if (command[j] === '\\') j++;
     else if (command[j] === '#' && (j === 0 || /[\s;&|()]/.test(command[j - 1]))) j = command.indexOf('\n', j) < 0 ? command.length : command.indexOf('\n', j) - 1;
@@ -2269,7 +2292,9 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   // The words of a change anywhere in the command, also inside a word (the string of eval or bash -c), and the ones read as the verb of a command.
   // In Bash an expansion splits a word as well (cd$IFS/data: IFS splits the expanded value).
   const cdWords = commands.reduce((n, c) => n + c.words.flatMap((w) => w.split(powershell ? /[\s;&|()`]+/ : /[\s;&|()`$]+/))
-    .filter((w) => (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(commandName(w, powershell))).length, 0);
+    .filter((w) => (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(commandName(w, powershell))).length
+    // and a verb an expansion builds may be cd (c${x}d with x empty)
+    + (!powershell && /[$`]/.test(commandWord(c.words, false) ?? '') ? 1 : 0), 0);
   let changed = 0;
   const decides = new Array(commands.length);
   // Read from the end: `chained` is whether every command after this one but the last follows by &&, `later` whether there is a command after it.
@@ -2405,9 +2430,10 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   }
   if (subshells.length) [now, previous, shell.stack.top] = subshells[0];
   if (failed && from.held !== undefined && now.held === undefined) now = from;
-  // Fail closed into a private directory: a call that names one and holds a word of a change that was not read as one (behind syntax the tracker
-  // does not model) is taken to have entered it.
-  if (named !== undefined && now.held === undefined && cdWords > changed) now = { dir: undefined, held: named };
+  // Fail closed into a private directory: a call that names one, or reaches one by a relative word, and holds a word of a change that was not read as
+  // one (behind syntax the tracker does not model, "$(Set-Location Private)" in PowerShell) is taken to have entered it.
+  const reached = named ?? hit;
+  if (reached !== undefined && now.held === undefined && cdWords > changed) now = { dir: undefined, held: reached };
   // The host's note that it put the shell back, at the end of the result of the call that changed the directory.
   const note = now === from ? -1 : text.lastIndexOf(RESET_NOTE);
   const reset = note < 0 || (note > 0 && text[note - 1] !== '\n') ? '' : text.slice(note + RESET_NOTE.length).trimEnd();
