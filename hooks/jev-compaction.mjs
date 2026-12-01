@@ -2094,7 +2094,9 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     let owner; // the prefix whose options are being read
     const options = []; // [prefix, option]
     for (; k < words.length; k++) {
-      const w = words[k];
+      // `buil\tin` and `comm\and` are the builtins they spell (an escaped reserved word such as `\time` or `i\f` is no keyword, so only these two).
+      const plain = !powershell && words[k].includes('\\') ? unescaped(words[k]) : words[k];
+      const w = plain === 'command' || plain === 'builtin' ? plain : words[k];
       if (owner !== undefined && w.startsWith('-') && w !== '-') {
         options.push([owner, w]); // `--`, which ends them, is passed over the same way
         continue;
@@ -2368,18 +2370,22 @@ async function directoryWalk($, e, cfg, messages, deadline) {
   const kept = { rows: session.dirRows.get(e.agentId), earlier: session.dirCalls.get(e.agentId) };
   return { cwd, walk: privateByDirectory(messages, cfg.privatePaths, { start, cwd, home: cfg.privateHome, ...kept }) };
 }
-// A saved shell with its directories judged under `privatePaths`: a known directory by the list, a private path held for an unknown one only while the
-// list still holds it.
+// A saved shell with its directories judged under `privatePaths`: a known directory by the list; an unknown one stays private while its private path and
+// the list overlap either way (the old path inside a new entry, or a new entry inside the old path or named anywhere, which it may stand in). The stack is
+// copied node by node, a node that links to itself (the endless stack of an unsure pushd or popd) included.
 function reclassified(state, privatePaths) {
-  const at = (x) => x && {
-    ...x,
-    held: (x.dir === undefined ? undefined : privateEntry(x.dir, privatePaths)) ?? (x.held !== undefined && privateEntry(x.held, privatePaths) !== undefined ? x.held : undefined),
-  };
+  const unknownHeld = (held) => (held === undefined ? undefined
+    : privateEntry(held, privatePaths) ?? privatePaths.find((p) => !isAbsolutePath(p) || privateEntry(p, [held]) !== undefined));
+  const at = (x) => x && { ...x, held: x.dir === undefined ? unknownHeld(x.held) : privateEntry(x.dir, privatePaths) ?? unknownHeld(x.held) };
+  const copies = new Map();
   const node = (n) => {
     if (!n) return n;
-    const x = at(n.x);
-    const below = node(n.below);
-    return { x, below, held: x?.held ?? below?.held };
+    if (copies.has(n)) return copies.get(n);
+    const out = { x: at(n.x) };
+    copies.set(n, out);
+    out.below = node(n.below);
+    out.held = out.x?.held ?? (out.below === out ? undefined : out.below?.held);
+    return out;
   };
   return state && { ...state, at: at(state.at), oldpwd: at(state.oldpwd), top: node(state.top) };
 }

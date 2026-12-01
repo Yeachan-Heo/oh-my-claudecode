@@ -307,6 +307,8 @@ describe('private paths reached through the shell directory', () => {
     ['a backslash inside the command name', 'c\\d clients'],
     ['a here-string with a descriptor', '3<<<x cd clients'],
     ['builtin ended by --', 'builtin -- cd clients'],
+    ['an escaped builtin', 'buil\\tin cd clients'],
+    ['an escaped command', 'comm\\and -p cd clients'],
     ['two options of command', 'command -p -p cd clients'],
     ['an option of time', 'time -p cd clients'],
   ])('enters it by a relative change after %s', async (_label, command) => {
@@ -1729,6 +1731,34 @@ describe('a list of private paths that changes between two compactions', () => {
     session.$.env.get = async (n) => (n === 'OMC_JEV_COMPACT_PRIVATE_PATHS' ? '/data/new' : get(n));
     const second = [bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
     expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
+  });
+
+  it('keeps an unknown private directory private when the list narrows to an entry inside it', async () => {
+    const session = await host({ ...TRACING, start: '/work/app', env: { ...TRACING.env, OMC_JEV_COMPACT_PRIVATE_PATHS: '/data' } });
+    const one = await session.compact(conversation([bash('cd /data/clie?ts'), bash('ls')]));
+    const get = session.$.env.get;
+    session.$.env.get = async (n) => (n === 'OMC_JEV_COMPACT_PRIVATE_PATHS' ? '/data/clients' : get(n));
+    const second = [bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
+  });
+
+  it('copies a saved stack that links to itself (an unsure pushd) under the new list', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const one = await session.compact(conversation([bash('cd /data/clients'), bash('pushd -n /tmp'), bash('ls')]));
+    const get = session.$.env.get;
+    session.$.env.get = async (n) => (n === 'OMC_JEV_COMPACT_PRIVATE_PATHS' ? '/data/clients, /srv/other' : get(n));
+    // any popd leads into the private directory, and every call there is held
+    const second = [bash('popd'), bash('cat list.csv'), bash('cat /work/app/build.log')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [1, 2]);
+  });
+
+  it('keeps a private entry of a saved stack under the new list, so a turn of the stack stays private', async () => {
+    const session = await host({ ...TRACING, start: '/work/app', env: { ...TRACING.env, OMC_JEV_COMPACT_PRIVATE_PATHS: '/old/private' } });
+    const one = await session.compact(conversation([bash('cd /data/clients && pushd /work/app'), bash('ls')]));
+    const get = session.$.env.get;
+    session.$.env.get = async (n) => (n === 'OMC_JEV_COMPACT_PRIVATE_PATHS' ? '/data/clients' : get(n));
+    const second = [bash('pushd +1'), bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [1]);
   });
 
   it('judges the directory a summary of the host left the shell in under the new list', async () => {
