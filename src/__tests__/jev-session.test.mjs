@@ -46,7 +46,7 @@ describe('launcher of background sessions', () => {
   let briefFile;
   let server;
   let port;
-  let received;
+  let received = []; // the requests of the fake Jev server, also before a start() ran (a case may call run() directly)
   let handler;
   let counter = 0;
 
@@ -947,6 +947,135 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
     }
   }, SLOW);
 
+  // A relative entry of the list after a separator ("docs/kappa-box/plan"): the session name of the rows and of the settings file name goes
+  // through the shared mask of the Jev logs (scripts/lib/jev-private-paths.mjs), which reads an entry there too.
+  it('with OMC_JEV_COMPACT_PRIVATE_PATHS a relative entry of the list is hidden in the session name also after a separator (a slash, "./", a backslash, another letter case): the row and the settings file name; the session gets the name as it is', async () => {
+    const listed = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'kappa-box' };
+    for (const [name, masked, slug] of [
+      ['Track docs/kappa-box/plan', 'Track docs/[private path]', 'track-docs-private-path'],
+      ['Track ./kappa-box/plan', 'Track ./[private path]', 'track-private-path'],
+      ['Track docs\\kappa-box\\plan', 'Track docs\\[private path]', 'track-docs-private-path'],
+      ['Track DOCS/Kappa-Box/plan', 'Track DOCS/[private path]', 'track-docs-private-path'],
+    ]) {
+      const r = await start({ args: ['--name', name], env: listed });
+      assert.equal(r.result.code, 0, `${name}: ${r.result.stderr.slice(0, 300)}`);
+      assert.equal(r.row.name, masked, `${name}: ${js(r.row)}`);
+      const file = valueOf(r.argv, '--settings');
+      assert.match(basename(file), new RegExp(`^${slug}-\\d+-[0-9a-f]{8}\\.json$`), `${name}: ${file}`);
+      // The start itself works with the real name.
+      assert.equal(valueOf(r.argv, '--name'), name, `${name}: ${js(r.argv)}`);
+      assert.equal(JSON.parse(readFileSync(file, 'utf8')).env.OMC_SESSION_NAME, name);
+    }
+  }, SLOW);
+
+  it('with OMC_JEV_COMPACT_PRIVATE_PATHS a refused start, a dry run and every kind of resume hide a relative entry after a separator in the session name', async () => {
+    const sessionsFile = join(tmp, 'sessions-private-relative');
+    writeFileSync(sessionsFile, '25\n');
+    const listed = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'kappa-box' };
+    const full = poolEnv({ FAKE_SESSIONS_FILE: sessionsFile, ...listed });
+    const named = ['--name', 'Track docs/kappa-box/plan'];
+    const refused = await start({ env: full, args: named });
+    assert.ok(refused.row.result === 'pool-refused' && refused.row.name === 'Track docs/[private path]', js(refused.row));
+    const dry = await start({ env: listed, args: [...named, '--dry-run'] });
+    assert.ok(dry.row.result === 'dry-run' && dry.row.name === 'Track docs/[private path]', js(dry.row));
+    // The command a dry run prints is the one a start would run: the name as it is, the settings file name without the path.
+    assert.match(dry.result.stdout, /--name "Track docs\/kappa-box\/plan" --settings \S+track-docs-private-path-/);
+    const logs = join(logsRoot, `s${++counter}`);
+    mkdirSync(logs, { recursive: true });
+    const resume = ['--resume', 'pth000004', '--prompt', 'p', '--cwd', project, ...named, '--no-advisor'];
+    for (const [extra, flags, result] of [[listed, [], 'resume'], [listed, ['--dry-run'], 'dry-run'], [full, [], 'pool-refused']]) {
+      const done = await run([...resume, ...flags], launcherEnv({ logs, extra }));
+      const row = rowsOf(logs, 'sessions.jsonl').at(-1);
+      assert.ok(row.mode === 'resume' && row.result === result && row.name === 'Track docs/[private path]', js(row));
+      if (result === 'resume') assert.match(basename(valueOf(readArgv(), '--settings')), /^track-docs-private-path-\d+-[0-9a-f]{8}\.json$/);
+      if (result === 'dry-run') assert.match(done.stdout, /--settings \S+track-docs-private-path-/);
+    }
+    const files = readdirSync(join(logs, 'session-settings')); // only the resume that ran wrote a file
+    assert.equal(files.length, 1, js(files));
+    assert.match(files[0], /^track-docs-private-path-\d+-[0-9a-f]{8}\.json$/);
+  }, SLOW);
+
+  it('without an entry of OMC_JEV_COMPACT_PRIVATE_PATHS that names it, a relative path in the session name stays in the rows and in the settings file name', async () => {
+    const name = 'Track docs/kappa-box/plan';
+    const slug = /^track-docs-kappa-box-plan-\d+-[0-9a-f]{8}\.json$/;
+    for (const value of [undefined, '', 'ab, /,C:\\', '/vol/acme-ledger']) {
+      const env = value === undefined ? {} : { OMC_JEV_COMPACT_PRIVATE_PATHS: value };
+      const r = await start({ args: ['--name', name], env });
+      assert.equal(r.row.name, name, `${value}: ${js(r.row)}`);
+      assert.match(basename(valueOf(r.argv, '--settings')), slug, String(value));
+    }
+  }, SLOW);
+
+  // The brief and the working directory of the rows and the working directory of the log context go through the same shared mask: a relative
+  // entry of the list also hides them when a separator stands before it ("<directory>/<entry>/brief.md").
+  it('with OMC_JEV_COMPACT_PRIVATE_PATHS a relative entry of the list is hidden in the brief and the cwd of every row and in the cwd of the log context, also after a separator', async () => {
+    const sessionsFile = join(tmp, 'sessions-private-relative-paths');
+    writeFileSync(sessionsFile, '25\n');
+    const listed = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'kappa-box' };
+    const full = poolEnv({ FAKE_SESSIONS_FILE: sessionsFile, ...listed });
+    const dir = join(tmp, 'kappa-box', 'zadanie');
+    mkdirSync(dir, { recursive: true });
+    const brief = join(dir, 'brief.md');
+    writeFileSync(brief, 'An ordinary task.');
+    const hidden = join(tmp, '[private path]');
+    const r = await start({ args: ['--brief', brief, '--cwd', dir], env: { ...listed, OMC_JEV_LOG_CONTEXT: '1' } });
+    assert.equal(r.result.code, 0, r.result.stderr.slice(0, 300));
+    assert.ok(r.row.brief === hidden && r.row.cwd === hidden && r.row.cwd_source === 'argument', js(r.row));
+    assert.ok(!js(r.row).includes('kappa-box') && !js(r.shadow).includes('kappa-box'), js({ row: r.row, shadow: r.shadow }));
+    assert.equal(r.shadow[0].cwd, hidden, js(r.shadow));
+    // The start itself works with the real paths.
+    assert.equal(readFileSync(`${argvFile}.cwd`, 'utf8'), realpathSync(dir));
+    assert.ok(r.argv.at(-1).includes(brief), js(r.argv));
+    const dry = await start({ args: ['--brief', brief, '--cwd', dir, '--dry-run'], env: listed });
+    assert.ok(dry.row.result === 'dry-run' && dry.row.brief === hidden && dry.row.cwd === hidden, js(dry.row));
+    const refused = await start({ args: ['--brief', brief, '--cwd', dir], env: full });
+    assert.ok(refused.row.result === 'pool-refused' && refused.row.brief === hidden && refused.row.cwd === hidden, js(refused.row));
+    const logs = join(logsRoot, `s${++counter}`);
+    mkdirSync(logs, { recursive: true });
+    for (const [extra, flags, result] of [[listed, [], 'resume'], [listed, ['--dry-run'], 'dry-run'], [full, [], 'pool-refused']]) {
+      await run(['--resume', 'pth000005', '--prompt', 'p', '--cwd', dir, ...flags], launcherEnv({ logs, extra }));
+      const row = rowsOf(logs, 'sessions.jsonl').at(-1);
+      assert.ok(row.mode === 'resume' && row.result === result && row.cwd === hidden, js(row));
+    }
+  }, SLOW);
+
+  // A name in --resume (in place of the session id): the resume field of the rows goes through the shared mask like the name field. The
+  // starter and the output get the argument as it is, and an id is written as it is.
+  it('with OMC_JEV_COMPACT_PRIVATE_PATHS a name in --resume is hidden in the resume field of every kind of resume row, and an id is written as it is', async () => {
+    const sessionsFile = join(tmp, 'sessions-resume-by-name');
+    writeFileSync(sessionsFile, '25\n');
+    const listed = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'kappa-box' };
+    const full = poolEnv({ FAKE_SESSIONS_FILE: sessionsFile, ...listed });
+    const logs = join(logsRoot, `s${++counter}`);
+    mkdirSync(logs, { recursive: true });
+    for (const [extra, flags, result] of [[listed, [], 'resume'], [listed, ['--dry-run'], 'dry-run'], [full, [], 'pool-refused']]) {
+      const done = await run(['--resume', 'Track docs/kappa-box/plan', '--prompt', 'p', '--cwd', project, ...flags], launcherEnv({ logs, extra }));
+      const row = rowsOf(logs, 'sessions.jsonl').at(-1);
+      assert.ok(row.mode === 'resume' && row.result === result && row.resume === 'Track docs/[private path]' && !js(row).includes('kappa-box'), js(row));
+      // What the session needs and what the caller gave stays as it is.
+      if (result === 'resume') assert.equal(readArgv()[2], 'Track docs/kappa-box/plan', js(readArgv()));
+      if (result !== 'pool-refused') assert.ok(`${done.stdout}${done.stderr}`.includes('resume') && `${done.stdout}${done.stderr}`.includes('Track docs/kappa-box/plan'), js(done));
+    }
+    const id = '0f1e2d3c-4b5a-4968-8777-66554433aabb';
+    await run(['--resume', id, '--prompt', 'p', '--cwd', project], launcherEnv({ logs, extra: listed }));
+    const row = rowsOf(logs, 'sessions.jsonl').at(-1);
+    assert.ok(row.resume === id && row.name === 'resume-0f1e2d3c', js(row));
+  }, SLOW);
+
+  it('with OMC_JEV_COMPACT_PRIVATE_PATHS a resume without --name names the row by the masked argument, cut to eight characters after the mask', async () => {
+    const listed = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'kappa-box' };
+    const logs = join(logsRoot, `s${++counter}`);
+    mkdirSync(logs, { recursive: true });
+    let done = await run(['--resume', 'kappa-box/plan', '--prompt', 'p', '--cwd', project], launcherEnv({ logs, extra: listed }));
+    let row = rowsOf(logs, 'sessions.jsonl').at(-1);
+    assert.ok(row.name === 'resume-[private path]' && !js(row).toLowerCase().includes('kappa-bo'), js(row));
+    assert.match(done.stderr, /resume of kappa-box\/plan directory=/); // the output has the argument as it is
+    done = await run(['--resume', 'Track docs/kappa-box/plan', '--prompt', 'p', '--cwd', project, '--no-advisor'], launcherEnv({ logs, extra: listed }));
+    row = rowsOf(logs, 'sessions.jsonl').at(-1);
+    assert.ok(row.name === 'resume-Track do' && !js(row).includes('kappa-box'), js(row));
+    assert.match(basename(valueOf(readArgv(), '--settings')), /^resume-track-do-\d+-[0-9a-f]{8}\.json$/);
+  }, SLOW);
+
   // The handoff mode learns from the journal whether the launcher started the successor of the registered handoff file.
   const gateOf = (logDir, since, later) => launcherGate({ state: { handoff_path: briefFile, launcher_attempts: 1, launcher_attempt_ts: since }, logDir, now: since + later, env: {} });
 
@@ -1013,5 +1142,27 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
       const refused = await start({ env: poolEnv({ FAKE_SESSIONS_FILE: sessionsFile, ...listed }) });
       assert.ok(refused.row.result === 'pool-refused' && !('brief_sha256' in refused.row), `${value}: ${js(refused.row)}`);
     }
+  }, SLOW);
+
+  // A brief under a relative entry of the list: the row hides the path, so it holds the digest, and the handoff gate reads the start from it.
+  it('a brief under a relative entry of the list: the row hides the path and holds its digest, and the handoff gate reads a start and a refusal from it', async () => {
+    const dir = join(tmp, 'kappa-box', 'zadanie');
+    mkdirSync(dir, { recursive: true });
+    const brief = join(dir, 'brief.md');
+    writeFileSync(brief, 'An ordinary task.');
+    const sessionsFile = join(tmp, 'sessions-private-relative-brief');
+    writeFileSync(sessionsFile, '25\n');
+    const listed = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'kappa-box', OMC_JEV_HANDOFF: '1' };
+    const gateOfBrief = (logDir, since, later) => launcherGate({ state: { handoff_path: brief, launcher_attempts: 1, launcher_attempt_ts: since }, logDir, now: since + later, env: {} });
+    const digest = createHash('sha256').update(brief).digest('hex');
+    const since = Date.now();
+    const r = await start({ args: ['--brief', brief], env: listed });
+    assert.equal(r.result.code, 0, r.result.stderr.slice(0, 300));
+    assert.ok(r.row.brief === join(tmp, '[private path]') && r.row.brief_sha256 === digest && !js(r.row).includes('kappa-box'), js(r.row));
+    assert.deepEqual(gateOfBrief(r.logs, since, LAUNCHER_IN_FLIGHT_MS + 1), { allow: false, status: 'started' });
+    const refusedSince = Date.now();
+    const refused = await start({ args: ['--brief', brief], env: poolEnv({ FAKE_SESSIONS_FILE: sessionsFile, ...listed }) });
+    assert.ok(refused.row.result === 'pool-refused' && refused.row.brief === join(tmp, '[private path]') && refused.row.brief_sha256 === digest && !js(refused.row).includes('kappa-box'), js(refused.row));
+    assert.deepEqual(gateOfBrief(refused.logs, refusedSince, 1000), { allow: true, status: 'retry' });
   }, SLOW);
 });

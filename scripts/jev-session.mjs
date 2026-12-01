@@ -21,9 +21,17 @@
 // whatever --mode says. When claude refuses the flags of a start, the start is repeated once without them (row: fallback true). Source of the mode: --mode,
 // OMC_JEV_SESSION_MODE, the entry `session-routing[:shadow|:active|:off]` of OMC_JEV (the point is named-only: `all` never enables it);
 // `off` starts without any query. Jev failing (no key, error, timeout, no usable answer) never stops the start: the session starts with the default
-// model and the log row says `degraded`. The text sent to Jev and the paths of the log row are masked here, by maskJevState below (secrets, and the paths
-// of OMC_JEV_COMPACT_PRIVATE_PATHS when it is set); the same private paths are hidden in the working directory of the log context, in the session name of
-// the log rows and in the name of the settings file. The session itself gets its name as it is.
+// model and the log row says `degraded`.
+// What is masked (secrets always; the paths of OMC_JEV_COMPACT_PRIVATE_PATHS when it is set), and what is not on purpose:
+//   the text sent to Jev (the start of the brief, the session name): by maskJevState below, with the private path mask of this file; the resolver of
+//     the query masks it again with the shared mask of the Jev logs (lib/jev-private-paths.mjs) before it is sent and logged;
+//   every row of sessions.jsonl (`brief`, `cwd`, `name`, `resume`), the working directory of the log context (shadow.jsonl with OMC_JEV_LOG_CONTEXT=1)
+//     and the name of the settings file: by the shared mask, which also reads a relative entry of the list after a separator (`brief` and `cwd` then
+//     also by the secret mask). A session id in `resume` is not changed by it;
+//   not masked: the session name in the settings file (OMC_SESSION_NAME), the `--name`, the `--resume` argument and the prompt of the starter, and
+//     the output of the command (the session needs them, and the caller gave them); and the request file of the query in the temporary directory,
+//     which holds the text for Jev as maskJevState left it until the resolver reads and deletes it.
+// The session itself gets its name as it is.
 // The log: <Jev log directory>/sessions.jsonl, one row per start (the directory of the other Jev logs: OMC_JEV_LOG_DIR, else state/jev under the state
 // root of the working directory); the query itself is in shadow.jsonl (point session-routing).
 // The session pool (OMC_JEV_POOL=1, OMC_JEV_POOL_MAX_SESSIONS, scripts/lib/jev-pool.mjs): at the ceiling the start is refused; off by default.
@@ -36,6 +44,7 @@ import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { maskSecrets } from './lib/jev-mask.mjs';
+import { PRIVATE_PATH_MARKER as SHARED_PATH_MARKER, privatePathMask as sharedPrivatePathMask } from './lib/jev-private-paths.mjs';
 import { capEffort, decideRoutingFromAnswers, getModelRoutingQuestions, parseUseMarker, resolveMaxEffort, ROUTING_TIERS } from './lib/jev-routing.mjs';
 import { recordJevShadow, setJevHookContext } from './lib/jev-shadow.mjs';
 import { resolveJevLogDir, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
@@ -66,9 +75,11 @@ function privatePathMask(env) {
   return (text) => text.replace(re, PRIVATE_PATH_MARKER);
 }
 
-// The text sent to Jev (the start of the brief, the name) and the paths of the log row pass through the private path mask and then the secret mask of
-// the Jev log (lib/jev-mask.mjs): every string field of the object is masked, other values stay as they are. The private paths go first, so that
-// the secret mask cannot change a path before it is read.
+// The text sent to Jev (the start of the brief, the name) passes through the private path mask of this file and then the secret mask of the Jev
+// log (lib/jev-mask.mjs): every string field of the object is masked, other values stay as they are. The private paths go first, so that the
+// secret mask cannot change a path before it is read. Before it is sent and logged, the resolver of the query masks the text again with the shared
+// mask (lib/jev-private-paths.mjs), which also reads a relative entry after a separator. The paths of the log rows do not go through here: they
+// take the shared mask directly (hidePaths in launch).
 const maskJevState = (state) => {
   const hidePath = privatePathMask(process.env) ?? ((text) => text);
   return Object.fromEntries(Object.entries(state).map(([key, value]) => [key, typeof value === 'string' ? maskSecrets(hidePath(value)) : value]));
@@ -225,6 +236,12 @@ const quote = (a) => (/[\s"]/.test(a) ? JSON.stringify(a) : a);
 // starter), `claude` without it. Without the switch the rows have no such field.
 const providerField = (env) => (String(env?.OMC_JEV_SESSION_PROVIDER ?? '').trim() === '1' ? { provider: String(env.OMC_PROVIDER ?? '').trim() || 'claude' } : {});
 const describe = (decision) => (decision.degraded ? `degraded (${decision.reason})` : `model ${decision.model ?? '-'}, effort ${decision.effort ?? '-'}`);
+// The name of the rows of a resume without --name: the first eight characters of the argument of --resume, as the shared mask shows it (a marker
+// that the cut would shorten is taken whole, so the cut never shows a part of a listed path).
+const resumeNameOf = (maskedResume) => {
+  const at = maskedResume.indexOf(SHARED_PATH_MARKER); // where it starts inside the first eight characters, the cut would shorten it
+  return `resume-${at !== -1 && at < 8 ? maskedResume.slice(0, at + SHARED_PATH_MARKER.length) : maskedResume.slice(0, 8)}`;
+};
 
 // The session pool gate: off unless OMC_JEV_POOL=1; at a ceiling above 0 (OMC_JEV_POOL_MAX_SESSIONS) the start is refused. A counter
 // read error never refuses and shows in the row as pool {sessions: null, error}. The count is the running sessions of the counter command
@@ -259,7 +276,13 @@ async function launch(argv, env, held) {
   if (args.error) { console.error(`jev-session: ${args.error}\n${usage}`); return 2; }
 
   const logDir = await resolveJevLogDir(env);
-  const hidePrivate = privatePathMask(process.env) ?? ((text) => text); // built once for the whole launch
+  // The private paths of the rows (the brief, the working directory, the session name, the argument of --resume), of the working directory of the
+  // log context and of the settings file name go through the shared mask of the Jev logs (lib/jev-private-paths.mjs): it also reads a relative entry
+  // of the list after a separator ("docs/name/a", "<directory>/<entry>/brief.md"), which the mask of the text sent to Jev (maskJevState) leaves as
+  // it is.
+  const hidePaths = sharedPrivatePathMask(env) ?? ((text) => text); // built once for the whole launch
+  // A path of a row goes through that mask and then the secret mask of the Jev log (lib/jev-mask.mjs).
+  const maskRowPath = (path) => maskSecrets(hidePaths(path));
   const refusalMessage = (gate) => `jev-session: refused: the session pool is full (${gate.sessions}/${gate.limit}). No session was started; a slot frees up when a running session ends. Do not delegate further: do the work yourself with the tools you have.`;
 
   // Resume of a background session (--resume): the same path as a regular start (start dir and trust, the pool gate, the starter, a row
@@ -272,24 +295,26 @@ async function launch(argv, env, held) {
       if (value !== undefined) { console.error(`jev-session: --resume: ${flag} makes no sense at a resume (the role and the Jev decision stay from the original start of the session)\n${usageResume}`); return 2; }
     }
     if (!args.prompt) { console.error(`jev-session: --resume needs --prompt (the text of the resume turn)\n${usageResume}`); return 2; }
-    const askedName = args.name || `resume-${String(args.resume).slice(0, 8)}`;
-    const name = hidePrivate(askedName); // the rows and the settings file name only: a resume passes no --name
+    // The argument of --resume reaches the rows only through the shared mask, like the session name: the launcher does not check what it got, and a
+    // caller may pass a name in place of the id. A session id is not changed by the mask. The starter and the output get the argument as it is.
+    const maskedResume = hidePaths(String(args.resume));
+    const askedName = args.name || resumeNameOf(maskedResume);
+    const name = hidePaths(askedName); // the rows and the settings file name only: a resume passes no --name
     const { dir: cwd, source: cwdSource } = resolveStartDir({ cwdArg: args.cwd, env });
     if (!existsSync(cwd)) { console.error(`jev-session: directory ${cwd} does not exist`); return 2; }
     const trust = checkTrust(cwd, env);
     if (trust.verdict === 'untrusted') { console.error(`jev-session: directory ${cwd} (source: ${cwdSource}) is not trusted by Claude Code (no trust in ${trust.configFile} for it, its parent directories or its repository); a background session would not start. Pass --cwd <a trusted project directory> or run \`claude\` once in this directory and accept the trust. Nothing was started.`); return 2; }
 
     // The pool gate, the same as at a regular start.
+    const maskedCwd = maskRowPath(cwd);
     const gate = poolGate(env, logDir, held);
     if (gate.refuse) {
-      const maskedRefusal = maskJevState({ cwd });
-      writeRow(logDir, { mode: 'resume', resume: args.resume, name, ...advisorField, ...providerField(env), ...(maskedRefusal.cwd ? { cwd: maskedRefusal.cwd } : {}), cwd_source: cwdSource, result: 'pool-refused', pool: gate.pool }, env);
+      writeRow(logDir, { mode: 'resume', resume: maskedResume, name, ...advisorField, ...providerField(env), ...(maskedCwd ? { cwd: maskedCwd } : {}), cwd_source: cwdSource, result: 'pool-refused', pool: gate.pool }, env);
       console.error(refusalMessage(gate));
       return 2;
     }
 
     const starter = args.starter || env.OMC_JEV_SESSION_STARTER || 'claude';
-    const maskedCwd = maskJevState({ cwd }).cwd;
     const starterArgv = ['--bg', '--resume', String(args.resume), args.prompt]; // no --model/--effort; --settings only with --no-advisor
     if (args.noAdvisor) { // a resume with --no-advisor gets a settings file of its own (the env of the launching process does not reach a background session)
       let resumeSettings = settingsPathFor({ logDir, name }); // the same directory as the role file of a regular start
@@ -299,7 +324,7 @@ async function launch(argv, env, held) {
       if (resumeSettings) starterArgv.splice(3, 0, '--settings', resumeSettings); // the prompt stays last
     }
     if (args.dryRun) {
-      writeRow(logDir, { mode: 'resume', resume: args.resume, name, ...advisorField, ...providerField(env), ...(maskedCwd ? { cwd: maskedCwd } : {}), cwd_source: cwdSource, result: 'dry-run', ...(gate.pool ? { pool: gate.pool } : {}) }, env);
+      writeRow(logDir, { mode: 'resume', resume: maskedResume, name, ...advisorField, ...providerField(env), ...(maskedCwd ? { cwd: maskedCwd } : {}), cwd_source: cwdSource, result: 'dry-run', ...(gate.pool ? { pool: gate.pool } : {}) }, env);
       console.log(`jev-session (dry run): resume ${args.resume}, directory ${cwd} (${cwdSource})\ncommand: ${starter} ${starterArgv.map(quote).join(' ')}`);
       return 0;
     }
@@ -307,7 +332,7 @@ async function launch(argv, env, held) {
     const started = spawnSync(starter, starterArgv, { cwd, encoding: 'utf8', timeout: 120_000, env });
     const output = `${started.stdout || ''}${started.stderr || ''}`;
     const id = /backgrounded\s*[·.]\s*([0-9a-f]{6,})\b/i.exec(output)?.[1] ?? null;
-    writeRow(logDir, { mode: 'resume', resume: args.resume, name, ...advisorField, ...providerField(env), ...(maskedCwd ? { cwd: maskedCwd } : {}), cwd_source: cwdSource, result: 'resume', ...(gate.pool ? { pool: gate.pool } : {}), started_with: { model: null, effort: null }, queryMs: 0, session_id: id, starter_exit: started.status ?? (started.error ? `error:${started.error.code || started.error.message}` : null), totalMs: Date.now() - startedAt }, env);
+    writeRow(logDir, { mode: 'resume', resume: maskedResume, name, ...advisorField, ...providerField(env), ...(maskedCwd ? { cwd: maskedCwd } : {}), cwd_source: cwdSource, result: 'resume', ...(gate.pool ? { pool: gate.pool } : {}), started_with: { model: null, effort: null }, queryMs: 0, session_id: id, starter_exit: started.status ?? (started.error ? `error:${started.error.code || started.error.message}` : null), totalMs: Date.now() - startedAt }, env);
     if (started.error || started.status !== 0) {
       if (/not trusted/i.test(output)) console.error(`jev-session: directory ${cwd} (source: ${cwdSource}) is not trusted by Claude Code: run \`claude\` once in this directory, accept the trust and repeat.`);
       process.stderr.write(output);
@@ -332,19 +357,22 @@ async function launch(argv, env, held) {
   const trust = checkTrust(cwd, env);
   if (trust.verdict === 'untrusted') { console.error(`jev-session: directory ${cwd} (source: ${cwdSource}) is not trusted by Claude Code (no trust in ${trust.configFile} for it, its parent directories or its repository); a background session would not start. Pass --cwd <a trusted project directory> or run \`claude\` once in this directory and accept the trust. Nothing was started.`); return 2; }
 
-  const loggedName = hidePrivate(args.name); // the rows and the settings file name; the session gets args.name
+  const loggedName = hidePaths(args.name); // the rows and the settings file name; the session gets args.name
+  // The paths of the rows, and the working directory of the log context, through the shared mask.
+  const maskedBrief = maskRowPath(briefPath);
+  const maskedCwd = maskRowPath(cwd);
   // The handoff gate (lib/jev-handoff.mjs) finds the rows of its handoff file by `brief`. Where a listed private path hides that value, the row also
   // holds a digest of the full path, which the gate compares instead. The digest confirms a guessed path, so it is written only with
-  // OMC_JEV_HANDOFF=1 in the environment of the launcher, the one mode that reads it.
-  const briefHidden = hidePrivate(briefPath) !== briefPath;
+  // OMC_JEV_HANDOFF=1 in the environment of the launcher, the one mode that reads it. Whether a listed path hides the brief is read with the shared
+  // mask, the one the row went through: a hidden path always gets the digest.
+  const briefHidden = hidePaths(briefPath) !== briefPath;
   const briefDigest = briefHidden && String(env.OMC_JEV_HANDOFF ?? '').trim() === '1' ? { brief_sha256: createHash('sha256').update(briefPath).digest('hex') } : {};
 
   // The session pool gate before any Jev query: at the ceiling the start is refused with the count in the message and in the log row; a counter
   // read error never refuses and shows in the final row as pool {sessions: null, error}.
   const gate = poolGate(env, logDir, held);
   if (gate.refuse) {
-    const maskedRefusal = maskJevState({ brief: briefPath, cwd }); // the same mask as the regular row
-    writeRow(logDir, { role: args.role, name: loggedName, ...advisorField, ...providerField(env), ...(args.coordinator ? { coordinator: args.coordinator } : {}), brief: maskedRefusal.brief, ...briefDigest, cwd: maskedRefusal.cwd, cwd_source: cwdSource, result: 'pool-refused', pool: gate.pool }, env);
+    writeRow(logDir, { role: args.role, name: loggedName, ...advisorField, ...providerField(env), ...(args.coordinator ? { coordinator: args.coordinator } : {}), brief: maskedBrief, ...briefDigest, cwd: maskedCwd, cwd_source: cwdSource, result: 'pool-refused', pool: gate.pool }, env);
     console.error(refusalMessage(gate));
     return 2;
   }
@@ -361,7 +389,7 @@ async function launch(argv, env, held) {
     const previous = process.env.OMC_JEV;
     process.env.OMC_JEV = `${POINT}:active`;
     try {
-      await setJevHookContext({ session_id: env.CLAUDE_CODE_SESSION_ID, cwd: hidePrivate(cwd), agent_type: 'jev-session' }); // the directory goes to the rows of shadow.jsonl
+      await setJevHookContext({ session_id: env.CLAUDE_CODE_SESSION_ID, cwd: hidePaths(cwd), agent_type: 'jev-session' }); // the directory goes to the rows of shadow.jsonl, through the shared private path mask
       decision = decideSession({ brief, name: args.name, role: args.role, env });
     } catch (error) { decision = { degraded: true, asked: false, source: {}, reason: `error: ${String(error?.message || error).slice(0, 120)}` }; }
     finally { if (previous === undefined) delete process.env.OMC_JEV; else process.env.OMC_JEV = previous; }
@@ -383,9 +411,8 @@ async function launch(argv, env, held) {
     return a;
   };
 
-  // The log row keeps paths only through the state mask, never the text of the brief.
-  const masked = maskJevState({ brief: briefPath, cwd });
-  const row = { mode, ...advisorField, role: args.role, name: loggedName, ...providerField(env), ...(args.coordinator ? { coordinator: args.coordinator } : {}), brief: masked.brief, ...briefDigest, cwd: masked.cwd, cwd_source: cwdSource, result: decision.degraded ? 'degraded' : mode === 'off' ? 'off' : 'decided', ...(decision.reason ? { reason: decision.reason } : {}), ...(decision.marker ? { marker: decision.marker } : {}), ...(decision.refused ? { refused: decision.refused } : {}), ...(decision.capped ? { capped: decision.capped } : {}), ...(decision.model ? { model: { to: decision.model, source: decision.source.model } } : {}), ...(decision.effort ? { effort: { to: decision.effort, source: decision.source.effort, ...(decision.score !== undefined ? { score: decision.score, confidence: decision.confidence } : {}) } } : {}), ...(gate.pool ? { pool: gate.pool } : {}), started_with: { model: passModel ?? null, effort: passEffort ?? null }, queryMs };
+  // The log row keeps paths only through the shared private path mask and the secret mask, never the text of the brief.
+  const row = { mode, ...advisorField, role: args.role, name: loggedName, ...providerField(env), ...(args.coordinator ? { coordinator: args.coordinator } : {}), brief: maskedBrief, ...briefDigest, cwd: maskedCwd, cwd_source: cwdSource, result: decision.degraded ? 'degraded' : mode === 'off' ? 'off' : 'decided', ...(decision.reason ? { reason: decision.reason } : {}), ...(decision.marker ? { marker: decision.marker } : {}), ...(decision.refused ? { refused: decision.refused } : {}), ...(decision.capped ? { capped: decision.capped } : {}), ...(decision.model ? { model: { to: decision.model, source: decision.source.model } } : {}), ...(decision.effort ? { effort: { to: decision.effort, source: decision.source.effort, ...(decision.score !== undefined ? { score: decision.score, confidence: decision.confidence } : {}) } } : {}), ...(gate.pool ? { pool: gate.pool } : {}), started_with: { model: passModel ?? null, effort: passEffort ?? null }, queryMs };
 
   if (args.dryRun) { // a dry run writes no settings file; it prints the one it would write
     writeRow(logDir, { ...row, result: 'dry-run' }, env);
