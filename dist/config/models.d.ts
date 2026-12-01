@@ -85,6 +85,19 @@ export declare function hasExtendedContextSuffix(modelId: string): boolean;
  */
 export declare function isSubagentSafeModelId(modelId: string): boolean;
 /**
+ * Check whether a model ID belongs to a configured alternative provider whose
+ * full model name carries a context suffix (for example `acme-large[1m]`).
+ *
+ * For such providers the suffix is part of the model name, not a context-window
+ * flag as with Anthropic, so the sub-agent gate must not reject the ID. Opt-in:
+ * only IDs that start with a prefix listed in OMC_PROVIDER_MODEL_PREFIXES
+ * (comma-separated, case-insensitive) qualify, and only while the process talks
+ * to a non-Claude provider other than Bedrock and Vertex AI. Without the
+ * variable this always returns false. Mirrored inline in
+ * scripts/pre-tool-enforcer.mjs.
+ */
+export declare function isAltProviderModelId(modelId: string): boolean;
+/**
  * Detect whether Claude Code is running on Google Vertex AI.
  *
  * Claude Code sets CLAUDE_CODE_USE_VERTEX=1 when configured for Vertex AI.

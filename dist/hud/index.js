@@ -21,7 +21,7 @@ import { getRuntimePackageVersion } from "../lib/version.js";
 import { compareVersions } from "../features/auto-update.js";
 import { resolveOmcUpdateState } from "./elements/update-hint.js";
 import { OMC_HUD_UNBUILT_VERSION_ENV } from "../lib/env-vars.js";
-import { resolveToWorktreeRoot, resolveTranscriptPath, withWorktreePathRenderScope, } from "../lib/worktree-paths.js";
+import { resolveSessionStatePaths, resolveToWorktreeRoot, resolveTranscriptPath, withWorktreePathRenderScope, } from "../lib/worktree-paths.js";
 import { writeFileSync, mkdirSync, existsSync, readFileSync } from "fs";
 import { access, readFile } from "fs/promises";
 import { join, basename, dirname } from "path";
@@ -38,6 +38,18 @@ function extractSessionIdFromPath(transcriptPath) {
         return null;
     const match = transcriptPath.match(/([0-9a-f-]{36})(?:\.jsonl)?$/i);
     return match ? match[1] : null;
+}
+/**
+ * Checkpoint of the transcript call counts, session scoped when the session is
+ * known. Without a usable path the counts are rebuilt on every render.
+ */
+function getCallCountStatePath(cwd, sessionId) {
+    try {
+        return resolveSessionStatePaths("hud-call-counts", sessionId ?? undefined, cwd, { fileName: "hud-call-counts.json" }).effectiveWrite;
+    }
+    catch {
+        return undefined;
+    }
 }
 // The two sources round reset times differently (e.g. 17:59:59.924Z vs 18:00:00Z).
 const SAME_WINDOW_TOLERANCE_MS = 60 * 1000;
@@ -254,11 +266,12 @@ async function mainImpl(watchMode = false, skipInit = false) {
         }
         // Resolve worktree-mismatched transcript paths (issue #1094)
         const resolvedTranscriptPath = resolveTranscriptPath(stdin.transcript_path, cwd);
+        const currentSessionId = extractSessionIdFromPath(resolvedTranscriptPath ?? stdin.transcript_path ?? "");
         // Parse transcript for agents and todos
         const transcriptData = await parseTranscript(resolvedTranscriptPath, {
             staleTaskThresholdMinutes: config.staleTaskThresholdMinutes,
+            callCountStatePath: getCallCountStatePath(cwd, currentSessionId),
         });
-        const currentSessionId = extractSessionIdFromPath(resolvedTranscriptPath ?? stdin.transcript_path ?? "");
         // Initialize HUD state (cleanup stale/orphaned tasks)
         // Must happen after cwd resolution so cleanup targets the correct project directory
         if (!skipInit) {

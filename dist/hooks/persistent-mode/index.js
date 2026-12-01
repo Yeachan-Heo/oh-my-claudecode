@@ -15,7 +15,7 @@ import { join } from 'path';
 import { getHardMaxIterations } from '../../lib/security-config.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
-import { resolveToWorktreeRoot, resolveSessionStatePath, resolveStatePath, getOmcRoot } from '../../lib/worktree-paths.js';
+import { resolveToWorktreeRoot, resolveSessionStatePath, resolveSessionStatePaths, resolveStatePath, getOmcRoot } from '../../lib/worktree-paths.js';
 import { captureModeStateCleanup, captureStateFileGeneration, clearModeStateFile, clearStateFileLockedIf, canClearStateForSession, readModeState, readModeStateWithMeta, recoverEmergencyStateFile, writeModeState, withStateFileMutationLock, } from '../../lib/mode-state-io.js';
 import { readRalphState, writeRalphState, restoreRalphStateIfAbsent, incrementRalphIteration, clearRalphState, findPrdPath, getPrdCompletionStatus, getRalphContext, readPrd, getStory, markStoryIncomplete, consumeStoryArchitectApproval, consumeCompletionArchitectApproval, getPrdGoverningCriteriaRevision, readVerificationState, startVerification, recordArchitectFeedback, getArchitectVerificationPrompt, getArchitectRejectionContinuationPrompt, detectArchitectApproval, detectArchitectRejection, hasRejectionSignal, clearVerificationState, consumeVerificationRequest, restoreVerificationRequestIfAbsent, } from '../ralph/index.js';
 import { applyRalphVerdictShadow } from '../ralph/jev-shadow.js';
@@ -377,13 +377,22 @@ export function hasPendingOwnedAsyncWork(directory, sessionId) {
         || hasPendingScheduledWakeup(directory, sessionId);
 }
 /**
- * Read last tool error from state directory.
+ * Path the post-tool-use-failure hook writes for this session (#5148):
+ * session-scoped last-tool-error-state.json when a session id is known,
+ * otherwise the legacy root last-tool-error.json.
+ */
+function resolveToolErrorStatePath(directory, sessionId) {
+    return sessionId
+        ? resolveSessionStatePaths('last-tool-error', sessionId, directory).sessionScoped
+        : resolveSessionStatePaths('last-tool-error', undefined, directory, { fileName: 'last-tool-error.json' }).legacy;
+}
+/**
+ * Read the last tool error recorded for this session.
  * Returns null if file doesn't exist or error is stale (>60 seconds old).
  */
-export function readLastToolError(directory) {
-    const stateDir = join(getOmcRoot(directory), 'state');
-    const errorPath = join(stateDir, 'last-tool-error.json');
+export function readLastToolError(directory, sessionId) {
     try {
+        const errorPath = resolveToolErrorStatePath(directory, sessionId);
         if (!existsSync(errorPath)) {
             return null;
         }
@@ -410,10 +419,9 @@ export function readLastToolError(directory) {
 /**
  * Clear tool error state file atomically.
  */
-export function clearToolErrorState(directory) {
-    const stateDir = join(getOmcRoot(directory), 'state');
-    const errorPath = join(stateDir, 'last-tool-error.json');
+export function clearToolErrorState(directory, sessionId) {
     try {
+        const errorPath = resolveToolErrorStatePath(directory, sessionId);
         if (existsSync(errorPath)) {
             unlinkSync(errorPath);
         }
@@ -1269,7 +1277,7 @@ async function checkRalphLoop(sessionId, directory, cancelInProgress, transcript
         writeRalphState(workingDir, state, sessionId);
     }
     // Read tool error before generating message
-    const toolError = readLastToolError(workingDir);
+    const toolError = readLastToolError(workingDir, sessionId);
     const errorGuidance = getToolErrorRetryGuidance(toolError);
     // Increment and continue
     const newState = incrementRalphIteration(workingDir, sessionId);

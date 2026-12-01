@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -52,6 +53,10 @@ const tmuxState = vi.hoisted(() => ({
     livenessError: null,
     captureError: null,
     activeAttempt: null,
+    // Answers to the guarded `#{pane_pid} #{pane_dead}` query, one per query, the last one repeating; none leaves the pane root unreadable.
+    paneRoots: [],
+    afterEnter: null,
+    onKillPane: null,
 }));
 vi.mock('../../cli/tmux-utils.js', async (importOriginal) => {
     const actual = await importOriginal();
@@ -257,10 +262,20 @@ vi.mock('../../cli/tmux-utils.js', async (importOriginal) => {
                             process_start_identity: fixtureProcessStartIdentity,
                             written_at: new Date().toISOString(),
                         }), 'utf8');
+                        await tmuxState.afterEnter?.(attempt);
                         tmuxState.activeAttempt = null;
                     }
                 }
                 const marker = success.match(/OMC_TMUX_GUARD_OK_[A-Za-z0-9_]+/)?.[0];
+                if (words.includes('#{pane_pid} #{pane_dead}')) {
+                    const root = tmuxState.paneRoots.length > 1 ? tmuxState.paneRoots.shift() : tmuxState.paneRoots[0];
+                    if (root)
+                        return { stdout: `${root.pid} ${root.dead ? 1 : 0}\n${marker}\n`, stderr: '' };
+                }
+                if (nativeCommand === 'kill-pane' && tmuxState.onKillPane) {
+                    tmuxState.paneStatus = '1 cmd\n';
+                    tmuxState.onKillPane();
+                }
                 return { stdout: marker ? `${marker}\n` : '', stderr: '' };
             }
             return { stdout: '', stderr: '' };
@@ -323,6 +338,9 @@ beforeEach(() => {
     tmuxState.livenessError = null;
     tmuxState.captureError = null;
     tmuxState.activeAttempt = null;
+    tmuxState.paneRoots = [];
+    tmuxState.afterEnter = null;
+    tmuxState.onKillPane = null;
     originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
     processMocks.isProcessIdentityLive.mockResolvedValue('live');
 });
@@ -333,6 +351,7 @@ afterEach(async () => {
     delete process.env.MINGW_PREFIX;
     delete process.env.COMSPEC;
     delete process.env.TMUX;
+    delete process.env.OMC_TEAM_KILL_PANE_TREE;
     delete process.env.OMC_TEAM_START_ACK_TIMEOUT_MS;
     restoreFixtureEnv();
     if (cwd)
@@ -1660,7 +1679,12 @@ describe('worker pane startup safety', () => {
         expect(diagnostic.length).toBeLessThan(500);
         stderr.mockRestore();
     });
-    strictTmuxIt('retires an accepted launch but preserves the pane when provider cleanup is unverified', async () => {
+    // With OMC_TEAM_KILL_PANE_TREE the failed launch reads the process tree of the pane (the root of the pane is asked for first) through the hook
+    // of the retirement, which runs under the launch lock right before the provider is terminated, so it is read even when the provider cannot
+    // be proved gone and the pane is never killed: a read made only when the pane is killed comes after the provider has ended.
+    strictTmuxIt.each([['without', false], ['with', true]])('retires an accepted launch but preserves the pane when provider cleanup is unverified, %s OMC_TEAM_KILL_PANE_TREE', async (_what, treeKill) => {
+        if (treeKill)
+            process.env.OMC_TEAM_KILL_PANE_TREE = '1';
         cwd = await createFixture('omc-startup-handoff-cleanup-');
         process.env.OMC_TEAM_START_ACK_TIMEOUT_MS = '50';
         processMocks.isProcessIdentityLive.mockResolvedValue('dead');
@@ -1682,7 +1706,98 @@ describe('worker pane startup safety', () => {
         const files = await readdir(attemptsRoot, { recursive: true });
         expect(files.some(file => String(file).endsWith('decision.json.retired'))).toBe(true);
         expect(tmuxState.paneStatus).toBe('0 cmd\n');
+        expect(tmuxState.args.some(args => args.some(arg => arg.includes('#{pane_pid} #{pane_dead}')))).toBe(treeKill); // inside the guarded command
         delete process.env.OMC_TEAM_START_ACK_TIMEOUT_MS;
+    });
+    // A failed launch whose provider is proved gone runs its cleanup. With OMC_TEAM_KILL_PANE_TREE the process tree of the pane, read through the hook of
+    // the retirement before the provider is terminated, is signalled first in that cleanup, before the pane is killed: the later read of the kill of
+    // the pane finds a dead pane here, so only the signal of the cleanup can end the descendant. The tree is read only of a pane that the kill of the
+    // pane would not refuse at once (not the pane of the leader, not a reserved one).
+    describe('a failed launch whose provider is proved gone', () => {
+        let paneRoot;
+        let descendantPid = 0;
+        const isAlive = (pid) => {
+            try {
+                process.kill(pid, 0);
+                return true;
+            }
+            catch (error) {
+                return error.code === 'EPERM';
+            }
+        };
+        afterEach(() => {
+            for (const pid of [descendantPid, paneRoot?.pid ?? 0]) {
+                if (pid > 0) {
+                    try {
+                        process.kill(pid, 'SIGKILL');
+                    }
+                    catch {
+                        /* already exited */
+                    }
+                }
+            }
+            paneRoot = undefined;
+            descendantPid = 0;
+        });
+        /** The root of a pane with one descendant, both real processes (the descendant only sleeps). */
+        async function startPane() {
+            paneRoot = spawn('sh', ['-c', 'sleep 600 & echo $!; wait'], { stdio: ['ignore', 'pipe', 'ignore'] });
+            descendantPid = await new Promise((resolve, reject) => {
+                paneRoot.stdout.once('data', chunk => resolve(Number(String(chunk).trim())));
+                paneRoot.once('error', reject);
+            });
+            expect(descendantPid).toBeGreaterThan(1);
+        }
+        // `killed`: whether the cleanup gets as far as the kill of the pane (it does not for the pane of the leader or a reserved one, which the kill refuses).
+        // `moved`: the pane has left the target of the team (and been repurposed) by the time the launch fails, so it no longer shows to be a pane of the team.
+        const rows = [
+            ['a pane of the team with the switch', true, () => ownership('%2'), 'worker_start_provider_failed', true, false],
+            ['a pane of the team without the switch', false, () => ownership('%2'), 'worker_start_provider_failed', true, false],
+            ['the pane of the leader with the switch', true, () => ownership('%1'), 'worker_launch_cleanup_unverified', false, false],
+            ['a reserved pane with the switch', true, () => ({ ...ownership('%2'), reservedPaneIds: ['%2'] }), 'worker_launch_cleanup_unverified', false, false],
+            ['a pane that left the target of the team with the switch', true, () => ownership('%2'), 'worker_launch_cleanup_unverified', false, true],
+        ];
+        strictTmuxIt.each(rows)('%s', async (_what, treeKill, owned, rejection, killed, moved) => {
+            if (treeKill)
+                process.env.OMC_TEAM_KILL_PANE_TREE = '1';
+            cwd = await createFixture('omc-startup-launch-failed-tree-');
+            process.env.OMC_TEAM_START_ACK_TIMEOUT_MS = '50';
+            processMocks.isProcessIdentityLive.mockResolvedValue('dead');
+            await startPane();
+            // The first two answers are the reads of the hook (the root before and after the process list); a read after them finds the pane dead.
+            tmuxState.paneRoots = [{ pid: paneRoot.pid, dead: false }, { pid: paneRoot.pid, dead: false }, { pid: paneRoot.pid, dead: true }];
+            tmuxState.afterEnter = async (attempt) => {
+                await markProviderExited(attempt);
+                if (moved)
+                    tmuxState.ownedPaneIds = '%9\n';
+            };
+            let descendantAliveAtKill;
+            tmuxState.onKillPane = () => { descendantAliveAtKill = isAlive(descendantPid); };
+            await expect(spawnOwnedWorkerInPane('startup:0', owned(), {
+                teamName: 'startup-team',
+                workerName: 'worker-1',
+                instanceId: randomUUID(),
+                envVars: {},
+                launchArgs: ['--version'],
+                launchBinary: '/usr/bin/codex',
+                cwd,
+                provider: 'codex',
+                launchBootstrapPath: '/runtime-cli.js',
+                launchStateCwd: cwd,
+                launchContext: { kind: 'initial' },
+            })).rejects.toThrow(rejection);
+            const rootQueries = tmuxState.args.filter(args => args.some(arg => arg.includes('#{pane_pid} #{pane_dead}'))).length;
+            if (treeKill && killed) {
+                expect(rootQueries).toBe(3); // the two reads of the hook, then the read of the kill of the pane, which finds a dead pane
+                expect(descendantAliveAtKill).toBe(false); // signalled before the kill of the pane
+                expect(isAlive(descendantPid)).toBe(false);
+            }
+            else {
+                expect(rootQueries).toBe(0);
+                expect(descendantAliveAtKill).toBe(killed ? true : undefined);
+                expect(isAlive(descendantPid)).toBe(true);
+            }
+        }, 30_000);
     });
     it('refuses an owned worker launch without its immutable instance id', async () => {
         cwd = await createFixture('omc-startup-instance-id-');

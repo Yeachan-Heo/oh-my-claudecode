@@ -31,6 +31,7 @@ interface ToolNameFilterOptions {
     includeSharedMemory?: boolean;
     includeDeepinit?: boolean;
     includeWiki?: boolean;
+    includeTaskList?: boolean;
 }
 /**
  * Get tool names filtered by category.
