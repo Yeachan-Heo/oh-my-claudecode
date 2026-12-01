@@ -1277,11 +1277,11 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
         # recorded at that time (a sample that left the growth window during the pinning goes), the memory read last, the decision
         # made again on them
         procs3 = env.collect(cfg, fresh=True)
-        now3 = env.now()
-        trees3 = [t for t in build_trees(procs3, cfg, own_pid) if not any(st.skipped_until.get((p.pid, p.start), 0.0) > now3 for p in t.members)]
+        trees3 = [t for t in build_trees(procs3, cfg, own_pid) if not any(st.skipped_until.get((p.pid, p.start), 0.0) > env.now() for p in t.members)]
         # the description of the tree as this look finds it (its largest member may be another one now), read before the pressure
         same = [t for t in trees3 if t.key == tree.key]
         desc3 = describe_tree(same[0], env) if same else desc
+        now3 = env.now()  # after the description, which can stall: a low sample that left the growth window meanwhile goes
         a3, n3, st3, sf3 = env.read_memory()
         pct3 = available_percent(a3, n3)
         if pct3 >= cfg.zone_percent:

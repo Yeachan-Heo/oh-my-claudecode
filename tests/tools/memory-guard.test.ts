@@ -1474,6 +1474,35 @@ finally:
 print(json.dumps([r, [l.split()[0] for l in env.lines], st.history.data, w.sent, w.withdrawn, alive]))`)).toEqual(['recovered', ['RECHECK-NO-KILL'], {}, 0, true, true]);
   });
 
+  it('a growth whose low sample left the window while the look after the pinning described the tree sends no signal', () => {
+    expect(runJson<unknown>(`
+state = {"m": 0.8, "slow": 0.0, "in_kill": False}
+class P(Fake):
+    def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=OLD, pid=86, ppid=1)]
+    def describe(self, pid):
+        if state["in_kill"]:
+            self.t += state["slow"]  # the description of the last look stalls
+        return Fake.describe(self, pid)
+    def kill(self, victims, wait_s, guards=(), ready=None):
+        state["in_kill"] = True
+        try:
+            return Fake.kill(self, victims, wait_s, guards, ready)
+        finally:
+            state["in_kill"] = False
+out = []
+for slow in (0.0, cli().growth_window_s):
+    env = P([], meminfo(15.0))
+    st = mg.State()
+    state["slow"] = slow
+    r = []
+    for m in (0.8, 1.2, 1.6, 2.0, 2.4):
+        state["m"] = m
+        r.append(mg.step(cli(), env, st, 999999))
+        env.t += 0.5
+    out.append([r[-1], len(env.killed), env.lines[-1].split()[0]])
+print(json.dumps(out))`)).toEqual([['killed', 1, 'KILLED-CONFIRMED'], ['recovered', 1, 'RECHECK-NO-KILL']]);
+  });
+
   it('a growth whose low sample left the window while the victims were pinned sends no signal', () => {
     expect(runJson<unknown>(`
 state = {"m": 0.8, "slow": 0.0}
