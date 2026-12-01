@@ -276,6 +276,12 @@ describe('private paths reached through the shell directory', () => {
     await expectHeld([bash('cd /data'), bash('cat <<$(printf EOF)\npayload\n$(printf EOF)\ncd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
   });
 
+  it('reads ANSI-C and locale quoting of Bash in a verb and a target', async () => {
+    for (const change of ["$'cd' clients", "cd $'cli\\x65nts'", '$"cd" clients']) {
+      await expectHeld([bash('cd /data'), bash(change), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
+    }
+  });
+
   it('reads a change hidden by a backslash inside eval', async () => {
     await expectHeld([bash('cd /data'), bash("eval 'c\\d /data/clients'"), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
   });
@@ -396,6 +402,9 @@ describe('private paths reached through the shell directory', () => {
     const root = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Private' };
     await expectHeld([ps('Set-Location C:\\'), ps('Set-Location ..'), ps('Get-Content Private\\list.csv')], [2], { env: root, cwd: 'C:\\Work' });
     await expectHeld([ps('Set-Location C:\\Private'), ps('Set-Location ..\\..\\..'), ps('Set-Location Private'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 2, 3], { env: root, cwd: 'C:\\Work' });
+    // Only a parameter that -StackName starts with names a stack; the value of -Path is a path.
+    await expectHeld([ps('Set-Location C:\\Data'), ps("Push-Location -Path '-secret'"), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [1, 2],
+      { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Data\\-secret' }, cwd: 'C:\\Work' });
     // A named stack (-StackName) is not followed: the one stack kept here is not it.
     await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Push-Location C:\\Work -StackName s1'), ps('Set-Location C:\\Work'), ps('Push-Location C:\\Else -StackName s2'),
       ps('Pop-Location -StackName s1'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 5], { env, cwd: 'C:\\Work' });
@@ -1970,6 +1979,9 @@ describe('a here-document whose mark is any shell word', () => {
     ['a mark with a command substitution', 'cat <<$(printf EOF)\nhello\n$(printf EOF)\ncd /work/app'],
     ['a mark with a nested substitution', 'cat <<$(a (b) c)\nhello\n$(a (b) c)\ncd /work/app'],
     ['a backquoted mark', 'cat <<`echo E F`\nhello\n`echo E F`\ncd /work/app'],
+    ['a mark with a single-quoted parenthesis in a substitution', "cat <<$(printf ')')\nhello\n$(printf ')')\ncd /work/app"],
+    ['a mark with a double-quoted parenthesis in a substitution', 'cat <<$(printf ")")\nhello\n$(printf ")")\ncd /work/app'],
+    ['a mark with an escaped parenthesis in a substitution', 'cat <<$(printf \\))\nhello\n$(printf \\))\ncd /work/app'],
     ['an ANSI-C quoted mark with escapes', "cat <<$'E\\x4f\\106 \\'\\t'\nhello\nEOF '\t\ncd /work/app"],
     ['a $"..." quoted mark', 'cat <<$"EOF"\nhello\nEOF\ncd /work/app'],
     ['an ANSI-C quoted mark with code points', "cat <<$'E\\u004f\\U00000046'\nhello\nEOF\ncd /work/app"],

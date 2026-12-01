@@ -1807,8 +1807,9 @@ function powershellTarget(args) {
       if (path) return w.slice(colon + 1);
       continue;
     }
-    // the value of a path parameter is the next word, read as a positional one; the value of any other parameter is passed over
-    if (!path && !POWERSHELL_SWITCHES.some((s) => s.startsWith(name)) && !POWERSHELL_SWITCH_ALIASES.has(name)) i++;
+    // the value of a path parameter is the next word, whatever it starts with (-Path '-secret'); the value of any other parameter is passed over
+    if (path) return args[i + 1];
+    if (!POWERSHELL_SWITCHES.some((s) => s.startsWith(name)) && !POWERSHELL_SWITCH_ALIASES.has(name)) i++;
   }
   return undefined;
 }
@@ -1863,7 +1864,11 @@ function heredocAt(command, at) {
       let end = command.length;
       if (c === '`') end = command.indexOf('`', i + 1) + 1 || end;
       else for (let j = i + 1, depth = 0; j < command.length; j++) {
-        if (command[j] === '(') depth++;
+        // a parenthesis quoted or escaped in it opens or closes nothing ($(printf ')'))
+        if (command[j] === '\\') j++;
+        else if (command[j] === "'") j = command.indexOf("'", j + 1) < 0 ? command.length : command.indexOf("'", j + 1);
+        else if (command[j] === '"') for (j++; j < command.length && command[j] !== '"'; j++) { if (command[j] === '\\') j++; }
+        else if (command[j] === '(') depth++;
         else if (command[j] === ')' && --depth === 0) { end = j + 1; break; }
       }
       mark += command.slice(i, end);
@@ -2029,6 +2034,18 @@ function shellCommands(command, powershell) {
       const close = eol < 0 ? -1 : command.indexOf(`\n${next}@`, eol);
       word = (word ?? '') + (eol < 0 ? '' : command.slice(eol + 1, close < 0 ? command.length : close));
       i = close < 0 ? command.length : close + 2;
+    } else if (!powershell && c === '$' && next === "'") {
+      // ANSI-C quoting of Bash ($'cd'): the text with its backslash escapes expanded
+      let text = '';
+      for (i += 2; i < command.length && command[i] !== "'"; i++) {
+        if (command[i] !== '\\') { text += command[i]; continue; }
+        const [x, length] = ansiCEscape(command, i);
+        text += x;
+        i += length - 1;
+      }
+      word = (word ?? '') + text;
+    } else if (!powershell && c === '$' && next === '"') {
+      word ??= ''; // $"..." is quoted like "..."
     } else if (c === "'" && powershell) {
       // in PowerShell two single quotes in a row stand for one inside the quote ('Client''s')
       let text = '';
@@ -2255,7 +2272,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       // kept here is not the stack it pushes to or pops from.
       const args = words.slice(k + 1);
       const turn = (push || pop) && (powershell
-        ? args.some((w) => /^-s/i.test(w))
+        ? args.some((w) => /^-[a-z]/i.test(w) && 'stackname'.startsWith(w.slice(1).split(':')[0].toLowerCase()))
         : args.slice(0, args.includes('--') ? args.indexOf('--') : args.length).some((w) => /^[+-]\d+$/.test(w)));
       // A pushd without a target brings the top of the stack back (in PowerShell it stays).
       const swap = pop || (push && target === undefined && !powershell);
