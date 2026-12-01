@@ -1,0 +1,2478 @@
+#!/usr/bin/env python3
+"""Five-hour limit guard: a pause file plus a PreToolUse hook, no signals to any session.
+
+Mechanism: at the threshold the guard writes a pause file; the PreToolUse hook (five-hour-guard-hook.py, registered once
+in settings.json by five-hour-guard-settings.py) makes every tool call of every session wait while that file says
+"paused". Sessions stay alive and keep their id and their connections; a session that calls a tool stops spending at that call,
+after at most one more model response (an answer without a tool call is not held: no PreToolUse event fires for it). At the reset time plus a margin the guard deletes the pause file and every waiting session continues
+exactly where it stopped.
+
+Safety: the pause file carries `valid_until` (rewritten every tick); when the guard dies the hook lets sessions go within
+--heartbeat seconds. The guard removes the pause file on SIGTERM/SIGINT and on every orderly exit path (a restart therefore
+releases the sessions; the pause comes back from the first fresh reading of the usage cache). After a crash the state file
+keeps the pause across the restart.
+
+Input: the usage cache that OMC writes for its status line (see README.md, "Input"). The guard only reads it. It works only
+for a Claude subscription (OAuth) account, and only while something refreshes that file: the OMC status line showing rate
+limits, or a running `omc wait`. When the file is missing, stale or has no percentage, the guard says so in its log
+(WARNING, at most once per --warn-every seconds for each kind of problem) and holds nothing.
+
+Configuration: one JSON file (--config, or the OMC_FIVE_HOUR_GUARD_CONFIG variable) with these keys; a command line option
+of the same meaning wins over the file. No path is built into the code except the default of `usage_cache`.
+  usage_cache    optional  JSON file with `timestamp` (ms) and `data.fiveHourPercent` / `data.fiveHourResetsAt`;
+                           default: <CLAUDE_CONFIG_DIR or ~/.claude>/plugins/oh-my-claudecode/.usage-cache-anthropic.json
+  pause_file     required  file the hook reads
+  state_file     required  guard state (a pause survives a crash of the guard); not needed with --test-pause
+  log_file       optional  log appended next to stdout
+  settings_file  optional  settings.json checked for the hook entry (loud warning when it is missing)
+  exclude        optional  list of session id prefixes whose tool calls are never held
+  hook_log_file  optional  log of the hook; used by five-hour-guard-settings.py only
+  pause_command  optional  list: absolute path of a program and its arguments, run for as long as a pause lasts (see README.md)
+"""
+import argparse, ctypes, datetime, fnmatch, glob, itertools, json, math, os, re, shlex, signal, stat, sys, time
+
+try:
+    import fcntl
+except ImportError:   # Windows: msvcrt.locking is the lock between two guards
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+LOCKING = fcntl is not None or msvcrt is not None   # without any lock the pid and the heartbeat in the pause file are all there is
+
+HOOK_NAME = 'five-hour-guard-hook.py'
+MAX_RESET_AHEAD_S = 5 * 3600 + 900   # a window is 5 h long: a reset time further ahead is not believed (15 min of slack)
+MAX_MARGIN_S = 1800
+WEEK_MAX_RESET_AHEAD_S = 7 * 86400 + MAX_MARGIN_S   # a weekly limit resets once a week: a reset further ahead than 7 days plus the margin is not believed
+MAX_HEARTBEAT_S = 1800               # the hook ignores a valid_until more than 3600 s ahead
+MAX_TEST_PAUSE_S = 1800
+HEARTBEAT_SLACK_S = 1                 # --heartbeat must exceed two intervals by this much: a failed tick takes time and the retry is a whole interval later
+STATE_MAX_AHEAD_S = 21600            # a stored pause (or its start) further ahead than the hook honours is not ours
+STATE_WEEK_MAX_AHEAD_S = WEEK_MAX_RESET_AHEAD_S + 900   # a stored weekly pause: a weekly reset time can sit 7 days ahead, plus the hook grace
+FUTURE_SKEW_S = 120                  # a cache timestamp further ahead than this is not believed
+MIN_INTERVAL_S = 0.1
+DEFAULT_HEARTBEAT_S = 300
+DEFAULT_WEEKLY_THRESHOLD = 99        # both weekly modules pause at 99 percent when they are enabled without a threshold
+CAP_MARGIN_S = 30                    # the hook stops waiting this long before the hold cap, so Claude Code does not cancel it first
+USAGE_SNAPSHOT_MAX_FILES = 40        # usage snapshots kept next to the log (the oldest is deleted past this)
+
+
+def finite_float(text):
+    v = float(text)
+    if not math.isfinite(v):
+        raise argparse.ArgumentTypeError(f'{text!r} is not a finite number')
+    return v
+
+
+ap = argparse.ArgumentParser(description='Five-hour limit guard: pause file plus PreToolUse hook, no signals to sessions')
+ap.add_argument('--config', default=os.environ.get('OMC_FIVE_HOUR_GUARD_CONFIG'), help='JSON configuration file (see the module docstring)')
+ap.add_argument('--cache', default=None, help='usage cache file (config: usage_cache)')
+ap.add_argument('--pause-file', default=None, help='pause file (config: pause_file)')
+ap.add_argument('--state', default=None, help='state file (config: state_file)')
+ap.add_argument('--log', default=None, help='log file (config: log_file)')
+ap.add_argument('--settings', default=None, help='settings.json checked for the hook entry; "" disables the check (config: settings_file)')
+ap.add_argument('--exclude', default=None, help='comma separated session id prefixes whose tool calls are never held (config: exclude)')
+ap.add_argument('--threshold', type=finite_float, default=97)
+ap.add_argument('--resume-below', type=finite_float, default=None, help='early resume when the fresh cache shows less than this percent (default: 10 under the threshold, but at least half of it)')
+ap.add_argument('--weekly-pause', action='store_true', default=None, help='watch the weekly limit too (config: weekly_pause; off by default)')
+ap.add_argument('--weekly-threshold', type=finite_float, default=None, help=f'weekly threshold in percent (default {DEFAULT_WEEKLY_THRESHOLD} when the weekly module is on)')
+ap.add_argument('--weekly-resume-below', type=finite_float, default=None, help='resume the weekly pause early when a fresh cache shows less than this percent (default: 10 under the weekly threshold, but at least half of it)')
+ap.add_argument('--weekly-action', default=None, help='what the weekly module does at its threshold: pause (default) or warn')
+ap.add_argument('--model-weekly-pause', action='store_true', default=None, help='watch the weekly model buckets too: the weekly percentage of Sonnet, of Opus and of every scoped bucket (config: model_weekly_pause; off by default)')
+ap.add_argument('--model-weekly-threshold', type=finite_float, default=None, help=f'weekly model bucket threshold in percent (default {DEFAULT_WEEKLY_THRESHOLD} when the model weekly module is on)')
+ap.add_argument('--model-weekly-resume-below', type=finite_float, default=None, help='resume a model bucket pause early when a fresh cache shows less than this percent (default: 10 under the bucket threshold, but at least half of it)')
+ap.add_argument('--model-weekly-action', default=None, help='what the model weekly module does at its threshold: pause (default) with the same rules as the weekly one (config: model_weekly_action)')
+ap.add_argument('--max-age', type=finite_float, default=180, help='data older than this many seconds is not acted on (keep it above the status line usage poll interval, 90 s by default)')
+ap.add_argument('--margin', type=finite_float, default=150, help=f'resume this many seconds after the reset time (0 to {MAX_MARGIN_S})')
+ap.add_argument('--interval', type=finite_float, default=30, help=f'seconds between ticks (at least {MIN_INTERVAL_S:g})')
+ap.add_argument('--heartbeat', type=finite_float, default=None, help=f'pause file validity after each tick; the hook lets sessions go when it lapses (guard dead); from twice --interval plus {HEARTBEAT_SLACK_S} s to {MAX_HEARTBEAT_S} (default {DEFAULT_HEARTBEAT_S}, or twice --interval plus {HEARTBEAT_SLACK_S} s when that is more)')
+ap.add_argument('--warn-every', type=finite_float, default=600, help='at most one WARNING about the usage data (missing, stale, no percentage, implausible reset time), a hook command that is not read to its end or pause_command per this many seconds and kind')
+ap.add_argument('--test-pause', type=finite_float, default=0, metavar='SECONDS', help=f'install check: hold sessions for this many seconds (up to {MAX_TEST_PAUSE_S}), then release; touches no state')
+ap.add_argument('--test-only', default='', metavar='PREFIXES', help='with --test-pause: comma separated session id prefixes; only those sessions are held')
+ap.add_argument('--once', action='store_true', help='run a single tick and exit without cleaning a pause started by it (tests)')
+ap.add_argument('--dry-run', action='store_true', help='log what would happen and write nothing')
+A = ap.parse_args()
+
+
+def fail(msg):
+    print(f'five-hour-guard: {msg}', file=sys.stderr)
+    sys.exit(2)
+
+
+def check_range(name, value, low, high=None):
+    if value < low or (high is not None and value > high):
+        want = f'at least {low:g}' if high is None else f'between {low:g} and {high:g}'
+        fail(f'{name} must be {want} seconds, not {value:g}')
+
+
+check_range('--margin', A.margin, 0, MAX_MARGIN_S)
+check_range('--max-age', A.max_age, 1)   # a negative or zero age makes every entry stale: the guard would fail open for ever
+check_range('--interval', A.interval, MIN_INTERVAL_S)
+if A.heartbeat is None:   # a default that is refused for an interval the user may choose is no default: it follows the interval (an interval too long for any heartbeat is refused below)
+    A.heartbeat = min(max(DEFAULT_HEARTBEAT_S, 2 * A.interval + HEARTBEAT_SLACK_S), MAX_HEARTBEAT_S)
+check_range('--heartbeat', A.heartbeat, 2 * A.interval + HEARTBEAT_SLACK_S, MAX_HEARTBEAT_S)   # a pause must outlive one missed tick, with room for the time that tick took
+check_range('--warn-every', A.warn_every, 0, 86400)
+check_range('--test-pause', A.test_pause, 0, MAX_TEST_PAUSE_S)
+if not 0 < A.threshold <= 100:
+    fail(f'--threshold must be greater than 0 and at most 100 percent, not {A.threshold:g}')
+if A.resume_below is not None and not 0 <= A.resume_below <= A.threshold:
+    # above the threshold one tick would enter the pause and the next would leave it, again and again
+    fail(f'--resume-below must be between 0 and the threshold ({A.threshold:g}) percent, not {A.resume_below:g}')
+
+
+MAX_JSON_BYTES = 1048576   # as in the hook: the documents the guard reads are a few KiB; a larger file is none of them and is not read in full
+
+
+def load_json(f):
+    """json.load of an open file, but a file larger than MAX_JSON_BYTES (a mistaken path, a file replaced by a huge one) is not read to its
+    end: it is a ValueError, as a document that cannot be decoded is."""
+    raw = f.read(MAX_JSON_BYTES + 1)
+    if len(raw) > MAX_JSON_BYTES:
+        raise ValueError(f'more than {MAX_JSON_BYTES} bytes')
+    return json.loads(raw)
+
+
+def load_config(path):
+    if not path:
+        return {}
+    try:
+        with open(path) as f:
+            cfg = load_json(f)
+    except Exception as e:
+        fail(f'cannot read configuration {path}: {e!r}')
+    if not isinstance(cfg, dict):
+        fail(f'configuration {path} is not a JSON object')
+    return cfg
+
+
+CFG = load_config(A.config)
+
+
+def setting(cli, key, required=False):
+    """Command line value (an empty string counts: it disables an optional feature), else the configuration value."""
+    v = cli if cli is not None else CFG.get(key)
+    if v is not None and not isinstance(v, str):
+        fail(f'"{key}" must be a string (a file path), not {v!r}')
+    if v and '\0' in v:
+        fail(f'"{key}" holds a NUL character: not a file path')
+    if required and not v:
+        fail(f'"{key}" is not set: give it in the configuration file (--config or OMC_FIVE_HOUR_GUARD_CONFIG) or on the command line')
+    return v or ''
+
+
+def claude_config_dir():
+    """Claude Code configuration directory as OMC resolves it (src/utils/config-dir.ts): CLAUDE_CONFIG_DIR with surrounding
+    blanks removed; ~, ~/x and ~\\x are expanded (both separators), anything else is kept; default ~/.claude."""
+    home = os.path.expanduser('~')
+    configured = os.environ.get('CLAUDE_CONFIG_DIR', '').strip()
+    if not configured:
+        return os.path.normpath(os.path.join(home, '.claude'))
+    if configured == '~':
+        return os.path.normpath(home)
+    if configured.startswith('~/') or configured.startswith('~\\'):
+        return os.path.normpath(os.path.join(home, configured[2:]))
+    return os.path.normpath(configured)
+
+
+def default_settings():
+    """The settings.json the settings tool registers the hook in when no path is given (the same rule as the tool)."""
+    return os.path.join(claude_config_dir(), 'settings.json')
+
+
+def default_usage_cache():
+    """The file OMC's status line and `omc wait` write (src/hud/usage-api.ts); the guard only reads it."""
+    return os.path.join(claude_config_dir(), 'plugins', 'oh-my-claudecode', '.usage-cache-anthropic.json')
+
+
+PAUSE_FILE = setting(A.pause_file, 'pause_file', required=True)
+CACHE = setting(A.cache, 'usage_cache') or default_usage_cache()
+STATE = setting(A.state, 'state_file', required=not A.test_pause)
+LOG = setting(A.log, 'log_file')
+SETTINGS = setting(A.settings, 'settings_file')
+
+
+def check_writable_dir(path, label):
+    """A pause or state file in a directory that is missing or read-only would fail only when a pause is due: say it at start."""
+    d = os.path.dirname(os.path.abspath(path))
+    if not (os.path.isdir(d) and os.access(d, os.W_OK | os.X_OK)):
+        fail(f'the directory {d} of {label} does not exist or is not writable')
+
+
+if not os.path.isabs(PAUSE_FILE):
+    fail(f'"pause_file" must be an absolute path, not {PAUSE_FILE!r}: the hook entry accepts only an absolute path and would read another file')
+if isinstance(CFG.get('hook_log_file'), str) and CFG['hook_log_file'] and not os.path.isabs(CFG['hook_log_file']):
+    fail(f'"hook_log_file" must be an absolute path, not {CFG["hook_log_file"]!r}: the hook would append to a file of the working directory of each session (the entry the guard offers to paste would carry the path)')
+
+
+def path_key(path):
+    """A path once links are resolved, in the case rules of the platform (Windows; macOS volumes are mostly case-insensitive): two
+    paths of files that do not exist yet can differ only by case and still be one file."""
+    key = os.path.normcase(os.path.realpath(path))
+    return key.lower() if sys.platform == 'darwin' else key
+
+
+def same_file(a, b):
+    """The same path once links are resolved, or the same existing file (a hard link)."""
+    if path_key(a) == path_key(b):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+HOOK_PROGRAMS = {'hook script', 'registered hook', 'registered interpreter'}
+ENTRY_LOG = 'registered hook log'   # the value of --log in a hook entry that carries the marker: the hook appends a line to it for every call it holds
+ENTRY_FILE = 'file named by the hook entry'   # a word of the command of the hook entry in settings.json that the entry the guard generates does not have (another hook, interpreter or log path)
+UNSCANNED = 'command that cannot be read to its end'   # the entry for a command that command_programs cannot read to its end: while it is there, the guard writes a file only where that destroys nothing of somebody else (holds_own_output)
+OTHER_PROGRAM = 'program of another hook'   # a file that a command of any other hook (or the status line) in settings.json runs
+PROGRAM_LABELS = HOOK_PROGRAMS | {OTHER_PROGRAM, 'guard script', 'settings tool script', 'entry module'}
+READ_ONLY_LABELS = {'configuration file', 'usage_cache', 'usage_cache lock', 'settings_file'}   # files the guard only reads (many hooks name them): a command of another hook that names one is no collision
+PROTECTED_LABELS = {'registered hook', 'registered interpreter', OTHER_PROGRAM, ENTRY_FILE, ENTRY_LOG}   # the programs that no write of the guard may replace
+
+
+def may_be_one_file(la, pa, lb, pb):
+    """The pairs that are one file by design: the hook as the bundled and as the registered one (and a hook that two entries name),
+    an interpreter that two entries name, a hook that is run directly and so is its own launcher (the same path in both places: a
+    hook that is a link to the interpreter is not), the hook log of the configuration that is the log of the entry,
+    and a program of another hook entry that is one of those programs."""
+    if OTHER_PROGRAM in (la, lb):   # the interpreter or script of another hook can be one of ours; what it may not be is a file the guard writes (state, pause, log and their locks: not the files it only reads)
+        return (lb if la == OTHER_PROGRAM else la) in PROGRAM_LABELS | READ_ONLY_LABELS
+    if {la, lb} == {'hook_log_file', ENTRY_LOG}:
+        return True
+    if ENTRY_FILE in (la, lb):   # a word of the entry beyond the generated ones (the hook, interpreter, pause file) may be the same file as another one of them; it may not be a file of the guard, nor the log of the entry
+        return (lb if la == ENTRY_FILE else la) in (ENTRY_FILE, 'registered hook', 'registered interpreter')
+    if la in ('hook script', 'registered hook') and lb in ('hook script', 'registered hook'):
+        return True
+    if la == lb == 'registered interpreter':
+        return True
+    if la in HOOK_PROGRAMS and lb in HOOK_PROGRAMS:   # a hook and an interpreter
+        return os.path.normcase(os.path.abspath(pa)) == os.path.normcase(os.path.abspath(pb))   # the same path as written, not the same file: a link to the interpreter is not the hook
+    return False
+
+
+def collisions(files):
+    """[(label a, path a, label b, path b)]: pairs of files that are one file and may not be."""
+    named = [(label, path) for label, path in files if path and label != UNSCANNED]   # (an unread command is a message, not a path)
+    return [(la, pa, lb, pb) for i, (la, pa) in enumerate(named) for lb, pb in named[i + 1:]
+            if not may_be_one_file(la, pa, lb, pb) and same_file(pa, pb)]
+
+
+def check_distinct(files):
+    """Two configured files that are one file would be read as each other's content: a pause file that is settings.json
+    would be removed as a leftover pause at start. Refuse before anything is touched."""
+    for la, pa, lb, pb in collisions(files)[:1]:
+        fail(f'"{la}" ({pa}) and "{lb}" ({pb}) are the same file: the guard would remove or overwrite one as the other')
+
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_entry_module():
+    """five_hour_guard_entry.py next to this script: the one definition of the hook entry (see there)."""
+    import importlib.util
+    path = os.path.join(HERE, 'five_hour_guard_entry.py')
+    spec = importlib.util.spec_from_file_location('five_hour_guard_entry', path)
+    module = importlib.util.module_from_spec(spec)
+    keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True   # no __pycache__ in the install directory
+    try:
+        spec.loader.exec_module(module)
+    except Exception as e:
+        fail(f'cannot load {path}: {e!r} (it belongs next to the scripts)')
+    finally:
+        sys.dont_write_bytecode = keep
+    return module
+
+
+ENTRY = load_entry_module()
+BUNDLED_HOOK = os.path.join(HERE, HOOK_NAME)
+
+
+def command_hooks(groups):
+    """The command handlers of PreToolUse groups that are the hook entry of this guard (ENTRY.is_entry): [(group, handler)]."""
+    found = []
+    for g in groups if isinstance(groups, list) else []:
+        if not isinstance(g, dict) or not isinstance(g.get('hooks', []), list):
+            continue   # not a group of Claude Code: skipped here, so that the entries after it are still seen
+        found += [(g, h) for h in g.get('hooks', []) if ENTRY.is_entry(h, BUNDLED_HOOK, PAUSE_FILE)]
+    return found
+
+
+MAX_COMMAND_CHARS = 65536   # a longer command is not read (the command of a hook is a few hundred characters)
+MAX_PATH_CHARS = 4096
+MAX_COMMAND_WORDS = 4096
+MAX_COMMAND_PROGRAMS = 4096
+PUNCTUATION = '();<>|&\n'
+
+
+SHELL_KEYWORDS = frozenset({'if', 'then', 'else', 'elif', 'fi', 'while', 'until', 'do', 'done', '!', '{', '}'})   # words that stand before the command of a simple command
+BRANCH_WORDS = frozenset({'then', 'else', 'elif', 'do', 'case'})   # the words that start a branch, a case or a loop body: what stands after them in the command may not run, so no assignment and no `cd` from there on settles anything
+SHELL_WRAPPERS = frozenset({'exec', 'command', 'env', 'time', 'nohup'})   # words that run the word after them (and its options)
+CHDIR_WORDS = frozenset({'-C', '--directory', '--chdir'})   # options of a wrapper that change the working directory of the command it runs (`--directory=DIR` and `--chdir=DIR` too); `cd` and `pushd` change that of the shell: together the only constructs that tell where a relative path is run from
+
+
+class ScanIncomplete(Exception):
+    """A command that command_programs cannot read to its end (a limit was reached, or a construct whose result it cannot know): what it names
+    may be a file of the guard (see UNSCANNED)."""
+
+
+def command_word(words):
+    """The index of the word that a simple command runs, or None: the first word that is no operator, no NAME=value, no keyword of the shell and
+    no wrapper (`exec`, `command`, `env`, `time`, `nohup`) or option of a wrapper. Nothing else is recognised."""
+    wrapped = False
+    for i, word in enumerate(words):
+        if is_operator(word) or word in SHELL_KEYWORDS or re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL):
+            continue
+        if word in SHELL_WRAPPERS:
+            wrapped = True
+        elif not (wrapped and word.startswith('-')):
+            return i
+    return None
+
+
+NAME_SETTERS = frozenset({'read', 'mapfile', 'readarray', 'getopts', 'let'})   # builtins that set the variable they are given by name, from input, from the options of the command or from an arithmetic expression (`let A=1+1`)
+
+
+def sets_by_name(words, run):
+    """Whether the simple command runs a builtin that assigns to a variable it is given by name, so that what the variable holds afterwards is known only to
+    the shell that ran it: `read`, `mapfile`, `readarray`, `getopts`, `let`, `printf -v NAME` and `declare`, `typeset`, `local` with the option `-n` (a name
+    reference, through which another variable is assigned). `words[run]` is the word that the command runs."""
+    options = []
+    for word in words[run + 1:]:
+        if not word.startswith('-') or word in ('-', '--'):
+            break
+        options.append(word)
+    return words[run] in NAME_SETTERS or (words[run] == 'printf' and any(o.startswith('-v') for o in options)) or (
+        words[run] in ('declare', 'typeset', 'local') and any(re.fullmatch(r'-[A-Za-z]*n[A-Za-z]*', o) for o in options))
+
+
+def has_unsettled(text, settled):
+    """Whether the text holds a parameter that nothing gives a value to at its place (`settled`: the names that have one there), or a leading `~` (the
+    HOME of the session): what it names is known only to the session."""
+    scan = re.sub(r'^~[^/\\]*', '${HOME}', text)
+    return any((m.group(1) or m.group(2) or m.group(5)) not in settled for m in PARAMETER.finditer(scan))
+
+
+def is_absolute(text, assigned):
+    """Whether the text is an absolute path in every way its parameters can be filled in (parameter_variants): a target that is relative is a
+    place under a directory that is not known here, whatever it names."""
+    return all(os.path.isabs(variant) for variant in parameter_variants(text, assigned))
+
+
+def session_dependent(piece, runs, directories, named, moved, settled, path_values):
+    """Whether the piece may be a file the guard writes that only the process of the session that runs the hook can find: the guard has
+    neither its working directory nor its PATH. A path that is relative (`./prog`, `sub/prog`) where the command does not move its working
+    directory (`moved`: no `-C`, `--directory` or `--chdir` option in front of the word that its own simple command runs (an option of a wrapper, `env -C DIR prog`;
+    after that word it is an argument of the program) and no simple command that runs `cd` or `pushd` before it in its chain of
+    commands, none of them with a target that only the session knows (`cd "$DIR"`) or one that is relative (`cd child`: it is run from a directory that is not known either), so the shell runs it from the directory of the session, whatever directories the words of the command name as arguments; a cd in a
+    subshell, a pipe, the background or before `||` moves nothing after it) and that ends the path of a file the guard writes; a word without a
+    directory part that stands in a simple command that runs something (`runs`: any bare word, as a wrapper such as `timeout 5 audit` or `sudo audit` runs the operand that follows its own, and which operands a wrapper takes is not read here; an operator is no word) and that is the name of a file the guard writes: the shell looks it up on the PATH of
+    the session, which the guard does not know, so a file that the guard finds on its own PATH does not tell which one runs; only a PATH that a
+    `PATH=` word of the simple command itself, an assignment that stands alone or the settings give (`path_values`) is the PATH of the hook, and then
+    the word is settled when a directory the guard looks in has it, unless a component of that PATH holds a parameter that nothing gives a value to
+    (`PATH=$DIR:$PATH`, `DIR` only in the session; `PATH=/x:$PATH` too, where no PATH is given before it: the `$PATH` is the one that the session has): the shell may find the program in a directory that is not known here. A parameter that nothing here gives a value (the command and the settings assign none; what the guard has in its own environment is a
+    candidate, not the value of the hook, whose session may have none or another one, `HOME` and `~` too) is the session's too, and so is one that only a
+    scoped assignment gives (`settled`: the names that settings.json or an assignment of its own, `A=x; cmd`, `export A=x` or `${A:=x}`, give for the whole command; `A=x cmd` and
+    `env A=x cmd` give A to `cmd` alone, and `unset A` takes it away): it is refused when what follows it in the word is empty or ends the path of a file the
+    guard writes (`"$AUDIT"`, `$DIR/audit`); a word with something else after it is read as before. A piece that holds blanks is a quoted command
+    (read as one), one that still holds a `$` has a parameter that is not decided here."""
+    path = os.path.expanduser(os.path.expandvars(piece))
+    if not path or len(path) > MAX_PATH_CHARS or '\0' in path or any(c.isspace() for c in path) or path[0] == '-' or re.match(r'[^/\\$]*=', path):
+        return False   # (an option, or a NAME=value word: the value after the `=` is a piece of its own; `${NAME=word}` and `${NAME:=word}` are no such word)
+    key = lambda text: os.path.normcase(text).lower() if sys.platform == 'darwin' else os.path.normcase(text)
+    written = [key(path_key(out)) for _label, out in written_files()]
+    scan = re.sub(r'^~[^/\\]*', '${HOME}', piece)   # (a leading ~ is the HOME of the session)
+    unknown = lambda m: (m.group(1) or m.group(2) or m.group(5)) not in settled and not ((m.group(1) or m.group(2) or m.group(5)) == 'PATH' and path_values)   # a parameter that nothing gives a value to at this place, whatever operator follows it (`${A:-word}` is the value of A when the session has one; `$PATH` has a value when a PATH is given: the one before it is the guard's candidate)
+    for m in PARAMETER.finditer(scan):
+        name = m.group(1) or m.group(2) or m.group(5)
+        if unknown(m):
+            rest = os.path.expandvars(scan[m.end():])
+            if not rest or any(out.endswith(key(rest)) for out in written):
+                return True
+    if '$' in path:
+        return False
+    if os.sep in path or (os.altsep and os.altsep in path):
+        if os.path.isabs(path) or (named and moved):
+            return False
+        parts = os.path.normpath(path).split(os.sep)
+        while parts and parts[0] == '..':
+            parts.pop(0)
+        return bool(parts) and parts != ['.'] and any(out.endswith(os.sep + key(os.sep.join(parts))) for out in written)
+    return bool(runs) and any(os.path.basename(out) == key(path) for out in written) and (not path_values or any((m.group(1) or m.group(2) or m.group(5)) not in settled for value in path_values for m in PARAMETER.finditer(value)) or not any(os.path.lexists(os.path.join(d, path)) for d in directories))
+
+
+def word_files(word, directories, named=()):
+    """The files a word of a command can be: a word with a directory part is that path as written (with ~ and variables of this process
+    expanded); a word without one is the file of that name in each of `directories` (the working directory first, then the PATH) where there is one.
+    A word with `*`, `?` or `[` is also every file that the shell would expand it to (glob, at most MAX_COMMAND_PROGRAMS + 1 results: more is
+    ScanIncomplete in the caller), as the word with a directory part or in each of `directories`. A word with a relative directory part (`./prog`,
+    `sub/prog`) is also that path in each of `named`, the directories that the command names (the shell may run it from there)."""
+    word = os.path.expanduser(os.path.expandvars(word))
+    if not word or len(word) > MAX_PATH_CHARS or '\0' in word:
+        return []
+    pattern = any(c in word for c in '*?[')
+    cap = MAX_COMMAND_PROGRAMS + 1
+    if os.sep in word or (os.altsep and os.altsep in word):
+        found = [word]
+        for path in [word] + ([] if os.path.isabs(word) else [os.path.join(d, word) for d in named]):
+            if path != word and os.path.lexists(path):
+                found.append(path)
+            if pattern:
+                found += list(itertools.islice(glob.iglob(path), cap))
+        return found
+    found = []
+    for directory in directories:
+        try:
+            path = os.path.join(directory, word)
+            if os.path.lexists(path):
+                found.append(path)
+            if pattern:
+                found += list(itertools.islice(glob.iglob(path), cap))
+        except (OSError, ValueError):
+            pass
+    return found
+
+
+def is_operator(token):
+    """Whether shlex returned the token as a shell operator: it is made of operator characters only. It splits a command into simple commands
+    and names no program, but it is still a candidate for a file (`python3 ';'` runs the script `;`): a quoted word that merely starts with one
+    (`';audit'`, `'>out'`) is a word, and a file name."""
+    return bool(token) and all(c in PUNCTUATION for c in token)
+
+
+SUBSTITUTION_STARTS = ('$(', '$[', '$?', '$$', '$!', '$#', '$*', '$@', '$-')   # a command substitution, an arithmetic expansion, and the special parameters without braces (the status of the last command, the PID of the shell, the PID of the last job, the number of arguments, the arguments, the options)
+
+
+EXTGLOB_STARTS = ('?(', '*(', '+(', '@(', '!(')   # the operators of an extended glob pattern, which Bash reads where `extglob` is on (`bash -O extglob`, `shopt -s extglob` on an earlier line, `BASHOPTS` in the environment)
+
+
+APPEND_ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\+=')   # a word `NAME+=value`: it adds to the value that NAME has, which the scan does not combine
+
+
+GLOB_MODES = ('nocaseglob', 'dotglob', 'globstar')   # shell options (`bash -O NAME`, `shopt -s NAME`, `BASHOPTS`) that change which files a pattern matches: the scan does not model them
+
+
+def has_substitution(command):
+    """Whether the text has a command substitution `$(...)`, an arithmetic expansion `$((...))` or `$[...]`, a backtick, a special parameter
+    without braces (`$?`, `$$`, `$!`, `$#`, `$*`, `$@`, `$-`) that a shell would expand, or an operator of an extended glob pattern (`@(`, `?(`,
+    `*(`, `+(`, `!(`): outside single quotes (also those of `$'...'`, where a backslash escapes) and not after a backslash (the substitutions also
+    inside double quotes, a pattern only outside quotes). The result of a program, the value of a special parameter of the shell of the session
+    and the files that an extended pattern matches cannot be known or modelled, so the file that they name is not found by reading the words. The
+    name of an option that changes what a pattern matches (GLOB_MODES) anywhere in the text does the same, and so does an append assignment
+    `NAME+=value` at the start of a word outside quotes."""
+    if any(mode in command for mode in GLOB_MODES):
+        return True
+    quote, i = None, 0
+    while i < len(command):
+        c = command[i]
+        if quote:
+            if c == '\\' and quote == "$'":
+                i += 1
+            elif c == quote[-1]:
+                quote = None
+            elif quote == '"' and c == '\\':
+                i += 1
+            elif quote == '"' and (c == '`' or command.startswith(SUBSTITUTION_STARTS, i)):
+                return True
+        elif c == '\\':
+            i += 1
+        elif c == "'":
+            quote = "'"
+        elif c == '"':
+            quote = '"'
+        elif command.startswith("$'", i):
+            quote = "$'"
+            i += 1
+        elif c == '`' or command.startswith(SUBSTITUTION_STARTS, i) or command.startswith(EXTGLOB_STARTS, i) or ((i == 0 or command[i - 1] in ' \t\n;&|(') and APPEND_ASSIGNMENT.match(command, i)):
+            return True
+        i += 1
+    return False
+
+
+ANSI_C_SINGLE = {'a': '\a', 'b': '\b', 'e': '\x1b', 'E': '\x1b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', 'v': '\v', '\\': '\\', "'": "'", '"': '"', '?': '?'}
+
+
+ANSI_C_NUMBER = re.compile(r'\\(?:x([0-9a-fA-F]{1,2})|([0-7]{1,3})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8}))')
+
+
+def decode_ansi_c(command):
+    """The command with each Bash quote `$'...'` replaced by its text, decoded as Bash does and quoted as plain text (`$'/dir/a\\x75dit'` is
+    `/dir/audit`), and the `$` of `$"..."` dropped (the same word in the C locale), outside single and double quotes and not after a backslash. The
+    escapes are `\\a \\b \\e \\E \\f \\n \\r \\t \\v`, a backslash, `'`, `"`, `?`, `\\nnn` (octal, up to three digits), `\\xHH`, `\\uHHHH` and `\\UHHHHHHHH`;
+    any other sequence stays with its backslash, and a decoded NUL ends the text, as in Bash. `\\cX` (a control character) is not decoded: ScanIncomplete.
+    A quote that is not closed stays as written."""
+    if "$'" not in command and '$"' not in command:
+        return command
+    out, quote, i = [], None, 0
+    while i < len(command):
+        c = command[i]
+        if quote:
+            out.append(c)
+            if c == '\\' and quote == '"' and i + 1 < len(command):
+                i += 1
+                out.append(command[i])
+            elif c == quote:
+                quote = None
+        elif c == '\\' and i + 1 < len(command):
+            out.append(command[i:i + 2])
+            i += 1
+        elif c in '\'"':
+            quote = c
+            out.append(c)
+        elif command.startswith('$"', i):
+            quote = '"'
+            out.append('"')
+            i += 1
+        elif command.startswith("$'", i):
+            raw, k, ended = bytearray(), i + 2, False
+            while k < len(command):
+                d = command[k]
+                if d == "'":
+                    ended = True
+                    break
+                m = ANSI_C_NUMBER.match(command, k) if d == '\\' else None
+                if m:
+                    if m.group(1) or m.group(2):
+                        raw.append(int(m.group(1) or m.group(2), 16 if m.group(1) else 8) & 0xFF)
+                    else:
+                        try:
+                            raw += chr(int(m.group(3) or m.group(4), 16)).encode('utf-8')
+                        except (ValueError, OverflowError):
+                            raw += m.group(0).encode('utf-8')
+                    k = m.end()
+                elif d == '\\' and k + 1 < len(command):
+                    e = command[k + 1]
+                    if e == 'c':
+                        raise ScanIncomplete('command has a control sequence in a Bash quote, whose result the scan does not know')
+                    raw += (ANSI_C_SINGLE[e] if e in ANSI_C_SINGLE else d + e).encode('utf-8')
+                    k += 2
+                else:
+                    raw += d.encode('utf-8')
+                    k += 1
+            if not ended:
+                out.append(command[i:])
+                break
+            out.append(shlex.quote(raw.split(b'\0')[0].decode('utf-8', 'surrogateescape')))
+            i = k
+        else:
+            out.append(c)
+        i += 1
+    return ''.join(out)
+
+
+def join_continuations(command):
+    """The command without its line continuations: a backslash and the newline after it (not an escaped backslash) are removed, as the shell does
+    before it reads anything else, so before the comments, the quotes and the substitutions are looked at."""
+    return re.sub(r'(?<!\\)((?:\\\\)*)\\\n', r'\1', command)
+
+
+def command_tokens(command, quoted=False):
+    """The words and the operators of a command as the shell splits them (shlex), None for a command with a NUL character or one that cannot be
+    parsed. Raises ScanIncomplete past MAX_COMMAND_CHARS or MAX_COMMAND_WORDS: a prefix would pass for the whole command."""
+    if not isinstance(command, str) or '\0' in command:
+        return None
+    if len(command) > MAX_COMMAND_CHARS:
+        raise ScanIncomplete('command too long to scan')
+    command = join_continuations(command)
+    tokens = None
+    for text in dict.fromkeys([decode_ansi_c(command), command]):   # the command with its `$'...'` decoded first, then as written: a shell that has no such quote (dash) reads `$` and the text
+        if not quoted:   # the text of a quoted word is not told apart from data (`echo "a #b file"`), so no comment is removed from it
+            text = ENTRY.strip_comments(text)
+        try:
+            lex = shlex.shlex(text, posix=True, punctuation_chars=PUNCTUATION)
+            lex.whitespace, lex.whitespace_split, lex.commenters = ' \t\r', True, ''
+            found = []
+            for token in lex:
+                found.append(token)
+                if len(found) > MAX_COMMAND_WORDS:
+                    raise ScanIncomplete('command has too many words to scan')
+        except ScanIncomplete:
+            raise
+        except Exception:
+            if tokens is None:
+                return None   # (the command that cannot be read when it is decoded is not read at all)
+            continue
+        tokens = found if tokens is None else tokens + [t for t in found if t not in tokens]
+    return tokens
+
+
+PARAMETER = re.compile(r'\$(?:(\w+)|\{(\w+)(?:(:?[-=+?]|%%?|##?)([^{}]*))?\}|\{#(\w+)\})')   # $NAME, ${NAME}, ${NAME:-word} (also -, =, :=, +, :+, ?, :?, % and %%, # and ##), ${#NAME}
+
+
+def own_value(name, value):
+    """The value assigned to NAME with the references to NAME itself (`PATH=dir:$PATH`) replaced by the value that the guard has, else by the
+    default word, else by nothing: they name the value before the assignment, so they are no cycle."""
+    return PARAMETER.sub(lambda m: (os.environ.get(name) or m.group(4) or '') if (m.group(1) or m.group(2)) == name else m.group(0), value)
+
+
+def shell_pattern(pattern):
+    """The pattern of a shell with its escapes put in the form fnmatch reads: a backslash and the character after it are that character as
+    text (`*`, `?` and `[` as a class of their own, `[*]`), a backslash at the end stays a backslash."""
+    return re.sub(r'\\([*?\[])|\\(.)', lambda m: '[' + m.group(1) + ']' if m.group(1) else m.group(2), pattern, flags=re.DOTALL)
+
+
+def trimmed_values(values, operator, pattern):
+    """Each value, and each cut of it that the pattern of `${NAME%pattern}`, `%%`, `#` or `##` can remove (from the end for `%`, from the start for
+    `#`; the shortest and the longest are not told apart, a shell pattern is matched as fnmatch matches it, with its backslash escapes read first)."""
+    found, pattern = [], shell_pattern(pattern)
+    for value in values:
+        found.append(value)
+        for i in range(len(value) + 1):
+            if operator[0] == '%' and fnmatch.fnmatchcase(value[i:], pattern):
+                found.append(value[:i])
+            if operator[0] == '#' and fnmatch.fnmatchcase(value[:i], pattern):
+                found.append(value[i:])
+    return list(dict.fromkeys(found))
+
+
+BRACED = re.compile(r'\$\{[^{}]*\}')   # an innermost `${...}`
+
+
+def unmodeled_expansion(text):
+    """Whether the text holds a `${...}` that is none of the forms of PARAMETER once the ones inside it are taken out: a replacement
+    (`${A/x/y}`, `${A//x/y}`), a change of case (`${A^}`, `${A,}`), a transformation (`${A@Q}`), an indirection (`${!A}`), a slice
+    (`${A:1:2}`) or an array (`${A[0]}`). The shell makes a word of those that the scan cannot tell."""
+    while True:
+        m = BRACED.search(text)
+        if not m:
+            return False
+        if not PARAMETER.fullmatch(m.group(0)):
+            return True
+        text = text[:m.start()] + 'x' + text[m.end():]
+
+
+def parameter_variants(piece, assigned):
+    """The piece filled in every way its parameters can be: `$NAME` and `${NAME}` with each value that the command assigns to NAME and the
+    one that the guard has (a name that has none stays as written); `${NAME:-word}`, `-`, `:=` and `=` with those values and with the word;
+    `${NAME:+word}` and `+` with the word and with nothing; `${#NAME}` with the length of each of those values; `${NAME%pattern}` and the other trimming forms with the cuts that each filled-in pattern makes. Which way the shell takes is not decided. A word that holds a parameter is filled
+    in innermost first, pass after pass until a pass changes nothing (a name with no value and no word stays as written, so that is where it
+    ends). A chain of parameters ends within the `$` of the word plus the names that the command assigns; a pass beyond that is a cycle
+    (`A=$B B=$A`) or an expansion that does not end. More than MAX_COMMAND_PROGRAMS variants, a text longer than MAX_COMMAND_CHARS or no
+    end of the passes is ScanIncomplete. A `${...}` of another form (see unmodeled_expansion) is ScanIncomplete too: the shell makes a word of it that
+    is not known here."""
+    if unmodeled_expansion(piece):
+        raise ScanIncomplete('command has a parameter expansion that the scan does not read like a shell (a replacement, a change of case, an indirection, a slice or an array)')
+    variants = [piece]
+    for _ in range(piece.count('$') + len(assigned) + 2):
+        grown = []
+        for text in variants:
+            matches = list(PARAMETER.finditer(text))
+            options = []
+            for m in matches:
+                name, operator, word = m.group(1) or m.group(2) or m.group(5), m.group(3), m.group(4)
+                values = assigned.get(name, []) + ([os.environ[name]] if name in os.environ else [])
+                if m.group(5):   # ${#NAME}: the length of each value that NAME can have (a name without a value stays as written)
+                    options.append(list(dict.fromkeys(str(len(v)) for v in values)) or [m.group(0)])
+                elif operator in ('+', ':+'):
+                    options.append([word, ''])
+                elif operator in ('%', '%%', '#', '##'):
+                    if "'" in word or '"' in word:   # the shell takes these as quotes and removes them (`"${A%'.py'}"`), the pattern here has them as characters: what it cuts is not known
+                        raise ScanIncomplete('command has a quote in the pattern of a trimming expression, which the scan does not read like a shell')
+                    patterns = parameter_variants(word, assigned) if '$' in word else [word]   # the pattern is filled in as any word is, then cuts
+                    if any(PARAMETER.search(pattern) for pattern in patterns):   # a parameter that nothing gave a value to (the session has it): what the shell cuts is not known, and the outer expansion would hide it
+                        raise ScanIncomplete('pattern of a trimming expression has a parameter that nothing gives a value to, so what it cuts is not known')
+                    cuts = [cut for pattern in patterns for cut in trimmed_values(values, operator, pattern)]
+                    options.append(list(dict.fromkeys(cuts)) or [m.group(0)])
+                else:   # ${NAME?word} gives the value or ends the command: nothing is left to run, so the text stays as written
+                    options.append((values + [word] if operator in ('-', ':-', '=', ':=') else values) or [m.group(0)])
+            for choice in itertools.islice(itertools.product(*options), MAX_COMMAND_PROGRAMS + 1):
+                parts, last = [], 0
+                for m, value in zip(matches, choice):
+                    parts += [text[last:m.start()], value]
+                    last = m.end()
+                grown.append(''.join(parts) + text[last:])
+        grown = list(dict.fromkeys(grown))
+        if len(grown) > MAX_COMMAND_PROGRAMS or any(len(text) > MAX_COMMAND_CHARS for text in grown):
+            raise ScanIncomplete('command has too many ways to fill in its variables to scan')
+        if grown == variants:
+            return variants
+        variants = grown
+    raise ScanIncomplete('variables of the command refer to each other in a cycle or nest too deeply to scan')
+
+
+BRACES = re.compile(r'(?<!\$)\{([^{}]*)\}')   # an innermost brace expression that no $ opens
+BRACE_NUMBERS = re.compile(r'(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?')
+BRACE_LETTERS = re.compile(r'([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d+))?')
+
+
+def brace_alternatives(body):
+    """What Bash makes of the inside of a brace expression: the items of `a,b` (an empty item is an item) or the numbers or letters of a range
+    `1..3`, `01..10`, `a..e`, `1..10..2`; None for anything else (`{}`, `{a}`: Bash leaves those as they are). A range of more than
+    MAX_COMMAND_PROGRAMS items is ScanIncomplete."""
+    if ',' in body:
+        return body.split(',')
+    for pattern, letters in ((BRACE_NUMBERS, False), (BRACE_LETTERS, True)):
+        m = pattern.fullmatch(body)
+        if m:
+            first, last = (ord(m.group(1)), ord(m.group(2))) if letters else (int(m.group(1)), int(m.group(2)))
+            step = abs(int(m.group(3) or 1)) or 1
+            if abs(last - first) // step + 1 > MAX_COMMAND_PROGRAMS:
+                raise ScanIncomplete('command has a brace range that is too long to scan')
+            numbers = range(first, last + 1 if last >= first else last - 1, step if last >= first else -step)
+            if letters:
+                return [chr(n) for n in numbers]
+            digits = [m.group(1).lstrip('-'), m.group(2).lstrip('-')]
+            width = max(len(d) for d in digits) if any(len(d) > 1 and d[0] == '0' for d in digits) else 0
+            return [('-' if n < 0 else '') + str(abs(n)).zfill(width) for n in numbers]
+    return None
+
+
+def brace_variants(piece):
+    """The piece with its brace expressions expanded as Bash does (`{a,b}`, `{1..3}`, nested ones innermost first, pass after pass until a
+    pass changes nothing), which happens before every other expansion; the guard does not tell whether a shell does it (zsh, sh, dash, and Bash
+    in quotes do not), so the piece itself stays a candidate. More than MAX_COMMAND_PROGRAMS variants or a text longer than MAX_COMMAND_CHARS is
+    ScanIncomplete."""
+    variants = [piece]
+    for _ in range(piece.count('{') + 1):
+        grown = []
+        for text in variants:
+            matches = [(m, brace_alternatives(m.group(1))) for m in BRACES.finditer(text)]
+            options = [alternatives if alternatives is not None else [m.group(0)] for m, alternatives in matches]
+            for choice in itertools.islice(itertools.product(*options), MAX_COMMAND_PROGRAMS + 1):
+                parts, last = [], 0
+                for (m, _alternatives), value in zip(matches, choice):
+                    parts += [text[last:m.start()], value]
+                    last = m.end()
+                grown.append(''.join(parts) + text[last:])
+        grown = list(dict.fromkeys(grown))
+        if len(grown) > MAX_COMMAND_PROGRAMS or any(len(text) > MAX_COMMAND_CHARS for text in grown):
+            raise ScanIncomplete('command has too many brace expansions to scan')
+        if grown == variants:
+            break
+        variants = grown
+    return variants
+
+
+def word_pieces(word, assigned):
+    """The word, and the parts of it that can be a file name too, each also filled in with the values of its parameters (parameter_variants), a
+    filled-in value also split at its blanks, and each of them also with its brace expressions expanded (brace_variants).
+    `assigned`: {name: [values]} that the command assigns (NAME=value words, in any order, none expanded by another)."""
+    pieces = [word]
+    if '=' in word:
+        pieces.append(word.partition('=')[2])   # --log=FILE, NAME=FILE
+    if word[:1] == '-' and word[1:2] not in ('-', '') and len(word) > 2:
+        pieces.append(word[2:])   # -SFILE, -oFILE: the value of a short option glued to it
+    if '$' in word:
+        for piece in pieces[:]:
+            for variant in parameter_variants(piece, assigned):
+                pieces.append(variant)
+                if variant != piece:
+                    pieces += variant.split()   # a value with blanks that the shell splits into words (an unquoted $NAME): each word of it is a piece too, whether or not the expansion was quoted
+    for piece in pieces[:]:
+        if '{' in piece:
+            pieces += brace_variants(piece)   # braces before parameters in Bash, after them here: both orders give the same pieces
+    return list(dict.fromkeys(pieces))
+
+
+def command_programs(command, exclude=None, depth=0, inherited=(), values=None, moved=False):
+    """The files that a shell command of a hook that is not ours may run or read, the same for every command and without knowing what any
+    word means (nothing is run, nothing is expanded by a shell): every word of the command, each word that is a quoted command (it holds a
+    blank: the words of an argument of -c or -S, two levels deep), the part of a word after its first `=` and the part after a short option that is glued to its value (`-SFILE`). A word with a directory part
+    stands for that path, a word without one for the file of that name in the working directory of the guard and in each directory of the
+    PATH of the guard, and in each directory of a `PATH=dir` word of its simple command (no assignment is expanded or ordered; the same words `NAME=value` of the whole command are also the values of `$NAME` and `${NAME}` in any word, and `${NAME:-word}` is both: see parameter_variants). A word without a directory part, and a relative one with a directory part (`./prog`), is also looked for in each existing directory that any word of the whole command names (`cd DIR; prog`, `env -C DIR prog`: the shell may run it from there; no command is recognised, only the words `cd`, `pushd`, `-C`, `--directory` and `--chdir`, which tell that a relative path is run from there and not from the directory of the session), also in a quoted command inside it (`env -C DIR sh -c 'prog x'`). The rule is deliberately wide:
+    a word that is no program at all (an argument, an option value) is a file the guard then does not write, and no program is missed by
+    not being recognised. A command with a NUL character or one that the shell cannot parse runs nothing and gives none. A command that a limit cuts
+    short (more than MAX_COMMAND_CHARS characters, MAX_COMMAND_WORDS words or MAX_COMMAND_PROGRAMS files, or quoted commands nested deeper than
+    two levels) raises ScanIncomplete: a prefix would pass for the whole command. A word longer than MAX_PATH_CHARS names no file and is skipped. `exclude`: a list of words that are not
+    candidates, each once (the words of the entry that this guard generates, see registered_runtime_files)."""
+    exclude = [] if exclude is None else exclude
+    command = join_continuations(command) if depth == 0 and isinstance(command, str) else command   # (the text of a quoted word has had its continuations removed with the command around it)
+    if has_substitution(command if depth > 0 else ENTRY.strip_comments(command)):   # at depth 0 a comment is no command (as in command_tokens); a quoted command is read as it is
+        raise ScanIncomplete('command has a command substitution, a special parameter of the shell, an extended glob pattern, the name of a shell option that changes what a glob pattern matches or an append assignment (NAME+=value), whose result cannot be known')
+    tokens = command_tokens(command, depth > 0)
+    if tokens is None:
+        return []   # a command with a NUL character (no process can be started with one in its arguments) or one the shell cannot parse runs nothing
+    simple, words = [], []
+    for token in tokens:
+        if is_operator(token):   # (an empty string is a word: '')
+            if '<' not in token and '>' not in token:   # the file of a redirection is a word like any other
+                simple.append(words)
+                words = []
+        words.append(token)   # an operator is a candidate too: shlex does not tell a quoted `;` (a script operand, `python3 ';'`) from the operator, so no word is left out
+    simple.append(words)
+    found = []
+    assigned = {n: [own_value(n, x) for x in v] for n, v in (values or {}).items()}   # the NAME=value words of the whole command (and of the command it is quoted in)
+    given_path = [os.path.expanduser(os.path.expandvars(d)) for v in assigned.get('PATH', []) for variant in parameter_variants(v, assigned) for d in variant.split(os.pathsep)]   # the PATH that settings.json gives the hook processes: the guard does not have it, the shell of the hook looks a bare word up there
+    if any(mode in v for v in assigned.get('BASHOPTS', []) for mode in GLOB_MODES):   # the `env` of settings.json (and a BASHOPTS= word) gives the shell an option that changes what a pattern matches, whatever the text of the command says
+        raise ScanIncomplete('BASHOPTS gives a shell option that changes what a glob pattern matches, which the scan does not model')
+    settled = set(assigned)   # the names that have a value at the place that is looked at (settled_at below): the settings and the command it is quoted in, then what an assignment that stands alone (`A=x; cmd`) or after export, declare, typeset, readonly or local, and ${NAME:=word}, give from there on; an assignment in front of a command (`A=x cmd`, `env A=x cmd`) is that command's alone, but it stays a candidate for every word
+    for words in simple:
+        run = command_word(words)
+        if run is not None and sets_by_name(words, run):
+            raise ScanIncomplete('command runs a builtin that assigns to a variable it is given by name (printf -v, read, mapfile, readarray, getopts, let, declare -n), so what the variable holds cannot be known without running it')
+        for word in words:
+            name, equals, value = word.partition('=')
+            if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+                if own_value(name, value) not in assigned.setdefault(name, []):
+                    assigned[name].append(own_value(name, value))
+    for words in simple:
+        for word in words:
+            for m in PARAMETER.finditer(word):
+                if m.group(3) in (':=', '='):   # ${NAME:=word} and ${NAME=word} assign NAME for the words that follow: the word is a value of NAME in the whole command, as an assignment is
+                    if own_value(m.group(2), m.group(4)) not in assigned.setdefault(m.group(2), []):
+                        assigned[m.group(2)].append(own_value(m.group(2), m.group(4)))
+    branched = []   # for each simple command: whether a branch word came before it (below), which the `cd` rule of moved_at reads too
+    settled_at = []   # for each simple command, for each word and once more after the last: the names that have a value for the whole command at that place, in the order of the words (the settings, an assignment that stands alone or after export, declare, typeset, readonly or local, and ${NAME:=word} count from the word after theirs on, but only in a simple command that stands first or after `;` or a new line, that no pipe or `&` follows and that no `then`, `else`, `elif`, `do` or `case` has come before in the command, `unset NAME` takes the name away from the next command on): `"$A"; A=/x` runs the A of the session, `A=/x; "$A"` does not, and neither does `false && A=/x; "$A"` or `if false; then A=/x; fi; "$A"`. The operators around the simple command and those five words are read, no other word of control flow and no reachability: from the first of them on nothing settles a name (the branch or the body may not run, and the command does not tell where it ends), so an assignment after the `fi` or `done` that closes it counts as not made too
+    branch = False   # set at the first `then`, `else`, `elif`, `do` or `case` that starts a simple command, and for the rest of the command: it does not tell where the branch ends
+    for k, words in enumerate(simple):
+        run = command_word(words)
+        branch = branch or next((w for w in words if not is_operator(w)), None) in BRANCH_WORDS
+        join = (words[0] if words and is_operator(words[0]) else '').strip('\n')   # the operator in front of this simple command, and in front of the next one: an assignment is the shell's own only where the command stands first or after `;` or a new line and no pipe or `&` follows it (not after `&&` or `||`, in a subshell, in a pipeline or in the background)
+        following = simple[k + 1][0] if k + 1 < len(simple) and simple[k + 1] and is_operator(simple[k + 1][0]) else ''
+        own = join in ('', ';') and following not in ('|', '|&', '&') and not branch
+        row = []
+        for word in words:
+            row.append(frozenset(settled))
+            name, equals, _value = word.partition('=')
+            if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and (run is None or words[run] in ('export', 'declare', 'typeset', 'readonly', 'local')):
+                settled.add(name)
+            if own:
+                settled.update(m.group(2) for m in PARAMETER.finditer(word) if m.group(3) in (':=', '='))
+        if run is not None and words[run] == 'unset':
+            settled.difference_update(w for w in words[run + 1:] if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', w))   # (`unset -v NAME`: the option is no name)
+        row.append(frozenset(settled))
+        settled_at.append(row)
+        branched.append(branch)
+    chain, moved_at = False, []   # for each simple command: whether it moves its own working directory (-C, --directory, --chdir) or a cd stands before it in its chain, or the command it is quoted in moved: the shell runs a relative path from there
+    for k, words in enumerate(simple):
+        join = (words[0] if words and is_operator(words[0]) else '').strip('\n')   # the operator in front of the simple command
+        if join not in ('', ';', '&&'):
+            chain = False   # a subshell, a pipe, `&` or `||` cuts the chain: a cd before it does not move what comes after it
+        run = command_word(words)   # only the word that the simple command runs is a cd, and only an option in front of it is the option of a wrapper (`env -C DIR prog`): after it, `--chdir` is an argument of the program
+        if join not in ('|', '||', '&&') and not branched[k] and run is not None and words[run] in ('cd', 'pushd'):   # (after a branch word the cd may not run: it moves nothing that is known, and the directory it names is one more candidate through `named`)
+            target = next((j for j in range(run + 1, len(words)) if not (words[j].startswith('-') and len(words[j]) > 1)), None)   # (the first word that is no option: `cd -P dir`, `cd -- dir`; none, or `-`, is the HOME or the last directory of the session)
+            chain = target is not None and is_absolute(words[target], assigned) and not any(has_unsettled(w, settled_at[k][j]) for j, w in enumerate(words) if j > run)   # (a target that is relative, `cd child`, is run from a directory that is not known, so it moves nothing that is known; a cd that follows a pipe, `||` or `&&` may not run, or runs in a pipe: it counts for nothing; one whose target only the session knows, `cd "$DIR"`, moves to a place that is not known: nothing after it, a cd before it included, tells where a relative path is run from)
+        moved_at.append(moved or chain or any((w in CHDIR_WORDS and j + 1 < len(words) and not has_unsettled(words[j + 1], settled_at[k][j + 1]) and is_absolute(words[j + 1], assigned)) or (w.startswith(('--directory=', '--chdir=')) and not has_unsettled(w, settled_at[k][j]) and is_absolute(w.partition('=')[2], assigned)) for j, w in enumerate(words[:run if run is not None else 0])))
+    named = list(inherited)   # the directories that a word of the command names (cd DIR, env -C DIR, --directory DIR) and of the command it is quoted in: the shell may run a later word from there
+    for words in simple:
+        for word in words:
+            for piece in word_pieces(word, assigned):
+                directory = os.path.expanduser(os.path.expandvars(piece))
+                if directory and len(directory) <= MAX_PATH_CHARS and '\0' not in directory and os.path.isdir(directory) and directory not in named:
+                    named.append(directory)
+    for k, (words, here) in enumerate(zip(simple, moved_at)):
+        run = command_word(words)
+        prog = run   # the word that runs, but the argument of `-C DIR` of a wrapper (`env -C DIR PATH=x prog`) is no program: the program is the word after it that is no assignment
+        while prog is not None and prog > 0 and words[prog - 1] in CHDIR_WORDS:
+            prog = None if command_word(words[prog + 1:]) is None else prog + 1 + command_word(words[prog + 1:])
+        head = words[:prog] if prog is not None else words   # the words in front of the operand of the program: after it `PATH=x` is an argument
+        path_values = (assigned.get('PATH', []) if 'PATH' in settled_at[k][0] else []) + [w[5:] for w in head if w.startswith('PATH=')]   # the PATH of this simple command: the one that holds for the whole command, and its own PATH= words as written (a PATH= in front of another command is not its PATH; a `$PATH` in one is the PATH before the assignment, which the session has, so session_dependent reads it as a parameter that may have no value here)
+        path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [os.path.expanduser(os.path.expandvars(d)) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in piece[5:].split(os.pathsep)] + given_path   # a PATH= word is filled in with the values of its parameters first, then split
+        directories = [''] + path_dirs + [os.path.normpath(os.path.join(n, d)) for d in path_dirs if d and not os.path.isabs(d) for n in named] + named   # a PATH=dir word adds its directories for every word of the simple command; a relative PATH entry is also looked up from each directory that the command names (`cd /dir; PATH=bin prog`)
+        for index, word in enumerate(words):
+            if word in exclude:
+                exclude.remove(word)   # one occurrence of a word of the generated entry is that word of the entry, not a file it names besides
+                continue
+            if any(c.isspace() for c in word) and not is_operator(word):   # (a newline is an operator: not a command to read)
+                if depth >= 2:
+                    raise ScanIncomplete('quoted commands nested too deeply to scan')
+                here_names = {w.partition('=')[0] for w in words if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL)}   # the quoted command gets what is set for the whole command and what stands in front of it in its own simple command (`env A=x sh -c '...'`)
+                found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if n in settled_at[k][index] or n in here_names}, here) if t not in found]
+            for piece in word_pieces(word, assigned):
+                if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word), directories, named, here, settled_at[k][index], path_values):
+                    raise ScanIncomplete('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)')
+                for path in word_files(piece, directories, named):
+                    if path not in found:
+                        found.append(path)
+                if len(found) > MAX_COMMAND_PROGRAMS:
+                    raise ScanIncomplete('command names too many files to scan')
+    return found
+
+
+def other_commands(data, ours):
+    """The commands of every command handler in settings.json (all hook events, and the status line) except the handlers `ours` (ids of
+    the handlers of the hook entry of this guard)."""
+    found = []
+    events = data.get('hooks')
+    for groups in events.values() if isinstance(events, dict) else []:
+        for g in groups if isinstance(groups, list) else []:
+            for h in g.get('hooks') if isinstance(g, dict) and isinstance(g.get('hooks'), list) else []:
+                if isinstance(h, dict) and h.get('type') == 'command' and isinstance(h.get('command'), str) and id(h) not in ours:
+                    found.append(h['command'])
+    status = data.get('statusLine')
+    if isinstance(status, str):   # the form before v4.5, which the installer still reads: the string is the command
+        found.append(status)
+    elif isinstance(status, dict) and status.get('type') == 'command' and isinstance(status.get('command'), str):
+        found.append(status['command'])
+    return found
+
+
+LAST_SCAN = [[]]   # what every readable settings.json gave since the start: neither a file that cannot be read (a rewrite in progress, a broken edit) nor a rewrite that removes an entry lifts the protection
+
+SCANNED = [False]   # whether settings.json was read to its end (or was not there) at least once since the start: until then nothing is known of the hooks that a session may have loaded, so nothing is written
+
+
+LOG_LOOK_S = 1.0
+LOG_LOOK = [None, False]   # [time.monotonic() of the last look, whether the log file was a program of a registered entry then]
+
+
+def hook_log_setting():
+    """hook_log_file of the configuration (the log of the hook entry), or None."""
+    v = CFG.get('hook_log_file')
+    return v if isinstance(v, str) and v and '\0' not in v else None
+
+
+def entry_roles(command):
+    """(hooks, interpreters, logs) of a hook entry that carries the marker, the format that `add` generates: the word after `-I` or `--hook`
+    is the hook, the word after `exec` or `--python` the interpreter, the word after `--log` the log, in the words that shlex splits the
+    command into. Read for no other command (a handler without the marker is never read this way)."""
+    words = [t for t in command_tokens(command) or [] if t and not is_operator(t)]
+    after = lambda *names: [words[i + 1] for i, w in enumerate(words[:-1]) if w in names]
+    return after('-I', '--hook'), after('exec', '--python'), after('--log')
+
+
+def registered_runtime_files():
+    """The files that the hook entry in settings.json names besides the ones the guard generates itself (an entry written with `--hook`,
+    `--python` or `--hook-log` of other paths: ENTRY_FILE, which may not be a file of the guard), the hook script and the interpreter
+    the guard generates for it, and the programs that the commands of every other hook and of the status line run (command_programs: a hook
+    of another tool is as much a file the guard must not replace as ours). The entry is not analysed: every word of its command that
+    the generated entry does not have is a file it may name. Best effort: the programs found by every scan since the start stay in
+    the list (the unreadable file gives only those): a rewrite in progress or a broken edit does not open them to a write, and a
+    session that loaded an entry keeps running its program after a rewrite removed it, until it is restarted; hook_check says that the
+    file cannot be read."""
+    found = []   # the files of the entries first: a collision is reported with the label of the entry
+    try:
+        with open(SETTINGS or default_settings()) as f:
+            data = load_json(f)
+        entries = command_hooks(data.get('hooks', {}).get('PreToolUse', []))
+        env = data.get('env')   # the top-level env of settings.json reaches the hook processes, not this one: its values are values of the parameters of the commands
+        env = {k: [v] for k, v in env.items() if isinstance(k, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k) and isinstance(v, str)} if isinstance(env, dict) else {}
+        SCANNED[0] = True   # the document was read and has the shape of a settings file: what the scan below finds is what it holds
+        generated = [t for t in command_tokens(ENTRY.entry_command(PAUSE_FILE, BUNDLED_HOOK, sys.executable, hook_log_setting())) if not is_operator(t)]
+        if entries:
+            found += [('registered hook', BUNDLED_HOOK), ('registered interpreter', sys.executable)]
+        for _group, handler in entries:
+            try:   # one handler that cannot be read must not hide the ones after it
+                marked = ENTRY.has_marker(handler['command'])   # the roles of three words are read in the entry that `add` writes, not in a command found by its exact path
+                hooks, interpreters, logs = entry_roles(handler['command']) if marked else ([], [], [])
+                try:
+                    words = command_programs(handler['command'], list(generated) + [t for t in logs if os.path.isabs(t)], values=env)   # the log is a file of its own below, so no other word of the entry may be it
+                except ScanIncomplete as e:
+                    words = []
+                    found.append((UNSCANNED, f'{e}: {handler["command"][:60]}'))
+                found += [(ENTRY_FILE, t) for t in words]
+                if marked:   # also where the command is not read to its end: its hook, interpreter and log stay protected
+                    found += [('registered hook', t) for t in hooks] + [('registered interpreter', t) for t in interpreters] + [(ENTRY_LOG, t) for t in logs if os.path.isabs(t)]
+            except ScanIncomplete as e:
+                found.append((UNSCANNED, f'{e}: {handler["command"][:60]}'))
+            except Exception:
+                pass
+        ours = {id(h) for _g, h in entries}
+        for command in other_commands(data, ours):
+            try:
+                found += [(OTHER_PROGRAM, t) for t in command_programs(command, values=env)]
+            except ScanIncomplete as e:
+                found.append((UNSCANNED, f'{e}: {command[:60]}'))
+            except Exception:
+                continue   # one command that cannot be read must not hide the others
+    except Exception as e:
+        SCANNED[0] = SCANNED[0] or isinstance(e, FileNotFoundError)   # no settings.json is a file without hooks; one that cannot be read is not known
+        return list(LAST_SCAN[0])
+    if any(x not in LAST_SCAN[0] for x in found):
+        LOG_LOOK[0] = None   # a program that no earlier scan found: the look at the log, made before and kept for a second, did not know it
+    LAST_SCAN[0] = found + [x for x in LAST_SCAN[0] if x not in found]   # the programs of this scan first: a collision is reported with their label
+    return list(LAST_SCAN[0])
+
+
+def configured_files():
+    """Every file the guard reads, writes or runs by its own configuration: the one list for the start check and for the wiring check."""
+    return [('configuration file', A.config), *own_files(), ('pause_file', PAUSE_FILE), ('state_file', STATE), ('state_file lock', STATE + '.lock' if STATE else ''),
+            ('usage_cache', CACHE), ('usage_cache lock', CACHE + '.lock'), ('log_file', LOG), ('settings_file', SETTINGS or default_settings()),
+            ('pause_file lock', PAUSE_FILE + '.lock')]
+
+
+def written_files():
+    """[(label, path)]: the files the guard writes (a write replaces whatever else is there)."""
+    return [(label, path) for label, path in (('pause_file', PAUSE_FILE), ('state_file', STATE), ('log_file', LOG), ('lock of the pause file', PAUSE_FILE + '.lock'),
+                                               ('lock of the state file', STATE + '.lock' if STATE else '')) if path]
+
+
+def program_collisions():
+    """[(label of the program, path, file of the guard)]: a hook, interpreter or launcher that the registered entries name and that is
+    a file the guard writes (a settings rewrite after the start can put it there), or a program of another hook entry that is one. A write
+    would replace the program."""
+    return [(label, path, out_label) for label, path in registered_runtime_files() if label in PROTECTED_LABELS
+            for out_label, out in written_files() if same_file(path, out)]
+
+
+def own_files():
+    """The scripts of the guard itself: what no log, state or pause file may be."""
+    return [('guard script', os.path.abspath(__file__)), ('hook script', os.path.join(HERE, HOOK_NAME)),
+            ('settings tool script', os.path.join(HERE, 'five-hour-guard-settings.py')), ('entry module', os.path.join(HERE, 'five_hour_guard_entry.py'))]
+
+check_distinct([*configured_files(), *registered_runtime_files(),
+                ('hook_log_file', CFG.get('hook_log_file') if isinstance(CFG.get('hook_log_file'), str) and '\0' not in CFG['hook_log_file'] else '')])
+check_writable_dir(PAUSE_FILE, 'pause_file')
+if STATE:
+    check_writable_dir(STATE, 'state_file')
+for _label, _path in (('pause_file', PAUSE_FILE), ('state_file', STATE)):
+    # both are replaced atomically: a directory (or another kind of file) there would fail only when a pause is due
+    if _path and os.path.exists(_path) and not os.path.isfile(_path):
+        fail(f'"{_label}" ({_path}) is not a regular file')
+
+
+MAX_EXCLUDE_BYTES = 65536   # the pause document holds the list: it stays far under the 1 MiB that the hook reads
+
+
+def parse_exclude():
+    raw = A.exclude if A.exclude is not None else CFG.get('exclude', [])
+    if isinstance(raw, str):
+        raw = raw.split(',')
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        fail('"exclude" must be a list of session id prefixes (or one comma separated string)')
+    if len(json.dumps(raw)) > MAX_EXCLUDE_BYTES:
+        fail(f'"exclude" is longer than {MAX_EXCLUDE_BYTES} bytes: the hook reads no pause file larger than 1 MiB')
+    return [x for x in raw if x]
+
+
+EXCLUDE = parse_exclude()
+
+
+def parse_pause_command():
+    """The `pause_command` of the configuration: [] when it is not set, else the program (an absolute path of an executable file) and its
+    arguments. No word of it may be a file the guard writes, except the pause file, which the command may read."""
+    raw = CFG.get('pause_command')
+    if raw in (None, []):
+        return []
+    if not isinstance(raw, list) or not all(isinstance(x, str) and x and '\0' not in x for x in raw):
+        fail('"pause_command" must be a list of strings: the absolute path of a program, then its arguments')
+    if not (os.path.isabs(raw[0]) and os.path.isfile(raw[0]) and os.access(raw[0], os.X_OK)):
+        fail(f'the program of "pause_command" ({raw[0]}) is not the absolute path of an executable file')
+    for word in raw:
+        for label, path in written_files():
+            if label != 'pause_file' and same_file(word, path):
+                fail(f'"pause_command" names {word}, which is the {label} of this guard: a write of the guard would replace or change it')
+    return raw
+
+
+PAUSE_COMMAND = parse_pause_command()
+ONLY = [x for x in A.test_only.split(',') if x]
+
+
+def default_resume_below(threshold):
+    """The early-resume cutoff when --resume-below is not given: 10 percent under the threshold, but at least half of it. A cutoff of 0 or less
+    (a threshold of 10 or less) can never be undercut by a percentage (0 to 100), so a pause could not end early; half of any allowed threshold
+    is above 0 and below the threshold (`or`: a threshold so small that half of it rounds to 0 resumes below the threshold itself)."""
+    return max(threshold - 10, threshold / 2) or threshold
+
+
+RESUME_BELOW = A.resume_below if A.resume_below is not None else default_resume_below(A.threshold)
+
+
+def module_option(cli, key, check):
+    """(value, explicit) of a module option: the command line wins over the configuration file; explicit tells whether it
+    was set anywhere (the credits rule turns a not explicitly set pause into a warning when the usage cache shows credits).
+    check(key, value) must hold for every value that is set, else the guard exits 2."""
+    v = cli if cli is not None else CFG.get(key)
+    if v is None:
+        return None, False
+    check(key, v)
+    return v, True
+
+
+def check_percent(key, v):
+    if isinstance(v, bool) or type(v) not in (int, float) or not math.isfinite(v):
+        fail(f'"{key}" must be a percentage (a finite number), not {v!r}')
+
+
+def check_action(key, v):
+    if v not in ('pause', 'warn'):
+        fail(f'"{key}" must be "pause" or "warn", not {v!r}')
+
+
+def check_bool(key, v):
+    if type(v) is not bool:
+        fail(f'"{key}" must be a boolean, not {v!r}')
+
+
+WEEKLY_ENABLED = bool(module_option(A.weekly_pause, 'weekly_pause', check_bool)[0])
+WEEKLY_THRESHOLD, _WEEKLY_THRESHOLD_EXPLICIT = module_option(A.weekly_threshold, 'weekly_threshold', check_percent)
+WEEKLY_RESUME_BELOW, _WEEKLY_RESUME_EXPLICIT = module_option(A.weekly_resume_below, 'weekly_resume_below', check_percent)
+WEEKLY_ACTION, WEEKLY_ACTION_EXPLICIT = module_option(A.weekly_action, 'weekly_action', check_action)
+MODEL_WEEKLY_ENABLED = bool(module_option(A.model_weekly_pause, 'model_weekly_pause', check_bool)[0])
+MODEL_WEEKLY_THRESHOLD, _MODEL_THRESHOLD_EXPLICIT = module_option(A.model_weekly_threshold, 'model_weekly_threshold', check_percent)
+MODEL_WEEKLY_RESUME_BELOW, _MODEL_RESUME_EXPLICIT = module_option(A.model_weekly_resume_below, 'model_weekly_resume_below', check_percent)
+MODEL_WEEKLY_ACTION, MODEL_WEEKLY_ACTION_EXPLICIT = module_option(A.model_weekly_action, 'model_weekly_action', check_action)
+
+if WEEKLY_ENABLED and WEEKLY_THRESHOLD is None:
+    WEEKLY_THRESHOLD = DEFAULT_WEEKLY_THRESHOLD
+if MODEL_WEEKLY_ENABLED and MODEL_WEEKLY_THRESHOLD is None:
+    MODEL_WEEKLY_THRESHOLD = DEFAULT_WEEKLY_THRESHOLD
+for _name, _th, _rb, _action, _enabled in (('weekly', WEEKLY_THRESHOLD, WEEKLY_RESUME_BELOW, WEEKLY_ACTION, WEEKLY_ENABLED),
+                                           ('model_weekly', MODEL_WEEKLY_THRESHOLD, MODEL_WEEKLY_RESUME_BELOW, MODEL_WEEKLY_ACTION, MODEL_WEEKLY_ENABLED)):
+    if _th is not None and not 0 < _th <= 100:
+        fail(f'{_name}_threshold must be greater than 0 and at most 100 percent, not {_th:g}')
+    if _rb is not None and not 0 <= _rb <= (_th if _th is not None else DEFAULT_WEEKLY_THRESHOLD):
+        fail(f'{_name}_resume_below must be between 0 and the {_name} threshold ({(_th if _th is not None else DEFAULT_WEEKLY_THRESHOLD):g}) percent, not {_rb:g}')
+    if _action is not None and _action not in ('pause', 'warn'):
+        fail(f'{_name}_action must be "pause" or "warn", not {_action!r}')
+# the early resume cutoff of each module, when the module is on and none is set: as for the five-hour pause
+WEEKLY_RESUME_BELOW = WEEKLY_RESUME_BELOW if WEEKLY_RESUME_BELOW is not None else (default_resume_below(WEEKLY_THRESHOLD) if WEEKLY_ENABLED and WEEKLY_THRESHOLD is not None else None)
+MODEL_WEEKLY_RESUME_BELOW = MODEL_WEEKLY_RESUME_BELOW if MODEL_WEEKLY_RESUME_BELOW is not None else (default_resume_below(MODEL_WEEKLY_THRESHOLD) if MODEL_WEEKLY_ENABLED and MODEL_WEEKLY_THRESHOLD is not None else None)
+STOP = False
+
+
+def ts(t=None):
+    try:
+        return datetime.datetime.fromtimestamp(t if t is not None else time.time()).strftime('%Y-%m-%d %H:%M:%S')
+    except (OverflowError, OSError, ValueError):
+        return f'(time {t!r} out of range)'
+
+
+def append_line(path, text):
+    """Append to a log without following a link at the final component and without opening anything but a regular file: a link
+    that somebody else put in a shared directory must not make this process write into the file it points to. Where os has no O_NOFOLLOW
+    (Windows) a link or reparse point at the path is refused before the open."""
+    if not hasattr(os, 'O_NOFOLLOW'):
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            st = None
+        if st is not None and (stat.S_ISLNK(st.st_mode) or getattr(st, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)):
+            raise OSError(f'{path} is a link: nothing is appended to it')
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0), 0o644)
+    try:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            os.write(fd, text.encode('utf-8', 'replace'))
+    finally:
+        os.close(fd)
+
+
+def log_is_program():
+    """Whether log_file is a hook, interpreter or launcher that a registered entry names, or a program that a command of another hook runs
+    (settings.json can be rewritten after the start): nothing is appended to a program. settings.json is read once per tick (safe_tick
+    forgets the look) and at most once a second outside a tick, not for every line; a scan that finds a program no earlier scan found
+    forgets the look too (registered_runtime_files). While a command is not read to its end, a look that lets the line through is not
+    kept: it rests on what the log holds at that moment, so the next line looks again. The notice goes to stdout only, never through
+    log()."""
+    now = time.monotonic()
+    if LOG_LOOK[0] is None or now - LOG_LOOK[0] >= LOG_LOOK_S:
+        try:
+            refuse_program_overwrite(LOG)
+            blocked = False
+        except OSError:
+            blocked = True
+        except Exception:
+            blocked = False   # a look that fails never costs the log
+        unread = any(label == UNSCANNED for label, _ in LAST_SCAN[0])
+        LOG_LOOK[:] = [None if unread and not blocked else now, blocked]
+        if blocked:
+            print(f'{ts()} the log file {LOG} is a program that a command in {SETTINGS or default_settings()} runs: nothing is appended to it (change "log_file", or run five-hour-guard-settings.py add again for a hook entry of this guard; while a command there is not read to its end, a log file that holds other text than the lines of this guard counts as such a program)', flush=True)
+    return LOG_LOOK[1]
+
+
+def log(msg):
+    line = f'{ts()} {msg}'
+    print(line, flush=True)
+    if LOG and not A.dry_run:
+        try:
+            if not log_is_program():
+                append_line(LOG, line + '\n')
+        except Exception:
+            pass
+
+
+def fix_hint(label):
+    return 'check the configured paths' if label == OTHER_PROGRAM else 'run five-hour-guard-settings.py add again'
+
+
+OWN_LOG_LINE = re.compile(rb'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d ')   # how every line that log() writes starts
+
+
+def holds_own_output(path):
+    """Whether a write to the pause file, the state file or the log at `path` destroys nothing of somebody else: nothing is there, or a regular
+    file (not a link) that is empty or holds what this guard writes there: a pause document, a stored state, log lines. A file that cannot be
+    looked at counts as somebody else's."""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if st.st_size == 0:
+            return True
+        if path == PAUSE_FILE:
+            return is_guard_pause(path)
+        with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)), 'rb') as f:
+            if path == LOG:
+                return OWN_LOG_LINE.match(f.read(20)) is not None
+            doc = load_json(f)
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return (path == STATE and isinstance(doc, dict) and type(doc.get('paused')) is bool
+            and all(doc.get(k) is None or type(doc.get(k)) in (int, float) for k in ('since', 'resume_at')))
+
+
+def refuse_program_overwrite(*paths):
+    """A hook, interpreter or launcher that a registered entry names, or a program that another hook entry runs, is never replaced by a
+    write of the guard: settings.json can be rewritten at any moment, so this is looked at at every write (the entry into a pause, each
+    renewal and the end of a pause). One look at settings.json serves all the paths of one write. A command that is not read to its end does
+    not stop a pause: what it names is not known, so while one is there a path is written only where that destroys nothing of somebody else
+    (holds_own_output)."""
+    scanned = registered_runtime_files()
+    if not SCANNED[0]:   # a session that loaded settings.json before it was damaged still runs its hooks, and none of them is known
+        raise OSError(f'{SETTINGS or default_settings()} cannot be read and no earlier read of it succeeded, so the guard cannot tell whether a hook of it runs {paths[0] if paths else "a file of the guard"}: nothing is written until it can be read')
+    unread = next((text for label, text in scanned if label == UNSCANNED), None)
+    if unread is not None:   # what the command names is not known, so a file of the guard that holds something else may be among it
+        for path in paths:
+            if not holds_own_output(path):
+                raise OSError(f'{unread}... in {SETTINGS or default_settings()} is not read to its end and {path} holds something else than what this guard writes there, so the guard cannot tell whether '
+                              f'it names {path}: nothing is written (shorten the command, remove the hook or give the guard files of its own)')
+    programs = [(label, program) for label, program in scanned if label in PROTECTED_LABELS]
+    for path in paths:
+        for label, program in programs:
+            if same_file(program, path):
+                raise OSError(f'the {label} {program} is {path}, a file this guard writes: it is not replaced ({fix_hint(label)})')
+
+
+def file_identity(st):
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+REPLACE_TRIES = 5   # Windows refuses to replace or rename a file that another process holds open, as the hook does for the moment it reads the pause file
+REPLACE_RETRY_S = 0.05
+
+
+def while_held_open(step):
+    """Run a rename or a replace, again a few times while it is refused with PermissionError (Windows: the file is open in another process)."""
+    for attempt in range(REPLACE_TRIES):
+        try:
+            return step()
+        except PermissionError:
+            if attempt == REPLACE_TRIES - 1:
+                raise
+            time.sleep(REPLACE_RETRY_S)
+
+
+def take_away(path, identity, what):
+    """Remove the file at `path` only while it has `identity`: the path is moved aside in one step, to a name that is new every time (a rename must not
+    replace a file that was kept under one), and what was moved is compared with `identity`. A file that took the place in the instant between the
+    look and the removal is put back by a hard link (nothing is overwritten; where links are not supported, or another file is at the path again, it is
+    kept under its new name and the log says so, `what` being what it is not). True when the file was removed, False when it was another one;
+    FileNotFoundError when there was none."""
+    gone = f'{path}.{os.getpid()}.{os.urandom(6).hex()}.gone'
+    while_held_open(lambda: os.rename(path, gone))
+    if file_identity(os.lstat(gone)) == identity:
+        os.unlink(gone)
+        return True
+    try:
+        os.link(gone, path)
+    except OSError:   # FileExistsError: another file is there again; any other error: no hard links on this file system. A rename would put the file back too, and replace one that comes in that very instant, so there is none
+        log(f'the file that was at {path} is not {what} and is kept as {gone}')   # the one that was moved aside is kept under its new name, and the log says so
+    else:
+        os.unlink(gone)
+    return False
+
+
+def exchange(first, second):
+    """Make two paths change places in one step (Linux `renameat2` with RENAME_EXCHANGE): True when done; False, with nothing changed, where
+    the system, the C library or the file system has no such call."""
+    try:
+        return ctypes.CDLL(None).renameat2(-100, os.fsencode(first), -100, os.fsencode(second), 2) == 0   # (AT_FDCWD, RENAME_EXCHANGE)
+    except Exception:
+        return False
+
+
+class KeptAside(OSError):
+    """A file that is not ours stays under the temporary name of write_json, which does not remove it."""
+
+
+def swap_in(tmp, path, expected, mine):
+    """Put the file `tmp` (identity `mine`) in place of the file at `path` that has the identity `expected`, and never destroy another file: the two
+    paths are exchanged and what came out is looked at. The expected file is removed. Another file (it came in after the look) is put back by an
+    exchange again, and what comes out of that is removed only when it is the new file; another one (a second arrival) stays under the temporary
+    name (KeptAside, naming it). When the exchange back itself fails, the new file stays at the path (it is never empty) and the file that came in
+    stays under the temporary name (KeptAside, naming both). Where the two paths cannot be exchanged the file is looked at once more and replaced by a plain replace, when it
+    still has the identity `expected`, and not replaced (OSError) when it has not; a replace that Windows refuses while the file is open
+    in another process is tried again, each time after a new look."""
+    if not exchange(tmp, path):   # this system or its file system cannot exchange two paths (macOS, Windows), or nothing is at the path any more: a plain replace, after one more look at the file that is expected
+        def replace_expected():
+            try:
+                unchanged = file_identity(os.lstat(path)) == expected
+            except FileNotFoundError:
+                unchanged = False
+            if not unchanged:
+                raise OSError(f'the file {path} cannot be put in place: it changed since it was validated, or is gone, and is not replaced')
+            os.replace(tmp, path)   # atomic for one file; a file that comes in between the look and this call is replaced, a window of microseconds that exists only where there is no exchange
+        while_held_open(replace_expected)
+        return
+    try:   # what was at the path is under the temporary name now: whatever fails from here on, it is not removed with the new file
+        if file_identity(os.lstat(tmp)) == expected:
+            os.unlink(tmp)   # the file that was looked at, replaced
+            return
+        back = exchange(tmp, path)   # another file came in after the look: it goes back
+        ours = back and file_identity(os.lstat(tmp)) == mine   # what came out of that is the new file, or another file that came in meanwhile
+        if ours:
+            os.unlink(tmp)
+    except Exception as e:
+        raise KeptAside(f'the file {path} changed since it was validated and is not replaced; the file under {tmp} is kept ({e!r})') from e
+    if ours:
+        raise OSError(f'the file {path} changed since it was validated and is not replaced')
+    if not back:   # the new file is in place and the file that came in stays under the temporary name: nothing is destroyed, the path is never empty, and the error says both
+        raise KeptAside(f'the file {path} changed since it was validated and the exchange back failed: the file that came in is kept as {tmp}, and the new file is in place at {path}')
+    raise KeptAside(f'the file {path} changed since it was validated and is not replaced; the file that came in is kept as {tmp}')
+
+
+def write_json(path, obj, no_clobber=False, replaces=None):
+    """Write atomically. no_clobber: a file that appears at the path meanwhile is kept and the write fails (a hard link is created
+    instead of a rename; where links are not supported the destination is reserved exclusively first). replaces: the lstat result of the
+    file that this write renews; a file that is not that one any more when the file is put in place (somebody replaced the path since
+    the validation) is kept and the write fails; a file that is gone is written like a first publication (no_clobber), so a file that comes in meanwhile is kept. A renewal and the replacing of the reservation (see
+    swap_in) put the new file in place by exchanging it with the file at the path; where two paths cannot be exchanged they look at the file once more and
+    replace it with a plain replace. The path is never empty (the hook reads no pause file as no pause), and with the exchange a file that came in after the validation is put back, not destroyed. A write
+    with neither (the state file) renews the file that is at the path when the write starts, or is a first publication where there is none: it is
+    exchanged like the pause file, so where the exchange works no file that comes in after the check of the settings is destroyed."""
+    if A.dry_run:
+        return
+    tmp = f'{path}.{os.getpid()}.{os.urandom(8).hex()}.tmp'   # a name that no other process can have made: nothing is removed to make room for it
+    if not no_clobber and replaces is None:   # a plain write (the state file) renews the file that is at the path before the settings are checked, or is a first publication where there is none: a file that comes in after the check is kept
+        try:
+            replaces = os.lstat(path)
+        except FileNotFoundError:
+            no_clobber = True
+    refuse_program_overwrite(path)
+    # exclusive and without following links: another account that can write to the directory cannot redirect the write
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o644)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump(obj, f)
+        mine = file_identity(os.lstat(tmp))   # the new file, before anything is exchanged with it
+        if no_clobber:
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                raise OSError(f'the file {path} appeared meanwhile and is not replaced')
+            except OSError:
+                # no hard links on this file system: the destination is reserved exclusively (a file that is there is kept and the write
+                # fails) and the rename goes over the reservation
+                try:
+                    reservation = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o644)
+                except FileExistsError:
+                    raise OSError(f'the file {path} appeared meanwhile and is not replaced')
+                try:
+                    reserved = file_identity(os.fstat(reservation))
+                finally:
+                    os.close(reservation)
+                try:   # whoever may write to the directory can remove the reservation and put another file at the path: nothing but the reservation is replaced
+                    try:
+                        if file_identity(os.lstat(path)) != reserved:
+                            raise OSError(f'the file {path} appeared meanwhile and is not replaced')
+                    except FileNotFoundError:
+                        pass   # nothing is there any more: the exchange below fails
+                    swap_in(tmp, path, reserved, mine)
+                except BaseException:
+                    try:
+                        if file_identity(os.lstat(path)) == reserved:
+                            take_away(path, reserved, 'the reservation')   # the reservation as far as the look tells; what is moved aside is compared again
+                    except OSError:
+                        pass
+                    raise
+            else:
+                os.unlink(tmp)
+        else:
+            if replaces is not None:
+                try:
+                    now = os.lstat(path)
+                except FileNotFoundError:
+                    now = None
+                if now is not None and file_identity(now) != file_identity(replaces):
+                    raise OSError(f'the file {path} changed since it was validated and is not replaced')
+                if now is None:   # the file is gone: the pause is written the way a first publication is, so a file that comes in now is kept
+                    os.unlink(tmp)
+                    return write_json(path, obj, no_clobber=True)
+                swap_in(tmp, path, file_identity(replaces), mine)
+    except KeptAside:
+        raise   # the file under the temporary name is not ours
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def load_state():
+    """The stored state, or a fresh one when the file is missing or does not have the shape this guard writes. Every
+    pause kind is validated on its own (a weekly reset time can sit seven days ahead; the five-hour one not) and is kept
+    only when it has the shape this guard writes."""
+    try:
+        with open(STATE) as f:
+            st = load_json(f)
+        now = time.time()
+        out = {'paused': False}
+
+        def times_ok(d, max_ahead):
+            """(since, resume_at) of a stored pause the guard could have written."""
+            if not all(type(d.get(k)) in (int, float) and math.isfinite(d[k]) and 0 < d[k] <= now + max_ahead for k in ('since', 'resume_at')):
+                return None
+            # enter_*() stamps `since` with the clock of that moment and resume_at lies after it
+            if d['since'] <= now + FUTURE_SKEW_S and d['since'] <= d['resume_at']:
+                return d['since'], d['resume_at']
+            return None
+
+        if st.get('paused') is True:
+            ok = times_ok(st, STATE_MAX_AHEAD_S)
+            if ok:
+                out.update(paused=True, since=ok[0], resume_at=ok[1])
+        weekly = st.get('weekly')
+        if isinstance(weekly, dict):
+            ok = times_ok(weekly, STATE_WEEK_MAX_AHEAD_S)
+            if ok:
+                out['weekly'] = {'since': ok[0], 'resume_at': ok[1], 'percent': weekly.get('percent') if type(weekly.get('percent')) in (int, float) and not isinstance(weekly.get('percent'), bool) and math.isfinite(weekly.get('percent')) else None}
+        model = st.get('model_weekly')
+        if isinstance(model, dict):
+            kept = {}
+            for bid, b in model.items():
+                if not isinstance(b, dict) or not bid:   # a bucket without an id is contained in every model id: no pause of this guard
+                    continue
+                ok = times_ok(b, STATE_WEEK_MAX_AHEAD_S)
+                if ok:
+                    family = b.get('family')
+                    kept[str(bid)] = {'since': ok[0], 'resume_at': ok[1], 'family': family if isinstance(family, str) and family else str(bid), 'percent': b.get('percent') if type(b.get('percent')) in (int, float) and not isinstance(b.get('percent'), bool) and math.isfinite(b.get('percent')) else None}
+            if kept:
+                out['model_weekly'] = kept
+        if st.get('unlink_pending') is True:
+            out['unlink_pending'] = True   # a removal that failed: the next tick (and a restart) tries it again
+        return out
+    except Exception:
+        pass
+    return {'paused': False}
+
+
+NEEDS = ('the guard needs the OMC status line showing rate limits, or a running `omc wait`, to keep that file fresh '
+         'and a Claude subscription (OAuth) account; see README.md, "Input"')
+WARNED = {}   # kind of problem -> time.monotonic() of its last WARNING
+
+
+def warn_data(kind, text):
+    """Loud, but at most once per --warn-every seconds for each kind of problem, so a permanent one does not flood the log."""
+    now = time.monotonic()
+    last = WARNED.get(kind)
+    if last is not None and now - last < A.warn_every:
+        return
+    WARNED[kind] = now
+    log(f'WARNING ({kind}): {text}')
+
+
+def warn_unread():
+    """A command of settings.json that the scan cannot read to its end does not stop the guard (see refuse_program_overwrite), but it is said,
+    at most once per --warn-every seconds."""
+    unread = [text for label, text in registered_runtime_files() if label == UNSCANNED]
+    if unread:
+        warn_data('hook-unread', f'{len(unread)} command(s) in {SETTINGS or default_settings()} are not read to their end, so the guard cannot tell whether they name a file of the guard: '
+                  f'it writes its pause file, state file and log only where nothing, an empty file or its own earlier output is. First: {unread[0]}...')
+
+
+CACHE_READ_TRIES = 5     # OMC refreshes the cache by truncating it in place and writing it again: a read in between sees an empty or half-written document
+CACHE_RETRY_S = 0.1
+
+
+def load_cache():
+    """The cache document. A document that cannot be decoded is read again a few times (the writer is done within a moment); the last
+    failure is raised. A file that is missing or cannot be opened is not repeated."""
+    for attempt in range(CACHE_READ_TRIES):
+        try:
+            with open(CACHE) as f:
+                return load_json(f)
+        except ValueError:
+            if attempt == CACHE_READ_TRIES - 1:
+                raise
+            time.sleep(CACHE_RETRY_S)
+
+
+def percent_of(v):
+    """A JSON number 0-100, else None ("99" and true are not percentages: invalid, not coerced)."""
+    if isinstance(v, bool) or type(v) not in (int, float):
+        return None
+    return float(v) if math.isfinite(v) and 0 <= v <= 100 else None
+
+
+def reset_epoch_of(v):
+    """ISO 8601 reset time as epoch seconds, None when absent or not a readable ISO string."""
+    if not isinstance(v, str) or not v:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(v.replace('Z', '+00:00')).timestamp()
+    except Exception:
+        return None
+
+
+def read_usage():
+    """Every field the guard reads from one reading of the usage cache, at the age rules of the five-hour reading.
+
+    Returns a dict: age, problem (the five-hour cache problems, as read_cache gave them; None when the cache is fresh and
+    ours), five (percent, reset_epoch), weekly (percent, reset_epoch), sonnet and opus (percent, reset_epoch each),
+    buckets ([{id, family, percent, reset}] of the weekly model buckets: Sonnet and Opus when the cache shows them, and
+    every scopedWeeklyBuckets entry), credits (whether the cache shows extra usage or enterprise credits), raw (the
+    document itself, for the usage snapshot) and fresh (whether the weekly modules may act on this reading: the cache
+    is ours and its age is neither in the future nor too old, whatever the five-hour percentage says). Never raises."""
+    try:
+        d = load_cache()
+        copy_of_old_data = bool(d.get('error') or d.get('rateLimited'))
+        seen_ms = d.get('lastSuccessAt') if copy_of_old_data else d.get('timestamp')
+        age = time.time() - (seen_ms / 1000 if type(seen_ms) in (int, float) and math.isfinite(seen_ms) else 0)   # text, a boolean or infinity is not a time: the entry is stale
+        x = d.get('data') or {}
+        five_pct_raw = x.get('fiveHourPercent')
+        five_pct = float(five_pct_raw) if type(five_pct_raw) in (int, float) and not isinstance(five_pct_raw, bool) else (float('nan') if five_pct_raw is not None else None)   # "99" and true are not percentages: invalid, not coerced
+        five_reset = reset_epoch_of(x.get('fiveHourResetsAt'))
+    except FileNotFoundError:
+        return {'age': 1e9, 'problem': ('cache-missing', f'the usage cache {CACHE} does not exist: {NEEDS}'), 'five': (None, None), 'weekly': (None, None), 'sonnet': (None, None), 'opus': (None, None), 'buckets': [], 'credits': False, 'raw': None, 'fresh': False}
+    except Exception as e:
+        return {'age': 1e9, 'problem': ('cache-unreadable', f'cannot read the usage cache {CACHE}: {e!r}'), 'five': (None, None), 'weekly': (None, None), 'sonnet': (None, None), 'opus': (None, None), 'buckets': [], 'credits': False, 'raw': None, 'fresh': False}
+    problem = None
+    source = d.get('source')
+    if source is not None and source != 'anthropic':   # OMC writes the provider next to the data: another provider's cache is not this account's window
+        return {'age': age, 'problem': ('cache-source', f'the usage cache {CACHE} has the source {source!r}, not "anthropic" (a cache of another provider?): it is not acted on, check "usage_cache"'), 'five': (None, None), 'weekly': (None, None), 'sonnet': (None, None), 'opus': (None, None), 'buckets': [], 'credits': False, 'raw': d, 'fresh': False}
+    five_problem = None
+    if five_pct is None:
+        five_problem = ('cache-no-percent', f'the usage cache {CACHE} has no fiveHourPercent (no five-hour window on this account?): {NEEDS}')
+    elif not math.isfinite(five_pct) or not 0 <= five_pct <= 100:   # OMC clamps the field to 0-100 when it writes it
+        five_pct = None
+        five_problem = ('cache-invalid-percent', f'the usage cache {CACHE} has a fiveHourPercent that is not a percentage (not a number, not finite, below 0 or above 100): it is not acted on')
+    elif age < -FUTURE_SKEW_S:
+        five_pct = None
+        five_problem = ('cache-future', f'the usage data is stamped {-age:.0f} s in the future (the clock of the writer is not this one, or the file is not OMC\'s): it is not acted on')
+    elif not age <= A.max_age:   # not "age > max": a timestamp that is not a number gives an age that is neither
+        five_problem = ('cache-stale', f'the usage data is {age:.0f} s old, older than --max-age ({A.max_age:g} s), so it is not acted on: {NEEDS}')
+    # the weekly and model bucket fields of the same reading, at the same age rules
+    weekly_pct = percent_of(x.get('weeklyPercent'))
+    weekly_reset = reset_epoch_of(x.get('weeklyResetsAt'))
+    sonnet_pct, sonnet_reset = percent_of(x.get('sonnetWeeklyPercent')), reset_epoch_of(x.get('sonnetWeeklyResetsAt'))
+    opus_pct, opus_reset = percent_of(x.get('opusWeeklyPercent')), reset_epoch_of(x.get('opusWeeklyResetsAt'))
+    buckets = []
+    for label, p, r in (('sonnet', sonnet_pct, sonnet_reset), ('opus', opus_pct, opus_reset)):
+        if p is not None:
+            buckets.append({'id': label, 'family': label, 'percent': p, 'reset': r})
+    for b in x.get('scopedWeeklyBuckets') if isinstance(x.get('scopedWeeklyBuckets'), list) else []:
+        if not isinstance(b, dict):
+            continue
+        bid = b.get('id')
+        pct_b = percent_of(b.get('percent'))
+        if not isinstance(bid, str) or not bid or pct_b is None:
+            continue
+        family = b.get('label')
+        buckets.append({'id': bid, 'family': family if isinstance(family, str) and family else bid, 'percent': pct_b, 'reset': reset_epoch_of(b.get('resetsAt'))})
+    credits = any(isinstance(x.get(k), (int, float)) and not isinstance(x.get(k), bool) or isinstance(x.get(k), str) and x.get(k) for k in (
+        'extraUsageSpentUsd', 'extraUsageLimitUsd', 'extraUsagePercent', 'extraUsageResetsAt',
+        'enterpriseSpentUsd', 'enterpriseLimitUsd', 'enterpriseUtilization', 'enterpriseCurrency', 'enterpriseDecimalPlaces')) or x.get('enterpriseCurrency') is not None
+    # whether the weekly modules may act on the reading: the cache is ours and its age is neither in the future nor too old. A missing
+    # five-hour percentage (a plan without a five-hour window) says nothing against it; one that is not a percentage is a document not as
+    # OMC writes it, and the five-hour problem of a timestamp in the future is judged by the age itself
+    fresh = (five_problem is None or five_problem[0] != 'cache-invalid-percent') and not age < -FUTURE_SKEW_S and age <= A.max_age
+    return {'age': age, 'problem': five_problem, 'five': (five_pct, five_reset), 'weekly': (weekly_pct, weekly_reset),
+            'sonnet': (sonnet_pct, sonnet_reset), 'opus': (opus_pct, opus_reset), 'buckets': buckets, 'credits': bool(credits), 'raw': d, 'fresh': fresh}
+
+
+LAST_WIRING_CHECK = [None]   # time.monotonic() of the last hook_check
+HOLD_CAP = [None]   # the smallest timeout of the hook entries the wiring check last saw; None: the entry module's minimum
+
+
+def hold_cap():
+    """How long the hook may hold one call, written into the version 3 pause document: the smallest timeout of the hook
+    entries in settings.json (the wiring check reads it), or the minimum timeout the settings tool writes when no entry
+    carries a usable one."""
+    return HOLD_CAP[0] if HOLD_CAP[0] else ENTRY.MIN_TIMEOUT_S
+
+
+def hook_check(where):
+    """A pause with no registered hook holds nothing: say so loudly (a later settings rewrite could drop the entry). Advice only: a
+    check that fails on an entry it did not expect is reported and never keeps the guard from starting or from entering a pause."""
+    try:
+        check_wiring(where)
+    except Exception as e:
+        log(f'WARNING ({where}): the check of the hook entry failed ({e!r}): the guard goes on, the entry in {SETTINGS or default_settings()} was not checked')
+
+
+def check_wiring(where):
+    if not SETTINGS:
+        return
+    LAST_WIRING_CHECK[0] = time.monotonic()
+    try:
+        with open(SETTINGS) as f:
+            data = load_json(f)
+        groups = data.get('hooks', {}).get('PreToolUse', [])
+        entries = command_hooks(groups)
+        ours = [h['command'] for _g, h in entries]
+        matchers = [g.get('matcher') for g, _h in entries]
+        handlers = [h for _g, h in entries]
+    except Exception as e:
+        log(f'WARNING ({where}): cannot read the hook entries of {SETTINGS}: {e!r}')
+        return
+    if not ours:
+        log(f'WARNING ({where}): hook {HOOK_NAME} is NOT registered in {SETTINGS}: a pause would hold no session. Run five-hour-guard-settings.py add')
+    if ours and not any(m in (None, '', '*') for m in matchers):
+        log(f'WARNING ({where}): the hook entry in {SETTINGS} has the matcher {matchers[0]!r}, which does not cover every tool: calls of other tools would go on during a pause. Run five-hour-guard-settings.py add again')
+    for handler in handlers:
+        for problem in ENTRY.handler_problems(handler) + ENTRY.file_problems(handler['command']):
+            log(f'WARNING ({where}): the hook entry in {SETTINGS}: {problem}. Run five-hour-guard-settings.py add again')
+    timeouts = [ENTRY.handler_timeout(h) for h in handlers]
+    timeouts = [t for t in timeouts if t]
+    HOLD_CAP[0] = min(timeouts) if timeouts else None
+    runtime = configured_files()
+    registered = registered_runtime_files()
+    for la, pa, lb, pb in collisions(runtime + registered):
+        if not ({la, lb} & (PROTECTED_LABELS | {ENTRY_LOG})):
+            continue   # two configured files were refused at the start
+        program, other = ((la, pa), (lb, pb)) if la in PROTECTED_LABELS | {ENTRY_LOG} and lb not in PROTECTED_LABELS | {ENTRY_LOG} else ((lb, pb), (la, pa))
+        if program[0] == OTHER_PROGRAM:
+            log(f'WARNING ({where}): the {program[0]} {program[1]} (run by a command in {SETTINGS}) is the {other[0]} of this guard ({other[1]}): every write of the guard to that file is refused, so the guard stores no pause (check the configured paths)')
+        elif program[0] in (ENTRY_FILE, ENTRY_LOG):
+            log(f'WARNING ({where}): the hook entry in {SETTINGS} names {program[1]}, which is the {other[0]} of this guard ({other[1]}): the hook would append to it or a write of the guard would replace it, so a pause would hold no session. Run five-hour-guard-settings.py add again')
+        else:
+            log(f'WARNING ({where}): the {program[0]} {program[1]} is the {other[0]} of this guard ({other[1]}): a write of the guard would replace the program, so a pause would hold no session. Run five-hour-guard-settings.py add again')
+    expected = ENTRY.entry_command(PAUSE_FILE, BUNDLED_HOOK, sys.executable, hook_log_setting())
+    for command in ours:
+        if command != expected:   # one rule instead of a check per field: whatever differs from the generated entry may let calls through
+            log(f'WARNING ({where}): the hook entry in {SETTINGS} is not the entry this guard generates for its pause file {PAUSE_FILE}; a difference can let every call through during a pause. Replace its command with this one (or run five-hour-guard-settings.py add): {expected}')
+
+
+def live_owner():
+    """Where no lock names the owner of the pause file (LOCKING is false), the pid of another running process whose document there has a
+    current heartbeat; None otherwise (also whenever a lock is held: the lock is then the proof, a live pid proves nothing)."""
+    if LOCKING:
+        return None
+    try:
+        with open(PAUSE_FILE) as f:
+            doc = load_json(f)
+        owner, valid_until = doc.get('pid'), doc.get('valid_until') or 0
+        return owner if owner != os.getpid() and valid_until > time.time() and pid_alive(owner) else None
+    except Exception:
+        return None
+
+
+def hook_log_collisions():
+    """[(file named by the hook entry, label, path)]: a file that the registered entry names (its hook log, hook or interpreter: a settings
+    rewrite after the start can make it that) and that is a file of the guard or a program. For every call it holds the hook appends a
+    line to its log, which would end a pause (the pause file stops being one), destroy the state or the usage cache, or corrupt the
+    program. The start refuses these pairs (check_distinct); this is the same look after the start."""
+    found = []
+    for la, pa, lb, pb in collisions(configured_files() + registered_runtime_files()):
+        if la in (ENTRY_FILE, ENTRY_LOG):
+            found.append((pa, lb, pb))
+        elif lb in (ENTRY_FILE, ENTRY_LOG):
+            found.append((pb, la, pa))
+    return found
+
+
+def check_pause_path():
+    """Never publish over a file that is not a pause of this guard: something else may have created it after the start check (a shared or
+    mistyped path). Returns the lstat result of the file that exists, None when there is none: the caller acts on this one look (a second
+    look could find a file that appeared in between and take it for the pause it may replace) and gives the result to write_json, which
+    renews exactly that file. Nothing is published either while the hook log of a registered entry is a file of the guard or a program
+    (hook_log_collisions): it is every publication, the entry into a pause and each renewal."""
+    if not keep_locks():
+        raise OSError('a lock file of this guard was removed or replaced and another guard holds the new one: no pause is published or renewed')
+    for log_path, label, _path in hook_log_collisions()[:1]:
+        if LAST_WIRING_CHECK[0] is None or time.monotonic() - LAST_WIRING_CHECK[0] >= A.warn_every:
+            hook_check('pause refused')   # the wiring check names every file the hook log is, as it does when a pause begins
+        raise OSError(f'the hook entry in {SETTINGS or default_settings()} names {log_path}, which is the {label} of this guard: the hook would append its log lines to it or a write would replace it, so no pause is published or renewed (run five-hour-guard-settings.py add again)')
+    try:
+        seen = os.lstat(PAUSE_FILE)
+    except (OSError, ValueError):
+        return None
+    if not is_guard_pause(PAUSE_FILE):
+        raise OSError(f'the file {PAUSE_FILE} is not a pause file of this guard: it is left untouched and no pause is published (check "pause_file")')
+    owner = live_owner()
+    if owner is not None:   # with no lock the shape of the document says nothing about whose it is: a second guard would renew it with its own pid
+        raise OSError(f'the pause file {PAUSE_FILE} belongs to the running process {owner}: another guard uses it, so no pause is published (two guards must not share one pause_file)')
+    return seen
+
+
+def publish(state, pct=None, only=None):
+    """(Re)write the pause file the hook reads. Atomic; called every tick while any pause is in force. The document is
+    version 2 (today's exact shape) while only the five-hour pause is in force, and version 3 with a pauses list (one
+    entry per pause: five_hour, weekly, model_weekly with id and family) and the hold cap of the hook entry while a
+    weekly or model weekly pause is in force too. The top-level resume_at stays the latest resume time of the pauses
+    that hold every session (what pause_command reads; with buckets only it is the latest bucket resume time)."""
+    now = time.time()
+    if state.get('weekly') or state.get('model_weekly'):
+        doc = v3_document(state, pct, now)
+    else:
+        doc = {'v': 2, 'paused': True, 'since': state['since'], 'resume_at': state['resume_at'],
+               'valid_until': now + A.heartbeat, 'exclude': EXCLUDE, 'percent': pct, 'pid': os.getpid()}
+        if only:
+            doc['only'] = only
+    seen = check_pause_path()
+    write_json(PAUSE_FILE, doc, no_clobber=seen is None, replaces=seen)
+
+
+def v3_document(state, pct5, now):
+    """The version 3 pause document: the same outer fields plus a pauses list and hold_cap."""
+    pauses, everyone = [], []
+    if state.get('paused'):
+        pauses.append({'kind': 'five_hour', 'resume_at': state['resume_at'], 'percent': pct5})
+        everyone.append(state['resume_at'])
+    weekly = state.get('weekly')
+    if weekly:
+        pauses.append({'kind': 'weekly', 'resume_at': weekly['resume_at'], 'percent': weekly.get('percent')})
+        everyone.append(weekly['resume_at'])
+    buckets = state.get('model_weekly') or {}
+    bucket_resumes = []
+    for bid, st in sorted(buckets.items()):
+        pauses.append({'kind': 'model_weekly', 'id': bid, 'family': st.get('family') or bid, 'resume_at': st['resume_at'], 'percent': st.get('percent')})
+        bucket_resumes.append(st['resume_at'])
+    since = min([st['since'] for st in (state.get('paused') and [state] or []) + ([weekly] if weekly else []) + list(buckets.values())] or [now])
+    return {'v': 3, 'paused': True,
+            'since': since,
+            'resume_at': max(everyone) if everyone else (max(bucket_resumes) if bucket_resumes else now),
+            'valid_until': now + A.heartbeat, 'exclude': EXCLUDE, 'percent': pct5, 'pid': os.getpid(),
+            'pauses': pauses, 'hold_cap': hold_cap()}
+
+
+def unpublish(strict=False):
+    """Remove the pause file. False when it could not be removed (logged), so that a caller can keep its state and try again.
+    The file is looked at again right before it is removed: one that is not a regular pause document of this guard any more
+    (somebody created or replaced it since the last check) is never removed; strict makes that a configuration error (exit 2).
+    The path is then moved aside in one step and what was moved is compared with what was looked at: a file that took the place in the
+    instant between is put back by a hard link (nothing is overwritten; where links are not supported, or another file is at the path again, it is kept under its new name and the log says so), so the removal can only hit the file that was looked at."""
+    if A.dry_run:
+        return True
+    try:
+        before = os.lstat(PAUSE_FILE)
+        ours = stat.S_ISREG(before.st_mode) and is_guard_pause(PAUSE_FILE)
+        after = os.lstat(PAUSE_FILE)
+        ours = ours and (before.st_ino, before.st_mtime_ns, before.st_size) == (after.st_ino, after.st_mtime_ns, after.st_size)
+    except FileNotFoundError:
+        return True
+    except Exception as e:
+        log(f'cannot remove pause file: {e!r}')
+        return False
+    owner = live_owner() if ours else None   # no lock: the shape does not say whose pause it is, a live process with a current heartbeat that is not this one published it
+    if owner is not None:
+        log(f'the pause file {PAUSE_FILE} belongs to the running process {owner}: left alone')
+        return True
+    if ours:
+        try:
+            ours = take_away(PAUSE_FILE, file_identity(before), 'a pause file of this guard')
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            log(f'cannot remove pause file: {e!r}')
+            return False
+    if not ours:
+        if strict:
+            fail(f'the file {PAUSE_FILE} is not a pause file of this guard (it changed since the start check): it is left untouched; check "pause_file", or remove the file yourself')
+        log(f'the file {PAUSE_FILE} is not a pause file of this guard any more: left alone')
+    return True
+
+
+PAUSE_PROCESS = [None]   # the pause_command (subprocess.Popen) of the pause in force
+PAUSE_COMMAND_GRACE_S = 5   # the time pause_command has to end after its standard input is closed, and again after it is terminated
+PAUSE_COMMAND_LOGGED = [None]   # `since` of the pause for which a start of pause_command was logged
+
+
+def run_pause_command(since):
+    """Keep pause_command running while the pause that began at `since` lasts: it is started when the pause begins, and again at a later
+    tick when it has ended. Its standard input is a pipe that only the guard holds, so it reads the end of it when the pause is over and
+    also when the guard dies in any way. The first start of a pause is logged; a later one in the same pause is a warning, so a command
+    that ends at once does not write a line at every tick. A command that cannot be run is a warning: the pause goes on."""
+    process = PAUSE_PROCESS[0]
+    if not PAUSE_COMMAND or A.dry_run or (process is not None and process.poll() is None):
+        return
+    if process is not None:
+        warn_data('pause-command-ended', f'pause_command ended with status {process.returncode} while the pause lasts: it is run again')
+    import subprocess   # imported here and in end_pause_command: only a guard with a pause_command needs it
+    try:
+        PAUSE_PROCESS[0] = subprocess.Popen(PAUSE_COMMAND, stdin=subprocess.PIPE)
+    except (OSError, ValueError) as e:
+        PAUSE_PROCESS[0] = None
+        warn_data('pause-command', f'cannot run pause_command ({e!r}): the pause goes on without it')
+        return
+    if PAUSE_COMMAND_LOGGED[0] == since:
+        warn_data('pause-command-started', f'pause_command started again (pid {PAUSE_PROCESS[0].pid})')
+    else:
+        PAUSE_COMMAND_LOGGED[0] = since
+        log(f'pause_command started (pid {PAUSE_PROCESS[0].pid})')
+
+
+def end_pause_command():
+    """End the pause_command of a pause that is over: its standard input is closed; when it goes on, it is terminated, then killed (only this
+    child of the guard, never another process)."""
+    process, PAUSE_PROCESS[0] = PAUSE_PROCESS[0], None
+    if process is None:
+        return
+    import subprocess
+    try:
+        process.stdin.close()
+    except OSError:
+        pass
+    for push in (None, process.terminate, process.kill):
+        if push:
+            push()
+        try:
+            process.wait(timeout=PAUSE_COMMAND_GRACE_S)
+        except subprocess.TimeoutExpired:
+            continue
+        log(f'pause_command ended (status {process.returncode})')
+        return
+    log(f'ERROR: pause_command (pid {process.pid}) did not end')
+
+
+def enter_pause(state, pct, reset_ts):
+    if not A.dry_run:
+        check_pause_path()   # before anything is stored: a pause that cannot be published must not be remembered
+        for label, path, out_label in program_collisions():
+            raise OSError(f'the {label} {path} is the {out_label} of this guard: a pause would replace the program, so none is stored ({fix_hint(label)})')
+        refuse_program_overwrite(*[x for x in (STATE, PAUSE_FILE) if x])   # also, beside a command that is not read to its end, a file that holds something else: no pause is remembered that cannot be written
+    state.update(paused=True, since=time.time(), resume_at=reset_ts + A.margin)
+    log(f'THRESHOLD: 5h {pct} %, reset {ts(reset_ts)}; pause until {ts(state["resume_at"])}')
+    hook_check('pause start')
+    if A.dry_run:
+        return
+    write_json(STATE, state)   # the durable state first: a pause file with no stored pause behind it would be removed as a leftover after a crash
+    publish(state, pct)
+    run_pause_command(state['since'])
+
+
+def leave_pause(state, why):
+    """Leave the five-hour pause: the state is written first, then the pause file is renewed for the pauses that stay
+    (a weekly or model weekly pause in force keeps the file in force, version 3) or removed when none stays. When the
+    state write fails the pause stays as it is (in memory, on disk and as a file) and the next tick tries again. When the
+    file cannot be renewed and no other pause stays, the removal is retried at the next tick. Where no lock names the
+    owner, a pause file of a live process that is not this one is its pause (see live_owner): the state is not written
+    then and the file is left alone. The locks are looked at again first, right before anything is written or removed."""
+    if not keep_locks():
+        raise OSError('a lock file of this guard was removed or replaced and another guard holds the new one: no state is written and no pause is removed')
+    owner = live_owner()
+    if owner is not None:
+        state.update(paused=False, since=None, resume_at=None)   # this guard has no five-hour pause to keep any more
+        state.pop('unlink_pending', None)
+        log(f'the pause file {PAUSE_FILE} belongs to the running process {owner}: the state is left as it is and the pause is left alone')
+        if not (state.get('weekly') or state.get('paused')):
+            end_pause_command()
+        return
+    try:
+        write_json(STATE, {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'paused': False, 'since': None, 'resume_at': None})
+    except Exception:
+        end_pause_command()   # the failed tick does not renew the pause file: the sessions are released when it lapses
+        raise
+    state.update(paused=False, since=None, resume_at=None)
+    if state.get('weekly') or state.get('model_weekly'):
+        publish(state)   # the pause file is renewed for the pauses that stay
+        log(f'RESUMED ({why}); the pause file stays in force for the remaining pause(s)')
+        if not state.get('weekly'):
+            end_pause_command()   # only model buckets stay, and they never run pause_command
+        return
+    removed = unpublish()   # the waiting calls first, then pause_command, which may take a moment to end
+    end_pause_command()
+    if not removed:
+        state['unlink_pending'] = True
+        raise OSError(f'the pause file {PAUSE_FILE} could not be removed: the removal is tried again at the next tick')
+    state.pop('unlink_pending', None)
+    log(f'RESUMED ({why}): pause file removed, waiting tool calls continue')
+
+
+def latest_resume(state):
+    """The latest resume time of the pauses in force, None when none is: the start names it, also when only model
+    buckets are in force (their resume time, not the hour of the start)."""
+    pauses = [st for st in [state.get('paused') and state, state.get('weekly')] + list((state.get('model_weekly') or {}).values()) if st]
+    return max(st['resume_at'] for st in pauses) if pauses else None
+
+
+def usage_line(usage):
+    """One log line with the weekly and model bucket values of a reading (the trace the README promises), None when the
+    reading has none of them."""
+    parts = []
+    if usage['weekly'][0] is not None:
+        parts.append(f'weekly {usage["weekly"][0]:g} % (reset {ts(usage["weekly"][1]) if usage["weekly"][1] else "unknown"})')
+    for b in usage['buckets']:
+        parts.append(f'{b["family"]} {b["percent"]:g} % (reset {ts(b["reset"]) if b["reset"] else "unknown"})')
+    if usage['credits']:
+        parts.append('credits visible')
+    return 'USAGE: ' + ', '.join(parts) if parts else None
+
+
+def read_values(usage, fresh):
+    """The weekly and bucket values of a reading, for the RESUMED lines of the weekly modules (the trace the README
+    promises): the values themselves, with a note when the cache is not fresh; '' when the reading has none."""
+    line = usage_line(usage)
+    return f'; read: {line[len("USAGE: "):]}' + ('' if fresh else ' (cache not fresh)') if line else ''
+
+
+IDENTITY_KEY = re.compile(r'(?i)(credential|identity|token|secret|api[._-]?key|auth|profile)')
+
+
+def strip_identity(obj):
+    """The document without the fields that identify the credentials (credentialIdentity, the token hash and the like):
+    the usage snapshot keeps no field whose name matches."""
+    if isinstance(obj, dict):
+        return {k: strip_identity(v) for k, v in obj.items() if not IDENTITY_KEY.match(str(k))}
+    if isinstance(obj, list):
+        return [strip_identity(x) for x in obj]
+    return obj
+
+
+def snapshot_usage(doc):
+    """Write a copy of the usage cache read at the moment a weekly or model pause begins, next to the log (or next to the
+    state file where no log is set), rotated: at most USAGE_SNAPSHOT_MAX_FILES files, the oldest deleted. Nothing is
+    written where neither a log nor a state file names a writable directory, and a failure is logged, not raised."""
+    if A.dry_run or not isinstance(doc, dict):
+        return
+    anchor = LOG or STATE
+    if not anchor:
+        return
+    directory = os.path.dirname(os.path.abspath(anchor))
+    try:
+        os.makedirs(directory, exist_ok=True)
+        text = json.dumps(strip_identity(doc), indent=2)
+        name = f'usage-snapshot-{time.strftime("%Y%m%d-%H%M%S")}-{os.getpid()}-{os.urandom(4).hex()}'
+        tmp = f'{directory}/{name}.tmp'
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), 'w') as f:
+            f.write(text)
+        os.replace(tmp, f'{directory}/{name}.json')
+        snapshots = sorted(glob.glob(f'{directory}/usage-snapshot-*.json'))
+        for old in snapshots[:-USAGE_SNAPSHOT_MAX_FILES] if len(snapshots) > USAGE_SNAPSHOT_MAX_FILES else []:
+            try:
+                os.unlink(old)
+            except OSError:
+                pass
+    except Exception as e:
+        log(f'WARNING (usage snapshot): cannot write the usage snapshot next to {anchor}: {e!r}')
+
+
+def weekly_enter(state, pct, reset_ts, raw_doc=None):
+    """Enter the weekly pause, in the same order as the five-hour one: the checks of the pause path and of the programs
+    of the settings, the log, the state file, the pause file (and the usage snapshot), pause_command."""
+    if not A.dry_run:
+        check_pause_path()   # before anything is stored: a pause that cannot be published must not be remembered
+        for label, path, out_label in program_collisions():
+            raise OSError(f'the {label} {path} is the {out_label} of this guard: a pause would replace the program, so none is stored ({fix_hint(label)})')
+        refuse_program_overwrite(*[x for x in (STATE, PAUSE_FILE) if x])
+    state['weekly'] = {'since': time.time(), 'resume_at': reset_ts + A.margin, 'percent': pct}
+    log(f'THRESHOLD: weekly {pct:g} %, reset {ts(reset_ts)}; pause until {ts(state["weekly"]["resume_at"])}')
+    hook_check('pause start')
+    if A.dry_run:
+        return
+    write_json(STATE, state)   # the durable state first
+    publish(state)
+    snapshot_usage(raw_doc)
+    run_pause_command(state['weekly']['since'])
+
+
+def weekly_leave(state, why, read=''):
+    """End the weekly pause: the state is written first (weekly: null), then the pause file is renewed for the pauses
+    that stay (the five-hour pause, the model buckets) or removed when none stays. pause_command keeps running while a
+    pause that holds every session (the five-hour one) stays in force; it ends when none does. `read` (the values of
+    the reading the leave is based on, see read_values) ends each RESUMED line."""
+    if not keep_locks():
+        raise OSError('a lock file of this guard was removed or replaced and another guard holds the new one: no state is written and no pause is removed')
+    kept = state.get('weekly')
+    state.pop('weekly', None)
+    try:
+        write_json(STATE, {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'weekly': None})
+    except Exception:
+        if kept is not None:
+            state['weekly'] = kept
+        raise
+    if state.get('paused') or state.get('model_weekly'):
+        publish(state)
+        log(f'RESUMED (weekly {why}); the pause file stays in force for the remaining pause(s){read}')
+        if not state.get('paused'):
+            end_pause_command()   # only model buckets stay, and they never run pause_command
+        return
+    removed = unpublish()
+    end_pause_command()
+    if not removed:
+        state['unlink_pending'] = True
+        raise OSError(f'the pause file {PAUSE_FILE} could not be removed: the removal is tried again at the next tick')
+    state.pop('unlink_pending', None)
+    log(f'RESUMED (weekly {why}): pause file removed, waiting tool calls continue{read}')
+
+
+def weekly_leave_buckets(state, why):
+    """End every model bucket pause at once (the guard stops): the state is written first, then the pause file is renewed
+    for the pauses that stay or removed when none stays."""
+    if not keep_locks():
+        raise OSError('a lock file of this guard was removed or replaced and another guard holds the new one: no state is written and no pause is removed')
+    kept = state.get('model_weekly')
+    state.pop('model_weekly', None)
+    try:
+        write_json(STATE, {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'model_weekly': None})
+    except Exception:
+        if kept is not None:
+            state['model_weekly'] = kept
+        raise
+    if state.get('paused') or state.get('weekly'):
+        publish(state)
+        log(f'RESUMED ({why}): the pause file stays in force for the remaining pause(s)')
+        return
+    removed = unpublish()
+    end_pause_command()
+    if not removed:
+        state['unlink_pending'] = True
+        raise OSError(f'the pause file {PAUSE_FILE} could not be removed: the removal is tried again at the next tick')
+    state.pop('unlink_pending', None)
+    log(f'RESUMED ({why}): pause file removed, waiting tool calls continue')
+
+
+def weekly_tick(state, usage):
+    """The weekly limit module (off unless enabled): the same rules as the five-hour pause, on the weekly percentage and
+    reset time of a fresh cache, with a reset time accepted up to a week plus the margin ahead. At its threshold it
+    pauses (holding every session, with pause_command) or only warns, and when the usage cache shows credits and the
+    action was not set explicitly it warns instead of pausing, saying why. A stale cache ends the pause (fail-open). A
+    pause stored while the module was on, or while the action was set, ends the usual way when the module is off or
+    only warns: switched off, set to "warn", or (the action not set explicitly) credits shown by a fresh cache."""
+    st = state.get('weekly')
+    if st and (not WEEKLY_ENABLED or WEEKLY_ACTION == 'warn'):
+        # the state first, then the pause file: the module was switched off or set to warn to let the sessions go, also across a restart
+        weekly_leave(state, 'module off' if not WEEKLY_ENABLED else 'weekly_action is "warn"')
+        return
+    if not WEEKLY_ENABLED:
+        return
+    now = time.time()
+    pct, reset_ts = usage['weekly']
+    fresh = usage['fresh']
+    read = read_values(usage, fresh)   # the values of this reading end the RESUMED lines
+    if st:
+        if fresh and usage['credits'] and not WEEKLY_ACTION_EXPLICIT:
+            weekly_leave(state, 'credits visible in the usage cache and the action was not set explicitly: the module warns only', read)
+            return
+        if fresh and pct is not None and pct < WEEKLY_RESUME_BELOW:
+            weekly_leave(state, f'week reset seen early: weekly {pct:g} %', read)
+            return
+        if now >= st['resume_at']:
+            if fresh and pct is not None and pct >= WEEKLY_THRESHOLD and reset_ts and now < reset_ts <= now + WEEK_MAX_RESET_AHEAD_S and reset_ts + A.margin > st['resume_at']:
+                st['resume_at'] = reset_ts + A.margin
+                st['percent'] = pct
+                log(f'weekly reset slipped: weekly still {pct:g} %, new resume time {ts(st["resume_at"])}{read}')
+            else:
+                weekly_leave(state, 'reset time reached' + ('' if fresh else ' (cache stale, fail-open)'), read)
+            return
+        return   # in force and not over yet: nothing else happens at this tick, the pause is not entered again
+    if not fresh or pct is None:
+        if fresh and pct is None and not st:
+            warn_data('weekly-no-data', 'the usage cache has no weekly percentage (no weekly limit on this account, an API key, another plan or provider?): the weekly pause module does nothing')
+        return
+    if reset_ts is None or reset_ts <= now:
+        if pct >= WEEKLY_THRESHOLD:   # at the threshold with nothing to pause on: said once per --warn-every seconds
+            if reset_ts is None:
+                warn_data('weekly-reset-missing', f'weekly {pct:g} %, but the usage cache has no weekly reset time: no pause')
+            else:
+                warn_data('weekly-reset-past', f'weekly {pct:g} %, but the weekly reset time {ts(reset_ts)} lies in the past (the week that just ended, or a cache not refreshed yet): no pause')
+        return   # a reset time in the past is the week that just ended: never pause on it
+    if reset_ts > now + WEEK_MAX_RESET_AHEAD_S:
+        warn_data('weekly-reset-too-far', f'weekly {pct:g} %, but the reset time {ts(reset_ts)} is more than {WEEK_MAX_RESET_AHEAD_S // 86400} days ahead (a week plus the margin): the data is not believed, no pause')
+        return
+    if pct >= WEEKLY_THRESHOLD:
+        if WEEKLY_ACTION == 'warn':
+            warn_data('weekly-threshold', f'weekly {pct:g} % at or above the threshold {WEEKLY_THRESHOLD:g} %: warning only (weekly_action is "warn")')
+        elif usage['credits'] and not WEEKLY_ACTION_EXPLICIT:
+            warn_data('weekly-credits', f'weekly {pct:g} % at or above the threshold {WEEKLY_THRESHOLD:g} %, but the usage cache shows credits (extra usage or enterprise billing): warning instead of pausing; '
+                      'set "weekly_action": "pause" to pause anyway')
+        else:
+            if A.dry_run:
+                log(f'[dry run] weekly {pct:g} %, reset {ts(reset_ts)}: would pause every session until {ts(reset_ts + A.margin)}')
+            else:
+                weekly_enter(state, pct, reset_ts, usage['raw'])
+
+
+def model_weekly_tick(state, usage):
+    """The weekly model buckets module (off unless enabled): the weekly percentage of Sonnet, of Opus and of every scoped
+    bucket, each pausing independently. A bucket pause holds only the sessions whose current model belongs to the bucket
+    (the hook decides per call, from the model of the last assistant entry of the transcript); it does not run
+    pause_command, and while only bucket pauses are in force the top-level resume_at of the pause file is the latest
+    bucket resume time (a pause that holds every session sets it whenever one is in force). Same threshold, resume and
+    reset rules as the weekly pause, and the same ends of a stored pause: the module off, set to "warn", or (the action
+    not set explicitly) credits shown by a fresh cache."""
+    active = state.get('model_weekly') or {}
+    if active and (not MODEL_WEEKLY_ENABLED or MODEL_WEEKLY_ACTION == 'warn'):
+        weekly_leave_buckets(state, 'model buckets module off' if not MODEL_WEEKLY_ENABLED else 'model_weekly_action is "warn"')
+        return
+    if not MODEL_WEEKLY_ENABLED:
+        return
+    now = time.time()
+    fresh = usage['fresh']
+    read = read_values(usage, fresh)   # the values of this reading end the RESUMED lines
+    # what the reading does, decided first and applied below (after the checks of the pause path): the pauses that end,
+    # the extensions, and the buckets whose pause begins
+    leaves = []   # [(id, the stored pause, why it ends)]
+    entering = []   # the buckets whose pause begins at this reading
+    for bid, st in list(active.items()):
+        current = next((b for b in usage['buckets'] if b['id'] == bid or (st.get('family') and b['family'].lower() == st['family'].lower())), None)
+        if fresh and usage['credits'] and not MODEL_WEEKLY_ACTION_EXPLICIT:
+            leaves.append((bid, st, 'credits visible in the usage cache and the action was not set explicitly: the module warns only'))
+        elif now >= st['resume_at']:
+            if fresh and current and current['percent'] >= MODEL_WEEKLY_THRESHOLD and current['reset'] and now < current['reset'] <= now + WEEK_MAX_RESET_AHEAD_S and current['reset'] + A.margin > st['resume_at']:
+                st['resume_at'] = current['reset'] + A.margin
+                st['percent'] = current['percent']
+                log(f'model bucket {st["family"]} reset slipped: still {current["percent"]:g} %, new resume time {ts(st["resume_at"])}{read}')
+            else:
+                leaves.append((bid, st, 'reset time reached' + ('' if fresh else ' (cache stale, fail-open)')))
+        elif fresh and current and current['percent'] < MODEL_WEEKLY_RESUME_BELOW:
+            leaves.append((bid, st, f'week reset seen early: {current["percent"]:g} %'))
+    ending = {bid for bid, _st, _why in leaves}
+    # the enters, per bucket, each on its own
+    if fresh and not usage['buckets'] and not active:
+        warn_data('model-weekly-no-data', 'the usage cache has no weekly model buckets (no weekly limit on this account, an API key, another plan or provider?): the model buckets module does nothing')
+    for b in usage['buckets']:
+        if b['id'] in active and b['id'] not in ending:
+            continue
+        if fresh and b['percent'] >= MODEL_WEEKLY_THRESHOLD and b['reset'] and now < b['reset'] <= now + WEEK_MAX_RESET_AHEAD_S:
+            if MODEL_WEEKLY_ACTION == 'warn':
+                warn_data('model-weekly-threshold', f'model bucket {b["family"]} {b["percent"]:g} % at or above the threshold {MODEL_WEEKLY_THRESHOLD:g} %: warning only (model_weekly_action is "warn")')
+            elif usage['credits'] and not MODEL_WEEKLY_ACTION_EXPLICIT:
+                warn_data('model-weekly-credits', f'model bucket {b["family"]} {b["percent"]:g} % at or above the threshold {MODEL_WEEKLY_THRESHOLD:g} %, but the usage cache shows credits (extra usage or enterprise billing): warning instead of pausing; '
+                          'set "model_weekly_action": "pause" to pause anyway')
+            elif A.dry_run:
+                log(f'[dry run] model bucket {b["family"]} {b["percent"]:g} %, reset {ts(b["reset"])}: would pause the sessions on that model until {ts(b["reset"] + A.margin)}')
+            else:
+                entering.append(b)
+        elif fresh and b['percent'] >= MODEL_WEEKLY_THRESHOLD:
+            # at the threshold with nothing to pause on: said once per --warn-every seconds, like the weekly one
+            if not b['reset']:
+                warn_data('model-weekly-reset-missing', f'model bucket {b["family"]} {b["percent"]:g} %, but the usage cache has no reset time for it: no pause')
+            elif b['reset'] <= now:
+                warn_data('model-weekly-reset-past', f'model bucket {b["family"]} {b["percent"]:g} %, but the reset time {ts(b["reset"])} lies in the past (the week that just ended, or a cache not refreshed yet): no pause')
+            else:
+                warn_data('model-weekly-reset-too-far', f'model bucket {b["family"]} {b["percent"]:g} %, but the reset time {ts(b["reset"])} is more than {WEEK_MAX_RESET_AHEAD_S // 86400} days ahead (a week plus the margin): the data is not believed, no pause')
+    if entering and not A.dry_run:
+        # before anything is stored, the same checks as for the two other pauses: a pause that cannot be published must not be remembered
+        check_pause_path()
+        for label, path, out_label in program_collisions():
+            raise OSError(f'the {label} {path} is the {out_label} of this guard: a pause would replace the program, so none is stored ({fix_hint(label)})')
+        refuse_program_overwrite(*[x for x in (STATE, PAUSE_FILE) if x])
+    for bid, _st, _why in leaves:
+        del active[bid]
+    for b in entering:
+        active[b['id']] = {'since': now, 'resume_at': b['reset'] + A.margin, 'family': b['family'], 'percent': b['percent']}
+        log(f'THRESHOLD: model bucket {b["family"]} {b["percent"]:g} %, reset {ts(b["reset"])}; pause until {ts(active[b["id"]]["resume_at"])}')
+        snapshot_usage(usage['raw'])
+    if leaves or entering:
+        if active:
+            state['model_weekly'] = active
+        else:
+            state.pop('model_weekly', None)
+        write_json(STATE, state)
+    stays = bool(state.get('paused') or state.get('weekly') or active)   # whether the pause file stays in force after the leaves
+    if active:
+        publish(state)
+    elif leaves and not any_active(state):
+        removed = unpublish()   # the waiting calls first, then pause_command, as in the two other paths
+        end_pause_command()
+        if not removed:
+            state['unlink_pending'] = True
+            raise OSError(f'the pause file {PAUSE_FILE} could not be removed: the removal is tried again at the next tick')
+        state.pop('unlink_pending', None)
+    end_line = '; the pause file stays in force for the remaining pause(s)' if stays else ': pause file removed, waiting tool calls continue'
+    for _bid, st, why in leaves:
+        log(f'RESUMED (model bucket {st["family"]}, {why}){end_line}' + read)
+
+
+def tick(state):
+    if state.get('unlink_pending'):
+        if not unpublish():
+            raise OSError(f'the pause file {PAUSE_FILE} could not be removed: the removal is at the next tick tried again')
+        state.pop('unlink_pending', None)
+        log('RESUMED (pause file removed on retry): waiting tool calls continue')
+    usage = read_usage()
+    pct, reset_ts, age = usage['five'][0], usage['five'][1], usage['age']
+    problem = usage['problem']
+    if problem:
+        warn_data(*problem)
+    fresh = pct is not None and age <= A.max_age
+    now = time.time()
+    if not state.get('paused'):
+        if fresh and pct >= A.threshold:
+            # reset_ts in the past = the cache still shows the window that just ended (not refreshed yet): never re-pause on it
+            if reset_ts and now < reset_ts <= now + MAX_RESET_AHEAD_S:
+                enter_pause(state, pct, reset_ts)
+                return
+            if not reset_ts:
+                warn_data('reset-missing', f'5h {pct} %, but the usage cache has no reset time (the API sent none, or an invalid one): no pause. {NEEDS}')
+            if reset_ts and reset_ts > now:
+                warn_data('reset-too-far', f'5h {pct} %, but the reset time {ts(reset_ts)} is more than {MAX_RESET_AHEAD_S // 60} minutes ahead '
+                          f'(a window is 5 hours): the data is not believed, no pause')
+        if A.dry_run:
+            log(f'[dry run] 5h {pct} %, cache age {age:.0f} s: no action')
+            weekly_tick(state, usage)   # in a dry run the weekly modules only say what they would do
+            model_weekly_tick(state, usage)
+            return
+    else:
+        # paused: the hook, its interpreter or the settings entry can be removed while a pause lasts for hours
+        if LAST_WIRING_CHECK[0] is None or time.monotonic() - LAST_WIRING_CHECK[0] >= A.warn_every:
+            hook_check('pause')
+        if fresh and pct < RESUME_BELOW:
+            leave_pause(state, f'window reset seen early: 5h {pct} %')
+            return
+        if now >= state['resume_at']:
+            if fresh and pct >= A.threshold and reset_ts and reset_ts <= now + MAX_RESET_AHEAD_S and reset_ts + A.margin > now:
+                state['resume_at'] = reset_ts + A.margin
+                log(f'reset slipped: 5h still {pct} %, new resume time {ts(state["resume_at"])}')
+                if state['resume_at'] - state['since'] > ENTRY.MIN_TIMEOUT_S:
+                    warn_data('pause-beyond-timeout', f'the pause now lasts {state["resume_at"] - state["since"]:.0f} s, longer than the {ENTRY.MIN_TIMEOUT_S} s minimum timeout of the hook entry: '
+                              f'Claude Code releases a call that has been waiting longer than the timeout of the entry, calls that arrive later are still held. Raise the timeout with five-hour-guard-settings.py add --timeout')
+            else:
+                leave_pause(state, 'reset time reached' + ('' if fresh else ' (cache stale, fail-open)'))
+                return
+    weekly_tick(state, usage)
+    model_weekly_tick(state, usage)
+    if any_active(state):
+        write_json(STATE, state)   # also here: a first write that failed has not stored the pause yet
+        publish(state, pct)
+        if state.get('paused') or state.get('weekly'):
+            run_pause_command(state['since'] if state.get('paused') else state['weekly']['since'])
+
+
+def any_active(state):
+    """Whether any pause (five-hour, weekly or a model bucket) is in force: the pause file is published while one is."""
+    return bool(state.get('paused')) or bool(state.get('weekly')) or bool(state.get('model_weekly'))
+
+
+def safe_tick(state):
+    """One tick that never ends the process: a write that fails (the directory of the pause file is gone, the disk is full)
+    is logged and the next tick tries again, with the state kept in memory."""
+    global STOP
+    LOG_LOOK[0] = None   # settings.json may have been rewritten since the last tick: the log is looked at again
+    try:
+        if not keep_locks():   # another guard holds the lock of that name now: this one leaves the pause file to its heartbeat and stops, the service manager starts it again
+            log('ERROR: a lock file of this guard was removed or replaced and another guard holds the new one: stopping, the pause file is left alone')
+            STOP = True
+            return False
+        warn_unread()
+        tick(state)
+        return True
+    except Exception as e:
+        log(f'ERROR: tick failed, trying again at the next tick: {e!r}')
+        return False
+
+
+def pid_alive(pid):
+    if os.name != 'posix' or type(pid) is not int or pid <= 0:
+        return False   # (os.kill with signal 0 is not a probe on Windows)
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (OSError, OverflowError, ValueError):   # also a pid no process can have: the pause file is not to be trusted
+        return False
+    return True
+
+
+def is_guard_pause(path):
+    """True when the file is a regular file (not a link, whatever it points to) with the shape publish() writes, version
+    2 (the five-hour pause alone) or version 3 (the pauses list). Anything else is somebody else's file. The file is
+    opened without following a link and the opened descriptor is checked, so a regular file that is swapped for a link
+    after the first look is not read through the link."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return False
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+        with os.fdopen(fd) as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return False
+            d = load_json(f)
+        if not (isinstance(d, dict) and d.get('paused') is True and type(d.get('pid')) is int
+                and type(d.get('v')) is int
+                and all(type(d.get(k)) in (int, float) and math.isfinite(d[k]) for k in ('since', 'valid_until'))):
+            return False
+        if d['v'] == 2:
+            return type(d.get('resume_at')) in (int, float) and math.isfinite(d['resume_at'])
+        if d['v'] == 3:
+            pauses = d.get('pauses')
+            return isinstance(pauses, list) and bool(pauses) and all(
+                isinstance(p, dict) and isinstance(p.get('kind'), str) and p.get('kind') and
+                type(p.get('resume_at')) in (int, float) and math.isfinite(p['resume_at']) for p in pauses)
+        return False
+    except Exception:
+        return False
+
+
+def drop_leftover_pause():
+    """A pause file with no state behind it is a leftover of a dead guard: remove it (main has checked that it is a pause file
+    of this guard and that no live process owns it). False when it could not be removed."""
+    return unpublish(strict=True)
+
+
+LOCK_FDS = []   # [descriptor, path] of every lock file held
+LOCK_LOST = [False]
+
+
+def take_lock(path):
+    """The descriptor of the lock file at `path` with an exclusive lock held on it; None when another process holds the lock; OSError
+    when the file cannot be opened."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)   # never through a link put there
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)   # one byte at the start of the empty file; released when the process ends
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def lock_one(path, what):
+    """Hold an exclusive flock on a sibling file for the whole life of the process."""
+    try:
+        fd = take_lock(path)
+    except OSError as e:
+        fail(f'cannot open the lock file {path}: {e!r}')
+    if fd is None:
+        fail(f'another guard holds {path}: one guard per {what}')
+    LOCK_FDS.append([fd, path])   # held until the process ends
+
+
+def keep_locks():
+    """True when every lock file still is the file this guard holds the lock on. Cleanup or another process can remove or replace one
+    while the guard runs; the lock then excludes nobody, so the file now at the path is locked again. False (and LOCK_LOST) when another
+    guard holds it: this one must stop and publish or remove no pause. Every lock is looked at, also after one that cannot be looked at;
+    OSError when one could not be and no other guard holds another (its directory is gone): the caller fails like a write that fails, and the
+    next tick tries again."""
+    failure = None
+    for entry in LOCK_FDS:
+        fd, path = entry
+        try:
+            try:
+                held, named = os.fstat(fd), os.lstat(path)
+                if (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino):
+                    continue
+            except FileNotFoundError:
+                pass
+            fresh = take_lock(path)
+        except OSError as e:   # this lock cannot be looked at: the others are still looked at, one of them may be another guard's
+            failure = failure or e
+            continue
+        if fresh is None:
+            LOCK_LOST[0] = True
+            return False
+        os.close(fd)
+        entry[0] = fresh
+    if failure is not None:
+        raise failure
+    return True
+
+
+def lock_state():
+    """One guard per state file and one per pause file. flock on a sibling file: the state file itself is replaced on every
+    write, so every write would give it a new inode and a new lock; two guards with different state files but one pause
+    file would otherwise overwrite each other's pause and remove it on stop."""
+    if not LOCKING or A.dry_run or A.test_pause:
+        return
+    lock_one(STATE + '.lock', 'state file')
+    lock_one(PAUSE_FILE + '.lock', 'pause file')
+
+
+def on_signal(signum, _frame):
+    global STOP
+    STOP = True
+
+
+def test_pause():
+    if os.path.lexists(PAUSE_FILE):
+        fail(f'--test-pause refused: {PAUSE_FILE} exists (a pause is in force or a test is running); the test would overwrite it and remove it at the end')
+    now = time.time()
+    st = {'since': now, 'resume_at': now + A.test_pause}
+    A.heartbeat = A.test_pause + 5
+    publish(st, only=ONLY)
+    log(f'test pause: pause file written for {A.test_pause:.0f} s (exclude {EXCLUDE}, only {ONLY or "all sessions"})')
+    end = now + A.test_pause
+    status = 0
+    try:
+        while not STOP and time.time() < end:
+            time.sleep(0.5)
+    finally:
+        try:
+            with open(PAUSE_FILE) as f:
+                ours = load_json(f).get('pid') == os.getpid()
+        except Exception:
+            ours = False
+        if ours:
+            for attempt in range(5):   # an early stop of a long test must not leave the sessions held for the rest of it
+                if unpublish():
+                    log('test pause over: pause file removed')
+                    break
+                time.sleep(1)
+            else:
+                log(f'ERROR: test pause over, but the pause file {PAUSE_FILE} could not be removed: the sessions it holds are released when it lapses (valid_until), at the latest {A.heartbeat:.0f} s after it was written')
+                status = 1
+        else:
+            log('test pause over: the pause file is gone or no longer ours (a real pause may have started), left alone')
+    return status
+
+
+def main():
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    if A.test_pause:
+        return test_pause()
+    unread = [text for label, text in registered_runtime_files() if label == UNSCANNED]
+    for label, path in (('state_file', STATE), ('pause_file', PAUSE_FILE)) if unread else ():
+        if not holds_own_output(path):   # no pause could ever be written: say it now, not at the threshold
+            fail(f'{unread[0]}... in {SETTINGS or default_settings()} is not read to its end, and "{label}" ({path}) holds something else than what this guard writes there, so that command may run it: '
+                 'give the guard files of its own, or shorten the command or remove the hook')
+    if os.path.lexists(PAUSE_FILE) and not is_guard_pause(PAUSE_FILE):   # lexists: a dangling link is somebody's path too
+        # the start would remove it as a leftover: never remove a file that is not a pause of this guard (a mistyped path)
+        fail(f'the file {PAUSE_FILE} exists and is not a pause file of this guard: it is left untouched; check "pause_file", or remove the file yourself')
+    lock_state()   # one guard per pause file: a pid in the file proves nothing (it may be reused after a crash), the lock does
+    if os.path.lexists(PAUSE_FILE) and not is_guard_pause(PAUSE_FILE):   # again, now that no other guard can be changing it
+        fail(f'the file {PAUSE_FILE} appeared or changed since the start check and is not a pause file of this guard: it is left untouched')
+    owner = live_owner()
+    if owner is not None:
+        fail(f'the pause file {PAUSE_FILE} belongs to the running process {owner}: another guard uses it; two guards must not share one pause_file')
+    state = load_state()
+    if state.get('paused'):
+        if state.get('resume_at') and time.time() < state['resume_at']:
+            log(f'start during a pause, resume at {ts(state["resume_at"])}')
+            hook_check('start')   # the restored pause is republished on every tick: say so when no hook would observe it
+        else:
+            try:
+                leave_pause(state, 'stored pause already over at start')
+            except Exception as e:   # the pause file stays (the state keeps the pause, the next tick tries again) or the state file cannot be written
+                log(f'ERROR: cannot leave the stored pause cleanly at start, the next tick tries again: {e!r}')
+    else:
+        log(f'guard start (threshold {A.threshold:g} %, margin {A.margin:.0f} s, exclude {EXCLUDE})')
+        if WEEKLY_ENABLED or MODEL_WEEKLY_ENABLED:
+            line = usage_line(read_usage())
+            if line:
+                log(line)   # the trace the README promises: the weekly and bucket values at the start
+        hook_check('start')
+        if any_active(state):   # a weekly or model pause in force across the restart: the pause file stays
+            log(f'start during a pause (weekly or model buckets), resume at {ts(latest_resume(state))}')
+        elif not drop_leftover_pause():   # a leftover pause file without state must not hold anything
+            log(f'ERROR: cannot remove the leftover pause file {PAUSE_FILE}: stopping, the service manager starts the guard again')
+            return 1
+    try:
+        while not STOP:
+            started = time.monotonic()
+            ok = safe_tick(state)
+            if A.once or A.dry_run:
+                return 0 if ok else 1
+            end = started + A.interval   # monotonic: a step of the wall clock must not stretch or cut the wait
+            while not STOP and time.monotonic() < end:
+                time.sleep(min(1.0, max(0.0, end - time.monotonic())))
+    finally:
+        if not (A.once or A.dry_run or LOCK_LOST[0]):
+            try:
+                if not keep_locks():   # a signal can arrive before the next tick has looked: the lock files may be another guard's now, and its pause is not removed
+                    log('ERROR: a lock file of this guard was removed or replaced and another guard holds the new one: stopping, the pause file is left alone')
+            except OSError:
+                pass   # the directory of a lock file is gone: cleanup goes on as it did, a write that fails is logged
+        if not (A.once or A.dry_run or LOCK_LOST[0]) and (any_active(state) or state.get('unlink_pending')):
+            # orderly exit never leaves sessions waiting; a restart re-enters each pause from the first fresh reading of the cache
+            try:
+                if state.get('paused'):
+                    leave_pause(state, 'guard stopping')
+                if state.get('weekly'):
+                    weekly_leave(state, 'guard stopping')
+                if state.get('model_weekly'):
+                    weekly_leave_buckets(state, 'guard stopping')
+                if not any_active(state) and state.get('unlink_pending'):
+                    # the state is already unpaused and only the removal of the file is pending: one last try (a pause that left
+                    # cleanly above removed its file and said so: no second line then)
+                    if unpublish():
+                        state.pop('unlink_pending', None)
+                        log('RESUMED (guard stopping): pause file removed')
+            except Exception as e:
+                log(f'ERROR: cannot clean up on exit: {e!r}')
+            if (any_active(state) or state.get('unlink_pending')) and not LOCK_LOST[0] and unpublish():
+                # the unpaused state could not be written, or the first removal failed: the sessions are still released (a restart
+                # reads a stored pause and keeps it only while it lasts)
+                log('RESUMED (guard stopping, state not saved): pause file removed' if any_active(state) else 'RESUMED (guard stopping, second try): pause file removed')
+        end_pause_command()   # also on an exit that leaves the pause file (--once, a lost lock): the command of this guard ends with it
+    return 1 if LOCK_LOST[0] else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

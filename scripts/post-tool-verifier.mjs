@@ -1252,7 +1252,7 @@ async function main() {
           typeof data.prompt === 'string' && data.prompt.trim().length > 0
             ? data.prompt
             : 'Ralph loop activated via Skill tool';
-        initializeRalphStateForSkill(directory, omcRoot, sessionId, rawPrompt);
+        await initializeRalphStateForSkill(directory, omcRoot, sessionId, rawPrompt);
       }
 
       const currentState = readSkillActiveState(directory, sessionId);

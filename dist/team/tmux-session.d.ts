@@ -398,6 +398,60 @@ export declare function captureOwnedTeamPane(ownership: WorkerPaneOwnership, opt
 }): Promise<string>;
 export declare function sendTeamPaneKey(paneId: string, key: string, tmuxServerIdentity?: TmuxServerIdentity): Promise<void>;
 export declare function killTeamPane(paneId: string): Promise<void>;
+/** Test seams for the pane process tree functions; production callers pass none. */
+export interface PaneProcessTreeDependencies {
+    readProcessRecords?: () => Promise<Map<number, {
+        ppid: number;
+    }>>;
+    processIdentity?: (pid: number) => string | null;
+    killProcess?: (pid: number, signal: NodeJS.Signals | 0) => void;
+    sleep?: (ms: number) => Promise<void>;
+}
+/** The descendants of a pane's root process with the start identity each had when the process table was read. */
+export interface PaneProcessTree {
+    panePid: number;
+    /** Breadth first from the pane's root process: the reverse order is deepest first. */
+    pids: number[];
+    startIdentities: Map<number, string | null>;
+}
+/**
+ * Opt-in (`OMC_TEAM_KILL_PANE_TREE=1`), first half: reads the descendants of the
+ * pane's root process, found by parent PID regardless of session or process
+ * group, and the process start identity of each (a descendant is kept only
+ * when a second read of the process table shows the parent it had in the
+ * first and that parent is the pane's root process or a descendant kept in the
+ * same way, so a PID reused in between is not recorded, nor is a process below
+ * one that was replaced, and only when the pane's root process is, after those
+ * reads, still the same live process it was at the start, with a readable start
+ * identity). It only reads and signals nothing, so a caller can take it before an
+ * action that detaches descendants from the pane (the termination of the
+ * worker's provider) and hand it to `terminatePaneProcessTree` later. Returns null, before any tmux or `ps`
+ * call, when the variable is not `1`; also null when nothing can be read or
+ * the pane has no descendants.
+ */
+export declare function capturePaneProcessTree(identity: TmuxServerIdentity, paneId: string, dependencies?: PaneProcessTreeDependencies): Promise<PaneProcessTree | null>;
+/**
+ * Second half: terminates the descendants captured by `capturePaneProcessTree`.
+ * A PID is signalled only when its process start identity was readable when the
+ * tree was captured and is the same now, so a PID that was reused in between,
+ * or that exited, is never hit, and a PID whose identity cannot be read is
+ * skipped. The descendants that pass get SIGTERM, deepest first; the ones still
+ * alive with an unchanged identity after 2 seconds get SIGKILL. The pane's root
+ * process and this process are never signalled. A PID reused in the remaining
+ * windows is still possible: each identity check and the signal that follows
+ * are not atomic (no pidfd). Errors are swallowed so that the pane kill still
+ * runs.
+ */
+export declare function terminatePaneProcessTree(tree: PaneProcessTree | null, dependencies?: PaneProcessTreeDependencies): Promise<void>;
+/**
+ * Opt-in (`OMC_TEAM_KILL_PANE_TREE=1`): before a tmux pane is killed, terminate
+ * every descendant process of the pane's root process (see
+ * `capturePaneProcessTree` and `terminatePaneProcessTree`). Callers that end
+ * the pane's provider first take the capture before that step and terminate
+ * after it, because a descendant that left the provider's process group is no
+ * longer below the pane's root once the provider is gone.
+ */
+export declare function killWorkerPaneProcessTree(identity: TmuxServerIdentity, paneId: string, dependencies?: PaneProcessTreeDependencies): Promise<void>;
 export declare function killOwnedWorkerPane(ownership: WorkerPaneOwnership): Promise<void>;
 export interface WaitForPaneReadyOptions {
     timeoutMs?: number;

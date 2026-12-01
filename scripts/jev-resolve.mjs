@@ -21,6 +21,11 @@
  * the hook call (see jevLogContextOf). They go into the shadow-log line, the
  * result echoes `request_id`, and none of them is ever sent to Jev.
  *
+ * The state is masked before it is sent or logged (lib/jev-state-mask.mjs).
+ * Opt-in additions: OMC_JEV_COMPACT_PRIVATE_PATHS hides the listed paths in the
+ * state and in the cwd of the log context (lib/jev-private-paths.mjs), and
+ * OMC_JEV_MASK_PROSE=1 masks secrets written in prose in the state.
+ *
  * mode mirrors the resolver's ResolveMode contract: off (config gates),
  * shadow (twin decides, comparison recorded), active (Jev decides), degraded
  * (a Jev call was attempted and failed - caller falls back to its twin),
@@ -40,18 +45,21 @@
  * deliberate mirrors; parity with the TS parse is locked by the test suite.
  */
 
-import { existsSync, lstatSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { appendFile, mkdir } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 
+import { privatePathMask } from "./lib/jev-private-paths.mjs";
 import { resolveOmcStateRoot } from "./lib/state-root.mjs";
 
 const DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
 const DEFAULT_TIMEOUT_MS = 2000;
 const DEFAULT_EXCERPT_CHARS = 200;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+// The HTTP status of an unpaid account: logged with its status even when the shared breaker is off (see scripts/jev-account-probe.mjs).
+const ACCOUNT_PAYMENT_STATUS = 402;
 const JEV_MODEL = "jev-latest";
 
 function positiveInt(raw, fallback, max = Number.MAX_SAFE_INTEGER) {
@@ -143,6 +151,41 @@ export function rotateJevLog(path, maxBytes, now = new Date()) {
 }
 
 /**
+ * The files of one Jev log, newest first: the live file <name>.jsonl and its
+ * rotated archives <name>-<YYYYMMDD-HHmmss>-<pid>.jsonl (see rotateJevLog),
+ * ordered by their stamp, newest archive first. Only files that exist; a directory that
+ * is missing gives an empty list, any other failure to look at the files (no permission,
+ * a path through a regular file) is thrown, so a failed read is not taken for an empty log. With
+ * sinceMs, an archive whose rotation time is older than that is left out (every
+ * row of an archive is older than its rotation time). The stamp holds whole
+ * seconds, cut down from the rotation time, while sinceMs and the row times of
+ * the log are milliseconds: an archive is left out only when even the end of its
+ * stamp second is before sinceMs, so a row written in the same second as the
+ * rotation is not lost. A reader that looks for the last row of a kind goes
+ * through the list in order; rotation never deletes, so the archives are the
+ * history of the log.
+ */
+export function jevLogFiles(dir, name, sinceMs = 0) {
+  const files = [];
+  const live = join(dir, `${name}.jsonl`);
+  try { statSync(live); files.push(live); } catch (error) { if (error?.code !== "ENOENT") throw error; }
+  let names = [];
+  try { names = readdirSync(dir); } catch (error) { if (error?.code === "ENOENT") return files; throw error; }
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`^${escaped}-(\\d{4})(\\d{2})(\\d{2})-(\\d{2})(\\d{2})(\\d{2})-\\d+\\.jsonl$`);
+  const archives = [];
+  for (const entry of names) {
+    const m = pattern.exec(entry);
+    if (!m) continue;
+    const stamp = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+    if (!(stamp + 1000 > sinceMs)) continue; // the rotation fell in [stamp, stamp + 1000 ms)
+    archives.push({ stamp, path: join(dir, entry) });
+  }
+  archives.sort((a, b) => b.stamp - a.stamp || (a.path < b.path ? 1 : -1));
+  return [...files, ...archives.map((archive) => archive.path)];
+}
+
+/**
  * Resolve the script-side Jev timeout using the same strict contract for the
  * HTTP resolver and its synchronous active-mode parent process.
  */
@@ -179,10 +222,12 @@ export function serializeQuestions(questions) {
 
 /**
  * Points that `all` and `all:active` never enable: they send more than the
- * bounded excerpts of the other points, so each needs its own opt-in. Mirror
- * of NAMED_ONLY_POINTS in src/hooks/jev/config.ts.
+ * bounded excerpts of the other points (`compaction`), or are asked outside the
+ * hooks' own judgment path (`delegation` of a coordinator session,
+ * `session-routing` of scripts/jev-session.mjs), so each needs its own opt-in.
+ * Mirror of NAMED_ONLY_POINTS in src/hooks/jev/config.ts.
  */
-export const NAMED_ONLY_POINTS = new Set(["compaction"]);
+export const NAMED_ONLY_POINTS = new Set(["compaction", "delegation", "session-routing"]);
 
 /**
  * Mirror of parseJevConfig + pointState in src/hooks/jev/config.ts. Returns
@@ -365,7 +410,9 @@ export function sanitizeUsage(usage) {
  * Telemetry fields of a row without an answer (degraded, skipped, breaker):
  * they are present with null, never zero. The hook-side writers spread it too.
  * Field names: source_chars is the state length before the resolver's cut,
- * sent_chars the length the classifier saw, cut_chars the characters the cut
+ * sent_chars the length after the cut (both measured on the state as the point
+ * built it, so what the secret mask replaces is not counted: it is no longer
+ * the length of the state the classifier saw), cut_chars the characters the cut
  * removed, input_complete true when nothing was cut, pointer_expanded and
  * pointer_unexpanded the pointer telemetry of the request, questions_version
  * a hash of the questions sent, usage_status reported | partial | unavailable.
@@ -431,14 +478,16 @@ const LOG_CONTEXT_MAX_CHARS = 1000;
  * (the last two only for a tool call made inside a subagent), prompt_id, and
  * request_id (set by the hook script for each request). Only non-empty
  * strings are kept, each cut to 1000 characters; anything else is left out.
+ * A private path of OMC_JEV_COMPACT_PRIVATE_PATHS in cwd is hidden before the cut.
  * Mirror of jevLogContextOf in src/hooks/jev/resolver.ts.
  */
-export function jevLogContextOf(source) {
+export function jevLogContextOf(source, env = process.env) {
   const context = {};
   if (!source || typeof source !== "object") return context;
+  const hidePaths = privatePathMask(env);
   for (const [field, names] of Object.entries(LOG_CONTEXT_FIELDS)) {
     const value = names.map((name) => source[name]).find((candidate) => typeof candidate === "string" && candidate !== "");
-    if (value !== undefined) context[field] = value.slice(0, LOG_CONTEXT_MAX_CHARS);
+    if (value !== undefined) context[field] = (field === "cwd" && hidePaths ? hidePaths(value) : value).slice(0, LOG_CONTEXT_MAX_CHARS);
   }
   return context;
 }
@@ -551,6 +600,11 @@ export function resolveRequestTimeoutMs(env = process.env, now = Date.now()) {
   return Math.max(200, Math.min(timeoutMs, deadline - now));
 }
 
+/** The logged state of a request whose state could not be masked. */
+const STATE_NOT_SENT = "[state not sent: mask failed]";
+/** The logged state of a request with a string that is a secret path whole. */
+const STATE_NOT_SENT_PATH = "[state not sent: secret path]";
+
 /**
  * Mirror of the resolver's shadow-log entry (ShadowLogEntry): the jev-eval
  * tool compares lines regardless of which side wrote them. maxBytes is the
@@ -589,23 +643,69 @@ export async function resolveRequest(
   // OMC_JEV_LOG_CONTEXT: the call's ids for every line of this request, and
   // the line's `jev` and confidence from the first question only (null when
   // Jev did not answer it).
-  const logContext = isJevLogContextEnabled(env) ? jevLogContextOf(request.context) : undefined;
+  const logContext = isJevLogContextEnabled(env) ? jevLogContextOf(request.context, env) : undefined;
+  // Secrets are masked before the state is bounded, so before it is sent or logged; a string is cut to the
+  // window that is sent (plus a margin) first, so the cost of the mask does not grow with the prompt. A state
+  // that cannot be masked, a string that is a secret path whole, or a missing mask module sends nothing: fail
+  // closed, the caller uses its twin.
+  let maskedState;
+  // OMC_JEV_ROW_TELEMETRY: a row without an answer carries the telemetry fields empty (JEV_ROW_NO_ANSWER), as the
+  // other degraded rows of the resolver do.
+  const rowTelemetry = isJevRowTelemetryEnabled(env);
+  try {
+    const { maskJevState, secretProseMask } = await import("./lib/jev-state-mask.mjs");
+    maskedState = maskJevState(request.state, { maxChars: resolveExcerptChars(request.point, env), hidePaths: privatePathMask(env), prose: secretProseMask(env) });
+  } catch (error) {
+    const omitted = error?.name === "JevStateFieldOmittedError";
+    if (String(env.OMC_JEV_QUIET ?? "").trim() !== "1") {
+      console.error("[jev] " + request.point + ": degraded - state not sent: " + (omitted ? "secret path" : "mask failed") + " (" + (error?.name ?? "Error") + ")");
+    }
+    const durationMs = Date.now() - startedAt;
+    await writeShadowLog(
+      {
+        ts: new Date().toISOString(),
+        point: request.point,
+        ...logContext,
+        mode: "degraded",
+        state: omitted ? STATE_NOT_SENT_PATH : STATE_NOT_SENT,
+        heuristic: comparableHeuristic(request.heuristic, request.questions),
+        jev: null,
+        answers: null,
+        durationMs,
+        ...(rowTelemetry ? { usage: null, model: null, ...JEV_ROW_NO_ANSWER } : {}),
+        ...(request.tool_use_id ? { tool_use_id: request.tool_use_id } : {}),
+      },
+      await logDirFor(env),
+      resolveJevLogMaxBytes(env),
+    );
+    return {
+      mode: "degraded",
+      answer: null,
+      answers: null,
+      ...(logContext?.request_id ? { request_id: logContext.request_id } : {}),
+      confidence: undefined,
+      durationMs,
+      ...(rowTelemetry ? { jevModel: null } : {}),
+    };
+  }
   // Only the state carries user text. Question definitions are static text
   // written by the hook scripts and go out whole: bounding them would cut the
   // model-routing effort instructions (295 characters) and the intent
   // criterion (209). A question must never embed user text.
   const bound = {
-    state: boundExcerpts(request.state, resolveExcerptChars(request.point, env)),
+    state: boundExcerpts(maskedState, resolveExcerptChars(request.point, env)),
     questions: request.questions,
   };
   // OMC_JEV_ROW_TELEMETRY: lengths of the state before and after the cut, and
   // the pointer telemetry the caller sends in request.pointer as
-  // {expanded, unexpanded} (false and null when it sends none).
-  const rowTelemetry = isJevRowTelemetryEnabled(env);
+  // {expanded, unexpanded} (false and null when it sends none). The lengths are
+  // those of the state as the point built it and of its excerpt cut, so what the
+  // secret mask replaces is not counted as a cut (a masked token is shorter or
+  // longer than its mask, and that says nothing about what the cut removed).
   const telemetryInput = rowTelemetry
     ? {
         sourceChars: stateCharsOf(request.state),
-        sentChars: stateCharsOf(bound.state),
+        sentChars: stateCharsOf(boundExcerpts(request.state, resolveExcerptChars(request.point, env))),
         pointer: {
           expanded: request.pointer?.expanded === true,
           unexpanded: typeof request.pointer?.unexpanded === "string" && request.pointer.unexpanded !== "" ? request.pointer.unexpanded : null,
@@ -690,6 +790,10 @@ export async function resolveRequest(
     ]);
     responded = true;
     if (!response.ok) {
+      if (!guard && response.status === ACCOUNT_PAYMENT_STATUS) {
+        failure = { status: response.status }; // no breaker to tell, but the account probe needs the 402 in the log
+        dropBody(response);
+      }
       if (guard) {
         const retryAfter = response.headers?.get?.("retry-after") ?? undefined;
         failure = { status: response.status, retryAfter };
@@ -732,7 +836,7 @@ export async function resolveRequest(
   const durationMs = Date.now() - startedAt;
   // Tell the breaker before the log write, so concurrent callers see it at once.
   const failureClass = guard && failure ? guard.breaker.classifyFailure(failure) : undefined;
-  const opened = guard && failure ? guard.breaker.recordFailure(guard.settings, failureClass) : undefined;
+  const opened = guard && failure ? guard.breaker.recordFailure(guard.settings, failureClass, Date.now(), request.point) : undefined;
   await writeShadowLog(
     {
       ts: new Date().toISOString(),
@@ -769,6 +873,8 @@ export async function resolveRequest(
         : {}),
       // Under the shared breaker or limit a failed request says why it failed (and the minute's count against the limit).
       ...(guard && failure ? guard.breaker.failureLogFields(guard.settings, failure, granted, failureClass) : {}),
+      // Without the shared breaker a failed request adds no field, except an HTTP 402 (payment): the account probe reads it from the log.
+      ...(!guard && failure?.status === ACCOUNT_PAYMENT_STATUS ? { error: { status: failure.status, kind: "http-" + failure.status } } : {}),
       ...(request.tool_use_id ? { tool_use_id: request.tool_use_id } : {}),
     },
     await logDirFor(env),

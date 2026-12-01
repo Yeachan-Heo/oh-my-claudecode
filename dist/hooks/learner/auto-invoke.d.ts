@@ -60,7 +60,7 @@ export declare function getInvocationStats(state: AutoInvokeState): {
 /**
  * Save invocation history to disk for analytics
  */
-export declare function saveInvocationHistory(state: AutoInvokeState): void;
+export declare function saveInvocationHistory(state: AutoInvokeState): Promise<void>;
 /**
  * Load invocation history from disk
  */

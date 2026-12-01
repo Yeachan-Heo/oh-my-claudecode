@@ -104,6 +104,24 @@ export declare function buildProviderEnvironment(providerEnv: NodeJS.ProcessEnv 
 /** Read one launch-owned completion marker, or an unbound numeric marker for
  * generic process-wrapper callers that have no worker launch identity. */
 export declare function readProviderCompletionExitCode(path: string, binding?: WorkerLaunchCompletionBinding): Promise<number | undefined>;
+/**
+ * Persists the pane process tree capture of a launch attempt next to its retirement record (see retireAndCleanupCurrentWorkerLaunchAttempt),
+ * replacing an earlier one in one step. A caller that reads the tree before it asks the worker to exit calls this too, so the capture is on
+ * disk before the worker can exit and leave it as the only copy. false when it could not be written.
+ */
+export declare function persistWorkerLaunchFencedCapture(attempt: WorkerLaunchAttempt, capture: unknown): Promise<boolean>;
+/**
+ * Adds to the persisted capture of a launch attempt (a list) what it does not hold yet, keeping what it holds: a caller that reads the tree
+ * before it asks the worker to exit adds it here, and a retry of a shutdown must not drop what an earlier run persisted. false when the
+ * persisted capture is not a list or the write failed.
+ */
+export declare function addToWorkerLaunchFencedCapture(attempt: WorkerLaunchAttempt, items: unknown[]): Promise<boolean>;
+/**
+ * Removes the capture a caller persisted for an attempt that was not retired: the operation that wrote it ended without the provider being
+ * terminated (a rejected shutdown, a scale down that stopped before its effects), so a later run must not signal what it names. Once the
+ * attempt is retired the capture is what a retry needs and stays.
+ */
+export declare function discardWorkerLaunchFencedCapture(attempt: WorkerLaunchAttempt): Promise<void>;
 export declare function prepareWorkerLaunchAttempt(input: {
     cwd: string;
     teamName: string;
@@ -170,7 +188,21 @@ export declare function withWorkerLaunchAttemptFence<T>(attempt: WorkerLaunchAtt
     ok: false;
 }>;
 export declare function retireWorkerLaunchAttempt(attempt: WorkerLaunchAttempt, reason: string): Promise<boolean>;
-export declare function retireAndCleanupCurrentWorkerLaunchAttempt(attempt: WorkerLaunchAttempt, reason: string, cleanup: () => Promise<boolean>): Promise<boolean>;
+/**
+ * `beforeProviderTermination` runs under the launch lock once the attempt is current and accepted and its retirement is recorded, right
+ * before the provider is terminated, and only on the path that reaches the termination: the boundary a caller reads the process tree of the
+ * worker's pane at, because a descendant that left the provider's process group is no longer below the pane's root once the provider is
+ * gone, and one the worker started while the caller waited for this lock is in no read taken before it. It is awaited, and an error it
+ * throws changes nothing: a failed read must not keep the provider alive or fail the retirement.
+ * What it returns (JSON data, undefined or null for nothing) is the capture to persist: it is written next to the retirement record before the
+ * provider is terminated, so a leader interrupted after the termination and before `cleanup` has used the capture does not lose it. A capture
+ * a caller persisted earlier (persistWorkerLaunchFencedCapture, before it asked the worker to exit) or a run before this one left is passed
+ * back to the hook as its argument: the provider may be gone by then, so a read taken now can miss the descendants that left its process
+ * group, and it may still be live (the termination failed), so the hook reads again and returns what is to replace the file, the old
+ * identities included. A capture that cannot be written stops the retirement before the provider is terminated. The file goes once
+ * `cleanup` has succeeded.
+ */
+export declare function retireAndCleanupCurrentWorkerLaunchAttempt(attempt: WorkerLaunchAttempt, reason: string, cleanup: () => Promise<boolean>, beforeProviderTermination?: (persisted?: unknown) => Promise<unknown>): Promise<boolean>;
 /**
  * Read the exact launch evidence and provider process identity without
  * changing launch receipts or attempting cleanup. `dead` describes provider

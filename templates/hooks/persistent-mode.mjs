@@ -147,9 +147,9 @@ function writeJsonFile(path, data) {
 
 function workflowStopResponse(state) {
   const stage = state?.workflow?.stages?.[state?.pipelineTracking?.currentStageIndex];
-  if (!stage) return { continue: false, decision: "block", reason: "[AUTOPILOT WORKFLOW] All selected stages are complete." };
+  if (!stage) return { decision: "block", reason: "[AUTOPILOT WORKFLOW] All selected stages are complete." };
   const prompt = resolveWorkflowStagePrompt(state, stage);
-  return { continue: false, decision: "block", reason: prompt || "[AUTOPILOT WORKFLOW] workflow_stage_dispatch_failed. Run /cancel and re-invoke the workflow." };
+  return { decision: "block", reason: prompt || "[AUTOPILOT WORKFLOW] workflow_stage_dispatch_failed. Run /cancel and re-invoke the workflow." };
 }
 
 function commitWorkflowAdvance(path, advance) {
@@ -203,11 +203,22 @@ function shouldWriteStateBack(path) {
 }
 
 /**
- * Read last tool error from state directory.
+ * Path the post-tool-use-failure hook writes for this session (#5148):
+ * session-scoped last-tool-error-state.json when a session id is known,
+ * otherwise the legacy root last-tool-error.json.
+ */
+async function resolveToolErrorStatePath(directory, sessionId) {
+  const paths = sessionId
+    ? await resolveSessionStatePathsForHook(directory, "last-tool-error", sessionId)
+    : await resolveSessionStatePathsForHook(directory, "last-tool-error", undefined, { fileName: "last-tool-error.json" });
+  return paths.sessionScopedPath ?? paths.legacyPath;
+}
+
+/**
+ * Read last tool error from the given state file.
  * Returns null if file doesn't exist or error is stale (>60 seconds old).
  */
-function readLastToolError(stateDir) {
-  const errorPath = join(stateDir, "last-tool-error.json");
+function readLastToolError(errorPath) {
   const toolError = readJsonFile(errorPath);
 
   if (!toolError || !toolError.timestamp) return null;
@@ -221,20 +232,6 @@ function readLastToolError(stateDir) {
   if (age > 60000) return null;
 
   return toolError;
-}
-
-/**
- * Clear tool error state file atomically.
- */
-function clearToolErrorState(stateDir) {
-  const errorPath = join(stateDir, "last-tool-error.json");
-  try {
-    if (existsSync(errorPath)) {
-      unlinkSync(errorPath);
-    }
-  } catch {
-    // Ignore errors - file may have been removed already
-  }
 }
 
 /**
@@ -899,9 +896,9 @@ function isAuthoritativeModeActive(stateDir, mode, loaded, sessionId) {
 }
 
 
-function getActiveSubagentCount(stateDir) {
+function getActiveSubagentCount(trackingPath) {
   try {
-    const tracking = readJsonFile(join(stateDir, "subagent-tracking.json"));
+    const tracking = readJsonFile(trackingPath);
     if (!tracking || !Array.isArray(tracking.agents)) {
       return 0;
     }
@@ -1303,6 +1300,9 @@ async function main() {
     const omcRoot = await resolveOmcStateRoot(directory);
     const stateDir = join(omcRoot, "state");
     const globalStateDir = join(homedir(), ".omc", "state");
+    const stateSessionId = hasValidSessionId ? sessionId : undefined;
+    const toolErrorPath = await resolveToolErrorStatePath(directory, stateSessionId);
+    const { readPath: subagentTrackingPath } = await resolveSessionStatePathsForHook(directory, "subagent-tracking", stateSessionId);
 
     // CRITICAL: Never block context-limit stops.
     // Blocking these causes a deadlock where Claude Code cannot compact.
@@ -1344,10 +1344,13 @@ async function main() {
 
     // Consume reviewer results on re-entry without issuing another block.
     if (data.stop_hook_active === true) {
+      const ralphSessionMatches = hasValidSessionId
+        ? ralph.state?.session_id === sessionId
+        : !ralph.state?.session_id || ralph.state.session_id === sessionId;
       if (isAuthoritativeModeActive(stateDir, "ralph", ralph, sessionId)
         && !isAwaitingConfirmation(ralph.state)
         && !isStaleState(ralph.state)
-        && isSessionMatch(ralph.state, sessionId)) {
+        && ralphSessionMatches) {
         const before = await reviewerWorkState({ directory, sessionId, omcRoot, stateDir });
         if (before.pending) {
           const beforeKey = reviewerWorkKey(before);
@@ -1373,6 +1376,48 @@ async function main() {
           }
         }
       }
+
+      // Process named workflow advancement/completion on re-entry without re-blocking.
+      // The initial Stop already emitted a block; this re-entry must consume completion
+      // or advancement without triggering safety overrides for repeated blocks.
+      const autopilotForReentry = readStateFileWithSession(
+        stateDir,
+        globalStateDir,
+        "autopilot-state.json",
+        sessionId,
+      );
+      const currentAutopilotReentry = isCurrentAutopilotState(autopilotForReentry.state, directory, autopilotForReentry.isGlobal, hasValidSessionId, sessionId)
+        ? autopilotForReentry.state
+        : null;
+      
+      // Check for pending cancellation before advancing the workflow on re-entry.
+      // A fresh cancel-signal-state.json must win over stage-completion advancement.
+      if (currentAutopilotReentry && autopilotForReentry.state?.active && hasNamedWorkflowMarkers(currentAutopilotReentry)) {
+        const cancellation = isSessionCancelInProgress(stateDir, sessionId, autopilotForReentry.path, { directory, isGlobal: autopilotForReentry.isGlobal, hasValidSessionId });
+        if (cancellation.currentAutopilot) autopilotForReentry.state = cancellation.currentAutopilot;
+        if (cancellation.active) {
+          console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+          return;
+        }
+      }
+      
+      if (currentAutopilotReentry && autopilotForReentry.state?.active && hasNamedWorkflowMarkers(currentAutopilotReentry)) {
+        // Check if workflow has advanced to a new stage or completed
+        const workflowAdvance = advanceWorkflowOnStop(currentAutopilotReentry, data, sessionId);
+        if (workflowAdvance) {
+          const commit = commitWorkflowAdvance(autopilotForReentry.path, workflowAdvance);
+          if (commit.committed) {
+            // Workflow advanced; dispatch the newly activated stage's prompt
+            if (workflowAdvance.nextStage) {
+              console.log(JSON.stringify({ decision: "block", reason: workflowAdvance.nextStagePrompt }));
+            } else {
+              console.log(JSON.stringify({ decision: "block", reason: "[AUTOPILOT WORKFLOW] All selected stages are complete." }));
+            }
+            return;
+          }
+        }
+      }
+
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
@@ -1415,7 +1460,7 @@ async function main() {
       const reason = transcriptFailure === "workflow_transcript_record_too_large"
         ? `[AUTOPILOT WORKFLOW] ${transcriptFailure}. Run /cancel and re-invoke the workflow.`
         : "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow.";
-      console.log(JSON.stringify({ continue: false, decision: "block", reason }));
+      console.log(JSON.stringify({ continue: false, stopReason: reason }));
       return;
     }
     if (currentAutopilot && hasNamedWorkflowMarkers(currentAutopilot) && !isWorkflowRuntimeSupported()) {
@@ -1458,7 +1503,6 @@ async function main() {
 
           console.log(
             JSON.stringify({
-              continue: false,
               decision: "block",
               reason: `[RALPH LOOP - HARD LIMIT] Reached hard max iterations (${hardMax}). Mode auto-disabled. Restart with /oh-my-claudecode:ralph if needed.`,
             }),
@@ -1480,7 +1524,7 @@ async function main() {
         }
 
         if (iteration < maxIter) {
-          const toolError = readLastToolError(stateDir);
+          const toolError = readLastToolError(toolErrorPath);
           const errorGuidance = getToolErrorRetryGuidance(toolError);
 
           ralph.state.iteration = iteration + 1;
@@ -1498,7 +1542,6 @@ async function main() {
 
           console.log(
             JSON.stringify({
-              continue: false,
               decision: "block",
               reason,
             }),
@@ -1518,7 +1561,6 @@ async function main() {
 
         console.log(
           JSON.stringify({
-            continue: false,
             decision: "block",
             reason: `[RALPH LOOP - EXTENDED] Max iterations reached; extending to ${ralph.state.max_iterations} and continuing. When FULLY complete (after Architect verification), run /oh-my-claudecode:cancel (or --force).`,
           }),
@@ -1539,7 +1581,7 @@ async function main() {
       if (sessionMatches) {
         if (hasNamedWorkflowMarkers(autopilot.state) && !isValidNamedWorkflowState(autopilot.state, sessionId)) {
           const transcriptFailure = takeWorkflowTranscriptFailure(sessionId);
-          console.log(JSON.stringify({ continue: false, decision: "block", reason: transcriptFailure === 'workflow_transcript_record_too_large' ? '[AUTOPILOT WORKFLOW] workflow_transcript_record_too_large. Run /cancel and re-invoke the workflow.' : "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." }));
+          console.log(JSON.stringify({ continue: false, stopReason: transcriptFailure === 'workflow_transcript_record_too_large' ? '[AUTOPILOT WORKFLOW] workflow_transcript_record_too_large. Run /cancel and re-invoke the workflow.' : "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." }));
           return;
         }
         if (hasNamedWorkflowMarkers(autopilot.state) && !isWorkflowRuntimeSupported()) {
@@ -1550,24 +1592,26 @@ async function main() {
         if (workflowAdvance) {
           const commit = commitWorkflowAdvance(autopilot.path, workflowAdvance);
           if (commit.committed) {
-            console.log(JSON.stringify({ continue: false, decision: "block", reason: workflowAdvance.nextStage
-              ? workflowAdvance.nextStagePrompt
-              : "[AUTOPILOT WORKFLOW] All selected stages are complete." }));
+            if (workflowAdvance.nextStage) {
+              console.log(JSON.stringify({ decision: "block", reason: workflowAdvance.nextStagePrompt }));
+            } else {
+              console.log(JSON.stringify({ decision: "block", reason: "[AUTOPILOT WORKFLOW] All selected stages are complete." }));
+            }
           } else if (takeWorkflowTranscriptFailure(sessionId) === 'workflow_transcript_record_too_large') {
-            console.log(JSON.stringify({ continue: false, decision: 'block', reason: '[AUTOPILOT WORKFLOW] workflow_transcript_record_too_large. Run /cancel and re-invoke the workflow.' }));
+            console.log(JSON.stringify({ continue: false, stopReason: '[AUTOPILOT WORKFLOW] workflow_transcript_record_too_large. Run /cancel and re-invoke the workflow.' }));
           } else if (hasNamedWorkflowMarkers(commit.state) && (!isValidWorkflowDescriptor(commit.state.workflow) || !isValidWorkflowTrackingState(commit.state, sessionId))) {
-            console.log(JSON.stringify({ continue: false, decision: "block", reason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." }));
+            console.log(JSON.stringify({ continue: false, stopReason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." }));
           } else {
             console.log(JSON.stringify(hasNamedWorkflowMarkers(commit.state) ? workflowStopResponse(commit.state) : SAFE_CONTINUE));
           }
           return;
         }
         if (takeWorkflowTranscriptFailure(sessionId) === 'workflow_transcript_record_too_large') {
-          console.log(JSON.stringify({ continue: false, decision: 'block', reason: '[AUTOPILOT WORKFLOW] workflow_transcript_record_too_large. Run /cancel and re-invoke the workflow.' }));
+          console.log(JSON.stringify({ continue: false, stopReason: '[AUTOPILOT WORKFLOW] workflow_transcript_record_too_large. Run /cancel and re-invoke the workflow.' }));
           return;
         }
         if (hasNamedWorkflowMarkers(autopilot.state) && (!isValidWorkflowDescriptor(autopilot.state.workflow) || !isValidWorkflowTrackingState(autopilot.state, sessionId))) {
-          console.log(JSON.stringify({ continue: false, decision: "block", reason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." }));
+          console.log(JSON.stringify({ continue: false, stopReason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." }));
           return;
         }
         if (hasNamedWorkflowMarkers(autopilot.state)) {
@@ -1582,7 +1626,7 @@ async function main() {
           };
           const refresh = refreshNamedWorkflowDispatch(autopilot.path, expected);
           if (refresh.integrityFailed || (hasNamedWorkflowMarkers(refresh.state) && (!isValidWorkflowDescriptor(refresh.state.workflow) || !isValidWorkflowTrackingState(refresh.state, sessionId)))) {
-            console.log(JSON.stringify({ continue: false, decision: "block", reason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." }));
+            console.log(JSON.stringify({ continue: false, stopReason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." }));
           } else {
             console.log(JSON.stringify(refresh.committed ? workflowStopResponse(refresh.state) : SAFE_CONTINUE));
           }
@@ -1593,7 +1637,7 @@ async function main() {
           const loadedSnapshot = JSON.stringify(autopilot.state);
           const newCount = (autopilot.state.reinforcement_count || 0) + 1;
           if (newCount <= 20) {
-            const toolError = readLastToolError(stateDir);
+            const toolError = readLastToolError(toolErrorPath);
             const errorGuidance = getToolErrorRetryGuidance(toolError);
             const reinforced = { ...autopilot.state, reinforcement_count: newCount, last_checked_at: new Date().toISOString() };
             let committed = false;
@@ -1619,7 +1663,6 @@ async function main() {
 
             console.log(
               JSON.stringify({
-                continue: false,
                 decision: "block",
                 reason,
               }),
@@ -1646,7 +1689,7 @@ async function main() {
       if (incomplete > 0) {
         const newCount = (ultrapilot.state.reinforcement_count || 0) + 1;
         if (newCount <= 20) {
-          const toolError = readLastToolError(stateDir);
+          const toolError = readLastToolError(toolErrorPath);
           const errorGuidance = getToolErrorRetryGuidance(toolError);
 
           ultrapilot.state.reinforcement_count = newCount;
@@ -1660,7 +1703,6 @@ async function main() {
 
           console.log(
             JSON.stringify({
-              continue: false,
               decision: "block",
               reason,
             }),
@@ -1683,7 +1725,7 @@ async function main() {
       if (pending > 0) {
         const newCount = (swarmSummary.reinforcement_count || 0) + 1;
         if (newCount <= 15) {
-          const toolError = readLastToolError(stateDir);
+          const toolError = readLastToolError(toolErrorPath);
           const errorGuidance = getToolErrorRetryGuidance(toolError);
 
           swarmSummary.reinforcement_count = newCount;
@@ -1697,7 +1739,6 @@ async function main() {
 
           console.log(
             JSON.stringify({
-              continue: false,
               decision: "block",
               reason,
             }),
@@ -1721,7 +1762,7 @@ async function main() {
       if (currentStage < totalStages) {
         const newCount = (pipeline.state.reinforcement_count || 0) + 1;
         if (newCount <= 15) {
-          const toolError = readLastToolError(stateDir);
+          const toolError = readLastToolError(toolErrorPath);
           const errorGuidance = getToolErrorRetryGuidance(toolError);
 
           pipeline.state.reinforcement_count = newCount;
@@ -1735,7 +1776,6 @@ async function main() {
 
           console.log(
             JSON.stringify({
-              continue: false,
               decision: "block",
               reason,
             }),
@@ -1759,7 +1799,7 @@ async function main() {
         if (phase) {
           const newCount = getSafeReinforcementCount(team.state.reinforcement_count) + 1;
           if (newCount <= 20) {
-            const toolError = readLastToolError(stateDir);
+            const toolError = readLastToolError(toolErrorPath);
             const errorGuidance = getToolErrorRetryGuidance(toolError);
 
             team.state.reinforcement_count = newCount;
@@ -1773,7 +1813,6 @@ async function main() {
 
             console.log(
               JSON.stringify({
-                continue: false,
                 decision: "block",
                 reason,
               }),
@@ -1804,12 +1843,12 @@ async function main() {
         const maxReinforcements = skillState.state.max_reinforcements || 3;
 
         if (count < maxReinforcements) {
-          if (getActiveSubagentCount(stateDir) > 0) {
+          if (getActiveSubagentCount(subagentTrackingPath) > 0) {
             console.log(JSON.stringify({ continue: true, suppressOutput: true }));
             return;
           }
 
-          const toolError = readLastToolError(stateDir);
+          const toolError = readLastToolError(toolErrorPath);
           const errorGuidance = getToolErrorRetryGuidance(toolError);
 
           skillState.state.reinforcement_count = count + 1;
@@ -1822,7 +1861,7 @@ async function main() {
             reason = errorGuidance + reason;
           }
 
-          console.log(JSON.stringify({ continue: false, decision: "block", reason }));
+          console.log(JSON.stringify({ continue: false, stopReason: reason }));
           return;
         } else {
           // Reinforcement limit reached - clear state and allow stop
