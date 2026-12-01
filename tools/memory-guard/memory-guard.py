@@ -265,6 +265,7 @@ class Proc(NamedTuple):
     script: str = ""
     files: tuple = ()  # every argument that is an existing file (file_args): a launcher marker in any of them protects
     argv_hash: int = 0  # the hash of the command line as the scan read it: an exec that keeps name and exe changes it
+    runs_script: bool = False  # a shell run with -c or a script (shell_runs_script): it goes on with its script, it is no interactive one
 
 
 class Tree(NamedTuple):
@@ -427,12 +428,32 @@ def build_trees(procs: list, cfg: SimpleNamespace, own_pid: Optional[int] = None
     return trees
 
 
+def shell_runs_script(argv: list) -> bool:
+    """Whether a shell command line runs a script: an operand after its options, the command string of -c (-c, -ec, -lc) or a
+    script file (bash job.sh). A shell with none (bash, -bash, bash -i, bash --login) is an interactive one. The options -o
+    and -O take a value."""
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            return i + 1 < len(argv)
+        if a.startswith("--"):
+            i += 1
+            continue
+        if a[:1] in ("-", "+") and len(a) > 1:
+            i += 2 if a[1:] in ("o", "O") else 1
+            continue
+        return True
+    return False
+
+
 def kill_list(tree: Tree, cfg: SimpleNamespace) -> list:
-    """Tree processes from the largest. A small shell is spared only when it is the root (the interactive one): a wrapper
-    shell below it is stopped and killed with its children, since one left running goes on with its script once its child
-    dies (`bash -c 'job; exec job'` starts the next job, which leaves the tree reparented and survives a confirmed kill)."""
+    """Tree processes from the largest. A small shell is spared only when it is the root and an interactive one: a wrapper
+    shell (one that runs -c or a script, at the root or below it) is stopped and killed with its children, since one left
+    running goes on with its script once its child dies (`bash -c 'job; exec job'` starts the next job, which survives a
+    confirmed kill)."""
     kept = [p for p in tree.members
-            if not (p.name in cfg.shells and p.mem_kib < cfg.min_shell_mib * 1024 and p is tree.root)]
+            if not (p.name in cfg.shells and p.mem_kib < cfg.min_shell_mib * 1024 and p is tree.root and not p.runs_script)]
     return sorted(kept, key=lambda p: (-p.mem_kib, p.pid))
 
 
@@ -592,7 +613,7 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
                 cmdline = _read(f"/proc/{pid}/cmdline")
                 argv = cmdline.split("\0")
                 w = (now_s + cfg.cache_ttl_s, adj, cgroup, exe, script_arg(argv, cwd, exe, name), file_args(argv, cwd, tuple(cfg.protected_exe_markers), launch_cwd(pid, argv)),
-                     hash(cmdline))
+                     hash(cmdline), shell_runs_script(argv))
                 cache[key] = w
             rss_kib = rss_pages * page_kib
             if state == "Z":
@@ -606,7 +627,7 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
                 # resident pages less the shared (file-backed and shmem) ones: the anonymous part, without the status body
                 fields = _read(f"/proc/{pid}/statm").split()
                 mem = max(0, int(fields[1]) - int(fields[2])) * page_kib
-            out.append(Proc(pid, ppid, name, w[3], w[1], mem, w[2], start, w[4], w[5], w[6]))
+            out.append(Proc(pid, ppid, name, w[3], w[1], mem, w[2], start, w[4], w[5], w[6], w[7]))
         except (OSError, ValueError, IndexError):
             continue  # the process went away mid-read
     for key in [k for k in cache if k not in seen]:

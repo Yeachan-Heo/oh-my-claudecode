@@ -739,7 +739,27 @@ work = proc("python", 0.5, start=YOUNG, pid=102, ppid=101)
 leaves = [proc("bash", 0.24, start=YOUNG, pid=110 + k, ppid=100) for k in range(9)]
 tree = mg.build_trees([root, wrap, work] + leaves, cli(), 999999)[0]
 shell_root = mg.build_trees([root._replace(name="bash"), wrap, work], cli(), 999999)[0]
-print(json.dumps([sorted(p.pid for p in mg.kill_list(tree, cli())), sorted(p.pid for p in mg.kill_list(shell_root, cli()))]))`)).toEqual([[100, 101, 102, 110, 111, 112, 113, 114, 115, 116, 117, 118], [101, 102]]);
+wrapper_root = mg.build_trees([root._replace(name="bash", runs_script=True), wrap, work], cli(), 999999)[0]
+print(json.dumps([sorted(p.pid for p in mg.kill_list(tree, cli())), sorted(p.pid for p in mg.kill_list(shell_root, cli())),
+                  sorted(p.pid for p in mg.kill_list(wrapper_root, cli()))]))`)).toEqual([[100, 101, 102, 110, 111, 112, 113, 114, 115, 116, 117, 118], [101, 102], [100, 101, 102]]);
+  });
+
+  it('a shell that runs -c or a script is told from an interactive one, by its command line', () => {
+    expect(runJson<unknown>(`
+import subprocess
+cases = [["bash"], ["-bash"], ["bash", "-i"], ["bash", "--login"], ["bash", "-o", "vi"], ["bash", "--"],
+         ["bash", "-c", "job"], ["sh", "-ec", "job"], ["bash", "-lc", "job"], ["bash", "job.sh"], ["bash", "-o", "vi", "job.sh"], ["bash", "--", "job.sh"]]
+d = subprocess.Popen(["bash", "-c", "sleep 60; exec sleep 61"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+try:
+    import time
+    deadline = time.monotonic() + 10
+    while not mg._read(f"/proc/{d.pid}/cmdline").startswith("bash") and time.monotonic() < deadline:
+        time.sleep(0.01)
+    seen = live(d.pid).runs_script
+finally:
+    os.killpg(d.pid, 9)  # the shell and its sleep, a group of their own
+    d.wait()
+print(json.dumps([mg.shell_runs_script(a) for a in cases] + [seen]))`)).toEqual([false, false, false, false, false, false, true, true, true, true, true, true, true]);
   });
 
   it('a sampling zone below a threshold is refused', () => {
