@@ -2289,7 +2289,7 @@ async function main() {
             return;
           }
 
-          const toolError = readLastToolError(stateDir);
+          const toolError = readLastToolError(toolErrorPath);
           const errorGuidance = getToolErrorRetryGuidance(toolError);
 
           ultragoal.state.reinforcement_count = newCount;
