@@ -757,7 +757,7 @@ cases = [["bash"], ["-bash"], ["bash", "-i"], ["bash", "--login"], ["bash", "-o"
          ["bash", "-C", "job.sh"], ["fish", "-C", "set x 1", "job.fish"], ["fish", "-c", "job"], ["fish", "--command=job; exec job"],
          ["fish", "--command", "job"], ["bash", "--command=job"], ["fish", "-C'init'", "job.fish"], ["fish", "-p/tmp/profile", "job.fish"],
          ["fish", "-ip/tmp/profile", "job.fish"], ["fish", "-pi", "job.fish"], ["fish", "-cjob; exec job"], ["fish", "-icjob"], ["fish", "-pc"],
-         ["bash", "-s", "foo"], ["sh", "-s", "foo", "bar"], ["bash", "-is", "foo"], ["bash", "-s", "--", "foo"], ["bash", "-sc", "job"], ["bash", "-s", "-c", "job"], ["bash", "+s", "foo"]]
+         ["bash", "-s", "foo"], ["sh", "-s", "foo", "bar"], ["bash", "-is", "foo"], ["bash", "-s", "--", "foo"], ["bash", "-sc", "job"], ["bash", "-s", "-c", "job"], ["bash", "+s", "foo"], ["fish", "-D", "4"], ["fish", "--debug-stack-frames", "4"]]
 on_tty = [mg.shell_runs_script(a, True) for a in cases]
 # with no operand, a shell whose fd 0 is no terminal reads its commands from it (a pipe, a file, bash -s < job.sh)
 stdin = [mg.shell_runs_script(["bash"], False), mg.shell_runs_script(["bash", "-s"], False),
@@ -825,7 +825,7 @@ finally:
 print(json.dumps([on_tty, stdin, seen(["bash", "-c", "sleep 60; exec sleep 61"]), fed, typed, null, console, renamed, mg.shell_runs_script(["fish", "-C", "job.sh"], True, "bash")]))`)).toEqual([
       [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
        true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true, true, true, false,
-       false, false, false, false, true, true, false],
+       false, false, false, false, true, true, false, false, false],
       [true, true, true, true, true, false, true, true], true, true, false, true, true, [true, false, true, true], true]);
   });
 
@@ -1341,6 +1341,31 @@ finally:
     if kid.poll() is None:
         kid.kill(); kid.wait()
 print(json.dumps([w.sent, w.confirmed, w.changed, len(calls)]))`)).toEqual([1, false, true, 2]);
+  });
+
+  it('a victim run again while its role is read before the signal gets none', () => {
+    expect(runJson<unknown>(`
+import signal, subprocess, time
+from unittest import mock
+kid = subprocess.Popen(["sleep", "60"])
+real = mg._role_now
+reads = []
+def resumed_meanwhile(pid):
+    if mg._all_stopped(pid) and not reads:  # the read right before the signal: a supervisor continues it, it runs and stops again
+        reads.append(pid)
+        os.kill(pid, signal.SIGCONT)
+        time.sleep(0.05)
+        os.kill(pid, signal.SIGSTOP)
+        while not mg._all_stopped(pid):
+            time.sleep(0.005)
+    return real(pid)
+try:
+    with mock.patch.object(mg, "_role_now", side_effect=resumed_meanwhile):
+        w = mg.kill_procs([live(kid.pid)], 5.0, ready=lambda: True)
+    alive = kid.poll() is None
+finally:
+    kid.kill(); kid.wait()
+print(json.dumps([w.sent, w.confirmed, w.resumed, len(reads), alive]))`)).toEqual([0, false, true, 1, true]);
   });
 
   it('a stop request while the checks of a victim run sends it no signal', () => {

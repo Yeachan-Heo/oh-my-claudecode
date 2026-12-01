@@ -433,7 +433,8 @@ def build_trees(procs: list, cfg: SimpleNamespace, own_pid: Optional[int] = None
 # command to run, whether a short letter takes the rest of its cluster as the value when any follows (getopt: fish -C'init',
 # fish -p/tmp/profile) or each letter of a cluster the next word (bash -oO a b), and the short letters that give the command
 # that way (fish -c'job'), by the shell names (fish has its own; the others share those of bash: -o, -O, --rcfile, --init-file).
-SHELL_VALUED = {"fish": ("Cdfop", ("--init-command", "--debug", "--debug-output", "--features", "--profile", "--profile-startup"),
+SHELL_VALUED = {"fish": ("CDdfop", ("--init-command", "--debug", "--debug-output", "--debug-stack-frames", "--features", "--profile",
+                                    "--profile-startup"),
                          ("--command",), True, "c")}
 # the shells whose -s takes the words after the options for positional parameters (their commands come from standard input)
 SHELL_STDIN_OPTION = ("bash", "sh", "dash", "zsh")
@@ -1183,6 +1184,9 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
             except OSError:
                 errors += 1
                 continue
+            if ran(p):
+                resumed = True  # it ran again while its role was read (a SIGCONT): what it did meanwhile is not in that read
+                break
             if stopped():
                 interrupted = True
                 break  # a stop request while the checks of this victim ran: it gets no signal either
