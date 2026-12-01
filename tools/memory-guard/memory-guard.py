@@ -1041,13 +1041,29 @@ def _switches(pid: int) -> Optional[tuple]:
         return None
 
 
+def _live_thread(pid: int) -> bool:
+    """Whether a thread of a process is still there and no zombie (a zombie leader whose workers hold its memory)."""
+    try:
+        for tid in os.listdir(f"/proc/{pid}/task"):
+            try:
+                text = _read(f"/proc/{pid}/task/{tid}/stat")
+            except OSError:
+                continue  # the thread ended
+            if text[text.rindex(")") + 2:].split()[0] not in ("Z", "X"):
+                return True
+    except (OSError, ValueError, IndexError):
+        pass
+    return False
+
+
 def _still_there(p: Proc) -> bool:
-    """Whether the process the scan read is still running: the same pid and start time, and no zombie."""
+    """Whether the process the scan read is still running: the same pid and start time, and no zombie, unless a thread of
+    that zombie leader still runs (its memory is still held, as _zombie_memory counts it)."""
     try:
         _name, state, _ppid, start, _vsize, _rss = _stat_fields(p.pid)
     except (OSError, ValueError, IndexError):
         return False
-    return start == p.start and state not in ("Z", "X")
+    return start == p.start and (state not in ("Z", "X") or _live_thread(p.pid))
 
 
 def _boot_ticks() -> int:
@@ -1058,7 +1074,9 @@ def _boot_ticks() -> int:
 def _spawned_since(since: int, victims: list, guards: tuple) -> bool:
     """Whether a process other than the victims started at or after the tick `since` in a cgroup of the victims, as a child
     of a victim or of where a killed victim's children are re-parented (an ancestor, a subreaper among them, or pid 1)."""
-    cgroups = {p.cgroup for p in victims}
+    # a child takes the cgroup of its parent: that of a guard which is the parent of a victim (the spared root in another
+    # cgroup than its child) as well
+    cgroups = {p.cgroup for p in victims} | {g.cgroup for g in guards if any(p.ppid == g.pid for p in victims)}
     known = {p.pid: p.start for p in victims}
     parents = set(known) | {g.pid for g in guards} | {1}
     for entry in os.listdir("/proc"):

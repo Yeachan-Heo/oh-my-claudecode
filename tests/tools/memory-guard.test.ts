@@ -2004,6 +2004,22 @@ finally:
 print(json.dumps([reused, itself]))`)).toEqual([true, false]);
   });
 
+  it('a child started by the parent of a victim in its own cgroup counts as started from the victims', () => {
+    expect(runJson<unknown>(`
+import subprocess
+x = subprocess.Popen(["sleep", "60"])
+try:
+    now = live(x.pid)
+    me = live(os.getpid())
+    victim = now._replace(pid=999999999, ppid=me.pid, cgroup="/job.scope")  # a child of this process, in another cgroup
+    other = now._replace(pid=999999999, ppid=1, cgroup="/job.scope")
+    out = [mg._spawned_since(now.start, [victim], (me._replace(cgroup=now.cgroup),)),
+           mg._spawned_since(now.start, [other], (me._replace(cgroup=now.cgroup),))]
+finally:
+    x.kill(); x.wait()
+print(json.dumps(out))`)).toEqual([true, false]);
+  });
+
   it('a victim run again after an earlier one was killed gets no signal, and the kill stays unconfirmed', () => {
     expect(runJson<unknown>(`
 import signal, subprocess, time
@@ -2330,6 +2346,36 @@ finally:
     if d.poll() is None:
         d.kill(); d.wait()
 print(json.dumps([state == "Z", z_rss == 0, mem >= 100 * KIB]))`)).toEqual([true, true, true]);
+  });
+
+  it('a zombie leader with live threads is still there: a victim of it skipped at its signal leaves the kill unconfirmed', () => {
+    expect(runJson<unknown>(`
+import subprocess, time
+from unittest import mock
+code = "import ctypes, threading, time\\n"
+code += "threading.Thread(target=lambda: time.sleep(30)).start()\\n"
+code += "ctypes.CDLL(None).pthread_exit(None)\\n"
+d = subprocess.Popen([sys.executable, "-I", "-c", code])
+s = subprocess.Popen(["sleep", "60"])
+try:
+    while mg._stat_fields(d.pid)[1] != "Z":
+        time.sleep(0.01)
+    vd = live(d.pid)
+    there = mg._still_there(vd)
+    real_same = mg._same_program
+    calls = []
+    def same(p, now, signalled):
+        if p.pid == d.pid:
+            calls.append(1)
+            if len(calls) > 1:
+                return False  # its role read right before its signal: another one than chosen (its parent exited)
+        return real_same(p, now, signalled)
+    with mock.patch.object(mg, "_same_program", side_effect=same):
+        w = mg.kill_procs([live(s.pid), vd], 2.0, ready=lambda: True)
+finally:
+    for x in (d, s):
+        x.kill(); x.wait()
+print(json.dumps([there, w.sent, w.confirmed, w.changed]))`)).toEqual([true, 1, false, true]);
   });
 });
 
