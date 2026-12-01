@@ -277,7 +277,8 @@ describe('private paths reached through the shell directory', () => {
   });
 
   it('reads << and >> in a Bash arithmetic expression as shifts, not as a here-document', async () => {
-    for (const shift of ['x=$((1<<2))', '(( x = 1<<2 ))', 'echo $(( (1<<2) + 1 ))', 'time (( x = 1<<2 ))', 'time -p (( x = 1<<2 ))']) {
+    for (const shift of ['x=$((1<<2))', '(( x = 1<<2 ))', 'echo $(( (1<<2) + 1 ))', 'time (( x = 1<<2 ))', 'time -p (( x = 1<<2 ))',
+      "x=$(( $(printf '%s' 1; : '(') << 2 ))", 'x=$(( $(printf "%s" 1; : "(") << 2 ))', 'x=$(( $(printf %s 1; : \\() << 2 ))']) {
       await expectHeld([bash('cd /data'), bash(`${shift}\ncd clients`), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
     }
   });
@@ -304,6 +305,7 @@ describe('private paths reached through the shell directory', () => {
 
   it('reads a word that runs other code past the options of a prefix (command -p exit)', async () => {
     await expectHeld([bash('cd /data/clients'), bash('command -p exit 0; cd /work/app'), bash('cat list.csv'), bash('cd /work/app')], [0, 1, 2]);
+    await expectHeld([bash('cd /data/clients'), bash('e\\xit 0; cd /work/app'), bash('cat list.csv'), bash('cd /work/app')], [0, 1, 2]);
   });
 
   it('reads ANSI-C and locale quoting of Bash in a verb and a target', async () => {
@@ -435,6 +437,11 @@ describe('private paths reached through the shell directory', () => {
     // Only a parameter that -StackName starts with names a stack; the value of -Path is a path.
     await expectHeld([ps('Set-Location C:\\Data'), ps("Push-Location -Path '-secret'"), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [1, 2],
       { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Data\\-secret' }, cwd: 'C:\\Work' });
+    // Nor is it a switch: -Path '-wi' is no -WhatIf, -Path '-st' no -StackName.
+    for (const name of ['-wi', '-st']) {
+      await expectHeld([ps('Set-Location C:\\Data'), ps(`Push-Location -Path '${name}'`), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [1, 2],
+        { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: `C:\\Data\\${name}` }, cwd: 'C:\\Work' });
+    }
     // A named stack (-StackName) is not followed: the one stack kept here is not it.
     await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Push-Location C:\\Work -StackName s1'), ps('Set-Location C:\\Work'), ps('Push-Location C:\\Else -StackName s2'),
       ps('Pop-Location -StackName s1'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 5], { env, cwd: 'C:\\Work' });

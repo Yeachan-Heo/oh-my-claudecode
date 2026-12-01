@@ -1795,6 +1795,19 @@ const POWERSHELL_SWITCHES = ['passthru', 'verbose', 'debug', 'whatif', 'confirm'
 // The aliases of the common switches, which are matched whole (-wi, of -WhatIf, makes no change at all: runShell).
 const POWERSHELL_SWITCH_ALIASES = new Set(['vb', 'db', 'cf']);
 const POWERSHELL_PATH_PARAMETERS = ['path', 'literalpath', 'pspath', 'lp'];
+// The words of a PowerShell call that may name a parameter: a dash-leading one, but not the value of a path parameter (-Path '-wi'), which is a path.
+// (The value of another parameter is kept: read as a switch it only keeps a private directory, or takes the one the command names.)
+function powershellParameters(args) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i];
+    if (w === '-' || !w.startsWith('-')) continue;
+    out.push(w);
+    const name = w.slice(1).toLowerCase();
+    if (POWERSHELL_PATH_PARAMETERS.some((p) => p.startsWith(name))) i++; // -Path:x names no path parameter: its value is in it
+  }
+  return out;
+}
 function powershellTarget(args) {
   for (let i = 0; i < args.length; i++) {
     const w = args[i];
@@ -2030,7 +2043,11 @@ function closingParentheses(command) {
   const out = new Map();
   const open = [];
   for (let j = 0; j < command.length; j++) {
-    if (command[j] === '(') open.push(j);
+    // a parenthesis quoted or escaped opens or closes nothing ($(( $(: '(') << 2 )))
+    if (command[j] === '\\') j++;
+    else if (command[j] === "'") j = command.indexOf("'", j + 1) < 0 ? command.length : command.indexOf("'", j + 1);
+    else if (command[j] === '"') for (j++; j < command.length && command[j] !== '"'; j++) { if (command[j] === '\\') j++; }
+    else if (command[j] === '(') open.push(j);
     else if (command[j] === ')' && open.length) out.set(open.pop(), j);
   }
   return out;
@@ -2234,7 +2251,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   // the constructs it does not model: a subshell, a substitution, a function, a background list, a brace group, and the words that run other code.
   const opaque = commands.some(({ words, before, after }) => [before, after].some((op) => op === '(' || op === ')' || op === '&')
     || words.some((w) => /[{}]/.test(w))
-    || (powershell ? OPAQUE_POWERSHELL_WORDS : OPAQUE_SHELL_WORDS).has(commandWord(words, powershell)?.replace(/^\\/, '').toLowerCase()));
+    || (powershell ? OPAQUE_POWERSHELL_WORDS : OPAQUE_SHELL_WORDS).has(commandWord(words, powershell)?.replace(powershell ? /^\\/ : /\\(?=[\w.-])/g, '').toLowerCase()));
   // Whether the status of the command `j` is the status of the call: it is the last one, or every command after it follows it by && (so a failure
   // of it ends the call with its status, and the call is an error). A command whose status a later command hides (`cd /missing 2>/dev/null; true`) may
   // have failed unseen.
@@ -2288,7 +2305,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     // In PowerShell -WhatIf (or its alias -wi) only tells what a change would do: no change, so a private directory is not left (and one named is taken as
     // entered, like any word of a change not read as one).
     // An explicit false (-WhatIf:$false, -WhatIf:0) does make the change.
-    const whatIf = powershell && words.slice(k + 1).some((w) => {
+    const whatIf = powershell && powershellParameters(words.slice(k + 1)).some((w) => {
       const [name, value] = w.startsWith('-') ? w.slice(1).toLowerCase().split(':') : [''];
       return (name === 'wi' || (name.length >= 2 && 'whatif'.startsWith(name))) && value !== '$false' && value !== '0';
     });
@@ -2322,7 +2339,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       // kept here is not the stack it pushes to or pops from.
       const args = words.slice(k + 1);
       const turn = (push || pop) && (powershell
-        ? args.some((w) => /^-[a-z]/i.test(w) && 'stackname'.startsWith(w.slice(1).split(':')[0].toLowerCase()))
+        ? powershellParameters(args).some((w) => /^-[a-z]/i.test(w) && 'stackname'.startsWith(w.slice(1).split(':')[0].toLowerCase()))
         : args.slice(0, args.includes('--') ? args.indexOf('--') : args.length).some((w) => /^[+-]\d+$/.test(w)));
       // A pushd without a target brings the top of the stack back (in PowerShell it stays).
       const swap = pop || (push && target === undefined && !powershell);
