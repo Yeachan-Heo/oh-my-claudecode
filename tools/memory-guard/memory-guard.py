@@ -430,21 +430,23 @@ def build_trees(procs: list, cfg: SimpleNamespace, own_pid: Optional[int] = None
 
 
 # The options that take the next word as their value (the short letters and the long options), the long options that give the
-# command to run, and whether a short letter takes the rest of its cluster as the value when any follows (getopt: fish -C'init',
-# fish -p/tmp/profile) or each letter of a cluster the next word (bash -oO a b), by the shell argv[0] names (fish has its own;
-# the others share those of bash: -o, -O, --rcfile, --init-file).
+# command to run, whether a short letter takes the rest of its cluster as the value when any follows (getopt: fish -C'init',
+# fish -p/tmp/profile) or each letter of a cluster the next word (bash -oO a b), and the short letters that give the command
+# that way (fish -c'job'), by the shell names (fish has its own; the others share those of bash: -o, -O, --rcfile, --init-file).
 SHELL_VALUED = {"fish": ("Cdfop", ("--init-command", "--debug", "--debug-output", "--features", "--profile", "--profile-startup"),
-                         ("--command",), True)}
-SHELL_VALUED_DEFAULT = ("oO", ("--rcfile", "--init-file"), (), False)
+                         ("--command",), True, "c")}
+SHELL_VALUED_DEFAULT = ("oO", ("--rcfile", "--init-file"), (), False, "")
 
 
-def shell_runs_script(argv: list, terminal: bool) -> bool:
+def shell_runs_script(argv: list, terminal: bool, shell: str = "") -> bool:
     """Whether a shell runs a script rather than being an interactive one: an operand after its options (the command string
     of -c, -ec, -lc, or a script file, bash job.sh), or with none a standard input that is no terminal (`... | bash`,
     `bash -s < job.sh`), which it reads its commands from, or a long option that gives the command (fish --command=job).
     `terminal` tells whether its fd 0 is a terminal (_stdin_terminal). The valued options (SHELL_VALUED) take the next word, also inside a cluster (-iO
-    extglob, one value each). `argv` holds the arguments only (/proc/PID/cmdline split at NUL ends in an empty piece, which is no operand)."""
-    short, long, command, attached = SHELL_VALUED.get(os.path.basename(argv[0]).lstrip("-") if argv else "", SHELL_VALUED_DEFAULT)
+    extglob, one value each). The options are read by the grammar of `shell`, the name of the program that runs (its comm),
+    since argv[0] can be any word (exec -a fish bash); without it by argv[0]. `argv` holds the arguments only (/proc/PID/cmdline split at NUL ends in an empty piece, which is no operand)."""
+    name = shell or (os.path.basename(argv[0]).lstrip("-") if argv else "")
+    short, long, command, attached, command_short = SHELL_VALUED.get(name, SHELL_VALUED_DEFAULT)
     i = 1
     while i < len(argv):
         a = argv[i]
@@ -459,7 +461,9 @@ def shell_runs_script(argv: list, terminal: bool) -> bool:
             continue
         if a[:1] in ("-", "+") and len(a) > 1:
             if attached:  # the first valued letter takes the rest of the word, or the next word when it ends it
-                first = next((n for n, c in enumerate(a[1:], 1) if c in short), None)
+                first = next((n for n, c in enumerate(a[1:], 1) if c in short or c in command_short), None)
+                if first is not None and a[first] in command_short:
+                    return True
                 i += 2 if first == len(a) - 1 else 1
             else:
                 i += 1 + sum(c in short for c in a[1:])
@@ -648,7 +652,7 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
                 cmdline = _read(f"/proc/{pid}/cmdline")
                 argv = cmdline.split("\0")
                 w = (now_s + cfg.cache_ttl_s, adj, cgroup, exe, script_arg(argv, cwd, exe, name), file_args(argv, cwd, tuple(cfg.protected_exe_markers), launch_cwd(pid, argv)),
-                     hash(cmdline), name in cfg.shells and shell_runs_script(argv[:-1] if argv[-1:] == [""] else argv, _stdin_terminal(pid)))
+                     hash(cmdline), name in cfg.shells and shell_runs_script(argv[:-1] if argv[-1:] == [""] else argv, _stdin_terminal(pid), name))
                 cache[key] = w
             rss_kib = rss_pages * page_kib
             if state == "Z":
@@ -1163,6 +1167,9 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
             except OSError:
                 errors += 1
                 continue
+            if stopped():
+                interrupted = True
+                break  # a stop request while the checks of this victim ran: it gets no signal either
             if not fds:
                 lead_ms = (time.monotonic() - t0) * 1000.0
             try:

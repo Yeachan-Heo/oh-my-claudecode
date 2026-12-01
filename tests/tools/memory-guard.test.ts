@@ -755,7 +755,7 @@ cases = [["bash"], ["-bash"], ["bash", "-i"], ["bash", "--login"], ["bash", "-o"
          ["bash", "--rcfile", "/tmp/custom", "job.sh"], ["bash", "-iO", "extglob", "job.sh"], ["bash", "-", "job.sh"],
          ["bash", "-C", "job.sh"], ["fish", "-C", "set x 1", "job.fish"], ["fish", "-c", "job"], ["fish", "--command=job; exec job"],
          ["fish", "--command", "job"], ["bash", "--command=job"], ["fish", "-C'init'", "job.fish"], ["fish", "-p/tmp/profile", "job.fish"],
-         ["fish", "-ip/tmp/profile", "job.fish"], ["fish", "-pi", "job.fish"]]
+         ["fish", "-ip/tmp/profile", "job.fish"], ["fish", "-pi", "job.fish"], ["fish", "-cjob; exec job"], ["fish", "-icjob"], ["fish", "-pc"]]
 on_tty = [mg.shell_runs_script(a, True) for a in cases]
 # with no operand, a shell whose fd 0 is no terminal reads its commands from it (a pipe, a file, bash -s < job.sh)
 stdin = [mg.shell_runs_script(["bash"], False), mg.shell_runs_script(["bash", "-s"], False),
@@ -788,12 +788,26 @@ for path in ("/dev/console", "/dev/tty0", "/dev/tty1"):
 main, term = pty.openpty()
 try:
     typed = seen(["bash"], stdin=term)  # a shell a person types into
+    # argv[0] can be any word (exec -a fish bash -C job.sh): the options are read by the program that runs, bash, whose -C takes no value
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
+        f.write("sleep 60\\n")
+    d = subprocess.Popen(["fish", "-C", f.name], executable="/bin/bash", stdin=term, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        deadline = time.monotonic() + 10
+        while mg._read(f"/proc/{d.pid}/comm").strip() != "bash" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        renamed = [live(d.pid).runs_script, mg.shell_runs_script(["fish", "-C", "job.sh"], True, "fish")]
+    finally:
+        os.killpg(d.pid, 9)
+        d.wait()
+        os.unlink(f.name)
 finally:
     os.close(main); os.close(term)
-print(json.dumps([on_tty, stdin, seen(["bash", "-c", "sleep 60; exec sleep 61"]), fed, typed, null, console]))`)).toEqual([
+print(json.dumps([on_tty, stdin, seen(["bash", "-c", "sleep 60; exec sleep 61"]), fed, typed, null, console, renamed, mg.shell_runs_script(["fish", "-C", "job.sh"], True, "bash")]))`)).toEqual([
       [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-       true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true],
-      [true, true, true, true, true, false], true, true, false, true, true]);
+       true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true, true, true, false],
+      [true, true, true, true, true, false], true, true, false, true, true, [true, false], true]);
   });
 
   it('a sampling zone below a threshold is refused', () => {
@@ -1289,6 +1303,24 @@ finally:
     except ProcessLookupError:
         pass
 print(json.dumps([p.ppid == d.pid, w.sent, w.errors, alive]))`)).toEqual([true, 0, 0, true]);
+  });
+
+  it('a stop request while the checks of a victim run sends it no signal', () => {
+    expect(runJson<unknown>(`
+import subprocess
+from unittest import mock
+kid = subprocess.Popen(["sleep", "60"])
+env = mg.System()
+def holds_then_stop(guards):
+    env.wake()  # the stop request arrives after the poll at the top of the iteration
+    return True
+try:
+    with mock.patch.object(mg, "_guards_hold", side_effect=holds_then_stop):
+        w = env.kill([live(kid.pid)], 5.0, ready=lambda: True)
+    alive = kid.poll() is None
+finally:
+    kid.kill(); kid.wait()
+print(json.dumps([w.sent, w.confirmed, alive]))`)).toEqual([0, false, true]);
   });
 
   it('a stop request while the stopped victims settle ends the kill at once, with no signal', () => {
