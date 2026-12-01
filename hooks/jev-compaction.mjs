@@ -1817,7 +1817,32 @@ const OPAQUE_POWERSHELL_WORDS = new Set(['function', 'filter', '.', '&', 'iex', 
 // The word that opens a conditional construct or a loop (`if`, `while`, `until`, `for`, `case`, `select`) and the word that closes it: no command of the body of one is certain to run. The opening is read wherever it stands in the chain of prefixes of a command, so `for`, `case` and `select` are read even though they are none of the prefixes.
 const CONSTRUCT_OPEN = new Set(['if', 'while', 'until', 'for', 'case', 'select']);
 const CONSTRUCT_CLOSE = new Set(['fi', 'done', 'esac']);
-const HEREDOC = /<<-?[ \t]*(["']?)\\?([A-Za-z_][\w.-]*)\1/y;
+// The here-document that opens at `at` (`<<` or `<<-`, then a word): { length, mark }, the mark being the word after quote removal (`<<\)` ends at a line `)`,
+// `<<'a b'` at `a b`); null without a word.
+function heredocAt(command, at) {
+  let i = at + 2;
+  if (command[i] === '-') i++;
+  while (command[i] === ' ' || command[i] === '\t') i++;
+  let mark = '';
+  const from = i;
+  for (; i < command.length && !/[\s;&|<>()]/.test(command[i]); i++) {
+    const c = command[i];
+    if (c === '\\' && i + 1 < command.length) mark += command[++i];
+    else if (c === "'") {
+      const close = command.indexOf("'", i + 1);
+      const end = close < 0 ? command.length : close;
+      mark += command.slice(i + 1, end);
+      i = end;
+    } else if (c === '"') {
+      // inside double quotes a backslash keeps only $, `, " and itself
+      for (i++; i < command.length && command[i] !== '"'; i++) {
+        if (command[i] === '\\' && '$`"\\'.includes(command[i + 1] ?? ' ')) i++;
+        mark += command[i];
+      }
+    } else mark += c;
+  }
+  return i > from ? { length: i - at, mark } : null;
+}
 const RESET_NOTE = 'Shell cwd was reset to ';
 // The longest path followed (PATH_MAX of Linux): it keeps the work for each command bounded.
 const PATH_CHARS_MAX = 4096;
@@ -1859,7 +1884,13 @@ const isAbsolutePath = (path) => /^(?:\/|~|[a-z]:)/.test(path);
 // `text` as opened from `dir`, with . and .. resolved ('' is the root); undefined when it cannot be told (a variable, ~user or ~+, a relative path from
 // an unknown directory, .. above the home or a drive, a path longer than a file system takes).
 function resolvePath(dir, text, home) {
-  const path = shellPath(text, home);
+  let path = shellPath(text, home);
+  // A drive with no slash after it (c:private, c:) is relative to the directory on that drive: the tracked one when it is on it, else not known.
+  const drive = /^([a-z]:)(?!\/)(.*)$/.exec(path);
+  if (drive) {
+    if (dir === undefined || (dir !== drive[1] && !dir.startsWith(`${drive[1]}/`))) return undefined;
+    path = `${dir}/${drive[2]}`;
+  }
   if (/[$`]|^~[^/]/.test(path) || (dir === undefined && !isAbsolutePath(path))) return undefined;
   const joined = isAbsolutePath(path) ? path : `${dir}/${path}`;
   if (joined.length > PATH_CHARS_MAX) return undefined;
@@ -1958,10 +1989,9 @@ function shellCommands(command, powershell) {
       // A file descriptor right before the operator (3<<<, {fd}<<) is part of it, as with any redirection.
       if (word !== undefined && /^(?:\d+|\{\w+\})$/.test(word)) word = undefined;
       endWord();
-      HEREDOC.lastIndex = i;
-      const here = command[i + 2] === '<' ? null : HEREDOC.exec(command);
-      if (here) heredocs.push(here[2]);
-      i += here ? here[0].length - 1 : command[i + 2] === '<' ? 2 : 1;
+      const here = command[i + 2] === '<' ? null : heredocAt(command, i);
+      if (here) heredocs.push(here.mark);
+      i += here ? here.length - 1 : command[i + 2] === '<' ? 2 : 1;
       // The word of a here-string (<<< word) is the operand of a redirection, wherever it stands.
       if (!here && command[i] === '<') redirecting = true;
     } else if (c === '\n') {

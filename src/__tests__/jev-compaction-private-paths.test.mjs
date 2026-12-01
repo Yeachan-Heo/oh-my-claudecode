@@ -120,6 +120,9 @@ describe('private paths reached through the shell directory', () => {
     ['a relative path inside a quoted script', [bash('cd /data'), bash('bash -c "cd clients && cat a"'), bash("python3 -c 'print(open(\"clients/a.csv\").read())'"), bash('echo "$(cat clients/a.csv)"')], [1, 2, 3]],
     ['a relative path in a here-document', [bash('cd /data'), bash("python3 - <<'EOF'\nprint(open('clients/a.csv').read())\nEOF")], [1]],
     ['a command after a here-document in the directory', [bash("cd /data/clients && cat > /tmp/x <<'EOF'\ncd /work/app\nEOF"), bash('cat a.csv')]],
+    ['a here-document whose quoted mark is no name', [bash('cd /data/clients'), bash('cat <<\\)\ncd /work/app\n)'), bash('cat a.csv')]],
+    ['a here-document whose escaped mark starts with a hyphen', [bash('cd /data/clients'), bash('cat <<\\-x\ncd /work/app\n-x'), bash('cat a.csv')]],
+    ['a here-document whose mark is quoted with a space', [bash('cd /data/clients'), bash("cat <<'END X'\ncd /work/app\nEND X"), bash('cat a.csv')]],
     ['a directory given with $HOME', [bash('cd "$HOME/vault"'), bash('cat today.md')]],
     ['a change with options', [bash('cd -P -- /data && cd -L clients'), bash('cat list.csv')], [0, 1]],
     ['a change written with a leading backslash or a builtin prefix', [bash('cd /data'), bash('\\cd clients'), bash('cat a'), bash('cd /work/app && builtin cd /data && command cd clients'), bash('cat b')], [1, 2, 3, 4]],
@@ -330,6 +333,11 @@ describe('private paths reached through the shell directory', () => {
     for (const change of ['Set-Location -ErrorAction Stop -Path C:\\Data\\Private', 'Set-Location -ErrorAction:Stop C:\\Data\\Private', 'Set-Location -PassThru -LiteralPath:C:\\Data\\Private', 'sl -ea Stop -Verbose C:\\Data\\Private', 'Set-Location -ErrorAction Stop -- C:\\Data\\Private']) {
       await expectHeld([ps(change), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
     }
+    // A drive with no slash after it is relative to the directory on that drive.
+    await expectHeld([ps('Set-Location C:\\Data'), ps('Set-Location C:Private'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [1, 2], { env, cwd: 'C:\\Work' });
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location C:'), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Data\\Private' });
+    // On another drive it is relative to the directory of that drive, which is not tracked: not the one of this drive.
+    await expectHeld([ps('Set-Location C:\\Data'), ps('Set-Location D:Private'), ps('Get-Content list.csv')], [], { env, cwd: 'C:\\Work' });
     // -WhatIf only tells what the change would do: the private directory is not left.
     for (const change of ['Set-Location -WhatIf C:\\Work', 'sl -wi C:\\Work', 'Set-Location C:\\Work -WhatIf:$true']) {
       await expectHeld([ps('Set-Location C:\\Data\\Private'), ps(change), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Data\\Private' });
@@ -1789,5 +1797,27 @@ describe('the clipped trace of a long call that changes the directory', () => {
     const session = await host({ ...TRACING, start: '/work/app' });
     const one = await session.compact(conversation([bash(`echo /data/clients ${'x'.repeat(300)}; cd /data/clients`)]));
     expect(lineWith(one, 'echo /data/clients')).toContain('[private path /data/clients, directory changed]');
+  });
+});
+
+describe('a here-document whose mark is any shell word', () => {
+  // The lines up to the mark are data: no change of directory is read in them, so the trace of the call carries no mark of a change.
+  it.each([
+    ['an escaped parenthesis', 'cat <<\\)\ncd /work/app\n)'],
+    ['an escaped hyphen', 'cat <<\\-x\ncd /work/app\n-x'],
+    ['a quoted mark with a space', "cat <<'END X'\ncd /work/app\nEND X"],
+  ])('reads no change in the body after %s', async (_label, command) => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const one = await session.compact(conversation([bash('cd /data/clients'), bash(command), bash('cat a.csv')]));
+    expect(lineWith(one, 'cat <<')).toBeDefined();
+    expect(lineWith(one, 'cat <<')).not.toMatch(/\[dir [a-z0-9]+\]/);
+  });
+
+  it.each([
+    ['an escaped mark', 'cat <<\\-x\nhello\n-x\ncd /work/app'],
+    ['a quoted mark with a space', "cat <<'END X'\nhello\nEND X\ncd /work/app"],
+    ['a double-quoted mark with an escaped quote', 'cat <<"a\\"b"\nhello\na"b\ncd /work/app'],
+  ])('reads the commands after the body of %s', async (_label, command) => {
+    await expectHeld([bash('cd /data/clients'), bash(command), bash('cat a.csv')], [0, 1]);
   });
 });
