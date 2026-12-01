@@ -155,7 +155,8 @@ on the same memory picture of the host.
   unconfirmed (`role_changed=1`). A victim found to have
   run again right before its own SIGKILL gets none and ends the signalling, and a process started since the first
   SIGSTOP in a victim's cgroup, as a child of a victim or of where its orphans go (an ancestor, pid 1), leaves the kill
-  unconfirmed (`resumed=1`). Victims the kill does not reach are continued (SIGCONT), except one that
+  unconfirmed (`resumed=1`). A kill that spared the root shell is never confirmed (`spared_root=1`): its
+  trap may start a replacement at any time after its child died. Victims the kill does not reach are continued (SIGCONT), except one that
   was stopped before. The kill line records that last look, its description included. The kill throttles count from the first SIGKILL,
   and the confirmation wait starts after the last one, not from the start of these checks. A stop request ends the
   signalling of a victim list where it stands.

@@ -745,6 +745,15 @@ print(json.dumps([sorted(p.pid for p in mg.kill_list(tree, cli())), sorted(p.pid
                   sorted(p.pid for p in mg.kill_list(wrapper_root, cli())), sorted(p.pid for p in mg.kill_list(renamed_root, cli()))]))`)).toEqual([[100, 101, 102, 110, 111, 112, 113, 114, 115, 116, 117, 118], [101, 102], [100, 101, 102], [101, 102]]);
   });
 
+  it('a lone plus ends the options as a lone dash does, and +s turns standard input mode off in dash and zsh but not in bash', () => {
+    expect(runJson<unknown>(`
+r = mg.shell_runs_script
+print(json.dumps([r(["zsh", "+"], True), r(["zsh", "+"], False), r(["zsh", "+", "job.zsh"], True),
+                  r(["dash", "+s", "job.sh"], True), r(["zsh", "+s", "job.sh"], True), r(["bash", "+s", "foo"], True),
+                  r(["dash", "-s", "+s", "job.sh"], True), r(["bash", "+"], True)]))`)).toEqual(
+      [false, true, true, true, true, false, true, false]);
+  });
+
   it('a shell that runs -c, a script or its standard input is told from an interactive one, by its command line and fd 0', () => {
     expect(runJson<unknown>(`
 import pty, subprocess, time
@@ -1332,7 +1341,7 @@ kid = subprocess.Popen(["sleep", "60"])
 calls = []
 def holds_then_changes(guards):
     calls.append(1)
-    return len(calls) < 2  # it holds at the signal, then execs from a trap once its child died
+    return len(calls) < 3  # it holds at the signal (before and after the role read), then execs from a trap once its child died
 try:
     with mock.patch.object(mg, "_guards_hold", side_effect=holds_then_changes):
         w = mg.kill_procs([live(kid.pid)], 5.0, guards=(live(os.getpid()),), ready=lambda: True)
@@ -1340,7 +1349,27 @@ try:
 finally:
     if kid.poll() is None:
         kid.kill(); kid.wait()
-print(json.dumps([w.sent, w.confirmed, w.changed, len(calls)]))`)).toEqual([1, false, true, 2]);
+print(json.dumps([w.sent, w.confirmed, w.changed, len(calls)]))`)).toEqual([1, false, true, 3]);
+  });
+
+  it('an ancestor or spared root that changes while the role of a victim is read before the signal sends it none', () => {
+    expect(runJson<unknown>(`
+import subprocess
+from unittest import mock
+kid = subprocess.Popen(["sleep", "60"])
+real = mg._role_now
+changed = []
+def reading(pid):
+    if mg._all_stopped(pid):
+        changed.append(1)  # the guard execs while the stopped victim is read
+    return real(pid)
+try:
+    with mock.patch.object(mg, "_role_now", side_effect=reading), mock.patch.object(mg, "_guards_hold", side_effect=lambda g: not changed):
+        w = mg.kill_procs([live(kid.pid)], 5.0, guards=(live(os.getpid()),), ready=lambda: True)
+    alive = kid.poll() is None
+finally:
+    kid.kill(); kid.wait()
+print(json.dumps([w.sent, w.confirmed, w.changed, alive]))`)).toEqual([0, false, true, true]);
   });
 
   it('a victim run again while its role is read before the signal gets none', () => {
@@ -2216,6 +2245,17 @@ work = proc("python", 17.0, start=YOUNG, pid=96, ppid=95)
 mg.step(cli(), P([root, work], meminfo(10.0)), mg.State(), 999999)
 mg.step(cli(), P([root._replace(runs_script=True), work], meminfo(10.0)), mg.State(), 999999)
 print(json.dumps(seen))`)).toEqual([[[96], [95]], [[96, 95], []]]);
+  });
+
+  it('a kill that spared a root shell is not confirmed: its trap may start a replacement any time after', () => {
+    expect(runJson<unknown>(`
+out = []
+for root in (proc("bash", 0.01, start=YOUNG, pid=95, ppid=1), proc("bash", 0.01, start=YOUNG, pid=95, ppid=1)._replace(runs_script=True)):
+    env = Fake([root, proc("python", 17.0, start=YOUNG, pid=96, ppid=95)], meminfo(10.0))
+    st = mg.State()
+    mg.step(cli(), env, st, 999999)
+    out.append([env.lines[-1].split()[0], "spared_root=1" in env.lines[-1], (96, YOUNG) in st.skipped_until])
+print(json.dumps(out))`)).toEqual([['KILLED-NOT-CONFIRMED', true, true], ['KILLED-CONFIRMED', false, false]]);
   });
 
   it('a pressure still high after the pinning lets the kill go on', () => {

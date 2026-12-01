@@ -456,7 +456,7 @@ def shell_runs_script(argv: list, terminal: bool, shell: str = "") -> bool:
     i = 1
     while i < len(argv):
         a = argv[i]
-        if a in ("--", "-"):  # a lone dash ends the options as well
+        if a in ("--", "-", "+"):  # a lone dash or plus ends the options as well (zsh documents both)
             if i + 1 < len(argv) and not (name in SHELL_STDIN_OPTION and "s" in letters and "c" not in letters):
                 return True
             break
@@ -471,6 +471,9 @@ def shell_runs_script(argv: list, terminal: bool, shell: str = "") -> bool:
                 if first is not None and a[first] in command_short:
                     return True
                 i += 2 if first == len(a) - 1 else 1
+            elif a[0] == "+" and name != "bash":
+                letters.difference_update(a[1:])  # dash +s, zsh +s: the option turned off (dash +s job.sh runs job.sh)
+                i += 1 + sum(c in short for c in a[1:])
             else:
                 letters.update(a[1:])  # bash +s foo reads its commands from standard input as -s does
                 i += 1 + sum(c in short for c in a[1:])
@@ -1205,6 +1208,9 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
             if ran(p):
                 resumed = True  # it ran again while its role was read (a SIGCONT): what it did meanwhile is not in that read
                 break
+            if not _guards_hold(guards):
+                changed = True  # an ancestor or the spared root changed while this victim was read: the tree it was chosen in is gone
+                break
             if stopped():
                 interrupted = True
                 break  # a stop request while the checks of this victim ran: it gets no signal either
@@ -1503,7 +1509,8 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
                   "no signal sent")
         return False
     guards = ancestors(tree.root, {q.pid: q for q in procs2})
-    if all(p.pid != tree.root.pid for p in victims):
+    spared = all(p.pid != tree.root.pid for p in victims)
+    if spared:
         # a root shell spared (an interactive one) is read like an ancestor: a child it starts once its stopped child dies (a
         # SIGCHLD trap) leaves the kill unconfirmed, and a change of it ends the signalling
         guards = (tree.root,) + tuple(guards)
@@ -1528,13 +1535,15 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     killed_s = signal_s + w.lead_ms / 1000.0  # the first signal, after the pinning and checks that preceded it
     st.last_kill = killed_s
     st.kills.append(killed_s)
-    if w.confirmed:
+    # A spared root may start a replacement any time after its child died (a SIGCHLD trap that sleeps first): no wait shows that
+    # it will not, so a kill that spared one is not confirmed.
+    if w.confirmed and not spared:
         env.write(line("KILLED-CONFIRMED", f"signals={w.sent} after_ms={w.ms:.0f}"))
     else:
         for p in w.victims:
             st.skipped_until[(p.pid, p.start)] = killed_s + cfg.unconfirmed_backoff_s
         env.write(line("KILLED-NOT-CONFIRMED", f"signals={w.sent} waited_ms={w.ms:.0f}" + (f" errors={w.errors}" if w.errors else "")
-                       + (" role_changed=1" if w.changed else "") + (" resumed=1" if w.resumed else "")))
+                       + (" role_changed=1" if w.changed else "") + (" resumed=1" if w.resumed else "") + (" spared_root=1" if spared else "")))
     return "killed"
 
 
