@@ -263,6 +263,16 @@ describe('private paths reached through the shell directory', () => {
     await expectHeld([bash('true | cd /data/clients | cat'), bash('cat build.log')], [0]);
   });
 
+  it('reads a mark after a continued here-document operator and blanks', async () => {
+    await expectHeld([bash('cd /data'), bash('cat <<\\\n  EOF\nhello\nEOF\ncd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
+  });
+
+  it('takes +1 after -- for a directory, not a turn of the stack', async () => {
+    const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: '/data/+1' };
+    await expectHeld([bash('cd /data'), bash('pushd -- +1'), bash('cat list.csv'), bash('cd /work/app')], [1, 2], { env });
+    await expectHeld([bash('cd /data'), bash('pushd -- +1'), bash('cd /work/app'), bash('cat list.csv')], [1], { env });
+  });
+
   it('removes a line continuation inside double quotes', async () => {
     await expectHeld([bash('cd /data'), bash('cd "clie\\\nnts"'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
     await expectHeld([bash('cat <<"EO\\\nF" > notes.txt\nnothing\nEOF\ncd /data/clients'), bash('cat list.csv')], [0, 1]);
@@ -355,6 +365,9 @@ describe('private paths reached through the shell directory', () => {
     // A path from the root with no drive is on the drive of the directory.
     await expectHeld([ps('Set-Location C:\\Work'), call('Read', { file_path: '\\Data\\Private\\list.csv' }), call('Read', { file_path: '/Data/Private/b.csv' })], [1, 2], { env, cwd: 'C:\\Work' });
     await expectHeld([ps('Set-Location D:\\Work'), call('Read', { file_path: '\\Data\\Private\\list.csv' })], [], { env, cwd: 'D:\\Work' });
+    // A module may qualify the name of the command.
+    await expectHeld([ps('Microsoft.PowerShell.Management\\Set-Location C:\\Data\\Private'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Microsoft.PowerShell.Management\\Set-Location C:\\Work'), ps('Get-Content list.csv')], [0], { env, cwd: 'C:\\Work' });
     // Two single quotes in a row are one inside a single-quoted word.
     const quoted = { OMC_JEV_COMPACT_PRIVATE_PATHS: "C:\\Data\\Client's" };
     await expectHeld([ps("Set-Location 'C:\\Data\\Client''s'"), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env: quoted, cwd: 'C:\\Work' });
@@ -1506,6 +1519,31 @@ describe('a user message that quotes a withheld result in the task of a request'
     expect(run.body).toContain(mark(2));
   });
 
+  it('holds back a later call whose structured input copies a withheld result across its keys and values', async () => {
+    const input = { status: 'abcdefghijklmnop', region: 'qrstuvwxyzabcdef' };
+    const calls = [
+      { ...bash('cat /data/clients/state.json'), text: () => `${JSON.stringify(input)}\n${'v'.repeat(600)}` },
+      { ...call('mcp__crm__update', input), text: () => `updated ${'p'.repeat(400)}` },
+      bash('grep -c r /work/app/a.txt'),
+    ];
+    const run = await compact(calls, { score: 1 });
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.body).not.toContain('qrstuvwxyzabcdef');
+    expect(run.body).toContain(mark(2));
+  });
+
+  it('does not take a path shared by a withheld result and a property name of a later input for a copy', async () => {
+    const where = '/work/app/out/run-20261201-abcdefghijklmnopqrstuvwx/summary.md';
+    const calls = [
+      { ...bash('cat /data/clients/report.md'), text: () => `report saved in ${where}\n${'v'.repeat(600)}` },
+      call('project_memory_write', { memory: { [where]: 'ok' } }),
+      bash('grep -c r /work/app/a.txt'),
+    ];
+    const run = await compact(calls, { score: 1 });
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.body).toContain(mark(1));
+  });
+
   it('holds a quotation back when the task masks a secret-shaped part of it', async () => {
     const quoted = `leftprivatecharsXX api_key=ABCD1234 rightprivatecharsYY`;
     const calls = [bash('cd /home/u/vault'), { ...bash('cat today.md'), text: () => `${quoted} ${'v'.repeat(600)}` }, bash('grep -c r /work/app/a.txt'), bash('grep -c s /work/app/b.txt')];
@@ -1891,6 +1929,7 @@ describe('a here-document whose mark is any shell word', () => {
     ['a mark after tabs with <<-', 'cat <<-END\n\thello\n\t\tEND\ncd /work/app'],
     ['an ANSI-C quoted mark', "cat <<$'EOF'\nhello\nEOF\ncd /work/app"],
     ['a mark continued over a line', 'cat <<EO\\\nF\nhello\nEOF\ncd /work/app'],
+    ['a mark after a continued operator and blanks', 'cat <<\\\n  EOF\nhello\nEOF\ncd /work/app'],
     ['an ANSI-C quoted mark with escapes', "cat <<$'E\\x4f\\106 \\'\\t'\nhello\nEOF '\t\ncd /work/app"],
     ['a $"..." quoted mark', 'cat <<$"EOF"\nhello\nEOF\ncd /work/app'],
     ['an ANSI-C quoted mark with code points', "cat <<$'E\\u004f\\U00000046'\nhello\nEOF\ncd /work/app"],

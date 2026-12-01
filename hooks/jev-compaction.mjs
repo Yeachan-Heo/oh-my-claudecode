@@ -1849,7 +1849,8 @@ function heredocAt(command, at) {
   let i = at + 2;
   const tabs = command[i] === '-';
   if (tabs) i++;
-  while (command[i] === ' ' || command[i] === '\t') i++;
+  // blanks before the mark, also after a line continuation (removed: `<<\<newline>  EOF` is `<< EOF`)
+  while (command[i] === ' ' || command[i] === '\t' || (command[i] === '\\' && command[i + 1] === '\n')) i += command[i] === '\\' ? 2 : 1;
   let mark = '';
   const from = i;
   for (; i < command.length && !/[\s;&|<>()]/.test(command[i]); i++) {
@@ -2198,7 +2199,8 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     // `command -v cd` and `command -V cd` only describe the command: no change, a command that runs in the directory.
     const describes = options.some(([prefix, w]) => prefix === 'command' && /^-[a-z]*[vV]/i.test(w));
     // A backslash keeps the character after it in Bash (`c\d` is `cd`); in PowerShell only a leading one is passed over.
-    const verb = (powershell ? words[k]?.replace(/^\\/, '') : words[k] && unescaped(words[k]))?.toLowerCase();
+    // In PowerShell a module may qualify the name (Microsoft.PowerShell.Management\Set-Location).
+    const verb = (powershell ? words[k]?.replace(/^\\/, '').replace(/^[a-z_][\w.]*\\(?=[^\\]+$)/i, '') : words[k] && unescaped(words[k]))?.toLowerCase();
     // In PowerShell -WhatIf (or its alias -wi) only tells what a change would do: no change, so a private directory is not left (and one named is taken as
     // entered, like any word of a change not read as one).
     // An explicit false (-WhatIf:$false, -WhatIf:0) does make the change.
@@ -2232,7 +2234,9 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       const push = verb.startsWith('push');
       const pop = verb.startsWith('pop');
       // A turn of the stack (pushd +1, popd -0) cannot be followed: it keeps a private state, and takes the one of any directory in the stack.
-      const turn = !powershell && (push || pop) && words.slice(k + 1).some((w) => /^[+-]\d+$/.test(w));
+      // Only before `--`: after it +1 is a directory (pushd -- +1).
+    const args = words.slice(k + 1);
+    const turn = !powershell && (push || pop) && args.slice(0, args.includes('--') ? args.indexOf('--') : args.length).some((w) => /^[+-]\d+$/.test(w));
       // A pushd without a target brings the top of the stack back (in PowerShell it stays).
       const swap = pop || (push && target === undefined && !powershell);
       const was = shell.stack.top;
@@ -6007,6 +6011,12 @@ function inputStrings(input) {
     else if (typeof v === 'number' && Number.isFinite(v)) out.push(JSON.stringify(v)); // a number goes out as its digits too
     return v;
   });
+  // the input as sentInputJson sends it, its path words left out: a copy of structured text runs across its keys and values ({"status":"...","region":"..."})
+  out.push(JSON.stringify(input ?? {}, (_k, v) => {
+    if (typeof v === 'string') return withoutPathWords(v);
+    if (v && typeof v === 'object' && !Array.isArray(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [withoutPathWords(k), x]));
+    return v;
+  }));
   return out;
 }
 
