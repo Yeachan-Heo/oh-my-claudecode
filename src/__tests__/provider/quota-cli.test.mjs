@@ -8,7 +8,6 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getuid } from 'node:os';
 import { makeTmp, PLACEHOLDER_KEY, writeProfile } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
@@ -241,17 +240,8 @@ describe.skipIf(process.platform === 'win32')('provider quota reads', () => {
     }
   }, 60_000);
 
-  it('(16i) unwritable cache directory with a successful endpoint read: gate passes and returns the data, cache write failure is silent', async () => {
-    // Skip on root (uid 0) since chmod 0500 is ineffective
-    try {
-      if (getuid() === 0) {
-        // Skip this test when running as root
-        return;
-      }
-    } catch {
-      // getuid may not be available on all platforms; run the test anyway
-    }
-
+  // chmod 0500 does not stop root, and Windows has no POSIX modes: there the write would succeed.
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('(16i) unwritable cache directory with a successful endpoint read: gate passes and returns the data, cache write failure is silent', async () => {
     const srv = await serve((req, res) => answer(res, 200, {
       success: true,
       data: { level: 'lite', limits: [limit5h(50), limitWeek(60)] },
