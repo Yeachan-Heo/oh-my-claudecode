@@ -1825,6 +1825,19 @@ const OPAQUE_POWERSHELL_WORDS = new Set(['function', 'filter', '.', '&', 'iex', 
 // A word that assigns a variable for the command after it (X=1, X+=1, a[1]=x): not the verb.
 const ASSIGNMENT = /^\w+(?:\[[^\]]*\])?\+?=/;
 const CONSTRUCT_OPEN = new Set(['if', 'while', 'until', 'for', 'case', 'select']);
+// The word a simple command runs, past its prefixes, the options of `command`, `time` and `builtin` (`command -p exit`), opening words and assignments,
+// as runShell reads its verb; undefined when it has none (`time ((x = 1<<2))`).
+function commandWord(words, powershell) {
+  let owner; // the prefix whose options are being read
+  for (const word of words) {
+    const plain = !powershell && word.includes('\\') ? unescaped(word) : word;
+    const w = plain === 'command' || plain === 'builtin' ? plain : word;
+    if (owner !== undefined && w.startsWith('-') && w !== '-') continue;
+    owner = OPTION_PREFIXES.has(w) ? w : undefined;
+    if (!(SHELL_PREFIXES.has(w) || CONSTRUCT_OPEN.has(w) || ASSIGNMENT.test(w))) return word;
+  }
+  return undefined;
+}
 const CONSTRUCT_CLOSE = new Set(['fi', 'done', 'esac']);
 // The text of the backslash escape of $'...' at `at` and its length (bash's ANSI-C quoting).
 const ANSI_C_ESCAPES = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?' };
@@ -1862,7 +1875,8 @@ function heredocAt(command, at) {
     else if ((c === '$' && command[i + 1] === '(') || c === '`') {
       // a substitution in the mark is not run: its text up to its close is part of the mark (<<$(printf EOF), <<`x`)
       let end = command.length;
-      if (c === '`') end = command.indexOf('`', i + 1) + 1 || end;
+      // a backquote escaped in it closes nothing (`printf \`x\``)
+      if (c === '`') for (let j = i + 1; j < command.length; j++) { if (command[j] === '\\') j++; else if (command[j] === '`') { end = j + 1; break; } }
       else for (let j = i + 1, depth = 0; j < command.length; j++) {
         // a parenthesis quoted or escaped in it opens or closes nothing ($(printf ')'))
         if (command[j] === '\\') j++;
@@ -1934,7 +1948,8 @@ const privateEntry = (dir, privatePaths) => {
   return privatePaths.find((p) => !p || (isAbsolutePath(p) ? starts.some((x) => x === p || x.startsWith(`${p}/`)) : `/${v}/`.includes(`/${p}/`)));
 };
 // A path as the entries are kept (one slash for a run of slashes and backslashes, lower case), a leading ~, $HOME or $env:USERPROFILE as the home directory.
-const shellPath = (text, home) => text.replace(/[\\/]+/g, '/').toLowerCase().replace(/^(?:~|\$\{?home\}?|\$env:userprofile)(?=$|\/)/, () => home?.toLowerCase() ?? '~');
+// A UNC share (\\server\share) keeps its two leading slashes, so that resolvePath can keep its root; privateEntry reads it with one.
+const shellPath = (text, home) => text.replace(/^[\\/]{2}(?=[^\\/])/, '\0').replace(/[\\/]+/g, '/').replace(/^\0/, '//').toLowerCase().replace(/^(?:~|\$\{?home\}?|\$env:userprofile)(?=$|\/)/, () => home?.toLowerCase() ?? '~');
 const isAbsolutePath = (path) => /^(?:\/|~|[a-z]:)/.test(path);
 // `text` as opened from `dir`, with . and .. resolved ('' is the root); undefined when it cannot be told (a variable, ~user or ~+, a relative path from
 // an unknown directory, .. above the home or a drive, a path longer than a file system takes).
@@ -1948,23 +1963,25 @@ function resolvePath(dir, text, home) {
   }
   // A path from the root with no drive (\data, /data) is on the drive of the directory, when that names one.
   const onDrive = /^[a-z]:/.exec(dir ?? '');
-  if (onDrive && path.startsWith('/')) path = `${onDrive[0]}${path}`;
+  if (onDrive && path.startsWith('/') && !path.startsWith('//')) path = `${onDrive[0]}${path}`; // a UNC share (//server) is no path on it
   if (/[$`]|^~[^/]/.test(path) || (dir === undefined && !isAbsolutePath(path))) return undefined;
   const joined = isAbsolutePath(path) ? path : `${dir}/${path}`;
   if (joined.length > PATH_CHARS_MAX) return undefined;
   const out = [];
+  const unc = joined.startsWith('//'); // a UNC share (\\server\share) is a root: it stays, and so do its first three parts
   for (const part of joined.split('/')) {
     if (part === '.' || (part === '' && out.length)) continue;
     if (part !== '..') out.push(part);
-    else if (out.length > 1) out.pop();
-    else if (out[0] !== '' && !/^[a-z]:$/.test(out[0])) return undefined; // .. at a root (/ or a drive) stays there
+    else if (out.length > (unc ? 3 : 1)) out.pop();
+    else if (!unc && out[0] !== '' && !/^[a-z]:$/.test(out[0])) return undefined; // .. at a root (/, a drive or a share) stays there
   }
-  return out.join('/');
+  return (unc ? '/' : '') + out.join('/');
 }
 // What a relative path written in `dir` starts with when it reaches a private path: [rest, entry] for each entry whose start, up to one of its slashes, ends `dir`.
 function relativeTails(dir, privatePaths) {
   const tails = [];
   if (dir === undefined) return tails;
+  dir = dir.replace(/^\/\//, '/'); // a UNC share as the entries are kept
   // The start of an entry from a root is the whole of `dir` (the slash that opens such an entry stands for the root alone); that of another entry ends it,
   // by whole segments.
   const bare = undriven(dir);
@@ -1998,7 +2015,7 @@ function privateListing(text, dirs, privatePaths) {
   if (!tails.length) return undefined;
   for (const line of String(text ?? '').split('\n')) {
     const path = line.trimStart().replace(/[\\/]+/g, '/').replace(/^(?:\.\/)+/, '').toLowerCase();
-    const found = tails.find(([t]) => path.startsWith(t) && (path[t.length] === '/' || (/\.\w+$/.test(t) && /^(?::|-\d)/.test(path.slice(t.length, t.length + 2)))));
+    const found = tails.find(([t]) => path.startsWith(t) && (path[t.length] === '/' || (/\.\w+$/.test(t) ? /^(?::|-\d)/ : /^[:-]\d/).test(path.slice(t.length, t.length + 2))));
     if (found) return found[1];
   }
   return undefined;
@@ -2054,7 +2071,7 @@ function shellCommands(command, powershell) {
       const end = rest < 0 ? command.length : i + 3 + rest;
       words.push('--%', command.slice(i + 3, end));
       i = end - 1;
-    } else if (!powershell && next === '(' && (c === '$' ? command[i + 2] === '(' : c === '(' && word === undefined && !words.length)
+    } else if (!powershell && next === '(' && (c === '$' ? command[i + 2] === '(' : c === '(' && word === undefined && commandWord(words, false) === undefined)
       && arithmeticEnd(c === '$' ? i + 1 : i) > 0) {
       // An arithmetic expression of Bash is one word: its << and >> are shifts, not redirections.
       const end = arithmeticEnd(c === '$' ? i + 1 : i);
@@ -2217,7 +2234,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   // the constructs it does not model: a subshell, a substitution, a function, a background list, a brace group, and the words that run other code.
   const opaque = commands.some(({ words, before, after }) => [before, after].some((op) => op === '(' || op === ')' || op === '&')
     || words.some((w) => /[{}]/.test(w))
-    || (powershell ? OPAQUE_POWERSHELL_WORDS : OPAQUE_SHELL_WORDS).has(words.find((w) => !SHELL_PREFIXES.has(w) && !CONSTRUCT_OPEN.has(w) && !ASSIGNMENT.test(w))?.replace(/^\\/, '').toLowerCase()));
+    || (powershell ? OPAQUE_POWERSHELL_WORDS : OPAQUE_SHELL_WORDS).has(commandWord(words, powershell)?.replace(/^\\/, '').toLowerCase()));
   // Whether the status of the command `j` is the status of the call: it is the last one, or every command after it follows it by && (so a failure
   // of it ends the call with its status, and the call is an error). A command whose status a later command hides (`cd /missing 2>/dev/null; true`) may
   // have failed unseen.

@@ -277,7 +277,7 @@ describe('private paths reached through the shell directory', () => {
   });
 
   it('reads << and >> in a Bash arithmetic expression as shifts, not as a here-document', async () => {
-    for (const shift of ['x=$((1<<2))', '(( x = 1<<2 ))', 'echo $(( (1<<2) + 1 ))']) {
+    for (const shift of ['x=$((1<<2))', '(( x = 1<<2 ))', 'echo $(( (1<<2) + 1 ))', 'time (( x = 1<<2 ))', 'time -p (( x = 1<<2 ))']) {
       await expectHeld([bash('cd /data'), bash(`${shift}\ncd clients`), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
     }
   });
@@ -288,12 +288,22 @@ describe('private paths reached through the shell directory', () => {
     await expectHeld([ps('Set-Location C:\\Work'), ps('Set-Locati`on C:\\Data\\Private'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [1, 2], opts);
     await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('cmd.exe /c echo --% ; Set-Location C:\\Work'), ps('Get-Content list.csv'),
       ps('Set-Location C:\\Work')], [0, 1, 2], opts);
+    // .. at the root of a UNC share stays there.
+    await expectHeld([ps('Set-Location \\\\server\\share'), ps('Set-Location ..'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1, 2],
+      { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '\\\\server\\share' }, cwd: 'C:\\Work' });
+    // A search from the share lists a private directory in it by its relative name.
+    await expectHeld([ps('Set-Location \\\\server\\share'), call('Grep', { pattern: 'k' }, { text: (m) => `clients/a.csv:3:${m}` })], [1],
+      { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '\\\\server\\share\\clients' }, cwd: 'C:\\Work' });
     // @' with more on its line opens no here-string: the command after it runs.
     await expectHeld([ps('Set-Location C:\\Work'), ps("$a = @'' ; Set-Location C:\\Data\\Private\n'@"), ps('Get-Content list.csv'),
       ps('Set-Location C:\\Work')], [1, 2], opts);
     // A pipe ends it: the command after the pipe is PowerShell's again.
     await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('cmd.exe /c echo --% x | Set-Location C:\\Work'), ps('Get-Content list.csv'),
       ps('Set-Location C:\\Work')], [0, 1], opts);
+  });
+
+  it('reads a word that runs other code past the options of a prefix (command -p exit)', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('command -p exit 0; cd /work/app'), bash('cat list.csv'), bash('cd /work/app')], [0, 1, 2]);
   });
 
   it('reads ANSI-C and locale quoting of Bash in a verb and a target', async () => {
@@ -717,6 +727,12 @@ describe('private paths under a relative name in a result', () => {
     const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: '/data/store/keys.txt' };
     const run = await expectHeld([bash('cd /data/store'), bash('grep -r k .', output('keys.txt:M')), bash('grep -C1 k keys*', output('keys.txt-4-M')), bash('cat build.log', output('see keys.txt:M'))], [1, 2], { env });
     expect(run.record).toMatchObject({ secret_held: 2 });
+  });
+
+  it('reads the line of a private file without an extension by its own name before a line number', async () => {
+    const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: '/data/store/privatefile' };
+    await expectHeld([bash('cd /data/store'), bash('grep -rn k .', output('privatefile:3:M')), bash('grep -C1 k p*', output('privatefile-4-M')),
+      bash('cat build.log', output('privatefile: M'))], [1, 2], { env });
   });
 
   it('sends results that only mention the name', async () => {
@@ -2011,6 +2027,7 @@ describe('a here-document whose mark is any shell word', () => {
     ['a mark with a command substitution', 'cat <<$(printf EOF)\nhello\n$(printf EOF)\ncd /work/app'],
     ['a mark with a nested substitution', 'cat <<$(a (b) c)\nhello\n$(a (b) c)\ncd /work/app'],
     ['a backquoted mark', 'cat <<`echo E F`\nhello\n`echo E F`\ncd /work/app'],
+    ['a backquoted mark with an escaped backquote in it', 'cat <<`printf \\`x\\``\nhello\n`printf \\`x\\``\ncd /work/app'],
     ['a mark with a single-quoted parenthesis in a substitution', "cat <<$(printf ')')\nhello\n$(printf ')')\ncd /work/app"],
     ['a mark with a double-quoted parenthesis in a substitution', 'cat <<$(printf ")")\nhello\n$(printf ")")\ncd /work/app'],
     ['a mark with an escaped parenthesis in a substitution', 'cat <<$(printf \\))\nhello\n$(printf \\))\ncd /work/app'],
