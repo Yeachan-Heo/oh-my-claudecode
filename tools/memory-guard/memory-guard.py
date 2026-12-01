@@ -428,12 +428,11 @@ def build_trees(procs: list, cfg: SimpleNamespace, own_pid: Optional[int] = None
 
 
 def kill_list(tree: Tree, cfg: SimpleNamespace) -> list:
-    """Tree processes from the largest. A small shell is spared when it is the root (the interactive one) or has a child in
-    the tree (a wrapper, which ends with its child); a small shell that is a leaf holds memory of its own and is signaled, so
-    no memory stays behind in children a SIGKILL of their parent does not reach."""
-    parents = {p.ppid for p in tree.members}
+    """Tree processes from the largest. A small shell is spared only when it is the root (the interactive one): a wrapper
+    shell below it is stopped and killed with its children, since one left running goes on with its script once its child
+    dies (`bash -c 'job; exec job'` starts the next job, which leaves the tree reparented and survives a confirmed kill)."""
     kept = [p for p in tree.members
-            if not (p.name in cfg.shells and p.mem_kib < cfg.min_shell_mib * 1024 and (p is tree.root or p.pid in parents))]
+            if not (p.name in cfg.shells and p.mem_kib < cfg.min_shell_mib * 1024 and p is tree.root)]
     return sorted(kept, key=lambda p: (-p.mem_kib, p.pid))
 
 
@@ -695,12 +694,27 @@ def file_args(argv: list, cwd: str, markers: tuple = (), launch_cwd: str = "") -
     well (the directory the process was started in, PWD of its environment): a main that changed its directory since
     keeps the path it was started with, so its launcher marker still protects it."""
     out = []
+    # a directory an option names for resolving the entry (bun --cwd=DIR cli.js) is a base too: the process resolves against it, not
+    # against its working directory, which it may change
+    bases = [cwd] + [d for d in (launch_cwd, *_cwd_options(argv)) if d and d != cwd]
     for a in argv[1:MAX_FILE_ARGS + 1]:
-        for base in (cwd, launch_cwd) if launch_cwd and launch_cwd != cwd else (cwd,):
+        for base in bases:
             f = _path_arg(a, base, equals=True)
             if f and ("/" in a or a[:5].lower() == "file:" or os.path.isfile(f) or any(m in f for m in markers)) and f not in out:
                 out.append(f)
     return tuple(out)
+
+
+def _cwd_options(argv: list) -> list:
+    """The absolute directories given with --cwd (--cwd=DIR or --cwd DIR) before the arguments end."""
+    out = []
+    for i, a in enumerate(argv[1:MAX_FILE_ARGS + 1], 1):
+        if a == "--":
+            break
+        value = a[6:] if a.startswith("--cwd=") else argv[i + 1] if a == "--cwd" and i + 1 < len(argv) else ""
+        if os.path.isabs(value):
+            out.append(os.path.normpath(value))
+    return out
 
 
 def _relative_arg(a: str) -> bool:

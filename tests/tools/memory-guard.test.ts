@@ -731,14 +731,15 @@ r2 = mg.step(cli(), env, st, 999999)
 print(json.dumps([r1, had, r2, bool(st.history.data)]))`)).toEqual(['zone', true, 'outside_zone', false]);
   });
 
-  it('a mixed tree signals its small leaf shells too and spares the root and a wrapper shell', () => {
+  it('a mixed tree signals its small shells too, a wrapper one included (it would go on with its script), and spares only a root shell', () => {
     expect(runJson<unknown>(`
 root = proc("runner", 0.01, start=YOUNG, pid=100, ppid=1)
 wrap = proc("bash", 0.01, start=YOUNG, pid=101, ppid=100)
 work = proc("python", 0.5, start=YOUNG, pid=102, ppid=101)
 leaves = [proc("bash", 0.24, start=YOUNG, pid=110 + k, ppid=100) for k in range(9)]
 tree = mg.build_trees([root, wrap, work] + leaves, cli(), 999999)[0]
-print(json.dumps(sorted(p.pid for p in mg.kill_list(tree, cli()))))`)).toEqual([100, 102, 110, 111, 112, 113, 114, 115, 116, 117, 118]);
+shell_root = mg.build_trees([root._replace(name="bash"), wrap, work], cli(), 999999)[0]
+print(json.dumps([sorted(p.pid for p in mg.kill_list(tree, cli())), sorted(p.pid for p in mg.kill_list(shell_root, cli()))]))`)).toEqual([[100, 101, 102, 110, 111, 112, 113, 114, 115, 116, 117, 118], [101, 102]]);
   });
 
   it('a sampling zone below a threshold is refused', () => {
@@ -1571,6 +1572,18 @@ finally:
 print(json.dumps([w.sent, looks, alive]))`)).toEqual([0, [], true]);
   });
 
+  it('a directory given with --cwd is a base of the entry, so a Bun main that changed its directory keeps its launcher marker', () => {
+    expect(runJson<unknown>(`
+pkg = "/opt/node_modules/@anthropic-ai/claude-code"
+c = cli()
+out = []
+for argv in (["bun", "--cwd=" + pkg, "cli.js"], ["bun", "--cwd", pkg, "cli.js"]):
+    files = mg.file_args(argv, "/home/ops/project", tuple(c.protected_exe_markers))
+    out.append(pkg + "/cli.js" in files)
+out.append(pkg + "/cli.js" not in mg.file_args(["bun", "--", "--cwd=" + pkg, "cli.js"], "/home/ops/project", tuple(c.protected_exe_markers)))  # after -- it is data
+print(json.dumps(out))`)).toEqual([true, true, true]);
+  });
+
   it('the executable decides Node or Bun over a custom argv[0], and a file: URL entry may start with a dash', () => {
     expect(runJson<unknown>(`
 cli_js = "/opt/n/node_modules/@anthropic-ai/claude-code/cli.js"
@@ -1822,6 +1835,10 @@ with tempfile.TemporaryDirectory() as d:
     os.makedirs(pkg)
     s = subprocess.Popen(["sleep", "60"], cwd=d, env=dict(os.environ, PWD=pkg))
     try:
+        import time
+        deadline = time.monotonic() + 10
+        while not mg._read(f"/proc/{s.pid}/cmdline").startswith("sleep") and time.monotonic() < deadline:
+            time.sleep(0.01)  # the environment read is the one after the exec
         argv = ["node", "--entry-url", "--", "file:cli.js"]
         lc = mg.launch_cwd(s.pid, argv)
         files = mg.file_args(argv, d, tuple(cfg.protected_exe_markers), lc)
