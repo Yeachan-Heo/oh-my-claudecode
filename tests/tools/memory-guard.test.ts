@@ -1341,7 +1341,7 @@ kid = subprocess.Popen(["sleep", "60"])
 calls = []
 def holds_then_changes(guards):
     calls.append(1)
-    return len(calls) < 3  # it holds at the signal (before and after the role read), then execs from a trap once its child died
+    return len(calls) < 4  # it holds at the signal (before and after the role read and after the last victim read), then execs from a trap once its child died
 try:
     with mock.patch.object(mg, "_guards_hold", side_effect=holds_then_changes):
         w = mg.kill_procs([live(kid.pid)], 5.0, guards=(live(os.getpid()),), ready=lambda: True)
@@ -1349,7 +1349,7 @@ try:
 finally:
     if kid.poll() is None:
         kid.kill(); kid.wait()
-print(json.dumps([w.sent, w.confirmed, w.changed, len(calls)]))`)).toEqual([1, false, true, 3]);
+print(json.dumps([w.sent, w.confirmed, w.changed, len(calls)]))`)).toEqual([1, false, true, 4]);
   });
 
   it('an ancestor or spared root that changes while the role of a victim is read before the signal sends it none', () => {
@@ -1365,6 +1365,29 @@ def reading(pid):
     return real(pid)
 try:
     with mock.patch.object(mg, "_role_now", side_effect=reading), mock.patch.object(mg, "_guards_hold", side_effect=lambda g: not changed):
+        w = mg.kill_procs([live(kid.pid)], 5.0, guards=(live(os.getpid()),), ready=lambda: True)
+    alive = kid.poll() is None
+finally:
+    kid.kill(); kid.wait()
+print(json.dumps([w.sent, w.confirmed, w.changed, alive]))`)).toEqual([0, false, true, true]);
+  });
+
+  it('an ancestor or spared root that changes while a victim is read last before the signal sends it none', () => {
+    expect(runJson<unknown>(`
+import subprocess
+from unittest import mock
+kid = subprocess.Popen(["sleep", "60"])
+real = mg._switches
+reads, changed = [], []
+def reading(pid):
+    if len(reads) == 2:  # the guards were read after the role read: the session main exits while the victim is read last
+        changed.append(1)
+    return real(pid)
+def holds(guards):
+    reads.append(1)
+    return not changed
+try:
+    with mock.patch.object(mg, "_switches", side_effect=reading), mock.patch.object(mg, "_guards_hold", side_effect=holds):
         w = mg.kill_procs([live(kid.pid)], 5.0, guards=(live(os.getpid()),), ready=lambda: True)
     alive = kid.poll() is None
 finally:

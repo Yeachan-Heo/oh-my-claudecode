@@ -1241,6 +1241,9 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
             if ran(p):
                 resumed = True
                 break
+            if not _guards_hold(guards):
+                changed = True  # an ancestor or the spared root changed while the victim was read last: the signal is not authorized
+                break
             if stopped():
                 interrupted = True
                 break  # a stop request while the checks of this victim ran: it gets no signal either
