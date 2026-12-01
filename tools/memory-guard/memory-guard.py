@@ -290,7 +290,7 @@ class KillResult(NamedTuple):
     ms: float
     victims: tuple = ()
     errors: int = 0  # victims a signal could not be sent to for another reason than their end (EMFILE, EPERM)
-    changed: bool = False  # an ancestor the tree was chosen under changed its role: the signalling stopped there
+    changed: bool = False  # an ancestor the tree was chosen under changed its role (the signalling stopped there), or a victim did (it got none)
     lead_ms: float = 0.0  # from the call to the first signal (the pinning and checks before it)
     withdrawn: bool = False  # the pressure read again after the pinning no longer called for this kill: none was sent
     unstopped: bool = False  # withdrawn as well: a victim did not stop in time, or ran again before the signals, so the look before the kill could not hold for it
@@ -442,7 +442,7 @@ def shell_runs_script(argv: list, stdin: str) -> bool:
     i = 1
     while i < len(argv):
         a = argv[i]
-        if a == "--":
+        if a in ("--", "-"):  # a lone dash ends the options as well
             if i + 1 < len(argv):
                 return True
             break
@@ -1001,6 +1001,15 @@ def _switches(pid: int) -> Optional[tuple]:
         return None
 
 
+def _still_there(p: Proc) -> bool:
+    """Whether the process the scan read is still running: the same pid and start time, and no zombie."""
+    try:
+        _name, state, _ppid, start, _vsize, _rss = _stat_fields(p.pid)
+    except (OSError, ValueError, IndexError):
+        return False
+    return start == p.start and state not in ("Z", "X")
+
+
 def _boot_ticks() -> int:
     """Now, in the clock ticks since boot that a process start time (field 22 of /proc/PID/stat) is counted in."""
     return int(float(_read("/proc/uptime").split()[0]) * os.sysconf("SC_CLK_TCK"))
@@ -1082,6 +1091,11 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                 continue
             frozen.append((fd, p, was))
         deadline = time.monotonic() + STOP_WAIT_S
+        # a victim that is still there and was not stopped (its pin or check failed, also for a role it changed and changed back)
+        # would survive the kill the look approves for all of them: none is sent
+        held = {p.pid for _fd, p, _was in frozen}
+        if any(p.pid not in held and _still_there(p) for p in victims):
+            return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors, False, 0.0, True, True)
         while frozen and not all(_all_stopped(p.pid) for _fd, p, _was in frozen):
             if stopped():
                 return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors)
@@ -1119,6 +1133,7 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                 break
             try:
                 if not _same_program(p, _role_now(p.pid), {q.pid for q in hit}):
+                    changed = changed or _still_there(p)  # one still running is not killed and may go on: the kill is not confirmed
                     continue  # the pidfd follows the process across an exec: the program it runs now is not the one chosen
             except OSError:
                 errors += 1
@@ -1424,7 +1439,7 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     last, mib, pct_now, desc_now = seen.get("look", (again, avail_mib, pct2, desc))
     line = lambda action, extra="": tree_line(action, last.tree, last.reason, last.growth_kib, mib, pct_now, desc_now, extra)
     if w.changed and w.sent == 0:
-        env.write(line("NO-KILL-ROLE-CHANGED", "an ancestor of the tree changed before the signal"))
+        env.write(line("NO-KILL-ROLE-CHANGED", "an ancestor of the tree or a victim changed before the signal"))
         return "no_kill"
     if w.sent == 0:
         env.write(line("NO-KILL-SIGNAL-FAILED", f"errors={w.errors}") if w.errors else line("NO-KILL-PROCESS-GONE"))

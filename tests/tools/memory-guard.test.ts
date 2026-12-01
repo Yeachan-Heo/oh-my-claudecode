@@ -749,13 +749,13 @@ print(json.dumps([sorted(p.pid for p in mg.kill_list(tree, cli())), sorted(p.pid
 import pty, subprocess, time
 cases = [["bash"], ["-bash"], ["bash", "-i"], ["bash", "--login"], ["bash", "-o", "vi"], ["bash", "--"],
          ["bash", "--rcfile", "/tmp/custom", "-i"], ["bash", "--init-file", "/tmp/custom"], ["bash", "-s"],
-         ["bash", "-iO", "extglob"], ["bash", "-Oi", "extglob"], ["bash", "-io", "vi"], ["bash", "-oO", "vi", "extglob"],
+         ["bash", "-iO", "extglob"], ["bash", "-Oi", "extglob"], ["bash", "-io", "vi"], ["bash", "-oO", "vi", "extglob"], ["bash", "-"],
          ["bash", "-c", "job"], ["sh", "-ec", "job"], ["bash", "-lc", "job"], ["bash", "job.sh"], ["bash", "-o", "vi", "job.sh"], ["bash", "--", "job.sh"],
-         ["bash", "--rcfile", "/tmp/custom", "job.sh"], ["bash", "-iO", "extglob", "job.sh"]]
+         ["bash", "--rcfile", "/tmp/custom", "job.sh"], ["bash", "-iO", "extglob", "job.sh"], ["bash", "-", "job.sh"]]
 on_tty = [mg.shell_runs_script(a, "/dev/pts/3") for a in cases]
 # with no operand, a shell whose fd 0 is no terminal reads its commands from it (a pipe, a file, bash -s < job.sh)
 stdin = [mg.shell_runs_script(["bash"], "pipe:[4026]"), mg.shell_runs_script(["bash", "-s"], "/home/ops/job.sh"),
-         mg.shell_runs_script(["bash", "-i"], ""), mg.shell_runs_script(["bash", "--"], "pipe:[4026]"), mg.shell_runs_script(["bash"], "/dev/tty1")]
+         mg.shell_runs_script(["bash", "-i"], ""), mg.shell_runs_script(["bash", "--"], "pipe:[4026]"), mg.shell_runs_script(["bash", "-"], "pipe:[4026]"), mg.shell_runs_script(["bash"], "/dev/tty1")]
 def seen(argv, **kw):
     d = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, **kw)
     try:
@@ -773,8 +773,8 @@ try:
 finally:
     os.close(main); os.close(term)
 print(json.dumps([on_tty, stdin, seen(["bash", "-c", "sleep 60; exec sleep 61"]), fed, typed]))`)).toEqual([
-      [false, false, false, false, false, false, false, false, false, false, false, false, false, true, true, true, true, true, true, true, true],
-      [true, true, true, true, false], true, true, false]);
+      [false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, true, true, true, true, true, true, true, true],
+      [true, true, true, true, true, false], true, true, false]);
   });
 
   it('a sampling zone below a threshold is refused', () => {
@@ -1370,7 +1370,7 @@ finally:
 print(json.dumps([env.killed, env.guards, w.sent, w.changed, alive]))`)).toEqual([[[90]], [80, 70], 0, true, true]);
   });
 
-  it('a victim that exec\'d while later ones were pinned gets no signal', () => {
+  it('a victim that exec\'d while later ones were pinned gets no signal, nor do the others: the kill is withdrawn', () => {
     expect(runJson<unknown>(`
 import subprocess, time
 from unittest import mock
@@ -1392,13 +1392,13 @@ try:
     with mock.patch.object(mg, "pin_victim", side_effect=slow):
         w = mg.kill_procs(victims, 2.0)
     time.sleep(0.1)
-    out = [w.sent, [p.pid == b.pid for p in w.victims], a.poll() is None, w.lead_ms >= 300.0]
+    out = [w.sent, w.withdrawn, a.poll() is None, b.poll() is None, mg._stat_fields(b.pid)[1]]
 finally:
     for x in (a, b):
         if x.poll() is None:
             x.kill()
         x.wait()
-print(json.dumps(out))`)).toEqual([1, [true], true, true]);
+print(json.dumps(out))`)).toEqual([0, true, true, true, 'S']);
   });
 
   it('an ancestor that exits while the victims are signalled stops the rest of them', () => {
@@ -1770,6 +1770,61 @@ finally:
     for x in (a, b, c):
         x.kill(); x.wait()
 print(json.dumps(out))`)).toEqual([2, true, false, true, 1, true, false]);
+  });
+
+  it('a victim still running that was not pinned withdraws the kill, one gone meanwhile does not; a role changed at the signal is unconfirmed', () => {
+    expect(runJson<unknown>(`
+import signal, subprocess, time
+from unittest import mock
+a, b, c, d, e = (subprocess.Popen(["sleep", "60"]) for _ in range(5))
+real_pin = mg.pin_victim
+try:
+    vc = live(c.pid)
+    c.kill(); c.wait()  # gone before the kill
+    # b changed its role during the pin and back since: its pin fails, the look finds it as chosen
+    with mock.patch.object(mg, "pin_victim", side_effect=lambda p: None if p.pid == b.pid else real_pin(p)):
+        w = mg.kill_procs([live(a.pid), live(b.pid)], 2.0, ready=lambda: True)
+    time.sleep(0.05)
+    states = [mg._stat_fields(a.pid)[1], b.poll() is None]
+    g = mg.kill_procs([live(a.pid), vc], 2.0, ready=lambda: True)
+    real_same = mg._same_program
+    calls = {}
+    def same(p, now, signalled):
+        calls[p.pid] = calls.get(p.pid, 0) + 1
+        return False if p.pid == e.pid and calls[p.pid] > 1 else real_same(p, now, signalled)  # e changes right before its signal
+    with mock.patch.object(mg, "_same_program", side_effect=same):
+        v = mg.kill_procs([live(d.pid), live(e.pid)], 2.0, ready=lambda: True)
+    time.sleep(0.05)
+    out = [w.sent, w.withdrawn, w.unstopped] + states + [g.sent, g.confirmed, v.sent, v.confirmed, v.changed, mg._stat_fields(e.pid)[1]]
+finally:
+    for x in (a, b, d, e):
+        x.kill(); x.wait()
+print(json.dumps(out))`)).toEqual([0, true, true, 'S', true, 1, true, 1, false, true, 'S']);
+  });
+
+  it('a victim not pinned is no reason to withdraw once it is a zombie or its pid is another process now', () => {
+    expect(runJson<unknown>(`
+import subprocess, time
+from unittest import mock
+a, z, r = (subprocess.Popen(["sleep", "60"]) for _ in range(3))
+real_pin = mg.pin_victim
+out = []
+try:
+    vz = live(z.pid)
+    z.kill()
+    while mg._stat_fields(z.pid)[1] != "Z":  # not reaped: a zombie
+        time.sleep(0.01)
+    reused = live(r.pid)._replace(start=live(r.pid).start - 1)  # the pid of a process that ended, now another one's
+    for other in (vz, reused):
+        x = subprocess.Popen(["sleep", "60"])
+        with mock.patch.object(mg, "pin_victim", side_effect=lambda p: None if p.pid == other.pid else real_pin(p)):
+            w = mg.kill_procs([live(x.pid), other], 2.0, ready=lambda: True)
+        x.wait()
+        out.append([w.sent, w.withdrawn])
+finally:
+    for x in (a, z, r):
+        x.kill(); x.wait()
+print(json.dumps(out))`)).toEqual([[1, false], [1, false]]);
   });
 
   it('a victim run again after an earlier one was killed gets no signal, and the kill stays unconfirmed', () => {
