@@ -274,6 +274,8 @@ describe('private paths reached through the shell directory', () => {
 
   it('runs no substitution in a here-document mark, and reads the commands after the document', async () => {
     await expectHeld([bash('cd /data'), bash('cat <<$(printf EOF)\npayload\n$(printf EOF)\ncd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
+    // A parenthesis backquoted in the substitution of the mark closes nothing.
+    await expectHeld([bash('cd /data'), bash('cat <<$(echo `printf )`)\npayload\n$(echo `printf )`)\ncd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
   });
 
   it('reads << and >> in a Bash arithmetic expression as shifts, not as a here-document', async () => {
@@ -295,6 +297,14 @@ describe('private paths reached through the shell directory', () => {
       [1, 2], opts);
     // A subexpression in a double-quoted string runs in the session: its change of location is one.
     await expectHeld([ps('Set-Location C:\\Data'), ps('$x="$(Set-Location Private)"'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [1, 2], opts);
+    // A drive with no path after it leads to the location kept on that drive, which may be the private one visited before.
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location D:\\Work'), ps('Set-Location C:'), ps('Get-Content list.csv'),
+      ps('Set-Location C:\\Work')], [0, 3], opts);
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location D:\\Work'), ps('Set-Location C:'), ps('Get-Content list.csv'),
+      ps('Set-Location C:\\Work')], [0, 3], { ...opts, env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '\\Data\\Private' } }); // an entry on no drive is on any
+    // The call operator may run a change kept in a variable: a call that names a private path then enters it.
+    await expectHeld([ps('Set-Location C:\\Work'), ps("$cmd='Set-Location'; & $cmd C:\\Data\\Private"), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')],
+      [1, 2], opts);
     // A module-qualified Invoke-Expression runs other code: the change after it may not run.
     await expectHeld([ps('Set-Location C:\\Data\\Private'), ps("Microsoft.PowerShell.Utility\\Invoke-Expression 'exit 0'; Set-Location C:\\Work"),
       ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1, 2], opts);
@@ -2058,6 +2068,8 @@ describe('a here-document whose mark is any shell word', () => {
     ['a mark with a single-quoted parenthesis in a substitution', "cat <<$(printf ')')\nhello\n$(printf ')')\ncd /work/app"],
     ['a mark with a double-quoted parenthesis in a substitution', 'cat <<$(printf ")")\nhello\n$(printf ")")\ncd /work/app'],
     ['a mark with an escaped parenthesis in a substitution', 'cat <<$(printf \\))\nhello\n$(printf \\))\ncd /work/app'],
+    ['a mark with a backquoted parenthesis in a substitution', 'cat <<$(echo `printf )`)\nhello\n$(echo `printf )`)\ncd /work/app'],
+    ['a mark with an escaped backquote in a backquoted substitution', 'cat <<$(echo `printf "%s\\`)" x`)\nhello\n$(echo `printf "%s\\`)" x`)\ncd /work/app'],
     ['an ANSI-C quoted mark with escapes', "cat <<$'E\\x4f\\106 \\'\\t'\nhello\nEOF '\t\ncd /work/app"],
     ['a $"..." quoted mark', 'cat <<$"EOF"\nhello\nEOF\ncd /work/app'],
     ['an ANSI-C quoted mark with code points', "cat <<$'E\\u004f\\U00000046'\nhello\nEOF\ncd /work/app"],

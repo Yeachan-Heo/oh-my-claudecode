@@ -1901,8 +1901,9 @@ function heredocAt(command, at) {
       // a backquote escaped in it closes nothing (`printf \`x\``)
       if (c === '`') for (let j = i + 1; j < command.length; j++) { if (command[j] === '\\') j++; else if (command[j] === '`') { end = j + 1; break; } }
       else for (let j = i + 1, depth = 0; j < command.length; j++) {
-        // a parenthesis quoted or escaped in it opens or closes nothing ($(printf ')'))
+        // a parenthesis quoted, escaped or backquoted in it opens or closes nothing ($(printf ')'), $(echo `printf )`))
         if (command[j] === '\\') j++;
+        else if (command[j] === '`') for (j++; j < command.length && command[j] !== '`'; j++) { if (command[j] === '\\') j++; }
         else if (command[j] === "'") j = command.indexOf("'", j + 1) < 0 ? command.length : command.indexOf("'", j + 1);
         else if (command[j] === '"') for (j++; j < command.length && command[j] !== '"'; j++) { if (command[j] === '\\') j++; }
         else if (command[j] === '(') depth++;
@@ -2272,7 +2273,12 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     const path = old === undefined ? target : target.slice(old.length).replace(/^[\\/]+/, '');
     if (old !== undefined && !path) return base;
     const dir = /[*?[{]/.test(path) || (old !== undefined && base?.dir === undefined) ? undefined : resolvePath(base?.dir, path, home);
-    return { dir, held: dir === undefined ? base?.held ?? now.held ?? named ?? privateName(shellPath(target, home), privatePaths) : privateEntry(dir, privatePaths) };
+    // A path relative to another drive (C: or C:x from D:) leads to the location kept on that drive, which is not tracked: it may be any entry on that
+    // drive, or one that names no drive.
+    const drive = dir === undefined ? /^([a-z]:)(?![\\/])/i.exec(path)?.[1].toLowerCase() : undefined;
+    const onDrive = drive && privatePaths.find((p) => !/^[a-z]:/.test(p) || `${p}/`.startsWith(`${drive}/`));
+    return { dir, held: dir === undefined ? base?.held ?? now.held ?? named ?? (onDrive || undefined) ?? privateName(shellPath(target, home), privatePaths)
+      : privateEntry(dir, privatePaths) };
   };
   // In Bash a target with a backslash is read as Bash does and as a Windows path (first the reading its start suggests); a private reading stands.
   const change = (target) => {
@@ -2293,8 +2299,9 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   // In Bash an expansion splits a word as well (cd$IFS/data: IFS splits the expanded value).
   const cdWords = commands.reduce((n, c) => n + c.words.flatMap((w) => w.split(powershell ? /[\s;&|()`]+/ : /[\s;&|()`$]+/))
     .filter((w) => (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(commandName(w, powershell))).length
-    // and a verb an expansion builds may be cd (c${x}d with x empty)
-    + (!powershell && /[$`]/.test(commandWord(c.words, false) ?? '') ? 1 : 0), 0);
+    // and a word that runs other code may run one: a verb an expansion builds (c${x}d with x empty), eval, Invoke-Expression and the like, and in
+    // PowerShell a variable the call operator runs (& $cmd: the & is read as an operator of its own)
+    + (opaqueWord(commandWord(c.words, powershell), powershell) || (powershell && c.before === '&' && /^\$/.test(commandWord(c.words, true) ?? '')) ? 1 : 0), 0);
   let changed = 0;
   const decides = new Array(commands.length);
   // Read from the end: `chained` is whether every command after this one but the last follows by &&, `later` whether there is a command after it.
