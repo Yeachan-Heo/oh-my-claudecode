@@ -1987,7 +1987,7 @@ function privateListing(text, dirs, privatePaths) {
   }
   return undefined;
 }
-// A command as simple commands: the words of each (quotes removed, the lines of a here-document as words), the operands of its redirections apart
+// A command as simple commands: the words of each (quotes removed), the operands of its redirections and the lines of a here-document apart
 // (`redirects`: they may stand anywhere in a simple command, also before its verb) and the operator before and after it. A parenthesis or backtick is
 // an operator of its own.
 function shellCommands(command, powershell) {
@@ -2012,7 +2012,13 @@ function shellCommands(command, powershell) {
   for (let i = 0; i < command.length; i++) {
     const c = command[i];
     const next = command[i + 1] ?? '';
-    if (c === "'" && powershell) {
+    const eol = command.indexOf('\n', i + 2);
+    if (powershell && c === '@' && (next === "'" || next === '"') && /^[ \t\r]*$/.test(command.slice(i + 2, eol < 0 ? command.length : eol))) {
+      // A here-string of PowerShell (@' or @" at the end of a line): every line up to the one that starts with '@ or "@ is data, its quotes too.
+      const close = eol < 0 ? -1 : command.indexOf(`\n${next}@`, eol);
+      word = (word ?? '') + (eol < 0 ? '' : command.slice(eol + 1, close < 0 ? command.length : close));
+      i = close < 0 ? command.length : close + 2;
+    } else if (c === "'" && powershell) {
       // in PowerShell two single quotes in a row stand for one inside the quote ('Client''s')
       let text = '';
       for (i++; i < command.length && (command[i] !== "'" || command[i + 1] === "'"); i++) {
@@ -2062,11 +2068,11 @@ function shellCommands(command, powershell) {
           at += line.length + 1;
           // The closing line is the mark alone, with no blank around it; only <<- drops its leading tabs.
           if ((tabs ? line.replace(/^\t+/, '') : line) === mark) break;
-          words.push(line);
+          redirects.push(line); // data: searched for private names, never a verb or an argument
         }
       }
       // A new line after &&, || or a pipe goes on with it: the next command keeps that operator.
-      if (word !== undefined || words.length || !/[|&]$/.test(before) || before === '&') cut(';');
+      if (word !== undefined || words.length || redirects.length || !/[|&]$/.test(before) || before === '&') cut(';');
       i = at - 1;
     } else if (c === ';' || c === '(' || c === ')') cut(c);
     else if (c === '`' && !powershell) { cut(backquoted ? ')' : '('); backquoted = !backquoted; }

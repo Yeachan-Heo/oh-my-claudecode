@@ -263,6 +263,15 @@ describe('private paths reached through the shell directory', () => {
     await expectHeld([bash('true | cd /data/clients | cat'), bash('cat build.log')], [0]);
   });
 
+  it('takes no verb from the lines of a here-document, also with no command before it', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('<<EOF\ncd\n/work/app\nEOF'), bash('cat list.csv')], [0, 2]);
+    await expectHeld([bash('cd /data'), bash('<<EOF > out.txt\nnotes\nEOF\ncd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
+    // a new line after the document starts a command of its own, also after && before a command with no verb
+    await expectHeld([bash('cd /data/clients'), bash('true && <<EOF\nx\nEOF\ncd /work/app'), bash('cat list.csv')], [0, 1]);
+    // a private name in the lines is still found
+    await expectHeld([bash('cat <<EOF > out.txt\n/data/clients/list.csv\nEOF'), bash('cat build.log')], [0]);
+  });
+
   it('reads a mark after a continued here-document operator and blanks', async () => {
     await expectHeld([bash('cd /data'), bash('cat <<\\\n  EOF\nhello\nEOF\ncd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
   });
@@ -365,6 +374,14 @@ describe('private paths reached through the shell directory', () => {
     // A path from the root with no drive is on the drive of the directory.
     await expectHeld([ps('Set-Location C:\\Work'), call('Read', { file_path: '\\Data\\Private\\list.csv' }), call('Read', { file_path: '/Data/Private/b.csv' })], [1, 2], { env, cwd: 'C:\\Work' });
     await expectHeld([ps('Set-Location D:\\Work'), call('Read', { file_path: '\\Data\\Private\\list.csv' })], [], { env, cwd: 'D:\\Work' });
+    // A here-string holds data only, its quotes and line breaks too; the closing line starts with '@ or "@.
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps("$x=@'\n'\nSet-Location C:\\Work &&\n'@"), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Work' });
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('$x=@"\n"\nSet-Location C:\\Work &&\n"@'), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Work' });
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps("$x=@'\nnote ' here\n'@\nSet-Location C:\\Work"), ps('Get-Content list.csv')], [0, 1], { env, cwd: 'C:\\Work' });
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps("$x=@'\r\nnote\r\n'@\r\nSet-Location C:\\Work"), ps('Get-Content list.csv')], [0, 1], { env, cwd: 'C:\\Work' });
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps("$x=@'\r\n'\r\nSet-Location C:\\Work &&\r\n'@"), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Work' });
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('$x=@"\n\'@\nSet-Location C:\\Work &&\n"@'), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Work' });
+    await expectHeld([ps("Set-Location @'\nC:\\Data\\Private\n'@"), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
     // A module may qualify the name of the command.
     await expectHeld([ps('Microsoft.PowerShell.Management\\Set-Location C:\\Data\\Private'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
     await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Microsoft.PowerShell.Management\\Set-Location C:\\Work'), ps('Get-Content list.csv')], [0], { env, cwd: 'C:\\Work' });
