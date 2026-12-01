@@ -1827,7 +1827,7 @@ print(json.dumps(out))`)).toEqual([2, true, ['T', 'T'], []]);
     expect(runJson<unknown>(`
 import signal, subprocess, time
 code = ("import signal, subprocess, time\\n"
-        "def cont(*_):\\n    print(subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL).pid, flush=True)\\n"
+        "def cont(*_):\\n    print(subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid, flush=True)\\n"
         "signal.signal(signal.SIGCONT, cont)\\nprint('up', flush=True)\\nwhile True:\\n    time.sleep(1)\\n")
 a = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
 made = []
@@ -1841,8 +1841,12 @@ try:
     out = [w.sent, w.confirmed, w.withdrawn, w.unstopped, a.poll() is None]
 finally:
     a.kill(); a.wait()
+    made += [int(x) for x in a.stdout.read().split()]  # a child made by a later SIGCONT (the continue after the withdrawal)
     for pid in made:
-        os.kill(pid, 9)
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            pass
 print(json.dumps(out))`)).toEqual([0, false, true, true, true]);
   });
 
@@ -2049,7 +2053,7 @@ import ctypes, signal, subprocess, time
 from unittest import mock
 ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER: the orphan of the killed victim comes back here
 code = ("import signal, subprocess, time\\n"
-        "def cont(*_):\\n    print(subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL).pid, flush=True)\\n"
+        "def cont(*_):\\n    print(subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid, flush=True)\\n"
         "signal.signal(signal.SIGCONT, cont)\\nprint('up', flush=True)\\nwhile True:\\n    time.sleep(1)\\n")
 a = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
 b = subprocess.Popen(["sleep", "60"])
@@ -2077,6 +2081,7 @@ try:
 finally:
     for x in (a, b):
         x.kill(); x.wait()
+    made += [int(x) for x in a.stdout.read().split()]  # a child made by a later SIGCONT
     for pid in made:
         try:
             os.kill(pid, 9)
