@@ -533,7 +533,9 @@ class D(Fake):
         self.readings = list(readings)
     def read_memory(self): return self.readings.pop(0) if len(self.readings) > 1 else self.readings[0]
     def describe(self, pid):
-        self.t += 30.0  # a stalled description
+        if not hasattr(self, "stalled"):
+            self.stalled = True
+            self.t += 30.0  # a stalled description before the second scan (the look after the pinning describes again)
         return ("/home/ops/project-alpha", "test_x.py")
 env = D([proc("python", 17.0, start=YOUNG, pid=74, ppid=1)], [meminfo(10.0), meminfo(11.0)])
 st = mg.State()
@@ -630,7 +632,7 @@ env.collect = collect
 env.described = {82: ("/home/ops/a", "gone_x82.py"), 83: ("/home/ops/a", "now_x83.py")}
 r = mg.step(cli(), env, mg.State(), 999999)
 line = [l for l in env.lines if l.startswith("KILLED")][0]
-print(json.dumps([r, env.order, "now_x83.py" in line, "gone_x82.py" in line]))`)).toEqual(['killed', ['collect', 'describe', 'collect', 'collect'], false, false]);
+print(json.dumps([r, env.order, "now_x83.py" in line, "gone_x82.py" in line]))`)).toEqual(['killed', ['collect', 'describe', 'collect', 'collect', 'describe'], true, false]);
   });
 
   it('a small process is counted by its resident pages less the shared ones, without the status body', () => {
@@ -1654,6 +1656,35 @@ env = P([], meminfo(10.0))
 r = mg.step(cli(), env, mg.State(), 999999)
 f = dict(x.split("=", 1) for x in env.lines[-1].split()[1:] if "=" in x)
 print(json.dumps([r, env.lines[-1].split()[0], f["mem_mib"], f["avail_percent"]]))`)).toEqual(['killed', 'KILLED-CONFIRMED', '17408', '6.0']);
+  });
+
+  it('a victim whose role changed before it was stopped withdraws the kill, so its sibling is not killed under a confirmation', () => {
+    expect(runJson<unknown>(`
+root = proc("python", 17.0, start=YOUNG, pid=88, ppid=1)
+child = proc("python", 4.0, start=YOUNG, pid=89, ppid=88)
+class P(Fake):
+    def kill(self, victims, wait_s, guards=(), ready=None):
+        self.procs = [root, child._replace(argv_hash=7)]  # an exec of the child: it is neither pinned nor stopped
+        return Fake.kill(self, victims, wait_s, guards, ready)
+env = P([root, child], meminfo(10.0))
+r = mg.step(cli(), env, mg.State(), 999999)
+print(json.dumps([r, env.lines[-1].split()[0]]))`)).toEqual(['recovered', 'RECHECK-NO-KILL']);
+  });
+
+  it('the kill line describes the largest member of the look that approved the signal', () => {
+    expect(runJson<unknown>(`
+state = {"big": 82}
+class P(Fake):
+    def collect(self, cfg, fresh=False):
+        return [proc("python", 1.0, start=YOUNG, pid=81, ppid=1)] + [proc("python", 16.0 if pid == state["big"] else 1.0, start=YOUNG, pid=pid, ppid=81) for pid in (82, 83)]
+    def kill(self, victims, wait_s, guards=(), ready=None):
+        state["big"] = 83  # the memory moved to the other member during the pinning
+        return Fake.kill(self, victims, wait_s, guards, ready)
+env = P([], meminfo(10.0))
+env.described = {82: ("/home/ops/a", "was_x82.py"), 83: ("/home/ops/a", "now_x83.py")}
+r = mg.step(cli(), env, mg.State(), 999999)
+line = env.lines[-1]
+print(json.dumps([r, line.split()[0], "now_x83.py" in line, "was_x82.py" in line]))`)).toEqual(['killed', 'KILLED-CONFIRMED', true, false]);
   });
 
   it('a stop while the victims are pinned ends the kill with no signal', () => {

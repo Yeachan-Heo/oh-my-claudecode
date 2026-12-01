@@ -1279,6 +1279,9 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
         procs3 = env.collect(cfg, fresh=True)
         now3 = env.now()
         trees3 = [t for t in build_trees(procs3, cfg, own_pid) if not any(st.skipped_until.get((p.pid, p.start), 0.0) > now3 for p in t.members)]
+        # the description of the tree as this look finds it (its largest member may be another one now), read before the pressure
+        same = [t for t in trees3 if t.key == tree.key]
+        desc3 = describe_tree(same[0], env) if same else desc
         a3, n3, st3, sf3 = env.read_memory()
         pct3 = available_percent(a3, n3)
         if pct3 >= cfg.zone_percent:
@@ -1288,10 +1291,11 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
             third = pick_decision(trees3, pct3, swap_free_percent(st3, sf3), st.history, now3, env.uptime(), env.ticks, cfg)
             # the same tree with the same victims: a member that appeared during the pinning (a fork) would be left out of the
             # signals and the wait, one that went would be signalled for a tree it no longer is in; with the same entry and
-            # files, so a victim whose relative entry now resolves elsewhere (a chdir) is judged again
-            ident = lambda ps: {(p.pid, p.start, p.script, p.files) for p in ps}
+            # files, so a victim whose relative entry now resolves elsewhere (a chdir) is judged again, and with the same role, so a victim
+            # that changed it (and was neither pinned nor stopped for that) withdraws the kill rather than survive a confirmed one
+            ident = lambda ps: {p._replace(mem_kib=0) for p in ps}
             if third is not None and third.tree.key == tree.key and ident(kill_list(third.tree, cfg)) == ident(victims):
-                seen["look"] = (third, a3 // 1024, pct3)
+                seen["look"] = (third, a3 // 1024, pct3, desc3)
                 return True
         env.write(f"RECHECK-NO-KILL memory read again after the victims were pinned: available {pct3:.1f} % (was {pct2:.1f} %); "
                   "no signal sent")
@@ -1306,8 +1310,8 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
         env.write("STOP-NO-KILL stop requested while the victims were pinned; no signal sent")
         return "stopped"
     # the kill line records the look that approved the signal (the third one when it ran), not the one before the pinning
-    last, mib, pct_now = seen.get("look", (again, avail_mib, pct2))
-    line = lambda action, extra="": tree_line(action, last.tree, last.reason, last.growth_kib, mib, pct_now, desc, extra)
+    last, mib, pct_now, desc_now = seen.get("look", (again, avail_mib, pct2, desc))
+    line = lambda action, extra="": tree_line(action, last.tree, last.reason, last.growth_kib, mib, pct_now, desc_now, extra)
     if w.changed and w.sent == 0:
         env.write(line("NO-KILL-ROLE-CHANGED", "an ancestor of the tree changed before the signal"))
         return "no_kill"

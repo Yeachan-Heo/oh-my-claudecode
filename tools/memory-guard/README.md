@@ -146,10 +146,10 @@ on the same memory picture of the host.
   kill after it). Once the victims are pinned they are stopped (SIGSTOP), so none can fork, exec or change its
   directory until its SIGKILL; then the processes are collected again, the growth history recorded at that time, the
   memory read and the decision made once more, so a pressure that recovered, a tree that shrank or changed its victims (a
-  fork, or a relative entry that resolves elsewhere) or a growth whose low sample left the window during a long pinning
+  fork, a relative entry that resolves elsewhere or a changed role) or a growth whose low sample left the window during a long pinning
   sends no kill (`RECHECK-NO-KILL`), nor does a victim that does not stop within a second; a stop request during the
   pinning sends none either (`STOP-NO-KILL`). Victims the kill does not reach are continued (SIGCONT), except one that
-  was stopped before. The kill line records that last look. The kill throttles count from the first SIGKILL,
+  was stopped before. The kill line records that last look, its description included. The kill throttles count from the first SIGKILL,
   and the confirmation wait starts after the last one, not from the start of these checks. A stop request ends the
   signalling of a victim list where it stands.
 - A session below the minimum candidate size is invisible to the guard (many average jobs at once), as is growth outside
