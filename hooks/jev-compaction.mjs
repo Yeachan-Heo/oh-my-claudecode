@@ -1817,11 +1817,12 @@ const OPAQUE_POWERSHELL_WORDS = new Set(['function', 'filter', '.', '&', 'iex', 
 // The word that opens a conditional construct or a loop (`if`, `while`, `until`, `for`, `case`, `select`) and the word that closes it: no command of the body of one is certain to run. The opening is read wherever it stands in the chain of prefixes of a command, so `for`, `case` and `select` are read even though they are none of the prefixes.
 const CONSTRUCT_OPEN = new Set(['if', 'while', 'until', 'for', 'case', 'select']);
 const CONSTRUCT_CLOSE = new Set(['fi', 'done', 'esac']);
-// The here-document that opens at `at` (`<<` or `<<-`, then a word): { length, mark }, the mark being the word after quote removal (`<<\)` ends at a line `)`,
-// `<<'a b'` at `a b`); null without a word.
+// The here-document that opens at `at` (`<<` or `<<-`, then a word): { length, mark, tabs }, the mark being the word after quote removal (`<<\)` ends at a line `)`,
+// `<<'a b'` at `a b`) and tabs whether leading tabs of its lines are dropped (`<<-`); null without a word.
 function heredocAt(command, at) {
   let i = at + 2;
-  if (command[i] === '-') i++;
+  const tabs = command[i] === '-';
+  if (tabs) i++;
   while (command[i] === ' ' || command[i] === '\t') i++;
   let mark = '';
   const from = i;
@@ -1841,7 +1842,7 @@ function heredocAt(command, at) {
       }
     } else mark += c;
   }
-  return i > from ? { length: i - at, mark } : null;
+  return i > from ? { length: i - at, mark, tabs } : null;
 }
 const RESET_NOTE = 'Shell cwd was reset to ';
 // The longest path followed (PATH_MAX of Linux): it keeps the work for each command bounded.
@@ -1990,19 +1991,20 @@ function shellCommands(command, powershell) {
       if (word !== undefined && /^(?:\d+|\{\w+\})$/.test(word)) word = undefined;
       endWord();
       const here = command[i + 2] === '<' ? null : heredocAt(command, i);
-      if (here) heredocs.push(here.mark);
+      if (here) heredocs.push(here);
       i += here ? here.length - 1 : command[i + 2] === '<' ? 2 : 1;
       // The word of a here-string (<<< word) is the operand of a redirection, wherever it stands.
       if (!here && command[i] === '<') redirecting = true;
     } else if (c === '\n') {
       let at = i + 1;
       while (heredocs.length) {
-        const mark = heredocs.shift();
+        const { mark, tabs } = heredocs.shift();
         while (at < command.length) {
           const end = command.indexOf('\n', at);
           const line = command.slice(at, end < 0 ? command.length : end);
           at += line.length + 1;
-          if (line.trim() === mark) break;
+          // The closing line is the mark alone, with no blank around it; only <<- drops its leading tabs.
+          if ((tabs ? line.replace(/^\t+/, '') : line) === mark) break;
           words.push(line);
         }
       }

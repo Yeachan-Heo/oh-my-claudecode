@@ -1817,7 +1817,17 @@ describe('a here-document whose mark is any shell word', () => {
     ['an escaped mark', 'cat <<\\-x\nhello\n-x\ncd /work/app'],
     ['a quoted mark with a space', "cat <<'END X'\nhello\nEND X\ncd /work/app"],
     ['a double-quoted mark with an escaped quote', 'cat <<"a\\"b"\nhello\na"b\ncd /work/app'],
+    ['a mark after tabs with <<-', 'cat <<-END\n\thello\n\t\tEND\ncd /work/app'],
   ])('reads the commands after the body of %s', async (_label, command) => {
     await expectHeld([bash('cd /data/clients'), bash(command), bash('cat a.csv')], [0, 1]);
+  });
+
+  it.each([
+    ['indented', 'cat <<\\#EOF\n  #EOF\ncd /work && true\n#EOF'],
+    ['with a blank after it', 'cat <<\\#E\n#E \ncd /work/app\n#E'],
+    ['after tabs without the hyphen', 'cat <<\\#E\n\t#E\ncd /work/app\n#E'],
+    ['after spaces with <<-', 'cat <<-\\#E\n  #E\ncd /work/app\n#E'],
+  ])('reads a line with the mark %s as data of the body', async (_label, command) => {
+    await expectHeld([bash('cd /data/clients'), bash(command), bash('cat a.csv')], [0, 1, 2]);
   });
 });
