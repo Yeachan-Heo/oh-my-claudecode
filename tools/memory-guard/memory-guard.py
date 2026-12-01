@@ -429,16 +429,19 @@ def build_trees(procs: list, cfg: SimpleNamespace, own_pid: Optional[int] = None
     return trees
 
 
-SHELL_VALUED_LONG = ("--rcfile", "--init-file")  # the long options of bash that take the next word as their value
+# The options that take the next word as their value: the short letters (also inside a cluster, one value each) and the long
+# options, by the shell argv[0] names (fish has its own; the others share those of bash: -o, -O, --rcfile, --init-file).
+SHELL_VALUED = {"fish": ("Cdfo", ("--init-command", "--debug", "--debug-output", "--features", "--profile", "--profile-startup"))}
+SHELL_VALUED_DEFAULT = ("oO", ("--rcfile", "--init-file"))
 
 
 def shell_runs_script(argv: list, stdin: str) -> bool:
     """Whether a shell runs a script rather than being an interactive one: an operand after its options (the command string
     of -c, -ec, -lc, or a script file, bash job.sh), or with none a standard input that is no terminal (`... | bash`,
     `bash -s < job.sh`), which it reads its commands from. `stdin` is the target of its fd 0 (empty when it cannot be read,
-    which is not known to be a terminal). The options -o and -O take a value, also inside a cluster (-iO extglob, one value for
-    each), and so do --rcfile and --init-file. `argv` holds
-    the arguments only (/proc/PID/cmdline split at NUL ends in an empty piece, which is no operand)."""
+    which is not known to be a terminal). The valued options (SHELL_VALUED) take the next word, also inside a cluster (-iO
+    extglob, one value each). `argv` holds the arguments only (/proc/PID/cmdline split at NUL ends in an empty piece, which is no operand)."""
+    short, long = SHELL_VALUED.get(os.path.basename(argv[0]).lstrip("-") if argv else "", SHELL_VALUED_DEFAULT)
     i = 1
     while i < len(argv):
         a = argv[i]
@@ -447,10 +450,10 @@ def shell_runs_script(argv: list, stdin: str) -> bool:
                 return True
             break
         if a.startswith("--"):
-            i += 2 if a in SHELL_VALUED_LONG else 1
+            i += 2 if a in long else 1
             continue
         if a[:1] in ("-", "+") and len(a) > 1:
-            i += 1 + sum(c in "oO" for c in a[1:])
+            i += 1 + sum(c in short for c in a[1:])
             continue
         return True
     return not (stdin.startswith("/dev/pts/") or stdin.startswith("/dev/tty"))
@@ -1165,7 +1168,10 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                         continue
                     poller.unregister(fd)
                     remaining -= 1
-            resumed = resumed or _spawned_since(since, [p for _fd, p, _was in frozen], guards)
+            try:
+                resumed = resumed or _spawned_since(since, [p for _fd, p, _was in frozen], guards)
+            except OSError:  # EMFILE and the like after the signals: the kill was sent, it is only not confirmed
+                resumed = True
     finally:
         killed = {p.pid for p in hit}
         for fd, p, was in frozen:

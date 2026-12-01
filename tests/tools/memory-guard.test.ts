@@ -750,8 +750,10 @@ import pty, subprocess, time
 cases = [["bash"], ["-bash"], ["bash", "-i"], ["bash", "--login"], ["bash", "-o", "vi"], ["bash", "--"],
          ["bash", "--rcfile", "/tmp/custom", "-i"], ["bash", "--init-file", "/tmp/custom"], ["bash", "-s"],
          ["bash", "-iO", "extglob"], ["bash", "-Oi", "extglob"], ["bash", "-io", "vi"], ["bash", "-oO", "vi", "extglob"], ["bash", "-"],
+         ["fish", "-C", "set x 1"], ["/usr/bin/fish", "--init-command", "set x 1", "-i"], ["fish", "-iC", "set x 1"],
          ["bash", "-c", "job"], ["sh", "-ec", "job"], ["bash", "-lc", "job"], ["bash", "job.sh"], ["bash", "-o", "vi", "job.sh"], ["bash", "--", "job.sh"],
-         ["bash", "--rcfile", "/tmp/custom", "job.sh"], ["bash", "-iO", "extglob", "job.sh"], ["bash", "-", "job.sh"]]
+         ["bash", "--rcfile", "/tmp/custom", "job.sh"], ["bash", "-iO", "extglob", "job.sh"], ["bash", "-", "job.sh"],
+         ["bash", "-C", "job.sh"], ["fish", "-C", "set x 1", "job.fish"], ["fish", "-c", "job"]]
 on_tty = [mg.shell_runs_script(a, "/dev/pts/3") for a in cases]
 # with no operand, a shell whose fd 0 is no terminal reads its commands from it (a pipe, a file, bash -s < job.sh)
 stdin = [mg.shell_runs_script(["bash"], "pipe:[4026]"), mg.shell_runs_script(["bash", "-s"], "/home/ops/job.sh"),
@@ -773,7 +775,8 @@ try:
 finally:
     os.close(main); os.close(term)
 print(json.dumps([on_tty, stdin, seen(["bash", "-c", "sleep 60; exec sleep 61"]), fed, typed]))`)).toEqual([
-      [false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, true, true, true, true, true, true, true, true],
+      [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+       true, true, true, true, true, true, true, true, true, true, true, true],
       [true, true, true, true, true, false], true, true, false]);
   });
 
@@ -1825,6 +1828,28 @@ finally:
     for x in (a, z, r):
         x.kill(); x.wait()
 print(json.dumps(out))`)).toEqual([[1, false], [1, false]]);
+  });
+
+  it('a failure to look for processes started during the kill leaves it sent but unconfirmed, and the step records it', () => {
+    expect(runJson<unknown>(`
+import errno, subprocess
+from unittest import mock
+a = subprocess.Popen(["sleep", "60"])
+def full(*_):
+    raise OSError(errno.EMFILE, "Too many open files")
+try:
+    with mock.patch.object(mg, "_spawned_since", side_effect=full):
+        w = mg.kill_procs([live(a.pid)], 2.0, ready=lambda: True)
+    a.wait()
+    out = [w.sent, w.confirmed, w.resumed]
+finally:
+    if a.poll() is None:
+        a.kill(); a.wait()
+env = Fake([proc("python", 17.0, start=YOUNG, pid=90, ppid=1)], meminfo(10.0))
+env.result = mg.KillResult(1, False, 10.0, (proc("python", 17.0, start=YOUNG, pid=90, ppid=1),), 0, False, 0.0, False, False, True)
+st = mg.State()
+r = mg.step(cli(), env, st, 999999)
+print(json.dumps(out + [r, len(st.kills), "resumed=1" in env.lines[-1]]))`)).toEqual([1, false, true, 'killed', 1, true]);
   });
 
   it('a victim run again after an earlier one was killed gets no signal, and the kill stays unconfirmed', () => {
