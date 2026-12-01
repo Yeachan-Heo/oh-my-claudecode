@@ -2034,7 +2034,7 @@ function shellCommands(command, powershell) {
     } else if (c === '"') {
       let text = '';
       for (i++; i < command.length && command[i] !== '"'; i++) {
-        if (!powershell && command[i] === escape && command[i + 1] === '\n') { i++; continue; } // a line continuation is removed
+        if (command[i] === escape && command[i + 1] === '\n') { i++; continue; } // a line continuation is removed (a backtick one in PowerShell)
         if (command[i] === escape && `"$\`${escape}`.includes(command[i + 1] ?? ' ')) i++;
         text += command[i];
       }

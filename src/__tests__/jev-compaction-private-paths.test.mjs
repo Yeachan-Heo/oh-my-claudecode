@@ -382,6 +382,8 @@ describe('private paths reached through the shell directory', () => {
     await expectHeld([ps('Set-Location C:\\Data\\Private'), ps("$x=@'\r\n'\r\nSet-Location C:\\Work &&\r\n'@"), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Work' });
     await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('$x=@"\n\'@\nSet-Location C:\\Work &&\n"@'), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Work' });
     await expectHeld([ps("Set-Location @'\nC:\\Data\\Private\n'@"), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
+    // A backtick at the end of a line inside double quotes continues the word.
+    await expectHeld([ps('Set-Location "C:\\Data\\Pri`\nvate"'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
     // A module may qualify the name of the command.
     await expectHeld([ps('Microsoft.PowerShell.Management\\Set-Location C:\\Data\\Private'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
     await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Microsoft.PowerShell.Management\\Set-Location C:\\Work'), ps('Get-Content list.csv')], [0], { env, cwd: 'C:\\Work' });
