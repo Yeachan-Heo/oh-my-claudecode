@@ -292,6 +292,7 @@ class KillResult(NamedTuple):
     changed: bool = False  # an ancestor the tree was chosen under changed its role: the signalling stopped there
     lead_ms: float = 0.0  # from the call to the first signal (the pinning and checks before it)
     withdrawn: bool = False  # the pressure read again after the pinning no longer called for this kill: none was sent
+    unstopped: bool = False  # withdrawn as well: a victim did not stop in time, so the look before the kill could not hold for it
 
 
 def available_percent(avail_kib: int, anon_kib: int) -> float:
@@ -915,11 +916,36 @@ def pin_victim(p: Proc) -> Optional[int]:
     return fd
 
 
+STOP_WAIT_S = 1.0  # how long the victims may take to stop before the kill is withdrawn and they are continued
+
+
+def _all_stopped(pid: int) -> bool:
+    """Whether every thread of a process is stopped (or traced, or the process is a zombie or gone): it can then neither fork
+    nor exec nor change its directory. A failure to read it is no proof of a stop."""
+    try:
+        for tid in os.listdir(f"/proc/{pid}/task"):
+            try:
+                text = _read(f"/proc/{pid}/task/{tid}/stat")
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # the thread ended
+            if text[text.rindex(")") + 2:].split()[0] not in ("T", "t", "Z", "X"):
+                return False
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except (OSError, ValueError, IndexError):
+        return False
+    return True
+
+
 def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guards: tuple = (),
                ready: Optional[Callable[[], bool]] = None) -> KillResult:
     """SIGKILL for the victims (largest first), then up to wait_s for all of them to disappear. Every victim is pinned and
-    checked before the first signal, so a victim a signal to its parent reparents is still the one chosen, and checked again
-    right before its own signal (a victim that exec'd while later ones were pinned gets none). The `guards` (the ancestors
+    checked, then stopped (SIGSTOP), before the first SIGKILL: a stopped victim can neither fork a child the kill would miss
+    nor exec nor change the directory its relative entry resolves against, so the `ready` look taken once all are stopped
+    sees what gets the signal. A victim that does not stop within STOP_WAIT_S withdraws the kill (`unstopped`). Every victim
+    the kill does not reach is continued (SIGCONT) at the end, unless it was stopped before. A victim a signal to its parent
+    reparents is still the one chosen, and each is checked again right before its own signal (a victim that exec'd while
+    later ones were pinned gets none). The `guards` (the ancestors
     the tree was chosen under) are read again before every signal: a change in any of them (an exec of the session main, a
     chdir that moves its relative entry, an exit that reparents the tree) ends the signalling there (`changed`). A stop request (a byte on wake_fd)
     ends the signalling where it stands and the wait at once. `ready`, called once all victims are pinned, reads the pressure
@@ -927,7 +953,7 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
     after the last signal. The result carries the victims the signal reached (a per-victim unconfirmed backoff holds even
     when the root dies and a child survives re-parented to pid 1)."""
     t0 = time.monotonic()
-    pinned, fds, hit = [], [], []
+    pinned, frozen, fds, hit = [], [], [], []
     errors = 0
     stop = select.poll()
     if wake_fd is not None:
@@ -944,13 +970,38 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                 continue
             if fd is not None:
                 pinned.append((fd, p))
-        if pinned and stopped():
-            return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors)  # a stop during the last pin: no third look
-        if pinned and ready is not None and not ready():
+        for fd, p in pinned:
+            if stopped():
+                return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors)  # a stop request: no kill at all
+            try:
+                if not _same_program(p, _role_now(p.pid), set()):
+                    continue  # another program since the pin: neither stopped nor killed
+            except OSError:
+                errors += 1
+                continue
+            was = _all_stopped(p.pid)  # stopped before (a job stopped in its shell): it stays stopped
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGSTOP)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                errors += 1
+                continue
+            frozen.append((fd, p, was))
+        deadline = time.monotonic() + STOP_WAIT_S
+        while frozen and not all(_all_stopped(p.pid) for _fd, p, _was in frozen):
+            if stopped():
+                return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors)
+            if time.monotonic() >= deadline:
+                return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors, False, 0.0, True, True)
+            time.sleep(0.01)
+        if frozen and stopped():
+            return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors)  # a stop during the last stop: no third look
+        if frozen and ready is not None and not ready():
             return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors, False, 0.0, True)
         changed = False
         lead_ms = 0.0
-        for fd, p in pinned:
+        for fd, p, _was in frozen:
             if stopped():
                 break  # a stop request: no further victim gets the signal
             if not _guards_hold(guards):
@@ -990,6 +1041,13 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                     poller.unregister(fd)
                     remaining -= 1
     finally:
+        killed = {p.pid for p in hit}
+        for fd, p, was in frozen:
+            if not was and p.pid not in killed:
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGCONT)
+                except OSError:
+                    pass  # gone, or not ours to continue: nothing else can be done for it
         for fd, _p in pinned:
             os.close(fd)
     return KillResult(len(fds), bool(fds) and remaining == 0 and errors == 0 and not changed, (time.monotonic() - t0) * 1000.0,
@@ -1213,6 +1271,7 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
         return "stopped"
     victims = kill_list(tree, cfg)
     signal_s = env.now()  # the throttles count from the signal, not from the end of the wait for its confirmation
+    seen: dict = {}  # the look that approved the kill, for its log line
     def ready() -> bool:
         # a third look once the victims are pinned, which can take long on a large tree: the processes collected again, the history
         # recorded at that time (a sample that left the growth window during the pinning goes), the memory read last, the decision
@@ -1228,20 +1287,27 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
             st.history.record(trees3, now3, cfg.growth_window_s, cfg.min_history_mib * 1024)
             third = pick_decision(trees3, pct3, swap_free_percent(st3, sf3), st.history, now3, env.uptime(), env.ticks, cfg)
             # the same tree with the same victims: a member that appeared during the pinning (a fork) would be left out of the
-            # signals and the wait, one that went would be signalled for a tree it no longer is in
-            if third is not None and third.tree.key == tree.key and \
-                    {(p.pid, p.start) for p in kill_list(third.tree, cfg)} == {(p.pid, p.start) for p in victims}:
+            # signals and the wait, one that went would be signalled for a tree it no longer is in; with the same entry and
+            # files, so a victim whose relative entry now resolves elsewhere (a chdir) is judged again
+            ident = lambda ps: {(p.pid, p.start, p.script, p.files) for p in ps}
+            if third is not None and third.tree.key == tree.key and ident(kill_list(third.tree, cfg)) == ident(victims):
+                seen["look"] = (third, a3 // 1024, pct3)
                 return True
         env.write(f"RECHECK-NO-KILL memory read again after the victims were pinned: available {pct3:.1f} % (was {pct2:.1f} %); "
                   "no signal sent")
         return False
     w = env.kill(victims, cfg.kill_wait_s, ancestors(tree.root, {q.pid: q for q in procs2}), ready)
     if w.withdrawn:
+        if w.unstopped:
+            env.write(f"RECHECK-NO-KILL a victim did not stop within {STOP_WAIT_S:g} s for the look before the signal; "
+                      "the victims were continued, no kill signal sent")
         return "recovered"
     if w.sent == 0 and st.stopping:
         env.write("STOP-NO-KILL stop requested while the victims were pinned; no signal sent")
         return "stopped"
-    line = lambda action, extra="": tree_line(action, tree, again.reason, again.growth_kib, avail_mib, pct2, desc, extra)
+    # the kill line records the look that approved the signal (the third one when it ran), not the one before the pinning
+    last, mib, pct_now = seen.get("look", (again, avail_mib, pct2))
+    line = lambda action, extra="": tree_line(action, last.tree, last.reason, last.growth_kib, mib, pct_now, desc, extra)
     if w.changed and w.sent == 0:
         env.write(line("NO-KILL-ROLE-CHANGED", "an ancestor of the tree changed before the signal"))
         return "no_kill"

@@ -143,10 +143,13 @@ on the same memory picture of the host.
   that exec'd meanwhile, or whose parent exited by itself rather than by a signal of the batch, gets none). The ancestors the tree was chosen under, with their entry script, are read again
   before every signal: a change in any of them (an exec of the session main, a chdir that moves its relative entry, an
   exit) ends the signalling there (`NO-KILL-ROLE-CHANGED` before the first signal, `role_changed=1` on an unconfirmed
-  kill after it). Once the victims are pinned, the processes are collected again, the growth history recorded at that
-  time, the memory read and the decision made once more, so a pressure that recovered, a tree that shrank or changed its victims (a fork) or a
-  growth whose low sample left the window during a long pinning sends no signal (`RECHECK-NO-KILL`); a stop request during the
-  pinning sends none either (`STOP-NO-KILL`). The kill throttles count from the first signal,
+  kill after it). Once the victims are pinned they are stopped (SIGSTOP), so none can fork, exec or change its
+  directory until its SIGKILL; then the processes are collected again, the growth history recorded at that time, the
+  memory read and the decision made once more, so a pressure that recovered, a tree that shrank or changed its victims (a
+  fork, or a relative entry that resolves elsewhere) or a growth whose low sample left the window during a long pinning
+  sends no kill (`RECHECK-NO-KILL`), nor does a victim that does not stop within a second; a stop request during the
+  pinning sends none either (`STOP-NO-KILL`). Victims the kill does not reach are continued (SIGCONT), except one that
+  was stopped before. The kill line records that last look. The kill throttles count from the first SIGKILL,
   and the confirmation wait starts after the last one, not from the start of these checks. A stop request ends the
   signalling of a victim list where it stands.
 - A session below the minimum candidate size is invisible to the guard (many average jobs at once), as is growth outside

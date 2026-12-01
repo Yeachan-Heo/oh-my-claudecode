@@ -1053,7 +1053,7 @@ try:
 finally:
     if d.poll() is None:
         d.kill(); d.wait()
-print(json.dumps([sent == [_signal.SIGKILL], w.sent == 1 and w.confirmed, code == -9]))`)).toEqual([true, true, true]);
+print(json.dumps([sent == [_signal.SIGSTOP, _signal.SIGKILL], w.sent == 1 and w.confirmed, code == -9]))`)).toEqual([true, true, true]);
   });
 
   it('no signal when the pid has another start time (a reused pid)', () => {
@@ -1155,7 +1155,9 @@ try:
     p = live(d.pid)
     threading.Timer(0.3, env.wake).start()
     t0 = time.monotonic()
-    with mock.patch.object(mg.signal, "pidfd_send_signal"):  # the victim stays, as one in uninterruptible sleep would
+    real = mg.signal.pidfd_send_signal
+    keep = lambda fd, sig, *a: None if sig == mg.signal.SIGKILL else real(fd, sig, *a)
+    with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=keep):  # the victim stays, as one in uninterruptible sleep would
         w = env.kill([p], 30.0)
     took = time.monotonic() - t0
 finally:
@@ -1241,7 +1243,8 @@ env = mg.System()
 real = mg.signal.pidfd_send_signal
 def first_then_stop(fd, sig, *a):
     real(fd, sig, *a)
-    env.wake()
+    if sig == mg.signal.SIGKILL:
+        env.wake()
 try:
     victims = [live(k.pid) for k in kids]
     with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=first_then_stop):
@@ -1373,7 +1376,7 @@ try:
     real = mg.signal.pidfd_send_signal
     def first(fd, sig, *x):
         real(fd, sig, *x)
-        if g.poll() is None:
+        if sig == mg.signal.SIGKILL and g.poll() is None:
             g.kill(); g.wait()  # the session main exits after the first signal
     with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=first):
         w = mg.kill_procs(victims, 2.0, guards=(guard,))
@@ -1436,7 +1439,8 @@ try:
     real = mg.signal.pidfd_send_signal
     def slow(fd, sig, *x):
         real(fd, sig, *x)
-        time.sleep(0.4)
+        if sig == mg.signal.SIGKILL:
+            time.sleep(0.4)
     with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=slow):
         w = mg.kill_procs(victims, 2.0)
     out = [w.sent, w.lead_ms < 300.0, w.ms >= 800.0]
@@ -1550,6 +1554,106 @@ print(json.dumps(out))`)).toEqual(['/opt/n/node_modules/@anthropic-ai/claude-cod
     expect(runJson<unknown>(`
 q = mg._q(os.fsdecode(b"/home/ops/a\\x9bb"))
 print(json.dumps([q, q.encode("utf-8").decode("ascii")]))`)).toEqual(['"/home/ops/a\\udc9bb"', '"/home/ops/a\\udc9bb"']);
+  });
+
+  it('the victims are stopped while the look before the kill reads them, so a fork during the signalling escapes none', () => {
+    expect(runJson<unknown>(`
+import subprocess, time
+from unittest import mock
+code = "import subprocess, time\\nwhile True:\\n    c = subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL)\\n    print(c.pid, flush=True)\\n    time.sleep(0.05)\\n"
+a = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+b = subprocess.Popen(["sleep", "60"])
+def children(pid):
+    out = set()
+    for e in os.listdir("/proc"):
+        if e.isdigit():
+            try:
+                if mg._stat_fields(int(e))[2] == pid:
+                    out.add(int(e))
+            except (OSError, ValueError, IndexError):
+                pass
+    return out
+looks, made = [], set()
+def look():
+    looks.append([mg._stat_fields(a.pid)[1], mg._stat_fields(b.pid)[1], children(a.pid)])
+    return True
+real = mg.signal.pidfd_send_signal
+def slow(fd, sig, *x):
+    real(fd, sig, *x)
+    if sig == mg.signal.SIGKILL:
+        time.sleep(0.5)  # the forking victim waits for its signal meanwhile
+try:
+    a.stdout.readline()
+    victims = [live(b.pid), live(a.pid)]
+    with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=slow):
+        w = mg.kill_procs(victims, 2.0, ready=look)
+    a.wait(timeout=5)
+    made = {int(x) for x in a.stdout.read().split()}
+    out = [w.sent, w.confirmed, looks[0][:2], sorted(made - looks[0][2])]
+finally:
+    for x in (a, b):
+        if x.poll() is None:
+            x.kill()
+        x.wait()
+    for pid in made | (looks[0][2] if looks else set()):
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            pass
+print(json.dumps(out))`)).toEqual([2, true, ['T', 'T'], []]);
+  });
+
+  it('a victim that does not stop withdraws the kill; a withdrawn kill continues the victims, but not one stopped before', () => {
+    expect(runJson<unknown>(`
+import signal, subprocess, time
+from unittest import mock
+a = subprocess.Popen(["sleep", "60"])
+c = subprocess.Popen(["sleep", "60"])
+try:
+    os.kill(c.pid, signal.SIGSTOP)  # a job stopped in its shell
+    while mg._stat_fields(c.pid)[1] != "T":
+        time.sleep(0.01)
+    real = mg.signal.pidfd_send_signal
+    drop = lambda fd, sig, *x: None if sig == signal.SIGSTOP else real(fd, sig, *x)
+    with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=drop):  # as one in uninterruptible sleep would
+        u = mg.kill_procs([live(a.pid)], 1.0, ready=lambda: True)
+    w = mg.kill_procs([live(a.pid), live(c.pid)], 1.0, ready=lambda: False)
+    time.sleep(0.1)
+    out = [u.sent, u.withdrawn, u.unstopped, w.sent, w.withdrawn, mg._stat_fields(a.pid)[1], mg._stat_fields(c.pid)[1]]
+finally:
+    for x in (a, c):
+        x.kill(); x.wait()
+env = Fake([proc("python", 17.0, start=YOUNG, pid=90, ppid=1)], meminfo(10.0))
+env.result = mg.KillResult(0, False, 1000.0, (), 0, False, 0.0, True, True)
+r = mg.step(cli(), env, mg.State(), 999999)
+print(json.dumps(out + [r, env.lines[-1].split()[0], "did not stop" in env.lines[-1]]))`)).toEqual([0, true, true, 0, true, 'S', 'T', 'recovered', 'RECHECK-NO-KILL', true]);
+  });
+
+  it('a victim whose entry resolves elsewhere in the look after the pinning sends no signal', () => {
+    expect(runJson<unknown>(`
+root = proc("python", 17.0, start=YOUNG, pid=88, ppid=1, script="/home/ops/work/job.py")
+class P(Fake):
+    def kill(self, victims, wait_s, guards=(), ready=None):
+        self.procs = [root._replace(script="/home/ops/other/job.py")]  # a chdir moved its relative entry
+        return Fake.kill(self, victims, wait_s, guards, ready)
+env = P([root], meminfo(10.0))
+r = mg.step(cli(), env, mg.State(), 999999)
+print(json.dumps([r, env.lines[-1].split()[0]]))`)).toEqual(['recovered', 'RECHECK-NO-KILL']);
+  });
+
+  it('the kill line records the look that approved the signal, not the one before the pinning', () => {
+    expect(runJson<unknown>(`
+state = {"m": 3.0}
+class P(Fake):
+    def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=YOUNG, pid=87, ppid=1)]
+    def kill(self, victims, wait_s, guards=(), ready=None):
+        state["m"] = 17.0  # the tree grew during the pinning
+        self.mem = meminfo(6.0)
+        return Fake.kill(self, victims, wait_s, guards, ready)
+env = P([], meminfo(10.0))
+r = mg.step(cli(), env, mg.State(), 999999)
+f = dict(x.split("=", 1) for x in env.lines[-1].split()[1:] if "=" in x)
+print(json.dumps([r, env.lines[-1].split()[0], f["mem_mib"], f["avail_percent"]]))`)).toEqual(['killed', 'KILLED-CONFIRMED', '17408', '6.0']);
   });
 
   it('a stop while the victims are pinned ends the kill with no signal', () => {
