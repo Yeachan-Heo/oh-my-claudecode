@@ -190,6 +190,8 @@ def _check_number(key: str, value: Any, kind: str, minimum: float) -> None:
         raise ConfigError(f"{key} must be an integer, got {value!r}")
     if not math.isfinite(value) or value < minimum:
         raise ConfigError(f"{key} must be finite and at least {minimum}, got {value!r}")
+    if key.endswith("_s") and value > threading.TIMEOUT_MAX:
+        raise ConfigError(f"{key} is a duration and must be at most {threading.TIMEOUT_MAX:g} s, got {value!r}")
     if key in PERCENT_KEYS and value > 100:
         raise ConfigError(f"{key} is a percentage and must be at most 100, got {value!r}")
 
@@ -266,6 +268,7 @@ class Proc(NamedTuple):
     files: tuple = ()  # every argument that is an existing file (file_args): a launcher marker in any of them protects
     argv_hash: int = 0  # the hash of the command line as the scan read it: an exec that keeps name and exe changes it
     runs_script: bool = False  # a shell that is no interactive one (shell_runs_script): it goes on with its script
+    entries: tuple = ()  # the entry script resolved against the other bases it may have been resolved from (entry_scripts)
 
 
 class Tree(NamedTuple):
@@ -330,7 +333,7 @@ def session_main_script(p: Proc, cfg: SimpleNamespace, files: bool = True) -> bo
     """A session main recognized by the script argument an interpreter (npm, bun, SDK) runs the main from: the script
     basename matches a session main name or the script path holds a marker. With files, any file argument counts too
     (it protects the process itself); the ancestor role rests on the entry script alone."""
-    for script in (p.script, *(p.files if files else ())):
+    for script in (p.script, *p.entries, *(p.files if files else ())):
         if not script:
             continue
         if cfg.session_main_names_re.match(os.path.basename(script)):
@@ -670,9 +673,11 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
                 cgroup = cgroup_path(_read(f"/proc/{pid}/cgroup"))
                 cmdline = _read(f"/proc/{pid}/cmdline")
                 argv = cmdline.split("\0")
-                w = (now_s + cfg.cache_ttl_s, adj, cgroup, exe, script_arg(argv, cwd, exe, name), file_args(argv, cwd, tuple(cfg.protected_exe_markers), launch_cwd(pid, argv)),
+                launch = launch_cwd(pid, argv)
+                w = (now_s + cfg.cache_ttl_s, adj, cgroup, exe, script_arg(argv, cwd, exe, name), file_args(argv, cwd, tuple(cfg.protected_exe_markers), launch),
                      hash(cmdline), shell_name(name, exe, cfg.shells) is not None
-                     and shell_runs_script(argv[:-1] if argv[-1:] == [""] else argv, _stdin_terminal(pid), shell_name(name, exe, cfg.shells)))
+                     and shell_runs_script(argv[:-1] if argv[-1:] == [""] else argv, _stdin_terminal(pid), shell_name(name, exe, cfg.shells)),
+                     entry_scripts(argv, cwd, exe, name, launch))
                 cache[key] = w
             rss_kib = rss_pages * page_kib
             if state == "Z":
@@ -686,7 +691,7 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
                 # resident pages less the shared (file-backed and shmem) ones: the anonymous part, without the status body
                 fields = _read(f"/proc/{pid}/statm").split()
                 mem = max(0, int(fields[1]) - int(fields[2])) * page_kib
-            out.append(Proc(pid, ppid, name, w[3], w[1], mem, w[2], start, w[4], w[5], w[6], w[7]))
+            out.append(Proc(pid, ppid, name, w[3], w[1], mem, w[2], start, w[4], w[5], w[6], w[7], w[8]))
         except (OSError, ValueError, IndexError):
             continue  # the process went away mid-read
     for key in [k for k in cache if k not in seen]:
@@ -879,6 +884,19 @@ def _interpreter(argv: list, exe: str, name: str) -> str:
         if source in ("node", "nodejs"):
             return "node"
     return ""
+
+
+def entry_scripts(argv: list, cwd: str, exe: str, name: str, launch: str) -> tuple:
+    """The entry script (script_arg) resolved against the bases other than the working directory that the interpreter may
+    have resolved it from: a --cwd directory (bun --cwd=DIR cli.js resolves its entry there) and the directory it was
+    started in (PWD of its environment), which a later chdir does not change."""
+    out = []
+    for base in (*_cwd_options(argv), launch):
+        if base and base != cwd:
+            s = script_arg(argv, base, exe, name)
+            if s and s not in out:
+                out.append(s)
+    return tuple(out)
 
 
 def script_arg(argv: list, cwd: str, exe: str = "", name: str = "") -> str:

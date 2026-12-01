@@ -103,7 +103,7 @@ A key of the wrong kind ends the start with status 2; an unknown key is a `WARNI
 | `growth_mib` | 1024 | the growth that makes a candidate die at the growth threshold |
 | `growth_window_s` | 10 | the growth window and the age of a young root |
 | `swap_free_max_percent` | 50 | the hard threshold acts only with free swap below this |
-| `interval_s`, `pause_after_kill_s`, `min_kill_interval_s`, `max_kills`, `kill_window_s`, `kill_wait_s`, `quiet_s`, `unconfirmed_backoff_s`, `max_consecutive_errors` | 0.5, 2, 5, 3, 60, 5, 30, 20, 20 | runtime knobs; settable from the config file or the command line (`--interval-s`, `--pause-after-kill-s`, ...) |
+| `interval_s`, `pause_after_kill_s`, `min_kill_interval_s`, `max_kills`, `kill_window_s`, `kill_wait_s`, `quiet_s`, `unconfirmed_backoff_s`, `max_consecutive_errors` | 0.5, 2, 5, 3, 60, 5, 30, 20, 20 | runtime knobs; settable from the config file or the command line (`--interval-s`, `--pause-after-kill-s`, ...); a duration (`..._s`) longer than a wait can take (`threading.TIMEOUT_MAX`) is refused |
 | `cache_ttl_s` | 30 | how long adj, cgroup, exe and the script argument of a process are cached; a process that execs a program of another name is read again at once |
 | `max_consecutive_errors` | 20 | after this many step errors in a row the loop gives up with exit code 3 |
 
@@ -128,7 +128,7 @@ on the same memory picture of the host.
   not (never logged, it can hold secrets). A relative argument (a relative `file:` URL too) also counts as resolved against the directory the process
   was started in (`PWD` of its environment, no other variable is read) and against a directory given with `--cwd` (Bun
   resolves its entry there), so a main that changed its directory keeps its
-  protection; its children then lose the ancestor role, which keeps them out of the candidates. What it does not cover: a main whose arguments no longer name the launcher (a wrapper that rewrites argv
+  protection and its children keep it as their session-main ancestor. What it does not cover: a main whose arguments no longer name the launcher (a wrapper that rewrites argv
   before running the real entry point), a main run from a string or a pipe (`node -e`, heredoc scripts), a launcher
   shim with an unexpected basename, a main whose working directory cannot be read and whose launcher is a relative
   path (the guard skips relative arguments instead of resolving them against its own directory), and install layouts

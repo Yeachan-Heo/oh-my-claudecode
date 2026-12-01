@@ -3090,6 +3090,51 @@ trees = mg.build_trees([main, work], cfg)
 print(json.dumps([bool(mg.is_member(work, cfg, procs=table)), sorted(t.root.pid for t in trees) == [811]]))`)).toEqual([true, true]);
   });
 
+  it('an interpreter-run main whose relative entry resolves to the launcher from its start or --cwd directory is the ancestor after a chdir', () => {
+    expect(runJson<string>(`
+cfg = cli()
+launcher = "/opt/pkg/node_modules/@anthropic-ai/claude-code"
+started = mg.entry_scripts(["node", "cli.js"], "/home/ops", "/usr/bin/node", "node", launcher)
+bun = mg.entry_scripts(["bun", "--cwd=" + launcher, "cli.js"], "/home/ops", "/usr/bin/bun", "bun", "")
+same = mg.entry_scripts(["node", "cli.js"], launcher, "/usr/bin/node", "node", launcher)
+main = proc("node", 0.4, adj=0, exe="/usr/bin/node", script="/home/ops/cli.js", pid=830, ppid=1, cgroup=HC)
+work = proc("python", 17.0, adj=100, start=YOUNG, pid=831, ppid=830, cgroup=HC)
+out = []
+for entries in ((), started):
+    m = main._replace(entries=entries)
+    out.append(bool(mg.is_member(work, cfg, procs={830: m, 831: work})))
+print(json.dumps([started, bun, same] + out))`)).toEqual([
+      ['/opt/pkg/node_modules/@anthropic-ai/claude-code/cli.js'], ['/opt/pkg/node_modules/@anthropic-ai/claude-code/cli.js'], [], false, true]);
+  });
+
+  it('the scan reads the entry of a process resolved from the directory it started in as well', () => {
+    expect(runJson<string>(`
+import subprocess, tempfile, time
+with tempfile.TemporaryDirectory() as d:
+    with open(os.path.join(d, "job.py"), "w") as f:
+        f.write("import os, time\\nos.chdir('/')\\nprint('moved', flush=True)\\ntime.sleep(30)\\n")
+    x = subprocess.Popen([sys.executable, "job.py"], cwd=d, env={**os.environ, "PWD": d}, stdout=subprocess.PIPE, text=True)
+    try:
+        x.stdout.readline()
+        p = {q.pid: q for q in mg.collect_procs({}, mg.System().now(), cli())}[x.pid]
+        out = [p.script, list(p.entries) == [os.path.join(d, "job.py")]]
+    finally:
+        x.kill(); x.wait()
+print(json.dumps(out))`)).toEqual(['/job.py', true]);
+  });
+
+  it('a duration longer than a wait can take is refused', () => {
+    expect(runJson<unknown>(`
+out = []
+for args in (("--pause-after-kill-s", "1e100"), ("--interval-s", "1e100"), ("--pause-after-kill-s", "3600")):
+    try:
+        cli(*args)
+        out.append("ok")
+    except (mg.ConfigError, SystemExit) as e:
+        out.append("refused")
+print(json.dumps(out))`)).toEqual(['refused', 'refused', 'ok']);
+  });
+
   it('with session_main_ancestor_required false the interpreter-run main is still never a member', () => {
     expect(runJson<string>(`
 import tempfile
