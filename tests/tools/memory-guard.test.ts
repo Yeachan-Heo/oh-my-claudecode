@@ -1372,6 +1372,59 @@ finally:
 print(json.dumps([w.sent, w.confirmed, w.changed, alive]))`)).toEqual([0, false, true, true]);
   });
 
+  it('a victim run again while the guards are read right before its signal gets none', () => {
+    expect(runJson<unknown>(`
+import signal, subprocess, time
+from unittest import mock
+kid = subprocess.Popen(["sleep", "60"])
+real = mg._guards_hold
+calls = []
+def resumed_meanwhile(guards):
+    calls.append(1)
+    if len(calls) == 2:  # the read after the role read: a supervisor continues the victim, it runs and stops again
+        os.kill(kid.pid, signal.SIGCONT)
+        time.sleep(0.05)
+        os.kill(kid.pid, signal.SIGSTOP)
+        while not mg._all_stopped(kid.pid):
+            time.sleep(0.005)
+    return real(guards)
+try:
+    with mock.patch.object(mg, "_guards_hold", side_effect=resumed_meanwhile):
+        w = mg.kill_procs([live(kid.pid)], 5.0, guards=(live(os.getpid()),), ready=lambda: True)
+    alive = kid.poll() is None
+finally:
+    kid.kill(); kid.wait()
+print(json.dumps([w.sent, w.confirmed, w.resumed, alive]))`)).toEqual([0, false, true, true]);
+  });
+
+  it('a wait after the signals that fails leaves the kill sent and unconfirmed', () => {
+    expect(runJson<unknown>(`
+import errno, subprocess
+from unittest import mock
+out = []
+for fail in ("enomem", "long"):
+    kid = subprocess.Popen(["sleep", "60"])
+    try:
+        if fail == "enomem":
+            real = mg.select.poll
+            made = []
+            def poll_after_stop():
+                made.append(1)
+                if len(made) > 1:  # the first one reads stop requests; the second waits for the victims
+                    raise OSError(errno.ENOMEM, "Cannot allocate memory")
+                return real()
+            with mock.patch.object(mg.select, "poll", side_effect=poll_after_stop):
+                w = mg.kill_procs([live(kid.pid)], 5.0, ready=lambda: True)
+        else:
+            w = mg.kill_procs([live(kid.pid)], 1e100, ready=lambda: True)  # a wait poll cannot take
+        kid.wait(timeout=5)
+    finally:
+        if kid.poll() is None:
+            kid.kill(); kid.wait()
+    out.append([w.sent, w.confirmed])
+print(json.dumps(out))`)).toEqual([[1, false], [1, false]]);
+  });
+
   it('a victim run again while its role is read before the signal gets none', () => {
     expect(runJson<unknown>(`
 import signal, subprocess, time

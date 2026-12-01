@@ -1205,11 +1205,13 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
             except OSError:
                 errors += 1
                 continue
-            if ran(p):
-                resumed = True  # it ran again while its role was read (a SIGCONT): what it did meanwhile is not in that read
-                break
             if not _guards_hold(guards):
                 changed = True  # an ancestor or the spared root changed while this victim was read: the tree it was chosen in is gone
+                break
+            # the last read before the signal: it ran again while its role or the guards were read (a SIGCONT), and what it did
+            # meanwhile is in neither read
+            if ran(p):
+                resumed = True
                 break
             if stopped():
                 interrupted = True
@@ -1227,20 +1229,23 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
             hit.append(p)
         remaining = len(fds)
         if fds:
-            poller = select.poll()
-            for fd in fds:
-                poller.register(fd, select.POLLIN)
-            if wake_fd is not None:
-                poller.register(wake_fd, select.POLLIN)  # a stop request ends the wait, the kill stays unconfirmed
-            deadline = time.monotonic() + wait_s  # the full wait after the last signal, whatever the checks before it took
-            woken = False
-            while remaining and not woken and deadline - time.monotonic() > 0:
-                for fd, _ in poller.poll(max(1, int((deadline - time.monotonic()) * 1000))):
-                    if fd == wake_fd:
-                        woken = True
-                        continue
-                    poller.unregister(fd)
-                    remaining -= 1
+            try:
+                poller = select.poll()
+                for fd in fds:
+                    poller.register(fd, select.POLLIN)
+                if wake_fd is not None:
+                    poller.register(wake_fd, select.POLLIN)  # a stop request ends the wait, the kill stays unconfirmed
+                deadline = time.monotonic() + wait_s  # the full wait after the last signal, whatever the checks before it took
+                woken = False
+                while remaining and not woken and deadline - time.monotonic() > 0:
+                    for fd, _ in poller.poll(max(1, int((deadline - time.monotonic()) * 1000))):
+                        if fd == wake_fd:
+                            woken = True
+                            continue
+                        poller.unregister(fd)
+                        remaining -= 1
+            except (OSError, OverflowError):
+                pass  # the wait failed (ENOMEM, a wait too long for poll): the kill was sent, it is only not confirmed (remaining > 0)
             # an ancestor or the spared root that changed meanwhile (an exec from a trap once its child died) may run what
             # the victims would have: the kill is not confirmed
             changed = changed or not _guards_hold(guards)
