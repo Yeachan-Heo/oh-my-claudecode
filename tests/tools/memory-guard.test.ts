@@ -1395,6 +1395,31 @@ finally:
 print(json.dumps([w.sent, w.confirmed, w.changed, alive]))`)).toEqual([0, false, true, true]);
   });
 
+  it('a victim run again while the guards are read after its last read gets none', () => {
+    expect(runJson<unknown>(`
+import signal, subprocess, time
+from unittest import mock
+kid = subprocess.Popen(["sleep", "60"])
+real = mg._guards_hold
+calls = []
+def resumed_meanwhile(guards):
+    calls.append(1)
+    if len(calls) == 3:  # the read after the victim's last read: a supervisor continues it, it runs and stops again
+        os.kill(kid.pid, signal.SIGCONT)
+        time.sleep(0.05)
+        os.kill(kid.pid, signal.SIGSTOP)
+        while not mg._all_stopped(kid.pid):
+            time.sleep(0.005)
+    return real(guards)
+try:
+    with mock.patch.object(mg, "_guards_hold", side_effect=resumed_meanwhile):
+        w = mg.kill_procs([live(kid.pid)], 5.0, guards=(live(os.getpid()),), ready=lambda: True)
+    alive = kid.poll() is None
+finally:
+    kid.kill(); kid.wait()
+print(json.dumps([w.sent, w.confirmed, w.resumed, alive]))`)).toEqual([0, false, true, true]);
+  });
+
   it('a victim run again while the guards are read right before its signal gets none', () => {
     expect(runJson<unknown>(`
 import signal, subprocess, time

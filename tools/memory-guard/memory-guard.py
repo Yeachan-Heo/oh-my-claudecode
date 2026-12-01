@@ -1242,7 +1242,12 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                 resumed = True
                 break
             if not _guards_hold(guards):
-                changed = True  # an ancestor or the spared root changed while the victim was read last: the signal is not authorized
+                changed = True  # an ancestor or the spared root changed while the victim was read: the signal is not authorized
+                break
+            # the victim is read last: what it has run is counted since its stop, so a run while the guards were read is seen here, and a
+            # change of a guard during this read (an exit, an exec) stays and leaves the kill unconfirmed after the wait
+            if ran(p):
+                resumed = True
                 break
             if stopped():
                 interrupted = True
