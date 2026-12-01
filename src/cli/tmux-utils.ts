@@ -155,7 +155,7 @@ export async function tmuxCmdAsync(
   args: string[],
   opts?: TmuxExecOptions & { timeout?: number },
 ): Promise<{ stdout: string; stderr: string }> {
-  if (args.some(a => a.includes('#{')) && !isNativeWindowsShell() && process.platform !== 'win32') {
+  if (args.some(a => a.includes('#{')) && process.platform !== 'win32') {
     const escaped = args.map(a => "'" + a.replace(/'/g, "'\\''" ) + "'").join(' ');
     return tmuxShellAsync(escaped, opts);
   }
