@@ -290,7 +290,7 @@ class KillResult(NamedTuple):
     ms: float
     victims: tuple = ()
     errors: int = 0  # victims a signal could not be sent to for another reason than their end (EMFILE, EPERM)
-    changed: bool = False  # an ancestor the tree was chosen under changed its role (the signalling stopped there), or a victim did (it got none)
+    changed: bool = False  # an ancestor the tree was chosen under (or the spared root) changed its role (the signalling stopped there, or it did during the wait), or a victim did (it got none)
     lead_ms: float = 0.0  # from the call to the first signal (the pinning and checks before it)
     withdrawn: bool = False  # the pressure read again after the pinning no longer called for this kill: none was sent
     unstopped: bool = False  # withdrawn as well: a victim did not stop in time, or ran again before the signals, so the look before the kill could not hold for it
@@ -471,7 +471,7 @@ def shell_runs_script(argv: list, terminal: bool, shell: str = "") -> bool:
                     return True
                 i += 2 if first == len(a) - 1 else 1
             else:
-                letters.update(a[1:] if a[0] == "-" else "")
+                letters.update(a[1:])  # bash +s foo reads its commands from standard input as -s does
                 i += 1 + sum(c in short for c in a[1:])
             continue
         if name in SHELL_STDIN_OPTION and "s" in letters and "c" not in letters:
@@ -494,13 +494,20 @@ def _stdin_terminal(pid: int) -> bool:
         os.close(fd)
 
 
+def shell_name(name: str, exe: str, shells) -> Optional[str]:
+    """The shell a process is, by the base name of its executable first (the comm can be any word: a write to
+    /proc/self/comm), else by its comm; None for no shell of the list."""
+    base = os.path.basename(exe.replace(" (deleted)", ""))
+    return base if base in shells else name if name in shells else None
+
+
 def kill_list(tree: Tree, cfg: SimpleNamespace) -> list:
     """Tree processes from the largest. A small shell is spared only when it is the root and an interactive one: a wrapper
     shell (one that runs -c or a script, at the root or below it) is stopped and killed with its children, since one left
     running goes on with its script once its child dies (`bash -c 'job; exec job'` starts the next job, which survives a
     confirmed kill)."""
     kept = [p for p in tree.members
-            if not (p.name in cfg.shells and p.mem_kib < cfg.min_shell_mib * 1024 and p is tree.root and not p.runs_script)]
+            if not (shell_name(p.name, p.exe, cfg.shells) is not None and p.mem_kib < cfg.min_shell_mib * 1024 and p is tree.root and not p.runs_script)]
     return sorted(kept, key=lambda p: (-p.mem_kib, p.pid))
 
 
@@ -660,8 +667,8 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
                 cmdline = _read(f"/proc/{pid}/cmdline")
                 argv = cmdline.split("\0")
                 w = (now_s + cfg.cache_ttl_s, adj, cgroup, exe, script_arg(argv, cwd, exe, name), file_args(argv, cwd, tuple(cfg.protected_exe_markers), launch_cwd(pid, argv)),
-                     hash(cmdline), name in cfg.shells and shell_runs_script(argv[:-1] if argv[-1:] == [""] else argv, _stdin_terminal(pid),
-                                                                    os.path.basename(exe.replace(" (deleted)", "")) or name))
+                     hash(cmdline), shell_name(name, exe, cfg.shells) is not None
+                     and shell_runs_script(argv[:-1] if argv[-1:] == [""] else argv, _stdin_terminal(pid), shell_name(name, exe, cfg.shells)))
                 cache[key] = w
             rss_kib = rss_pages * page_kib
             if state == "Z":
@@ -1206,6 +1213,9 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                         continue
                     poller.unregister(fd)
                     remaining -= 1
+            # an ancestor or the spared root that changed meanwhile (an exec from a trap once its child died) may run what
+            # the victims would have: the kill is not confirmed
+            changed = changed or not _guards_hold(guards)
             try:
                 resumed = resumed or _spawned_since(since, [p for _fd, p, _was in frozen], guards)
             except OSError:  # EMFILE and the like after the signals: the kill was sent, it is only not confirmed

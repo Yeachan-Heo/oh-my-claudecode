@@ -739,9 +739,10 @@ work = proc("python", 0.5, start=YOUNG, pid=102, ppid=101)
 leaves = [proc("bash", 0.24, start=YOUNG, pid=110 + k, ppid=100) for k in range(9)]
 tree = mg.build_trees([root, wrap, work] + leaves, cli(), 999999)[0]
 shell_root = mg.build_trees([root._replace(name="bash"), wrap, work], cli(), 999999)[0]
+renamed_root = mg.build_trees([root._replace(name="worker", exe="/usr/bin/bash"), wrap, work], cli(), 999999)[0]
 wrapper_root = mg.build_trees([root._replace(name="bash", runs_script=True), wrap, work], cli(), 999999)[0]
 print(json.dumps([sorted(p.pid for p in mg.kill_list(tree, cli())), sorted(p.pid for p in mg.kill_list(shell_root, cli())),
-                  sorted(p.pid for p in mg.kill_list(wrapper_root, cli()))]))`)).toEqual([[100, 101, 102, 110, 111, 112, 113, 114, 115, 116, 117, 118], [101, 102], [100, 101, 102]]);
+                  sorted(p.pid for p in mg.kill_list(wrapper_root, cli())), sorted(p.pid for p in mg.kill_list(renamed_root, cli()))]))`)).toEqual([[100, 101, 102, 110, 111, 112, 113, 114, 115, 116, 117, 118], [101, 102], [100, 101, 102], [101, 102]]);
   });
 
   it('a shell that runs -c, a script or its standard input is told from an interactive one, by its command line and fd 0', () => {
@@ -756,12 +757,12 @@ cases = [["bash"], ["-bash"], ["bash", "-i"], ["bash", "--login"], ["bash", "-o"
          ["bash", "-C", "job.sh"], ["fish", "-C", "set x 1", "job.fish"], ["fish", "-c", "job"], ["fish", "--command=job; exec job"],
          ["fish", "--command", "job"], ["bash", "--command=job"], ["fish", "-C'init'", "job.fish"], ["fish", "-p/tmp/profile", "job.fish"],
          ["fish", "-ip/tmp/profile", "job.fish"], ["fish", "-pi", "job.fish"], ["fish", "-cjob; exec job"], ["fish", "-icjob"], ["fish", "-pc"],
-         ["bash", "-s", "foo"], ["sh", "-s", "foo", "bar"], ["bash", "-is", "foo"], ["bash", "-s", "--", "foo"], ["bash", "-sc", "job"], ["bash", "-s", "-c", "job"]]
+         ["bash", "-s", "foo"], ["sh", "-s", "foo", "bar"], ["bash", "-is", "foo"], ["bash", "-s", "--", "foo"], ["bash", "-sc", "job"], ["bash", "-s", "-c", "job"], ["bash", "+s", "foo"]]
 on_tty = [mg.shell_runs_script(a, True) for a in cases]
 # with no operand, a shell whose fd 0 is no terminal reads its commands from it (a pipe, a file, bash -s < job.sh)
 stdin = [mg.shell_runs_script(["bash"], False), mg.shell_runs_script(["bash", "-s"], False),
          mg.shell_runs_script(["bash", "-i"], False), mg.shell_runs_script(["bash", "--"], False), mg.shell_runs_script(["bash", "-"], False), mg.shell_runs_script(["bash"], True),
-         mg.shell_runs_script(["bash", "-s", "foo"], False)]
+         mg.shell_runs_script(["bash", "-s", "foo"], False), mg.shell_runs_script(["bash", "+s", "foo"], False)]
 def seen(argv, **kw):
     d = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, **kw)
     try:
@@ -805,25 +806,27 @@ try:
         d.wait()
         os.unlink(f.name)
     # the comm can be any word too: bash -C job.sh that wrote fish to its comm is still bash, by its executable
-    with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
-        f.write("printf fish >| /proc/self/comm\\nsleep 60\\n")
-    d = subprocess.Popen(["bash", "-C", f.name], stdin=term, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    try:
-        deadline = time.monotonic() + 10
-        while mg._read(f"/proc/{d.pid}/comm").strip() != "fish" and time.monotonic() < deadline:
-            time.sleep(0.01)
-        renamed.append(live(d.pid).runs_script)
-    finally:
-        os.killpg(d.pid, 9)
-        d.wait()
-        os.unlink(f.name)
+    # and a comm of no shell at all (worker) still leaves a script runner one
+    for comm in ("fish", "worker"):
+        with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
+            f.write(f"printf {comm} >| /proc/self/comm\\nsleep 60\\n")
+        d = subprocess.Popen(["bash", "-C", f.name], stdin=term, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            deadline = time.monotonic() + 10
+            while mg._read(f"/proc/{d.pid}/comm").strip() != comm and time.monotonic() < deadline:
+                time.sleep(0.01)
+            renamed.append(live(d.pid).runs_script)
+        finally:
+            os.killpg(d.pid, 9)
+            d.wait()
+            os.unlink(f.name)
 finally:
     os.close(main); os.close(term)
 print(json.dumps([on_tty, stdin, seen(["bash", "-c", "sleep 60; exec sleep 61"]), fed, typed, null, console, renamed, mg.shell_runs_script(["fish", "-C", "job.sh"], True, "bash")]))`)).toEqual([
       [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
        true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, true, true, true, true, false,
-       false, false, false, false, true, true],
-      [true, true, true, true, true, false, true], true, true, false, true, true, [true, false, true], true]);
+       false, false, false, false, true, true, false],
+      [true, true, true, true, true, false, true, true], true, true, false, true, true, [true, false, true, true], true]);
   });
 
   it('a sampling zone below a threshold is refused', () => {
@@ -1319,6 +1322,25 @@ finally:
     except ProcessLookupError:
         pass
 print(json.dumps([p.ppid == d.pid, w.sent, w.errors, alive]))`)).toEqual([true, 0, 0, true]);
+  });
+
+  it('an ancestor or spared root that changed during the wait leaves the kill unconfirmed', () => {
+    expect(runJson<unknown>(`
+import subprocess
+from unittest import mock
+kid = subprocess.Popen(["sleep", "60"])
+calls = []
+def holds_then_changes(guards):
+    calls.append(1)
+    return len(calls) < 2  # it holds at the signal, then execs from a trap once its child died
+try:
+    with mock.patch.object(mg, "_guards_hold", side_effect=holds_then_changes):
+        w = mg.kill_procs([live(kid.pid)], 5.0, guards=(live(os.getpid()),), ready=lambda: True)
+    kid.wait(timeout=5)
+finally:
+    if kid.poll() is None:
+        kid.kill(); kid.wait()
+print(json.dumps([w.sent, w.confirmed, w.changed, len(calls)]))`)).toEqual([1, false, true, 2]);
   });
 
   it('a stop request while the checks of a victim run sends it no signal', () => {
