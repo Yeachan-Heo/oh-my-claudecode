@@ -338,6 +338,10 @@ describe('private paths reached through the shell directory', () => {
     await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location C:'), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Data\\Private' });
     // On another drive it is relative to the directory of that drive, which is not tracked: not the one of this drive.
     await expectHeld([ps('Set-Location C:\\Data'), ps('Set-Location D:Private'), ps('Get-Content list.csv')], [], { env, cwd: 'C:\\Work' });
+    // return, exit, break, continue and throw may end the script before the change after them.
+    for (const word of ['return', 'exit', 'break', 'continue', 'throw']) {
+      await expectHeld([ps('Set-Location C:\\Data\\Private'), ps(`${word}; Set-Location C:\\Work`), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Work' });
+    }
     // -WhatIf only tells what the change would do: the private directory is not left.
     for (const change of ['Set-Location -WhatIf C:\\Work', 'sl -wi C:\\Work', 'Set-Location C:\\Work -WhatIf:$true']) {
       await expectHeld([ps('Set-Location C:\\Data\\Private'), ps(change), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Data\\Private' });
@@ -370,9 +374,9 @@ describe('a change of directory an earlier compaction replaced by its trace', ()
     await expectHeld(calls, [0, 1], { messages: withTrace(calls, traced('Bash(cd /work/app)'), 1) });
   });
 
-  it('leaves the calls before it in the directory the session started in', async () => {
+  it('holds the calls before it as well when the session stands in that directory, since it may have been there before', async () => {
     const calls = [bash('cat build.log'), bash('cat list.csv')];
-    await expectHeld(calls, [1], { start: '/work/app', cwd: '/data/clients', messages: withTrace(calls, traced('Bash(cd /data/clients && ls)'), 1) });
+    await expectHeld(calls, [0, 1], { start: '/work/app', cwd: '/data/clients', messages: withTrace(calls, traced('Bash(cd /data/clients && ls)'), 1) });
   });
 
   it('is not followed from the trace of another tool', async () => {
@@ -491,7 +495,11 @@ describe('private paths reached from the directory of the session', () => {
     const left = [bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
     await expectHeld(left, [0], { start: '/data/clients' });
     await expectHeld([bash('cat clients/list.csv'), bash('cd /work/app'), bash('cat build.log')], [0], { start: '/data' });
-    await expectHeld([bash('cat build.log'), bash('cd /data/clients'), bash('cat list.csv')], [1, 2], { start: '/work/app', cwd: '/data/clients' });
+    // Standing in a private directory, the session may have been there already before a change the transcript shows into it (history it does not show):
+    // the calls before that change are read from there as well.
+    await expectHeld([bash('cat build.log'), bash('cd /data/clients'), bash('cat list.csv')], [0, 1, 2], { start: '/work/app', cwd: '/data/clients' });
+    await expectHeld([bash('cat list.csv; cd /data/clients'), bash('cat other.csv')], [0, 1], { start: '/work/app', cwd: '/data/clients' });
+    await expectHeld([bash('cat build.log'), bash('cd /data/clients'), bash('cd /work/app'), bash('cat build.log')], [1], { start: '/work/app', cwd: '/work/app' });
   });
 
   it('holds the calls made in the private directory the session started in after it left and came back', async () => {
@@ -1227,8 +1235,21 @@ describe('forms the transcript must not be read for', () => {
     await expectHeld(calls, [], { messages: [all[0], row, ...all.slice(1)] });
   });
 
+  it('reads no change after a word that may end the script, the function or the loop', async () => {
+    for (const word of ['return', 'exit 0', 'logout', 'break', 'continue']) {
+      await expectHeld([bash('cd /data/clients'), bash(`${word}; cd /work/app`), bash('cat list.csv')], [0, 1, 2]);
+    }
+  });
+
   it('does not read an option as a relative path', async () => {
     await expectHeld([bash('cd /data'), bash('gcc -I/../clients main.c')], []);
+  });
+
+  it('reads an operand that starts with a hyphen after -- as a relative path', async () => {
+    const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: '/data/-clients' };
+    await expectHeld([bash('cd /data'), bash('cat -- -clients/list.csv')], [1], { env });
+    await expectHeld([bash('cd /data'), bash('cat -- -clients')], [1], { env });
+    await expectHeld([bash('cd /data'), bash('cat -- -other/list.csv')], [], { env });
   });
 });
 

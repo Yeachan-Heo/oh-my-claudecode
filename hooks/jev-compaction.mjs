@@ -1812,8 +1812,12 @@ function powershellTarget(args) {
 }
 const LITERAL_SHELL_TARGET = /^(?:\/|\.\.?(?:\/|$))[^$`*?[\]{}~\\'"!]*$/;
 const LITERAL_POWERSHELL_TARGET = /^(?:[a-z]:[\\/]|[\\/]|\.\.?(?:[\\/]|$))[^$`*?[\]{}~'"!]*$/i;
-const OPAQUE_SHELL_WORDS = new Set(['function', 'eval', 'source', '.', 'exec', 'alias', 'unalias', 'trap', 'coproc', 'enable', 'declare', 'typeset']);
-const OPAQUE_POWERSHELL_WORDS = new Set(['function', 'filter', '.', '&', 'iex', 'invoke-expression', 'invoke-command', 'icm', 'set-alias', 'new-alias', 'start-job']);
+// A word that leaves the rest of a command uncertain is opaque as well: `return`, `exit`, `break`, `continue` (and `throw` in PowerShell) may end the
+// script, the function or the loop before the next command runs.
+const OPAQUE_SHELL_WORDS = new Set(['function', 'eval', 'source', '.', 'exec', 'alias', 'unalias', 'trap', 'coproc', 'enable', 'declare', 'typeset',
+  'return', 'exit', 'logout', 'break', 'continue']);
+const OPAQUE_POWERSHELL_WORDS = new Set(['function', 'filter', '.', '&', 'iex', 'invoke-expression', 'invoke-command', 'icm', 'set-alias', 'new-alias', 'start-job',
+  'return', 'exit', 'break', 'continue', 'throw', 'trap']);
 // The word that opens a conditional construct or a loop (`if`, `while`, `until`, `for`, `case`, `select`) and the word that closes it: no command of the body of one is certain to run. The opening is read wherever it stands in the chain of prefixes of a command, so `for`, `case` and `select` are read even though they are none of the prefixes.
 const CONSTRUCT_OPEN = new Set(['if', 'while', 'until', 'for', 'case', 'select']);
 const CONSTRUCT_CLOSE = new Set(['fi', 'done', 'esac']);
@@ -1921,10 +1925,13 @@ function relativeTails(dir, privatePaths) {
 // that is a tail of an entry or goes below it. The parts of a word are read as well (`--file=x`, `@x`, a quoted script, a line of a here-document).
 function privateWord(word, dir, tails, privatePaths, home) {
   for (const piece of [word, ...word.split(/[\s"'`()=,;<>|&@]+/)]) {
-    if (!piece || piece.startsWith('-')) continue;
+    if (!piece) continue;
     // $PWD at the start of a word is the directory itself.
     const path = shellPath(piece, home).replace(/^(?:(?:\.|\$\{?pwd\}?)\/)+/, '');
-    const full = isAbsolutePath(path) || /(?:^|\/)\.\.?(?:$|\/)/.test(path) ? resolvePath(dir, path, home) : undefined;
+    // A piece that starts with a hyphen may be an operand after `--` (`cat -- -clients/list.csv`): it is compared with the tails of the entries, which is
+    // all it can name as one; read as a path, an option such as `-I/../clients` would be one in the directory `-I`.
+    const option = piece.startsWith('-');
+    const full = !option && (isAbsolutePath(path) || /(?:^|\/)\.\.?(?:$|\/)/.test(path)) ? resolvePath(dir, path, home) : undefined;
     const found = full === undefined ? tails.find(([t]) => path === t || (path.startsWith(t) && '/*?[{'.includes(path[t.length])))?.[1] : privateEntry(full, privatePaths);
     if (found !== undefined) return found;
   }
@@ -2348,8 +2355,9 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
   const now = standingIn(cwd, privatePaths, home);
   const first = walk(start ?? now);
   // A session may stand in a private directory the walk does not arrive at (a cleared conversation, a change the transcript does not show, no start
-  // seen): the calls are then read from that directory as well, and what either reading holds is held.
-  if (now.at.held === undefined || start === undefined || first.end.at.held !== undefined) return { ...first, rows: marked };
+  // seen): the calls are then read from that directory as well, and what either reading holds is held. That the first reading ends in a private directory
+  // too says nothing of the calls before it got there.
+  if (now.at.held === undefined || start === undefined) return { ...first, rows: marked };
   const second = walk(now);
   const either = (a, b) => (a.at.held === undefined && b.at.held !== undefined ? b : a); // the private one of two shells
   return {
