@@ -1823,6 +1823,24 @@ const OPAQUE_POWERSHELL_WORDS = new Set(['function', 'filter', '.', '&', 'iex', 
 // The word that opens a conditional construct or a loop (`if`, `while`, `until`, `for`, `case`, `select`) and the word that closes it: no command of the body of one is certain to run. The opening is read wherever it stands in the chain of prefixes of a command, so `for`, `case` and `select` are read even though they are none of the prefixes.
 const CONSTRUCT_OPEN = new Set(['if', 'while', 'until', 'for', 'case', 'select']);
 const CONSTRUCT_CLOSE = new Set(['fi', 'done', 'esac']);
+// The text of the backslash escape of $'...' at `at` and its length (bash's ANSI-C quoting).
+const ANSI_C_ESCAPES = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?' };
+function ansiCEscape(command, at) {
+  const c = command[at + 1] ?? '';
+  if (c in ANSI_C_ESCAPES) return [ANSI_C_ESCAPES[c], 2];
+  const code = (re, base) => {
+    const m = re.exec(command.slice(at + 1));
+    const point = m ? parseInt(m[1], base) : -1;
+    return point >= 0 && point <= 0x10ffff ? [String.fromCodePoint(point), m[0].length + 1] : undefined; // beyond Unicode: kept as it stands
+  };
+  const coded = /[0-7]/.test(c) ? code(/^([0-7]{1,3})/, 8)
+    : c === 'x' ? code(/^x([0-9a-fA-F]{1,2})/, 16)
+      : c === 'u' ? code(/^u([0-9a-fA-F]{1,4})/, 16)
+        : c === 'U' ? code(/^U([0-9a-fA-F]{1,8})/, 16) : undefined;
+  if (coded) return coded;
+  if (c === 'c' && at + 2 < command.length) return [String.fromCharCode(command.charCodeAt(at + 2) & 0x1f), 3];
+  return ['\\' + c, 2]; // any other is kept as it stands
+}
 // The here-document that opens at `at` (`<<` or `<<-`, then a word): { length, mark, tabs }, the mark being the word after quote removal (`<<\)` ends at a line `)`,
 // `<<'a b'` at `a b`) and tabs whether leading tabs of its lines are dropped (`<<-`); null without a word.
 function heredocAt(command, at) {
@@ -1835,7 +1853,16 @@ function heredocAt(command, at) {
   for (; i < command.length && !/[\s;&|<>()]/.test(command[i]); i++) {
     const c = command[i];
     if (c === '\\' && i + 1 < command.length) mark += command[++i];
-    else if (c === "'") {
+    else if (c === '$' && command[i + 1] === '"') continue; // $"..." is quoted like "..."
+    else if (c === '$' && command[i + 1] === "'") {
+      // $'...' is quoted like '...', with its backslash escapes expanded
+      for (i += 2; i < command.length && command[i] !== "'"; i++) {
+        if (command[i] !== '\\') { mark += command[i]; continue; }
+        const [text, length] = ansiCEscape(command, i);
+        mark += text;
+        i += length - 1;
+      }
+    } else if (c === "'") {
       const close = command.indexOf("'", i + 1);
       const end = close < 0 ? command.length : close;
       mark += command.slice(i + 1, end);
@@ -2029,7 +2056,7 @@ function shellCommands(command, powershell) {
     else if (c === '|' && command[i - 1] === '>' && !powershell) continue; // >| writes over a file
     else if (c === '|') { const twice = next === '|'; cut(twice ? '||' : '|'); if (twice || next === '&') i++; }
     else if (c === '&' && next === '&') { cut('&&'); i++; }
-    else if (c === '&' && next !== '>' && command[i - 1] !== '>') cut('&');
+    else if (c === '&' && next !== '>' && command[i - 1] !== '>' && command[i - 1] !== '<') cut('&'); // >&, <& and &> duplicate or redirect
     else if (c === '<' || c === '>') {
       // A file descriptor right before the operator (2>, {fd}>) is part of it.
       if (word !== undefined && /^(?:\d+|\{\w+\})$/.test(word)) word = undefined;
@@ -2158,9 +2185,10 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     const verb = (powershell ? words[k]?.replace(/^\\/, '') : words[k] && unescaped(words[k]))?.toLowerCase();
     // In PowerShell -WhatIf (or its alias -wi) only tells what a change would do: no change, so a private directory is not left (and one named is taken as
     // entered, like any word of a change not read as one).
+    // An explicit false (-WhatIf:$false, -WhatIf:0) does make the change.
     const whatIf = powershell && words.slice(k + 1).some((w) => {
-      const name = w.startsWith('-') ? w.slice(1).split(':')[0].toLowerCase() : '';
-      return name === 'wi' || (name.length >= 2 && 'whatif'.startsWith(name));
+      const [name, value] = w.startsWith('-') ? w.slice(1).toLowerCase().split(':') : [''];
+      return (name === 'wi' || (name.length >= 2 && 'whatif'.startsWith(name))) && value !== '$false' && value !== '0';
     });
     const changes = !describes && !whatIf && (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(verb);
     if (changes) changed++;

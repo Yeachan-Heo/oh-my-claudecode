@@ -338,6 +338,10 @@ describe('private paths reached through the shell directory', () => {
     await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location C:'), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Data\\Private' });
     // On another drive it is relative to the directory of that drive, which is not tracked: not the one of this drive.
     await expectHeld([ps('Set-Location C:\\Data'), ps('Set-Location D:Private'), ps('Get-Content list.csv')], [], { env, cwd: 'C:\\Work' });
+    // An explicit false -WhatIf makes the change; any other value of it makes none.
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location -WhatIf:$false C:\\Work'), ps('Get-Content list.csv')], [0], { env, cwd: 'C:\\Work' });
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location -wi:0 C:\\Work'), ps('Get-Content list.csv')], [0], { env, cwd: 'C:\\Work' });
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location -WhatIf:$true C:\\Work'), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Work' });
     // The aliases of the common switches take no value: the word after one is the target.
     for (const alias of ['vb', 'db', 'wi', 'cf']) {
       await expectHeld([ps(`Set-Location -${alias} C:\\Data\\Private`), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
@@ -1248,6 +1252,11 @@ describe('forms the transcript must not be read for', () => {
     }
   });
 
+  it('reads a change behind an input duplication (<&) as one command', async () => {
+    await expectHeld([bash('cd /data'), bash('0<&0 cd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
+    await expectHeld([bash('cd /data'), bash('cd clients <&-'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
+  });
+
   it('does not read an option as a relative path', async () => {
     await expectHeld([bash('cd /data'), bash('gcc -I/../clients main.c')], []);
   });
@@ -1854,8 +1863,17 @@ describe('a here-document whose mark is any shell word', () => {
     ['a quoted mark with a space', "cat <<'END X'\nhello\nEND X\ncd /work/app"],
     ['a double-quoted mark with an escaped quote', 'cat <<"a\\"b"\nhello\na"b\ncd /work/app'],
     ['a mark after tabs with <<-', 'cat <<-END\n\thello\n\t\tEND\ncd /work/app'],
+    ['an ANSI-C quoted mark', "cat <<$'EOF'\nhello\nEOF\ncd /work/app"],
+    ['an ANSI-C quoted mark with escapes', "cat <<$'E\\x4f\\106 \\'\\t'\nhello\nEOF '\t\ncd /work/app"],
+    ['a $"..." quoted mark', 'cat <<$"EOF"\nhello\nEOF\ncd /work/app'],
+    ['an ANSI-C quoted mark with code points', "cat <<$'E\\u004f\\U00000046'\nhello\nEOF\ncd /work/app"],
+    ['an ANSI-C quoted mark with a control character', "cat <<$'E\\cAF'\nhello\nE\x01F\ncd /work/app"],
   ])('reads the commands after the body of %s', async (_label, command) => {
     await expectHeld([bash('cd /data/clients'), bash(command), bash('cat a.csv')], [0, 1]);
+  });
+
+  it('reads a mark with a code point beyond Unicode without failing', async () => {
+    await expectHeld([bash('cd /data/clients'), bash("cat <<$'\\UFFFFFFFF'\nhello"), bash('cat a.csv')], [0, 1, 2]);
   });
 
   it.each([
@@ -1863,6 +1881,7 @@ describe('a here-document whose mark is any shell word', () => {
     ['with a blank after it', 'cat <<\\#E\n#E \ncd /work/app\n#E'],
     ['after tabs without the hyphen', 'cat <<\\#E\n\t#E\ncd /work/app\n#E'],
     ['after spaces with <<-', 'cat <<-\\#E\n  #E\ncd /work/app\n#E'],
+    ['inside $"..."', 'cat <<$"#E"\n#E \ncd /work/app\n#E'],
   ])('reads a line with the mark %s as data of the body', async (_label, command) => {
     await expectHeld([bash('cd /data/clients'), bash(command), bash('cat a.csv')], [0, 1, 2]);
   });
