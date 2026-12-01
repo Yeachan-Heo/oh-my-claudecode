@@ -126,7 +126,8 @@ on the same memory picture of the host.
   counts as the session-main ancestor.
 - The interpreter-run main recognition reads the first positional argument, the entry, whether its file still exists or
   not (never logged, it can hold secrets). A relative argument (a relative `file:` URL too) also counts as resolved against the directory the process
-  was started in (`PWD` of its environment, no other variable is read), so a main that changed its directory keeps its
+  was started in (`PWD` of its environment, no other variable is read) and against a directory given with `--cwd` (Bun
+  resolves its entry there), so a main that changed its directory keeps its
   protection; its children then lose the ancestor role, which keeps them out of the candidates. What it does not cover: a main whose arguments no longer name the launcher (a wrapper that rewrites argv
   before running the real entry point), a main run from a string or a pipe (`node -e`, heredoc scripts), a launcher
   shim with an unexpected basename, a main whose working directory cannot be read and whose launcher is a relative
