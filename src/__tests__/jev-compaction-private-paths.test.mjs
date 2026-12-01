@@ -249,12 +249,26 @@ describe('private paths reached through the shell directory', () => {
     ['a backquoted command', 'echo `cd /data/clients && ls`'],
     ['a command substitution', 'x=$(cd /data/clients && ls)'],
     ['a pipeline', 'cd /data/clients | cat'],
-    ['the end of a pipeline', 'true | cd /data/clients'],
     ['a background job', 'cd /data/clients & sleep 1'],
     ['a comment', 'ls # then cd /data/clients'],
   ])('does not carry a change made in %s', async (_label, command) => {
     const run = await compact([bash(command), bash('cat build.log')]);
     expect(run.body).toContain(mark(1));
+  });
+
+  it('takes a change at the end of a Bash pipeline as one that may have stayed (lastpipe)', async () => {
+    await expectHeld([bash('true | cd /data/clients'), bash('cat build.log')], [0, 1]);
+    await expectHeld([bash('cd /data'), bash('shopt -s lastpipe; true | cd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
+    await expectHeld([bash('cd /data/clients'), bash('true | cd /work/app'), bash('cat list.csv')], [0, 1, 2]);
+    await expectHeld([bash('true | cd /data/clients | cat'), bash('cat build.log')], [0]);
+  });
+
+  it('removes a line continuation inside double quotes', async () => {
+    await expectHeld([bash('cd /data'), bash('cd "clie\\\nnts"'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
+    await expectHeld([bash('cat <<"EO\\\nF" > notes.txt\nnothing\nEOF\ncd /data/clients'), bash('cat list.csv')], [0, 1]);
+    await expectHeld([bash('cd /data/clients'), bash('cat <<"EO\\\nF" > notes.txt\ncd /work/app\nEOF'), bash('cat list.csv')], [0, 1, 2]);
+    await expectHeld([bash('cd /data'), bash('cat <<"EO\\\nF" > notes.txt\nnothing\nEOF\ncd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
+    await expectHeld([bash('cd /data/clients'), bash('cat <<"EO\\\nF" > notes.txt\nnothing\nEOF\ncd /work/app'), bash('cat build.log')], [0, 1]);
   });
 
   it('takes the names of PowerShell for a change of directory only in PowerShell', async () => {

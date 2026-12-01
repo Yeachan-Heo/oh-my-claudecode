@@ -1871,8 +1871,9 @@ function heredocAt(command, at) {
       mark += command.slice(i + 1, end);
       i = end;
     } else if (c === '"') {
-      // inside double quotes a backslash keeps only $, `, " and itself
+      // inside double quotes a backslash keeps only $, `, " and itself, and a line continuation is removed
       for (i++; i < command.length && command[i] !== '"'; i++) {
+        if (command[i] === '\\' && command[i + 1] === '\n') { i++; continue; }
         if (command[i] === '\\' && '$`"\\'.includes(command[i + 1] ?? ' ')) i++;
         mark += command[i];
       }
@@ -2026,6 +2027,7 @@ function shellCommands(command, powershell) {
     } else if (c === '"') {
       let text = '';
       for (i++; i < command.length && command[i] !== '"'; i++) {
+        if (!powershell && command[i] === escape && command[i + 1] === '\n') { i++; continue; } // a line continuation is removed
         if (command[i] === escape && `"$\`${escape}`.includes(command[i + 1] ?? ' ')) i++;
         text += command[i];
       }
@@ -2220,7 +2222,11 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       }
     }
     for (const r of redirects) if (hit === undefined) hit = privateWord(r, now.dir, relativeTails(now.dir, privatePaths), privatePaths, home);
-    if (changes && (powershell || (before !== '|' && after !== '|' && after !== '&'))) {
+    // The last command of a Bash pipeline runs in the shell itself when lastpipe is on (shopt -s lastpipe, here, in an earlier call or a startup file):
+    // its change of directory may stay, so it is taken as uncertain.
+    const lastInPipeline = !powershell && before === '|';
+    branch ||= changes && lastInPipeline;
+    if (changes && (powershell || ((before !== '|' || lastInPipeline) && after !== '|' && after !== '&'))) {
       // A target the parentheses or backquotes hold cannot be told, and is no `cd` without a target.
       const target = (powershell ? powershellTarget(words.slice(k + 1)) : bashTarget(words.slice(k + 1))) ?? (after === '(' ? '$' : undefined);
       const push = verb.startsWith('push');
