@@ -25,7 +25,7 @@ and, below the sampling zone (35 %), scans `/proc` once per tick and rebuilds th
 | trees | the root of a tree is a member whose parent is not a member; a tree is the root and its member descendants, each process in one tree only; tree memory is the sum over processes, and process memory is RssAnon + VmSwap (file pages are dropped without a signal; a zombie leader with live threads is read from a thread status) |
 | growth | in the sampling zone the tree memory is sampled every tick (trees from `min_history_mib`, 128 MiB); a young root (younger than the growth window, 10 s) counts its whole memory as growth; an older root is judged from the samples: growth = current memory minus the smallest sample in the window |
 | decision | below the growth threshold (20 %) the candidate (a tree from `min_candidate_mib`, 2048 MiB) that grew by at least `growth_mib` (1 GiB) in the window dies, the largest growth wins; below the hard threshold (12 %) with free swap below `swap_free_max_percent` (50 %) the largest candidate dies no matter what its growth. A candidate without growth does not die at 20 %, however large it is |
-| kill | SIGKILL per process via pidfd after a start-time identity check, from the largest; shells with own memory below `min_shell_mib` (256 MiB) get no signal only when they are the root and interactive (no `-c` command and no script on their command line); a wrapper shell, at the root or below it, is killed with its child, since it would go on with its script (`bash -c 'job; exec job'`); a small shell that is a leaf is signaled |
+| kill | SIGKILL per process via pidfd after a start-time identity check, from the largest; shells with own memory below `min_shell_mib` (256 MiB) get no signal only when they are the root and interactive (no `-c` command and no script on their command line, and a terminal on their standard input: `... | bash` and `bash -s < job.sh` read a script from it); a wrapper shell, at the root or below it, is killed with its child, since it would go on with its script (`bash -c 'job; exec job'`); a small shell that is a leaf is signaled |
 | after a kill | up to `--kill-wait-s` (5 s) waiting for the victims to disappear: `KILLED-CONFIRMED` with the time in ms, or `KILLED-NOT-CONFIRMED`; an unconfirmed victim is not signaled again for `unconfirmed_backoff_s` (20 s) and does not block the other candidates; a 2 s pause, at least 5 s between kills, at most `--max-kills` (3) kills per `--kill-window-s` (60 s), then a `KILL-LIMIT` line and 60 s of no killing |
 | log lines | a kill line holds no command line (it can hold secrets): pid, ppid, name, working directory, cgroup, memory, growth, the threshold that fired, the process count, and at most the name of an argument that is an existing file (a script or another file, such as a key file); the fields name, cwd, cgroup and script are quoted and escaped (a path byte that is no UTF-8 too), so a process cannot forge fields in its own line |
 
@@ -148,8 +148,11 @@ on the same memory picture of the host.
   directory until its SIGKILL; then the processes are collected again, the growth history recorded at that time, the
   memory read and the decision made once more, so a pressure that recovered, a tree that shrank or changed its victims (a
   fork, a relative entry that resolves elsewhere or a changed role) or a growth whose low sample left the window during a long pinning
-  sends no kill (`RECHECK-NO-KILL`), nor does a victim that does not stop within a second; a stop request during the
-  pinning sends none either (`STOP-NO-KILL`). Victims the kill does not reach are continued (SIGCONT), except one that
+  sends no kill (`RECHECK-NO-KILL`), nor does a victim that does not stop within a second or runs again (a supervisor's
+  SIGCONT) before the signals; a stop request during the pinning sends none either (`STOP-NO-KILL`). A victim found
+  running again right before its own SIGKILL gets none and ends the signalling, and a process started since the first
+  SIGSTOP in a victim's cgroup, as a child of a victim or of where its orphans go (an ancestor, pid 1), leaves the kill
+  unconfirmed (`resumed=1`). Victims the kill does not reach are continued (SIGCONT), except one that
   was stopped before. The kill line records that last look, its description included. The kill throttles count from the first SIGKILL,
   and the confirmation wait starts after the last one, not from the start of these checks. A stop request ends the
   signalling of a victim list where it stands.

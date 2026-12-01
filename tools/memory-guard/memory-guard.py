@@ -265,7 +265,7 @@ class Proc(NamedTuple):
     script: str = ""
     files: tuple = ()  # every argument that is an existing file (file_args): a launcher marker in any of them protects
     argv_hash: int = 0  # the hash of the command line as the scan read it: an exec that keeps name and exe changes it
-    runs_script: bool = False  # a shell run with -c or a script (shell_runs_script): it goes on with its script, it is no interactive one
+    runs_script: bool = False  # a shell that is no interactive one (shell_runs_script): it goes on with its script
 
 
 class Tree(NamedTuple):
@@ -293,7 +293,8 @@ class KillResult(NamedTuple):
     changed: bool = False  # an ancestor the tree was chosen under changed its role: the signalling stopped there
     lead_ms: float = 0.0  # from the call to the first signal (the pinning and checks before it)
     withdrawn: bool = False  # the pressure read again after the pinning no longer called for this kill: none was sent
-    unstopped: bool = False  # withdrawn as well: a victim did not stop in time, so the look before the kill could not hold for it
+    unstopped: bool = False  # withdrawn as well: a victim did not stop in time, or ran again before the signals, so the look before the kill could not hold for it
+    resumed: bool = False  # a victim ran again during the signalling, or a process started from the victims meanwhile: not confirmed
 
 
 def available_percent(avail_kib: int, anon_kib: int) -> float:
@@ -428,23 +429,37 @@ def build_trees(procs: list, cfg: SimpleNamespace, own_pid: Optional[int] = None
     return trees
 
 
-def shell_runs_script(argv: list) -> bool:
-    """Whether a shell command line runs a script: an operand after its options, the command string of -c (-c, -ec, -lc) or a
-    script file (bash job.sh). A shell with none (bash, -bash, bash -i, bash --login) is an interactive one. The options -o
-    and -O take a value."""
+SHELL_VALUED_LONG = ("--rcfile", "--init-file")  # the long options of bash that take the next word as their value
+
+
+def shell_runs_script(argv: list, stdin: str) -> bool:
+    """Whether a shell runs a script rather than being an interactive one: an operand after its options (the command string
+    of -c, -ec, -lc, or a script file, bash job.sh), or with none a standard input that is no terminal (`... | bash`,
+    `bash -s < job.sh`), which it reads its commands from. `stdin` is the target of its fd 0 (empty when it cannot be read,
+    which is not known to be a terminal). The options -o and -O take a value, and so do --rcfile and --init-file. `argv` holds
+    the arguments only (/proc/PID/cmdline split at NUL ends in an empty piece, which is no operand)."""
     i = 1
     while i < len(argv):
         a = argv[i]
         if a == "--":
-            return i + 1 < len(argv)
+            if i + 1 < len(argv):
+                return True
+            break
         if a.startswith("--"):
-            i += 1
+            i += 2 if a in SHELL_VALUED_LONG else 1
             continue
         if a[:1] in ("-", "+") and len(a) > 1:
             i += 2 if a[1:] in ("o", "O") else 1
             continue
         return True
-    return False
+    return not (stdin.startswith("/dev/pts/") or stdin.startswith("/dev/tty"))
+
+
+def _stdin_of(pid: int) -> str:
+    try:
+        return os.readlink(f"/proc/{pid}/fd/0")
+    except OSError:
+        return ""
 
 
 def kill_list(tree: Tree, cfg: SimpleNamespace) -> list:
@@ -613,7 +628,7 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
                 cmdline = _read(f"/proc/{pid}/cmdline")
                 argv = cmdline.split("\0")
                 w = (now_s + cfg.cache_ttl_s, adj, cgroup, exe, script_arg(argv, cwd, exe, name), file_args(argv, cwd, tuple(cfg.protected_exe_markers), launch_cwd(pid, argv)),
-                     hash(cmdline), shell_runs_script(argv))
+                     hash(cmdline), name in cfg.shells and shell_runs_script(argv[:-1] if argv[-1:] == [""] else argv, _stdin_of(pid)))
                 cache[key] = w
             rss_kib = rss_pages * page_kib
             if state == "Z":
@@ -972,6 +987,29 @@ def _all_stopped(pid: int) -> bool:
     return True
 
 
+def _boot_ticks() -> int:
+    """Now, in the clock ticks since boot that a process start time (field 22 of /proc/PID/stat) is counted in."""
+    return int(float(_read("/proc/uptime").split()[0]) * os.sysconf("SC_CLK_TCK"))
+
+
+def _spawned_since(since: int, victims: list, guards: tuple) -> bool:
+    """Whether a process other than the victims started at or after the tick `since` in a cgroup of the victims, as a child
+    of a victim or of where a killed victim's children are re-parented (an ancestor, a subreaper among them, or pid 1)."""
+    cgroups = {p.cgroup for p in victims}
+    known = {p.pid for p in victims}
+    parents = known | {g.pid for g in guards} | {1}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) in known:
+            continue
+        try:
+            _name, _state, ppid, start, _vsize, _rss = _stat_fields(int(entry))
+            if start >= since and ppid in parents and cgroup_path(_read(f"/proc/{entry}/cgroup")) in cgroups:
+                return True
+        except (OSError, ValueError, IndexError):
+            continue
+    return False
+
+
 def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guards: tuple = (),
                ready: Optional[Callable[[], bool]] = None) -> KillResult:
     """SIGKILL for the victims (largest first), then up to wait_s for all of them to disappear. Every victim is pinned and
@@ -986,7 +1024,11 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
     ends the signalling where it stands and the wait at once. `ready`, called once all victims are pinned, reads the pressure
     again: False sends no signal (`withdrawn`), since the pinning may have taken long. The wait for the confirmation starts
     after the last signal. The result carries the victims the signal reached (a per-victim unconfirmed backoff holds even
-    when the root dies and a child survives re-parented to pid 1)."""
+    when the root dies and a child survives re-parented to pid 1). A stop can be undone by anyone allowed to signal the
+    victim (a supervisor's SIGCONT): the victims are read again once `ready` holds (one running again withdraws the kill) and
+    each right before its SIGKILL (one running again ends the signalling, `resumed`), and once the wait ends a process started
+    since the first SIGSTOP in a victim's cgroup, as a child of a victim or of where its orphans go (an ancestor, pid 1), leaves
+    the kill unconfirmed (`resumed`): a child forked in the moment between the last read and the signal survives it."""
     t0 = time.monotonic()
     pinned, frozen, fds, hit = [], [], [], []
     errors = 0
@@ -994,6 +1036,8 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
     if wake_fd is not None:
         stop.register(wake_fd, select.POLLIN)
     stopped = lambda: wake_fd is not None and bool(stop.poll(0))
+    since = _boot_ticks() - 1  # before any SIGSTOP: a process started from now on can be a child of a victim run again
+    resumed = False
     try:
         for p in victims:
             if stopped():
@@ -1034,6 +1078,9 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
             return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors)  # a stop during the last stop: no third look
         if frozen and ready is not None and not ready():
             return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors, False, 0.0, True)
+        if not all(_all_stopped(p.pid) for _fd, p, _was in frozen):
+            # one ran again while the look read them: what it did meanwhile (a fork) is not in that look
+            return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors, False, 0.0, True, True)
         changed = False
         lead_ms = 0.0
         for fd, p, _was in frozen:
@@ -1041,6 +1088,9 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                 break  # a stop request: no further victim gets the signal
             if not _guards_hold(guards):
                 changed = True
+                break
+            if not _all_stopped(p.pid):
+                resumed = True  # it runs again: it may have forked a child no signal reaches
                 break
             try:
                 if not _same_program(p, _role_now(p.pid), {q.pid for q in hit}):
@@ -1075,6 +1125,7 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                         continue
                     poller.unregister(fd)
                     remaining -= 1
+            resumed = resumed or _spawned_since(since, [p for _fd, p, _was in frozen], guards)
     finally:
         killed = {p.pid for p in hit}
         for fd, p, was in frozen:
@@ -1085,8 +1136,8 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                     pass  # gone, or not ours to continue: nothing else can be done for it
         for fd, _p in pinned:
             os.close(fd)
-    return KillResult(len(fds), bool(fds) and remaining == 0 and errors == 0 and not changed, (time.monotonic() - t0) * 1000.0,
-                      tuple(hit), errors, changed, lead_ms)
+    return KillResult(len(fds), bool(fds) and remaining == 0 and errors == 0 and not changed and not resumed,
+                      (time.monotonic() - t0) * 1000.0, tuple(hit), errors, changed, lead_ms, False, False, resumed)
 
 
 # ---------------------------------------------------------------- system interface and loop
@@ -1338,7 +1389,7 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     w = env.kill(victims, cfg.kill_wait_s, ancestors(tree.root, {q.pid: q for q in procs2}), ready)
     if w.withdrawn:
         if w.unstopped:
-            env.write(f"RECHECK-NO-KILL a victim did not stop within {STOP_WAIT_S:g} s for the look before the signal; "
+            env.write(f"RECHECK-NO-KILL a victim did not stop within {STOP_WAIT_S:g} s, or ran again, for the look before the signal; "
                       "the victims were continued, no kill signal sent")
         return "recovered"
     if w.sent == 0 and st.stopping:
@@ -1362,7 +1413,7 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
         for p in w.victims:
             st.skipped_until[(p.pid, p.start)] = killed_s + cfg.unconfirmed_backoff_s
         env.write(line("KILLED-NOT-CONFIRMED", f"signals={w.sent} waited_ms={w.ms:.0f}" + (f" errors={w.errors}" if w.errors else "")
-                       + (" role_changed=1" if w.changed else "")))
+                       + (" role_changed=1" if w.changed else "") + (" resumed=1" if w.resumed else "")))
     return "killed"
 
 

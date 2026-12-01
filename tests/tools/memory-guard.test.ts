@@ -744,22 +744,36 @@ print(json.dumps([sorted(p.pid for p in mg.kill_list(tree, cli())), sorted(p.pid
                   sorted(p.pid for p in mg.kill_list(wrapper_root, cli()))]))`)).toEqual([[100, 101, 102, 110, 111, 112, 113, 114, 115, 116, 117, 118], [101, 102], [100, 101, 102]]);
   });
 
-  it('a shell that runs -c or a script is told from an interactive one, by its command line', () => {
+  it('a shell that runs -c, a script or its standard input is told from an interactive one, by its command line and fd 0', () => {
     expect(runJson<unknown>(`
-import subprocess
+import pty, subprocess, time
 cases = [["bash"], ["-bash"], ["bash", "-i"], ["bash", "--login"], ["bash", "-o", "vi"], ["bash", "--"],
-         ["bash", "-c", "job"], ["sh", "-ec", "job"], ["bash", "-lc", "job"], ["bash", "job.sh"], ["bash", "-o", "vi", "job.sh"], ["bash", "--", "job.sh"]]
-d = subprocess.Popen(["bash", "-c", "sleep 60; exec sleep 61"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+         ["bash", "--rcfile", "/tmp/custom", "-i"], ["bash", "--init-file", "/tmp/custom"], ["bash", "-s"],
+         ["bash", "-c", "job"], ["sh", "-ec", "job"], ["bash", "-lc", "job"], ["bash", "job.sh"], ["bash", "-o", "vi", "job.sh"], ["bash", "--", "job.sh"],
+         ["bash", "--rcfile", "/tmp/custom", "job.sh"]]
+on_tty = [mg.shell_runs_script(a, "/dev/pts/3") for a in cases]
+# with no operand, a shell whose fd 0 is no terminal reads its commands from it (a pipe, a file, bash -s < job.sh)
+stdin = [mg.shell_runs_script(["bash"], "pipe:[4026]"), mg.shell_runs_script(["bash", "-s"], "/home/ops/job.sh"),
+         mg.shell_runs_script(["bash", "-i"], ""), mg.shell_runs_script(["bash", "--"], "pipe:[4026]"), mg.shell_runs_script(["bash"], "/dev/tty1")]
+def seen(argv, **kw):
+    d = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, **kw)
+    try:
+        deadline = time.monotonic() + 10
+        while not mg._read(f"/proc/{d.pid}/cmdline").startswith("bash") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return live(d.pid).runs_script
+    finally:
+        os.killpg(d.pid, 9)  # the shell and its sleep, a group of their own
+        d.wait()
+fed = seen(["bash"], stdin=subprocess.PIPE)  # printf 'job; exec job' | bash
+main, term = pty.openpty()
 try:
-    import time
-    deadline = time.monotonic() + 10
-    while not mg._read(f"/proc/{d.pid}/cmdline").startswith("bash") and time.monotonic() < deadline:
-        time.sleep(0.01)
-    seen = live(d.pid).runs_script
+    typed = seen(["bash"], stdin=term)  # a shell a person types into
 finally:
-    os.killpg(d.pid, 9)  # the shell and its sleep, a group of their own
-    d.wait()
-print(json.dumps([mg.shell_runs_script(a) for a in cases] + [seen]))`)).toEqual([false, false, false, false, false, false, true, true, true, true, true, true, true]);
+    os.close(main); os.close(term)
+print(json.dumps([on_tty, stdin, seen(["bash", "-c", "sleep 60; exec sleep 61"]), fed, typed]))`)).toEqual([
+      [false, false, false, false, false, false, false, false, false, true, true, true, true, true, true, true],
+      [true, true, true, true, false], true, true, false]);
   });
 
   it('a sampling zone below a threshold is refused', () => {
@@ -1665,6 +1679,94 @@ finally:
         except ProcessLookupError:
             pass
 print(json.dumps(out))`)).toEqual([2, true, ['T', 'T'], []]);
+  });
+
+  it('a victim run again (SIGCONT) while the look before the kill reads it withdraws the kill, so its fork escapes no confirmation', () => {
+    expect(runJson<unknown>(`
+import signal, subprocess, time
+code = ("import signal, subprocess, time\\n"
+        "def cont(*_):\\n    print(subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL).pid, flush=True)\\n"
+        "signal.signal(signal.SIGCONT, cont)\\nprint('up', flush=True)\\nwhile True:\\n    time.sleep(1)\\n")
+a = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+made = []
+def look():
+    os.kill(a.pid, signal.SIGCONT)  # a supervisor continues it during the look
+    made.append(int(a.stdout.readline()))
+    return True
+try:
+    a.stdout.readline()
+    w = mg.kill_procs([live(a.pid)], 2.0, ready=look)
+    out = [w.sent, w.confirmed, w.withdrawn, w.unstopped, a.poll() is None]
+finally:
+    a.kill(); a.wait()
+    for pid in made:
+        os.kill(pid, 9)
+print(json.dumps(out))`)).toEqual([0, false, true, true, true]);
+  });
+
+  it('a victim run again after an earlier one was killed gets no signal, and the kill stays unconfirmed', () => {
+    expect(runJson<unknown>(`
+import signal, subprocess, time
+from unittest import mock
+a = subprocess.Popen(["sleep", "60"])
+b = subprocess.Popen(["sleep", "60"])
+real = mg.signal.pidfd_send_signal
+def first(fd, sig, *x):
+    real(fd, sig, *x)
+    if sig == signal.SIGKILL:  # a supervisor continues the second victim right after the first one's signal
+        os.kill(b.pid, signal.SIGCONT)
+        while mg._stat_fields(b.pid)[1] == "T":
+            time.sleep(0.01)
+try:
+    with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=first):
+        w = mg.kill_procs([live(a.pid), live(b.pid)], 2.0, ready=lambda: True)
+    out = [w.sent, w.confirmed, w.resumed, [p.pid == a.pid for p in w.victims], b.poll() is None]
+finally:
+    for x in (a, b):
+        x.kill(); x.wait()
+print(json.dumps(out))`)).toEqual([1, false, true, [true], true]);
+  });
+
+  it('a child forked between the last read of a stopped victim and its kill leaves the kill unconfirmed', () => {
+    expect(runJson<unknown>(`
+import ctypes, signal, subprocess, time
+from unittest import mock
+ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER: the orphan of the killed victim comes back here
+code = ("import signal, subprocess, time\\n"
+        "def cont(*_):\\n    print(subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL).pid, flush=True)\\n"
+        "signal.signal(signal.SIGCONT, cont)\\nprint('up', flush=True)\\nwhile True:\\n    time.sleep(1)\\n")
+a = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+b = subprocess.Popen(["sleep", "60"])
+made = []
+real = mg.signal.pidfd_send_signal
+def late(fd, sig, *x):
+    if sig == signal.SIGKILL and not made:  # the victim runs again after its last read, right before the signal
+        os.kill(a.pid, signal.SIGCONT)
+        made.append(int(a.stdout.readline()))
+    real(fd, sig, *x)
+try:
+    a.stdout.readline()
+    with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=late):
+        w = mg.kill_procs([live(a.pid)], 2.0, guards=(live(os.getpid()),), ready=lambda: True)
+    other = []
+    def unrelated(fd, sig, *x):
+        if sig == signal.SIGKILL and not other:  # a process started meanwhile by one that is no victim nor guard
+            other.append(subprocess.Popen(["sleep", "60"]))
+        real(fd, sig, *x)
+    with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=unrelated):
+        plain = mg.kill_procs([live(b.pid)], 2.0, ready=lambda: True)
+    for x in other:
+        x.kill(); x.wait()
+    out = [w.sent, w.confirmed, w.resumed, plain.sent, plain.confirmed, plain.resumed]
+finally:
+    for x in (a, b):
+        x.kill(); x.wait()
+    for pid in made:
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            pass
+print(json.dumps(out))`)).toEqual([1, false, true, 1, true, false]);
   });
 
   it('a victim that does not stop withdraws the kill; a withdrawn kill continues the victims, but not one stopped before', () => {
