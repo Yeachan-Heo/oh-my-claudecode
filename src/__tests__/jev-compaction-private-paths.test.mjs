@@ -338,6 +338,13 @@ describe('private paths reached through the shell directory', () => {
     await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location C:'), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Data\\Private' });
     // On another drive it is relative to the directory of that drive, which is not tracked: not the one of this drive.
     await expectHeld([ps('Set-Location C:\\Data'), ps('Set-Location D:Private'), ps('Get-Content list.csv')], [], { env, cwd: 'C:\\Work' });
+    // The aliases of the common switches take no value: the word after one is the target.
+    for (const alias of ['vb', 'db', 'wi', 'cf']) {
+      await expectHeld([ps(`Set-Location -${alias} C:\\Data\\Private`), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
+    }
+    // A block comment runs nothing, over any number of lines (a call of nothing else reads nothing).
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('<#\nSet-Location C:\\Work\n#>'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 2], { env, cwd: 'C:\\Work' });
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('<# note #> Set-Location C:\\Work'), ps('Get-Content list.csv')], [0], { env, cwd: 'C:\\Work' });
     // return, exit, break, continue and throw may end the script before the change after them.
     for (const word of ['return', 'exit', 'break', 'continue', 'throw']) {
       await expectHeld([ps('Set-Location C:\\Data\\Private'), ps(`${word}; Set-Location C:\\Work`), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Work' });
@@ -1619,6 +1626,14 @@ describe('a chain of calls, each copying what the call before it derived from a 
     const found = withheldWithCopies(messages, cfg, undefined, Date.now() + 60000);
     expect(found.copyHeld.size).toBe(N);
     expect(found.texts).toHaveLength(N + 1);
+  });
+
+  it('keeps the copy hold an earlier compaction gave a call still awaiting its result, and no other hold as one', () => {
+    const messages = [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'pending-1', name: 'Bash', input: { command: 'echo done' } },
+      { tool_use_id: 'pending-2', name: 'Bash', input: { command: 'echo other' } }] }];
+    const held = new Map([['pending-1', 'a copy of a withheld result'], ['pending-2', '/data/clients']]);
+    const found = withheldWithCopies(messages, cfg, { secret: new Map(), held, moves: new Map() }, Date.now() + 60000);
+    expect([...found.copyHeld]).toEqual(['pending-1']);
   });
 });
 

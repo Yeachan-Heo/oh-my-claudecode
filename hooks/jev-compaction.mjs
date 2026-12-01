@@ -1792,6 +1792,8 @@ const POWERSHELL_PLAIN_CD = new Set(['cd', 'chdir', 'set-location', 'sl']);
 // The parameters of Set-Location (and Push-Location) that take no value, and the ones whose value is the target: every other parameter, a common one
 // such as -ErrorAction included, takes the word after it (or the part after its colon) as its value. A parameter may be shortened to any prefix.
 const POWERSHELL_SWITCHES = ['passthru', 'verbose', 'debug', 'whatif', 'confirm'];
+// The aliases of the common switches, which are matched whole (-wi, of -WhatIf, makes no change at all: runShell).
+const POWERSHELL_SWITCH_ALIASES = new Set(['vb', 'db', 'cf']);
 const POWERSHELL_PATH_PARAMETERS = ['path', 'literalpath', 'pspath', 'lp'];
 function powershellTarget(args) {
   for (let i = 0; i < args.length; i++) {
@@ -1806,7 +1808,7 @@ function powershellTarget(args) {
       continue;
     }
     // the value of a path parameter is the next word, read as a positional one; the value of any other parameter is passed over
-    if (!path && !POWERSHELL_SWITCHES.some((s) => s.startsWith(name))) i++;
+    if (!path && !POWERSHELL_SWITCHES.some((s) => s.startsWith(name)) && !POWERSHELL_SWITCH_ALIASES.has(name)) i++;
   }
   return undefined;
 }
@@ -1990,6 +1992,10 @@ function shellCommands(command, powershell) {
     } else if (c === escape && next && !/[\w.-]/.test(next)) {
       if (next !== '\n') word = (word ?? '') + next;
       i++;
+    } else if (powershell && c === '<' && next === '#') {
+      // A block comment of PowerShell, <# to #>, over any number of lines: none of it runs.
+      const end = command.indexOf('#>', i + 2);
+      i = (end < 0 ? command.length : end + 2) - 1;
     } else if (c === '#' && word === undefined) {
       const end = command.indexOf('\n', i);
       i = (end < 0 ? command.length : end) - 1;
@@ -5967,7 +5973,8 @@ function inputStrings(input) {
 export function withheldWithCopies(messages, cfg, marks, deadline) {
   const search = { blockTraces: cfg.blockTraces, tailFrom: messages.length };
   const base = marks ?? { secret: new Map(), held: new Map(), moves: new Map() };
-  const copyHeld = new Set();
+  // A call an earlier compaction held for a copy stays held for it (an unfinished call whose result still comes, after a second summary as well).
+  const copyHeld = new Set([...base.held].filter(([, why]) => why === COPY_HOLD).map(([id]) => id));
   // A round searches the candidates with the copies found so far among the held calls of the marks, so what a held call starts takes its hold (the notification of a
   // background copy, a read of its output file) and joins the withheld texts; the rounds end when one finds no new copy.
   for (;;) {
