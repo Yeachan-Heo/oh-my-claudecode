@@ -6,6 +6,7 @@
  *
  * Performance optimizations:
  * - Tail-based parsing: reads only the last ~500KB of large transcripts
+ *   (call counts cover the whole file, see call-counter.ts)
  * - Bounded agent map: caps at 50 agents during parsing
  * - Early termination: stops when enough running agents found
  */
@@ -13,6 +14,7 @@ import { createReadStream, existsSync, statSync, openSync, readSync, closeSync, 
 import { createInterface } from "readline";
 import { basename } from "path";
 import { classifyAgentSpawn, parseIncomingAgentWrapper } from "./agent-kind.js";
+import { countCall, countTranscriptCalls, isAgentTool, isSkillTool, } from "./call-counter.js";
 // Performance constants
 // 4MB tail window: enough to catch the full tool_use → tool_result → task-notification
 // chain for agent-heavy sessions (typically ~30-50KB per agent call, so 4MB covers
@@ -101,6 +103,8 @@ export async function parseTranscript(transcriptPath, options) {
     };
     let sessionTotalsReliable = false;
     const observedSessionIds = new Set();
+    const seenCalls = new Set();
+    let callCountsPending = false;
     try {
         const stat = statSync(transcriptPath);
         const fileSize = stat.size;
@@ -111,12 +115,19 @@ export async function parseTranscript(transcriptPath, options) {
                     continue;
                 try {
                     const entry = JSON.parse(line);
-                    processEntry(entry, agentMap, latestTodos, result, MAX_AGENT_MAP_SIZE, backgroundAgentMap, sessionTokenTotals, observedSessionIds);
+                    processEntry(entry, agentMap, latestTodos, result, seenCalls, MAX_AGENT_MAP_SIZE, backgroundAgentMap, sessionTokenTotals, observedSessionIds);
                 }
                 catch {
                     // Skip malformed lines
                 }
             }
+            // The counts so far cover the tail only. Replace them with the counts of
+            // the whole file once those are complete.
+            const fileCounts = countTranscriptCalls(transcriptPath, options?.callCountStatePath);
+            if (fileCounts)
+                Object.assign(result, fileCounts);
+            else
+                callCountsPending = true;
             // Token totals from a tail-read are partial (we only saw the last MAX_TAIL_BYTES).
             // Still surface them when token data was found so the HUD shows something useful.
             sessionTotalsReliable = sessionTokenTotals.seenUsage;
@@ -132,7 +143,7 @@ export async function parseTranscript(transcriptPath, options) {
                     continue;
                 try {
                     const entry = JSON.parse(line);
-                    processEntry(entry, agentMap, latestTodos, result, MAX_AGENT_MAP_SIZE, backgroundAgentMap, sessionTokenTotals, observedSessionIds);
+                    processEntry(entry, agentMap, latestTodos, result, seenCalls, MAX_AGENT_MAP_SIZE, backgroundAgentMap, sessionTokenTotals, observedSessionIds);
                 }
                 catch {
                     // Skip malformed lines
@@ -156,7 +167,8 @@ export async function parseTranscript(transcriptPath, options) {
     }
     const pendingPermissions = Array.from(pendingPermissionMap.values()).map(clonePendingPermission);
     const finalized = finalizeTranscriptResult(result, options, pendingPermissions);
-    if (cacheKey) {
+    // An unchanged file must be parsed again while its counts are still pending.
+    if (cacheKey && !callCountsPending) {
         if (transcriptCache.size >= TRANSCRIPT_CACHE_MAX_SIZE) {
             transcriptCache.clear();
         }
@@ -343,7 +355,7 @@ function extractTargetSummary(input, toolName) {
 /**
  * Process a single transcript entry
  */
-function processEntry(entry, agentMap, latestTodos, result, maxAgentMapSize = 50, backgroundAgentMap, sessionTokenTotals, observedSessionIds) {
+function processEntry(entry, agentMap, latestTodos, result, seenCalls, maxAgentMapSize = 50, backgroundAgentMap, sessionTokenTotals, observedSessionIds) {
     const timestamp = entry.timestamp ? new Date(entry.timestamp) : new Date();
     if (entry.sessionId) {
         observedSessionIds?.add(entry.sessionId);
@@ -430,13 +442,9 @@ function processEntry(entry, agentMap, latestTodos, result, maxAgentMapSize = 50
         }
         // Track tool_use for Task (agents) and TodoWrite
         if (block.type === "tool_use" && block.id && block.name) {
-            result.toolCallCount++;
+            countCall(result, seenCalls, block.id, block.name);
             result.lastToolName = block.name;
-            if (block.name === "Task" ||
-                block.name === "proxy_Task" ||
-                block.name === "Agent" ||
-                block.name === "proxy_Agent") {
-                result.agentCallCount++;
+            if (isAgentTool(block.name)) {
                 const input = block.input;
                 // Named Task/Agent spawns are teammates on the native agent team;
                 // unnamed spawns are anonymous subagents (issue #3666).
@@ -522,8 +530,7 @@ function processEntry(entry, agentMap, latestTodos, result, maxAgentMapSize = 50
                     }
                 }
             }
-            else if (block.name === "Skill" || block.name === "proxy_Skill") {
-                result.skillCallCount++;
+            else if (isSkillTool(block.name)) {
                 // Track last activated skill
                 const input = block.input;
                 if (input?.skill) {
