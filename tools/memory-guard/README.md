@@ -129,7 +129,7 @@ on the same memory picture of the host.
   was started in (`PWD` of its environment, no other variable is read) and against a directory given with `--cwd` (Bun
   resolves its entry there), so a main that changed its directory keeps its
   protection and its children keep it as their session-main ancestor. A path attached to an option
-  (`node --require=/opt/.../@anthropic-ai/claude-agent-sdk/register.js -e ...`) is read as an argument too, so a
+  (`node --require=/opt/.../@anthropic-ai/claude-agent-sdk/register.js -e ...`, Bun's `-r/opt/.../register.js`) is read as an argument too, so a
   launcher marker in a preload protects a main run from a string. What it does not cover: a main whose arguments no longer name the launcher (a wrapper that rewrites argv
   before running the real entry point), a main run from a string or a pipe (`node -e`, heredoc scripts), a launcher
   shim with an unexpected basename, a main whose working directory cannot be read and whose launcher is a relative
@@ -168,6 +168,8 @@ on the same memory picture of the host.
 - A session below the minimum candidate size is invisible to the guard (many average jobs at once), as is growth outside
   processes (page cache, tmpfs) and an allocator faster than the headroom to the growth threshold reaches the kernel's
   limits first.
+- A stop signal (SIGTERM, SIGINT) during `--once` ends the evaluation like one in the loop: the victims stopped so far are
+  continued, none is left stopped.
 - No installation: no service file is shipped, nothing is written outside the log; enabling is starting the process.
 - It is a different problem than the in-process host load gate of `src/lib/host-load-gate.ts` (which delays new
   expensive operations of one session while the host is busy; it never ends a process): the memory guard acts on the

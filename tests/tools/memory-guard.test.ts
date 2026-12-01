@@ -1903,12 +1903,12 @@ print(json.dumps(out))`)).toEqual([true, true, true]);
 sdk = "/opt/n/node_modules/@anthropic-ai/claude-agent-sdk/register.js"
 c = cli()
 out = []
-for opt in ("--require=", "--import=", "-r="):
+for opt in ("--require=", "--import=", "-r=", "-r"):  # -rFILE: Bun's short option with its value attached
     files = mg.file_args(["node", opt + sdk, "-e", "1"], "/home/ops/project", tuple(c.protected_exe_markers))
     out.append(sdk in files)
 main = proc("node", 2.0, adj=0, exe="/usr/bin/node")._replace(files=mg.file_args(["node", "--require=" + sdk, "-e", "1"], "/home/ops", tuple(c.protected_exe_markers)))
 out.append(bool(mg.is_member(main, c)))
-print(json.dumps(out))`)).toEqual([true, true, true, false]);
+print(json.dumps(out))`)).toEqual([true, true, true, true, false]);
   });
 
   it('the executable decides Node or Bun over a custom argv[0], and a file: URL entry may start with a dash', () => {
@@ -2811,6 +2811,24 @@ with mock.patch("builtins.open", side_effect=no_v2), \\
     p = mg.platform_problem()
     code = mg.main(["--once"], system=Dead())
 print(json.dumps([p is not None, code == 2, "cgroup v2" in err.getvalue()]))`)).toEqual([true, true, true]);
+  });
+
+  it('a stop signal during a one-shot kill continues the victims it stopped instead of ending the guard at once', () => {
+    expect(runJson<unknown>(`
+import io, contextlib, signal, subprocess
+kid = subprocess.Popen(["sleep", "60"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+class Once(Fake):
+    def kill(self, victims, wait_s, guards=(), ready=None):
+        # the stop arrives while the victims are held stopped and the pressure is read again
+        return mg.kill_procs([live(kid.pid)], 1.0, self.wake_r, ready=lambda: os.kill(os.getpid(), signal.SIGTERM) or True)
+env = Once([proc("python", 17.0, start=YOUNG, pid=90, ppid=1)], meminfo(10.0))
+try:
+    with contextlib.redirect_stderr(io.StringIO()):
+        code = mg.main(["--once"], system=env)
+    out = [code, env.lines[-1], kid.poll() is None, mg._stat_fields(kid.pid)[1] != "T", signal.getsignal(signal.SIGTERM) == signal.SIG_DFL]
+finally:
+    kid.kill(); kid.wait()
+print(json.dumps(out))`)).toEqual([0, 'result=stopped', true, true, true]);
   });
 
   it('a config document of the wrong kind ends with status 2 naming the key', () => {

@@ -783,8 +783,13 @@ def file_args(argv: list, cwd: str, markers: tuple = (), launch_cwd: str = "") -
     # against its working directory, which it may change
     bases = [cwd] + [d for d in (launch_cwd, *_cwd_options(argv)) if d and d != cwd]
     for arg in argv[1:MAX_FILE_ARGS + 1]:
-        # the value attached to an option (--require=/opt/.../register.js) is read as an argument of its own as well
-        for a, base in ((a, base) for a in ((arg, arg.split("=", 1)[1]) if arg.startswith("-") and "=" in arg else (arg,)) for base in bases):
+        # the value attached to an option (--require=/opt/.../register.js, Bun's -r/opt/.../register.js) is read as an argument of its own as well
+        values = [arg]
+        if arg.startswith("-") and "=" in arg:
+            values.append(arg.split("=", 1)[1])
+        if arg[:1] == "-":  # what follows a short option's letter (also of a long one: a path it makes up protects, which fails closed)
+            values.append(arg[2:])
+        for a, base in ((a, base) for a in values for base in bases):
             f = _path_arg(a, base, equals=True)
             if f and ("/" in a or a[:5].lower() == "file:" or os.path.isfile(f) or any(m in f for m in markers)) and f not in out:
                 out.append(f)
@@ -1585,13 +1590,7 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
 def loop(cfg: SimpleNamespace, env: System, st: State, own_pid: int, max_steps: Optional[int] = None) -> int:
     """The loop: evaluate, sleep, repeat; SIGTERM and SIGINT end it with exit 0 (a clean stop). Test loops with a
     step bound install no signal handlers."""
-    previous = []
-    if max_steps is None:
-        def on_stop(signum, frame):
-            st.stopping = True
-            env.wake()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            previous.append((sig, signal.signal(sig, on_stop)))
+    previous = stop_handlers(env, st) if max_steps is None else []
     try:
         errors, last_error, steps = 0, float("-inf"), 0
         while (max_steps is None or steps < max_steps) and not st.stopping:
@@ -1615,6 +1614,15 @@ def loop(cfg: SimpleNamespace, env: System, st: State, own_pid: int, max_steps: 
         for sig, handler in previous:
             signal.signal(sig, handler)
     return 0
+
+
+def stop_handlers(env: System, st: State) -> list:
+    """SIGTERM and SIGINT request a stop (st.stopping, a wake of a wait) instead of ending the process at once, so a kill under
+    way continues the victims it stopped; the handlers they replace, for putting back."""
+    def on_stop(signum, frame):
+        st.stopping = True
+        env.wake()
+    return [(sig, signal.signal(sig, on_stop)) for sig in (signal.SIGINT, signal.SIGTERM)]
 
 
 def platform_problem() -> Optional[str]:
@@ -1733,11 +1741,16 @@ def main(argv: list, system: Optional[System] = None) -> int:
     env.write(start_line(cfg, os.getpid()))
     st = State()
     if cfg.once:
+        # a stop during the one evaluation ends it like one in the loop: the victims stopped so far are continued
+        previous = stop_handlers(env, st)
         try:
             result = step(cfg, env, st, os.getpid())
         except Exception as e:
             env.write_error(f"read error: {type(e).__name__}: {e}")
             return 1
+        finally:
+            for sig, handler in previous:
+                signal.signal(sig, handler)
         env.write(f"result={result}")
         return 0
     env.lock_memory()
