@@ -1858,6 +1858,17 @@ function heredocAt(command, at) {
     if (c === '\\' && command[i + 1] === '\n') i++; // a line continuation is removed
     else if (c === '\\' && i + 1 < command.length) mark += command[++i];
     else if (c === '$' && command[i + 1] === '"') continue; // $"..." is quoted like "..."
+    else if ((c === '$' && command[i + 1] === '(') || c === '`') {
+      // a substitution in the mark is not run: its text up to its close is part of the mark (<<$(printf EOF), <<`x`)
+      let end = command.length;
+      if (c === '`') end = command.indexOf('`', i + 1) + 1 || end;
+      else for (let j = i + 1, depth = 0; j < command.length; j++) {
+        if (command[j] === '(') depth++;
+        else if (command[j] === ')' && --depth === 0) { end = j + 1; break; }
+      }
+      mark += command.slice(i, end);
+      i = end - 1;
+    }
     else if (c === '$' && command[i + 1] === "'") {
       // $'...' is quoted like '...', with its backslash escapes expanded
       for (i += 2; i < command.length && command[i] !== "'"; i++) {
@@ -1941,7 +1952,7 @@ function resolvePath(dir, text, home) {
     if (part === '.' || (part === '' && out.length)) continue;
     if (part !== '..') out.push(part);
     else if (out.length > 1) out.pop();
-    else if (out[0] !== '') return undefined;
+    else if (out[0] !== '' && !/^[a-z]:$/.test(out[0])) return undefined; // .. at a root (/ or a drive) stays there
   }
   return out.join('/');
 }
@@ -2162,7 +2173,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   // of it ends the call with its status, and the call is an error). A command whose status a later command hides (`cd /missing 2>/dev/null; true`) may
   // have failed unseen.
   // The words of a change anywhere in the command, also inside a word (the string of eval or bash -c), and the ones read as the verb of a command.
-  const cdWords = commands.reduce((n, c) => n + c.words.flatMap((w) => w.split(/[\s;&|()`]+/)).filter((w) => (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(w.replace(/^\\/, '').toLowerCase())).length, 0);
+  const cdWords = commands.reduce((n, c) => n + c.words.flatMap((w) => w.split(/[\s;&|()`]+/)).filter((w) => (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has((powershell ? w.replace(/^\\/, '').replace(/^[a-z_][\w.]*\\(?=[^\\]+$)/i, '') : unescaped(w)).toLowerCase())).length, 0);
   let changed = 0;
   const decides = new Array(commands.length);
   // Read from the end: `chained` is whether every command after this one but the last follows by &&, `later` whether there is a command after it.
@@ -2240,9 +2251,12 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       const push = verb.startsWith('push');
       const pop = verb.startsWith('pop');
       // A turn of the stack (pushd +1, popd -0) cannot be followed: it keeps a private state, and takes the one of any directory in the stack.
-      // Only before `--`: after it +1 is a directory (pushd -- +1).
-    const args = words.slice(k + 1);
-    const turn = !powershell && (push || pop) && args.slice(0, args.includes('--') ? args.indexOf('--') : args.length).some((w) => /^[+-]\d+$/.test(w));
+      // Only before `--`: after it +1 is a directory (pushd -- +1). In PowerShell a named stack (-StackName) is not followed either: the one stack
+      // kept here is not the stack it pushes to or pops from.
+      const args = words.slice(k + 1);
+      const turn = (push || pop) && (powershell
+        ? args.some((w) => /^-s/i.test(w))
+        : args.slice(0, args.includes('--') ? args.indexOf('--') : args.length).some((w) => /^[+-]\d+$/.test(w)));
       // A pushd without a target brings the top of the stack back (in PowerShell it stays).
       const swap = pop || (push && target === undefined && !powershell);
       const was = shell.stack.top;
@@ -2263,7 +2277,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       // A stack the tracker cannot follow exactly (a turn, an option such as -n, a call that failed and may have left the stack as it was) is replaced
       // by one that never ends and holds the private state of the shell, of the stack before and of the target in every entry: any popd after it
       // leads into a private directory (fail closed), until a plain cd leaves it and no pushd or popd follows.
-      if (!powershell && (push || pop) && (turn || failed || words.slice(k + 1).some((w) => /^[-+]./.test(w)))) {
+      if ((push || pop) && (turn || (!powershell && (failed || words.slice(k + 1).some((w) => /^[-+]./.test(w)))))) {
         const unsure = now.held ?? was?.held ?? to.held ?? named;
         if (unsure !== undefined) {
           const endless = { x: { dir: undefined, held: unsure }, held: unsure };

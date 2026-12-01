@@ -272,6 +272,14 @@ describe('private paths reached through the shell directory', () => {
     await expectHeld([bash('cat <<EOF > out.txt\n/data/clients/list.csv\nEOF'), bash('cat build.log')], [0]);
   });
 
+  it('runs no substitution in a here-document mark, and reads the commands after the document', async () => {
+    await expectHeld([bash('cd /data'), bash('cat <<$(printf EOF)\npayload\n$(printf EOF)\ncd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
+  });
+
+  it('reads a change hidden by a backslash inside eval', async () => {
+    await expectHeld([bash('cd /data'), bash("eval 'c\\d /data/clients'"), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
+  });
+
   it('reads a mark after a continued here-document operator and blanks', async () => {
     await expectHeld([bash('cd /data'), bash('cat <<\\\n  EOF\nhello\nEOF\ncd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
   });
@@ -384,6 +392,16 @@ describe('private paths reached through the shell directory', () => {
     await expectHeld([ps("Set-Location @'\nC:\\Data\\Private\n'@"), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
     // A backtick at the end of a line inside double quotes continues the word.
     await expectHeld([ps('Set-Location "C:\\Data\\Pri`\nvate"'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
+    // .. at the root of a drive stays there.
+    const root = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Private' };
+    await expectHeld([ps('Set-Location C:\\'), ps('Set-Location ..'), ps('Get-Content Private\\list.csv')], [2], { env: root, cwd: 'C:\\Work' });
+    await expectHeld([ps('Set-Location C:\\Private'), ps('Set-Location ..\\..\\..'), ps('Set-Location Private'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 2, 3], { env: root, cwd: 'C:\\Work' });
+    // A named stack (-StackName) is not followed: the one stack kept here is not it.
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Push-Location C:\\Work -StackName s1'), ps('Set-Location C:\\Work'), ps('Push-Location C:\\Else -StackName s2'),
+      ps('Pop-Location -StackName s1'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 5], { env, cwd: 'C:\\Work' });
+    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Push-Location C:\\Work -st:s1'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 2], { env, cwd: 'C:\\Work' });
+    // A change a module qualifies inside text that runs is taken as entering a directory it names.
+    await expectHeld([ps("Invoke-Expression 'Microsoft.PowerShell.Management\\Set-Location C:\\Data\\Private'"), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
     // A module may qualify the name of the command.
     await expectHeld([ps('Microsoft.PowerShell.Management\\Set-Location C:\\Data\\Private'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
     await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Microsoft.PowerShell.Management\\Set-Location C:\\Work'), ps('Get-Content list.csv')], [0], { env, cwd: 'C:\\Work' });
@@ -1949,6 +1967,9 @@ describe('a here-document whose mark is any shell word', () => {
     ['an ANSI-C quoted mark', "cat <<$'EOF'\nhello\nEOF\ncd /work/app"],
     ['a mark continued over a line', 'cat <<EO\\\nF\nhello\nEOF\ncd /work/app'],
     ['a mark after a continued operator and blanks', 'cat <<\\\n  EOF\nhello\nEOF\ncd /work/app'],
+    ['a mark with a command substitution', 'cat <<$(printf EOF)\nhello\n$(printf EOF)\ncd /work/app'],
+    ['a mark with a nested substitution', 'cat <<$(a (b) c)\nhello\n$(a (b) c)\ncd /work/app'],
+    ['a backquoted mark', 'cat <<`echo E F`\nhello\n`echo E F`\ncd /work/app'],
     ['an ANSI-C quoted mark with escapes', "cat <<$'E\\x4f\\106 \\'\\t'\nhello\nEOF '\t\ncd /work/app"],
     ['a $"..." quoted mark', 'cat <<$"EOF"\nhello\nEOF\ncd /work/app'],
     ['an ANSI-C quoted mark with code points', "cat <<$'E\\u004f\\U00000046'\nhello\nEOF\ncd /work/app"],
