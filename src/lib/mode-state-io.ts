@@ -1761,6 +1761,51 @@ export function findSessionOwnedStateCandidates(
   return [...matches.values()];
 }
 
+/**
+ * Batched form of findSessionOwnedStateCandidates for every id in sessionIds.
+ * Returns the same candidates in the same order as
+ * sessionIds.flatMap((sid) => findSessionOwnedStateCandidates(mode, sid, directory)),
+ * but resolves each session path and reads each state file once per call
+ * instead of once per requested session (N x N for a broad clear).
+ */
+export function findSessionOwnedStateCandidatesForSessions(
+  mode: string,
+  sessionIds: readonly string[],
+  directory?: string,
+): StateFileDiscovery[] {
+  const baseDir = resolveStateRoot(directory);
+  const pathBySession = new Map<string, string>();
+  const sessionPath = (sid: string): string => {
+    let path = pathBySession.get(sid);
+    if (path === undefined) {
+      path = resolveSessionStatePath(mode, sid, baseDir);
+      pathBySession.set(sid, path);
+    }
+    return path;
+  };
+  const discoveries = new Map<string, StateFileDiscovery | null>();
+  const discover = (path: string): StateFileDiscovery | null => {
+    if (!discoveries.has(path)) discoveries.set(path, discoverStateFile(path));
+    return discoveries.get(path) ?? null;
+  };
+  const listedPaths = listSessionIds(baseDir).map(sessionPath);
+  const results: StateFileDiscovery[] = [];
+  for (const sessionId of sessionIds) {
+    const matches = new Map<string, StateFileDiscovery>();
+    const expectedPath = sessionPath(sessionId);
+    const expected = discover(expectedPath);
+    if (expected && canClearStateForSession(expected.state, sessionId)) {
+      matches.set(expectedPath, expected);
+    }
+    for (const candidatePath of listedPaths) {
+      const candidate = discover(candidatePath);
+      if (candidate?.ownerSessionId === sessionId) matches.set(candidatePath, candidate);
+    }
+    results.push(...matches.values());
+  }
+  return results;
+}
+
 export function findSessionOwnedStateFiles(mode: string, sessionId: string, directory?: string): string[] {
   return findSessionOwnedStateCandidates(mode, sessionId, directory).map((candidate) => candidate.path);
 }
