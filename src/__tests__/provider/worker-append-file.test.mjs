@@ -313,4 +313,21 @@ describe.skipIf(process.platform === 'win32')('provider worker append file', () 
     expect(readFileSync(r2.argv[at2 + 1], 'utf8')).not.toContain('MARKER-EQ-AF13');
     expect(r2.argv.slice(r2.argv.indexOf('--'))).toEqual(['--', 'MARKER-TASK-AF13', '--append-system-prompt=MARKER-EQ-AF13']);
   });
+  it('(AF-14) the fixed model and effort are stripped from the option prefix before `--` only: a --model/--effort pair in the positional suffix stays task text, and a resume word there does not drop the --session-id', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    const suffix = ['--', 'MARKER-TASK-AF14', '--model', 'MARKER-MODEL-AF14', '--effort', 'MARKER-EFFORT-AF14'];
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, ['--dangerously-skip-permissions', ...suffix], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.argv.slice(r.argv.indexOf('--'))).toEqual(suffix); // the task text survives verbatim
+    expect(r.argv.indexOf('--model')).toBeLessThan(r.argv.indexOf('--')); // the profile model sits in the option prefix
+    expect(r.argv[r.argv.indexOf('--model') + 1]).toBe('haiku');
+    expect(r.argv[r.argv.indexOf('--effort') + 1]).toBe('max');
+    const suffix2 = ['--', 'MARKER-TASK-AF14', '-c'];
+    const r2 = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, ['--dangerously-skip-permissions', ...suffix2], { cwd: repo });
+    expect(r2.status, r2.stderr).toBe(0);
+    expect(r2.argv.slice(r2.argv.indexOf('--'))).toEqual(suffix2);
+    expect(r2.argv).toContain('--session-id'); // a resume element in the task text is task text, the session keeps its id
+  });
 });

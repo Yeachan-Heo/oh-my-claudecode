@@ -287,8 +287,12 @@ function projectSettingSources(dir) {
 // project file from the worker directory, in the settings copy from the directory of the copy. So
 // every directory of `dirs` is written into the rule, as the //path form, and the carried rules
 // keep matching the paths the rule matched in the file, whatever way the host counts relative
-// forms. /path, ./path and path count from the directory itself, ../path from its parent, and a
-// pattern without a slash (*.env) matches at any depth and gets both forms. A leading ! is kept.
+// forms. /path, ./path and path count from the directory itself, ../path from its parent; a
+// pattern without a slash (*.env) matches at any depth, and so does a single directory segment
+// with /** or /* behind it (the host judges such a deny or ask rule at any depth:
+// Read(secrets/**) matches a directory named secrets at any depth), so both shapes also get the
+// **/ form, while every other shape stays at its anchored location. A specifier of * is the
+// whole-tool rule to the host (Read(*) == Read) and comes back as written. A leading ! is kept.
 // Glob characters of a directory (braces included: the matcher judges a brace group like the host
 // does at tool time) are escaped, so that the directory matches literally. A rule with
 // nothing to write in comes back as it is, as the only element of the list.
@@ -298,6 +302,7 @@ function anchorProjectRules(rule, ...dirs) {
   const m = PROJECT_PATH_RULE.exec(typeof rule === 'string' ? rule : '');
   const spec = m && m[2].trim();
   if (!m || !spec || spec.startsWith('//') || spec.startsWith('~') || !dirs.length) return [rule];
+  if (spec === '*') return [rule]; // the host reads a * specifier like no specifier (Tool(*) == Tool): the whole-tool rule is carried as written
   const negation = spec.startsWith('!') ? '!' : '';
   const pattern = negation ? spec.slice(1) : spec;
   if (pattern.startsWith('//') || pattern.startsWith('~')) return [rule];
@@ -313,8 +318,12 @@ function anchorProjectRules(rule, ...dirs) {
     }
     if (rest.startsWith('/')) rest = rest.slice(1);
     const head = base ? `${escapeGlob(base)}/` : '/';
-    // At any depth only when the pattern itself has no separator but a trailing one: one at the start or in the middle pins it to the directory
-    const anyDepth = rest !== '' && !pattern.replace(/\/+$/, '').includes('/');
+    // At any depth when the pattern itself has no separator but a trailing one (a start or middle
+    // one pins it to the directory), or when a relative pattern is one directory segment with /**
+    // or /* behind it: the host judges such a deny or ask rule at any depth (Read(secrets/**)
+    // matches a directory named secrets at any depth), while a /path pattern stays at its
+    // anchored location in every rule type
+    const anyDepth = rest !== '' && (!pattern.replace(/\/+$/, '').includes('/') || (!pattern.startsWith('/') && /^([^/]+)\/(\*\*|\*)$/.test(rest)));
     carried.add(`${m[1]}(${negation}/${head}${rest})`); // the //path form: one slash more than the absolute path
     if (anyDepth) carried.add(`${m[1]}(${negation}/${head}**/${rest})`);
   }

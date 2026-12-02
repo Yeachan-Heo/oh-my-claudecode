@@ -105,9 +105,9 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(r.settings.hooks.PostToolUse.map((g) => g.hooks[0].command)).toEqual(['echo local', 'echo shared']);
   });
 
-  it('(PS-3) a bare deny pattern is carried in both forms (the directory and any depth), a home rule and a negation stay as they are, duplicates keep their order', () => {
+  it('(PS-3) a bare deny pattern is carried in both forms (the directory and any depth), a single directory segment with /** or /* behind it too, a home rule and a negation stay as they are, duplicates keep their order', () => {
     const f = fixture();
-    const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Read(.env)', 'Read(~/secrets/**)', 'Read(//absolute/**)', 'Read(/shared/**)', 'Read(.env)'] } }));
+    const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Read(.env)', 'Read(~/secrets/**)', 'Read(//absolute/**)', 'Read(/shared/**)', 'Read(secrets/**)', 'Read(writes/*)', 'Read(.env)'] } }));
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
     expect(r.status, r.stderr).toBe(0);
     expect(r.settings.permissions.deny).toEqual([
@@ -115,7 +115,11 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
       abs(repo, '**/.env'),
       'Read(~/secrets/**)',
       'Read(//absolute/**)',
-      abs(repo, 'shared/**'),
+      abs(repo, 'shared/**'), // a /path pattern stays at its anchored location, the host pins it there
+      abs(repo, 'secrets/**'),
+      abs(repo, '**/secrets/**'), // the host judges a single-segment deny rule at any depth (nested copies included)
+      abs(repo, 'writes/*'),
+      abs(repo, '**/writes/*'),
       abs(repo, '.env'),
       abs(repo, '**/.env'),
     ]);
@@ -202,7 +206,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     writeFileSync(join(main, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { deny: ['Read(rel/**)'] } }));
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: tree });
     expect(r.status, r.stderr).toBe(0);
-    expect(r.settings.permissions.deny).toEqual([abs(main, 'rel/**'), abs(tree, 'rel/**')]);
+    expect(r.settings.permissions.deny).toEqual([abs(main, 'rel/**'), abs(main, '**/rel/**'), abs(tree, 'rel/**'), abs(tree, '**/rel/**')]); // the relative single-segment rule also gets its any-depth form per directory
   });
 
   it('(PS-9) hook groups of another shape are not carried: a group without command hooks, a broken matcher and a non-command hook are dropped without breaking the start', () => {
@@ -279,5 +283,35 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
     expect(text).not.toContain('MARKER-PS13-SECRET');
     expect(text).not.toContain('Contents of'); // every read is ask-protected, so the pre-read carries nothing
+  });
+  it('(PS-14) a Read(*) rule is the whole-tool rule to the host: the copy holds it as written and the pre-read refuses every instruction file with it', () => {
+    const f = fixture();
+    const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Read(*)'] } }));
+    writeFileSync(join(repo, 'CLAUDE.md'), '- @notes.md\n');
+    writeFileSync(join(repo, 'notes.md'), 'MARKER-PS14-SECRET\n');
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.settings.permissions.deny).toEqual(['Read(*)']); // Tool(*) == Tool to the host: carried as written, not re-anchored
+    expect(r.stderr).toContain(join(repo, 'CLAUDE.md'));
+    expect(r.stderr).toContain('carried project deny rule');
+    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    expect(text).not.toContain('MARKER-PS14-SECRET');
+    expect(text).not.toContain('Contents of'); // every read is denied, the chain file too
+  });
+  it('(PS-15) a single-segment deny rule reaches its nested copies in the pre-read: the import under vendor/secrets is refused like the host refuses it at tool time', () => {
+    const f = fixture();
+    const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Read(secrets/**)'] } }));
+    writeFileSync(join(repo, 'CLAUDE.md'), '- @vendor/secrets/notes.md\n- @top-notes.md\n');
+    mkdirSync(join(repo, 'vendor', 'secrets'), { recursive: true });
+    writeFileSync(join(repo, 'vendor', 'secrets', 'notes.md'), 'MARKER-PS15-SECRET\n');
+    writeFileSync(join(repo, 'top-notes.md'), 'MARKER-PS15-KEPT\n');
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.settings.permissions.deny).toEqual([abs(repo, 'secrets/**'), abs(repo, '**/secrets/**')]);
+    expect(r.stderr).toContain(join(repo, 'vendor', 'secrets', 'notes.md'));
+    expect(r.stderr).toContain('carried project deny rule');
+    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    expect(text).not.toContain('MARKER-PS15-SECRET');
+    expect(text).toContain('MARKER-PS15-KEPT'); // the rule widens only to the depth the host gives it
   });
 });

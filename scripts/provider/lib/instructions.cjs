@@ -56,8 +56,10 @@ const vaultNamedSegment = (segment) => {
   return /(?:^|[^a-z])safe(?![a-z])/.test(s);
 };
 
-// The @path import depth the host documents.
-const IMPORT_DEPTH = 5;
+// The @path import depth the host documents
+// ("a maximum depth of four hops": the chain file is hop 0, so the imports up to the fourth hop
+// are carried and the fifth is summarized in one line)
+const IMPORT_DEPTH = 4;
 
 // A file bigger than this is not read at all and not carried (one line into `warnings`).
 const FILE_LIMIT = 1024 * 1024;
@@ -135,9 +137,10 @@ const withinArea = (path, area) => Array.isArray(area) && area.some((root) => {
 
 // A resolved path covered by a carried project deny (or ask) rule. The carried rules
 // (anchorProjectRules in settings.cjs) hold path rules of Read/Edit/Write/MultiEdit in the
-// //absolute-glob form, whole-tool rules without a specifier (a bare Read, Edit, Write or
-// MultiEdit covers every path) and rules that were never anchored (a home rule like
-// Read(~/.ssh/**), a non-path rule, a negation). A rule
+// //absolute-glob form, the bare Read and a Read(*) held as written (both cover every path: the
+// host reads a * specifier like no specifier, and a bare Edit, Write or MultiEdit covers only its
+// own tool, which protects no read of the pre-read) and rules that were never anchored (a home
+// rule like Read(~/.ssh/**), a non-path rule, a negation). A rule
 // covers the path when its pattern matches: /abs and //abs count from the root, ~/x from the home,
 // ./x from the worker directory, a pattern without a separator matches at any depth. The pattern is
 // compiled the way the host judges it at tool time: * (any run without a separator), ** (any run),
@@ -146,11 +149,15 @@ const withinArea = (path, area) => Array.isArray(area) && area.some((root) => {
 // counterparts at tool time; \x is the literal x, every other character matches literally. A class
 // or a group that never closes matches its own spelling only (like an unmatched glob character in
 // gitignore), and a pattern that cannot be compiled covers nothing, as before. A negated rule (a
-// leading !) exempts the paths it matches, last match wins (the semantics of a rule list).
-// The whole-tool spellings of the path rules (a rule without a specifier): such a rule covers
-// every path, the way the host judges `permissions.deny: ["Read"]` at tool time. A bare tool
-// outside these four protects no read of the pre-read and covers nothing here.
-const WHOLE_TOOL_RULES = new Set(['Read', 'Edit', 'Write', 'MultiEdit']);
+// leading !) never releases here: the host reads a ! pattern relative to the current directory even
+// when /, ~/ or // follows the !, so a negation carves nothing out of the anchored rules the list
+// holds. The whole-tool spellings of the path rules (a rule without a specifier): the host judges a
+// bare `Read` in `permissions.deny` as covering every read at tool time, while a bare Edit, Write
+// or MultiEdit covers only its own tool, so only the bare Read (and a Read(*), the same rule to the
+// host) covers every path here; a bare tool without paths (Bash, WebFetch) protects no read and
+// covers nothing here.
+const WHOLE_TOOL_RULES = new Set(['Read']);
+const WHOLE_READ_STAR = /^Read\(\*\)$/; // the host reads a * specifier like no specifier (Tool(*) == Tool)
 const escapeLiteral = (c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // One character class, p[start] === '[': the content up to the closing bracket, a leading ! or ^
 // negates it, a ] first in the content is a member. Returns the regular-expression source and the
@@ -227,7 +234,7 @@ function coveredByDeny(path, deny, { home } = {}) {
   let covered = false;
   for (const rule of deny) {
     if (typeof rule !== 'string') continue;
-    if (WHOLE_TOOL_RULES.has(rule)) { covered = true; continue; } // a whole-tool rule covers every path
+    if (WHOLE_TOOL_RULES.has(rule) || WHOLE_READ_STAR.test(rule)) { covered = true; continue; } // a bare Read (or Read(*)) covers every path
     const m = /^(Read|Edit|Write|MultiEdit)\((.*)\)$/.exec(rule);
     if (!m) continue;
     let spec = m[2].trim();
@@ -236,7 +243,7 @@ function coveredByDeny(path, deny, { home } = {}) {
     if (!a) continue; // a relative pattern without an anchor is not judged here (the carried list anchors it, the rest is not a path rule)
     let matched = false;
     try { matched = new RegExp(`^${compileGlob(a.pattern)}$`).test(path); } catch { matched = false; }
-    if (matched) covered = !negated;
+    if (matched && !negated) covered = true; // a negated rule carves nothing out of the anchored rules of the list
   }
   return covered;
 }
@@ -264,7 +271,8 @@ const blankLine = (text) => text.replace(/[^\n]/g, ' ');
 // The text with the Markdown code ranges blanked (every character a space, the line structure
 // kept): a fenced code block (``` or ~~~, up to three spaces of indent, the closing fence of the
 // same character at least as long), an indented code block and the inline code spans of the
-// remaining lines. An indented code block opens after a blank or missing line and stays open over
+// remaining lines. An indented code block opens after a blank or missing line (a closing fence
+// leaves that state on, so an indented line right behind it opens a block too) and stays open over
 // its consecutive indented lines and the blank lines inside it, until a line that is neither ends
 // it (a fence opens above it and ends it too), so a list item continued on the next line (no blank
 // line before) stays prose. The host does not evaluate an @import inside code, so the import scan
@@ -277,7 +285,7 @@ function withoutCodeRanges(text) {
   for (const line of text.split('\n')) {
     if (fence) {
       const close = /^[ \t]{0,3}(`+|~+)[ \t]*$/.exec(line);
-      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) { fence = null; out.push(''); } else out.push(blankLine(line));
+      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) { fence = null; out.push(''); afterBlank = true; } else out.push(blankLine(line));
       continue;
     }
     const open = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);

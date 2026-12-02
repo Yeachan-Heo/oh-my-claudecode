@@ -157,11 +157,11 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(instructions.isDocument('/x/notes.json')).toBe(false);
   });
 
-  it('(WI-9) a resolved path covered by a carried project deny rule is refused; a negated rule exempts; classes and braces are judged like the host judges them at tool time', () => {
+  it('(WI-9) a resolved path covered by a carried project deny rule is refused; a negated rule carves nothing out of the anchored rules; classes and braces are judged like the host judges them at tool time', () => {
     const deny = ['Read(//private/**)', 'Read(~/secrets/**)', 'Read(!//private/open/**)', 'Read(//w/dir/[a-z].md)', 'Read(//w/dir/{old,new}.md)', 'Bash(npm:*)'];
     const covered = (p) => instructions.coveredByDeny(p, deny, { home: join(tmp.dir, 'home') });
     expect(covered('/private/a.md')).toBe(true);
-    expect(covered('/private/open/b.md')).toBe(false); // the negated rule wins, last match
+    expect(covered('/private/open/b.md')).toBe(true); // the host reads a ! pattern relative to the working directory, so the anchored negation carves nothing out
     expect(covered(join(tmp.dir, 'home', 'secrets', 'c.md'))).toBe(true);
     expect(covered('/w/dir/x.md')).toBe(true); // the class matches one character of the range
     expect(covered('/w/dir/[a-z].md')).toBe(false); // the class no longer matches its own spelling
@@ -238,10 +238,11 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     for (let i = 1; i <= 6; i++) writeFileSync(join(dir, `l${i}.md`), `- @l${i + 1}.md\nMARKER-${i}\n`);
     const r = read(dir);
     expect(carried(r).filter((f) => f.includes('l1.md')).length).toBe(1);
-    expect(carried(r)).toContain(join(dir, 'l5.md'));
-    expect(carried(r)).not.toContain(join(dir, 'l6.md'));
+    expect(instructions.IMPORT_DEPTH).toBe(4); // the host documents a maximum depth of four hops
+    expect(carried(r)).toContain(join(dir, 'l4.md'));
+    expect(carried(r)).not.toContain(join(dir, 'l5.md'));
     expect(r.warnings.filter((w) => w.includes('beyond the import depth limit')).length).toBe(1);
-    expect(r.warnings.find((w) => w.includes('beyond the import depth limit'))).toContain(join(dir, 'l6.md'));
+    expect(r.warnings.find((w) => w.includes('beyond the import depth limit'))).toContain(join(dir, 'l5.md'));
   });
 
   it('(WI-14) trailing punctuation of an import token is cut; a missing file is silent', () => {
@@ -347,13 +348,19 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(r.warnings.some((w) => w.includes(join(home, '.claude', 'CLAUDE.md')))).toBe(false); // excluded, not refused
   });
 
-  it('(WI-22) a bare whole-tool rule covers every path before the pre-read: Read, Edit, Write and MultiEdit cover all, a bare tool without paths covers nothing, and last match wins over a bare rule', () => {
+  it('(WI-22) a bare Read (and a Read(*)) covers every path before the pre-read, a bare Edit, Write or MultiEdit protects no read and a negated rule never releases, last match never moved by it', () => {
     const home = join(tmp.dir, 'home');
     const covered = (rule, p) => instructions.coveredByDeny(p, [rule], { home });
-    for (const tool of ['Read', 'Edit', 'Write', 'MultiEdit']) expect(covered(tool, '/d/x.md'), tool).toBe(true);
+    expect(covered('Read', '/d/x.md')).toBe(true);
+    expect(covered('Read(*)', '/d/x.md')).toBe(true); // the host reads a * specifier like no specifier (Tool(*) == Tool)
+    expect(covered('Edit', '/d/x.md')).toBe(false); // a bare Edit covers only edits, which protect no read of the pre-read
+    expect(covered('Write', '/d/x.md')).toBe(false);
+    expect(covered('MultiEdit', '/d/x.md')).toBe(false);
+    expect(covered('Write(*)', '/d/x.md')).toBe(false);
     expect(covered('WebFetch', '/d/x.md')).toBe(false);
     expect(covered('Bash', '/d/x.md')).toBe(false);
-    expect(instructions.coveredByDeny('/d/open/x.md', ['Read', 'Read(!//d/open/**)'], { home })).toBe(false);
+    expect(covered('Read(!//d/open/**)', '/d/open/x.md')).toBe(false); // a negation alone covers nothing either
+    expect(instructions.coveredByDeny('/d/open/x.md', ['Read', 'Read(!//d/open/**)'], { home })).toBe(true); // the negation carves nothing out
     expect(instructions.coveredByDeny('/d/open/x.md', ['Read', 'Read(!//d/open/**)', 'Read'], { home })).toBe(true);
   });
 
@@ -367,5 +374,15 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(carried(r)).not.toContain(join(dir, 'consecutive.md'));
     expect(carried(r)).not.toContain(join(dir, 'after-blank.md'));
     expect(r.warnings.every((w) => !w.includes('consecutive.md') && !w.includes('after-blank.md'))).toBe(true); // hidden, so not refused either
+  });
+  it('(WI-24) an indented line right behind a closing fence opens an indented code block like one behind a blank line: its import token stays hidden, prose behind the fence is still scanned', () => {
+    const dir = work({ 'CLAUDE.md': ['```', 'fenced', '```', '    @after-fence.md', 'prose @real.md', '', '~~~sh', 'x', '~~~', '    @after-tilde.md', ''].join('\n') });
+    for (const name of ['after-fence.md', 'real.md', 'after-tilde.md']) writeFileSync(join(dir, name), `MARKER-${name}\n`);
+    const r = read(dir);
+    expect(carried(r)).toContain(join(dir, 'real.md')); // a non-indented line behind the fence is prose
+    expect(carried(r)).not.toContain(join(dir, 'after-fence.md'));
+    expect(carried(r)).not.toContain(join(dir, 'after-tilde.md'));
+    expect(r.warnings.every((w) => !w.includes('after-fence.md') && !w.includes('after-tilde.md'))).toBe(true); // hidden, so not refused either
+    expect(instructions.instructionImports(['```', 'x', '```', '    @hidden.md', ''].join('\n'), '/d', '/h')).toEqual([]);
   });
 });

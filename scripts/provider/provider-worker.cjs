@@ -183,7 +183,10 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // the process cwd (a team without worktrees). The pane runs there, so it is also the directory the
   // project settings and the project instructions are read from.
   const gitCwd = env.OMC_TEAM_WORKER_CWD || process.cwd();
-  const resume = argv.some((a) => ['--resume', '-r', '--continue', '-c', '--session-id'].includes(a));
+  // Resume of the caller: judged on the option prefix before `--` like every caller option; the
+  // suffix behind `--` is the positional task text and its words are never flags.
+  const callerEnd = argv.indexOf('--');
+  const resume = (callerEnd < 0 ? argv : argv.slice(0, callerEnd)).some((a) => ['--resume', '-r', '--continue', '-c', '--session-id'].includes(a));
   const sessionId = resume ? null : randomUUID();
   // One basis for every event row of this start (the refusals before the spawn and the start row):
   // the identity fields are fixed here, before the first refusal can happen.
@@ -213,7 +216,9 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     token = endpoint.viaProxy ? endpoint.clientToken : read.key; // at a running proxy the client token (the real key stays with the proxy); otherwise the key
   }
 
-  const strip = (args, flag) => { const k = args.indexOf(flag); if (k >= 0) args.splice(k, 2); return args; };
+  // Strips a caller flag with its value from the option prefix before `--`; the suffix behind `--`
+  // is the positional task text of the caller and is never touched.
+  const strip = (args, flag) => { const end = args.indexOf('--'); const k = (end < 0 ? args : args.slice(0, end)).indexOf(flag); if (k >= 0) args.splice(k, 2); return args; };
   // Provider role: argv without --dangerously-skip-permissions (OMC adds it), with an explicit tool list, dontAsk mode and the git rule in
   // --append-system-prompt; --disallowedTools AskUserQuestion goes before `--` (defence in depth next to the AskUserQuestion hook: a provider worker never asks a human).
   let base = onProvider ? withFlag(settingsLib.workerArgs([...argv], profile), '--disallowedTools', 'AskUserQuestion') : [...argv];
