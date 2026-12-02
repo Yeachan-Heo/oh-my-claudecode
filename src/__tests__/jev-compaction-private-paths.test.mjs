@@ -2367,3 +2367,118 @@ describe('probes of the review of the fourth round', () => {
     expectSent(await session.compact(followed(one, second, 100)), second, 100, [0, 1]);
   });
 });
+
+// The probes of the review of the fifth round: each is red on the head of the fifth round and green
+// after the fixes of this one.
+describe('probes of the review of the fifth round', () => {
+  const short = (calls) => handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...turns(calls, 50), ...tail()]);
+  const ps = (command) => call('PowerShell', { command });
+
+  // A name with a hyphen is a name Bash accepts: the call of it runs the body, so its result is held
+  // like the result of a call that names the path.
+  it('runs a function a hyphen names', async () => {
+    await expectHeld([bash('read-private() { cat /data/clients/today.md; }'), bash('read-private')], [0, 1]);
+  });
+
+  it('runs a function a hyphen names in PowerShell too', async () => {
+    await expectHeld([
+      ps('function Get-Secret { Set-Location /data; }'),
+      ps('Get-Secret'),
+      ps('Get-Content clients/today.md'),
+    ], [2]);
+  });
+
+  // A definition a subshell, a background list or a member of a pipeline makes dies with the shell it
+  // runs in: the body the session has stays the one the calls of the name read.
+  it('keeps a definition a subshell makes out of the table of the shell', async () => {
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('( f() { cat /work/app/build.log; } )'),
+      bash('f'),
+    ], [0, 2]);
+  });
+
+  it('keeps a definition a background list makes out of the table of the shell', async () => {
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('f() { cat /work/app/build.log; } &'),
+      bash('f'),
+    ], [0, 2]);
+  });
+
+  it('keeps a definition a member of a pipeline makes out of the table of the shell', async () => {
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('f() { cat /work/app/build.log; } | cat'),
+      bash('f'),
+    ], [0, 2]);
+  });
+
+  // The last member of a pipeline may keep its definition in the shell (lastpipe): the calls of the name
+  // are read for what either body would reach, and the private one of the bodies holds the call.
+  it('reads the name the last member of a pipeline defines for what either body would reach', async () => {
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('cat /work/app/build.log | f() { cat /etc/hosts; }'),
+      bash('f'),
+    ], [0, 2]);
+  });
+
+  // Bash drops a backslash before a character of a name: the call of `read\it` runs `readit`.
+  it('runs a call of a name written with a backslash by the body the name has', async () => {
+    await expectHeld([bash('readit() { cat /data/clients/today.md; }'), bash('read\\it')], [0, 1]);
+  });
+
+  // Past the depth of calls the expansion of a known call is not read either: the call holds a change of
+  // directory the tracker did not read as one, so the walk it leaves does not look public.
+  it('holds the calls of a chain whose expansion stops at the depth of calls', async () => {
+    await expectHeld([
+      bash('d0() { cd "$1"; }'),
+      bash('c() { d0 /data/clients; }'),
+      bash('b() { c; }'),
+      bash('a() { b; }'),
+      bash('top() { a; cat /work/app/build.log; }'),
+      bash('top'),
+      bash('cat today.md'),
+    ], [1, 5, 6], { start: '/work/app' });
+  });
+
+  // A lowercase $pwd, $oldpwd or $home of Bash is another variable (usually unset): the change it makes
+  // cannot be told, so it keeps the private state or takes the listed path the command names, and a read
+  // after it is judged from there.
+  it('reads a lowercase $pwd of Bash as the variable it is', async () => {
+    await expectHeld([bash('cd "$pwd/data/clients"'), bash('cat today.md')], [0, 1], { start: '/work/app' });
+  });
+
+  it('reads a lowercase $oldpwd of Bash as the variable it is', async () => {
+    await expectHeld([bash('cd /tmp'), bash('cd "$oldpwd/data/clients"'), bash('cat today.md')], [1, 2], { start: '/work/app' });
+  });
+
+  it('reads a lowercase $home of Bash as the variable it is', async () => {
+    await expectHeld([bash('cd "$home/data/clients"'), bash('cat today.md')], [0, 1], { start: '/work/app' });
+  });
+
+  // The bodies of a name a branch redefined start from the stack of pushd of the call as well: what the
+  // body before the marker pushes is not there for the body after it, so a popd of the second body pops
+  // the entry the real shell pops.
+  it('gives the bodies of a name a branch redefined the stack of the call', async () => {
+    await expectHeld([
+      bash('cd /data/clients && pushd /work/app'),
+      bash('cd /work/app'),
+      bash('f() { pushd /tmp; }'),
+      bash('true && f() { popd; }'),
+      bash('f'),
+      bash('cat today.md'),
+    ], [0, 4, 5], { start: '/work/app' });
+  });
+
+  // A `set -n` the summary replaced the commands of keeps the mode through it: the change of directory
+  // after the summary may not have run, and the read that follows is judged from the directory it leaves.
+  it('keeps the noexec mode a summary replaces the commands of', async () => {
+    const session = await host({ start: '/data/clients' });
+    await session.compact(short([bash('set -n')]));
+    session.setCwd('/work/app');
+    const calls = [bash('cd /work/app'), bash('cat list.csv')];
+    expectSent(await session.compact(conversation(calls)), calls, 0, [1]);
+  });
+});
