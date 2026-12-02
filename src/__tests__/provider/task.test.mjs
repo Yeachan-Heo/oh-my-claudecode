@@ -87,12 +87,14 @@ if (args[0] === 'team' && args[1] === 'shutdown') {
   }
   if (process.env.OMC_FAKE_LOG) fs.appendFileSync(process.env.OMC_FAKE_LOG, JSON.stringify({ shutdown: answer }) + '\\n');
   if (scenario.preserved) { console.error('Team shutdown preserved: ' + (scenario.preservedDetail || 'worktrees_preserved:worker-1')); process.exit(scenario.exit ?? 1); }
+  // a real removal deletes the team state root: the fake emulates it when the test provides the root (OMC_FAKE_TEAM_DIR)
+  if (process.env.OMC_FAKE_TEAM_DIR && !process.env.OMC_FAKE_KEEP_TEAM) { try { fs.rmSync(path.join(process.env.OMC_FAKE_TEAM_DIR, String(args[2] || '')), { recursive: true, force: true }); } catch { /* ignored */ } }
   process.exit(scenario.exit ?? 0);
 }
 if (args[0] === 'team' && args[1] === 'status') { console.log('team=' + args[2] + ' phase=executing\\nworker=' + (scenario.worker ?? 'worker-1') + ' working_dir=/x'); process.exit(0); }
 process.exit(0);
 `, { mode: 0o755 });
-    // Fake provider-team: logs argv, creates the team state directory FAKE_TEAM_DIR/ptask-<id>-actual (or -2), exits with FAKE_TEAM_EXIT, waits for the stop file FAKE_TEAM_STOP.
+    // Fake provider-team: logs argv, creates the team state directory FAKE_TEAM_DIR/<team name> (ptask-<id>-actual, or -2 with FAKE_TEAM_NAME=2, or the slug of the text with FAKE_TEAM_NAME=slug), by default at once, with FAKE_TEAM_DIR_AFTER_STOP only when the stop file FAKE_TEAM_STOP exists; exits with FAKE_TEAM_EXIT, waits for the stop file FAKE_TEAM_STOP.
     FAKE_TEAM = join(bin, 'team-fake.cjs');
     writeFileSync(FAKE_TEAM, `#!${process.execPath}
 const fs = require('node:fs');
@@ -100,15 +102,19 @@ const path = require('node:path');
 const args = process.argv.slice(2);
 if (process.env.OMC_FAKE_LOG) fs.appendFileSync(process.env.OMC_FAKE_LOG, JSON.stringify({ ts: Date.now(), argv: args, taskModel: process.env.OMC_PROVIDER_TASK_MODEL ?? null }) + '\\n');
 if (process.env.FAKE_TEAM_STDERR) console.error(process.env.FAKE_TEAM_STDERR);
+const slug = (t) => { const c = String(t || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, ''); return c.slice(0, 30).replace(/^-|-$/g, '') || 'team-task'; };
 const m = String(args[2] || '').match(/^ptask-([0-9a-f]{8}) /); // the text is argv[2] (argv[1] is --no-decompose)
-if (m && process.env.FAKE_TEAM_DIR) {
-  const suffix = process.env.FAKE_TEAM_NAME === '2' ? '-2' : '-actual';
-  try { fs.mkdirSync(path.join(process.env.FAKE_TEAM_DIR, 'ptask-' + m[1] + suffix), { recursive: true }); } catch { /* ignored */ }
+const teamDirName = m ? (process.env.FAKE_TEAM_NAME === '2' ? 'ptask-' + m[1] + '-2' : process.env.FAKE_TEAM_NAME === 'slug' ? slug(args[2]) : 'ptask-' + m[1] + '-actual') : null;
+if (teamDirName && process.env.FAKE_TEAM_DIR && !process.env.FAKE_TEAM_DIR_AFTER_STOP) {
+  try { fs.mkdirSync(path.join(process.env.FAKE_TEAM_DIR, teamDirName), { recursive: true }); } catch { /* ignored */ }
 }
 const stop = process.env.FAKE_TEAM_STOP;
 const waitMs = Number(process.env.FAKE_TEAM_WAIT_MS) || 30000;
 const begin = Date.now();
 while (stop && !fs.existsSync(stop) && Date.now() - begin < waitMs) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); }
+if (teamDirName && process.env.FAKE_TEAM_DIR && process.env.FAKE_TEAM_DIR_AFTER_STOP) {
+  try { fs.mkdirSync(path.join(process.env.FAKE_TEAM_DIR, teamDirName), { recursive: true }); } catch { /* ignored */ }
+}
 process.exit(Number(process.env.FAKE_TEAM_EXIT) || 0);
 `, { mode: 0o755 });
     // Fake claude of the doctor: its data come from $HOME/fake-doctor.json (the environment of the child is the allow-list of the executor, test variables do not pass).
@@ -1172,6 +1178,58 @@ process.exit(0);
       check((g.task(q2.id).omc_started_at ?? null) === null, js(g.task(q2.id)));
     } finally { q2.release(); }
   }, 180000);
+  it('(T17) a reject that races with the team creation does not leave a running team: when the record was cancelled while provider-team created the state, the launcher removes the team it started', async () => {
+    // reject runs while the fake provider-team waits for the stop file and the state does not exist yet, so the
+    // shutdown legitimately ends with 0 and stamps `cleaned`; the state appears afterwards and the team starts for a
+    // record already stamped cleaned - without the post-child check every sweep would skip the running team.
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    mkdirSync(teamDir, { recursive: true });
+    const stop = join(f.dir, 'team-stop');
+    const text = 'Test a reject racing the team creation';
+    const r = await f.start([text], undefined, { FAKE_TEAM_DIR: teamDir, FAKE_TEAM_NAME: 'slug', FAKE_TEAM_DIR_AFTER_STOP: '1', FAKE_TEAM_STOP: stop, FAKE_TEAM_WAIT_MS: '30000', OMC_FAKE_TEAM_DIR: teamDir });
+    try {
+      check(r.status === 0 && /^[0-9a-f]{8}$/.test(r.id), `start: ${js(r.stdout.slice(0, 200))}, err ${r.stderr.slice(0, 200)}`);
+      check(await waitFor(() => f.rows().some((x) => 'taskModel' in x), 15000), `the fake provider-team did not start: ${js(f.rows())}`);
+      const expectedTeam = slugLocal(`ptask-${r.id} ${text}`);
+      const rej = f.run(['reject', r.id], f.scenario({}));
+      check(rej.status === 0 && f.task(r.id).rejected && f.task(r.id).cleaned, `reject: ${js({ s: rej.status, z: f.task(r.id), c: f.shutdowns() })}`);
+      check(f.shutdowns().length === 1, `shutdowns before the release: ${js(f.shutdowns())}`);
+      // the release: the fake creates the state (the team starts) and ends, the launcher must remove the team itself
+      writeFileSync(stop, '');
+      check(await waitFor(() => f.shutdowns().length === 2, 20000), `the launcher did not remove the team: ${js(f.shutdowns())} ${js(f.task(r.id))}`);
+      check(js(f.shutdowns()[1].argv) === js(['team', 'shutdown', expectedTeam, '--force']), `the second shutdown: ${js(f.shutdowns()[1])}`);
+      check(!existsSync(join(teamDir, expectedTeam)), 'the team state survived');
+      check(await waitFor(() => (f.task(r.id) || {}).start_exit_code === 0, 20000), `start_exit_code: ${js(f.task(r.id))}`);
+      check(f.task(r.id).start_error === 'cancelled while the team was starting', js(f.task(r.id)));
+      check(JSON.parse(f.run(['status', r.id], f.scenario({})).stdout).status === 'rejected', 'status rejected');
+    } finally { try { unlinkSync(stop); } catch { /* already absent */ } }
+  }, 120000);
+  it('(T18) start saves the task model into the team state (under the corrected team name) for the recovery of a pane; without a model or without a team state nothing is written', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    mkdirSync(teamDir, { recursive: true });
+    const r = await f.start(['--model', 'acme-task[1m]', 'Test the model file of the team state'], undefined, { FAKE_TEAM_DIR: teamDir });
+    check(r.status === 0 && /^[0-9a-f]{8}$/.test(r.id), `start: ${js(r.stdout.slice(0, 200))}`);
+    check(await waitFor(() => (f.task(r.id) || {}).start_exit_code === 0, 20000), `start_exit_code: ${js(f.task(r.id))}`);
+    check((f.task(r.id).team || '').startsWith(`ptask-${r.id}`), js(f.task(r.id)));
+    const file = join(teamDir, f.task(r.id).team, 'provider-task-model.json');
+    check(existsSync(file), `no model file: ${js(existsSync(teamDir) ? readdirSync(teamDir) : [])}`);
+    check(JSON.parse(readFileSync(file, 'utf8')).model === 'acme-task[1m]', js(readFileSync(file, 'utf8')));
+    // without --model: no file next to the state of the team
+    const g = fixture();
+    const teamDirG = await teamDirOf(g);
+    mkdirSync(teamDirG, { recursive: true });
+    const r2 = await g.start(['Test no model file without a model'], undefined, { FAKE_TEAM_DIR: teamDirG });
+    check(await waitFor(() => (g.task(r2.id) || {}).start_exit_code === 0, 20000), `start_exit_code: ${js(g.task(r2.id))}`);
+    check(readdirSync(join(teamDirG, g.task(r2.id).team)).length === 0, js(readdirSync(join(teamDirG, g.task(r2.id).team))));
+    // without a team state (the fake creates none): no directory is created for the file
+    const h = fixture();
+    const r3 = await h.start(['--model', 'acme-task[1m]', 'Test no model file without a team state'], undefined, {});
+    check(await waitFor(() => (h.task(r3.id) || {}).start_exit_code === 0, 20000), `start_exit_code: ${js(h.task(r3.id))}`);
+    const stateRoot = await teamDirOf(h);
+    check(!existsSync(stateRoot) || !readdirSync(stateRoot).some((n) => n.startsWith(`ptask-${r3.id}`)), js(existsSync(stateRoot) ? readdirSync(stateRoot) : []));
+  }, 120000);
   it('(T9) start_error null on start_exit_code 0 with a non-empty stderr of provider-team (the stderr stays in <id>.err.log); on a non-zero code the last stderr line as before (L6)', async () => {
     const f = fixture();
     const stderrLine = '[team/tmux-session] worker start submit key sent worker=worker-1 sendStatus=0 stderr=""';
@@ -1578,5 +1636,44 @@ process.exit(0);
     check(rb.status === 0 && JSON.parse(rb.stdout).status === 'start_failed', js({ s: rb.status, o: rb.stdout.slice(0, 300) }));
     check(await waitFor(() => typeof (f.task('bbb22222') || {}).cleaned === 'string', 10000), `cleaned stamp: ${js(f.task('bbb22222'))}`);
     check(await waitFor(() => f.shutdowns().some((x) => js(x.argv) === js(['team', 'shutdown', 'ptask-bbb22222-dead', '--force'])), 10000), `shutdowns: ${js(f.shutdowns())}`);
+  }, 120000);
+  it('(C10) a zero exit of the shutdown stamps cleaned only when the team state is really gone: a legacy config without a valid instance id keeps the state (no stamp, sweep and reject alike), a real removal still stamps', async () => {
+    // (a) the team state of a persisted legacy config without a valid instance id: omc team shutdown ends with 0
+    // ("no shutdown needed") and the state remains - the record must not be stamped cleaned
+    const f = fixture();
+    const team = 'ptask-deadbeef-legacy';
+    const stateDir = join(await teamDirOf(f), team);
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'config.json'), `${JSON.stringify({ name: team, lifecycle_state: 'paused' })}\n`);
+    f.put('deadbeef', { id: 'deadbeef', team, start: new Date().toISOString(), cwd: f.cwd, text: 'x', rejected: new Date().toISOString() });
+    const s = f.run(['sweep', '--tak', '--age-h', '1'], f.scenario({}), { OMC_PROVIDER_TASK_NOW: String(Date.now() + 2 * 3600_000) });
+    const out = JSON.parse(s.stdout);
+    check(s.status === 1 && out.failed.length === 1 && out.failed[0].id === 'deadbeef', `sweep: ${js({ s: s.status, o: out })}`);
+    check(/is still there/.test(out.failed[0].detail), js(out.failed));
+    check(typeof f.task('deadbeef').cleaned !== 'string', `the record was stamped cleaned: ${js(f.task('deadbeef'))}`);
+    check(existsSync(join(stateDir, 'config.json')), 'the team state vanished');
+    // (b) a real removal (the state is gone after the zero exit) still stamps cleaned
+    const g = fixture();
+    const teamG = 'ptask-deadbeef-legacy';
+    const stateDirG = join(await teamDirOf(g), teamG);
+    mkdirSync(stateDirG, { recursive: true });
+    writeFileSync(join(stateDirG, 'config.json'), `${JSON.stringify({ name: teamG, lifecycle_state: 'paused' })}\n`);
+    g.put('deadbeef', { id: 'deadbeef', team: teamG, start: new Date().toISOString(), cwd: g.cwd, text: 'x', rejected: new Date().toISOString() });
+    const s2 = g.run(['sweep', '--tak', '--age-h', '1'], g.scenario({}), { OMC_PROVIDER_TASK_NOW: String(Date.now() + 2 * 3600_000), OMC_FAKE_TEAM_DIR: await teamDirOf(g) });
+    const out2 = JSON.parse(s2.stdout);
+    check(s2.status === 0 && out2.removed.length === 1 && typeof g.task('deadbeef').cleaned === 'string', `sweep of a real removal: ${js({ s: s2.status, o: out2, z: g.task('deadbeef') })}`);
+    check(!existsSync(stateDirG), 'the team state survived a real removal');
+    // (c) reject on the same shape: the zero exit without a removal is a failed run, the record stays unstamped
+    const h = fixture();
+    const teamH = 'ptask-deadbeef-legacy';
+    const stateDirH = join(await teamDirOf(h), teamH);
+    mkdirSync(stateDirH, { recursive: true });
+    writeFileSync(join(stateDirH, 'config.json'), `${JSON.stringify({ name: teamH, lifecycle_state: 'paused' })}\n`);
+    h.put('deadbeef', { id: 'deadbeef', team: teamH, start: new Date().toISOString(), cwd: h.cwd, text: 'x' });
+    const rej = h.run(['reject', 'deadbeef'], h.scenario({}));
+    const outRej = JSON.parse(rej.stdout);
+    check(rej.status === 1 && outRej.rejected && !outRej.cleaned && typeof h.task('deadbeef').cleaned !== 'string', `reject: ${js({ s: rej.status, o: outRej, z: h.task('deadbeef') })}`);
+    check(/is still there/.test(outRej.shutdown.detail), js(outRej.shutdown));
+    check(existsSync(join(stateDirH, 'config.json')), 'the team state vanished on reject');
   }, 120000);
 });

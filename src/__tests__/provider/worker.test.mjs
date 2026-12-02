@@ -1462,5 +1462,32 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     expect(arg(r2, '--model')).toBe('haiku');
     expect(f.rows().concat(g.rows()).every((row) => !row.started_with.model_source)).toBe(true);
   });
+  it('(task-model-d) a recovered pane: neither OMC_PROVIDER_TASK_MODEL nor the state directory override is in the env, the record lies in the overridden state directory and is unreachable, the model comes from the file provider-task-model.json in the team state (source team_state); a reachable record still wins over a stale team state file', () => {
+    const f = fixture();
+    const teamRoot = join(f.dir, 'team-root', 'ptask-1234abcd-slug');
+    mkdirSync(teamRoot, { recursive: true });
+    writeFileSync(join(teamRoot, 'provider-task-model.json'), `${JSON.stringify({ model: 'acme-team-state-model' })}\n`);
+    // the record exists only in the overridden state directory, which the recovery env does not carry: the lookup reads
+    // the default state directory (profile.stateDir) and misses it
+    const overrideTasks = join(f.dir, 'override-state', 'tasks');
+    mkdirSync(overrideTasks, { recursive: true });
+    writeFileSync(join(overrideTasks, '1234abcd.json'), `${JSON.stringify({ id: '1234abcd', team: 'ptask-1234abcd-slug', model: 'acme-override-model' })}\n`);
+    const r = f.run({ ...TASK_TEAM, OMC_TEAM_STATE_ROOT: teamRoot });
+    expect(r.status, r.stderr).toBe(0);
+    expect(arg(r, '--model')).toBe('acme-team-state-model');
+    expect(f.rows().at(-1).started_with.model).toBe('acme-team-state-model');
+    expect(f.rows().at(-1).started_with.model_source).toBe('team_state');
+    // a record that is reachable wins over the team state file (the record stays the editable source while the task runs)
+    const g = fixture();
+    const teamRootG = join(g.dir, 'team-root', 'ptask-1234abcd-slug');
+    mkdirSync(teamRootG, { recursive: true });
+    writeFileSync(join(teamRootG, 'provider-task-model.json'), `${JSON.stringify({ model: 'acme-stale-model' })}\n`);
+    mkdirSync(join(g.state, 'tasks'), { recursive: true });
+    writeFileSync(join(g.state, 'tasks', '1234abcd.json'), `${JSON.stringify({ id: '1234abcd', team: 'ptask-1234abcd-slug', model: 'acme-record-model' })}\n`);
+    const r2 = g.run({ ...TASK_TEAM, OMC_TEAM_STATE_ROOT: teamRootG });
+    expect(r2.status, r2.stderr).toBe(0);
+    expect(arg(r2, '--model')).toBe('acme-record-model');
+    expect(g.rows().at(-1).started_with.model_source).toBe('record');
+  });
 
 });

@@ -42,6 +42,9 @@
 // passes the value to provider-team as OMC_PROVIDER_TASK_MODEL; provider-team forwards every OMC_PROVIDER_* variable
 // into the worker env passthrough, so the pane gets it, and the worker prefers it over worker.model of the profile
 // (the worker also recovers the value from the task record when the pane environment lost it, see provider-worker.cjs).
+// `_start` also saves the value into the team state (<teamStateDir>/<team>/provider-task-model.json): a recovered pane
+// has neither OMC_PROVIDER_TASK_MODEL nor a state directory override in its environment, and provider-worker.cjs reads
+// the file there when the record is not reachable (the removal of the team removes the file with the state).
 // status ID shows the value in the `model` field. Without --model nothing is recorded and nothing is set.
 // Cleanup of finished tasks. reject ID: the leader's rejection (`rejected` written before the shutdown call, idempotent,
 // then the same shutdown as kill; exit 0 removed, 5 preserved, 1 failed, 2 usage). A launcher queued on the start lock
@@ -51,8 +54,9 @@
 // command never change). Live signals keep a task: a live launcher (start_pid with a matching start_pid_starttime), a
 // worker heartbeat with a live pid, a team state `starting`/`active` without heartbeat files (not provably dead). A
 // verdict that waits for the leader (status blocked, or cause worker_dead) is kept by every automatic path; only
-// reject decides it. The stamps in the task file: `rejected`, `cleaned` (only after a shutdown that reports cleaned;
-// a preserved shutdown keeps the record untouched and reports the reason).
+// reject decides it. The stamps in the task file: `rejected`, `cleaned` (only after a shutdown with a zero exit whose
+// team state is really gone afterwards; a shutdown that keeps the state or the worktrees leaves the record untouched
+// and reports the reason).
 // list [--refresh]: all task files with their status.
 //
 // Test variables (loopback and fakes only): OMC_PROVIDER_TASK_OMC_BIN (fake omc), OMC_PROVIDER_TASK_TEAM_BIN (fake
@@ -538,6 +542,8 @@ async function startInternal(id) {
   // this launcher waited for the start lock must not start a team. `kill` and `reject` shut down a team that does not exist yet (omc answers
   // "No team state found"), so nothing else would stop them; `kill` records killed before the shutdown call, `reject` the rejection,
   // `result` the verdict before it is printed. A preserved rejection still carries `rejected`, so the check does not hang on the `cleaned` stamp.
+// The handshake does not end here: a cancel that runs while provider-team creates the state is answered after the
+// child ended (the launcher removes the team it started, see the check below).
   const isCancelled = (d) => Boolean(d && (d.killed || d.rejected || d.verdict));
   let cancelled = false;
   try {
@@ -582,6 +588,17 @@ async function startInternal(id) {
     pause(200);
   }
   if (correction) { try { completeTask(id, env, (d) => ({ ...d, team: correction })); } catch { /* the lock is busy: the name from slugifyTask stays */ } }
+  // The resolved model of the task goes into the team state as well (next to config.json, without creating the
+  // directory: where no team started there is nothing to save). A recovered pane has neither OMC_PROVIDER_TASK_MODEL
+  // nor the state directory override in its environment (the recovery env of omc is an allow-list without both), so
+  // the record lookup of the worker reads the default state directory and misses the task; provider-worker.cjs reads
+  // this file then. The removal of the team removes the file with the state.
+  if (taskModel) {
+    const withState = join(teamDir, correction || z.team);
+    try {
+      if (existsSync(withState)) writeFileSync(join(withState, 'provider-task-model.json'), `${JSON.stringify({ model: taskModel })}\n`, { encoding: 'utf8', mode: 0o600 });
+    } catch { /* no file: the record lookup of the worker stays the source */ }
+  }
   // The child cannot be started (e.g. ENOENT): start_exit_code 127 and start_error from e.code, instead of an uncaught exception and a start that looks pending.
   let startError = null;
   const code = await new Promise((done) => {
@@ -589,6 +606,21 @@ async function startInternal(id) {
     child.once('close', (c) => { if (!settled) { settled = true; done(c ?? 1); } });
     child.once('error', (e) => { if (!settled) { settled = true; startError = String(e.code || e.message); done(127); } });
   });
+  // The cancel handshake does not end at the spawn: a `reject` (or `kill`, or a verdict of `result`) that ran while
+  // provider-team created the state shut down a team that did not exist yet (a zero exit, the record got the `cleaned`
+  // stamp) and the team starts afterwards. One check after the child ended (a lock-free read of the record, writes are
+  // a temp file and a rename): cancelled - the launcher removes the team it started itself, under the team name the
+  // poll confirmed.
+  let selfRemoval = null;
+  if (code === 0) {
+    let d = null;
+    try { d = JSON.parse(readFileSync(taskPath(id), 'utf8')); } catch { /* unreadable: nothing decided */ }
+    if (isCancelled(d)) {
+      const r = await removeTeam({ ...z, team: correction || z.team }, env);
+      selfRemoval = r.outcome;
+      console.error(`_start: the task was cancelled while the team was starting (${r.outcome === 'removed' ? 'the started team was removed' : `the removal ended with ${r.outcome}${r.detail ? `: ${r.detail}` : ''}`})`);
+    }
+  }
   // After provider-team ends: start_exit_code goes to the task file. start_error only on a non-zero code (the last stderr line through the
   // redaction, or the message of the start error); on exit code 0 it is null: a field called "error" on a successful start would mislead, and stderr stays in <id>.err.log.
   let lastLine = null;
@@ -602,7 +634,7 @@ async function startInternal(id) {
     }
   }
   // The final write only completes the task: a missing task file (removed while _start ran) ends quietly with exit code 0, without a stub file.
-  completeTask(id, env, (d) => ({ ...d, start_exit_code: code, start_error: lastLine }));
+  completeTask(id, env, (d) => ({ ...d, start_exit_code: code, start_error: lastLine || (selfRemoval ? 'cancelled while the team was starting' : null) }));
   // Release of the start lock after the child ends.
   releaseStartLock();
   process.exit(0);
@@ -980,16 +1012,31 @@ async function cleanupCandidate(z, id, e, { ageMs = null } = {}) {
   }
   return { candidate: true };
 }
-// Removal of one team. A shutdown that reports `cleaned` stamps the task file; anything else (preserved worktrees,
-// unconfirmed panes, a failed cleanup) leaves the record untouched and is reported: the reason is visible, nothing is
-// guessed. A shutdown for a team without state ends with exit 0 ("No team state found"): nothing left, cleaned.
-function removeTeam(z, e) {
+// True when the team state directory is gone: a real removal deletes the state root, and a team without state has
+// nothing to remove. False when the state is still there or the state root cannot be resolved (nothing provable). The
+// state decides, not the exit code: `omc team shutdown` ends with 0 also for a team without state ("No team state
+// found") and for a persisted legacy config without a valid instance id ("has no valid instance ID; no shutdown
+// needed"), where the state and the worktrees remain (src/cli/commands/team.ts).
+async function teamStateGone(z) {
+  try { return !existsSync(join(await teamStateDir(z.cwd || process.cwd()), z.team)); }
+  catch { return false; }
+}
+// Removal of one team. A shutdown whose team state is gone afterwards stamps the task file `cleaned`; anything else
+// (preserved worktrees, unconfirmed panes, a failed cleanup, a zero exit with the state still there) leaves the record
+// untouched and is reported: the reason is visible, nothing is guessed.
+async function removeTeam(z, e) {
   const r = callOmc(e, ['team', 'shutdown', z.team, '--force'], { cwd: z.cwd || process.cwd() });
   if (r.error) return { outcome: 'failed', detail: `omc could not be started (${r.error.code || r.error.message})` };
   if ((r.status ?? 1) !== 0) {
     const last = `${r.stderr || ''}`.trim().split('\n').at(-1) || '';
     if (/^Team shutdown preserved/.test(last)) return { outcome: 'preserved', detail: mask(last) };
     return { outcome: 'failed', detail: mask(last || `omc team shutdown ended with exit code ${r.status}`) };
+  }
+  // A zero exit is a removal only when the team state is gone afterwards (see teamStateGone): a `cleaned` stamp on a
+  // team that still exists would make every future sweep skip it for good.
+  if (!(await teamStateGone(z))) {
+    const last = `${r.stdout || ''}`.trim().split('\n').at(-1) || '';
+    return { outcome: 'failed', detail: mask(last || `omc team shutdown ended with exit code 0 but the state of ${z.team} is still there`) };
   }
   try { changeTask(z.id, e, (d) => ({ ...d, cleaned: d.cleaned || new Date().toISOString() })); }
   catch (err) { console.error(`provider-task: writing the cleaned stamp failed (${err.message}); the team is removed, the next sweep stamps the record`); }
@@ -1034,7 +1081,7 @@ async function opportunisticSweep(e) {
         leaderEvent = true;
       }
       if (!leaderEvent) continue;
-      const r = removeTeam(z, e);
+      const r = await removeTeam(z, e);
       if (r.outcome === 'removed') console.error(`provider-task: auto cleanup of ${id}: removed ${z.team}`);
       else console.error(`provider-task: auto cleanup of ${id}: kept (${r.outcome === 'preserved' ? 'shutdown_preserved' : 'shutdown_failed'})${r.detail ? `: ${r.detail}` : ''}`);
     }
@@ -1060,7 +1107,7 @@ function sweepInternal() {
 // the same preservation rules. Idempotent: a task that is already rejected or already cleaned prints its row and ends
 // with 0. Exit codes: 0 removed (or nothing to do), 5 the shutdown kept the team (preserved), 1 a failed run,
 // 2 usage; the exit code is that of omc when it ends with another code (127 when it cannot be started).
-function rejectCommand(rest) {
+async function rejectCommand(rest) {
   const id = rest[0];
   if (!id) fail(EXIT.CONFIG, 'Usage: provider-task reject <id>');
   const z = readTask(id, env);
@@ -1071,11 +1118,19 @@ function rejectCommand(rest) {
   const r = callOmc(env, ['team', 'shutdown', z.team, '--force'], { cwd: z.cwd || process.cwd() });
   if (r.error) { out.shutdown = { outcome: 'failed', detail: `omc could not be started (${r.error.code || r.error.message})` }; console.log(JSON.stringify(out)); process.exit(EXIT.NO_BINARY); }
   const code = r.status ?? EXIT.FAILURE;
-  if (code === 0) {
+  // A zero exit stamps `cleaned` only when the team state is gone afterwards (see teamStateGone): omc ends with 0
+  // also for a legacy config without a valid instance id ("no shutdown needed"), where the state and the worktrees remain.
+  if (code === 0 && (await teamStateGone(z))) {
     out.cleaned = true;
     try { changeTask(id, env, (d) => ({ ...d, cleaned: d.cleaned || new Date().toISOString() })); } catch { /* the lock is busy: the team is removed, the next sweep stamps the record */ }
     console.log(JSON.stringify(out));
     process.exit(EXIT.OK);
+  }
+  if (code === 0) {
+    const lastOut = `${r.stdout || ''}`.trim().split('\n').at(-1) || '';
+    out.shutdown = { outcome: 'failed', detail: mask(lastOut || `omc team shutdown ended with exit code 0 but the state of ${z.team} is still there`) };
+    console.log(JSON.stringify(out));
+    process.exit(EXIT.FAILURE);
   }
   const last = `${r.stderr || ''}`.trim().split('\n').at(-1) || '';
   if (/^Team shutdown preserved/.test(last)) { out.shutdown = { outcome: 'preserved', detail: mask(last) }; console.log(JSON.stringify(out)); process.exit(5); }
@@ -1126,7 +1181,7 @@ function sweepCommand(rest) {
         continue;
       }
       if (!tak) { plan.push({ ...row, action: 'would_remove', age_h: Number(((nowMs(env) - endTimeMs(z, id)) / SWEEP_AGE_MS).toFixed(1)) }); continue; }
-      const r = removeTeam(z, env);
+      const r = await removeTeam(z, env);
       if (r.outcome === 'removed') { removed.push({ ...row, action: 'removed' }); console.error(`provider-task: sweep of ${id}: removed ${z.team}`); }
       else if (r.outcome === 'preserved') { preserved.push({ ...row, action: 'preserved', detail: r.detail }); console.error(`provider-task: sweep of ${id}: kept (shutdown_preserved)${r.detail ? `: ${r.detail}` : ''}`); }
       else { failed.push({ ...row, action: 'failed', detail: r.detail }); console.error(`provider-task: sweep of ${id}: failed${r.detail ? `: ${r.detail}` : ''}`); }
