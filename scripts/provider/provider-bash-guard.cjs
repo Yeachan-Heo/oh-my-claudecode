@@ -538,13 +538,15 @@ const tmuxGroupKillerDenial = (words) => {
   return killer(group);
 };
 // Work state of one tmux evaluation: verdicts memoized per (variant, argument words, carried
-// socket) and a budget of fresh computations. A tmux command word behind a bare option is read
-// two ways and the walk continues behind the getopt value, so the readings of a line branch per
-// word; the memo keeps the cost linear in the words of the line and the budget bounds it even
-// for readings the memo cannot collapse (many distinct socket values). A line whose fresh
-// readings exceed the budget is refused fail-closed as too complex to evaluate (a refusal,
-// never a timeout: a hook that runs into the timeout of the host lets the command through).
-const tmuxWorkLimit = 2000;
+// socket) and a budget of work. A tmux command word behind a bare option is read two ways and
+// the walk continues behind the getopt value, so the readings of a line branch per word; the
+// memo collapses the repeated readings and every fresh reading is charged the words of the
+// suffix it walks (the cost of one reading grows with the suffix, so a budget of reads alone
+// would still admit lines that run past the timeout of the hook), which bounds the work of one
+// evaluation whatever the length of the line. A line whose work exceeds the budget is refused
+// fail-closed as too complex to evaluate (a refusal, never a timeout: a hook that runs into
+// the timeout of the host lets the command through).
+const tmuxWorkLimit = 20000; // words of fresh suffix walks charged per evaluation
 const tmuxWork = () => ({ memo: new Map(), left: tmuxWorkLimit });
 const tmuxTooComplex = 'the command is too complex to evaluate (the work limit of the tmux option walk); simplify the invocation';
 function tmuxDenial(args, carriedSocketName = null, carriedSocketPath = null, work = null) {
@@ -553,7 +555,7 @@ function tmuxDenial(args, carriedSocketName = null, carriedSocketPath = null, wo
   const hit = work.memo.get(key);
   if (hit !== undefined) return hit;
   if (work.left <= 0) return tmuxTooComplex;
-  work.left -= 1;
+  work.left -= args.length;
   const verdict = tmuxDenialWalk(args, carriedSocketName, carriedSocketPath, work);
   work.memo.set(key, verdict);
   return verdict;
@@ -637,7 +639,7 @@ const tmuxShellCommandDenial = (args, run, work = null) => {
   const hit = work.memo.get(key);
   if (hit !== undefined) return hit;
   if (work.left <= 0) return tmuxTooComplex;
-  work.left -= 1;
+  work.left -= args.length;
   const verdict = tmuxShellCommandWalk(args, run, work);
   work.memo.set(key, verdict);
   return verdict;

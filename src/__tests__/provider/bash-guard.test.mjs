@@ -670,6 +670,25 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(denied(respond(passed)), passed).toBe(false);
   });
 
+  it('(31d) a line of bare socket options several kilobytes long gets an answer within 2 s whatever the tail: the killer tail is refused (by the kill rule or as too complex) and the innocent tail is refused as too complex or passes', () => {
+    const chain = 'tmux' + ' -L -S'.repeat(600);
+    const killer = `${chain} -c 'kill -9 -1'`;
+    const innocent = `${chain} -c 'echo hi'`;
+    const decision = (r) => { try { return JSON.parse(r.stdout).hookSpecificOutput.permissionDecision; } catch { return ''; } };
+    const subprocess = spawnSync(process.execPath, [GUARD], { input: js({ tool_name: 'Bash', tool_input: { command: killer } }), encoding: 'utf8', env: { PATH: process.env.PATH, ...ENV }, timeout: 2000 });
+    expect(decision(subprocess), 'the guard process answers the several kilobytes line within 2 s').toBe('deny');
+    let started = Date.now();
+    expect(denied(respond(killer)), killer).toBe(true);
+    const killerMs = Date.now() - started;
+    const killerReason = reasonOf(respond(killer));
+    expect(/kill to every process|too complex/.test(killerReason), killerReason).toBe(true);
+    started = Date.now();
+    const innocentDenied = denied(respond(innocent));
+    const innocentMs = Date.now() - started;
+    expect(!innocentDenied || /too complex/.test(reasonOf(respond(innocent))), innocent).toBe(true);
+    expect(killerMs, `killer tail took ${killerMs} ms`).toBeLessThan(200);
+    expect(innocentMs, `innocent tail took ${innocentMs} ms`).toBeLessThan(200);
+  });
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
     const env = { ...ENV, OMC_PROVIDER_GUARD: js({ extraProtectedPaths: [dir] }), HOME: tmp.home };
