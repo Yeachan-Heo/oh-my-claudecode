@@ -1430,6 +1430,23 @@ process.exit(0);
     check(z.start_exit_code === 2 && /task model in the record/.test(z.start_error || ''), js(z));
     check(g.rows('1:claude:executor').length === 0, 'provider-team called despite the bad model in the record');
   });
+  it('(M4) an ambient OMC_PROVIDER_TASK_MODEL without --model does not reach provider-team: the team starts without the variable, no team-state model file, the record and status show no model', async () => {
+    const quota = await fakeQuotaServer([limit5h(89), limitWeek(34)]);
+    try {
+      const f = fixture({}, { quotaUrl: quota.url });
+      const r = await f.start(['Test the ambient model'], undefined, { OMC_PROVIDER_TASK_MODEL: 'ambient-model' });
+      check(r.status === 0 && /^[0-9a-f]{8}$/.test(r.id), `exit code ${r.status}, err ${r.stderr.slice(0, 300)}`);
+      check(await waitFor(() => (f.task(r.id) || {}).start_exit_code === 0), `start_exit_code: ${js(f.task(r.id))}`);
+      const z = f.task(r.id);
+      check(!('model' in z), `model field present: ${js(z)}`);
+      const team = f.rows('1:claude:executor');
+      check(team.length === 1 && team[0].taskModel === null, `team rows: ${js(team)}`);
+      const teamDir = await teamDirOf(f);
+      check(!existsSync(join(teamDir, z.team, 'provider-task-model.json')), 'a team-state model file exists without a task model');
+      const st = f.run(['status', r.id], f.scenario({}));
+      check(st.status === 0 && JSON.parse(st.stdout).model === null, `status: ${js({ s: st.status, o: st.stdout.slice(0, 300) })}`);
+    } finally { await quota.close(); }
+  });
 
   // ===== cleanup of finished tasks (reject, sweep, opportunistic sweep) =====
 
@@ -1609,8 +1626,11 @@ process.exit(0);
     check(st.status === 0, `status exit code ${st.status}, err ${st.stderr.slice(0, 300)}`);
     check(await waitFor(() => typeof (f.task('aaa11111') || {}).cleaned === 'string', 10000), `merged task not removed: ${js(f.task('aaa11111'))}`);
     check(await waitFor(() => f.shutdowns().some((x) => js(x.argv) === js(['team', 'shutdown', 'ptask-aaa11111-merged', '--force'])), 10000), `shutdowns: ${js(f.shutdowns())}`);
-    // The detached _sweep inherits stderr, so spawnSync of status returns after the sweep: the kept task is reported there.
-    check(/auto cleanup of bbb22222: kept \(not_merged\)/.test(st.stderr), `stderr: ${st.stderr.slice(-500)}`);
+    // The diagnostics of the detached _sweep go to <tasksDir>/sweep.log: spawnSync of status is not held on the
+    // inherited stderr pipe of the caller, and the kept task is reported in the log.
+    const sweepLog = () => { try { return readFileSync(join(f.tasks, 'sweep.log'), 'utf8'); } catch { return ''; } };
+    check(await waitFor(() => /auto cleanup of bbb22222: kept \(not_merged\)/.test(sweepLog()), 10000), `sweep log: ${sweepLog().slice(-500)}`);
+    check(!/auto cleanup/.test(st.stderr), `sweep diagnostics in the captured stderr: ${st.stderr.slice(-500)}`);
     check(!f.task('bbb22222').cleaned, `unmerged task removed: ${js(f.task('bbb22222'))}`);
   });
   it('(C9) the terminal no-task exits of result fire the opportunistic sweep: a killed task without an OMC task and a start_failed verdict of the missing-task evaluation are removed by the detached _sweep', async () => {
@@ -1676,4 +1696,13 @@ process.exit(0);
     check(/is still there/.test(outRej.shutdown.detail), js(outRej.shutdown));
     check(existsSync(join(stateDirH, 'config.json')), 'the team state vanished on reject');
   }, 120000);
+  it('(C11) the diagnostics of the detached _sweep go to <tasksDir>/sweep.log instead of the inherited stderr: a caller that captures stderr sees no sweep output and is not held by the sweep', async () => {
+    const f = fixture();
+    f.put('aaa11111', { id: 'aaa11111', team: 'ptask-aaa11111-gone', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'x', rejected: '2026-01-01T03:00:00.000Z' });
+    const st = f.run(['status', 'aaa11111'], f.scenario({}));
+    check(st.status === 0 && JSON.parse(st.stdout).status === 'rejected', js({ s: st.status, o: st.stdout.slice(0, 300) }));
+    check(!/auto cleanup/.test(st.stderr), `sweep diagnostics in the captured stderr: ${st.stderr.slice(-500)}`);
+    const sweepLog = () => { try { return readFileSync(join(f.tasks, 'sweep.log'), 'utf8'); } catch { return ''; } };
+    check(await waitFor(() => /auto cleanup of aaa11111/.test(sweepLog()), 10000), `sweep log: ${sweepLog().slice(-500)}`);
+  });
 });

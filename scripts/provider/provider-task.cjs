@@ -50,7 +50,7 @@
 // then the same shutdown as kill; exit 0 removed, 5 preserved, 1 failed, 2 usage). A launcher queued on the start lock
 // cancels on `rejected` (as on `killed` or a verdict): the rejection ends a task that has not started a team yet. sweep [--tak] [--age-h H]: dead
 // tasks (a finished record without a live signal) older than H hours (default 24) the same way; without --tak a dry
-// run of the plan. status/result/list end with an opportunistic sweep (stderr only, the output and exit code of the
+// run of the plan. status/result/list end with an opportunistic sweep (diagnostics to tasks/sweep.log, the output
 // command never change). Live signals keep a task: a live launcher (start_pid with a matching start_pid_starttime), a
 // worker heartbeat with a live pid, a team state `starting`/`active` without heartbeat files (not provably dead). A
 // verdict that waits for the leader (status blocked, or cause worker_dead) is kept by every automatic path; only
@@ -460,7 +460,8 @@ async function startInternal(id) {
   if (!z || !z.team || !z.text) fail(EXIT.CONFIG, `_start: no task file ${id} or no team/text fields (start writes the task file first)`);
   // The model of this one task goes to provider-team through the environment (OMC_PROVIDER_TASK_MODEL); provider-team
   // forwards every OMC_PROVIDER_* variable into the worker env passthrough, so the pane gets it. The task record is the
-  // only source here, so a restarted launcher starts the same model. A value with a bad shape (a hand-edited record)
+  // only source here, so a restarted launcher starts the same model; an ambient OMC_PROVIDER_TASK_MODEL of the
+  // caller is removed from the child environment when the record has none. A value with a bad shape (a hand-edited record)
   // ends the launcher before the team is started, without a start and with the reason in the task file.
   let taskModel = null;
   if (z.model !== undefined && z.model !== null) {
@@ -563,7 +564,9 @@ async function startInternal(id) {
   const out = openSync(join(dir, `${id}.log`), 'a');
   const err = openSync(join(dir, `${id}.err.log`), 'a');
   const [command, ...commandArgs] = teamCommand(env);
-  const childEnvironment = taskModel ? { ...env, OMC_PROVIDER_TASK_MODEL: taskModel } : { ...env };
+  const childEnvironment = { ...env };
+  if (taskModel) childEnvironment.OMC_PROVIDER_TASK_MODEL = taskModel;
+  else delete childEnvironment.OMC_PROVIDER_TASK_MODEL; // the ambient value of the caller must not start an unrecorded model
   const child = spawn(command, [...commandArgs, '1:claude:executor', '--no-decompose', z.text], { stdio: ['ignore', out, err], cwd, env: childEnvironment });
   closeSync(out);
   closeSync(err);
@@ -1089,12 +1092,17 @@ async function opportunisticSweep(e) {
 }
 // The opportunistic sweep fired at the end of status/result/list as a detached `_sweep` child: the control flow, the
 // stdout and the exit code of the command stay exactly as without the sweep (the callers of printSavedVerdict rely on
-// its synchronous exit), the sweep reports on the inherited stderr and never fails the command. A sweep of a parallel
-// command is harmless: the shutdown is idempotent and the cleaned stamp is written once.
+// its synchronous exit) and the sweep never fails the command. Diagnostics go to <tasksDir>/sweep.log, not to the
+// inherited stderr: a caller that captures stderr (spawnSync, execFile) would otherwise not see EOF until the whole
+// sweep ended (it scans every task and may run omc team shutdown). A sweep of a parallel command is harmless: the
+// shutdown is idempotent and the cleaned stamp is written once.
 function fireOpportunisticSweep(e) {
   try {
-    const child = spawn(process.execPath, [self, '_sweep'], { detached: true, stdio: ['ignore', 'ignore', 'inherit'], env: { ...e } });
+    mkdirSync(tasksDir(), { recursive: true });
+    const sweepErr = openSync(join(tasksDir(), 'sweep.log'), 'a');
+    const child = spawn(process.execPath, [self, '_sweep'], { detached: true, stdio: ['ignore', 'ignore', sweepErr], env: { ...e } });
     child.unref();
+    closeSync(sweepErr);
   } catch { /* no sweep: the command stays untouched */ }
 }
 function sweepInternal() {
