@@ -7,10 +7,12 @@
 // pause lasts, and never longer than the holder runs.
 // Each take is the atomic tryAcquireSlot of lib/slots.cjs: the check and the take are one step under the lock, so a
 // free-slot check that runs in parallel (a status read, `provider-task start`) can hold a slot for a moment but
-// cannot take one away for good - the holder takes the next free slot on its next pass, also when a running session
-// ends and frees one while the pause lasts. Only the slots the holder took itself are released (releaseSlot checks
-// the pid in the file); slots of other processes stay. When the holder dies with its slots, the dead pid makes the
-// next start clean them: the pool unlocks itself.
+// cannot take one away for good. The hold itself is marked (claimPause of lib/slots.cjs): while the pause marker
+// stands, no regular taker takes a slot, also not one that a running session frees between the passes of the
+// holder - the marker makes the pause visible to the takers, so the pool is held by rule and not by the holder
+// winning a race against them. Only the slots the holder took itself are released (releaseSlot checks the pid in
+// the file); slots of other processes stay. When the holder dies with its slots, the dead pid makes the next
+// start clean them and drop its marker: the pool unlocks itself.
 'use strict';
 const { mkdirSync } = require('node:fs');
 const { loadProfile, ProfileError, statePath } = require('./lib/profile.cjs');
@@ -53,7 +55,13 @@ process.stdin.resume();
 process.stdin.once('end', () => finish('end of input'));
 process.stdin.once('close', () => finish('end of input'));
 for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
-  process.on(signal, () => finish(`${signal} received`));
+  process.on(signal, () => {
+    // The release alone does not end the process: the standard input stays referenced, and the guard would see
+    // the holder as running for the rest of the pause without it ever holding again. The signal closes the
+    // input after the release, so the holder ends and the guard runs it again while the pause lasts.
+    finish(`${signal} received`);
+    process.stdin.destroy();
+  });
 }
 
 // Fill at once (take every free slot in a tight loop), then keep the pool full while the pause lasts: a pass that

@@ -439,14 +439,20 @@ runs the slot holder that ships with the provider scripts, the guard blocks that
 "pause_command": ["/opt/oh-my-claudecode/scripts/provider/provider-slot-hold.cjs"]
 ```
 
-The holder takes every free slot, one atomic step per slot under the lock of the slot module (no look-then-take), and keeps the
-pool full with one pass every 200 ms while it runs: no start finds a free slot during the pause, a launcher or a worker wrapper
-waits out `limits.slotWaitMs` and aborts, and `provider-task start` refuses with exit 3. A free-slot check that runs in
-parallel (a status read) holds a slot for a moment, but cannot take one away for good: the holder takes the next free slot on
-its next pass, also when a running session ends and frees one while the pause lasts. At the end of its input (the pause is
-over, the guard is stopped, the guard died) the holder releases exactly the slots it took; the slots of running sessions and
-of other holders stay. A holder that dies with its slots unlocks the pool by itself: the dead pid makes the next start remove
-them. The profile of the pool comes from the environment of the holder (`OMC_PROVIDER_PROFILES_FILE`, `OMC_PROVIDER_PROFILE`,
+The holder takes every free slot, one atomic step per slot under the lock of the slot module (no look-then-take), marks the
+pause in the slot directory (`.pause`, written at its start and removed at its release) and keeps the pool full with one
+pass every 200 ms while it runs: no start finds a free slot during the pause, a launcher or a worker wrapper
+waits out `limits.slotWaitMs` and aborts, and `provider-task start` refuses with exit 3. The mark, not the race against
+the passes of the holder, is what keeps the pool held: while the mark of the holder stands, the slot module refuses a slot
+to every regular taker, also when a running session frees one between two passes (a start whose polling wins that race
+would take the freed capacity and keep it until its provider exits). The holder itself is exempt through its own pid; the
+mark of a holder that died without its release is removed by the next start like a slot of a dead owner. A free-slot check
+that runs in parallel (a status read) holds a slot for a moment, but cannot take one away for good. At the end of its input
+(the pause is over, the guard is stopped, the guard died) the holder releases exactly the slots it took; the slots of
+running sessions and of other holders stay. A signal (`SIGTERM`, `SIGINT`, `SIGHUP`) that reaches only the holder releases
+its slots and ends it, so the guard runs it again while the pause lasts. A holder that dies with its slots unlocks the
+pool by itself: the dead pid makes the next start remove them and the mark. The profile of the pool comes from the
+environment of the holder (`OMC_PROVIDER_PROFILES_FILE`, `OMC_PROVIDER_PROFILE`,
 `OMC_PROVIDER_STATE_DIR`, `OMC_PROVIDER_MAX_SESSIONS`), like with every provider tool; the example names the script of the OMC
 installation as the absolute path that the configuration needs.
 

@@ -4,7 +4,11 @@
 // taken, unless the taker names them as slots it still holds (ownSlots, how holdSlots keeps its own).
 // Starts above the limit wait (polling) for profile.limits.slotWaitMs; 0 means refuse at once.
 // Races between parallel starts are serialized by a lock file (O_EXCL, owner pid and timestamp inside).
-const { closeSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } = require('node:fs');
+// A limit pause in force is a pause marker .pause ({ pid, ts }) that the pool holder writes at its start and
+// removes at its release: while a live marker of another process stands, tryAcquireSlot refuses every regular
+// taker (the holder itself is exempt through its own pid), so the pool stays held between the holder's refill
+// passes instead of leaking a freed slot to a start that wins the race against the next pass.
+const { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } = require('node:fs');
 const { join } = require('node:path');
 const { ProfileError, statePath } = require('./profile.cjs');
 
@@ -47,10 +51,10 @@ function acquireSlot(profile, env = process.env) {
   }
 }
 
-// One attempt under the lock. Returns the slot file path, or null when the lock is held or no slot is free.
-// `ownSlots` (the paths of the slots this process still holds, see holdSlots) keeps those slots of this same
-// pid in the scan, which would otherwise be removed as a recycled pid's previous life.
-function tryAcquireSlot(dir, limit, ownSlots = null) {
+// Runs fn in the critical section of the slot lock. Returns what fn returns; undefined means the lock could not
+// be taken (a live owner, one fresh with unreadable content, or a stale one taken over) and the caller waits
+// for its next attempt.
+function underSlotLock(dir, fn) {
   const lock = join(dir, '.lock');
   let fd;
   try {
@@ -63,12 +67,12 @@ function tryAcquireSlot(dir, limit, ownSlots = null) {
       // mtime of the lock file, as for the other locks of this package. A fresh one is waited for like a live owner's lock, one older than
       // LOCK_MAX_AGE_MS is taken over; taking it over at once would let two starts count the same free capacity.
       let st = null;
-      try { st = statSync(lock); } catch { return null; } // the lock vanished: the next attempt
-      if (Date.now() - st.mtimeMs < LOCK_MAX_AGE_MS) return null;
+      try { st = statSync(lock); } catch { return undefined; } // the lock vanished: the next attempt
+      if (Date.now() - st.mtimeMs < LOCK_MAX_AGE_MS) return undefined;
     }
-    if (owner && alive(owner.pid) && Date.now() - owner.ts < LOCK_MAX_AGE_MS) return null;
+    if (owner && alive(owner.pid) && Date.now() - owner.ts < LOCK_MAX_AGE_MS) return undefined;
     try { unlinkSync(lock); } catch { /* another process took it over */ }
-    return null;
+    return undefined;
   }
   // The owner is recognised by a token written into the lock, not by the inode: a file system hands the number of a removed file to the
   // next file it creates, so after a takeover the lock of the next owner can have the same inode as this one.
@@ -77,6 +81,27 @@ function tryAcquireSlot(dir, limit, ownSlots = null) {
   try {
     writeSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now(), token }));
     written = true;
+    return fn();
+  } finally {
+    closeSync(fd);
+    // Removed only while it still holds this process's token: after a long stall the lock may have been taken over, and the file at
+    // this path then belongs to another owner, whose critical section this must not open to a third start.
+    try { if (written && JSON.parse(readFileSync(lock, 'utf8')).token === token) unlinkSync(lock); } catch { /* gone, or taken over by another process */ }
+  }
+}
+
+// One attempt to take a session slot for this process. Returns the slot file path, or null when the lock could
+// not be taken, the pause of another process is in force, or no slot is free.
+// `ownSlots` (the paths of the slots this process still holds, see holdSlots) keeps those slots of this same
+// pid in the scan, which would otherwise be removed as a recycled pid's previous life.
+function tryAcquireSlot(dir, limit, ownSlots = null) {
+  const taken = underSlotLock(dir, () => {
+    // A live pause of another process (the pool holder of a limit pause, see holdSlots) keeps every regular
+    // taker out, also when a slot is free: the pause must hold the pool between the passes of the holder, or a
+    // start that wins the race against a pass takes the capacity freed by an ended session and keeps it until
+    // its provider exits, spending the quota the pause protects. The holder itself is exempt through its own pid.
+    const pause = readPause(dir);
+    if (pause && pause.pid !== process.pid) return null;
     const live = [];
     for (const name of readdirSync(dir)) {
       if (!/^slot-/.test(name)) continue;
@@ -96,12 +121,8 @@ function tryAcquireSlot(dir, limit, ownSlots = null) {
     const file = join(dir, `slot-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
     writeFileSync(file, JSON.stringify({ pid: process.pid, ts: Date.now() }));
     return file;
-  } finally {
-    closeSync(fd);
-    // Removed only while it still holds this process's token: after a long stall the lock may have been taken over, and the file at
-    // this path then belongs to another owner, whose critical section this must not open to a third start.
-    try { if (written && JSON.parse(readFileSync(lock, 'utf8')).token === token) unlinkSync(lock); } catch { /* gone, or taken over by another process */ }
-  }
+  });
+  return taken ?? null;
 }
 
 // Releases a slot owned by this process. A slot with another pid (pid recycled during our life) stays.
@@ -112,14 +133,59 @@ function releaseSlot(file) {
   try { unlinkSync(file); return true; } catch { return false; }
 }
 
+// The pause marker .pause ({ pid, ts }) in the slot directory, written by the pool holder for as long as its
+// hold lasts (see holdSlots). A live marker of another process keeps every regular taker from a slot
+// (tryAcquireSlot); the owner is exempt through its own pid. A marker with a dead owner, or one older than the
+// slots themselves, is removed, so a holder that died without its release unlocks the pool here too.
+// Unreadable content is left alone and blocks nothing: a concurrent claim can be caught mid-write, and a
+// corrupt marker can never become valid again on its own.
+function readPause(dir) {
+  const file = join(dir, '.pause');
+  let pause = null;
+  try { pause = JSON.parse(readFileSync(file, 'utf8')); } catch { return null; }
+  if (pause && (pause.pid === process.pid || (alive(pause.pid) && Date.now() - pause.ts <= SLOT_MAX_AGE_MS))) return pause;
+  try { unlinkSync(file); } catch { /* a parallel taker removed it */ }
+  return null;
+}
+
+// Marks the pause in the slot directory when the holder starts, under the same lock the takers use, so no
+// start sits in a critical section that misses the marker. The lock of another taker is waited for a few
+// passes at most; if it still does not come, the marker is written without it: the claim is one writeFileSync,
+// and the hold then begins one pass later than the start of the holder instead of never. A directory that
+// refuses the marker ends the claim, not the holder: the marker is an enhancement, and the hold then rests on
+// the passes of the holder, whose take() reports a failing pass but goes on.
+function claimPause(dir) {
+  const file = join(dir, '.pause');
+  const claim = () => { writeFileSync(file, JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8'); return true; };
+  try {
+    for (let tries = 0; tries < 10 && underSlotLock(dir, claim) !== true; tries += 1) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, POLL_MS);
+    }
+    if (!existsSync(file)) claim();
+  } catch { /* the marker is an enhancement: a directory that refuses it leaves the hold to the passes of the holder */ }
+}
+
+// Unmarks the pause at the release of the holder: only a marker with this pid goes, so the marker of a holder
+// that is still running stays and its own release removes it.
+function releasePause(dir) {
+  const file = join(dir, '.pause');
+  try {
+    if (JSON.parse(readFileSync(file, 'utf8')).pid !== process.pid) return;
+    unlinkSync(file);
+  } catch { /* already gone */ }
+}
+
 
 // Takes and holds every free slot for this process: the pool holder that keeps new provider sessions from starting
-// while a limit pause lasts (provider-slot-hold.cjs). take() is one atomic tryAcquireSlot (the check and the take are
-// one step under the lock, no separate look-then-take); the slots this process already holds go back in as ownSlots,
-// because the same-pid rule of the scan would otherwise remove them as a recycled pid's previous life. release()
-// hands the held slots to releaseSlot, so only slots with this pid go and slots of other processes stay.
+// while a limit pause lasts (provider-slot-hold.cjs). The pause is claimed at the start (claimPause) and unmarked
+// at the release (releasePause), so the pause marker stands exactly as long as the holder runs. take() is one
+// atomic tryAcquireSlot (the check and the take are one step under the lock, no separate look-then-take); the
+// slots this process already holds go back in as ownSlots, because the same-pid rule of the scan would otherwise
+// remove them as a recycled pid's previous life. release() hands the held slots to releaseSlot, so only slots
+// with this pid go and slots of other processes stay.
 function holdSlots(dir, limit) {
   const held = [];
+  claimPause(dir);
   return {
     take() {
       const file = tryAcquireSlot(dir, limit, new Set(held));
@@ -129,6 +195,7 @@ function holdSlots(dir, limit) {
     },
     count: () => held.length,
     release() {
+      releasePause(dir);
       let released = 0;
       for (const file of held.splice(0)) {
         try { if (releaseSlot(file)) released += 1; } catch { /* one failed release does not stop the others */ }

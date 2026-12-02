@@ -29,6 +29,13 @@ const tracked = (child: ChildProcess): ChildProcess => { children.add(child); re
 // A slot owner that is not this process: the tests here share one pid, and the same-pid rule of the scan removes
 // slots of this pid that no taker names as its own. A short-lived sleeper is a live foreign owner.
 const sleeperPid = (): number => tracked(spawn('sleep', ['5'], { stdio: 'ignore' })).pid as number;
+// A pid whose process is gone: a child this test spawned and reaped, so the scan and the pause marker treat it as dead.
+const reapedPid = async (): Promise<number> => await new Promise((resolve) => {
+  const child = tracked(spawn('sleep', ['0'], { stdio: 'ignore' }));
+  child.on('exit', () => resolve(child.pid as number));
+});
+// The pause marker of the pool holder in the slot directory: .pause with { pid, ts }, like claimPause writes it.
+const writeMarker = (pid: number): void => { writeFileSync(join(slotsDir, '.pause'), JSON.stringify({ pid, ts: Date.now() }), 'utf8'); };
 
 const slotFiles = (): string[] => (existsSync(slotsDir) ? readdirSync(slotsDir).filter((n) => /^slot-/.test(n)).sort() : []);
 const readJson = (file: string) => JSON.parse(readFileSync(file, 'utf8')) as { pid: number };
@@ -80,6 +87,27 @@ describe('session slots', () => {
     expect(holder.count(), 'the holder holds one slot').toBe(1);
     expect(holder.release(), 'the release reports one slot').toBe(1);
     expect(slotFiles(), 'the held slot is gone').toEqual(['slot-foreign.json']);
+  });
+
+  it('a live pause of another process keeps every regular taker from a free slot, the owner is exempt, and a marker of a dead holder unlocks again', async () => {
+    writeMarker(sleeperPid());
+    expect(tryAcquireSlot(slotsDir, 2), 'no take while the live pause of another process stands, the pool is not even full').toBeNull();
+    expect(existsSync(join(slotsDir, '.pause')), 'the live marker stays').toBe(true);
+    writeMarker(process.pid);
+    expect(tryAcquireSlot(slotsDir, 2), 'the owner of the pause itself takes the free slot').toBeTruthy();
+    writeMarker(await reapedPid());
+    expect(tryAcquireSlot(slotsDir, 2), 'a marker of a dead holder is removed: the pool unlocks itself').toBeTruthy();
+    expect(existsSync(join(slotsDir, '.pause')), 'the stale marker is gone').toBe(false);
+  });
+
+  it('holdSlots claims the pause at its start for regular takers and unmarks it at the release', () => {
+    const holder = holdSlots(slotsDir, 2);
+    let marker: { pid?: number } | null = null;
+    try { marker = JSON.parse(readFileSync(join(slotsDir, '.pause'), 'utf8')) as { pid?: number }; } catch { /* no marker */ }
+    expect(marker?.pid, 'the holder claims the pause in its slot directory at the start').toBe(process.pid);
+    expect(holder.take(), 'the holder itself still takes the free slots').toBe(true);
+    expect(holder.release(), 'the release reports the taken slot').toBe(1);
+    expect(existsSync(join(slotsDir, '.pause')), 'the marker goes with the release').toBe(false);
   });
 
   it('acquireSlot refuses while a held slot fills the limit and works again after the release', () => {
@@ -178,5 +206,45 @@ describe('provider-slot-hold', () => {
     holder.stdin!.end();
     await new Promise<void>((resolve) => holder.on('close', resolve));
     expect(slotFiles(), 'at the end of its input the holder releases everything it holds').toEqual([]);
+  });
+
+  it('a signal releases the slots and ends the holder even while its input stays open', async () => {
+    const holder = tracked(spawn(process.execPath, [HOLDER], { env: envOf(), stdio: ['pipe', 'pipe', 'pipe'] }));
+    let holderOut = '';
+    holder.stdout!.on('data', (d: Buffer) => { holderOut += d; });
+    await waitFor(() => slotFiles().length === 2, 10000, 'the holder fills the pool');
+    holder.kill('SIGTERM');
+    // The holder must end on the signal: the release alone leaves its input referenced, and the guard would
+    // then see it as running for the rest of the pause without it ever holding again.
+    const code = await new Promise<number | null>((resolve) => {
+      const giveUp = setTimeout(() => resolve(null), 5000);
+      holder.on('close', (c) => { clearTimeout(giveUp); resolve(c); });
+    });
+    expect(code, 'the holder ends after the signal instead of staying alive with its input open').toBe(0);
+    expect(slotFiles(), 'the slots are released').toEqual([]);
+    expect(existsSync(join(slotsDir, '.pause')), 'the pause marker is gone').toBe(false);
+    expect(holderOut).toMatch(/released 2 held provider session slot\(s\) \(SIGTERM received\)/);
+  });
+
+  it('keeps a start from the slot that a session freed while the hold lasted, and the start succeeds after the release', async () => {
+    const victim = tracked(spawn('sleep', ['30'], { stdio: 'ignore' }));
+    writeSlot('slot-victim.json', victim.pid as number);
+    const holder = tracked(spawn(process.execPath, [HOLDER], { env: envOf(), stdio: ['pipe', 'pipe', 'pipe'] }));
+    await waitFor(() => slotFiles().length === 2, 10000, 'the holder fills the pool');
+    process.kill(victim.pid as number, 'SIGKILL');
+    // The starter polls while the freed capacity is on the disk: between the end of the session and the next
+    // pass of the holder the pause must keep the start from taking it, not the luck of the timing.
+    const starter = tracked(spawn(process.execPath, ['-e', STARTER, SLOTS_LIB], {
+      env: envOf({ OMC_PROVIDER_SLOT_WAIT_MS: '1500' }), stdio: ['ignore', 'pipe', 'pipe'],
+    }));
+    const result = await new Promise<string>((resolve) => { starter.stdout!.on('data', (d: Buffer) => resolve(d.toString())); });
+    expect(JSON.parse(result).ok, 'a start aborts while the pause holds, even though a slot was free for a moment').toBe(false);
+    expect(JSON.parse(result).reason).toMatch(/no free provider session slot/);
+    expect(slotFiles(), 'the holder holds the freed capacity again').toHaveLength(2);
+    holder.stdin!.end();
+    await new Promise<void>((resolve) => holder.on('close', resolve));
+    expect(slotFiles(), 'at the end of its input the holder releases everything it holds').toEqual([]);
+    const started = spawnSync(process.execPath, ['-e', STARTER, SLOTS_LIB], { encoding: 'utf8', env: envOf(), timeout: 30000 });
+    expect(JSON.parse(started.stdout).ok, 'a start succeeds after the release').toBe(true);
   });
 });

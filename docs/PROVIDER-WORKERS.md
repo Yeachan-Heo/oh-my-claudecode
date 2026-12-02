@@ -138,14 +138,20 @@ Profile fields: `quota.adapter` (`monitor-limits` or `none`), `quota.url` (full 
 ## Holding the session slots during a pause
 
 `provider-slot-hold.cjs` keeps new provider sessions from starting while it runs: it takes every free session slot of the
-profile (each take is one atomic `tryAcquireSlot` under `slots/.lock`, no separate look-then-take) and keeps the pool full
-with one pass every 200 ms, so a session that ends while the hold lasts does not free a slot for the next start. It is meant
+profile (each take is one atomic `tryAcquireSlot` under `slots/.lock`, no separate look-then-take), marks the pause in the
+slot directory (`.pause`, claimed at the start and removed at the release) and keeps the pool full with one pass every
+200 ms. The mark makes the pause visible to every regular taker: while it stands, `tryAcquireSlot` refuses a slot to
+everything but the holder, also when a running session frees one between the passes of the holder - without it, a start
+whose polling wins the race against the next pass takes the freed capacity and keeps it until its provider exits, spending
+the quota the pause protects. The holder is exempt through its own pid, and a marker of a holder that died without its
+release is removed by the next taker like a slot of a dead owner: the pool unlocks itself. It is meant
 to run as the `pause_command` of the five-hour limit guard (see `tools/five-hour-guard/README.md`): the guard starts it when
 a pause that holds every session begins and closes its standard input when the pause is over, when the guard is stopped and
 when the guard dies, so the pool is blocked exactly while the pause lasts. At the end of its input the holder releases
 exactly the slots it took (a slot of another live process stays), so a parallel free-slot check can hold a slot for a
-moment but cannot take one away for good. A holder that dies with its slots unlocks the pool by itself: the dead pid makes
-the next start remove them. It prints one line when the first slot is held (`holding free provider session slots (limit N)`)
+moment but cannot take one away for good. A signal (`SIGTERM`, `SIGINT`, `SIGHUP`) that reaches only the holder releases
+its slots, removes its marker and ends it, so the guard runs it again while the pause lasts. It prints one line when the
+first slot is held (`holding free provider session slots (limit N)`)
 and one at the release (`released N held provider session slot(s)`); a failed pass goes to stderr, at most one line per
 minute. Profile and state directory come from the environment like with every provider tool
 (`OMC_PROVIDER_PROFILES_FILE`, `OMC_PROVIDER_PROFILE`, `OMC_PROVIDER_STATE_DIR`, `OMC_PROVIDER_MAX_SESSIONS`); a profile
