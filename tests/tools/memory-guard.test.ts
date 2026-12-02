@@ -62,7 +62,7 @@ const PRELUDE = [
   '',
   'def live(pid, **change):',
   '    # the process as the scan reads it, so the check before a signal finds its role unchanged',
-  '    return [q for q in mg.collect_procs({}, 0.0, cli(), fresh=True) if q.pid == pid][0]._replace(**change)',
+  '    return [q for q in mg.collect_procs({}, 0.0, cli(), fresh=True)[0] if q.pid == pid][0]._replace(**change)',
   '',
   'def cli(*options):',
   '    a = mg.parse_args(list(options))',
@@ -86,7 +86,8 @@ const PRELUDE = [
   '    def sleep(self, s): self.slept.append(s); self.t += s',
   '    def read_memory(self): return self.mem',
   '    def uptime(self): return self.up + (self.t - 100.0)',
-  '    def collect(self, cfg, fresh=False): self.collect_calls += 1; return list(self.procs)',
+  '    def collect(self, cfg, fresh=False): self.collect_calls += 1; return list(self.procs), 0',
+  '    def rollup(self, pid): return None',
   '    def kill(self, victims, wait_s, guards=(), ready=None):',
   '        self.killed.append([p.pid for p in victims])',
   '        self.guards = [p.pid for p in guards]',
@@ -236,6 +237,36 @@ root = proc("python", 0.1, pid=11, ppid=10)
 children = [proc("python", 0.9, pid=12 + i, ppid=11) for i in range(3)]
 (d,) = mg.build_trees([parent, root, *children], cfg)
 print(json.dumps([d.root.pid == 11, sorted(p.pid for p in d.members) == [11, 12, 13, 14], d.mem_kib == root.mem_kib + sum(x.mem_kib for x in children), d.mem_kib >= 2 * GIB]))`)).toEqual([true, true, true, true]);
+  });
+  it('a candidate tree is measured by the proportional anonymous memory of its members, a small tree is not read again', () => {
+    expect(runJson<unknown>(`
+class R(Fake):
+    def __init__(self, procs, mem):
+        Fake.__init__(self, procs, mem)
+        self.reads = []
+    def rollup(self, pid):
+        self.reads.append(pid)
+        return {81: 512 * KIB, 84: None}.get(pid)  # 84: the rollup cannot be read
+cfg = cli()
+parent = proc("python", 2.5, start=YOUNG, pid=81, ppid=1)
+forked = proc("python", 1.0, start=YOUNG, pid=82, ppid=81)
+small = mg.build_trees([proc("python", 1.0, start=YOUNG, pid=83, ppid=1), forked], cfg)
+big = mg.build_trees([parent], cfg)[0]
+unreadable = mg.build_trees([proc("python", 3.0, start=YOUNG, pid=84, ppid=1)], cfg)[0]
+env = R([], meminfo(50.0))
+out = mg.proportional([big] + small + [unreadable], env, cfg)
+print(json.dumps([out[0].mem_kib, out[0].members[0].mem_kib, out[1] == small[0], out[2] == small[1], out[3] == unreadable, env.reads]))`)).toEqual([512 * 1024, 512 * 1024, true, true, true, [81, 84]]);
+  });
+
+  it('the proportional memory decides the order of the victims', () => {
+    expect(runJson<unknown>(`
+parent = proc("python", 2.0, start=YOUNG, pid=95, ppid=1)
+child = proc("python", 1.9, start=YOUNG, pid=96, ppid=95)
+class R(Fake):
+    def rollup(self, pid): return {95: 100 * KIB, 96: 2560 * KIB}.get(pid)
+env = R([parent, child], meminfo(10.0))
+mg.step(cli(), env, mg.State(), 999999)
+print(json.dumps(env.killed))`)).toEqual([[96, 95]]);
   });
 
   it('children of a protected parent form separate trees', () => {
@@ -513,13 +544,23 @@ class R2(Fake):
 env = R2([proc("python", 17.0, start=YOUNG, pid=86, ppid=1)], [meminfo(30.0), meminfo(10.0), meminfo(10.0)])
 print(json.dumps([mg.step(cli(), env, mg.State(), 999999), env.killed]))`)).toEqual(['killed', [[86]]]);
   });
+  it('a fork that shares its parent copy-on-write pages is counted once: three plain GiB, one real', () => {
+    expect(runJson<unknown>(`
+parent = proc("python", 1.0, start=YOUNG, pid=90, ppid=1)
+kids = [proc("python", 1.0, start=YOUNG, pid=91 + i, ppid=90) for i in range(2)]
+class R(Fake):
+    def rollup(self, pid): return {90: GIB, 91: 8 * KIB, 92: 8 * KIB}.get(pid)  # the children touched nothing
+env = R([parent, *kids], meminfo(10.0))
+r = mg.step(cli(), env, mg.State(), 999999)
+print(json.dumps([r, env.killed]))`)).toEqual(['no_candidate', []]);
+  });
 
   it('the processes are collected again before the signal: a tree that shrank below the candidate limit meanwhile gets no signal', () => {
     expect(runJson<string>(`
 class S(Fake):
     def collect(self, cfg, fresh=False):
         self.collect_calls += 1
-        return [proc("python", 17.0 if self.collect_calls == 1 else 1.0, start=YOUNG, pid=73, ppid=1)]
+        return [proc("python", 17.0 if self.collect_calls == 1 else 1.0, start=YOUNG, pid=73, ppid=1)], 0
 env = S([], meminfo(10.0))
 r = mg.step(cli(), env, mg.State(), 999999)
 print(json.dumps([r, env.killed, env.collect_calls]))`)).toEqual(['recovered', [], 2]);
@@ -550,7 +591,7 @@ class O(Fake):
     def __init__(self, procs, mem):
         Fake.__init__(self, procs, mem)
         self.order = []
-    def collect(self, cfg, fresh=False): self.order.append("collect"); return list(self.procs)
+    def collect(self, cfg, fresh=False): self.order.append("collect"); return list(self.procs), 0
     def read_memory(self): self.order.append("memory"); return self.mem
 env = O([proc("python", 17.0, start=YOUNG, pid=75, ppid=1)], meminfo(10.0))
 r = mg.step(cli(), env, mg.State(), 999999)
@@ -574,7 +615,7 @@ st = mg.State()
 class S(Fake):
     def collect(self, cfg, fresh=False):
         if fresh: st.stopping = True
-        return list(self.procs)
+        return list(self.procs), 0
 env = S([proc("python", 17.0, start=YOUNG, pid=78, ppid=1)], meminfo(10.0))
 r = mg.step(cli(), env, st, 999999)
 print(json.dumps([r, env.killed, any(l.startswith("STOP-NO-KILL") for l in env.lines)]))`)).toEqual(['stopped', [], true]);
@@ -599,7 +640,7 @@ class F(Fake):
     def __init__(self, procs, mem):
         Fake.__init__(self, procs, mem)
         self.fresh = []
-    def collect(self, cfg, fresh=False): self.fresh.append(fresh); return list(self.procs)
+    def collect(self, cfg, fresh=False): self.fresh.append(fresh); return list(self.procs), 0
 env = F([proc("python", 17.0, start=YOUNG, pid=80, ppid=1)], meminfo(10.0))
 r = mg.step(cli('--dry-run'), env, mg.State(), 999999)
 print(json.dumps([r, env.fresh, env.killed]))`)).toEqual(['dry_run', [false, true], []]);
@@ -618,7 +659,7 @@ print(json.dumps(sorted(k[1] for k in st.quiet)))`)).toEqual([999]);
 class D(Fake):
     def collect(self, cfg, fresh=False):
         child = 83 if fresh else 82
-        return [proc("python", 1.0, start=YOUNG, pid=81, ppid=1), proc("python", 16.0, start=YOUNG, pid=child, ppid=81)]
+        return [proc("python", 1.0, start=YOUNG, pid=81, ppid=1), proc("python", 16.0, start=YOUNG, pid=child, ppid=81)], 0
     def describe(self, pid):
         self.order.append("describe")
         return Fake.describe(self, pid)
@@ -643,7 +684,8 @@ with mock.patch.object(os, "listdir", return_value=["4242"]), \\
      mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 1000 * os.sysconf("SC_PAGE_SIZE") + (1 << 20), 1000)), \\
      mock.patch.object(mg, "_read", side_effect=lambda path: bodies[path.rsplit("/", 1)[1]]), \\
      mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
-    (p,) = mg.collect_procs({}, 0.0, cli())
+    (p, _inc) = mg.collect_procs({}, 0.0, cli())
+    p = p[0]
 print(json.dumps(p.mem_kib == 100 * (os.sysconf("SC_PAGE_SIZE") // 1024)))`)).toEqual(true);
   });
 
@@ -655,7 +697,8 @@ with mock.patch.object(os, "listdir", return_value=["4243"]), \\
      mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 1 << 20, 100)), \\
      mock.patch.object(mg, "_read", side_effect=lambda path: bodies[path.rsplit("/", 1)[1]]), \\
      mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
-    (p,) = mg.collect_procs({}, 0.0, cli())
+    (p, _inc) = mg.collect_procs({}, 0.0, cli())
+    p = p[0]
 print(json.dumps([p.cgroup, mg.cgroup_path("0::/claude.slice/c::d.scope\\n1:name=systemd:/user.slice/a::b\\n"), mg.cgroup_path("2:cpu:/x\\n")]))`)).toEqual(['/claude.slice/foo::bar.scope', '/claude.slice/c::d.scope', '/x']);
   });
 
@@ -668,15 +711,37 @@ with mock.patch.object(os, "listdir", return_value=["4242"]), \\
      mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 230 << 20, 100)), \\
      mock.patch.object(mg, "_read", side_effect=lambda path: bodies[path.rsplit("/", 1)[1]]), \\
      mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
-    (p,) = mg.collect_procs({}, 0.0, cli())
+    (p, _inc) = mg.collect_procs({}, 0.0, cli())
+    p = p[0]
 print(json.dumps(p.mem_kib))`)).toEqual(225680);
+  });
+  it('the proportional memory of a rollup body is Pss_Anon + SwapPss, none without the kernel fields', () => {
+    expect(runJson<unknown>(`
+body = "RssAnon:\\t100 kB\\nPss:\\t900 kB\\nPss_Anon:\\t856 kB\\nPss_File:\\t44 kB\\nSwapPss:\\t12 kB\\n"
+print(json.dumps([mg.pss_anon_from_rollup(body), mg.pss_anon_from_rollup("RssAnon:\\t100 kB\\nSwap:\\t5 kB\\n"),
+                  mg.pss_anon_from_rollup("Pss_Anon:\\tmany kB\\n"), mg.pss_anon_from_rollup("")]))`)).toEqual([868, null, null, null]);
+  });
+
+  it('a read error that is no disappearance marks the scan incomplete, an ENOENT does not', () => {
+    expect(runJson<unknown>(`
+import errno
+from unittest import mock
+cfg = cli()
+def scan(error):
+    with mock.patch.object(os, "listdir", return_value=["4242"]), \\
+         mock.patch.object(mg, "_stat_fields", side_effect=error), \\
+         mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
+        return mg.collect_procs({}, 0.0, cfg, fresh=True)
+gone = scan(FileNotFoundError(2, "gone"))
+hidden = scan(PermissionError(errno.EACCES, "hidden"))
+print(json.dumps([gone[1], hidden[1], len(gone[0]), len(hidden[0])]))`)).toEqual([0, 1, 0, 0]);
   });
 
   it('a process that moved into a session cgroup within the TTL is found by a fresh scan before no candidate is accepted', () => {
     expect(runJson<unknown>(`
 class M(Fake):
     def collect(self, cfg, fresh=False):
-        return [proc("python", 17.0, start=YOUNG, pid=87, ppid=1, cgroup=SESSION if fresh else "/system.slice/x.service")]
+        return ([proc("python", 17.0, start=YOUNG, pid=87, ppid=1, cgroup=SESSION if fresh else "/system.slice/x.service")], 0)
 env = M([], meminfo(10.0))
 print(json.dumps([mg.step(cli(), env, mg.State(), 999999), env.killed]))`)).toEqual(['killed', [[87]]]);
   });
@@ -688,7 +753,7 @@ class S(Fake):
         if fresh:
             self.t += 5.0
             self.mem = meminfo(10.0)
-        return [proc("python", 3.0, pid=88, ppid=1)]
+        return [proc("python", 3.0, pid=88, ppid=1)], 0
 env = S([], meminfo(19.0))
 st = mg.State()
 print(json.dumps([mg.step(cli(), env, st, 999999), env.killed]))`)).toEqual(['killed', [[88]]]);
@@ -701,7 +766,7 @@ class L(Fake):
         gone = fresh and not self.real
         if fresh and self.real:
             self.t += 1.0  # the second look ends after the oldest kill left the window
-        return [proc("python", 3.0, pid=89, ppid=1, cgroup="/system.slice/x.service" if gone else SESSION)]
+        return [proc("python", 3.0, pid=89, ppid=1, cgroup="/system.slice/x.service" if gone else SESSION)], 0
 env = L([], meminfo(10.0))
 env.real = False
 st = mg.State()
@@ -718,7 +783,7 @@ class Z(Fake):
     def collect(self, cfg, fresh=False):
         if self.leave:
             self.mem = meminfo(50.0)
-        return list(self.procs)
+        return list(self.procs), 0
 env = Z([proc("python", 3.0, start=YOUNG, pid=91, ppid=1)], meminfo(30.0))
 env.leave = False
 st = mg.State()
@@ -878,7 +943,7 @@ print(json.dumps(sorted(p.pid for p in mg.kill_list(tree, cli()))))`)).toEqual([
     expect(runJson<unknown>(`
 state = {"m": 0.8}
 class S(Fake):
-    def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=OLD, pid=84, ppid=1)]
+    def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=OLD, pid=84, ppid=1)], 0
     def describe(self, pid):
         self.t += 30.0
         return Fake.describe(self, pid)
@@ -897,7 +962,7 @@ print(json.dumps([out[:4], out[4], env.killed]))`)).toEqual([['no_candidate', 'n
 class L(Fake):
     def collect(self, cfg, fresh=False):
         if not fresh: self.t += 10.0
-        return list(self.procs)
+        return list(self.procs), 0
 env = L([proc("python", 17.0, start=YOUNG, pid=85, ppid=1)], meminfo(10.0))
 st = mg.State()
 st.last_kill = env.t - 3.0
@@ -908,7 +973,7 @@ print(json.dumps([mg.step(cli(), env, st, 999999), env.killed]))`)).toEqual(['ki
     expect(runJson<string>(`
 state = {"m": 0.8}
 class G(Fake):
-    def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=OLD, pid=81, ppid=1)]
+    def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=OLD, pid=81, ppid=1)], 0
 env = Fake([], meminfo(15.0))
 env.__class__ = G
 st = mg.State()
@@ -923,7 +988,7 @@ print(json.dumps([out[:4], out[4], env.killed, env.lines[-1].find("threshold=gro
   it('the largest candidate without growth survives at 20 but dies at 11', () => {
     expect(runJson<string>(`
 class G(Fake):
-    def collect(self, cfg, fresh=False): return [proc("python", 8.0, start=OLD, pid=81, ppid=1)]
+    def collect(self, cfg, fresh=False): return [proc("python", 8.0, start=OLD, pid=81, ppid=1)], 0
 env = Fake([], meminfo(15.0))
 env.__class__ = G
 st = mg.State()
@@ -958,7 +1023,7 @@ pyDescribe('step: limits and rates', () => {
   it('at least 5 s between kills', () => {
     expect(runJson<string>(`
 class G(Fake):
-    def collect(self, cfg, fresh=False): return [proc("python", 3.0, start=YOUNG, pid=91, ppid=1), proc("python", 2.5, start=YOUNG, pid=92, ppid=1)]
+    def collect(self, cfg, fresh=False): return [proc("python", 3.0, start=YOUNG, pid=91, ppid=1), proc("python", 2.5, start=YOUNG, pid=92, ppid=1)], 0
 env = Fake([], meminfo(10.0))
 env.__class__ = G
 st = mg.State()
@@ -973,7 +1038,7 @@ print(json.dumps([r1, r2, r3, len(env.killed)]))`)).toEqual(['killed', 'interval
   it('three kills per 60 s end in a KILL-LIMIT line and a hold', () => {
     expect(runJson<string>(`
 class G(Fake):
-    def collect(self, cfg, fresh=False): return [proc("python", 3.0, start=YOUNG, pid=100 + i, ppid=1) for i in range(6)]
+    def collect(self, cfg, fresh=False): return [proc("python", 3.0, start=YOUNG, pid=100 + i, ppid=1) for i in range(6)], 0
 env = Fake([], meminfo(10.0))
 env.__class__ = G
 st = mg.State()
@@ -991,7 +1056,7 @@ print(json.dumps([out, after_loop, n, r, len(env.killed)]))`)).toEqual([['killed
   it('an unconfirmed victim is not signaled again for 20 s and does not block others', () => {
     expect(runJson<string>(`
 class G(Fake):
-    def collect(self, cfg, fresh=False): return [proc("python", 3.0, start=YOUNG, pid=111, ppid=1), proc("python", 2.5, start=YOUNG, pid=112, ppid=1)]
+    def collect(self, cfg, fresh=False): return [proc("python", 3.0, start=YOUNG, pid=111, ppid=1), proc("python", 2.5, start=YOUNG, pid=112, ppid=1)], 0
     def kill(self, victims, wait_s, guards=(), ready=None):
         self.killed.append([p.pid for p in victims])
         return mg.KillResult(len(victims), False, 5000.0, tuple(victims))
@@ -1016,7 +1081,7 @@ pyDescribe('step: no kill and dry run', () => {
   it('a vanished victim prints NO-KILL-PROCESS-GONE and counts toward no budget', () => {
     expect(runJson<string>(`
 class G(Fake):
-    def collect(self, cfg, fresh=False): return [proc("python", 3.0, start=YOUNG, pid=121, ppid=1)]
+    def collect(self, cfg, fresh=False): return [proc("python", 3.0, start=YOUNG, pid=121, ppid=1)], 0
 env = Fake([], meminfo(10.0))
 env.__class__ = G
 env.result = mg.KillResult(0, False, 1.0)
@@ -1028,7 +1093,7 @@ print(json.dumps([r, env.lines[0].find("NO-KILL-PROCESS-GONE") >= 0, st.kills ==
   it('dry run prints one would-kill line per tree per 30 s and never signals', () => {
     expect(runJson<string>(`
 class G(Fake):
-    def collect(self, cfg, fresh=False): return [proc("python", 3.0, start=YOUNG, pid=131, ppid=1)]
+    def collect(self, cfg, fresh=False): return [proc("python", 3.0, start=YOUNG, pid=131, ppid=1)], 0
 env = Fake([], meminfo(10.0))
 env.__class__ = G
 st = mg.State()
@@ -1045,7 +1110,7 @@ print(json.dumps([sorted(set(out)), env.killed, n, len(env.lines), env.lines[0].
   it('no candidate is one line per 30 s', () => {
     expect(runJson<string>(`
 class G(Fake):
-    def collect(self, cfg, fresh=False): return [proc("python", 0.5, start=YOUNG, pid=141, ppid=1)]
+    def collect(self, cfg, fresh=False): return [proc("python", 0.5, start=YOUNG, pid=141, ppid=1)], 0
 env = Fake([], meminfo(10.0))
 env.__class__ = G
 st = mg.State()
@@ -1108,7 +1173,7 @@ b = bytearray(80 * 1024 * 1024)
 for i in range(0, len(b), 4096):
     b[i] = 1
 cfg = cli()
-me = {p.pid: p for p in mg.collect_procs({}, mg.System().now(), cfg)}[os.getpid()]
+me = {p.pid: p for p in mg.collect_procs({}, mg.System().now(), cfg)[0]}[os.getpid()]
 print(json.dumps([me.mem_kib >= 80 * KIB, me.mem_kib < 400 * KIB, me.ppid == os.getppid(), me.start == mg.start_time(os.getpid()), me.cgroup.startswith("/")]))`)).toEqual(Array(5).fill(true));
   });
 
@@ -1121,13 +1186,15 @@ with mock.patch.object(os, "listdir", return_value=["4242"]), \\
      mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 3 << 30, 100)), \\
      mock.patch.object(mg, "_read", side_effect=fake_read), \\
      mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
-    (p,) = mg.collect_procs({}, 0.0, cli())
+    (p, _inc) = mg.collect_procs({}, 0.0, cli())
+    p = p[0]
 small = None
 with mock.patch.object(os, "listdir", return_value=["4242"]), \\
      mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 1 << 20, 100)), \\
      mock.patch.object(mg, "_read", side_effect=fake_read), \\
      mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
-    (small,) = mg.collect_procs({}, 0.0, cli())
+    (small, _inc) = mg.collect_procs({}, 0.0, cli())
+    small = small[0]
 page = os.sysconf("SC_PAGE_SIZE") // 1024
 print(json.dumps([p.mem_kib == 3001000, small.mem_kib == 100 * page]))`)).toEqual([true, true]);
   });
@@ -1153,6 +1220,44 @@ finally:
     if d.poll() is None:
         d.kill(); d.wait()
 print(json.dumps([sent == [_signal.SIGSTOP, _signal.SIGKILL], w.sent == 1 and w.confirmed, code == -9]))`)).toEqual([true, true, true]);
+  });
+
+  it('a forked child holds the inherited pages copy-on-write: its plain memory counts them again, the proportional one does not', () => {
+    expect(runJson<unknown>(`
+import subprocess, sys, time
+code = (
+    "import os, time\\n"
+    "b = bytearray(192 * 1024 * 1024)\\n"
+    "for i in range(0, len(b), 4096):\\n"
+    "    b[i] = 1\\n"
+    "kids = []\\n"
+    "for _ in range(2):\\n"
+    "    pid = os.fork()\\n"
+    "    if pid == 0:\\n"
+    "        time.sleep(30)\\n"
+    "        os._exit(0)\\n"
+    "    kids.append(pid)\\n"
+    "print('up', ' '.join(str(k) for k in kids), flush=True)\\n"
+    "time.sleep(30)\\n"
+)
+d = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+kids = []
+try:
+    kids = [int(x) for x in d.stdout.readline().split()[1:]]
+    time.sleep(0.3)
+    sysdata = mg.System()
+    plain = [mg.memory_from_status(mg._read(f"/proc/{p}/status")) for p in [d.pid] + kids]
+    pss = [sysdata.rollup(p) for p in [d.pid] + kids]
+    out = [all(p is not None for p in pss), sum(pss) > 192 * 1024 // 2, sum(pss) < sum(plain) // 2]
+finally:
+    d.kill()
+    d.wait()
+    for k in kids:
+        try:
+            os.kill(k, 9)
+        except ProcessLookupError:
+            pass
+print(json.dumps(out))`)).toEqual([true, true, true]);
   });
 
   it('no signal when the pid has another start time (a reused pid)', () => {
@@ -1841,7 +1946,7 @@ print(json.dumps([r, [l.split()[0] for l in env.lines], st.history.data, w.sent,
     expect(runJson<unknown>(`
 state = {"m": 0.8, "slow": 0.0, "in_kill": False}
 class P(Fake):
-    def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=OLD, pid=86, ppid=1)]
+    def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=OLD, pid=86, ppid=1)], 0
     def describe(self, pid):
         if state["in_kill"]:
             self.t += state["slow"]  # the description of the last look stalls
@@ -1870,7 +1975,7 @@ print(json.dumps(out))`)).toEqual([['killed', 1, 'KILLED-CONFIRMED'], ['recovere
     expect(runJson<unknown>(`
 state = {"m": 0.8, "slow": 0.0}
 class P(Fake):
-    def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=OLD, pid=86, ppid=1)]
+    def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=OLD, pid=86, ppid=1)], 0
     def kill(self, victims, wait_s, guards=(), ready=None):
         self.t += state["slow"]  # the pinning of the victims
         return Fake.kill(self, victims, wait_s, guards, ready)
@@ -1892,7 +1997,7 @@ print(json.dumps(out))`)).toEqual([['killed', 1, 'KILLED-CONFIRMED'], ['recovere
     expect(runJson<unknown>(`
 state = {"m": 17.0}
 class P(Fake):
-    def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=YOUNG, pid=87, ppid=1)]
+    def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=YOUNG, pid=87, ppid=1)], 0
     def kill(self, victims, wait_s, guards=(), ready=None):
         state["m"] = 0.5  # the tree gave its memory back during the pinning, the pressure stays
         return Fake.kill(self, victims, wait_s, guards, ready)
@@ -2192,6 +2297,30 @@ st = mg.State()
 r = mg.step(cli(), env, st, 999999)
 print(json.dumps(out + [r, len(st.kills), "resumed=1" in env.lines[-1]]))`)).toEqual([1, false, true, 'killed', 1, true]);
   });
+  it('an unreadable process during the look for ones started during the kill leaves it unconfirmed', () => {
+    expect(runJson<unknown>(`
+import errno, subprocess
+from unittest import mock
+kid = subprocess.Popen(["sleep", "60"])
+try:
+    real_stat = mg._stat_fields
+    real_list = os.listdir
+    def fields(pid):
+        if int(pid) == 999999:
+            raise PermissionError(errno.EACCES, "hidden")
+        return real_stat(pid)
+    def listing(path):
+        return real_list(path) + ["999999"] if path == "/proc" else real_list(path)
+    with mock.patch.object(os, "listdir", side_effect=listing), \\
+         mock.patch.object(mg, "_stat_fields", side_effect=fields):
+        w = mg.kill_procs([live(kid.pid)], 2.0, ready=lambda: True)
+    kid.wait()
+    out = [w.sent, w.confirmed, w.resumed]
+finally:
+    if kid.poll() is None:
+        kid.kill(); kid.wait()
+print(json.dumps(out))`)).toEqual([1, false, true]);
+  });
 
   it('a process that took the pid of a victim after the first stop counts as started from the victims', () => {
     expect(runJson<unknown>(`
@@ -2314,6 +2443,39 @@ env.result = mg.KillResult(0, False, 1000.0, (), 0, False, 0.0, True, True)
 r = mg.step(cli(), env, mg.State(), 999999)
 print(json.dumps(out + [r, env.lines[-1].split()[0], "did not stop" in env.lines[-1]]))`)).toEqual([0, true, true, 0, true, 'S', 'T', 'recovered', 'RECHECK-NO-KILL', true]);
   });
+  it('a pre-stopped victim that ran between the pre-signal stop-state read and our SIGSTOP is continued by a withdrawn kill', () => {
+    expect(runJson<unknown>(`
+import signal, subprocess, time
+from unittest import mock
+c = subprocess.Popen(["sleep", "60"])
+try:
+    os.kill(c.pid, signal.SIGSTOP)  # a job stopped in its shell
+    while mg._stat_fields(c.pid)[1] != "T":
+        time.sleep(0.01)
+    real = mg._switches
+    # a supervisor continued it between the read before our SIGSTOP and the SIGSTOP: it ran, and the stop the
+    # withdrawal has to decide about is ours; the run shows in the context switches the fix reads
+    before = real(c.pid)  # the switches before our SIGSTOP, the stop still the job control's
+    after = before + ("ran",)  # one switch more: the victim ran after that read
+    calls = {"c": 0}
+    def switches(pid):
+        if pid == c.pid:
+            calls["c"] += 1
+            return before if calls["c"] == 1 else after  # the read before our SIGSTOP, then it has run
+        return real(pid)
+    with mock.patch.object(mg, "_switches", side_effect=switches):
+        w = mg.kill_procs([live(c.pid)], 1.0, ready=lambda: False)
+    time.sleep(0.1)
+    state = "T"
+    end = time.monotonic() + 2.0
+    while state == "T" and time.monotonic() < end:
+        state = mg._stat_fields(c.pid)[1]
+        time.sleep(0.01)
+    out = [w.sent, w.withdrawn, state != "T"]
+finally:
+    c.kill(); c.wait()
+print(json.dumps(out))`)).toEqual([0, true, true]);
+  });
 
   it('a victim whose entry resolves elsewhere in the look after the pinning sends no signal', () => {
     expect(runJson<unknown>(`
@@ -2331,7 +2493,7 @@ print(json.dumps([r, env.lines[-1].split()[0]]))`)).toEqual(['recovered', 'RECHE
     expect(runJson<unknown>(`
 state = {"m": 3.0}
 class P(Fake):
-    def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=YOUNG, pid=87, ppid=1)]
+    def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=YOUNG, pid=87, ppid=1)], 0
     def kill(self, victims, wait_s, guards=(), ready=None):
         state["m"] = 17.0  # the tree grew during the pinning
         self.mem = meminfo(6.0)
@@ -2360,7 +2522,7 @@ print(json.dumps([r, env.lines[-1].split()[0]]))`)).toEqual(['recovered', 'RECHE
 state = {"big": 82}
 class P(Fake):
     def collect(self, cfg, fresh=False):
-        return [proc("python", 1.0, start=YOUNG, pid=81, ppid=1)] + [proc("python", 16.0 if pid == state["big"] else 1.0, start=YOUNG, pid=pid, ppid=81) for pid in (82, 83)]
+        return ([proc("python", 1.0, start=YOUNG, pid=81, ppid=1)] + [proc("python", 16.0 if pid == state["big"] else 1.0, start=YOUNG, pid=pid, ppid=81) for pid in (82, 83)], 0)
     def kill(self, victims, wait_s, guards=(), ready=None):
         state["big"] = 83  # the memory moved to the other member during the pinning
         return Fake.kill(self, victims, wait_s, guards, ready)
@@ -2437,6 +2599,27 @@ for ppid in (1, 77):  # 77: a subreaper whose read failed, so the scan has no en
     mg.step(cli(), env, st, 999999)
     out.append([env.lines[-1].split()[0], "ancestry_gap=1" in env.lines[-1], (96, YOUNG) in st.skipped_until])
 print(json.dumps(out))`)).toEqual([['KILLED-CONFIRMED', false, false], ['KILLED-NOT-CONFIRMED', true, true]]);
+  });
+  it('a scan that hid a process from a look that decided or approved the kill leaves it unconfirmed', () => {
+    expect(runJson<unknown>(`
+root = proc("python", 17.0, start=YOUNG, pid=90, ppid=1)
+class H(Fake):
+    def __init__(self, procs, mem, marks):
+        Fake.__init__(self, procs, mem)
+        self.marks = list(marks)  # hidden processes per scan: first look, second look, the look after the pinning
+    def collect(self, cfg, fresh=False):
+        self.collect_calls += 1
+        return list(self.procs), self.marks.pop(0) if self.marks else 0
+out = []
+for marks in ([0, 0, 0], [0, 1, 0], [0, 0, 2]):
+    env = H([root], meminfo(10.0), marks)
+    r = mg.step(cli(), env, mg.State(), 999999)
+    out.append([r, env.lines[-1].split()[0], "incomplete_scan=1" in env.lines[-1], "incomplete_scan=2" in env.lines[-1]])
+print(json.dumps(out))`)).toEqual([
+      ['killed', 'KILLED-CONFIRMED', false, false],
+      ['killed', 'KILLED-NOT-CONFIRMED', true, false],
+      ['killed', 'KILLED-NOT-CONFIRMED', false, true],
+    ]);
   });
 
   it('a pressure still high after the pinning lets the kill go on', () => {
@@ -2567,7 +2750,7 @@ try:
             break
     z_rss = mg._stat_fields(d.pid)[5]
     cfg = cli()
-    mem = {p.pid: p for p in mg.collect_procs({}, mg.System().now(), cfg)}[d.pid].mem_kib
+    mem = {p.pid: p for p in mg.collect_procs({}, mg.System().now(), cfg)[0]}[d.pid].mem_kib
 finally:
     if d.poll() is None:
         d.kill(); d.wait()
@@ -2761,7 +2944,7 @@ with mock.patch.object(os, "listdir", return_value=["4242"]), \\
      mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, 1 << 20, 10)), \\
      mock.patch.object(mg, "_read", side_effect=lambda path: bodies[path.rsplit("/", 1)[1]]), \\
      mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
-    procs = mg.collect_procs({}, 0.0, cli())
+    procs, _inc = mg.collect_procs({}, 0.0, cli())
 print(json.dumps([len(procs), mg.file_args(["python", "file://["], "/")]))`)).toEqual([1, []]);
   });
 
@@ -2877,6 +3060,24 @@ try:
 finally:
     kid.kill(); kid.wait()
 print(json.dumps(out))`)).toEqual([0, 'result=stopped', true, true, true]);
+  });
+  it('a stop requested while the third look reads a blocking filesystem ends the look and sends nothing', () => {
+    expect(runJson<unknown>(`
+import threading, time
+root = proc("python", 17.0, start=YOUNG, pid=93, ppid=1)
+st = mg.State()
+class B(Fake):
+    def collect(self, cfg, fresh=False):
+        # the fresh collection of the look after the pinning (the third one) blocks on an unavailable filesystem;
+        # the service asks to stop while it is blocked
+        if self.collect_calls == 2:  # Fake.collect counts it: this call is the third look
+            threading.Timer(0.1, lambda: setattr(st, "stopping", True)).start()
+            time.sleep(0.3)
+        return Fake.collect(self, cfg, fresh)
+env = B([root], meminfo(10.0))
+r = mg.step(cli(), env, st, 999999)
+out = [r, env.lines[-1].split()[0], any("stop requested during the look after the pinning" in l for l in env.lines)]
+print(json.dumps(out))`)).toEqual(['stopped', 'STOP-NO-KILL', true]);
   });
 
   it('a config document of the wrong kind ends with status 2 naming the key', () => {
@@ -3081,7 +3282,7 @@ class Q(mg.System):
     def now(self): return self.t
     def read_memory(self): return self.mem
     def uptime(self): return 1000.0
-    def collect(self, cfg, fresh=False): return []
+    def collect(self, cfg, fresh=False): return [], 0
     def write(self, x): self.lines.append(x)
     def write_error(self, x): self.errors.append(x)
     def lock_memory(self): self.locked = True
@@ -3112,7 +3313,7 @@ print(json.dumps([code, any("OSError" in e for e in env.errors)]))`)).toEqual([1
   it('the loop runs after a kill with a 2 s pause, otherwise 0.5 s', () => {
     expect(runJson<string>(`
 class G(Fake):
-    def collect(self, cfg, fresh=False): return [proc("python", 3.0, start=YOUNG, pid=161, ppid=1)]
+    def collect(self, cfg, fresh=False): return [proc("python", 3.0, start=YOUNG, pid=161, ppid=1)], 0
 env = Fake([], meminfo(10.0))
 env.__class__ = G
 st = mg.State()
@@ -3156,7 +3357,7 @@ class L(mg.System):
     def now(self): return self.t
     def read_memory(self): return self.mem
     def uptime(self): return 1000.0
-    def collect(self, cfg, fresh=False): return []
+    def collect(self, cfg, fresh=False): return [], 0
     def write(self, x): self.lines.append(x)
     def write_error(self, x): self.errors.append(x)
     def lock_memory(self): self.locked = True
@@ -3177,7 +3378,7 @@ class Kill(mg.System):
     def now(self): return self.t
     def read_memory(self): return self.mem
     def uptime(self): return 1000.0
-    def collect(self, cfg, fresh=False): return [proc("python", 17.0, start=YOUNG, pid=171, ppid=1)]
+    def collect(self, cfg, fresh=False): return [proc("python", 17.0, start=YOUNG, pid=171, ppid=1)], 0
     def kill(self, victims, w, guards=()):
         self.killed.append([p.pid for p in victims])
         return mg.KillResult(len(victims), True, 12.0)
@@ -3262,7 +3463,7 @@ with tempfile.TemporaryDirectory() as d:
     x = subprocess.Popen([sys.executable, "job.py"], cwd=d, env={**os.environ, "PWD": d}, stdout=subprocess.PIPE, text=True)
     try:
         x.stdout.readline()
-        p = {q.pid: q for q in mg.collect_procs({}, mg.System().now(), cli())}[x.pid]
+        p = {q.pid: q for q in mg.collect_procs({}, mg.System().now(), cli())[0]}[x.pid]
         out = [p.script, list(p.entries) == [os.path.join(d, "job.py")]]
     finally:
         x.kill(); x.wait()
@@ -3349,10 +3550,10 @@ print(json.dumps(out))`)).toEqual([false, false, false]);
   it('the children of a lookalike main are never a candidate, also below the hard threshold', () => {
     expect(runJson<string>(`
 class G(Fake):
-    def collect(self, cfg, fresh=False): return [
+    def collect(self, cfg, fresh=False): return ([
         proc("python3", 0.1, adj=100, pid=20, ppid=1, exe="/usr/bin/python3", cgroup=HC, script="/home/ops/notes/claude"),
         proc("node", 17.0, adj=100, pid=21, ppid=20, cgroup=HC, start=YOUNG, script="/proj/server.js"),
-    ]
+    ], 0)
 env = Fake([], meminfo(10.0))
 env.__class__ = G
 st = mg.State()
@@ -3618,10 +3819,10 @@ class G(Fake):
         if self.t < 101.0:
             a = proc("python", 0.1, pid=700, ppid=1, adj=0, cgroup=SESSION)
             b = proc("python", 3.0, pid=701, ppid=700, adj=0, cgroup=SESSION)
-            return [a, b]
+            return [a, b], 0
         c = proc("python", 3.0, pid=701, ppid=1, adj=0, cgroup=SESSION)
         d = proc("python", 2.5, pid=702, ppid=1, adj=0, cgroup=SESSION)
-        return [c, d]
+        return [c, d], 0
     def kill(self, victims, wait_s, guards=(), ready=None):
         self.killed.append([p.pid for p in victims])
         return mg.KillResult(len(victims), False, 5.0, tuple(victims))
@@ -3890,7 +4091,8 @@ def snap(rss_pages):
          mock.patch.object(mg, "_stat_fields", return_value=("python", "S", 1, 5, rss_pages * os.sysconf("SC_PAGE_SIZE") + (1 << 20), rss_pages)), \\
          mock.patch.object(mg, "_read", side_effect=fake_read), \\
          mock.patch.object(os, "readlink", return_value="/usr/bin/python3.13"):
-        (p,) = mg.collect_procs({}, 0.0, cli('--min-status-read-mib', '9'))
+        (p, _inc) = mg.collect_procs({}, 0.0, cli('--min-status-read-mib', '9'))
+        p = p[0]
     return p
 big = snap(9 * 256)
 small = snap(7 * 256)
@@ -3912,7 +4114,8 @@ def scan(cache, name, exe, cmdline, t):
          mock.patch.object(mg, "_stat_fields", return_value=(name, "S", 1, 5, 1 << 20, 10)), \\
          mock.patch.object(mg, "_read", side_effect=lambda path: bodies[path.rsplit("/", 1)[1]]), \\
          mock.patch.object(os, "readlink", side_effect=lambda path: exe if path.endswith("/exe") else "/home/ops/project-alpha"):
-        (p,) = mg.collect_procs(cache, t, cli())
+        (p, _inc) = mg.collect_procs(cache, t, cli())
+        p = p[0]
     return p
 import shutil, tempfile
 d = tempfile.mkdtemp()
@@ -3935,7 +4138,8 @@ def scan(cache, exe, cmdline, cgroup, t, fresh):
          mock.patch.object(mg, "_stat_fields", return_value=("MainThread", "S", 1, 5, 1 << 20, 10)), \\
          mock.patch.object(mg, "_read", side_effect=lambda path: bodies[path.rsplit("/", 1)[1]]), \\
          mock.patch.object(os, "readlink", side_effect=lambda path: exe if path.endswith("/exe") else "/home/ops/project-alpha"):
-        (p,) = mg.collect_procs(cache, t, cli(), fresh)
+        (p, _inc) = mg.collect_procs(cache, t, cli(), fresh)
+        p = p[0]
     return p
 import shutil, tempfile
 d = tempfile.mkdtemp()
@@ -3955,7 +4159,7 @@ class F(Fake):
     def __init__(self, procs, mem):
         Fake.__init__(self, procs, mem)
         self.fresh = []
-    def collect(self, cfg, fresh=False): self.fresh.append(fresh); return list(self.procs)
+    def collect(self, cfg, fresh=False): self.fresh.append(fresh); return list(self.procs), 0
 env = F([proc("python", 17.0, start=YOUNG, pid=77, ppid=1)], meminfo(10.0))
 r = mg.step(cli(), env, mg.State(), 999999)
 print(json.dumps([r, env.fresh]))`)).toEqual(['killed', [false, true, true]]);
