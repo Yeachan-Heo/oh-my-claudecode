@@ -20,6 +20,19 @@
 // git configuration (`git config` with a value, `git remote add|set-url|remove|rename|prune`) and the rules of the file tools (the task directory
 // only, no .git/.claude/.omc and no credentials). It also refuses writes to the supervision configuration (<config dir>/settings*.json, hooks/, plugins,
 // the OMC jev state) and to .git components. The hook input is handled in a try/catch (an exception = deny, fail-closed).
+// It refuses the kill rules of the machine guard: kill to every process, to init or to a whole group (kill -9 -1, kill 0, killall5), kill to a target that
+// is not known to be a pid of this session (a variable without a check, the output of a substitution; a pid recorded with $!, a pid checked in a test, and
+// redirections and comments behind the targets pass), pkill and killall by name pattern (the LAST signal specification wins: pkill -0 -9 node sends 9;
+// signal 0, listing, help and pkill narrowed to children with -P pass), a signal to the pids of a process enumeration (pgrep -f x | xargs kill, kill
+// $(pgrep), also read out of a process substitution or of /proc), kill behind xargs (every line of the input becomes a target; kill -0 asks), find -exec
+// of a killing command also behind wrappers (find /proc -exec timeout 5 kill -9 {} \;) and of a quoted array expansion ($@, ${a[@]}), fuser -k, tmux
+// kill-server and kill-session|kill-window -a of the shared default server (the last -L/-S wins), systemctl stop|restart|kill|freeze of a systemd slice,
+// the action of trap (trap 'kill -9 -1' EXIT), and ending another task (provider-task kill, also through node with options). Quoting workarounds are
+// dissected: ANSI C escapes are decoded ($'\\x6b\\x69\\x6c\\x6c' is kill) and the command values of wrapper options
+// (su -c anywhere in the segment, env -S, flock -c, script -c, runuser -c) are checked, glued, in the long = form and
+// as getopt abbreviations of the long flags (su --comm); env with an option and no command prints the environment and
+// is refused; busybox and runuser are wrappers. It stays a heuristic: scripts, interpreters and variables as
+// command names are not seen.
 const { basename, dirname, isAbsolute, join, normalize, resolve } = require('node:path');
 const { homedir } = require('node:os');
 const { realpathSync } = require('node:fs');
@@ -55,13 +68,192 @@ function guardConfig(env = process.env) {
   };
 }
 
-const WRAPPERS = new Set(['env', 'exec', 'sudo', 'nohup', 'command', 'time', 'nice', 'stdbuf', 'setsid', 'xargs', 'timeout', 'builtin', 'ionice', 'chrt', 'taskset', 'script', 'eval', 'doas', 'su', 'unshare', 'watch', 'flock', 'strace', 'ltrace']);
+const WRAPPERS = new Set(['env', 'exec', 'sudo', 'nohup', 'command', 'time', 'nice', 'stdbuf', 'setsid', 'xargs', 'timeout', 'builtin', 'ionice', 'chrt', 'taskset', 'script', 'eval', 'doas', 'su', 'unshare', 'watch', 'flock', 'strace', 'ltrace', 'busybox', 'runuser']);
 const SHELL_WORDS = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'coproc', 'time']);
-const OPTIONS_WITH_ARGUMENT = new Set(['-u', '-g', '-C', '-D', '-s', '-k', '-n', '-p', '-t', '-h', '-U', '-r', '-R', '-T', '-S', '-c']);
+// Wrapper options, per wrapper: the flags that take a value (a wrapper without an entry takes none)
+// and the flags whose value is the command that runs (su -c, runuser -c, env -S, flock -c, script -c);
+// the command value is pushed back into the words and checked like a command.
+const WRAPPER_VALUE_OPTIONS = new Map([
+  ['env', new Set(['-u', '--unset', '-C', '--chdir'])],
+  ['exec', new Set(['-a'])],
+  ['sudo', new Set(['-u', '-g', '-C', '-D', '-R', '-U', '-r', '-t', '-p', '-h'])],
+  ['nohup', new Set()],
+  ['command', new Set()],
+  ['time', new Set(['-o', '-f'])],
+  ['nice', new Set(['-n'])],
+  ['stdbuf', new Set(['-o', '-i', '-e'])],
+  ['setsid', new Set()],
+  ['xargs', new Set(['-I', '-L', '-n', '-P', '-s', '-E', '-a', '-e', '-d'])],
+  ['timeout', new Set(['-k', '-s'])],
+  ['builtin', new Set()],
+  ['ionice', new Set(['-n', '-c'])],
+  ['chrt', new Set(['-r', '-f', '-b', '-T'])],
+  ['taskset', new Set(['-c'])],
+  ['script', new Set(['-t'])],
+  ['eval', new Set()],
+  ['doas', new Set(['-a', '-u', '-C'])],
+  ['su', new Set(['-s', '-w'])],
+  ['unshare', new Set(['--propagation'])],
+  ['watch', new Set(['-n'])],
+  ['flock', new Set(['-w', '-E', '-T', '-i'])],
+  ['strace', new Set(['-e', '-o', '-p', '-s', '-S', '-u', '-E'])],
+  ['ltrace', new Set(['-e', '-o', '-p', '-n', '-s'])],
+  ['busybox', new Set()],
+  ['runuser', new Set(['-u', '--user', '-g', '--group', '-s', '--shell'])],
+]);
+const WRAPPER_COMMAND_VALUE = new Map([
+  ['su', new Set(['-c', '--command'])],
+  ['runuser', new Set(['-c', '--command'])],
+  ['env', new Set(['-S', '--split-string'])],
+  ['flock', new Set(['-c', '--command'])],
+  ['script', new Set(['-c', '--command'])],
+]);
+const isCommandValue = (program, option) => (WRAPPER_COMMAND_VALUE.get(program) ?? new Set()).has(option) || isCommandValueGlued(program, option) || commandValueLong(program, option) !== '' || longOptionAbbreviation(program, option, WRAPPER_COMMAND_VALUE.get(program) ?? new Set()) !== '';
+// getopt also matches unique abbreviations of a long option (su --comm is --command, env --spl is --split-string):
+// the word --x (without =) stands for the one long flag of the set that starts with it; '' when none or several match
+const longOptionAbbreviation = (program, option, flags) => {
+  if (!option.startsWith('--') || option.length < 4 || option.includes('=')) return '';
+  const long = [...flags].filter((f) => f.startsWith('--') && f.startsWith(option));
+  return long.length === 1 ? long[0] : '';
+};
+// the long command-value form keeps the value glued to the flag (--command=kill -9 -1 of su is one shell word); getopt also matches unique abbreviations
+// of a long option (su --comm='kill -9 -1' is --command), so an option --x=value is a command value when a long command flag starts with --x
+const commandValueLong = (program, option) => {
+  const set = WRAPPER_COMMAND_VALUE.get(program);
+  if (!set || !option.startsWith('--')) return '';
+  const eq = option.indexOf('=');
+  if (eq <= 2) return '';
+  const name = option.slice(0, eq);
+  return [...set].some((f) => f.startsWith('--') && f.startsWith(name)) ? name : '';
+};
+// the glued short command-value form: the value stands in the word behind the flag (env -Skill runs kill, su -c'kill -9 -1' runs kill -9 -1);
+// the letters before the flag must be flags that take no value; returns the glued value or null
+const commandValueGluedArg = (program, option) => {
+  const set = WRAPPER_COMMAND_VALUE.get(program);
+  if (!set) return null;
+  const values = WRAPPER_VALUE_OPTIONS.get(program) ?? new Set();
+  for (let split = option.length - 1; split >= 1; split--) { // the command flag stands behind the letters that take no value and carries the glued value behind it (env -Skill, su -lc'kill -9 -1')
+    const value = option.slice(split + 1);
+    const flag = option[split];
+    const prefix = option.slice(1, split);
+    if (value === '' || !/[A-Za-z]/.test(flag) || !set.has(`-${flag}`) || !/^[A-Za-z]*$/.test(prefix)) continue;
+    if ([...prefix].every((ch) => !values.has(`-${ch}`) && !set.has(`-${ch}`))) return value;
+  }
+  return null;
+};
+// Words of a wrapper that stand between its options and the command: durations (timeout 1.5, 5s,
+// 2m30s, of every wrapper, as before), assignments (env A=1), the lock file of flock (one word), the
+// cpu masks of taskset (hex, decimal, ranges and `all`) and the priority of chrt. `remaining` is the
+// word count with the current word (taskset and chrt keep the last word as the command).
+const DURATION = /^(\d+(?:\.\d+)?[smhd]?)+$/;
+const isWrapperPositional = (program, word, tookFile, remaining) => {
+  if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) return true;
+  if (DURATION.test(word)) return true;
+  if (program === 'flock') return !tookFile;
+  if (program === 'taskset') return remaining > 1 && (/^all$|^(?:0[xX])?[0-9a-fA-F,-]+$/.test(word));
+  if (program === 'chrt') return remaining > 1 && /^\d+$/.test(word);
+  return false;
+};
+// su and runuser carry the command behind -c/--command (also behind the user word, the option parser
+// permutes), behind `--`, or (su) behind the user word; runuser takes the user behind -u, so its
+// first word without a dash already is the command (with a `--` behind it, what is behind the `--`).
+const suRunuserCommand = (program, words) => {
+  const valueOptions = program === 'su' ? ['-s', '--shell', '-w', '--whitelist-environment'] : ['-u', '--user', '-g', '--group', '-s', '--shell'];
+  let at = -1;
+  for (let i = 0; i < words.length; i++) {
+    const x = words[i];
+    if (isCommandValue(program, x) || commandValueGluedArg(program, x) !== null) at = i; // the LAST -c wins (su -c a -c b runs b); glued (-lc, -cVALUE), long (--command=) and getopt abbreviations (--comm) count too
+  }
+  if (at >= 0) {
+    const x = words[at];
+    const glued = commandValueLong(program, x) !== '' ? x.slice(commandValueLong(program, x).length + 1) : commandValueGluedArg(program, x);
+    if (glued !== null) {
+      // A glued value is one shell word; the words behind it belong to the value when they carry an option or a variable
+      // (the quoted value reached behind the glued word: su --comm='kill -9 -1'), and to the wrapper when they do not
+      // (su --command='kill 1234' root: kill 1234 is the command, root the user word).
+      const rest = glued.split(/\s+/).filter(Boolean);
+      const behind = words.slice(at + 1);
+      return behind.length && behind.some((w) => w.startsWith('-') || /[$`]/.test(w)) ? [...rest, ...behind] : rest;
+    }
+    // The separate value is the one word behind the flag; the words behind it are the user word and the arguments
+    // of the command. They return to the command when one of them carries an option or a variable (a continuation
+    // of the quoted value: su -c 'timeout 5 kill -9 -1'), otherwise they are the wrapper's own
+    // (su -c 'kill 1234' root runs kill 1234; root is the user word, not a kill target).
+    const rest = (words[at + 1] ?? '').split(/\s+/).filter(Boolean);
+    const behind = words.slice(at + 2);
+    return behind.length && behind.some((w) => w.startsWith('-') || /[$`]/.test(w)) ? [...rest, ...behind] : rest;
+  }
+  for (let i = 0; i < words.length; i++) {
+    const x = words[i];
+    if (x === '--') return words.slice(i + 1);
+    if (x === '-' && program === 'su') continue;
+    if (!x.startsWith('-')) {
+      if (program === 'su') return words.slice(i + 1);
+      const dash = words.indexOf('--', i + 1);
+      return dash >= 0 ? words.slice(dash + 1) : words.slice(i);
+    }
+    if (valueOptions.includes(x) && i + 1 < words.length) i++;
+  }
+  return [];
+};
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 const PACKAGE_RUNNERS = new Set(['npx', 'bunx', 'pnpx', 'pnpm', 'npm', 'yarn', 'uvx']);
 const TEST_VARIABLES = /OMC_PROVIDER_(?:ADVISOR_[A-Z_]+|CLAUDE_BIN|BASE_URL|API_KEY_FILE|QUOTA_URL)/;
 const TOKEN_REFERENCE = /\$\{?ANTHROPIC_AUTH_TOKEN/;
+// Workarounds of the kill rules below. A `kill` fed by a command substitution (a pid file, a listed
+// process) and a signal to enumerated pids (pgrep -f x | xargs kill) hit processes of the whole
+// machine. The kill must stand at the start of a statement (only assignments and wrappers before it),
+// so `grep kill $(ps aux)` and `echo kill $(pgrep -f x)` stay ordinary work.
+const SUBST_START = /\$\(|`/g;
+const KILL_SUBST_PREFIX = new RegExp('^\\s*(?:[({]\\s*)*(?:[A-Za-z_][A-Za-z0-9_]*=\\S+\\s+)*(?:(?:!|\\{|if|then|else|elif|while|until|do|coproc|time(?:\\s+-p)?|trap(?:\\s+--)?)\\s+)*(?:(?:env|sudo|nohup|command|eval|builtin|nice|exec|time|timeout\\s+\\S+|setsid|ionice|busybox|stdbuf\\s+\\S+|taskset\\s+\\S+|flock\\s+\\S+|runuser|unshare|watch|script)\\s+)*(?:kill|pkill|killall)(?:\\s+(?:-\\S+|\\d+(?:\\.\\d+)?[smhd]?|[0-9a-fA-FxX,-]+|all))*\\s*$'); // shell words, parens and trap (also trap --) before the killer count too (! kill $(cat server.pid) signals)
+const KILL_LISTED = new RegExp(`(?:^|[;&|]\\s*|\\n)\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S+\\s+)*(?:(?:env|sudo|nohup|command|eval|builtin|nice|exec|time|timeout\\s+\\S+|setsid|ionice|busybox|stdbuf\\s+\\S+|taskset\\s+\\S+|flock\\s+\\S+|runuser|unshare|watch|script)\\s+)*(?:kill|pkill|killall)\\s+(?:-[\\w=]+\\s+|-\\s+)*[^;&|\\n]*\\$\\(\\s*(?:pgrep|pidof|lsof|fuser|ps)\\b`, 'g');
+// GNU xargs (findutils 4.10): the EOF string of -e comes glued (-eVALUE); a bare -e takes no separate
+// argument, so the word behind a bare -e is the command (xargs -e kill -9 runs kill -9 per input line).
+const takesValue = (program, option) => (program === 'xargs' && option === '-e' ? false : (WRAPPER_VALUE_OPTIONS.get(program) ?? new Set()).has(option) || longOptionAbbreviation(program, option, WRAPPER_VALUE_OPTIONS.get(program) ?? new Set()) !== '');
+// the command value of a glued option (-nc of flock, -lc of su, -qc of script): the last letter is the command flag and
+// the letters before it are flags that take no value
+const isCommandValueGlued = (program, option) => {
+  const set = WRAPPER_COMMAND_VALUE.get(program);
+  if (!set || !/^-[A-Za-z]{2,}$/.test(option) || !set.has(`-${option.slice(-1)}`)) return false;
+  const values = WRAPPER_VALUE_OPTIONS.get(program) ?? new Set();
+  return [...option.slice(1, -1)].every((ch) => !values.has(`-${ch}`));
+};
+// The command value of a wrapper option pressed back into the words (the value runs like a command). One
+// implementation for the reason loop, the pipeline hop, find -exec and the xargs body, so the copies cannot
+// drift apart. `stop` is true when the walk ends at the pressed command: env walks on into the pressed
+// command, flock and script keep the words behind the value as their own (the lock file, the typescript
+// file). That file word stands last behind the value and carries a slash; it is no kill target (a kill
+// target never holds a slash), so it is dropped. A separate value span that still holds quotes (the xargs
+// body) is unquoted first; the empty-span placeholder q disappears (an empty value, the command follows it).
+const unquote = (v) => (v.length > 1 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) ? v.slice(1, -1) : v);
+const pressCommandValue = (program, option, words) => {
+  const glued = commandValueGluedArg(program, option);
+  const longFlag = glued === null ? commandValueLong(program, option) : '';
+  const behind = (rest) => (program === 'env' || !rest.length || !rest[rest.length - 1].includes('/') ? rest : rest.slice(0, -1));
+  if (longFlag) return { stop: program !== 'env', words: [...option.slice(longFlag.length + 1).split(/\s+/).filter(Boolean), ...behind(words)] };
+  if (glued !== null) return { stop: program !== 'env', words: [glued, ...behind(words)] };
+  if (isCommandValue(program, option) && words.length) {
+    const v = unquote(words[0]);
+    const rest = v === 'q' ? [] : v.split(/\s+/).filter(Boolean);
+    return { stop: program !== 'env', words: [...rest, ...behind(words.slice(1))] };
+  }
+  return null;
+};
+const KILLERS = new Set(['kill', 'pkill', 'killall', 'killall5']);
+const ENUMERATORS = new Set(['pgrep', 'ps', 'pidof', 'lsof', 'fuser']);
+const XARGS_INFO = new Set(['--version', '-V', '--help', '-h']); // xargs prints and exits, no input line runs
+const HOP_WORDS = new Set([...SHELL_WORDS, 'done', 'fi', 'esac', '}']);
+const SIGNAL_LIST = new Set(['-l', '-L', '--list', '-t', '--table']);
+const PKILL_INFO = new Set(['--version', '-V', '-l', '--list', '-h', '--help']);
+const FIND_EXEC = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+const EXEC_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash', 'node', 'env', 'sudo', 'nice', 'nohup', 'setsid', 'xargs', 'timeout', 'busybox', 'su', 'runuser', 'exec', 'builtin', 'command']);
+const SYSTEMCTL_STOPS = new Set(['stop', 'restart', 'reload-or-restart', 'try-restart', 'kill', 'freeze']);
+// ANSI C quoting ($'...') decodes the escapes before the shell sees them, so a command name can hide there (bash -c $'\\x6b\\x69\\x6c\\x6c -9 -1').
+// The span is decoded at the text level; a decoded word is then checked in the position where bash would run it. Values without a Unicode
+// representation (from 0x80000000 on) vanish, as in bash; the marker below is a placeholder for values that only have no single character.
+const ANSI_C_SPAN = /\$'((?:[^'\\]|\\.)*)'/g;
+const ANSI_C_ESCAPE = /\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|[^0-7xuU])/g;
+const ANSI_C_REPLACEMENT = '\uFFFD';
 const STOP_PROXY = /\b(?:pkill|killall|kill)\b[^;&|]*\b(?:provider-proxy|_serve|proxy\.pid)/;
 const GIT_OPTIONS_WITH_ARGUMENT = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path']);
 const READERS = new Set(['cat', 'head', 'tail', 'grep', 'ls', 'sed', 'wc', 'file', 'stat', 'diff']); // a binary path as an argument of a file reader does not run it (a known false alarm)
@@ -77,31 +269,456 @@ const launcherName = (name, args) => { if (!INTERPRETERS.has(name)) return ''; c
 const gitSubcommand = (t) => { for (let i = 0; i < t.length; i++) { if (GIT_OPTIONS_WITH_ARGUMENT.has(t[i])) { i++; continue; } if (t[i].startsWith('-')) continue; return t[i]; } return ''; };
 const isClaudeBinary = (t, config) => /^(~|\.\/|\.\.\/|\/)/.test(t) && (config.binary.test(t) || /\/claude\/versions\//.test(t) || /\/versions\/\d+\.\d+\.\d+/.test(t));
 
+// ---- kill rules: the worker ends only processes of its own session ----
+// A pid is known to belong to this session when it is a number greater than 1 (the pids the session
+// started are known to it), the recorded pid $!, the shell pid $$, a job spec, or a variable whose
+// state at the position of the kill is still the recorded pid or a variable checked against 1 in a
+// test in the same command; a later assignment cancels the recorded pid (pid=$!; pid=$(pgrep -f x);
+// kill $pid is a foreign pid) and a check behind the kill does not help (kill $p; [ $p -gt 1 ]).
+const variableOwnAt = (name, text, at) => {
+  const before = text.slice(0, at);
+  const events = new RegExp(`(?:^|[;&|\\n(]\\s*)(?:export\\s+|readonly\\s+)?${name}=(\\$!?)` +
+    `|\\$\\{?${name}\\}?\\s+(?:(-gt|>)\\s+(\\d+)|(-ge|>=)\\s+(\\d+)|(-eq|==|=)\\s+\\$\\$)`, 'g');
+  let own = false;
+  for (let m = events.exec(before); m; m = events.exec(before)) {
+    if (m[1] !== undefined) own = m[1] === '$!';
+    else if (m[2] !== undefined) own = Number(m[3]) >= 1;
+    else if (m[4] !== undefined) own = Number(m[5]) >= 2;
+    else own = true;
+  }
+  return own;
+};
+const ownKillTarget = (t, text, at) => {
+  if (/^-?\d+$/.test(t)) return Math.abs(Number(t)) > 1;
+  if (t.startsWith('%') || t === '$!' || t === '$$') return true;
+  const m = /^\$\{?([A-Za-z_]\w*)\}?$/.exec(t);
+  return Boolean(m) && variableOwnAt(m[1], text, at);
+};
+// Redirection operators with their file and a comment are not kill targets (kill 1234 2>/dev/null,
+// kill $! >/dev/null 2>&1, kill %1 # note). A comment runs from the word `#` to the end of the segment.
+const redirectCut = (args) => {
+  const out = [];
+  let skipNext = false;
+  for (const x of args) {
+    if (skipNext) { skipNext = false; continue; }
+    if (x.startsWith('#')) break;
+    // eslint-disable-next-line no-control-regex -- \x01 is the masked & of a duplicated stream, a byte no real command carries
+    const m = /^(\d*)(&>>|&>|>>|>|<<|<>|<&|>&|<|\x01)(.*)$/.exec(x); // \x01 is the masked & of a duplicated stream (2>&1); a bare < (stdin redirect) hides the command behind it
+    if (m) { if (m[3] === '') skipNext = true; continue; }
+    out.push(x);
+  }
+  return out;
+};
+// The LAST signal specification wins (kill -s 0 -s 9 -1 sends 9); a signal list anywhere
+// (-l/-L/--list/-t/--table) never signals (kill -L -9 -1 lists). The spec index is returned, null
+// means "no spec and nothing is sent" (a list, signal 0), 'end' means everything behind `--` is a
+// target. A bare kill -1 has no targets behind; it is refused as a target below (fail-closed).
+const killSignalSpec = (args) => {
+  let spec = null;
+  for (let i = 0; i < args.length; i++) {
+    const x = args[i];
+    if (x === '--') return 'end';
+    if (!x.startsWith('-') || x.length < 2) break; // the first word without a dash is a target: getopts stops there
+    if (SIGNAL_LIST.has(x)) return 'list'; // listing signal names never signals
+    let next = spec;
+    if (x === '-s' || x === '--signal' || x === '-n') { if (i + 1 < args.length) { i++; next = { at: i, value: args[i] }; } }
+    else if (x.startsWith('--signal=')) next = { at: i, value: x.slice(9) };
+    else if (/^-(?:\d+|[A-Za-z]+)$/.test(x)) next = { at: i, value: x.slice(1) };
+    spec = next;
+  }
+  if (!spec) return null;
+  return /^0+$/.test(String(spec.value)) ? 'zero' : spec.at;
+};
+function killDenial(args, text, at) {
+  const spec = killSignalSpec(args);
+  if (spec === 'list' || spec === 'zero') return null;
+  let specAt = spec === 'end' ? null : spec;
+  if (specAt !== null && args[specAt] === '-1' && !args.slice(specAt + 1).some((x) => !x.startsWith('-'))) specAt = null; // a bare kill -1: -1 is the target below
+  const targets = [];
+  let afterDashDash = false;
+  for (let i = 0; i < args.length; i++) {
+    if (specAt !== null && i === specAt) continue; // the winning specification is not a target
+    const x = args[i];
+    if (!afterDashDash && (x === '-s' || x === '--signal' || x === '-n')) { if (i + 1 < args.length) i++; continue; } // a further signal specification and its value
+    if (!afterDashDash && x === '--') { afterDashDash = true; continue; }
+    if (!afterDashDash && x.startsWith('-') && x.length > 1 && x !== '-1' && x !== '-0') continue; // another option after the spec
+    targets.push(x);
+  }
+  for (const t of targets) {
+    if (t === '-1' || t === '0' || t === '1' || t === '-0') return 'kill to every process (-1), to init (1) or to a whole process group (0) ends processes of other sessions; kill a pid of this session (a number greater than 1)';
+    if (!ownKillTarget(t, text, at)) return 'kill to a value that is not known to be a pid or group of this session (a variable, a substitution, a name); kill the pid you recorded ($!) or a number greater than 1';
+  }
+  return null;
+}
+// pkill and killall kill every process matching the pattern. The LAST signal specification wins
+// (pkill -0 -9 node sends 9). A signal 0 only asks whether a process exists; pkill narrowed to the
+// children of this session (-P $!, -P $$, -P <number greater than 1>, also --parent=) reaches only
+// processes it started.
+function pkillDenial(program, args, text, at) {
+  const filtered = redirectCut(args);
+  let signalZero = false;
+  let parent = false;
+  for (let i = 0; i < filtered.length; i++) {
+    const t = filtered[i];
+    if (t === '--' || !t.startsWith('-') || t.length === 1) break; // the name pattern follows
+    if (PKILL_INFO.has(t)) return null;
+    if (/^-\d+$/.test(t) || /^-[A-Z][A-Za-z0-9]*$/.test(t)) signalZero = t === '-0'; // a signal by number or name, a later one wins
+    else if (t === '--signal=0') signalZero = true;
+    else if (t.startsWith('--signal=')) signalZero = t.slice(9) === '0';
+    const takesSignalValue = program === 'pkill' ? t === '--signal' : t === '-s' || t === '--signal'; // -s of pkill is a session number
+    if (takesSignalValue && i + 1 < filtered.length) { i++; signalZero = filtered[i] === '0'; }
+    if (t.startsWith('--parent=')) parent = ownKillTarget(t.slice(9), text, at);
+    else if (program === 'pkill' && (t === '-P' || t === '--parent') && i + 1 < filtered.length) {
+      i++;
+      parent = ownKillTarget(filtered[i], text, at);
+    }
+  }
+  if (signalZero || parent) return null;
+  return 'pkill and killall by name pattern kill every matching process of the machine; kill the pid you recorded ($!), check existence with signal 0 or narrow pkill to children of this session with -P';
+}
+// kill fed by a command substitution: the statement prefix is a kill at the start (assignments and
+// wrappers before it, so `grep kill $(ps aux)` and `echo kill $(pgrep -f x)` stay ordinary work).
+// The exemption: exactly one substitution, its content is a plain `jobs` invocation (the pids of this
+// shell), and the rest of the statement holds no target (only redirections).
+const killSubstitutionDenial = (text) => {
+  for (const m of text.matchAll(SUBST_START)) {
+    const before = text.slice(0, m.index).split(/&&|\|\||[;&|\n]/).pop();
+    if (!KILL_SUBST_PREFIX.test(before)) continue;
+    const close = text.indexOf(m[0] === '$(' ? ')' : '`', m.index + 1);
+    const content = close >= 0 ? text.slice(m.index + m[0].length, close) : text.slice(m.index + m[0].length).split(/&&|\|\||[;&|\n]/)[0];
+    const words = before.trim().split(/\s+/).filter(Boolean);
+    let killAt = -1;
+    for (let i = words.length - 1; i >= 0; i--) if (KILLERS.has(words[i])) { killAt = i; break; }
+    const spec = killSignalSpec(words.slice(killAt + 1));
+    if (spec === 'list' || spec === 'zero') continue; // a signal 0 or a list only reads
+    const after = text.slice(close >= 0 ? close + 1 : m.index + m[0].length).split(/&&|\|\||[;&|\n]/)[0];
+    const rest = redirectCut(after.trim().split(/\s+/).filter(Boolean));
+    if (/(?:^|\s)trap\s/.test(before)) while (rest.length && /^[A-Z0-9]+$/.test(rest[rest.length - 1])) rest.pop(); // the signal names of trap behind the action are not kill targets
+    const earlier = [...before.matchAll(SUBST_START)].length; // a second substitution of the same statement
+    if (killAt >= 0 && /^\s*jobs\b/.test(content) && !/[;&|]/.test(content) && earlier === 0 && rest.length === 0) continue;
+    return 'kill to the output of a command substitution (a pid file, a process list) can hit a foreign process; kill the pid you recorded ($!)';
+  }
+  return null;
+};
+// find runs the word after -exec/-execdir/-ok/-okdir on every found file; over /proc that is every
+// process of the machine. The killing command is refused when it stands in the run position: directly
+// behind the exec word, behind a shell, or behind a wrapper whose options are stripped like in the
+// wrapper loop (find /proc -exec timeout 5 kill -9 {} \;). Arguments of another command are only data
+// (find . -exec grep -l kill {} \;). A quoted array expansion ($@, ${a[@]}) in the run position splits
+// into several words: the command it names is unknown, so it is refused (find /proc -exec "$@" \;).
+function findDenial(args) {
+  for (let k = 0; k < args.length; k++) {
+    if (!FIND_EXEC.has(args[k])) continue;
+    let shellRun = true;
+    for (let j = k + 1; j < args.length; j++) {
+      const w = args[j];
+      const b = base(w);
+      if (shellRun && KILLERS.has(b)) return 'find -exec of a killing command runs it on every found file; over /proc that is every process of the machine';
+      if (shellRun && (w === '$@' || /^\$\{?[A-Za-z_]\w*\[@\]\}?$/.test(w))) return 'find -exec of a quoted array expansion ($@, ${a[@]}) runs an unknown word of the expansion on every found file; over /proc that is every process of the machine';
+      if (shellRun && (b === 'su' || b === 'runuser')) { // su -c (glued -lc counts, the LAST -c wins) runs the word behind it on every found file
+        const rest = suRunuserCommand(b, args.slice(j + 1));
+        if (rest.length && KILLERS.has(base(rest[0]))) return 'find -exec of a killing command runs it on every found file; over /proc that is every process of the machine';
+      }
+      if (WRAPPERS.has(b)) {
+        const program = b;
+        let tookFile = false;
+        j++;
+        while (j < args.length && (/^-/.test(args[j]) || isWrapperPositional(program, args[j], tookFile, args.length - j))) {
+          const o = args[j];
+          if (/^-/.test(o)) {
+            const pressed = pressCommandValue(program, o, args.slice(j + 1)); // the command value of the wrapper is pressed into the run position (find /proc -exec env -Skill -9 -1 \;)
+            if (pressed) {
+              args.splice(j + 1, args.length, ...pressed.words);
+              if (pressed.stop) { j++; break; } // the pressed command is the run position; the outer walk reads it
+            } else if (takesValue(program, o) && j + 1 < args.length) j++;
+          } else if (!(program === 'flock' && DURATION.test(o))) { tookFile = true; }
+          j++;
+        }
+        j--;
+        continue;
+      }
+      if (!EXEC_SHELLS.has(b) && !w.startsWith('-')) shellRun = false;
+    }
+  }
+  return null;
+}
+// The default tmux server is shared by every session of the user; kill-server and kill-session|kill-window -a end all of them.
+const defaultSocket = () => normalize(join(process.env.TMUX_TMPDIR || '/tmp', `tmux-${typeof process.getuid === 'function' ? process.getuid() : 0}`, 'default'));
+function tmuxDenial(args) {
+  let command = '';
+  let socketName = null;
+  let socketPath = null;
+  let all = false;
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i];
+    if (!command) {
+      if ((t === '-L' || t === '--socket-name') && i + 1 < args.length) { i++; socketName = args[i]; } // the last -L/-S wins (tmux -L x -L default ends on the default server)
+      else if ((t === '-S' || t === '--socket-path') && i + 1 < args.length) { i++; socketPath = args[i]; }
+      else if (t.startsWith('--socket-name=')) socketName = t.slice(t.indexOf('=') + 1);
+      else if (t.startsWith('--socket-path=')) socketPath = t.slice(t.indexOf('=') + 1);
+      else if ((t === '-f' || t === '-T' || t === '-c') && i + 1 < args.length) i++;
+      else if (t.startsWith('-') && t.length > 1) { /* another global option */ }
+      else command = t;
+    } else {
+      if (t === '--') break;
+      if (t.startsWith('-') && t.length > 1 && !t.startsWith('--')) all = all || t.slice(1).includes('a');
+    }
+  }
+  // the socket path (-S) wins over the socket name (-L); without both the server is the shared default.
+  // A value with $ or ( is computed at run time: unknown, so not private (tmux -S /tmp/tmux-$UID/default is the shared server)
+  const unknownSocket = (v) => /[$(]/.test(v);
+  const privateSocket = socketPath !== null ? socketPath !== '' && !unknownSocket(socketPath) && normalize(socketPath) !== defaultSocket()
+    : socketName !== null && socketName !== '' && !unknownSocket(socketName) && socketName !== 'default';
+  if (!privateSocket && (command === 'kill-server' || ((command === 'kill-session' || command === 'kill-window') && all))) return 'tmux kill-server and kill-session|kill-window -a end every session of the shared default tmux server, also of other windows; start your own server with -L';
+  return null;
+}
+// A systemd slice holds the processes of whole sessions; stopping, freezing or signalling it ends all of them.
+const systemctlDenial = (args) => (SYSTEMCTL_STOPS.has(args.find((x) => !x.startsWith('-')) ?? '') && args.some((x) => x.endsWith('.slice'))
+  ? 'stopping, freezing or signalling a systemd slice ends every process of the slice, of all sessions it holds; the lead does it on the host' : null);
+// The command of a pipeline hop (after assignments, reserved words and wrappers): ps aux | grep node | xargs kill -9 has the commands ps, grep, kill.
+const hopCommand = (hop) => {
+  const words = hop.trim().split(/\s+/).filter(Boolean);
+  for (let n = 0; n < 16 && words.length; n++) {
+    const p = words[0];
+    if (HOP_WORDS.has(p) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(p)) { words.shift(); if (p === 'time' && (words[0] === '-p' || words[0] === '--posix')) words.shift(); continue; } // the reserved word time takes -p before the pipeline it times
+    const program = base(p);
+    if (program === 'su' || program === 'runuser') { const rest = suRunuserCommand(program, words.slice(1)); words.splice(0, words.length, ...rest); continue; }
+    if (!WRAPPERS.has(program)) return program;
+    words.shift();
+    let tookFile = false;
+    while (words.length && (/^-/.test(words[0]) || isWrapperPositional(program, words[0], tookFile, words.length))) {
+      const o = words.shift();
+      if (/^-/.test(o)) {
+        const pressed = pressCommandValue(program, o, words); // the command value (glued, long or separate, with its getopt abbreviation) is pressed back; env walks on into the pressed command (env -S '-i kill -9 -1')
+        if (pressed) { words.splice(0, words.length, ...pressed.words); if (pressed.stop) break; }
+        else if (takesValue(program, o) && words.length) words.shift();
+      } else if (!(program === 'flock' && DURATION.test(o))) { tookFile = true; }
+    }
+  }
+  return '';
+};
+// A hop enumerates pids also when it reads them out of a process substitution or out of /proc:
+// cat <(pgrep -f x) | xargs kill and ls /proc | grep -E '^[0-9]+$' | xargs kill -9.
+const hopEnumerates = (cmd, hop) => ENUMERATORS.has(cmd) || /\b(?:pgrep|pidof|lsof|fuser|ps)\b/.test(hop) || /\/proc\b/.test(hop);
+// kill, pkill or killall behind xargs (cat pids.txt | xargs kill -9, sudo xargs kill -9, xargs -a pids.txt kill -9),
+// and the shell body behind xargs -I{} sh -c 'kill -9 {}': every line of the input becomes a target. The command is
+// read behind the options of xargs (a glued value like -I{} stays whole). Returns { behind, denial }: denial is null
+// when the shape passes (a signal 0 or a signal list only asks or lists) or when no killer stands behind an xargs word.
+// The signal analysis of the killer is shared with the shell body walk (killerSignalDenial).
+const killerSignalDenial = (cmd, rest) => {
+  if (cmd !== 'kill') {
+    let zero = false;
+    for (let j = 0; j < rest.length; j++) {
+      const t = rest[j];
+      if (t === '--' || !t.startsWith('-') || t.length === 1) break;
+      if (PKILL_INFO.has(t)) return null;
+      if (/^-\d+$/.test(t) || /^-[A-Z][A-Za-z0-9]*$/.test(t)) zero = t === '-0';
+      else if (t === '--signal=0') zero = true;
+      else if (t.startsWith('--signal=')) zero = t.slice(9) === '0';
+      else if ((t === '--signal' || (cmd === 'killall' && t === '-s')) && j + 1 < rest.length) { j++; zero = rest[j] === '0'; }
+    }
+    return zero ? null : 'pkill and killall behind xargs run for every line of the input; kill the pid you recorded ($!)';
+  }
+  const spec = killSignalSpec(rest);
+  return spec === 'list' || spec === 'zero' ? null : 'kill behind xargs takes every line of the input as a target (the whole list); kill the pid you recorded ($!)';
+};
+const killerBehindXargs = (hop) => {
+  const words = redirectCut(hop.trim().split(/\s+/).filter(Boolean));
+  const ax = words.findIndex((w) => base(w) === 'xargs');
+  if (ax < 0) return { behind: false, denial: null };
+  let i = ax + 1;
+  while (i < words.length && /^-/.test(words[i]) && words[i].length > 1) {
+    if (XARGS_INFO.has(words[i])) return { behind: false, denial: null }; // --version/--help print and exit, no input line runs
+    if (takesValue('xargs', words[i]) && i + 1 < words.length) i++;
+    i++;
+  }
+  let cmd = '';
+  let rest = [];
+  if (i < words.length) {
+    const b = base(words[i]);
+    if (KILLERS.has(b) && b !== 'killall5') { cmd = b; rest = words.slice(i + 1); }
+    else if (SHELLS.has(b)) {
+      const k = words.findIndex((x, j) => j > i && /^-[a-z]*c[a-z]*$/.test(x)); // the body of the shell behind -c runs per input line as well
+      if (k >= 0 && k + 1 < words.length && KILLERS.has(base(words[k + 1])) && base(words[k + 1]) !== 'killall5') { cmd = base(words[k + 1]); rest = words.slice(k + 2); }
+    }
+  }
+  if (!cmd) return { behind: false, denial: null };
+  return { behind: true, denial: killerSignalDenial(cmd, rest) };
+};
+// A signal to the pids of a process enumeration (pgrep -f x | xargs kill, kill $(pgrep -f worker)) reaches processes of the whole machine.
+const ENUM_REASON = 'a signal to the pids listed by pgrep, ps, pidof, lsof or fuser kills processes of the whole machine, not only of this session; kill the pid you recorded ($!)';
+const processLoopDenial = (plain) => {
+  // A process substitution holds a pipeline of its own (xargs -a <(pgrep -f x | grep -v $$) kill -9): the split
+  // below would cut it apart and hide the xargs and the killer in different hops, so every <(...) is masked
+  // first; a substitution that enumerates (pgrep, ps, pidof, lsof, fuser, /proc) keeps the marker word pgrep,
+  // another one the neutral marker input. The markers are bare words (no leading <): redirectCut would cut a
+  // word that starts with < and the -a of xargs would eat the killer behind it (xargs -a <(cat pids) kill -9).
+  const text = plain.replace(/<\(([^)]*)\)/g, (_, inner) => (/\b(?:pgrep|pidof|lsof|fuser|ps)\b|\/proc\b/.test(inner) ? 'pgrep' : 'input'));
+  for (const chain of text.split(/&&|\|\||[;\n]/)) {
+    const hops = chain.split(/\|&?/); // |& feeds stderr and stdout: it pipes like |
+    if (hops.length < 2) {
+      // xargs without a pipeline. Fed by a process substitution or by /proc (xargs -a <(pgrep -f x) kill -9)
+      // the parens split the segments and the option walk cannot pair the input with the killer, so the
+      // command word at the end decides and only a signal 0 or a list passes; with a plain input file or
+      // an -I{} replacement the whole chain goes through the option walk (xargs -a pids.txt -I{} kill -9 {})
+      const words = chain.trim().split(/\s+/).filter(Boolean);
+      const ax = words.findIndex((w) => base(w) === 'xargs');
+      if (ax >= 0) {
+        if (/\b(?:pgrep|pidof|lsof|fuser|ps)\b|\/proc\b/.test(chain)) {
+          let k = words.length - 1;
+          while (k > ax && /^-/.test(words[k])) k--;
+          if (k > ax && KILLERS.has(base(words[k])) && base(words[k]) !== 'killall5') {
+            const spec = killSignalSpec(words.slice(k + 1));
+            if (spec !== 'list' && spec !== 'zero') return ENUM_REASON;
+          }
+        } else if (words.slice(0, ax).every((w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || WRAPPERS.has(base(w)) || /^-/.test(w) || DURATION.test(w))) {
+          const r = killerBehindXargs(chain);
+          if (r.denial) return r.denial;
+        }
+      }
+      continue;
+    }
+    const commands = hops.map(hopCommand);
+    for (let i = 1; i < hops.length; i++) {
+      const r = killerBehindXargs(hops[i]);
+      if (!r.behind && !KILLERS.has(commands[i])) continue;
+      const enumerates = commands.slice(0, i).some((c, j) => hopEnumerates(c, hops[j]));
+      if (r.behind) {
+        if (r.denial) return enumerates ? ENUM_REASON : r.denial;
+      } else if (enumerates) return ENUM_REASON;
+      break; // kill -0 behind xargs only asks about existence: the enumeration before it stays harmless
+    }
+  }
+  for (const m of text.matchAll(KILL_LISTED)) {
+    const words = m[0].slice(0, m[0].indexOf('$(')).trim().split(/\s+/).filter(Boolean);
+    const killAt = words.findIndex((w) => KILLERS.has(w));
+    const spec = killAt >= 0 ? killSignalSpec(words.slice(killAt + 1)) : null;
+    if (spec !== 'list' && spec !== 'zero') return ENUM_REASON; // a signal 0 or a list before the substitution only reads
+  }
+  return null;
+};
+// The shell body behind xargs runs once per input line, and a killer behind && or ; inside the body
+// kills a pid of every line (xargs -a pids.txt -I{} sh -c 'test -f {} && kill -9 {}'). The body is read
+// out of the quoted span behind -c while the quotes are still in place: the segment split of the
+// stripped text would cut the body apart. Returns the reason or null.
+const XARGS_BODY_SHELL = /\bxargs\b(?:(?![;&|`'"\n]).)*?\b(?:bash|sh|zsh|dash|ksh)\b(?:(?![;&|`'"\n]).)*?-[a-z]*c[a-z]*\s*(?:"([^"]*)"|'([^']*)')/g;
+const XARGS_BODY_WRAPPERS = new Set(['env', 'sudo', 'nohup', 'command', 'exec', 'builtin', 'nice', 'timeout', 'setsid', 'ionice', 'stdbuf', 'taskset', 'eval', 'busybox', 'flock', 'strace', 'ltrace', 'unshare', 'watch']);
+const xargsShellBodyDenial = (text) => {
+  for (const m of text.matchAll(XARGS_BODY_SHELL)) {
+    const words = (m[1] ?? m[2] ?? '').trim().split(/\s+/).filter(Boolean);
+    let command = true;
+    for (let k = 0; k < words.length; k++) {
+      const w = words[k];
+      if (/^[&|;]+$/.test(w)) { command = true; continue; } // the word behind a separator is a command again
+      if (!command) continue;
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) continue; // an assignment before the command
+      const name = base(w).replace(/^['"]+/, '').replace(/['"]+$/, ''); // a quoted command name ('"kill"') runs as written; the quotes vanish in command position
+      if (XARGS_BODY_WRAPPERS.has(name) && words[k + 1] && /^-/.test(words[k + 1])) {
+        const pressed = pressCommandValue(name, words[k + 1], words.slice(k + 2)); // the command value of the wrapper (env -S, flock -c) is pressed into the command position
+        if (pressed) { words.splice(k + 1, words.length, ...pressed.words); if (pressed.stop) continue; } // the pressed command stands at k+1 and is read by the next iteration
+      }
+      if (XARGS_BODY_WRAPPERS.has(name) || DURATION.test(w)) continue; // the word behind a wrapper or a duration is the command
+      command = false;
+      if (KILLERS.has(name) && name !== 'killall5') {
+        // the arguments of the killer decide: a signal 0 or a signal list only asks or lists (kill -0 {}), a real signal kills a pid of every line
+        const rest = words.slice(k + 1);
+        const stop = rest.findIndex((x) => /[&|;]/.test(x)); // the statement of the body ends at the next separator
+        if (killerSignalDenial(name, stop >= 0 ? rest.slice(0, stop) : rest) !== null) return 'the shell body behind xargs runs for every line of the input; kill the pid you recorded ($!)';
+      }
+    }
+  }
+  return null;
+};
+// A word that is only digits and one redirect operator ('2>', '2<&'): quoted or ANSI-C decoded it is an ordinary
+// word for bash, but raw it would trigger the redirect cut of redirectCut and hide the word behind it.
+const BARE_REDIRECT_WORD = /^(\d*)(&>>|&>|>>|>|<<|<>|<&|>&|<)$/;
+const decodeAnsiC = (text) => text.replace(ANSI_C_SPAN, (_, body) => {
+  const out = body.replace(ANSI_C_ESCAPE, (_, e) => {
+    if (e[0] === 'x' || e[0] === 'u' || e[0] === 'U') {
+      const code = parseInt(e.slice(1), 16);
+      if (!Number.isFinite(code) || code >= 0x80000000) return '';
+      return code <= 0x10ffff ? String.fromCodePoint(code) : ANSI_C_REPLACEMENT;
+    }
+    if (/^[0-7]+$/.test(e)) return String.fromCharCode(parseInt(e, 8));
+    const named = { n: '\n', t: '\t', r: '\r', e: '\x1b', a: '\x07', b: '\b', f: '\f', v: '\v' };
+    return e in named ? named[e] : `\\${e}`;
+  });
+  return /^#|^[&<>]/.test(out) || BARE_REDIRECT_WORD.test(out) ? 'q' + out : out; // $'\x3e' is the word >: an ordinary argument for bash, it must not hide a kill target; a digit-led bare redirect word ($'2>') keeps the word behind it visible for the same reason
+});
+
 // Returns the reason of a denial (text) or null.
-function reason(command, config = guardConfig(), depth = 0) {
+function reason(command, config = guardConfig(), depth = 0, context = null) { // context: { text, at } of the outer command (the action of trap runs with its variables)
   if (depth > 4) return null;
-  const raw = String(command);
+  const raw = decodeAnsiC(String(command)).replace(/(?<=\d>)&(?=[\d-])/g, '\x01'); // ANSI C quoting: the escapes are the characters the process receives; a duplicated stream (2>&1) is one redirect word, not a command separator
   // The body of -m/-F/-C of git commit/tag is a message, not a command; the parser splits on \n and ;, so a message line that starts with a blocked name
   // would block the whole `git commit -m`. The body is cut on the RAW command (quotes still there, so a multi-line body disappears whole), only when the
   // command has git ... commit|tag (curl -F and the like are not cut).
   const gitCommitTag = /\bgit\b[^;&|\n]*\b(?:commit|tag)\b/.test(raw.replace(/["'\\]/g, ''));
-  const text = (gitCommitTag ? raw.replace(/(-m|--message|-F|--file|-C|--reuse-message|--reedit-message)(\s+(?:"[^"]*"|'[^']*'|[^\s;&|()`"\\]+))?/g, '$1') : raw).replace(/["'\\]/g, ''); // cla""ude, \claude, 'claude'; an unquoted body without parser separators (; & | ( ) `), so they are not eaten with the body
+  // cla""ude, \claude, 'claude'; the $ of ANSI C and localized quoting ($'kill', $"kill") goes too: the quoted content is the word the process receives.
+  // An unquoted body without parser separators (; & | ( ) `), so they are not eaten with the body.
+  // a quoted redirect operator or a quoted # is an ordinary word for bash (kill -9 ">" -1 signals -1 behind the
+  // failed word), so a quoted span that starts with #, >, < or & keeps its content under a neutral prefix before
+  // the quotes are removed: the content stays visible to the checks and the words behind it stay visible. A span
+  // that holds only digits and a redirect operator gets the prefix too (kill -9 "2>" -1 must not lose its -1 to
+  // the redirect cut); any other digit-led span stays raw (the redirect word it holds is cut: kill -9 "2>/dev/null" -1).
+  const quotedNeutral = (q, at, s) => {
+    const inner = q.slice(1, -1);
+    if (inner === '') { // an empty span glued into a word vanishes with the quotes (cla""ude runs claude); a standalone one keeps a placeholder word, so an option value like -E '' is not lost (xargs -E '' kill -9)
+      const standalone = (at === 0 || /[\s;&|]/.test(s[at - 1])) && (at + q.length >= s.length || /[\s;&|]/.test(s[at + q.length]));
+      return standalone ? 'q' : '';
+    }
+    return /^#|^[&<>]/.test(inner) || BARE_REDIRECT_WORD.test(inner) ? 'q' + inner : q;
+  };
+  const stripped = gitCommitTag ? raw.replace(/(-m|--message|-F|--file|-C|--reuse-message|--reedit-message)(\s+(?:"[^"]*"|'[^']*'|[^\s;&|()`"\\]+))?/g, '$1') : raw;
+  const text = stripped.replace(/"[^"]*"|'[^']*'/g, quotedNeutral).replace(/\$(?=["'])/g, '').replace(/\$\{([A-Za-z_]\w*)(\[@\])?\}/g, '$$$1$2').replace(/["'\\]/g, '').replace(/(?<=[\dq]?[<>])&(?=[\d-])/g, '\x01'); // ${name} and ${name[@]} to $name and $name[@]: the braces are parser separators, the variable is not; the quoted duplicated stream keeps its word whole (q>&2 is one word, the words behind it are the command), also with a closed descriptor (q<&-)
   if (config.credentials.some((re) => re.test(text))) return 'reading credential files (the login of the host, copies of the session settings, provider key and profile files)';
   // Globs (* ? [) in a word with .cred: `cat /home/u/.claude/.cred*` reads credentials although the patterns above need the full name; denial fail-closed.
   if (/[*?[]/.test(text) && /(^|[^A-Za-z0-9_])\.cred/.test(text)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
   if (TEST_VARIABLES.test(text)) return 'test variables of the provider tools (OMC_PROVIDER_ADVISOR_*, OMC_PROVIDER_CLAUDE_BIN, OMC_PROVIDER_BASE_URL, OMC_PROVIDER_API_KEY_FILE, OMC_PROVIDER_QUOTA_URL) are set only by the lead, not by the worker';
   if (TOKEN_REFERENCE.test(text)) return 'a reference to $ANTHROPIC_AUTH_TOKEN (the session token does not go into commands or the transcript)';
   if (STOP_PROXY.test(text)) return 'stopping the provider proxy with kill/pkill; the lead or the user stops the proxy';
-  const segments = text.split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
-  for (const segment of segments) {
-    let t = segment.trim().split(/\s+/).filter(Boolean);
+  // kill fed by a command substitution (a pid file, a process list): the split below removes $( ), so
+  // the check runs before it. The exemption is narrow: exactly one plain `jobs` substitution and no
+  // other target; a signal 0 or a signal list before the substitution only reads (kill -0 $(cat pid)).
+  const substitution = killSubstitutionDenial(text.replace(/(^|[\s;&|])#[^\n]*/g, '$1')); // a comment is not a command
+  if (substitution) return substitution;
+  const listed = processLoopDenial(text);
+  if (listed) return listed;
+  const behindXargs = xargsShellBodyDenial(stripped);
+  if (behindXargs) return behindXargs;
+  let position = 0;
+  const parts = [];
+  for (const m of text.matchAll(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/g)) { parts.push([text.slice(position, m.index), position]); position = m.index + m[0].length; }
+  parts.push([text.slice(position), position]);
+  for (const [segment, offset] of parts) {
+    let t = redirectCut(segment.trim().split(/\s+/).filter(Boolean)); // redirections and a comment are not the command (2>&1 kill -9 -1 runs kill)
     for (let n = 0; n < 16 && t.length; n++) {
       const p = t[0];
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(p) || SHELL_WORDS.has(p)) { t.shift(); continue; }
+      // eslint-disable-next-line no-control-regex -- \x01 is the masked & of a quoted duplicated stream, a byte no real command carries
+      const quotedRedirect = /^q(&>>|&>|>>|>|<<|<>|<&|>&|<|\x01)(.*)$/.exec(p);
+      if (quotedRedirect) { t.shift(); if (quotedRedirect[2] === '') t.shift(); continue; } // a quoted redirect operator ('>' of bash -c '> /dev/null kill -9 -1') is an ordinary word for the shell that fails on it; the words behind it are the command
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(p) || SHELL_WORDS.has(p)) { t.shift(); if (p === 'time' && (t[0] === '-p' || t[0] === '--posix')) t.shift(); continue; } // the reserved word time takes -p before the command it times
       if (base(p) === 'env' && t.length === 1) return 'printing environment variables (the session env holds the provider key)';
-      if (WRAPPERS.has(base(p))) {
+      const program = base(p);
+      if (program === 'su' || program === 'runuser') { t = suRunuserCommand(program, t.slice(1)); continue; } // the command behind -c/--command, behind -- or behind the user word
+      if (program === 'eval') { // eval concatenates the words behind it into one command line: the quotes are gone when the shell parses it (eval '' kill -9 -1 runs kill, eval '>&2' kill -9 -1 keeps the redirect)
+        t = redirectCut(t.slice(1).map((w) => (/^q[&<>#]/.test(w) ? w.slice(1) : w)).filter((w) => w !== 'q'));
+        continue;
+      }
+      if (program === 'xargs') { const r = killerBehindXargs(t.join(' ')); if (r.denial) return r.denial; } // kill behind xargs also without a pipeline (xargs -a pids.txt kill -9)
+      if (WRAPPERS.has(program)) {
         t.shift();
-        while (t.length && (/^-/.test(t[0]) || /^\d+[smhd]?$/.test(t[0]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[0]))) { const o = t.shift(); if (OPTIONS_WITH_ARGUMENT.has(o) && t.length) t.shift(); }
+        let tookFile = false;
+        let tookAssignment = false;
+        while (t.length && (/^-/.test(t[0]) || isWrapperPositional(program, t[0], tookFile, t.length))) {
+          const o = t.shift();
+          if (/^-/.test(o)) {
+            const pressed = pressCommandValue(program, o, t); // su -c, env -S, flock -c: the value (glued, long or separate, with its getopt abbreviation) is the command that runs; an empty span as the value is empty and the command follows it (env -S '' kill -9 -1); flock and script keep their file word behind the value as their own, env walks on into the pressed command (env -S '-i kill -9 -1')
+            if (pressed) { t = pressed.words; if (pressed.stop) break; }
+            else if (takesValue(program, o) && t.length) t.shift();
+          } else if (!(program === 'flock' && DURATION.test(o))) { tookFile = true; tookAssignment = tookAssignment || /^[A-Za-z_][A-Za-z0-9_]*=/.test(o); } // a duration word after -w of flock is an option value, not the lock file
+        }
+        if (program === 'env' && !t.length && !tookAssignment) return 'printing environment variables (the session env holds the provider key)'; // env with options and no command prints the environment (env -u X, env -S '', env -i); an assignment in the option list keeps it passing (the segment split behind GIT_REAL=$(which git) can hide the pressed command)
         continue;
       }
       break;
@@ -119,6 +736,13 @@ function reason(command, config = guardConfig(), depth = 0) {
     if (name === 'advisor-limit' || name === 'advisor-limit.cjs' || ((name === 'node' || name === 'bash') && (firstArgument === 'advisor-limit' || firstArgument === 'advisor-limit.cjs'))) return 'the consultation counter and the top-model slot queue (advisor-limit) are changed only by the advisor command while the limit is enabled (OMC_PROVIDER_ADVISOR_LIMIT=1); the lead raises limits with the OMC_PROVIDER_ADVISOR_LIMIT_* parameters, the remaining number is shown by the ADVISOR-LIMIT line in the advisor answer'; // a hard limit in code, not in the hands of the worker
     if (name === 'git') { const sub = gitSubcommand(t.slice(1)); if (sub === 'push') return 'git push (pushing is done by the lead or by a sync job, not by the worker)'; if (sub === 'stash') return 'git stash (the stash is shared by the repository and its worktrees; use a work-in-progress commit)'; if (sub === 'config' || sub === 'remote') { const w = gitWriteReason(t.slice(1)); if (w) return w; } }
     if (((name === 'provider-proxy' || name === 'provider-proxy.mjs') && (t[1] === 'stop' || t[1] === 'restart')) || (name === 'node' && /provider-proxy/.test(t[1] ?? '') && (t[2] === 'stop' || t[2] === 'restart'))) return 'stopping the provider proxy (request limit of the provider); the lead or the user stops and restarts it';
+    if ((name === 'provider-task' || name === 'provider-task.cjs') && t[1] === 'kill') return 'provider-task kill ends the task and the worker of another task (the shared task list); the lead kills tasks';
+    if (name === 'node' || name === 'nodejs' || name === 'bun') { // bun runs scripts like node; an option value can carry the file (node -r ./hook.js provider-task.cjs kill), so every argument is a candidate script
+      const words = t.slice(1);
+      for (let i = 0; i + 1 < words.length; i++) {
+        if (!words[i].startsWith('-') && /provider-task/.test(words[i]) && words[i + 1] === 'kill') return 'provider-task kill ends the task and the worker of another task (the shared task list); the lead kills tasks';
+      }
+    }
     if (config.blocked.has(name) || config.blocked.has(bareName) || (launcher && config.blocked.has(launcher)) || isClaudeBinary(t[0], config)) return 'starting claude and its wrappers';
     if (name === 'omc') {
       const rest = t.slice(1).map(base);
@@ -126,6 +750,36 @@ function reason(command, config = guardConfig(), depth = 0) {
       if (rest.includes('ask')) return 'starting claude and its wrappers (omc ask)';
     }
     const args = t.slice(1);
+    if (name === 'killall5') return 'killall5 signals every process of the machine except its own process group and the calling shell; end only the processes you started';
+    if (name === 'kill') { const w = killDenial(redirectCut(args), context ? context.text : text, context ? context.at : offset); if (w) return w; }
+    if (name === 'pkill' || name === 'killall') { const w = pkillDenial(name, args, context ? context.text : text, context ? context.at : offset); if (w) return w; }
+    if (name === 'find') { const w = findDenial(args); if (w) return w; }
+    if (name === 'fuser' && args.some((x) => x.startsWith('-') && /k/i.test(x))) return 'fuser -k signals every process using the file, also processes of other sessions; kill the pid you recorded';
+    if (name === 'tmux') { const w = tmuxDenial(args); if (w) return w; }
+    if (name === 'systemctl') { const w = systemctlDenial(args); if (w) return w; }
+    if (name === 'trap' && t.length > 1) { // the action runs when the signal arrives; the signal names behind it (EXIT, INT, 15) are not part of it
+      const action = t.slice(1);
+      let lead = 1;
+      if (action[0] === '--') { action.shift(); lead = 2; }
+      const signals = [];
+      while (action.length > 1 && /^[A-Z0-9]+$/.test(action[action.length - 1])) signals.unshift(action.pop());
+      if (action.length) {
+        // EXIT fires after the whole command, so the action sees the variables as the command left them
+        // (a later assignment wins); another trapped signal can arrive before the command ends, so the
+        // early state of the variables decides for it: when a signal with an early firing is trapped
+        // together with EXIT, an assignment anywhere behind the trap (also in an if or a for body) is
+        // refused (fail-closed).
+        const exitState = signals.length > 0 && signals.every((x) => x === 'EXIT' || x === '0');
+        const behind = text.slice(offset + t.join(' ').length + 1);
+        if (!exitState) {
+          const refs = [...action.join(' ').matchAll(/\$\{?([A-Za-z_]\w*)/g)].map((m) => m[1]);
+          if (refs.some((v) => new RegExp(`(?:^|[;&|\\n({]\\s*|\\b(?:then|do|else|if|elif|while|until)\\s+|\\)\\s*|\\(\\(\\s*|\\b(?:let|declare|typeset|local)\\s+)(?:export\\s+|readonly\\s+)?${v}(?:\\+)?=`).test(behind))) return 'the action of trap reads the variable when the signal arrives, and an assignment behind the trap can replace the recorded pid before that; assign before the trap'; // an assignment in a condition (while pid=...), in a case arm (x) pid=...), in arithmetic ((pid=...)), behind declare/let/typeset/local and with += counts too
+        }
+        const at = exitState ? text.length : offset + t.slice(0, lead).join(' ').length + 1; // the action runs with the variables the command set before trap (pid=$!; trap 'kill $pid' EXIT)
+        const w = reason(action.join(' '), config, depth + 1, { text, at });
+        if (w) return w;
+      }
+    }
     if (PACKAGE_RUNNERS.has(name) && args.some((x) => /claude-code|anthropic-ai\/claude/.test(x))) return 'starting claude and its wrappers (claude-code through a package manager)';
     if (name === 'printenv' || (name === 'env' && t.length === 1) || (name === 'export' && t[1] === '-p') || (name === 'declare' && /^-[a-z]*x/.test(t[1] || '')) || (name === 'set' && t.length === 1)) return 'printing environment variables (the session env holds the provider key)';
     if (SHELLS.has(name)) { const k = t.findIndex((x) => /^-[a-z]*c[a-z]*$/.test(x)); if (k >= 0 && t[k + 1]) { const w = reason(t.slice(k + 1).join(' '), config, depth + 1); if (w) return w; } }
