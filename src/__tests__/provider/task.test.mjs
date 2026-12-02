@@ -1065,7 +1065,7 @@ setTimeout(()=>process.exit(0), 3200);`], { stdio: 'ignore' });
     cleanup();
   }, 120000);
 
-  // A launcher queued on the start lock has no team yet, so `kill` shuts down nothing; after killed (or a verdict written by `result`) is recorded,
+  // A launcher queued on the start lock has no team yet, so `kill` and `reject` shut down nothing; after killed, `rejected`, or a verdict written by `result` is recorded,
   // the launcher must not start the team when it takes the lock (quota and the worktree would be used by a task already reported as ended).
   const queuedLauncher = async (f, text, extraEnv = {}) => {
     const lockDir = join(f.state, 'locks');
@@ -1143,6 +1143,35 @@ process.exit(0);
       q.release();
     }
   }, 120000);
+  it('(T16) a launcher queued on the start lock does not start the team after `reject`, with the shutdown reporting success (no team yet) and with a preserved shutdown alike: the launcher cancels on `rejected` and releases the lock', async () => {
+    // (a) the team does not exist while the launcher waits, so the shutdown of reject legitimately ends with 0 and stamps `cleaned`
+    const f = fixture();
+    const q = await queuedLauncher(f, 'Test a queued launcher after a reject');
+    try {
+      const r = f.run(['reject', q.id], f.scenario({}));
+      const z = f.task(q.id);
+      check(r.status === 0 && z.rejected && z.cleaned && f.shutdowns().length === 1, js({ s: r.status, z, c: f.shutdowns() }));
+      q.release();
+      check(await waitFor(() => (f.task(q.id) || {}).start_error === 'cancelled before the team was started', 20000), `the launcher did not cancel: ${js(f.task(q.id))}`);
+      // the launcher writes start_error first and removes the start lock right after it, so the release is awaited, not assumed
+      check(await waitFor(() => !existsSync(q.lock), 5000), `the start lock was not released: ${js(f.task(q.id))}`);
+      check(!existsSync(q.marker) && !existsSync(q.lock), `marker ${existsSync(q.marker)}, lock ${existsSync(q.lock)}`);
+      check((f.task(q.id).omc_started_at ?? null) === null, js(f.task(q.id)));
+      check(JSON.parse(f.run(['status', q.id], f.scenario({})).stdout).status === 'rejected', 'status rejected');
+    } finally { q.release(); }
+    // (b) a preserved shutdown stamps `rejected` without `cleaned`: the cancellation must hang on `rejected`, not on the `cleaned` stamp
+    const g = fixture();
+    const q2 = await queuedLauncher(g, 'Test a queued launcher after a preserved reject');
+    try {
+      const r = g.run(['reject', q2.id], g.scenario({ preserved: true }));
+      const z = g.task(q2.id);
+      check(r.status === 5 && z.rejected && !z.cleaned, js({ s: r.status, z }));
+      q2.release();
+      check(await waitFor(() => (g.task(q2.id) || {}).start_error === 'cancelled before the team was started', 20000), `the launcher did not cancel: ${js(g.task(q2.id))}`);
+      check(!existsSync(q2.marker), `marker ${existsSync(q2.marker)}`);
+      check((g.task(q2.id).omc_started_at ?? null) === null, js(g.task(q2.id)));
+    } finally { q2.release(); }
+  }, 180000);
   it('(T9) start_error null on start_exit_code 0 with a non-empty stderr of provider-team (the stderr stays in <id>.err.log); on a non-zero code the last stderr line as before (L6)', async () => {
     const f = fixture();
     const stderrLine = '[team/tmux-session] worker start submit key sent worker=worker-1 sendStatus=0 stderr=""';
@@ -1526,4 +1555,28 @@ process.exit(0);
     check(/auto cleanup of bbb22222: kept \(not_merged\)/.test(st.stderr), `stderr: ${st.stderr.slice(-500)}`);
     check(!f.task('bbb22222').cleaned, `unmerged task removed: ${js(f.task('bbb22222'))}`);
   });
+  it('(C9) the terminal no-task exits of result fire the opportunistic sweep: a killed task without an OMC task and a start_failed verdict of the missing-task evaluation are removed by the detached _sweep', async () => {
+    const f = fixture();
+    // a repository with no worker branches: the leader event (no branch left) holds, so the sweep may remove
+    const git = (args) => spawnSync('git', args, { cwd: f.cwd, encoding: 'utf8' });
+    check(git(['init', '-q']).status === 0, 'git init failed');
+    git(['config', 'user.email', 'test@example.com']);
+    git(['config', 'user.name', 'test']);
+    writeFileSync(join(f.cwd, 'file.txt'), 'one\n');
+    git(['add', 'file.txt']);
+    git(['commit', '-q', '-m', 'base']);
+    // (a) killed without an OMC task: result writes the verdict and exits through the terminal no-task path
+    f.put('aaa11111', { id: 'aaa11111', team: 'ptask-aaa11111-gone', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'x', killed: '2026-01-01T02:00:00.000Z' });
+    const ra = f.run(['result', 'aaa11111'], f.scenario({}));
+    check(ra.status === 0 && JSON.parse(ra.stdout).status === 'killed', js({ s: ra.status, o: ra.stdout.slice(0, 300) }));
+    check(f.task('aaa11111').verdict && f.task('aaa11111').verdict.status === 'killed', js(f.task('aaa11111')));
+    check(await waitFor(() => typeof (f.task('aaa11111') || {}).cleaned === 'string', 10000), `cleaned stamp: ${js(f.task('aaa11111'))}`);
+    check(await waitFor(() => f.shutdowns().some((x) => js(x.argv) === js(['team', 'shutdown', 'ptask-aaa11111-gone', '--force'])), 10000), `shutdowns: ${js(f.shutdowns())}`);
+    // (b) the missing-task evaluation gives start_failed: the same terminal exit must fire the sweep
+    f.put('bbb22222', { id: 'bbb22222', team: 'ptask-bbb22222-dead', start: new Date(Date.now() - 120_000).toISOString(), cwd: f.cwd, text: 'y' });
+    const rb = f.run(['result', 'bbb22222'], f.scenario({}));
+    check(rb.status === 0 && JSON.parse(rb.stdout).status === 'start_failed', js({ s: rb.status, o: rb.stdout.slice(0, 300) }));
+    check(await waitFor(() => typeof (f.task('bbb22222') || {}).cleaned === 'string', 10000), `cleaned stamp: ${js(f.task('bbb22222'))}`);
+    check(await waitFor(() => f.shutdowns().some((x) => js(x.argv) === js(['team', 'shutdown', 'ptask-bbb22222-dead', '--force'])), 10000), `shutdowns: ${js(f.shutdowns())}`);
+  }, 120000);
 });

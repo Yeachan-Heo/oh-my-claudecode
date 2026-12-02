@@ -44,7 +44,8 @@
 // (the worker also recovers the value from the task record when the pane environment lost it, see provider-worker.cjs).
 // status ID shows the value in the `model` field. Without --model nothing is recorded and nothing is set.
 // Cleanup of finished tasks. reject ID: the leader's rejection (`rejected` written before the shutdown call, idempotent,
-// then the same shutdown as kill; exit 0 removed, 5 preserved, 1 failed, 2 usage). sweep [--tak] [--age-h H]: dead
+// then the same shutdown as kill; exit 0 removed, 5 preserved, 1 failed, 2 usage). A launcher queued on the start lock
+// cancels on `rejected` (as on `killed` or a verdict): the rejection ends a task that has not started a team yet. sweep [--tak] [--age-h H]: dead
 // tasks (a finished record without a live signal) older than H hours (default 24) the same way; without --tak a dry
 // run of the plan. status/result/list end with an opportunistic sweep (stderr only, the output and exit code of the
 // command never change). Live signals keep a task: a live launcher (start_pid with a matching start_pid_starttime), a
@@ -533,10 +534,11 @@ async function startInternal(id) {
   };
   // The moment of the actual start is taking the start lock: omc_started_at (ISO) goes under the lock of the task file BEFORE provider-team
   // runs - the grace period of a missing OMC task counts from it, not from the start entry. The same write checks cancellation (one critical
-  // section): a task that was killed (`kill`), or already has a verdict (a `result` call, e.g. a start_failed of the queue ceiling), while
-  // this launcher waited for the start lock must not start a team. `kill` shuts down a team that does not exist yet (omc answers
-  // "No team state found"), so nothing else would stop it; `kill` records killed before the shutdown call, `result` the verdict before it is printed.
-  const isCancelled = (d) => Boolean(d && (d.killed || d.verdict));
+  // section): a task that was killed (`kill`), rejected (`reject`), or already has a verdict (a `result` call, e.g. a start_failed of the queue ceiling), while
+  // this launcher waited for the start lock must not start a team. `kill` and `reject` shut down a team that does not exist yet (omc answers
+  // "No team state found"), so nothing else would stop them; `kill` records killed before the shutdown call, `reject` the rejection,
+  // `result` the verdict before it is printed. A preserved rejection still carries `rejected`, so the check does not hang on the `cleaned` stamp.
+  const isCancelled = (d) => Boolean(d && (d.killed || d.rejected || d.verdict));
   let cancelled = false;
   try {
     completeTask(id, env, (d) => {
@@ -770,6 +772,7 @@ function upgradeSavedVerdict(id, z, e) {
 // with start_exit_code != 0; (c) not found and start_exit_code other than 0: start_failed with the cause from the code at once, without a grace period;
 // (d) not found and the code 0/null: the missing-task evaluation (queue, grace period, dead _start); a failed omc call is not a missing task:
 // in_progress with a message on stderr. A write of the verdict does not overwrite a parallel one (d.verdict ? null : ...); when overtaken, result prints the saved one.
+// Every terminal exit of result (a written verdict, also through the no-task paths below) fires the opportunistic sweep, like status and list.
 function resultCommand(rest) {
   const id = rest[0];
   if (!id) fail(EXIT.CONFIG, 'Usage: provider-task result <id>');
@@ -787,6 +790,7 @@ function resultCommand(rest) {
       const header = taskHeader(id, env); // the header AFTER the write: the status of the verdict of this call
       if (header) out.header = header;
       console.log(JSON.stringify(out));
+      fireOpportunisticSweep(env);
       process.exit(EXIT.OK);
     }
     if (error) {
@@ -805,6 +809,7 @@ function resultCommand(rest) {
       const header = taskHeader(id, env);
       if (header) out.header = header;
       console.log(JSON.stringify(out));
+      fireOpportunisticSweep(env);
       process.exit(EXIT.OK);
     }
     console.log(JSON.stringify({ id, team: z.team, status: STATUSES.IN_PROGRESS, cause: null, handoff: false, errors: [] }));
