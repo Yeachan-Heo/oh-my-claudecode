@@ -509,6 +509,57 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond("env -S ''"))).toMatch(/printing environment/);
   });
+  it('(28a) a killer fed by a substitution keeps its denial behind wrapper options and leading redirections (env -u, sudo -u, strace, doas, a wrapper path), readers and jobs stay ordinary work', () => {
+    const blocked = ['env -u FOO kill $(pgrep -f node)', 'env --unset=FOO kill $(pgrep -f node)', 'sudo -u root kill $(pgrep -f node)', 'strace kill $(pgrep -f node)', 'doas kill $(pgrep -f node)', '/usr/bin/env kill $(pgrep -f node)', 'env -u FOO kill `pgrep -f node`', '2>/dev/null kill $(cat server.pid)', '>> server.log kill $(cat server.pid)', 'env -u FOO timeout 5 kill $(pgrep -f node)', 'kill junk $(cat server.pid)', 'kill junk $(pgrep -f x)', 'kill $(cat server.pid)', 'kill -9 $(cat server.pid)'];
+    const passed = ['env -u FOO kill $(jobs -p)', 'grep kill $(ps aux)', 'echo kill $(pgrep -f x)', 'env -u FOO kill -0 $(pgrep -f x)'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('env -u FOO kill $(pgrep -f node)'))).toMatch(/command substitution/);
+    expect(reasonOf(respond('2>/dev/null kill $(cat server.pid)'))).toMatch(/command substitution/);
+  });
+  it('(28b) an assignment in an if/while/until condition, a case arm or behind declare/local/typeset/let cancels the recorded pid before a kill of the variable', () => {
+    const blocked = ['pid=$!; if pid=$(pgrep -f node); then kill -9 $pid; fi', 'pid=$!; while pid=$(pgrep -f node); do kill -9 $pid; done', 'pid=$!; until pid=$(pgrep -f node); do :; done; kill -9 $pid', 'pid=$!; case x in x) pid=$(pgrep -f node);; esac; kill -9 $pid', 'pid=$!; declare pid=$(pgrep -f node); kill -9 $pid', 'pid=$!; local pid=$(pgrep -f node); kill -9 $pid', 'pid=$!; typeset pid=$(pgrep -f node); kill -9 $pid', 'pid=$!; let pid=$(pgrep -f node); kill -9 $pid'];
+    const passed = ['pid=$!; if [ $pid -gt 1 ]; then kill -9 $pid; fi', 'p=$(cat server.pid); [ "$p" -gt 1 ] && kill "$p"', 'pid=$!; kill -9 "$pid"', 'while read p; do [ "$p" -gt 1 ] && kill "$p"; done < pids.txt', 'pid=$!; if true; then kill -9 "$pid"; fi'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('pid=$!; if pid=$(pgrep -f node); then kill -9 $pid; fi'))).toMatch(/not known to be a pid/);
+  });
+  it('(28c) the long value options of xargs (--arg-file, --delimiter, --process-slot-var, also as abbreviations) keep their value off the command position', () => {
+    const blocked = ['xargs --arg-file pids.txt kill -9', 'xargs --arg-file=pids.txt kill -9', 'xargs --ar pids.txt kill -9', 'xargs --delimiter , kill -9', 'xargs --process-slot-var V kill -9', 'pgrep -f x | xargs --arg-file pids.txt kill -9', "xargs --arg-file pids.txt sh -c 'kill -9 {}'"];
+    const passed = ['xargs --arg-file pids.txt kill -0', 'xargs --replace echo pre_{}', 'xargs --max-procs 2 kill -9', 'xargs -a pids.txt kill -0'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('xargs --arg-file pids.txt kill -9'))).toMatch(/behind xargs/);
+  });
+  it('(28d) the session command of su and runuser is checked like --command (glued, separate and as an abbreviation); a pid argument keeps passing', () => {
+    const blocked = ["su --session-command='kill -9 -1' root", "su --session-command 'kill -9 -1' root", "su --sess='kill -9 -1' root", "runuser --session-command='kill -9 -1' root", "runuser --session-command 'kill -9 -1' root", "su --session-command='pkill -f worker'"];
+    const passed = ["su --session-command='kill 1234' root", "su --session-command='echo hi' root"];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond("su --session-command 'kill -9 -1'"))).toMatch(/kill to every process/);
+  });
+  it('(28e) a leading -- of eval is its option terminator: the words behind it are the evaluated command; a second -- stays a command word', () => {
+    const blocked = ['eval -- kill -9 -1', 'eval -- pkill -f worker', "eval -- '' kill -9 -1", 'bash -c "eval -- kill -9 -1"'];
+    const passed = ['eval -- -- kill -9 -1', 'eval -- true'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('eval -- kill -9 -1'))).toMatch(/kill to every process/);
+  });
+  it('(28f) tmux sequence commands behind \\; or a quoted ; stay tmux commands (the socket options apply along the sequence) and the shell command of its run commands is checked', () => {
+    const blocked = ['tmux list-sessions \\; kill-server', 'tmux ls \\; kill-session -a', 'tmux ls \\; kill-window -a', 'tmux new-session -d \\; kill-server', 'tmux ls ";" kill-server', "tmux ls ';' kill-server", "tmux new-session -d 'kill -9 -1'", "tmux neww -d 'kill -9 -1'", "tmux run-shell 'kill -9 -1'", "tmux run 'pkill -f worker'", "tmux if-shell 'test -f x' 'kill -9 -1'", "tmux -L worker new-session -d 'kill -9 -1'", 'tmux ls \\; run-shell "kill -9 -1"'];
+    const passed = ['tmux -L worker ls \\; kill-server', 'tmux ls \\; kill-session -t s', 'tmux ls; kill-server', 'find . -exec grep -l x {} \\;', 'tmux new-session -d', 'tmux new-session -d vim', "tmux run-shell 'echo done'", 'tmux ls \\; new-session -d', "tmux send-keys 'kill -9 -1' Enter"];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('tmux list-sessions \\; kill-server'))).toMatch(/tmux kill-server/);
+    expect(reasonOf(respond("tmux run-shell 'kill -9 -1'"))).toMatch(/kill to every process/);
+  });
+  it('(28g) the global value options of systemctl before the verb do not hide it (-H host, -M machine, -t type, -n lines, --no-pager keeps the verb)', () => {
+    const blocked = ['systemctl -H localhost stop user.slice', 'systemctl -M worker stop user.slice', 'systemctl --host localhost stop user.slice', 'systemctl --mach worker stop user.slice', 'systemctl -Hlocalhost stop user.slice', 'systemctl --no-pager stop user.slice', 'systemctl -n 5 stop user.slice'];
+    const passed = ['systemctl status foo.slice', 'systemctl stop app.service', 'systemctl -n 5 status foo.slice', 'systemctl -H localhost status user.slice'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('systemctl -H localhost stop user.slice'))).toMatch(/systemd slice/);
+  });
+  it('(28h) the signal names of trap are case-insensitive and take the SIG prefix (term, SigTerm, exit), so a safe cleanup passes and an early signal still holds the state', () => {
+    const blocked = ["pid=$!; trap 'kill $pid' exit; pid=$(pgrep -f x)", "pid=$!; trap 'kill $pid' term; pid=$(pgrep -f x)", "trap 'kill -9 -1' exit", "trap 'kill -9 -1' sigterm"];
+    const passed = ["trap 'kill $!' term", "trap 'kill $!' Term", "trap 'kill $!' sigterm", "trap 'kill $(jobs -p)' term", "trap 'echo done' TERM", "trap 'kill $!' 15", "pid=$!; trap 'kill $pid' exit", "pid=$!; trap 'kill $pid' exit; case x in y) pid=12345;; esac"];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond("trap 'kill -9 -1' exit"))).toMatch(/kill to every process/);
+    expect(reasonOf(respond("pid=$!; trap 'kill $pid' term; pid=$(pgrep -f x)"))).toMatch(/assignment behind the trap/);
+  });
 
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
