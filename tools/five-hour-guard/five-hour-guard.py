@@ -1841,7 +1841,8 @@ def enter_pause(state, pct, reset_ts):
     write_json(STATE, state)   # the durable state first: a pause file with no stored pause behind it would be removed as a leftover after a crash
     publish(state, pct)   # the pause file precedes its THRESHOLD line: whoever reads the line (a supervisor that relays it) sees a pause already in force
     log(threshold)
-    announced(state, 'five_hour')
+    if announced(state, 'five_hour'):
+        write_json(STATE, state)   # the cleared marker is persisted too: a restart (or --once) never announces the entry line twice
     run_pause_command(state['since'])
 
 
@@ -1955,22 +1956,32 @@ def announce_pending(state):
     """The THRESHOLD lines of pauses entered but not announced yet (threshold_pending: an entry whose state or pause file
     could not be written kept the line with the pause in the state): whichever path first publishes the pause logs the
     line, so a supervisor never misses the threshold of a pause the file holds. A pause that has left before any
-    publication succeeded is announced by no line."""
-    for entry in state.pop('threshold_pending', None) or []:
+    publication succeeded is announced by no line. True when entries were dropped (the caller then writes the state, so
+    the marker does not survive on disk)."""
+    entries = state.pop('threshold_pending', None)
+    if not entries:
+        return False
+    for entry in entries:
         in_force = state.get('paused') if entry['kind'] == 'five_hour' else state.get('weekly') if entry['kind'] == 'weekly' else entry.get('id') in (state.get('model_weekly') or {})
         if in_force:
             log(entry['line'])
+    return True
 
 
 def announced(state, kind, bid=None):
-    """The THRESHOLD line of a pause has come out at its entry: the line kept for a write that fails is dropped again."""
+    """The THRESHOLD line of a pause has come out at its entry: the line kept for a write that fails is dropped again.
+    True when an entry was dropped (the caller then writes the state, so the marker does not survive on disk)."""
     pending = state.get('threshold_pending')
-    if pending:
-        rest = [entry for entry in pending if not (entry['kind'] == kind and entry.get('id') == bid)]
-        if rest:
-            state['threshold_pending'] = rest
-        else:
-            del state['threshold_pending']
+    if not pending:
+        return False
+    rest = [entry for entry in pending if not (entry['kind'] == kind and entry.get('id') == bid)]
+    if len(rest) == len(pending):
+        return False
+    if rest:
+        state['threshold_pending'] = rest
+    else:
+        del state['threshold_pending']
+    return True
 
 
 def weekly_enter(state, pct, reset_ts, raw_doc=None):
@@ -1995,7 +2006,8 @@ def weekly_enter(state, pct, reset_ts, raw_doc=None):
     publish(state)   # the pause file precedes its THRESHOLD line: whoever reads the line (a supervisor that relays it) sees a pause already in force
     snapshot_usage(raw_doc)
     log(threshold)
-    announced(state, 'weekly')
+    if announced(state, 'weekly'):
+        write_json(STATE, state)   # the cleared marker is persisted too: a restart (or --once) never announces the entry line twice
     run_pause_command(state['weekly']['since'])
 
 
@@ -2186,6 +2198,7 @@ def model_weekly_tick(state, usage):
         del active[bid]
     for b in entering:
         active[b['id']] = {'since': now, 'resume_at': b['reset'] + A.margin, 'family': b['family'], 'percent': b['percent']}
+        snapshot_usage(usage['raw'])   # before the fallible writes: the retry that publishes a bucket whose first write or publish failed still has the snapshot of its entry reading
         state.setdefault('threshold_pending', []).append({'kind': 'model_weekly', 'id': b['id'], 'line': f'THRESHOLD: model bucket {b["family"]} {b["percent"]:g} %, reset {ts(b["reset"])}; pause until {ts(b["reset"] + A.margin)}'})   # the line survives a write that fails: whichever tick first stores and publishes the pause announces it
     if leaves or entering:
         if active:
@@ -2196,10 +2209,12 @@ def model_weekly_tick(state, usage):
     stays = bool(state.get('paused') or state.get('weekly') or active)   # whether the pause file stays in force after the leaves
     if active:
         publish(state)   # the pause file precedes its THRESHOLD lines: whoever reads one (a supervisor that relays it) sees the pauses already in force
+        dropped = False
         for b in entering:
             log(f'THRESHOLD: model bucket {b["family"]} {b["percent"]:g} %, reset {ts(b["reset"])}; pause until {ts(active[b["id"]]["resume_at"])}')
-            snapshot_usage(usage['raw'])
-            announced(state, 'model_weekly', b['id'])
+            dropped = announced(state, 'model_weekly', b['id']) or dropped
+        if dropped:
+            write_json(STATE, state)   # the cleared markers are persisted too: a restart (or --once) never announces the entry lines twice
     elif leaves and not any_active(state):
         removed = unpublish()   # the waiting calls first, then pause_command, as in the two other paths
         end_pause_command()
@@ -2263,7 +2278,8 @@ def tick(state):
     if any_active(state):
         write_json(STATE, state)   # also here: a first write that failed has not stored the pause yet
         publish(state, pct)
-        announce_pending(state)   # the entry lines of pauses that could not be written when they began: the pause file published above announces them
+        if announce_pending(state):   # the entry lines of pauses that could not be written when they began: the pause file published above announces them
+            write_json(STATE, state)   # the dropped entries are persisted too: a restart (or --once) never announces them again
         if state.get('paused') or state.get('weekly'):
             run_pause_command(state['since'] if state.get('paused') else state['weekly']['since'])
 

@@ -301,6 +301,28 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(r.stdout).toMatch(/start during a pause/);
     expect(r.stdout).not.toMatch(/ERROR/);
   });
+  it('the entry of a five-hour pause leaves no threshold marker on disk: a repeated --once does not announce the line again', () => {
+    const f = nearLimit('threshold-line-cleared-after-entry');
+    guardOnce(f);
+    expect(readJson(f.pause).paused, 'the pause is in force').toBe(true);
+    expect(readJson(f.state).threshold_pending, 'the cleared marker is persisted, not only dropped in memory').toBeUndefined();
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);
+    expect(r.stdout, r.stdout).not.toMatch(/ERROR/);
+  });
+  it('a pause announced by the first tick after a restart leaves no marker on disk: the next --once does not announce it again', () => {
+    const f = nearLimit('threshold-line-cleared-after-restart-announce');
+    writeFileSync(f.state, JSON.stringify({
+      paused: true, since: now() - 60, resume_at: now() + 3600,
+      threshold_pending: [{ kind: 'five_hour', line: 'THRESHOLD: 5h 98.0 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    const first = guardOnce(f);
+    expect(first.stdout.match(/THRESHOLD: 5h 98\.0 %/g)?.length, first.stdout).toBe(1);   // announced once, at the first publish
+    expect(readJson(f.state).threshold_pending, 'the marker is gone from the disk after the announcement').toBeUndefined();
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
 
   it('a refresh that failed or was rate limited keeps old data under a fresh timestamp: the age counts from the last success', () => {
     const resetMs = Date.now() + HOUR_MS;
@@ -6631,6 +6653,40 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
     const r = runPyCode(REWRITE_BEFORE_ENTRY_DRIVER, [f.settings, join(f.dir, 'settings-rewritten.json'), f.cache, f.pause, '30000', GUARD, ...guardArgs(f, ['--once'])]);
     expect(r.status, `guard exited ${r.status}: ${r.stdout}${r.stderr}`).toBe(0);
     expect(lines(r.stdout, /THRESHOLD: model bucket Fable 99 %/), r.stdout).toBe(1);   // announced once: the cap was checked at its print
+  });
+  it('the entry of a weekly pause leaves no threshold marker on disk: a repeated --once does not announce the line again', () => {
+    const f = fixture('weekly-threshold-line-cleared-after-entry');
+    writeGoldenCache(f, 'derived-weekly-99');
+    weekly(f);
+    guardOnce(f);
+    expect(readJson(f.pause).paused, 'the weekly pause is in force').toBe(true);
+    expect(readJson(f.state).threshold_pending, 'the cleared marker is persisted, not only dropped in memory').toBeUndefined();
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);
+    expect(r.stdout, r.stdout).not.toMatch(/ERROR/);
+  });
+  it('the entry of a model bucket pause leaves no threshold marker on disk: a repeated --once does not announce the line again', () => {
+    const f = fixture('bucket-threshold-line-cleared-after-entry');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f);
+    guardOnce(f);
+    expect(readJson(f.pause).paused, 'the bucket pause is in force').toBe(true);
+    expect(readJson(f.state).threshold_pending, 'the cleared marker is persisted, not only dropped in memory').toBeUndefined();
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);
+    expect(r.stdout, r.stdout).not.toMatch(/ERROR/);
+  });
+  it('a model bucket pause whose entry write failed still gets its usage snapshot: the snapshot is taken before the fallible writes', () => {
+    const f = fixture('bucket-snapshot-after-failed-write');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f);
+    const r = runPyCode(THRESHOLD_AFTER_FAILED_WRITE_DRIVER, [f.state, f.pause, 'model_weekly', GUARD, ...guardArgs(f)]);
+    expect(r.status, `guard exited ${r.status}: ${r.stderr}`).toBe(0);
+    expect(r.stdout).toMatch(/ERROR: tick failed/);   // the simulated failure of the first state write
+    expect(lines(r.stdout, /THRESHOLD: model bucket Fable 99 %/), r.stdout).toBe(1);   // announced once, at the first successful publication
+    const snaps = readdirSync(f.dir).filter((n) => n.startsWith('usage-snapshot-')).sort();
+    expect(snaps.length, `one usage snapshot despite the failed first write: ${r.stdout}`).toBe(1);
+    expect(readJson(join(f.dir, snaps[0])).data.scopedWeeklyBuckets[0].label, 'the snapshot keeps the reading of the entry').toBe('Fable');
   });
 
   it('both modules off (the default): a 99 % weekly cache holds nothing; the same cache with the module on pauses', () => {
