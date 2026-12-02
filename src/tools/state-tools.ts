@@ -1056,7 +1056,10 @@ export const stateReadTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
     session_id: z.string().optional().describe('Session ID for session-scoped state isolation. When provided, the tool operates only within that session. When omitted, the tool aggregates legacy state plus all session-scoped state (may include other sessions).'),
   },
-  handler: async (args) => {
+  // The aggregate branch resolves a state path per session twice (existence check, then the read).
+  // getGitTopLevel caches only hits, so a non-git cwd re-runs `git rev-parse` per resolution.
+  // The scope memoizes git probes and project ids for this call only.
+  handler: (args) => withWorktreePathRenderScope(async () => {
     const { mode, workingDirectory, session_id } = args;
 
     try {
@@ -1203,7 +1206,7 @@ export const stateReadTool: ToolDefinition<{
         isError: true
       };
     }
-  }
+  }),
 };
 
 // ============================================================================
