@@ -23,10 +23,9 @@ export interface HookOutput {
   continue: boolean;
   hookSpecificOutput?: {
     hookEventName: string;
-    decision?: {
-      behavior: 'allow' | 'deny' | 'ask';
-      reason?: string;
-    };
+    decision?:
+      | { behavior: 'allow'; updatedInput?: unknown; updatedPermissions?: unknown }
+      | { behavior: 'deny'; message?: string; interrupt?: boolean };
   };
 }
 
@@ -568,7 +567,6 @@ export function processPermissionRequest(input: PermissionRequestInput): HookOut
         hookEventName: 'PermissionRequest',
         decision: {
           behavior: 'allow',
-          reason: 'Safe read-only command',
         },
       },
     };
