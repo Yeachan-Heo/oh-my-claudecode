@@ -626,18 +626,18 @@ async function startInternal(id) {
   });
   // The cancel handshake does not end at the spawn: a `reject` (or `kill`, or a verdict of `result`) that ran while
   // provider-team created the state shut down a team that did not exist yet (a zero exit, the record got the `cleaned`
-  // stamp) and the team starts afterwards. One check after the child ended (a lock-free read of the record, writes are
-  // a temp file and a rename): cancelled - the launcher removes the team it started itself, under the team name the
-  // poll confirmed.
+  // stamp) and the team starts afterwards. One check after the child ended, for every exit code (a lock-free read of
+  // the record, writes are a temp file and a rename): cancelled - the launcher removes the team it started itself,
+  // under the team name the poll confirmed. A nonzero exit is no proof of a missing team: a start can record startup
+  // failures (exit code 1) while the runtime has already persisted an active lifecycle state, so skipping the check
+  // would leave the partial team state behind and every later sweep would ignore it as already_cleaned.
   let selfRemoval = null;
-  if (code === 0) {
-    let d = null;
-    try { d = JSON.parse(readFileSync(taskPath(id), 'utf8')); } catch { /* unreadable: nothing decided */ }
-    if (isCancelled(d)) {
-      const r = await removeTeam({ ...z, team: correction || z.team }, env);
-      selfRemoval = r.outcome;
-      console.error(`_start: the task was cancelled while the team was starting (${r.outcome === 'removed' ? 'the started team was removed' : `the removal ended with ${r.outcome}${r.detail ? `: ${r.detail}` : ''}`})`);
-    }
+  let d = null;
+  try { d = JSON.parse(readFileSync(taskPath(id), 'utf8')); } catch { /* unreadable: nothing decided */ }
+  if (isCancelled(d)) {
+    const r = await removeTeam({ ...z, team: correction || z.team }, env);
+    selfRemoval = r.outcome;
+    console.error(`_start: the task was cancelled while the team was starting (${r.outcome === 'removed' ? 'the started team was removed' : `the removal ended with ${r.outcome}${r.detail ? `: ${r.detail}` : ''}`})`);
   }
   // After provider-team ends: start_exit_code goes to the task file. start_error only on a non-zero code (the last stderr line through the
   // redaction, or the message of the start error); on exit code 0 it is null: a field called "error" on a successful start would mislead, and stderr stays in <id>.err.log.

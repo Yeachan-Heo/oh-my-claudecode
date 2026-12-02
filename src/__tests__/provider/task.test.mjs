@@ -1213,6 +1213,37 @@ process.exit(0);
       check(JSON.parse(f.run(['status', r.id], f.scenario({})).stdout).status === 'rejected', 'status rejected');
     } finally { try { unlinkSync(stop); } catch { /* already absent */ } }
   }, 120000);
+  it('(T20) a reject that races the team creation is answered by the launcher also when provider-team ends nonzero: a start can record startup failures (exit 1) with the state persisted, the launcher still removes the team it started', async () => {
+    // The twin of (T17) with a nonzero exit of the fake provider-team: `omc team start` ends with 1 when startup
+    // failures were recorded while the runtime has already persisted an active lifecycle state, so a zero-exit guard
+    // around the post-child cancellation check would leave the partial team state behind, and the sweeps of the
+    // record stamped `cleaned` would ignore it for good (already_cleaned).
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    mkdirSync(teamDir, { recursive: true });
+    const stop = join(f.dir, 'team-stop');
+    const text = 'Test a reject racing a nonzero startup exit';
+    const r = await f.start([text], undefined, { FAKE_TEAM_DIR: teamDir, FAKE_TEAM_NAME: 'slug', FAKE_TEAM_DIR_AFTER_STOP: '1', FAKE_TEAM_STOP: stop, FAKE_TEAM_WAIT_MS: '30000', FAKE_TEAM_EXIT: '1', OMC_FAKE_TEAM_DIR: teamDir });
+    try {
+      check(r.status === 0 && /^[0-9a-f]{8}$/.test(r.id), `start: ${js(r.stdout.slice(0, 200))}, err ${r.stderr.slice(0, 200)}`);
+      check(await waitFor(() => f.rows().some((x) => 'taskModel' in x), 15000), `the fake provider-team did not start: ${js(f.rows())}`);
+      const expectedTeam = slugLocal(`ptask-${r.id} ${text}`);
+      const rej = f.run(['reject', r.id], f.scenario({}));
+      check(rej.status === 0 && f.task(r.id).rejected && f.task(r.id).cleaned, `reject: ${js({ s: rej.status, z: f.task(r.id), c: f.shutdowns() })}`);
+      check(f.shutdowns().length === 1, `shutdowns before the release: ${js(f.shutdowns())}`);
+      // the release: the fake creates the state (the team starts) and ends with the nonzero code; the launcher must
+      // remove the team itself regardless of the exit code
+      writeFileSync(stop, '');
+      // the fake omc logs a shutdown row before it removes the state: wait for the row of the launcher, then for the
+      // removal itself (the state exists again by then: the fake created it right before its nonzero exit)
+      check(await waitFor(() => f.shutdowns().length === 2, 20000), `the launcher did not remove the team after the nonzero exit: ${js(f.shutdowns())} ${js(f.task(r.id))}`);
+      check(js(f.shutdowns()[1].argv) === js(['team', 'shutdown', expectedTeam, '--force']), `the second shutdown: ${js(f.shutdowns()[1])}`);
+      check(await waitFor(() => !existsSync(join(teamDir, expectedTeam)), 20000), `the team state survived the removal: ${js(f.shutdowns())} ${js(f.task(r.id))}`);
+      check(await waitFor(() => (f.task(r.id) || {}).start_exit_code === 1, 20000), `start_exit_code: ${js(f.task(r.id))}`);
+      check(f.task(r.id).start_error === 'cancelled while the team was starting', js(f.task(r.id)));
+      check(JSON.parse(f.run(['status', r.id], f.scenario({})).stdout).status === 'rejected', 'status rejected');
+    } finally { try { unlinkSync(stop); } catch { /* already absent */ } }
+  }, 120000);
   it('(T18) start saves the task model into the team state (under the corrected team name) for the recovery of a pane; without a model or without a team state nothing is written', async () => {
     const f = fixture();
     const teamDir = await teamDirOf(f);
