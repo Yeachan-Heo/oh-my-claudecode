@@ -561,6 +561,44 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(reasonOf(respond("pid=$!; trap 'kill $pid' term; pid=$(pgrep -f x)"))).toMatch(/assignment behind the trap/);
   });
 
+  it('(29a) a recorded pid or a signal name before the substitution does not clear the substituted target: a signal name behind -s, a known pid and a job spec beside a substitution are refused, the jobs exemption needs no other target word', () => {
+    const blocked = ['kill -s KILL $(pgrep -f node)', 'kill --signal KILL $(pgrep -f node)', 'kill -n KILL $(pidof node)', 'kill -9 $! $(pgrep -f node)', 'kill -9 $$ $(pgrep -f node)', 'kill %1 $(pgrep -f node)', 'kill 2>/dev/null $(pgrep -f node)', 'kill -9 >/dev/null $(pgrep -f node)', 'sudo kill -s KILL $(pgrep -f node)', 'kill -9 $! $(cat server.pid)', 'pid=$!; kill $pid $(cat server.pid)', 'kill junk $(jobs -p)'];
+    const passed = ['kill -s KILL $(jobs -p)', 'kill -n TERM $(jobs -p)', 'kill $! $(jobs -p)', 'kill $$ $(jobs -p)', 'kill %2 $(jobs -p)', 'kill 1234 $(jobs -p)', 'pid=$!; kill $pid $(jobs -p)', 'kill -0 $(cat server.pid)', 'kill -l $(pgrep -f x)', 'kill -s 0 $(cat server.pid)'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('kill -s KILL $(pgrep -f node)'))).toMatch(/command substitution/);
+    expect(reasonOf(respond('kill -9 $! $(cat server.pid)'))).toMatch(/command substitution/);
+  });
+  it('(29b) the shell command of the tmux run commands is checked as one command line (only if-shell scans suffixes, its three arguments are separate command lines)', () => {
+    const blocked = ["tmux new-session -d 'kill -9 -1'", "tmux neww -d 'kill -9 -1'", "tmux run-shell 'kill -9 -1'", "tmux run 'pkill -f worker'", "tmux if-shell 'test -f x' 'kill -9 -1'", "tmux if-shell 'grep -c kill server.log' 'kill -9 -1'"];
+    const passed = ["tmux neww 'grep -c kill server.log'", "tmux run-shell 'echo kill -9 -1 is blocked'", "tmux new-session -d 'git log --grep kill -9'", "tmux neww -d 'grep -c kill server.log'", "tmux new-session -d"];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond("tmux run-shell 'kill -9 -1'"))).toMatch(/kill to every process/);
+  });
+  it('(29c) the global -c option of tmux is a shell command, -T keeps its value off the command, the sequence separator is also $quotes and the ANSI C escape, and a killer behind the separator is refused also when tmux is only a word of another command', () => {
+    const blocked = ["tmux -c 'kill -9 -1'", "tmux -c'kill -9 -1' neww vim", "tmux -T x new-session -d 'kill -9 -1'", "tmux -c cls new-session -d 'kill -9 -1'", "tmux ls $';' kill-server", "tmux ls $'\\x3b' kill-server", 'echo tmux \\; kill -9 -1', 'tmux ls \\; kill -9 -1', 'tmux ls \\; -L worker kill-server'];
+    const passed = ["tmux -c 'echo hi' new-session -d 'echo done'", 'tmux -c cls new-session -d vim', 'tmux -T x new-session -d vim', "tmux -c 'grep -c kill log' neww vim", 'tmux ls; kill-server', "tmux send-keys 'kill -9 -1' Enter", "tmux bind-key x run-shell 'kill -9 -1'", 'grep tmux \\; kill log.txt', 'tmux ls \\; kill-session -t s', 'tmux -L worker ls \\; kill-server'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond("tmux -c 'kill -9 -1'"))).toMatch(/kill to every process/);
+    expect(reasonOf(respond('echo tmux \\; kill -9 -1'))).toMatch(/tmux sequence separator/);
+  });
+  it('(29d) the 3 character getopt abbreviations of the xargs long value options keep their value off the command position (measured on GNU findutils 4.10: xargs --a takes the next word)', () => {
+    const blocked = ['xargs --a pids.txt kill -9', 'xargs --d , kill -9', 'xargs --p V kill -9', 'pgrep -f x | xargs --a pids.txt kill -9'];
+    const passed = ['xargs --a pids.txt kill -0', 'xargs --a pids.txt echo', 'xargs --d , echo'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('xargs --a pids.txt kill -9'))).toMatch(/behind xargs/);
+  });
+  it('(29e) the systemctl options with an optional argument eat the next word on this systemd (measured: the verb never survives, the command fails before the stop) and the table keeps them', () => {
+    const passed = ['systemctl --legend stop user.slice', 'systemctl --check-inhibitors stop user.slice', 'systemctl --boot-loader-entry stop user.slice', 'systemctl --reboot-argument stop user.slice', 'systemctl --legend status foo.slice', 'systemctl -n 5 status foo.slice'];
+    const blocked = ['systemctl --kill-whom all stop user.slice', 'systemctl --job-mode replace-irreversibly stop user.slice', 'systemctl -H localhost stop user.slice'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+  });
+  it('(29f) a second -- behind eval stays a command word uniformly: eval -- -- kill passes with and without a substitution behind it, one -- keeps the refusal', () => {
+    const passed = ['eval -- -- kill -9 -1', 'eval -- -- kill $(pgrep -f x)', 'eval -- -- true'];
+    const blocked = ['eval -- kill $(pgrep -f x)', 'eval -- kill -9 -1', 'eval kill -9 -1'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('eval -- kill -9 -1'))).toMatch(/kill to every process/);
+  });
+
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
     const env = { ...ENV, OMC_PROVIDER_GUARD: js({ extraProtectedPaths: [dir] }), HOME: tmp.home };

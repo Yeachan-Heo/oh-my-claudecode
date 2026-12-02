@@ -25,17 +25,17 @@
 // assignment in an if/while condition, a case arm or behind declare also updates the state, and
 // redirections and comments behind the targets pass), pkill and killall by name pattern (the LAST signal specification wins: pkill -0 -9 node sends 9;
 // signal 0, listing, help and pkill narrowed to children with -P pass), a signal to the pids of a process enumeration (pgrep -f x | xargs kill, kill
-// $(pgrep), also read out of a process substitution or of /proc), kill behind xargs (every line of the input becomes a target; kill -0 asks; the long value
+// $(pgrep), also read out of a process substitution or of /proc; a recorded pid or a signal name before the substitution does not clear it, kill -s KILL $(pgrep -f node), kill -9 $! $(pgrep -f node)), kill behind xargs (every line of the input becomes a target; kill -0 asks; the long value
 // options --arg-file, --delimiter and --process-slot-var keep their value off the command), find -exec
 // of a killing command also behind wrappers (find /proc -exec timeout 5 kill -9 {} \;) and of a quoted array expansion ($@, ${a[@]}), fuser -k, tmux
-// kill-server and kill-session|kill-window -a of the shared default server (the last -L/-S wins, also along a \\; command sequence), the shell command of
-// its run commands (tmux run-shell 'kill -9 -1', the shell-command argument of new-session), systemctl stop|restart|kill|freeze of a systemd slice (the
+// kill-server and kill-session|kill-window -a of the shared default server (the socket options count before the first command only; measured: tmux keeps the default connection behind a separator), the shell command of
+// its run commands (tmux run-shell 'kill -9 -1', the shell-command argument of new-session, the global -c option), the \\; sequence separator of tmux (the escaped form, a quoted ; and $';') and a killer behind it also when tmux is only a word of another command (echo tmux \\; kill -9 -1), systemctl stop|restart|kill|freeze of a systemd slice (the
 // transport options -H/--host and -M/--machine keep their value off the verb),
 // the action of trap (trap 'kill -9 -1' EXIT; the signal specs are case-insensitive and may carry SIG), and ending another task (provider-task kill, also
 // through node with options). Quoting workarounds are
 // dissected: ANSI C escapes are decoded ($'\\x6b\\x69\\x6c\\x6c' is kill) and the command values of wrapper options
 // (su -c and --session-command anywhere in the segment, env -S, flock -c, script -c, runuser -c) are checked, glued, in the long = form and
-// as getopt abbreviations of the long flags (su --comm); env with an option and no command prints the environment and
+// as getopt abbreviations of the long flags, also 3 character ones (su --comm, xargs --a); env with an option and no command prints the environment and
 // is refused; busybox and runuser are wrappers; a killer fed by a substitution keeps its refusal behind wrapper options
 // (env -u FOO kill $(pgrep -f node)) and behind leading redirections; eval re-parses the words behind its -- terminator.
 // It stays a heuristic: scripts, interpreters and variables as
@@ -119,7 +119,7 @@ const isCommandValue = (program, option) => (WRAPPER_COMMAND_VALUE.get(program) 
 // getopt also matches unique abbreviations of a long option (su --comm is --command, env --spl is --split-string):
 // the word --x (without =) stands for the one long flag of the set that starts with it; '' when none or several match
 const longOptionAbbreviation = (program, option, flags) => {
-  if (!option.startsWith('--') || option.length < 4 || option.includes('=')) return '';
+  if (!option.startsWith('--') || option.length < 3 || option.includes('=')) return ''; // getopt matches any unique prefix of a long option, also 3 characters (xargs --a is --arg-file, measured on GNU findutils 4.10); a bare -- stays the terminator
   const long = [...flags].filter((f) => f.startsWith('--') && f.startsWith(option));
   return long.length === 1 ? long[0] : '';
 };
@@ -225,9 +225,9 @@ const killStatementPrefix = (before) => {
     // eslint-disable-next-line no-control-regex -- \x01 is the masked & of a duplicated stream, a byte no real command carries
     const redirect = /^(\d*)(&>>|&>|>>|>|<<|<>|<&|>&|<|\x01)(.*)$/.exec(p);
     if (redirect) { words.shift(); if (redirect[3] === '') words.shift(); continue; } // a redirection before the command is not a word of it
-    if (p === 'trap' || HOP_WORDS.has(p) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(p)) {
+    if (p === 'trap' || p === 'eval' || HOP_WORDS.has(p) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(p)) {
       words.shift();
-      if (p === 'trap' && words[0] === '--') words.shift();
+      if ((p === 'trap' || p === 'eval') && words[0] === '--') words.shift(); // the option terminator of trap and of eval; a second -- is a command word of the evaluated line (eval -- -- kill ... runs `-- kill ...`, bash: command not found)
       if (p === 'time' && (words[0] === '-p' || words[0] === '--posix')) words.shift();
       continue;
     }
@@ -418,11 +418,28 @@ function pkillDenial(program, args, text, at) {
   if (signalZero || parent) return null;
   return 'pkill and killall by name pattern kill every matching process of the machine; kill the pid you recorded ($!), check existence with signal 0 or narrow pkill to children of this session with -P';
 }
+// A word behind the killer that is no flag, no pid token of this session ($!, $$, a job spec, a
+// number, a variable whose state at the kill is still a recorded pid) and no separate signal value
+// is a kill target of its own (kill junk $(cat server.pid)). The separate value of a signal option
+// (-s KILL, -n TERM, --signal=INT) is a signal name, not a target.
+const targetBehindKiller = (behind, text, at) => {
+  const signalValue = new Set();
+  for (let i = 0; i < behind.length; i++) {
+    const x = behind[i];
+    if (x === '--' || !x.startsWith('-') || x.length < 2 || SIGNAL_LIST.has(x)) break;
+    if (x === '-s' || x === '--signal' || x === '-n') { signalValue.add(i); if (i + 1 < behind.length) { signalValue.add(i + 1); i++; } }
+    else if (x.startsWith('--signal=')) signalValue.add(i);
+  }
+  return behind.find((x, i) => !signalValue.has(i) && !/^(?:-\S+|\d+(?:\.\d+)?[smhd]?|[0-9a-fA-FxX,-]+|all|\$!|\$\$|%\S+)$/.test(x) && !ownKillTarget(x, text, at));
+};
 // kill fed by a command substitution: the statement prefix is a kill at the start (assignments,
 // reserved words, trap, leading redirections and wrappers with their options before it, so
-// `grep kill $(ps aux)`, `echo kill $(pgrep -f x)` and `kill junk $(cat server.pid)` stay ordinary
-// work). The exemption: exactly one substitution, its content is a plain `jobs` invocation (the pids
-// of this shell), and the rest of the statement holds no target (only redirections).
+// `grep kill $(ps aux)` and `echo kill $(pgrep -f x)` stay ordinary work). Behind the killer only
+// flags and pid tokens of this session pass ($!, $$, a job spec, a number, a checked variable); any
+// other word is a target of its own (`kill junk $(cat server.pid)`) and a signal name behind -s is
+// a target beside the substitution (`kill -s KILL $(pgrep -f node)`). The exemption: exactly one
+// substitution, its content is a plain `jobs` invocation (the pids of this shell), no target word
+// behind the killer, and the rest of the statement holds no target (only redirections).
 const killSubstitutionDenial = (text) => {
   for (const m of text.matchAll(SUBST_START)) {
     const before = text.slice(0, m.index).split(/&&|\|\||[;&|\n]/).pop();
@@ -430,15 +447,15 @@ const killSubstitutionDenial = (text) => {
     const content = close >= 0 ? text.slice(m.index + m[0].length, close) : text.slice(m.index + m[0].length).split(/&&|\|\||[;&|\n]/)[0];
     const words = killStatementPrefix(before);
     if (!words || !words.length || !KILLERS.has(base(words[0])) || words[0] === 'killall5') continue; // the walk must land on the killer; killall5 refuses by name
-    const behind = words.slice(1); // the flags of the killer; a target word behind it (`kill junk ...`) is refused by the target rule of the segment walk
-    if (!behind.every((x) => /^(?:-\S+|\d+(?:\.\d+)?[smhd]?|[0-9a-fA-FxX,-]+|all)$/.test(x))) continue;
+    const behind = redirectCut(words.slice(1)); // the flags of the killer; a redirection behind it is not a word of it (kill 2>/dev/null $(cat server.pid), kill -9 >/dev/null $(pgrep -f node))
     const spec = killSignalSpec(behind);
+    const target = targetBehindKiller(behind, text, m.index - before.length); // a word beyond flags and pid tokens of this session is a target of its own; a recorded pid or a signal name before the substitution does not clear the substituted one (kill -9 $! $(pgrep -f node), kill -s KILL $(pgrep -f node))
     if (spec === 'list' || spec === 'zero') continue; // a signal 0 or a list only reads
     const after = text.slice(close >= 0 ? close + 1 : m.index + m[0].length).split(/&&|\|\||[;&|\n]/)[0];
     const rest = redirectCut(after.trim().split(/\s+/).filter(Boolean));
     if (/(?:^|\s)trap\s/.test(before)) while (rest.length && /^(?:sig)?[a-z0-9]+$/i.test(rest[rest.length - 1])) rest.pop(); // the signal names of trap behind the action are not kill targets (also lowercase and SIG names)
     const earlier = [...before.matchAll(SUBST_START)].length; // a second substitution of the same statement
-    if (/^\s*jobs\b/.test(content) && !/[;&|]/.test(content) && earlier === 0 && rest.length === 0) continue;
+    if (/^\s*jobs\b/.test(content) && !/[;&|]/.test(content) && earlier === 0 && rest.length === 0 && target === undefined) continue;
     return 'kill to the output of a command substitution (a pid file, a process list) can hit a foreign process; kill the pid you recorded ($!)';
   }
   return null;
@@ -498,20 +515,37 @@ const tmuxGroups = (args) => {
   groups.push(current);
   return groups;
 };
+// The words behind a sequence separator are the next command of the same tmux invocation. When the
+// invocation is not a tmux command at all (echo tmux \; kill -9 -1) they are still the command the
+// author meant to run next, so a killer with only flags and pid-shaped words behind it is refused
+// (fail-closed; a word-shaped argument is an argument of another command, grep tmux \; kill log.txt).
+const tmuxGroupKillerDenial = (words) => {
+  let group = [];
+  let sawSeq = false;
+  const killer = (g) => (sawSeq && KILLERS.has(base(g[0] ?? '')) && g.slice(1).every((x) => /^(?:-\S+|\d+(?:\.\d+)?[smhd]?|[0-9a-fA-FxX,-]+|all)$/.test(x))
+    ? 'the words behind a tmux sequence separator are the next command of the same invocation; a killer there is refused; run it as a separate command' : null);
+  for (const w of words) {
+    if (w === TMUX_SEQ) { const r = killer(group); if (r) return r; sawSeq = true; group = []; }
+    else group.push(w);
+  }
+  return killer(group);
+};
 function tmuxDenial(args) {
   let socketName = null;
   let socketPath = null;
-  for (const group of tmuxGroups(args)) {
+  let beforeFirstCommand = true; // the socket options of the invocation stand before the first command; measured on tmux 3.5a: behind a separator the connection stays on the default socket, so a socket word in a later group does not make the sequence private
+    for (const group of tmuxGroups(args)) {
     let command = '';
     let all = false;
     for (let i = 0; i < group.length; i++) {
       const t = group[i];
-      if ((t === '-L' || t === '--socket-name') && i + 1 < group.length) { i++; socketName = group[i]; } // the last -L/-S wins (tmux -L x -L default ends on the default server); the options of the whole invocation apply to every command of the sequence
-      else if ((t === '-S' || t === '--socket-path') && i + 1 < group.length) { i++; socketPath = group[i]; }
-      else if (t.startsWith('--socket-name=')) socketName = t.slice(t.indexOf('=') + 1);
-      else if (t.startsWith('--socket-path=')) socketPath = t.slice(t.indexOf('=') + 1);
+      if (beforeFirstCommand && (t === '-L' || t === '--socket-name') && i + 1 < group.length) { i++; socketName = group[i]; } // the last -L/-S wins (tmux -L x -L default ends on the default server); the options of the whole invocation apply to every command of the sequence
+      else if (beforeFirstCommand && (t === '-S' || t === '--socket-path') && i + 1 < group.length) { i++; socketPath = group[i]; }
+      else if (beforeFirstCommand && t.startsWith('--socket-name=')) socketName = t.slice(t.indexOf('=') + 1);
+      else if (beforeFirstCommand && t.startsWith('--socket-path=')) socketPath = t.slice(t.indexOf('=') + 1);
       else if (!command) {
         if ((t === '-f' || t === '-T' || t === '-c') && i + 1 < group.length) i++;
+        else if (!beforeFirstCommand && (t === '-L' || t === '-S' || t === '-f' || t === '-T' || t === '-c') && i + 1 < group.length) i++; // behind a separator the connection stays on the default socket (measured, tmux 3.5a); the flag and its value are no command words
         else if (t.startsWith('-') && t.length > 1) { /* another global option */ }
         else command = t;
       } else {
@@ -525,15 +559,18 @@ function tmuxDenial(args) {
     const privateSocket = socketPath !== null ? socketPath !== '' && !unknownSocket(socketPath) && normalize(socketPath) !== defaultSocket()
       : socketName !== null && socketName !== '' && !unknownSocket(socketName) && socketName !== 'default';
     if (!privateSocket && (command === 'kill-server' || ((command === 'kill-session' || command === 'kill-window') && all))) return 'tmux kill-server and kill-session|kill-window -a end every session of the shared default tmux server, also of other windows; start your own server with -L';
+    beforeFirstCommand = false;
   }
   return null;
 }
 // tmux commands that run a shell command line on their own: the shell-command argument of
 // new-session|new-window|split-window|respawn-pane|respawn-window and of run-shell, the condition and
-// the commands of if-shell. The words are checked like a command of their own (also every suffix of
-// them, because the three arguments of if-shell are separate command lines). send-keys stays data: the
+// the commands of if-shell. The words are checked like one command line; only if-shell scans every
+// suffix, because its three arguments are separate command lines and the word boundaries between
+// them are gone after the quotes are stripped. send-keys stays data: the
 // keys go to the application of the pane, not to a shell of the guard's knowledge.
 const TMUX_SHELL_COMMANDS = new Set(['new-session', 'neww', 'new-window', 'split-window', 'splitw', 'respawn-pane', 'respawnp', 'respawn-window', 'run-shell', 'run', 'if-shell', 'if']);
+const TMUX_COMMAND_WORDS = new Set([...TMUX_SHELL_COMMANDS, 'kill-server', 'kill-session', 'kill-window', 'kill-pane', 'send-keys', 'send', 'bind-key', 'bind', 'list-sessions', 'ls', 'list-windows', 'lsw', 'list-panes', 'listp', 'list-clients', 'attach', 'attach-session', 'detach', 'detach-client', 'display-message', 'display', 'has-session', 'has', 'source-file', 'source', 'start-server', 'start', 'switch-client', 'switchc', 'set-option', 'set', 'set-window-option', 'setw', 'show-options', 'show', 'copy-mode', 'select-pane', 'selectp', 'select-window', 'selectw', 'resize-pane', 'resizep']); // words that can stand at the command position of the invocation (the boundary of an option value whose quoted extent is gone)
 const TMUX_VALUE_OPTIONS = new Map([
   ['new-session', new Set(['-c', '-e', '-F', '-f', '-n', '-s', '-t', '-x', '-y'])],
   ['neww', new Set(['-c', '-e', '-F', '-f', '-n', '-s', '-t', '-x', '-y'])],
@@ -552,7 +589,15 @@ const tmuxShellCommandDenial = (args, run) => {
   for (const group of tmuxGroups(args)) {
     let i = group[0] === 'tmux' ? 1 : 0; // the call site passes the program name in front
     while (i < group.length && group[i].startsWith('-') && group[i].length > 1) { // the server options before the first command
-      if ((group[i] === '-L' || group[i] === '-S' || group[i] === '-f') && i + 1 < group.length) i++;
+      if ((group[i] === '-L' || group[i] === '-S' || group[i] === '-f' || group[i] === '-T') && i + 1 < group.length) i++;
+      else if (group[i] === '-c' || /^-c./.test(group[i])) { // the global -c is a shell command of its own (man tmux: executed with the default shell when the server starts); its value is the words behind it up to the next tmux command word
+        const glued = /^-c(.+)$/.exec(group[i]);
+        const behind = glued ? [glued[1], ...group.slice(i + 1)] : group.slice(i + 1);
+        const end = behind.findIndex((w, j) => j > 0 && TMUX_COMMAND_WORDS.has(w));
+        const value = end >= 0 ? behind.slice(0, end) : behind;
+        if (value.length) { const w = run(value.join(' ')); if (w) return w; }
+        if (!glued) { const skip = end >= 0 ? end : behind.length; if (skip > 0) i += skip; } // the whole value leaves the option walk (its own options are no server options)
+      }
       i++;
     }
     const command = group[i];
@@ -569,7 +614,12 @@ const tmuxShellCommandDenial = (args, run) => {
       }
       words.push(t);
     }
-    for (let j = 0; j < words.length; j++) { const w = run(words.slice(j).join(' ')); if (w) return w; }
+    if (command === 'if-shell' || command === 'if') {
+      for (let j = 0; j < words.length; j++) { const w = run(words.slice(j).join(' ')); if (w) return w; } // the condition and the two commands are separate command lines and the word boundaries between them are gone after the quotes are stripped, so every suffix is a command line of its own; a condition whose words make a kill with a word target is refused too (the price of the unknown boundaries)
+    } else if (words.length) {
+      const w = run(words.join(' ')); // one command line; the reason splits it on the shell separators itself (tmux neww 'grep -c kill server.log')
+      if (w) return w;
+    }
   }
   return null;
 };
@@ -755,8 +805,9 @@ const decodeAnsiC = (text) => text.replace(ANSI_C_SPAN, (_, body) => {
 // Returns the reason of a denial (text) or null.
 function reason(command, config = guardConfig(), depth = 0, context = null) { // context: { text, at } of the outer command (the action of trap runs with its variables)
   if (depth > 4) return null;
-  let raw = decodeAnsiC(String(command)).replace(/(?<=\d>)&(?=[\d-])/g, '\x01'); // ANSI C quoting: the escapes are the characters the process receives; a duplicated stream (2>&1) is one redirect word, not a command separator
-  if (/\btmux\b/.test(raw)) raw = raw.replace(/\\;|["'];["']/g, ` ${TMUX_SEQ} `); // the sequence separator of tmux is a word for tmux, not a shell separator (tmux ls \; kill-server)
+  let raw = String(command);
+  if (/\btmux\b/.test(raw)) raw = raw.replace(/\\;|["'];["']|\$';'|\$'\\x3b'/gi, ` ${TMUX_SEQ} `); // the sequence separator of tmux is a word for tmux, not a shell separator (tmux ls \; kill-server); replaced before the ANSI C decode, which would leave a bare ; indistinguishable from a shell separator (tmux ls $';' kill-server, the hexadecimal escape $'\\x3b')
+  raw = decodeAnsiC(raw).replace(/(?<=\d>)&(?=[\d-])/g, '\x01'); // ANSI C quoting: the escapes are the characters the process receives; a duplicated stream (2>&1) is one redirect word, not a command separator
   // The body of -m/-F/-C of git commit/tag is a message, not a command; the parser splits on \n and ;, so a message line that starts with a blocked name
   // would block the whole `git commit -m`. The body is cut on the RAW command (quotes still there, so a multi-line body disappears whole), only when the
   // command has git ... commit|tag (curl -F and the like are not cut).
@@ -799,6 +850,8 @@ function reason(command, config = guardConfig(), depth = 0, context = null) { //
   parts.push([text.slice(position), position]);
   for (const [segment, offset] of parts) {
     let t = redirectCut(segment.trim().split(/\s+/).filter(Boolean)); // redirections and a comment are not the command (2>&1 kill -9 -1 runs kill)
+    const seqKiller = tmuxGroupKillerDenial(t);
+    if (seqKiller) return seqKiller;
     for (let n = 0; n < 16 && t.length; n++) {
       const p = t[0];
       // eslint-disable-next-line no-control-regex -- \x01 is the masked & of a quoted duplicated stream, a byte no real command carries
