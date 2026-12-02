@@ -12,10 +12,13 @@ import { createRequire } from 'node:module';
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const SLOTS_LIB = join(REPO, 'scripts', 'provider', 'lib', 'slots.cjs');
 const HOLDER = join(REPO, 'scripts', 'provider', 'provider-slot-hold.cjs');
+const PROVIDER_TASK = join(REPO, 'scripts', 'provider', 'provider-task.cjs');
 const requireCjs = createRequire(import.meta.url);
-const { acquireSlot, holdSlots, releaseSlot, sessionLimit, tryAcquireSlot } = requireCjs(SLOTS_LIB) as {
+const { acquireSlot, claimPause, holdSlots, pauseInForce, releaseSlot, sessionLimit, tryAcquireSlot } = requireCjs(SLOTS_LIB) as {
   acquireSlot: (profile: { limits: { maxSessions: number; slotWaitMs: number } }, env?: NodeJS.ProcessEnv) => { ok: boolean; file?: string; reason?: string };
+  claimPause: (dir: string) => void;
   holdSlots: (dir: string, limit: number) => { take: () => boolean; count: () => number; release: () => number };
+  pauseInForce: (dir: string) => Array<{ pid: number; ts: number }>;
   releaseSlot: (file: string) => boolean;
   sessionLimit: (profile: { limits: { maxSessions: number } }) => number;
   tryAcquireSlot: (dir: string, limit: number, ownSlots?: Set<string>) => string | null;
@@ -34,8 +37,10 @@ const reapedPid = async (): Promise<number> => await new Promise((resolve) => {
   const child = tracked(spawn('sleep', ['0'], { stdio: 'ignore' }));
   child.on('exit', () => resolve(child.pid as number));
 });
-// The pause marker of the pool holder in the slot directory: .pause with { pid, ts }, like claimPause writes it.
-const writeMarker = (pid: number): void => { writeFileSync(join(slotsDir, '.pause'), JSON.stringify({ pid, ts: Date.now() }), 'utf8'); };
+// The pause marker of a pool holder in the slot directory: .pause-<pid> with { pid, ts }, like claimPause writes it.
+const writeMarker = (pid: number): void => { writeFileSync(join(slotsDir, `.pause-${pid}`), JSON.stringify({ pid, ts: Date.now() }), 'utf8'); };
+// The marker files that stand in the slot directory right now.
+const markerFiles = (): string[] => (existsSync(slotsDir) ? readdirSync(slotsDir).filter((n) => /^\.pause-/.test(n)).sort() : []);
 
 const slotFiles = (): string[] => (existsSync(slotsDir) ? readdirSync(slotsDir).filter((n) => /^slot-/.test(n)).sort() : []);
 const readJson = (file: string) => JSON.parse(readFileSync(file, 'utf8')) as { pid: number };
@@ -89,25 +94,32 @@ describe('session slots', () => {
     expect(slotFiles(), 'the held slot is gone').toEqual(['slot-foreign.json']);
   });
 
-  it('a live pause of another process keeps every regular taker from a free slot, the owner is exempt, and a marker of a dead holder unlocks again', async () => {
-    writeMarker(sleeperPid());
+  it('a live pause of another process keeps every regular taker from a free slot, a holder is exempt through its own marker, and the marker of a dead holder unlocks again', async () => {
+    const holder = sleeperPid();
+    writeMarker(holder);
     expect(tryAcquireSlot(slotsDir, 2), 'no take while the live pause of another process stands, the pool is not even full').toBeNull();
-    expect(existsSync(join(slotsDir, '.pause')), 'the live marker stays').toBe(true);
+    expect(existsSync(join(slotsDir, `.pause-${holder}`)), 'the live marker stays').toBe(true);
     writeMarker(process.pid);
-    expect(tryAcquireSlot(slotsDir, 2), 'the owner of the pause itself takes the free slot').toBeTruthy();
-    writeMarker(await reapedPid());
-    expect(tryAcquireSlot(slotsDir, 2), 'a marker of a dead holder is removed: the pool unlocks itself').toBeTruthy();
-    expect(existsSync(join(slotsDir, '.pause')), 'the stale marker is gone').toBe(false);
+    expect(tryAcquireSlot(slotsDir, 2), 'the holder of the pause itself takes, exempt through its own marker beside the live marker of the other holder').toBeTruthy();
+    unlinkSync(join(slotsDir, `.pause-${process.pid}`));
+    const dead = await reapedPid();
+    writeMarker(dead);
+    expect(pauseInForce(slotsDir).map((h) => h.pid), 'the read-only scan of the start check reports the live holders, not the dead one').toEqual([holder]);
+    expect(existsSync(join(slotsDir, `.pause-${dead}`)), 'the read-only scan removes nothing').toBe(true);
+    expect(tryAcquireSlot(slotsDir, 2), 'a live marker of another holder keeps every taker without an own marker out again, a dead marker unlocks nothing').toBeNull();
+    expect(existsSync(join(slotsDir, `.pause-${dead}`)), 'the cleanup of the taker removes the stale marker even when the take is refused').toBe(false);
+    unlinkSync(join(slotsDir, `.pause-${holder}`));
+    expect(tryAcquireSlot(slotsDir, 2), 'with only the marker of a dead holder left, the taker removes it and the pool unlocks itself').toBeTruthy();
   });
 
   it('holdSlots claims the pause at its start for regular takers and unmarks it at the release', () => {
     const holder = holdSlots(slotsDir, 2);
     let marker: { pid?: number } | null = null;
-    try { marker = JSON.parse(readFileSync(join(slotsDir, '.pause'), 'utf8')) as { pid?: number }; } catch { /* no marker */ }
+    try { marker = JSON.parse(readFileSync(join(slotsDir, `.pause-${process.pid}`), 'utf8')) as { pid?: number }; } catch { /* no marker */ }
     expect(marker?.pid, 'the holder claims the pause in its slot directory at the start').toBe(process.pid);
     expect(holder.take(), 'the holder itself still takes the free slots').toBe(true);
     expect(holder.release(), 'the release reports the taken slot').toBe(1);
-    expect(existsSync(join(slotsDir, '.pause')), 'the marker goes with the release').toBe(false);
+    expect(markerFiles(), 'the marker goes with the release').toEqual([]);
   });
 
   it('acquireSlot refuses while a held slot fills the limit and works again after the release', () => {
@@ -222,7 +234,7 @@ describe('provider-slot-hold', () => {
     });
     expect(code, 'the holder ends after the signal instead of staying alive with its input open').toBe(0);
     expect(slotFiles(), 'the slots are released').toEqual([]);
-    expect(existsSync(join(slotsDir, '.pause')), 'the pause marker is gone').toBe(false);
+    expect(markerFiles(), 'the pause markers are gone').toEqual([]);
     expect(holderOut).toMatch(/released 2 held provider session slot\(s\) \(SIGTERM received\)/);
   });
 
@@ -246,5 +258,94 @@ describe('provider-slot-hold', () => {
     expect(slotFiles(), 'at the end of its input the holder releases everything it holds').toEqual([]);
     const started = spawnSync(process.execPath, ['-e', STARTER, SLOTS_LIB], { encoding: 'utf8', env: envOf(), timeout: 30000 });
     expect(JSON.parse(started.stdout).ok, 'a start succeeds after the release').toBe(true);
+  });
+});
+
+// mkfifo makes the slot file that blocks a taker in the scan of the directory; without it the stall of the
+// recheck test cannot be placed deterministically between the pause check and the slot write.
+const HAS_MKFIFO = spawnSync('mkfifo', ['--version']).status === 0;
+
+describe('provider-task start and overlapping holders', () => {
+  it('refuses with exit 3 while a live pause stands even though no slot file fills the limit, and starts once it ends', async () => {
+    const holder = sleeperPid();
+    writeMarker(holder);
+    // The start runs against a dead base url, a stub team command and a redirected omc state, so the refusal and
+    // the start both stay inside the temporary directory: no executor, no omc call.
+    const teamStub = join(dir, 'team-stub.sh');
+    writeFileSync(teamStub, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const startEnv = envOf({
+      ANTHROPIC_BASE_URL: '',
+      CLAUDE_PLUGIN_ROOT: '',
+      OMC_PROVIDER: '',
+      OMC_STATE_DIR: join(dir, 'omc-state'),
+      OMC_PROVIDER_TASK_TEAM_BIN: teamStub,
+    });
+    const args = [PROVIDER_TASK, 'start', '--cwd', dir, 'a probe task of the paused pool'];
+    const taskFiles = () => (existsSync(join(dir, 'tasks')) ? readdirSync(join(dir, 'tasks')).filter((n) => /^[0-9a-f]{8}\.json$/.test(n)) : []);
+    const refused = spawnSync(process.execPath, args, { encoding: 'utf8', env: startEnv, timeout: 30000 });
+    expect(refused.status, `the start refuses with exit 3: ${refused.stderr}`).toBe(3);
+    expect(refused.stderr, 'the refusal names the pause').toMatch(/paused/);
+    expect(taskFiles(), 'the refused start leaves no task state behind').toEqual([]);
+    unlinkSync(join(slotsDir, `.pause-${holder}`));
+    const started = spawnSync(process.execPath, args, { encoding: 'utf8', env: startEnv, timeout: 30000 });
+    expect(started.status, `the start goes through without the pause: ${started.stderr}`).toBe(0);
+    expect(started.stdout.trim(), 'the id of the started task').toMatch(/^[0-9a-f]{8}$/);
+    expect(taskFiles(), 'the started task has its state file').toHaveLength(1);
+  });
+
+  it('the markers of two holders stand side by side, and the end of one leaves the pause of the other in force', async () => {
+    const victim = tracked(spawn('sleep', ['30'], { stdio: 'ignore' }));
+    writeSlot('slot-victim.json', victim.pid as number);
+    const holderA = tracked(spawn(process.execPath, [HOLDER], { env: envOf(), stdio: ['pipe', 'pipe', 'pipe'] }));
+    await waitFor(() => slotFiles().length === 2, 10000, 'holder A fills the pool');
+    const markerOf = (pid: number) => markerFiles().find((n) => n === `.pause-${pid}`);
+    await waitFor(() => markerOf(holderA.pid as number) !== undefined, 10000, 'holder A claims its marker');
+    const holderB = tracked(spawn(process.execPath, [HOLDER], { env: envOf(), stdio: ['pipe', 'pipe', 'pipe'] }));
+    await waitFor(() => markerFiles().length === 2, 10000, 'holder B claims its own marker beside the marker of A');
+    holderB.kill('SIGTERM');
+    await new Promise<void>((resolve) => holderB.on('close', () => resolve()));
+    expect(markerOf(holderA.pid as number), 'the marker of holder A survives the end of holder B').toBeTruthy();
+    expect(markerFiles(), 'only the marker of the holder that is still running stands').toHaveLength(1);
+    // The pause of A is still in force: the capacity the ended session frees stays out of reach for a start.
+    process.kill(victim.pid as number, 'SIGKILL');
+    await waitFor(() => slotFiles().length === 2 && slotFiles().every((n) => readJson(join(slotsDir, n)).pid !== victim.pid), 10000, 'holder A takes the freed slot again');
+    const starter = tracked(spawn(process.execPath, ['-e', STARTER, SLOTS_LIB], {
+      env: envOf({ OMC_PROVIDER_SLOT_WAIT_MS: '1500' }), stdio: ['ignore', 'pipe', 'pipe'],
+    }));
+    const result = await new Promise<string>((resolve) => { starter.stdout!.on('data', (d: Buffer) => resolve(d.toString())); });
+    expect(JSON.parse(result).ok, 'a start aborts while the pause of the surviving holder stands').toBe(false);
+    expect(JSON.parse(result).reason).toMatch(/no free provider session slot/);
+    holderA.stdin!.end();
+    await new Promise<void>((resolve) => holderA.on('close', resolve));
+    expect(markerFiles(), 'the markers end with the holders').toEqual([]);
+    const started = spawnSync(process.execPath, ['-e', STARTER, SLOTS_LIB], { encoding: 'utf8', env: envOf(), timeout: 30000 });
+    expect(JSON.parse(started.stdout).ok, 'a start succeeds when no holder is left').toBe(true);
+  });
+
+  it.skipIf(!HAS_MKFIFO)('a taker stalled in the scan writes no slot into a pause claimed after its pause check', async () => {
+    const fifo = join(slotsDir, 'slot-stalled.json');
+    expect(spawnSync('mkfifo', [fifo]).status, 'mkfifo makes the blocking slot file').toBe(0);
+    const report = join(dir, 'stalled-report.json');
+    const STALLER = [
+      'const fs = require("node:fs");',
+      'const { tryAcquireSlot } = require(process.argv[1]);',
+      'const taken = tryAcquireSlot(process.argv[2], 2);',
+      'fs.writeFileSync(process.argv[3], JSON.stringify({ taken }), "utf8");',
+    ].join('\n');
+    tracked(spawn(process.execPath, ['-e', STALLER, SLOTS_LIB, slotsDir, report], { stdio: 'ignore' }));
+    // The staller takes the slot lock and blocks reading the fifo in the scan of the directory: its pause check
+    // is already behind it while it still holds the lock.
+    await waitFor(() => existsSync(join(slotsDir, '.lock')), 10000, 'the staller holds the slot lock');
+    claimPause(slotsDir);   // the lock of the staller is waited for and then the claim is written without it
+    expect(existsSync(join(slotsDir, `.pause-${process.pid}`)), 'the claim of the holder was published without the lock').toBe(true);
+    // The write into the fifo returns only when the staller opened it for reading, so the json arrives in the scan
+    // that runs after the pause check of the staller; a staller that had already finished would hang the write.
+    const dead = await reapedPid();
+    const feed = spawnSync('sh', ['-c', 'printf "%s" "$1" > "$2"', 'sh', JSON.stringify({ pid: dead, ts: Date.now() }), fifo], { timeout: 15000 });
+    expect(feed.status, 'the staller was blocked in the scan when the claim was published').toBe(0);
+    await waitFor(() => existsSync(report), 10000, 'the staller reports its attempt');
+    expect(JSON.parse(readFileSync(report, 'utf8')).taken, 'the slot write is refused: the pause was read again after the scan').toBeNull();
+    expect(slotFiles(), 'no slot of the stalled taker is on the disk').toEqual([]);
+    expect(existsSync(fifo), 'the blocking file went out with the scan of the staller (a dead owner)').toBe(false);
   });
 });

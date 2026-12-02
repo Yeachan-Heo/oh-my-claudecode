@@ -440,13 +440,15 @@ runs the slot holder that ships with the provider scripts, the guard blocks that
 ```
 
 The holder takes every free slot, one atomic step per slot under the lock of the slot module (no look-then-take), marks the
-pause in the slot directory (`.pause`, written at its start and removed at its release) and keeps the pool full with one
-pass every 200 ms while it runs: no start finds a free slot during the pause, a launcher or a worker wrapper
-waits out `limits.slotWaitMs` and aborts, and `provider-task start` refuses with exit 3. The mark, not the race against
-the passes of the holder, is what keeps the pool held: while the mark of the holder stands, the slot module refuses a slot
-to every regular taker, also when a running session frees one between two passes (a start whose polling wins that race
-would take the freed capacity and keep it until its provider exits). The holder itself is exempt through its own pid; the
-mark of a holder that died without its release is removed by the next start like a slot of a dead owner. A free-slot check
+pause in the slot directory (one `.pause-<pid>` per holder, written at its start and removed at its release) and keeps the
+pool full with one pass every 200 ms while it runs: no start finds a free slot during the pause, a launcher or a worker
+wrapper waits out `limits.slotWaitMs` and aborts, and `provider-task start` refuses with exit 3 (its read-only check reads
+the same markers). The mark, not the race against the passes of the holder, is what keeps the pool held: while the mark of
+a holder stands, the slot module refuses a slot to every regular taker, also when a running session frees one between two
+passes (a start whose polling wins that race would take the freed capacity and keep it until its provider exits). One file
+per holder, so the claim of a second holder never replaces the marker of a live first one. A holder is exempt while its own
+marker stands; the mark of a holder that died without its release is removed by the next start like a slot of a dead owner.
+A free-slot check
 that runs in parallel (a status read) holds a slot for a moment, but cannot take one away for good. At the end of its input
 (the pause is over, the guard is stopped, the guard died) the holder releases exactly the slots it took; the slots of
 running sessions and of other holders stay. A signal (`SIGTERM`, `SIGINT`, `SIGHUP`) that reaches only the holder releases

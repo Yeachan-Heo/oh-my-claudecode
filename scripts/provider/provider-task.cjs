@@ -53,7 +53,7 @@ const { executorEnv, isForeignProvider } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const { gate } = require('./lib/quota.cjs');
-const { SLOT_MAX_AGE_MS } = require('./lib/slots.cjs');
+const { SLOT_MAX_AGE_MS, pauseInForce } = require('./lib/slots.cjs');
 const { failureClass } = require('./lib/failure-class.cjs');
 const { CAUSES, EXIT, FAILURE_CLASSES, STATUSES, taskSubject } = require('./lib/vocab.cjs');
 const { resolveOmcStateRoot } = require('../lib/state-root.cjs');
@@ -222,7 +222,10 @@ function completeTask(id, e, change) {
 }
 
 // Check of a free session slot WITHOUT taking one (read only): live slots are counted by the rules of the slot module in
-// <stateDir>/slots (dead and corrupt ones are ignored, not removed); the limit is limits.maxSessions of the profile; none free: exit 3.
+// <stateDir>/slots (dead and corrupt ones are ignored, not removed), and a live pause of another process counts as no
+// free slot too: the same marker state the slot module refuses a take on (tryAcquireSlot), so a start cannot slip past
+// the check while the pool is held but not yet refilled by the holder; the limit is limits.maxSessions of the profile;
+// none free: exit 3.
 function liveSlots() {
   const profile = profileOf();
   const limit = profile.limits.maxSessions;
@@ -230,7 +233,7 @@ function liveSlots() {
   const dir = statePath(profile, env, 'slots');
   const live = [];
   let entries = [];
-  try { entries = readdirSync(dir); } catch { return { live: [], limit }; }
+  try { entries = readdirSync(dir); } catch { return { live: [], limit, pausedBy: null }; }
   for (const f of entries) {
     if (!/^slot-/.test(f)) continue;
     let d = null;
@@ -238,10 +241,12 @@ function liveSlots() {
     if (!d || typeof d.pid !== 'number' || !isAlive(d.pid) || d.pid === process.pid || Date.now() - (d.ts || 0) > SLOT_MAX_AGE_MS) continue;
     live.push(d);
   }
-  return { live, limit };
+  const pausedBy = pauseInForce(dir).find((h) => h.pid !== process.pid) || null;
+  return { live, limit, pausedBy };
 }
 function checkSlot() {
-  const { live, limit } = liveSlots();
+  const { live, limit, pausedBy } = liveSlots();
+  if (pausedBy) fail(EXIT.MISSING, `the provider session pool is paused by holder pid ${pausedBy.pid} (limit ${limit}, live ${live.length}); start refused without taking a slot`);
   if (live.length >= limit) fail(EXIT.MISSING, `no free provider session slot (limit ${limit}, live ${live.length}); start refused without taking a slot`);
   return { count: live.length, limit };
 }

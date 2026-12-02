@@ -4,10 +4,11 @@
 // taken, unless the taker names them as slots it still holds (ownSlots, how holdSlots keeps its own).
 // Starts above the limit wait (polling) for profile.limits.slotWaitMs; 0 means refuse at once.
 // Races between parallel starts are serialized by a lock file (O_EXCL, owner pid and timestamp inside).
-// A limit pause in force is a pause marker .pause ({ pid, ts }) that the pool holder writes at its start and
-// removes at its release: while a live marker of another process stands, tryAcquireSlot refuses every regular
-// taker (the holder itself is exempt through its own pid), so the pool stays held between the holder's refill
-// passes instead of leaking a freed slot to a start that wins the race against the next pass.
+// A limit pause in force is a set of pause markers, one .pause-<pid> ({ pid, ts }) per live pool holder, written at
+// the holder's start and removed at its release: while a live marker of another process stands, tryAcquireSlot refuses
+// every regular taker (a holder is exempt while its own marker stands), so the pool stays held between the holder's
+// refill passes instead of leaking a freed slot to a start that wins the race against the next pass. One file per
+// holder, so the claim of a second holder never replaces the marker of a live first one.
 const { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } = require('node:fs');
 const { join } = require('node:path');
 const { ProfileError, statePath } = require('./profile.cjs');
@@ -100,8 +101,11 @@ function tryAcquireSlot(dir, limit, ownSlots = null) {
     // taker out, also when a slot is free: the pause must hold the pool between the passes of the holder, or a
     // start that wins the race against a pass takes the capacity freed by an ended session and keeps it until
     // its provider exits, spending the quota the pause protects. The holder itself is exempt through its own pid.
+    // A holder of the pause is exempt while its own marker stands, also beside the live markers of other holders:
+    // they all hold the same pause, and the slots a holder takes are held by a holder, not leaked to a start.
     const pause = readPause(dir);
-    if (pause && pause.pid !== process.pid) return null;
+    const own = pause.some((h) => h.pid === process.pid);
+    if (!own && pause.length > 0) return null;
     const live = [];
     for (const name of readdirSync(dir)) {
       if (!/^slot-/.test(name)) continue;
@@ -118,6 +122,12 @@ function tryAcquireSlot(dir, limit, ownSlots = null) {
       live.push(slot);
     }
     if (live.length >= limit) return null;
+    // The claim of the holder can have been published without the lock while this critical section was open
+    // (claimPause waits a few passes for the lock of another taker and then writes the marker without it): the
+    // pause is read again right before the slot is written, so a taker that read the pause before the claim does
+    // not write a slot into the pause when it resumes after a stall in the scan.
+    const pauseAgain = readPause(dir);
+    if (!own && pauseAgain.length > 0) return null;
     const file = join(dir, `slot-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
     writeFileSync(file, JSON.stringify({ pid: process.pid, ts: Date.now() }));
     return file;
@@ -133,29 +143,48 @@ function releaseSlot(file) {
   try { unlinkSync(file); return true; } catch { return false; }
 }
 
-// The pause marker .pause ({ pid, ts }) in the slot directory, written by the pool holder for as long as its
-// hold lasts (see holdSlots). A live marker of another process keeps every regular taker from a slot
-// (tryAcquireSlot); the owner is exempt through its own pid. A marker with a dead owner, or one older than the
-// slots themselves, is removed, so a holder that died without its release unlocks the pool here too.
-// Unreadable content is left alone and blocks nothing: a concurrent claim can be caught mid-write, and a
-// corrupt marker can never become valid again on its own.
-function readPause(dir) {
-  const file = join(dir, '.pause');
-  let pause = null;
-  try { pause = JSON.parse(readFileSync(file, 'utf8')); } catch { return null; }
-  if (pause && (pause.pid === process.pid || (alive(pause.pid) && Date.now() - pause.ts <= SLOT_MAX_AGE_MS))) return pause;
-  try { unlinkSync(file); } catch { /* a parallel taker removed it */ }
-  return null;
+// One read-only scan of the pause markers in the slot directory: the entries ({ pid, ts }) of the holders that are
+// this process or alive and not too old (see holdSlots). Markers of dead holders are ignored here, not removed: the
+// scan of a read-only consumer (the free-slot check of provider-task start) changes nothing, the cleanup is the next
+// taker's (readPause). Unreadable content is ignored and blocks nothing: a concurrent claim can be caught mid-write,
+// and a corrupt marker can never become valid again on its own.
+function pauseInForce(dir) {
+  const holders = [];
+  let entries = [];
+  try { entries = readdirSync(dir); } catch { return holders; }
+  for (const name of entries) {
+    if (!/^\.pause-/.test(name)) continue;
+    let pause = null;
+    try { pause = JSON.parse(readFileSync(join(dir, name), 'utf8')); } catch { continue; }
+    if (pause && (pause.pid === process.pid || (alive(pause.pid) && Date.now() - pause.ts <= SLOT_MAX_AGE_MS))) holders.push(pause);
+  }
+  return holders;
 }
 
-// Marks the pause in the slot directory when the holder starts, under the same lock the takers use, so no
-// start sits in a critical section that misses the marker. The lock of another taker is waited for a few
-// passes at most; if it still does not come, the marker is written without it: the claim is one writeFileSync,
-// and the hold then begins one pass later than the start of the holder instead of never. A directory that
-// refuses the marker ends the claim, not the holder: the marker is an enhancement, and the hold then rests on
-// the passes of the holder, whose take() reports a failing pass but goes on.
+// The live pause of the directory for a taker, with the cleanup: a parsed marker whose holder is dead or too old is
+// removed, so a holder that died without its release unlocks the pool here too.
+function readPause(dir) {
+  const holders = pauseInForce(dir);
+  const live = new Set(holders.map((h) => h.pid));
+  for (const name of readdirSync(dir)) {
+    if (!/^\.pause-/.test(name)) continue;
+    const file = join(dir, name);
+    let pause = null;
+    try { pause = JSON.parse(readFileSync(file, 'utf8')); } catch { continue; }
+    if (!live.has(pause.pid)) { try { unlinkSync(file); } catch { /* a parallel taker removed it */ } }
+  }
+  return holders;
+}
+
+// Marks the pause in the slot directory when the holder starts: one marker file per holder (.pause-<pid>, see the
+// header), so the claim of a second holder never replaces the marker of a live first one. Under the same lock the
+// takers use, so no start sits in a critical section that misses the marker. The lock of another taker is waited for
+// a few passes at most; if it still does not come, the marker is written without it: the claim is one writeFileSync,
+// and the hold then begins one pass later than the start of the holder instead of never. A directory that refuses
+// the marker ends the claim, not the holder: the marker is an enhancement, and the hold then rests on the passes of
+// the holder, whose take() reports a failing pass but goes on.
 function claimPause(dir) {
-  const file = join(dir, '.pause');
+  const file = join(dir, `.pause-${process.pid}`);
   const claim = () => { writeFileSync(file, JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8'); return true; };
   try {
     for (let tries = 0; tries < 10 && underSlotLock(dir, claim) !== true; tries += 1) {
@@ -165,10 +194,10 @@ function claimPause(dir) {
   } catch { /* the marker is an enhancement: a directory that refuses it leaves the hold to the passes of the holder */ }
 }
 
-// Unmarks the pause at the release of the holder: only a marker with this pid goes, so the marker of a holder
-// that is still running stays and its own release removes it.
+// Unmarks the pause at the release of the holder: only the marker of this pid goes (one file per holder, see
+// claimPause), so the markers of holders that are still running stay and their own releases remove them.
 function releasePause(dir) {
-  const file = join(dir, '.pause');
+  const file = join(dir, `.pause-${process.pid}`);
   try {
     if (JSON.parse(readFileSync(file, 'utf8')).pid !== process.pid) return;
     unlinkSync(file);
@@ -206,4 +235,4 @@ function holdSlots(dir, limit) {
 }
 
 
-module.exports = { acquireSlot, tryAcquireSlot, releaseSlot, holdSlots, sessionLimit, POLL_MS, SLOT_MAX_AGE_MS };
+module.exports = { acquireSlot, tryAcquireSlot, releaseSlot, holdSlots, sessionLimit, pauseInForce, claimPause, POLL_MS, SLOT_MAX_AGE_MS };

@@ -139,12 +139,15 @@ Profile fields: `quota.adapter` (`monitor-limits` or `none`), `quota.url` (full 
 
 `provider-slot-hold.cjs` keeps new provider sessions from starting while it runs: it takes every free session slot of the
 profile (each take is one atomic `tryAcquireSlot` under `slots/.lock`, no separate look-then-take), marks the pause in the
-slot directory (`.pause`, claimed at the start and removed at the release) and keeps the pool full with one pass every
-200 ms. The mark makes the pause visible to every regular taker: while it stands, `tryAcquireSlot` refuses a slot to
-everything but the holder, also when a running session frees one between the passes of the holder - without it, a start
-whose polling wins the race against the next pass takes the freed capacity and keeps it until its provider exits, spending
-the quota the pause protects. The holder is exempt through its own pid, and a marker of a holder that died without its
-release is removed by the next taker like a slot of a dead owner: the pool unlocks itself. It is meant
+slot directory (one `.pause-<pid>` per holder, claimed at the start and removed at the release) and keeps the pool full
+with one pass every 200 ms. The mark makes the pause visible to every regular taker: while it stands, `tryAcquireSlot`
+refuses a slot to everything but a holder, also when a running session frees one between the passes of the holder -
+without it, a start whose polling wins the race against the next pass takes the freed capacity and keeps it until its
+provider exits, spending the quota the pause protects. One file per holder, so overlapping holders keep their own claims
+and the end of one does not unmark the pause of another. A holder is exempt while its own marker stands, and a marker of
+a holder that died without its release is removed by the next taker like a slot of a dead owner: the pool unlocks itself.
+The read-only free-slot check of `provider-task start` refuses with exit 3 on the same marker state, so a start cannot
+slip past it while the pool is held but not yet refilled. It is meant
 to run as the `pause_command` of the five-hour limit guard (see `tools/five-hour-guard/README.md`): the guard starts it when
 a pause that holds every session begins and closes its standard input when the pause is over, when the guard is stopped and
 when the guard dies, so the pool is blocked exactly while the pause lasts. At the end of its input the holder releases
