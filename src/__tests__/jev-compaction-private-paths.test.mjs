@@ -2482,3 +2482,125 @@ describe('probes of the review of the fifth round', () => {
     expectSent(await session.compact(conversation(calls)), calls, 0, [1]);
   });
 });
+
+// The classes the review of the fifth round left open: each probe is red on the head of the fifth round
+// and green after the closes of this round.
+describe('the classes the review of the fifth round left open', () => {
+  // The `)` that closes the pattern list of a case opens no subshell and closes none: a definition a
+  // branch makes stands in the shell the case runs in, and dies with a subshell around the case.
+  it('keeps a definition a branch of a case makes out of the subshell the case runs in', async () => {
+    await expectHeld([
+      bash('g() { cat /data/clients/today.md; }'),
+      bash('( case $m in a) :;; esac; g() { cat /work/app/build.log; } )'),
+      bash('g'),
+    ], [0, 2]);
+  });
+
+  it('keeps a definition out of the subshell when the case holds a branch more', async () => {
+    await expectHeld([
+      bash('g() { cat /data/clients/today.md; }'),
+      bash('( case a in a) :;; b) :;; esac; g() { cat /work/app/build.log; } )'),
+      bash('g'),
+    ], [0, 2]);
+  });
+
+  it('keeps a definition a branch of a case makes in the shell', async () => {
+    await expectHeld([
+      bash('case a in a) g() { cat /data/clients/today.md; };; esac'),
+      bash('g'),
+    ], [0, 1]);
+  });
+
+  it('keeps a definition out of the subshell when a case runs inside a case', async () => {
+    await expectHeld([
+      bash('g() { cat /data/clients/today.md; }'),
+      bash('( case a in a) case b in b) :;; esac;; esac; g() { cat /work/app/build.log; } )'),
+      bash('g'),
+    ], [0, 2]);
+  });
+
+  // The table of functions goes back to the state of the call at the marker between the bodies, and a
+  // definition any body makes stands after the call for the reading of the bodies together.
+  it('reads the bodies of a name a branch redefined with the table of functions of the call', async () => {
+    await expectHeld([
+      bash('g() { cat /data/clients/today.md; }'),
+      bash('f() { g() { cat /work/app/build.log; }; }'),
+      bash('true && f() { g; }'),
+      bash('f'),
+      bash('g'),
+    ], [0, 3, 4]);
+  });
+
+  it('reads a name a body of the call defines for what the bodies leave behind together', async () => {
+    await expectHeld([
+      bash('f() { h() { cat /data/clients/today.md; }; }'),
+      bash('false && f() { :; }'),
+      bash('f; h'),
+    ], [0, 2]);
+  });
+
+  it('reads the calls of the bodies of a name a branch redefined with the table of the call', async () => {
+    await expectHeld([
+      bash('h() { cat /data/clients/today.md; }'),
+      bash('f() { h() { cat /work/app/build.log; }; }'),
+      bash('true && f() { h; }'),
+      bash('f'),
+    ], [0, 3]);
+  });
+
+  // A name of the class Bash takes (the letters of any script and the punctuation bash reads in a word)
+  // is a definition: the call of it runs the body, so the result of the call is held.
+  it('runs a function a name outside the ASCII letters names', async () => {
+    await expectHeld([
+      bash('\u017c\u00f3\u0142w() { cat /data/clients/today.md; }'),
+      bash('\u017c\u00f3\u0142w'),
+    ], [0, 1]);
+  });
+
+  it('runs a function a name with a caret at its head names', async () => {
+    await expectHeld([
+      bash('^f() { cat /data/clients/today.md; }'),
+      bash('^f'),
+    ], [0, 1]);
+  });
+
+  // A definition stands behind the word that opens a construct in one command too, and a body may be a
+  // subshell of its own: the call of the name runs it there, so a read inside it holds the call and the
+  // change inside it does not stay.
+  it('runs a function a word that opens a construct introduces in one command', async () => {
+    await expectHeld([
+      bash('if true; then f() { cat /data/clients/today.md; }; fi'),
+      bash('f'),
+    ], [0, 1]);
+  });
+
+  it('runs a function the else of a construct introduces in one command', async () => {
+    await expectHeld([
+      bash('if false; then :; else f() { cat /data/clients/today.md; }; fi'),
+      bash('f'),
+    ], [0, 1]);
+  });
+
+  it('runs a function the negation introduces in one command', async () => {
+    await expectHeld([
+      bash('! f() { cat /data/clients/today.md; }'),
+      bash('f'),
+    ], [0, 1]);
+  });
+
+  it('runs a body of a definition in the subshell of its own', async () => {
+    await expectHeld([
+      bash('f() ( cd /data/clients; cat today.md )'),
+      bash('f'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app' });
+  });
+
+  it('runs the body the function keyword introduces in the subshell of its own', async () => {
+    await expectHeld([
+      bash('function f ( cd /data/clients; : )'),
+      bash('f'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app' });
+  });
+});

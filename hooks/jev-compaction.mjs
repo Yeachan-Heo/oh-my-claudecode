@@ -2144,6 +2144,7 @@ function shellCommands(command, powershell) {
   let backquoted = false;
   let redirecting = false; // the next word is the operand of a redirection
   let closing; // closingParentheses, read once a (( needs it
+  const caseFrames = []; // the cases the command is in, the innermost last, each from its `case` word to its `esac`
   const arithmeticEnd = (open) => {
     closing ??= closingParentheses(command);
     return closing.has(open) ? closing.get(open) + 1 : -1;
@@ -2151,7 +2152,16 @@ function shellCommands(command, powershell) {
   const endWord = () => {
     if (word !== undefined) {
       if (redirecting) redirects.push(word);
-      else words.push(word);
+      else {
+        words.push(word);
+        // The frame of a case opens at its word, takes the patterns at `in` and closes at the word `esac`,
+        // so the parens and the `|` of the pattern list come out of the tokenizer as operators of their own.
+        if (!powershell && words.length === 1 && word === 'case') caseFrames.push({ mode: 'init' });
+        else if (!powershell && caseFrames.length) {
+          if (words.length === 1 && word === 'esac') caseFrames.pop();
+          else if (caseFrames[caseFrames.length - 1].mode === 'init' && word === 'in') caseFrames[caseFrames.length - 1].mode = 'patterns';
+        }
+      }
       redirecting = false;
     }
     word = undefined;
@@ -2255,10 +2265,27 @@ function shellCommands(command, powershell) {
       // A new line after &&, || or a pipe goes on with it: the next command keeps that operator.
       if (word !== undefined || words.length || redirects.length || !/[|&]$/.test(before) || before === '&') cut(';');
       i = at - 1;
-    } else if (c === ';' || c === '(' || c === ')') cut(c);
+    } else if (c === ';') {
+      // The end of a branch of a case (`;;`, `;&`, `;;&`): the patterns come after it. A plain `;` ends
+      // nothing of the case, and neither does a new line (bash takes `b)` after one for no pattern).
+      if (!powershell && caseFrames.length && (next === ';' || next === '&')) caseFrames[caseFrames.length - 1].mode = 'patterns';
+      cut(';');
+    } else if (c === '(' || c === ')') {
+      // A `(` and a `)` of the pattern list of a case (`(a)`, the `)` of `a)`) are parts of the pattern:
+      // they open no subshell and close none, so they come out of the stream as operators of their own.
+      if (c === '(') cut(!powershell && caseFrames.length && caseFrames[caseFrames.length - 1].mode === 'patterns' && word === undefined && !redirecting ? 'c(' : '(');
+      else if (!powershell && caseFrames.length && caseFrames[caseFrames.length - 1].mode === 'patterns') { cut('c)'); caseFrames[caseFrames.length - 1].mode = 'branch'; }
+      else cut(')');
+    }
     else if (c === '`' && !powershell) { cut(backquoted ? ')' : '('); backquoted = !backquoted; }
     else if (c === '|' && command[i - 1] === '>' && !powershell) continue; // >| writes over a file
-    else if (c === '|') { const twice = next === '|'; cut(twice ? '||' : '|'); if (twice || next === '&') i++; }
+    else if (c === '|') {
+      // The `|` of a pattern list (`a|b)`) is the separator of the alternatives of one branch, not a pipe.
+      const twice = next === '|';
+      const pattern = !powershell && caseFrames.length && caseFrames[caseFrames.length - 1].mode === 'patterns';
+      cut(pattern && !twice ? 'c|' : twice ? '||' : '|');
+      if (twice || next === '&') i++;
+    }
     else if (c === '&' && next === '&') { cut('&&'); i++; }
     else if (c === '&' && next !== '>' && command[i - 1] !== '>' && command[i - 1] !== '<') cut('&'); // >&, <& and &> duplicate or redirect
     else if (c === '<' || c === '>') {
@@ -2319,11 +2346,20 @@ const UNION_SWITCH = { words: [], redirects: [], after: ';', union: 'switch' };
 // close a construct, the negation and `time`): a brace word behind one opens or closes the body of a definition
 // (`fi }` ends it, `then { :; }` opens a group in it), where a brace of an argument closes nothing.
 const COMMAND_STARTS_AFTER = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time', 'fi', 'done', 'esac']);
-// A name of a function Bash accepts: a word of the command with no operator in it and no `$`, backtick, backslash
-// or `=` (bash reads those as an expansion, an escape or an assignment, not as the name), led by a character that
-// starts no option, no comment and no negation. With the `function` keyword a name may also start with `.` or `-`.
-const FUNCTION_NAME = /^[\w.:@~*?,[{/][\w.:@~*?,[{}#!%+;\]^-]*$/;
-const FUNCTION_NAME_KEYWORD = /^[-\w.:@~*?,[{/][\w.:@~*?,[{}#!%+;\]^-]*$/;
+// The words a definition may stand behind in one command: the ones that open a construct, the negation and
+// `time` (`then f() { ...; }` defines f). A word that closes one takes none: bash refuses `fi f() { ...; }`.
+const DEFINITION_AFTER = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time']);
+// A name of a function Bash accepts, read off bash 5.2: a word with no `$`, backtick, backslash or `=` in it
+// (those read as an expansion, an escape, quoting or an assignment, not as the name), led by a character that
+// starts no option, no comment and no negation (bash refuses `-`, `+` and `%` there, and `#` comments the word
+// away; `=foo` bash takes, a `=` later in the word it refuses), and any character beyond ASCII anywhere in it.
+// The rest may hold `-`, `+`, `%`, `#` too (`foo+bar`, `foo#bar`), and `[` of a name bash refuses while this
+// class takes it: a name the tracker takes without bash holds a definition too much, never lets one through.
+// eslint-disable-next-line no-control-regex -- the class of Bash beyond ASCII is everything but the control range
+const FUNCTION_NAME = /^(?:[\w.^!\]}=:,@~*?[{/]|[^\x00-\x7F])(?:[\w.^!\]}:,@~*?[{/#!%+;-]|[^\x00-\x7F])*$/u;
+// With the `function` keyword a name may also start with `-`, `+` or `.` (`function -x`).
+// eslint-disable-next-line no-control-regex -- the class of Bash beyond ASCII is everything but the control range
+const FUNCTION_NAME_KEYWORD = /^(?:[-+.]|[\w.^!\]}=:,@~*?[{/]|[^\x00-\x7F])(?:[\w.^!\]}:,@~*?[{/#!%+;-]|[^\x00-\x7F])*$/u;
 function shellFunctions(commands, bodies, powershell, depth, budget = { left: SPLICE_COMMANDS_MAX }, tables = []) {
   const out = [];
   let constructs = 0; // the conditional constructs and loops a definition stands in: one of them may not run
@@ -2344,6 +2380,19 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
         if (ws[r] === '{' && (depth === 0 || begins)) depth++;
         else if (ws[r] === '}' && begins) { depth--; if (depth === 0) return q; }
       }
+    }
+    return -1;
+  };
+  // The command where the subshell that opens before `start` (the body of a definition written `f() ( ...; )`,
+  // or `function f ( ...; )` where the `(` stands behind the name) closes: the command whose `)` brings the
+  // `open` parentheses of the body back to nothing, or -1. The parens of a pattern of a case come out of the
+  // tokenizer as operators of their own and count none.
+  const endOfGroup = (start, open = 0) => {
+    let depth = open;
+    const last = Math.min(commands.length, start + 256);
+    for (let q = start; q < last; q++) {
+      if (commands[q].after === '(') depth++;
+      else if (commands[q].after === ')' && --depth === 0) return q;
     }
     return -1;
   };
@@ -2399,17 +2448,24 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
     if (CONSTRUCT_OPEN.has(c.words[0])) constructs++;
     if (listStarts) tables.push({ kind: 'list', map: new Map() });
     if (listStarts || c.before === '|') tables.push({ kind: 'member', map: new Map(), piped: c.before === '|' });
-    const parens = c.words.length === 1 && c.after === '(' && commands[j + 1]?.after === ')' && FUNCTION_NAME.test(c.words[0]);
-    const keyword = c.words[0] === 'function' && c.words.length >= 2 && FUNCTION_NAME_KEYWORD.test(c.words[1]);
+    // The name of a definition stands first in its command, or behind the word that opens the construct the
+    // definition stands in (`then f() { ...; }` defines, in one command).
+    const lead = c.words.length >= 2 && DEFINITION_AFTER.has(c.words[0]) ? 1 : 0;
+    const parens = (c.words.length === 1 || lead === 1) && c.after === '(' && commands[j + 1]?.after === ')' && FUNCTION_NAME.test(c.words[lead]);
+    const keyword = c.words[lead] === 'function' && c.words.length >= lead + 2 && FUNCTION_NAME_KEYWORD.test(c.words[lead + 1]);
     let start;
     let wordIndex = 0;
     let name;
-    if (parens && commands[j + 2]?.words[0] === '{') { start = j + 2; name = c.words[0]; }
+    let group = false; // the body runs in a subshell of its own (`f() ( ...; )`)
+    if (parens && commands[j + 2]?.words[0] === '{') { start = j + 2; name = c.words[lead]; }
+    else if (parens && commands[j + 2]?.after === '(') { start = j + 2; name = c.words[lead]; group = true; }
     else if (keyword) {
-      name = c.words[1];
+      name = c.words[lead + 1];
       const brace = c.words.indexOf('{');
       if (brace >= 0) { start = j; wordIndex = brace; }
       else if (c.after === '(' && commands[j + 1]?.after === ')' && commands[j + 2]?.words[0] === '{') start = j + 2;
+      else if (c.after === '(' && commands[j + 1]?.after === ')' && commands[j + 2]?.after === '(') { start = j + 2; group = true; }
+      else if (c.after === '(') { start = j + 1; group = true; } // `function f ( ...; )`: the `(` behind the name opens the body
       else if (commands[j + 1]?.words[0] === '{') start = j + 1;
     }
     listStarts = SEPARATORS.has(c.after);
@@ -2422,13 +2478,21 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
       const top = tables[tables.length - 1];
       const unsure = find(name) !== undefined
         && (constructs > 0 || c.before === '&&' || c.before === '||' || c.after === '||' || (top?.kind === 'member' && top.piped === true));
-      const end = endOf(start, wordIndex);
+      const end = group ? endOfGroup(start, parens ? 0 : 1) : endOf(start, wordIndex);
       if (end >= 0) {
-        const fresh = [{ ...commands[start], words: commands[start].words.slice(wordIndex + 1) }, ...commands.slice(start + 1, end + 1).map((x) => ({ ...x }))];
+        // A body in a subshell of its own closes with the `)` of the group, which belongs to the body: the
+        // definition settles with the operator that follows the group (the shell the definition stands in
+        // keeps it), the way it settles with the operator behind the brace of a brace body.
+        const settleAfter = group ? (commands[end + 1]?.after ?? '') : commands[end].after;
+        const fresh = group
+          ? (parens
+            ? [{ ...commands[start] }, ...commands.slice(start + 1, end + 1).map((x) => ({ ...x })), { words: [], redirects: [], before: ')', after: settleAfter }]
+            : [{ words: [], redirects: [], before: '(', after: '(' }, ...commands.slice(start, end + 1).map((x) => ({ ...x })), { words: [], redirects: [], before: ')', after: settleAfter }])
+          : [{ ...commands[start], words: commands[start].words.slice(wordIndex + 1) }, ...commands.slice(start + 1, end + 1).map((x) => ({ ...x }))];
         install(name, fresh, unsure);
         for (let q = j; q <= end; q++) out.push({ ...commands[q], noEffect: true });
-        listStarts = SEPARATORS.has(commands[end].after);
-        endOfCommand(commands[end].after);
+        listStarts = SEPARATORS.has(settleAfter);
+        endOfCommand(settleAfter);
         j = end;
         continue;
       }
@@ -2450,18 +2514,54 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
       // directory the tracker did not read as one, since it may have run the body anywhere: a listed path the
       // command names or reaches holds it.
       if (depth >= 4 || budget.left < body.length) { out.push({ ...c, unexpanded: true }); continue; }
-      // The bodies of a name a branch redefined: the call opens the reading and a marker after the last body
-      // closes it, so runShell reads every body from the directory of the call.
+      // The bodies of a name a branch redefined: the call opens the reading, a marker stands between the
+      // bodies and one after the last body closes it, so runShell reads every body from the directory of
+      // the call. The table of functions goes back to the state of the call between the bodies as well (a
+      // definition the body before the marker makes is not in the table for the body after it), and a
+      // definition any body makes stands in the table after the call read for what the bodies leave behind
+      // together: whichever body ran, the name it defines may be in effect after the call.
       const union = body.some((x) => x.union === 'switch');
+      const sides = [body];
+      if (union) {
+        sides.length = 0;
+        sides.push([]);
+        for (const x of body) { if (x.union === 'switch') sides.push([]); else sides[sides.length - 1].push(x); }
+      }
+      const saved = union ? new Map(tables[tables.length - 1].map) : undefined;
+      const defined = union ? new Map() : undefined;
       out.push(union ? { ...c, union: true } : c); // the call itself is read in its place first: its words may name a private path
       budget.left -= body.length;
-      const spliced = shellFunctions(body.map((x) => ({ ...x })), bodies, powershell, depth + 1, budget, tables);
-      if (spliced.length) {
-        spliced[0] = { ...spliced[0], before: c.before };
-        spliced[spliced.length - 1] = { ...spliced[spliced.length - 1], after: c.after };
-        for (const x of spliced) out.push(x);
+      for (let s = 0; s < sides.length; s++) {
+        if (s > 0) {
+          // The marker between the bodies: the definitions of the body read before it leave the table of
+          // the call with the shell state the marker restores.
+          const t = tables[tables.length - 1];
+          t.map.clear();
+          for (const [n, v] of saved) t.map.set(n, v);
+          out.push(UNION_SWITCH);
+        }
+        const spliced = shellFunctions(sides[s].map((x) => ({ ...x })), bodies, powershell, depth + 1, budget, tables);
+        if (spliced.length) {
+          if (s === 0) spliced[0] = { ...spliced[0], before: c.before };
+          if (s === sides.length - 1) spliced[spliced.length - 1] = { ...spliced[spliced.length - 1], after: c.after };
+          for (const x of spliced) out.push(x);
+        }
+        if (union) {
+          // The definitions the body leaves in the table of the call, and the table as the call had it.
+          const t = tables[tables.length - 1];
+          for (const [n, v] of t.map) if (saved.get(n) !== v) (defined.get(n) ?? defined.set(n, []).get(n)).push(v);
+          t.map.clear();
+          for (const [n, v] of saved) t.map.set(n, v);
+        }
       }
-      if (union) out.push({ words: [], redirects: [], after: c.after, union: 'end' });
+      if (union) {
+        for (const [n, values] of defined) {
+          let value = find(n) ?? [];
+          for (const v of values) value = [...value, UNION_SWITCH, ...v];
+          tables[tables.length - 1].map.set(n, value);
+        }
+        out.push({ words: [], redirects: [], after: c.after, union: 'end' });
+      }
       endOfCommand(c.after);
       continue;
     }
@@ -2561,7 +2661,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   const commands = shellFunctions(shellCommands(command, powershell), shell.functions instanceof Map ? shell.functions : new Map(), powershell, 0);
   // Fail closed: a private directory is left only by a plain change that the tracker models exactly (leavesPrivate), and only in a command with none of
   // the constructs it does not model: a subshell, a substitution, a function, a background list, a brace group, and the words that run other code.
-  const opaque = commands.some(({ words, before, after }) => [before, after].some((op) => op === '(' || op === ')' || op === '&')
+  const opaque = commands.some(({ words, before, after }) => [before, after].some((op) => op === '(' || op === ')' || op === 'c(' || op === 'c)' || op === '&')
     || words.some((w) => /[{}]/.test(w))
     || opaqueWord(commandWord(words, powershell), powershell));
   // Whether the status of the command `j` is the status of the call: it is the last one, or every command after it follows it by && (so a failure
@@ -2574,7 +2674,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     // and a word that runs other code may run one: a verb an expansion builds (c${x}d with x empty), eval, Invoke-Expression and the like, in
     // PowerShell a variable the call operator runs (& $cmd: the & is read as an operator of its own), and a call whose expansion was not read
     // (past the bound of commands) holds a change of its own the tracker reads none of
-    + (c.unexpanded || opaqueWord(commandWord(c.words, powershell), powershell) || (powershell && c.before === '&' && /^\$/.test(commandWord(c.words, true) ?? '')) ? 1 : 0), 0);
+    + (!c.noEffect && (c.unexpanded || opaqueWord(commandWord(c.words, powershell), powershell) || (powershell && c.before === '&' && /^\$/.test(commandWord(c.words, true) ?? ''))) ? 1 : 0), 0);
   // A change of directory the walk passes over (in the body of a function definition) was read as one
   // all the same: it counts here, so the words of a change the tracker did read do not look unread.
   let changed = commands.reduce((n, c) => (c.noEffect ? n + c.words.flatMap((w) => w.split(powershell ? /[\s;&|()`]+/ : /[\s;&|()`$]+/))
