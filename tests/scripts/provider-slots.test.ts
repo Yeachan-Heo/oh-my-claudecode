@@ -40,6 +40,16 @@ const reapedPid = async (): Promise<number> => await new Promise((resolve) => {
 });
 // The pause marker of a pool holder in the slot directory: .pause-<pid> with { pid, ts }, like claimPause writes it.
 const writeMarker = (pid: number): void => { writeFileSync(join(slotsDir, `.pause-${pid}`), JSON.stringify({ pid, ts: Date.now() }), 'utf8'); };
+// A marker of a recycled pid: the pid it names is alive again, but the process at it was started at another
+// time than the start field claims (1 is the stale identity of the previous life of the holder).
+const writeRecycledMarker = (pid: number): void => { writeFileSync(join(slotsDir, `.pause-${pid}`), JSON.stringify({ pid, ts: Date.now(), start: 1 }), 'utf8'); };
+// The start time of a process, read the way slots.cjs reads it (field 22 of /proc/<pid>/stat); null without procfs.
+const procStartTime = (pid: number): number | null => {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
+  } catch { return null; }
+};
 // The marker files that stand in the slot directory right now.
 const markerFiles = (): string[] => (existsSync(slotsDir) ? readdirSync(slotsDir).filter((n) => /^\.pause-/.test(n)).sort() : []);
 
@@ -111,6 +121,50 @@ describe('session slots', () => {
     expect(existsSync(join(slotsDir, `.pause-${dead}`)), 'the cleanup of the taker removes the stale marker even when the take is refused').toBe(false);
     unlinkSync(join(slotsDir, `.pause-${holder}`));
     expect(tryAcquireSlot(slotsDir, 2), 'with only the marker of a dead holder left, the taker removes it and the pool unlocks itself').toBeTruthy();
+  });
+
+  it('a marker whose start names a previous life of a recycled pid keeps no pause in force', async () => {
+    // The holder died without its release and the OS handed its pid to an unrelated process: signal 0 reaches
+    // the new process, so only the start identity in the marker can tell the recycled pid from the holder.
+    const recycled = sleeperPid();
+    writeRecycledMarker(recycled);
+    expect(pauseInForce(slotsDir).map((h) => h.pid), 'the read-only scan does not report the recycled pid as a live holder').toEqual([]);
+    expect(existsSync(join(slotsDir, `.pause-${recycled}`)), 'the read-only scan removes nothing').toBe(true);
+    expect(tryAcquireSlot(slotsDir, 2), 'a taker without an own marker takes the free slot: the recycled pid holds no pause').toBeTruthy();
+    expect(existsSync(join(slotsDir, `.pause-${recycled}`)), 'the cleanup of the taker removes the marker of the recycled pid').toBe(false);
+  });
+
+  it('a recycled pid is not exempt from a live pause through the marker of its previous life', () => {
+    writeRecycledMarker(process.pid);
+    expect(pauseInForce(slotsDir), 'a marker of a previous life of this pid is no pause').toEqual([]);
+    const foreign = sleeperPid();
+    writeMarker(foreign);
+    expect(tryAcquireSlot(slotsDir, 2), 'the recycled pid takes nothing while the live pause of another holder stands').toBeNull();
+    expect(existsSync(join(slotsDir, `.pause-${process.pid}`)), 'the cleanup of the taker removed the marker of the previous life').toBe(false);
+    expect(existsSync(join(slotsDir, `.pause-${foreign}`)), 'the live marker of the real holder stays').toBe(true);
+  });
+
+  it('the claim of a holder names the start of its process, so a recycled pid cannot inherit it', () => {
+    expect(claimPause(slotsDir), 'the claim lands').toBe(true);
+    const marker = JSON.parse(readFileSync(join(slotsDir, `.pause-${process.pid}`), 'utf8')) as { pid: number; start: number | null };
+    expect(marker.pid, 'the marker names this pid').toBe(process.pid);
+    expect(marker.start, 'the marker names the start of this process (null where procfs is missing)').toBe(procStartTime(process.pid));
+    expect(pauseInForce(slotsDir).map((h) => h.pid), 'the identified claim stands as a live own pause').toEqual([process.pid]);
+  });
+
+  it('a taken slot names the start of its owner, so a recycled pid cannot inherit it', () => {
+    const file = tryAcquireSlot(slotsDir, 1);
+    expect(file, 'the take').toBeTruthy();
+    const slot = JSON.parse(readFileSync(file as string, 'utf8')) as { pid: number; start: number | null };
+    expect(slot.start, 'the slot names the start of this process (null where procfs is missing)').toBe(procStartTime(process.pid));
+  });
+
+  it('a slot whose start names a previous life of a recycled pid frees the capacity again', () => {
+    const recycled = sleeperPid();
+    const file = join(slotsDir, 'slot-recycled.json');
+    writeFileSync(file, JSON.stringify({ pid: recycled, ts: Date.now(), start: 1 }), 'utf8');
+    expect(tryAcquireSlot(slotsDir, 1), 'the recycled pid does not fill the limit').toBeTruthy();
+    expect(existsSync(file), 'the taker removes the slot of the recycled pid').toBe(false);
   });
 
   it('holdSlots claims the pause at its start for regular takers and unmarks it at the release', () => {
@@ -317,6 +371,25 @@ describe('provider-task start and overlapping holders', () => {
     expect(started.status, `the start goes through without the pause: ${started.stderr}`).toBe(0);
     expect(started.stdout.trim(), 'the id of the started task').toMatch(/^[0-9a-f]{8}$/);
     expect(taskFiles(), 'the started task has its state file').toHaveLength(1);
+  });
+
+  it('the read-only start check does not count the slot of a recycled pid against the limit', () => {
+    const recycled = sleeperPid();
+    writeFileSync(join(slotsDir, 'slot-recycled.json'), JSON.stringify({ pid: recycled, ts: Date.now(), start: 1 }), 'utf8');
+    const teamStub = join(dir, 'team-stub-recycled.sh');
+    writeFileSync(teamStub, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const startEnv = envOf({
+      ANTHROPIC_BASE_URL: '',
+      CLAUDE_PLUGIN_ROOT: '',
+      OMC_PROVIDER: '',
+      OMC_STATE_DIR: join(dir, 'omc-state'),
+      OMC_PROVIDER_TASK_TEAM_BIN: teamStub,
+      OMC_PROVIDER_MAX_SESSIONS: '1',
+    });
+    const args = [PROVIDER_TASK, 'start', '--cwd', dir, 'a probe task against a recycled slot'];
+    const started = spawnSync(process.execPath, args, { encoding: 'utf8', env: startEnv, timeout: 30000 });
+    expect(started.status, `the start goes through: ${started.stderr}`).toBe(0);
+    expect(started.stdout.trim(), 'the id of the started task').toMatch(/^[0-9a-f]{8}$/);
   });
 
   it('the markers of two holders stand side by side, and the end of one leaves the pause of the other in force', async () => {

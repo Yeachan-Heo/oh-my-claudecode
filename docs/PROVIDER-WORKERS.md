@@ -148,6 +148,9 @@ without it, a start whose polling wins the race against the next pass takes the 
 provider exits, spending the quota the pause protects. One file per holder, so overlapping holders keep their own claims
 and the end of one does not unmark the pause of another. A holder is exempt while its own marker stands, and a marker of
 a holder that died without its release is removed by the next taker like a slot of a dead owner: the pool unlocks itself.
+Marker and slot files carry the start identity of their process (field 22 of `/proc/<pid>/stat` where procfs
+exists), so a pid the OS hands to an unrelated process can neither keep a dead pause in force nor inherit the
+exemption of its previous life; records from an older writer are still judged by the pid alone.
 The read-only free-slot check of `provider-task start` refuses with exit 3 on the same marker state, so a start cannot
 slip past it while the pool is held but not yet refilled. It is meant
 to run as the `pause_command` of the five-hour limit guard (see `tools/five-hour-guard/README.md`): the guard starts it when

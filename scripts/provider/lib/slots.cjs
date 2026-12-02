@@ -1,10 +1,11 @@
 // Session slots: a machine-wide limit on concurrently running provider sessions.
-// A slot is a JSON file { pid, ts } in <stateDir>/slots. Dead owners, slots of this same pid
-// (a previous life of a recycled pid) and corrupt or very old slots are removed while a slot is
-// taken, unless the taker names them as slots it still holds (ownSlots, how holdSlots keeps its own).
+// A slot is a JSON file { pid, ts, start } in <stateDir>/slots. Dead owners, slots of this same pid
+// (a previous life of a recycled pid), slots whose start identity names another life of their pid and corrupt or
+// very old slots are removed while a slot is taken, unless the taker names them as slots it still holds (ownSlots,
+// how holdSlots keeps its own).
 // Starts above the limit wait (polling) for profile.limits.slotWaitMs; 0 means refuse at once.
 // Races between parallel starts are serialized by a lock file (O_EXCL, owner pid and timestamp inside).
-// A limit pause in force is a set of pause markers, one .pause-<pid> ({ pid, ts }) per live pool holder, written at
+// A limit pause in force is a set of pause markers, one .pause-<pid> ({ pid, ts, start }) per live pool holder, written at
 // the holder's start and removed at its release: while a live marker of another process stands, tryAcquireSlot refuses
 // every regular taker (a holder is exempt while its own marker stands), so the pool stays held between the holder's
 // refill passes instead of leaking a freed slot to a start that wins the race against the next pass. One file per
@@ -21,6 +22,18 @@ const SLOT_MAX_AGE_MS = 24 * 86400_000;
 // True when the process exists, including one owned by another user (EPERM).
 const alive = (pid) => {
   try { process.kill(pid, 0); return true; } catch (e) { return Boolean(e && e.code === 'EPERM'); }
+};
+// The start identity of a process: field 22 of /proc/<pid>/stat, the clock ticks after boot at which the kernel
+// started it (the same field provider-task.cjs stores for a started task). Two lives of one pid get two values,
+// which separates a live holder from a recycled pid. Every reader on one machine reads the same raw field, so the
+// comparison needs no unit conversion. Null when it cannot be read: the process is gone, or there is no procfs
+// (records written there carry no identity and are judged by the pid alone, like before).
+const startIdentity = (pid) => {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const start = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
+    return Number.isSafeInteger(start) && start > 0 ? start : null;
+  } catch { return null; }
 };
 
 // The session limit of a profile, validated the way every slot taker validates it.
@@ -115,7 +128,9 @@ function tryAcquireSlot(dir, limit, ownSlots = null) {
         try { unlinkSync(file); } catch { /* race */ }
         continue;
       }
-      if (!ownSlots?.has(file) && (!alive(slot.pid) || slot.pid === process.pid || Date.now() - slot.ts > SLOT_MAX_AGE_MS)) {
+      // A slot whose writer chose to be identified beyond the pid (start, see startIdentity) belongs to the
+      // process at that pid only while the start read there matches: a recycled pid frees the capacity again.
+      if (!ownSlots?.has(file) && (!alive(slot.pid) || slot.pid === process.pid || Date.now() - slot.ts > SLOT_MAX_AGE_MS || (slot.start != null && startIdentity(slot.pid) !== slot.start))) {
         try { unlinkSync(file); } catch { /* race */ }
         continue;
       }
@@ -129,7 +144,7 @@ function tryAcquireSlot(dir, limit, ownSlots = null) {
     const pauseAgain = readPause(dir);
     if (!own && pauseAgain.length > 0) return null;
     const file = join(dir, `slot-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
-    writeFileSync(file, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+    writeFileSync(file, JSON.stringify({ pid: process.pid, ts: Date.now(), start: startIdentity(process.pid) }));
     return file;
   });
   return taken ?? null;
@@ -143,8 +158,17 @@ function releaseSlot(file) {
   try { unlinkSync(file); return true; } catch { return false; }
 }
 
-// One read-only scan of the pause markers in the slot directory: the entries ({ pid, ts }) of the holders that are
-// this process or alive and not too old (see holdSlots). Markers of dead holders are ignored here, not removed: the
+// One predicate for every judgement of a pause marker: a marker is live when the identity it claims still holds.
+// A marker that names the start of its writer (start, see startIdentity) belongs to the process at that pid only
+// while the start read there matches, so a recycled pid fails the check although signal 0 still reaches it; a
+// marker without the field, from an older writer or a system without procfs, is judged by the pid alone. Beyond
+// that it is this process's own (the holder is exempt while its own marker stands) or names another process that
+// is alive and not too old.
+const pauseIsLive = (pause) => Boolean(pause)
+  && (pause.start == null || startIdentity(pause.pid) === pause.start)
+  && (pause.pid === process.pid || (alive(pause.pid) && Date.now() - pause.ts <= SLOT_MAX_AGE_MS));
+// One read-only scan of the pause markers in the slot directory: the entries ({ pid, ts, start }) of the live
+// holders (pauseIsLive above; see holdSlots). Markers of dead holders are ignored here, not removed: the
 // scan of a read-only consumer (the free-slot check of provider-task start) changes nothing, the cleanup is the next
 // taker's (readPause). Unreadable content is ignored and blocks nothing: a concurrent claim can be caught mid-write,
 // and a corrupt marker can never become valid again on its own.
@@ -156,13 +180,15 @@ function pauseInForce(dir) {
     if (!/^\.pause-/.test(name)) continue;
     let pause = null;
     try { pause = JSON.parse(readFileSync(join(dir, name), 'utf8')); } catch { continue; }
-    if (pause && (pause.pid === process.pid || (alive(pause.pid) && Date.now() - pause.ts <= SLOT_MAX_AGE_MS))) holders.push(pause);
+    if (pauseIsLive(pause)) holders.push(pause);
   }
   return holders;
 }
 
-// The live pause of the directory for a taker, with the cleanup: a parsed marker whose holder is dead or too old is
-// removed, so a holder that died without its release unlocks the pool here too. Every marker is validated on its own
+// The live pause of the directory for a taker, with the cleanup: a parsed marker that is not live (a dead holder,
+// one past the age limit, one whose start identity names another life of its pid) is removed, so a holder that
+// died without its release unlocks the pool here too, also when the OS has handed its pid to an unrelated process.
+// Every marker is validated on its own
 // content at cleanup time, not against the set the first scan built: the claim of a holder can be published between
 // the two scans (claimPause writes the marker without the lock when a taker holds the lock past its fallback window,
 // for example one stalled inside the first scan), and a marker judged on that stale set would unlink the only marker
@@ -174,7 +200,7 @@ function readPause(dir) {
     const file = join(dir, name);
     let pause = null;
     try { pause = JSON.parse(readFileSync(file, 'utf8')); } catch { continue; }
-    const valid = pause && (pause.pid === process.pid || (alive(pause.pid) && Date.now() - pause.ts <= SLOT_MAX_AGE_MS));
+    const valid = pauseIsLive(pause);
     if (!valid) { try { unlinkSync(file); } catch { /* a parallel taker removed it */ } }
   }
   return holders;
@@ -185,13 +211,15 @@ function readPause(dir) {
 // takers use, so no start sits in a critical section that misses the marker. The lock of another taker is waited for
 // a few passes at most; if it still does not come, the marker is written without it: the claim is one writeFileSync,
 // and the hold then begins one pass later than the start of the holder instead of never. A stale marker of a
-// previous life of this pid is overwritten with a fresh one. Returns true when a write of this call landed, false
+// previous life of this pid is overwritten with a fresh one. The marker names the start identity of this process
+// (start, see startIdentity), so a pid the OS later hands to another process cannot inherit the claim.
+// Returns true when a write of this call landed, false
 // when the directory refused the marker (a directory or an unwritable file at the predictable path): the caller
 // retries the claim (holdSlots on every take) instead of staying unmarked for the rest of the pause.
 function claimPause(dir) {
   const file = join(dir, `.pause-${process.pid}`);
   let claimed = false;
-  const claim = () => { writeFileSync(file, JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8'); claimed = true; return true; };
+  const claim = () => { writeFileSync(file, JSON.stringify({ pid: process.pid, ts: Date.now(), start: startIdentity(process.pid) }), 'utf8'); claimed = true; return true; };
   try {
     for (let tries = 0; tries < 10 && underSlotLock(dir, claim) !== true; tries += 1) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, POLL_MS);

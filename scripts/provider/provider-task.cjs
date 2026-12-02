@@ -238,7 +238,9 @@ function liveSlots() {
     if (!/^slot-/.test(f)) continue;
     let d = null;
     try { d = JSON.parse(readFileSync(join(dir, f), 'utf8')); } catch { continue; }
-    if (!d || typeof d.pid !== 'number' || !isAlive(d.pid) || d.pid === process.pid || Date.now() - (d.ts || 0) > SLOT_MAX_AGE_MS) continue;
+    // A slot that names the start of its owner belongs to the process at that pid only while the start read there
+    // matches (readStarttime, the same field the slot module writes): a recycled pid frees the capacity again.
+    if (!d || typeof d.pid !== 'number' || !isAlive(d.pid) || d.pid === process.pid || Date.now() - (d.ts || 0) > SLOT_MAX_AGE_MS || (d.start != null && readStarttime(d.pid) !== d.start)) continue;
     live.push(d);
   }
   const pausedBy = pauseInForce(dir).find((h) => h.pid !== process.pid) || null;
