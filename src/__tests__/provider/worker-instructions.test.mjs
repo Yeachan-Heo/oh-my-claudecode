@@ -456,3 +456,62 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(instructions.coveredByDeny('/anywhere/x.md', ['Read(*)'])).toBe(true);
   });
 });
+// Platform-aware path judgments: the area containment, the secrets-directory segments and the team
+// marker must read Windows paths (both separators, letter case no boundary) and POSIX paths alike,
+// because native Windows workers are a supported layout (experimental, psmux) and realpath and
+// resolve return backslash paths there. These cases judge string shapes through an explicit
+// platform argument and touch no file system, so they run on every platform.
+describe('provider worker project instructions: platform-aware path judgments', () => {
+  it('(WI-32) the area containment reads Windows paths: a file of the task root is inside the area, a sibling whose name only extends the root is not, and letter case or mixed separators do not refuse', () => {
+    expect(instructions.withinArea('C:\\repo\\CLAUDE.md', ['C:\\repo'], 'win32')).toBe(true);
+    expect(instructions.withinArea('C:\\repo\\sub\\AGENTS.md', ['C:\\repo'], 'win32')).toBe(true);
+    expect(instructions.withinArea('C:\\repository\\CLAUDE.md', ['C:\\repo'], 'win32')).toBe(false);
+    expect(instructions.withinArea('c:\\repo\\CLAUDE.md', ['C:\\Repo'], 'win32')).toBe(true);
+    expect(instructions.withinArea('C:/repo/notes.md', ['C:\\repo'], 'win32')).toBe(true);
+    expect(instructions.withinArea('C:\\x.md', ['C:\\'], 'win32')).toBe(true);
+    expect(instructions.withinArea('C:\\other\\CLAUDE.md', ['C:\\repo'], 'win32')).toBe(false);
+    expect(instructions.withinArea('D:\\repo\\CLAUDE.md', ['C:\\repo'], 'win32')).toBe(false);
+  });
+  it('(WI-33) the POSIX containment is unchanged: a file inside passes, a sibling whose name only extends the root does not, and a non-array area contains nothing', () => {
+    expect(instructions.withinArea('/t/notes.md', ['/t'], 'linux')).toBe(true);
+    expect(instructions.withinArea('/t/sub/notes.md', ['/t'], 'linux')).toBe(true);
+    expect(instructions.withinArea('/t2/notes.md', ['/t'], 'linux')).toBe(false);
+    expect(instructions.withinArea('/t/notes.md', '/t', 'linux')).toBe(false);
+  });
+  it('(WI-34) the containment of one root judges through a separator boundary: a root equals its file area, a name that only extends the root is outside, on both platforms', () => {
+    expect(instructions.pathWithin('C:\\repo\\n.md', 'C:\\repo', 'win32')).toBe(true);
+    expect(instructions.pathWithin('C:\\repo', 'C:\\repo', 'win32')).toBe(true);
+    expect(instructions.pathWithin('C:\\rep\\n.md', 'C:\\repo', 'win32')).toBe(false);
+    expect(instructions.pathWithin('C:\\repox\\n.md', 'C:\\repo', 'win32')).toBe(false);
+    expect(instructions.pathWithin('/t/n.md', '/t', 'linux')).toBe(true);
+    expect(instructions.pathWithin('/t/n.md', '/t/', 'linux')).toBe(false); // the POSIX branch keeps its own spelling rules
+    expect(instructions.pathWithin('/t2/n.md', '/t', 'linux')).toBe(false);
+  });
+  it('(WI-35) a secrets-directory segment is judged on Windows paths like on POSIX paths, at backslash separators too', () => {
+    for (const segment of ['safe', 'Safe', '.safe', 'safe.bak', 'old-safe', '.safe2']) {
+      expect(instructions.inVaultDirectory(`C:\\x\\${segment}\\n.md`, 'win32'), segment).toBe(true);
+    }
+    expect(instructions.inVaultDirectory('C:\\x\\safeguard\\n.md', 'win32')).toBe(false);
+    expect(instructions.inVaultDirectory('C:\\x\\notes.md', 'win32')).toBe(false);
+    expect(instructions.inVaultDirectory('/x/safeguard/n.md', 'linux')).toBe(false);
+  });
+  it('(WI-36) the task directory of a team worktree path is cut at the last team marker, at backslash separators too, and a path without the marker stays whole', () => {
+    expect(instructions.taskDirectory('C:\\r\\.omc\\team\\outer\\worktrees\\w1\\.omc\\team\\inner\\worktrees\\w2', 'win32')).toBe('C:\\r\\.omc\\team\\outer\\worktrees\\w1');
+    expect(instructions.taskDirectory('C:\\r\\.omc\\team\\outer\\worktrees\\w2', 'win32')).toBe('C:\\r');
+    expect(instructions.taskDirectory('C:\\r\\plain\\w2', 'win32')).toBe('C:\\r\\plain\\w2');
+    expect(instructions.taskDirectory('C:\\r\\.omc\\other\\w2', 'win32')).toBe('C:\\r\\.omc\\other\\w2');
+    expect(instructions.taskDirectory('/r/.omc/team/outer/worktrees/w1/.omc/team/inner/worktrees/w2', 'linux')).toBe('/r/.omc/team/outer/worktrees/w1');
+    expect(instructions.taskDirectory('/r/plain/w2', 'linux')).toBe('/r/plain/w2');
+  });
+  it('(WI-37) a secret-named segment of a Windows path is refused like a POSIX one, an ordinary document passes', () => {
+    expect(instructions.hasSecretName('C:\\repo\\secrets.md')).toBe(true);
+    expect(instructions.hasSecretName('C:\\x\\env\\credentials.md')).toBe(true);
+    expect(instructions.hasSecretName('C:\\repo\\CLAUDE.md')).toBe(false);
+    expect(instructions.hasSecretName('C:\\repo\\task-id-7.md')).toBe(false);
+  });
+  it('(WI-38) an import token is absolute the way the platform says: a Windows token with a drive letter is not joined under the directory of its file, a relative one still is', () => {
+    expect(instructions.instructionImports('see @C:\\n\\x.md and @rel.md', 'C:\\r', 'C:\\h', 'win32')).toEqual(['C:\\n\\x.md', 'C:\\r\\rel.md']);
+    expect(instructions.instructionImports('home @~/x.md', 'C:\\r', 'C:\\h', 'win32')).toEqual(['C:\\h\\x.md']);
+    expect(instructions.instructionImports('see @/a/x.md and @rel.md', '/r', '/h', 'linux')).toEqual(['/a/x.md', '/r/rel.md']);
+  });
+});

@@ -16,15 +16,16 @@
 // the user settings file or of the host managed settings file (the child loads the user file itself
 // through the user source and the host applies managed settings above every other level, so the
 // host judges the same rules at tool time; an ask rule cannot be confirmed by this pre-read, so the
-// file is skipped), and an import target must lie
-// inside the task working directory or the config directory (a chain file whose directory lies
-// above the task working directory keeps the old rule and needs no area check: it is the machine
-// rules chain). Every refusal is one line into `warnings` with the path itself and no file content;
+// file is skipped), and an import target must lie inside the task working directory or the config
+// directory (the containment judged the way the platform names its paths, both separators and no
+// letter-case boundary on Windows; a chain file whose directory lies above the task working
+// directory keeps the old rule and needs no area check: it is the machine rules chain). Every
+// refusal is one line into `warnings` with the path itself and no file content;
 // the start never fails on an instruction file.
 
 const { constants: fsConstants, existsSync, fstatSync, openSync, readSync, closeSync, readlinkSync, realpathSync, statSync } = require('node:fs');
 const { homedir } = require('node:os');
-const { dirname, join, resolve } = require('node:path');
+const { dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
 
 // The two canonical names per directory first, then AGENTS.md, then the nested .claude files the
 // host context discovery reads as well (.claude/CLAUDE.md is where the documented local setup of
@@ -86,6 +87,15 @@ const TOTAL_LIMIT_FILE = 8 * 1024 * 1024;
 // evaluate an import inside a code block or a code span, so an example there must not queue a file.
 const IMPORT_RE = /(?:^|(?<=[\s(]))@(\S+)/g;
 
+// The task directory of a real working directory path: the part before the LAST team marker, or the
+// directory itself when no marker is present (a plain task directory of a team without worktrees,
+// or a worktree layout whose state is outside the repository). The marker is /.omc/team/, and on
+// Windows also its backslash spelling, because the real path there carries backslash separators.
+const taskDirectory = (realCwd, platform = process.platform) => {
+  const posix = realCwd.lastIndexOf('/.omc/team/');
+  const marker = platform === 'win32' ? Math.max(posix, realCwd.lastIndexOf('\\.omc\\team\\')) : posix;
+  return marker > 0 ? realCwd.slice(0, marker) : realCwd;
+};
 // The directory and its ancestors up to the root of the file system, the directory first.
 function chainDirectories(dir) {
   const chain = [];
@@ -143,16 +153,33 @@ function readInstructionFile(file, warnings, validated) {
 
 // The resolved-path filters. isDocument: the extension allowlist. hasSecretName: a file whose
 // resolved base name looks like a secret (SECRET_NAME_RE). inVaultDirectory: a resolved path with a
-// vault-named segment. withinArea: the resolved path lies inside one of the allowed roots, the roots
-// themselves resolved through their links (a worker directory or a HOME given through a symlink must
-// not refuse its own imports).
+// vault-named segment, the segments split at the separators the platform writes (the slash, and the
+// backslash on Windows). withinArea: the resolved path lies inside one of the allowed roots
+// (pathWithin below), the roots themselves resolved through their links (a worker directory or a
+// HOME given through a symlink must not refuse its own imports). The judgements take the platform
+// the paths are spelled in, default the platform of this process: native Windows workers are a
+// supported layout (experimental, the docs say so), and realpath and resolve return backslash
+// paths there, so a judgement spelled for the slash alone would refuse every import.
 const isDocument = (path) => DOCUMENT_EXTENSIONS.some((r) => path.toLowerCase().endsWith(r));
 const hasSecretName = (path) => SECRET_NAME_RE.test(path);
-const inVaultDirectory = (path) => path.split('/').some(vaultNamedSegment);
-const withinArea = (path, area) => Array.isArray(area) && area.some((root) => {
+const inVaultDirectory = (path, platform = process.platform) => path.split(platform === 'win32' ? /[\\/]/ : '/').some(vaultNamedSegment);
+// The containment of a path in a root, the way the platform names its paths: on Windows the
+// separators are the slash and the backslash and the letter case is no boundary (realpath and
+// resolve keep the case of the input there, so a task root resolved as C:\Repo holds a file asked
+// by c:\repo\notes.md), elsewhere the separator is the slash and the case matters. The judgement
+// runs on whole segments, so a root that ends in separators (a drive root C:\) contains through
+// its last segment and a name that merely extends the root (C:\repository against C:\repo) stays
+// outside.
+const pathWithin = (path, root, platform = process.platform) => {
+  if (platform !== 'win32') return path === root || path.startsWith(`${root}/`);
+  const p = String(path).toLowerCase().split(/[\\/]+/).filter((segment) => segment !== '');
+  const r = String(root).toLowerCase().split(/[\\/]+/).filter((segment) => segment !== '');
+  return r.length > 0 && r.length <= p.length && r.every((segment, i) => p[i] === segment);
+};
+const withinArea = (path, area, platform = process.platform) => Array.isArray(area) && area.some((root) => {
   let k;
-  try { k = realpathSync(root); } catch { k = resolve(root); }
-  return path === k || path.startsWith(`${k}/`);
+  try { k = realpathSync(root); } catch { k = (platform === 'win32' ? win32Path.resolve : resolve)(root); }
+  return pathWithin(path, k, platform);
 });
 
 // A resolved or requested path covered by a carried project deny (or ask) rule. The carried rules
@@ -395,17 +422,23 @@ function withoutCodeRanges(text) {
 // The @path imports of one file's text, resolved against the directory of the file (its real path);
 // ~ expands to the home directory (the home of the worker) and absolute paths stay as written. The
 // trailing punctuation of the prose around the token is cut in a linear pass from the end (an
-// anchored regexp backtracked quadratically on a long punctuation run).
-function instructionImports(text, fileDir, home) {
+// anchored regexp backtracked quadratically on a long punctuation run). Absoluteness is judged the
+// way the platform judges it (a drive letter or a leading separator on Windows, a leading slash
+// elsewhere, default the platform of this process), so a Windows token is not joined under the
+// directory of its file; the joins use the same platform's spellings.
+function instructionImports(text, fileDir, home, platform = process.platform) {
   const out = [];
+  const windows = platform === 'win32';
+  const absolute = windows ? win32Path.isAbsolute : isAbsolute;
+  const joinPaths = windows ? win32Path.join : join;
   for (const m of withoutCodeRanges(text).matchAll(IMPORT_RE)) {
     const token = m[1];
     let end = token.length;
     while (end > 0 && ')[].,;:!?\'"?'.includes(token[end - 1])) end -= 1;
     if (!end) continue;
     const cut = token.slice(0, end);
-    const path = cut.startsWith('~') ? join(home || homedir(), cut.slice(1)) : cut;
-    out.push(path.startsWith('/') ? path : join(fileDir, path));
+    const target = cut.startsWith('~') ? joinPaths(home || homedir(), cut.slice(1)) : cut;
+    out.push(absolute(target) ? target : joinPaths(fileDir, target));
   }
   return out;
 }
@@ -441,8 +474,9 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
   const userInstructionFile = (() => { const f = join(configDirectory, 'CLAUDE.md'); try { return realpathSync(f); } catch { return resolve(f); } })();
   // The task directory of this worker run. A chain file whose directory lies inside it (the task
   // directory itself or a worktree below it) passes the task-area boundary like an import target; a
-  // chain file above it (the machine rules chain) does not. Nested teams count from the LAST
-  // /.omc/team/ marker. Both judgements run on the physical layout (realpath, resolve when realpath
+  // chain file above it (the machine rules chain) does not. Nested teams count from the LAST team
+  // marker (/.omc/team/, its backslash spelling on Windows) through taskDirectory. Both judgements
+  // run on the physical layout (realpath, resolve when realpath
   // fails): the marker is sought in the real path of the working directory and a chain directory is
   // judged by its real path, so a worktree directory or a chain directory given through a symlink
   // keeps the task directory of its target (a link into the task directory counts as inside, the
@@ -450,12 +484,11 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
   // marker (a plain task directory of a team without worktrees, or a worktree layout whose state is
   // outside the repository) is its own task directory.
   const realCwd = (() => { try { return realpathSync(cwd); } catch { return resolve(cwd); } })();
-  const marker = realCwd.lastIndexOf('/.omc/team/');
-  const taskDir = marker > 0 ? realCwd.slice(0, marker) : realCwd;
+  const taskDir = taskDirectory(realCwd);
   const aboveTask = (dir) => {
     let d;
     try { d = realpathSync(dir); } catch { d = resolve(dir); }
-    return d !== taskDir && !d.startsWith(`${taskDir}/`);
+    return !pathWithin(d, taskDir);
   };
   const budget = totalLimit === null ? TOTAL_LIMIT_FILE : (Number.isFinite(totalLimit) ? totalLimit : TOTAL_LIMIT_ARG);
   // The execve parenthetical of the budget line names the fallback road only; on the file road no
@@ -544,11 +577,13 @@ module.exports = {
   TOTAL_LIMIT_ARG,
   TOTAL_LIMIT_FILE,
   chainDirectories,
+  taskDirectory,
   readInstructionFile,
   isDocument,
   hasSecretName,
   inVaultDirectory,
   withinArea,
+  pathWithin,
   coveredByDeny,
   instructionImports,
   projectInstructions,
