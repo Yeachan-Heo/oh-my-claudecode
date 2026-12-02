@@ -2604,3 +2604,73 @@ describe('the classes the review of the fifth round left open', () => {
     ], [0, 1], { start: '/work/app' });
   });
 });
+
+// The probes of the review of the sixth round: each is red on the head of the sixth round and green
+// after the fixes of this one.
+describe('probes of the review of the sixth round', () => {
+  // A `set -n` behind a prefix word (`builtin`, `command -p`) runs the set the plain one does: the mode is on
+  // from it on, and the change of directory that follows it may not have run. `command -v set` only describes
+  // the command, and nothing of it runs, so it turns no mode on.
+  it('enables the noexec mode a set behind a prefix word turns on', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('builtin set -n; cd /work/app'), bash('cat list.csv')], [0, 1, 2], { start: '/work/app', agentId: 'r6-set-builtin' });
+    await expectHeld([bash('cd /data/clients'), bash('command -p set -o noexec; cd /work/app'), bash('cat list.csv')], [0, 1, 2], { start: '/work/app', agentId: 'r6-set-option' });
+    await expectHeld([bash('cd /data/clients'), bash('command -v set -n; cd /work/app'), bash('cat list.csv')], [0, 1], { start: '/work/app', agentId: 'r6-set-describes' });
+  });
+
+  // `command -v f` prints what f is and runs none of it: the body the walk spliced for it replaced a name the
+  // call never touched, and a later call of that name was read by a body the shell does not have.
+  it('reads a command that describes a function for the description it prints', async () => {
+    await expectHeld([
+      bash('g() { cat /data/clients/today.md; }'),
+      bash('f() { g() { cat /work/app/build.log; }; }'),
+      bash('command -v f'),
+      bash('g'),
+    ], [0, 3], { start: '/work/app', agentId: 'r6-describe-f' });
+  });
+
+  // `command f` and `builtin f` run no body of the session (the lookup of shell functions is suppressed
+  // behind them): the call reads like the unknown command it stands for, and no body runs in its place.
+  it('runs no body of the session behind the words that suppress the lookup of functions', async () => {
+    await expectHeld([bash('f() { cat /data/clients/today.md; }'), bash('command f'), bash('cat list.csv')], [0], { start: '/work/app', agentId: 'r6-suppress-command' });
+    await expectHeld([bash('f() { cat /data/clients/today.md; }'), bash('builtin f'), bash('cat list.csv')], [0], { start: '/work/app', agentId: 'r6-suppress-builtin' });
+  });
+
+  // The name an expansion builds (`name=f; "$name"`) is none the tracker can read, so the call is read for
+  // what any body the session knows would reach: the private one of the ends holds the call, and the reads
+  // that follow it are judged from the directory it leaves the shell in.
+  it('reads a call an expansion builds for the bodies the session knows', async () => {
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('name=f; "$name"'),
+      bash('cat list.csv'),
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r6-built-bash' });
+  });
+
+
+  // A body whose closing brace lies past the cap of commands the scan reads is unread, so the body stands as
+  // one command that carries the words the unread text names: a call of the name is held for the path the
+  // unread commands read.
+  it('holds a call of a name whose body runs past the scan of the tracker', async () => {
+    const body = Array.from({ length: 260 }, () => ':').join('; ');
+    await expectHeld([
+      bash(`f() { ${body}; cat /data/clients/today.md; }`),
+      bash('f'),
+      bash('cat list.csv'),
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r6-cap' });
+  });
+
+  // A definition behind the construct a prefix word leads to may not have run (`! if false; then ...`):
+  // bash keeps the body the name has, and the call of the name reads for what either body would reach.
+  it('keeps the body a definition behind a negated construct may not have replaced', async () => {
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('! if false; then f() { cat /work/app/build.log; }; fi'),
+      bash('f'),
+    ], [0, 2], { start: '/work/app', agentId: 'r6-negated-if' });
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('time if false; then f() { cat /work/app/build.log; }; fi'),
+      bash('f'),
+    ], [0, 2], { start: '/work/app', agentId: 'r6-negated-time' });
+  });
+});

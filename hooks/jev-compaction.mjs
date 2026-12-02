@@ -1888,6 +1888,39 @@ function commandWord(words, powershell) {
   }
   return undefined;
 }
+// Whether the word a command runs stands behind `for`, `case` or `select`: the words of those constructs are
+// no commands (`case $m in ...` reads its selector word), so the word the walk reads there runs nothing.
+function behindWordList(words, powershell) {
+  let owner; // the prefix whose options are being read
+  for (const word of words) {
+    const plain = !powershell && word.includes('\\') ? unescaped(word) : word;
+    const w = plain === 'command' || plain === 'builtin' ? plain : word;
+    if (owner !== undefined && w.startsWith('-') && w !== '-') continue;
+    owner = OPTION_PREFIXES.has(w) ? w : undefined;
+    if (!(SHELL_PREFIXES.has(w) || CONSTRUCT_OPEN.has(w) || ASSIGNMENT.test(w))) return false;
+    if (WORDLIST_OPENERS.has(w)) return true;
+  }
+  return false;
+}
+// Whether the word a command runs sits behind `command` or `builtin`: both run it with the lookup of shell
+// functions suppressed (`command -v f` only describes one, `command f` and `builtin f` run no body of the
+// session), so a call whose verb stands behind either runs no body the session knows.
+function suppressedLookup(words) {
+  let owner; // the prefix whose options are being read
+  for (const word of words) {
+    const plain = word.includes('\\') ? unescaped(word) : word;
+    const w = plain === 'command' || plain === 'builtin' ? plain : word;
+    if (owner !== undefined && w.startsWith('-') && w !== '-') continue;
+    owner = OPTION_PREFIXES.has(w) ? w : undefined;
+    if (WORDLIST_OPENERS.has(w)) return false;
+    if (!(SHELL_PREFIXES.has(w) || CONSTRUCT_OPEN.has(w) || ASSIGNMENT.test(w))) return false;
+    if (w === 'command' || w === 'builtin') return true;
+  }
+  return false;
+}
+// The openers of the constructs whose words behind them are no commands (`for x in ...`, `case w in ...`,
+// `select x in ...`): the word they lead is the word of the construct, and no set or body runs behind them.
+const WORDLIST_OPENERS = new Set(['for', 'case', 'select']);
 const CONSTRUCT_CLOSE = new Set(['fi', 'done', 'esac']);
 // The text of the backslash escape of $'...' at `at` and its length (bash's ANSI-C quoting).
 const ANSI_C_ESCAPES = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?' };
@@ -2446,6 +2479,18 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
     const c = commands[j];
     if (CONSTRUCT_CLOSE.has(c.words[0])) constructs = Math.max(0, constructs - 1);
     if (CONSTRUCT_OPEN.has(c.words[0])) constructs++;
+    // The construct openers of the chain of prefixes count like the one of the first word does (`! if false; then
+    // f() { :; }; fi`): a definition behind them may not have run, so the body the name keeps is the one before.
+    let chainOwner;
+    for (let k = 1; k < c.words.length; k++) {
+      const plain = !powershell && c.words[k].includes('\\') ? unescaped(c.words[k]) : c.words[k];
+      const w = plain === 'command' || plain === 'builtin' ? plain : c.words[k];
+      if (chainOwner !== undefined && w.startsWith('-') && w !== '-') continue;
+      chainOwner = undefined;
+      if (!(SHELL_PREFIXES.has(w) || CONSTRUCT_OPEN.has(w) || ASSIGNMENT.test(w))) break;
+      if (CONSTRUCT_OPEN.has(w)) constructs++;
+      if (OPTION_PREFIXES.has(w)) chainOwner = w;
+    }
     if (listStarts) tables.push({ kind: 'list', map: new Map() });
     if (listStarts || c.before === '|') tables.push({ kind: 'member', map: new Map(), piped: c.before === '|' });
     // The name of a definition stands first in its command, or behind the word that opens the construct the
@@ -2496,7 +2541,14 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
         j = end;
         continue;
       }
-      install(name, [], false); // a body the tracker cannot bound: it runs nowhere here, and a call of the name changes nothing
+      // A body the tracker cannot bound (its closing brace lies past the cap of commands the scan reads): the
+      // commands the scan did not read are unread, so the body stands as one command that carries the words the
+      // unread text names, marked unread. A call of the name runs it in its place: the walk reads the paths the
+      // unread words name from the directory of the call, and the call counts as one that holds a change the
+      // tracker read none of.
+      const unread = [];
+      for (let q = start; q < commands.length; q++) unread.push(...commands[q].words, ...commands[q].redirects);
+      install(name, [{ words: unread, redirects: [], after: '', unexpanded: true }], false);
       for (let q = j; q <= (parens ? j + 1 : j); q++) out.push({ ...commands[q], noEffect: true });
       endOfCommand(c.after);
       if (parens) j++;
@@ -2507,7 +2559,23 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
     // (`read\it` runs `readit`), the way commandName reads the verbs it knows.
     const verb = commandWord(c.words, powershell);
     const called = verb === undefined ? undefined : (powershell ? verb : unescaped(verb));
-    const body = called !== undefined ? find(called) : undefined;
+    // A call of a name the shell runs behind `command` or `builtin` runs no body the session knows (the lookup of
+    // shell functions is suppressed there), and a name an expansion builds (`name=f; "$name"`, `e${x}it`) names
+    // none the tracker can read: the expansions are not read.
+    const suppressed = !powershell && suppressedLookup(c.words);
+    const built = !powershell && called !== undefined && !suppressed && !behindWordList(c.words, powershell) && /[$`]/.test(verb);
+    let body = called !== undefined && !suppressed ? find(called) : undefined;
+    if (body === undefined && built) {
+      // Conservatively the call is read for what any body the session knows would reach: the bodies stand between
+      // the markers of a union, and the private one of the ends holds the call.
+      const names = new Set();
+      for (const t of tables) for (const n of t.map.keys()) names.add(n);
+      for (const n of bodies.keys()) names.add(n);
+      const parts = [];
+      for (const n of names) { const b = find(n); if (b?.length) parts.push(b); }
+      if (parts.length === 1) body = [...parts[0]];
+      else if (parts.length > 1) body = parts.flatMap((p) => [UNION_SWITCH, ...p]).slice(1);
+    }
     if (body?.length) {
       // Out of the bound of commands one call may grow to (SPLICE_COMMANDS_MAX), or past the depth of calls
       // (`depth` deep at most): the expansion is not read, and the call counts as one that holds a change of
@@ -2594,6 +2662,25 @@ function setNoexec(args) {
     if (/^[+-][a-z]*n[a-z]*$/i.test(w)) on = w[0] === '-';
   }
   return on;
+}
+// The word `set` stands at in a command, past the chain of prefixes the walk of a change reads past (`builtin
+// set -n` and `command -p set -n` run the set the plain `set -n` does), or -1 when the command runs none:
+// `command -v set` only describes the command, and nothing of it runs.
+function setWordAt(words) {
+  let owner; // the prefix whose options are being read
+  for (let k = 0; k < words.length; k++) {
+    const plain = words[k].includes('\\') ? unescaped(words[k]) : words[k];
+    const w = plain === 'command' || plain === 'builtin' ? plain : words[k];
+    if (owner !== undefined && w.startsWith('-') && w !== '-') {
+      if (owner === 'command' && /^-[a-z]*[vV]/i.test(w)) return -1;
+      continue;
+    }
+    owner = undefined;
+    if (WORDLIST_OPENERS.has(w)) return -1;
+    if (!(SHELL_PREFIXES.has(w) || CONSTRUCT_OPEN.has(w) || ASSIGNMENT.test(w))) return commandName(words[k], false) === 'set' ? k : -1;
+    if (OPTION_PREFIXES.has(w)) owner = w;
+  }
+  return -1;
 }
 // The operators after which a new list starts.
 const SEPARATORS = new Set([';', '&', '', '(']);
@@ -2699,8 +2786,8 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     // apart (a member of one runs in a shell of its own). A command that changes nothing is read as it stands all
     // the same (a call of the host may start in a shell of its own, and fail closed reads too much rather than too
     // little), and the commands a body of a function definition holds run nowhere at all.
-    if (!powershell && !c.noEffect && before !== '|' && after !== '|' && after !== '&'
-      && words[0] !== undefined && commandName(words[0], powershell) === 'set' && setNoexec(words.slice(1))) noexec = true;
+    const setAt = !powershell && !c.noEffect && before !== '|' && after !== '|' && after !== '&' && words.length ? setWordAt(words) : -1;
+    if (setAt >= 0 && setNoexec(words.slice(setAt + 1))) noexec = true;
     if (c.noEffect) continue;
     if (listStarts) lists[subshells.length] = [now, previous, shell.stack.top, noexec];
     listStarts = SEPARATORS.has(after);
