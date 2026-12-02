@@ -111,12 +111,12 @@
  * directory and a session id, Jev rates each block (a paragraph, a closed fenced code block or a closed pasted tag of the user's own words or of an assistant
  * row; a whole message block of an agent row) of the rows before the tail on four levels: 3 and 2 leave the block word for word, 1 and 0 move it to a file of
  * the pastes directory and leave a trace, `[block moved at compaction: <n> chars in b/<file>...]` (level 1 adds the first BLOCK_HEAD_CHARS
- * characters, a direct reply its first and last ones); the directory the letter stands for is named once, in the header `[compaction trace files: b/ = <dir>]` that opens the result. A block with no verdict stays word for word, whatever its length, age or author: those are signals in
+ * characters, a direct reply its first and last ones); the directory the letter stands for is named once, in the header `[compaction trace files: b/ = <dir>]` that opens the result. A fractional answer rounds to the nearest level; a block with no verdict (the answer holds no number from 0 to 3, or its request failed or ran out of time) stays word for word, whatever its length, age or author: those are signals in
  * the question, not rules. The verdicts are files in the pastes directory, so a block is asked about once; the pass at the end of a turn (in the background)
  * and the one before the module's own request to compact fill them earlier. `shadow` asks, counts and writes the verdict files but changes nothing; `active`
  * acts only while the point itself is active. OMC_JEV_COMPACT_VERDICTS=off asks no question, OMC_JEV_COMPACT_BLOCK_QUESTIONS=shared states the wording of the
  * question once per request, OMC_JEV_COMPACT_WINDOW_CHARS sets the window of Jev in bytes (8000 or more), OMC_JEV_COMPACT_FULL_INPUT=active bounds the user's
- * words in a request by that window alone, and OMC_JEV_COMPACT_JEV_STAGES=active lets the verdicts decide what the stages of pasted text, long replies and agent messages to files decide by
+ * words in a request by that window alone, OMC_JEV_COMPACT_BLOCK_RETRY_MS (10 min) and OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS (6 h) bound the wait before a block whose request really went out and got no verdict is asked about again (the first interval is the base, then four times the last one, at most the cap; a request held back, skipped or cancelled is no attempt), and OMC_JEV_COMPACT_JEV_STAGES=active lets the verdicts decide what the stages of pasted text, long replies and agent messages to files decide by
  * fixed lengths while the verdicts run (the agent trim stays). The record gets `blocks` (counts and levels) and, with the switch set while the blocks switch is not off, `jev_stages`; the
  * background and preflight passes write a `verdicts_fill` record. See the section "verdicts of Jev on blocks of text" below for the rules.
  *
@@ -796,6 +796,7 @@ function freshState() {
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
     blockVerdicts: new Map(), blockHeld: new Map(), blockBackground: { busy: false, at: -Infinity, run: undefined, stop: false },
+    blockAsk: new Map(), // per session and per block: the failed attempts of the question and when the block may be asked about again (the host process keeps the module for the whole session, so no file is needed)
   };
 }
 let session = freshState();
@@ -842,6 +843,8 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_LONG_REPLIES: await $.env.get('OMC_JEV_COMPACT_LONG_REPLIES'),
     OMC_JEV_COMPACT_HOOK_ROW_PREFIXES: await $.env.get('OMC_JEV_COMPACT_HOOK_ROW_PREFIXES'),
     OMC_JEV_COMPACT_BLOCKS: await $.env.get('OMC_JEV_COMPACT_BLOCKS'),
+    OMC_JEV_COMPACT_BLOCK_RETRY_MS: await $.env.get('OMC_JEV_COMPACT_BLOCK_RETRY_MS'),
+    OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS: await $.env.get('OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS'),
     OMC_JEV_COMPACT_VERDICTS: await $.env.get('OMC_JEV_COMPACT_VERDICTS'),
     OMC_JEV_COMPACT_BLOCK_QUESTIONS: await $.env.get('OMC_JEV_COMPACT_BLOCK_QUESTIONS'),
     OMC_JEV_COMPACT_WINDOW_CHARS: await $.env.get('OMC_JEV_COMPACT_WINDOW_CHARS'),
@@ -969,6 +972,8 @@ export async function readConfig($) {
     blockTraces,
     verdicts: String(env.OMC_JEV_COMPACT_VERDICTS ?? '').trim().toLowerCase() === 'off' ? 'off' : 'active',
     blockQuestions: String(env.OMC_JEV_COMPACT_BLOCK_QUESTIONS ?? '').trim().toLowerCase() === 'shared' ? 'shared' : 'full',
+    blockRetryMs: positiveInt(env.OMC_JEV_COMPACT_BLOCK_RETRY_MS, 600000), // the first interval a block whose request went out without a verdict waits before it is asked about again; the next intervals grow four times per failed attempt
+    blockRetryMaxMs: positiveInt(env.OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS, 21600000), // the cap of the growing retry interval
     windowChars: /^[1-9]\d{3,6}$/.test(String(env.OMC_JEV_COMPACT_WINDOW_CHARS ?? '').trim()) && Number(env.OMC_JEV_COMPACT_WINDOW_CHARS) >= 8000 ? Number(env.OMC_JEV_COMPACT_WINDOW_CHARS) : undefined,
     fullInput: String(env.OMC_JEV_COMPACT_FULL_INPUT ?? '').trim() === 'active',
     jevStages: String(env.OMC_JEV_COMPACT_JEV_STAGES ?? '').trim() === 'active',
@@ -6056,10 +6061,11 @@ async function askBlockVerdicts($, cfg, items, opts) {
       for (const [q, en] of requests[k].map) {
         const s = scoreOf(r.value[q]);
         const scaled = s === undefined ? NaN : s * (QUESTION_CRITERIA.length - 1);
-        if (!(Math.abs(scaled - Math.round(scaled)) <= 1e-9)) continue; // a block answer is a whole level: no answer, or a fraction of one, is no verdict
+        const level = Math.round(scaled); // a fractional score rounds to the nearest level; the verdicts of the field made before the whole-number check existed show exactly these level bands
+        if (!(level >= 0 && level < QUESTION_CRITERIA.length)) continue; // no number, out of the scale, or a failed request still gives no verdict
         const row = levels.get(en.it) ?? { done: 0, z: en.z, max: -1, noul: 0 };
         row.done++;
-        row.max = Math.max(row.max, Math.round(scaled));
+        row.max = Math.max(row.max, level);
         row.noul = Math.max(row.noul, s);
         levels.set(en.it, row);
       }
@@ -6088,7 +6094,8 @@ async function askBlockVerdicts($, cfg, items, opts) {
     for (const v of files) cache.set(v.key, v);
     stats.written = await writeBlockVerdicts($, cfg, opts.sessionId, files, opts.writeDeadline ?? opts.deadline);
   }
-  return { verdicts, stats };
+  const sent = [...started].map((it) => it.key); // the blocks whose requests really went out: a held, skipped, cancelled or out-of-time one is not here
+  return { verdicts, stats, sent };
 }
 
 // A block of text may hold what a result that a private path withholds (OMC_JEV_COMPACT_PRIVATE_PATHS) holds: the paths its own words name say nothing about where the words come
@@ -6231,9 +6238,11 @@ export function withheldWithCopies(messages, cfg, marks, deadline) {
 // can be moved at all: not beyond the scan limits, with a trace shorter than its text in tokens, naming no secret path, unchanged by masking and quoting no result a private path
 // withholds (ctx.withheld: a function that gives their texts when a block is there to check; such a block loses a verdict made earlier, so no question and no file gets its words).
 // ctx: user (userTask), deadline, requestMs, minAge (only blocks that lived this many turns), low, cancel, writeDeadline, extra (fields of the header). Returns the counts; never rejects.
+// A block whose request really went out and got no verdict counts an attempt and waits blockRetryMs (four times the last interval per failed attempt, at most blockRetryMaxMs) before
+// it is asked about again; a request held back, skipped, cancelled or out of time is no attempt, and an answered block loses its counter.
 async function ensureBlockVerdicts($, cfg, plan, ctx) {
   const sessionId = plan.sessionId;
-  const stats = { items: plan.items.length, aged: 0, eligible: 0, known: 0, secret: 0, unchecked: 0, too_long: 0, too_short: 0 };
+  const stats = { items: plan.items.length, aged: 0, eligible: 0, known: 0, secret: 0, unchecked: 0, too_long: 0, too_short: 0, deferred: 0, attempts: 0 };
   try {
     const held = sessionMap(session.blockHeld, sessionId, () => new Set()); // blocks a secret holds back: the check is a function of the text
     const items = plan.items.filter((it) => it.age_turns >= (ctx.minAge ?? 0));
@@ -6254,7 +6263,11 @@ async function ensureBlockVerdicts($, cfg, plan, ctx) {
     const budget = { left: BLOCK_SCAN_BUDGET_CHARS, deadline: ctx.deadline };
     const quotes = eligible.length && ctx.withheld ? quoteIndex(await ctx.withheld()) : undefined;
     const toAsk = [];
+    const askState = sessionMap(session.blockAsk, sessionId, () => new Map()); // the retry counters of this session
+    const nowMs = Date.now();
     for (const it of eligible.filter((x) => !known.has(x.key) && !unread.has(x.key)).sort((a, b) => b.chars - a.chars)) {
+      const ask = askState.get(it.key);
+      if (ask && nowMs < ask.next_at) { stats.deferred++; continue; } // a block inside its interval is neither checked for a secret nor asked about
       const why = secretCheck(it.body, cfg.privatePaths, budget, cfg.pasteMaxChars);
       if (why === 'secret') { held.add(it.key); stats.secret++; } else if (why) stats.unchecked++;
       else if (quotes?.(it.body)) stats.secret++;
@@ -6270,7 +6283,17 @@ async function ensureBlockVerdicts($, cfg, plan, ctx) {
       header: (win) => blockHeader(ctx.user, win, ctx.extra),
       deadline: ctx.deadline, requestMs: ctx.requestMs ?? REQUEST_MS, sessionId, writeDeadline: ctx.writeDeadline, low: ctx.low === true, cancel: ctx.cancel,
     });
-    for (const [key, v] of run.verdicts) plan.verdicts.set(key, v);
+    for (const [key, v] of run.verdicts) { plan.verdicts.set(key, v); askState.delete(key); } // an answered block loses its counter
+    let counted = 0;
+    for (const key of run.sent) { // only requests that really went out count as attempts; a held, skipped, cancelled or out-of-time one does not
+      if (run.verdicts.has(key)) continue;
+      const st = askState.get(key) ?? { attempts: 0 };
+      st.attempts += 1;
+      st.next_at = Date.now() + Math.min(cfg.blockRetryMs * 4 ** (st.attempts - 1), cfg.blockRetryMaxMs); // 10 min, then 40 min, 160 min, at most 6 h by default
+      askState.set(key, st);
+      counted++;
+    }
+    stats.attempts = counted;
     stats.ask = run.stats;
   } catch (error) { stats.error = clip(oneLine(maskSecrets(String(error?.message ?? error))), 200); } // masked: the pass writes it into its record
   return stats;
