@@ -2071,6 +2071,8 @@ describe('a here-document whose mark is any shell word', () => {
     ['a mark with a backquoted parenthesis in a substitution', 'cat <<$(echo `printf )`)\nhello\n$(echo `printf )`)\ncd /work/app'],
     ['a mark with an escaped backquote in a backquoted substitution', 'cat <<$(echo `printf "%s\\`)" x`)\nhello\n$(echo `printf "%s\\`)" x`)\ncd /work/app'],
     ['an ANSI-C quoted mark with escapes', "cat <<$'E\\x4f\\106 \\'\\t'\nhello\nEOF '\t\ncd /work/app"],
+    ['a mark shaped like a parameter', "cat <<${x:-'END X'}\nhello\n${x:-'END X'}\ncd /work/app"],
+    ['an ANSI-C quoted mark with a NUL', "cat <<$'E\\0F'\nhello\nE\ncd /work/app"],
     ['a $"..." quoted mark', 'cat <<$"EOF"\nhello\nEOF\ncd /work/app'],
     ['an ANSI-C quoted mark with code points', "cat <<$'E\\u004f\\U00000046'\nhello\nEOF\ncd /work/app"],
     ['an ANSI-C quoted mark with a control character', "cat <<$'E\\cAF'\nhello\nE\x01F\ncd /work/app"],
@@ -2090,5 +2092,193 @@ describe('a here-document whose mark is any shell word', () => {
     ['inside $"..."', 'cat <<$"#E"\n#E \ncd /work/app\n#E'],
   ])('reads a line with the mark %s as data of the body', async (_label, command) => {
     await expectHeld([bash('cd /data/clients'), bash(command), bash('cat a.csv')], [0, 1, 2]);
+  });
+});
+
+describe('a change of directory the tracker did not follow before', () => {
+  // pushd -n / popd -n change only the stack of directories: the target of the change and the entry it drops are no
+  // directory the shell moves to, so what follows is read from the directory the shell stands in.
+  it('reads a pushd -n from the directory the shell stands in, not from the target of the change', async () => {
+    await expectHeld([bash('cd /data'), bash('pushd -n /tmp'), bash('cat clients/list.csv')], [2]);
+  });
+
+  it('reads a popd -n from the directory the shell stands in, not from the entry it drops', async () => {
+    await expectHeld([bash('cd /data'), bash('pushd /tmp'), bash('cd /data/clients'), bash('popd -n'), bash('cat list.csv')], [2, 4]);
+  });
+
+  it('runs the body of a function where it is called and nowhere where it is defined', async () => {
+    await expectHeld([bash('f() { cd /data/clients; }'), bash('cd /work'), bash('f'), bash('cat list.csv')], [0, 2, 3], { start: '/work' });
+  });
+
+  it('runs the body of a function keyword definition where it is called', async () => {
+    await expectHeld([bash('function f { cd /data/clients; }'), bash('f'), bash('cat list.csv')], [0, 1, 2], { start: '/work' });
+  });
+
+  it('sends the call of a definition whose body leads nowhere and reads the next one in the directory', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('f() { cd /work/app; }'), bash('cat list.csv')], [0, 2]);
+  });
+
+  it('sends the call of a definition with the function keyword and reads the next one in the directory', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('function f { cd /work/app; }'), bash('cat list.csv')], [0, 2]);
+  });
+
+  it('keeps the directory private when a call of a function the transcript never defined follows the change into one', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('build_all'), bash('cat list.csv')], [0, 1, 2]);
+  });
+
+  it('reads a change by $PWD as the change by the path that follows it', async () => {
+    await expectHeld([bash('cd /data'), bash('cd "$PWD/clients"'), bash('cat list.csv')], [1, 2]);
+  });
+
+  it('reads a change by ${PWD} as the change by the path that follows it', async () => {
+    await expectHeld([bash('cd /data'), bash('cd ${PWD}/clients'), bash('cat list.csv')], [1, 2]);
+  });
+
+  it('keeps the directory private when the change by $PWD names nothing beyond it', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('cd "$PWD"'), bash('cat list.csv')], [0, 1, 2]);
+  });
+
+  it('ends a word of ANSI-C quoting at a NUL the way an argument ends at one', async () => {
+    await expectHeld([bash(`cd $'/data/clients\\0/../../work/app'`), bash('cat list.csv')], [0, 1]);
+    await expectHeld([bash('cd /data'), bash(`cd $'/data/clients\\0/x'`), bash('cat list.csv')], [1, 2]);
+  });
+
+  it('reads a target of PowerShell whose backtick keeps a character of the name', async () => {
+    await expectHeld([bash('cd /data'), call('PowerShell', { command: 'Set-Location /data/cl`ients' }), bash('cat list.csv')], [1, 2]);
+  });
+
+  it('holds a search result that opens with the bare name of a private file under --heading', async () => {
+    await expectHeld([
+      { ...bash('rg --heading -H needle *'), text: (m) => `keys.txt\n3:needle found in the store\n${m} ${'v'.repeat(600)}` },
+      bash('cat build.log'),
+    ], [0], { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '/data/store/keys.txt' }, start: '/data/store' });
+  });
+
+  it('sends a search result whose headings name no private file', async () => {
+    await expectHeld([
+      { ...bash('rg --heading -H needle *'), text: (m) => `${m} ${'v'.repeat(600)}\nnote.txt\n3:needle found in the store\n` },
+      bash('cat build.log'),
+    ], [], { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '/data/store/keys.txt' }, start: '/data/store' });
+  });
+
+  it('leaves the directory as it is when set -n stops the commands after it', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('set -n; cd /work/app'), bash('cat list.csv')], [0, 1, 2]);
+  });
+
+  it('leaves the directory as it is when a set -n of an earlier call stops the change', async () => {
+    // The change under noexec may not have happened: it is read as one that may fail, so it leads into a
+    // listed directory and never out of one. Its own result names nothing of the listed directory.
+    await expectHeld([bash('cd /data/clients'), bash('set -n'), bash('cd /work/app'), bash('cat list.csv')], [0, 1, 3]);
+  });
+
+  it('leaves the directory as it is after set -o noexec, and nothing runs a set +n out of it', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('set -o noexec; cd /work/app'), bash('cat list.csv')], [0, 1, 2]);
+    // The change under noexec may not have happened: it is read as one that may fail, so it leads into a
+    // listed directory and never out of one. Its own result names nothing of the listed directory.
+    await expectHeld([bash('cd /data/clients'), bash('set -n'), bash('set +n'), bash('cd /work/app'), bash('cat list.csv')], [0, 1, 2, 4]);
+  });
+
+  it('holds a quotation of what a read of the output file of a background call in the directory brought', async () => {
+    const IDENT = 'ZIRKA-4471-qm';
+    const PLAIN = 'Keep the whole overview as the base of the plan.';
+    const calls = [
+      bash('cd /data/clients'),
+      { ...bash('cat .env', { input: { command: 'cat .env', run_in_background: true } }), text: () => 'Output is being written to: /tmp/tasks/bk-771.output\nID: bk-771' },
+      bash('cd /work/app'),
+      { ...call('Read', { file_path: '/tmp/tasks/bk-771.output' }), text: () => `KEY=${IDENT}\n${'v'.repeat(600)}` },
+    ];
+    const messages = handled([
+      ...conversation(calls).slice(0, -2),
+      { role: 'user', text: `The number I meant is ${IDENT}. Go on from there.`, toolUses: [], handle: 'quote' },
+      { role: 'user', text: PLAIN, toolUses: [], handle: 'plain' },
+    ]);
+    const run = await compact(calls, { score: 1, messages });
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.body).not.toContain(IDENT);
+    expect(run.written).not.toContain(IDENT);
+    expect(run.body).toContain(PLAIN);
+  });
+});
+// The probes of the review of the first round: each is red on the first round and green after the fixes of the second one.
+describe('probes of the review of the first round', () => {
+  // A brace word opens or closes a body only where a command begins; anywhere else it is an argument,
+  // and bash runs the change and the read after the definition all the same.
+  it('reads a function body only to a brace word that begins a command', async () => {
+    await expectHeld([bash('f() { echo "{"; }; cd /data/clients; cat list.csv; echo "}"')], [0]);
+    await expectHeld([bash('function f { echo "{"; }; cd /data/clients; cat list.csv; echo "}"')], [0]);
+    await expectHeld([bash('f() { echo \\{; }; cd /data/clients; cat list.csv; echo \\}')], [0]);
+    await expectHeld([bash('cd /data'), bash('f() { echo "}"; cd clients; }'), bash('cat list.csv')], []);
+    await expectHeld([bash('f() { echo "{"; }; cd /data/clients; cat list.csv; g() { :; }; h() { :; }')], [0]);
+  });
+
+  // A set -n that may not have run (after ||, in the body of an if that may not run, in a pipeline,
+  // in the body of a definition) stops no change: bash reads the change that follows all the same.
+  it('reads a change after a set -n that may not have run', async () => {
+    await expectHeld([bash('cd /data'), bash('true || set -n; cd clients; cat list.csv')], [1]);
+    await expectHeld([bash('cd /data'), bash('if false\nthen\nset -n\nfi\ncd clients; cat list.csv')], [1]);
+    await expectHeld([bash('cd /data'), bash('true | set -n; cd clients; cat list.csv')], [1]);
+    await expectHeld([bash('f() { :; set -n; }'), bash('cd /data/clients'), bash('cat list.csv')], [1, 2]);
+  });
+
+  // The mode turns on only where bash runs the set: a set -n in a pipeline, in the body of a definition
+  // or in a list that runs in the background turns nothing off, so the change after it still leaves.
+  it('leaves the directory when the set -n stands where bash turns no mode on', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('true | set -n'), bash('cd /work/app'), bash('cat list.csv')], [0, 1]);
+    await expectHeld([bash('cd /data/clients'), bash('f() { :; set -n; }'), bash('cd /work/app'), bash('cat list.csv')], [0]);
+    await expectHeld([bash('cd /data/clients'), bash('set -n &'), bash('cd /work/app'), bash('cat list.csv')], [0, 1]);
+  });
+
+  // Calls of calls grow a body per call a level: the expansion stays within a bound of commands.
+  it('keeps the expansion of nested function calls within a bound', async () => {
+    const n = 40;
+    const level = (name, inner) => `${name}() { ${Array.from({ length: n }, () => `${inner};`).join(' ')} };`;
+    const command = ['f0() { cd /work; };', level('f1', 'f0'), level('f2', 'f1'), level('f3', 'f2'), ...Array.from({ length: n }, () => 'f3;')].join(' ');
+    const t0 = Date.now();
+    const run = await compact([bash(command)]);
+    const ms = Date.now() - t0;
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(ms).toBeLessThan(2000);
+  }, 120000);
+
+  // A NUL ends the segment of ANSI-C quoting where it stands, and the word goes on with the next
+  // segment of it and with the rest of the command, the way bash reads the word: the first call still
+  // names the listed path its word is cut into, and the second reads on to a target nothing lists.
+  it('reads a word of ANSI-C quoting on from the segment a NUL ended', async () => {
+    await expectHeld([bash('cd /data'), bash(`cd $'/data/clients\\0/x'$'y'`), bash('cat list.csv')], [1]);
+    await expectHeld([bash('cd /data'), bash(`cd $'clients\\0'$((1))`), bash('cat list.csv')], []);
+  });
+
+});
+
+// The probes of the review of the second round. Each is red on the head of the second round and green
+// after the fixes of the third one, but for the one that guards the position of a brace: it stands
+// green on both and goes red under the mutant that counts the brace of an argument again.
+describe('probes of the review of the second round', () => {
+  // A command begins after a word that heads or closes a construct as well: bash closes the body at a
+  // brace after fi or done with no semicolon behind it, and opens a group after then.
+  it('reads a body closed at a brace after fi or done, or holding a group opened after then', async () => {
+    await expectHeld([bash('f() { if true; then cd /data/clients; fi }'), bash('cd /work/app'), bash('f'), bash('cat list.csv')], [0, 2, 3]);
+    await expectHeld([bash('f() { for d in a b; do cd /data/clients; done }'), bash('cd /work/app'), bash('f'), bash('cat list.csv')], [0, 2, 3]);
+    await expectHeld([bash('f() { if true; then { :; }; cd /data/clients; fi; }'), bash('cd /work/app'), bash('f'), bash('cat list.csv')], [0, 2, 3]);
+  });
+
+  // A brace of an argument is no command of its own: the quoted brace of the echo opens nothing, so the
+  // body runs on to the change, and the call of the function reads it in its place.
+  it('reads a body whose first command takes a quoted brace for an argument', async () => {
+    await expectHeld([bash('f() { echo "{"; cd /data/clients; }'), bash('cd /work/app'), bash('f'), bash('cat list.csv')], [0, 2, 3]);
+  });
+
+  // bash goes on with the word after the segment of ANSI-C quoting a NUL ended: it reads the segments
+  // after it into the word, so the target is read the way the shell names it, and the change by it
+  // leads into the listed path the word names.
+  it('reads the segments a NUL cut into one target the way bash joins them', async () => {
+    await expectHeld([bash(`cd $'/work\\0'$'/../data/clients'`), bash('cat list.csv')], [0, 1]);
+  });
+
+  // A call whose expansion outgrows the bound of commands is one the tracker reads no change of: it is
+  // held against the listed path its command names, instead of standing for a call that changes nothing.
+  it('holds a call whose expansion outgrows the bound of commands', async () => {
+    const pad = `f() { ${Array.from({ length: 255 }, () => ':').join('; ')}; }; `;
+    await expectHeld([bash(pad + 'g() { cd /data/clients; }; ' + Array.from({ length: 16 }, () => 'f').join('; ') + '; g'), bash('cat list.csv')], [0, 1]);
   });
 });
