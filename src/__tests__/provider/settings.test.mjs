@@ -107,6 +107,25 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     settings.sweepCopies(copiesDir);
     expect(readdirSync(copiesDir).sort()).toEqual(['other.json', 'provider-new-1.json']);
   });
+  it('(9g) the sweep pattern anchors the worker-prompt alternative to the whole name: an old unrelated file that merely carries the shape stays, a stale append file goes', () => {
+    const dir = join(tmp.dir, 'copies-9g');
+    mkdirSync(dir, { recursive: true });
+    const longAgo = new Date(Date.now() - 3 * DAY_MS);
+    for (const name of ['backup-worker-prompt-notes.txt', 'my-worker-prompt.txt', 'worker-prompt-team-a-1-1730000000000-aaaaaaaa.txt']) {
+      writeFileSync(join(dir, name), 'x\n');
+      utimesSync(join(dir, name), longAgo, longAgo);
+    }
+    settings.sweepCopies(dir);
+    expect(existsSync(join(dir, 'backup-worker-prompt-notes.txt'))).toBe(true);
+    expect(existsSync(join(dir, 'my-worker-prompt.txt'))).toBe(true);
+    expect(existsSync(join(dir, 'worker-prompt-team-a-1-1730000000000-aaaaaaaa.txt'))).toBe(false);
+    expect(settings.COPY_PATTERN.test('backup-worker-prompt-notes.txt')).toBe(false);
+    expect(settings.COPY_PATTERN.test('worker-prompt-team-a-1-1730000000000-aaaaaaaa.txt')).toBe(true);
+  });
+
+  it('(9h) glob braces of a directory are escaped in the re-anchored rule, so the carried pattern matches the directory literally', () => {
+    expect(settings.anchorProjectRules('Read(sub/x.md)', '/w/a{b}')).toEqual(['Read(//w/a\\{b\\}/sub/x.md)']);
+  });
 
   it('(fail-closed) the guard command denies when the guard file is missing or exits with an error; exit 0 passes through', () => {
     const dir = join(tmp.dir, 'guard');

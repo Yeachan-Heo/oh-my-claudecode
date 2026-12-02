@@ -29,7 +29,9 @@ const COMMAND_NAMES = Object.freeze([
 // Copies of --settings files written per start: session copies end with "-provider.json",
 // worker and doctor copies start with their role prefix. Other files in the directory are left alone.
 // The system-prompt append files of the worker starts (mode 600, one per start) join the copies.
-const COPY_PATTERN = /^(?:provider|worker|doctor|task)-.*\.json$|worker-prompt-.*\.txt$|-provider\.json$/;
+// The role-prefix and the append-file alternatives are anchored to the start of the name, so an
+// unrelated file that merely carries a shape in its middle is left alone.
+const COPY_PATTERN = /^(?:provider|worker|doctor|task)-.*\.json$|^worker-prompt-.*\.txt$|-provider\.json$/;
 
 const GIT_RULE = 'Do not use `git config` with a write, or `git remote add|set-url|remove|rename|prune`: in a linked worktree they write the shared `.git/config` and change the commit author and the remotes of the repository in every worktree.';
 
@@ -287,10 +289,11 @@ function projectSettingSources(dir) {
 // keep matching the paths the rule matched in the file, whatever way the host counts relative
 // forms. /path, ./path and path count from the directory itself, ../path from its parent, and a
 // pattern without a slash (*.env) matches at any depth and gets both forms. A leading ! is kept.
-// Glob characters of a directory are escaped, so that the directory matches literally. A rule with
+// Glob characters of a directory (braces included: the matcher judges a brace group like the host
+// does at tool time) are escaped, so that the directory matches literally. A rule with
 // nothing to write in comes back as it is, as the only element of the list.
 const PROJECT_PATH_RULE = /^(Read|Edit|Write|MultiEdit)\((.*)\)$/;
-const escapeGlob = (text) => text.replace(/[\\*?[\]]/g, '\\$&');
+const escapeGlob = (text) => text.replace(/[\\*?[\]{}]/g, '\\$&');
 function anchorProjectRules(rule, ...dirs) {
   const m = PROJECT_PATH_RULE.exec(typeof rule === 'string' ? rule : '');
   const spec = m && m[2].trim();

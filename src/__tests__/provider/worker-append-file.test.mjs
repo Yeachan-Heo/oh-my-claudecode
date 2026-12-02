@@ -1,4 +1,4 @@
-/* global process, URL */
+/* global process, URL, Buffer */
 // The system-prompt append of a provider worker: one channel for the whole append of the wrapper
 // (the caller text with the git rule, the project instructions, the worker rule). Default the file
 // road (--append-system-prompt-file in the worker-settings directory, mode 600, swept with the
@@ -235,5 +235,45 @@ describe.skipIf(process.platform === 'win32')('provider worker append file', () 
     const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
     expect(text).toContain('MARKER-A-AF9');
     expect(text).toContain('MARKER-B-AF9');
+  });
+  it('(AF-10) fallback road: the caller append shrinks the execve budget of the instructions; a section that would push the one argument past the execve bound is skipped with one line, a smaller section is carried', () => {
+    const f = fixture();
+    const caller = 'c'.repeat(90 * 1024);
+    const own = join(f.dir, 'own-append.txt');
+    writeFileSync(own, 'MARKER-OWN-AF10\n');
+    const repo = join(f.dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(repo, 'CLAUDE.md'), 'b'.repeat(50 * 1024));
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, ['--append-system-prompt-file', own, '--append-system-prompt', caller], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stderr).toContain(`${join(repo, 'CLAUDE.md')} not carried`);
+    const k = r.argv.indexOf('--append-system-prompt');
+    expect(r.argv[k + 1]).not.toContain('Contents of');
+    expect(Buffer.byteLength(r.argv[k + 1], 'utf8')).toBeLessThan(131072);
+    // A smaller instruction set still rides along beside the same caller text.
+    const repo2 = join(f.dir, 'repo2');
+    mkdirSync(repo2, { recursive: true });
+    writeFileSync(join(repo2, 'CLAUDE.md'), 'MARKER-SMALL-AF10\n');
+    const r2 = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, ['--append-system-prompt-file', own, '--append-system-prompt', caller], { cwd: repo2 });
+    expect(r2.status, r2.stderr).toBe(0);
+    const k2 = r2.argv.indexOf('--append-system-prompt');
+    expect(r2.argv[k2 + 1]).toContain('MARKER-SMALL-AF10');
+    expect(Buffer.byteLength(r2.argv[k2 + 1], 'utf8')).toBeLessThan(131072);
+  });
+  it('(AF-11) the gitignore probe judges the exact files of this start: ignore rules that name only the old probe shapes refuse the start, rules that name the real files do not', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(join(repo, 'state-put'), { recursive: true });
+    spawnSync('git', ['init', '-q'], { cwd: repo });
+    const env = { ...TEAM, ANTHROPIC_API_KEY: 'x', OMC_PROVIDER_STATE_DIR: join(repo, 'state-put') };
+    writeFileSync(join(repo, '.gitignore'), 'worker-probe-*\nworker-prompt-probe-*\n');
+    const refused = f.run(env, [], { cwd: repo });
+    expect(refused.status).toBe(2);
+    expect(refused.stderr).toContain('lies inside the work tree');
+    expect(refused.called).toBe(false);
+    writeFileSync(join(repo, '.gitignore'), 'state-put/worker-settings/worker-team-a-worker-1-*.json\nstate-put/worker-settings/worker-prompt-team-a-worker-1-*.txt\n');
+    const ok = f.run(env, [], { cwd: repo });
+    expect(ok.status, ok.stderr).toBe(0);
+    expect(ok.called).toBe(true);
   });
 });

@@ -157,14 +157,16 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(instructions.isDocument('/x/notes.json')).toBe(false);
   });
 
-  it('(WI-9) a resolved path covered by a carried project deny rule is refused; a negated rule exempts; classes and braces match only themselves', () => {
-    const deny = ['Read(//private/**)', 'Read(~/secrets/**)', 'Read(!//private/open/**)', 'Read(//w/dir/[a-z].md)', 'Bash(npm:*)'];
+  it('(WI-9) a resolved path covered by a carried project deny rule is refused; a negated rule exempts; classes and braces are judged like the host judges them at tool time', () => {
+    const deny = ['Read(//private/**)', 'Read(~/secrets/**)', 'Read(!//private/open/**)', 'Read(//w/dir/[a-z].md)', 'Read(//w/dir/{old,new}.md)', 'Bash(npm:*)'];
     const covered = (p) => instructions.coveredByDeny(p, deny, { home: join(tmp.dir, 'home') });
     expect(covered('/private/a.md')).toBe(true);
     expect(covered('/private/open/b.md')).toBe(false); // the negated rule wins, last match
     expect(covered(join(tmp.dir, 'home', 'secrets', 'c.md'))).toBe(true);
-    expect(covered('/w/dir/[a-z].md')).toBe(true); // the class matches only the spelled-out characters
-    expect(covered('/w/dir/x.md')).toBe(false);
+    expect(covered('/w/dir/x.md')).toBe(true); // the class matches one character of the range
+    expect(covered('/w/dir/[a-z].md')).toBe(false); // the class no longer matches its own spelling
+    expect(covered('/w/dir/old.md')).toBe(true); // the brace group matches an alternative
+    expect(covered('/w/dir/middle.md')).toBe(false);
     expect(covered('/x/d.md')).toBe(false); // a non-path rule covers nothing
     const dir = work({ 'CLAUDE.md': '- @denied.md\n- @kept.md\n' });
     writeFileSync(join(dir, 'denied.md'), 'x\n');
@@ -260,5 +262,49 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     const r = read(dir, { home });
     expect(carried(r)).not.toContain(join(dir, 'empty.md'));
     expect(carried(r)).toContain(join(home, '.claude', 'config-rules.md'));
+  });
+  it('(WI-16) a deny pattern judges classes and braces like the host: ranges, a negated class, nested alternatives; an unclosed class or brace group matches only its own spelling', () => {
+    const covered = (rule, p) => instructions.coveredByDeny(p, [rule], { home: join(tmp.dir, 'home') });
+    expect(covered('Read(//d/n[0-9].md)', '/d/n0.md')).toBe(true);
+    expect(covered('Read(//d/n[0-9].md)', '/d/n9.md')).toBe(true);
+    expect(covered('Read(//d/n[0-9].md)', '/d/na.md')).toBe(false);
+    expect(covered('Read(//d/n[!0-9].md)', '/d/na.md')).toBe(true);
+    expect(covered('Read(//d/n[!0-9].md)', '/d/n5.md')).toBe(false);
+    expect(covered('Read(//d/n?.md)', '/d/nx.md')).toBe(true);
+    expect(covered('Read(//d/n?.md)', '/d/n/x.md')).toBe(false); // ? is one character, no separator
+    expect(covered('Read(//d/{a,b?}/x.md)', '/d/a/x.md')).toBe(true);
+    expect(covered('Read(//d/{a,b?}/x.md)', '/d/bz/x.md')).toBe(true);
+    expect(covered('Read(//d/{a,b?}/x.md)', '/d/c/x.md')).toBe(false);
+    expect(covered('Read(//d/{a,{b,c}}/x.md)', '/d/b/x.md')).toBe(true);
+    expect(covered('Read(//d/{a,{b,c}}/x.md)', '/d/a/x.md')).toBe(true);
+    expect(covered('Read(//d/{a,{b,c}}/x.md)', '/d/d/x.md')).toBe(false);
+    expect(covered('Read(//w/a\\{b\\}/x.md)', '/w/a{b}/x.md')).toBe(true); // braces escaped by the anchoring match the directory literally
+    expect(covered('Read(//d/notes[.md)', '/d/notes[.md')).toBe(true); // an unclosed class matches its own spelling only
+    expect(covered('Read(//d/notes[.md)', '/d/notes0.md')).toBe(false);
+    expect(covered('Read(//d/notes{.md)', '/d/notes{.md')).toBe(true); // an unclosed brace group matches its own spelling only
+    expect(covered('Read(//d/notes{.md)', '/d/notesa.md')).toBe(false);
+  });
+
+  it('(WI-17) an @import inside a Markdown code range is not followed: a fenced block, an indented block and an inline span hide the token; prose and a list item do not', () => {
+    const dir = work({ 'CLAUDE.md': ['prose @real.md', '', '```', '@fenced.md', '```', '~~~sh', '@fenced2.md', '~~~', '', '    @indented.md', '', 'span `@spanned.md` end', '- @listed.md', ''].join('\n') });
+    for (const name of ['real.md', 'listed.md', 'fenced.md', 'fenced2.md', 'indented.md', 'spanned.md']) writeFileSync(join(dir, name), `MARKER-${name}\n`);
+    const r = read(dir);
+    expect(carried(r)).toContain(join(dir, 'real.md'));
+    expect(carried(r)).toContain(join(dir, 'listed.md'));
+    expect(carried(r)).not.toContain(join(dir, 'fenced.md'));
+    expect(carried(r)).not.toContain(join(dir, 'fenced2.md'));
+    expect(carried(r)).not.toContain(join(dir, 'indented.md'));
+    expect(carried(r)).not.toContain(join(dir, 'spanned.md'));
+    expect(r.warnings.every((w) => !w.includes('fenced') && !w.includes('indented') && !w.includes('spanned'))).toBe(true); // not followed, so not refused either
+  });
+
+  it('(WI-18) the nested .claude instruction files of a directory are chain candidates: .claude/CLAUDE.md and .claude/AGENTS.md come after the top-level names', () => {
+    const dir = work({ 'CLAUDE.md': 'top\n', '.claude/CLAUDE.md': 'nested-claude\n', '.claude/AGENTS.md': 'nested-agents\n' });
+    const r = read(dir);
+    expect(r.warnings).toEqual([]);
+    expect(carried(r)).toEqual([join(dir, 'CLAUDE.md'), join(dir, '.claude', 'CLAUDE.md'), join(dir, '.claude', 'AGENTS.md')]);
+    // The layout of the documented local setup (omc-setup --local writes only the nested file) is carried as the only chain file.
+    const only = work({ 'a/.claude/CLAUDE.md': 'MARKER-LOCAL-ONLY-wi18\n' });
+    expect(carried(read(join(only, 'a')))).toContain(join(only, 'a', '.claude', 'CLAUDE.md'));
   });
 });

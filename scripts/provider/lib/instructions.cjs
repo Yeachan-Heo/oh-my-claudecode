@@ -1,8 +1,10 @@
 'use strict';
 // Project instructions of a provider worker: the files the host would load with the project source
 // on (one CLAUDE.md, CLAUDE.local.md and AGENTS.md per directory of the chain from the working
-// directory up to the file-system root), the files those files import with the @path syntax, and
-// the filters that decide what may be carried into the system-prompt append of the session.
+// directory up to the file-system root, plus the nested .claude/CLAUDE.md and .claude/AGENTS.md of
+// each directory), the files those files import with the @path syntax (never a token inside a
+// Markdown code range: the host does not evaluate an import there), and the filters that decide
+// what may be carried into the system-prompt append of the session.
 //
 // `--setting-sources user` (settings.cjs) sets the instruction files of the project aside together
 // with the project settings: with the flag the host loads none of them. The worker reads the files
@@ -20,9 +22,11 @@ const { constants: fsConstants, existsSync, fstatSync, openSync, readSync, close
 const { homedir } = require('node:os');
 const { dirname, join, resolve } = require('node:path');
 
-// The two canonical names per directory first, then AGENTS.md; the order of the names in one
-// directory is a decision written down here, not a host measurement.
-const INSTRUCTION_NAMES = ['CLAUDE.md', 'CLAUDE.local.md', 'AGENTS.md'];
+// The two canonical names per directory first, then AGENTS.md, then the nested .claude files the
+// host context discovery reads as well (.claude/CLAUDE.md is where the documented local setup of
+// docs/REFERENCE.md writes the project instructions); the order of the names in one directory is a
+// decision written down here, not a host measurement.
+const INSTRUCTION_NAMES = ['CLAUDE.md', 'CLAUDE.local.md', 'AGENTS.md', '.claude/CLAUDE.md', '.claude/AGENTS.md'];
 
 // Allowlist of a text document: a resolved path must end with one of these extensions to be carried
 // at all (a chain file, an import target or a link target alike). A file with a different extension
@@ -71,7 +75,9 @@ const TOTAL_LIMIT_ARG = 131072 - 16 * 1024;
 const TOTAL_LIMIT_FILE = 8 * 1024 * 1024;
 
 // An import token: @ then the path, after white space, at the start of a line or after an opening
-// parenthesis; never in the middle of a word, so an e-mail address is no import.
+// parenthesis; never in the middle of a word, so an e-mail address is no import. The scan runs on
+// the text with the Markdown code ranges blanked (withoutCodeRanges below): the host does not
+// evaluate an import inside a code block or a code span, so an example there must not queue a file.
 const IMPORT_RE = /(?:^|(?<=[\s(]))@(\S+)/g;
 
 // The directory and its ancestors up to the root of the file system, the directory first.
@@ -130,12 +136,78 @@ const withinArea = (path, area) => Array.isArray(area) && area.some((root) => {
 // settings.cjs) hold path rules of Read/Edit/Write/MultiEdit in the //absolute-glob form and rules
 // that were never anchored (a home rule like Read(~/.ssh/**), a non-path rule, a negation). A rule
 // covers the path when its pattern matches: /abs and //abs count from the root, ~/x from the home,
-// ./x from the worker directory, a pattern without a separator matches at any depth. The pattern
-// knows * (any run without a separator), ** (any run) and ? (one character) only; every other
-// character matches literally, so a character class ([a-z]) or a brace group ({x,y}) in a rule
-// matches only the same characters spelled out, and nothing else (the host judges classes and braces
-// at tool time). A negated rule (a leading !) exempts the paths it matches, last match wins (the
-// semantics of a rule list).
+// ./x from the worker directory, a pattern without a separator matches at any depth. The pattern is
+// compiled the way the host judges it at tool time: * (any run without a separator), ** (any run),
+// ? (one character), a character class ([a-z], a leading ! or ^ negates it) and a brace group
+// ({old,new}, nested groups allowed, alternatives separated by commas) match like their
+// counterparts at tool time; \x is the literal x, every other character matches literally. A class
+// or a group that never closes matches its own spelling only (like an unmatched glob character in
+// gitignore), and a pattern that cannot be compiled covers nothing, as before. A negated rule (a
+// leading !) exempts the paths it matches, last match wins (the semantics of a rule list).
+const escapeLiteral = (c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// One character class, p[start] === '[': the content up to the closing bracket, a leading ! or ^
+// negates it, a ] first in the content is a member. Returns the regular-expression source and the
+// index behind the closing bracket, or null when the class never closes.
+const classAt = (p, start) => {
+  let i = start + 1;
+  let negated = false;
+  if (p[i] === '!' || p[i] === '^') { negated = true; i += 1; }
+  let body = '';
+  for (; i < p.length; i++) {
+    const c = p[i];
+    if (c === ']' && body !== '') return { source: `[${negated ? '^' : ''}${body}]`, end: i + 1 };
+    if (c === ']') { body += '\\]'; continue; } // a ] first in the content is a member
+    if (c === '\\') {
+      const next = p[i + 1];
+      if (next === undefined) return null;
+      body += next === ']' ? '\\]' : `\\${next}`;
+      i += 1;
+      continue;
+    }
+    body += c;
+  }
+  return null;
+};
+// One brace group, p[start] === '{': the alternatives are the parts between the top-level commas,
+// each compiled on its own (a nested group or a class belongs to one alternative). Returns the
+// regular-expression source and the index behind the closing brace, or null when the group never
+// closes.
+const braceAt = (p, start) => {
+  const alts = [''];
+  let depth = 0;
+  let i = start + 1;
+  for (; i < p.length; i++) {
+    const c = p[i];
+    if (c === '\\') { alts[alts.length - 1] += c + (p[i + 1] === undefined ? '' : p[i + 1]); if (p[i + 1] !== undefined) i += 1; continue; }
+    if (c === '{') { depth += 1; alts[alts.length - 1] += c; continue; }
+    if (c === '}') {
+      if (depth === 0) return { source: `(?:${alts.map((alt) => compileGlob(alt)).join('|')})`, end: i + 1 };
+      depth -= 1;
+      alts[alts.length - 1] += c;
+      continue;
+    }
+    if (c === ',' && depth === 0) { alts.push(''); continue; }
+    alts[alts.length - 1] += c;
+  }
+  return null;
+};
+// A whole pattern, or one brace alternative of it: the tokens above in sequence, everything else
+// literal.
+const compileGlob = (p) => {
+  let re = '';
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === '\\') { i += 1; if (i < p.length) re += escapeLiteral(p[i]); continue; }
+    if (p.startsWith('**/', i)) { re += '(?:[^/]*/)*'; i += 2; continue; }
+    if (p.startsWith('**', i)) { re += '.*'; i += 1; continue; }
+    if (c === '*') { re += '[^/]*'; continue; }
+    if (c === '?') { re += '[^/]'; continue; }
+    if (c === '[') { const k = classAt(p, i); if (k) { re += k.source; i = k.end - 1; } else re += '\\['; continue; }
+    if (c === '{') { const k = braceAt(p, i); if (k) { re += k.source; i = k.end - 1; } else re += '\\{'; continue; }
+    re += escapeLiteral(c);
+  }
+  return re;
+};
 function coveredByDeny(path, deny, { home } = {}) {
   if (!Array.isArray(deny)) return false;
   const homeDir = home || homedir();
@@ -154,31 +226,64 @@ function coveredByDeny(path, deny, { home } = {}) {
     const negated = spec.startsWith('!') ? (spec = spec.slice(1), true) : false;
     const a = anchored(spec);
     if (!a) continue; // a relative pattern without an anchor is not judged here (the carried list anchors it, the rest is not a path rule)
-    let re = '';
-    const p = a.pattern;
-    for (let i = 0; i < p.length; i++) {
-      const c = p[i];
-      if (c === '\\') { i += 1; if (i < p.length) re += p[i].replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); continue; }
-      if (p.startsWith('**/', i)) { re += '(?:[^/]*/)*'; i += 2; continue; }
-      if (p.startsWith('**', i)) { re += '.*'; i += 1; continue; }
-      if (c === '*') { re += '[^/]*'; continue; }
-      if (c === '?') { re += '[^/]'; continue; }
-      re += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    }
     let matched = false;
-    try { matched = new RegExp(`^${re}$`).test(path); } catch { matched = false; }
+    try { matched = new RegExp(`^${compileGlob(a.pattern)}$`).test(path); } catch { matched = false; }
     if (matched) covered = !negated;
   }
   return covered;
 }
 
+// One line with its inline code spans blanked: a run of backticks opens a span when the same run
+// appears again later in the line; opener, content and closer become spaces, an unmatched run is an
+// ordinary character.
+const blankInlineSpans = (line) => {
+  let out = '';
+  let i = 0;
+  while (i < line.length) {
+    const c = line[i];
+    if (c !== '`') { out += c; i += 1; continue; }
+    let j = i;
+    while (j < line.length && line[j] === '`') j += 1;
+    const run = line.slice(i, j);
+    const close = line.indexOf(run, j);
+    if (close < 0) { out += run; i = j; continue; }
+    out += ' '.repeat(close + run.length - i);
+    i = close + run.length;
+  }
+  return out;
+};
+const blankLine = (text) => text.replace(/[^\n]/g, ' ');
+// The text with the Markdown code ranges blanked (every character a space, the line structure
+// kept): a fenced code block (``` or ~~~, up to three spaces of indent, the closing fence of the
+// same character at least as long), an indented code block (a line indented with a tab or four
+// spaces where the line before it is blank or missing, so a list item continued on the next line
+// stays prose) and the inline code spans of the remaining lines. The host does not evaluate an
+// @import inside code, so the import scan runs on this text.
+function withoutCodeRanges(text) {
+  const out = [];
+  let fence = null;
+  let afterBlank = true;
+  for (const line of text.split('\n')) {
+    if (fence) {
+      const close = /^[ \t]{0,3}(`+|~+)[ \t]*$/.exec(line);
+      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) { fence = null; out.push(''); } else out.push(blankLine(line));
+      continue;
+    }
+    const open = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
+    if (open) { fence = open[1]; out.push(''); afterBlank = false; continue; }
+    if (afterBlank && /^(?:\t| {4})/.test(line)) { out.push(blankLine(line)); afterBlank = false; continue; }
+    afterBlank = line.trim() === '';
+    out.push(blankInlineSpans(line));
+  }
+  return out.join('\n');
+}
 // The @path imports of one file's text, resolved against the directory of the file (its real path);
 // ~ expands to the home directory (the home of the worker) and absolute paths stay as written. The
 // trailing punctuation of the prose around the token is cut in a linear pass from the end (an
 // anchored regexp backtracked quadratically on a long punctuation run).
 function instructionImports(text, fileDir, home) {
   const out = [];
-  for (const m of text.matchAll(IMPORT_RE)) {
+  for (const m of withoutCodeRanges(text).matchAll(IMPORT_RE)) {
     const token = m[1];
     let end = token.length;
     while (end > 0 && ')[].,;:!?\'"?'.includes(token[end - 1])) end -= 1;

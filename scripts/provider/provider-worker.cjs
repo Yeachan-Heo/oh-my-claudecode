@@ -226,9 +226,14 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     const dir = statePath(profile, env, 'worker-settings');
     // The settings copy and the system-prompt append file must not land inside a work tree that git
     // does not ignore: such a file sits in the tree ready for a commit. The start is refused before
-    // anything is written there. The probes name the file shapes this start writes (the copy, the
-    // append file), so one gitignore pattern covers a probe and the real files alike.
-    const inTree = settingsLib.unignoredInWorkTree([join(dir, 'worker-probe-1-1730000000000-aaaaaaaa.json'), join(dir, 'worker-prompt-probe-1-1730000000000-aaaaaaaa.txt')], gitCwd);
+    // anything is written there. Both files of this start are named here, before anything is
+    // written, and the probe judges exactly these paths: the worker name is part of both names, so
+    // ignore rules that match only a probe-shaped name must refuse the start instead of waving it
+    // through while the real files stay unignored.
+    const stem = String(env.OMC_TEAM_WORKER).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40);
+    const settingsFile = join(dir, `worker-${stem}-${Date.now()}-${randomUUID().slice(0, 8)}.json`);
+    const promptFile = join(dir, `worker-prompt-${stem}-${Date.now()}-${randomUUID().slice(0, 8)}.txt`);
+    const inTree = settingsLib.unignoredInWorkTree([settingsFile, promptFile], gitCwd);
     if (inTree) {
       const message = `the state directory ${dir} lies inside the work tree ${inTree} and git does not ignore it there, so the settings copy or the system-prompt append file could be committed; keep the state directory outside the work tree or ignored by git`;
       record({ ...baseRow, session_id: null, result: RESULT.ABORTED_BAD_CONFIG, reason: message });
@@ -236,7 +241,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     }
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     settingsLib.sweepCopies(dir);
-    const file = join(dir, `worker-${String(env.OMC_TEAM_WORKER).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40)}-${Date.now()}-${randomUUID().slice(0, 8)}.json`);
+    const file = settingsFile;
     // No key in the file: it goes only into the process env (ANTHROPIC_AUTH_TOKEN), so no apiKeyHelper either.
     const settings = settingsLib.addProvider({}, {
       profile,
@@ -275,15 +280,29 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     chmodSync(file, 0o600);
     base = withSettings(base, file);
+    // The caller text is absorbed before the instructions are read: on the fallback road its bytes
+    // shrink the execve budget of the instructions (the caller text, the instruction sections and
+    // the worker rule must fit into ONE execve argument together), on the file road it fixes the
+    // head of the append file. Every occurrence of the caller text is absorbed, not only the first
+    // of each spelling: two plain flags would otherwise leave one value behind in argv (the two
+    // options cannot be given together), and on the fallback road the last value would win while
+    // the first text vanishes.
+    let append = '';
+    const absorb = (text) => { append = append ? `${append}\n${text}` : text; };
+    let kPrompt;
+    while ((kPrompt = base.indexOf('--append-system-prompt')) >= 0 && typeof base[kPrompt + 1] === 'string') { absorb(base[kPrompt + 1]); base.splice(kPrompt, 2); }
+    let kEq;
+    while ((kEq = base.findIndex((a) => typeof a === 'string' && a.startsWith('--append-system-prompt='))) >= 0) { absorb(base[kEq].slice('--append-system-prompt='.length)); base.splice(kEq, 1); }
     // Project instructions of the working directory, read here because the carried project deny
     // rules of them filter the files too. The channel decides the budget: the file road has its own
-    // wider total budget, the fallback road runs under the execve byte budget. An instruction file
-    // never refuses the start: every refusal is one stderr line.
+    // wider total budget, the fallback road runs under the execve byte budget with the bytes of the
+    // caller text already subtracted from it. An instruction file never refuses the start: every
+    // refusal is one stderr line.
     const fileChannel = !beforeDashes.some((a) => a === '--append-system-prompt-file' || a.startsWith('--append-system-prompt-file='));
     instructionRead = instructionsLib.projectInstructions(gitCwd, {
       home,
       configDir,
-      totalLimit: fileChannel ? instructionsLib.TOTAL_LIMIT_FILE : instructionsLib.TOTAL_LIMIT_ARG,
+      totalLimit: fileChannel ? instructionsLib.TOTAL_LIMIT_FILE : Math.max(0, instructionsLib.TOTAL_LIMIT_ARG - Buffer.byteLength(append, 'utf8')),
       denyFn: projectRestrictions ? (p) => instructionsLib.coveredByDeny(p, projectRestrictions.deny, { home }) : null,
     });
     for (const warning of instructionRead.warnings) console.error(`provider-worker: ${mask(warning)}`);
@@ -292,22 +311,13 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     // worker rule) is written into one file in the worker-settings directory (mode 600, swept with
     // the copies) and the argv gets --append-system-prompt-file <file>. Fallback (the caller passed
     // their own --append-system-prompt-file; the two options cannot be given together): the append
-    // goes as one --append-system-prompt argument and the instructions ran under the execve byte
-    // budget. No append at all: no flag.
-    let append = '';
-    const absorb = (text) => { append = append ? `${append}\n${text}` : text; };
-    // Every occurrence of the caller text is absorbed, not only the first of each spelling: two
-    // plain flags would otherwise leave one value behind in argv (the two options cannot be given
-    // together), and on the fallback road the last value would win while the first text vanishes.
-    let kPrompt;
-    while ((kPrompt = base.indexOf('--append-system-prompt')) >= 0 && typeof base[kPrompt + 1] === 'string') { absorb(base[kPrompt + 1]); base.splice(kPrompt, 2); }
-    let kEq;
-    while ((kEq = base.findIndex((a) => typeof a === 'string' && a.startsWith('--append-system-prompt='))) >= 0) { absorb(base[kEq].slice('--append-system-prompt='.length)); base.splice(kEq, 1); }
+    // goes as one --append-system-prompt argument, and the instructions ran under the execve byte
+    // budget less the caller text, so caller text, instructions and worker rule stay inside one
+    // argument. No append at all: no flag.
     if (instructionRead.entries.length) absorb(instructionsLib.instructionsText(instructionRead.entries));
     if (rule && advisorPresent) absorb(rule);
     if (append) {
       if (fileChannel) {
-        const promptFile = join(dir, `worker-prompt-${String(env.OMC_TEAM_WORKER).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40)}-${Date.now()}-${randomUUID().slice(0, 8)}.txt`);
         // An unwritable append file refuses the start with a readable line: the worker never starts without its append.
         try { writeFileSync(promptFile, append, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); } catch (e) {
           const message = `the append file ${promptFile} cannot be written (${(e && e.code) || 'error'})`;
