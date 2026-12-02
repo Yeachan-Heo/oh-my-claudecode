@@ -1395,7 +1395,7 @@ def write_json(path, obj, no_clobber=False, replaces=None):
 def load_state():
     """The stored state, or a fresh one when the file is missing or does not have the shape this guard writes. Every
     pause kind is validated on its own (a weekly reset time can sit seven days ahead; the five-hour one not) and is kept
-    only when it has the shape this guard writes."""
+    only when it has the shape this guard writes. The entry lines of pauses not announced yet are kept the same way."""
     try:
         with open(STATE) as f:
             st = load_json(f)
@@ -1434,6 +1434,21 @@ def load_state():
                 out['model_weekly'] = kept
         if st.get('unlink_pending') is True:
             out['unlink_pending'] = True   # a removal that failed: the next tick (and a restart) tries it again
+        pending = st.get('threshold_pending')
+        if isinstance(pending, list):
+            kept = []
+            for entry in pending:
+                if not (isinstance(entry, dict) and entry.get('kind') in ('five_hour', 'weekly', 'model_weekly')
+                        and isinstance(entry.get('line'), str) and entry['line']):
+                    continue
+                kept_entry = {'kind': entry['kind'], 'line': entry['line']}
+                if entry['kind'] == 'model_weekly':
+                    if not isinstance(entry.get('id'), str) or not entry['id']:
+                        continue
+                    kept_entry['id'] = entry['id']
+                kept.append(kept_entry)
+            if kept:
+                out['threshold_pending'] = kept   # the entry lines of stored pauses not announced yet: the first publish announces them
         return out
     except Exception:
         pass
@@ -1821,10 +1836,12 @@ def enter_pause(state, pct, reset_ts):
         log(threshold)   # in a dry run nothing is written: the line says what would happen, no pause file backs it
         hook_check('pause start')
         return
+    hook_check('pause start')   # before anything is written: the warnings come before a pause exists, and the hold cap of a version 3 pause file is the one of this check
+    state.setdefault('threshold_pending', []).append({'kind': 'five_hour', 'line': threshold})   # the line survives a write that fails: whichever tick first stores and publishes the pause announces it
     write_json(STATE, state)   # the durable state first: a pause file with no stored pause behind it would be removed as a leftover after a crash
     publish(state, pct)   # the pause file precedes its THRESHOLD line: whoever reads the line (a supervisor that relays it) sees a pause already in force
     log(threshold)
-    hook_check('pause start')
+    announced(state, 'five_hour')
     run_pause_command(state['since'])
 
 
@@ -1934,11 +1951,33 @@ def snapshot_usage(doc):
         log(f'WARNING (usage snapshot): cannot write the usage snapshot next to {anchor}: {e!r}')
 
 
+def announce_pending(state):
+    """The THRESHOLD lines of pauses entered but not announced yet (threshold_pending: an entry whose state or pause file
+    could not be written kept the line with the pause in the state): whichever path first publishes the pause logs the
+    line, so a supervisor never misses the threshold of a pause the file holds. A pause that has left before any
+    publication succeeded is announced by no line."""
+    for entry in state.pop('threshold_pending', None) or []:
+        in_force = state.get('paused') if entry['kind'] == 'five_hour' else state.get('weekly') if entry['kind'] == 'weekly' else entry.get('id') in (state.get('model_weekly') or {})
+        if in_force:
+            log(entry['line'])
+
+
+def announced(state, kind, bid=None):
+    """The THRESHOLD line of a pause has come out at its entry: the line kept for a write that fails is dropped again."""
+    pending = state.get('threshold_pending')
+    if pending:
+        rest = [entry for entry in pending if not (entry['kind'] == kind and entry.get('id') == bid)]
+        if rest:
+            state['threshold_pending'] = rest
+        else:
+            del state['threshold_pending']
+
+
 def weekly_enter(state, pct, reset_ts, raw_doc=None):
     """Enter the weekly pause, in the same order as the five-hour one: the checks of the pause path and of the programs
-    of the settings, the state file, the pause file (and the usage snapshot), the THRESHOLD line, pause_command. The
-    pause file precedes its THRESHOLD line: whoever reads the line (a supervisor that relays it) sees a pause already
-    in force."""
+    of the settings, the hook entry (its hold cap goes into the pause file), the state file, the pause file (and the
+    usage snapshot), the THRESHOLD line, pause_command. The pause file precedes its THRESHOLD line: whoever reads the
+    line (a supervisor that relays it) sees a pause already in force."""
     if not A.dry_run:
         check_pause_path()   # before anything is stored: a pause that cannot be published must not be remembered
         for label, path, out_label in program_collisions():
@@ -1950,11 +1989,13 @@ def weekly_enter(state, pct, reset_ts, raw_doc=None):
         log(threshold)   # in a dry run nothing is written: the line says what would happen, no pause file backs it
         hook_check('pause start')
         return
+    hook_check('pause start')   # before anything is written: the warnings come before a pause exists, and the hold cap of the pause file is the one of this check
+    state.setdefault('threshold_pending', []).append({'kind': 'weekly', 'line': threshold})   # the line survives a write that fails: whichever tick first stores and publishes the pause announces it
     write_json(STATE, state)   # the durable state first
     publish(state)   # the pause file precedes its THRESHOLD line: whoever reads the line (a supervisor that relays it) sees a pause already in force
     snapshot_usage(raw_doc)
     log(threshold)
-    hook_check('pause start')
+    announced(state, 'weekly')
     run_pause_command(state['weekly']['since'])
 
 
@@ -2135,6 +2176,7 @@ def model_weekly_tick(state, usage):
             else:
                 warn_data('model-weekly-reset-too-far', f'model bucket {b["family"]} {b["percent"]:g} %, but the reset time {ts(b["reset"])} is more than {WEEK_MAX_RESET_AHEAD_S // 86400} days ahead (a week plus the margin): the data is not believed, no pause')
     if entering and not A.dry_run:
+        hook_check('pause start')   # before anything is written: the warnings come before a pause exists, and the hold cap of the pause file is the one of this check
         # before anything is stored, the same checks as for the two other pauses: a pause that cannot be published must not be remembered
         check_pause_path()
         for label, path, out_label in program_collisions():
@@ -2144,6 +2186,7 @@ def model_weekly_tick(state, usage):
         del active[bid]
     for b in entering:
         active[b['id']] = {'since': now, 'resume_at': b['reset'] + A.margin, 'family': b['family'], 'percent': b['percent']}
+        state.setdefault('threshold_pending', []).append({'kind': 'model_weekly', 'id': b['id'], 'line': f'THRESHOLD: model bucket {b["family"]} {b["percent"]:g} %, reset {ts(b["reset"])}; pause until {ts(b["reset"] + A.margin)}'})   # the line survives a write that fails: whichever tick first stores and publishes the pause announces it
     if leaves or entering:
         if active:
             state['model_weekly'] = active
@@ -2156,6 +2199,7 @@ def model_weekly_tick(state, usage):
         for b in entering:
             log(f'THRESHOLD: model bucket {b["family"]} {b["percent"]:g} %, reset {ts(b["reset"])}; pause until {ts(active[b["id"]]["resume_at"])}')
             snapshot_usage(usage['raw'])
+            announced(state, 'model_weekly', b['id'])
     elif leaves and not any_active(state):
         removed = unpublish()   # the waiting calls first, then pause_command, as in the two other paths
         end_pause_command()
@@ -2219,6 +2263,7 @@ def tick(state):
     if any_active(state):
         write_json(STATE, state)   # also here: a first write that failed has not stored the pause yet
         publish(state, pct)
+        announce_pending(state)   # the entry lines of pauses that could not be written when they began: the pause file published above announces them
         if state.get('paused') or state.get('weekly'):
             run_pause_command(state['since'] if state.get('paused') else state['weekly']['since'])
 

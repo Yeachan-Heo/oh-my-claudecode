@@ -142,6 +142,79 @@ const THRESHOLD_LINE_DRIVER = [
   'sys.argv = sys.argv[4:]',
   "runpy.run_path(sys.argv[0], run_name='__main__')",
 ].join('\n');
+// The first write of the state file fails once (the state file appears meanwhile), so the pause is kept in memory only
+// and the next ticks take the already-paused renewal path. The run ends after a few seconds. At the moment a THRESHOLD
+// line is printed the pause file must already hold the pause and the state file must have stored it (argv: state file,
+// pause file, kind), and the line must come out exactly once: a pause in force is never left with no THRESHOLD line,
+// and never announced twice.
+const THRESHOLD_AFTER_FAILED_WRITE_DRIVER = [
+  'import json, os, runpy, sys, time',
+  'real_link, real_time, state, pause, kind, t0, failed, ended = os.link, time.time, sys.argv[1], sys.argv[2], sys.argv[3], time.time(), [], []',
+  'def link(src, dst, *args, **kwargs):',
+  '    if str(dst) == state and not failed:',
+  '        failed.append(1)   # the state file appeared meanwhile: the first write of the state fails, the next tick retries',
+  '        raise FileExistsError(17, "appeared meanwhile")',
+  '    return real_link(src, dst, *args, **kwargs)',
+  'os.link = link',
+  'def timed():',
+  '    now = real_time()',
+  '    if now - t0 > 6 and not ended:',
+  '        ended.append(1)',
+  '        sys.exit(0)   # a few ticks have run: the announcement had its chance, the run ends',
+  '    return now',
+  'time.time = timed',
+  'real_write = sys.stdout.write',
+  'def checked(text):',
+  '    if "THRESHOLD" in text:',
+  '        try:',
+  '            with open(pause) as f:',
+  '                doc = json.load(f)',
+  '        except (OSError, ValueError):',
+  "            raise AssertionError(f'{kind}: the THRESHOLD line was printed and {pause} holds no pause document yet')",
+  '        in_file = doc.get("v") == 2 if kind == "five_hour" else any(p.get("kind") == kind for p in doc.get("pauses", []))',
+  '        try:',
+  '            with open(state) as f:',
+  '                stored = json.load(f)',
+  '        except (OSError, ValueError):',
+  '            stored = {}',
+  "        in_state = stored.get('paused') is True if kind == 'five_hour' else bool(stored.get(kind))",
+  '        if not (in_file and doc.get("paused") is True and in_state):',
+  "            raise AssertionError(f'{kind}: the THRESHOLD line was printed while the files hold pause={doc!r} stored={stored!r}')",
+  '    return real_write(text)',
+  'sys.stdout.write = checked',
+  'sys.argv = sys.argv[4:]',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
+// settings.json is rewritten (the same entry with another timeout that covers a pause) at the first reading of the usage
+// cache that follows the wiring check of the start: between the last wiring check and the entry. The document the entry
+// publishes must carry the hold cap of the rewritten settings (argv: settings.json, the document that replaces it, the
+// usage cache, the pause file, the timeout of the rewritten entry), checked at the moment the THRESHOLD line is printed.
+const REWRITE_BEFORE_ENTRY_DRIVER = [
+  'import builtins, json, runpy, shutil, sys',
+  'real, settings, replacement, cache, pause, cap = builtins.open, sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])',
+  'checked, done = [], []',
+  'def spy(path, *args, **kwargs):',
+  '    p = str(path)',
+  '    if p == settings and not checked and sys._getframe(1).f_code.co_name == "check_wiring":',
+  '        checked.append(1)   # the wiring check of the start reads the settings as they were',
+  '    elif p == cache and checked and not done:',
+  '        done.append(1)   # the first reading of a tick: settings.json is rewritten before the entry',
+  '        shutil.copyfile(replacement, settings)',
+  '    return real(path, *args, **kwargs)',
+  'builtins.open = spy',
+  'real_write = sys.stdout.write',
+  'def cap_checked(text):',
+  '    if "THRESHOLD" in text:',
+  '        with open(pause) as f:',
+  '            got = json.load(f).get("hold_cap")',
+  '        if got != cap:',
+  "            print(f'the entry published hold_cap {got!r}, not the {cap} s of the rewritten settings', file=sys.stderr)",
+  '            sys.exit(3)',
+  '    return real_write(text)',
+  'sys.stdout.write = cap_checked',
+  'sys.argv = sys.argv[6:]',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
 const FAST = ['--interval', '0.2', '--heartbeat', '5', '--margin', '1'];
 const guardArgs = (f: Fixture, extra: string[] = []) => ['--config', f.cfg, ...FAST, ...extra];
 const startGuard = (f: Fixture, extra: string[] = []) => spawnPy(GUARD, guardArgs(f, extra));
@@ -209,6 +282,24 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(doc.percent).toBe(98);
     expect(doc.resume_at).toBeGreaterThan(now());
     expect(readJson(f.state).paused, 'the state has stored the pause').toBe(true);
+  });
+  it('the THRESHOLD line survives a state write that failed at the entry: the tick that first stores and publishes the pause announces it', () => {
+    const f = nearLimit('threshold-line-after-failed-write');
+    const r = runPyCode(THRESHOLD_AFTER_FAILED_WRITE_DRIVER, [f.state, f.pause, 'five_hour', GUARD, ...guardArgs(f)]);
+    expect(r.status, `guard exited ${r.status}: ${r.stderr}`).toBe(0);
+    expect(r.stdout).toMatch(/ERROR: tick failed/);   // the simulated failure of the first state write
+    expect(r.stdout.match(/THRESHOLD: 5h 98\.0 %/g)?.length, r.stdout).toBe(1);   // announced once, at the first successful publication
+  });
+  it('a stored pause whose entry was never announced announces its THRESHOLD line at the first publish after the restart', () => {
+    const f = nearLimit('threshold-line-pending-restart');
+    writeFileSync(f.state, JSON.stringify({
+      paused: true, since: now() - 60, resume_at: now() + 3600,
+      threshold_pending: [{ kind: 'five_hour', line: 'THRESHOLD: 5h 98.0 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    const r = guardOnce(f);
+    expect(r.stdout.match(/THRESHOLD: 5h 98\.0 %/g)?.length, r.stdout).toBe(1);   // the renewal that publishes the stored pause says the threshold
+    expect(r.stdout).toMatch(/start during a pause/);
+    expect(r.stdout).not.toMatch(/ERROR/);
   });
 
   it('a refresh that failed or was rate limited keeps old data under a fresh timestamp: the age counts from the last success', () => {
@@ -6487,6 +6578,15 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
     expect(doc.resume_at, 'six days out, the reset of the real cache plus the margin').toBeGreaterThan(now() + 5 * 86400e3 / 1000);
     expect(readJson(f.state).weekly, 'the state has stored the pause').toEqual(expect.objectContaining({ percent: 99 }));
   });
+  it('the weekly THRESHOLD line survives a state write that failed at the entry: the tick that first publishes the pause announces it', () => {
+    const f = fixture('weekly-threshold-line-after-failed-write');
+    writeGoldenCache(f, 'derived-weekly-99');
+    modules(f);
+    const r = runPyCode(THRESHOLD_AFTER_FAILED_WRITE_DRIVER, [f.state, f.pause, 'weekly', GUARD, ...guardArgs(f)]);
+    expect(r.status, `guard exited ${r.status}: ${r.stderr}`).toBe(0);
+    expect(r.stdout).toMatch(/ERROR: tick failed/);   // the simulated failure of the first state write
+    expect(lines(r.stdout, /THRESHOLD: weekly 99 %/), r.stdout).toBe(1);   // announced once, at the first successful publication
+  });
 
   it('the model bucket pause file precedes its THRESHOLD line: the line is printed only after the file and the state hold the pause', () => {
     const f = fixture('bucket-threshold-line-order');
@@ -6500,6 +6600,37 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
     expect(doc.v, 'the bucket pause publishes version 3').toBe(3);
     expect(doc.pauses).toEqual([expect.objectContaining({ kind: 'model_weekly', id: 'fable', family: 'Fable', percent: 99 })]);
     expect(readJson(f.state).model_weekly.fable, 'the state has stored the pause').toEqual(expect.objectContaining({ percent: 99 }));
+  });
+  it('the model bucket THRESHOLD line survives a state write that failed at the entry: the tick that first publishes the pause announces it', () => {
+    const f = fixture('bucket-threshold-line-after-failed-write');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f);
+    const r = runPyCode(THRESHOLD_AFTER_FAILED_WRITE_DRIVER, [f.state, f.pause, 'model_weekly', GUARD, ...guardArgs(f)]);
+    expect(r.status, `guard exited ${r.status}: ${r.stderr}`).toBe(0);
+    expect(r.stdout).toMatch(/ERROR: tick failed/);   // the simulated failure of the first state write
+    expect(lines(r.stdout, /THRESHOLD: model bucket Fable 99 %/), r.stdout).toBe(1);   // announced once, at the first successful publication
+  });
+  it('the pause file of a weekly entry carries the hold cap of the settings as they are at the entry, not of the last check before it', () => {
+    const f = fixture('weekly-hold-cap-at-entry');
+    writeGoldenCache(f, 'derived-weekly-99');
+    weekly(f, { settings_file: f.settings });
+    const entry = (timeout: number) => JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout }] }] } });
+    writeFileSync(f.settings, entry(21600), 'utf8');
+    writeFileSync(join(f.dir, 'settings-rewritten.json'), entry(30000), 'utf8');
+    const r = runPyCode(REWRITE_BEFORE_ENTRY_DRIVER, [f.settings, join(f.dir, 'settings-rewritten.json'), f.cache, f.pause, '30000', GUARD, ...guardArgs(f, ['--once'])]);
+    expect(r.status, `guard exited ${r.status}: ${r.stdout}${r.stderr}`).toBe(0);
+    expect(lines(r.stdout, /THRESHOLD: weekly 99 %/), r.stdout).toBe(1);   // announced once: the cap was checked at its print
+  });
+  it('the pause file of a bucket entry carries the hold cap of the settings as they are at the entry, not of the last check before it', () => {
+    const f = fixture('bucket-hold-cap-at-entry');
+    writeGoldenCache(f, 'derived-fable-99');
+    weekly(f, { settings_file: f.settings });
+    const entry = (timeout: number) => JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout }] }] } });
+    writeFileSync(f.settings, entry(21600), 'utf8');
+    writeFileSync(join(f.dir, 'settings-rewritten.json'), entry(30000), 'utf8');
+    const r = runPyCode(REWRITE_BEFORE_ENTRY_DRIVER, [f.settings, join(f.dir, 'settings-rewritten.json'), f.cache, f.pause, '30000', GUARD, ...guardArgs(f, ['--once'])]);
+    expect(r.status, `guard exited ${r.status}: ${r.stdout}${r.stderr}`).toBe(0);
+    expect(lines(r.stdout, /THRESHOLD: model bucket Fable 99 %/), r.stdout).toBe(1);   // announced once: the cap was checked at its print
   });
 
   it('both modules off (the default): a 99 % weekly cache holds nothing; the same cache with the module on pauses', () => {

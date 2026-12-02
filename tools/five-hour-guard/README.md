@@ -432,10 +432,13 @@ start in a pause is logged as `pause_command started`; a later start in the same
 ## Order of events when a pause begins and ends
 
 A pause begins in the opposite order: after the checks of the pause path and of the programs of the settings, the guard
-writes the state file (the durable state first), then publishes the pause file, and only then logs the `THRESHOLD` line
-of the entry, checks the hook entry and starts `pause_command`. The pause file precedes its `THRESHOLD` line, so whoever
-reads the line (a supervisor that relays it) sees a pause already in force; when the state or the pause file cannot be
-written, nothing is stored or published and the line is not logged (the next check tries again).
+checks the hook entry (the hold cap it reads goes into a version 3 pause file), writes the state file (the durable state
+first), then publishes the pause file, and only then logs the `THRESHOLD` line of the entry and starts `pause_command`.
+The pause file precedes its `THRESHOLD` line, so whoever reads the line (a supervisor that relays it) sees a pause
+already in force; when the state or the pause file cannot be written at the entry, nothing is stored or published and
+the line is not logged then: the entry keeps the line in the state, and the first tick that stores and publishes the
+pause announces it (a pause that leaves before any publication succeeded is announced by no line), so a supervisor
+never misses the threshold of a pause the file holds.
 
 The guard writes the state file (unpaused) first and removes the pause file after. If the state cannot be written, nothing changes: the pause stays in force and the next check tries again. If the pause file cannot be removed after the state was written, the removal is retried at every check and, after a restart, as a leftover (a start that cannot remove it stops with status 1 and is started again by the service manager).
 
