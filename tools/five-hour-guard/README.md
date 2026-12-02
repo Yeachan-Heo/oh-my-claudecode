@@ -429,6 +429,27 @@ start in a pause is logged as `pause_command started`; a later start in the same
 `--dry-run` and `--test-pause` do not run it. A configuration with a `pause_command` that is not such a list stops the guard at start
 (exit status 2).
 
+### The pool of provider workers
+
+A pool of provider workers on one profile (`omc team`, provider tasks) starts a new session only while the profile has a free
+session slot (`limits.maxSessions`, the `slots/` directory of the state, see docs/PROVIDER-WORKERS.md). When `pause_command`
+runs the slot holder that ships with the provider scripts, the guard blocks that pool for the pause:
+
+```json
+"pause_command": ["/opt/oh-my-claudecode/scripts/provider/provider-slot-hold.cjs"]
+```
+
+The holder takes every free slot, one atomic step per slot under the lock of the slot module (no look-then-take), and keeps the
+pool full with one pass every 200 ms while it runs: no start finds a free slot during the pause, a launcher or a worker wrapper
+waits out `limits.slotWaitMs` and aborts, and `provider-task start` refuses with exit 3. A free-slot check that runs in
+parallel (a status read) holds a slot for a moment, but cannot take one away for good: the holder takes the next free slot on
+its next pass, also when a running session ends and frees one while the pause lasts. At the end of its input (the pause is
+over, the guard is stopped, the guard died) the holder releases exactly the slots it took; the slots of running sessions and
+of other holders stay. A holder that dies with its slots unlocks the pool by itself: the dead pid makes the next start remove
+them. The profile of the pool comes from the environment of the holder (`OMC_PROVIDER_PROFILES_FILE`, `OMC_PROVIDER_PROFILE`,
+`OMC_PROVIDER_STATE_DIR`, `OMC_PROVIDER_MAX_SESSIONS`), like with every provider tool; the example names the script of the OMC
+installation as the absolute path that the configuration needs.
+
 ## Order of events when a pause ends
 
 The guard writes the state file (unpaused) first and removes the pause file after. If the state cannot be written, nothing changes: the pause stays in force and the next check tries again. If the pause file cannot be removed after the state was written, the removal is retried at every check and, after a restart, as a leftover (a start that cannot remove it stops with status 1 and is started again by the service manager).

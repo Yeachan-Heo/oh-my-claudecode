@@ -1,6 +1,7 @@
 // Session slots: a machine-wide limit on concurrently running provider sessions.
 // A slot is a JSON file { pid, ts } in <stateDir>/slots. Dead owners, slots of this same pid
-// (a previous life of a recycled pid) and corrupt or very old slots are removed while a slot is taken.
+// (a previous life of a recycled pid) and corrupt or very old slots are removed while a slot is
+// taken, unless the taker names them as slots it still holds (ownSlots, how holdSlots keeps its own).
 // Starts above the limit wait (polling) for profile.limits.slotWaitMs; 0 means refuse at once.
 // Races between parallel starts are serialized by a lock file (O_EXCL, owner pid and timestamp inside).
 const { closeSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } = require('node:fs');
@@ -17,12 +18,19 @@ const alive = (pid) => {
   try { process.kill(pid, 0); return true; } catch (e) { return Boolean(e && e.code === 'EPERM'); }
 };
 
-// Takes a slot for this process. Returns { ok: true, file, waitedMs } or { ok: false, reason }.
-function acquireSlot(profile, env = process.env) {
+// The session limit of a profile, validated the way every slot taker validates it.
+function sessionLimit(profile) {
   const limit = profile.limits.maxSessions;
   if (!Number.isInteger(limit) || limit < 1 || limit > 1024) {
     throw new ProfileError('config', 'limits.maxSessions must be an integer from 1 to 1024');
   }
+  return limit;
+}
+
+
+// Takes a slot for this process. Returns { ok: true, file, waitedMs } or { ok: false, reason }.
+function acquireSlot(profile, env = process.env) {
+  const limit = sessionLimit(profile);
   const waitMs = profile.limits.slotWaitMs;
   if (!Number.isFinite(waitMs) || waitMs < 0) throw new ProfileError('config', 'limits.slotWaitMs must be a number of ms >= 0');
   const dir = statePath(profile, env, 'slots');
@@ -40,7 +48,9 @@ function acquireSlot(profile, env = process.env) {
 }
 
 // One attempt under the lock. Returns the slot file path, or null when the lock is held or no slot is free.
-function tryAcquireSlot(dir, limit) {
+// `ownSlots` (the paths of the slots this process still holds, see holdSlots) keeps those slots of this same
+// pid in the scan, which would otherwise be removed as a recycled pid's previous life.
+function tryAcquireSlot(dir, limit, ownSlots = null) {
   const lock = join(dir, '.lock');
   let fd;
   try {
@@ -76,7 +86,7 @@ function tryAcquireSlot(dir, limit) {
         try { unlinkSync(file); } catch { /* race */ }
         continue;
       }
-      if (!alive(slot.pid) || slot.pid === process.pid || Date.now() - slot.ts > SLOT_MAX_AGE_MS) {
+      if (!ownSlots?.has(file) && (!alive(slot.pid) || slot.pid === process.pid || Date.now() - slot.ts > SLOT_MAX_AGE_MS)) {
         try { unlinkSync(file); } catch { /* race */ }
         continue;
       }
@@ -102,4 +112,31 @@ function releaseSlot(file) {
   try { unlinkSync(file); return true; } catch { return false; }
 }
 
-module.exports = { acquireSlot, tryAcquireSlot, releaseSlot, SLOT_MAX_AGE_MS };
+
+// Takes and holds every free slot for this process: the pool holder that keeps new provider sessions from starting
+// while a limit pause lasts (provider-slot-hold.cjs). take() is one atomic tryAcquireSlot (the check and the take are
+// one step under the lock, no separate look-then-take); the slots this process already holds go back in as ownSlots,
+// because the same-pid rule of the scan would otherwise remove them as a recycled pid's previous life. release()
+// hands the held slots to releaseSlot, so only slots with this pid go and slots of other processes stay.
+function holdSlots(dir, limit) {
+  const held = [];
+  return {
+    take() {
+      const file = tryAcquireSlot(dir, limit, new Set(held));
+      if (!file) return false;
+      held.push(file);
+      return true;
+    },
+    count: () => held.length,
+    release() {
+      let released = 0;
+      for (const file of held.splice(0)) {
+        try { if (releaseSlot(file)) released += 1; } catch { /* one failed release does not stop the others */ }
+      }
+      return released;
+    },
+  };
+}
+
+
+module.exports = { acquireSlot, tryAcquireSlot, releaseSlot, holdSlots, sessionLimit, POLL_MS, SLOT_MAX_AGE_MS };

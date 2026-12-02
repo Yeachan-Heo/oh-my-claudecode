@@ -134,6 +134,24 @@ Profile fields: `quota.adapter` (`monitor-limits` or `none`), `quota.url` (full 
 - The gate before a worker start refuses with code 4 when a breaker is set, when a pool marker exists, when the key is rejected, or when a window is at or above a threshold. A failed read lets the start through (fail-open), but an existing pool marker still refuses. A refusal caused by quota writes `breaker.json` in the state directory until the reset time.
 - Files in the state directory: `breaker.json`, `quota-cache.json` (successful responses only, cache lifetime `quota.cacheSeconds`), `slots/` (one `slot-*.json` per running session; the lock is `slots/.lock`).
 
+
+## Holding the session slots during a pause
+
+`provider-slot-hold.cjs` keeps new provider sessions from starting while it runs: it takes every free session slot of the
+profile (each take is one atomic `tryAcquireSlot` under `slots/.lock`, no separate look-then-take) and keeps the pool full
+with one pass every 200 ms, so a session that ends while the hold lasts does not free a slot for the next start. It is meant
+to run as the `pause_command` of the five-hour limit guard (see `tools/five-hour-guard/README.md`): the guard starts it when
+a pause that holds every session begins and closes its standard input when the pause is over, when the guard is stopped and
+when the guard dies, so the pool is blocked exactly while the pause lasts. At the end of its input the holder releases
+exactly the slots it took (a slot of another live process stays), so a parallel free-slot check can hold a slot for a
+moment but cannot take one away for good. A holder that dies with its slots unlocks the pool by itself: the dead pid makes
+the next start remove them. It prints one line when the first slot is held (`holding free provider session slots (limit N)`)
+and one at the release (`released N held provider session slot(s)`); a failed pass goes to stderr, at most one line per
+minute. Profile and state directory come from the environment like with every provider tool
+(`OMC_PROVIDER_PROFILES_FILE`, `OMC_PROVIDER_PROFILE`, `OMC_PROVIDER_STATE_DIR`, `OMC_PROVIDER_MAX_SESSIONS`); a profile
+that cannot be loaded ends the holder with exit 2. Tests: `tests/scripts/provider-slots.test.ts` and the provider pool
+cases in `tests/tools/five-hour-guard.test.ts`.
+
 ## Task result and journal
 
 - `lib/task-result.cjs` evaluates a task result without side effects (`evaluateResult`). Three native OMC channels feed it: a worker status `blocked` with a reason, a `failed` task with an error, and a `completed` task whose result is a DoneClaim. The DoneClaim is parsed strictly: lines `Key: value` with the keys `Summary`, `Files`, `Verification`, `Risks`, `Status`, `Gaps`, `Required`, `Unverified`, `Cause`, `Evidence`, `Points`, `Subagent skip reason`, `Subagent spawn evidence`; unknown keys, duplicates and bad values give `unknown` for review. A first non-empty line `NEED: <request>` or `ESCALATE: <lane>` is a request for a decision (`blocked` with cause `needs_decision`). The announcement and permission-question heuristics match English worker output. A journal class `integrity` (the shared part of `.git`, meaning `config` keys that matter, `hooks/*` and `info/*` except `info/refs`, changed during the task; the digest cannot tell the worker from the lead or another session) turns the evaluation of every channel except `killed` (a completed claim, a request for a decision, a blocked task, a task in progress) into `failed` with a handoff. The housekeeping of the lead (`git gc`, `git repack -a -d`, `git maintenance run`, which rewrite `info/refs`) is not a change. The class comes from the `integrity` event row of the wrapper, and also from a live comparison of `.git` with the baseline that the wrapper wrote at the start of the worker, until the wrapper has run its own check, because a worker posts its result before `claude` exits. A verdict that was saved earlier as anything but `failed` or `killed` is turned into `failed` once, by the next `provider-task result`, when the class appears later; this also holds for a task killed after the verdict. After a kill `result` prints `status` `killed` with the status of the saved verdict in `verdict_status`, except for an integrity rejection, which stays printed as `failed`. A change of `.git` that is made after a verdict was read and cached is corrected only by the next `provider-task result` call, not at the moment it happens.
