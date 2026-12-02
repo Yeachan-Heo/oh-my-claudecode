@@ -225,4 +225,30 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect(protects('echo configured-pattern')).toBe(true);
     expect(protects('echo not-a-key-file.txt')).toBe(false);
   });
+  it('userRestrictions: a /path rule anchors at the directory of the user settings file, a relative rule at the working directory with the any-depth forms, ~/ and // and the whole-tool spellings stay, a missing file is empty, an unreadable file throws', () => {
+    const dir = join(tmp.dir, 'user-restrictions');
+    const work = join(dir, 'work');
+    mkdirSync(work, { recursive: true });
+    const file = join(dir, 'settings.json');
+    writeFileSync(file, JSON.stringify({ permissions: { deny: ['Read(/cfg/**)', 'Read(rel/**)', 'Read(~/home/**)', 'Read(//abs/**)', 'Read', 'Bash(rm:*)'], ask: ['Read(one/*)'] } }));
+    const rules = settings.userRestrictions(file, work);
+    const anchored = (base, rest) => `Read(//${base.replace(/^\/+/, '')}/${rest})`;
+    expect(rules.deny).toEqual([
+      anchored(dir, 'cfg/**'), // a /path rule of the user source counts from the directory of the user settings file
+      anchored(work, 'rel/**'), // a relative rule counts from the working directory
+      anchored(work, '**/rel/**'), // and gets the any-depth form the host gives a one-segment deny rule
+      'Read(~/home/**)',
+      'Read(//abs/**)',
+      'Read',
+      'Bash(rm:*)',
+    ]);
+    expect(rules.ask).toEqual([anchored(work, 'one/*'), anchored(work, '**/one/*')]);
+    writeFileSync(file, '{ not json');
+    expect(() => settings.userRestrictions(file, work)).toThrow(/is not JSON/);
+    writeFileSync(file, '[]');
+    expect(() => settings.userRestrictions(file, work)).toThrow(/is not a JSON object/);
+    expect(settings.userRestrictions(join(dir, 'missing.json'), work)).toEqual({ deny: [], ask: [] });
+    writeFileSync(file, '   \n');
+    expect(settings.userRestrictions(file, work)).toEqual({ deny: [], ask: [] });
+  });
 });

@@ -4,7 +4,7 @@
 // filters (document extensions, secret names, secrets directories, the task-area boundary, a
 // carried project deny rule) and the per-file and total byte budgets.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp } from './_helpers.mjs';
@@ -384,5 +384,42 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(carried(r)).not.toContain(join(dir, 'after-tilde.md'));
     expect(r.warnings.every((w) => !w.includes('after-fence.md') && !w.includes('after-tilde.md'))).toBe(true); // hidden, so not refused either
     expect(instructions.instructionImports(['```', 'x', '```', '    @hidden.md', ''].join('\n'), '/d', '/h')).toEqual([]);
+  });
+  it('(WI-25) an inline code span stays inert across lines: a span opened on an earlier line hides the import until the same run closes it, the prose behind the closer is scanned again, and a blank line ends the span with its paragraph', () => {
+    const dir = work({ 'CLAUDE.md': ['`', '@crossed.md', '` prose @real.md', '- @listed.md', '', '`', '', '@after-blank.md', '', '`', '@reopened.md', '', 'later prose', '` @closed-line.md', ''].join('\n') });
+    for (const name of ['crossed.md', 'real.md', 'listed.md', 'after-blank.md', 'reopened.md', 'closed-line.md']) writeFileSync(join(dir, name), `MARKER-${name}\n`);
+    const r = read(dir);
+    expect(carried(r)).not.toContain(join(dir, 'crossed.md')); // the span crosses the lines and hides the token like a span on one line does
+    expect(carried(r)).toContain(join(dir, 'real.md')); // the prose behind the closer is scanned again
+    expect(carried(r)).toContain(join(dir, 'listed.md'));
+    expect(carried(r)).toContain(join(dir, 'after-blank.md')); // the blank line ended the span with its paragraph: the opener stayed an ordinary character
+    expect(carried(r)).toContain(join(dir, 'reopened.md')); // a span of the second paragraph: the blank line ended the first one before it
+    expect(carried(r)).toContain(join(dir, 'closed-line.md')); // the prose behind that span's closer on its own line is scanned again
+    expect(r.warnings.every((w) => !w.includes('crossed.md'))).toBe(true); // hidden, so not refused either
+  });
+  it('(WI-26) the pre-read opens the validated resolved target: a queue link retargeted after the validation cannot smuggle the new target in', () => {
+    const dir = work({ 'CLAUDE.md': '- @link.md\n' });
+    writeFileSync(join(dir, 'plain.md'), 'MARKER-PLAIN-WI26\n');
+    writeFileSync(join(dir, 'secret.md'), 'MARKER-SECRET-WI26\n');
+    symlinkSync(join(dir, 'plain.md'), join(dir, 'link.md'));
+    let swapped = false;
+    const r = read(dir, { askFn: (p) => { if (!swapped && p === join(dir, 'plain.md')) { swapped = true; rmSync(join(dir, 'link.md')); symlinkSync(join(dir, 'secret.md'), join(dir, 'link.md')); } return false; } });
+    expect(swapped).toBe(true); // the probe ran between the validation and the open, like a concurrent retarget would
+    const text = r.entries.map((e) => e.text).join('\n');
+    expect(text).toContain('MARKER-PLAIN-WI26'); // the validated target is what is read
+    expect(text).not.toContain('MARKER-SECRET-WI26'); // the retargeted link is not followed
+  });
+  it('(WI-27) the opened descriptor is judged against the validated file: a file replaced after the validation is refused with its own line, the rest is still carried', () => {
+    const dir = work({ 'CLAUDE.md': '- @notes.md\n- @kept.md\n' });
+    writeFileSync(join(dir, 'notes.md'), 'MARKER-NOTES-WI27\n');
+    writeFileSync(join(dir, 'kept.md'), 'MARKER-KEPT-WI27\n');
+    writeFileSync(join(dir, 'other.md'), 'MARKER-OTHER-WI27\n');
+    let swapped = false;
+    const r = read(dir, { denyFn: (p) => { if (!swapped && p === join(dir, 'notes.md')) { swapped = true; renameSync(join(dir, 'other.md'), join(dir, 'notes.md')); } return false; } });
+    expect(swapped).toBe(true); // the probe ran between the validation and the open, like a concurrent replacement would
+    const text = r.entries.map((e) => e.text).join('\n');
+    expect(text).toContain('MARKER-KEPT-WI27');
+    expect(text).not.toContain('MARKER-OTHER-WI27'); // the replacement is not read
+    expect(r.warnings.some((w) => w.includes(join(dir, 'notes.md')) && w.includes('no longer resolves'))).toBe(true);
   });
 });

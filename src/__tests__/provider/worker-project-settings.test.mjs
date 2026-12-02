@@ -314,4 +314,46 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(text).not.toContain('MARKER-PS15-SECRET');
     expect(text).toContain('MARKER-PS15-KEPT'); // the rule widens only to the depth the host gives it
   });
+  it('(PS-16) the user settings deny and ask rules guard the instruction pre-read: a file they cover is not carried and leaves its own line, the rules reach no copy (the child loads the user file itself)', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(join(repo, 'vendor', 'secrets'), { recursive: true });
+    writeFileSync(join(repo, 'CLAUDE.md'), '- @vendor/secrets/notes.md\n- @~/.claude/config/private.md\n- @top-notes.md\n');
+    writeFileSync(join(repo, 'vendor', 'secrets', 'notes.md'), 'MARKER-PS16-SECRET\n');
+    writeFileSync(join(repo, 'top-notes.md'), 'MARKER-PS16-KEPT\n');
+    mkdirSync(join(f.home, '.claude', 'config'), { recursive: true });
+    writeFileSync(join(f.home, '.claude', 'config', 'private.md'), 'MARKER-PS16-ASKED\n');
+    writeFileSync(join(f.home, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(secrets/**)'], ask: ['Read(~/.claude/config/**)'] } }));
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stderr).toContain(join(repo, 'vendor', 'secrets', 'notes.md'));
+    expect(r.stderr).toContain('user deny rule'); // the relative user rule counts from the working directory, at any depth like the host judges it
+    expect(r.stderr).toContain(join(f.home, '.claude', 'config', 'private.md'));
+    expect(r.stderr).toContain('user ask rule'); // a ~/ rule of the user file is judged from the home directory
+    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    expect(text).not.toContain('MARKER-PS16-SECRET');
+    expect(text).not.toContain('MARKER-PS16-ASKED');
+    expect(text).toContain('MARKER-PS16-KEPT'); // the user rules widen only to the depth the host gives them
+    expect(r.settings.permissions.deny).toBeUndefined(); // the copy holds no user rules, the child loads the user file itself
+  });
+  it('(PS-17) a user settings file that cannot be judged refuses the start like a project file: exit 2, an aborted-project-settings row, the file named in the reason', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(join(f.home, '.claude'), { recursive: true });
+    writeFileSync(join(f.home, '.claude', 'settings.json'), '{ not json');
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toContain('user settings file');
+    expect(r.stderr).toContain(join(f.home, '.claude', 'settings.json'));
+    expect(r.stderr).toContain('is not JSON');
+    expect(f.rows().at(-1)).toMatchObject({ result: 'aborted-project-settings', session_id: null, reason: expect.stringContaining('is not JSON') });
+    const repo2 = join(f.dir, 'repo2');
+    mkdirSync(repo2, { recursive: true });
+    writeFileSync(join(f.home, '.claude', 'settings.json'), '[]');
+    const r2 = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo2 });
+    expect(r2.status).toBe(2);
+    expect(r2.stderr).toContain('is not a JSON object');
+  });
 });

@@ -12,14 +12,16 @@
 // system prompt. What is read is exactly what the host would read with the project source on, plus
 // filters judged on the resolved path of every file before it is opened at all: the resolved target
 // must be a text document, must not look like a secret file, must not lie inside a secrets
-// directory, must not be covered by a carried project deny or ask rule (an ask rule cannot be
-// confirmed by this pre-read, so the file is skipped), and an import target must lie
+// directory, must not be covered by a carried project deny or ask rule, nor by a deny or ask rule of
+// the user settings file (the child loads that file itself through the user source, so the host
+// judges the same rules at tool time; an ask rule cannot be confirmed by this pre-read, so the file
+// is skipped), and an import target must lie
 // inside the task working directory or the config directory (a chain file whose directory lies
 // above the task working directory keeps the old rule and needs no area check: it is the machine
 // rules chain). Every refusal is one line into `warnings` with the path itself and no file content;
 // the start never fails on an instruction file.
 
-const { constants: fsConstants, existsSync, fstatSync, openSync, readSync, closeSync, realpathSync } = require('node:fs');
+const { constants: fsConstants, existsSync, fstatSync, openSync, readSync, closeSync, realpathSync, statSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { dirname, join, resolve } = require('node:path');
 
@@ -98,8 +100,11 @@ function chainDirectories(dir) {
 // (fstat on the descriptor, not a second call by the name), and the open() itself uses O_NONBLOCK so
 // a FIFO swap in a race window cannot hang the start (an endless open() on a FIFO was measured).
 // The link target is not judged here: the filters of projectInstructions judge the resolved path
-// before the file is opened at all.
-function readInstructionFile(file, warnings) {
+// before the file is opened at all, and `validated` (the device and inode of that path at the
+// validation) judges the descriptor itself: an open() that no longer carries the validated file (a
+// link or a path segment retargeted after the validation) refuses with one line instead of carrying
+// the replacement.
+function readInstructionFile(file, warnings, validated) {
   let fd = null;
   try {
     fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | fsConstants.O_CLOEXEC);
@@ -110,6 +115,10 @@ function readInstructionFile(file, warnings) {
   }
   try {
     const st = fstatSync(fd);
+    // The descriptor is judged before anything is read: the file it was opened on must still be the
+    // file the filters validated (device and inode against the identity recorded at the validation),
+    // so a retarget after the validation refuses here instead of carrying the replacement.
+    if (validated && (st.dev !== validated.dev || st.ino !== validated.ino)) { warnings.push(`instruction file ${file} no longer resolves to the file the filters judged; skipped`); return null; }
     if (!st.isFile()) { warnings.push(`instruction file ${file} is not a regular file; skipped`); return null; }
     if (!st.size) return null; // empty: silently, like the host
     if (st.size > FILE_LIMIT) { warnings.push(`instruction file ${file} is ${st.size} bytes, larger than ${FILE_LIMIT}; not carried`); return null; }
@@ -250,10 +259,13 @@ function coveredByDeny(path, deny, { home } = {}) {
 
 // One line with its inline code spans blanked: a run of backticks opens a span when the same run
 // appears again later in the line; opener, content and closer become spaces, an unmatched run is an
-// ordinary character.
+// ordinary character. Returns the blanked line and the run left unmatched at its end (the span a
+// later line may close); of several unmatched runs the first stays open, its closer carries the
+// same run.
 const blankInlineSpans = (line) => {
   let out = '';
   let i = 0;
+  let open = null;
   while (i < line.length) {
     const c = line[i];
     if (c !== '`') { out += c; i += 1; continue; }
@@ -261,28 +273,60 @@ const blankInlineSpans = (line) => {
     while (j < line.length && line[j] === '`') j += 1;
     const run = line.slice(i, j);
     const close = line.indexOf(run, j);
-    if (close < 0) { out += run; i = j; continue; }
+    if (close < 0) {
+      out += run;
+      if (open === null) open = run;
+      i = j;
+      continue;
+    }
     out += ' '.repeat(close + run.length - i);
+    open = null;
     i = close + run.length;
   }
-  return out;
+  return { text: out, open };
 };
 const blankLine = (text) => text.replace(/[^\n]/g, ' ');
-// The text with the Markdown code ranges blanked (every character a space, the line structure
-// kept): a fenced code block (``` or ~~~, up to three spaces of indent, the closing fence of the
-// same character at least as long), an indented code block and the inline code spans of the
-// remaining lines. An indented code block opens after a blank or missing line (a closing fence
-// leaves that state on, so an indented line right behind it opens a block too) and stays open over
-// its consecutive indented lines and the blank lines inside it, until a line that is neither ends
-// it (a fence opens above it and ends it too), so a list item continued on the next line (no blank
-// line before) stays prose. The host does not evaluate an @import inside code, so the import scan
-// runs on this text.
-function withoutCodeRanges(text) {
+// One pass over the lines. With the spans off, every unmatched backtick run stays an ordinary
+// character of its line. With the spans on, the run opens an inline code span that a later line
+// closes with the same run: while it stays open the lines are hidden, and a blank line or a fence
+// (a fence interrupts a paragraph) ends the paragraph and the span with it, so the buffered lines
+// go through a fresh pass with the spans off and their final state comes back for the caller to
+// adopt. Returns { lines, fence, afterBlank, indentedBlock }.
+function scanLines(lines, spans, afterBlank = true, indentedBlock = false) {
   const out = [];
   let fence = null;
-  let afterBlank = true;
-  let indentedBlock = false;
-  for (const line of text.split('\n')) {
+  let span = null; // the backtick run of an open span
+  let pending = null; // the original lines of the open span, re-scanned when it never closes
+  let mark = 0; // the output index the span opened at
+  let resumeAfter = true; // the after-blank state the span opened under
+  let resumeIndented = false; // the indented-block state the span opened under
+  const dropSpan = () => {
+    out.length = mark;
+    const again = scanLines(pending, false, resumeAfter, resumeIndented);
+    out.push(...again.lines);
+    fence = again.fence;
+    afterBlank = again.afterBlank;
+    indentedBlock = again.indentedBlock;
+    span = null;
+    pending = null;
+  };
+  for (const line of lines) {
+    if (span !== null) {
+      // Inline content of the open paragraph: the span closes on the line that carries the same
+      // run again; a blank line or a fence ends the paragraph and the span with it; an indented
+      // line is a lazy continuation like any other line of the paragraph.
+      if (!line.trim() || /^[ \t]{0,3}(`{3,}|~{3,})/.test(line)) dropSpan();
+      else {
+        const close = line.indexOf(span);
+        if (close < 0) { pending.push(line); out.push(blankLine(line)); continue; }
+        const rest = line.slice(close + span.length);
+        const r = blankInlineSpans(rest);
+        out.push(' '.repeat(close + span.length) + r.text);
+        if (r.open !== null) { span = r.open; pending = [line]; mark = out.length; resumeAfter = false; resumeIndented = false; }
+        else { span = null; pending = null; afterBlank = false; indentedBlock = false; }
+        continue;
+      }
+    }
     if (fence) {
       const close = /^[ \t]{0,3}(`+|~+)[ \t]*$/.exec(line);
       if (close && close[1][0] === fence[0] && close[1].length >= fence.length) { fence = null; out.push(''); afterBlank = true; } else out.push(blankLine(line));
@@ -293,11 +337,36 @@ function withoutCodeRanges(text) {
     const indented = /^(?:\t| {4})/.test(line);
     if ((afterBlank || indentedBlock) && indented) { out.push(blankLine(line)); afterBlank = false; indentedBlock = true; continue; }
     if (indentedBlock && line.trim() === '') { out.push(blankLine(line)); continue; } // a blank line inside the block does not end it
+    const stateAfter = afterBlank;
+    const stateIndented = indentedBlock;
     indentedBlock = false;
     afterBlank = line.trim() === '';
-    out.push(blankInlineSpans(line));
+    const r = blankInlineSpans(line);
+    if (r.open !== null && spans) {
+      span = r.open;
+      pending = [line];
+      mark = out.length;
+      resumeAfter = stateAfter;
+      resumeIndented = stateIndented;
+    }
+    out.push(r.text);
   }
-  return out.join('\n');
+  if (span !== null) dropSpan(); // the text ends inside the span: it never closes
+  return { lines: out, fence, afterBlank, indentedBlock };
+}
+// The text with the Markdown code ranges blanked (every character a space, the line structure
+// kept): a fenced code block (``` or ~~~, up to three spaces of indent, the closing fence of the
+// same character at least as long), an indented code block and the inline code spans of the
+// remaining lines, a span kept open across the lines until the same run closes it (a span never
+// closes across a blank line or a fence: the paragraph ends there and the opener stays an ordinary
+// character, its lines ordinary content, like the host reads them). An indented code block opens
+// after a blank or missing line (a closing fence leaves that state on, so an indented line right
+// behind it opens a block too) and stays open over its consecutive indented lines and the blank
+// lines inside it, until a line that is neither ends it (a fence opens above it and ends it too),
+// so a list item continued on the next line (no blank line before) stays prose. The host does not
+// evaluate an @import inside code, so the import scan runs on this text.
+function withoutCodeRanges(text) {
+  return scanLines(text.split('\n'), true).lines.join('\n');
 }
 // The @path imports of one file's text, resolved against the directory of the file (its real path);
 // ~ expands to the home directory (the home of the worker) and absolute paths stay as written. The
@@ -328,10 +397,11 @@ function instructionImports(text, fileDir, home) {
 // TOTAL_LIMIT_ARG), area (the allowed roots of an import or link target, default: the task working
 // directory and the config directory), denyFn (a resolved path covered by a carried project deny
 // rule), askFn (a resolved path covered by a carried project ask rule: this pre-read cannot confirm
-// the read, so the file is skipped like a deny-covered one). Returns { entries, warnings }. Every
-// refusal is one line into `warnings` with the path itself and no file content; the start never
-// fails on an instruction file.
-function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, askFn } = {}) {
+// the read, so the file is skipped like a deny-covered one), userDenyFn and userAskFn (the same for
+// the deny and ask rules of the user settings file, which the child loads itself through the user
+// source). Returns { entries, warnings }. Every refusal is one line into `warnings` with the path
+// itself and no file content; the start never fails on an instruction file.
+function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, askFn, userDenyFn, userAskFn } = {}) {
   const warnings = [];
   const entries = [];
   const seen = new Set();
@@ -369,6 +439,8 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
   const area2 = Array.isArray(area) && area.length ? area : [taskDir, configDirectory];
   const denyF = typeof denyFn === 'function' ? denyFn : () => false;
   const askF = typeof askFn === 'function' ? askFn : () => false;
+  const userDenyF = typeof userDenyFn === 'function' ? userDenyFn : () => false;
+  const userAskF = typeof userAskFn === 'function' ? userAskFn : () => false;
   for (const dir of chainDirectories(cwd).reverse()) { // root first, like the host lists the files it loads
     for (const name of INSTRUCTION_NAMES) queue.push({ file: join(dir, name), depth: 0, chain: true, above: aboveTask(dir) });
   }
@@ -382,12 +454,22 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
     if (real === userInstructionFile) { seen.add(real); continue; } // the host loads it through the user source; queued again it would duplicate the append
     // The resolved path judged before the file is opened at all; every refusal is one line with the
     // path itself, no file content, and the start goes on (an instruction file never refuses the
-    // start).
+    // start). The identity of the resolved path is recorded before any judgement a caller predicate
+    // could race with: the descriptor opened below must still carry this device and inode, so a
+    // file replaced after this point refuses instead of carrying the replacement.
+    let id = null;
+    try { const st = statSync(real); id = { dev: st.dev, ino: st.ino }; } catch (e) {
+      warnings.push(`instruction file ${file} cannot be examined (${(e && e.code) || 'error'}); skipped`);
+      seen.add(real);
+      continue;
+    }
     if (inVaultDirectory(real)) { warnings.push(`instruction file ${file} not carried: it lies inside a secrets directory; skipped`); seen.add(real); continue; }
     if (hasSecretName(real)) { warnings.push(`instruction file ${file} not carried: its resolved name looks like a secret file; skipped`); seen.add(real); continue; }
     if (!isDocument(real)) { warnings.push(`instruction file ${file} not carried: it is not a text document (the extensions ${DOCUMENT_EXTENSIONS.join(', ')}); skipped`); seen.add(real); continue; }
     if (denyF(real)) { warnings.push(`instruction file ${file} not carried: it is covered by a carried project deny rule; skipped`); seen.add(real); continue; }
+    if (userDenyF(real)) { warnings.push(`instruction file ${file} not carried: it is covered by a user deny rule; skipped`); seen.add(real); continue; }
     if (askF(real)) { warnings.push(`instruction file ${file} not carried: it is covered by a carried project ask rule and the pre-read cannot confirm the read; skipped`); seen.add(real); continue; }
+    if (userAskF(real)) { warnings.push(`instruction file ${file} not carried: it is covered by a user ask rule and the pre-read cannot confirm the read; skipped`); seen.add(real); continue; }
     if ((!chain || !above) && !withinArea(real, area2)) { warnings.push(`instruction file ${file} not carried: it lies outside the task working directory and the config directory; skipped`); seen.add(real); continue; }
     // From here the file is settled for this run: every later reference to the same resolved path is
     // skipped without reopening it (one warning per path, one open per path), also when the budget
@@ -395,7 +477,7 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
     // limit).
     seen.add(real);
     if (total >= budget) { warnings.push(`instruction file ${file} not carried: the ${budget}-byte total limit of the carried instructions is full`); continue; }
-    const text = readInstructionFile(file, warnings);
+    const text = readInstructionFile(real, warnings, id); // the validated target is opened, never the queue path
     if (text === null || !text.trim()) continue; // null: nothing to read; empty after the byte order mark: no section
     const section = instructionsText([{ file, text }]);
     const sectionBytes = Buffer.byteLength(section, 'utf8');

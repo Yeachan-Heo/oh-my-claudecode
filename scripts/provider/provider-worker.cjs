@@ -204,6 +204,15 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     catch (e) { record({ ...baseRow, session_id: null, result: RESULT.ABORTED_PROJECT_SETTINGS, reason: String((e && e.message) || e).slice(0, 200) }); fail(2, `${e && e.message || e}; worker start aborted`); }
     for (const s of projectRestrictions.skipped) console.error(`provider-worker: project settings file ${mask(s.file)}: ${s.rules} permission rule(s) and ${s.hooks} hook group(s) not carried (only deny and ask rules and command hooks are carried)`);
   }
+  // The deny and ask rules of the user settings file (the child runs with --setting-sources user,
+  // so the host judges these same rules at tool time): they filter the instruction pre-read like the
+  // carried project rules, but they reach no settings copy. A file that cannot be judged refuses the
+  // start like a project settings file that cannot be judged.
+  let userRestrictions = null;
+  if (onProvider) {
+    try { userRestrictions = settingsLib.userRestrictions(join(configDir, 'settings.json'), gitCwd); }
+    catch (e) { record({ ...baseRow, session_id: null, result: RESULT.ABORTED_PROJECT_SETTINGS, reason: String((e && e.message) || e).slice(0, 200) }); fail(2, `${e && e.message || e}; worker start aborted`); }
+  }
   let endpoint; let token;
   if (onProvider) {
     try { endpoint = resolveEndpoint(profile, env); } catch (e) { if (e instanceof ProfileError) fail(e.exit, `${e.message}; worker start aborted`); throw e; }
@@ -300,20 +309,26 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     // the first text vanishes. The scan stays inside the option prefix before `--`: the suffix
     // behind `--` is the positional task text that workerArgs keeps as it is, so an
     // --append-system-prompt there belongs to the text of the task, not to the host, and absorbing
-    // it would delete the arguments and rewrite the task of the caller.
+    // it would delete the arguments and rewrite the task of the caller. One scan in argv order,
+    // both spellings at once: the fragments reach the append in the order the caller wrote them,
+    // whatever way each flag is spelled (two loops by spelling absorbed a spaced value before an
+    // equals value written before it and the append held the fragments reversed).
     let append = '';
     const absorb = (text) => { append = append ? `${append}\n${text}` : text; };
     const dashes = base.indexOf('--');
     const options = dashes < 0 ? base : base.slice(0, dashes);
     const afterDashes = dashes < 0 ? [] : base.slice(dashes);
-    let kPrompt;
-    while ((kPrompt = options.indexOf('--append-system-prompt')) >= 0 && typeof options[kPrompt + 1] === 'string') { absorb(options[kPrompt + 1]); options.splice(kPrompt, 2); }
-    let kEq;
-    while ((kEq = options.findIndex((a) => typeof a === 'string' && a.startsWith('--append-system-prompt='))) >= 0) { absorb(options[kEq].slice('--append-system-prompt='.length)); options.splice(kEq, 1); }
+    for (let k = 0; k < options.length;) {
+      const arg = options[k];
+      if (arg === '--append-system-prompt' && typeof options[k + 1] === 'string') { absorb(options[k + 1]); options.splice(k, 2); continue; }
+      if (typeof arg === 'string' && arg.startsWith('--append-system-prompt=')) { absorb(arg.slice('--append-system-prompt='.length)); options.splice(k, 1); continue; }
+      k += 1;
+    }
     base = [...options, ...afterDashes];
-    // Project instructions of the working directory, read here because the carried project deny and
-    // ask rules of them filter the files too (the pre-read cannot confirm a read, so a matching ask
-    // rule blocks the file like a deny rule). The channel decides the budget: the file road has its
+    // Project instructions of the working directory, read here because the deny and ask rules of the
+    // project files and of the user settings file filter the files too (the pre-read cannot confirm
+    // a read, so a matching ask rule blocks the file like a deny rule; the user rules reach no copy,
+    // the child loads the user file itself). The channel decides the budget: the file road has its
     // own wider total budget, the fallback road runs under the execve byte budget with the bytes of
     // the caller text already subtracted from it. An instruction file never refuses the start:
     // every refusal is one stderr line.
@@ -323,6 +338,8 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       totalLimit: fileChannel ? instructionsLib.TOTAL_LIMIT_FILE : Math.max(0, instructionsLib.TOTAL_LIMIT_ARG - Buffer.byteLength(append, 'utf8')),
       denyFn: projectRestrictions ? (p) => instructionsLib.coveredByDeny(p, projectRestrictions.deny, { home }) : null,
       askFn: projectRestrictions ? (p) => instructionsLib.coveredByDeny(p, projectRestrictions.ask, { home }) : null,
+      userDenyFn: userRestrictions ? (p) => instructionsLib.coveredByDeny(p, userRestrictions.deny, { home }) : null,
+      userAskFn: userRestrictions ? (p) => instructionsLib.coveredByDeny(p, userRestrictions.ask, { home }) : null,
     });
     for (const warning of instructionRead.warnings) console.error(`provider-worker: ${mask(warning)}`);
     // The whole append of the worker goes into ONE channel. File channel (the default): the append

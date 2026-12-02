@@ -330,4 +330,24 @@ describe.skipIf(process.platform === 'win32')('provider worker append file', () 
     expect(r2.argv.slice(r2.argv.indexOf('--'))).toEqual(suffix2);
     expect(r2.argv).toContain('--session-id'); // a resume element in the task text is task text, the session keeps its id
   });
+  it('(AF-15) the absorption keeps the caller order across the two spellings: an equals value before a spaced value reaches the append first', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, ['--dangerously-skip-permissions', '--append-system-prompt=MARKER-FIRST-AF15', '--append-system-prompt', 'MARKER-SECOND-AF15'], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    const at = r.argv.indexOf('--append-system-prompt-file');
+    expect(at).toBeGreaterThan(0);
+    const text = readFileSync(r.argv[at + 1], 'utf8');
+    expect(text).toContain('MARKER-FIRST-AF15');
+    expect(text).toContain('MARKER-SECOND-AF15');
+    expect(text.indexOf('MARKER-FIRST-AF15')).toBeLessThan(text.indexOf('MARKER-SECOND-AF15')); // the argv order, not the order of the two loops
+    expect(r.argv.slice(0, r.argv.indexOf('--')).join(' ')).not.toContain('MARKER-'); // both occurrences absorbed from the option prefix
+    const r2 = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, ['--dangerously-skip-permissions', '--append-system-prompt', 'MARKER-THIRD-AF15', '--append-system-prompt=MARKER-FOURTH-AF15', '--append-system-prompt=MARKER-FIFTH-AF15'], { cwd: repo });
+    expect(r2.status, r2.stderr).toBe(0);
+    const text2 = readFileSync(r2.argv[r2.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    for (const marker of ['MARKER-THIRD-AF15', 'MARKER-FOURTH-AF15', 'MARKER-FIFTH-AF15']) expect(text2).toContain(marker);
+    expect(text2.indexOf('MARKER-THIRD-AF15')).toBeLessThan(text2.indexOf('MARKER-FOURTH-AF15'));
+    expect(text2.indexOf('MARKER-FOURTH-AF15')).toBeLessThan(text2.indexOf('MARKER-FIFTH-AF15'));
+  });
 });

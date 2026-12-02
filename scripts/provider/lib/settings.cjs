@@ -2,7 +2,8 @@
 // Settings for a provider session or worker: the --settings copy (env block, key helper,
 // permissions, guard hook), the shim directory that puts a `claude` wrapper first on PATH,
 // the key-helper command, worker argument rewriting and copy cleanup, and the project
-// settings of the worker directory (what restricts only is carried into the copy).
+// settings of the worker directory (what restricts only is carried into the copy), and the
+// deny and ask rules of the user settings file for the instruction pre-read.
 
 const { spawnSync } = require('node:child_process');
 const { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
@@ -353,6 +354,9 @@ function carriedHookGroup(group) {
   return hooks.length ? { ...(matcher !== undefined ? { matcher } : {}), hooks } : null;
 }
 
+// A plain object (not null, not an array): the shape of a settings body and a permissions block.
+const plainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
 // What restricts only, read from `sources` in their order for a worker that runs in `dir`: the deny
 // rules, the ask rules and the command hooks. A source is a file, or a { file, dirs } entry of
 // projectSettingSources (the directories its relative path rules count from; a plain file counts
@@ -368,7 +372,6 @@ function carriedHookGroup(group) {
 // trace: the caller prints one stderr line per file and the counts into the start row.
 function projectRestrictions(sources, dir) {
   const restrictions = { deny: [], ask: [], hooks: Object.create(null), skipped: [] };
-  const plainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
   for (const source of Array.isArray(sources) ? sources : []) {
     const file = typeof source === 'string' ? source : source && source.file;
     if (typeof file !== 'string') continue;
@@ -403,6 +406,41 @@ function projectRestrictions(sources, dir) {
       restrictions.hooks[event] = [...(restrictions.hooks[event] || []), ...carriedGroups];
     }
     if (dropped.rules || dropped.hooks) restrictions.skipped.push(dropped);
+  }
+  return restrictions;
+}
+
+// The deny and ask rules of the user settings file (<configDir>/settings.json) for the instruction
+// pre-read: the child runs with --setting-sources user, so the host judges these same rules at tool
+// time, and a file they cover must not be carried into the append either. The rules are anchored
+// the way the user source anchors them, so the pre-read judge reads what the host judges: a /path
+// pattern resolves against the directory of the user settings file, a relative pattern against the
+// working directory of the session, and both get the any-depth form when the host gives one (a bare
+// pattern, or a one-segment directory pattern with /** or /* behind it, in deny and ask), while
+// //path, ~/path, the whole-tool spellings and rules of other tools pass through unchanged. A
+// missing file is empty. A file that cannot be read, is not JSON or is not an object throws, like
+// projectRestrictions: the start is refused instead of running a worker on a Read boundary it could
+// not judge. A rule that is not text is skipped (the file itself is not carried anywhere).
+function userRestrictions(file, cwd) {
+  const restrictions = { deny: [], ask: [] };
+  const configDir = dirname(file);
+  let text;
+  try { text = readFileSync(file, 'utf8'); } catch (e) { if (e && e.code === 'ENOENT') return restrictions; throw new Error(`user settings file ${file} cannot be read (${(e && e.code) || 'error'})`); }
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // the byte order mark an editor on Windows writes
+  if (!text.trim()) return restrictions; // no content: no settings
+  let data;
+  try { data = JSON.parse(text); } catch { throw new Error(`user settings file ${file} is not JSON`); }
+  if (!plainObject(data)) throw new Error(`user settings file ${file} is not a JSON object`);
+  const permissions = plainObject(data.permissions) ? data.permissions : {};
+  for (const list of ['deny', 'ask']) {
+    const rules = typeof permissions[list] === 'string' ? [permissions[list]] : Array.isArray(permissions[list]) ? permissions[list] : [];
+    for (const rule of rules) {
+      if (typeof rule !== 'string' || !rule.trim()) continue;
+      const m = PROJECT_PATH_RULE.exec(rule);
+      const spec = m && m[2].trim();
+      const dirs = spec && spec.startsWith('/') && !spec.startsWith('//') ? [configDir] : [cwd];
+      for (const carried of anchorProjectRules(rule, ...dirs)) restrictions[list].push(carried);
+    }
   }
   return restrictions;
 }
@@ -503,6 +541,7 @@ module.exports = {
   mainCheckoutDir,
   projectSettingSources,
   projectRestrictions,
+  userRestrictions,
   addProjectRestrictions,
   anchorProjectRules,
   unignoredInWorkTree,
