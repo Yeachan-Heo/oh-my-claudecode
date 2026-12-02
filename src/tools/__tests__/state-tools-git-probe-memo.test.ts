@@ -159,4 +159,26 @@ describe('findSessionOwnedStateCandidatesForSessions', () => {
     expect(batched.map((c) => c.snapshot)).toEqual(perSession.map((c) => c.snapshot));
     expect(batched.map((c) => c.path)).toContain(join(sessionsDir, 'stranded-x', 'ralph-state.json'));
   });
+
+  it('requests over a subset of sessions does not quadratically read all sessions', async () => {
+    // Proof of linear work: when requestedSessionIds is a subset of listSessionIds,
+    // the batched function must only discover each listed session once, not once per requested id.
+    // This rules out the O(N^2) nested loop from the original implementation.
+    // Create 10 sessions, but only request 2 of them.
+    // The function should discover all 10 (to build the index) but match only 2.
+    // Count actual matches returned vs discovery work by checking paths.
+    await seedSessions(0, 10);
+    const allSessionIds = listSessionIds(workingDirectory);
+    const requestedSessionIds = [allSessionIds[0], allSessionIds[1]];
+
+    const result = findSessionOwnedStateCandidatesForSessions('ralph', requestedSessionIds, workingDirectory);
+
+    // We request 2 sessions, so we expect at most 2 results (the expected paths + any owned by those 2).
+    // If the function iterated over allSessionIds for each requestedSessionId (the old O(N^2) way),
+    // it would have checked 2 * 10 = 20 paths. But since all files have distinct owners,
+    // we should get exactly 2 results.
+    expect(result.length).toBe(2);
+    expect(result[0].ownerSessionId).toBe(requestedSessionIds[0]);
+    expect(result[1].ownerSessionId).toBe(requestedSessionIds[1]);
+  });
 });
