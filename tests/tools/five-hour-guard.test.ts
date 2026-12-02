@@ -111,6 +111,37 @@ const TORN_CACHE_DRIVER = [
   'sys.argv = sys.argv[4:]',
   "runpy.run_path(sys.argv[0], run_name='__main__')",
 ].join('\n');
+// The guard runs with sys.stdout.write watched: at the moment a THRESHOLD line is printed, the pause file must already
+// hold the pause the line announces and the state file must have stored it (argv: pause file, state file, kind), so a
+// reader of the log never sees a threshold announced with no pause behind it; anything else fails the run.
+const THRESHOLD_LINE_DRIVER = [
+  'import json, runpy, sys',
+  'pause, state, kind = sys.argv[1], sys.argv[2], sys.argv[3]',
+  'real = sys.stdout.write',
+  'def checked(text):',
+  "    if 'THRESHOLD' in text:",
+  '        try:',
+  '            with open(pause) as f:',
+  '                doc = json.load(f)',
+  '        except (OSError, ValueError):',
+  "            raise AssertionError(f'{kind}: the THRESHOLD line was printed and {pause} holds no pause document yet')",
+  "        if kind == 'five_hour':",
+  "            pause_ok = doc.get('paused') is True and doc.get('v') == 2",
+  '        else:',
+  "            pause_ok = any(p.get('kind') == kind for p in doc.get('pauses', []))",
+  '        try:',
+  '            with open(state) as f:',
+  '                stored = json.load(f)',
+  '        except (OSError, ValueError):',
+  '            stored = {}',
+  "        stored_ok = stored.get('paused') is True if kind == 'five_hour' else bool(stored.get(kind))",
+  '        if not (pause_ok and stored_ok):',
+  "            raise AssertionError(f'{kind}: the THRESHOLD line was printed while the files hold pause={doc!r} stored={stored!r}')",
+  '    return real(text)',
+  'sys.stdout.write = checked',
+  'sys.argv = sys.argv[4:]',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
 const FAST = ['--interval', '0.2', '--heartbeat', '5', '--margin', '1'];
 const guardArgs = (f: Fixture, extra: string[] = []) => ['--config', f.cfg, ...FAST, ...extra];
 const startGuard = (f: Fixture, extra: string[] = []) => spawnPy(GUARD, guardArgs(f, extra));
@@ -165,6 +196,19 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const d = guardOnce(dry, ['--dry-run']);
     expect(d.stdout).toMatch(/THRESHOLD/);
     expect(existsSync(dry.pause) || existsSync(dry.state) || existsSync(dry.log), '--dry-run writes nothing').toBe(false);
+  });
+  it('the pause file precedes its THRESHOLD line: the line is printed only after the file and the state hold the pause', () => {
+    const f = nearLimit('threshold-line-order');
+    const r = runPyCode(THRESHOLD_LINE_DRIVER, [f.pause, f.state, 'five_hour', GUARD, ...guardArgs(f, ['--once'])]);
+    expect(r.status, `guard --once exited ${r.status}: ${r.stderr}`).toBe(0);
+    expect(r.stdout).toMatch(/THRESHOLD: 5h 98\.0 %/);
+    expect(r.stdout).not.toMatch(/ERROR/);
+    const doc = readJson(f.pause);
+    expect(doc.v, 'the five-hour pause alone publishes version 2').toBe(2);
+    expect(doc.paused).toBe(true);
+    expect(doc.percent).toBe(98);
+    expect(doc.resume_at).toBeGreaterThan(now());
+    expect(readJson(f.state).paused, 'the state has stored the pause').toBe(true);
   });
 
   it('a refresh that failed or was rate limited keeps old data under a fresh timestamp: the age counts from the last success', () => {
@@ -6427,6 +6471,35 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
     expect(existsSync(f2.pause), 'a weekly percentage under the cutoff ends the weekly pause').toBe(false);
     expect(readJson(f2.state).weekly ?? null, 'the weekly channel is cleared in the state').toBeFalsy();
     expect(readText(f2.log)).toMatch(/RESUMED \(weekly week reset seen early: weekly 10 %\)/);
+  });
+
+  it('the weekly pause file precedes its THRESHOLD line: the line is printed only after the file and the state hold the pause', () => {
+    const f = fixture('weekly-threshold-line-order');
+    writeGoldenCache(f, 'derived-weekly-99');
+    modules(f);
+    const r = runPyCode(THRESHOLD_LINE_DRIVER, [f.pause, f.state, 'weekly', GUARD, ...guardArgs(f, ['--once'])]);
+    expect(r.status, `guard --once exited ${r.status}: ${r.stderr}`).toBe(0);
+    expect(r.stdout).toMatch(/THRESHOLD: weekly 99 %/);
+    expect(r.stdout).not.toMatch(/ERROR/);
+    const doc = readJson(f.pause);
+    expect(doc.v, 'the weekly pause publishes version 3').toBe(3);
+    expect(doc.pauses).toEqual([expect.objectContaining({ kind: 'weekly', percent: 99 })]);
+    expect(doc.resume_at, 'six days out, the reset of the real cache plus the margin').toBeGreaterThan(now() + 5 * 86400e3 / 1000);
+    expect(readJson(f.state).weekly, 'the state has stored the pause').toEqual(expect.objectContaining({ percent: 99 }));
+  });
+
+  it('the model bucket pause file precedes its THRESHOLD line: the line is printed only after the file and the state hold the pause', () => {
+    const f = fixture('bucket-threshold-line-order');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f);
+    const r = runPyCode(THRESHOLD_LINE_DRIVER, [f.pause, f.state, 'model_weekly', GUARD, ...guardArgs(f, ['--once'])]);
+    expect(r.status, `guard --once exited ${r.status}: ${r.stderr}`).toBe(0);
+    expect(r.stdout).toMatch(/THRESHOLD: model bucket Fable 99 %/);
+    expect(r.stdout).not.toMatch(/ERROR/);
+    const doc = readJson(f.pause);
+    expect(doc.v, 'the bucket pause publishes version 3').toBe(3);
+    expect(doc.pauses).toEqual([expect.objectContaining({ kind: 'model_weekly', id: 'fable', family: 'Fable', percent: 99 })]);
+    expect(readJson(f.state).model_weekly.fable, 'the state has stored the pause').toEqual(expect.objectContaining({ percent: 99 }));
   });
 
   it('both modules off (the default): a 99 % weekly cache holds nothing; the same cache with the module on pauses', () => {

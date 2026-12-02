@@ -1816,12 +1816,15 @@ def enter_pause(state, pct, reset_ts):
             raise OSError(f'the {label} {path} is the {out_label} of this guard: a pause would replace the program, so none is stored ({fix_hint(label)})')
         refuse_program_overwrite(*[x for x in (STATE, PAUSE_FILE) if x])   # also, beside a command that is not read to its end, a file that holds something else: no pause is remembered that cannot be written
     state.update(paused=True, since=time.time(), resume_at=reset_ts + A.margin)
-    log(f'THRESHOLD: 5h {pct} %, reset {ts(reset_ts)}; pause until {ts(state["resume_at"])}')
-    hook_check('pause start')
+    threshold = f'THRESHOLD: 5h {pct} %, reset {ts(reset_ts)}; pause until {ts(state["resume_at"])}'
     if A.dry_run:
+        log(threshold)   # in a dry run nothing is written: the line says what would happen, no pause file backs it
+        hook_check('pause start')
         return
     write_json(STATE, state)   # the durable state first: a pause file with no stored pause behind it would be removed as a leftover after a crash
-    publish(state, pct)
+    publish(state, pct)   # the pause file precedes its THRESHOLD line: whoever reads the line (a supervisor that relays it) sees a pause already in force
+    log(threshold)
+    hook_check('pause start')
     run_pause_command(state['since'])
 
 
@@ -1933,20 +1936,25 @@ def snapshot_usage(doc):
 
 def weekly_enter(state, pct, reset_ts, raw_doc=None):
     """Enter the weekly pause, in the same order as the five-hour one: the checks of the pause path and of the programs
-    of the settings, the log, the state file, the pause file (and the usage snapshot), pause_command."""
+    of the settings, the state file, the pause file (and the usage snapshot), the THRESHOLD line, pause_command. The
+    pause file precedes its THRESHOLD line: whoever reads the line (a supervisor that relays it) sees a pause already
+    in force."""
     if not A.dry_run:
         check_pause_path()   # before anything is stored: a pause that cannot be published must not be remembered
         for label, path, out_label in program_collisions():
             raise OSError(f'the {label} {path} is the {out_label} of this guard: a pause would replace the program, so none is stored ({fix_hint(label)})')
         refuse_program_overwrite(*[x for x in (STATE, PAUSE_FILE) if x])
     state['weekly'] = {'since': time.time(), 'resume_at': reset_ts + A.margin, 'percent': pct}
-    log(f'THRESHOLD: weekly {pct:g} %, reset {ts(reset_ts)}; pause until {ts(state["weekly"]["resume_at"])}')
-    hook_check('pause start')
+    threshold = f'THRESHOLD: weekly {pct:g} %, reset {ts(reset_ts)}; pause until {ts(state["weekly"]["resume_at"])}'
     if A.dry_run:
+        log(threshold)   # in a dry run nothing is written: the line says what would happen, no pause file backs it
+        hook_check('pause start')
         return
     write_json(STATE, state)   # the durable state first
-    publish(state)
+    publish(state)   # the pause file precedes its THRESHOLD line: whoever reads the line (a supervisor that relays it) sees a pause already in force
     snapshot_usage(raw_doc)
+    log(threshold)
+    hook_check('pause start')
     run_pause_command(state['weekly']['since'])
 
 
@@ -2136,8 +2144,6 @@ def model_weekly_tick(state, usage):
         del active[bid]
     for b in entering:
         active[b['id']] = {'since': now, 'resume_at': b['reset'] + A.margin, 'family': b['family'], 'percent': b['percent']}
-        log(f'THRESHOLD: model bucket {b["family"]} {b["percent"]:g} %, reset {ts(b["reset"])}; pause until {ts(active[b["id"]]["resume_at"])}')
-        snapshot_usage(usage['raw'])
     if leaves or entering:
         if active:
             state['model_weekly'] = active
@@ -2146,7 +2152,10 @@ def model_weekly_tick(state, usage):
         write_json(STATE, state)
     stays = bool(state.get('paused') or state.get('weekly') or active)   # whether the pause file stays in force after the leaves
     if active:
-        publish(state)
+        publish(state)   # the pause file precedes its THRESHOLD lines: whoever reads one (a supervisor that relays it) sees the pauses already in force
+        for b in entering:
+            log(f'THRESHOLD: model bucket {b["family"]} {b["percent"]:g} %, reset {ts(b["reset"])}; pause until {ts(active[b["id"]]["resume_at"])}')
+            snapshot_usage(usage['raw'])
     elif leaves and not any_active(state):
         removed = unpublish()   # the waiting calls first, then pause_command, as in the two other paths
         end_pause_command()
