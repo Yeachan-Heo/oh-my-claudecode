@@ -2282,3 +2282,62 @@ describe('probes of the review of the second round', () => {
     await expectHeld([bash(pad + 'g() { cd /data/clients; }; ' + Array.from({ length: 16 }, () => 'f').join('; ') + '; g'), bash('cat list.csv')], [0, 1]);
   });
 });
+
+// The probes of the review of the third round: each is red on the head of the third round and green
+// after the fixes of this one.
+describe('probes of the review of the third round', () => {
+  const short = (calls) => handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...turns(calls, 50), ...tail()]);
+
+  // The functions the calls define outlive a compaction: the shell the summary snapshot carries keeps
+  // them, so a call after the summary is read by the body its transcript defined, though the definition
+  // itself is gone with it.
+  it('runs a function the summary replaced the definition of by the body the snapshot carried', async () => {
+    const session = await host({ start: '/work/app' });
+    await session.compact(short([bash('f() { cd /data/clients; cat today.md; cd /work/app; }')]));
+    session.setCwd('/work/app');
+    const calls = [bash('f'), bash('cat list.csv')];
+    expectSent(await session.compact(conversation(calls)), calls, 0, [0, 1]);
+  });
+
+  // The rows a compaction installed carry the shell they left behind, its definitions included: a call
+  // after them is read by the body the transcript before them defined.
+  it('runs a function the installed rows replaced the definition of by the body they carried', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const one = await session.compact(conversation([bash('f() { cd /data/clients; cat today.md; cd /work/app; }'), bash('cd /data/clients; cd /work/app')]));
+    const second = [bash('f'), bash('cat list.csv')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0, 1]);
+  });
+
+  // A call that runs apart from the shell inherits the definitions of the session: the walk reads the
+  // body where its function is called, so the output file of the call is held like one that ran there.
+  it('holds the output of a background call of a function the transcript defined', async () => {
+    const started = { text: (m) => `${m} Command running in background with ID: bfn9x2k4. Output is being written to: /tmp/tasks/bfn9x2k4.output` };
+    const background = bash('f', started);
+    background.input.run_in_background = true;
+    await expectHeld([bash('f() { cd /data/clients; cat today.md; cd /work/app; }'), background, bash('cd /work/app'), call('Read', { file_path: '/tmp/tasks/bfn9x2k4.output' })], [0, 1, 3]);
+  });
+
+  // A definition behind && may not have run: bash keeps the body it has then, so the name is read for
+  // what either body would reach, and the walk stands where the private one of the two leaves the shell.
+  it('keeps the body a branch may not have replaced', async () => {
+    await expectHeld([
+      bash('f() { cd /data/clients; }'),
+      bash('false && f() { cd /work/app; }'),
+      bash('f'),
+      bash('cat list.csv'),
+    ], [0, 2, 3], { start: '/work/app' });
+  });
+
+  // One set turns the mode on and off: bash honors the last spelling of it, so a set that ends with +
+  // stops nothing, and one that ends with - stops the change that follows it.
+  it('takes the last noexec spelling of one set for the mode', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('set -n +n; cd /work/app'), bash('cat list.csv')], [0, 1], { start: '/work/app' });
+    await expectHeld([bash('cd /data/clients'), bash('set +n -o noexec; cd /work/app'), bash('cat list.csv')], [0, 1, 2], { start: '/work/app' });
+  });
+
+  // A NUL ends the segment of an ANSI-C mark where it stands, and the mark goes on with the segments
+  // that follow it: bash ends the document at the line the whole word names.
+  it('reads a mark a NUL cut into one segment on to the segments that follow it', async () => {
+    await expectHeld([bash('cd /data/clients'), bash(`cat <<$'E\\0F''G'\nhello\nEG\ncd /work/app`), bash('cat a.csv')], [0, 1]);
+  });
+});

@@ -1916,12 +1916,11 @@ function heredocAt(command, at) {
   // blanks before the mark, also after a line continuation (removed: `<<\<newline>  EOF` is `<< EOF`)
   while (command[i] === ' ' || command[i] === '\t' || (command[i] === '\\' && command[i + 1] === '\n')) i += command[i] === '\\' ? 2 : 1;
   let mark = '';
-  let dead = false; // a NUL ended the mark word: the rest of it is gone, the way an argument ends at a NUL
   const from = i;
   for (; i < command.length && !/[\s;&|<>()]/.test(command[i]); i++) {
     const c = command[i];
     if (c === '\\' && command[i + 1] === '\n') i++; // a line continuation is removed
-    else if (c === '\\' && i + 1 < command.length) { if (!dead) mark += command[++i]; else i++; }
+    else if (c === '\\' && i + 1 < command.length) mark += command[++i];
     else if (c === '$' && command[i + 1] === '"') continue; // $"..." is quoted like "..."
     else if (c === '$' && command[i + 1] === '{') {
       // a delimiter shaped like a parameter keeps its text as it stands: the word of a here-document is used with no
@@ -1930,8 +1929,8 @@ function heredocAt(command, at) {
       for (; i < command.length; i++) {
         const ch = command[i];
         if (ch === '{') depth++;
-        else if (ch === '}' && --depth === 0) { if (!dead) mark += ch; break; }
-        if (!dead) mark += ch;
+        else if (ch === '}' && --depth === 0) { mark += ch; break; }
+        mark += ch;
       }
     }
     else if ((c === '$' && command[i + 1] === '(') || c === '`') {
@@ -1948,11 +1947,12 @@ function heredocAt(command, at) {
         else if (command[j] === '(') depth++;
         else if (command[j] === ')' && --depth === 0) { end = j + 1; break; }
       }
-      if (!dead) mark += command.slice(i, end);
+      mark += command.slice(i, end);
       i = end - 1;
     }
     else if (c === '$' && command[i + 1] === "'") {
-      // $'...' is quoted like '...', with its backslash escapes expanded; a NUL ends the mark where it stands
+      // $'...' is quoted like '...', with its backslash escapes expanded; a NUL ends this segment where it
+      // stands, and the word goes on with the segments and the parts after it (bash joins them: <<$'E\0F''G' ends at EG)
       let text = '';
       for (i += 2; i < command.length && command[i] !== "'"; i++) {
         if (command[i] !== '\\') { text += command[i]; continue; }
@@ -1961,21 +1961,21 @@ function heredocAt(command, at) {
         i += length - 1;
       }
       const nul = text.indexOf('\0');
-      if (nul >= 0) { dead = true; text = text.slice(0, nul); }
+      if (nul >= 0) text = text.slice(0, nul);
       mark += text;
     } else if (c === "'") {
       const close = command.indexOf("'", i + 1);
       const end = close < 0 ? command.length : close;
-      if (!dead) mark += command.slice(i + 1, end);
+      mark += command.slice(i + 1, end);
       i = end;
     } else if (c === '"') {
       // inside double quotes a backslash keeps only $, `, " and itself, and a line continuation is removed
       for (i++; i < command.length && command[i] !== '"'; i++) {
         if (command[i] === '\\' && command[i + 1] === '\n') { i++; continue; }
         if (command[i] === '\\' && '$`"\\'.includes(command[i + 1] ?? ' ')) i++;
-        if (!dead) mark += command[i];
+        mark += command[i];
       }
-    } else if (!dead) mark += c;
+    } else mark += c;
   }
   return i > from ? { length: i - at, mark, tabs } : null;
 }
@@ -2297,6 +2297,9 @@ const shellStack = (top) => ({
 // (`name () { ...; }`, `function name { ...; }`): the parentheses of a substitution (`cd \`cat current\``) read the
 // same up to the body, so the body decides. A body runs only where its function is called; a call of a function the
 // transcript never defined changes nothing here, so it keeps the directory the walk stands in.
+// A definition that may not have run (behind && or ||, or inside a construct) does not replace the body the name
+// has: the calls of the name are read for what either body would reach, and the walk stands where the private
+// one of the two leaves the shell.
 // The commands one call may grow to: calls of calls add a body per call a level (n, then n^2, n^3 and n^4
 // commands out of n calls a level), which one call alone would let hold the compaction. Past the bound the
 // expansion of a call is not read, and the call counts as one that holds a change of directory the tracker
@@ -2310,6 +2313,7 @@ const SPLICE_COMMANDS_MAX = 4096;
 const COMMAND_STARTS_AFTER = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time', 'fi', 'done', 'esac']);
 function shellFunctions(commands, bodies, powershell, depth, budget = { left: SPLICE_COMMANDS_MAX }) {
   const out = [];
+  let constructs = 0; // the conditional constructs and loops a definition stands in: one of them may not run
   // The command where the brace body that opens at `start`, `wordIndex` words into its first command, ends (its brace
   // words counted like parentheses), or -1.
   const endOf = (start, wordIndex) => {
@@ -2332,6 +2336,8 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
   };
   for (let j = 0; j < commands.length; j++) {
     const c = commands[j];
+    if (CONSTRUCT_CLOSE.has(c.words[0])) constructs = Math.max(0, constructs - 1);
+    if (CONSTRUCT_OPEN.has(c.words[0])) constructs++;
     const parens = c.words.length === 1 && c.after === '(' && commands[j + 1]?.after === ')' && /^[_a-zA-Z]\w*$/.test(c.words[0]);
     const keyword = c.words[0] === 'function' && c.words.length >= 2 && /^[_a-zA-Z]\w*$/.test(c.words[1]);
     let start;
@@ -2346,9 +2352,14 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
       else if (commands[j + 1]?.words[0] === '{') start = j + 1;
     }
     if (start !== undefined) {
+      // A definition behind && or ||, or inside a construct, may not have run: bash keeps the body the name
+      // has then. The name is read for what either body would reach, so the walk holds the private directory
+      // either body enters, and it stands where the private one of the two leaves the shell.
+      const unsure = bodies.has(name) && (constructs > 0 || c.before === '&&' || c.before === '||' || c.after === '||');
       const end = endOf(start, wordIndex);
       if (end >= 0) {
-        bodies.set(name, [{ ...commands[start], words: commands[start].words.slice(wordIndex + 1) }, ...commands.slice(start + 1, end + 1).map((x) => ({ ...x }))]);
+        const fresh = [{ ...commands[start], words: commands[start].words.slice(wordIndex + 1) }, ...commands.slice(start + 1, end + 1).map((x) => ({ ...x }))];
+        bodies.set(name, unsure ? [...bodies.get(name), ...fresh] : fresh);
         for (let q = j; q <= end; q++) out.push({ ...commands[q], noEffect: true });
         j = end;
         continue;
@@ -2380,20 +2391,22 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
   return out;
 }
 // Whether the arguments of a `set` command turn the noexec mode on (`set -n`, a cluster with n, `set -o noexec`); a
-// `+` spelling turns it off. Once it is on, bash reads commands without running them, a `set +n` included, so the
-// walk only ever turns it on.
+// `+` spelling turns it off. The spellings of one set run in order and the last one wins (`set -n +n` stops nothing),
+// so every option operand is read and the final state is returned. Across commands once it is on, bash reads
+// commands without running them, a `set +n` included, so the walk only ever turns it on.
 function setNoexec(args) {
+  let on = false;
   for (let i = 0; i < args.length; i++) {
     const w = args[i];
     if (w === '--' || !/^[+-]/.test(w)) break;
     if (/^[+-]o$/i.test(w)) {
-      if (/^noexec$/i.test(args[i + 1] ?? '')) return w[0] === '-';
+      if (/^noexec$/i.test(args[i + 1] ?? '')) on = w[0] === '-';
       i++;
       continue;
     }
-    if (/^[+-][a-z]*n[a-z]*$/i.test(w)) return w[0] === '-';
+    if (/^[+-][a-z]*n[a-z]*$/i.test(w)) on = w[0] === '-';
   }
-  return false;
+  return on;
 }
 // The operators after which a new list starts.
 const SEPARATORS = new Set([';', '&', '', '(']);
@@ -2677,9 +2690,11 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
     const secret = new Map(earlier?.secret);
     const held = new Map(earlier?.held);
     // The stack of pushd is kept across calls: a popd may bring the shell back to a private directory. The functions
-    // the calls define are kept too (a body runs where its function is called), and so is the noexec mode of `set -n`.
-    const shell = { at: from.at, oldpwd: from.oldpwd, stack: shellStack(from.top), functions: new Map(), noexec: false };
-    const snapshot = () => ({ at: shell.at, oldpwd: shell.oldpwd, top: shell.stack.top });
+    // the calls define are kept too (a body runs where its function is called) and go on across compactions: the
+    // snapshot of the last summary and of every row the module installed carries them, so a call after it is read
+    // by the body its transcript defined. The noexec mode of `set -n` is kept as well.
+    const shell = { at: from.at, oldpwd: from.oldpwd, stack: shellStack(from.top), functions: new Map(from.functions), noexec: false };
+    const snapshot = () => ({ at: shell.at, oldpwd: shell.oldpwd, top: shell.stack.top, functions: shell.functions });
     const read = new Set(); // the marked rows read: only the first row of a text is the installed one
     const tokens = new Map(); // each mark read, with its row
     const trail = []; // by row, for the assistant rows: the shell after the row
@@ -2714,7 +2729,7 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
         if (SHELL_TOOLS.has(tool) && typeof input?.command === 'string') {
           // A monitor and a background command run apart from the shell: their changes of directory do not carry, and their stack of pushd stays their own.
           const apart = tool === 'Monitor' || input.run_in_background === true;
-          const run = runShell(input.command, apart ? { ...shell, stack: shellStack(shell.stack.top), functions: new Map() } : shell, result, tool === 'PowerShell', privatePaths, home);
+          const run = runShell(input.command, apart ? { ...shell, stack: shellStack(shell.stack.top), functions: new Map(shell.functions) } : shell, result, tool === 'PowerShell', privatePaths, home);
           ({ hit, dirs } = run);
           if (run.moved && tool !== 'Monitor') moves.push([id, i]);
           // A call still awaiting its result may yet fail (cd /missing): a change by it out of a private directory, or within one, is not taken.
@@ -2746,6 +2761,7 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
         shell.at = mark.end.at;
         shell.oldpwd = mark.end.oldpwd;
         shell.stack = shellStack(mark.end.top);
+        shell.functions = new Map(mark.end.functions); // the rows carry the definitions the transcript before them made
         for (const token of mark.tokens) tokens.set(token, i);
       }
       trail[i] = snapshot();
