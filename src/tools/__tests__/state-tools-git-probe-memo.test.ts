@@ -141,6 +141,23 @@ describe('state_clear in a non-git working directory', () => {
     expect(large.calls).toBe(small.calls);
   });
 
+  it('broad clear reads session state files a number of times linear in the session count (#5213)', async () => {
+    const readsFor = async (total: number): Promise<number> => {
+      await seedSessions(0, total);
+      stateReads.count = 0;
+      const result = await stateClearTool.handler({ mode: 'ralph', workingDirectory });
+      expect(result.content[0].text).toContain('Cleared state for mode: ralph');
+      return stateReads.count;
+    };
+    const at4 = await readsFor(4);
+    const at8 = await readsFor(8);
+    const at12 = await readsFor(12);
+    // Linear work adds the same number of reads for each extra 4 sessions; the per-session
+    // flatMap (N x N) adds more each time (44, 116, 220 reads at 4, 8, 12 sessions).
+    expect(at12 - at8).toBe(at8 - at4);
+    expect(at12).toBeLessThan(at4 * 3);
+  });
+
   it('does not reuse probe results across clear calls', async () => {
     await seedSessions(0, 1);
     const first = await probesFor(() => stateClearTool.handler({ mode: 'ralph', workingDirectory }));
