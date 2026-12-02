@@ -31,7 +31,11 @@ Work trees, growth and the hard threshold:
 - the root of a tree is a member whose parent is not a member; a tree is the root and its member descendants, each
   process in one tree only;
 - process memory is RssAnon + VmSwap (file pages are dropped without a signal; a zombie leader with live threads keeps
-  its address space in a thread status);
+  its address space in a thread status); a candidate tree is measured again as the proportional anonymous memory of its
+  members (Pss_Anon + SwapPss from /proc/PID/smaps_rollup, read for candidate trees only): a fork shares the parent's
+  pages copy-on-write, and the child's RssAnon counts the shared ones again, so the plain sum reads one allocation once
+  per fork (a 1 GiB parent with two idle children reads as 3 GiB); the proportional sum is what the kernel holds, a
+  member whose rollup cannot be read keeps its plain memory;
 - a candidate is a tree from min_candidate_mib (2048); a grower is a candidate that grew by growth_mib (1 GiB) in the
   growth window (10 s); a young root counts its whole memory as growth;
 - killing a tree sends SIGKILL per process via pidfd after a start-time identity check, from the largest; shells with
@@ -48,8 +52,11 @@ Thresholds (earlyoom acts at 8 % memory and 5 % free swap):
 
 After a kill: up to 5 s waiting for the victims to disappear (a KILLED-CONFIRMED line carries the time in ms, else
 KILLED-NOT-CONFIRMED; an unconfirmed victim is not signaled again for unconfirmed_backoff_s (20 s): the backoff
-follows the victim process, so it holds even when the tree root is gone and a child survives re-parented to pid 1),
-a 2 s pause, at least 5 s after a kill, at most 3 kills per 60 s (then a KILL-LIMIT line and 60 s of no killing).
+follows the victim process, so it holds even when the tree root is gone and a child survives re-parented to pid 1).
+A kill is not confirmed either when one of its looks hid a process behind a read error that is no disappearance
+(EACCES, EIO; the line carries incomplete_scan=N), and a victim stopped before that ran again in front of our SIGSTOP
+(a supervisor's SIGCONT) is continued when the kill is withdrawn, like the rest. Then a 2 s pause, at least 5 s after
+a kill, at most 3 kills per 60 s (then a KILL-LIMIT line and 60 s of no killing).
 A kill line holds no command line (it can hold secrets): pid, ppid, name, working directory, cgroup, memory, growth,
 the threshold that fired, the process count, and at most the name of an argument that is an existing file (a script
 or another file such as a key file); the fields name, cwd, cgroup and script are quoted and escaped.
@@ -431,6 +438,36 @@ def build_trees(procs: list, cfg: SimpleNamespace, own_pid: Optional[int] = None
         trees.append(Tree(p, tuple(collected), sum(x.mem_kib for x in collected)))
     return trees
 
+def proportional(trees: list, env, cfg: SimpleNamespace) -> list:
+    """The trees again with the memory of every candidate tree as its members' proportional anonymous memory: a fork
+    shares the parent's pages copy-on-write, and the child's RssAnon counts the shared ones again, so the plain sum
+    reads one allocation once per fork (a sampled 1 GiB parent that forks two idle children reads as a 3 GiB tree with
+    2 GiB of growth). Pss_Anon + SwapPss from /proc/PID/smaps_rollup splits the shared pages among the processes that
+    hold them, so the corrected sum is what the kernel actually holds for the tree. Read only for members of trees that
+    are candidates by the plain sum: the rollup read is a page-table walk, and a tree under the candidate limit on the
+    plain sum is under it on the proportional one too (the proportional memory of a process is never above its plain
+    one), so the gate misses no candidate. A member whose rollup cannot be read keeps its plain memory: the plain value
+    is the larger of the two, so no candidate is lost and a fork overcount only survives for that member. A root whose
+    rollup was read is rebound to its replaced record, so the tree still names the same processes it holds (the spared
+    root shell of kill_list is recognized by identity)."""
+    limit = cfg.min_candidate_mib * 1024
+    out = []
+    for t in trees:
+        if t.mem_kib < limit:
+            out.append(t)
+            continue
+        members = []
+        root = t.root
+        for p in t.members:
+            pss = env.rollup(p.pid)
+            if pss is not None:
+                p = p._replace(mem_kib=pss)
+                if p.pid == root.pid:
+                    root = p  # the tree keeps its root on the replaced record: the spared shell is recognized by identity
+            members.append(p)
+        out.append(t._replace(root=root, members=tuple(members), mem_kib=sum(p.mem_kib for p in members)))
+    return out
+
 
 # The options that take the next word as their value (the short letters and the long options), the long options that give the
 # command to run, whether a short letter takes the rest of its cluster as the value when any follows (getopt: fish -C'init',
@@ -588,6 +625,22 @@ def read_memory(path: str = "/proc/meminfo") -> tuple:
     return values[b"MemAvailable"], values[b"AnonPages"], values[b"SwapTotal"], values[b"SwapFree"]
 
 
+def pss_anon_from_rollup(text: str) -> Optional[int]:
+    """Pss_Anon + SwapPss in KiB from a /proc/PID/smaps_rollup body: the proportional anonymous memory of a process,
+    the shared pages split among the processes that hold them. None when there is no Pss_Anon (a kernel without
+    smaps_rollup, a body that cannot be parsed), so the caller keeps the plain memory of the process."""
+    anon = swap = None
+    try:
+        for line in text.splitlines():
+            if line.startswith("Pss_Anon:"):
+                anon = int(line.split()[1])
+            elif line.startswith("SwapPss:"):
+                swap = int(line.split()[1])
+    except (ValueError, IndexError):
+        return None
+    return None if anon is None else anon + (swap or 0)
+
+
 def memory_from_status(text: str) -> Optional[int]:
     """RssAnon + VmSwap from a /proc/PID/status body; None when there is no RssAnon (a zombie without an address space)."""
     anon = swap = None
@@ -642,9 +695,13 @@ def _exe_of(pid: int) -> str:
         return ""
 
 
-def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool = False) -> list:
-    """User processes (no kernel threads). One stat read per process; adj, cgroup and exe from the cache (TTL cache_ttl_s);
-    the status body (RssAnon + VmSwap) only for processes of min_status_read_kib or a large virtual size (memory in swap).
+def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool = False) -> tuple:
+    """User processes (no kernel threads), as (processes, incomplete). One stat read per process; adj, cgroup and exe
+    from the cache (TTL cache_ttl_s); the status body (RssAnon + VmSwap) only for processes of min_status_read_kib or
+    a large virtual size (memory in swap). `incomplete` counts the processes a non-disappearance read error hid from
+    the scan (EACCES, EIO, a body that does not parse): one of them may be a live member of a tree, so a kill decided
+    or approved by this scan cannot be confirmed. An entry that disappears while it is read (ENOENT) is no omission:
+    that process is gone, not hidden.
     The cache key holds the name from stat besides pid and start time: an exec keeps both, and the name it changes (the
     comm of the new program, or the title a launcher sets) makes the identity be read again at once instead of after the TTL.
     With `fresh` the cache is not trusted at all: adj, cgroup, exe and script are read again for every process (and stored
@@ -652,6 +709,7 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
     within the TTL cannot leave a stale identity in the decision to kill."""
     page_kib = os.sysconf("SC_PAGE_SIZE") // 1024
     out, seen = [], set()
+    incomplete = 0
     for entry in os.listdir("/proc"):
         if not entry.isdigit() or int(entry) <= 2:
             continue
@@ -692,11 +750,14 @@ def collect_procs(cache: dict, now_s: float, cfg: SimpleNamespace, fresh: bool =
                 fields = _read(f"/proc/{pid}/statm").split()
                 mem = max(0, int(fields[1]) - int(fields[2])) * page_kib
             out.append(Proc(pid, ppid, name, w[3], w[1], mem, w[2], start, w[4], w[5], w[6], w[7], w[8]))
-        except (OSError, ValueError, IndexError):
+        except (FileNotFoundError, ProcessLookupError):
             continue  # the process went away mid-read
+        except (OSError, ValueError, IndexError):
+            incomplete += 1
+            continue  # a read the scan cannot finish (EACCES, EIO): it may hide a live member
     for key in [k for k in cache if k not in seen]:
         del cache[key]
-    return out
+    return out, incomplete
 
 
 # interpreter options that take a separate value: the value can name an existing file (a preload, an environment or
@@ -1098,26 +1159,49 @@ def _boot_ticks() -> int:
     return int(float(_read("/proc/uptime").split()[0]) * os.sysconf("SC_CLK_TCK"))
 
 
-def _spawned_since(since: int, victims: list, guards: tuple) -> bool:
+def _present_start_ticks() -> frozenset:
+    """The (pid, start tick) of every process readable now, taken while the victims are held stopped: no child of theirs
+    can start after the stop, so whatever is in here was forked in front of it and cannot be one started since. An entry
+    that cannot be read is left out: the check judges it as it would without a snapshot."""
+    out = set()
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                _name, _state, _ppid, start, _vsize, _rss = _stat_fields(int(entry))
+            except (OSError, ValueError, IndexError):
+                continue
+            out.add((int(entry), start))
+    return frozenset(out)
+
+
+def _spawned_since(since: int, victims: list, guards: tuple, present: frozenset = frozenset()) -> bool:
     """Whether a process other than the victims started at or after the tick `since` in a cgroup of the victims, as a child
-    of a victim or of where a killed victim's children are re-parented (an ancestor, a subreaper among them, or pid 1)."""
+    of a victim or of where a killed victim's children are re-parented (an ancestor, a subreaper among them, or pid 1).
+    One that was already there while the victims were held stopped (`present`, the (pid, start) pairs read at the stop) is
+    not one: the stop made the victims' children final, and a child forked in front of it rounds into the window (`since`
+    counts in clock ticks of 10 ms). True also when a read error that is no disappearance (EACCES, EIO) leaves it unknown
+    whether one did: an unreadable entry may hide such a child, and a kill that cannot rule it out is not confirmed."""
     # a child takes the cgroup of its parent: that of a guard which is the parent of a victim (the spared root in another
     # cgroup than its child) as well
     cgroups = {p.cgroup for p in victims} | {g.cgroup for g in guards if any(p.ppid == g.pid for p in victims)}
     known = {p.pid: p.start for p in victims}
     parents = set(known) | {g.pid for g in guards} | {1}
+    hidden = False
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue
         try:
             _name, _state, ppid, start, _vsize, _rss = _stat_fields(int(entry))
-            if known.get(int(entry)) == start:
-                continue  # a victim itself; a process that took the pid of one is another
+            if known.get(int(entry)) == start or (int(entry), start) in present:
+                continue  # a victim itself, or one already there while the victims were stopped; a process that took the pid of one is another
             if start >= since and ppid in parents and cgroup_path(_read(f"/proc/{entry}/cgroup")) in cgroups:
                 return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # the entry is gone: no one is hidden there
         except (OSError, ValueError, IndexError):
+            hidden = True  # unreadable: such a child may live there unseen
             continue
-    return False
+    return hidden
 
 
 def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guards: tuple = (),
@@ -1126,7 +1210,9 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
     checked, then stopped (SIGSTOP), before the first SIGKILL: a stopped victim can neither fork a child the kill would miss
     nor exec nor change the directory its relative entry resolves against, so the `ready` look taken once all are stopped
     sees what gets the signal. A victim that does not stop within STOP_WAIT_S withdraws the kill (`unstopped`). Every victim
-    the kill does not reach is continued (SIGCONT) at the end, unless it was stopped before. A victim a signal to its parent
+    the kill does not reach is continued (SIGCONT) at the end, unless it was stopped before and has not run since the
+    read in front of our SIGSTOP (a supervisor that continued it in that window has released it: our SIGSTOP stops it
+    again, and a stop that may be ours is not preserved). A victim a signal to its parent
     reparents is still the one chosen, and each is checked again right before its own signal (a victim that exec'd while
     later ones were pinned gets none). The `guards` (the ancestors
     the tree was chosen under) are read again before every signal: a change in any of them (an exec of the session main, a
@@ -1138,7 +1224,8 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
     victim (a supervisor's SIGCONT): the victims are read again once `ready` holds (one running again withdraws the kill) and
     each right before its SIGKILL (one running again ends the signalling, `resumed`), and once the wait ends a process started
     since the first SIGSTOP in a victim's cgroup, as a child of a victim or of where its orphans go (an ancestor, pid 1), leaves
-    the kill unconfirmed (`resumed`): a child forked in the moment between the last read and the signal survives it."""
+    the kill unconfirmed (`resumed`): a child forked in the moment between the last read and the signal survives it. One that
+    stood in /proc while the victims were held stopped was forked in front of the stop, not since, and does not unconfirm."""
     t0 = time.monotonic()
     pinned, frozen, fds, hit = [], [], [], []
     errors = 0
@@ -1172,6 +1259,7 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
             except OSError:
                 errors += 1
                 continue
+            pre = _switches(p.pid)  # before our SIGSTOP: a run after this read (a supervisor's SIGCONT) makes the stop ours
             was = _all_stopped(p.pid)  # stopped before (a job stopped in its shell): it stays stopped
             try:
                 signal.pidfd_send_signal(fd, signal.SIGSTOP)
@@ -1180,14 +1268,14 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
             except OSError:
                 errors += 1
                 continue
-            frozen.append((fd, p, was))
+            frozen.append((fd, p, was, pre))
         deadline = time.monotonic() + STOP_WAIT_S
         # a victim that is still there and was not stopped (its pin or check failed, also for a role it changed and changed back)
         # would survive the kill the look approves for all of them: none is sent
-        held = {p.pid for _fd, p, _was in frozen}
+        held = {p.pid for _fd, p, _was, _pre in frozen}
         if any(p.pid not in held and _still_there(p) for p in victims):
             return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors, False, 0.0, True, True)
-        while frozen and not all(_all_stopped(p.pid) for _fd, p, _was in frozen):
+        while frozen and not all(_all_stopped(p.pid) for _fd, p, _was, _pre in frozen):
             if stopped():
                 return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors)
             if time.monotonic() >= deadline:
@@ -1195,7 +1283,7 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
             time.sleep(0.01)
         # what each has run so far, read again until two reads agree (the switch into the stop is counted once it is done)
         runs = {}
-        for _fd, p, _was in frozen:
+        for _fd, p, _was, _pre in frozen:
             seen, runs[p.pid] = None, _switches(p.pid)
             while runs[p.pid] != seen and time.monotonic() < deadline + STOP_WAIT_S:
                 if stopped():
@@ -1203,6 +1291,9 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                 seen = runs[p.pid]
                 time.sleep(0.005)
                 runs[p.pid] = _switches(p.pid)
+        # what stood in /proc while the victims were held stopped: the check after the signals reads it, so a child forked in
+        # front of the stop (its start tick still rounds into the window) is not mistaken for one a victim started since
+        present = _present_start_ticks()
         def ran(p: Proc) -> bool:
             now = _switches(p.pid)
             return not _all_stopped(p.pid) or (now is not None and now != runs[p.pid])  # one gone is no longer to signal
@@ -1210,13 +1301,13 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
             return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors)  # a stop during the last stop: no third look
         if frozen and ready is not None and not ready():
             return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors, False, 0.0, True)
-        if any(ran(p) for _fd, p, _was in frozen):
+        if any(ran(p) for _fd, p, _was, _pre in frozen):
             # one ran again while the look read them (and may have stopped again): what it did meanwhile (a fork, a chdir) is not in that look
             return KillResult(0, False, (time.monotonic() - t0) * 1000.0, (), errors, False, 0.0, True, True)
         changed = False
         interrupted = False  # a stop request ended the signalling: the victims after it got none, so the kill is not confirmed
         lead_ms = 0.0
-        for fd, p, _was in frozen:
+        for fd, p, _was, _pre in frozen:
             if stopped():
                 interrupted = True
                 break  # a stop request: no further victim gets the signal
@@ -1290,13 +1381,19 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
                 interrupted = True
             else:
                 try:
-                    resumed = resumed or _spawned_since(since, [p for _fd, p, _was in frozen], guards)
+                    resumed = resumed or _spawned_since(since, [p for _fd, p, _was, _pre in frozen], guards, present)
                 except OSError:  # EMFILE and the like after the signals: the kill was sent, it is only not confirmed
                     resumed = True
     finally:
         killed = {p.pid for p in hit}
-        for fd, p, was in frozen:
-            if not was and p.pid not in killed:
+        for fd, p, was, pre in frozen:
+            if p.pid in killed:
+                continue
+            # a supposedly pre-stopped victim that ran after the read in front of our SIGSTOP (a supervisor's SIGCONT
+            # won that race) is stopped by our signal now: it is continued like the rest, its stopper has released it,
+            # and a stop no one can attribute cannot be preserved; the same when the run before the signal cannot be
+            # read (no switch counts)
+            if not was or pre is None or _switches(p.pid) != pre:
                 try:
                     signal.pidfd_send_signal(fd, signal.SIGCONT)
                 except OSError:
@@ -1339,8 +1436,16 @@ class System:
     def uptime(self) -> float:
         return read_uptime()
 
-    def collect(self, cfg: SimpleNamespace, fresh: bool = False) -> list:
+    def collect(self, cfg: SimpleNamespace, fresh: bool = False) -> tuple:
         return collect_procs(self.cache, self.now(), cfg, fresh)
+
+    def rollup(self, pid: int) -> Optional[int]:
+        """Pss_Anon + SwapPss of a process in KiB from its smaps_rollup, None when it cannot be read."""
+        try:
+            text = _read(f"/proc/{pid}/smaps_rollup")
+        except OSError:
+            return None
+        return pss_anon_from_rollup(text)
 
     def kill(self, victims: list, wait_s: float, guards: tuple = (), ready: Optional[Callable[[], bool]] = None) -> KillResult:
         return kill_procs(victims, wait_s, self.wake_r, guards, ready)
@@ -1434,7 +1539,8 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     if pct >= cfg.zone_percent:
         st.history.clear()
         return "outside_zone"
-    trees = build_trees(env.collect(cfg), cfg, own_pid)
+    procs, _incomplete = env.collect(cfg)
+    trees = proportional(build_trees(procs, cfg, own_pid), env, cfg)
     now_s = env.now()  # a scan can stall: the history, the throttles and the decision count from its end
     # and so does the pressure: the memory is read again after the scan, so a drop during it is acted on in this step
     avail_kib, anon_kib, swap_total_kib, swap_free_kib = env.read_memory()
@@ -1456,7 +1562,8 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
         # The cached identity of a process that moved into a session cgroup or changed its adj is no member: before giving up
         # under pressure, the processes are read again without the cache.
         # That scan can stall as well: the time, the memory and the history are taken again after it.
-        trees = build_trees(env.collect(cfg, fresh=True), cfg, own_pid)
+        procs, _incomplete = env.collect(cfg, fresh=True)
+        trees = proportional(build_trees(procs, cfg, own_pid), env, cfg)
         now_s = env.now()
         avail_kib, anon_kib, swap_total_kib, swap_free_kib = env.read_memory()
         pct = available_percent(avail_kib, anon_kib)
@@ -1480,9 +1587,9 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     # process that may no longer be in the tree.
     desc = describe_tree(tree, env)
     described = max(tree.members, key=lambda p: p.mem_kib).pid
-    procs2 = env.collect(cfg, fresh=True)
+    procs2, incomplete = env.collect(cfg, fresh=True)
     now2 = env.now()
-    fresh = [t for t in build_trees(procs2, cfg, own_pid) if not any(st.skipped_until.get((p.pid, p.start), 0.0) > now2 for p in t.members)]
+    fresh = [t for t in proportional(build_trees(procs2, cfg, own_pid), env, cfg) if not any(st.skipped_until.get((p.pid, p.start), 0.0) > now2 for p in t.members)]
     same = next((t for t in fresh if t.key == tree.key), None)
     if same is None or max(same.members, key=lambda p: p.mem_kib).pid != described:
         desc = ("", "")
@@ -1528,14 +1635,32 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     def ready() -> bool:
         # a third look once the victims are pinned, which can take long on a large tree: the processes collected again, the history
         # recorded at that time (a sample that left the growth window during the pinning goes), the memory read last, the decision
-        # made again on them
-        procs3 = env.collect(cfg, fresh=True)
-        trees3 = [t for t in build_trees(procs3, cfg, own_pid) if not any(st.skipped_until.get((p.pid, p.start), 0.0) > env.now() for p in t.members)]
+        # made again on them. Every stage asks for a stop request (the SIGTERM of the service manager) before it starts, and the look
+        # ends at the first one seen: the victims held stopped since the pinning are then continued at once, instead of staying frozen
+        # while the look runs on (one blocking filesystem probe included) until the stop timeout kills the guard itself.
+        def stop_pending() -> bool:
+            if st.stopping:
+                env.write("STOP-NO-KILL stop requested during the look after the pinning; no signal sent")
+                return True
+            return False
+        if stop_pending():
+            return False
+        procs3, incomplete3 = env.collect(cfg, fresh=True)
+        if stop_pending():
+            return False
+        trees3 = [t for t in proportional(build_trees(procs3, cfg, own_pid), env, cfg) if not any(st.skipped_until.get((p.pid, p.start), 0.0) > env.now() for p in t.members)]
+        # the rollup pass over a large pinned tree can take long: no description of it once the stop arrived mid-pass
+        if stop_pending():
+            return False
         # the description of the tree as this look finds it (its largest member may be another one now), read before the pressure
         same = [t for t in trees3 if t.key == tree.key]
         desc3 = describe_tree(same[0], env) if same else desc
+        if stop_pending():
+            return False
         now3 = env.now()  # after the description, which can stall: a low sample that left the growth window meanwhile goes
         a3, n3, st3, sf3 = env.read_memory()
+        if stop_pending():
+            return False
         pct3 = available_percent(a3, n3)
         if pct3 >= cfg.zone_percent:
             st.history.clear()
@@ -1549,6 +1674,7 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
             ident = lambda ps: {p._replace(mem_kib=0) for p in ps}
             if third is not None and third.tree.key == tree.key and ident(kill_list(third.tree, cfg)) == ident(victims):
                 seen["look"] = (third, a3 // 1024, pct3, desc3)
+                seen["incomplete"] = incomplete3  # a scan that hid a process cannot approve a confirmed kill
                 return True
         env.write(f"RECHECK-NO-KILL memory read again after the victims were pinned: available {pct3:.1f} % (was {pct2:.1f} %); "
                   "no signal sent")
@@ -1567,6 +1693,9 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
         if w.unstopped:
             env.write(f"RECHECK-NO-KILL a victim did not stop within {STOP_WAIT_S:g} s, or ran again, for the look before the signal; "
                       "the victims were continued, no kill signal sent")
+            return "recovered"
+        if st.stopping:
+            return "stopped"  # the look after the pinning saw the stop request (its STOP-NO-KILL line is written)
         return "recovered"
     if w.sent == 0 and st.stopping:
         env.write("STOP-NO-KILL stop requested while the victims were pinned; no signal sent")
@@ -1584,14 +1713,17 @@ def step(cfg: SimpleNamespace, env: System, st: State, own_pid: int) -> str:
     st.last_kill = killed_s
     st.kills.append(killed_s)
     # A spared root may start a replacement any time after its child died (a SIGCHLD trap that sleeps first): no wait shows that
-    # it will not, so a kill that spared one is not confirmed.
-    if w.confirmed and not spared and not gap:
+    # it will not, so a kill that spared one is not confirmed. Nor is one a scan hid a process from (EACCES, EIO): the hidden
+    # one may be a live member of the tree, so the batch cannot claim every victim is gone.
+    hidden = incomplete + seen.get("incomplete", 0)
+    if w.confirmed and not spared and not gap and hidden == 0:
         env.write(line("KILLED-CONFIRMED", f"signals={w.sent} after_ms={w.ms:.0f}"))
     else:
         for p in w.victims:
             st.skipped_until[(p.pid, p.start)] = killed_s + cfg.unconfirmed_backoff_s
         env.write(line("KILLED-NOT-CONFIRMED", f"signals={w.sent} waited_ms={w.ms:.0f}" + (f" errors={w.errors}" if w.errors else "")
-                       + (" role_changed=1" if w.changed else "") + (" resumed=1" if w.resumed else "") + (" spared_root=1" if spared else "") + (" ancestry_gap=1" if gap else "")))
+                       + (" role_changed=1" if w.changed else "") + (" resumed=1" if w.resumed else "") + (" spared_root=1" if spared else "") + (" ancestry_gap=1" if gap else "")
+                       + (f" incomplete_scan={hidden}" if hidden else "")))
     return "killed"
 
 
