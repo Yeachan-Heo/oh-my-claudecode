@@ -162,16 +162,20 @@ function pauseInForce(dir) {
 }
 
 // The live pause of the directory for a taker, with the cleanup: a parsed marker whose holder is dead or too old is
-// removed, so a holder that died without its release unlocks the pool here too.
+// removed, so a holder that died without its release unlocks the pool here too. Every marker is validated on its own
+// content at cleanup time, not against the set the first scan built: the claim of a holder can be published between
+// the two scans (claimPause writes the marker without the lock when a taker holds the lock past its fallback window,
+// for example one stalled inside the first scan), and a marker judged on that stale set would unlink the only marker
+// of a live holder, which never recreates it.
 function readPause(dir) {
   const holders = pauseInForce(dir);
-  const live = new Set(holders.map((h) => h.pid));
   for (const name of readdirSync(dir)) {
     if (!/^\.pause-/.test(name)) continue;
     const file = join(dir, name);
     let pause = null;
     try { pause = JSON.parse(readFileSync(file, 'utf8')); } catch { continue; }
-    if (!live.has(pause.pid)) { try { unlinkSync(file); } catch { /* a parallel taker removed it */ } }
+    const valid = pause && (pause.pid === process.pid || (alive(pause.pid) && Date.now() - pause.ts <= SLOT_MAX_AGE_MS));
+    if (!valid) { try { unlinkSync(file); } catch { /* a parallel taker removed it */ } }
   }
   return holders;
 }

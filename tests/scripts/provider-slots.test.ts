@@ -14,7 +14,7 @@ const SLOTS_LIB = join(REPO, 'scripts', 'provider', 'lib', 'slots.cjs');
 const HOLDER = join(REPO, 'scripts', 'provider', 'provider-slot-hold.cjs');
 const PROVIDER_TASK = join(REPO, 'scripts', 'provider', 'provider-task.cjs');
 const requireCjs = createRequire(import.meta.url);
-const { acquireSlot, claimPause, holdSlots, pauseInForce, releaseSlot, sessionLimit, tryAcquireSlot } = requireCjs(SLOTS_LIB) as {
+const { acquireSlot, claimPause, holdSlots, pauseInForce, releaseSlot, sessionLimit, SLOT_MAX_AGE_MS, tryAcquireSlot } = requireCjs(SLOTS_LIB) as {
   acquireSlot: (profile: { limits: { maxSessions: number; slotWaitMs: number } }, env?: NodeJS.ProcessEnv) => { ok: boolean; file?: string; reason?: string };
   claimPause: (dir: string) => void;
   holdSlots: (dir: string, limit: number) => { take: () => boolean; count: () => number; release: () => number };
@@ -22,6 +22,7 @@ const { acquireSlot, claimPause, holdSlots, pauseInForce, releaseSlot, sessionLi
   releaseSlot: (file: string) => boolean;
   sessionLimit: (profile: { limits: { maxSessions: number } }) => number;
   tryAcquireSlot: (dir: string, limit: number, ownSlots?: Set<string>) => string | null;
+  SLOT_MAX_AGE_MS: number;
 };
 
 let dir: string;
@@ -347,5 +348,41 @@ describe('provider-task start and overlapping holders', () => {
     expect(JSON.parse(readFileSync(report, 'utf8')).taken, 'the slot write is refused: the pause was read again after the scan').toBeNull();
     expect(slotFiles(), 'no slot of the stalled taker is on the disk').toEqual([]);
     expect(existsSync(fifo), 'the blocking file went out with the scan of the staller (a dead owner)').toBe(false);
+  });
+  it.skipIf(!HAS_MKFIFO)('a claim published while a taker holds the lock survives the cleanup of that taker, and only dead or too old markers go', async () => {
+    // The blocking file is named like a pause marker, so the staller blocks inside its first pause scan, before
+    // the cleanup that judges every marker against the set built by that scan.
+    const fifo = join(slotsDir, '.pause-blocker');
+    expect(spawnSync('mkfifo', [fifo]).status, 'mkfifo makes the blocking marker file').toBe(0);
+    // Live by pid but past the age limit: only the age half of the cleanup must remove it.
+    const aged = tracked(spawn('sleep', ['30'], { stdio: 'ignore' }));
+    writeFileSync(join(slotsDir, '.pause-old'), JSON.stringify({ pid: aged.pid as number, ts: Date.now() - SLOT_MAX_AGE_MS - 60_000 }), 'utf8');
+    const report = join(dir, 'stalled-report.json');
+    const STALLER = [
+      'const fs = require("node:fs");',
+      'const { tryAcquireSlot } = require(process.argv[1]);',
+      'const taken = tryAcquireSlot(process.argv[2], 2);',
+      'fs.writeFileSync(process.argv[3], JSON.stringify({ taken }), "utf8");',
+    ].join('\n');
+    tracked(spawn(process.execPath, ['-e', STALLER, SLOTS_LIB, slotsDir, report], { stdio: 'ignore' }));
+    await waitFor(() => existsSync(join(slotsDir, '.lock')), 10000, 'the staller holds the slot lock');
+    claimPause(slotsDir);   // the lock of the staller is waited out and the claim is written without it
+    expect(existsSync(join(slotsDir, `.pause-${process.pid}`)), 'the claim was published while the staller held the lock').toBe(true);
+    // The claim lands while the staller sits blocked in its first pause scan, so the set that scan built does not
+    // contain it; the cleanup runs after the scan. One readPause reads the fifo twice (the scan and the cleanup),
+    // so it is fed twice; a feed returns only when its reader opened the file, and a staller that had already
+    // finished would hang the feed into a loud timeout.
+    const dead = await reapedPid();
+    const payload = JSON.stringify({ pid: dead, ts: Date.now() });
+    const feedScan = spawnSync('sh', ['-c', 'printf "%s" "$1" > "$2"', 'sh', payload, fifo], { timeout: 15000 });
+    expect(feedScan.status, 'the staller was blocked in the first pause scan when the claim was published').toBe(0);
+    const feedCleanup = spawnSync('sh', ['-c', 'printf "%s" "$1" > "$2"', 'sh', payload, fifo], { timeout: 15000 });
+    expect(feedCleanup.status, 'the cleanup of the staller read the markers after the scan').toBe(0);
+    await waitFor(() => existsSync(report), 10000, 'the staller reports its attempt');
+    expect(markerFiles(), 'the live claim survived the cleanup of the staller').toEqual([`.pause-${process.pid}`]);
+    expect(JSON.parse(readFileSync(report, 'utf8')).taken, 'the taker still writes no slot: the claim it nearly removed refuses it').toBeNull();
+    expect(slotFiles(), 'no slot of the stalled taker is on the disk').toEqual([]);
+    expect(existsSync(fifo), 'the fed marker of a dead holder is cleaned up').toBe(false);
+    expect(existsSync(join(slotsDir, '.pause-old')), 'the marker past the age limit is cleaned up').toBe(false);
   });
 });
