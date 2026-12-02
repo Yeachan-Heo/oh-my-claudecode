@@ -25,11 +25,11 @@
 // assignment in an if/while condition, a case arm or behind declare also updates the state, and
 // redirections and comments behind the targets pass), pkill and killall by name pattern (the LAST signal specification wins: pkill -0 -9 node sends 9;
 // signal 0, listing, help and pkill narrowed to children with -P pass), a signal to the pids of a process enumeration (pgrep -f x | xargs kill, kill
-// $(pgrep), also read out of a process substitution or of /proc; a recorded pid or a signal name before the substitution does not clear it, kill -s KILL $(pgrep -f node), kill -9 $! $(pgrep -f node)), kill behind xargs (every line of the input becomes a target; kill -0 asks; the long value
+// $(pgrep), also read out of a process substitution or of /proc; a recorded pid or a signal name before the substitution does not clear it, kill -s KILL $(pgrep -f node), kill -9 $! $(pgrep -f node)); the substitution inside the body of bash -c/sh -c sits in the same statement (the body behind -c, -lc and a glued value is walked, so bash -c 'kill -9 $! $(pgrep -f x)' is refused), kill behind xargs (every line of the input becomes a target; kill -0 asks; the long value
 // options --arg-file, --delimiter and --process-slot-var keep their value off the command), find -exec
 // of a killing command also behind wrappers (find /proc -exec timeout 5 kill -9 {} \;) and of a quoted array expansion ($@, ${a[@]}), fuser -k, tmux
 // kill-server and kill-session|kill-window -a of the shared default server (the socket options count before the first command only; measured: tmux keeps the default connection behind a separator), the shell command of
-// its run commands (tmux run-shell 'kill -9 -1', the shell-command argument of new-session, the global -c option), the \\; sequence separator of tmux (the escaped form, a quoted ; and $';') and a killer behind it also when tmux is only a word of another command (echo tmux \\; kill -9 -1), systemctl stop|restart|kill|freeze of a systemd slice (the
+// its run commands (tmux run-shell 'kill -9 -1', the shell-command argument of new-session, the global -c option; one option-value boundary: the value ends at the next tmux command word or socket option, a tmux command word directly behind a bare option is read both as the value and as the command, so an empty glued value -c'' hides nothing and a multi-word value hides no kill-server; the last of repeated socket options wins inside the boundary), the \\; sequence separator of tmux (the escaped form, a quoted ; and $';', with the tmux word looked for on the decoded text, so $'\\x74mux' ls \\; kill-server fires too) and a killer behind it also when tmux is only a word of another command (echo tmux \\; kill -9 -1), systemctl stop|restart|kill|freeze of a systemd slice (the
 // transport options -H/--host and -M/--machine keep their value off the verb),
 // the action of trap (trap 'kill -9 -1' EXIT; the signal specs are case-insensitive and may carry SIG), and ending another task (provider-task kill, also
 // through node with options). Quoting workarounds are
@@ -233,6 +233,13 @@ const killStatementPrefix = (before) => {
     }
     const program = base(p);
     if (program === 'su' || program === 'runuser') { const rest = suRunuserCommand(program, words.slice(1)); words.splice(0, words.length, ...rest); continue; }
+    if (SHELLS.has(program)) { // the body of bash -c is the statement the substitution sits in (bash -c 'kill -9 $! $(pgrep -f x)'); the prefix walk must reach the killer inside it
+      const k = words.findIndex((x, j) => j > 0 && /^-[a-z]*c$/.test(x));
+      if (k >= 0) { words.splice(0, words.length, ...words.slice(k + 1)); continue; } // the command line behind -c (also -lc of a login shell) is the rest of the statement
+      const glued = words.slice(1).find((x) => /^-[a-z]*c.+/.test(x));
+      if (glued) { words.splice(0, words.length, ...glued.replace(/^-[a-z]*c/, '').split(/\s+/)); continue; } // getopt takes the rest of a glued option as the value, so -ckill starts the body with kill
+      break;
+    }
     if (!WRAPPERS.has(program)) break;
     words.shift();
     let tookFile = false;
@@ -539,13 +546,18 @@ function tmuxDenial(args) {
     let all = false;
     for (let i = 0; i < group.length; i++) {
       const t = group[i];
-      if (beforeFirstCommand && (t === '-L' || t === '--socket-name') && i + 1 < group.length) { i++; socketName = group[i]; } // the last -L/-S wins (tmux -L x -L default ends on the default server); the options of the whole invocation apply to every command of the sequence
-      else if (beforeFirstCommand && (t === '-S' || t === '--socket-path') && i + 1 < group.length) { i++; socketPath = group[i]; }
+      if (beforeFirstCommand && (t === '-L' || t === '--socket-name' || t === '-S' || t === '--socket-path') && i + 1 < group.length) { const end = tmuxValueEnd(group.slice(i + 1)); const value = group.slice(i + 1, i + 1 + end).join(' '); if (t === '-L' || t === '--socket-name') socketName = value; else socketPath = value; i += end < group.length - 1 - i ? end : 1; } // the last -L/-S wins (tmux -L x -L default ends on the default server); the options of the whole invocation apply to every command of the sequence; the value ends at the next tmux command word or socket option (a quoted multi-word value loses its quotes in the text)
       else if (beforeFirstCommand && t.startsWith('--socket-name=')) socketName = t.slice(t.indexOf('=') + 1);
       else if (beforeFirstCommand && t.startsWith('--socket-path=')) socketPath = t.slice(t.indexOf('=') + 1);
       else if (!command) {
-        if ((t === '-f' || t === '-T' || t === '-c') && i + 1 < group.length) i++;
-        else if (!beforeFirstCommand && (t === '-L' || t === '-S' || t === '-f' || t === '-T' || t === '-c') && i + 1 < group.length) i++; // behind a separator the connection stays on the default socket (measured, tmux 3.5a); the flag and its value are no command words
+        if (/^-[fTc]$/.test(t) || (!beforeFirstCommand && /^-[LS]$/.test(t))) { // -c, -f and -T take a value anywhere before the command, -L/-S behind a separator (the socket branches above take them before it)
+          const behind = group.slice(i + 1);
+          const end = tmuxValueEnd(behind);
+          if (end === 0 && behind.length) { // a tmux command word directly behind the bare option: it is either the value (tmux -c ls kill-server) or an empty glued value vanished and it is the command (tmux -c'' kill-server); the invocation behind the value decides
+            const endA = tmuxValueEnd(behind, true);
+            if (endA < behind.length) { const r = tmuxDenial(behind.slice(endA)); if (r) return r; }
+          } else i += end < behind.length ? end : 1; // the value leaves the walk (getopt takes one word when no command word bounds it)
+        }
         else if (t.startsWith('-') && t.length > 1) { /* another global option */ }
         else command = t;
       } else {
@@ -585,18 +597,34 @@ const TMUX_VALUE_OPTIONS = new Map([
   ['if-shell', new Set(['-t'])],
   ['if', new Set(['-t'])],
 ]);
+// The words of the value of a tmux option: getopt takes one argument, but a quoted multi-word value
+// loses its quotes in the text, so the value reaches up to the next tmux command word. A command word
+// directly behind a bare option is an empty value (tmux -c'' neww cmd: the glued empty quotes vanish
+// with the strip, the command stays the command). A value glued to the option (-cvalue) is the rest of
+// the word for getopt and can never be a command word itself, so the scan starts behind it.
+const tmuxValueEnd = (behind, gluedValue = false) => {
+  const stops = (w) => TMUX_COMMAND_WORDS.has(w) || /^-[LS]$/.test(w) || /^--socket-(?:name|path)(?:=|$)/.test(w); // a value ends at the next tmux command word and at the next socket option (the last socket option wins: tmux -L x -L default)
+  for (let j = gluedValue ? 1 : 0; j < behind.length; j++) if (stops(behind[j])) return j;
+  return behind.length;
+};
 const tmuxShellCommandDenial = (args, run) => {
   for (const group of tmuxGroups(args)) {
     let i = group[0] === 'tmux' ? 1 : 0; // the call site passes the program name in front
     while (i < group.length && group[i].startsWith('-') && group[i].length > 1) { // the server options before the first command
-      if ((group[i] === '-L' || group[i] === '-S' || group[i] === '-f' || group[i] === '-T') && i + 1 < group.length) i++;
-      else if (group[i] === '-c' || /^-c./.test(group[i])) { // the global -c is a shell command of its own (man tmux: executed with the default shell when the server starts); its value is the words behind it up to the next tmux command word
+      if (group[i] === '-L' || group[i] === '-S' || group[i] === '-f' || group[i] === '-T') {
+        const behind = group.slice(i + 1);
+        const end = tmuxValueEnd(behind);
+        if (end === 0 && behind.length) { const endA = tmuxValueEnd(behind, true); if (endA < behind.length) { const r = tmuxShellCommandDenial(['tmux', ...behind.slice(endA)], run); if (r) return r; } } // a tmux command word directly behind the bare option is either the value (tmux -f ls neww 'kill -9 -1') or an empty glued value vanished and it is the command (tmux -f'' neww 'kill -9 -1'); the invocation behind the value decides
+        else i += end < behind.length ? end : 1; // the value leaves the walk (getopt takes one word when no command word bounds it)
+      }
+      else if (group[i] === '-c' || /^-c./.test(group[i])) { // the global -c is a shell command of its own (man tmux: executed with the default shell when the server starts); its value is the words behind it up to the next tmux command word (tmuxValueEnd)
         const glued = /^-c(.+)$/.exec(group[i]);
         const behind = glued ? [glued[1], ...group.slice(i + 1)] : group.slice(i + 1);
-        const end = behind.findIndex((w, j) => j > 0 && TMUX_COMMAND_WORDS.has(w));
-        const value = end >= 0 ? behind.slice(0, end) : behind;
+        const end = tmuxValueEnd(behind, glued !== null);
+        const value = behind.slice(0, end);
         if (value.length) { const w = run(value.join(' ')); if (w) return w; }
-        if (!glued) { const skip = end >= 0 ? end : behind.length; if (skip > 0) i += skip; } // the whole value leaves the option walk (its own options are no server options)
+        if (!glued && end === 0 && behind.length) { const endA = tmuxValueEnd(behind, true); if (endA < behind.length) { const r = tmuxShellCommandDenial(['tmux', ...behind.slice(endA)], run); if (r) return r; } } // a tmux command word directly behind the bare option is either the value (tmux -c ls neww 'kill -9 -1') or an empty glued value vanished and it is the command (tmux -c'' neww 'kill -9 -1'); both readings are checked
+        else i += glued ? Math.max(end - 1, 0) : end; // the whole value leaves the option walk (its own options are no server options); the glued first word is part of the option word itself
       }
       i++;
     }
@@ -806,7 +834,7 @@ const decodeAnsiC = (text) => text.replace(ANSI_C_SPAN, (_, body) => {
 function reason(command, config = guardConfig(), depth = 0, context = null) { // context: { text, at } of the outer command (the action of trap runs with its variables)
   if (depth > 4) return null;
   let raw = String(command);
-  if (/\btmux\b/.test(raw)) raw = raw.replace(/\\;|["'];["']|\$';'|\$'\\x3b'/gi, ` ${TMUX_SEQ} `); // the sequence separator of tmux is a word for tmux, not a shell separator (tmux ls \; kill-server); replaced before the ANSI C decode, which would leave a bare ; indistinguishable from a shell separator (tmux ls $';' kill-server, the hexadecimal escape $'\\x3b')
+  if (/\btmux\b/.test(decodeAnsiC(raw))) raw = raw.replace(/\\;|["'];["']|\$';'|\$'\\x3b'/gi, ` ${TMUX_SEQ} `); // the sequence separator of tmux is a word for tmux, not a shell separator (tmux ls \; kill-server); replaced before the ANSI C decode, which would leave a bare ; indistinguishable from a shell separator (tmux ls $';' kill-server, the hexadecimal escape $'\x3b'); the tmux word is looked for on the decoded copy, so an encoded word ($'\x74mux', $'tm\x75x') fires the marker too
   raw = decodeAnsiC(raw).replace(/(?<=\d>)&(?=[\d-])/g, '\x01'); // ANSI C quoting: the escapes are the characters the process receives; a duplicated stream (2>&1) is one redirect word, not a command separator
   // The body of -m/-F/-C of git commit/tag is a message, not a command; the parser splits on \n and ;, so a message line that starts with a blocked name
   // would block the whole `git commit -m`. The body is cut on the RAW command (quotes still there, so a multi-line body disappears whole), only when the
@@ -944,7 +972,11 @@ function reason(command, config = guardConfig(), depth = 0, context = null) { //
     }
     if (PACKAGE_RUNNERS.has(name) && args.some((x) => /claude-code|anthropic-ai\/claude/.test(x))) return 'starting claude and its wrappers (claude-code through a package manager)';
     if (name === 'printenv' || (name === 'env' && t.length === 1) || (name === 'export' && t[1] === '-p') || (name === 'declare' && /^-[a-z]*x/.test(t[1] || '')) || (name === 'set' && t.length === 1)) return 'printing environment variables (the session env holds the provider key)';
-    if (SHELLS.has(name)) { const k = t.findIndex((x) => /^-[a-z]*c[a-z]*$/.test(x)); if (k >= 0 && t[k + 1]) { const w = reason(t.slice(k + 1).join(' '), config, depth + 1); if (w) return w; } }
+    if (SHELLS.has(name)) { // the body behind -c is checked like a command line; a value glued to the option (-c'kill -9 -1' -> -ckill after the strip) starts the body
+      const k = t.findIndex((x) => /^-[a-z]*c$/.test(x));
+      if (k >= 0 && t[k + 1]) { const w = reason(t.slice(k + 1).join(' '), config, depth + 1); if (w) return w; }
+      else { const glued = t.slice(1).find((x) => /^-[a-z]*c.+/.test(x)); if (glued) { const w = reason([...glued.replace(/^-[a-z]*c/, '').split(/\s+/), ...t.slice(t.indexOf(glued) + 1)].join(' '), config, depth + 1); if (w) return w; } }
+    }
     for (const x of args) if (!READERS.has(name) && isClaudeBinary(x, config)) return 'starting claude and its wrappers (a binary path in the command)'; // arguments of a file reader are not checked for a binary
   }
   return null;

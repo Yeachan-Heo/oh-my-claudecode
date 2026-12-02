@@ -598,6 +598,37 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond('eval -- kill -9 -1'))).toMatch(/kill to every process/);
   });
+  it('(30a) the tmux sequence separator is recognized also when the tmux word is written in ANSI C quotes ($hexmux), the marker test runs on the decoded copy and the separator replacement on the raw one', () => {
+    const blocked = ["$'\\x74mux' ls \\; kill-server", "$'tm\\x75x' ls \\; kill-server", "$'\\x74mux' ls \\; kill-window -a", "$'\\x74mux' kill-server", "tmux ls $'\\x3b' kill-server", 'echo tmux \\; kill -9 -1'];
+    const passed = ["echo $'\\x74mux' today", 'grep tmux \\; kill log.txt', "tmux ls $(echo ';') kill-server", 'tmux ls; kill-server'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond("$'\\x74mux' ls \\; kill-server"))).toMatch(/tmux kill-server/);
+  });
+  it('(30b) an empty value glued to a tmux option (-c\'\', -c"", -f\'\', -T\'\', -L\'\') takes no word out of the walk: the word behind it stays the command, the shell command of neww is checked', () => {
+    const blocked = ["tmux -c'' neww 'kill -9 -1'", "tmux -c'' new-session -d 'kill -9 -1'", 'tmux -c"" neww \'kill -9 -1\'', "tmux -c'' neww 'pkill -f worker'", "tmux -f'' new-session 'kill -9 -1'", "tmux -T'' neww 'kill -9 -1'", "tmux -L'' kill-server", "tmux -c'' kill-server", "tmux -c '' neww 'kill -9 -1'"];
+    const passed = ["tmux -c'' ls", 'tmux -c\'\'', 'tmux -T x new-session -d vim', 'tmux -L worker ls'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond("tmux -c'' neww 'kill -9 -1'"))).toMatch(/kill to every process/);
+  });
+  it('(30c) the value of the tmux options reaches the next tmux command word in tmuxDenial too (a multi-word value hides no kill-server) and a tmux command word directly behind the bare option is read both as the value and as an empty value', () => {
+    const blocked = ["tmux -c 'echo hi' kill-server", "tmux -c'echo hi' neww 'kill -9 -1'", "tmux -c ls neww 'kill -9 -1'", "tmux -c neww kill -9 -1", "tmux -c kill-server", "tmux -c new-session 'kill -9 -1'", "tmux -f ls kill-server", 'tmux ls \\; -L ls kill-server', 'tmux -L new -c \'kill -9 -1\''];
+    const passed = ["tmux -c 'echo hi' new-session -d 'echo done'", "tmux -c 'grep -c kill log' neww vim", 'tmux -c cls new-session -d vim', "tmux -c'neww' 'kill -9 -1'", 'tmux -L ls kill-server'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond("tmux -c 'echo hi' kill-server"))).toMatch(/tmux kill-server/);
+    expect(reasonOf(respond("tmux -c ls neww 'kill -9 -1'"))).toMatch(/kill to every process/);
+  });
+  it('(30d) a killer inside the multi-word -c value is refused (the separators of the value still split the text and the value itself is checked); an ordinary value and the commands behind it pass', () => {
+    const blocked = ["tmux -c 'cd x && ls && kill -9 -1' neww", "tmux -c 'echo hi && set -x; kill -9 -1' neww vim", "tmux -c 'x ; neww ; kill -9 -1'", "tmux -c 'echo ls; kill -9 -1' neww"];
+    const passed = ["tmux -c 'echo hi && ls' neww vim", 'tmux -c cls new-session -d vim'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond("tmux -c 'x ; neww ; kill -9 -1'"))).toMatch(/kill to every process/);
+  });
+  it('(30e) the shell body of bash -c and sh -c is the statement the substitution sits in: a killer fed by a substitution inside the body is refused, a recorded pid or a signal 0 inside the body passes', () => {
+    const blocked = ["bash -c 'kill -9 $! $(pgrep -f x)'", "sh -c 'kill -9 $! $(pgrep -f x)'", "bash -lc 'kill -9 $(pgrep -f x)'", "bash -c'kill -9 $! $(pgrep -f x)'", "bash -c 'sudo kill $(cat server.pid)'", "bash -c'kill -9 -1'", "bash -lc'kill -9 -1'", "zsh -c'kill -9 -1'"];
+    const passed = ["bash -c 'kill -9 $!'", "bash -c 'kill -0 $(cat server.pid)'", "bash -c 'kill -9 $(jobs -p)'", "bash -c 'echo kill $(ps aux)'", "bash -c 'grep kill $(cat notes)'", "bash -c'echo hi'"];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond("bash -c 'kill -9 $! $(pgrep -f x)'"))).toMatch(/command substitution/);
+  });
 
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
