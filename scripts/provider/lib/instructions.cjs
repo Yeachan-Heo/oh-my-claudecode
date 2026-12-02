@@ -13,15 +13,16 @@
 // filters judged on the resolved path of every file before it is opened at all: the resolved target
 // must be a text document, must not look like a secret file, must not lie inside a secrets
 // directory, must not be covered by a carried project deny or ask rule, nor by a deny or ask rule of
-// the user settings file (the child loads that file itself through the user source, so the host
-// judges the same rules at tool time; an ask rule cannot be confirmed by this pre-read, so the file
-// is skipped), and an import target must lie
+// the user settings file or of the host managed settings file (the child loads the user file itself
+// through the user source and the host applies managed settings above every other level, so the
+// host judges the same rules at tool time; an ask rule cannot be confirmed by this pre-read, so the
+// file is skipped), and an import target must lie
 // inside the task working directory or the config directory (a chain file whose directory lies
 // above the task working directory keeps the old rule and needs no area check: it is the machine
 // rules chain). Every refusal is one line into `warnings` with the path itself and no file content;
 // the start never fails on an instruction file.
 
-const { constants: fsConstants, existsSync, fstatSync, openSync, readSync, closeSync, realpathSync, statSync } = require('node:fs');
+const { constants: fsConstants, existsSync, fstatSync, openSync, readSync, closeSync, readlinkSync, realpathSync, statSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { dirname, join, resolve } = require('node:path');
 
@@ -101,9 +102,13 @@ function chainDirectories(dir) {
 // a FIFO swap in a race window cannot hang the start (an endless open() on a FIFO was measured).
 // The link target is not judged here: the filters of projectInstructions judge the resolved path
 // before the file is opened at all, and `validated` (the device and inode of that path at the
-// validation) judges the descriptor itself: an open() that no longer carries the validated file (a
-// link or a path segment retargeted after the validation) refuses with one line instead of carrying
-// the replacement.
+// validation) judges the descriptor itself. The identity alone is not enough: between the
+// validation and the open() the entry `file` itself can have been swapped (a plain file replaced by
+// a link to another target, a path segment retargeted), so the stat and the open above follow the
+// new target while the filters judged only the old path string. The descriptor therefore also
+// confirms its own location: on Linux the kernel names it under /proc/self/fd (a deleted file with
+// its suffix), elsewhere the resolved path is judged again through realpath after the open. A
+// mismatch refuses with one line instead of carrying the replacement.
 function readInstructionFile(file, warnings, validated) {
   let fd = null;
   try {
@@ -116,9 +121,15 @@ function readInstructionFile(file, warnings, validated) {
   try {
     const st = fstatSync(fd);
     // The descriptor is judged before anything is read: the file it was opened on must still be the
-    // file the filters validated (device and inode against the identity recorded at the validation),
-    // so a retarget after the validation refuses here instead of carrying the replacement.
+    // file the filters validated, against the identity recorded at the validation and against the
+    // validated path itself, so a retarget after the validation refuses here instead of carrying
+    // the replacement.
     if (validated && (st.dev !== validated.dev || st.ino !== validated.ino)) { warnings.push(`instruction file ${file} no longer resolves to the file the filters judged; skipped`); return null; }
+    if (validated) {
+      let location = null;
+      try { location = process.platform === 'linux' ? readlinkSync(`/proc/self/fd/${fd}`).replace(/ \(deleted\)$/, '') : realpathSync(file); } catch { location = null; }
+      if (location !== file) { warnings.push(`instruction file ${file} no longer resolves to the file the filters judged; skipped`); return null; }
+    }
     if (!st.isFile()) { warnings.push(`instruction file ${file} is not a regular file; skipped`); return null; }
     if (!st.size) return null; // empty: silently, like the host
     if (st.size > FILE_LIMIT) { warnings.push(`instruction file ${file} is ${st.size} bytes, larger than ${FILE_LIMIT}; not carried`); return null; }
@@ -144,12 +155,15 @@ const withinArea = (path, area) => Array.isArray(area) && area.some((root) => {
   return path === k || path.startsWith(`${k}/`);
 });
 
-// A resolved path covered by a carried project deny (or ask) rule. The carried rules
+// A resolved or requested path covered by a carried project deny (or ask) rule. The carried rules
 // (anchorProjectRules in settings.cjs) hold path rules of Read/Edit/Write/MultiEdit in the
 // //absolute-glob form, the bare Read and a Read(*) held as written (both cover every path: the
-// host reads a * specifier like no specifier, and a bare Edit, Write or MultiEdit covers only its
-// own tool, which protects no read of the pre-read) and rules that were never anchored (a home
-// rule like Read(~/.ssh/**), a non-path rule, a negation). A rule
+// host reads a * specifier like no specifier) and rules that were never anchored (a home
+// rule like Read(~/.ssh/**), a non-path rule, a negation). Only a Read rule covers a read here,
+// whatever its spelling: the host judges an Edit rule at edit time and a Write(path) rule matches
+// nothing at tool time (the host checks file permissions against Read and Edit rules only), and a
+// bare Edit, Write or MultiEdit covers only its own tool, so a path rule of another tool protects
+// no read of the pre-read either. A rule
 // covers the path when its pattern matches: /abs and //abs count from the root, ~/x from the home,
 // ./x from the worker directory, a pattern without a separator matches at any depth. The pattern is
 // compiled the way the host judges it at tool time: * (any run without a separator), ** (any run),
@@ -244,9 +258,9 @@ function coveredByDeny(path, deny, { home } = {}) {
   for (const rule of deny) {
     if (typeof rule !== 'string') continue;
     if (WHOLE_TOOL_RULES.has(rule) || WHOLE_READ_STAR.test(rule)) { covered = true; continue; } // a bare Read (or Read(*)) covers every path
-    const m = /^(Read|Edit|Write|MultiEdit)\((.*)\)$/.exec(rule);
+    const m = /^Read\((.*)\)$/.exec(rule);
     if (!m) continue;
-    let spec = m[2].trim();
+    let spec = m[1].trim();
     const negated = spec.startsWith('!') ? (spec = spec.slice(1), true) : false;
     const a = anchored(spec);
     if (!a) continue; // a relative pattern without an anchor is not judged here (the carried list anchors it, the rest is not a path rule)
@@ -322,8 +336,18 @@ function scanLines(lines, spans, afterBlank = true, indentedBlock = false) {
         const rest = line.slice(close + span.length);
         const r = blankInlineSpans(rest);
         out.push(' '.repeat(close + span.length) + r.text);
-        if (r.open !== null) { span = r.open; pending = [line]; mark = out.length; resumeAfter = false; resumeIndented = false; }
-        else { span = null; pending = null; afterBlank = false; indentedBlock = false; }
+        if (r.open !== null) {
+          span = r.open;
+          // The line already sits in `out` with everything before the closer blanked (it was inside
+          // the closed span). Should this second span never close, dropSpan must cut that line and
+          // re-scan it from a pending copy that keeps the closed part blanked; re-scanning the raw
+          // line would surface the tokens the host reads inside the span (a mark behind the pushed
+          // line leaves both versions in the output).
+          pending = [' '.repeat(close + span.length) + rest];
+          mark = out.length - 1;
+          resumeAfter = false;
+          resumeIndented = false;
+        } else { span = null; pending = null; afterBlank = false; indentedBlock = false; }
         continue;
       }
     }
@@ -395,13 +419,16 @@ function instructionImports(text, fileDir, home) {
 // root; default the .claude directory of home), totalLimit (the total budget of the sections; null:
 // the file-road budget TOTAL_LIMIT_FILE; a number: that many bytes, the fallback road; without it
 // TOTAL_LIMIT_ARG), area (the allowed roots of an import or link target, default: the task working
-// directory and the config directory), denyFn (a resolved path covered by a carried project deny
-// rule), askFn (a resolved path covered by a carried project ask rule: this pre-read cannot confirm
+// directory and the config directory), denyFn (a path covered by a carried project deny
+// rule), askFn (a path covered by a carried project ask rule: this pre-read cannot confirm
 // the read, so the file is skipped like a deny-covered one), userDenyFn and userAskFn (the same for
 // the deny and ask rules of the user settings file, which the child loads itself through the user
-// source). Returns { entries, warnings }. Every refusal is one line into `warnings` with the path
+// source), managedDenyFn and managedAskFn (the same for the deny and ask rules of the host managed
+// settings file, which the host applies above every other level). Every rule predicate is judged on
+// the resolved path and on the requested path (the host matches a symlinked path on either path).
+// Returns { entries, warnings }. Every refusal is one line into `warnings` with the path
 // itself and no file content; the start never fails on an instruction file.
-function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, askFn, userDenyFn, userAskFn } = {}) {
+function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, askFn, userDenyFn, userAskFn, managedDenyFn, managedAskFn } = {}) {
   const warnings = [];
   const entries = [];
   const seen = new Set();
@@ -441,6 +468,8 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
   const askF = typeof askFn === 'function' ? askFn : () => false;
   const userDenyF = typeof userDenyFn === 'function' ? userDenyFn : () => false;
   const userAskF = typeof userAskFn === 'function' ? userAskFn : () => false;
+  const managedDenyF = typeof managedDenyFn === 'function' ? managedDenyFn : () => false;
+  const managedAskF = typeof managedAskFn === 'function' ? managedAskFn : () => false;
   for (const dir of chainDirectories(cwd).reverse()) { // root first, like the host lists the files it loads
     for (const name of INSTRUCTION_NAMES) queue.push({ file: join(dir, name), depth: 0, chain: true, above: aboveTask(dir) });
   }
@@ -466,10 +495,15 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
     if (inVaultDirectory(real)) { warnings.push(`instruction file ${file} not carried: it lies inside a secrets directory; skipped`); seen.add(real); continue; }
     if (hasSecretName(real)) { warnings.push(`instruction file ${file} not carried: its resolved name looks like a secret file; skipped`); seen.add(real); continue; }
     if (!isDocument(real)) { warnings.push(`instruction file ${file} not carried: it is not a text document (the extensions ${DOCUMENT_EXTENSIONS.join(', ')}); skipped`); seen.add(real); continue; }
-    if (denyF(real)) { warnings.push(`instruction file ${file} not carried: it is covered by a carried project deny rule; skipped`); seen.add(real); continue; }
-    if (userDenyF(real)) { warnings.push(`instruction file ${file} not carried: it is covered by a user deny rule; skipped`); seen.add(real); continue; }
-    if (askF(real)) { warnings.push(`instruction file ${file} not carried: it is covered by a carried project ask rule and the pre-read cannot confirm the read; skipped`); seen.add(real); continue; }
-    if (userAskF(real)) { warnings.push(`instruction file ${file} not carried: it is covered by a user ask rule and the pre-read cannot confirm the read; skipped`); seen.add(real); continue; }
+    // The rules are judged on the resolved path and on the requested path (the queue name): the
+    // host matches a symlinked path on either path, so a rule that covers only the name the file
+    // was asked by refuses here too.
+    if (denyF(real) || denyF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a carried project deny rule; skipped`); seen.add(real); continue; }
+    if (userDenyF(real) || userDenyF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a user deny rule; skipped`); seen.add(real); continue; }
+    if (managedDenyF(real) || managedDenyF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a managed deny rule; skipped`); seen.add(real); continue; }
+    if (askF(real) || askF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a carried project ask rule and the pre-read cannot confirm the read; skipped`); seen.add(real); continue; }
+    if (userAskF(real) || userAskF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a user ask rule and the pre-read cannot confirm the read; skipped`); seen.add(real); continue; }
+    if (managedAskF(real) || managedAskF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a managed ask rule and the pre-read cannot confirm the read; skipped`); seen.add(real); continue; }
     if ((!chain || !above) && !withinArea(real, area2)) { warnings.push(`instruction file ${file} not carried: it lies outside the task working directory and the config directory; skipped`); seen.add(real); continue; }
     // From here the file is settled for this run: every later reference to the same resolved path is
     // skipped without reopening it (one warning per path, one open per path), also when the budget

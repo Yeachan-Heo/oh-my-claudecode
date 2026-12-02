@@ -3,7 +3,8 @@
 // permissions, guard hook), the shim directory that puts a `claude` wrapper first on PATH,
 // the key-helper command, worker argument rewriting and copy cleanup, and the project
 // settings of the worker directory (what restricts only is carried into the copy), and the
-// deny and ask rules of the user settings file for the instruction pre-read.
+// deny and ask rules of the user settings file and of the host managed settings file for the
+// instruction pre-read.
 
 const { spawnSync } = require('node:child_process');
 const { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
@@ -288,12 +289,19 @@ function projectSettingSources(dir) {
 // project file from the worker directory, in the settings copy from the directory of the copy. So
 // every directory of `dirs` is written into the rule, as the //path form, and the carried rules
 // keep matching the paths the rule matched in the file, whatever way the host counts relative
-// forms. /path, ./path and path count from the directory itself, ../path from its parent; a
-// pattern without a slash (*.env) matches at any depth, and so does a single directory segment
-// with /** or /* behind it (the host judges such a deny or ask rule at any depth:
-// Read(secrets/**) matches a directory named secrets at any depth), so both shapes also get the
-// **/ form, while every other shape stays at its anchored location. A specifier of * is the
-// whole-tool rule to the host (Read(*) == Read) and comes back as written. A leading ! is kept.
+// forms. The anchor is the real directory (realpath, resolve when realpath fails): the candidates
+// of the pre-read are judged on their real paths, so a working directory given through a symlink
+// must anchor the rules where those paths lie. /path, ./path and path count from the directory
+// itself, ../path from its parent; a pattern without a slash (*.env) matches at any depth, and so
+// does a single directory segment with /** or /* behind it (the host judges such a deny or ask
+// rule at any depth: Read(secrets/**) matches a directory named secrets at any depth), so both
+// shapes also get the **/ form, while every other shape stays at its anchored location. A pattern
+// that only names a directory (a trailing /) matches no file path at all and the semantics of the
+// bare form on the host are not measured, so it is normalized to the same pattern with /** behind
+// it, a form that covers the content of the directory under either reading; the normalization runs
+// before every early return, so a ~/ or // rule of the same shape is normalized too. A specifier
+// of * is the whole-tool rule to the host (Read(*) == Read) and comes back as written. A leading !
+// is kept.
 // Glob characters of a directory (braces included: the matcher judges a brace group like the host
 // does at tool time) are escaped, so that the directory matches literally. A rule with
 // nothing to write in comes back as it is, as the only element of the list.
@@ -301,16 +309,25 @@ const PROJECT_PATH_RULE = /^(Read|Edit|Write|MultiEdit)\((.*)\)$/;
 const escapeGlob = (text) => text.replace(/[\\*?[\]{}]/g, '\\$&');
 function anchorProjectRules(rule, ...dirs) {
   const m = PROJECT_PATH_RULE.exec(typeof rule === 'string' ? rule : '');
-  const spec = m && m[2].trim();
-  if (!m || !spec || spec.startsWith('//') || spec.startsWith('~') || !dirs.length) return [rule];
-  if (spec === '*') return [rule]; // the host reads a * specifier like no specifier (Tool(*) == Tool): the whole-tool rule is carried as written
+  const spec0 = m && m[2].trim();
+  if (!m || !spec0) return [rule];
+  // A trailing / names a directory only and matches no file path; normalized to /** before every
+  // early return, so a ~/ or // rule of the same shape is normalized too (the comment above).
+  const spec = spec0.endsWith('/') ? `${spec0.replace(/\/+$/, '')}/**` : spec0;
+  const ruleOut = spec === spec0 ? rule : `${m[1]}(${spec})`;
+  if (spec.startsWith('//') || spec.startsWith('~') || !dirs.length) return [ruleOut];
+  if (spec === '*') return [ruleOut]; // the host reads a * specifier like no specifier (Tool(*) == Tool): the whole-tool rule is carried as written
   const negation = spec.startsWith('!') ? '!' : '';
   const pattern = negation ? spec.slice(1) : spec;
-  if (pattern.startsWith('//') || pattern.startsWith('~')) return [rule];
+  if (pattern.startsWith('//') || pattern.startsWith('~')) return [ruleOut];
   const carried = new Set();
   for (const dir of dirs) {
     if (typeof dir !== 'string') continue;
-    let base = dir.length > 1 ? resolve(dir).replace(/\/+$/, '') : '';
+    // The anchor is the real directory: the candidates of the pre-read are judged on their real
+    // paths, so a working directory given through a symlink must anchor the rules where those
+    // paths lie. resolve when realpath fails (a directory that does not exist judges like before).
+    let base = '';
+    if (dir.length > 1) { let d; try { d = realpathSync(dir); } catch { d = resolve(dir); } base = d.replace(/\/+$/, ''); }
     let rest = pattern;
     for (;;) {
       if (rest.startsWith('./')) rest = rest.slice(2);
@@ -328,7 +345,7 @@ function anchorProjectRules(rule, ...dirs) {
     carried.add(`${m[1]}(${negation}/${head}${rest})`); // the //path form: one slash more than the absolute path
     if (anyDepth) carried.add(`${m[1]}(${negation}/${head}**/${rest})`);
   }
-  return carried.size ? [...carried] : [rule];
+  return carried.size ? [...carried] : [ruleOut];
 }
 
 // A hook group of a project file in the shape the host is known to load (the shape of the hooks of
@@ -410,27 +427,29 @@ function projectRestrictions(sources, dir) {
   return restrictions;
 }
 
-// The deny and ask rules of the user settings file (<configDir>/settings.json) for the instruction
-// pre-read: the child runs with --setting-sources user, so the host judges these same rules at tool
-// time, and a file they cover must not be carried into the append either. The rules are anchored
-// the way the user source anchors them, so the pre-read judge reads what the host judges: a /path
-// pattern resolves against the directory of the user settings file, a relative pattern against the
-// working directory of the session, and both get the any-depth form when the host gives one (a bare
-// pattern, or a one-segment directory pattern with /** or /* behind it, in deny and ask), while
-// //path, ~/path, the whole-tool spellings and rules of other tools pass through unchanged. A
-// missing file is empty. A file that cannot be read, is not JSON or is not an object throws, like
-// projectRestrictions: the start is refused instead of running a worker on a Read boundary it could
-// not judge. A rule that is not text is skipped (the file itself is not carried anywhere).
-function userRestrictions(file, cwd) {
+// The deny and ask rules of one settings file for the instruction pre-read (label names the source
+// in the error messages): the child runs with --setting-sources user, so the host judges the rules
+// of the user settings file at tool time, and the host applies the managed settings file above
+// every other level (the flag does not switch it off), so a file either list covers must not be
+// carried into the append either. The rules are anchored the way the host anchors the source, so
+// the pre-read judge reads what the host judges: a /path pattern resolves against the directory of
+// the settings file, a relative pattern against the working directory of the session, and both get
+// the any-depth form when the host gives one (a bare pattern, or a one-segment directory pattern
+// with /** or /* behind it, in deny and ask), while //path, ~/path, the whole-tool spellings and
+// rules of other tools pass through unchanged. A missing file is empty. A file that cannot be read,
+// is not JSON or is not an object throws, like projectRestrictions: the start is refused instead of
+// running a worker on a Read boundary it could not judge. A rule that is not text is skipped (the
+// file itself is not carried anywhere).
+function restrictionsForPreRead(file, cwd, label) {
   const restrictions = { deny: [], ask: [] };
   const configDir = dirname(file);
   let text;
-  try { text = readFileSync(file, 'utf8'); } catch (e) { if (e && e.code === 'ENOENT') return restrictions; throw new Error(`user settings file ${file} cannot be read (${(e && e.code) || 'error'})`); }
+  try { text = readFileSync(file, 'utf8'); } catch (e) { if (e && e.code === 'ENOENT') return restrictions; throw new Error(`${label} settings file ${file} cannot be read (${(e && e.code) || 'error'})`); }
   if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // the byte order mark an editor on Windows writes
   if (!text.trim()) return restrictions; // no content: no settings
   let data;
-  try { data = JSON.parse(text); } catch { throw new Error(`user settings file ${file} is not JSON`); }
-  if (!plainObject(data)) throw new Error(`user settings file ${file} is not a JSON object`);
+  try { data = JSON.parse(text); } catch { throw new Error(`${label} settings file ${file} is not JSON`); }
+  if (!plainObject(data)) throw new Error(`${label} settings file ${file} is not a JSON object`);
   const permissions = plainObject(data.permissions) ? data.permissions : {};
   for (const list of ['deny', 'ask']) {
     const rules = typeof permissions[list] === 'string' ? [permissions[list]] : Array.isArray(permissions[list]) ? permissions[list] : [];
@@ -443,6 +462,24 @@ function userRestrictions(file, cwd) {
     }
   }
   return restrictions;
+}
+function userRestrictions(file, cwd) {
+  return restrictionsForPreRead(file, cwd, 'user');
+}
+// The managed settings file of the host: the path the host documents per system (the file applies
+// above every other level; the table of the anchoring documentation has no row for the managed
+// source, so the /path anchor is the directory of the file, the same mechanism the other rows
+// describe). A test or an installation passes its own path through
+// OMC_PROVIDER_MANAGED_SETTINGS_FILE, so the documented system path is never touched by a test.
+function managedSettingsFile(env = process.env) {
+  const override = env.OMC_PROVIDER_MANAGED_SETTINGS_FILE;
+  if (typeof override === 'string' && override.trim()) return resolve(override);
+  if (process.platform === 'darwin') return '/Library/Application Support/ClaudeCode/managed-settings.json';
+  if (process.platform === 'win32') return join(env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json');
+  return '/etc/claude-code/managed-settings.json';
+}
+function managedRestrictions(file, cwd) {
+  return restrictionsForPreRead(file, cwd, 'managed');
 }
 
 // Adds the restrictions to the settings copy of the worker: the rules after the ones already there,
@@ -542,6 +579,8 @@ module.exports = {
   projectSettingSources,
   projectRestrictions,
   userRestrictions,
+  managedRestrictions,
+  managedSettingsFile,
   addProjectRestrictions,
   anchorProjectRules,
   unignoredInWorkTree,

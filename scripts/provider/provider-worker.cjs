@@ -213,6 +213,17 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     try { userRestrictions = settingsLib.userRestrictions(join(configDir, 'settings.json'), gitCwd); }
     catch (e) { record({ ...baseRow, session_id: null, result: RESULT.ABORTED_PROJECT_SETTINGS, reason: String((e && e.message) || e).slice(0, 200) }); fail(2, `${e && e.message || e}; worker start aborted`); }
   }
+  // The deny and ask rules of the host managed settings file: the host applies managed settings
+  // above every other level and --setting-sources user does not switch them off, so they guard the
+  // pre-read like the user rules and reach no settings copy either (the host loads the file itself).
+  // A missing file means no managed rules; a file that cannot be judged refuses the start like the
+  // other settings files. The path is the documented one per system, or
+  // OMC_PROVIDER_MANAGED_SETTINGS_FILE for a test or an installation.
+  let managedRestrictions = null;
+  if (onProvider) {
+    try { managedRestrictions = settingsLib.managedRestrictions(settingsLib.managedSettingsFile(env), gitCwd); }
+    catch (e) { record({ ...baseRow, session_id: null, result: RESULT.ABORTED_PROJECT_SETTINGS, reason: String((e && e.message) || e).slice(0, 200) }); fail(2, `${e && e.message || e}; worker start aborted`); }
+  }
   let endpoint; let token;
   if (onProvider) {
     try { endpoint = resolveEndpoint(profile, env); } catch (e) { if (e instanceof ProfileError) fail(e.exit, `${e.message}; worker start aborted`); throw e; }
@@ -326,12 +337,13 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     }
     base = [...options, ...afterDashes];
     // Project instructions of the working directory, read here because the deny and ask rules of the
-    // project files and of the user settings file filter the files too (the pre-read cannot confirm
-    // a read, so a matching ask rule blocks the file like a deny rule; the user rules reach no copy,
-    // the child loads the user file itself). The channel decides the budget: the file road has its
-    // own wider total budget, the fallback road runs under the execve byte budget with the bytes of
-    // the caller text already subtracted from it. An instruction file never refuses the start:
-    // every refusal is one stderr line.
+    // project files, of the user settings file and of the host managed settings file filter the
+    // files too (the pre-read cannot confirm a read, so a matching ask rule blocks the file like a
+    // deny rule; the user and managed rules reach no copy: the child loads the user file itself and
+    // the host applies the managed file above every level). The channel decides the budget: the
+    // file road has its own wider total budget, the fallback road runs under the execve byte budget
+    // with the bytes of the caller text already subtracted from it. An instruction file never
+    // refuses the start: every refusal is one stderr line.
     instructionRead = instructionsLib.projectInstructions(gitCwd, {
       home,
       configDir,
@@ -340,6 +352,8 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       askFn: projectRestrictions ? (p) => instructionsLib.coveredByDeny(p, projectRestrictions.ask, { home }) : null,
       userDenyFn: userRestrictions ? (p) => instructionsLib.coveredByDeny(p, userRestrictions.deny, { home }) : null,
       userAskFn: userRestrictions ? (p) => instructionsLib.coveredByDeny(p, userRestrictions.ask, { home }) : null,
+      managedDenyFn: managedRestrictions ? (p) => instructionsLib.coveredByDeny(p, managedRestrictions.deny, { home }) : null,
+      managedAskFn: managedRestrictions ? (p) => instructionsLib.coveredByDeny(p, managedRestrictions.ask, { home }) : null,
     });
     for (const warning of instructionRead.warnings) console.error(`provider-worker: ${mask(warning)}`);
     // The whole append of the worker goes into ONE channel. File channel (the default): the append

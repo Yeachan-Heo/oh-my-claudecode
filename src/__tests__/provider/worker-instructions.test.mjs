@@ -4,7 +4,7 @@
 // filters (document extensions, secret names, secrets directories, the task-area boundary, a
 // carried project deny rule) and the per-file and total byte budgets.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp } from './_helpers.mjs';
@@ -421,5 +421,38 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(text).toContain('MARKER-KEPT-WI27');
     expect(text).not.toContain('MARKER-OTHER-WI27'); // the replacement is not read
     expect(r.warnings.some((w) => w.includes(join(dir, 'notes.md')) && w.includes('no longer resolves'))).toBe(true);
+  });
+  it('(WI-28) the opened descriptor confirms its location, not only its identity: a descriptor opened on a link that resolves elsewhere refuses although device and inode match the validated file', () => {
+    const dir = work({});
+    writeFileSync(join(dir, 'target.md'), 'MARKER-LOCATION-WI28\n');
+    symlinkSync(join(dir, 'target.md'), join(dir, 'door.md'));
+    const warnings = [];
+    const text = instructions.readInstructionFile(join(dir, 'door.md'), warnings, statSync(join(dir, 'target.md')));
+    expect(text).toBeNull(); // the descriptor lies under the target, the validated path is the link
+    expect(warnings.some((w) => w.includes(join(dir, 'door.md')) && w.includes('no longer resolves'))).toBe(true);
+    const straight = [];
+    expect(instructions.readInstructionFile(join(dir, 'target.md'), straight, statSync(join(dir, 'target.md')))).toContain('MARKER-LOCATION-WI28'); // the validated file itself still carries
+    expect(straight).toEqual([]);
+  });
+  it('(WI-29) a line that closes an open span and opens a second one behind it keeps the closed part hidden when the second span never closes: the tokens of the closed span surface neither at once nor on the re-scan', () => {
+    expect(instructions.instructionImports(['`', 'x', '@inside.md ` tail `', ''].join('\n'), '/d', '/h')).toEqual([]);
+    expect(instructions.instructionImports(['`', 'x', '@inside.md ` tail `', '@after.md', ''].join('\n'), '/d', '/h')).toEqual(['/d/after.md']);
+    expect(instructions.instructionImports(['`', 'x', '@inside.md ` tail', ''].join('\n'), '/d', '/h')).toEqual([]); // no closer: the whole line stays inside the span
+  });
+  it('(WI-30) a deny or ask rule is judged on the requested path as well as on the resolved one: an import whose queue name a user deny covers is refused although the resolved name is not', () => {
+    const dir = work({ 'CLAUDE.md': '- @door.md\n' });
+    writeFileSync(join(dir, 'plain.md'), 'MARKER-PLAIN-WI30\n');
+    symlinkSync(join(dir, 'plain.md'), join(dir, 'door.md'));
+    const deny = [`Read(//${join(dir, 'door.md').replace(/^\/+/, '')})`];
+    const r = read(dir, { userDenyFn: (p) => instructions.coveredByDeny(p, deny, { home: join(tmp.dir, 'home') }) });
+    expect(carried(r)).toEqual([join(dir, 'CLAUDE.md')]);
+    expect(r.warnings.some((w) => w.includes(join(dir, 'door.md')) && w.includes('user deny rule'))).toBe(true);
+  });
+  it('(WI-31) only a Read rule with a path covers a read of the pre-read: an Edit or Write path rule protects no read (the host judges an Edit rule at edit time and a Write path rule matches nothing), a bare Read and Read(*) still cover everything', () => {
+    expect(instructions.coveredByDeny('/h/.claude/rules/x.md', ['Edit(~/.claude/**)'], { home: '/h' })).toBe(false);
+    expect(instructions.coveredByDeny('/w/docs/a.md', ['Write(/docs/**)'])).toBe(false);
+    expect(instructions.coveredByDeny('/w/docs/a.md', ['MultiEdit(/docs/**)'])).toBe(false);
+    expect(instructions.coveredByDeny('/anywhere/x.md', ['Read'])).toBe(true);
+    expect(instructions.coveredByDeny('/anywhere/x.md', ['Read(*)'])).toBe(true);
   });
 });

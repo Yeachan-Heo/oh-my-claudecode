@@ -6,7 +6,7 @@
 // read aborts the start before the key is read. Claude roles stay untouched.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeTmp, writeProfile } from './_helpers.mjs';
@@ -355,5 +355,49 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     const r2 = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo2 });
     expect(r2.status).toBe(2);
     expect(r2.stderr).toContain('is not a JSON object');
+  });
+  it('(PS-18) the managed settings rules guard the instruction pre-read: a file they cover is not carried and leaves its own line, the rules reach no copy, and a managed file that cannot be judged refuses the start', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(join(repo, 'secrets'), { recursive: true });
+    writeFileSync(join(repo, 'CLAUDE.md'), '- @secrets/notes.md\n- @top-notes.md\n');
+    writeFileSync(join(repo, 'secrets', 'notes.md'), 'MARKER-PS18-MANAGED\n');
+    writeFileSync(join(repo, 'top-notes.md'), 'MARKER-PS18-KEPT\n');
+    const managed = join(f.dir, 'managed-settings.json');
+    writeFileSync(managed, JSON.stringify({ permissions: { deny: ['Read(./secrets/**)'] } }));
+    const runEnv = () => ({ ...TEAM, ANTHROPIC_API_KEY: 'x', OMC_PROVIDER_MANAGED_SETTINGS_FILE: managed });
+    const r = f.run(runEnv(), [], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stderr).toContain(join(repo, 'secrets', 'notes.md'));
+    expect(r.stderr).toContain('managed deny rule'); // the host applies managed settings above every other level
+    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    expect(text).not.toContain('MARKER-PS18-MANAGED');
+    expect(text).toContain('MARKER-PS18-KEPT');
+    expect(r.settings.permissions.deny).toBeUndefined(); // the managed rules reach no copy, the host loads the file itself
+    writeFileSync(managed, '{ not json');
+    rmSync(join(f.home, 'fake.argv'), { force: true }); // the argv of the first run must not read as a call of this one
+    const r2 = f.run(runEnv(), [], { cwd: repo });
+    expect(r2.status).toBe(2);
+    expect(r2.called).toBe(false);
+    expect(r2.stderr).toContain('managed settings file');
+    expect(r2.stderr).toContain('is not JSON');
+    expect(f.rows().at(-1)).toMatchObject({ result: 'aborted-project-settings', session_id: null, reason: expect.stringContaining('is not JSON') });
+  });
+  it('(PS-19) an Edit or Write path rule protects no read of the pre-read: an instruction file only an Edit deny covers is still carried, while a Read rule on the same path refuses it', () => {
+    const f = fixture();
+    const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Edit(/notes/**)'] } }));
+    writeFileSync(join(repo, 'CLAUDE.md'), '- @notes/x.md\n');
+    mkdirSync(join(repo, 'notes'), { recursive: true });
+    writeFileSync(join(repo, 'notes', 'x.md'), 'MARKER-PS19-EDIT\n');
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    expect(text).toContain('MARKER-PS19-EDIT'); // the host judges an Edit rule at edit time, not at read time
+    writeFileSync(join(repo, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(/notes/**)'] } }));
+    const r2 = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+    expect(r2.status, r2.stderr).toBe(0);
+    expect(r2.stderr).toContain('carried project deny rule');
+    const text2 = readFileSync(r2.argv[r2.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    expect(text2).not.toContain('MARKER-PS19-EDIT');
   });
 });

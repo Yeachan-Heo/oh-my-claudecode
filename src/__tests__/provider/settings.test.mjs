@@ -3,7 +3,7 @@
 // compaction switch.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
@@ -250,5 +250,52 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect(settings.userRestrictions(join(dir, 'missing.json'), work)).toEqual({ deny: [], ask: [] });
     writeFileSync(file, '   \n');
     expect(settings.userRestrictions(file, work)).toEqual({ deny: [], ask: [] });
+  });
+  it('anchorProjectRules anchors a relative rule at the real directory: the rules reach the candidates when the directory is given through a symlink', () => {
+    const real = join(tmp.dir, 'anchor-real');
+    mkdirSync(real, { recursive: true });
+    const link = join(tmp.dir, 'anchor-link');
+    symlinkSync(real, link);
+    expect(settings.anchorProjectRules('Read(secrets/**)', link)).toEqual([
+      `Read(//${real.replace(/^\/+/, '')}/secrets/**)`,
+      `Read(//${real.replace(/^\/+/, '')}/**/secrets/**)`,
+    ]);
+  });
+  it('anchorProjectRules normalizes a pattern that only names a directory (a trailing /) to the same pattern with /** behind it: the form covers the content of the directory under either reading', () => {
+    expect(settings.anchorProjectRules('Read(secrets/)', '/r')).toEqual(['Read(//r/secrets/**)', 'Read(//r/**/secrets/**)']);
+    expect(settings.anchorProjectRules('Read(/cfg/data/)', '/r')).toEqual(['Read(//r/cfg/data/**)']);
+    expect(settings.anchorProjectRules('Read(~/notes/)', '/r')).toEqual(['Read(~/notes/**)']);
+    expect(settings.anchorProjectRules('Read(!safe/)', '/r')).toEqual(['Read(!//r/safe/**)', 'Read(!//r/**/safe/**)']);
+    expect(settings.anchorProjectRules('Read(secrets/**)', '/r')).toEqual(['Read(//r/secrets/**)', 'Read(//r/**/secrets/**)']); // an explicit /** pattern is unchanged
+  });
+  it('managedRestrictions: the deny and ask rules of the managed settings file, a /path rule anchors at the directory of the managed file, a relative rule at the working directory, a missing file is empty, an unjudgeable file throws', () => {
+    const dir = join(tmp.dir, 'managed');
+    const work = join(dir, 'work');
+    mkdirSync(work, { recursive: true });
+    const file = join(dir, 'managed-settings.json');
+    writeFileSync(file, JSON.stringify({ permissions: { deny: ['Read(/secrets/**)', 'Read(.env)'], ask: ['Read(~/shared/**)'] } }));
+    const anchored = (base, rest) => `Read(//${base.replace(/^\/+/, '')}/${rest})`;
+    const rules = settings.managedRestrictions(file, work);
+    expect(rules.deny).toEqual([
+      anchored(dir, 'secrets/**'), // a /path rule of the managed source counts from the directory of the managed file and stays pinned there
+      anchored(work, '.env'), // a bare pattern counts from the working directory, like the host reads it
+      anchored(work, '**/.env'),
+    ]);
+    expect(rules.ask).toEqual(['Read(~/shared/**)']);
+    expect(settings.managedRestrictions(join(dir, 'missing.json'), work)).toEqual({ deny: [], ask: [] });
+    writeFileSync(file, '{ broken');
+    expect(() => settings.managedRestrictions(file, work)).toThrow(/managed settings file .* is not JSON/);
+    writeFileSync(file, '[]');
+    expect(() => settings.managedRestrictions(file, work)).toThrow(/managed settings file .* is not a JSON object/);
+  });
+  it('managedSettingsFile: the documented path per system, an OMC_PROVIDER_MANAGED_SETTINGS_FILE override wins', () => {
+    const documented = process.platform === 'darwin'
+      ? '/Library/Application Support/ClaudeCode/managed-settings.json'
+      : process.platform === 'win32'
+        ? join(process.env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json')
+        : '/etc/claude-code/managed-settings.json';
+    expect(settings.managedSettingsFile({})).toBe(documented);
+    expect(settings.managedSettingsFile({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: '/fixture/managed.json' })).toBe('/fixture/managed.json');
+    expect(settings.managedSettingsFile({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: '  ' })).toBe(documented); // a blank override is no override
   });
 });
