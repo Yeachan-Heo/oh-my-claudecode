@@ -37,6 +37,21 @@
 // the verdict is written to the task file BEFORE it is printed and without overwriting a verdict of a parallel
 // process (one verdict per task); in_progress is not a verdict.
 // kill ID: records killed in the task file, then `omc team shutdown <team> --force`.
+// The model of one task. start --model NAME records NAME in the task file (`model`); a name with a bad shape ends the
+// start with code 2 before any file is written (the same syntax as worker.model of the profile, no allowlist). `_start`
+// passes the value to provider-team as OMC_PROVIDER_TASK_MODEL; provider-team forwards every OMC_PROVIDER_* variable
+// into the worker env passthrough, so the pane gets it, and the worker prefers it over worker.model of the profile
+// (the worker also recovers the value from the task record when the pane environment lost it, see provider-worker.cjs).
+// status ID shows the value in the `model` field. Without --model nothing is recorded and nothing is set.
+// Cleanup of finished tasks. reject ID: the leader's rejection (`rejected` written before the shutdown call, idempotent,
+// then the same shutdown as kill; exit 0 removed, 5 preserved, 1 failed, 2 usage). sweep [--tak] [--age-h H]: dead
+// tasks (a finished record without a live signal) older than H hours (default 24) the same way; without --tak a dry
+// run of the plan. status/result/list end with an opportunistic sweep (stderr only, the output and exit code of the
+// command never change). Live signals keep a task: a live launcher (start_pid with a matching start_pid_starttime), a
+// worker heartbeat with a live pid, a team state `starting`/`active` without heartbeat files (not provably dead). A
+// verdict that waits for the leader (status blocked, or cause worker_dead) is kept by every automatic path; only
+// reject decides it. The stamps in the task file: `rejected`, `cleaned` (only after a shutdown that reports cleaned;
+// a preserved shutdown keeps the record untouched and reports the reason).
 // list [--refresh]: all task files with their status.
 //
 // Test variables (loopback and fakes only): OMC_PROVIDER_TASK_OMC_BIN (fake omc), OMC_PROVIDER_TASK_TEAM_BIN (fake
@@ -63,6 +78,9 @@ const argv = process.argv.slice(2);
 const self = realpathSync(process.argv[1]);
 const env = process.env;
 const helperPath = join(__dirname, 'provider-key-helper.cjs');
+// Shape of a model name (the same check the profile applies to worker.model and the doctor to its alias): no allowlist,
+// any model name of the provider is allowed, it just has to be a plain name.
+const MODEL_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._\-[\]]*$/;
 
 // The profile is loaded when a subcommand needs it (after its own argument checks).
 let loaded = null;
@@ -353,19 +371,20 @@ function doctor() {
 }
 
 // ===== start =====
-// start [--cwd DIR] [--brief FILE] [--max-tool-calls N] [--] TEXT
+// start [--cwd DIR] [--brief FILE] [--max-tool-calls N] [--model NAME] [--] TEXT
 function parseStart(rest) {
-  const o = { cwd: null, brief: null, maxToolCalls: null, text: [] };
+  const o = { cwd: null, brief: null, maxToolCalls: null, model: null, text: [] };
   let afterDashes = false;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
     if (afterDashes) { o.text.push(a); continue; }
     if (a === '--') { afterDashes = true; continue; }
-    if (a === '--cwd' || a === '--brief' || a === '--max-tool-calls') {
+    if (a === '--cwd' || a === '--brief' || a === '--max-tool-calls' || a === '--model') {
       const v = rest[++i];
       if (v === undefined) fail(EXIT.CONFIG, `start: ${a} needs a value`);
       if (a === '--cwd') o.cwd = v;
       else if (a === '--brief') o.brief = v;
+      else if (a === '--model') o.model = v; // the model of this one task
       else o.maxToolCalls = v;
       continue;
     }
@@ -373,11 +392,12 @@ function parseStart(rest) {
     o.text.push(a);
   }
   const text = o.text.join(' ').trim();
-  if (!text && !o.brief) fail(EXIT.CONFIG, 'Usage: provider-task start [--cwd <dir>] [--brief <file>] [--max-tool-calls N] [--] <task text>');
+  if (!text && !o.brief) fail(EXIT.CONFIG, 'Usage: provider-task start [--cwd <dir>] [--brief <file>] [--max-tool-calls N] [--model <name>] [--] <task text>');
   return {
     cwd: resolve(o.cwd || process.cwd()),
     brief: o.brief ? resolve(o.brief) : null,
     maxToolCalls: o.maxToolCalls,
+    model: o.model,
     text,
   };
 }
@@ -387,6 +407,10 @@ async function startCommand(rest) {
   if (!existsSync(o.cwd) || !statSync(o.cwd).isDirectory()) fail(EXIT.CONFIG, `start: the --cwd directory does not exist: ${o.cwd}`);
   if (o.brief && !existsSync(o.brief)) fail(EXIT.CONFIG, `start: the --brief file does not exist: ${o.brief}`);
   if (o.maxToolCalls !== null && (!/^\d+$/.test(String(o.maxToolCalls)) || Number(o.maxToolCalls) < 1)) fail(EXIT.CONFIG, 'start: --max-tool-calls needs an integer of at least 1');
+  // The model of this one task. The name passes the same syntax check as worker.model of the profile (no allowlist: any
+  // model name of the provider may be chosen); a bad name ends the start with code 2 before any file is written (the
+  // check runs before the state directory and the task file exist).
+  if (o.model !== null && !MODEL_SHAPE.test(String(o.model))) fail(EXIT.CONFIG, 'start: --model needs a model name with the same syntax as worker.model of the profile (letters, digits, dot, dash, underscore, brackets; no spaces)');
   const maxToolCalls = o.maxToolCalls !== null ? Number(o.maxToolCalls) : null;
   if (env.OMC_PROVIDER || isForeignProvider(env)) fail(EXIT.CONFIG, 'a process with a foreign provider address, or a provider session, does not start a team; run from the session of the lead (Claude)');
   const profile = profileOf();
@@ -405,7 +429,7 @@ async function startCommand(rest) {
   // confirms it from that directory after the start (poll OMC_PROVIDER_TASK_POLL_MS, 2000 ms by default).
   const team = await freeTeamName(fullText, o.cwd);
   const startIso = new Date().toISOString();
-  changeTask(id, env, (d) => ({ ...d, id, team, start: startIso, cwd: o.cwd, brief: o.brief, text: fullText, max_tool_calls: maxToolCalls }));
+  changeTask(id, env, (d) => ({ ...d, id, team, start: startIso, cwd: o.cwd, brief: o.brief, text: fullText, max_tool_calls: maxToolCalls, ...(o.model ? { model: String(o.model) } : {}) }));
   // Detached process: the internal `_start` runs provider-team, confirms the team name and after provider-team ends records start_exit_code and start_error.
   const log = openSync(join(dir, `${id}.log`), 'a');
   const child = spawn(process.execPath, [self, '_start', id], { detached: true, stdio: ['ignore', log, log], env: { ...env }, cwd: o.cwd });
@@ -429,6 +453,19 @@ async function startInternal(id) {
   const dir = tasksDir();
   const z = readTask(id, env);
   if (!z || !z.team || !z.text) fail(EXIT.CONFIG, `_start: no task file ${id} or no team/text fields (start writes the task file first)`);
+  // The model of this one task goes to provider-team through the environment (OMC_PROVIDER_TASK_MODEL); provider-team
+  // forwards every OMC_PROVIDER_* variable into the worker env passthrough, so the pane gets it. The task record is the
+  // only source here, so a restarted launcher starts the same model. A value with a bad shape (a hand-edited record)
+  // ends the launcher before the team is started, without a start and with the reason in the task file.
+  let taskModel = null;
+  if (z.model !== undefined && z.model !== null) {
+    const value = String(z.model).trim();
+    if (!MODEL_SHAPE.test(value)) {
+      try { completeTask(id, env, (d) => ({ ...d, start_exit_code: EXIT.CONFIG, start_error: 'the task model in the record has a value that is not allowed; no team started' })); } catch { /* the lock is busy: the evaluation uses start_pid */ }
+      process.exit(0);
+    }
+    taskModel = value;
+  }
   const cwd = z.cwd || process.cwd();
   // Serialization of starts per --cwd directory by the start lock <stateDir>/locks/start-<sha1(realpath cwd)>.lock before provider-team runs,
   // released after the child ends. A dead owner: taken over. Unreadable content (an empty file or the gap between openSync(wx) and writeSync):
@@ -518,7 +555,8 @@ async function startInternal(id) {
   const out = openSync(join(dir, `${id}.log`), 'a');
   const err = openSync(join(dir, `${id}.err.log`), 'a');
   const [command, ...commandArgs] = teamCommand(env);
-  const child = spawn(command, [...commandArgs, '1:claude:executor', '--no-decompose', z.text], { stdio: ['ignore', out, err], cwd, env: { ...env } });
+  const childEnvironment = taskModel ? { ...env, OMC_PROVIDER_TASK_MODEL: taskModel } : { ...env };
+  const child = spawn(command, [...commandArgs, '1:claude:executor', '--no-decompose', z.text], { stdio: ['ignore', out, err], cwd, env: childEnvironment });
   closeSync(out);
   closeSync(err);
   // Poll of the team name (up to pollMs, every 200 ms): a state directory matching /^ptask-<id>(?:-|$)/ and different from the base corrects the team
@@ -575,8 +613,9 @@ function statusCommand(rest) {
   if (!id) fail(EXIT.CONFIG, 'Usage: provider-task status <id>');
   const z = readTask(id, env);
   if (!z) fail(EXIT.CONFIG, `status: no task file ${id} in ${tasksDir()}`);
-  const out = { id: z.id || id, team: z.team, start: z.start ?? null, cwd: z.cwd ?? null, brief: z.brief ?? null, start_exit_code: z.start_exit_code ?? null, start_error: z.start_error ?? null, max_tool_calls: z.max_tool_calls ?? null, verdict_ts: z.verdict_ts ?? null, status: STATUSES.UNKNOWN, worker: null, task: null };
-  if (z.killed) out.status = 'killed';
+  const out = { id: z.id || id, team: z.team, start: z.start ?? null, cwd: z.cwd ?? null, brief: z.brief ?? null, start_exit_code: z.start_exit_code ?? null, start_error: z.start_error ?? null, max_tool_calls: z.max_tool_calls ?? null, model: z.model ?? null, verdict_ts: z.verdict_ts ?? null, status: STATUSES.UNKNOWN, worker: null, task: null };
+  if (z.rejected) out.status = 'rejected';
+  else if (z.killed) out.status = 'killed';
   else if (z.verdict) out.status = z.verdict.status || STATUSES.UNKNOWN;
   else {
     const { task, error } = readOmcTask(z, env);
@@ -606,6 +645,7 @@ function statusCommand(rest) {
     }
   }
   console.log(JSON.stringify(out));
+  fireOpportunisticSweep(env);
   process.exit(EXIT.OK);
 }
 
@@ -698,6 +738,7 @@ function printSavedVerdict(z, id, e) {
   killedOutput(out, z.killed, z.verdict);
   if (header) out.header = header;
   console.log(JSON.stringify(out));
+  fireOpportunisticSweep(e);
   process.exit(EXIT.OK);
 }
 
@@ -795,6 +836,7 @@ function resultCommand(rest) {
   const header = taskHeader(id, env); // the header AFTER the write (with in_progress without a write the status in the file is still absent: `?`)
   if (header) out.header = header;
   console.log(JSON.stringify(out));
+  fireOpportunisticSweep(env);
   process.exit(EXIT.OK);
 }
 
@@ -824,7 +866,8 @@ function listCommand(rest) {
     const z = readTask(id, env);
     if (!z) continue;
     const row = { id: z.id || id, team: z.team ?? null, start: z.start ?? null, status: STATUSES.UNKNOWN };
-    if (z.killed) row.status = 'killed';
+    if (z.rejected) row.status = 'rejected';
+    else if (z.killed) row.status = 'killed';
     else if (z.start_exit_code != null && z.start_exit_code !== 0) row.status = 'start_failed';
     if (refresh) {
       // An OMC task that was found wins over start_exit_code; a failed omc call is not a missing task: in_progress with a message on stderr;
@@ -836,23 +879,281 @@ function listCommand(rest) {
     out.push(row);
   }
   console.log(JSON.stringify(out));
+  fireOpportunisticSweep(env);
   process.exit(EXIT.OK);
+}
+
+// ===== cleanup of finished tasks =====
+// Automatic cleanup of finished tasks (a saved verdict, a kill or a rejection in the record): `reject` (the leader's
+// rejection, cleanup right after the stamp), `sweep` (dead tasks older than an age threshold), and an opportunistic
+// sweep at the end of status/result/list (guarded, stderr only, the command's stdout and exit code never change).
+// Removal is always `omc team shutdown <team> --force`: it verifies the worker panes before anything is touched and
+// preserves dirty worktrees, unmerged commits and unreadable metadata with named reasons (git-worktree.ts). Nothing is
+// archived before removal, because the removal cannot lose a commit. The task file carries the stamps `rejected`
+// (written by reject before the shutdown call) and `cleaned` (written only after a shutdown that reports `cleaned`).
+// Every command prints one JSON line. Exit codes of reject and sweep: 0 done, 5 something was kept (preserved, a live
+// signal, or a verdict that waits for the leader), 1 a failed run, 2 usage.
+// Live signals (the task is never touched): the launcher process alive (`start_pid` with a matching
+// `start_pid_starttime`), a worker heartbeat with a live pid (`workers/*/heartbeat.json` of the team state), and a team
+// state whose lifecycle is `starting`/`active` without heartbeat files (a pane that has not heartbeated yet is not
+// provably dead). Verdicts that wait for the leader (status `blocked`, or cause `worker_dead`) are kept by every
+// automatic path; only reject decides them.
+const SWEEP_AGE_DEFAULT_H = 24;
+const SWEEP_AGE_MS = 3600_000;
+// Verdict that needs a leader decision: unfinished work after a dead worker, or a decision to be made. A rejected task
+// no longer waits (the leader decided).
+const waitsForLeader = (z) => Boolean(z && !z.rejected && z.verdict && (z.verdict.status === STATUSES.BLOCKED || z.verdict.cause === CAUSES.WORKER_DEAD));
+// End time of a finished task in ms, for the sweep age threshold: verdict_ts, then killed, then rejected; the mtime of
+// the task file as the last resort (the record was last written at its end). NaN when nothing is readable.
+const endTimeMs = (z, id) => {
+  for (const t of [z.verdict_ts, z.killed, z.rejected]) {
+    if (typeof t === 'string') { const p = Date.parse(t); if (Number.isFinite(p)) return p; }
+  }
+  try { return statSync(taskPath(id)).mtimeMs; } catch { return NaN; }
+};
+// The launcher is alive when the pid is alive and the recorded /proc start time still matches (a recycled pid is not
+// the launcher). Without a recorded start time the bare pid decides (older records).
+// Alive for the liveness signals: the process exists (signal 0; EPERM counts as alive) and, when /proc exists, is not a
+// zombie (state Z of /proc/<pid>/stat: a zombie launcher or heartbeat owner will never run again, signal 0 alone still
+// succeeds for it). Without /proc the signal 0 result decides.
+const isRunning = (pid) => {
+  try { process.kill(pid, 0); } catch (e) { return Boolean(e && e.code === 'EPERM'); }
+  try {
+    const t = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return t.slice(t.lastIndexOf(')') + 2).charAt(0) !== 'Z';
+  } catch { return true; }
+};
+// The launcher is alive when the pid is alive and the recorded /proc start time still matches (a recycled pid is not
+// the launcher). Without a recorded start time the bare pid decides (older records).
+const launcherAlive = (z) => {
+  if (typeof z.start_pid !== 'number') return false;
+  if (!isRunning(z.start_pid)) return false;
+  if (z.start_pid_starttime === undefined || z.start_pid_starttime === null) return true;
+  return readStarttime(z.start_pid) === z.start_pid_starttime;
+};
+// Live signals of the team, from the team state files only (no omc call): the lifecycle of config.json and the worker
+// heartbeat pids. Returns { unavailable: true } when the state root cannot be resolved (the cwd may be gone: nothing
+// can be decided), { live: null } when there is no live signal, else { live: reason }.
+async function teamLiveSignal(z) {
+  if (!z.team) return { live: null };
+  let dir;
+  try { dir = join(await teamStateDir(z.cwd || process.cwd()), z.team); } catch { return { unavailable: true }; }
+  let config = null;
+  try { config = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')); } catch { return { live: null }; } // no state or unreadable: no signal
+  const lifecycle = config && typeof config.lifecycle_state === 'string' ? config.lifecycle_state : null;
+  if (lifecycle !== 'starting' && lifecycle !== 'active') return { live: null };
+  let heartbeatSeen = false;
+  let workers = [];
+  try { workers = readdirSync(join(dir, 'workers')); } catch { workers = []; }
+  for (const w of workers) {
+    let hb = null;
+    try { hb = JSON.parse(readFileSync(join(dir, 'workers', w, 'heartbeat.json'), 'utf8')); } catch { continue; }
+    if (hb && typeof hb.pid === 'number') {
+      heartbeatSeen = true;
+      if (isRunning(hb.pid)) return { live: 'team_alive_heartbeat' };
+    }
+  }
+  if (!heartbeatSeen) return { live: 'team_state_active' };
+  return { live: null };
+}
+// Candidate of the automatic cleanup: a finished task (verdict, kill or rejection) that waits for no leader decision,
+// carries no cleanup stamp and shows no live signal. sweep adds the age threshold. Returns { candidate: true } or
+// { candidate: false, reason }.
+async function cleanupCandidate(z, id, e, { ageMs = null } = {}) {
+  if (!z || !z.team) return { candidate: false, reason: 'no_team' };
+  if (z.cleaned) return { candidate: false, reason: 'already_cleaned' };
+  if (!(z.verdict || z.killed || z.rejected)) return { candidate: false, reason: 'not_terminal' };
+  if (waitsForLeader(z)) return { candidate: false, reason: 'waiting_for_leader' };
+  if (launcherAlive(z)) return { candidate: false, reason: 'launcher_alive' };
+  const team = await teamLiveSignal(z);
+  if (team.unavailable) return { candidate: false, reason: 'team_state_unavailable' };
+  if (team.live) return { candidate: false, reason: team.live };
+  if (ageMs !== null) {
+    const end = endTimeMs(z, id);
+    if (!Number.isFinite(end)) return { candidate: false, reason: 'no_end_time' };
+    if (nowMs(e) - end < ageMs) return { candidate: false, reason: 'below_age' };
+  }
+  return { candidate: true };
+}
+// Removal of one team. A shutdown that reports `cleaned` stamps the task file; anything else (preserved worktrees,
+// unconfirmed panes, a failed cleanup) leaves the record untouched and is reported: the reason is visible, nothing is
+// guessed. A shutdown for a team without state ends with exit 0 ("No team state found"): nothing left, cleaned.
+function removeTeam(z, e) {
+  const r = callOmc(e, ['team', 'shutdown', z.team, '--force'], { cwd: z.cwd || process.cwd() });
+  if (r.error) return { outcome: 'failed', detail: `omc could not be started (${r.error.code || r.error.message})` };
+  if ((r.status ?? 1) !== 0) {
+    const last = `${r.stderr || ''}`.trim().split('\n').at(-1) || '';
+    if (/^Team shutdown preserved/.test(last)) return { outcome: 'preserved', detail: mask(last) };
+    return { outcome: 'failed', detail: mask(last || `omc team shutdown ended with exit code ${r.status}`) };
+  }
+  try { changeTask(z.id, e, (d) => ({ ...d, cleaned: d.cleaned || new Date().toISOString() })); }
+  catch (err) { console.error(`provider-task: writing the cleaned stamp failed (${err.message}); the team is removed, the next sweep stamps the record`); }
+  return { outcome: 'removed' };
+}
+// Task files of the state directory, sorted by id.
+const taskIds = () => {
+  let entries = [];
+  try { entries = readdirSync(tasksDir()); } catch { entries = []; }
+  return entries.filter((name) => /^([0-9a-f]{8})\.json$/.test(name)).sort().map((name) => name.slice(0, 8));
+};
+// The opportunistic sweep at the end of status/result/list: candidates need a leader event (a rejection, or a worker
+// branch fully merged into the leader HEAD, or no worker branch left), everything else would remove work a reviewer may
+// still want. stderr only; a failure of the whole sweep is reported and never fails the command.
+async function opportunisticSweep(e) {
+  try {
+    for (const id of taskIds()) {
+      const z = readTask(id, e);
+      if (!z) continue;
+      const c = await cleanupCandidate(z, id, e);
+      if (!c.candidate) {
+        if (z.team && !z.cleaned && (z.verdict || z.killed || z.rejected)) console.error(`provider-task: auto cleanup of ${id}: kept (${c.reason})`);
+        continue;
+      }
+      // Leader event: an explicit rejection, or the worker work merged (every worker branch tip an ancestor of HEAD, or
+      // no worker branch left). An unreadable repository keeps the task (nothing is decided).
+      let leaderEvent = Boolean(z.rejected);
+      if (!leaderEvent) {
+        const cwd = z.cwd || process.cwd();
+        const top = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8' });
+        if (top.status !== 0 || !top.stdout) { console.error(`provider-task: auto cleanup of ${id}: kept (repo_unavailable)`); continue; }
+        const repoRoot = top.stdout.trim();
+        const branches = spawnSync('git', ['branch', '--list', `omc-team/${z.team}/*`, '--format=%(refname:short)'], { cwd: repoRoot, encoding: 'utf8' });
+        if (branches.status !== 0) { console.error(`provider-task: auto cleanup of ${id}: kept (repo_unavailable)`); continue; }
+        const names = (branches.stdout || '').split('\n').map((s) => s.trim()).filter(Boolean);
+        let merged = true;
+        for (const name of names) {
+          const ancestor = spawnSync('git', ['merge-base', '--is-ancestor', name, 'HEAD'], { cwd: repoRoot });
+          if (ancestor.status !== 0) { merged = false; break; }
+        }
+        if (!merged) { console.error(`provider-task: auto cleanup of ${id}: kept (not_merged)`); continue; }
+        leaderEvent = true;
+      }
+      if (!leaderEvent) continue;
+      const r = removeTeam(z, e);
+      if (r.outcome === 'removed') console.error(`provider-task: auto cleanup of ${id}: removed ${z.team}`);
+      else console.error(`provider-task: auto cleanup of ${id}: kept (${r.outcome === 'preserved' ? 'shutdown_preserved' : 'shutdown_failed'})${r.detail ? `: ${r.detail}` : ''}`);
+    }
+  } catch (err) { console.error(`provider-task: auto cleanup skipped (${err && err.message})`); }
+}
+// The opportunistic sweep fired at the end of status/result/list as a detached `_sweep` child: the control flow, the
+// stdout and the exit code of the command stay exactly as without the sweep (the callers of printSavedVerdict rely on
+// its synchronous exit), the sweep reports on the inherited stderr and never fails the command. A sweep of a parallel
+// command is harmless: the shutdown is idempotent and the cleaned stamp is written once.
+function fireOpportunisticSweep(e) {
+  try {
+    const child = spawn(process.execPath, [self, '_sweep'], { detached: true, stdio: ['ignore', 'ignore', 'inherit'], env: { ...e } });
+    child.unref();
+  } catch { /* no sweep: the command stays untouched */ }
+}
+function sweepInternal() {
+  opportunisticSweep(env).catch(() => { }).finally(() => process.exit(EXIT.OK));
+}
+
+// ===== reject =====
+// reject <id>: the leader's rejection. `rejected` (ISO) is written to the task file BEFORE the shutdown call, so a
+// parallel result/status sees the decision; then `omc team shutdown <team> --force` removes the team like kill, with
+// the same preservation rules. Idempotent: a task that is already rejected or already cleaned prints its row and ends
+// with 0. Exit codes: 0 removed (or nothing to do), 5 the shutdown kept the team (preserved), 1 a failed run,
+// 2 usage; the exit code is that of omc when it ends with another code (127 when it cannot be started).
+function rejectCommand(rest) {
+  const id = rest[0];
+  if (!id) fail(EXIT.CONFIG, 'Usage: provider-task reject <id>');
+  const z = readTask(id, env);
+  if (!z || !z.team) fail(EXIT.CONFIG, `reject: no task file ${id} or no team field`);
+  const out = { id, team: z.team, rejected: z.rejected || new Date().toISOString(), cleaned: Boolean(z.cleaned) };
+  if (z.rejected || z.cleaned) { console.log(JSON.stringify(out)); process.exit(EXIT.OK); } // nothing left to do
+  changeTask(id, env, (d) => ({ ...d, rejected: out.rejected }));
+  const r = callOmc(env, ['team', 'shutdown', z.team, '--force'], { cwd: z.cwd || process.cwd() });
+  if (r.error) { out.shutdown = { outcome: 'failed', detail: `omc could not be started (${r.error.code || r.error.message})` }; console.log(JSON.stringify(out)); process.exit(EXIT.NO_BINARY); }
+  const code = r.status ?? EXIT.FAILURE;
+  if (code === 0) {
+    out.cleaned = true;
+    try { changeTask(id, env, (d) => ({ ...d, cleaned: d.cleaned || new Date().toISOString() })); } catch { /* the lock is busy: the team is removed, the next sweep stamps the record */ }
+    console.log(JSON.stringify(out));
+    process.exit(EXIT.OK);
+  }
+  const last = `${r.stderr || ''}`.trim().split('\n').at(-1) || '';
+  if (/^Team shutdown preserved/.test(last)) { out.shutdown = { outcome: 'preserved', detail: mask(last) }; console.log(JSON.stringify(out)); process.exit(5); }
+  out.shutdown = { outcome: 'failed', detail: mask(last || `omc team shutdown ended with exit code ${code}`) };
+  console.log(JSON.stringify(out));
+  process.exit(code === EXIT.NO_BINARY ? code : EXIT.FAILURE);
+}
+
+// ===== sweep =====
+// sweep [--tak] [--age-h H]: dead tasks (a finished record without a live signal) older than H hours (default 24) are
+// removed the same way as reject. Without --tak a dry run: one JSON line with the plan (candidates with their age and
+// verdict, kept tasks with the reason), no call of omc, no write; exit 0, or 5 when a task is kept for a reason that
+// may need the leader (waiting_for_leader, a live signal, team_state_unavailable). With --tak every candidate is
+// removed like reject; exit 0 when all went, 5 when something was preserved, 1 when something failed.
+function sweepCommand(rest) {
+  let tak = false;
+  let ageH = null;
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === '--tak') { tak = true; continue; }
+    if (a === '--age-h') {
+      const v = rest[++i];
+      const n = v === undefined ? NaN : Number(v);
+      if (!Number.isFinite(n) || n <= 0) fail(EXIT.CONFIG, 'sweep: --age-h needs a positive number');
+      ageH = n;
+      continue;
+    }
+    if (a.startsWith('--')) fail(EXIT.CONFIG, `sweep: unknown flag ${a} (expected --tak and --age-h)`);
+    fail(EXIT.CONFIG, 'sweep: no positional arguments (flags only)');
+  }
+  const ageMs = (ageH === null ? SWEEP_AGE_DEFAULT_H : ageH) * SWEEP_AGE_MS;
+  const verdictOf = (z) => (z.verdict && z.verdict.status) || (z.killed ? 'killed' : null) || null;
+  const run = async () => {
+    const plan = [];
+    const removed = [];
+    const preserved = [];
+    const failed = [];
+    let keptAttention = false;
+    for (const id of taskIds()) {
+      const z = readTask(id, env);
+      if (!z) continue;
+      const row = { id, team: z.team ?? null, verdict: verdictOf(z), end: (() => { const t = endTimeMs(z, id); return Number.isFinite(t) ? new Date(t).toISOString() : null; })() };
+      const c = await cleanupCandidate(z, id, env, { ageMs });
+      if (!c.candidate) {
+        const interesting = Boolean(z.team && !z.cleaned && (z.verdict || z.killed || z.rejected));
+        if (interesting && (c.reason === 'waiting_for_leader' || c.reason === 'launcher_alive' || c.reason === 'team_alive_heartbeat' || c.reason === 'team_state_active' || c.reason === 'team_state_unavailable')) keptAttention = true;
+        if (interesting) plan.push({ ...row, action: 'kept', reason: c.reason });
+        continue;
+      }
+      if (!tak) { plan.push({ ...row, action: 'would_remove', age_h: Number(((nowMs(env) - endTimeMs(z, id)) / SWEEP_AGE_MS).toFixed(1)) }); continue; }
+      const r = removeTeam(z, env);
+      if (r.outcome === 'removed') { removed.push({ ...row, action: 'removed' }); console.error(`provider-task: sweep of ${id}: removed ${z.team}`); }
+      else if (r.outcome === 'preserved') { preserved.push({ ...row, action: 'preserved', detail: r.detail }); console.error(`provider-task: sweep of ${id}: kept (shutdown_preserved)${r.detail ? `: ${r.detail}` : ''}`); }
+      else { failed.push({ ...row, action: 'failed', detail: r.detail }); console.error(`provider-task: sweep of ${id}: failed${r.detail ? `: ${r.detail}` : ''}`); }
+    }
+    console.log(JSON.stringify({ dry: !tak, age_h: ageH === null ? SWEEP_AGE_DEFAULT_H : ageH, plan, removed, preserved, failed }));
+    if (failed.length > 0) process.exit(EXIT.FAILURE);
+    if (preserved.length > 0 || keptAttention) process.exit(5); // kept tasks need the leader's attention (also with --tak, as in the dry run)
+    process.exit(EXIT.OK);
+  };
+  run();
 }
 
 const USAGE = `Usage: provider-task <subcommand>
   doctor   - smoke test of the provider executor (claude -p with the settings of a provider worker)
-  start [--cwd <dir>] [--brief <file>] [--max-tool-calls N] [--] <task text> - starts a task (a team of one worker); prints the id at once
+  start [--cwd <dir>] [--brief <file>] [--max-tool-calls N] [--model <name>] [--] <task text> - starts a task (a team of one worker); prints the id at once
   status <id>    - status of the task as JSON
   result <id>    - evaluation of the result as JSON (lib/task-result.cjs, or the injected module)
   kill <id>      - ends the team of the task (omc team shutdown --force; killed is written first)
+  reject <id>    - the leader's rejection (rejected is written first, then the same shutdown; exit 0/5/1/2)
+  sweep [--tak] [--age-h H] - remove dead tasks (a finished record, no live signal) older than H hours (default 24) the same way;
+                  a task that waits for the leader (verdict blocked, or cause worker_dead) is kept (waiting_for_leader); without --tak a dry run
   list [--refresh] - tasks from the state files (statuses from the files; --refresh asks omc)`;
 switch (argv[0]) {
   case 'doctor': doctor(); break;
   case 'start': startCommand(argv.slice(1)); break;
   case '_start': startInternal(argv[1]); break;
+  case '_sweep': sweepInternal(); break;
   case 'status': statusCommand(argv.slice(1)); break;
   case 'result': resultCommand(argv.slice(1)); break;
   case 'kill': killCommand(argv.slice(1)); break;
+  case 'reject': rejectCommand(argv.slice(1)); break;
+  case 'sweep': sweepCommand(argv.slice(1)); break;
   case 'list': listCommand(argv.slice(1)); break;
   default: fail(EXIT.CONFIG, USAGE);
 }

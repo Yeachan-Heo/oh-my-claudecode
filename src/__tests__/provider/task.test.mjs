@@ -86,6 +86,7 @@ if (args[0] === 'team' && args[1] === 'shutdown') {
     try { answer = JSON.parse(fs.readFileSync(path.join(process.env.OMC_FAKE_TASKS_DIR, m[1] + '.json'), 'utf8')).killed ? 'killed-set' : 'killed-missing'; } catch { answer = 'no-file'; }
   }
   if (process.env.OMC_FAKE_LOG) fs.appendFileSync(process.env.OMC_FAKE_LOG, JSON.stringify({ shutdown: answer }) + '\\n');
+  if (scenario.preserved) { console.error('Team shutdown preserved: ' + (scenario.preservedDetail || 'worktrees_preserved:worker-1')); process.exit(scenario.exit ?? 1); }
   process.exit(scenario.exit ?? 0);
 }
 if (args[0] === 'team' && args[1] === 'status') { console.log('team=' + args[2] + ' phase=executing\\nworker=' + (scenario.worker ?? 'worker-1') + ' working_dir=/x'); process.exit(0); }
@@ -97,7 +98,7 @@ process.exit(0);
 const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
-if (process.env.OMC_FAKE_LOG) fs.appendFileSync(process.env.OMC_FAKE_LOG, JSON.stringify({ ts: Date.now(), argv: args }) + '\\n');
+if (process.env.OMC_FAKE_LOG) fs.appendFileSync(process.env.OMC_FAKE_LOG, JSON.stringify({ ts: Date.now(), argv: args, taskModel: process.env.OMC_PROVIDER_TASK_MODEL ?? null }) + '\\n');
 if (process.env.FAKE_TEAM_STDERR) console.error(process.env.FAKE_TEAM_STDERR);
 const m = String(args[2] || '').match(/^ptask-([0-9a-f]{8}) /); // the text is argv[2] (argv[1] is --no-decompose)
 if (m && process.env.FAKE_TEAM_DIR) {
@@ -498,7 +499,9 @@ process.exit(code);
       { id: 'aaaa0002', team: 'ptask-aaaa0002-x', start: '2026-11-14T10:01:00.000Z', status: 'killed' },
       { id: 'aaaa0003', team: 'ptask-aaaa0003-x', start: '2026-11-14T10:02:00.000Z', status: 'unknown' },
     ]), js(l1));
-    check(f.omcCalls().length === 0, `list without --refresh called omc: ${js(f.omcCalls())}`);
+    // The opportunistic sweep fired by list runs as a detached child and may add a shutdown row for a removable dead
+    // task (aaaa0002: killed, no live signal, no worker branch); no other omc call may appear.
+    check(f.omcCalls().every((x) => x.argv[1] === 'shutdown'), `list without --refresh called omc: ${js(f.omcCalls())}`);
     const r2 = f.run(['list', '--refresh'], scenario);
     const l2 = JSON.parse(r2.stdout);
     check(l2.every((w) => w.status === 'in_progress'), js(l2));
@@ -1292,5 +1295,235 @@ process.exit(0);
     check(!existsSync(f.tasks) || readdirSync(f.tasks).length === 0, 'a task file exists after the refusal');
     const c = spawnSync(process.execPath, [TASK, 'list'], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: f.home, OMC_PROVIDER_PROFILES_FILE: join(f.dir, 'no-such-profiles.jsonc') } });
     check(c.status === 2 && /no provider profiles file/.test(c.stderr), js({ s: c.status, e: c.stderr.slice(0, 200) }));
+  });
+  // ===== model of one task (start --model) =====
+
+  it('(M1) start --model: the record keeps the model, _start passes OMC_PROVIDER_TASK_MODEL to provider-team, status shows the model field', async () => {
+    const quota = await fakeQuotaServer([limit5h(89), limitWeek(34)]);
+    try {
+      const f = fixture({}, { quotaUrl: quota.url });
+      const r = await f.start(['--model', 'acme-large[1m]', 'Test the task model']);
+      check(r.status === 0 && /^[0-9a-f]{8}$/.test(r.id), `exit code ${r.status}, err ${r.stderr.slice(0, 300)}`);
+      check(await waitFor(() => (f.task(r.id) || {}).start_exit_code === 0), `start_exit_code: ${js(f.task(r.id))}`);
+      const z = f.task(r.id);
+      check(z.model === 'acme-large[1m]', `model field: ${js(z)}`);
+      const team = f.rows('1:claude:executor');
+      check(team.length === 1 && team[0].taskModel === 'acme-large[1m]', `team rows: ${js(team)}`);
+      const st = f.run(['status', r.id], f.scenario({}));
+      const out = JSON.parse(st.stdout);
+      check(st.status === 0 && out.model === 'acme-large[1m]', js({ s: st.status, o: st.stdout.slice(0, 300), e: st.stderr.slice(0, 200) }));
+      check(!st.stdout.includes(KEY), 'key in the status output');
+    } finally { await quota.close(); }
+  });
+
+  it('(M2) start without --model: no model field in the record and no OMC_PROVIDER_TASK_MODEL for provider-team (as before the option)', async () => {
+    const quota = await fakeQuotaServer([limit5h(89), limitWeek(34)]);
+    try {
+      const f = fixture({}, { quotaUrl: quota.url });
+      const r = await f.start(['Test without a model']);
+      check(r.status === 0 && /^[0-9a-f]{8}$/.test(r.id), `exit code ${r.status}, err ${r.stderr.slice(0, 300)}`);
+      check(await waitFor(() => (f.task(r.id) || {}).start_exit_code === 0), `start_exit_code: ${js(f.task(r.id))}`);
+      const z = f.task(r.id);
+      check(!('model' in z), `model field present: ${js(z)}`);
+      const team = f.rows('1:claude:executor');
+      check(team.length === 1 && team[0].taskModel === null, `team rows: ${js(team)}`);
+    } finally { await quota.close(); }
+  });
+
+  it('(M3) start --model with a bad name: exit code 2 before any file is written; a bad model in the record: _start ends with start_exit_code 2 and no team', async () => {
+    const f = fixture();
+    const r = await f.start(['--model', 'a b;rm', 'Test the refusal']);
+    check(r.status === 2 && /--model needs a model name/.test(r.stderr), js({ s: r.status, e: r.stderr.slice(0, 300) }));
+    check(!existsSync(f.tasks) || readdirSync(f.tasks).length === 0, 'a task file exists after the refusal');
+    const g = fixture();
+    g.put('1234abcd', { id: '1234abcd', team: 'ptask-1234abcd-x', text: 'ptask-1234abcd x', cwd: g.cwd, model: 'bad model' });
+    const r2 = g.run(['_start', '1234abcd'], g.scenario({}));
+    check(r2.status === 0, `_start exit code ${r2.status}, err ${r2.stderr.slice(0, 300)}`);
+    const z = g.task('1234abcd');
+    check(z.start_exit_code === 2 && /task model in the record/.test(z.start_error || ''), js(z));
+    check(g.rows('1:claude:executor').length === 0, 'provider-team called despite the bad model in the record');
+  });
+
+  // ===== cleanup of finished tasks (reject, sweep, opportunistic sweep) =====
+
+  it('(C1) reject: rejected written before the shutdown, the exact shutdown argv, cleaned after exit 0, a second reject is a no-op, status shows rejected', () => {
+    const f = fixture();
+    f.put('aaa11111', { id: 'aaa11111', team: 'ptask-aaa11111-old', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-aaa11111 old', verdict: { status: 'success', cause: null, handoff: false, errors: [] }, verdict_ts: '2026-01-01T01:00:00.000Z' });
+    const r = f.run(['reject', 'aaa11111'], f.scenario({}));
+    check(r.status === 0, `reject exit code ${r.status}, err ${r.stderr.slice(0, 300)}`);
+    const z = f.task('aaa11111');
+    check(typeof z.rejected === 'string' && !Number.isNaN(Date.parse(z.rejected)) && typeof z.cleaned === 'string', js(z));
+    const out = JSON.parse(r.stdout);
+    check(out.id === 'aaa11111' && out.cleaned === true && out.rejected === z.rejected, js(out));
+    const sh = f.shutdowns();
+    check(sh.length === 1 && js(sh[0].argv) === js(['team', 'shutdown', 'ptask-aaa11111-old', '--force']), `shutdowns: ${js(sh)}`);
+    const r2 = f.run(['reject', 'aaa11111'], f.scenario({}));
+    check(r2.status === 0 && f.shutdowns().length === 1 && JSON.parse(r2.stdout).rejected === z.rejected, js({ s: r2.status, o: r2.stdout, rows: f.rows() }));
+    const st = f.run(['status', 'aaa11111'], f.scenario({}));
+    check(st.status === 0 && JSON.parse(st.stdout).status === 'rejected', js({ s: st.status, o: st.stdout.slice(0, 300) }));
+    const ls = f.run(['list'], f.scenario({}));
+    check(JSON.parse(ls.stdout)[0].status === 'rejected', js(ls.stdout.slice(0, 300)));
+  });
+
+  it('(C2) reject of a preserved shutdown: exit code 5, rejected stays, no cleaned stamp; reject without an id and of a missing task: exit code 2', () => {
+    const f = fixture();
+    f.put('bbb22222', { id: 'bbb22222', team: 'ptask-bbb22222-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-bbb22222 x', verdict: { status: 'success', cause: null, handoff: false, errors: [] }, verdict_ts: '2026-01-01T01:00:00.000Z' });
+    const r = f.run(['reject', 'bbb22222'], f.scenario({ preserved: true }));
+    check(r.status === 5, `reject exit code ${r.status}, err ${r.stderr.slice(0, 300)}`);
+    const z = f.task('bbb22222');
+    check(typeof z.rejected === 'string' && !z.cleaned, js(z));
+    const out = JSON.parse(r.stdout);
+    check(out.shutdown && out.shutdown.outcome === 'preserved' && /Team shutdown preserved/.test(out.shutdown.detail) && out.cleaned === false, js(out));
+    const noId = f.run(['reject'], f.scenario({}));
+    check(noId.status === 2 && /Usage/.test(noId.stderr), js({ s: noId.status, e: noId.stderr.slice(0, 200) }));
+    const missing = f.run(['reject', 'cccc3333'], f.scenario({}));
+    check(missing.status === 2 && /no task file/.test(missing.stderr), js({ s: missing.status, e: missing.stderr.slice(0, 200) }));
+  });
+
+  it('(C3) sweep without --tak: the plan names the candidate (would_remove) and the kept tasks with reasons, omc is not called, nothing is written; a verdict that waits for the leader gives exit code 5', () => {
+    const f = fixture();
+    f.put('aaa11111', { id: 'aaa11111', team: 'ptask-aaa11111-old', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'x', verdict: { status: 'success', cause: null, handoff: false, errors: [] }, verdict_ts: '2026-01-01T01:00:00.000Z' });
+    f.put('bbb22222', { id: 'bbb22222', team: 'ptask-bbb22222-blocked', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'y', verdict: { status: 'blocked', cause: 'needs_decision', handoff: true, errors: [] }, verdict_ts: '2026-01-01T01:00:00.000Z' });
+    f.put('ccc33333', { id: 'ccc33333', team: 'ptask-ccc33333-fresh', start: new Date().toISOString(), cwd: f.cwd, text: 'z', verdict: { status: 'success', cause: null, handoff: false, errors: [] }, verdict_ts: new Date().toISOString() });
+    const r = f.run(['sweep'], f.scenario({}));
+    check(r.status === 5, `sweep exit code ${r.status}, err ${r.stderr.slice(0, 300)}`);
+    const out = JSON.parse(r.stdout);
+    check(out.dry === true && out.age_h === 24, js(out));
+    const rowOf = (id) => out.plan.find((p) => p.id === id);
+    check(rowOf('aaa11111') && rowOf('aaa11111').action === 'would_remove', js(rowOf('aaa11111')));
+    check(rowOf('bbb22222') && rowOf('bbb22222').action === 'kept' && rowOf('bbb22222').reason === 'waiting_for_leader', js(rowOf('bbb22222')));
+    check(rowOf('ccc33333') && rowOf('ccc33333').action === 'kept' && rowOf('ccc33333').reason === 'below_age', js(rowOf('ccc33333')));
+    check(f.omcCalls().length === 0, `omc called by the dry run: ${js(f.omcCalls())}`);
+    check(!f.task('aaa11111').cleaned && !f.task('aaa11111').rejected, 'the dry run wrote to the task file');
+    // without the blocked task the dry run ends with exit code 0
+    const g = fixture();
+    g.put('aaa11111', { id: 'aaa11111', team: 'ptask-aaa11111-old', start: '2026-01-01T00:00:00.000Z', cwd: g.cwd, text: 'x', verdict: { status: 'success', cause: null, handoff: false, errors: [] }, verdict_ts: '2026-01-01T01:00:00.000Z' });
+    g.put('ccc33333', { id: 'ccc33333', team: 'ptask-ccc33333-fresh', start: new Date().toISOString(), cwd: g.cwd, text: 'z', verdict: { status: 'success', cause: null, handoff: false, errors: [] }, verdict_ts: new Date().toISOString() });
+    const r2 = g.run(['sweep'], g.scenario({}));
+    check(r2.status === 0, `sweep exit code ${r2.status}, err ${r2.stderr.slice(0, 300)}`);
+    const out2 = JSON.parse(r2.stdout);
+    check(out2.plan.length === 2 && out2.plan.every((p) => p.action === 'would_remove' || (p.action === 'kept' && p.reason === 'below_age')), js(out2));
+  });
+
+  it('(C4) sweep --tak: the candidate is removed (shutdown argv, cleaned stamp, exit 0), a preserved shutdown gives exit code 5 and no stamp, waiting_for_leader is kept', () => {
+    const f = fixture();
+    f.put('aaa11111', { id: 'aaa11111', team: 'ptask-aaa11111-old', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'x', verdict: { status: 'success', cause: null, handoff: false, errors: [] }, verdict_ts: '2026-01-01T01:00:00.000Z' });
+    f.put('bbb22222', { id: 'bbb22222', team: 'ptask-bbb22222-blocked', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'y', verdict: { status: 'blocked', cause: 'needs_decision', handoff: true, errors: [] }, verdict_ts: '2026-01-01T01:00:00.000Z' });
+    const r = f.run(['sweep', '--tak'], f.scenario({}));
+    check(r.status === 5, `sweep exit code ${r.status}, err ${r.stderr.slice(0, 300)}`);
+    const out = JSON.parse(r.stdout);
+    check(out.removed.length === 1 && out.removed[0].id === 'aaa11111', js(out));
+    check(out.preserved.length === 0 && out.plan.length === 1 && out.plan[0].reason === 'waiting_for_leader', js(out));
+    check(typeof f.task('aaa11111').cleaned === 'string' && !f.task('bbb22222').cleaned, js({ a: f.task('aaa11111').cleaned, b: f.task('bbb22222').cleaned }));
+    const sh = f.shutdowns();
+    check(sh.length === 1 && js(sh[0].argv) === js(['team', 'shutdown', 'ptask-aaa11111-old', '--force']), `shutdowns: ${js(sh)}`);
+    const g = fixture();
+    g.put('ddd44444', { id: 'ddd44444', team: 'ptask-ddd44444-stuck', start: '2026-01-01T00:00:00.000Z', cwd: g.cwd, text: 'w', killed: '2026-01-01T02:00:00.000Z', verdict: { status: 'failed', cause: 'environment', handoff: true, errors: [] }, verdict_ts: '2026-01-01T02:00:00.000Z' });
+    const r2 = g.run(['sweep', '--tak'], g.scenario({ preserved: true }));
+    check(r2.status === 5, `sweep exit code ${r2.status}, err ${r2.stderr.slice(0, 300)}`);
+    const out2 = JSON.parse(r2.stdout);
+    check(out2.removed.length === 0 && out2.preserved.length === 1 && out2.preserved[0].id === 'ddd44444', js(out2));
+    check(!g.task('ddd44444').cleaned, 'a preserved shutdown stamped the record');
+  });
+
+  it('(C5) the sweep age threshold: a task ended 30 h ago is a candidate (default 24 h), 20 h is below_age; --age-h 12 turns the 20 h one into a candidate; --age-h 0 and an unknown flag are usage errors', () => {
+    const f = fixture();
+    const now = Date.now();
+    f.put('aaa11111', { id: 'aaa11111', team: 'ptask-aaa11111-old', start: new Date(now - 31 * 3600_000).toISOString(), cwd: f.cwd, text: 'x', verdict: { status: 'success', cause: null, handoff: false, errors: [] }, verdict_ts: new Date(now - 30 * 3600_000).toISOString() });
+    f.put('bbb22222', { id: 'bbb22222', team: 'ptask-bbb22222-new', start: new Date(now - 21 * 3600_000).toISOString(), cwd: f.cwd, text: 'y', verdict: { status: 'success', cause: null, handoff: false, errors: [] }, verdict_ts: new Date(now - 20 * 3600_000).toISOString() });
+    const dry = JSON.parse(f.run(['sweep'], f.scenario({})).stdout);
+    check(dry.plan.find((p) => p.id === 'aaa11111').action === 'would_remove', js(dry));
+    check(dry.plan.find((p) => p.id === 'bbb22222').action === 'kept' && dry.plan.find((p) => p.id === 'bbb22222').reason === 'below_age', js(dry));
+    const dry12 = JSON.parse(f.run(['sweep', '--age-h', '12'], f.scenario({})).stdout);
+    check(dry12.age_h === 12 && dry12.plan.every((p) => p.action === 'would_remove'), js(dry12));
+    const taken = f.run(['sweep', '--tak', '--age-h', '12'], f.scenario({}));
+    check(taken.status === 0 && JSON.parse(taken.stdout).removed.length === 2, js({ s: taken.status, o: taken.stdout }));
+    const badAge = f.run(['sweep', '--age-h', '0'], f.scenario({}));
+    check(badAge.status === 2 && /--age-h needs a positive number/.test(badAge.stderr), js({ s: badAge.status, e: badAge.stderr.slice(0, 200) }));
+    const badFlag = f.run(['sweep', '--wat'], f.scenario({}));
+    check(badFlag.status === 2 && /unknown flag/.test(badFlag.stderr), js({ s: badFlag.status, e: badFlag.stderr.slice(0, 200) }));
+    const positional = f.run(['sweep', 'extra'], f.scenario({}));
+    check(positional.status === 2 && /no positional arguments/.test(positional.stderr), js({ s: positional.status, e: positional.stderr.slice(0, 200) }));
+  });
+
+  it('(C6) live signals keep the task in sweep --tak: a live launcher, a live heartbeat pid, a team state active without heartbeats; after the launcher dies the task is removed', async () => {
+    const f = fixture();
+    const peer = livePeer();
+    const heartbeatPeer = livePeer();
+    try {
+      const peerStart = startTimeOf(peer.pid);
+      check(peerStart !== null, 'no /proc starttime for the live peer');
+      f.put('aaa11111', { id: 'aaa11111', team: 'ptask-aaa11111-live', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'x', verdict: { status: 'success', cause: null, handoff: false, errors: [] }, verdict_ts: '2026-01-01T01:00:00.000Z', start_pid: peer.pid, start_pid_starttime: peerStart });
+      const teamDir = await teamDirOf(f);
+      mkdirSync(join(teamDir, 'ptask-bbb22222-hb', 'workers', 'worker-1'), { recursive: true });
+      writeFileSync(join(teamDir, 'ptask-bbb22222-hb', 'config.json'), JSON.stringify({ lifecycle_state: 'active' }));
+      writeFileSync(join(teamDir, 'ptask-bbb22222-hb', 'workers', 'worker-1', 'heartbeat.json'), JSON.stringify({ pid: heartbeatPeer.pid, alive: true, turn_count: 3, last_turn_at: new Date().toISOString() }));
+      mkdirSync(join(teamDir, 'ptask-ccc33333-active'), { recursive: true });
+      writeFileSync(join(teamDir, 'ptask-ccc33333-active', 'config.json'), JSON.stringify({ lifecycle_state: 'active' }));
+      f.put('bbb22222', { id: 'bbb22222', team: 'ptask-bbb22222-hb', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'y', verdict: { status: 'success', cause: null, handoff: false, errors: [] }, verdict_ts: '2026-01-01T01:00:00.000Z' });
+      f.put('ccc33333', { id: 'ccc33333', team: 'ptask-ccc33333-active', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'z', verdict: { status: 'success', cause: null, handoff: false, errors: [] }, verdict_ts: '2026-01-01T01:00:00.000Z' });
+      const r = f.run(['sweep', '--tak'], f.scenario({}));
+      check(r.status === 5, `sweep exit code ${r.status}, err ${r.stderr.slice(0, 300)}`);
+      const out = JSON.parse(r.stdout);
+      const reasonOf = (id) => (out.plan.find((p) => p.id === id) || {}).reason;
+      check(out.removed.length === 0 && reasonOf('aaa11111') === 'launcher_alive', js(out));
+      check(reasonOf('bbb22222') === 'team_alive_heartbeat' && reasonOf('ccc33333') === 'team_state_active', js(out));
+      check(f.shutdowns().length === 0, `shutdowns called for live tasks: ${js(f.shutdowns())}`);
+      // the launcher dies: its task becomes a candidate (the team signals of the others stay)
+      peer.kill('SIGKILL');
+      await waitProcessGone(peer.pid);
+      const r2 = f.run(['sweep', '--tak'], f.scenario({}));
+      const out2 = JSON.parse(r2.stdout);
+      check(out2.removed.length === 1 && out2.removed[0].id === 'aaa11111' && typeof f.task('aaa11111').cleaned === 'string', js({ s: r2.status, o: r2.stdout, z: f.task('aaa11111') }));
+      check((out2.plan.find((p) => p.id === 'bbb22222') || {}).reason === 'team_alive_heartbeat', js(out2));
+      check(f.shutdowns().length === 1 && js(f.shutdowns()[0].argv) === js(['team', 'shutdown', 'ptask-aaa11111-live', '--force']), js(f.shutdowns()));
+    } finally {
+      try { peer.kill('SIGKILL'); } catch { /* already gone */ }
+      try { heartbeatPeer.kill('SIGKILL'); } catch { /* already gone */ }
+      await waitProcessGone(peer.pid);
+      await waitProcessGone(heartbeatPeer.pid);
+    }
+  });
+
+  it('(C7) the opportunistic sweep of status: a rejected dead task is removed by the detached _sweep (cleaned stamp, shutdown row), the stdout stays the status JSON, a blocked task is kept', async () => {
+    const f = fixture();
+    f.put('aaa11111', { id: 'aaa11111', team: 'ptask-aaa11111-gone', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'x', rejected: '2026-01-01T03:00:00.000Z' });
+    f.put('bbb22222', { id: 'bbb22222', team: 'ptask-bbb22222-blocked', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'y', verdict: { status: 'blocked', cause: 'needs_decision', handoff: true, errors: [] }, verdict_ts: '2026-01-01T01:00:00.000Z' });
+    const st = f.run(['status', 'aaa11111'], f.scenario({}));
+    check(st.status === 0 && JSON.parse(st.stdout).status === 'rejected', js({ s: st.status, o: st.stdout.slice(0, 300) }));
+    check(!st.stdout.includes('auto cleanup'), 'the sweep wrote to stdout');
+    check(await waitFor(() => typeof (f.task('aaa11111') || {}).cleaned === 'string', 10000), `cleaned stamp: ${js(f.task('aaa11111'))}`);
+    check(await waitFor(() => f.shutdowns().some((x) => js(x.argv) === js(['team', 'shutdown', 'ptask-aaa11111-gone', '--force'])), 10000), `shutdowns: ${js(f.shutdowns())}`);
+    check(!f.task('bbb22222').cleaned && !f.shutdowns().some((x) => js(x.argv).includes('ptask-bbb22222-blocked')), `blocked task touched: ${js(f.task('bbb22222'))}`);
+  });
+
+  it('(C8) the opportunistic sweep needs a leader event: a worker branch merged into HEAD is removed, an unmerged worker branch is kept (not_merged)', async () => {
+    const f = fixture();
+    mkdirSync(f.cwd, { recursive: true });
+    const git = (args, cwd = f.cwd) => spawnSync('git', args, { cwd, encoding: 'utf8' });
+    check(git(['init', '-q']).status === 0, 'git init failed');
+    git(['config', 'user.email', 'test@example.com']);
+    git(['config', 'user.name', 'test']);
+    writeFileSync(join(f.cwd, 'file.txt'), 'one\n');
+    git(['add', 'file.txt']);
+    git(['commit', '-q', '-m', 'base']);
+    const merged = `omc-team/ptask-aaa11111-merged/worker-1`;
+    const unmerged = `omc-team/ptask-bbb22222-open/worker-1`;
+    git(['branch', merged]);
+    git(['branch', unmerged]);
+    git(['checkout', '-q', unmerged]);
+    writeFileSync(join(f.cwd, 'file.txt'), 'one\ntwo\n');
+    git(['add', 'file.txt']);
+    git(['commit', '-q', '-m', 'worker work']);
+    git(['checkout', '-q', '-']);
+    f.put('aaa11111', { id: 'aaa11111', team: 'ptask-aaa11111-merged', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'x', verdict: { status: 'success', cause: null, handoff: false, errors: [] }, verdict_ts: '2026-01-01T01:00:00.000Z' });
+    f.put('bbb22222', { id: 'bbb22222', team: 'ptask-bbb22222-open', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'y', verdict: { status: 'success', cause: null, handoff: false, errors: [] }, verdict_ts: '2026-01-01T01:00:00.000Z' });
+    const st = f.run(['status', 'aaa11111'], f.scenario({}));
+    check(st.status === 0, `status exit code ${st.status}, err ${st.stderr.slice(0, 300)}`);
+    check(await waitFor(() => typeof (f.task('aaa11111') || {}).cleaned === 'string', 10000), `merged task not removed: ${js(f.task('aaa11111'))}`);
+    check(await waitFor(() => f.shutdowns().some((x) => js(x.argv) === js(['team', 'shutdown', 'ptask-aaa11111-merged', '--force'])), 10000), `shutdowns: ${js(f.shutdowns())}`);
+    // The detached _sweep inherits stderr, so spawnSync of status returns after the sweep: the kept task is reported there.
+    check(/auto cleanup of bbb22222: kept \(not_merged\)/.test(st.stderr), `stderr: ${st.stderr.slice(-500)}`);
+    check(!f.task('bbb22222').cleaned, `unmerged task removed: ${js(f.task('bbb22222'))}`);
   });
 });

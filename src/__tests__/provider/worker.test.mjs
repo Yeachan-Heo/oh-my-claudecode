@@ -1418,4 +1418,49 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     }
   }, 30000);
 
+  // ===== the model of one task =====
+  // A task team is `ptask-<8 hex>` (+ optional text); provider-task writes the record <stateDir>/tasks/<id>.json.
+  const TASK_TEAM = { OMC_TEAM_WORKER: 'ptask-1234abcd-slug/worker-1', OMC_TEAM_NAME: 'ptask-1234abcd-slug', OMC_TEAM_ROLE: 'executor' };
+  const arg = (r, name) => (r.argv && r.argv[r.argv.indexOf(name) + 1]) ?? null;
+
+  it('(task-model-a) the pane env wins: OMC_PROVIDER_TASK_MODEL replaces the model of the profile, the row names the source env', () => {
+    const f = fixture();
+    const r = f.run({ ...TASK_TEAM, OMC_PROVIDER_TASK_MODEL: 'acme-task-model[1m]' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(arg(r, '--model')).toBe('acme-task-model[1m]');
+    const row = f.rows().at(-1);
+    expect(row.started_with.model).toBe('acme-task-model[1m]');
+    expect(row.started_with.model_source).toBe('env');
+  });
+
+  it('(task-model-b) without the env the record wins: the model field of <stateDir>/tasks/<id>.json (the team is ptask-<id>), the row names the source record', () => {
+    const f = fixture();
+    mkdirSync(join(f.state, 'tasks'), { recursive: true });
+    writeFileSync(join(f.state, 'tasks', '1234abcd.json'), `${JSON.stringify({ id: '1234abcd', team: 'ptask-1234abcd-slug', model: 'acme-record-model' })}\n`);
+    const r = f.run({ ...TASK_TEAM });
+    expect(r.status, r.stderr).toBe(0);
+    expect(arg(r, '--model')).toBe('acme-record-model');
+    const row = f.rows().at(-1);
+    expect(row.started_with.model).toBe('acme-record-model');
+    expect(row.started_with.model_source).toBe('record');
+  });
+
+  it('(task-model-c) a value with a bad shape is ignored and a team that is not a task team never reads a record: the profile model stays', () => {
+    const f = fixture();
+    mkdirSync(join(f.state, 'tasks'), { recursive: true });
+    writeFileSync(join(f.state, 'tasks', '1234abcd.json'), `${JSON.stringify({ id: '1234abcd', team: 'ptask-1234abcd-slug', model: 'bad model with spaces' })}\n`);
+    const r = f.run({ ...TASK_TEAM });
+    expect(r.status, r.stderr).toBe(0);
+    expect(arg(r, '--model')).toBe('haiku');
+    expect(f.rows().at(-1).started_with.model_source).toBeUndefined();
+    // a plain team name (not ptask-<id>): no record is read even when one exists
+    const g = fixture();
+    mkdirSync(join(g.state, 'tasks'), { recursive: true });
+    writeFileSync(join(g.state, 'tasks', '1234abcd.json'), `${JSON.stringify({ id: '1234abcd', team: 'ptask-1234abcd-slug', model: 'acme-record-model' })}\n`);
+    const r2 = g.run({ ...TEAM });
+    expect(r2.status, r2.stderr).toBe(0);
+    expect(arg(r2, '--model')).toBe('haiku');
+    expect(f.rows().concat(g.rows()).every((row) => !row.started_with.model_source)).toBe(true);
+  });
+
 });
