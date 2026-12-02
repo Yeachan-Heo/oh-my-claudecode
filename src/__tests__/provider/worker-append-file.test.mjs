@@ -7,7 +7,7 @@
 // file refuses the start; a state directory inside a work tree git does not ignore is refused.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -275,5 +275,25 @@ describe.skipIf(process.platform === 'win32')('provider worker append file', () 
     const ok = f.run(env, [], { cwd: repo });
     expect(ok.status, ok.stderr).toBe(0);
     expect(ok.called).toBe(true);
+  });
+  it('(AF-12) fallback road: the probe judges only the files this start writes: a gitignore that names just the settings copy lets the fallback start through and still refuses the file-road start', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(join(repo, 'state-put'), { recursive: true });
+    spawnSync('git', ['init', '-q'], { cwd: repo });
+    const env = { ...TEAM, ANTHROPIC_API_KEY: 'x', OMC_PROVIDER_STATE_DIR: join(repo, 'state-put') };
+    writeFileSync(join(repo, '.gitignore'), 'state-put/worker-settings/worker-*.json\n');
+    const own = join(f.dir, 'own-append-af12.txt');
+    writeFileSync(own, 'MARKER-OWN-AF12\n');
+    // The fallback road writes no append file of its own, so the unignored prompt-file shape must not refuse it.
+    const fallback = f.run(env, ['--append-system-prompt-file', own], { cwd: repo });
+    expect(fallback.status, fallback.stderr).toBe(0);
+    expect(fallback.called).toBe(true);
+    unlinkSync(join(f.home, 'fake.argv')); // the argv of the fallback run must not count as a call of the refused run
+    // The file road really writes the append file there, so the same rules refuse it.
+    const fileRoad = f.run(env, [], { cwd: repo });
+    expect(fileRoad.status).toBe(2);
+    expect(fileRoad.stderr).toContain('lies inside the work tree');
+    expect(fileRoad.called).toBe(false);
   });
 });

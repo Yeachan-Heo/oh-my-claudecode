@@ -224,18 +224,24 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   base.unshift(...noMcp);
   if (onProvider) {
     const dir = statePath(profile, env, 'worker-settings');
-    // The settings copy and the system-prompt append file must not land inside a work tree that git
-    // does not ignore: such a file sits in the tree ready for a commit. The start is refused before
-    // anything is written there. Both files of this start are named here, before anything is
-    // written, and the probe judges exactly these paths: the worker name is part of both names, so
-    // ignore rules that match only a probe-shaped name must refuse the start instead of waving it
-    // through while the real files stay unignored.
+    // The channel is decided before the gitignore probe: the caller's own --append-system-prompt-file
+    // selects the fallback road, where the wrapper writes no append file of its own, so a path this
+    // start never writes must not refuse it (the append files of other, file-road starts are judged
+    // by those starts, with their own real names).
+    const fileChannel = !beforeDashes.some((a) => a === '--append-system-prompt-file' || a.startsWith('--append-system-prompt-file='));
+    // The files this start writes must not land inside a work tree that git does not ignore: such a
+    // file sits in the tree ready for a commit. The start is refused before anything is written
+    // there, and the probe judges the exact names of this start: the worker name is part of both
+    // names, so ignore rules that match only a probe-shaped name must refuse the start instead of
+    // waving it through while the real files stay unignored.
     const stem = String(env.OMC_TEAM_WORKER).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40);
     const settingsFile = join(dir, `worker-${stem}-${Date.now()}-${randomUUID().slice(0, 8)}.json`);
     const promptFile = join(dir, `worker-prompt-${stem}-${Date.now()}-${randomUUID().slice(0, 8)}.txt`);
-    const inTree = settingsLib.unignoredInWorkTree([settingsFile, promptFile], gitCwd);
+    const probed = fileChannel ? [settingsFile, promptFile] : [settingsFile];
+    const inTree = settingsLib.unignoredInWorkTree(probed, gitCwd);
     if (inTree) {
-      const message = `the state directory ${dir} lies inside the work tree ${inTree} and git does not ignore it there, so the settings copy or the system-prompt append file could be committed; keep the state directory outside the work tree or ignored by git`;
+      const what = fileChannel ? 'the settings copy or the system-prompt append file' : 'the settings copy';
+      const message = `the state directory ${dir} lies inside the work tree ${inTree} and git does not ignore it there, so ${what} could be committed; keep the state directory outside the work tree or ignored by git`;
       record({ ...baseRow, session_id: null, result: RESULT.ABORTED_BAD_CONFIG, reason: message });
       fail(2, `${message}; worker start aborted`);
     }
@@ -293,17 +299,18 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     while ((kPrompt = base.indexOf('--append-system-prompt')) >= 0 && typeof base[kPrompt + 1] === 'string') { absorb(base[kPrompt + 1]); base.splice(kPrompt, 2); }
     let kEq;
     while ((kEq = base.findIndex((a) => typeof a === 'string' && a.startsWith('--append-system-prompt='))) >= 0) { absorb(base[kEq].slice('--append-system-prompt='.length)); base.splice(kEq, 1); }
-    // Project instructions of the working directory, read here because the carried project deny
-    // rules of them filter the files too. The channel decides the budget: the file road has its own
-    // wider total budget, the fallback road runs under the execve byte budget with the bytes of the
-    // caller text already subtracted from it. An instruction file never refuses the start: every
-    // refusal is one stderr line.
-    const fileChannel = !beforeDashes.some((a) => a === '--append-system-prompt-file' || a.startsWith('--append-system-prompt-file='));
+    // Project instructions of the working directory, read here because the carried project deny and
+    // ask rules of them filter the files too (the pre-read cannot confirm a read, so a matching ask
+    // rule blocks the file like a deny rule). The channel decides the budget: the file road has its
+    // own wider total budget, the fallback road runs under the execve byte budget with the bytes of
+    // the caller text already subtracted from it. An instruction file never refuses the start:
+    // every refusal is one stderr line.
     instructionRead = instructionsLib.projectInstructions(gitCwd, {
       home,
       configDir,
       totalLimit: fileChannel ? instructionsLib.TOTAL_LIMIT_FILE : Math.max(0, instructionsLib.TOTAL_LIMIT_ARG - Buffer.byteLength(append, 'utf8')),
       denyFn: projectRestrictions ? (p) => instructionsLib.coveredByDeny(p, projectRestrictions.deny, { home }) : null,
+      askFn: projectRestrictions ? (p) => instructionsLib.coveredByDeny(p, projectRestrictions.ask, { home }) : null,
     });
     for (const warning of instructionRead.warnings) console.error(`provider-worker: ${mask(warning)}`);
     // The whole append of the worker goes into ONE channel. File channel (the default): the append

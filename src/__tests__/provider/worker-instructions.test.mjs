@@ -307,4 +307,28 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     const only = work({ 'a/.claude/CLAUDE.md': 'MARKER-LOCAL-ONLY-wi18\n' });
     expect(carried(read(join(only, 'a')))).toContain(join(only, 'a', '.claude', 'CLAUDE.md'));
   });
+  it('(WI-19) a file rejected during reading is recorded as seen: repeated imports of the same NUL-bearing file warn once and are not reopened', () => {
+    const dir = work({ 'CLAUDE.md': '- @nul.md\n- @nul.md\n- @nul.md\n' });
+    writeFileSync(join(dir, 'nul.md'), 'a\0b');
+    const r = read(dir);
+    expect(carried(r)).not.toContain(join(dir, 'nul.md'));
+    const lines = r.warnings.filter((w) => w.includes(join(dir, 'nul.md')));
+    expect(lines.length).toBe(1);
+    expect(lines[0]).toContain('NUL byte');
+  });
+
+  it('(WI-20) a resolved path covered by a carried project ask rule is skipped in the pre-read like a deny-covered one, with its own line', () => {
+    const dir = work({ 'CLAUDE.md': '- @asked.md\n- @denied.md\n- @kept.md\n' });
+    writeFileSync(join(dir, 'asked.md'), 'MARKER-ASKED-wi20\n');
+    writeFileSync(join(dir, 'denied.md'), 'MARKER-DENIED-wi20\n');
+    writeFileSync(join(dir, 'kept.md'), 'MARKER-KEPT-wi20\n');
+    const r = read(dir, {
+      denyFn: (p) => p === join(dir, 'denied.md'),
+      askFn: (p) => p === join(dir, 'asked.md'),
+    });
+    expect(carried(r)).toEqual([join(dir, 'CLAUDE.md'), join(dir, 'kept.md')]);
+    expect(r.warnings.some((w) => w.includes(join(dir, 'asked.md')) && w.includes('carried project ask rule'))).toBe(true);
+    expect(r.warnings.some((w) => w.includes(join(dir, 'denied.md')) && w.includes('carried project deny rule'))).toBe(true);
+    expect(r.entries.every((e) => !e.text.includes('MARKER-ASKED'))).toBe(true);
+  });
 });

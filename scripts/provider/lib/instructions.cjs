@@ -12,7 +12,8 @@
 // system prompt. What is read is exactly what the host would read with the project source on, plus
 // filters judged on the resolved path of every file before it is opened at all: the resolved target
 // must be a text document, must not look like a secret file, must not lie inside a secrets
-// directory, must not be covered by a carried project deny rule, and an import target must lie
+// directory, must not be covered by a carried project deny or ask rule (an ask rule cannot be
+// confirmed by this pre-read, so the file is skipped), and an import target must lie
 // inside the task working directory or the config directory (a chain file whose directory lies
 // above the task working directory keeps the old rule and needs no area check: it is the machine
 // rules chain). Every refusal is one line into `warnings` with the path itself and no file content;
@@ -305,9 +306,11 @@ function instructionImports(text, fileDir, home) {
 // the file-road budget TOTAL_LIMIT_FILE; a number: that many bytes, the fallback road; without it
 // TOTAL_LIMIT_ARG), area (the allowed roots of an import or link target, default: the task working
 // directory and the config directory), denyFn (a resolved path covered by a carried project deny
-// rule). Returns { entries, warnings }. Every refusal is one line into `warnings` with the path
-// itself and no file content; the start never fails on an instruction file.
-function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn } = {}) {
+// rule), askFn (a resolved path covered by a carried project ask rule: this pre-read cannot confirm
+// the read, so the file is skipped like a deny-covered one). Returns { entries, warnings }. Every
+// refusal is one line into `warnings` with the path itself and no file content; the start never
+// fails on an instruction file.
+function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, askFn } = {}) {
   const warnings = [];
   const entries = [];
   const seen = new Set();
@@ -339,6 +342,7 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn } 
   const execveNote = totalLimit === null || totalLimit === TOTAL_LIMIT_FILE ? '' : ' (a single argument of execve holds 131072 bytes; the rest of it goes to the other appends of the worker)';
   const area2 = Array.isArray(area) && area.length ? area : [taskDir, configDirectory];
   const denyF = typeof denyFn === 'function' ? denyFn : () => false;
+  const askF = typeof askFn === 'function' ? askFn : () => false;
   for (const dir of chainDirectories(cwd).reverse()) { // root first, like the host lists the files it loads
     for (const name of INSTRUCTION_NAMES) queue.push({ file: join(dir, name), depth: 0, chain: true, above: aboveTask(dir) });
   }
@@ -356,14 +360,19 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn } 
     if (hasSecretName(real)) { warnings.push(`instruction file ${file} not carried: its resolved name looks like a secret file; skipped`); seen.add(real); continue; }
     if (!isDocument(real)) { warnings.push(`instruction file ${file} not carried: it is not a text document (the extensions ${DOCUMENT_EXTENSIONS.join(', ')}); skipped`); seen.add(real); continue; }
     if (denyF(real)) { warnings.push(`instruction file ${file} not carried: it is covered by a carried project deny rule; skipped`); seen.add(real); continue; }
+    if (askF(real)) { warnings.push(`instruction file ${file} not carried: it is covered by a carried project ask rule and the pre-read cannot confirm the read; skipped`); seen.add(real); continue; }
     if ((!chain || !above) && !withinArea(real, area2)) { warnings.push(`instruction file ${file} not carried: it lies outside the task working directory and the config directory; skipped`); seen.add(real); continue; }
+    // From here the file is settled for this run: every later reference to the same resolved path is
+    // skipped without reopening it (one warning per path, one open per path), also when the budget
+    // is already full or the read itself refuses the file (a NUL byte, a size over the per-file
+    // limit).
+    seen.add(real);
     if (total >= budget) { warnings.push(`instruction file ${file} not carried: the ${budget}-byte total limit of the carried instructions is full`); continue; }
     const text = readInstructionFile(file, warnings);
     if (text === null || !text.trim()) continue; // null: nothing to read; empty after the byte order mark: no section
     const section = instructionsText([{ file, text }]);
     const sectionBytes = Buffer.byteLength(section, 'utf8');
     if (total + sectionBytes > budget) { warnings.push(`instruction file ${file} not carried: its section is ${sectionBytes} bytes and the append would exceed the ${budget}-byte total limit${execveNote}`); continue; }
-    seen.add(real);
     entries.push({ file, text });
     total += sectionBytes;
     if (depth >= IMPORT_DEPTH) {

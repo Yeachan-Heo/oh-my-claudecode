@@ -234,4 +234,19 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(row.project_instructions).toBe(1);
     expect(r.stderr).not.toContain('MARKER-PS10');
   });
+  it('(PS-11) a carried ask rule guards the instruction pre-read: a file it covers is not carried into the append and leaves its own line, the ask rules still reach the copy for tool time', () => {
+    const f = fixture();
+    const repo = f.writeProject(JSON.stringify({ permissions: { ask: ['Read(/private/**)'] } }));
+    writeFileSync(join(repo, 'CLAUDE.md'), '- @private/notes.md\n');
+    mkdirSync(join(repo, 'private'), { recursive: true });
+    writeFileSync(join(repo, 'private', 'notes.md'), 'MARKER-PS11-SECRET\n');
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.settings.permissions.ask).toEqual([`Read(//${repo.replace(/^\/+/, '')}/private/**)`]);
+    expect(r.stderr).toContain(join(repo, 'private', 'notes.md'));
+    expect(r.stderr).toContain('carried project ask rule');
+    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    expect(text).not.toContain('MARKER-PS11-SECRET');
+    expect(text).toContain('Contents of'); // the chain file itself is not covered by the ask rule
+  });
 });
