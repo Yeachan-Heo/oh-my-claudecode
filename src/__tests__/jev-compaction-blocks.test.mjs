@@ -4,9 +4,14 @@
  * tail are rated on four levels, level 3 and 2 stay word for word, level 1 and 0 go to a file and leave a trace. The calls of Jev are a fake `$.http.fetch`; no network.
  */
 
-import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { blockTrace, register, splitBlocks, traceHeader } from '../../hooks/jev-compaction.mjs';
+
+afterEach(() => { vi.useRealTimers(); }); // the cases that move the clock by hand leave the real one standing
 
 const ACTIVE_ENV = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', HOME: '/home/u' };
 const BLOCKS = { ...ACTIVE_ENV, OMC_JEV_COMPACT_BLOCKS: 'active' };
@@ -244,8 +249,15 @@ describe('blocks of text: the verdicts carried out (OMC_JEV_COMPACT_BLOCKS=activ
     }
   });
 
-  it('an answer that is not a whole level (0.4, 0.5, 1.2 or a negative one) is no verdict and the block stays word for word, while the whole levels 0 to 3 are carried out', async () => {
-    for (const bad of [0.4, 0.5, 1.2, -0.5]) {
+  it('a fraction of a level rounds to the nearest level (0.4 to 0, 0.5 up to 1, 1.5 up to 2, 2.9 to 3) and is carried out, while an answer with no number from 0 to 3 stays no verdict', async () => {
+    for (const [score, level] of [[0.4, 0], [0.5, 1], [1.5, 2], [2.9, 3]]) {
+      const run = await compactRun(BLOCKS, session(40, { said }), { answer: () => score });
+      const verdicts = [...run.files()].filter(([p]) => p.includes('/verdict-block-')).map(([, t]) => JSON.parse(t));
+      expect(verdicts.length, String(score)).toBeGreaterThan(8);
+      expect(new Set(verdicts.map((v) => v.level)), String(score)).toEqual(new Set([level]));
+      expect(allText(run.out).includes('[block moved at compaction: '), String(score)).toBe(level < 2);
+    }
+    for (const bad of [-0.5, 3.5, 'no']) {
       const run = await compactRun(BLOCKS, session(40, { said }), { answer: () => bad });
       expect(allText(run.out), String(bad)).not.toContain('[block moved at compaction: ');
       expect(allText(run.out), String(bad)).toContain(said(4));
@@ -261,6 +273,24 @@ describe('blocks of text: the verdicts carried out (OMC_JEV_COMPACT_BLOCKS=activ
     }
   });
 
+  it('the raw scores of one field week (fixtures/compaction-block-scores.json, fractions of the scale) give every block a verdict at the level nearest its raw score', async () => {
+    // The distribution of the raw scores (0 to 1, each with its count) of the block verdicts of one field week; the score of a question is three times the raw one.
+    const scores = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'compaction-block-scores.json'), 'utf8')).flatMap(([value, count]) => Array.from({ length: count }, () => value));
+    expect(scores.length).toBeGreaterThan(2000);
+    let at = 0;
+    const run = await compactRun(BLOCKS, session(40, { said }), { answer: () => scores[(at++ * 97) % scores.length] * 3 }); // a fixed stride walks the whole distribution
+    const st = run.record.blocks.verdicts;
+    expect(st.ask.items).toBeGreaterThan(8);
+    expect(st.ask.answered, JSON.stringify(st.ask)).toBe(st.ask.items); // every raw score of the field is inside the scale, so no block is left without a verdict
+    const verdicts = [...run.files()].filter(([p]) => p.includes('/verdict-block-')).map(([, t]) => JSON.parse(t));
+    expect(verdicts.length).toBe(st.ask.answered);
+    for (const v of verdicts) {
+      expect(v.level, String(v.noul)).toBe(Math.round(v.noul * 3)); // the nearest level of the raw score
+      expect(scores.includes(v.noul), String(v.noul)).toBe(true); // a raw score of the field reaches the verdict unchanged
+    }
+    expect(new Set(verdicts.map((v) => v.level)).size).toBeGreaterThan(1); // the distribution spans more than one level
+  });
+
   it('asks about a block once: a second compaction reads the verdict files and sends no question about blocks', async () => {
     const messages = session(40, { said });
     const first = fakeDollar({ env: BLOCKS, messages, api: apiOf(messages) });
@@ -272,6 +302,102 @@ describe('blocks of text: the verdicts carried out (OMC_JEV_COMPACT_BLOCKS=activ
     expect(before).toBeGreaterThan(8);
     await go();
     expect(first.asked.length).toBe(before);
+  });
+
+  it('a block whose request went out and got no verdict waits a growing interval before it is asked about again: the base, four times the base, and no further than the cap', async () => {
+    // The clock of the test stands still and every pass sets it by hand, so each boundary of the interval is checked one step on both sides of it.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const t0 = Date.now();
+    const messages = session(40, { said });
+    const env = { ...BLOCKS, OMC_JEV_COMPACT_BLOCK_RETRY_MS: '800', OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS: '2000' };
+    const fake = fakeDollar({ env, messages, api: apiOf(messages), answer: () => undefined });
+    const handlers = {};
+    register((event, hook) => { handlers[event] = hook; });
+    const go = () => handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), async () => ({ messages: [{ role: 'user', text: 'SUMMARY', toolUses: [] }] }));
+    const state = () => fake.records().filter((r) => r.event === 'compact').at(-1).blocks.verdicts;
+    await go(); // the failures arm the first interval, the base of 800 ms: the blocks come due at t0 + 800
+    const first = state();
+    expect(first.ask.items).toBeGreaterThan(8);
+    expect(first.attempts).toBe(first.ask.items); // every block whose request really went out counts one attempt
+    expect(first.deferred).toBe(0);
+    vi.setSystemTime(t0 + 799); // one step before the base interval ends
+    await go();
+    const second = state();
+    expect(second.deferred).toBe(first.ask.items);
+    expect(second.ask).toBeUndefined();
+    expect(second.attempts).toBe(0);
+    vi.setSystemTime(t0 + 800); // the base interval is over
+    await go();
+    const third = state();
+    expect(third.attempts).toBe(first.ask.items); // the blocks were due again
+    expect(third.deferred).toBe(0);
+    // that pass armed four times the base, capped at 2000: the blocks come due at t0 + 800 + 2000 = t0 + 2800
+    vi.setSystemTime(t0 + 2799); // one step before the capped interval ends
+    await go();
+    const fourth = state();
+    expect(fourth.deferred).toBe(first.ask.items); // the interval grew, it does not stay at the base
+    expect(fourth.ask).toBeUndefined();
+    vi.setSystemTime(t0 + 2800); // the capped interval is over
+    await go();
+    const fifth = state();
+    expect(fifth.attempts).toBe(first.ask.items); // the interval ends at the cap, it does not grow to four times the base
+    expect(fifth.deferred).toBe(0);
+  });
+
+  it('a request the shared request limit holds back is no attempt', async () => {
+    const messages = session(40, { said });
+    const env = { ...BLOCKS, OMC_JEV_MAX_RPM: '1' }; // the one slot of the minute goes to the scoring request, so every request about blocks is held back
+    const fake = fakeDollar({ env, messages, api: apiOf(messages), answer: () => undefined });
+    const handlers = {};
+    register((event, hook) => { handlers[event] = hook; });
+    await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), async () => ({ messages: [{ role: 'user', text: 'SUMMARY', toolUses: [] }] }));
+    const st = fake.records().filter((r) => r.event === 'compact').at(-1).blocks.verdicts;
+    expect(st.ask.held).toBeGreaterThan(0);
+    expect(st.attempts).toBe(0); // a request that did not go out counts no attempt, so its blocks arm no interval
+    expect(st.deferred).toBe(0);
+    expect([...fake.files()].filter(([p]) => p.includes('/verdict-block-'))).toHaveLength(0);
+  });
+
+  it('an answered block loses its counter: when its verdict goes stale it is asked again with the interval of a first attempt', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const t0 = Date.now();
+    const messages = session(40, { said });
+    const env = { ...BLOCKS, OMC_JEV_COMPACT_BLOCK_RETRY_MS: '1000', OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS: '4000' };
+    let reply = () => undefined;
+    const firstFake = fakeDollar({ env, messages, api: apiOf(messages), answer: (text) => reply(text) });
+    const handlers = {};
+    register((event, hook) => { handlers[event] = hook; });
+    const go = (fake) => handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), async () => ({ messages: [{ role: 'user', text: 'SUMMARY', toolUses: [] }] }));
+    const state = (fake) => fake.records().filter((r) => r.event === 'compact').at(-1).blocks.verdicts;
+    await go(firstFake); // the failures arm the first interval: the blocks come due at t0 + 1000
+    const first = state(firstFake);
+    expect(first.attempts).toBe(first.ask.items);
+    vi.setSystemTime(t0 + 1000); // the base interval is over: due again, and now every block is answered
+    reply = levelOf;
+    await go(firstFake);
+    const second = state(firstFake);
+    expect(second.attempts).toBe(0);
+    expect(second.deferred).toBe(0);
+    expect(second.ask.answered).toBe(second.ask.items);
+    const otherEnv = { ...env, OMC_JEV_COMPACT_PRIVATE_PATHS: '/private/none-such' }; // other private paths: a verdict made under other settings is none, so the blocks are asked about again
+    const secondFake = fakeDollar({ env: otherEnv, messages, api: apiOf(messages), seed: [...firstFake.store], answer: (text) => reply(text) });
+    reply = () => undefined;
+    await go(secondFake); // the stale verdicts ask again, and a fresh counter arms the interval of a first attempt: due at t0 + 2000
+    const third = state(secondFake);
+    expect(third.ask.items).toBe(second.ask.items);
+    expect(third.attempts).toBe(third.ask.items);
+    vi.setSystemTime(t0 + 1999); // one step before the interval of a first attempt ends
+    await go(secondFake);
+    const fourth = state(secondFake);
+    expect(fourth.deferred).toBe(third.ask.items);
+    vi.setSystemTime(t0 + 2001); // one step after it: due under the fresh counter, a kept one would hold to t0 + 5000
+    reply = levelOf;
+    await go(secondFake);
+    const fifth = state(secondFake);
+    expect(fifth.deferred).toBe(0);
+    expect(fifth.attempts).toBe(0);
+    expect(fifth.ask.answered).toBe(fifth.ask.items);
+    expect(fifth.ask.written).toBe(fifth.ask.answered); // verdicts under the new settings are written
   });
 
   it('with more verdict files than one pass reads (600) and an empty process, the blocks past the cap are not asked again, and the next pass reads them', async () => {
