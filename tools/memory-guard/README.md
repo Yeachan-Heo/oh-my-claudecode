@@ -153,14 +153,17 @@ on the same memory picture of the host.
   sends no kill (`RECHECK-NO-KILL`), nor does a victim that does not stop within a second or runs again (a supervisor's
   SIGCONT) before the signals, also one that stopped again since (it is told by its context switches, which a stopped
   process makes none of); a stop request during the pinning sends none either (`STOP-NO-KILL`), and one that arrives
-  during that look ends it at the next stage, a blocking filesystem probe of the collection included, so the held
-  victims are continued instead of staying frozen while the look runs on until the stop timeout of the service manager
+  during that look ends it at the next stage, a blocking filesystem probe of the collection or of the rollup pass over
+  the pinned tree included, so the held victims are continued instead of staying frozen while the look runs on until the
+  stop timeout of the service manager
   kills the guard itself (`STOP-NO-KILL`). A victim still running that could not be pinned or stopped (one whose role changed during the pinning, even if
   back since) withdraws the kill too, and one whose role changed right before its own SIGKILL gets none and leaves the kill
   unconfirmed (`role_changed=1`). A victim found to have
   run again right before its own SIGKILL gets none and ends the signalling, and a process started since the first
   SIGSTOP in a victim's cgroup, as a child of a victim or of where its orphans go (an ancestor, pid 1), leaves the kill
-  unconfirmed (`resumed=1`). A kill that spared the root shell is never confirmed (`spared_root=1`): its
+  unconfirmed (`resumed=1`); one that stood in /proc while the victims were held stopped was forked in front of the
+  stop, not since (its start tick rounds into the window), and does not unconfirm. A kill that spared the root shell is
+  never confirmed (`spared_root=1`): its
   trap may start a replacement at any time after its child died. Nor is a kill under ancestors that end at a process
   the scan could not read rather than at pid 1 (`ancestry_gap=1`): the orphans of a victim may go to that process (a
   subreaper), where the look for a child started since does not reach. Nor is a kill confirmed when one of its looks hid

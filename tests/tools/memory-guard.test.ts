@@ -257,6 +257,20 @@ env = R([], meminfo(50.0))
 out = mg.proportional([big] + small + [unreadable], env, cfg)
 print(json.dumps([out[0].mem_kib, out[0].members[0].mem_kib, out[1] == small[0], out[2] == small[1], out[3] == unreadable, env.reads]))`)).toEqual([512 * 1024, 512 * 1024, true, true, true, [81, 84]]);
   });
+  it('the proportional pass rebinds the tree root to its replaced record, so a small interactive root shell is still spared', () => {
+    expect(runJson<unknown>(`
+class R(Fake):
+    def rollup(self, pid): return {90: 8 * KIB, 91: 3 * GIB}.get(pid)  # the shell holds almost no anonymous memory of its own
+cfg = cli()
+shell = proc("bash", 0.008, pid=90, ppid=1, exe="/usr/bin/bash")
+worker = proc("python", 3.0, start=YOUNG, pid=91, ppid=90)
+tree = mg.build_trees([shell, worker], cfg)[0]
+env = R([], meminfo(50.0))
+rebuilt = mg.proportional([tree], env, cfg)[0]
+kept = mg.kill_list(rebuilt, cfg)
+out = [rebuilt.root is rebuilt.members[0], [p.pid for p in kept] == [91], rebuilt.mem_kib == 3 * GIB + 8 * KIB]
+print(json.dumps(out))`)).toEqual([true, true, true]);
+  });
 
   it('the proportional memory decides the order of the victims', () => {
     expect(runJson<unknown>(`
@@ -2126,6 +2140,40 @@ finally:
             pass
 print(json.dumps(out))`)).toEqual([2, true, ['T', 'T'], []]);
   });
+  it('a child that already existed while the victims were held stopped is not one started since, so the kill is not unconfirmed', () => {
+    expect(runJson<unknown>(`
+import subprocess, time
+from unittest import mock
+code = ("import subprocess, time\\n"
+        "print(subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL).pid, flush=True)\\n"
+        "while True:\\n    time.sleep(1)\\n")
+a = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+b = subprocess.Popen(["sleep", "60"])
+real = mg.signal.pidfd_send_signal
+def swallow(fd, sig, *x):
+    if sig != mg.signal.SIGKILL:
+        real(fd, sig, *x)  # the victims live stopped: no child of theirs can start after the stop held
+try:
+    child = int(a.stdout.readline())
+    victims = [live(b.pid), live(a.pid)]
+    now = mg._boot_ticks()
+    # the child was forked in front of kill_procs: the window the check counts from is pushed 10 s back, so
+    # the child's start tick stays inside it whatever the time the reads in between took
+    with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=swallow), \\
+         mock.patch.object(mg, "_boot_ticks", return_value=now - 100):
+        w = mg.kill_procs(victims, 2.0)
+    out = [w.sent, w.resumed]
+finally:
+    for x in (a, b):
+        if x.poll() is None:
+            x.kill()
+        x.wait()
+    try:
+        os.kill(child, 9)
+    except ProcessLookupError:
+        pass
+print(json.dumps(out))`)).toEqual([2, false]);
+  });
 
   it('a victim run again (SIGCONT) while the look before the kill reads it withdraws the kill, so its fork escapes no confirmation', () => {
     expect(runJson<unknown>(`
@@ -3078,6 +3126,35 @@ env = B([root], meminfo(10.0))
 r = mg.step(cli(), env, st, 999999)
 out = [r, env.lines[-1].split()[0], any("stop requested during the look after the pinning" in l for l in env.lines)]
 print(json.dumps(out))`)).toEqual(['stopped', 'STOP-NO-KILL', true]);
+  });
+  it('a stop requested while the rollup pass of the look after the pinning reads the tree ends it before the description', () => {
+    expect(runJson<unknown>(`
+root = proc("python", 17.0, start=YOUNG, pid=93, ppid=1)
+st = mg.State()
+class D(Fake):
+    def __init__(self, procs, mem):
+        Fake.__init__(self, procs, mem)
+        self.order = []
+        self.in_third = False
+        self.rollups_third = 0
+    def describe(self, pid):
+        self.order.append("describe")
+        return Fake.describe(self, pid)
+    def collect(self, cfg, fresh=False):
+        third = self.collect_calls == 2  # two collects ran: this one is the fresh collection of the look after the pinning
+        out = Fake.collect(self, cfg, fresh)
+        if third:
+            self.in_third = True
+        return out
+    def rollup(self, pid):
+        if self.in_third:
+            self.rollups_third += 1
+            st.stopping = True  # the service asks to stop while the rollup pass walks the pinned tree
+        return None
+env = D([root], meminfo(10.0))
+r = mg.step(cli(), env, st, 999999)
+out = [r, env.rollups_third > 0, env.order.count("describe"), any(l.startswith("STOP-NO-KILL") for l in env.lines)]
+print(json.dumps(out))`)).toEqual(['stopped', true, 1, true]);
   });
 
   it('a config document of the wrong kind ends with status 2 naming the key', () => {
