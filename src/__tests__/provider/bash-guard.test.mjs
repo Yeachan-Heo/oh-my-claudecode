@@ -629,6 +629,12 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond("bash -c 'kill -9 $! $(pgrep -f x)'"))).toMatch(/command substitution/);
   });
+  it('(30f) a tmux command word as the value of a socket, -f, -T or -c option is read as the getopt value too: the global options behind it stay part of the invocation and the sequence keeps the socket of the value', () => {
+    const blocked = ["tmux -L ls -c 'kill -9 -1'", "tmux -S run -c 'kill -9 -1'", "tmux -f ls -c 'kill -9 -1'", "tmux -T ls -c 'kill -9 -1'", 'tmux -L ls -ckill -9 -1', "tmux -L ls -c 'pkill -f worker'", "tmux -L ls -c 'kill -9 -1' neww vim", "tmux -L ls -f x -c 'kill -9 -1'", "tmux -c ls -c 'kill -9 -1'", "tmux -c ls -c neww kill-server", "tmux --socket-name ls -c 'kill -9 -1'", "tmux --socket-path run -c 'kill -9 -1'"];
+    const passed = ['tmux -L work ls', 'tmux -L ls ls', 'tmux -L ls \\; kill-server', 'tmux -S run \\; kill-server', 'tmux -L x -L ls kill-server', 'tmux -L worker -f ls kill-server', 'tmux -L worker -c ls kill-server', 'tmux -L worker -f x kill-server', 'tmux -L ls ls \\; kill-server', 'tmux --socket-name ls \\; kill-server', 'tmux -Lls kill-server', 'tmux -L worker kill-server', 'tmux -L worker ls \\; -f ls kill-server', 'tmux -L worker ls \\; -c ls kill-server'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond("tmux -L ls -c 'kill -9 -1'"))).toMatch(/kill to every process/);
+  });
 
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');

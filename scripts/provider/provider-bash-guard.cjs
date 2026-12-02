@@ -537,25 +537,28 @@ const tmuxGroupKillerDenial = (words) => {
   }
   return killer(group);
 };
-function tmuxDenial(args) {
-  let socketName = null;
-  let socketPath = null;
+function tmuxDenial(args, carriedSocketName = null, carriedSocketPath = null) {
+  let socketName = carriedSocketName;
+  let socketPath = carriedSocketPath;
   let beforeFirstCommand = true; // the socket options of the invocation stand before the first command; measured on tmux 3.5a: behind a separator the connection stays on the default socket, so a socket word in a later group does not make the sequence private
     for (const group of tmuxGroups(args)) {
     let command = '';
     let all = false;
     for (let i = 0; i < group.length; i++) {
       const t = group[i];
-      if (beforeFirstCommand && (t === '-L' || t === '--socket-name' || t === '-S' || t === '--socket-path') && i + 1 < group.length) { const end = tmuxValueEnd(group.slice(i + 1)); const value = group.slice(i + 1, i + 1 + end).join(' '); if (t === '-L' || t === '--socket-name') socketName = value; else socketPath = value; i += end < group.length - 1 - i ? end : 1; } // the last -L/-S wins (tmux -L x -L default ends on the default server); the options of the whole invocation apply to every command of the sequence; the value ends at the next tmux command word or socket option (a quoted multi-word value loses its quotes in the text)
+      if (beforeFirstCommand && (t === '-L' || t === '--socket-name' || t === '-S' || t === '--socket-path') && i + 1 < group.length) { const behind = group.slice(i + 1); const end = tmuxValueEnd(behind); const value = end === 0 && behind.length ? behind[0] : behind.slice(0, end).join(' '); if (t === '-L' || t === '--socket-name') socketName = value; else socketPath = value; if (end === 0 && behind.length) { const r = tmuxDenial(behind); if (r) return r; } i += end === 0 && behind.length ? 1 : end < behind.length ? end : 1; } // the last -L/-S wins (tmux -L x -L default ends on the default server); the options of the whole invocation apply to every command of the sequence; the value ends at the next tmux command word or socket option (a quoted multi-word value loses its quotes in the text). A tmux command word directly behind the bare option is read as the getopt value (one word, the walk goes on behind it) and as an empty glued value that vanished (the word is the command: tmuxDenial(behind) decides that invocation on the socket it sets itself)
+      else if (beforeFirstCommand && /^-L\S/.test(t)) socketName = t.slice(2); // a glued socket name (-Lls: getopt takes the rest of the word as the value)
+      else if (beforeFirstCommand && /^-S\S/.test(t)) socketPath = t.slice(2); // a glued socket path (-Srun)
       else if (beforeFirstCommand && t.startsWith('--socket-name=')) socketName = t.slice(t.indexOf('=') + 1);
       else if (beforeFirstCommand && t.startsWith('--socket-path=')) socketPath = t.slice(t.indexOf('=') + 1);
       else if (!command) {
         if (/^-[fTc]$/.test(t) || (!beforeFirstCommand && /^-[LS]$/.test(t))) { // -c, -f and -T take a value anywhere before the command, -L/-S behind a separator (the socket branches above take them before it)
           const behind = group.slice(i + 1);
           const end = tmuxValueEnd(behind);
-          if (end === 0 && behind.length) { // a tmux command word directly behind the bare option: it is either the value (tmux -c ls kill-server) or an empty glued value vanished and it is the command (tmux -c'' kill-server); the invocation behind the value decides
+          if (end === 0 && behind.length) { // a tmux command word directly behind the bare option: it is either the value (tmux -c ls kill-server) or an empty glued value vanished and it is the command (tmux -c'' kill-server); both readings decide
             const endA = tmuxValueEnd(behind, true);
-            if (endA < behind.length) { const r = tmuxDenial(behind.slice(endA)); if (r) return r; }
+            if (endA < behind.length) { const r = tmuxDenial(behind.slice(endA), socketName, socketPath); if (r) return r; } // the value is the multi-word span behind the option (its quotes are gone); the invocation behind it keeps the socket of this invocation
+            const a = tmuxDenial(behind.slice(1), socketName, socketPath); if (a) return a; // getopt takes one word (behind[0]) as the value and the global options behind it belong to this invocation
           } else i += end < behind.length ? end : 1; // the value leaves the walk (getopt takes one word when no command word bounds it)
         }
         else if (t.startsWith('-') && t.length > 1) { /* another global option */ }
@@ -611,10 +614,14 @@ const tmuxShellCommandDenial = (args, run) => {
   for (const group of tmuxGroups(args)) {
     let i = group[0] === 'tmux' ? 1 : 0; // the call site passes the program name in front
     while (i < group.length && group[i].startsWith('-') && group[i].length > 1) { // the server options before the first command
-      if (group[i] === '-L' || group[i] === '-S' || group[i] === '-f' || group[i] === '-T') {
+      if (group[i] === '-L' || group[i] === '-S' || group[i] === '-f' || group[i] === '-T' || group[i] === '--socket-name' || group[i] === '--socket-path') {
         const behind = group.slice(i + 1);
         const end = tmuxValueEnd(behind);
-        if (end === 0 && behind.length) { const endA = tmuxValueEnd(behind, true); if (endA < behind.length) { const r = tmuxShellCommandDenial(['tmux', ...behind.slice(endA)], run); if (r) return r; } } // a tmux command word directly behind the bare option is either the value (tmux -f ls neww 'kill -9 -1') or an empty glued value vanished and it is the command (tmux -f'' neww 'kill -9 -1'); the invocation behind the value decides
+        if (end === 0 && behind.length) { // a tmux command word directly behind the bare option: it is either the value (tmux -f ls neww 'kill -9 -1') or an empty glued value vanished and it is the command (tmux -f'' neww 'kill -9 -1'); both readings are checked
+          const endA = tmuxValueEnd(behind, true);
+          if (endA < behind.length) { const r = tmuxShellCommandDenial(['tmux', ...behind.slice(endA)], run); if (r) return r; } // the value is the multi-word span behind the option (its quotes are gone) and the invocation behind it decides
+          const a = tmuxShellCommandDenial(['tmux', ...behind.slice(1)], run); if (a) return a; // getopt takes one word (behind[0]) as the value and the global options behind it belong to this invocation (tmux -L ls -c 'kill -9 -1')
+        }
         else i += end < behind.length ? end : 1; // the value leaves the walk (getopt takes one word when no command word bounds it)
       }
       else if (group[i] === '-c' || /^-c./.test(group[i])) { // the global -c is a shell command of its own (man tmux: executed with the default shell when the server starts); its value is the words behind it up to the next tmux command word (tmuxValueEnd)
@@ -623,7 +630,11 @@ const tmuxShellCommandDenial = (args, run) => {
         const end = tmuxValueEnd(behind, glued !== null);
         const value = behind.slice(0, end);
         if (value.length) { const w = run(value.join(' ')); if (w) return w; }
-        if (!glued && end === 0 && behind.length) { const endA = tmuxValueEnd(behind, true); if (endA < behind.length) { const r = tmuxShellCommandDenial(['tmux', ...behind.slice(endA)], run); if (r) return r; } } // a tmux command word directly behind the bare option is either the value (tmux -c ls neww 'kill -9 -1') or an empty glued value vanished and it is the command (tmux -c'' neww 'kill -9 -1'); both readings are checked
+        if (!glued && end === 0 && behind.length) { // a tmux command word directly behind the bare option: it is either the value (tmux -c ls neww 'kill -9 -1') or an empty glued value vanished and it is the command (tmux -c'' neww 'kill -9 -1'); both readings are checked
+          const endA = tmuxValueEnd(behind, true);
+          if (endA < behind.length) { const r = tmuxShellCommandDenial(['tmux', ...behind.slice(endA)], run); if (r) return r; } // the value is the multi-word span behind the option (its quotes are gone) and the invocation behind it decides
+          const a = tmuxShellCommandDenial(['tmux', ...behind.slice(1)], run); if (a) return a; // getopt takes one word (behind[0]) as the value and the global options behind it belong to this invocation (tmux -c ls -c 'kill -9 -1')
+        }
         else i += glued ? Math.max(end - 1, 0) : end; // the whole value leaves the option walk (its own options are no server options); the glued first word is part of the option word itself
       }
       i++;
