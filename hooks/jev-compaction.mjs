@@ -2298,8 +2298,9 @@ const shellStack = (top) => ({
 // same up to the body, so the body decides. A body runs only where its function is called; a call of a function the
 // transcript never defined changes nothing here, so it keeps the directory the walk stands in.
 // A definition that may not have run (behind && or ||, or inside a construct) does not replace the body the name
-// has: the calls of the name are read for what either body would reach, and the walk stands where the private
-// one of the two leaves the shell.
+// has: the calls of the name are read for what either body would reach, each body from the directory of the
+// call (a marker between the bodies returns the shell to it), and the call ends where the private one of the
+// bodies leaves the shell.
 // The commands one call may grow to: calls of calls add a body per call a level (n, then n^2, n^3 and n^4
 // commands out of n calls a level), which one call alone would let hold the compaction. Past the bound the
 // expansion of a call is not read, and the call counts as one that holds a change of directory the tracker
@@ -2307,6 +2308,10 @@ const shellStack = (top) => ({
 // that names none keeps the directory the walk stands in, the way a call of a function the transcript
 // never defined does.
 const SPLICE_COMMANDS_MAX = 4096;
+// The marker between the bodies of a name a branch redefined: the walk reads each body from the directory of the
+// call, and runShell returns the shell to it at the marker. The call of the name carries `union` while its bodies
+// run; runShell ends it at the marker that follows the last body.
+const UNION_SWITCH = { words: [], redirects: [], after: ';', union: 'switch' };
 // The words of Bash after which a command begins with no semicolon behind it (the reserved words that head or
 // close a construct, the negation and `time`): a brace word behind one opens or closes the body of a definition
 // (`fi }` ends it, `then { :; }` opens a group in it), where a brace of an argument closes nothing.
@@ -2353,13 +2358,14 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
     }
     if (start !== undefined) {
       // A definition behind && or ||, or inside a construct, may not have run: bash keeps the body the name
-      // has then. The name is read for what either body would reach, so the walk holds the private directory
-      // either body enters, and it stands where the private one of the two leaves the shell.
+      // has then. The name is read for what either body would reach: each body runs from the directory of the
+      // call (a marker between the bodies returns the shell to it), and the call ends where the private one
+      // of the bodies leaves the shell.
       const unsure = bodies.has(name) && (constructs > 0 || c.before === '&&' || c.before === '||' || c.after === '||');
       const end = endOf(start, wordIndex);
       if (end >= 0) {
         const fresh = [{ ...commands[start], words: commands[start].words.slice(wordIndex + 1) }, ...commands.slice(start + 1, end + 1).map((x) => ({ ...x }))];
-        bodies.set(name, unsure ? [...bodies.get(name), ...fresh] : fresh);
+        bodies.set(name, unsure ? [...bodies.get(name), UNION_SWITCH, ...fresh] : fresh);
         for (let q = j; q <= end; q++) out.push({ ...commands[q], noEffect: true });
         j = end;
         continue;
@@ -2376,7 +2382,10 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
       // and the call counts as one that holds a change of directory the tracker did not read as one, since
       // it may have run the body anywhere: a listed path the command names or reaches holds it.
       if (budget.left < body.length) { out.push({ ...c, unexpanded: true }); continue; }
-      out.push(c); // the call itself is read in its place first: its words may name a private path
+      // The bodies of a name a branch redefined: the call opens the reading and a marker after the last body
+      // closes it, so runShell reads every body from the directory of the call.
+      const union = body.some((x) => x.union === 'switch');
+      out.push(union ? { ...c, union: true } : c); // the call itself is read in its place first: its words may name a private path
       budget.left -= body.length;
       const spliced = shellFunctions(body.map((x) => ({ ...x })), bodies, powershell, depth + 1, budget);
       if (spliced.length) {
@@ -2384,6 +2393,7 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
         spliced[spliced.length - 1] = { ...spliced[spliced.length - 1], after: c.after };
         for (const x of spliced) out.push(x);
       }
+      if (union) out.push({ words: [], redirects: [], after: c.after, union: 'end' });
       continue;
     }
     out.push(c);
@@ -2426,6 +2436,10 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   // The shell at the start of the list at each depth of parentheses: a list that ends with & runs apart, and the shell after it is the one before it.
   const lists = [];
   let listStarts = true;
+  // The calls of a name a branch redefined that run now: the state of the call (`saved`) and the private one of
+  // the ends the bodies leave the shell in. A marker between two bodies returns the shell to `saved`, the one
+  // after the last body stands the shell where the private one of the ends is.
+  const unions = [];
   let now = from;
   let constructs = 0; // the conditional constructs and loops the command stands in: no command of their body is certain to run
   let previous; // the directory before the last change of this command
@@ -2628,6 +2642,20 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       if (noDir) now = { dir: now.dir, held: now.held ?? to.held };
       else if (now.held === undefined || to.held !== undefined || (plain && to.dir !== undefined)) now = to;
     }
+    // A call of a name a branch redefined: the call opens the reading, each marker between the bodies returns the
+    // shell to the state of the call, and the one after the last body stands the shell where the private one of
+    // the ends the bodies leave it in stands (before the restores of a subshell or a list that runs apart, so a
+    // call of that kind leaves the shell as it found it).
+    if (c.union === true) unions.push({ saved: { now, previous }, end: undefined });
+    else if (c.union === 'switch' && unions.length) {
+      const u = unions[unions.length - 1];
+      if (u.end === undefined || now.held !== undefined) u.end = { now, previous };
+      ({ now, previous } = u.saved);
+    } else if (c.union === 'end' && unions.length) {
+      const u = unions.pop();
+      if (u.end === undefined || now.held !== undefined) u.end = { now, previous };
+      ({ now, previous } = u.end);
+    }
     // The commands of a substitution that is the target of a change run before it, in the directory the change starts from. A subshell leaves the
     // directory and the stack of pushd as it found them.
     if (!powershell && after === '(') {
@@ -2694,6 +2722,10 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
     // snapshot of the last summary and of every row the module installed carries them, so a call after it is read
     // by the body its transcript defined. The noexec mode of `set -n` is kept as well.
     const shell = { at: from.at, oldpwd: from.oldpwd, stack: shellStack(from.top), functions: new Map(from.functions), noexec: false };
+    // The snapshot carries the table itself, not a copy: a table lives from the start of the walk (or from a row
+    // that restored it) to the next row that restores one, and a definition the walk meets stands in it from then
+    // on, in every snapshot of that span. That is the table the shell keeps: a definition stands until another
+    // one replaces it, wherever in the transcript it stands, so a row carries what the calls after it meet.
     const snapshot = () => ({ at: shell.at, oldpwd: shell.oldpwd, top: shell.stack.top, functions: shell.functions });
     const read = new Set(); // the marked rows read: only the first row of a text is the installed one
     const tokens = new Map(); // each mark read, with its row
@@ -2761,7 +2793,7 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
         shell.at = mark.end.at;
         shell.oldpwd = mark.end.oldpwd;
         shell.stack = shellStack(mark.end.top);
-        shell.functions = new Map(mark.end.functions); // the rows carry the definitions the transcript before them made
+        shell.functions = new Map(mark.end.functions); // the rows carry the table the walk leaves the session with: a definition the transcript makes after the row stands in it too, the way it stands in the shell
         for (const token of mark.tokens) tokens.set(token, i);
       }
       trail[i] = snapshot();

@@ -2341,3 +2341,29 @@ describe('probes of the review of the third round', () => {
     await expectHeld([bash('cd /data/clients'), bash(`cat <<$'E\\0F''G'\nhello\nEG\ncd /work/app`), bash('cat a.csv')], [0, 1]);
   });
 });
+
+// The probes of the review of the fourth round: each is red on the head of the fourth round and green
+// after the fixes of this one.
+describe('probes of the review of the fourth round', () => {
+  // Each body of a name a branch redefined is read from the directory of the call, not from the directory the
+  // first body leaves the shell in: a relative change or read of the second body is judged from where the call
+  // stands, and the call ends where the private one of the bodies leaves the shell.
+  it('reads the second body of a name a branch redefined from the directory of the call', async () => {
+    await expectHeld([bash('cd /data'), bash('f() { cd /work; }'), bash('true && f() { cd clients; }'), bash('f'), bash('cat today.md')], [3, 4], { start: '/work/app' });
+    await expectHeld([bash('cd /data'), bash('f() { cd /work; }'), bash('true && f() { cat clients/today.md; }'), bash('f')], [3], { start: '/work/app' });
+  });
+
+  // The rows a compaction installs carry the table the walk leaves the session with, not the table of their own
+  // span: a definition the transcript makes after the row stands in what the row restores, so a call after the
+  // rows is read by the body the shell has then.
+  it('restores from the installed rows the table the walk leaves the session with', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const one = await session.compact(conversation([
+      bash('g() { cd /work; }'),
+      bash('cd /data/clients; cd /work/app'),
+      bash('g() { cd /data/clients; cat today.md; }'),
+    ]));
+    const second = [bash('g'), bash('cat list.csv')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0, 1]);
+  });
+});
