@@ -2674,3 +2674,41 @@ describe('probes of the review of the sixth round', () => {
     ], [0, 2], { start: '/work/app', agentId: 'r6-negated-time' });
   });
 });
+
+// The probes of the review of the seventh round: each is red on the head of the seventh round and
+// green after the fixes of this one.
+describe('probes of the review of the seventh round', () => {
+  // The unread body of a definition written with the `function` keyword carried the words of its own
+  // header (`function f { :`), so the splice of the call read the definition again and the words of the
+  // body ran nowhere: the call was sent with the result of the read it names.
+  it('holds a call of a name the keyword form defines past the scan of the tracker', async () => {
+    const body = Array.from({ length: 260 }, () => ':').join('; ');
+    await expectHeld([
+      bash(`function f { ${body}; cat /data/clients/today.md; }`),
+      bash('f'),
+      bash('cat list.csv'),
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r7-cap-keyword' });
+  });
+
+  // The construct behind the option of the first word (`time -p if`) counts like the one the first word
+  // stands behind does: a definition inside it may not have run, and the call reads for what either body
+  // would reach.
+  it('keeps the body a definition behind an option of the first word may not have replaced', async () => {
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('time -p if false; then f() { cat /work/app/build.log; }; fi'),
+      bash('f'),
+    ], [0, 2], { start: '/work/app', agentId: 'r7-time-option' });
+  });
+
+  // The unread body a branch may not have run stands for the branch that ran too: the call of the name
+  // reads for what either body would reach, the one before the branch included.
+  it('keeps the body a branch may not have replaced when the body runs past the scan', async () => {
+    const body = Array.from({ length: 260 }, () => ':').join('; ');
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash(`if false; then f() { ${body}; cat /work/app/build.log; }; fi`),
+      bash('f'),
+    ], [0, 2], { start: '/work/app', agentId: 'r7-cap-unsure' });
+  });
+});

@@ -2481,7 +2481,13 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
     if (CONSTRUCT_OPEN.has(c.words[0])) constructs++;
     // The construct openers of the chain of prefixes count like the one of the first word does (`! if false; then
     // f() { :; }; fi`): a definition behind them may not have run, so the body the name keeps is the one before.
-    let chainOwner;
+    // The chain starts at the first word, read the way the walk of a change reads it: the option of the first
+    // word is an option of the prefix it stands behind (`time -p if false; then ...` counts the `if`), which
+    // the walk above counted none of.
+    const word0 = c.words[0] ?? '';
+    const plain0 = !powershell && word0.includes('\\') ? unescaped(word0) : word0;
+    const head0 = plain0 === 'command' || plain0 === 'builtin' ? plain0 : word0;
+    let chainOwner = OPTION_PREFIXES.has(head0) ? head0 : undefined;
     for (let k = 1; k < c.words.length; k++) {
       const plain = !powershell && c.words[k].includes('\\') ? unescaped(c.words[k]) : c.words[k];
       const w = plain === 'command' || plain === 'builtin' ? plain : c.words[k];
@@ -2543,12 +2549,17 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
       }
       // A body the tracker cannot bound (its closing brace lies past the cap of commands the scan reads): the
       // commands the scan did not read are unread, so the body stands as one command that carries the words the
-      // unread text names, marked unread. A call of the name runs it in its place: the walk reads the paths the
-      // unread words name from the directory of the call, and the call counts as one that holds a change the
-      // tracker read none of.
+      // unread text names, marked unread. The words of the definition's own header stay out of it: a body that
+      // carried them would be read as the definition again at the call of the name, and the words of the body
+      // would run nowhere. A call of the name runs it in its place: the walk reads the paths the unread words
+      // name from the directory of the call, and the call counts as one that holds a change the tracker read
+      // none of. Every word of the unread text is kept: a listed path may be named anywhere in it, so a limit
+      // would drop the word a private read is named in when the body runs past the limit, and the copy of a
+      // call past the cap costs the words of its text once per definition the cap cut (references to words the
+      // parsed commands already carry), bounded by the text of the call.
       const unread = [];
-      for (let q = start; q < commands.length; q++) unread.push(...commands[q].words, ...commands[q].redirects);
-      install(name, [{ words: unread, redirects: [], after: '', unexpanded: true }], false);
+      for (let q = start; q < commands.length; q++) unread.push(...(group || q > start ? commands[q].words : commands[start].words.slice(wordIndex + 1)), ...commands[q].redirects);
+      install(name, [{ words: unread, redirects: [], after: '', unexpanded: true }], unsure);
       for (let q = j; q <= (parens ? j + 1 : j); q++) out.push({ ...commands[q], noEffect: true });
       endOfCommand(c.after);
       if (parens) j++;
