@@ -489,7 +489,7 @@ process.exit(code);
     check(await waitFor(() => (f.task(r.id) || {}).start_exit_code === 0), `start_exit_code after the stop: ${js(f.task(r.id))}`);
   });
 
-  it('(L10) list: statuses from the files (start_failed, killed, unknown) without calling omc; --refresh calls list-tasks per task', () => {
+  it('(L10) list: statuses from the files (start_failed, killed, unknown) without calling omc; --refresh calls list-tasks for the refreshable rows (a terminal decision of the file is not refreshed, L28)', () => {
     const f = fixture();
     f.put('aaaa0001', { id: 'aaaa0001', team: 'ptask-aaaa0001-x', start: '2026-11-14T10:00:00.000Z', start_exit_code: 4 });
     f.put('aaaa0002', { id: 'aaaa0002', team: 'ptask-aaaa0002-x', start: '2026-11-14T10:01:00.000Z', killed: '2026-11-14T10:05:00.000Z' });
@@ -512,8 +512,29 @@ process.exit(code);
     check(f.omcCalls().every((x) => x.argv[1] === 'shutdown'), `list without --refresh called omc: ${js(f.omcCalls())}`);
     const r2 = f.run(['list', '--refresh'], scenario);
     const l2 = JSON.parse(r2.stdout);
-    check(l2.every((w) => w.status === 'in_progress'), js(l2));
-    check(f.omcCalls().filter((x) => x.argv[2] === 'list-tasks').length === 3, `list-tasks: ${js(f.omcCalls())}`);
+    // The terminal decision of the file is not refreshed (L28): killed stays killed, the other two rows are refreshed.
+    check(l2[0].status === 'in_progress' && l2[1].status === 'killed' && l2[2].status === 'in_progress', js(l2));
+    check(f.omcCalls().filter((x) => x.argv[2] === 'list-tasks').length === 2, `list-tasks: ${js(f.omcCalls())}`);
+  });
+
+  it('(L28) list --refresh keeps a terminal decision of the file: rejected and killed are not refreshed (no omc call for them, the OMC task of a preserved or failed shutdown cannot hide the decision behind in_progress); start_failed is still refreshed', () => {
+    const f = fixture();
+    f.put('dddd0001', { id: 'dddd0001', team: 'ptask-dddd0001-x', start: '2026-11-14T10:00:00.000Z', rejected: '2026-11-14T10:05:00.000Z' });
+    f.put('dddd0002', { id: 'dddd0002', team: 'ptask-dddd0002-x', start: '2026-11-14T10:01:00.000Z', killed: '2026-11-14T10:05:00.000Z' });
+    f.put('dddd0003', { id: 'dddd0003', team: 'ptask-dddd0003-x', start: '2026-11-14T10:02:00.000Z', start_exit_code: 4 });
+    const scenario = f.scenario({ listTasks: { ok: true, data: { count: 3, tasks: [
+      { id: 'task-d1', subject: 'ptask-dddd0001 refresh status', status: 'in_progress', owner: 'worker-1' },
+      { id: 'task-d2', subject: 'ptask-dddd0002 refresh status', status: 'in_progress', owner: 'worker-1' },
+      { id: 'task-d3', subject: 'ptask-dddd0003 refresh status', status: 'in_progress', owner: 'worker-1' },
+    ] } } });
+    const r = f.run(['list', '--refresh'], scenario);
+    const l = JSON.parse(r.stdout);
+    check(r.status === 0 && js(l) === js([
+      { id: 'dddd0001', team: 'ptask-dddd0001-x', start: '2026-11-14T10:00:00.000Z', status: 'rejected' },
+      { id: 'dddd0002', team: 'ptask-dddd0002-x', start: '2026-11-14T10:01:00.000Z', status: 'killed' },
+      { id: 'dddd0003', team: 'ptask-dddd0003-x', start: '2026-11-14T10:02:00.000Z', status: 'in_progress' },
+    ]), js(l));
+    check(f.omcCalls().filter((x) => x.argv[2] === 'list-tasks').length === 1, `list-tasks calls: ${js(f.omcCalls())}`);
   });
 
   it('(L11) start --max-tool-calls 5: the field max_tool_calls = 5 in the task file', async () => {
@@ -1694,6 +1715,58 @@ process.exit(0);
     } finally {
       try { heartbeatPeer.kill('SIGKILL'); } catch { /* already gone */ }
       await waitProcessGone(heartbeatPeer.pid);
+    }
+  });
+
+  it('(C13) a legacy team config without lifecycle_state is a live shape (the team runtime defaults the missing lifecycle to active): sweep keeps the terminal task and forces no shutdown; a finished lifecycle (stopped) and all-dead heartbeats stay removable', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    // The legacy shape the team runtime recovers (readTeamConfig, src/team/monitor.ts): a readable config.json
+    // without lifecycle_state, no heartbeat files yet. The runtime defaults the missing lifecycle to active, so the
+    // panes are not provably dead: the task is kept like a team_state_active one.
+    mkdirSync(join(teamDir, 'ptask-aaa11111-legacy'), { recursive: true });
+    writeFileSync(join(teamDir, 'ptask-aaa11111-legacy', 'config.json'), JSON.stringify({ name: 'ptask-aaa11111-legacy', workers: [] }));
+    f.put('aaa11111', { id: 'aaa11111', team: 'ptask-aaa11111-legacy', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'x', rejected: '2026-01-01T03:00:00.000Z' });
+    // A finished lifecycle of a readable config stays without a live signal: removable.
+    mkdirSync(join(teamDir, 'ptask-bbb22222-stopped'), { recursive: true });
+    writeFileSync(join(teamDir, 'ptask-bbb22222-stopped', 'config.json'), JSON.stringify({ name: 'ptask-bbb22222-stopped', workers: [], lifecycle_state: 'stopped' }));
+    f.put('bbb22222', { id: 'bbb22222', team: 'ptask-bbb22222-stopped', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'y', rejected: '2026-01-01T03:00:00.000Z' });
+    // The heartbeats decide over the missing lifecycle too: heartbeated panes that are all dead are provably gone.
+    mkdirSync(join(teamDir, 'ptask-ccc33333-legacy', 'workers', 'worker-1'), { recursive: true });
+    writeFileSync(join(teamDir, 'ptask-ccc33333-legacy', 'config.json'), JSON.stringify({ name: 'ptask-ccc33333-legacy', workers: [] }));
+    writeFileSync(join(teamDir, 'ptask-ccc33333-legacy', 'workers', 'worker-1', 'heartbeat.json'), JSON.stringify({ pid: deadPid(), alive: false, turn_count: 3, last_turn_at: '2026-01-01T00:30:00.000Z' }));
+    f.put('ccc33333', { id: 'ccc33333', team: 'ptask-ccc33333-legacy', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'z', rejected: '2026-01-01T03:00:00.000Z' });
+    const extra = { OMC_FAKE_TEAM_DIR: teamDir };
+    const r = f.run(['sweep', '--tak'], f.scenario({}), extra);
+    check(r.status === 5, `sweep exit code ${r.status}, err ${r.stderr.slice(0, 300)}`);
+    const out = JSON.parse(r.stdout);
+    const reasonOf = (id) => (out.plan.find((p) => p.id === id) || {}).reason;
+    check(out.removed.length === 2 && out.removed.every((w) => w.id === 'bbb22222' || w.id === 'ccc33333'), js(out));
+    check(reasonOf('aaa11111') === 'team_state_active', js(out));
+    check(f.shutdowns().length === 2 && f.shutdowns().every((x) => x.argv[2] !== 'ptask-aaa11111-legacy'), `shutdown forced on a legacy live team: ${js(f.shutdowns())}`);
+    check(typeof f.task('aaa11111').cleaned !== 'string' && typeof f.task('bbb22222').cleaned === 'string' && typeof f.task('ccc33333').cleaned === 'string', js({ a: f.task('aaa11111'), b: f.task('bbb22222'), c: f.task('ccc33333') }));
+  });
+
+  it('(C14) sweep --tak survives a record that cannot be read (the task file lock held over its limit): the record lands in failed, the remaining tasks are still processed, and the JSON result is still printed (exit 1)', async () => {
+    const f = fixture();
+    const peer = livePeer();
+    try {
+      const teamDir = await teamDirOf(f);
+      mkdirSync(join(teamDir, 'ptask-eeee0002-gone'), { recursive: true });
+      f.put('eeee0001', { id: 'eeee0001', team: 'ptask-eeee0001-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'x', rejected: '2026-01-01T03:00:00.000Z' });
+      writeFileSync(join(f.tasks, 'eeee0001.json.lock'), js({ pid: peer.pid, ts: Date.now() }));
+      f.put('eeee0002', { id: 'eeee0002', team: 'ptask-eeee0002-gone', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'y', killed: '2026-01-01T03:00:00.000Z' });
+      const extra = { OMC_FAKE_TEAM_DIR: teamDir, OMC_PROVIDER_TASK_LOCK_LIMIT_MS: '300' };
+      const r = f.run(['sweep', '--tak'], f.scenario({}), extra);
+      check(r.status === 1, `sweep exit code ${r.status}, err ${r.stderr.slice(0, 300)}`);
+      let out = null;
+      try { out = JSON.parse(r.stdout); } catch { out = null; }
+      check(out !== null && Array.isArray(out.failed) && out.failed.length === 1 && out.failed[0].id === 'eeee0001' && /lock/.test(out.failed[0].detail || ''), `no JSON result with the failed record: ${js({ s: r.status, o: r.stdout, e: r.stderr.slice(0, 300) })}`);
+      check(out.removed.length === 1 && out.removed[0].id === 'eeee0002' && typeof f.task('eeee0002').cleaned === 'string', js(out));
+      check(f.shutdowns().length === 1 && js(f.shutdowns()[0].argv) === js(['team', 'shutdown', 'ptask-eeee0002-gone', '--force']), js(f.shutdowns()));
+    } finally {
+      try { peer.kill('SIGKILL'); } catch { /* already gone */ }
+      await waitProcessGone(peer.pid);
     }
   });
 

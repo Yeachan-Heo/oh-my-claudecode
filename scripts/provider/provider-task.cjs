@@ -909,7 +909,9 @@ function killCommand(rest) {
 
 // ===== list =====
 // list [--refresh]: all task files with id, team, start and the status from the file (killed -> killed, start_exit_code != 0 -> start_failed, otherwise unknown),
-// without calling omc for each task; --refresh calls omc team api list-tasks per task and replaces the status with the status of the OMC task.
+// without calling omc for each task; --refresh calls omc team api list-tasks for the refreshable rows (a terminal
+// decision of the file, rejected or killed, is not refreshed: the OMC task of a preserved or failed shutdown could
+// only hide the decision) and replaces the status with the status of the OMC task.
 function listCommand(rest) {
   const refresh = rest.includes('--refresh');
   const dir = tasksDir();
@@ -924,7 +926,10 @@ function listCommand(rest) {
     if (z.rejected) row.status = 'rejected';
     else if (z.killed) row.status = 'killed';
     else if (z.start_exit_code != null && z.start_exit_code !== 0) row.status = 'start_failed';
-    if (refresh) {
+    // A terminal decision of the file (rejected, killed) is authoritative, as in status: the row is not refreshed at
+    // all, so the OMC task of a preserved or failed shutdown (still listed, for example in_progress) cannot hide the
+    // decision behind its own status.
+    if (refresh && !z.rejected && !z.killed) {
       // An OMC task that was found wins over start_exit_code; a failed omc call is not a missing task: in_progress with a message on stderr;
       // without a match the status from the file stays (start_failed).
       const { task, error } = readOmcTask(z, env);
@@ -950,7 +955,8 @@ function listCommand(rest) {
 // signal, or a verdict that waits for the leader), 1 a failed run, 2 usage.
 // Live signals (the task is never touched): the launcher process alive (`start_pid` with a matching
 // `start_pid_starttime`), a worker heartbeat with a live pid (`workers/*/heartbeat.json` of the team state), and a team
-// state whose lifecycle is `starting`/`active` without heartbeat files (a pane that has not heartbeated yet is not
+// state whose lifecycle is `starting`/`active` (a legacy config without a lifecycle counts as active, the team runtime
+// defaults it) without heartbeat files (a pane that has not heartbeated yet is not
 // provably dead). Verdicts that wait for the leader (status `blocked`, or cause `worker_dead`) are kept by every
 // automatic path; only reject decides them.
 const SWEEP_AGE_DEFAULT_H = 24;
@@ -1016,14 +1022,16 @@ async function teamLiveSignal(z) {
   let configState = 'absent';
   try { config = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')); configState = 'read'; } catch (e) { if (e && e.code !== 'ENOENT') configState = 'unreadable'; }
   const lifecycle = config && typeof config.lifecycle_state === 'string' ? config.lifecycle_state : null;
-  // A state that can still hold live panes: a starting or active lifecycle, a manifest-only shape (recoverable), or a
-  // config that cannot be read (the lifecycle is unknown). A finished lifecycle, or no state shape at all, has no signal.
-  const liveCapable = configState === 'read' ? (lifecycle === 'starting' || lifecycle === 'active') : (existsSync(join(dir, 'manifest.json')) || configState === 'unreadable');
+  // A state that can still hold live panes: a starting or active lifecycle, a missing lifecycle on a readable config
+  // (a legacy shape: the team runtime defaults the missing lifecycle to active, readTeamConfig in src/team/monitor.ts
+  // and the reconcile read in src/team/runtime-v2.ts), a manifest-only shape (recoverable), or a config that cannot be
+  // read (the lifecycle is unknown). A finished lifecycle (shutting_down, stopped), or no state shape at all, has no signal.
+  const liveCapable = configState === 'read' ? (lifecycle === null || lifecycle === 'starting' || lifecycle === 'active') : (existsSync(join(dir, 'manifest.json')) || configState === 'unreadable');
   if (!liveCapable) return { live: null };
   const heartbeat = heartbeatSignal(dir);
   if (heartbeat === 'alive') return { live: 'team_alive_heartbeat' };
   if (heartbeat === 'dead') return { live: null }; // panes that heartbeated and died: provably dead
-  if (configState === 'read') return { live: 'team_state_active' }; // starting or active without heartbeat files: a pane that has not heartbeated yet is not provably dead
+  if (configState === 'read') return { live: 'team_state_active' }; // starting, active, or legacy-active (missing lifecycle) without heartbeat files: a pane that has not heartbeated yet is not provably dead
   return configState === 'unreadable' ? { unavailable: true } : { live: 'team_state_active' }; // a broken config is undecided, a manifest-only state can still be starting
 }
 // Candidate of the automatic cleanup: a finished task (verdict, kill or rejection) that waits for no leader decision,
@@ -1182,7 +1190,8 @@ async function rejectCommand(rest) {
 // removed the same way as reject. Without --tak a dry run: one JSON line with the plan (candidates with their age and
 // verdict, kept tasks with the reason), no call of omc, no write; exit 0, or 5 when a task is kept for a reason that
 // may need the leader (waiting_for_leader, a live signal, team_state_unavailable). With --tak every candidate is
-// removed like reject; exit 0 when all went, 5 when something was preserved, 1 when something failed.
+// removed like reject; exit 0 when all went, 5 when something was preserved, 1 when something failed (also a record
+// that cannot be read: it lands in `failed`, the remaining tasks are still processed).
 function sweepCommand(rest) {
   let tak = false;
   let ageH = null;
@@ -1208,28 +1217,40 @@ function sweepCommand(rest) {
     const failed = [];
     let keptAttention = false;
     for (const id of taskIds()) {
-      const z = readTask(id, env);
-      if (!z) continue;
-      const row = { id, team: z.team ?? null, verdict: verdictOf(z), end: (() => { const t = endTimeMs(z, id); return Number.isFinite(t) ? new Date(t).toISOString() : null; })() };
-      const c = await cleanupCandidate(z, id, env, { ageMs });
-      if (!c.candidate) {
-        const interesting = Boolean(z.team && !z.cleaned && (z.verdict || z.killed || z.rejected));
-        if (interesting && (c.reason === 'waiting_for_leader' || c.reason === 'launcher_alive' || c.reason === 'team_alive_heartbeat' || c.reason === 'team_state_active' || c.reason === 'team_state_unavailable')) keptAttention = true;
-        if (interesting) plan.push({ ...row, action: 'kept', reason: c.reason });
-        continue;
+      // One unreadable or undecidable record must not kill the sweep: a failure anywhere in the per-record flow (the
+      // read under the task file lock held over its limit, for example) lands in `failed`, the remaining tasks are
+      // still processed, and the JSON result is still printed (exit 1 through the failed count below).
+      try {
+        const z = readTask(id, env);
+        if (!z) continue;
+        const row = { id, team: z.team ?? null, verdict: verdictOf(z), end: (() => { const t = endTimeMs(z, id); return Number.isFinite(t) ? new Date(t).toISOString() : null; })() };
+        const c = await cleanupCandidate(z, id, env, { ageMs });
+        if (!c.candidate) {
+          const interesting = Boolean(z.team && !z.cleaned && (z.verdict || z.killed || z.rejected));
+          if (interesting && (c.reason === 'waiting_for_leader' || c.reason === 'launcher_alive' || c.reason === 'team_alive_heartbeat' || c.reason === 'team_state_active' || c.reason === 'team_state_unavailable')) keptAttention = true;
+          if (interesting) plan.push({ ...row, action: 'kept', reason: c.reason });
+          continue;
+        }
+        if (!tak) { plan.push({ ...row, action: 'would_remove', age_h: Number(((nowMs(env) - endTimeMs(z, id)) / SWEEP_AGE_MS).toFixed(1)) }); continue; }
+        const r = await removeTeam(z, env);
+        if (r.outcome === 'removed') { removed.push({ ...row, action: 'removed' }); console.error(`provider-task: sweep of ${id}: removed ${z.team}`); }
+        else if (r.outcome === 'preserved') { preserved.push({ ...row, action: 'preserved', detail: r.detail }); console.error(`provider-task: sweep of ${id}: kept (shutdown_preserved)${r.detail ? `: ${r.detail}` : ''}`); }
+        else { failed.push({ ...row, action: 'failed', detail: r.detail }); console.error(`provider-task: sweep of ${id}: failed${r.detail ? `: ${r.detail}` : ''}`); }
+      } catch (err) {
+        const detail = mask(String((err && err.message) || err));
+        failed.push({ id, team: null, verdict: null, end: null, action: 'failed', detail });
+        console.error(`provider-task: sweep of ${id}: failed: ${detail}`);
       }
-      if (!tak) { plan.push({ ...row, action: 'would_remove', age_h: Number(((nowMs(env) - endTimeMs(z, id)) / SWEEP_AGE_MS).toFixed(1)) }); continue; }
-      const r = await removeTeam(z, env);
-      if (r.outcome === 'removed') { removed.push({ ...row, action: 'removed' }); console.error(`provider-task: sweep of ${id}: removed ${z.team}`); }
-      else if (r.outcome === 'preserved') { preserved.push({ ...row, action: 'preserved', detail: r.detail }); console.error(`provider-task: sweep of ${id}: kept (shutdown_preserved)${r.detail ? `: ${r.detail}` : ''}`); }
-      else { failed.push({ ...row, action: 'failed', detail: r.detail }); console.error(`provider-task: sweep of ${id}: failed${r.detail ? `: ${r.detail}` : ''}`); }
     }
     console.log(JSON.stringify({ dry: !tak, age_h: ageH === null ? SWEEP_AGE_DEFAULT_H : ageH, plan, removed, preserved, failed }));
     if (failed.length > 0) process.exit(EXIT.FAILURE);
     if (preserved.length > 0 || keptAttention) process.exit(5); // kept tasks need the leader's attention (also with --tak, as in the dry run)
     process.exit(EXIT.OK);
   };
-  run();
+  // The promise is caught as well: nothing above is expected to reject any more (every per-record step is guarded), and
+  // a rejection must not end as an unhandled one (on the supported Node 20+ runtimes that would end the sweep without
+  // the JSON result and without a report).
+  run().catch((err) => { console.error(`provider-task: sweep failed: ${mask(String((err && err.message) || err))}`); process.exit(EXIT.FAILURE); });
 }
 
 const USAGE = `Usage: provider-task <subcommand>
