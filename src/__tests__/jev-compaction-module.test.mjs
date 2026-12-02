@@ -2914,6 +2914,8 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_VERDICTS', 'off', (c) => c.verdicts, 'off', 'active'],
     ['OMC_JEV_COMPACT_BLOCK_QUESTIONS', 'shared', (c) => c.blockQuestions, 'shared', 'full'],
     ['OMC_JEV_COMPACT_WINDOW_CHARS', '9000', (c) => c.windowChars, 9000, undefined],
+    ['OMC_JEV_COMPACT_BLOCK_RETRY_MS', '123000', (c) => c.blockRetryMs, 123000, 600000],
+    ['OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS', '999000', (c) => c.blockRetryMaxMs, 999000, 21600000],
     ['OMC_JEV_COMPACT_FULL_INPUT', 'active', (c) => c.fullInput, true, false],
     ['OMC_JEV_COMPACT_JEV_STAGES', 'active', (c) => c.jevStages, true, false],
     ['OMC_JEV_COMPACT_OWNER_LAST', 'active', (c) => c.ownerLast, true, false],
