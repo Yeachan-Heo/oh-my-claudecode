@@ -635,6 +635,40 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond("tmux -L ls -c 'kill -9 -1'"))).toMatch(/kill to every process/);
   });
+  it('(31a) a vanished getopt value of a socket option keeps the socket of the invocation for the command reading behind it: a private socket in front of a bare socket option stays private, the vanished value as the last socket word stays the default server', () => {
+    const passed = ['tmux -S /tmp/x -L kill-server', 'tmux -S /tmp/x --socket-name kill-server'];
+    const blocked = ['tmux -S /tmp/x -S kill-server', 'tmux -S /tmp/x --socket-path kill-server'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('tmux -S /tmp/x -S kill-server'))).toMatch(/tmux kill-server/);
+  });
+  it('(31b) a chain of 40 bare socket option pairs is evaluated in bounded time: the guard process answers instead of running into the timeout of the hook, the killer tail is refused by the kill rule itself and an ordinary tail passes', () => {
+    const chain = 'tmux' + ' -L -S'.repeat(40);
+    const killer = `${chain} -c 'kill -9 -1'`;
+    const innocent = `${chain} -c 'echo hi'`;
+    const decision = (r) => { try { return JSON.parse(r.stdout).hookSpecificOutput.permissionDecision; } catch { return ''; } };
+    let started = Date.now();
+    const subprocess = spawnSync(process.execPath, [GUARD], { input: js({ tool_name: 'Bash', tool_input: { command: killer } }), encoding: 'utf8', env: { PATH: process.env.PATH, ...ENV }, timeout: 5000 });
+    expect(decision(subprocess), 'the guard process answers the killer chain within 5 s').toBe('deny');
+    started = Date.now();
+    expect(denied(respond(killer)), killer).toBe(true);
+    const killerMs = Date.now() - started;
+    expect(reasonOf(respond(killer))).toMatch(/kill to every process/);
+    started = Date.now();
+    expect(denied(respond(innocent)), innocent).toBe(false);
+    const innocentMs = Date.now() - started;
+    expect(killerMs, `killer tail took ${killerMs} ms`).toBeLessThan(200);
+    expect(innocentMs, `innocent tail took ${innocentMs} ms`).toBeLessThan(200);
+  });
+  it('(31c) a line whose tmux readings exceed the work budget of the option walk is refused fail-closed as too complex to evaluate; the same shape within the budget still passes', () => {
+    const pairs = (n) => `tmux${Array.from({ length: n }, (x, i) => ` -L s${i} -S`).join('')} -c 'echo hi'`;
+    const blocked = pairs(80);
+    const passed = pairs(10);
+    const decision = (r) => { try { return JSON.parse(r.stdout).hookSpecificOutput.permissionDecision; } catch { return ''; } };
+    const subprocess = spawnSync(process.execPath, [GUARD], { input: js({ tool_name: 'Bash', tool_input: { command: blocked } }), encoding: 'utf8', env: { PATH: process.env.PATH, ...ENV }, timeout: 5000 });
+    expect(decision(subprocess), 'the guard process answers the over-budget chain within 5 s').toBe('deny');
+    expect(/too complex/.test(reasonOf(respond(blocked))), 'refused as too complex to evaluate').toBe(true);
+    expect(denied(respond(passed)), passed).toBe(false);
+  });
 
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
