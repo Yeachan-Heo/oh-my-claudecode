@@ -439,13 +439,15 @@ already in force; when the state or the pause file cannot be written at the entr
 the line is not logged then: the entry keeps the line in the state, and the first tick that stores and publishes the
 pause announces it (a pause that leaves before any publication succeeded is announced by no line), so a supervisor
 never misses the threshold of a pause the file holds.
-The line comes out once: after the announcement the state is written again without the kept line, so a restart, or a
-supervisor that runs the guard again with --once while the pause lasts, never sees the same entry twice. The usage
+The line comes out once: after the announcement the state is written again without the kept line (that write is tried a
+few times before the run returns, so a transient failure does not leave the line stored for the next run to announce
+again), so a restart, or a supervisor that runs the guard again with --once while the pause lasts, never sees the same
+entry twice. The usage
 snapshot that a model bucket entry keeps beside the log is written before the state file and the pause file, so a pause
 whose first write or publication failed still carries the snapshot of the reading that entered it when a later tick
 publishes it.
 
-The guard writes the state file (unpaused) first and removes the pause file after. If the state cannot be written, nothing changes: the pause stays in force and the next check tries again. If the pause file cannot be removed after the state was written, the removal is retried at every check and, after a restart, as a leftover (a start that cannot remove it stops with status 1 and is started again by the service manager).
+The guard writes the state file (unpaused) first and removes the pause file after. If the state cannot be written, nothing changes: the pause stays in force and the next check tries again. If the pause file cannot be removed after the state was written, the removal is retried at every check and, after a restart, as a leftover (a start that cannot remove it stops with status 1 and is started again by the service manager). An entry line a leaving pause kept for a write that failed is dropped with the leave, from the memory and from the state the leave writes: a later pause of the same kind never announces it.
 
 ## Stop and emergency release
 
