@@ -245,22 +245,25 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     // The worker rule is appended to the existing --append-system-prompt (one flag: claude may not accumulate repeated flags and would drop the git rule), or becomes its own.
     if (rule && advisorPresent) { const k = base.indexOf('--append-system-prompt'); if (k >= 0) base[k + 1] += `\n${rule}`; else base = withFlag(base, '--append-system-prompt', rule); }
   }
-  // The model of one task. Sources in this order: the pane environment (OMC_PROVIDER_TASK_MODEL, set by provider-task
-  // _start and delivered through the env passthrough of provider-team), then the `model` field of the task record
-  // <stateDir>/tasks/<id>.json (the team of a task is `ptask-<id>`), then the file provider-task-model.json in the team
-  // state (OMC_TEAM_STATE_ROOT, written by _start), then worker.model of the profile. The environment of a recovered
-  // pane is rebuilt from the getWorkerEnv allowlist, which carries neither OMC_PROVIDER_TASK_MODEL nor a state
-  // directory override, so for a task started with an override the record lookup reads the default state directory and
-  // misses; the team state file is the source that survives recovery. A value with a bad shape is ignored (start and
-  // _start validate the name, the files win). Only provider roles are switched; a Claude role never reads the value.
+  // The model of one task. A task team is `ptask-<id>`: that check comes before every source, so an ambient
+  // OMC_PROVIDER_TASK_MODEL (a shell export forwarded into the panes by the env passthrough of provider-team) never
+  // reaches a team that is not a task team. Inside a task team the sources are: the pane environment
+  // (OMC_PROVIDER_TASK_MODEL, set by provider-task _start and delivered through the env passthrough of provider-team),
+  // then the `model` field of the task record <stateDir>/tasks/<id>.json, then the file provider-task-model.json in the
+  // team state (OMC_TEAM_STATE_ROOT, written by _start), then worker.model of the profile. The environment of a
+  // recovered pane is rebuilt from the getWorkerEnv allowlist, which carries neither OMC_PROVIDER_TASK_MODEL nor a
+  // state directory override, so for a task started with an override the record lookup reads the default state
+  // directory and misses; the team state file is the source that survives recovery. A value with a bad shape is
+  // ignored (start and _start validate the name, the files win). Only provider roles are switched; a Claude role never
+  // reads the value.
   const taskModel = (() => {
     if (!onProvider) return null;
-    const shape = (v) => Boolean(v) && /^[A-Za-z0-9][A-Za-z0-9._\-[\]]*$/.test(v);
-    const fromEnv = typeof env.OMC_PROVIDER_TASK_MODEL === 'string' ? env.OMC_PROVIDER_TASK_MODEL.trim() : '';
-    if (shape(fromEnv)) return { value: fromEnv, source: 'env' };
     const m = TASK_TEAM_RE.exec(String(team || ''));
     const id = m ? m[1] : null;
     if (!id) return null;
+    const shape = (v) => Boolean(v) && /^[A-Za-z0-9][A-Za-z0-9._\-[\]]*$/.test(v);
+    const fromEnv = typeof env.OMC_PROVIDER_TASK_MODEL === 'string' ? env.OMC_PROVIDER_TASK_MODEL.trim() : '';
+    if (shape(fromEnv)) return { value: fromEnv, source: 'env' };
     let fromRecord = '';
     try {
       const record = JSON.parse(readFileSync(join(statePath(profile, env, 'tasks'), `${id}.json`), 'utf8'));

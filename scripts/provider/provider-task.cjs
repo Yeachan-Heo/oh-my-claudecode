@@ -597,10 +597,25 @@ async function startInternal(id) {
   // the record lookup of the worker reads the default state directory and misses the task; provider-worker.cjs reads
   // this file then. The removal of the team removes the file with the state.
   if (taskModel) {
-    const withState = join(teamDir, correction || z.team);
-    try {
-      if (existsSync(withState)) writeFileSync(join(withState, 'provider-task-model.json'), `${JSON.stringify({ model: taskModel })}\n`, { encoding: 'utf8', mode: 0o600 });
-    } catch { /* no file: the record lookup of the worker stays the source */ }
+    const persist = () => {
+      // The team state name is looked up again on every attempt (the poll above gives up after pollMs): a state that
+      // appears late can carry the corrected name `ptask-<id>-<text>` although the record still says z.team.
+      let entries = [];
+      try { entries = readdirSync(teamDir); } catch { entries = []; }
+      const name = entries.includes(z.team) ? z.team : (entries.find((w) => re.test(w)) || null);
+      if (!name) return false;
+      try { writeFileSync(join(teamDir, name, 'provider-task-model.json'), `${JSON.stringify({ model: taskModel })}\n`, { encoding: 'utf8', mode: 0o600 }); return true; }
+      catch { return false; } // a failed write is retried below
+    };
+    if (!persist()) {
+      // provider-team can create the state later than the poll watched (its quota request can wait): the write is
+      // retried every second until the state exists or the child ends, and once more right after it ended. Without the
+      // file a recovered pane would run on profile.worker.model.
+      const retry = setInterval(() => { if (persist()) clearInterval(retry); }, 1000);
+      const finish = () => { clearInterval(retry); persist(); };
+      child.once('close', finish);
+      child.once('error', finish);
+    }
   }
   // The child cannot be started (e.g. ENOENT): start_exit_code 127 and start_error from e.code, instead of an uncaught exception and a start that looks pending.
   let startError = null;
@@ -971,30 +986,45 @@ const launcherAlive = (z) => {
   if (z.start_pid_starttime === undefined || z.start_pid_starttime === null) return true;
   return readStarttime(z.start_pid) === z.start_pid_starttime;
 };
-// Live signals of the team, from the team state files only (no omc call): the lifecycle of config.json and the worker
-// heartbeat pids. Returns { unavailable: true } when the state root cannot be resolved (the cwd may be gone: nothing
-// can be decided), { live: null } when there is no live signal, else { live: reason }.
-async function teamLiveSignal(z) {
-  if (!z.team) return { live: null };
-  let dir;
-  try { dir = join(await teamStateDir(z.cwd || process.cwd()), z.team); } catch { return { unavailable: true }; }
-  let config = null;
-  try { config = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')); } catch { return { live: null }; } // no state or unreadable: no signal
-  const lifecycle = config && typeof config.lifecycle_state === 'string' ? config.lifecycle_state : null;
-  if (lifecycle !== 'starting' && lifecycle !== 'active') return { live: null };
-  let heartbeatSeen = false;
+// Heartbeats of the team state: 'alive' when a heartbeat pid is alive, 'dead' when heartbeat files exist and none is
+// alive (the panes heartbeated, so their death is proven), 'none' when there are no readable heartbeat files.
+const heartbeatSignal = (dir) => {
+  let seen = false;
   let workers = [];
   try { workers = readdirSync(join(dir, 'workers')); } catch { workers = []; }
   for (const w of workers) {
     let hb = null;
     try { hb = JSON.parse(readFileSync(join(dir, 'workers', w, 'heartbeat.json'), 'utf8')); } catch { continue; }
     if (hb && typeof hb.pid === 'number') {
-      heartbeatSeen = true;
-      if (isRunning(hb.pid)) return { live: 'team_alive_heartbeat' };
+      seen = true;
+      if (isRunning(hb.pid)) return 'alive';
     }
   }
-  if (!heartbeatSeen) return { live: 'team_state_active' };
-  return { live: null };
+  return seen ? 'dead' : 'none';
+};
+// Live signals of the team, from the team state files only (no omc call): the lifecycle of config.json and the worker
+// heartbeat pids. A manifest-only state (config.json absent, manifest.json present) is a recoverable shape
+// (readTeamConfig, src/team/monitor.ts): the team can still be starting, so the heartbeats decide there as well. An
+// unreadable config.json leaves the lifecycle undecidable: without a live heartbeat the signal is unavailable (kept).
+// Returns { unavailable: true } when the state cannot be resolved or decided (the cwd may be gone: nothing can be
+// decided), { live: null } when there is no live signal, else { live: reason }.
+async function teamLiveSignal(z) {
+  if (!z.team) return { live: null };
+  let dir;
+  try { dir = join(await teamStateDir(z.cwd || process.cwd()), z.team); } catch { return { unavailable: true }; }
+  let config = null;
+  let configState = 'absent';
+  try { config = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')); configState = 'read'; } catch (e) { if (e && e.code !== 'ENOENT') configState = 'unreadable'; }
+  const lifecycle = config && typeof config.lifecycle_state === 'string' ? config.lifecycle_state : null;
+  // A state that can still hold live panes: a starting or active lifecycle, a manifest-only shape (recoverable), or a
+  // config that cannot be read (the lifecycle is unknown). A finished lifecycle, or no state shape at all, has no signal.
+  const liveCapable = configState === 'read' ? (lifecycle === 'starting' || lifecycle === 'active') : (existsSync(join(dir, 'manifest.json')) || configState === 'unreadable');
+  if (!liveCapable) return { live: null };
+  const heartbeat = heartbeatSignal(dir);
+  if (heartbeat === 'alive') return { live: 'team_alive_heartbeat' };
+  if (heartbeat === 'dead') return { live: null }; // panes that heartbeated and died: provably dead
+  if (configState === 'read') return { live: 'team_state_active' }; // starting or active without heartbeat files: a pane that has not heartbeated yet is not provably dead
+  return configState === 'unreadable' ? { unavailable: true } : { live: 'team_state_active' }; // a broken config is undecided, a manifest-only state can still be starting
 }
 // Candidate of the automatic cleanup: a finished task (verdict, kill or rejection) that waits for no leader decision,
 // carries no cleanup stamp and shows no live signal. sweep adds the age threshold. Returns { candidate: true } or

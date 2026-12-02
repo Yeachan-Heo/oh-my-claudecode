@@ -1490,4 +1490,14 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     expect(g.rows().at(-1).started_with.model_source).toBe('record');
   });
 
+  it('(task-model-e) the task-team check comes before every source: an ambient OMC_PROVIDER_TASK_MODEL of the caller reaches only task teams, a plain team stays on the profile model', () => {
+    const f = fixture();
+    const r = f.run({ ...TEAM, OMC_PROVIDER_TASK_MODEL: 'acme-ambient-model' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(arg(r, '--model')).toBe('haiku');
+    const row = f.rows().at(-1);
+    expect(row.started_with.model).toBe('haiku');
+    expect(row.started_with.model_source).toBeUndefined();
+  });
+
 });
