@@ -170,9 +170,9 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
 
   it('(22b) workerArgs: appends the git rule to an existing --append-system-prompt (both forms), adds its own when absent, drops --dangerously-skip-permissions, leaves arguments after -- untouched', () => {
     const first = settings.workerArgs(['-p', '--dangerously-skip-permissions', '--append-system-prompt', 'OLD', '--', 'PROMPT']);
-    expect(first).toEqual(['-p', '--append-system-prompt', `OLD\n${settings.GIT_RULE}`, '--tools', settings.EXECUTOR_TOOLS, '--permission-mode', 'dontAsk', '--', 'PROMPT']);
+    expect(first).toEqual(['-p', '--append-system-prompt', `OLD\n${settings.GIT_RULE}`, '--tools', settings.EXECUTOR_TOOLS, '--permission-mode', 'dontAsk', '--setting-sources', settings.PROJECT_SETTING_SOURCES, '--', 'PROMPT']);
     const second = settings.workerArgs(['--append-system-prompt=OLD']);
-    expect(second).toEqual([`--append-system-prompt=OLD\n${settings.GIT_RULE}`, '--tools', settings.EXECUTOR_TOOLS, '--permission-mode', 'dontAsk']);
+    expect(second).toEqual([`--append-system-prompt=OLD\n${settings.GIT_RULE}`, '--tools', settings.EXECUTOR_TOOLS, '--permission-mode', 'dontAsk', '--setting-sources', settings.PROJECT_SETTING_SOURCES]);
     const third = settings.workerArgs(['-p']);
     expect(third.includes('--append-system-prompt')).toBe(true);
     expect(third[third.indexOf('--append-system-prompt') + 1]).toContain('git config');

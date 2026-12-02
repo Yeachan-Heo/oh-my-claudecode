@@ -1,0 +1,239 @@
+/* global process, URL */
+// The system-prompt append of a provider worker: one channel for the whole append of the wrapper
+// (the caller text with the git rule, the project instructions, the worker rule). Default the file
+// road (--append-system-prompt-file in the worker-settings directory, mode 600, swept with the
+// copies), the fallback road (the caller passed their own --append-system-prompt-file) pushes the
+// append as one --append-system-prompt argument under the execve byte budget. An unwritable append
+// file refuses the start; a state directory inside a work tree git does not ignore is refused.
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { makeTmp, writeProfile } from './_helpers.mjs';
+
+const WORKER_SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-worker.cjs', import.meta.url));
+const RULE_FILE = fileURLToPath(new URL('../../../templates/provider/worker-rule.md', import.meta.url));
+const require = createRequire(import.meta.url);
+const settingsLib = require('../../../scripts/provider/lib/settings.cjs');
+const instructionsLib = require('../../../scripts/provider/lib/instructions.cjs');
+const TEAM = { OMC_TEAM_WORKER: 'team-a/worker-1', OMC_TEAM_NAME: 'team-a', OMC_TEAM_ROLE: 'executor' };
+const DAY_MS = 86400_000;
+
+describe.skipIf(process.platform === 'win32')('provider worker append file', () => {
+  let tmp;
+  let realClaude;
+  let counter = 0;
+  beforeAll(() => {
+    tmp = makeTmp('provider-append-');
+    realClaude = join(tmp.dir, 'real-claude');
+    writeFileSync(realClaude, [
+      `#!${process.execPath}`,
+      "const fs = require('node:fs');",
+      'const home = process.env.HOME;',
+      "fs.writeFileSync(home + '/fake.argv', JSON.stringify(process.argv.slice(2)));",
+      'process.exit(0);',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    chmodSync(realClaude, 0o755);
+  });
+  afterAll(() => tmp.cleanup());
+
+  const fixture = () => {
+    const dir = join(tmp.dir, `f${++counter}`);
+    mkdirSync(join(dir, 'home'), { recursive: true });
+    const p = writeProfile(dir, {}, { tuned: true });
+    const home = p.env.HOME;
+    const run = (extraEnv = {}, args = ['--dangerously-skip-permissions'], { cwd, stdout = [] } = {}) => {
+      const env = { ...p.env, OMC_PROVIDER_CLAUDE_BIN: realClaude, ...extraEnv };
+      for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key];
+      const r = spawnSync(process.execPath, [WORKER_SCRIPT, ...args], { encoding: 'utf8', env, cwd });
+      let argv = null;
+      try { argv = JSON.parse(readFileSync(join(home, 'fake.argv'), 'utf8')); } catch { /* claude not called */ }
+      return { status: r.status, stderr: r.stderr, stdout: r.stdout, stdoutFile: stdout.join(''), argv, called: argv !== null };
+    };
+    const state = (env = {}) => {
+      const base = env.OMC_PROVIDER_STATE_DIR || join(dir, 'state');
+      return join(base, 'worker-settings');
+    };
+    const rows = (env = {}) => {
+      const base = env.OMC_PROVIDER_STATE_DIR || join(dir, 'state');
+      const file = join(base, 'workers.jsonl');
+      return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
+    };
+    return { dir, home, state, rows, run };
+  };
+
+  const workerRule = (() => { try { return readFileSync(RULE_FILE, 'utf8').trim(); } catch { return ''; } })();
+
+  it('(AF-1) default road: one --append-system-prompt-file in the worker-settings directory (mode 600) carries the git rule, then the project instructions, then the worker rule; the plain --append-system-prompt is gone', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-REPO-AF1\n');
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, ['--dangerously-skip-permissions'], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    const at = r.argv.indexOf('--append-system-prompt-file');
+    expect(at).toBeGreaterThan(0);
+    expect(r.argv).not.toContain('--append-system-prompt');
+    const file = r.argv[at + 1];
+    expect(file.startsWith(`${f.state()}/worker-prompt-`)).toBe(true);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    const text = readFileSync(file, 'utf8');
+    expect(text).toContain('git config'); // the git rule of the caller append comes first
+    expect(text.indexOf('git config')).toBeLessThan(text.indexOf('Contents of'));
+    expect(text).toContain(`Contents of ${join(repo, 'CLAUDE.md')} (project instructions)`);
+    expect(text).toContain('MARKER-REPO-AF1');
+    if (workerRule) expect(text.indexOf('Contents of')).toBeLessThan(text.indexOf(workerRule));
+    expect(r.stderr).not.toContain(join(repo, 'CLAUDE.md'));
+  });
+
+  it('(AF-2) the caller text of --append-system-prompt (both spellings) is absorbed into the file, one flag in the argv', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, ['--append-system-prompt', 'MARKER-CALLER-AF2', '--append-system-prompt='], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    // Only one spelling survives in the fixture call above (claude keeps the last), so run the equals form on its own:
+    const r2 = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, ['--append-system-prompt=MARKER-CALLER-EQ-AF2'], { cwd: repo });
+    expect(r2.status, r2.stderr).toBe(0);
+    const text = readFileSync(r2.argv[r2.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    expect(text.startsWith('MARKER-CALLER-EQ-AF2\n')).toBe(true);
+    expect(text).toContain('git config');
+    expect(r2.argv.filter((a) => a === '--append-system-prompt' || a.startsWith('--append-system-prompt=')).length).toBe(0);
+  });
+
+  it('(AF-3) fallback road: the caller passed their own --append-system-prompt-file, the append goes as one --append-system-prompt argument and no second file flag is added', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-REPO-AF3\n');
+    const own = join(f.dir, 'own-append.txt');
+    writeFileSync(own, 'MARKER-OWN-AF3\n');
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, ['--append-system-prompt-file', own], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.argv).not.toContain('--append-system-prompt-file='); // no file the wrapper wrote
+    expect(r.argv.indexOf('--append-system-prompt-file')).toBeGreaterThanOrEqual(0);
+    const k = r.argv.indexOf('--append-system-prompt');
+    expect(k).toBeGreaterThan(0);
+    const text = r.argv[k + 1];
+    expect(text).toContain('MARKER-REPO-AF3');
+    expect(text).toContain('git config');
+    expect(r.argv).toEqual([...r.argv.slice(0, k), '--append-system-prompt', text, ...r.argv.slice(k + 2)]); // exactly one plain spelling
+  });
+
+  it('(AF-4) fallback budget: an instruction section over the execve byte budget is skipped whole with one stderr line naming the limit, the start goes on', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(repo, 'CLAUDE.md'), 'x'.repeat(instructionsLib.TOTAL_LIMIT_ARG));
+    const own = join(f.dir, 'own-append.txt');
+    writeFileSync(own, 'MARKER-OWN-AF4\n');
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, ['--append-system-prompt-file', own], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stderr).toContain(`${join(repo, 'CLAUDE.md')} not carried`);
+    expect(r.stderr).toContain('execve');
+    const k = r.argv.indexOf('--append-system-prompt');
+    expect(r.argv[k + 1]).not.toContain('Contents of');
+  });
+
+  it('(AF-5) an unwritable append file refuses the start with a readable line (exit 2, ENAMETOOLONG past the path limit), no session starts and no start row is written', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    // A state directory whose worker-settings directory sits just under the path length limit: the
+    // settings copy (worker-*.json) still fits, the worker-prompt-*.txt name beside it (7 characters
+    // longer) runs past the 4096-byte path limit.
+    const nameLen = 'worker-prompt-team-a-worker-1-0000000000000-aaaaaaaa.txt'.length;
+    const settingsDirLen = 4096 - nameLen + 1; // the settings copy (7 characters shorter) fits, the append file does not
+    const components = [];
+    let remaining = settingsDirLen - '/worker-settings'.length - join(tmp.dir, '').length - 1;
+    while (remaining > 240) { components.push('d'.repeat(240)); remaining -= 241; }
+    if (remaining > 0) components.push('d'.repeat(remaining));
+    const stateDir = join(tmp.dir, ...components);
+    expect(stateDir.length).toBe(settingsDirLen - '/worker-settings'.length);
+    mkdirSync(stateDir, { recursive: true });
+    const env = { ...TEAM, ANTHROPIC_API_KEY: 'x', OMC_PROVIDER_STATE_DIR: stateDir };
+    const r = f.run(env, [], { cwd: repo });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('cannot be written');
+    expect(r.stderr).toContain('ENAMETOOLONG');
+    expect(r.stderr).not.toMatch(/\n\s+at /); // a readable line, no stack trace
+    expect(r.called).toBe(false);
+    expect(f.rows(env).some((x) => x.started_with)).toBe(false); // the refusal happens before the start row
+    expect(f.rows(env).at(-1)).toMatchObject({ result: 'aborted-bad-config', session_id: null, reason: expect.stringContaining('cannot be written') }); // the refusal leaves its row
+    const copies = readdirSync(join(stateDir, 'worker-settings'));
+    expect(copies.some((name) => /^worker-.*\.json$/.test(name))).toBe(true); // the settings copy of the refused start is there for the cleanup
+  });
+
+  it('(AF-6) a state directory inside a work tree that git does not ignore is refused (exit 2, the copy or the append file could be committed); with the file shapes ignored the start goes on', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(join(repo, 'state-put'), { recursive: true });
+    spawnSync('git', ['init', '-q'], { cwd: repo });
+    writeFileSync(join(repo, '.gitignore'), 'state-put/worker-settings/worker-*.json\n');
+    const env = { ...TEAM, ANTHROPIC_API_KEY: 'x', OMC_PROVIDER_STATE_DIR: join(repo, 'state-put') };
+    const refused = f.run(env, [], { cwd: repo });
+    expect(refused.status).toBe(2);
+    expect(refused.stderr).toContain('lies inside the work tree');
+    expect(refused.called).toBe(false);
+    expect(f.rows(env).at(-1)).toMatchObject({ result: 'aborted-bad-config', session_id: null, reason: expect.stringContaining('lies inside the work tree') }); // the refusal leaves its row
+    // The append-file shape joins: with only the json shapes ignored the append file probe refuses.
+    writeFileSync(join(repo, '.gitignore'), 'state-put/worker-settings/worker-prompt-*-*.txt\n');
+    const refused2 = f.run(env, [], { cwd: repo });
+    expect(refused2.status).toBe(2);
+    expect(refused2.stderr).toContain('lies inside the work tree');
+    // Both shapes ignored: the start goes on.
+    writeFileSync(join(repo, '.gitignore'), 'state-put/worker-settings/worker-*.json\nstate-put/worker-settings/worker-prompt-*-*.txt\n');
+    const ok = f.run(env, [], { cwd: repo });
+    expect(ok.status, ok.stderr).toBe(0);
+    expect(ok.called).toBe(true);
+    // The whole directory ignored: the start goes on too.
+    writeFileSync(join(repo, '.gitignore'), 'state-put/\n');
+    const ok2 = f.run(env, [], { cwd: repo });
+    expect(ok2.status, ok2.stderr).toBe(0);
+  });
+
+  it('(AF-7) no instructions and no rule: the append is still one file with the git rule; the sweep removes the append files with the copies after two days', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    const file = r.argv[r.argv.indexOf('--append-system-prompt-file') + 1];
+    expect(readFileSync(file, 'utf8')).toContain('git config');
+    if (workerRule) expect(readFileSync(file, 'utf8')).toContain(workerRule);
+    // The sweep: a stale append file and a stale copy go, a fresh one stays.
+    const dir = f.state();
+    const stale = join(dir, 'worker-prompt-team-a-worker-1-0000000000000-aaaaaaaa.txt');
+    writeFileSync(stale, 'x');
+    utimesSync(stale, new Date(Date.now() - 3 * DAY_MS), new Date(Date.now() - 3 * DAY_MS));
+    settingsLib.sweepCopies(dir);
+    expect(existsSync(stale)).toBe(false);
+    expect(existsSync(file)).toBe(true);
+  });
+
+  it('(AF-8) a Claude role reads no instructions and gets no append file: the arguments stay as they are', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-REPO-AF8\n');
+    const r = f.run({ ...TEAM, OMC_TEAM_ROLE: 'code-reviewer', ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.argv).not.toContain('--append-system-prompt-file');
+    expect(r.argv.join(' ')).not.toContain('MARKER-REPO-AF8');
+    expect(r.stderr).not.toContain(join(repo, 'CLAUDE.md'));
+  });
+  it('(AF-9) two --append-system-prompt values of the caller are both absorbed', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, ['--append-system-prompt', 'MARKER-A-AF9', '--append-system-prompt', 'MARKER-B-AF9'], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.argv.filter((a) => a === '--append-system-prompt' || a.startsWith('--append-system-prompt='))).toEqual([]);
+    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    expect(text).toContain('MARKER-A-AF9');
+    expect(text).toContain('MARKER-B-AF9');
+  });
+});

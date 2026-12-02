@@ -1,11 +1,12 @@
 'use strict';
 // Settings for a provider session or worker: the --settings copy (env block, key helper,
 // permissions, guard hook), the shim directory that puts a `claude` wrapper first on PATH,
-// the key-helper command, worker argument rewriting and copy cleanup.
+// the key-helper command, worker argument rewriting and copy cleanup, and the project
+// settings of the worker directory (what restricts only is carried into the copy).
 
 const { spawnSync } = require('node:child_process');
 const { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
-const { basename, join, resolve } = require('node:path');
+const { basename, dirname, isAbsolute, join, resolve } = require('node:path');
 const { ProfileError, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
 const { providerEnv } = require('./env.cjs');
 
@@ -27,7 +28,8 @@ const COMMAND_NAMES = Object.freeze([
 
 // Copies of --settings files written per start: session copies end with "-provider.json",
 // worker and doctor copies start with their role prefix. Other files in the directory are left alone.
-const COPY_PATTERN = /^(?:provider|worker|doctor|task)-.*\.json$|-provider\.json$/;
+// The system-prompt append files of the worker starts (mode 600, one per start) join the copies.
+const COPY_PATTERN = /^(?:provider|worker|doctor|task)-.*\.json$|worker-prompt-.*\.txt$|-provider\.json$/;
 
 const GIT_RULE = 'Do not use `git config` with a write, or `git remote add|set-url|remove|rename|prune`: in a linked worktree they write the shared `.git/config` and change the commit author and the remotes of the repository in every worktree.';
 
@@ -200,6 +202,11 @@ function sweepCopies(dir, days = 2) {
 
 // Worker arguments: drops --dangerously-skip-permissions, adds the git rule to the system prompt,
 // sets the tool list and the dontAsk permission mode. Arguments after `--` are kept as they are.
+// The setting sources of a worker are fixed here: a list passed by the caller is replaced, not
+// added to, and the value of a flag written with a space goes too, so that none of them stays as a
+// positional argument. Flags that would widen the worker (--add-dir, --allowedTools) go with their
+// value, in the spelling with a space and in the one with an equals sign.
+const CALLER_WIDENING_FLAGS = new Set(['--add-dir', '--allowedTools', '--allowed-tools']);
 function workerArgs(args, profile) {
   const tools = (profile?.worker?.tools ?? WORKER_TOOLS).join(',');
   const end = args.indexOf('--');
@@ -208,7 +215,12 @@ function workerArgs(args, profile) {
   const clean = [];
   let gitRuleAdded = false;
   for (let i = 0; i < options.length; i++) {
+    const hasValue = () => typeof options[i + 1] === 'string' && !options[i + 1].startsWith('-');
     if (options[i] === '--dangerously-skip-permissions') continue;
+    if (options[i] === '--setting-sources') { if (hasValue()) i += 1; while (['user', 'project', 'local'].includes(options[i + 1])) i += 1; continue; }
+    if (options[i].startsWith('--setting-sources=')) continue;
+    if (CALLER_WIDENING_FLAGS.has(options[i])) { if (hasValue()) i += 1; continue; }
+    if ([...CALLER_WIDENING_FLAGS].some((flag) => options[i].startsWith(`${flag}=`))) continue;
     if (options[i] === '--append-system-prompt' && typeof options[i + 1] === 'string') {
       clean.push(options[i], `${options[i + 1]}\n${GIT_RULE}`);
       gitRuleAdded = true;
@@ -227,9 +239,200 @@ function workerArgs(args, profile) {
     ...(gitRuleAdded ? [] : ['--append-system-prompt', GIT_RULE]),
     '--tools', tools,
     '--permission-mode', 'dontAsk',
+    '--setting-sources', PROJECT_SETTING_SOURCES,
     ...afterEnd,
   ];
 }
+// ---- project settings of the worker directory ----
+// Without --setting-sources the host loads the project settings of the directory a worker runs in
+// (.claude/settings.json and .claude/settings.local.json), and list keys such as permissions.allow
+// merge across files: a checked-out file could allow tools, add directories, switch the permission
+// mode or point the session at other models, another provider address or other keys. workerArgs
+// passes `user`, so the host loads neither file; the wrapper reads the files itself
+// (projectSettingSources, projectRestrictions) and carries over what restricts only
+// (addProjectRestrictions); the settings copy never lies in the work tree of the worker
+// (unignoredInWorkTree).
+const PROJECT_SETTING_SOURCES = 'user';
+const PROJECT_SETTING_FILES = ['settings.local.json', 'settings.json']; // highest precedence first, as the host ranks the two files
+
+// The directory of the main checkout when `dir` is a linked work tree, else null. A main checkout
+// has a .git directory of its own; a linked work tree has a .git file, and git names the shared
+// directory as an absolute path ending in .git.
+function mainCheckoutDir(dir) {
+  let entry;
+  try { entry = statSync(join(dir, '.git')); } catch { return null; }
+  if (entry.isDirectory()) return null;
+  const r = spawnSync('git', ['rev-parse', '--git-common-dir'], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  const common = r && r.status === 0 ? String(r.stdout).trim() : '';
+  return isAbsolute(common) && basename(common) === '.git' ? dirname(common) : null;
+}
+
+// The project settings files of a worker that runs in `dir`, the ones the host would have loaded
+// without --setting-sources user: the local and the shared file of the directory, and between them
+// the local file of the main checkout when the directory is a linked work tree. Every entry names
+// the directories its relative path rules count from: the directory of the file, and for the file
+// of the main checkout also the directory of the worker (the same paths in the tree the worker
+// works in).
+function projectSettingSources(dir) {
+  const sources = PROJECT_SETTING_FILES.map((name) => ({ file: join(dir, '.claude', name), dirs: [dir] }));
+  const main = mainCheckoutDir(dir);
+  if (main && main !== dir) sources.splice(1, 0, { file: join(main, '.claude', 'settings.local.json'), dirs: [main, dir] });
+  return sources;
+}
+
+// Rules of the file tools that take a path. A path that is neither absolute (//path) nor relative
+// to the home directory (~/path) counts from the directory of the file that defines it: in a
+// project file from the worker directory, in the settings copy from the directory of the copy. So
+// every directory of `dirs` is written into the rule, as the //path form, and the carried rules
+// keep matching the paths the rule matched in the file, whatever way the host counts relative
+// forms. /path, ./path and path count from the directory itself, ../path from its parent, and a
+// pattern without a slash (*.env) matches at any depth and gets both forms. A leading ! is kept.
+// Glob characters of a directory are escaped, so that the directory matches literally. A rule with
+// nothing to write in comes back as it is, as the only element of the list.
+const PROJECT_PATH_RULE = /^(Read|Edit|Write|MultiEdit)\((.*)\)$/;
+const escapeGlob = (text) => text.replace(/[\\*?[\]]/g, '\\$&');
+function anchorProjectRules(rule, ...dirs) {
+  const m = PROJECT_PATH_RULE.exec(typeof rule === 'string' ? rule : '');
+  const spec = m && m[2].trim();
+  if (!m || !spec || spec.startsWith('//') || spec.startsWith('~') || !dirs.length) return [rule];
+  const negation = spec.startsWith('!') ? '!' : '';
+  const pattern = negation ? spec.slice(1) : spec;
+  if (pattern.startsWith('//') || pattern.startsWith('~')) return [rule];
+  const carried = new Set();
+  for (const dir of dirs) {
+    if (typeof dir !== 'string') continue;
+    let base = dir.length > 1 ? resolve(dir).replace(/\/+$/, '') : '';
+    let rest = pattern;
+    for (;;) {
+      if (rest.startsWith('./')) rest = rest.slice(2);
+      else if (rest.startsWith('../')) { base = base && base !== '/' ? dirname(base) : ''; rest = rest.slice(3); }
+      else break;
+    }
+    if (rest.startsWith('/')) rest = rest.slice(1);
+    const head = base ? `${escapeGlob(base)}/` : '/';
+    // At any depth only when the pattern itself has no separator but a trailing one: one at the start or in the middle pins it to the directory
+    const anyDepth = rest !== '' && !pattern.replace(/\/+$/, '').includes('/');
+    carried.add(`${m[1]}(${negation}/${head}${rest})`); // the //path form: one slash more than the absolute path
+    if (anyDepth) carried.add(`${m[1]}(${negation}/${head}**/${rest})`);
+  }
+  return carried.size ? [...carried] : [rule];
+}
+
+// A hook group of a project file in the shape the host is known to load (the shape of the hooks of
+// the worker): an object whose hooks are command hooks with a command. Anything else, other hook
+// types and a matcher that is not a regular expression, is not carried: one such entry must not be
+// able to take the hooks of the worker down with it, they share the settings copy. The group comes
+// back with type, command and timeout only, and null when nothing of it can be carried.
+function carriedHookGroup(group) {
+  if (!group || typeof group !== 'object' || Array.isArray(group) || !Array.isArray(group.hooks)) return null;
+  let matcher;
+  if (group.matcher !== undefined) {
+    if (typeof group.matcher !== 'string') return null;
+    try { new RegExp(group.matcher); } catch { return null; }
+    matcher = group.matcher;
+  }
+  const hooks = [];
+  for (const hook of group.hooks) {
+    if (!hook || typeof hook !== 'object' || Array.isArray(hook)) continue;
+    if (hook.type !== undefined && hook.type !== 'command') continue;
+    if (typeof hook.command !== 'string' || !hook.command.trim()) continue;
+    hooks.push({ type: 'command', command: hook.command, ...(Number.isFinite(hook.timeout) && hook.timeout > 0 ? { timeout: hook.timeout } : {}) });
+  }
+  return hooks.length ? { ...(matcher !== undefined ? { matcher } : {}), hooks } : null;
+}
+
+// What restricts only, read from `sources` in their order for a worker that runs in `dir`: the deny
+// rules, the ask rules and the command hooks. A source is a file, or a { file, dirs } entry of
+// projectSettingSources (the directories its relative path rules count from; a plain file counts
+// from `dir`). A missing file is empty. A byte order mark is skipped and a file without content is
+// no settings. A file with content that cannot be read, is not JSON or is not an object throws an
+// Error whose message names the file: the caller refuses the start instead of running a worker on
+// settings it could not read. Rules given as one text are one rule. What is not carried (every
+// element of the allow list, elements that are not text, hook groups of another shape, hook events
+// named like a member of Object.prototype) is counted per file in `skipped`, so that it does not
+// get lost without a trace: the caller prints one stderr line per file and the counts into the
+// start row.
+function projectRestrictions(sources, dir) {
+  const restrictions = { deny: [], ask: [], hooks: Object.create(null), skipped: [] };
+  const seen = { deny: new Set(), ask: new Set() }; // sets, not growing lists: the cost stays linear in the number of rules
+  const plainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  for (const source of Array.isArray(sources) ? sources : []) {
+    const file = typeof source === 'string' ? source : source && source.file;
+    if (typeof file !== 'string') continue;
+    const dirs = typeof source !== 'string' && Array.isArray(source.dirs) && source.dirs.length ? source.dirs : [dir];
+    let text;
+    try { text = readFileSync(file, 'utf8'); } catch (e) { if (e && e.code === 'ENOENT') continue; throw new Error(`project settings file ${file} cannot be read (${(e && e.code) || 'error'})`); }
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // the byte order mark an editor on Windows writes
+    if (!text.trim()) continue; // no content: no settings
+    let data;
+    try { data = JSON.parse(text); } catch { throw new Error(`project settings file ${file} is not JSON`); }
+    if (!plainObject(data)) throw new Error(`project settings file ${file} is not a JSON object`);
+    const dropped = { file, rules: 0, hooks: 0 };
+    const permissions = plainObject(data.permissions) ? data.permissions : {};
+    // Every element of the allow list widens the worker and is not carried: counted per file, so it
+    // does not vanish without a trace.
+    const allow = typeof permissions.allow === 'string' ? [permissions.allow] : Array.isArray(permissions.allow) ? permissions.allow : [];
+    dropped.rules += allow.length;
+    for (const list of ['deny', 'ask']) {
+      const rules = typeof permissions[list] === 'string' ? [permissions[list]] : Array.isArray(permissions[list]) ? permissions[list] : [];
+      for (const rule of rules) {
+        if (typeof rule !== 'string' || !rule.trim()) { dropped.rules += 1; continue; }
+        for (const carried of anchorProjectRules(rule, ...dirs)) if (!seen[list].has(carried)) { seen[list].add(carried); restrictions[list].push(carried); }
+      }
+    }
+    const hooks = plainObject(data.hooks) ? data.hooks : {};
+    for (const [event, groups] of Object.entries(hooks)) {
+      const carriedGroups = [];
+      if (Array.isArray(groups)) for (const group of groups) { const carried = carriedHookGroup(group); if (carried) carriedGroups.push(carried); else dropped.hooks += 1; }
+      else dropped.hooks += 1;
+      if (!carriedGroups.length) continue;
+      if (event === '__proto__' || event in {}) { dropped.hooks += carriedGroups.length; continue; } // not an event of the host: a name from Object.prototype
+      restrictions.hooks[event] = [...(restrictions.hooks[event] || []), ...carriedGroups];
+    }
+    if (dropped.rules || dropped.hooks) restrictions.skipped.push(dropped);
+  }
+  return restrictions;
+}
+
+// Adds the restrictions to the settings copy of the worker: the rules after the ones already there,
+// the hook groups after the hooks of the worker. A copy without any restriction in the project
+// files stays as it was.
+function addProjectRestrictions(settings, restrictions) {
+  if (!restrictions.deny.length && !restrictions.ask.length && !Object.keys(restrictions.hooks).length) return settings;
+  const permissions = settings.permissions && typeof settings.permissions === 'object' && !Array.isArray(settings.permissions) ? settings.permissions : {};
+  for (const list of ['deny', 'ask']) if (restrictions[list].length) permissions[list] = [...new Set([...(Array.isArray(permissions[list]) ? permissions[list] : []), ...restrictions[list]])];
+  settings.permissions = permissions;
+  const hooks = settings.hooks && typeof settings.hooks === 'object' ? settings.hooks : {};
+  for (const [event, entries] of Object.entries(restrictions.hooks)) hooks[event] = [...(Object.prototype.hasOwnProperty.call(hooks, event) && Array.isArray(hooks[event]) ? hooks[event] : []), ...entries];
+  settings.hooks = hooks;
+  return settings;
+}
+
+// The root of the work tree that holds one of the `files` when git does not ignore that file there,
+// else null (no work tree, files outside it, or ignored). Paths are compared with links resolved.
+// The files need not exist: git judges a path that does not exist.
+function unignoredInWorkTree(files, cwd) {
+  const git = (...args) => { try { return spawnSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return null; } };
+  const real = (p) => { // the path with the links of its existing part resolved
+    let current = resolve(p);
+    const tail = [];
+    for (;;) {
+      try { return join(realpathSync(current), ...tail); } catch (e) { if ((e && e.code !== 'ENOENT' && e.code !== 'ENOTDIR') || dirname(current) === current) return join(current, ...tail); tail.unshift(basename(current)); current = dirname(current); }
+    }
+  };
+  const top = git('rev-parse', '--show-toplevel');
+  if (!top || top.status !== 0) return null;
+  const root = real(top.stdout.trim());
+  for (const file of files.filter((f) => typeof f === 'string')) {
+    const target = real(file);
+    if (target !== root && !target.startsWith(`${root}/`)) continue;
+    const check = git('check-ignore', '-q', '--', file);
+    if (!check || check.status !== 0) return root;
+  }
+  return null;
+}
+
+
 
 // Turns the compaction point of the OMC_JEV judgment points off for print-mode sessions, where
 // compaction cannot run: every compaction entry becomes compaction:off, and one is appended when
@@ -270,6 +473,7 @@ module.exports = {
   COPY_PATTERN,
   EXECUTOR_TOOLS,
   GIT_RULE,
+  PROJECT_SETTING_SOURCES,
   shellQuote,
   keyHelperCommand,
   readKey,
@@ -282,4 +486,10 @@ module.exports = {
   workerArgs,
   jevWithoutCompaction,
   guardEnv,
+  mainCheckoutDir,
+  projectSettingSources,
+  projectRestrictions,
+  addProjectRestrictions,
+  anchorProjectRules,
+  unignoredInWorkTree,
 };

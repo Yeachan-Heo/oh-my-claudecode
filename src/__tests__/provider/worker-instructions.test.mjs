@@ -1,0 +1,264 @@
+/* global process, Buffer */
+// Project instructions of a provider worker: the chain of CLAUDE.md / CLAUDE.local.md / AGENTS.md
+// files the host would load with the project source on, the @path imports, the resolved-path
+// filters (document extensions, secret names, secrets directories, the task-area boundary, a
+// carried project deny rule) and the per-file and total byte budgets.
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createRequire } from 'node:module';
+import { makeTmp } from './_helpers.mjs';
+
+const require = createRequire(import.meta.url);
+const instructions = require('../../../scripts/provider/lib/instructions.cjs');
+
+describe.skipIf(process.platform === 'win32')('provider worker project instructions', () => {
+  let tmp;
+  let counter = 0;
+  beforeAll(() => {
+    tmp = makeTmp('provider-instructions-');
+  });
+  afterAll(() => tmp.cleanup());
+
+  const work = (files = {}) => {
+    const dir = join(tmp.dir, `w${++counter}`);
+    mkdirSync(dir, { recursive: true });
+    for (const [name, text] of Object.entries(files)) {
+      const file = join(dir, name);
+      mkdirSync(join(file, '..'), { recursive: true });
+      writeFileSync(file, text);
+    }
+    return dir;
+  };
+  // The chain of directories climbs above the temp directory, so files of other directories on the
+  // machine could enter the result on a shared box: everything the assertions see is scoped to the
+  // temp directory of this test run.
+  const read = (dir, options = {}) => {
+    const r = instructions.projectInstructions(dir, { home: join(tmp.dir, 'home'), ...options });
+    return { entries: r.entries.filter((e) => e.file.startsWith(tmp.dir)), warnings: r.warnings.filter((w) => w.includes(tmp.dir)) };
+  };
+  const carried = (r) => r.entries.map((e) => e.file);
+
+  it('(WI-1) golden chain: the CLAUDE.md of the working directory with an @import inside the directory is carried, the import after the chain file, the header names the file like the host does', () => {
+    const dir = work({ 'CLAUDE.md': '# rules\n- @notes.md\n', 'notes.md': 'MARKER-NOTES-wi1\n' });
+    const r = read(dir);
+    expect(r.warnings).toEqual([]);
+    expect(carried(r)).toEqual([join(dir, 'CLAUDE.md'), join(dir, 'notes.md')]);
+    expect(r.entries[0].text).toContain('# rules');
+    expect(r.entries[1].text).toContain('MARKER-NOTES-wi1');
+    expect(instructions.instructionsText(r.entries)).toBe(`Contents of ${join(dir, 'CLAUDE.md')} (project instructions):\n\n# rules\n- @notes.md\n\nContents of ${join(dir, 'notes.md')} (project instructions):\n\nMARKER-NOTES-wi1\n`);
+  });
+
+  it('(WI-2) the chain climbs directory by directory, root first, all three names per directory', () => {
+    const deep = work({ 'a/b/cwd/AGENTS.md': 'MARKER-DEEP-wi2\n' });
+    const dir = join(deep, 'a', 'b', 'cwd');
+    writeFileSync(join(deep, 'a', 'b', 'CLAUDE.local.md'), 'MARKER-LOCAL-wi2\n');
+    writeFileSync(join(deep, 'a', 'AGENTS.md'), 'MARKER-UPPER-wi2\n');
+    const r = read(dir);
+    expect(r.warnings).toEqual([]);
+    expect(carried(r)).toContain(join(deep, 'a', 'AGENTS.md'));
+    expect(carried(r)).toContain(join(deep, 'a', 'b', 'CLAUDE.local.md'));
+    expect(carried(r)).toContain(join(deep, 'a', 'b', 'cwd', 'AGENTS.md'));
+    expect(carried(r).indexOf(join(deep, 'a', 'AGENTS.md'))).toBeLessThan(carried(r).indexOf(join(deep, 'a', 'b', 'CLAUDE.local.md')));
+    expect(carried(r).indexOf(join(deep, 'a', 'b', 'CLAUDE.local.md'))).toBeLessThan(carried(r).indexOf(join(deep, 'a', 'b', 'cwd', 'AGENTS.md')));
+  });
+
+  it('(WI-3) a chain file of a directory above the task directory needs no area; an import target outside the task directory and the config directory is refused with one line', () => {
+    const task = work({ 'task/CLAUDE.md': 'MARKER-TASK-wi3\n' });
+    const dir = join(task, 'task');
+    writeFileSync(join(task, 'above.md'), 'MARKER-ABOVE-wi3\n');
+    writeFileSync(join(task, 'task', 'AGENTS.md'), '- @../above.md\n');
+    const r = read(dir);
+    expect(carried(r)).toContain(join(task, 'task', 'CLAUDE.md'));
+    // The chain file of the task directory imports ../above.md: outside the task directory, refused.
+    expect(carried(r)).not.toContain(join(task, 'above.md'));
+    expect(r.warnings.some((w) => w.includes(join(task, 'above.md')) && w.includes('outside the task working directory'))).toBe(true);
+    // A chain file above the task directory is the machine rules chain and passes without the area.
+    // It is planted beside the task directory (an ancestor of the working directory, above the task
+    // directory, no ancestor of any other case) and removed before the case ends.
+    writeFileSync(join(task, 'CLAUDE.md'), 'MARKER-MACHINE-wi3\n');
+    const r2 = read(dir);
+    expect(carried(r2)).toContain(join(task, 'CLAUDE.md'));
+    expect(r2.warnings.every((w) => !w.includes('MARKER-MACHINE') && !w.includes(join(task, 'CLAUDE.md')))).toBe(true);
+    rmSync(join(task, 'CLAUDE.md'), { force: true });
+  });
+
+  it('(WI-4) the task directory is cut at the LAST /.omc/team/ marker of the real working directory path; a nested team belongs to its inner task directory', () => {
+    const task = work({
+      '.omc/team/outer/worktrees/w1/.omc/team/inner/worktrees/w2/CLAUDE.md': '- @shared.md\n',
+    });
+    const inner = join(task, '.omc', 'team', 'outer', 'worktrees', 'w1', '.omc', 'team', 'inner', 'worktrees', 'w2');
+    const outer = join(task, '.omc', 'team', 'outer', 'worktrees', 'w1');
+    // Task directory of the inner worker: the part before the LAST /.omc/team/ marker, so the task
+    // directory of the inner team is the outer worker directory. An import into it passes, an
+    // import above it (into the outer task root) is refused.
+    expect(carried(read(inner))).toContain(join(inner, 'CLAUDE.md'));
+    const up = (n) => Array(n).fill('..').join('/');
+    writeFileSync(join(outer, 'own.md'), 'MARKER-OWN-wi4\n');
+    writeFileSync(join(inner, 'CLAUDE.md'), `- @${up(5)}/own.md\n`);
+    const r = read(inner);
+    expect(carried(r)).toContain(join(outer, 'own.md'));
+    writeFileSync(join(task, 'shared.md'), 'MARKER-SHARED-wi4\n');
+    writeFileSync(join(inner, 'CLAUDE.md'), `- @${up(10)}/shared.md\n`);
+    const r2 = read(inner);
+    expect(carried(r2)).not.toContain(join(task, 'shared.md'));
+    expect(r2.warnings.some((w) => w.includes(join(task, 'shared.md')) && w.includes('outside the task working directory'))).toBe(true);
+  });
+
+  it('(WI-5) the resolved path is judged, never the link name: a link to a secret-named file is refused, a secret-named link to a plain document passes', () => {
+    const dir = work({ 'CLAUDE.md': '- @link.md\n- @odd-name.md\n', 'notes.md': 'MARKER-NOTES-wi5\n' });
+    writeFileSync(join(dir, 'secrets.md'), 'MARKER-SECRET-wi5\n');
+    symlinkSync(join(dir, 'secrets.md'), join(dir, 'link.md'));
+    symlinkSync(join(dir, 'notes.md'), join(dir, 'odd-name.md'));
+    const r = read(dir);
+    expect(carried(r)).not.toContain(join(dir, 'link.md'));
+    expect(carried(r)).toContain(join(dir, 'odd-name.md')); // carried under its link name, the target judged
+    expect(r.warnings.some((w) => w.includes(join(dir, 'link.md')) && w.includes('looks like a secret file'))).toBe(true);
+  });
+
+  it('(WI-6) secret file names behind an allowed extension are refused as marked words of the resolved base name; ordinary documents pass', () => {
+    const dir = work({ 'CLAUDE.md': 'x\n' });
+    for (const [name, ok] of [['credentials.md', false], ['.env.md', false], ['my-credentials.md', false], ['server.key.txt', false], ['secrets.md', false], ['sa_key.txt', false], ['kubeconfig.txt', false], ['passwd.md', false], ['apikey.md', false], ['privatekey.md', false], ['secretkey.md', false], ['.envrc.md', false], ['cert.pem.md', false], ['id_rsa.md', false], ['AGENTS.md', true], ['README.md', true], ['session-id.md', true], ['task-id-7.md', true], ['device-id.md', true], ['rules-notes.md', true]]) {
+      expect(instructions.hasSecretName(join(dir, name)), name).toBe(!ok);
+    }
+    expect(instructions.SECRET_NAME_RE.test(join(dir, 'CLAUDE.md'))).toBe(false);
+  });
+
+  it('(WI-7) a path segment named like a secrets directory refuses the file; an ordinary word that merely contains it passes', () => {
+    const dir = work({ 'CLAUDE.md': '- @safe/notes.md\n- @safeguard/notes2.md\n' });
+    mkdirSync(join(dir, 'safe'), { recursive: true });
+    writeFileSync(join(dir, 'safe', 'notes.md'), 'x\n');
+    mkdirSync(join(dir, 'safeguard'), { recursive: true });
+    writeFileSync(join(dir, 'safeguard', 'notes2.md'), 'x\n');
+    const r = read(dir);
+    expect(carried(r)).not.toContain(join(dir, 'safe', 'notes.md'));
+    expect(carried(r)).toContain(join(dir, 'safeguard', 'notes2.md'));
+    expect(r.warnings.some((w) => w.includes(join(dir, 'safe', 'notes.md')) && w.includes('secrets directory'))).toBe(true);
+    for (const segment of ['safe', 'Safe', '.safe', 'safe.bak', 'old-safe', '.safe2']) {
+      expect(instructions.inVaultDirectory(`/x/${segment}/n.md`), segment).toBe(true);
+    }
+    expect(instructions.inVaultDirectory('/x/safeguard/n.md')).toBe(false);
+  });
+
+  it('(WI-8) an import target must look like a text document: a known extension passes, a different one or none is refused with one line', () => {
+    const dir = work({ 'CLAUDE.md': '- @data.txt\n- @data.yaml\n- @data\n' });
+    writeFileSync(join(dir, 'data.txt'), 'MARKER-TXT-wi8\n');
+    writeFileSync(join(dir, 'data.yaml'), 'a: b\n');
+    writeFileSync(join(dir, 'data'), 'raw\n');
+    const r = read(dir);
+    expect(carried(r)).toContain(join(dir, 'data.txt'));
+    expect(carried(r)).not.toContain(join(dir, 'data.yaml'));
+    expect(carried(r)).not.toContain(join(dir, 'data'));
+    expect(r.warnings.some((w) => w.includes(join(dir, 'data.yaml')) && w.includes('not a text document'))).toBe(true);
+    expect(r.warnings.some((w) => w.includes(join(dir, 'data')) && w.includes('not a text document'))).toBe(true);
+    for (const extension of ['.md', '.markdown', '.txt']) {
+      expect(instructions.isDocument(`/x/notes${extension}`), extension).toBe(true);
+    }
+    expect(instructions.isDocument('/x/notes.json')).toBe(false);
+  });
+
+  it('(WI-9) a resolved path covered by a carried project deny rule is refused; a negated rule exempts; classes and braces match only themselves', () => {
+    const deny = ['Read(//private/**)', 'Read(~/secrets/**)', 'Read(!//private/open/**)', 'Read(//w/dir/[a-z].md)', 'Bash(npm:*)'];
+    const covered = (p) => instructions.coveredByDeny(p, deny, { home: join(tmp.dir, 'home') });
+    expect(covered('/private/a.md')).toBe(true);
+    expect(covered('/private/open/b.md')).toBe(false); // the negated rule wins, last match
+    expect(covered(join(tmp.dir, 'home', 'secrets', 'c.md'))).toBe(true);
+    expect(covered('/w/dir/[a-z].md')).toBe(true); // the class matches only the spelled-out characters
+    expect(covered('/w/dir/x.md')).toBe(false);
+    expect(covered('/x/d.md')).toBe(false); // a non-path rule covers nothing
+    const dir = work({ 'CLAUDE.md': '- @denied.md\n- @kept.md\n' });
+    writeFileSync(join(dir, 'denied.md'), 'x\n');
+    writeFileSync(join(dir, 'kept.md'), 'x\n');
+    const r = read(dir, { denyFn: (p) => covered(p) || p === join(dir, 'denied.md') });
+    expect(carried(r)).toContain(join(dir, 'kept.md'));
+    expect(carried(r)).not.toContain(join(dir, 'denied.md'));
+    expect(r.warnings.some((w) => w.includes(join(dir, 'denied.md')) && w.includes('carried project deny rule'))).toBe(true);
+  });
+
+  it('(WI-10) a file larger than the per-file limit is not read at all and not carried; a NUL byte refuses the file; a byte order mark is skipped', () => {
+    const dir = work({ 'CLAUDE.md': '- @big.md\n- @nul.md\n- @bom.md\n', 'bom.md': '\uFEFFMARKER-BOM-wi10\n' });
+    writeFileSync(join(dir, 'big.md'), 'x'.repeat(instructions.FILE_LIMIT + 1));
+    writeFileSync(join(dir, 'nul.md'), 'a\0b');
+    const r = read(dir);
+    expect(carried(r)).toContain(join(dir, 'bom.md'));
+    expect(r.entries.find((e) => e.file.endsWith('bom.md')).text.startsWith('MARKER-BOM-wi10')).toBe(true);
+    expect(carried(r)).not.toContain(join(dir, 'big.md'));
+    expect(r.warnings.some((w) => w.includes(join(dir, 'big.md')) && w.includes(`${instructions.FILE_LIMIT + 1} bytes, larger than`))).toBe(true);
+    expect(carried(r)).not.toContain(join(dir, 'nul.md'));
+    expect(r.warnings.some((w) => w.includes(join(dir, 'nul.md')) && w.includes('NUL byte'))).toBe(true);
+    expect(r.warnings.every((w) => !w.includes('bom.md'))).toBe(true);
+  });
+
+  it('(WI-11) fallback budget: the sections together stop at the total limit, a section that would exceed it is skipped whole with one line, byte math counts UTF-8 bytes', () => {
+    const dir = work({ 'CLAUDE.md': '- @first.md\n- @second.md\n' });
+    // Two multi-byte files whose second fits only in the character math: with L the length of one
+    // section header (pure ASCII, all three near enough), the budget 3L + 115 sits between the
+    // character total of all three sections (3L + 109) and their byte total (3L + 121, the second is
+    // 12 characters but 24 bytes): a character-counting reader carries the second, a byte-counting
+    // one refuses it whole. Every carried section counts, the chain file included.
+    const L = Buffer.byteLength(`Contents of ${join(dir, 'CLAUDE.md')} (project instructions):\n\n`);
+    const first = 'a'.repeat(70);
+    const second = '\u0119'.repeat(12); // 12 characters, 24 bytes of UTF-8
+    writeFileSync(join(dir, 'first.md'), first);
+    writeFileSync(join(dir, 'second.md'), second);
+    const budget = 3 * L + 115;
+    const r = read(dir, { totalLimit: budget });
+    expect(carried(r)).toContain(join(dir, 'first.md'));
+    expect(carried(r)).not.toContain(join(dir, 'second.md'));
+    const line = r.warnings.find((w) => w.includes(join(dir, 'second.md')));
+    expect(line).toContain(`${budget}-byte total limit`);
+    expect(line).toContain('execve');
+  });
+
+  it('(WI-12) the default budget is the file-road budget: totalLimit null behaves like TOTAL_LIMIT_FILE (both half-megabyte files carried where the execve budget refuses the second) and the refusal line names no execve bound', () => {
+    expect(instructions.TOTAL_LIMIT_FILE).toBe(8 * 1024 * 1024);
+    expect(instructions.TOTAL_LIMIT_ARG).toBe(131072 - 16 * 1024);
+    const dir = work({ 'CLAUDE.md': '- @a.md\n- @b.md\n' });
+    writeFileSync(join(dir, 'a.md'), 'a'.repeat(512 * 1024));
+    writeFileSync(join(dir, 'b.md'), 'b'.repeat(512 * 1024));
+    const fileRoad = read(dir, { totalLimit: null }); // the file road
+    expect(carried(fileRoad)).toEqual(carried(read(dir, { totalLimit: instructions.TOTAL_LIMIT_FILE })));
+    expect(carried(fileRoad)).toContain(join(dir, 'a.md'));
+    expect(carried(fileRoad)).toContain(join(dir, 'b.md'));
+    // Without the option (totalLimit undefined) the budget is the execve one: two 60 KiB files fit
+    // one after the other in the file-road budget but not beside each other in 114688 bytes.
+    const small = work({ 'CLAUDE.md': '- @a2.md\n- @b2.md\n' });
+    writeFileSync(join(small, 'a2.md'), 'a'.repeat(60 * 1024));
+    writeFileSync(join(small, 'b2.md'), 'b'.repeat(60 * 1024));
+    const argRoad = read(small);
+    expect(carried(argRoad)).toContain(join(small, 'a2.md'));
+    expect(carried(argRoad)).not.toContain(join(small, 'b2.md'));
+    expect(argRoad.warnings.find((w) => w.includes(join(small, 'b2.md')))).toContain('execve');
+  });
+
+  it('(WI-13) imports beyond the depth limit are summarized in one line at the end; an existing file is carried once however many routes reach it', () => {
+    const dir = work({ 'CLAUDE.md': '- @l1.md\n- @l1.md\n' });
+    for (let i = 1; i <= 6; i++) writeFileSync(join(dir, `l${i}.md`), `- @l${i + 1}.md\nMARKER-${i}\n`);
+    const r = read(dir);
+    expect(carried(r).filter((f) => f.includes('l1.md')).length).toBe(1);
+    expect(carried(r)).toContain(join(dir, 'l5.md'));
+    expect(carried(r)).not.toContain(join(dir, 'l6.md'));
+    expect(r.warnings.filter((w) => w.includes('beyond the import depth limit')).length).toBe(1);
+    expect(r.warnings.find((w) => w.includes('beyond the import depth limit'))).toContain(join(dir, 'l6.md'));
+  });
+
+  it('(WI-14) trailing punctuation of an import token is cut; a missing file is silent', () => {
+    const dir = work({ 'CLAUDE.md': 'see @notes.md. and @notes.md?\n- @missing.md\n' });
+    writeFileSync(join(dir, 'notes.md'), 'MARKER-PUNCT-wi14\n');
+    const r = read(dir);
+    expect(r.warnings.every((w) => !w.includes('missing.md'))).toBe(true);
+    expect(carried(r).filter((f) => f.endsWith('notes.md')).length).toBe(1);
+    expect(carried(r)).toContain(join(dir, 'notes.md'));
+  });
+
+  it('(WI-15) empty and missing files add nothing; the config directory is an allowed area root for imports', () => {
+    const dir = work({ 'CLAUDE.md': '- @empty.md\n- @~/.claude/config-rules.md\n' });
+    writeFileSync(join(dir, 'empty.md'), '   \n');
+    const home = join(tmp.dir, `home${++counter}`);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'config-rules.md'), 'MARKER-CONFIG-wi15\n');
+    const r = read(dir, { home });
+    expect(carried(r)).not.toContain(join(dir, 'empty.md'));
+    expect(carried(r)).toContain(join(home, '.claude', 'config-rules.md'));
+  });
+});

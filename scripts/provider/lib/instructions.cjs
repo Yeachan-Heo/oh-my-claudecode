@@ -1,0 +1,299 @@
+'use strict';
+// Project instructions of a provider worker: the files the host would load with the project source
+// on (one CLAUDE.md, CLAUDE.local.md and AGENTS.md per directory of the chain from the working
+// directory up to the file-system root), the files those files import with the @path syntax, and
+// the filters that decide what may be carried into the system-prompt append of the session.
+//
+// `--setting-sources user` (settings.cjs) sets the instruction files of the project aside together
+// with the project settings: with the flag the host loads none of them. The worker reads the files
+// itself (projectInstructions) and the caller hands the text to the session in the append of the
+// system prompt. What is read is exactly what the host would read with the project source on, plus
+// filters judged on the resolved path of every file before it is opened at all: the resolved target
+// must be a text document, must not look like a secret file, must not lie inside a secrets
+// directory, must not be covered by a carried project deny rule, and an import target must lie
+// inside the task working directory or the config directory (a chain file whose directory lies
+// above the task working directory keeps the old rule and needs no area check: it is the machine
+// rules chain). Every refusal is one line into `warnings` with the path itself and no file content;
+// the start never fails on an instruction file.
+
+const { constants: fsConstants, existsSync, fstatSync, openSync, readSync, closeSync, realpathSync } = require('node:fs');
+const { homedir } = require('node:os');
+const { dirname, join, resolve } = require('node:path');
+
+// The two canonical names per directory first, then AGENTS.md; the order of the names in one
+// directory is a decision written down here, not a host measurement.
+const INSTRUCTION_NAMES = ['CLAUDE.md', 'CLAUDE.local.md', 'AGENTS.md'];
+
+// Allowlist of a text document: a resolved path must end with one of these extensions to be carried
+// at all (a chain file, an import target or a link target alike). A file with a different extension
+// or none is refused with one line.
+const DOCUMENT_EXTENSIONS = ['.md', '.markdown', '.txt'];
+
+// Names that look like secrets, judged on the base name of the resolved path. The extension
+// allowlist already refuses most of them (an .env or an ssh key has no .md extension); this set
+// additionally refuses secret names behind an allowed extension (an .env.md, secrets.md,
+// server.key.txt) and names that carry a secret token as a marked word (my-credentials.md,
+// sa_key.txt, kubeconfig.txt, passwd.md, apikey.md, privatekey.md, secretkey.md, .envrc.md,
+// cert.pem.md). A token must open at the start of the base name or after a character that is no
+// letter or digit, and must close at the end of the base name or before such a character, so
+// ordinary documents (AGENTS.md, README.md, a rules file of the config directory) still pass. The
+// ssh-key token covers the key names only (id_rsa, id_dsa, id_ecdsa, id_ed25519), so ordinary
+// documents whose name merely carries an id (task-id-7.md, device-id.md, session-id.md) pass too.
+const SECRET_NAME_RE = /(?:^|\/)(?:[^/]*[^/a-z0-9])?(env|credentials?|netrc|npmrc|htpasswd|tokens?|passwords?|secrets?|keys?|id_rsa|id_dsa|id_ecdsa|id_ed25519|kubeconfig|service[-_]?account|passwd|apikey|privatekey|secretkey|envrc|pem)(?:[^/a-z0-9][^/]*)?$/i;
+
+// No instruction file is carried from a path with a vault-named segment: a segment that lowercased,
+// without its leading dots, carries the word "safe" as a marked word (no letter directly before it
+// and no letter directly after it), so a vault directory named "Safe", "safe" or ".safe" alike, and
+// the look-alike segments safe.bak, old-safe and .safe2 are all refused, while an ordinary word that
+// merely contains safe (safeguard) still passes.
+const vaultNamedSegment = (segment) => {
+  const s = String(segment).toLowerCase().replace(/^\.+/, '');
+  return /(?:^|[^a-z])safe(?![a-z])/.test(s);
+};
+
+// The @path import depth the host documents.
+const IMPORT_DEPTH = 5;
+
+// A file bigger than this is not read at all and not carried (one line into `warnings`).
+const FILE_LIMIT = 1024 * 1024;
+
+// On the fallback road (the caller passed their own --append-system-prompt-file, so the append goes
+// as one --append-system-prompt argument) the sections together stop at TOTAL_LIMIT_ARG BYTES OF
+// UTF-8 (not characters: outside ASCII a character is up to 4 bytes, and the bound that matters is
+// the byte limit of one execve argument, 131072 on Linux). The budget is that byte limit less a
+// 16 KiB reserve for the other appends of the starter (the git rule and the worker rule).
+const TOTAL_LIMIT_ARG = 131072 - 16 * 1024;
+
+// The total budget of the file road (the append file carries no execve bound). The number of
+// instruction files is unbounded (imports), the file sits in the state directory and the host reads
+// it whole once, so this road stops at a total too: 8 MiB, 8x the per-file limit, hundreds of
+// ordinary files (real layouts are tens of KB), still small for one host read.
+const TOTAL_LIMIT_FILE = 8 * 1024 * 1024;
+
+// An import token: @ then the path, after white space, at the start of a line or after an opening
+// parenthesis; never in the middle of a word, so an e-mail address is no import.
+const IMPORT_RE = /(?:^|(?<=[\s(]))@(\S+)/g;
+
+// The directory and its ancestors up to the root of the file system, the directory first.
+function chainDirectories(dir) {
+  const chain = [];
+  for (let d = resolve(dir); ; d = dirname(d)) { chain.push(d); if (dirname(d) === d) break; }
+  return chain;
+}
+
+// Text of one instruction file, or null when there is nothing to carry: a missing file (silently,
+// the host skips it too), a directory or unreadable (one line into `warnings`), an empty file
+// (silently), a file bigger than FILE_LIMIT (one line, not read, not carried: a file of instructions
+// is carried whole or not at all), or a file whose text carries a NUL byte (one line; the byte would
+// refuse the session start). The file is opened once: the type and the size come from the descriptor
+// (fstat on the descriptor, not a second call by the name), and the open() itself uses O_NONBLOCK so
+// a FIFO swap in a race window cannot hang the start (an endless open() on a FIFO was measured).
+// The link target is not judged here: the filters of projectInstructions judge the resolved path
+// before the file is opened at all.
+function readInstructionFile(file, warnings) {
+  let fd = null;
+  try {
+    fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | fsConstants.O_CLOEXEC);
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return null; // a missing file: silently, like the host
+    warnings.push(`instruction file ${file} cannot be read (${(e && e.code) || 'error'}); skipped`);
+    return null;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) { warnings.push(`instruction file ${file} is not a regular file; skipped`); return null; }
+    if (!st.size) return null; // empty: silently, like the host
+    if (st.size > FILE_LIMIT) { warnings.push(`instruction file ${file} is ${st.size} bytes, larger than ${FILE_LIMIT}; not carried`); return null; }
+    const buf = Buffer.alloc(st.size);
+    const n = readSync(fd, buf, 0, st.size, null);
+    const text = buf.toString('utf8', 0, n);
+    if (text.includes('\0')) { warnings.push(`instruction file ${file} contains a NUL byte; skipped`); return null; }
+    return text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
+  } finally { try { closeSync(fd); } catch { /* already closed */ } }
+}
+
+// The resolved-path filters. isDocument: the extension allowlist. hasSecretName: a file whose
+// resolved base name looks like a secret (SECRET_NAME_RE). inVaultDirectory: a resolved path with a
+// vault-named segment. withinArea: the resolved path lies inside one of the allowed roots, the roots
+// themselves resolved through their links (a worker directory or a HOME given through a symlink must
+// not refuse its own imports).
+const isDocument = (path) => DOCUMENT_EXTENSIONS.some((r) => path.toLowerCase().endsWith(r));
+const hasSecretName = (path) => SECRET_NAME_RE.test(path);
+const inVaultDirectory = (path) => path.split('/').some(vaultNamedSegment);
+const withinArea = (path, area) => Array.isArray(area) && area.some((root) => {
+  let k;
+  try { k = realpathSync(root); } catch { k = resolve(root); }
+  return path === k || path.startsWith(`${k}/`);
+});
+
+// A resolved path covered by a carried project deny rule. The carried rules (anchorProjectRules in
+// settings.cjs) hold path rules of Read/Edit/Write/MultiEdit in the //absolute-glob form and rules
+// that were never anchored (a home rule like Read(~/.ssh/**), a non-path rule, a negation). A rule
+// covers the path when its pattern matches: /abs and //abs count from the root, ~/x from the home,
+// ./x from the worker directory, a pattern without a separator matches at any depth. The pattern
+// knows * (any run without a separator), ** (any run) and ? (one character) only; every other
+// character matches literally, so a character class ([a-z]) or a brace group ({x,y}) in a rule
+// matches only the same characters spelled out, and nothing else (the host judges classes and braces
+// at tool time). A negated rule (a leading !) exempts the paths it matches, last match wins (the
+// semantics of a rule list).
+function coveredByDeny(path, deny, { home } = {}) {
+  if (!Array.isArray(deny)) return false;
+  const homeDir = home || homedir();
+  const anchored = (spec) => {
+    if (spec.startsWith('//')) return { pattern: spec.slice(1), home: false };
+    if (spec.startsWith('/')) return { pattern: spec, home: false };
+    if (spec.startsWith('~/')) return { pattern: join(homeDir, spec.slice(1)), home: false };
+    return null;
+  };
+  let covered = false;
+  for (const rule of deny) {
+    if (typeof rule !== 'string') continue;
+    const m = /^(Read|Edit|Write|MultiEdit)\((.*)\)$/.exec(rule);
+    if (!m) continue;
+    let spec = m[2].trim();
+    const negated = spec.startsWith('!') ? (spec = spec.slice(1), true) : false;
+    const a = anchored(spec);
+    if (!a) continue; // a relative pattern without an anchor is not judged here (the carried list anchors it, the rest is not a path rule)
+    let re = '';
+    const p = a.pattern;
+    for (let i = 0; i < p.length; i++) {
+      const c = p[i];
+      if (c === '\\') { i += 1; if (i < p.length) re += p[i].replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); continue; }
+      if (p.startsWith('**/', i)) { re += '(?:[^/]*/)*'; i += 2; continue; }
+      if (p.startsWith('**', i)) { re += '.*'; i += 1; continue; }
+      if (c === '*') { re += '[^/]*'; continue; }
+      if (c === '?') { re += '[^/]'; continue; }
+      re += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+    let matched = false;
+    try { matched = new RegExp(`^${re}$`).test(path); } catch { matched = false; }
+    if (matched) covered = !negated;
+  }
+  return covered;
+}
+
+// The @path imports of one file's text, resolved against the directory of the file (its real path);
+// ~ expands to the home directory (the home of the worker) and absolute paths stay as written. The
+// trailing punctuation of the prose around the token is cut in a linear pass from the end (an
+// anchored regexp backtracked quadratically on a long punctuation run).
+function instructionImports(text, fileDir, home) {
+  const out = [];
+  for (const m of text.matchAll(IMPORT_RE)) {
+    const token = m[1];
+    let end = token.length;
+    while (end > 0 && ')[].,;:!?\'"?'.includes(token[end - 1])) end -= 1;
+    if (!end) continue;
+    const cut = token.slice(0, end);
+    const path = cut.startsWith('~') ? join(home || homedir(), cut.slice(1)) : cut;
+    out.push(path.startsWith('/') ? path : join(fileDir, path));
+  }
+  return out;
+}
+
+// The instruction entries for a session that works in `cwd`: one entry per file the host would load
+// with the project source on, in the order the host lists the files it loads (the chain of
+// directories root first, the names of one directory in the order of INSTRUCTION_NAMES), then the
+// files of the @path imports in the order they are found, deduplicated by resolved path, with the
+// import depth limit IMPORT_DEPTH (the imports beyond the depth are summarized in one line at the
+// end). Options: home (the home of the worker), configDir (the config directory, an allowed area
+// root; default the .claude directory of home), totalLimit (the total budget of the sections; null:
+// the file-road budget TOTAL_LIMIT_FILE; a number: that many bytes, the fallback road; without it
+// TOTAL_LIMIT_ARG), area (the allowed roots of an import or link target, default: the task working
+// directory and the config directory), denyFn (a resolved path covered by a carried project deny
+// rule). Returns { entries, warnings }. Every refusal is one line into `warnings` with the path
+// itself and no file content; the start never fails on an instruction file.
+function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn } = {}) {
+  const warnings = [];
+  const entries = [];
+  const seen = new Set();
+  const queue = [];
+  const configDirectory = configDir || join(home || homedir(), '.claude');
+  // The task directory of this worker run. A chain file whose directory lies inside it (the task
+  // directory itself or a worktree below it) passes the task-area boundary like an import target; a
+  // chain file above it (the machine rules chain) does not. Nested teams count from the LAST
+  // /.omc/team/ marker. Both judgements run on the physical layout (realpath, resolve when realpath
+  // fails): the marker is sought in the real path of the working directory and a chain directory is
+  // judged by its real path, so a worktree directory or a chain directory given through a symlink
+  // keeps the task directory of its target (a link into the task directory counts as inside, the
+  // directories above it as above), never the unresolved link path. A working directory without the
+  // marker (a plain task directory of a team without worktrees, or a worktree layout whose state is
+  // outside the repository) is its own task directory.
+  const realCwd = (() => { try { return realpathSync(cwd); } catch { return resolve(cwd); } })();
+  const marker = realCwd.lastIndexOf('/.omc/team/');
+  const taskDir = marker > 0 ? realCwd.slice(0, marker) : realCwd;
+  const aboveTask = (dir) => {
+    let d;
+    try { d = realpathSync(dir); } catch { d = resolve(dir); }
+    return d !== taskDir && !d.startsWith(`${taskDir}/`);
+  };
+  const budget = totalLimit === null ? TOTAL_LIMIT_FILE : (Number.isFinite(totalLimit) ? totalLimit : TOTAL_LIMIT_ARG);
+  // The execve parenthetical of the budget line names the fallback road only; on the file road no
+  // execve argument carries the append, so the line stays without it. The file road is totalLimit
+  // null (the default) or the file-road budget constant itself (what the caller passes on the file
+  // road); every other number is a fallback road that runs under the execve byte budget.
+  const execveNote = totalLimit === null || totalLimit === TOTAL_LIMIT_FILE ? '' : ' (a single argument of execve holds 131072 bytes; the rest of it goes to the other appends of the worker)';
+  const area2 = Array.isArray(area) && area.length ? area : [taskDir, configDirectory];
+  const denyF = typeof denyFn === 'function' ? denyFn : () => false;
+  for (const dir of chainDirectories(cwd).reverse()) { // root first, like the host lists the files it loads
+    for (const name of INSTRUCTION_NAMES) queue.push({ file: join(dir, name), depth: 0, chain: true, above: aboveTask(dir) });
+  }
+  let total = 0; // bytes of UTF-8 of the sections carried so far, against the budget
+  const beyondDepth = []; // the import targets beyond the depth limit, summarized in one line
+  for (let i = 0; i < queue.length; i++) {
+    const { file, depth, chain, above } = queue[i];
+    if (!existsSync(file)) continue; // a missing file: silently, like the host (no refusal line for what is not there)
+    const real = (() => { try { return realpathSync(file); } catch { return resolve(file); } })();
+    if (seen.has(real)) continue;
+    // The resolved path judged before the file is opened at all; every refusal is one line with the
+    // path itself, no file content, and the start goes on (an instruction file never refuses the
+    // start).
+    if (inVaultDirectory(real)) { warnings.push(`instruction file ${file} not carried: it lies inside a secrets directory; skipped`); seen.add(real); continue; }
+    if (hasSecretName(real)) { warnings.push(`instruction file ${file} not carried: its resolved name looks like a secret file; skipped`); seen.add(real); continue; }
+    if (!isDocument(real)) { warnings.push(`instruction file ${file} not carried: it is not a text document (the extensions ${DOCUMENT_EXTENSIONS.join(', ')}); skipped`); seen.add(real); continue; }
+    if (denyF(real)) { warnings.push(`instruction file ${file} not carried: it is covered by a carried project deny rule; skipped`); seen.add(real); continue; }
+    if ((!chain || !above) && !withinArea(real, area2)) { warnings.push(`instruction file ${file} not carried: it lies outside the task working directory and the config directory; skipped`); seen.add(real); continue; }
+    if (total >= budget) { warnings.push(`instruction file ${file} not carried: the ${budget}-byte total limit of the carried instructions is full`); continue; }
+    const text = readInstructionFile(file, warnings);
+    if (text === null || !text.trim()) continue; // null: nothing to read; empty after the byte order mark: no section
+    const section = instructionsText([{ file, text }]);
+    const sectionBytes = Buffer.byteLength(section, 'utf8');
+    if (total + sectionBytes > budget) { warnings.push(`instruction file ${file} not carried: its section is ${sectionBytes} bytes and the append would exceed the ${budget}-byte total limit${execveNote}`); continue; }
+    seen.add(real);
+    entries.push({ file, text });
+    total += sectionBytes;
+    if (depth >= IMPORT_DEPTH) {
+      for (const imp of instructionImports(text, dirname(real), home)) if (existsSync(imp)) beyondDepth.push(imp);
+      continue;
+    }
+    for (const imp of instructionImports(text, dirname(real), home)) queue.push({ file: imp, depth: depth + 1, chain: false, above: false });
+  }
+  if (beyondDepth.length) warnings.push(`instruction imports beyond the import depth limit ${IMPORT_DEPTH}: ${beyondDepth.length} skipped (first: ${beyondDepth[0]})`);
+  return { entries, warnings };
+}
+
+// The text of the system-prompt append: one section per file, in the order of the entries. The
+// header names the file the way the host names the files it loads ("Contents of <path> (project
+// instructions)"), like the first context entry of a session with the project source on.
+function instructionsText(entries) {
+  return entries.map((e) => `Contents of ${e.file} (project instructions):\n\n${e.text.trimEnd()}`).join('\n\n') + '\n';
+}
+
+module.exports = {
+  INSTRUCTION_NAMES,
+  DOCUMENT_EXTENSIONS,
+  SECRET_NAME_RE,
+  IMPORT_DEPTH,
+  FILE_LIMIT,
+  TOTAL_LIMIT_ARG,
+  TOTAL_LIMIT_FILE,
+  chainDirectories,
+  readInstructionFile,
+  isDocument,
+  hasSecretName,
+  inVaultDirectory,
+  withinArea,
+  coveredByDeny,
+  instructionImports,
+  projectInstructions,
+  instructionsText,
+};
