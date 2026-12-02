@@ -1854,7 +1854,7 @@ def leave_pause(state, why):
     owner, a pause file of a live process that is not this one is its pause (see live_owner): the state is not written
     then and the file is left alone. The locks are looked at again first, right before anything is written or removed. The
     entry line kept for this pause (threshold_pending) is dropped with it: a pause that has left before any publication
-    succeeded is announced by no line, and one whose publication succeeded says its THRESHOLD line first (a run killed
+    succeeded is announced by no line, and one the pause file holds says its THRESHOLD line first (a run killed
     between the publication and the announcement at the entry leaves the line kept with a pause that blocked calls)."""
     if not keep_locks():
         raise OSError('a lock file of this guard was removed or replaced and another guard holds the new one: no state is written and no pause is removed')
@@ -1968,7 +1968,7 @@ def pending_in_force(state, entry):
 
 def discard_gone_pending(state):
     """Drop the pending entry lines whose pause is no longer in force: a pause that has left before any publication
-    succeeded is announced by no line (announce_gone_pending says the lines of the ones that did publish, before the
+    succeeded is announced by no line (announce_gone_pending says the lines of the ones the file holds, before the
     RESUMED line), and a line kept for a pause that left must not survive the leave, where the kind-and-id look of
     announce_pending would one day take it for the line of a later pause of the same kind and both lines would come out.
     True when entries were dropped (the caller then writes the state, so the drop does not stay in memory only)."""
@@ -1987,33 +1987,53 @@ def discard_gone_pending(state):
 
 def gone_pending(state):
     """The pending entry lines the state drops at a leave (the pauses no longer in force there), read before
-    discard_gone_pending drops them: the leave announces the ones whose pause blocked calls."""
+    discard_gone_pending drops them: the leave announces the ones the pause file holds."""
     entries = state.get('threshold_pending')
     return [entry for entry in entries if not pending_in_force(state, entry)] if entries else []
 
 
-def pause_file_in_force():
-    """Whether the pause file holds a pause of this guard right now and no live other process owns it: the pending lines
-    a leave drops are announced only then (the pause blocked calls, so a supervisor must see its THRESHOLD line); a
-    pause whose publication never succeeded is announced by no line."""
+def document_pauses(doc):
+    """The (kind, id) pairs of the pauses a guard pause document holds: version 2 is the five-hour pause alone, version 3
+    names every pause in its pauses list (a bucket by its id)."""
+    if doc.get('v') == 3:
+        return {(p['kind'], p.get('id')) for p in doc['pauses']}
+    return {('five_hour', None)}
+
+
+def pause_document_in_force():
+    """The pause document the file holds while it holds a pause of this guard and no live other process owns it, None
+    otherwise (not a regular file in the shape publish writes, or a live other owner): the pending lines a leave drops
+    are announced only while this document holds their pause (the pause blocked calls, so a supervisor must see its
+    THRESHOLD line). A pause whose publication never succeeded is in no document: while another pause holds the file,
+    a leave announces its kept line by no line either."""
     try:
-        if not stat.S_ISREG(os.lstat(PAUSE_FILE).st_mode) or not is_guard_pause(PAUSE_FILE):
-            return False
+        if not stat.S_ISREG(os.lstat(PAUSE_FILE).st_mode):
+            return None
+        fd = os.open(PAUSE_FILE, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+        with os.fdopen(fd) as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            doc = guard_pause_document(load_json(f))
     except (OSError, ValueError):
-        return False
-    return live_owner() is None
+        return None
+    return None if doc is None or live_owner() is not None else doc
 
 
 def announce_gone_pending(entries):
-    """The THRESHOLD lines of the pauses a leave drops, announced when the pause file is in force: a run killed between
-    the publication at the entry and the announcement there has left such a line stored with a pause that blocked calls,
-    and the leave (the first tick after the restart, or the stop) says the threshold before it says the resume. The lines
-    of a pause that never published come out at no leave (the leave drops them in silence)."""
-    if not entries or not pause_file_in_force():
+    """The THRESHOLD lines of the pauses a leave drops, announced while the pause file is in force and holds the pause of
+    the line: a run killed between the publication at the entry and the announcement there has left such a line stored
+    with a pause that blocked calls, and the leave (the first tick after the restart, or the stop) says the threshold
+    before it says the resume. The lines of a pause that never published come out at no leave: the document then holds
+    another pause (or none), and the leave drops the line in silence."""
+    if not entries:
         return
+    doc = pause_document_in_force()
+    if doc is None:
+        return
+    held = document_pauses(doc)
     for entry in entries:
-        log(entry['line'])
-
+        if (entry['kind'], entry.get('id')) in held:
+            log(entry['line'])
 
 def announce_pending(state):
     """The THRESHOLD lines of pauses entered but not announced yet (threshold_pending: an entry whose state or pause file
@@ -2099,7 +2119,7 @@ def weekly_leave(state, why, read=''):
     that stay (the five-hour pause, the model buckets) or removed when none stays. pause_command keeps running while a
     pause that holds every session (the five-hour one) stays in force; it ends when none does. `read` (the values of
     the reading the leave is based on, see read_values) ends each RESUMED line. The entry line kept for the weekly pause
-    is dropped with it: a pause whose publication succeeded says its THRESHOLD line first (a run killed between the
+    is dropped with it: a pause the pause file holds says its THRESHOLD line first (a run killed between the
     publication and the announcement at the entry leaves the line kept with a pause that blocked calls)."""
     if not keep_locks():
         raise OSError('a lock file of this guard was removed or replaced and another guard holds the new one: no state is written and no pause is removed')
@@ -2134,7 +2154,7 @@ def weekly_leave(state, why, read=''):
 def weekly_leave_buckets(state, why):
     """End every model bucket pause at once (the guard stops): the state is written first, then the pause file is renewed
     for the pauses that stay or removed when none stays. The entry lines kept for the buckets are dropped with them: a
-    bucket whose publication succeeded says its THRESHOLD line first (a run killed between the publication and the
+    bucket the pause file holds says its THRESHOLD line first (a run killed between the publication and the
     announcement at the entry leaves the line kept with a pause that blocked calls)."""
     if not keep_locks():
         raise OSError('a lock file of this guard was removed or replaced and another guard holds the new one: no state is written and no pause is removed')
@@ -2420,11 +2440,28 @@ def pid_alive(pid):
     return True
 
 
+def guard_pause_document(d):
+    """The document when it has the shape publish() writes, version 2 (the five-hour pause alone) or version 3 (the
+    pauses list), None otherwise: anything else is somebody else's document."""
+    if not (isinstance(d, dict) and d.get('paused') is True and type(d.get('pid')) is int
+            and type(d.get('v')) is int
+            and all(type(d.get(k)) in (int, float) and math.isfinite(d[k]) for k in ('since', 'valid_until'))):
+        return None
+    if d['v'] == 2:
+        return d if type(d.get('resume_at')) in (int, float) and math.isfinite(d['resume_at']) else None
+    if d['v'] == 3:
+        pauses = d.get('pauses')
+        return d if isinstance(pauses, list) and bool(pauses) and all(
+            isinstance(p, dict) and isinstance(p.get('kind'), str) and p.get('kind') and
+            type(p.get('resume_at')) in (int, float) and math.isfinite(p['resume_at']) for p in pauses) else None
+    return None
+
+
 def is_guard_pause(path):
-    """True when the file is a regular file (not a link, whatever it points to) with the shape publish() writes, version
-    2 (the five-hour pause alone) or version 3 (the pauses list). Anything else is somebody else's file. The file is
-    opened without following a link and the opened descriptor is checked, so a regular file that is swapped for a link
-    after the first look is not read through the link."""
+    """True when the file is a regular file (not a link, whatever it points to) whose document has the shape publish()
+    writes (guard_pause_document). Anything else is somebody else's file. The file is opened without following a link and
+    the opened descriptor is checked, so a regular file that is swapped for a link after the first look is not read
+    through the link."""
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
             return False
@@ -2432,19 +2469,7 @@ def is_guard_pause(path):
         with os.fdopen(fd) as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 return False
-            d = load_json(f)
-        if not (isinstance(d, dict) and d.get('paused') is True and type(d.get('pid')) is int
-                and type(d.get('v')) is int
-                and all(type(d.get(k)) in (int, float) and math.isfinite(d[k]) for k in ('since', 'valid_until'))):
-            return False
-        if d['v'] == 2:
-            return type(d.get('resume_at')) in (int, float) and math.isfinite(d['resume_at'])
-        if d['v'] == 3:
-            pauses = d.get('pauses')
-            return isinstance(pauses, list) and bool(pauses) and all(
-                isinstance(p, dict) and isinstance(p.get('kind'), str) and p.get('kind') and
-                type(p.get('resume_at')) in (int, float) and math.isfinite(p['resume_at']) for p in pauses)
-        return False
+            return guard_pause_document(load_json(f)) is not None
     except Exception:
         return False
 
