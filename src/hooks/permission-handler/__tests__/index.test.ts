@@ -401,8 +401,7 @@ describe('permission-handler', () => {
       it('should auto-approve safe commands', () => {
         const result = processPermissionRequest(createInput('git status'));
         expect(result.continue).toBe(true);
-        expect(result.hookSpecificOutput?.decision?.behavior).toBe('allow');
-        expect(result.hookSpecificOutput?.decision?.reason).toBe('Safe read-only command');
+        expect(result.hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
       });
 
       it('should leave repository-controlled commands to explicit permission flow', () => {
@@ -521,8 +520,7 @@ describe('permission-handler', () => {
         // Safe command should be approved
         const safeResult = processPermissionRequest(createInput('git status'));
         expect(safeResult.continue).toBe(true);
-        expect(safeResult.hookSpecificOutput?.decision?.behavior).toBe('allow');
-        expect(safeResult.hookSpecificOutput?.decision?.reason).toContain('Safe');
+        expect(safeResult.hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
       });
 
       it('should NOT auto-approve dangerous commands during active mode', () => {
@@ -664,8 +662,7 @@ describe('permission-handler', () => {
       it('should still auto-allow normal safe commands (no regression)', () => {
         const result = processPermissionRequest(createInput('git status'));
         expect(result.continue).toBe(true);
-        expect(result.hookSpecificOutput?.decision?.behavior).toBe('allow');
-        expect(result.hookSpecificOutput?.decision?.reason).toContain('Safe');
+        expect(result.hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
       });
 
       it('should still reject shell injection (no regression)', () => {
