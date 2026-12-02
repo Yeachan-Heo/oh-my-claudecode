@@ -256,6 +256,35 @@ const KILL_BEFORE_THRESHOLD_DRIVER = [
   'sys.argv = sys.argv[1:]',
   "runpy.run_path(sys.argv[0], run_name='__main__')",
 ].join('\n');
+// The run stops the moment the leave's state write is in place and the kept lines are dropped from it, before the leave
+// says anything (argv: state file): a threshold of a pause that blocked calls must not be lost in that stop, the leave
+// owes what it has not said yet and the next leave says it (the leave says its lines before the write that drops them).
+const KILL_AFTER_LEAVE_WRITE_DRIVER = [
+  'import os, runpy, sys',
+  'state, done = sys.argv[1], []',
+  'real_link, real_replace, real_unlink = os.link, os.replace, os.unlink',
+  'def linked(src, dst, *args, **kwargs):',
+  '    r = real_link(src, dst, *args, **kwargs)',
+  '    if str(dst) == state and not done:',
+  '        done.append(1)',
+  '        raise SystemExit("killed after the leave wrote the state")',
+  '    return r',
+  'def replaced(src, dst, *args, **kwargs):',
+  '    r = real_replace(src, dst, *args, **kwargs)',
+  '    if str(dst) == state and not done:',
+  '        done.append(1)',
+  '        raise SystemExit("killed after the leave wrote the state")',
+  '    return r',
+  'def unlinked(path, *args, **kwargs):',
+  '    r = real_unlink(path, *args, **kwargs)',
+  '    if str(path).startswith(state + ".") and str(path).endswith(".tmp") and not done:',
+  '        done.append(1)',
+  '        raise SystemExit("killed after the leave wrote the state")',
+  '    return r',
+  'os.link, os.replace, os.unlink = linked, replaced, unlinked',
+  'sys.argv = sys.argv[2:]',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
 // Every write of the state file fails once the THRESHOLD line has come out (argv: state file): the write that persists
 // the announced line loses all of its retries, the run raises like any state write that fails, and pause_command must
 // already have been started by then.
@@ -500,6 +529,26 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(readJson(f.state).paused).toBe(false);
     expect(readJson(f.state).threshold_pending, 'the line does not survive the leave').toBeUndefined();
     expect(existsSync(f.pause), 'the leave removed the pause file').toBe(false);
+  });
+  it('a five-hour leave notice outlives a run stopped between the state write and the announcement: the restart still says the threshold', () => {
+    const f = nearLimit('leave-notice-survives-stop-before-announce');
+    const killed = runPyCode(KILL_BEFORE_THRESHOLD_DRIVER, [GUARD, ...guardArgs(f, ['--once'])]);
+    expect(killed.status, `the run ends before the line: ${killed.stdout}${killed.stderr}`).toBe(1);
+    expect(killed.stdout, killed.stdout).not.toMatch(/THRESHOLD/);
+    expect(readJson(f.pause).paused, 'the pause is in force').toBe(true);
+    setUsage(f, 10);   // below the threshold: the leave is the first thing the next run does
+    const st = readJson(f.state);   // the window ended while the guard was down
+    writeFileSync(f.state, JSON.stringify({ ...st, since: now() - 120, resume_at: now() - 30 }), 'utf8');
+    const stopped = runPyCode(KILL_AFTER_LEAVE_WRITE_DRIVER, [f.state, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(stopped.status, `the run stops after the leave wrote the state: ${stopped.stdout}${stopped.stderr}`).toBe(1);
+    expect(stopped.stderr, stopped.stderr).toMatch(/killed after the leave wrote the state/);
+    expect(readJson(f.state).paused, 'the stop is past the write that dropped the pause').toBe(false);
+    expect(readJson(f.state).threshold_pending, 'the stop is past the write that dropped the line').toBeUndefined();
+    expect(existsSync(f.pause), 'the stop is before the leave touched the pause file').toBe(true);
+    const r = guardOnce(f);   // the restart removes the leftover pause file: the supervisor must not have missed the threshold
+    expect(existsSync(f.pause), 'the restart removed the leftover pause file').toBe(false);
+    expect((stopped.stdout + r.stdout).match(/THRESHOLD: 5h 98\.0 %/g)?.length, `${stopped.stdout}${r.stdout}`).toBe(1);
+    expect(r.stdout, r.stdout).not.toMatch(/ERROR/);
   });
 
   it('a refresh that failed or was rate limited keeps old data under a fresh timestamp: the age counts from the last success', () => {
@@ -6987,6 +7036,67 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
     expect(r.stdout.indexOf('THRESHOLD'), 'the threshold comes out before the resume').toBeLessThan(r.stdout.indexOf('RESUMED'));
     expect(storedBuckets(f) ?? null).toBeFalsy();
     expect(readJson(f.state).threshold_pending, 'the lines do not survive the leave').toBeUndefined();
+  });
+  it('a weekly leave notice outlives a run stopped between the state write and the announcement: the restart still says the threshold', () => {
+    const f = fixture('weekly-leave-notice-survives-stop');
+    writeGoldenCache(f, 'derived-weekly-99');
+    weekly(f);
+    const killed = runPyCode(KILL_BEFORE_THRESHOLD_DRIVER, [GUARD, ...guardArgs(f, ['--once'])]);
+    expect(killed.status, `the run ends before the line: ${killed.stdout}${killed.stderr}`).toBe(1);
+    expect(killed.stdout, killed.stdout).not.toMatch(/THRESHOLD/);
+    expect(readJson(f.state).weekly, 'the weekly pause is stored with its line kept').toBeTruthy();
+    expect(existsSync(f.pause), 'the pause is in force').toBe(true);
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays() });
+    const stopped = runPyCode(KILL_AFTER_LEAVE_WRITE_DRIVER, [f.state, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(stopped.status, `the run stops after the leave wrote the state: ${stopped.stdout}${stopped.stderr}`).toBe(1);
+    expect(stopped.stderr, stopped.stderr).toMatch(/killed after the leave wrote the state/);
+    expect(readJson(f.state).weekly ?? null, 'the stop is past the write that dropped the weekly pause').toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the stop is past the write that dropped the line').toBeUndefined();
+    expect(existsSync(f.pause), 'the stop is before the leave touched the pause file').toBe(true);
+    const r = guardOnce(f);   // the restart removes the leftover pause file: the supervisor must not have missed the threshold
+    expect(existsSync(f.pause), 'the restart removed the leftover pause file').toBe(false);
+    expect((stopped.stdout + r.stdout).match(/THRESHOLD: weekly 99 %/g)?.length, `${stopped.stdout}${r.stdout}`).toBe(1);
+    expect(r.stdout, r.stdout).not.toMatch(/ERROR/);
+  });
+  it('a bucket leave notice outlives a run stopped between the state write and the announcement: the restart still says the threshold', () => {
+    const f = fixture('bucket-leave-notice-survives-stop');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f);
+    const killed = runPyCode(KILL_BEFORE_THRESHOLD_DRIVER, [GUARD, ...guardArgs(f, ['--once'])]);
+    expect(killed.status, `the run ends before the line: ${killed.stdout}${killed.stderr}`).toBe(1);
+    expect(killed.stdout, killed.stdout).not.toMatch(/THRESHOLD/);
+    expect(storedBuckets(f), 'the bucket pause is stored with its line kept').toBeTruthy();
+    expect(existsSync(f.pause), 'the pause is in force').toBe(true);
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [{ ...FABLE_99, percent: 10 }] });
+    const stopped = runPyCode(KILL_AFTER_LEAVE_WRITE_DRIVER, [f.state, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(stopped.status, `the run stops after the leave wrote the state: ${stopped.stdout}${stopped.stderr}`).toBe(1);
+    expect(stopped.stderr, stopped.stderr).toMatch(/killed after the leave wrote the state/);
+    expect(storedBuckets(f) ?? null, 'the stop is past the write that dropped the bucket pause').toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the stop is past the write that dropped the line').toBeUndefined();
+    expect(existsSync(f.pause), 'the stop is before the leave touched the pause file').toBe(true);
+    const r = guardOnce(f);   // the restart removes the leftover pause file: the supervisor must not have missed the threshold
+    expect(existsSync(f.pause), 'the restart removed the leftover pause file').toBe(false);
+    expect((stopped.stdout + r.stdout).match(/THRESHOLD: model bucket Fable 99 %/g)?.length, `${stopped.stdout}${r.stdout}`).toBe(1);
+    expect(r.stdout, r.stdout).not.toMatch(/ERROR/);
+  });
+  it('every bucket leave notice at once (the module off) outlives a run stopped between the state write and the announcement: the restart still says the thresholds', () => {
+    const f = fixture('bucket-leave-notices-survive-stop-module-off');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f);
+    const killed = runPyCode(KILL_BEFORE_THRESHOLD_DRIVER, [GUARD, ...guardArgs(f, ['--once'])]);
+    expect(killed.status, `the run ends before the line: ${killed.stdout}${killed.stderr}`).toBe(1);
+    expect(storedBuckets(f), 'the bucket pause is stored with its line kept').toBeTruthy();
+    modules(f, { model_weekly_pause: false });
+    const stopped = runPyCode(KILL_AFTER_LEAVE_WRITE_DRIVER, [f.state, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(stopped.status, `the run stops after the leave wrote the state: ${stopped.stdout}${stopped.stderr}`).toBe(1);
+    expect(stopped.stderr, stopped.stderr).toMatch(/killed after the leave wrote the state/);
+    expect(storedBuckets(f) ?? null, 'the stop is past the write that dropped the buckets').toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the stop is past the write that dropped the lines').toBeUndefined();
+    expect(existsSync(f.pause), 'the stop is before the leave touched the pause file').toBe(true);
+    const r = guardOnce(f);   // the restart removes the leftover pause file: the supervisor must not have missed the thresholds
+    expect(existsSync(f.pause), 'the restart removed the leftover pause file').toBe(false);
+    expect((stopped.stdout + r.stdout).match(/THRESHOLD: model bucket Fable 99 %/g)?.length, `${stopped.stdout}${r.stdout}`).toBe(1);
+    expect(r.stdout, r.stdout).not.toMatch(/ERROR/);
   });
 
   it('the leave of a five-hour pause that never published announces no line while a weekly pause holds the file', () => {

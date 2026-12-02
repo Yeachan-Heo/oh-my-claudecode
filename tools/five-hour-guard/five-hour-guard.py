@@ -1855,7 +1855,10 @@ def leave_pause(state, why):
     then and the file is left alone. The locks are looked at again first, right before anything is written or removed. The
     entry line kept for this pause (threshold_pending) is dropped with it: a pause that has left before any publication
     succeeded is announced by no line, and one the pause file holds says its THRESHOLD line first (a run killed
-    between the publication and the announcement at the entry leaves the line kept with a pause that blocked calls)."""
+    between the publication and the announcement at the entry leaves the line kept with a pause that blocked calls).
+    The saying comes before the write that drops the lines: a stop in the gap after that write could never say them,
+    and a stop after the saying leaves the line stored, so the next leave says it again (a threshold is said twice
+    rather than missed)."""
     if not keep_locks():
         raise OSError('a lock file of this guard was removed or replaced and another guard holds the new one: no state is written and no pause is removed')
     owner = live_owner()
@@ -1871,13 +1874,13 @@ def leave_pause(state, why):
         out = {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'paused': False, 'since': None, 'resume_at': None}
         gone = gone_pending(out)   # the five-hour entries the leave drops: their lines come out below when the pause was published
         discard_gone_pending(out)   # the pause that leaves is announced by no line: the line kept for a write that failed does not survive it on disk
+        announce_gone_pending(gone)   # said before the write drops the lines from the state: a stop in the gap after the write could never say them, and a stop after the saying says them again at the next leave
         write_json(STATE, out)
     except Exception:
         end_pause_command()   # the failed tick does not renew the pause file: the sessions are released when it lapses
         raise
     state.update(paused=False, since=None, resume_at=None)
     discard_gone_pending(state)
-    announce_gone_pending(gone)   # the threshold of a pause that blocked calls comes out before the RESUMED line of the leave
     if state.get('weekly') or state.get('model_weekly'):
         publish(state)   # the pause file is renewed for the pauses that stay
         log(f'RESUMED ({why}); the pause file stays in force for the remaining pause(s)')
@@ -2023,8 +2026,10 @@ def announce_gone_pending(entries):
     """The THRESHOLD lines of the pauses a leave drops, announced while the pause file is in force and holds the pause of
     the line: a run killed between the publication at the entry and the announcement there has left such a line stored
     with a pause that blocked calls, and the leave (the first tick after the restart, or the stop) says the threshold
-    before it says the resume. The lines of a pause that never published come out at no leave: the document then holds
-    another pause (or none), and the leave drops the line in silence."""
+    before it says the resume. The leave calls this before the write that drops the lines: a notice stays stored until it
+    has been said, so a stop cannot fall between the state write and the saying and lose it (a stop after the saying
+    leaves the line stored, and the next leave says it again). The lines of a pause that never published come out at no
+    leave: the document then holds another pause (or none), and the leave drops the line in silence."""
     if not entries:
         return
     doc = pause_document_in_force()
@@ -2120,7 +2125,9 @@ def weekly_leave(state, why, read=''):
     pause that holds every session (the five-hour one) stays in force; it ends when none does. `read` (the values of
     the reading the leave is based on, see read_values) ends each RESUMED line. The entry line kept for the weekly pause
     is dropped with it: a pause the pause file holds says its THRESHOLD line first (a run killed between the
-    publication and the announcement at the entry leaves the line kept with a pause that blocked calls)."""
+    publication and the announcement at the entry leaves the line kept with a pause that blocked calls). The saying
+    comes before the write that drops the line: a stop in the gap after that write could never say it, and a stop after
+    the saying leaves it stored, so the next leave says it again (a threshold is said twice rather than missed)."""
     if not keep_locks():
         raise OSError('a lock file of this guard was removed or replaced and another guard holds the new one: no state is written and no pause is removed')
     kept = state.get('weekly')
@@ -2129,13 +2136,13 @@ def weekly_leave(state, why, read=''):
         out = {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'weekly': None}
         gone = gone_pending(out)   # the weekly entries the leave drops: their lines come out below when the pause was published
         discard_gone_pending(out)   # the pause that leaves is announced by no line: the line kept for a write that failed does not survive it on disk
+        announce_gone_pending(gone)   # said before the write drops the lines from the state: a stop in the gap after the write could never say them, and a stop after the saying says them again at the next leave
         write_json(STATE, out)
     except Exception:
         if kept is not None:
             state['weekly'] = kept
         raise
     discard_gone_pending(state)
-    announce_gone_pending(gone)   # the threshold of a pause that blocked calls comes out before the RESUMED line of the leave
     if state.get('paused') or state.get('model_weekly'):
         publish(state)
         log(f'RESUMED (weekly {why}); the pause file stays in force for the remaining pause(s){read}')
@@ -2155,7 +2162,9 @@ def weekly_leave_buckets(state, why):
     """End every model bucket pause at once (the guard stops): the state is written first, then the pause file is renewed
     for the pauses that stay or removed when none stays. The entry lines kept for the buckets are dropped with them: a
     bucket the pause file holds says its THRESHOLD line first (a run killed between the publication and the
-    announcement at the entry leaves the line kept with a pause that blocked calls)."""
+    announcement at the entry leaves the line kept with a pause that blocked calls). The saying comes before the write
+    that drops the lines: a stop in the gap after that write could never say them, and a stop after the saying leaves
+    them stored, so the next leave says them again (a threshold is said twice rather than missed)."""
     if not keep_locks():
         raise OSError('a lock file of this guard was removed or replaced and another guard holds the new one: no state is written and no pause is removed')
     kept = state.get('model_weekly')
@@ -2164,13 +2173,13 @@ def weekly_leave_buckets(state, why):
         out = {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'model_weekly': None}
         gone = gone_pending(out)   # the entries of the buckets that leave: their lines come out below when the file was in force
         discard_gone_pending(out)   # the pauses that leave are announced by no line: the lines kept for a write that failed do not survive them on disk
+        announce_gone_pending(gone)   # said before the write drops the lines from the state: a stop in the gap after the write could never say them, and a stop after the saying says them again at the next leave
         write_json(STATE, out)
     except Exception:
         if kept is not None:
             state['model_weekly'] = kept
         raise
     discard_gone_pending(state)
-    announce_gone_pending(gone)   # the thresholds of buckets that blocked calls come out before the RESUMED lines
     if state.get('paused') or state.get('weekly'):
         publish(state)
         log(f'RESUMED ({why}): the pause file stays in force for the remaining pause(s)')
@@ -2324,8 +2333,8 @@ def model_weekly_tick(state, usage):
             state.pop('model_weekly', None)
         gone = gone_pending(state)   # the entries of the buckets that left: their lines come out below when the file was in force
         discard_gone_pending(state)   # the buckets that left are announced by no line: the lines kept for a write that failed do not survive them
+        announce_gone_pending(gone)   # said before the write drops the lines from the state (a stop in the gap after the write could never say them), before the THRESHOLD lines of the entering buckets and the RESUMED lines of the leaves
         write_json(STATE, state)
-        announce_gone_pending(gone)   # before the THRESHOLD lines of the entering buckets and the RESUMED lines of the leaves
     stays = bool(state.get('paused') or state.get('weekly') or active)   # whether the pause file stays in force after the leaves
     if active:
         publish(state)   # the pause file precedes its THRESHOLD lines: whoever reads one (a supervisor that relays it) sees the pauses already in force
