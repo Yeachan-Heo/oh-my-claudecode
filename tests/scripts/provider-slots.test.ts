@@ -3,7 +3,7 @@
 // Everything runs on a temporary directory; the processes the tests start are their own.
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +16,7 @@ const PROVIDER_TASK = join(REPO, 'scripts', 'provider', 'provider-task.cjs');
 const requireCjs = createRequire(import.meta.url);
 const { acquireSlot, claimPause, holdSlots, pauseInForce, releaseSlot, sessionLimit, SLOT_MAX_AGE_MS, tryAcquireSlot } = requireCjs(SLOTS_LIB) as {
   acquireSlot: (profile: { limits: { maxSessions: number; slotWaitMs: number } }, env?: NodeJS.ProcessEnv) => { ok: boolean; file?: string; reason?: string };
-  claimPause: (dir: string) => void;
+  claimPause: (dir: string) => boolean;
   holdSlots: (dir: string, limit: number) => { take: () => boolean; count: () => number; release: () => number };
   pauseInForce: (dir: string) => Array<{ pid: number; ts: number }>;
   releaseSlot: (file: string) => boolean;
@@ -120,6 +120,21 @@ describe('session slots', () => {
     expect(marker?.pid, 'the holder claims the pause in its slot directory at the start').toBe(process.pid);
     expect(holder.take(), 'the holder itself still takes the free slots').toBe(true);
     expect(holder.release(), 'the release reports the taken slot').toBe(1);
+    expect(markerFiles(), 'the marker goes with the release').toEqual([]);
+  });
+  it('retries a pause claim the directory refused at the start, and takes no slot until the marker stands', () => {
+    // A stale directory at the predictable marker path: the claim of the start cannot be written, and a hold that
+    // gave up on it degraded silently to the refill passes alone for the rest of the pause.
+    mkdirSync(join(slotsDir, `.pause-${process.pid}`));
+    const holder = holdSlots(slotsDir, 2);
+    expect(() => holder.take(), 'no take while the claim fails, the holder says why').toThrow(/pause marker/);
+    expect(slotFiles(), 'no slot of the holder is on the disk while the claim fails').toEqual([]);
+    expect(pauseInForce(slotsDir), 'a directory at the marker path is no pause').toEqual([]);
+    // Once the path clears, the next pass claims the pause and the hold begins: no silent one-shot.
+    rmdirSync(join(slotsDir, `.pause-${process.pid}`));
+    expect(holder.take(), 'the holder takes the slot after the late claim').toBe(true);
+    expect(pauseInForce(slotsDir).map((h) => h.pid), 'the marker stands after the late claim').toEqual([process.pid]);
+    expect(holder.release(), 'the release reports the held slot').toBe(1);
     expect(markerFiles(), 'the marker goes with the release').toEqual([]);
   });
 
@@ -237,6 +252,16 @@ describe('provider-slot-hold', () => {
     expect(slotFiles(), 'the slots are released').toEqual([]);
     expect(markerFiles(), 'the pause markers are gone').toEqual([]);
     expect(holderOut).toMatch(/released 2 held provider session slot\(s\) \(SIGTERM received\)/);
+  });
+  it('ends with the masked configuration error when the limit is invalid, not with a raw failure', () => {
+    // sessionLimit (an integer from 1 to 1024) is stricter than the profile schema (a minimum only): the check must
+    // run in the handled initialization, so an over-limit value is a masked configuration error with status 2 and no
+    // raw stack trace, and the guard can restart the holder on its later checks.
+    const r = spawnSync(process.execPath, [HOLDER], { encoding: 'utf8', env: envOf({ OMC_PROVIDER_MAX_SESSIONS: '2000' }), timeout: 30000 });
+    expect(r.status, `status 2: ${r.stderr.slice(0, 400)}`).toBe(2);
+    expect(r.stderr).toMatch(/limits\.maxSessions must be an integer from 1 to 1024/);
+    expect(r.stderr, 'no raw stack trace').not.toMatch(/\n {4}at /);
+    expect(slotFiles(), 'the failed holder took no slot').toEqual([]);
   });
 
   it('keeps a start from the slot that a session freed while the hold lasted, and the start succeeds after the release', async () => {

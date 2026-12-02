@@ -23,13 +23,17 @@ const NAME = 'provider-slot-hold';
 const fail = (code, text) => { console.error(`${NAME}: ${mask(text)}`); process.exit(code); };
 
 let profile;
+let limit;
 try {
+  // sessionLimit runs in the handled block: the profile schema accepts a limit above the 1024 the slot module
+  // imposes, and the check must end as a masked configuration error (status 2, the guard restarts the holder on
+  // its later checks), not as a raw failure with a stack trace after the block has finished.
   profile = loadProfile(process.env).profile;
+  limit = sessionLimit(profile);
 } catch (e) {
   if (e instanceof ProfileError) fail(e.exit ?? 2, `${e.message}; slot hold aborted`);
   throw e;
 }
-const limit = sessionLimit(profile);
 const dir = statePath(profile, process.env, 'slots');
 try {
   mkdirSync(dir, { recursive: true, mode: 0o700 });

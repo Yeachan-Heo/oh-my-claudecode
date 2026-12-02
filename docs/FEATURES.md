@@ -12,6 +12,7 @@
 7. [lookout](#lookout)
 8. [Task List](#task-list)
 9. [Team Task Escalation Marker](#team-task-escalation-marker)
+10. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
 
 ---
 
@@ -728,3 +729,28 @@ A worker that cannot go on with a team task can say so in the first line of its 
 
 - A transition to `completed` reads the marker from `result`; a transition to `failed` reads it from `error`. Each terminal transition replaces the field: a transition whose text has no valid marker clears an `escalation` an earlier transition recorded. Transitions to other statuses leave it unchanged.
 - The marker changes nothing else: the task still ends `completed` or `failed` and the claim is released as before.
+---
+
+## Provider Session Slots and the Pool Hold
+
+Machine-wide limit on concurrently running provider sessions, and the hold that keeps the pool blocked while a limit
+pause lasts (`scripts/provider/lib/slots.cjs`; state files under `<stateDir>/slots/`). Consumed by
+`scripts/provider/provider-slot-hold.cjs` (the pool holder), `provider-launch.cjs` and `provider-worker.cjs` (session
+starts), `provider-task.cjs` (read-only start check); operator documentation in
+[PROVIDER-WORKERS.md](./PROVIDER-WORKERS.md).
+
+### API
+
+- `sessionLimit(profile)`: the validated `profile.limits.maxSessions` (an integer from 1 to 1024), a `ProfileError` for anything else.
+- `acquireSlot(profile, env)`: takes a session slot for this process, waiting up to `profile.limits.slotWaitMs` for one to free.
+- `tryAcquireSlot(dir, limit, ownSlots?)`: one atomic take under the slot lock; null when the lock is busy, a live pause marker of another holder stands, or no slot is free.
+- `releaseSlot(file)`: removes the slot file when it belongs to this pid.
+- `holdSlots(dir, limit)`: takes and holds every free session slot for this process while it runs, the pool holder of a limit pause. The pause is claimed at the start and unmarked at the release; `take()` retries a claim the directory refused and throws while the marker does not stand, so the holder never holds slots without the pause being visible to regular takers; `release()` removes the marker and frees exactly the slots this holder took.
+- `claimPause(dir)`: publishes the pause marker of this holder (`.pause-<pid>` with `{ pid, ts }`) under the slot lock, falling back to one unlocked write when another taker holds the lock past a few passes. Returns whether the write landed; a directory or an unwritable file at the predictable path leaves the claim to the retry of the holder's next pass.
+- `pauseInForce(dir)`: read-only scan of the live pause markers (this pid, or a live holder within the slot age limit); removes nothing.
+
+### Rules
+
+- A live marker of another holder keeps every regular taker from a slot, also when a slot is free; the holder itself is exempt while its own marker stands, so the pool stays held between the holder's refill passes.
+- Markers of dead or too old holders are cleaned up by the next taker: every marker is validated on its own freshly read content at cleanup time, so the pool unlocks itself after a holder that died without its release.
+- The holder command (`provider-slot-hold`) is in the default blocked commands of the worker Bash guard (`guard.blockedCommands`), so a worker cannot run the holder and keep the pool blocked with a live stdin.

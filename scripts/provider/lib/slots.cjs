@@ -9,7 +9,7 @@
 // every regular taker (a holder is exempt while its own marker stands), so the pool stays held between the holder's
 // refill passes instead of leaking a freed slot to a start that wins the race against the next pass. One file per
 // holder, so the claim of a second holder never replaces the marker of a live first one.
-const { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } = require('node:fs');
+const { closeSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } = require('node:fs');
 const { join } = require('node:path');
 const { ProfileError, statePath } = require('./profile.cjs');
 
@@ -184,18 +184,21 @@ function readPause(dir) {
 // header), so the claim of a second holder never replaces the marker of a live first one. Under the same lock the
 // takers use, so no start sits in a critical section that misses the marker. The lock of another taker is waited for
 // a few passes at most; if it still does not come, the marker is written without it: the claim is one writeFileSync,
-// and the hold then begins one pass later than the start of the holder instead of never. A directory that refuses
-// the marker ends the claim, not the holder: the marker is an enhancement, and the hold then rests on the passes of
-// the holder, whose take() reports a failing pass but goes on.
+// and the hold then begins one pass later than the start of the holder instead of never. A stale marker of a
+// previous life of this pid is overwritten with a fresh one. Returns true when a write of this call landed, false
+// when the directory refused the marker (a directory or an unwritable file at the predictable path): the caller
+// retries the claim (holdSlots on every take) instead of staying unmarked for the rest of the pause.
 function claimPause(dir) {
   const file = join(dir, `.pause-${process.pid}`);
-  const claim = () => { writeFileSync(file, JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8'); return true; };
+  let claimed = false;
+  const claim = () => { writeFileSync(file, JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8'); claimed = true; return true; };
   try {
     for (let tries = 0; tries < 10 && underSlotLock(dir, claim) !== true; tries += 1) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, POLL_MS);
     }
-    if (!existsSync(file)) claim();
-  } catch { /* the marker is an enhancement: a directory that refuses it leaves the hold to the passes of the holder */ }
+    if (!claimed) claim();
+  } catch { /* judged by the return value: the caller retries the claim on its next pass */ }
+  return claimed;
 }
 
 // Unmarks the pause at the release of the holder: only the marker of this pid goes (one file per holder, see
@@ -211,16 +214,23 @@ function releasePause(dir) {
 
 // Takes and holds every free slot for this process: the pool holder that keeps new provider sessions from starting
 // while a limit pause lasts (provider-slot-hold.cjs). The pause is claimed at the start (claimPause) and unmarked
-// at the release (releasePause), so the pause marker stands exactly as long as the holder runs. take() is one
-// atomic tryAcquireSlot (the check and the take are one step under the lock, no separate look-then-take); the
-// slots this process already holds go back in as ownSlots, because the same-pid rule of the scan would otherwise
-// remove them as a recycled pid's previous life. release() hands the held slots to releaseSlot, so only slots
-// with this pid go and slots of other processes stay.
+// at the release (releasePause), so the pause marker stands exactly as long as the holder runs. A claim the
+// directory refused at the start is retried on every take, and take() throws (the failed-pass path of the holder)
+// while it does not stand: a holder without its marker would leak every slot a running session frees between the
+// passes to a regular taker, because the marker is what keeps them out. take() is one atomic tryAcquireSlot
+// (the check and the take are one step under the lock, no separate look-then-take); the slots this process already
+// holds go back in as ownSlots, because the same-pid rule of the scan would otherwise remove them as a recycled
+// pid's previous life. release() hands the held slots to releaseSlot, so only slots with this pid go and slots of
+// other processes stay.
 function holdSlots(dir, limit) {
   const held = [];
-  claimPause(dir);
+  let claimed = claimPause(dir);
   return {
     take() {
+      if (!claimed) {
+        claimed = claimPause(dir);
+        if (!claimed) throw new Error(`the pause marker .pause-${process.pid} cannot be written in ${dir}; the hold takes no slot until the claim lands`);
+      }
       const file = tryAcquireSlot(dir, limit, new Set(held));
       if (!file) return false;
       held.push(file);

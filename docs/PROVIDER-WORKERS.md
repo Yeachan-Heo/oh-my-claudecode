@@ -45,7 +45,7 @@ Every field has a neutral default. Unknown fields are a warning on stderr, not a
 | `errorCodes.quota`, `errorCodes.throttle` | integer[] | `[]`, `[]` | Provider error codes classified as quota or throttle. |
 | `proxy.port`, `proxy.maxConcurrency`, `proxy.idleTimeoutSeconds`, `proxy.clientToken`, `proxy.hostCheck`, `proxy.nonRetryableBodyPatterns` | see proxy chapter | port null, `4`, `0`, `auto`, `true`, `[]` | Local proxy. |
 | `proxy.retryMaxAttempts`, `proxy.retryBaseDelayMs`, `proxy.retryMaxDelayMs`, `proxy.retryAfterCapMs`, `proxy.retryJitterMs`, `proxy.maxBufferedBodyBytes`, `proxy.heldBodyCapBytes`, `proxy.connectTimeoutMs`, `proxy.responseHeaderTimeoutMs`, `proxy.stopGraceMs`, `proxy.logMaxBytes` | whole numbers (see the option table of the proxy chapter for the ranges) | `0`, `1000`, `30000`, `120000`, `0`, 64 MiB, 64 KiB, `30000`, `300000`, `2000`, 8 MiB | Tuning of the local proxy. |
-| `guard.blockedCommands`, `guard.allowedCommands`, `guard.extraProtectedPatterns`, `guard.extraProtectedPaths` | string[] | `claude`, `claude-code`, `provider-launch`, `provider-worker`, `provider-team`, `provider-task`; `provider-advisor`; `[]`; `[]` | Lists of the Bash guard. A blocked name is also matched with a `.cjs` or `.mjs` extension, by path and as the script run through `node` or a shell (`node provider-launch.cjs`); the advisor file is refused unless called by its bare command name. |
+| `guard.blockedCommands`, `guard.allowedCommands`, `guard.extraProtectedPatterns`, `guard.extraProtectedPaths` | string[] | `claude`, `claude-code`, `provider-launch`, `provider-worker`, `provider-team`, `provider-task`, `provider-slot-hold`; `provider-advisor`; `[]`; `[]` | Lists of the Bash guard. A blocked name is also matched with a `.cjs` or `.mjs` extension, by path and as the script run through `node` or a shell (`node provider-launch.cjs`); the advisor file is refused unless called by its bare command name. |
 | `advisor.claudeBinary`, `advisor.commandName`, `advisor.defaultModel`, `advisor.models`, `advisor.timeoutSeconds`, `advisor.roleFile` | path or null, string, string, string[], integer, path or null | null, `provider-advisor`, `opus`, `["opus","sonnet","fable"]`, `600`, null | Advisor consultation (see the advisor chapter). |
 | `advisor.limits.perTask`, `advisor.limits.perGroup`, `advisor.limits.topSlots`, `advisor.limits.queueWaitMs` | integer | `4`, `4`, `2`, `15000` | Consultation limit per task and per group, top-model bucket slots and the wait in its queue. |
 | `rescue.mode`, `rescue.threshold`, `rescue.advisorLimit` | `off`, `shadow`, `active`; integers | `off`, `2`, `2` | Rescue hooks. |
@@ -139,7 +139,9 @@ Profile fields: `quota.adapter` (`monitor-limits` or `none`), `quota.url` (full 
 
 `provider-slot-hold.cjs` keeps new provider sessions from starting while it runs: it takes every free session slot of the
 profile (each take is one atomic `tryAcquireSlot` under `slots/.lock`, no separate look-then-take), marks the pause in the
-slot directory (one `.pause-<pid>` per holder, claimed at the start and removed at the release) and keeps the pool full
+slot directory (one `.pause-<pid>` per holder, claimed at the start and removed at the release; a claim the directory
+refuses is retried on every pass, and until the marker stands the holder takes no slot, so the hold never degrades to
+the passes alone) and keeps the pool full
 with one pass every 200 ms. The mark makes the pause visible to every regular taker: while it stands, `tryAcquireSlot`
 refuses a slot to everything but a holder, also when a running session frees one between the passes of the holder -
 without it, a start whose polling wins the race against the next pass takes the freed capacity and keeps it until its
