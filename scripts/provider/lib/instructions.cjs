@@ -133,9 +133,11 @@ const withinArea = (path, area) => Array.isArray(area) && area.some((root) => {
   return path === k || path.startsWith(`${k}/`);
 });
 
-// A resolved path covered by a carried project deny rule. The carried rules (anchorProjectRules in
-// settings.cjs) hold path rules of Read/Edit/Write/MultiEdit in the //absolute-glob form and rules
-// that were never anchored (a home rule like Read(~/.ssh/**), a non-path rule, a negation). A rule
+// A resolved path covered by a carried project deny (or ask) rule. The carried rules
+// (anchorProjectRules in settings.cjs) hold path rules of Read/Edit/Write/MultiEdit in the
+// //absolute-glob form, whole-tool rules without a specifier (a bare Read, Edit, Write or
+// MultiEdit covers every path) and rules that were never anchored (a home rule like
+// Read(~/.ssh/**), a non-path rule, a negation). A rule
 // covers the path when its pattern matches: /abs and //abs count from the root, ~/x from the home,
 // ./x from the worker directory, a pattern without a separator matches at any depth. The pattern is
 // compiled the way the host judges it at tool time: * (any run without a separator), ** (any run),
@@ -145,6 +147,10 @@ const withinArea = (path, area) => Array.isArray(area) && area.some((root) => {
 // or a group that never closes matches its own spelling only (like an unmatched glob character in
 // gitignore), and a pattern that cannot be compiled covers nothing, as before. A negated rule (a
 // leading !) exempts the paths it matches, last match wins (the semantics of a rule list).
+// The whole-tool spellings of the path rules (a rule without a specifier): such a rule covers
+// every path, the way the host judges `permissions.deny: ["Read"]` at tool time. A bare tool
+// outside these four protects no read of the pre-read and covers nothing here.
+const WHOLE_TOOL_RULES = new Set(['Read', 'Edit', 'Write', 'MultiEdit']);
 const escapeLiteral = (c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // One character class, p[start] === '[': the content up to the closing bracket, a leading ! or ^
 // negates it, a ] first in the content is a member. Returns the regular-expression source and the
@@ -221,6 +227,7 @@ function coveredByDeny(path, deny, { home } = {}) {
   let covered = false;
   for (const rule of deny) {
     if (typeof rule !== 'string') continue;
+    if (WHOLE_TOOL_RULES.has(rule)) { covered = true; continue; } // a whole-tool rule covers every path
     const m = /^(Read|Edit|Write|MultiEdit)\((.*)\)$/.exec(rule);
     if (!m) continue;
     let spec = m[2].trim();
@@ -256,14 +263,17 @@ const blankInlineSpans = (line) => {
 const blankLine = (text) => text.replace(/[^\n]/g, ' ');
 // The text with the Markdown code ranges blanked (every character a space, the line structure
 // kept): a fenced code block (``` or ~~~, up to three spaces of indent, the closing fence of the
-// same character at least as long), an indented code block (a line indented with a tab or four
-// spaces where the line before it is blank or missing, so a list item continued on the next line
-// stays prose) and the inline code spans of the remaining lines. The host does not evaluate an
-// @import inside code, so the import scan runs on this text.
+// same character at least as long), an indented code block and the inline code spans of the
+// remaining lines. An indented code block opens after a blank or missing line and stays open over
+// its consecutive indented lines and the blank lines inside it, until a line that is neither ends
+// it (a fence opens above it and ends it too), so a list item continued on the next line (no blank
+// line before) stays prose. The host does not evaluate an @import inside code, so the import scan
+// runs on this text.
 function withoutCodeRanges(text) {
   const out = [];
   let fence = null;
   let afterBlank = true;
+  let indentedBlock = false;
   for (const line of text.split('\n')) {
     if (fence) {
       const close = /^[ \t]{0,3}(`+|~+)[ \t]*$/.exec(line);
@@ -271,8 +281,11 @@ function withoutCodeRanges(text) {
       continue;
     }
     const open = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
-    if (open) { fence = open[1]; out.push(''); afterBlank = false; continue; }
-    if (afterBlank && /^(?:\t| {4})/.test(line)) { out.push(blankLine(line)); afterBlank = false; continue; }
+    if (open) { fence = open[1]; out.push(''); afterBlank = false; indentedBlock = false; continue; }
+    const indented = /^(?:\t| {4})/.test(line);
+    if ((afterBlank || indentedBlock) && indented) { out.push(blankLine(line)); afterBlank = false; indentedBlock = true; continue; }
+    if (indentedBlock && line.trim() === '') { out.push(blankLine(line)); continue; } // a blank line inside the block does not end it
+    indentedBlock = false;
     afterBlank = line.trim() === '';
     out.push(blankInlineSpans(line));
   }
@@ -316,6 +329,11 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
   const seen = new Set();
   const queue = [];
   const configDirectory = configDir || join(home || homedir(), '.claude');
+  // The instruction file the host loads through the user source (the child runs with
+  // --setting-sources user): the user CLAUDE.md of the config directory. A chain or an import must
+  // not queue it again as project instructions, or the append would repeat a prompt the session
+  // already carries. Judged on the resolved path, like every candidate.
+  const userInstructionFile = (() => { const f = join(configDirectory, 'CLAUDE.md'); try { return realpathSync(f); } catch { return resolve(f); } })();
   // The task directory of this worker run. A chain file whose directory lies inside it (the task
   // directory itself or a worktree below it) passes the task-area boundary like an import target; a
   // chain file above it (the machine rules chain) does not. Nested teams count from the LAST
@@ -353,6 +371,7 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
     if (!existsSync(file)) continue; // a missing file: silently, like the host (no refusal line for what is not there)
     const real = (() => { try { return realpathSync(file); } catch { return resolve(file); } })();
     if (seen.has(real)) continue;
+    if (real === userInstructionFile) { seen.add(real); continue; } // the host loads it through the user source; queued again it would duplicate the append
     // The resolved path judged before the file is opened at all; every refusal is one line with the
     // path itself, no file content, and the start goes on (an instruction file never refuses the
     // start).

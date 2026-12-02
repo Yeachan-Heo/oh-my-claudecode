@@ -296,4 +296,21 @@ describe.skipIf(process.platform === 'win32')('provider worker append file', () 
     expect(fileRoad.stderr).toContain('lies inside the work tree');
     expect(fileRoad.called).toBe(false);
   });
+  it('(AF-13) the absorption scans the options before `--` only: an --append-system-prompt (both spellings) in the positional suffix stays task text, the suffix survives verbatim', () => {
+    const f = fixture();
+    const repo = join(f.dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    const suffix = ['--', 'MARKER-TASK-AF13', '--append-system-prompt', 'MARKER-AFTER-AF13'];
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, ['--dangerously-skip-permissions', ...suffix], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    const at = r.argv.indexOf('--append-system-prompt-file');
+    expect(at).toBeGreaterThan(0);
+    expect(readFileSync(r.argv[at + 1], 'utf8')).not.toContain('MARKER-AFTER-AF13');
+    expect(r.argv.slice(r.argv.indexOf('--'))).toEqual(suffix);
+    const r2 = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, ['--dangerously-skip-permissions', '--', 'MARKER-TASK-AF13', '--append-system-prompt=MARKER-EQ-AF13'], { cwd: repo });
+    expect(r2.status, r2.stderr).toBe(0);
+    const at2 = r2.argv.indexOf('--append-system-prompt-file');
+    expect(readFileSync(r2.argv[at2 + 1], 'utf8')).not.toContain('MARKER-EQ-AF13');
+    expect(r2.argv.slice(r2.argv.indexOf('--'))).toEqual(['--', 'MARKER-TASK-AF13', '--append-system-prompt=MARKER-EQ-AF13']);
+  });
 });

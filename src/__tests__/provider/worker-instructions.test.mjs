@@ -331,4 +331,41 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(r.warnings.some((w) => w.includes(join(dir, 'denied.md')) && w.includes('carried project deny rule'))).toBe(true);
     expect(r.entries.every((e) => !e.text.includes('MARKER-ASKED'))).toBe(true);
   });
+  it('(WI-21) the user instruction file of the config directory is not queued by the chain or by an import: the child runs with the user source, so the host loads that file already', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'CLAUDE.md'), 'MARKER-USER-WI21\n');
+    writeFileSync(join(home, '.claude', 'AGENTS.md'), 'MARKER-USER-AGENTS-WI21\n');
+    const repo = join(home, 'repo');
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(repo, 'CLAUDE.md'), '- @~/.claude/CLAUDE.md\n- @~/.claude/AGENTS.md\n');
+    const r = instructions.projectInstructions(repo, { home });
+    const carriedHere = r.entries.map((e) => e.file).filter((f) => f.startsWith(tmp.dir));
+    expect(carriedHere).toContain(join(repo, 'CLAUDE.md'));
+    expect(carriedHere).not.toContain(join(home, '.claude', 'CLAUDE.md'));
+    expect(carriedHere.filter((f) => f === join(home, '.claude', 'AGENTS.md')).length).toBe(1); // reached once, through the chain and the import
+    expect(r.warnings.some((w) => w.includes(join(home, '.claude', 'CLAUDE.md')))).toBe(false); // excluded, not refused
+  });
+
+  it('(WI-22) a bare whole-tool rule covers every path before the pre-read: Read, Edit, Write and MultiEdit cover all, a bare tool without paths covers nothing, and last match wins over a bare rule', () => {
+    const home = join(tmp.dir, 'home');
+    const covered = (rule, p) => instructions.coveredByDeny(p, [rule], { home });
+    for (const tool of ['Read', 'Edit', 'Write', 'MultiEdit']) expect(covered(tool, '/d/x.md'), tool).toBe(true);
+    expect(covered('WebFetch', '/d/x.md')).toBe(false);
+    expect(covered('Bash', '/d/x.md')).toBe(false);
+    expect(instructions.coveredByDeny('/d/open/x.md', ['Read', 'Read(!//d/open/**)'], { home })).toBe(false);
+    expect(instructions.coveredByDeny('/d/open/x.md', ['Read', 'Read(!//d/open/**)', 'Read'], { home })).toBe(true);
+  });
+
+  it('(WI-23) consecutive indented lines stay one code block: the second indented line is blanked too and a blank line inside the block does not end it; a list item continuation without a blank line stays prose', () => {
+    const dir = work({ 'CLAUDE.md': ['    example', '    @consecutive.md', '', '    @after-blank.md', '', 'prose @real.md', '- @listed.md', '- item', '    @lazy.md', ''].join('\n') });
+    for (const name of ['consecutive.md', 'after-blank.md', 'real.md', 'listed.md', 'lazy.md']) writeFileSync(join(dir, name), `MARKER-${name}\n`);
+    const r = read(dir);
+    expect(carried(r)).toContain(join(dir, 'real.md'));
+    expect(carried(r)).toContain(join(dir, 'listed.md'));
+    expect(carried(r)).toContain(join(dir, 'lazy.md'));
+    expect(carried(r)).not.toContain(join(dir, 'consecutive.md'));
+    expect(carried(r)).not.toContain(join(dir, 'after-blank.md'));
+    expect(r.warnings.every((w) => !w.includes('consecutive.md') && !w.includes('after-blank.md'))).toBe(true); // hidden, so not refused either
+  });
 });

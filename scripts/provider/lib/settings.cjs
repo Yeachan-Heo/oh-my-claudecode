@@ -350,14 +350,15 @@ function carriedHookGroup(group) {
 // from `dir`). A missing file is empty. A byte order mark is skipped and a file without content is
 // no settings. A file with content that cannot be read, is not JSON or is not an object throws an
 // Error whose message names the file: the caller refuses the start instead of running a worker on
-// settings it could not read. Rules given as one text are one rule. What is not carried (every
-// element of the allow list, elements that are not text, hook groups of another shape, hook events
-// named like a member of Object.prototype) is counted per file in `skipped`, so that it does not
-// get lost without a trace: the caller prints one stderr line per file and the counts into the
-// start row.
+// settings it could not read. Rules given as one text are one rule. The rules are carried in their
+// order, duplicates included: a rule list is judged last match wins, and dropping a repeated rule
+// would move the match of the rules behind it (a deny, an exemption, the same deny again would
+// decide differently without the last deny). What is not carried (every element of the allow list,
+// elements that are not text, hook groups of another shape, hook events named like a member of
+// Object.prototype) is counted per file in `skipped`, so that it does not get lost without a
+// trace: the caller prints one stderr line per file and the counts into the start row.
 function projectRestrictions(sources, dir) {
   const restrictions = { deny: [], ask: [], hooks: Object.create(null), skipped: [] };
-  const seen = { deny: new Set(), ask: new Set() }; // sets, not growing lists: the cost stays linear in the number of rules
   const plainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
   for (const source of Array.isArray(sources) ? sources : []) {
     const file = typeof source === 'string' ? source : source && source.file;
@@ -380,7 +381,7 @@ function projectRestrictions(sources, dir) {
       const rules = typeof permissions[list] === 'string' ? [permissions[list]] : Array.isArray(permissions[list]) ? permissions[list] : [];
       for (const rule of rules) {
         if (typeof rule !== 'string' || !rule.trim()) { dropped.rules += 1; continue; }
-        for (const carried of anchorProjectRules(rule, ...dirs)) if (!seen[list].has(carried)) { seen[list].add(carried); restrictions[list].push(carried); }
+        for (const carried of anchorProjectRules(rule, ...dirs)) restrictions[list].push(carried);
       }
     }
     const hooks = plainObject(data.hooks) ? data.hooks : {};
@@ -398,12 +399,13 @@ function projectRestrictions(sources, dir) {
 }
 
 // Adds the restrictions to the settings copy of the worker: the rules after the ones already there,
-// the hook groups after the hooks of the worker. A copy without any restriction in the project
-// files stays as it was.
+// in their order and duplicates included (a rule list is judged last match wins, see
+// projectRestrictions), the hook groups after the hooks of the worker. A copy without any
+// restriction in the project files stays as it was.
 function addProjectRestrictions(settings, restrictions) {
   if (!restrictions.deny.length && !restrictions.ask.length && !Object.keys(restrictions.hooks).length) return settings;
   const permissions = settings.permissions && typeof settings.permissions === 'object' && !Array.isArray(settings.permissions) ? settings.permissions : {};
-  for (const list of ['deny', 'ask']) if (restrictions[list].length) permissions[list] = [...new Set([...(Array.isArray(permissions[list]) ? permissions[list] : []), ...restrictions[list]])];
+  for (const list of ['deny', 'ask']) if (restrictions[list].length) permissions[list] = [...(Array.isArray(permissions[list]) ? permissions[list] : []), ...restrictions[list]];
   settings.permissions = permissions;
   const hooks = settings.hooks && typeof settings.hooks === 'object' ? settings.hooks : {};
   for (const [event, entries] of Object.entries(restrictions.hooks)) hooks[event] = [...(Object.prototype.hasOwnProperty.call(hooks, event) && Array.isArray(hooks[event]) ? hooks[event] : []), ...entries];

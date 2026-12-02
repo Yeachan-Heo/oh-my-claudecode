@@ -105,7 +105,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(r.settings.hooks.PostToolUse.map((g) => g.hooks[0].command)).toEqual(['echo local', 'echo shared']);
   });
 
-  it('(PS-3) a bare deny pattern is carried in both forms (the directory and any depth), a home rule and a negation stay as they are, duplicates collapse', () => {
+  it('(PS-3) a bare deny pattern is carried in both forms (the directory and any depth), a home rule and a negation stay as they are, duplicates keep their order', () => {
     const f = fixture();
     const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Read(.env)', 'Read(~/secrets/**)', 'Read(//absolute/**)', 'Read(/shared/**)', 'Read(.env)'] } }));
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
@@ -116,6 +116,8 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
       'Read(~/secrets/**)',
       'Read(//absolute/**)',
       abs(repo, 'shared/**'),
+      abs(repo, '.env'),
+      abs(repo, '**/.env'),
     ]);
   });
 
@@ -248,5 +250,34 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
     expect(text).not.toContain('MARKER-PS11-SECRET');
     expect(text).toContain('Contents of'); // the chain file itself is not covered by the ask rule
+  });
+  it('(PS-12) carried deny rules keep ordered duplicates: a deny, an exemption and the same deny again leave no exemption, the pre-read refuses the exempt file', () => {
+    const f = fixture();
+    const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Read(/private/**)', 'Read(!/private/open/**)', 'Read(/private/**)'] } }));
+    writeFileSync(join(repo, 'CLAUDE.md'), '- @private/open/notes.md\n');
+    mkdirSync(join(repo, 'private', 'open'), { recursive: true });
+    writeFileSync(join(repo, 'private', 'open', 'notes.md'), 'MARKER-PS12-SECRET\n');
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.settings.permissions.deny).toEqual([abs(repo, 'private/**'), `Read(!//${repo.replace(/^\/+/, '')}/private/open/**)`, abs(repo, 'private/**')]);
+    expect(r.stderr).toContain(join(repo, 'private', 'open', 'notes.md'));
+    expect(r.stderr).toContain('carried project deny rule');
+    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    expect(text).not.toContain('MARKER-PS12-SECRET');
+  });
+
+  it('(PS-13) a bare whole-tool ask rule covers every read in the pre-read (the chain file too) and reaches the copy unchanged', () => {
+    const f = fixture();
+    const repo = f.writeProject(JSON.stringify({ permissions: { ask: ['Read'] } }));
+    writeFileSync(join(repo, 'CLAUDE.md'), '- @notes.md\n');
+    writeFileSync(join(repo, 'notes.md'), 'MARKER-PS13-SECRET\n');
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.settings.permissions.ask).toEqual(['Read']);
+    expect(r.stderr).toContain(join(repo, 'CLAUDE.md'));
+    expect(r.stderr).toContain('carried project ask rule');
+    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    expect(text).not.toContain('MARKER-PS13-SECRET');
+    expect(text).not.toContain('Contents of'); // every read is ask-protected, so the pre-read carries nothing
   });
 });

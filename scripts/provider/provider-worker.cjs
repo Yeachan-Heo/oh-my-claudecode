@@ -292,13 +292,20 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     // head of the append file. Every occurrence of the caller text is absorbed, not only the first
     // of each spelling: two plain flags would otherwise leave one value behind in argv (the two
     // options cannot be given together), and on the fallback road the last value would win while
-    // the first text vanishes.
+    // the first text vanishes. The scan stays inside the option prefix before `--`: the suffix
+    // behind `--` is the positional task text that workerArgs keeps as it is, so an
+    // --append-system-prompt there belongs to the text of the task, not to the host, and absorbing
+    // it would delete the arguments and rewrite the task of the caller.
     let append = '';
     const absorb = (text) => { append = append ? `${append}\n${text}` : text; };
+    const dashes = base.indexOf('--');
+    const options = dashes < 0 ? base : base.slice(0, dashes);
+    const afterDashes = dashes < 0 ? [] : base.slice(dashes);
     let kPrompt;
-    while ((kPrompt = base.indexOf('--append-system-prompt')) >= 0 && typeof base[kPrompt + 1] === 'string') { absorb(base[kPrompt + 1]); base.splice(kPrompt, 2); }
+    while ((kPrompt = options.indexOf('--append-system-prompt')) >= 0 && typeof options[kPrompt + 1] === 'string') { absorb(options[kPrompt + 1]); options.splice(kPrompt, 2); }
     let kEq;
-    while ((kEq = base.findIndex((a) => typeof a === 'string' && a.startsWith('--append-system-prompt='))) >= 0) { absorb(base[kEq].slice('--append-system-prompt='.length)); base.splice(kEq, 1); }
+    while ((kEq = options.findIndex((a) => typeof a === 'string' && a.startsWith('--append-system-prompt='))) >= 0) { absorb(options[kEq].slice('--append-system-prompt='.length)); options.splice(kEq, 1); }
+    base = [...options, ...afterDashes];
     // Project instructions of the working directory, read here because the carried project deny and
     // ask rules of them filter the files too (the pre-read cannot confirm a read, so a matching ask
     // rule blocks the file like a deny rule). The channel decides the budget: the file road has its
