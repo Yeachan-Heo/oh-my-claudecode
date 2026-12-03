@@ -37,7 +37,9 @@
 // module (queue, grace, a dead _start, the queue ceiling) gives pending or start_failed.
 // result ID: the evaluation of the result module with the facts of the task journal and the heartbeat of the worker;
 // the verdict is written to the task file BEFORE it is printed and without overwriting a verdict of a parallel
-// process (one verdict per task); in_progress is not a verdict.
+// process (one verdict per task); in_progress is not a verdict. A rejected record is terminal input: the verdict is
+// `rejected` (the leader's decision is not overwritten by worker data, also when the shutdown of the rejection was
+// preserved and the OMC task still exists), and a reject after a saved verdict wins in the printed status.
 // kill ID: records killed in the task file, then `omc team shutdown <team> --force`.
 // The model of one task. start --model NAME records NAME in the task file (`model`); a name with a bad shape ends the
 // start with code 2 before any file is written (the same syntax as worker.model of the profile, no allowlist). `_start`
@@ -58,7 +60,9 @@
 // verdict that waits for the leader (status blocked, or cause worker_dead) is kept by every automatic path; only
 // reject decides it. The stamps in the task file: `rejected`, `cleaned` (only after a shutdown with a zero exit whose
 // team state is really gone afterwards; a shutdown that keeps the state or the worktrees leaves the record untouched
-// and reports the reason).
+// and reports the reason). A `cleaned` stamp that the reject of a starting task wrote (its shutdown ended 0 because
+// no state existed yet) is cleared by the launcher when its own removal after provider-team does not remove
+// (preserved or failed): the team exists, and the stamp would make every later sweep skip it (already_cleaned).
 // list [--refresh]: all task files with their status.
 //
 // Test variables (loopback and fakes only): OMC_PROVIDER_TASK_OMC_BIN (fake omc), OMC_PROVIDER_TASK_TEAM_BIN (fake
@@ -653,6 +657,15 @@ async function startInternal(id) {
     const r = await removeTeam({ ...z, team: cleanupTeam }, env);
     selfRemoval = r.outcome;
     console.error(`_start: the task was cancelled while the team was starting (${r.outcome === 'removed' ? 'the started team was removed' : `the removal ended with ${r.outcome}${r.detail ? `: ${r.detail}` : ''}`})`);
+    // When this removal did not remove, the team exists and the `cleaned` stamp of the earlier shutdown (the reject
+    // of a task whose state was not created yet: exit 0, nothing to remove) is stale: it would make every later
+    // sweep skip the live team for good (already_cleaned) and no reject or sweep could retry it. Clear the stamp,
+    // so the sweep can retry the removal when the team is dead. Best effort: a busy task file lock keeps the stamp
+    // with this message on stderr.
+    if (r.outcome !== 'removed') {
+      try { completeTask(id, env, (d) => { if (!d.cleaned) return null; const next = { ...d }; delete next.cleaned; return next; }); }
+      catch (e5) { console.error(`_start: clearing the stale cleaned stamp failed (${e5.message}); the sweep keeps skipping the team as already_cleaned`); }
+    }
   }
   // After provider-team ends: start_exit_code goes to the task file. start_error only on a non-zero code (the last stderr line through the
   // redaction, or the message of the start error); on exit code 0 it is null: a field called "error" on a successful start would mislead, and stderr stays in <id>.err.log.
@@ -776,7 +789,8 @@ function verdictWithoutTask(z, e) {
     catch (e2) { console.error(`provider-task: the evaluation is unavailable (${e2.message}); fallback verdict without the result module`); }
   }
   const full = { status: STATUSES.UNKNOWN, cause: null, gaps: null, required: null, unverified: null, evidence: null, points: null, escalation: null, heartbeat_age_s: null, handoff: false, errors: [] };
-  if (z.killed) full.status = 'killed';
+  if (z.rejected) full.status = 'rejected';
+  else if (z.killed) full.status = 'killed';
   else if (typeof z.start_exit_code === 'number' && z.start_exit_code !== 0) {
     full.status = 'start_failed';
     full.cause = z.start_exit_code === EXIT.QUOTA_REFUSED ? CAUSES.QUOTA : CAUSES.ENVIRONMENT;
@@ -785,13 +799,14 @@ function verdictWithoutTask(z, e) {
   return full;
 }
 
-// A task killed after its verdict prints status killed (a human decision wins in the output), with the status of the saved verdict in verdict_status;
-// an integrity rejection stays visible as the printed status: failed, the verdict that a reader must not miss.
+// A task killed or rejected after its verdict prints the human decision (killed, rejected; the same precedence as
+// status and list) as the status, with the status of the saved verdict in verdict_status; an integrity rejection
+// stays visible as the printed status: failed, the verdict that a reader must not miss.
 const hasIntegrityError = (verdict) => Array.isArray(verdict && verdict.errors) && verdict.errors.some((m) => typeof m === 'string' && m.startsWith('integrity:'));
-function killedOutput(out, killed, verdict) {
-  if (!killed) return out;
+function humanOutput(out, z, verdict) {
+  if (!z.rejected && !z.killed) return out;
   out.verdict_status = (verdict && verdict.status) ?? null;
-  if (!hasIntegrityError(verdict)) out.status = 'killed';
+  if (!hasIntegrityError(verdict)) out.status = z.rejected ? 'rejected' : 'killed';
   return out;
 }
 
@@ -802,7 +817,7 @@ function printSavedVerdict(z, id, e) {
   const { task } = readOmcTask(z, e);
   const header = taskHeader(id, e);
   const out = { id, team: z.team, ...z.verdict, result_raw: (task && task.result) ?? null };
-  killedOutput(out, z.killed, z.verdict);
+  humanOutput(out, z, z.verdict);
   if (header) out.header = header;
   console.log(JSON.stringify(out));
   fireOpportunisticSweep(e);
@@ -815,7 +830,7 @@ function printSavedVerdict(z, id, e) {
 // the journal facts (module missing, no integrity class) the verdict stays as saved.
 function upgradeSavedVerdict(id, z, e) {
   const status = z.verdict && z.verdict.status;
-  if (!status || status === STATUSES.FAILED || status === 'killed') return z; // a task killed after the verdict is corrected too: kill is an ordinary end of a task
+  if (!status || status === STATUSES.FAILED || status === 'killed' || status === 'rejected') return z; // a task killed or rejected after the verdict is corrected in the output only: the human decision is not re-evaluated
   const facts = evaluationFacts(id, e);
   if (!facts || facts.class !== FAILURE_CLASSES.INTEGRITY) return z;
   const next = { ...z.verdict, errors: Array.isArray(z.verdict.errors) ? [...z.verdict.errors] : [] };
@@ -833,7 +848,7 @@ function upgradeSavedVerdict(id, z, e) {
 // result module available (lib/task-result.cjs, or OMC_PROVIDER_TASK_RESULT_MODULE) calls evaluateResult({ task, workerStatus, taskFile, facts,
 // heartbeat }, { now }) and prints JSON { id, team, ...evaluation, result_raw } (plus header from the task journal when available); without the module it
 // prints { id, team, status: <OMC status>, result_raw }. verdict and verdict_ts are written to the task file BEFORE printing.
-// The order of the state: (a) killed: the verdict killed at once; (b) the OMC task found: the state and evaluation come from the task, also
+// The order of the state: (a) rejected or killed: the terminal verdict at once; (b) the OMC task found: the state and evaluation come from the task, also
 // with start_exit_code != 0; (c) not found and start_exit_code other than 0: start_failed with the cause from the code at once, without a grace period;
 // (d) not found and the code 0/null: the missing-task evaluation (queue, grace period, dead _start); a failed omc call is not a missing task:
 // in_progress with a message on stderr. A write of the verdict does not overwrite a parallel one (d.verdict ? null : ...); when overtaken, result prints the saved one.
@@ -843,11 +858,11 @@ function resultCommand(rest) {
   if (!id) fail(EXIT.CONFIG, 'Usage: provider-task result <id>');
   const z = readTask(id, env);
   if (!z) fail(EXIT.CONFIG, `result: no task file ${id} in ${tasksDir()}`);
-  // A saved verdict: printed without a new evaluation and without a write (one evaluation per task); killed after the verdict wins in the output.
+  // A saved verdict: printed without a new evaluation and without a write (one evaluation per task); killed or rejected after the verdict wins in the output.
   if (z.verdict) printSavedVerdict(upgradeSavedVerdict(id, z, env), id, env);
   const { task, error } = readOmcTask(z, env);
   if (!task) {
-    if (z.killed || (typeof z.start_exit_code === 'number' && z.start_exit_code !== 0)) {
+    if (z.rejected || z.killed || (typeof z.start_exit_code === 'number' && z.start_exit_code !== 0)) {
       const verdict = verdictWithoutTask(z, env);
       const written = changeTask(id, env, (d) => (d.verdict ? null : { ...d, verdict, verdict_ts: new Date().toISOString() }));
       if (written === null) printSavedVerdict(readTask(id, env), id, env); // overtaken by a parallel result call
@@ -902,7 +917,7 @@ function resultCommand(rest) {
   // The write only when a parallel result call has not written a verdict earlier; when overtaken, the saved one is printed (not this one).
   const written = !inProgress ? changeTask(id, env, (d) => (d.verdict ? null : { ...d, verdict: evaluated, verdict_ts: new Date().toISOString() })) : null;
   if (written === null && !inProgress) printSavedVerdict(readTask(id, env), id, env);
-  if (written !== null) killedOutput(out, written.killed, evaluated); // killed after the verdict wins in the output (a fresh object from under the lock), see killedOutput
+  if (written !== null) humanOutput(out, written, evaluated); // a kill or reject after the evaluation wins in the output (a fresh object from under the lock), see humanOutput
   const header = taskHeader(id, env); // the header AFTER the write (with in_progress without a write the status in the file is still absent: `?`)
   if (header) out.header = header;
   console.log(JSON.stringify(out));

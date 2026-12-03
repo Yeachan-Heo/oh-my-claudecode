@@ -848,6 +848,38 @@ module.exports = { STATUSES: ['success'], evaluateResult: ({ taskFile }) => {
     check(w.status === 'blocked' && w.required === 'decision X needed' && /read-worker-status/.test(js(f.rows('read-worker-status'))), js(w));
   });
 
+  it('(L31) a rejection is terminal for result: a late completed payload of a preserved shutdown gives the verdict rejected, a rejected task without an OMC task is not start_failed, and a reject after a saved verdict wins in the output', () => {
+    const extra = { OMC_PROVIDER_TASK_RESULT_MODULE: RESULT_MODULE };
+    // (a) the leader rejected an in-progress task and the shutdown was preserved: the OMC task still exists and
+    // the worker completed it meanwhile, the payload must not become a success verdict
+    const f = fixture();
+    f.put('e0000011', { id: 'e0000011', team: 'ptask-e0000011-x', start: '2026-11-15T02:59:24.978Z', cwd: f.cwd, start_exit_code: 0, rejected: '2026-11-15T03:00:00.000Z' });
+    const scenario = f.scenario({
+      listTasks: { ok: true, data: { count: 1, tasks: [{ id: 'task-9', subject: 'ptask-e0000011 Test the late payload', status: 'completed', owner: 'worker-1' }] } },
+      readTask: { 'task-9': { id: 'task-9', status: 'completed', owner: 'worker-1', result: 'Summary: one verdict.\nStatus: success' } },
+    });
+    const rr = f.run(['result', 'e0000011'], scenario, extra);
+    const w = JSON.parse(rr.stdout);
+    check(rr.status === 0 && w.status === 'rejected' && w.handoff === false, js({ s: rr.status, o: rr.stdout, e: rr.stderr.slice(0, 200) }));
+    check(w.result_raw === 'Summary: one verdict.\nStatus: success', js(w)); // the payload stays visible, the status does not follow it
+    check(f.task('e0000011').verdict && f.task('e0000011').verdict.status === 'rejected' && f.task('e0000011').verdict_ts, js(f.task('e0000011').verdict));
+    // (b) the same rejection with no OMC task left (the shutdown removed it): rejected, not the start_failed
+    // of the missing-task evaluation
+    const g = fixture();
+    g.put('e0000012', { id: 'e0000012', team: 'ptask-e0000012-x', start: '2026-11-15T02:59:24.978Z', cwd: g.cwd, start_exit_code: 0, rejected: '2026-11-15T03:00:00.000Z' });
+    const rg = g.run(['result', 'e0000012'], g.scenario({}), extra);
+    const wg = JSON.parse(rg.stdout);
+    check(rg.status === 0 && wg.status === 'rejected' && wg.handoff === false, js({ s: rg.status, o: rg.stdout, e: rg.stderr.slice(0, 200) }));
+    check(g.task('e0000012').verdict && g.task('e0000012').verdict.status === 'rejected', js(g.task('e0000012').verdict));
+    // (c) a reject after a saved verdict: the human decision wins in the printed status, the saved verdict stays
+    const h = fixture();
+    h.put('e0000013', { id: 'e0000013', team: 'ptask-e0000013-x', start: '2026-11-15T02:59:24.978Z', cwd: h.cwd, start_exit_code: 0, verdict: { status: 'success', cause: null, gaps: null, required: null, unverified: null, evidence: 'earlier', points: null, escalation: null, handoff: false, errors: [] }, verdict_ts: '2026-11-15T03:05:00.000Z', rejected: '2026-11-15T03:06:00.000Z' });
+    const rh = h.run(['result', 'e0000013'], h.scenario({}), extra);
+    const wh = JSON.parse(rh.stdout);
+    check(rh.status === 0 && wh.status === 'rejected' && wh.verdict_status === 'success', js({ o: rh.stdout, e: rh.stderr.slice(0, 200) }));
+    check(h.task('e0000013').verdict.status === 'success' && h.task('e0000013').verdict.evidence === 'earlier', js(h.task('e0000013').verdict));
+  });
+
   it('(L25) provider-team cannot be started (OMC_PROVIDER_TASK_TEAM_BIN = a missing file): start_exit_code 127, start_error ENOENT, status start_failed', async () => {
     const f = fixture();
     const r = await f.start(['Test a child error'], undefined, { OMC_PROVIDER_TASK_TEAM_BIN: join(f.dir, 'no-such-team-binary') });
@@ -1408,6 +1440,75 @@ process.exit(0);
       check(JSON.parse(g.run(['status', rb.id], g.scenario({})).stdout).status === 'rejected', 'status rejected b');
     } finally { try { unlinkSync(stopB); } catch { /* already absent */ } }
   }, 120000);
+  it('(T22) a reject that raced the team creation and stamped `cleaned` (its shutdown ended 0 with no state yet) does not keep the stamp when the launcher cannot remove the team it started: a preserved and a failed self-removal clear it so a later sweep can retry, a removal that removed keeps it', async () => {
+    // (a) preserved: the team comes up after the reject, the launcher cannot remove it, and the stale stamp would
+    // make every sweep skip the live team for good (already_cleaned); the launcher clears it and the sweep removes
+    // the team later (a second shutdown of the team, the stamp back after a real removal)
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    mkdirSync(teamDir, { recursive: true });
+    const stop = join(f.dir, 'team-stop-a22');
+    const text = 'Test a stale cleaned stamp preserved';
+    const r = await f.start([text], f.scenario({ preserved: true }), { FAKE_TEAM_DIR: teamDir, FAKE_TEAM_NAME: 'slug', FAKE_TEAM_DIR_AFTER_STOP: '1', FAKE_TEAM_STOP: stop, FAKE_TEAM_WAIT_MS: '30000', OMC_FAKE_TEAM_DIR: teamDir });
+    try {
+      check(r.status === 0 && /^[0-9a-f]{8}$/.test(r.id), `start: ${js(r.stdout.slice(0, 200))}, err ${r.stderr.slice(0, 200)}`);
+      check(await waitFor(() => f.rows().some((x) => 'taskModel' in x), 15000), `the fake provider-team did not start: ${js(f.rows())}`);
+      const expectedTeam = slugLocal(`ptask-${r.id} ${text}`);
+      const rej = f.run(['reject', r.id], f.scenario({}));
+      check(rej.status === 0 && f.task(r.id).rejected && f.task(r.id).cleaned, `reject: ${js({ s: rej.status, z: f.task(r.id) })}`); // the early shutdown stamps cleaned as before
+      writeFileSync(stop, '');
+      check(await waitFor(() => (f.task(r.id) || {}).start_exit_code === 0, 20000), `start_exit_code: ${js(f.task(r.id))}`);
+      check(f.shutdowns().some((x) => js(x.argv) === js(['team', 'shutdown', expectedTeam, '--force'])), `no self-removal of the started team: ${js(f.shutdowns())}`);
+      check(existsSync(join(teamDir, expectedTeam)), 'the preserved state did not stay');
+      const z = f.task(r.id);
+      check(z.rejected && !z.cleaned, `the stale cleaned stamp survived the preserved self-removal: ${js(z)}`);
+      check(z.start_error === 'cancelled while the team was starting', js(z));
+      // the sweep retries: the record is a candidate again (no already_cleaned), the removal stamps cleaned
+      f.put(r.id, { ...f.task(r.id), rejected: new Date(Date.now() - 2 * 3600_000).toISOString() }); // past the age threshold
+      const sw = f.run(['sweep', '--tak', '--age-h', '1'], f.scenario({}), { OMC_FAKE_TEAM_DIR: teamDir });
+      const plan = JSON.parse(sw.stdout);
+      check(sw.status === 0 && Array.isArray(plan.removed) && plan.removed.some((x) => x.id === r.id), `sweep: ${js({ s: sw.status, o: sw.stdout.slice(0, 300), e: sw.stderr.slice(0, 200) })}`);
+      check(f.shutdowns().filter((x) => js(x.argv) === js(['team', 'shutdown', expectedTeam, '--force'])).length === 3, `the sweep did not remove the team (reject, launcher, sweep): ${js(f.shutdowns())}`);
+      check(!existsSync(join(teamDir, expectedTeam)) && f.task(r.id).cleaned, `the swept record: ${js(f.task(r.id))}`);
+    } finally { try { unlinkSync(stop); } catch { /* already absent */ } }
+    // (b) failed: the same clearing for a self-removal that ends nonzero (the fake keeps the state)
+    const g = fixture();
+    const teamDirB = await teamDirOf(g);
+    mkdirSync(teamDirB, { recursive: true });
+    const stopB = join(g.dir, 'team-stop-b22');
+    const textB = 'Test a stale cleaned stamp failed';
+    const rb = await g.start([textB], g.scenario({ exit: 3 }), { FAKE_TEAM_DIR: teamDirB, FAKE_TEAM_NAME: 'slug', FAKE_TEAM_DIR_AFTER_STOP: '1', FAKE_TEAM_STOP: stopB, FAKE_TEAM_WAIT_MS: '30000', OMC_FAKE_TEAM_DIR: teamDirB, OMC_FAKE_KEEP_TEAM: '1' });
+    try {
+      check(rb.status === 0 && /^[0-9a-f]{8}$/.test(rb.id), `start b: ${js(rb.stdout.slice(0, 200))}, err ${rb.stderr.slice(0, 200)}`);
+      check(await waitFor(() => g.rows().some((x) => 'taskModel' in x), 15000), `the fake provider-team did not start: ${js(g.rows())}`);
+      const expectedTeamB = slugLocal(`ptask-${rb.id} ${textB}`);
+      const rejB = g.run(['reject', rb.id], g.scenario({}));
+      check(rejB.status === 0 && g.task(rb.id).rejected && g.task(rb.id).cleaned, `reject b: ${js({ s: rejB.status, z: g.task(rb.id) })}`);
+      writeFileSync(stopB, '');
+      check(await waitFor(() => (g.task(rb.id) || {}).start_exit_code === 0, 20000), `start_exit_code b: ${js(g.task(rb.id))}`);
+      check(g.shutdowns().some((x) => js(x.argv) === js(['team', 'shutdown', expectedTeamB, '--force'])), `no self-removal b: ${js(g.shutdowns())}`);
+      check(existsSync(join(teamDirB, expectedTeamB)), 'the failed removal removed the state b');
+      check(g.task(rb.id).rejected && !g.task(rb.id).cleaned, `the stale cleaned stamp survived the failed self-removal: ${js(g.task(rb.id))}`);
+    } finally { try { unlinkSync(stopB); } catch { /* already absent */ } }
+    // (c) removed: a self-removal that really removes keeps the stamp (no spurious clearing)
+    const h = fixture();
+    const teamDirC = await teamDirOf(h);
+    mkdirSync(teamDirC, { recursive: true });
+    const stopC = join(h.dir, 'team-stop-c22');
+    const textC = 'Test a cleaned stamp kept after a removal';
+    const rc = await h.start([textC], undefined, { FAKE_TEAM_DIR: teamDirC, FAKE_TEAM_NAME: 'slug', FAKE_TEAM_DIR_AFTER_STOP: '1', FAKE_TEAM_STOP: stopC, FAKE_TEAM_WAIT_MS: '30000', OMC_FAKE_TEAM_DIR: teamDirC });
+    try {
+      check(rc.status === 0 && /^[0-9a-f]{8}$/.test(rc.id), `start c: ${js(rc.stdout.slice(0, 200))}, err ${rc.stderr.slice(0, 200)}`);
+      check(await waitFor(() => h.rows().some((x) => 'taskModel' in x), 15000), `the fake provider-team did not start: ${js(h.rows())}`);
+      const expectedTeamC = slugLocal(`ptask-${rc.id} ${textC}`);
+      const rejC = h.run(['reject', rc.id], h.scenario({}));
+      check(rejC.status === 0 && h.task(rc.id).rejected && h.task(rc.id).cleaned, `reject c: ${js({ s: rejC.status, z: h.task(rc.id) })}`);
+      writeFileSync(stopC, '');
+      check(await waitFor(() => (h.task(rc.id) || {}).start_exit_code === 0, 20000), `start_exit_code c: ${js(h.task(rc.id))}`);
+      check(!existsSync(join(teamDirC, expectedTeamC)), 'the removal kept the state c');
+      check(h.task(rc.id).cleaned, `the cleaned stamp lost after a real removal: ${js(h.task(rc.id))}`);
+    } finally { try { unlinkSync(stopC); } catch { /* already absent */ } }
+  }, 180000);
   it('(T9) start_error null on start_exit_code 0 with a non-empty stderr of provider-team (the stderr stays in <id>.err.log); on a non-zero code the last stderr line as before (L6)', async () => {
     const f = fixture();
     const stderrLine = '[team/tmux-session] worker start submit key sent worker=worker-1 sendStatus=0 stderr=""';
