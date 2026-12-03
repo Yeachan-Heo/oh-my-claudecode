@@ -167,6 +167,18 @@ describe('session slots', () => {
     expect(existsSync(join(slotsDir, `.pause-${process.pid}`)), 'the cleanup of the taker removed the marker of the previous life').toBe(false);
     expect(existsSync(join(slotsDir, `.pause-${foreign}`)), 'the live marker of the real holder stays').toBe(true);
   });
+  it('a marker past the age limit whose holder still lives in the life it names keeps the pause in force', () => {
+    // A weekly pause the guard extends at every reset while a fresh cache stays over the threshold holds the pool
+    // for weeks: a holder runs longer than the slot age limit. The age limit judges the markers that cannot prove
+    // their life (no start field); a marker that names the still standing life of its living holder holds the
+    // pause however old it is, or the cleanup deletes it and lets starts into the continuing pause while the
+    // holder keeps running.
+    const holder = sleeperPid();
+    writeFileSync(join(slotsDir, `.pause-${holder}`), JSON.stringify({ pid: holder, ts: Date.now() - SLOT_MAX_AGE_MS - 60_000, start: procStartTime(holder) }), 'utf8');
+    expect(pauseInForce(slotsDir).map((h) => h.pid), 'the read-only scan still reports the aged marker of the living holder').toEqual([holder]);
+    expect(tryAcquireSlot(slotsDir, 2), 'a regular taker takes nothing while the long pause stands').toBeNull();
+    expect(existsSync(join(slotsDir, `.pause-${holder}`)), 'the cleanup keeps the marker of the living holder').toBe(true);
+  });
 
   it('the claim of a holder names the start of its process, so a recycled pid cannot inherit it', () => {
     expect(claimPause(slotsDir), 'the claim lands').toBe(true);
@@ -189,6 +201,16 @@ describe('session slots', () => {
     writeFileSync(file, JSON.stringify({ pid: recycled, ts: Date.now(), start: 1 }), 'utf8');
     expect(tryAcquireSlot(slotsDir, 1), 'the recycled pid does not fill the limit').toBeTruthy();
     expect(existsSync(file), 'the taker removes the slot of the recycled pid').toBe(false);
+  });
+  it('a slot past the age limit whose owner still lives in the life it names fills the limit', () => {
+    // The same judgement for the slot files: the held slots of a holder of a pause of weeks and the slot of any
+    // session that outlives the age limit stay counted while their owner lives in the life the slot names, and
+    // the scan of a taker does not reap them.
+    const owner = sleeperPid();
+    const file = join(slotsDir, 'slot-aged-live.json');
+    writeFileSync(file, JSON.stringify({ pid: owner, ts: Date.now() - SLOT_MAX_AGE_MS - 60_000, start: procStartTime(owner) }), 'utf8');
+    expect(tryAcquireSlot(slotsDir, 1), 'the live slot of the long run holds the limit').toBeNull();
+    expect(existsSync(file), 'the scan does not reap the slot of the living owner').toBe(true);
   });
   it.skipIf(process.platform === 'win32')('a holder without procfs names its process by the platform probe in the claim', () => {
     // macOS has no /proc: a claim written without a start identity there is judged by the pid alone, so a holder
@@ -641,5 +663,26 @@ describe('provider-task start and overlapping holders', () => {
     const started = spawnSync(process.execPath, args, { encoding: 'utf8', env: startEnv, timeout: 30000 });
     expect(started.status, `the start goes through past the recycled slot: ${started.stderr}`).toBe(0);
     expect(started.stdout.trim(), 'the id of the started task').toMatch(/^[0-9a-f]{8}$/);
+  });
+  it('the read-only start check counts a slot past the age limit whose owner still lives in the life it names', () => {
+    // The free-slot check of start judges the slot files by the same rules as the slot module: the slot of a
+    // session that outlives the age limit while it lives (a pool held by a holder of a weekly pause of weeks)
+    // must not free the capacity in the read-only check either.
+    const owner = sleeperPid();
+    writeFileSync(join(slotsDir, 'slot-aged-live.json'), JSON.stringify({ pid: owner, ts: Date.now() - SLOT_MAX_AGE_MS - 60_000, start: procStartTime(owner) }), 'utf8');
+    const teamStub = join(dir, 'team-stub-aged-live.sh');
+    writeFileSync(teamStub, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const startEnv = envOf({
+      ANTHROPIC_BASE_URL: '',
+      CLAUDE_PLUGIN_ROOT: '',
+      OMC_PROVIDER: '',
+      OMC_STATE_DIR: join(dir, 'omc-state'),
+      OMC_PROVIDER_TASK_TEAM_BIN: teamStub,
+      OMC_PROVIDER_MAX_SESSIONS: '1',
+    });
+    const args = [PROVIDER_TASK, 'start', '--cwd', dir, 'a probe task against the slot of a long living session'];
+    const refused = spawnSync(process.execPath, args, { encoding: 'utf8', env: startEnv, timeout: 30000 });
+    expect(refused.status, `the start refuses with exit 3: ${refused.stderr}`).toBe(3);
+    expect(refused.stderr, 'the refusal names the pool, not the pause').toMatch(/no free provider session slot/);
   });
 });

@@ -1,8 +1,8 @@
 // Session slots: a machine-wide limit on concurrently running provider sessions.
 // A slot is a JSON file { pid, ts, start } in <stateDir>/slots. Dead owners, slots of this same pid
-// (a previous life of a recycled pid), slots whose start identity names another life of their pid and corrupt or
-// very old slots are removed while a slot is taken, unless the taker names them as slots it still holds (ownSlots,
-// how holdSlots keeps its own).
+// (a previous life of a recycled pid), slots whose start identity names another life of their pid, and corrupt
+// slots or very old ones that name no identity are removed while a slot is taken, unless the taker names them as
+// slots it still holds (ownSlots, how holdSlots keeps its own).
 // Starts above the limit wait (polling) for profile.limits.slotWaitMs; 0 means refuse at once.
 // Races between parallel starts are serialized by a lock file (O_EXCL, owner pid and timestamp inside).
 // A limit pause in force is a set of pause markers, one .pause-<pid> ({ pid, ts, start }) per live pool holder, written at
@@ -17,7 +17,10 @@ const { ProfileError, statePath } = require('./profile.cjs');
 
 const POLL_MS = 200;
 const LOCK_MAX_AGE_MS = 60_000;
-// Slots older than this are treated as stale: 24 days (24 * 86400 * 1000 ms).
+// Records that name no identity older than this are treated as stale: 24 days (24 * 86400 * 1000 ms). A record
+// that names the start of its owner stays while that owner lives in the life it names, however old it is: the
+// holder of a weekly pause that the guard extends at successive resets runs for weeks, and a fixed age would
+// judge its live claim stale and let starts into the pause.
 const SLOT_MAX_AGE_MS = 24 * 86400_000;
 
 // True when the process exists, including one owned by another user (EPERM).
@@ -150,7 +153,10 @@ function tryAcquireSlot(dir, limit, ownSlots = null) {
       }
       // A slot whose writer chose to be identified beyond the pid (start, see startIdentity) belongs to the
       // process at that pid only while the start read there matches: a recycled pid frees the capacity again.
-      if (!ownSlots?.has(file) && (!alive(slot.pid) || slot.pid === process.pid || Date.now() - slot.ts > SLOT_MAX_AGE_MS || (slot.start != null && startIdentity(slot.pid) !== slot.start))) {
+      // Such a slot of a process that still lives in that life stays counted however old it is (the held slots
+      // of a holder of a pause of weeks, a session that runs for weeks); only a slot that names no identity is
+      // judged by its age.
+      if (!ownSlots?.has(file) && (!alive(slot.pid) || slot.pid === process.pid || (slot.start == null && Date.now() - slot.ts > SLOT_MAX_AGE_MS) || (slot.start != null && startIdentity(slot.pid) !== slot.start))) {
         try { unlinkSync(file); } catch { /* race */ }
         continue;
       }
@@ -180,13 +186,15 @@ function releaseSlot(file) {
 
 // One predicate for every judgement of a pause marker: a marker is live when the identity it claims still holds.
 // A marker that names the start of its writer (start, see startIdentity) belongs to the process at that pid only
-// while the start read there matches, so a recycled pid fails the check although signal 0 still reaches it; a
-// marker without the field, from an older writer or a system without procfs, is judged by the pid alone. Beyond
-// that it is this process's own (the holder is exempt while its own marker stands) or names another process that
-// is alive and not too old.
+// while the start read there matches, so a recycled pid fails the check although signal 0 still reaches it. A
+// marker of a process that still lives in the life it names is live however old it is: the hold of a pause that
+// lasts for weeks outruns any fixed age, and an aged-out marker would be deleted by the next taker while the
+// holder keeps running, so starts get into the continuing pause. The age limit judges the markers that cannot
+// prove their life (no field, from an older writer or a system without procfs): pid alone, and not too old.
+// Beyond that a marker is this process's own (the holder is exempt while its own marker stands).
 const pauseIsLive = (pause) => Boolean(pause)
   && (pause.start == null || startIdentity(pause.pid) === pause.start)
-  && (pause.pid === process.pid || (alive(pause.pid) && Date.now() - pause.ts <= SLOT_MAX_AGE_MS));
+  && (pause.pid === process.pid || (alive(pause.pid) && (pause.start != null || Date.now() - pause.ts <= SLOT_MAX_AGE_MS)));
 // One read-only scan of the pause markers in the slot directory: the entries ({ pid, ts, start }) of the live
 // holders (pauseIsLive above; see holdSlots). Markers of dead holders are ignored here, not removed: the
 // scan of a read-only consumer (the free-slot check of provider-task start) changes nothing, the cleanup is the next
@@ -206,9 +214,10 @@ function pauseInForce(dir) {
 }
 
 // The live pause of the directory for a taker, with the cleanup: a parsed marker that is not live (a dead holder,
-// one past the age limit, one whose start identity names another life of its pid) is removed, so a holder that
-// died without its release unlocks the pool here too, also when the OS has handed its pid to an unrelated process.
-// content at cleanup time, not against a set an earlier scan built: the claim of a holder can be published between
+// one past the age limit that names no identity, one whose start identity names another life of its pid) is
+// removed, so a holder that died without its release unlocks the pool here too, also when the OS has handed its
+// pid to an unrelated process.
+// Every marker is judged on its own freshly read content at cleanup time, not against a set an earlier scan built: the claim of a holder can be published between
 // the scans (claimPause writes the marker without the lock when a taker holds the lock past its fallback window,
 // for example one stalled inside a scan), and a marker judged on a stale set would unlink the only marker of a
 // live holder, which never recreates it. The set that comes back is scanned after the cleanup: a claim published

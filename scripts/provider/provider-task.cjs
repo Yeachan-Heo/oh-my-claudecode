@@ -240,10 +240,11 @@ function liveSlots() {
     let d = null;
     try { d = JSON.parse(readFileSync(join(dir, f), 'utf8')); } catch { continue; }
     // A slot that names the start of its owner belongs to the process at that pid only while the start read there
-    // A slot that names the start of its owner belongs to the process at that pid only while the start read there
     // matches (startIdentity of the slot module, the same reader that judged the slot when it was written): a
-    // recycled pid frees the capacity again.
-    if (!d || typeof d.pid !== 'number' || !isAlive(d.pid) || d.pid === process.pid || Date.now() - (d.ts || 0) > SLOT_MAX_AGE_MS || (d.start != null && startIdentity(d.pid) !== d.start)) continue;
+    // recycled pid frees the capacity again. Such a slot of a process that still lives in that life stays counted
+    // however old it is, like the slot module judges it (the pool of a holder of a pause of weeks); only a slot
+    // that names no identity is judged by its age.
+    if (!d || typeof d.pid !== 'number' || !isAlive(d.pid) || d.pid === process.pid || (d.start == null && Date.now() - (d.ts || 0) > SLOT_MAX_AGE_MS) || (d.start != null && startIdentity(d.pid) !== d.start)) continue;
     live.push(d);
   }
   const pausedBy = pauseInForce(dir).find((h) => h.pid !== process.pid) || null;
