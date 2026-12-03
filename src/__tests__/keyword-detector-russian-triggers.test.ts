@@ -1,14 +1,20 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
+import { provisionStandaloneStateLockBridge } from '../installer/index.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT_PATH = join(root, 'scripts', 'keyword-detector.mjs');
-const TEMPLATE_PATH = join(root, 'templates', 'hooks', 'keyword-detector.mjs');
-const fixtures: string[] = [];
+// The standalone template runs only after the installer replaces its state-lock
+// stub with a bridge, so it runs from a provisioned copy of templates/hooks.
+const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'keyword-detector-ru-template-'));
+cpSync(join(root, 'templates', 'hooks'), join(TEMPLATE_ROOT, 'hooks'), { recursive: true });
+provisionStandaloneStateLockBridge(root, join(TEMPLATE_ROOT, 'hooks', 'lib', 'state-lock.mjs'));
+const TEMPLATE_PATH = join(TEMPLATE_ROOT, 'hooks', 'keyword-detector.mjs');
+const fixtures: string[] = [TEMPLATE_ROOT];
 afterAll(() => {
   for (const dir of fixtures) rmSync(dir, { recursive: true, force: true });
 });
