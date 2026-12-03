@@ -712,6 +712,32 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const writePassed = [`cat '${settings}'`, `tee '${join(tmp.home, 'notes', 'my settings.txt')}'`];
     expect({ missed: writeBlocked.filter((c) => !deniedRun(run({ tool_name: 'Bash', tool_input: { command: c } }, writeEnv))), wrong: writePassed.filter((c) => deniedRun(run({ tool_name: 'Bash', tool_input: { command: c } }, writeEnv))) }).toEqual({ missed: [], wrong: [] });
   });
+  it('(33a) the shell body behind find -exec/-execdir/-ok/-okdir is read with its word boundaries: a killer in the body is refused (directly, through a wrapper, a login shell, a glued option or an ANSI C body), ordinary bodies and a killer as a literal quoted word pass', () => {
+    const blocked = ["find /proc -exec sh -c 'kill -9 -1' \\;", 'find /proc -exec bash -c "kill -9 -1" {} +', "find /proc -exec sh -c \"kill -9 -1\" \\;", "find /proc -ok sh -c 'kill -9 $1' sh {} \\;", "find /proc -exec timeout 5 sh -c 'kill -9 -1' \\;", "find /proc -exec env sh -c 'kill -9 -1' \\;", "find /proc -exec sh -lc 'kill -9 -1' \\;", "find /proc -exec sh -c'kill -9 -1' \\;", "find /proc -exec sh -c $'kill -9 -1' \\;", "find /proc -exec busybox sh -c 'kill -9 -1' \\;", "find /proc -okdir zsh -c 'pkill -f worker' \\;", "find /proc -execdir dash -c 'killall worker' \\;", "find /proc -exec su -c 'kill -9 -1' root \\;"];
+    const passed = ["find . -exec sh -c 'echo \"$1\"' _ {} \\;", "find . -exec sh -c 'ls \"{}\"' \\;", "find . -exec sh -c 'grep -c kill x' \\;", "find . -exec grep -l kill {} \\;", "find . -exec sh -c 'echo hi' \\; -exec grep -c kill {} \\;", "find /proc -exec 'kill -9' {} \\;"];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond("find /proc -exec sh -c 'kill -9 -1' \\;"))).toMatch(/find -exec of a killing command/);
+  });
+  it('(33b) more prefix words than the wrapper limit of the guard is denied fail-closed (the walk refuses instead of passing unanalyzed), a shorter chain is evaluated', () => {
+    const envs = (n) => `${Array(n).fill('env').join(' ')} kill -9 -1`;
+    const echo = (n) => `${Array(n).fill('env').join(' ')} echo hi`;
+    const blocked = [envs(17), envs(20), echo(16), echo(25), `${Array(17).fill('env').join(' ')} kill -9 $(cat server.pid)`, `pgrep -f node | ${Array(17).fill('env').join(' ')} kill -9 -1`, `${Array(16).fill('2>/dev/null').join(' ')} echo hi $(cat server.pid)`];
+    const passed = [echo(3), echo(15), 'cat x | env env env grep y', `${Array(15).fill('2>/dev/null').join(' ')} echo hi $(cat server.pid)`];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond(envs(17)))).toMatch(/more wrappers/);
+    expect(reasonOf(respond(`pgrep -f node | ${Array(17).fill('env').join(' ')} kill -9 -1`))).toMatch(/more wrappers/);
+  });
+  it('(33c) every whitespace but the newline keeps a quoted span one word: exotic whitespace in a wrapper value does not push the command behind it out of the command position', () => {
+    const blocked = ["env -C $'/tmp/dir\ry' kill -9 -1", "env -C '/tmp/dir\u00a0x' kill -9 -1", "env -C '/tmp/dir\fx' kill -9 -1", "env -C '/tmp/dir\vx' kill -9 -1", "sudo -D '/tmp/x\ry' kill -9 -1", "env --chdir='/tmp/dir\u00a0x' kill -9 -1"];
+    const passed = ["env -C '/tmp/dir\u00a0x' ls", "env -C '/tmp/dir\fx' cat notes.txt", "echo 'a\u00a0b'", "env -C '/tmp/dir with space' kill 1234", "grep 'pattern\u00a0x' file.txt"];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond("env -C $'/tmp/dir\ry' kill -9 -1"))).toMatch(/kill to every process/);
+  });
+  it('(33d) the action of trap in a substitution prefix keeps its word boundaries: a killer in the action is refused like before the quoted-value change, an action that only asks passes', () => {
+    const blocked = ["trap 'kill -9' $(pgrep -f x)", 'trap "pkill -f worker" $(cat pids)', "eval 'kill -9' $(pgrep -f x)"];
+    const passed = ["trap 'echo kill' $(cat notes)", "trap 'kill -0' $(pgrep -f x)", "trap 'echo hi' TERM", 'kill $(jobs -p)'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+  });
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
     const env = { ...ENV, OMC_PROVIDER_GUARD: js({ extraProtectedPaths: [dir] }), HOME: tmp.home };

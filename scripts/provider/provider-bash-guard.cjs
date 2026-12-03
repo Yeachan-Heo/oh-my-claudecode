@@ -218,6 +218,13 @@ const TOKEN_REFERENCE = /\$\{?ANTHROPIC_AUTH_TOKEN/;
 // leading redirections and wrappers with their options before it), so `grep kill $(ps aux)` and
 // `echo kill $(pgrep -f x)` stay ordinary work.
 const SUBST_START = /\$\(|`/g;
+// The bound of the prefix walk (wrappers, assignments, redirections, reserved words) and its fail-closed
+// answer: a statement that hides behind more of them ends the walk inside the prefix, and the words
+// behind it would pass unanalyzed, so the walks refuse instead of passing. The sentinel is a byte no
+// real command carries.
+const WRAPPER_LOOP_LIMIT = 16;
+const WRAPPER_LIMIT_HIT = '\x03';
+const WRAPPER_LIMIT_MSG = 'the command hides behind more wrappers than the analysis limit of the guard (sixteen); simplify the invocation';
 // The statement prefix walked word by word with the same option tables as the wrapper loop (so the
 // copies cannot drift apart): env -u FOO kill $(pgrep -f node), sudo -u root kill $(cat server.pid),
 // 2>/dev/null kill $(cat server.pid). Returns the words at the killer position (the killer first,
@@ -225,7 +232,8 @@ const SUBST_START = /\$\(|`/g;
 const killStatementPrefix = (before) => {
   let words = before.trim().split(/\s+/).filter(Boolean).map((w, i) => (i === 0 ? w.replace(/^[({]+/, '') : w)).filter(Boolean); // a subshell or group open glued to the command ((kill, {kill
   if (!words.length) return null;
-  for (let n = 0; n < 16 && words.length; n++) {
+  let n = 0;
+  for (; n < WRAPPER_LOOP_LIMIT && words.length; n++) {
     const p = words[0];
     // eslint-disable-next-line no-control-regex -- \x01 is the masked & of a duplicated stream, a byte no real command carries
     const redirect = /^(\d*)(&>>|&>|>>|>|<<|<>|<&|>&|<|\x01)(.*)$/.exec(p);
@@ -233,7 +241,7 @@ const killStatementPrefix = (before) => {
     if (p === 'trap' || p === 'eval' || HOP_WORDS.has(p) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(p)) {
       words.shift();
       if ((p === 'trap' || p === 'eval') && words[0] === '--') words.shift(); // the option terminator of trap and of eval; a second -- is a command word of the evaluated line (eval -- -- kill ... runs `-- kill ...`, bash: command not found)
-      if (p === 'eval') words = ungluedWords(words); // eval re-parses its arguments as one command line, so the quoted whitespace of 'kill -9' separates again
+      if (p === 'trap' || p === 'eval') words = ungluedWords(words); // the action of trap and the arguments of eval are re-parsed as one command line, so the quoted whitespace of 'kill -9' separates again
       if (p === 'time' && (words[0] === '-p' || words[0] === '--posix')) words.shift();
       continue;
     }
@@ -259,6 +267,7 @@ const killStatementPrefix = (before) => {
       } else if (!(program === 'flock' && DURATION.test(o))) { tookFile = true; }
     }
   }
+  if (n >= WRAPPER_LOOP_LIMIT && words.length) return WRAPPER_LIMIT_HIT; // fail-closed: the walk ended inside the wrappers, the killer position behind them is not analyzed
   return words;
 };
 // GNU xargs (findutils 4.10): the EOF string of -e comes glued (-eVALUE); a bare -e takes no separate
@@ -463,6 +472,7 @@ const killSubstitutionDenial = (text) => {
     const close = text.indexOf(m[0] === '$(' ? ')' : '`', m.index + 1);
     const content = close >= 0 ? text.slice(m.index + m[0].length, close) : text.slice(m.index + m[0].length).split(/&&|\|\||[;&|\n]/)[0];
     const words = killStatementPrefix(before);
+    if (words === WRAPPER_LIMIT_HIT) return WRAPPER_LIMIT_MSG; // the prefix of the substitution hides behind more wrappers than the walk analyzes (fail-closed)
     if (!words || !words.length || !KILLERS.has(base(words[0])) || words[0] === 'killall5') continue; // the walk must land on the killer; killall5 refuses by name
     const behind = redirectCut(words.slice(1)); // the flags of the killer; a redirection behind it is not a word of it (kill 2>/dev/null $(cat server.pid), kill -9 >/dev/null $(pgrep -f node))
     const spec = killSignalSpec(behind);
@@ -495,6 +505,15 @@ function findDenial(args) {
       if (shellRun && (b === 'su' || b === 'runuser')) { // su -c (glued -lc counts, the LAST -c wins) runs the word behind it on every found file
         const rest = suRunuserCommand(b, args.slice(j + 1));
         if (rest.length && KILLERS.has(base(rest[0]))) return 'find -exec of a killing command runs it on every found file; over /proc that is every process of the machine';
+      }
+      if (shellRun && SHELLS.has(b)) { // the body behind -c of the shell runs on every found file; it is read with its word boundaries like in the reason walk
+        const plus = args.indexOf('+', j + 1); // the run group ends at the + terminator; a bare -c of a later exec group is not the option of this shell
+        const end = plus < 0 ? args.length : plus;
+        const at = args.findIndex((x, m) => m > j && m < end && /^-[a-z]*c$/.test(x));
+        if (at >= 0 && at + 1 < end) { args.splice(j + 1, args.length, ...ungluedWords(args.slice(at + 1, end))); continue; } // the words behind -c (also -lc of a login shell) are the body; the shell re-parses them, so the quoted whitespace separates again
+        const behind = args.slice(j + 1, end);
+        const gi = behind.findIndex((x) => /^-[a-z]*c.+/.test(x));
+        if (gi >= 0) { args.splice(j + 1, args.length, ...ungluedWords([...behind[gi].replace(/^-[a-z]*c/, '').split(/\s+/).filter(Boolean), ...behind.slice(gi + 1)])); continue; } // getopt takes the rest of a glued option as the value (sh -c'kill -9 -1' starts the body with kill)
       }
       if (WRAPPERS.has(b)) {
         const program = b;
@@ -725,7 +744,8 @@ const systemctlDenial = (args) => {
 // The command of a pipeline hop (after assignments, reserved words and wrappers): ps aux | grep node | xargs kill -9 has the commands ps, grep, kill.
 const hopCommand = (hop) => {
   const words = hop.trim().split(/\s+/).filter(Boolean);
-  for (let n = 0; n < 16 && words.length; n++) {
+  let n = 0;
+  for (; n < WRAPPER_LOOP_LIMIT && words.length; n++) {
     const p = words[0];
     if (HOP_WORDS.has(p) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(p)) { words.shift(); if (p === 'time' && (words[0] === '-p' || words[0] === '--posix')) words.shift(); continue; } // the reserved word time takes -p before the pipeline it times
     const program = base(p);
@@ -742,6 +762,7 @@ const hopCommand = (hop) => {
       } else if (!(program === 'flock' && DURATION.test(o))) { tookFile = true; }
     }
   }
+  if (n >= WRAPPER_LOOP_LIMIT && words.length) return WRAPPER_LIMIT_HIT; // fail-closed: the walk ended inside the wrappers, the command behind them is not analyzed
   return '';
 };
 // A hop enumerates pids also when it reads them out of a process substitution or out of /proc:
@@ -826,6 +847,7 @@ const processLoopDenial = (plain) => {
       continue;
     }
     const commands = hops.map(hopCommand);
+    if (commands.some((c) => c === WRAPPER_LIMIT_HIT)) return WRAPPER_LIMIT_MSG; // a hop whose prefix walk ended inside the wrappers is not analyzed (fail-closed)
     for (let i = 1; i < hops.length; i++) {
       const r = killerBehindXargs(hops[i]);
       if (!r.behind && !KILLERS.has(commands[i])) continue;
@@ -875,10 +897,10 @@ const xargsShellBodyDenial = (text) => {
 const BARE_REDIRECT_WORD = /^(\d*)(&>>|&>|>>|>|<<|<>|<&|>&|<)$/;
 // The byte the whitespace inside a quoted span becomes: the span stays ONE shell word through the whitespace splits, so a wrapper option value keeps its
 // boundaries (env -C '/tmp/dir with space' keeps 'with' out of the command position and the kill behind it visible). A command line that a shell or a
-// wrapper re-parses as a whole (the body of -c, the pressed value of env -S, the command value of su -c, eval's arguments, the action of trap, the shell
+// wrapper re-parses as a whole (the body of -c of a shell, also behind find -exec/-execdir/-ok/-okdir, the pressed value of env -S, the command value of su -c, eval's arguments, the action of trap, the shell
 // command of tmux) is un-glued again where it is read, because that re-parse splits on the whitespace it receives.
 const GLUE = '\x1f';
-const keepWord = (span) => (/[ \t]/.test(span) && !/[;&|`(){}<>\n]/.test(span) ? span.replace(/[ \t]+/g, GLUE) : span); // only a span without shell separators, redirects and newlines stays one word; a value that carries them is re-cut by the segment split or the redirect cut anyway and its words are checked in the positions the cut creates
+const keepWord = (span) => (/\s/.test(span) && !/[;&|`(){}<>\n]/.test(span) ? span.replace(/\s/g, GLUE) : span); // every whitespace but the newline is glued, so the span stays one word whatever whitespace it carries (bash runs every whitespace but the newline inside quotes as part of the word; the tokenizer would otherwise split on whitespace bash does not split on); only a span without shell separators, redirects and newlines stays one word; a value that carries them is re-cut by the segment split or the redirect cut anyway and its words are checked in the positions the cut creates
 const ungluedWords = (words) => words.flatMap((w) => w.split(GLUE)).filter(Boolean); // the words of a re-parsed command line
 const ungluedLine = (line) => line.split(GLUE).join(' '); // one command line string re-parsed by a shell or a wrapper
 const decodeAnsiC = (text) => text.replace(ANSI_C_SPAN, (_, body) => {
@@ -945,7 +967,8 @@ function reason(command, config = guardConfig(), depth = 0, context = null) { //
     let t = redirectCut(segment.trim().split(/\s+/).filter(Boolean)); // redirections and a comment are not the command (2>&1 kill -9 -1 runs kill)
     const seqKiller = tmuxGroupKillerDenial(t);
     if (seqKiller) return seqKiller;
-    for (let n = 0; n < 16 && t.length; n++) {
+    let n = 0;
+    for (; n < WRAPPER_LOOP_LIMIT && t.length; n++) {
       const p = t[0];
       // eslint-disable-next-line no-control-regex -- \x01 is the masked & of a quoted duplicated stream, a byte no real command carries
       const quotedRedirect = /^q(&>>|&>|>>|>|<<|<>|<&|>&|<|\x01)(.*)$/.exec(p);
@@ -978,6 +1001,7 @@ function reason(command, config = guardConfig(), depth = 0, context = null) { //
       }
       break;
     }
+    if (n >= WRAPPER_LOOP_LIMIT && t.length) return WRAPPER_LIMIT_MSG; // fail-closed: the walk ended inside the wrappers, the command behind them is not analyzed
     if (!t.length) continue;
     const name = base(t[0]);
     const bareName = stem(name);
