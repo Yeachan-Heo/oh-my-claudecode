@@ -416,7 +416,7 @@ you set it:
 "pause_command": ["/opt/tools/hold-workers", "--pool", "nightly"]
 ```
 
-The list is the program (an absolute path of an executable file) and its arguments; no shell reads it. The guard starts it when a
+The list is the program (an absolute path of an executable file) and its arguments; no shell reads it. On Windows the program is a file the system starts on its own (an `.exe`): no launcher is read out of the shebang line of a script there, so a command in Node names `node.exe` and carries the script as its first argument. The guard starts it when a
 pause begins, once the pause file is published (also after a restart that finds a stored pause), with a pipe as its standard input, and expects it to keep running
 and to hold whatever it holds. The pipe is closed when the pause is over, when the guard stops, and by the system when the guard
 dies in any way, so a program that ends at the end of its input never outlives the guard's pause. A program that is still running
@@ -439,6 +439,12 @@ runs the slot holder that ships with the provider scripts, the guard blocks that
 "pause_command": ["/opt/oh-my-claudecode/scripts/provider/provider-slot-hold.cjs"]
 ```
 
+On Windows the holder is named the same way, with `node.exe` as the program, because a `.cjs` file is not a program the system starts on its own:
+
+```json
+"pause_command": ["C:\\Program Files\\nodejs\\node.exe", "C:\\opt\\oh-my-claudecode\\scripts\\provider\\provider-slot-hold.cjs"]
+```
+
 The holder takes every free slot, one atomic step per slot under the lock of the slot module (no look-then-take), marks the
 pause in the slot directory (one `.pause-<pid>` per holder, written at its start and removed at its release) and keeps the
 pool full with one pass every 200 ms while it runs: no start finds a free slot during the pause, a launcher or a worker
@@ -455,8 +461,7 @@ running sessions and of other holders stay. A signal (`SIGTERM`, `SIGINT`, `SIGH
 its slots and ends it, so the guard runs it again while the pause lasts. A holder that dies with its slots unlocks the
 pool by itself: the dead pid makes the next start remove them and the mark. The profile of the pool comes from the
 environment of the holder (`OMC_PROVIDER_PROFILES_FILE`, `OMC_PROVIDER_PROFILE`,
-`OMC_PROVIDER_STATE_DIR`, `OMC_PROVIDER_MAX_SESSIONS`), like with every provider tool; the example names the script of the OMC
-installation as the absolute path that the configuration needs.
+`OMC_PROVIDER_STATE_DIR`, `OMC_PROVIDER_MAX_SESSIONS`), like with every provider tool; the examples name the files of the command as the absolute paths that the configuration needs.
 
 ## Order of events when a pause ends
 

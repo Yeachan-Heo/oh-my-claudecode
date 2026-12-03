@@ -58,6 +58,13 @@ const psStartTime = (pid: number): number | null => {
   const time = new Date(ps.stdout.trim()).getTime();
   return Number.isFinite(time) && time > 0 ? time : null;
 };
+// The start identity of a process, named the way the reader of slots.cjs names it on this platform: the /proc
+// field where procfs answers, the ps probe on a host without procfs that reports macOS, null when no probe of
+// the platform answers. The assertions pair it with what claimPause and tryAcquireSlot write, and the records
+// the tests write are judged by that reader, so this mirror has to follow it on every platform the suite runs
+// on: paired with a proc-only read, a suite that is green on Linux fails on a Mac, where the claim names the
+// start ps reports and a record without the field is judged by the pid alone and ages out.
+const startIdentityOf = (pid: number): number | null => procStartTime(pid) ?? (process.platform === 'darwin' ? psStartTime(pid) : null);
 // A preload that turns the process that loads it into a simulated host without procfs running macOS: /proc reads
 // fail with ENOENT and the platform reports darwin, so the identity reader of slots.cjs runs its platform probe
 // (ps) the way it does on a real Mac. The preload must load before slots.cjs is required.
@@ -174,7 +181,7 @@ describe('session slots', () => {
     // pause however old it is, or the cleanup deletes it and lets starts into the continuing pause while the
     // holder keeps running.
     const holder = sleeperPid();
-    writeFileSync(join(slotsDir, `.pause-${holder}`), JSON.stringify({ pid: holder, ts: Date.now() - SLOT_MAX_AGE_MS - 60_000, start: procStartTime(holder) }), 'utf8');
+    writeFileSync(join(slotsDir, `.pause-${holder}`), JSON.stringify({ pid: holder, ts: Date.now() - SLOT_MAX_AGE_MS - 60_000, start: startIdentityOf(holder) }), 'utf8');
     expect(pauseInForce(slotsDir).map((h) => h.pid), 'the read-only scan still reports the aged marker of the living holder').toEqual([holder]);
     expect(tryAcquireSlot(slotsDir, 2), 'a regular taker takes nothing while the long pause stands').toBeNull();
     expect(existsSync(join(slotsDir, `.pause-${holder}`)), 'the cleanup keeps the marker of the living holder').toBe(true);
@@ -184,7 +191,7 @@ describe('session slots', () => {
     expect(claimPause(slotsDir), 'the claim lands').toBe(true);
     const marker = JSON.parse(readFileSync(join(slotsDir, `.pause-${process.pid}`), 'utf8')) as { pid: number; start: number | null };
     expect(marker.pid, 'the marker names this pid').toBe(process.pid);
-    expect(marker.start, 'the marker names the start of this process (null where procfs is missing)').toBe(procStartTime(process.pid));
+    expect(marker.start, 'the marker names the start identity of this process on this platform').toBe(startIdentityOf(process.pid));
     expect(pauseInForce(slotsDir).map((h) => h.pid), 'the identified claim stands as a live own pause').toEqual([process.pid]);
   });
 
@@ -192,7 +199,7 @@ describe('session slots', () => {
     const file = tryAcquireSlot(slotsDir, 1);
     expect(file, 'the take').toBeTruthy();
     const slot = JSON.parse(readFileSync(file as string, 'utf8')) as { pid: number; start: number | null };
-    expect(slot.start, 'the slot names the start of this process (null where procfs is missing)').toBe(procStartTime(process.pid));
+    expect(slot.start, 'the slot names the start identity of this process on this platform').toBe(startIdentityOf(process.pid));
   });
 
   it('a slot whose start names a previous life of a recycled pid frees the capacity again', () => {
@@ -208,7 +215,7 @@ describe('session slots', () => {
     // the scan of a taker does not reap them.
     const owner = sleeperPid();
     const file = join(slotsDir, 'slot-aged-live.json');
-    writeFileSync(file, JSON.stringify({ pid: owner, ts: Date.now() - SLOT_MAX_AGE_MS - 60_000, start: procStartTime(owner) }), 'utf8');
+    writeFileSync(file, JSON.stringify({ pid: owner, ts: Date.now() - SLOT_MAX_AGE_MS - 60_000, start: startIdentityOf(owner) }), 'utf8');
     expect(tryAcquireSlot(slotsDir, 1), 'the live slot of the long run holds the limit').toBeNull();
     expect(existsSync(file), 'the scan does not reap the slot of the living owner').toBe(true);
   });
@@ -728,7 +735,7 @@ describe('provider-task start and overlapping holders', () => {
     // session that outlives the age limit while it lives (a pool held by a holder of a weekly pause of weeks)
     // must not free the capacity in the read-only check either.
     const owner = sleeperPid();
-    writeFileSync(join(slotsDir, 'slot-aged-live.json'), JSON.stringify({ pid: owner, ts: Date.now() - SLOT_MAX_AGE_MS - 60_000, start: procStartTime(owner) }), 'utf8');
+    writeFileSync(join(slotsDir, 'slot-aged-live.json'), JSON.stringify({ pid: owner, ts: Date.now() - SLOT_MAX_AGE_MS - 60_000, start: startIdentityOf(owner) }), 'utf8');
     const teamStub = join(dir, 'team-stub-aged-live.sh');
     writeFileSync(teamStub, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
     const startEnv = envOf({
