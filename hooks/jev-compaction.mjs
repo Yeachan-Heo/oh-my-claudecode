@@ -2366,11 +2366,13 @@ const shellStack = (top) => ({
 // bodies leaves the shell.
 // The commands one call may grow to: calls of calls add a body per call a level (n, then n^2, n^3 and n^4
 // commands out of n calls a level), which one call alone would let hold the compaction. Past the bound the
-// expansion of a call is not read, and the call counts as one that holds a change of directory the tracker
-// did not read as one: a listed path its command names or reaches takes the walk into it, and a command
-// that names none keeps the directory the walk stands in, the way a call of a function the transcript
-// never defined does.
+// expansion of a call is not read, and the call is held for what any body would reach, whatever its own
+// words name: the body may have run anywhere, so the walk takes the session into a private state of an
+// unknown directory and holds the read the call names, the way the words of an unread body end it.
 const SPLICE_COMMANDS_MAX = 4096;
+// The state a session past the bound of the expansion ends in when no listed path is named anywhere in
+// the call: a private one of an unknown directory, never a word of the body it carries.
+const UNBOUNDED_HOLD = 'a call past the bound of its expansion';
 // The marker between the bodies of a name a branch redefined: the walk reads each body from the directory of the
 // call, and runShell returns the shell to it at the marker. The call of the name carries `union` while its bodies
 // run; runShell ends it at the marker that follows the last body.
@@ -2395,12 +2397,14 @@ const FUNCTION_NAME = /^(?:[\w.^!\]}=:,@~*?[{/]|[^\x00-\x7F])(?:[\w.^!\]}:,@~*?[
 // With the `function` keyword a name may also start with `-`, `+` or `.` (`function -x`).
 // eslint-disable-next-line no-control-regex -- the class of Bash beyond ASCII is everything but the control range
 const FUNCTION_NAME_KEYWORD = /^(?:[-+.]|[\w.^!\]}=:,@~*?[{/]|[^\x00-\x7F])(?:[\w.^!\]}:,@~*?[{/#!%+;-]|[^\x00-\x7F])*$/u;
-// A word a brace expansion may spell before the command lookup runs: a brace with a list of alternatives
-// inside it (`f{,}` is `f f`, `{f,g}` is `f g`, `f{1..3}` is `f1 f2 f3`), and the word it makes may be the
-// name of a body the session knows. The quotes a word lost in the tokenizer may have kept the braces
-// literal (`'{f,}'` runs nothing), so such a word is read as an expanding one, and a brace with no
-// alternatives inside (`f{}`) stays as it stands, the way bash reads it.
-const BRACE_EXPANSION = /\{[^{}]*(?:,|\.\.)[^{}]*\}/;
+// A word a brace expansion may spell before the command lookup runs, read conservatively: a word with a
+// brace and a comma or a range anywhere in it (`f{,}` is `f f`, `{f,g}` is `f g`, `f{1..3}` is `f1 f2 f3`,
+// and `f{,{x}}` is `f f{x}`, where the group with no alternatives inside stays literal and the list with
+// the empty alternative still runs `f`). The word it makes may be the name of a body the session knows.
+// The quotes a word lost in the tokenizer may have kept the braces literal (`'{f,}'` runs nothing), so
+// such a word is read as an expanding one, and a word with neither a comma nor a range in it (`f{}`)
+// stays as it stands, the way bash reads it.
+const BRACE_EXPANSION = (verb) => verb.includes('{') && (verb.includes(',') || verb.includes('..'));
 function shellFunctions(commands, bodies, powershell, depth, budget = { left: SPLICE_COMMANDS_MAX }, tables = []) {
   const out = [];
   let constructs = 0; // the conditional constructs and loops a definition stands in: one of them may not run
@@ -2598,7 +2602,7 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
     // expansions are not read.
     const suppressed = !powershell && suppressedLookup(c.words);
     const built = !powershell && called !== undefined && !suppressed && !behindWordList(c.words, powershell)
-      && (/[$`]/.test(verb) || BRACE_EXPANSION.test(verb));
+      && (/[$`]/.test(verb) || BRACE_EXPANSION(verb));
     let body = called !== undefined && !suppressed ? find(called) : undefined;
     if (body === undefined && built) {
       // Conservatively the call is read for what any body the session knows would reach: the bodies stand between
@@ -2613,16 +2617,14 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
     }
     if (body?.length) {
       // Out of the bound of commands one call may grow to (SPLICE_COMMANDS_MAX), or past the depth of calls
-      // (`depth` deep at most): the expansion is not read, and the call counts as one that holds a change of
-      // directory the tracker did not read as one, since it may have run the body anywhere: a listed path the
-      // body's words name holds it (they stand in the command, see below), and one that names none keeps the
-      // directory the walk stands in.
+      // (`depth` deep at most): the expansion is not read, and the call is held for what any body would
+      // reach, whatever its own words name, since it may have run the body anywhere: the read it names is
+      // held and the session ends in a private state of an unknown directory (fail closed, at a cost per
+      // call that does not grow with the body). The shells the operator of the call closes settle here,
+      // the way they do on every other exit of the walk of a command.
       if (depth >= 4 || budget.left < body.length) {
-        // The words of the body the expansion did not read stand in the command now, with the operands of
-        // its redirections: the paths the body names are read from the directory of the call, and a listed
-        // one holds the call, the way the words of an unread body do; a body that names none runs as it
-        // stood. The words are copies of what the parsed commands carry, bounded by the text of the call.
-        out.push({ ...c, unexpanded: true, words: [...c.words, ...body.flatMap((x) => x.words)], redirects: [...c.redirects, ...body.flatMap((x) => x.redirects)] });
+        out.push({ ...c, unexpanded: true, unbounded: true });
+        endOfCommand(c.after);
         continue;
       }
       // The bodies of a name a branch redefined: the call opens the reading, a marker stands between the
@@ -2887,6 +2889,10 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       }
     }
     for (const r of redirects) if (hit === undefined) hit = privateWord(r, now.dir, relativeTails(now.dir, privatePaths), privatePaths, home);
+    // A call past the bound of the expansion (a body the walk does not read, past the depth of calls or the
+    // bound of commands one call may grow to) is held for what any body would reach, whether or not its own
+    // words name a listed path: it may have read anywhere from where it runs.
+    if (c.unbounded) hit ??= named ?? now.held ?? UNBOUNDED_HOLD;
     // The last command of a Bash pipeline runs in the shell itself when lastpipe is on (shopt -s lastpipe, here, in an earlier call or a startup file):
     // its change of directory may stay, so it is taken as uncertain.
     const lastInPipeline = !powershell && before === '|';

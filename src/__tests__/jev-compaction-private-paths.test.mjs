@@ -2902,10 +2902,11 @@ describe('probes of the review of the tenth round', () => {
 
   // A chain of five functions reaches past the depth of calls the walk reads: the innermost call
   // stood as one word (`f4`), and the read its body names never reached the paths the walk holds a
-  // call for, so the outer call went out with the result of the read. The words of the body a cap
-  // cut stand in the command now and are read from the directory of the call. The bound of commands
-  // cuts the body of `g` out the same way: the 19 calls of `f1` spend it before `g` is read, and the
-  // operands of the redirections of the body stand in the command too.
+  // call for, so the outer call went out with the result of the read. A call past either bound is
+  // held now for what any body would reach, whatever its own words name, and the session ends in a
+  // private state of an unknown directory after it, so the read that follows is held too. The bound
+  // of commands cuts the body of `g` out the same way: the 19 calls of `f1` spend it before `g` is
+  // read.
   it('holds a call whose body the cap of the expansion cuts out', async () => {
     await expectHeld([
       bash('f4() { cat /data/clients/today.md; }'),
@@ -2923,8 +2924,9 @@ describe('probes of the review of the tenth round', () => {
       bash('f'),
       ...after,
     ], [1, 3, 4], { start: '/work/app', agentId: 'r10-command-cap' });
-    // Control: a body the cap cuts out that names no listed path holds nothing; the call runs as one
-    // that names none, the way a call of a name the transcript never defined does.
+    // Control, reversed: a body the cap cuts out that names no listed path holds the call now all the
+    // same (the body may have read anywhere), and the read after it is held, since the session ends
+    // in an unknown directory.
     await expectHeld([
       bash('f4() { echo hi; }'),
       bash('f3() { f4; }'),
@@ -2933,7 +2935,7 @@ describe('probes of the review of the tenth round', () => {
       bash('f() { f1; }'),
       bash('f'),
       bash('cat list.csv'),
-    ], [], { start: '/work/app', agentId: 'r10-depth-cap-public' });
+    ], [5, 6], { start: '/work/app', agentId: 'r10-depth-cap-public' });
     await expectHeld([
       bash('f4() { cat < /data/clients/today.md; }'),
       bash('f3() { f4; }'),
@@ -2983,5 +2985,89 @@ describe('probes of the review of the tenth round', () => {
       bash('f{}'),
       bash('cat list.csv'),
     ], [0], { start: '/work/app', agentId: 'r10-brace-empty' });
+  });
+});
+
+// The probes of the second pass of the review of the tenth round: a call past the bound of the
+// expansion is held whatever its own words name, and the session ends in a private state of an
+// unknown directory after it; a verb a brace list may spell is read as an expanding one wherever
+// its brace and its comma or range stand. Red on the head of the tenth round where the leak stood,
+// green after.
+describe('probes of the second pass of the review of the tenth round', () => {
+  it('holds a call past the bound of the expansion whatever its body names', async () => {
+    // The body past the depth of calls changes the directory to one no entry lists and the read
+    // follows in a later call: the call is held, and so is the read, since the session ends in an
+    // unknown directory (the walk cannot tell where the body left the shell).
+    await expectHeld([
+      bash('f4() { cd /data; }'),
+      bash('f3() { f4; }'),
+      bash('f2() { f3; }'),
+      bash('f1() { f2; }'),
+      bash('f() { f1; }'),
+      bash('f'),
+      bash('cat clients/today.md'),
+    ], [5, 6], { start: '/work/app', agentId: 'r10b-cap-unlisted-change' });
+    // The same through pushd, with the read of the body in the call itself.
+    await expectHeld([
+      bash('f4() { pushd /data >/dev/null; cat clients/today.md; }'),
+      bash('f3() { f4; }'),
+      bash('f2() { f3; }'),
+      bash('f1() { f2; }'),
+      bash('f() { f1; }'),
+      bash('f'),
+      bash('cat clients/today.md'),
+    ], [5, 6], { start: '/work/app', agentId: 'r10b-cap-pushd-change' });
+    // A function named like the change itself, past the bound with no operand of its own: no target
+    // is read from the body, the call is held and no later read goes out.
+    await expectHeld([
+      bash('cd() { builtin cd "$@"; ls; }'),
+      bash('f3() { cd; }'),
+      bash('f2() { f3; }'),
+      bash('f1() { f2; }'),
+      bash('f() { f1; }'),
+      bash('f'),
+      bash('cat vault/today.md'),
+    ], [5, 6], { start: '/work/app', agentId: 'r10b-cap-change-named' });
+    // A subshell the call past the bound closes settles there: the definition behind it keeps the
+    // shell it was made in. The plain change back makes that visible: the call of the name after it
+    // runs the body the subshell would have swallowed, and is held for the read it names.
+    await expectHeld([
+      bash('f4() { :; }'),
+      bash('f3() { (f4); h() { cat /data/clients/today.md; }; }'),
+      bash('f2() { f3; }'),
+      bash('f1() { f2; }'),
+      bash('f() { f1; }'),
+      bash('f'),
+      bash('cd /work/app'),
+      bash('h'),
+      bash('cat list.csv'),
+    ], [1, 5, 7], { start: '/work/app', agentId: 'r10b-cap-subshell-settles' });
+  });
+
+  it('holds a verb a brace list may spell wherever its brace and comma stand', async () => {
+    // `f{,{x}}` is `f f{x}` in bash: the list with the empty alternative runs `f`, and the group with
+    // no alternatives inside stays literal. A word with a brace and a comma anywhere in it is read as
+    // an expanding one, so the call is held.
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('f{,{x}}'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app', agentId: 'r10b-brace-empty-alternative' });
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('{,{x}}f'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app', agentId: 'r10b-brace-empty-alternative-led' });
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('f{,{},}'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app', agentId: 'r10b-brace-nested-empty' });
+    // The range form: a brace and a range anywhere in the word is an expanding one as well.
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('f{1..2}'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app', agentId: 'r10b-brace-range' });
   });
 });
