@@ -1444,7 +1444,7 @@ def load_state():
                 kept_entry = {'kind': entry['kind'], 'line': entry['line']}
                 since = entry.get('since')
                 if type(since) in (int, float) and not isinstance(since, bool) and math.isfinite(since):
-                    kept_entry['since'] = since   # the identity of the pause the line belongs to: a leave announces the line only for the entry of this pause in the document (an entry without it can be read only by an old document that has no per-pause since either)
+                    kept_entry['since'] = since   # the identity of the pause the line belongs to: a leave announces the line only for the entry of this pause in the document (an entry without it, from a state of a guard before this field, is proved at the leave through the since of its pause in the same state, or by an old document with no per-pause since either)
                 if entry['kind'] == 'model_weekly':
                     if not isinstance(entry.get('id'), str) or not entry['id']:
                         continue
@@ -1880,7 +1880,7 @@ def leave_pause(state, why):
         out = {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'paused': False, 'since': None, 'resume_at': None}
         gone = gone_pending(out)   # the five-hour entries the leave drops: their lines come out below when the pause was published
         discard_gone_pending(out)   # the pause that leaves is announced by no line: the line kept for a write that failed does not survive it on disk
-        announce_gone_pending(gone)   # said before the write drops the lines from the state: a stop in the gap after the write could never say them, and a stop after the saying says them again at the next leave
+        announce_gone_pending(gone, {('five_hour', None): state.get('since')})   # said before the write drops the lines from the state (a stop in the gap after the write could never say them, a stop after the saying says them again at the next leave); the state still holds the since of the pause that leaves here, and the since proves a line a guard before per-pause identity kept
         write_json(STATE, out)
     except Exception:
         end_pause_command()   # the failed tick does not renew the pause file: the sessions are released when it lapses
@@ -2030,7 +2030,7 @@ def pause_document_in_force():
     return None if doc is None or live_owner() is not None else doc
 
 
-def announce_gone_pending(entries):
+def announce_gone_pending(entries, pause_since=None):
     """The THRESHOLD lines of the pauses a leave drops, announced while the pause file is in force and holds the pause of
     the line: a run killed between the publication at the entry and the announcement there has left such a line stored
     with a pause that blocked calls, and the leave (the first tick after the restart, or the stop) says the threshold
@@ -2040,7 +2040,11 @@ def announce_gone_pending(entries):
     leave: the document then holds another pause (or none), and the leave drops the line in silence. The document proves
     a line's pause by the identity of the pause instance (the kind, the id of a bucket, and the since of its entry): a
     document that still holds the entry of a pause of the same kind and id that has left (its leave could not renew the
-    file) is no proof for the line of the later pause, which never blocked calls."""
+    file) is no proof for the line of the later pause, which never blocked calls. A line that a guard before per-pause
+    identity kept (an entry without a since) is proved through the since that its pause carries in the state the leave
+    drops it from (pause_since: the leaving pauses by kind and bucket id; a version 2 file names it at the top level and
+    a version 3 entry names it), and by the kind and the id alone when the document is from that time too (its entry has
+    no since)."""
     if not entries:
         return
     doc = pause_document_in_force()
@@ -2048,7 +2052,12 @@ def announce_gone_pending(entries):
         return
     held = document_pauses(doc)
     for entry in entries:
-        if (entry['kind'], entry.get('id'), entry.get('since')) in held:
+        key = (entry['kind'], entry.get('id'))
+        since = entry.get('since')
+        if since is not None:
+            if key + (since,) in held:
+                log(entry['line'])
+        elif key + ((pause_since or {}).get(key),) in held or key + (None,) in held:
             log(entry['line'])
 
 def announce_pending(state):
@@ -2147,7 +2156,7 @@ def weekly_leave(state, why, read=''):
         out = {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'weekly': None}
         gone = gone_pending(out)   # the weekly entries the leave drops: their lines come out below when the pause was published
         discard_gone_pending(out)   # the pause that leaves is announced by no line: the line kept for a write that failed does not survive it on disk
-        announce_gone_pending(gone)   # said before the write drops the lines from the state: a stop in the gap after the write could never say them, and a stop after the saying says them again at the next leave
+        announce_gone_pending(gone, {('weekly', None): (kept or {}).get('since')})   # said before the write drops the lines from the state (a stop in the gap after the write could never say them, a stop after the saying says them again at the next leave); kept is the weekly pause that leaves as the state holds it, and its since proves a line a guard before per-pause identity kept
         write_json(STATE, out)
     except Exception:
         if kept is not None:
@@ -2184,7 +2193,7 @@ def weekly_leave_buckets(state, why):
         out = {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'model_weekly': None}
         gone = gone_pending(out)   # the entries of the buckets that leave: their lines come out below when the file was in force
         discard_gone_pending(out)   # the pauses that leave are announced by no line: the lines kept for a write that failed do not survive them on disk
-        announce_gone_pending(gone)   # said before the write drops the lines from the state: a stop in the gap after the write could never say them, and a stop after the saying says them again at the next leave
+        announce_gone_pending(gone, {('model_weekly', bid): st.get('since') for bid, st in (kept or {}).items()})   # said before the write drops the lines from the state (a stop in the gap after the write could never say them, a stop after the saying says them again at the next leave); kept is the state's own map of the bucket pauses that leave, and its sinces prove lines a guard before per-pause identity kept
         write_json(STATE, out)
     except Exception:
         if kept is not None:
@@ -2344,7 +2353,7 @@ def model_weekly_tick(state, usage):
             state.pop('model_weekly', None)
         gone = gone_pending(state)   # the entries of the buckets that left: their lines come out below when the file was in force
         discard_gone_pending(state)   # the buckets that left are announced by no line: the lines kept for a write that failed do not survive them
-        announce_gone_pending(gone)   # said before the write drops the lines from the state (a stop in the gap after the write could never say them), before the THRESHOLD lines of the entering buckets and the RESUMED lines of the leaves
+        announce_gone_pending(gone, {('model_weekly', bid): st.get('since') for bid, st, _why in leaves})   # said before the write drops the lines from the state (a stop in the gap after the write could never say them), before the THRESHOLD lines of the entering buckets and the RESUMED lines of the leaves; the leaves still carry the stored pause of every bucket that leaves, and its since proves a line a guard before per-pause identity kept
         write_json(STATE, state)
     stays = bool(state.get('paused') or state.get('weekly') or active)   # whether the pause file stays in force after the leaves
     if active:

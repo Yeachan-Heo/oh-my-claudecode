@@ -551,6 +551,44 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(r.stdout, r.stdout).not.toMatch(/ERROR/);
   });
 
+  it('a leave notice that an older guard kept without a since says its threshold while the version 2 file holds its own pause', () => {
+    const f = nearLimit('legacy-notice-own-v2-pause');
+    const since = now() - 120;
+    writeFileSync(f.state, JSON.stringify({
+      paused: true, since, resume_at: now() + 3600,
+      threshold_pending: [{ kind: 'five_hour', line: 'THRESHOLD: 5h 98.0 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    writeFileSync(f.pause, JSON.stringify({ v: 2, paused: true, since, resume_at: now() + 3600, valid_until: now() + 60, exclude: [], percent: 98, pid: 1 }), 'utf8');
+    setUsage(f, 10);
+    const r = guardOnce(f);
+    expect(r.stdout.match(/THRESHOLD: 5h 98\.0 %/g)?.length, r.stdout).toBe(1);   // the state still carries the since of the pause the line belongs to, and the file names it at the top level
+    expect(r.stdout).toMatch(/RESUMED \(window reset seen early: 5h 10\.0 %\)/);
+    expect(r.stdout.indexOf('THRESHOLD'), 'the threshold comes out before the resume').toBeLessThan(r.stdout.indexOf('RESUMED'));
+    expect(readJson(f.state).paused).toBe(false);
+    expect(readJson(f.state).threshold_pending, 'the line does not survive the leave').toBeUndefined();
+    expect(existsSync(f.pause), 'the leave removed the pause file').toBe(false);
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('a leave notice that an older guard kept without a since says no threshold while the version 2 file holds an older five-hour pause', () => {
+    const f = nearLimit('legacy-notice-older-v2-pause');
+    writeFileSync(f.state, JSON.stringify({
+      paused: true, since: now() - 60, resume_at: now() + 3600,
+      threshold_pending: [{ kind: 'five_hour', line: 'THRESHOLD: 5h 98.0 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    writeFileSync(f.pause, JSON.stringify({ v: 2, paused: true, since: now() - 7200, resume_at: now() + 3600, valid_until: now() + 60, exclude: [], percent: 98, pid: 1 }), 'utf8');
+    setUsage(f, 10);
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);   // the file holds the entry of an older pause: no proof for the line kept without a since
+    expect(r.stdout).toMatch(/RESUMED \(window reset seen early: 5h 10\.0 %\)/);
+    expect(readJson(f.state).paused).toBe(false);
+    expect(readJson(f.state).threshold_pending, 'the line does not survive the leave').toBeUndefined();
+    expect(existsSync(f.pause), 'the leave removed the pause file').toBe(false);
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
   it('a refresh that failed or was rate limited keeps old data under a fresh timestamp: the age counts from the last success', () => {
     const resetMs = Date.now() + HOUR_MS;
     const oldSuccess = Date.now() - 600e3;
@@ -7337,6 +7375,105 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
     expect(r.stdout).toMatch(/RESUMED \(model buckets module off\): the pause file stays in force for the remaining pause\(s\)/);
     expect(storedBuckets(f) ?? null).toBeFalsy();
     expect(readJson(f.state).threshold_pending, 'the kept line does not survive the leave').toBeUndefined();
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('a leave notice that an older guard kept without a since says its threshold while an old version 3 file holds its entry without a since', () => {
+    const f = fixture('legacy-notice-old-v3-entry');
+    weekly(f);
+    const since = now() - 120;
+    writeFileSync(f.state, JSON.stringify({
+      paused: true, since, resume_at: now() + 3600,
+      weekly: { since: now() - 60, resume_at: now() + 5 * 86400, percent: 99 },
+      threshold_pending: [{ kind: 'five_hour', line: 'THRESHOLD: 5h 98.0 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    writeFileSync(f.pause, JSON.stringify({
+      v: 3, paused: true, since, resume_at: now() + 3600, valid_until: now() + 60, exclude: [], percent: 98, pid: 1,
+      pauses: [{ kind: 'five_hour', resume_at: now() + 3600 }, { kind: 'weekly', resume_at: now() + 5 * 86400, percent: 99 }],
+      hold_cap: 21600,
+    }), 'utf8');
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 99, weeklyResetsAt: inSixDays() });
+    const r = guardOnce(f);
+    expect(r.stdout.match(/THRESHOLD: 5h 98\.0 %/g)?.length, r.stdout).toBe(1);   // the old document names no per-pause since: the kind and the id are the proof, as they were then
+    expect(r.stdout).toMatch(/RESUMED \(window reset seen early: 5h 10\.0 %\); the pause file stays in force for the remaining pause\(s\)/);
+    expect(readJson(f.state).paused).toBe(false);
+    expect(readJson(f.state).threshold_pending, 'the line does not survive the leave').toBeUndefined();
+    expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind), 'the renewal keeps the weekly pause alone').toEqual(['weekly']);
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('a leave notice named with its since says no threshold while an old version 3 file holds an entry without a since', () => {
+    const f = fixture('since-named-notice-old-v3-entry');
+    weekly(f);
+    const since = now() - 120;
+    writeFileSync(f.state, JSON.stringify({
+      paused: true, since, resume_at: now() + 3600,
+      weekly: { since: now() - 60, resume_at: now() + 5 * 86400, percent: 99 },
+      threshold_pending: [{ kind: 'five_hour', since, line: 'THRESHOLD: 5h 98.0 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    writeFileSync(f.pause, JSON.stringify({
+      v: 3, paused: true, since, resume_at: now() + 3600, valid_until: now() + 60, exclude: [], percent: 98, pid: 1,
+      pauses: [{ kind: 'five_hour', resume_at: now() + 3600 }, { kind: 'weekly', resume_at: now() + 5 * 86400, percent: 99 }],
+      hold_cap: 21600,
+    }), 'utf8');
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 99, weeklyResetsAt: inSixDays() });
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);   // the old document names no per-entry since: it cannot prove the line's pause
+    expect(r.stdout).toMatch(/RESUMED \(window reset seen early: 5h 10\.0 %\); the pause file stays in force for the remaining pause\(s\)/);
+    expect(readJson(f.state).paused).toBe(false);
+    expect(readJson(f.state).threshold_pending, 'the line does not survive the leave').toBeUndefined();
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('a weekly leave notice that an older guard kept without a since says its threshold while the file holds its own pause', () => {
+    const f = fixture('legacy-notice-own-weekly-pause');
+    weekly(f);
+    const since = now() - 120;
+    writeFileSync(f.state, JSON.stringify({
+      weekly: { since, resume_at: now() + 5 * 86400, percent: 99 },
+      threshold_pending: [{ kind: 'weekly', line: 'THRESHOLD: weekly 99 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    writeFileSync(f.pause, JSON.stringify({
+      v: 3, paused: true, since, resume_at: now() + 5 * 86400, valid_until: now() + 60, exclude: [], percent: null, pid: 1,
+      pauses: [{ kind: 'weekly', since, resume_at: now() + 5 * 86400, percent: 99 }],
+      hold_cap: 21600,
+    }), 'utf8');
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays() });
+    const r = guardOnce(f);
+    expect(r.stdout.match(/THRESHOLD: weekly 99 %/g)?.length, r.stdout).toBe(1);   // the file names the since of the weekly pause the state still carries for the line
+    expect(r.stdout).toMatch(/RESUMED \(weekly week reset seen early: weekly 10 %\): pause file removed/);
+    expect(r.stdout.indexOf('THRESHOLD'), 'the threshold comes out before the resume').toBeLessThan(r.stdout.indexOf('RESUMED'));
+    expect(readJson(f.state).weekly ?? null).toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the line does not survive the leave').toBeUndefined();
+    expect(existsSync(f.pause), 'the leave removed the pause file').toBe(false);
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('a bucket leave notice that an older guard kept without a since says its threshold while the file holds its own pause', () => {
+    const f = fixture('legacy-notice-own-bucket-pause');
+    modules(f, { model_weekly_pause: false });
+    const since = now() - 120;
+    writeFileSync(f.state, JSON.stringify({
+      model_weekly: { fable: { since, resume_at: now() + 5 * 86400, family: 'Fable', percent: 99 } },
+      threshold_pending: [{ kind: 'model_weekly', id: 'fable', line: 'THRESHOLD: model bucket Fable 99 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    writeFileSync(f.pause, JSON.stringify({
+      v: 3, paused: true, since, resume_at: now() + 5 * 86400, valid_until: now() + 60, exclude: [], percent: null, pid: 1,
+      pauses: [{ kind: 'model_weekly', id: 'fable', family: 'Fable', since, resume_at: now() + 5 * 86400, percent: 99 }],
+      hold_cap: 21600,
+    }), 'utf8');
+    setUsage(f, 10);
+    const r = guardOnce(f);
+    expect(r.stdout.match(/THRESHOLD: model bucket Fable 99 %/g)?.length, r.stdout).toBe(1);   // the file names the since of the bucket pause the state still carries for the line
+    expect(r.stdout).toMatch(/RESUMED \(model buckets module off\): pause file removed/);
+    expect(r.stdout.indexOf('THRESHOLD'), 'the threshold comes out before the resume').toBeLessThan(r.stdout.indexOf('RESUMED'));
+    expect(storedBuckets(f) ?? null).toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the line does not survive the leave').toBeUndefined();
+    expect(existsSync(f.pause), 'the leave removed the pause file').toBe(false);
     const second = guardOnce(f);
     expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
     expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
