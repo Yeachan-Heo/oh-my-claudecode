@@ -1395,7 +1395,7 @@ def write_json(path, obj, no_clobber=False, replaces=None):
 def load_state():
     """The stored state, or a fresh one when the file is missing or does not have the shape this guard writes. Every
     pause kind is validated on its own (a weekly reset time can sit seven days ahead; the five-hour one not) and is kept
-    only when it has the shape this guard writes. The entry lines of pauses not announced yet are kept the same way."""
+    only when it has the shape this guard writes. The entry lines of pauses not announced yet are kept the same way while the pause they name is in force in the loaded state too; a line of a pause the state does not hold (a leftover of an older build that kept the line past its pause) is dropped at the load, so a later pause of the same kind announces no line of a pause that never blocked calls."""
     try:
         with open(STATE) as f:
             st = load_json(f)
@@ -1449,9 +1449,11 @@ def load_state():
                     if not isinstance(entry.get('id'), str) or not entry['id']:
                         continue
                     kept_entry['id'] = entry['id']
+                if not pending_in_force(out, kept_entry):
+                    continue   # a line whose pause the loaded state does not hold is a leftover of an older build that kept it past its pause: no pause of this guard backs it, and the kind-and-id look a retry announces by would take it for the line of a later pause of the same kind
                 kept.append(kept_entry)
             if kept:
-                out['threshold_pending'] = kept   # the entry lines of stored pauses not announced yet: the first publish announces them
+                out['threshold_pending'] = kept   # the entry lines of the stored pauses still in force, not announced yet: the first publish announces them
         return out
     except Exception:
         pass
