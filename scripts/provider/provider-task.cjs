@@ -26,7 +26,10 @@
 // once. `_start` takes the start lock <stateDir>/locks/start-<sha1(realpath cwd)>.lock (starts in one directory do
 // not run in parallel), records omc_started_at, runs provider-team with `1:claude:executor --no-decompose TEXT`,
 // confirms the real team name from the team state directory (a state that appears after the name poll is looked up
-// again after provider-team ends: the record and the self-removal of a cancelled task use its actual name) and
+// again after provider-team ends: the record and the self-removal of a cancelled task use its actual name). When the
+// predicted directory exists but its task text proves another task's team (a foreign team claimed the predicted name
+// in the allocation window, and the runtime resolved a suffixed name for this task, see ownedState), the poll and the
+// lookups skip it for the suffixed state of this task and
 // records start_exit_code and start_error (the last
 // stderr line through the redaction; null on exit code 0). The start lock limit is counted from the ts of the owner
 // in the lock (a change of the owner restarts the count); a live owner over the limit does not start a parallel
@@ -40,7 +43,7 @@
 // process (one verdict per task); in_progress is not a verdict. A rejected record is terminal input: the verdict is
 // `rejected` (the leader's decision is not overwritten by worker data, also when the shutdown of the rejection was
 // preserved and the OMC task still exists), and a reject after a saved verdict wins in the printed status.
-// kill ID: records killed in the task file, then `omc team shutdown <team> --force`.
+// kill ID: records killed in the task file, then `omc team shutdown <team> --force`; a recorded name that is provably another task's team (see ownedState) is not shut down (exit 1, nothing written).
 // The model of one task. start --model NAME records NAME in the task file (`model`); a name with a bad shape ends the
 // start with code 2 before any file is written (the same syntax as worker.model of the profile, no allowlist). `_start`
 // passes the value to provider-team as OMC_PROVIDER_TASK_MODEL; provider-team forwards every OMC_PROVIDER_* variable
@@ -63,6 +66,11 @@
 // and reports the reason). A `cleaned` stamp that the reject of a starting task wrote (its shutdown ended 0 because
 // no state existed yet) is cleared by the launcher when its own removal after provider-team does not remove
 // (preserved or failed): the team exists, and the stamp would make every later sweep skip it (already_cleaned).
+// Shutdowns never act on a recorded name that is provably another task's team (its state carries a different task
+// text, see ownedState): reject records the decision and reports shutdown.outcome skipped, kill refuses before the
+// `killed` stamp, removeTeam (the sweep and the launcher's self-removal) reports the removal as skipped.
+// A task directory that cannot be enumerated (permissions, I/O) is a failed sweep or a failed list (exit 1); a
+// missing directory stays an empty task set.
 // list [--refresh]: all task files with their status.
 //
 // Test variables (loopback and fakes only): OMC_PROVIDER_TASK_OMC_BIN (fake omc), OMC_PROVIDER_TASK_TEAM_BIN (fake
@@ -152,6 +160,28 @@ async function freeTeamName(text, cwd) {
   }
   return `${base.slice(0, 30).replace(/-$/g, '')}-99`;
 }
+// Ownership of a team state directory by its task text: the task field of config.json carries the full task
+// text, and the text of a provider task starts with `ptask-<id> `. true: this task's state; false: another
+// task's (a foreign team can claim the predicted name after the free-name lookup of start, and the runtime
+// then resolves a suffixed name for this task, so the directory name alone proves nothing); null: the state
+// does not decide (no config.json yet, a broken one, or one without a task field - a team that is still
+// starting, or a state shape the runtime recovers without the task text).
+const ownedState = (dir, subject) => {
+  try {
+    const c = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'));
+    const t = c && typeof c.task === 'string' ? c.task : null;
+    if (t === null) return null;
+    return t === subject || t.startsWith(`${subject} `);
+  } catch { return null; }
+};
+// True when the team state under the recorded name is provably another task's: a shutdown by that name would
+// remove an unrelated team. The launcher corrects the record to this task's actual (suffixed) name as soon as
+// that state exists (the name poll and the final write of _start), so a refusal here is a window, not a dead end.
+const foreignTeamState = async (z, e) => {
+  let dir;
+  try { dir = join(await teamStateDir(z.cwd || process.cwd()), z.team); } catch { return false; }
+  return ownedState(dir, taskSubject(z.id)) === false;
+};
 
 // Lock of the task file (see the header). The limit of the lock and of the team-name poll can be shortened by test variables.
 const LOCK_MAX_AGE_MS = 60_000;
@@ -583,15 +613,19 @@ async function startInternal(id) {
   closeSync(out);
   closeSync(err);
   // Poll of the team name (up to pollMs, every 200 ms): a state directory matching /^ptask-<id>(?:-|$)/ and different from the base corrects the team
-  // field; a directory equal to the base confirms it; after the limit the name from slugifyTask stays. Errors of the task file lock in the poll are ignored.
+  // field; a directory equal to the base confirms it when its task text does not prove another task's (a foreign team can claim the predicted name in
+  // the allocation window, and the runtime then resolves a suffixed name for this task, see ownedState); after the limit the name from slugifyTask
+  // stays. Errors of the task file lock in the poll are ignored.
   const re = new RegExp(`^ptask-${id}(?:-|$)`);
   const pollEnd = Date.now() + pollMs;
   let correction = null;
+  // Ownership of a state directory by its content (see ownedState): a base that provably belongs to another team must not end this poll.
+  const ownership = (name) => ownedState(join(teamDir, name), taskSubject(id));
   while (Date.now() < pollEnd) {
     let hit = null;
     let entries = [];
     try { entries = readdirSync(teamDir); } catch { entries = []; }
-    if (entries.includes(z.team)) hit = 'confirmed';
+    if (entries.includes(z.team) && ownership(z.team) !== false) hit = 'confirmed';
     else {
       const foreign = entries.find((w) => re.test(w) && w !== z.team);
       if (foreign) hit = foreign;
@@ -603,13 +637,14 @@ async function startInternal(id) {
     pause(200);
   }
   if (correction) { try { completeTask(id, env, (d) => ({ ...d, team: correction })); } catch { /* the lock is busy: the name from slugifyTask stays */ } }
-  // The name of the team state: the predicted one when its directory exists, else the first directory of this task
-  // (the runtime can resolve a suffixed name when the predicted one was taken in the meantime), else null. The poll
-  // above ends after pollMs, so a state that appears later is found here and once more after the child ended.
+  // The name of the team state: the predicted one when its directory exists and its task text does not prove another task's, else the first
+  // directory of this task (the runtime can resolve a suffixed name when the predicted one was taken in the meantime by a foreign team), else
+  // null. The poll above ends after pollMs, so a state that appears later is found here and once more after the child ended.
   const stateTeamName = () => {
     let entries = [];
     try { entries = readdirSync(teamDir); } catch { entries = []; }
-    return entries.includes(z.team) ? z.team : (entries.find((w) => re.test(w)) || null);
+    if (!entries.includes(z.team)) return entries.find((w) => re.test(w)) || null;
+    return ownership(z.team) !== false ? z.team : (entries.find((w) => re.test(w) && w !== z.team) || null);
   };
   // The resolved model of the task goes into the team state as well (next to config.json, without creating the
   // directory: where no team started there is nothing to save). A recovered pane has neither OMC_PROVIDER_TASK_MODEL
@@ -933,11 +968,15 @@ function resultCommand(rest) {
 
 // ===== kill =====
 // kill <id>: killed (ISO) is written to the task file BEFORE `omc team shutdown <team> --force`; the process tree of the worker pane is closed by omc, here only the call; the exit code is that of omc (127 when it cannot be started).
-function killCommand(rest) {
+// A recorded name that is provably another task's team (its state carries a different task text, see ownedState) is
+// not shut down: nothing is written, the failure is reported (exit 1). Async: a throw (the task file lock held over
+// its limit) is reported by the dispatcher (`kill failed: ...`) instead of ending as an unhandled rejection.
+async function killCommand(rest) {
   const id = rest[0];
   if (!id) fail(EXIT.CONFIG, 'Usage: provider-task kill <id>');
   const z = readTask(id, env);
   if (!z || !z.team) fail(EXIT.CONFIG, `kill: no task file ${id} or no team field`);
+  if (await foreignTeamState(z, env)) fail(EXIT.FAILURE, `kill: the state of ${z.team} carries the task text of another task; nothing shut down by that name`);
   changeTask(id, env, (d) => ({ ...d, killed: new Date().toISOString() }));
   const r = callOmc(env, ['team', 'shutdown', z.team, '--force'], { cwd: z.cwd || process.cwd() });
   process.exit(r.status ?? (r.error ? EXIT.NO_BINARY : EXIT.FAILURE));
@@ -947,12 +986,16 @@ function killCommand(rest) {
 // list [--refresh]: all task files with id, team, start and the status from the file (killed -> killed, start_exit_code != 0 -> start_failed, otherwise unknown),
 // without calling omc for each task; --refresh calls omc team api list-tasks for the refreshable rows (a terminal
 // decision of the file, rejected or killed, is not refreshed: the OMC task of a preserved or failed shutdown could
-// only hide the decision) and replaces the status with the status of the OMC task.
+// only hide the decision) and replaces the status with the status of the OMC task. A missing task directory lists
+// nothing; a directory that cannot be read (permissions, I/O) is a failed run (exit 1), not an empty list.
 function listCommand(rest) {
   const refresh = rest.includes('--refresh');
   const dir = tasksDir();
-  let entries = [];
-  try { entries = readdirSync(dir); } catch { entries = []; }
+  let entries;
+  try { entries = readdirSync(dir); } catch (e) {
+    if (e && e.code === 'ENOENT') entries = [];
+    else fail(EXIT.FAILURE, `list: the task directory cannot be read (${(e && e.message) || e})`);
+  }
   const out = [];
   for (const f of entries.filter((name) => /^([0-9a-f]{8})\.json$/.test(name)).sort()) {
     const id = f.slice(0, 8);
@@ -1100,8 +1143,12 @@ async function teamStateGone(z) {
 }
 // Removal of one team. A shutdown whose team state is gone afterwards stamps the task file `cleaned`; anything else
 // (preserved worktrees, unconfirmed panes, a failed cleanup, a zero exit with the state still there) leaves the record
-// untouched and is reported: the reason is visible, nothing is guessed.
+// untouched and is reported: the reason is visible, nothing is guessed. A recorded name that is provably another
+// task's team (its state carries a different task text, see ownedState) is never shut down: the removal would hit an
+// unrelated team; reported as `skipped` (the sweep lists the record as failed, the launcher's self-removal as a
+// removal that did not remove).
 async function removeTeam(z, e) {
+  if (await foreignTeamState(z, e)) return { outcome: 'skipped', detail: `the state of ${z.team} carries the task text of another task; nothing removed` };
   const r = callOmc(e, ['team', 'shutdown', z.team, '--force'], { cwd: z.cwd || process.cwd() });
   if (r.error) return { outcome: 'failed', detail: `omc could not be started (${r.error.code || r.error.message})` };
   if ((r.status ?? 1) !== 0) {
@@ -1119,10 +1166,13 @@ async function removeTeam(z, e) {
   catch (err) { console.error(`provider-task: writing the cleaned stamp failed (${err.message}); the team is removed, the next sweep stamps the record`); }
   return { outcome: 'removed' };
 }
-// Task files of the state directory, sorted by id.
+// Task files of the state directory, sorted by id. A missing directory is an empty task set; another error of
+// the scan (permissions, I/O, a file in the place of the directory) is thrown: a sweep that treated an
+// unscannable directory as an empty task set would report a successful cleanup without having looked at any
+// record. Callers decide: the sweep reports a failed run, the opportunistic sweep only logs.
 const taskIds = () => {
-  let entries = [];
-  try { entries = readdirSync(tasksDir()); } catch { entries = []; }
+  let entries;
+  try { entries = readdirSync(tasksDir()); } catch (e) { if (e && e.code === 'ENOENT') return []; throw e; }
   return entries.filter((name) => /^([0-9a-f]{8})\.json$/.test(name)).sort().map((name) => name.slice(0, 8));
 };
 // The opportunistic sweep at the end of status/result/list: candidates need a leader event (a rejection, or a worker
@@ -1160,7 +1210,7 @@ async function opportunisticSweep(e) {
       if (!leaderEvent) continue;
       const r = await removeTeam(z, e);
       if (r.outcome === 'removed') console.error(`provider-task: auto cleanup of ${id}: removed ${z.team}`);
-      else console.error(`provider-task: auto cleanup of ${id}: kept (${r.outcome === 'preserved' ? 'shutdown_preserved' : 'shutdown_failed'})${r.detail ? `: ${r.detail}` : ''}`);
+      else console.error(`provider-task: auto cleanup of ${id}: kept (${r.outcome === 'preserved' ? 'shutdown_preserved' : r.outcome === 'skipped' ? 'foreign_team_state' : 'shutdown_failed'})${r.detail ? `: ${r.detail}` : ''}`);
     }
   } catch (err) { console.error(`provider-task: auto cleanup skipped (${err && err.message})`); }
 }
@@ -1186,8 +1236,13 @@ function sweepInternal() {
 // ===== reject =====
 // reject <id>: the leader's rejection. `rejected` (ISO) is written to the task file BEFORE the shutdown call, so a
 // parallel result/status sees the decision; then `omc team shutdown <team> --force` removes the team like kill, with
-// the same preservation rules. Idempotent: a task that is already rejected or already cleaned prints its row and ends
-// with 0. Exit codes: 0 removed (or nothing to do), 5 the shutdown kept the team (preserved), 1 a failed run,
+// the same preservation rules. Idempotent: a task that is already rejected prints its row and ends with 0; a task
+// that is already cleaned (the automatic sweep removed it after a verdict) records the decision and prints its row
+// without a shutdown call - the row reports the timestamp the record really carries, never a fresh one that no
+// record holds. A recorded name that is provably another task's team (its state carries a different task text, see
+// ownedState) records the decision but shuts nothing down: the row reports shutdown.outcome skipped (exit 1), and
+// the launcher corrects the record to this task's actual name as soon as that state exists.
+// Exit codes: 0 removed (or nothing to do), 5 the shutdown kept the team (preserved), 1 a failed run,
 // 2 usage; the exit code is that of omc when it ends with another code (127 when it cannot be started).
 // a failure of the task file lock (held longer than its limit) is reported by the caller of the command
 // (`reject failed: ...` on stderr, exit 1) instead of ending as an unhandled rejection without a result.
@@ -1196,9 +1251,28 @@ async function rejectCommand(rest) {
   if (!id) fail(EXIT.CONFIG, 'Usage: provider-task reject <id>');
   const z = readTask(id, env);
   if (!z || !z.team) fail(EXIT.CONFIG, `reject: no task file ${id} or no team field`);
-  const out = { id, team: z.team, rejected: z.rejected || new Date().toISOString(), cleaned: Boolean(z.cleaned) };
-  if (z.rejected || z.cleaned) { console.log(JSON.stringify(out)); process.exit(EXIT.OK); } // nothing left to do
-  changeTask(id, env, (d) => ({ ...d, rejected: out.rejected }));
+  const out = { id, team: z.team, rejected: z.rejected || null, cleaned: Boolean(z.cleaned) };
+  if (z.rejected) { console.log(JSON.stringify(out)); process.exit(EXIT.OK); } // the rejection is persisted: nothing left to do
+  const stamp = new Date().toISOString();
+  if (z.cleaned) {
+    // A record that an automatic cleanup already finished (verdict saved, team state gone): nothing left to shut
+    // down, but the decision itself goes into the task file before the row.
+    changeTask(id, env, (d) => ({ ...d, rejected: stamp }));
+    out.rejected = stamp;
+    console.log(JSON.stringify(out));
+    process.exit(EXIT.OK);
+  }
+  if (await foreignTeamState(z, env)) {
+    // The recorded name is provably another team's state: the decision is recorded, nothing is shut down by that
+    // name (see ownedState).
+    changeTask(id, env, (d) => ({ ...d, rejected: stamp }));
+    out.rejected = stamp;
+    out.shutdown = { outcome: 'skipped', detail: `the state of ${z.team} carries the task text of another task; nothing shut down by that name` };
+    console.log(JSON.stringify(out));
+    process.exit(EXIT.FAILURE);
+  }
+  out.rejected = stamp;
+  changeTask(id, env, (d) => ({ ...d, rejected: stamp }));
   const r = callOmc(env, ['team', 'shutdown', z.team, '--force'], { cwd: z.cwd || process.cwd() });
   if (r.error) { out.shutdown = { outcome: 'failed', detail: `omc could not be started (${r.error.code || r.error.message})` }; console.log(JSON.stringify(out)); process.exit(EXIT.NO_BINARY); }
   const code = r.status ?? EXIT.FAILURE;
@@ -1229,7 +1303,8 @@ async function rejectCommand(rest) {
 // verdict, kept tasks with the reason), no call of omc, no write; exit 0, or 5 when a task is kept for a reason that
 // may need the leader (waiting_for_leader, a live signal, team_state_unavailable). With --tak every candidate is
 // removed like reject; exit 0 when all went, 5 when something was preserved, 1 when something failed (also a record
-// that cannot be read: it lands in `failed`, the remaining tasks are still processed).
+// that cannot be read: it lands in `failed`, the remaining tasks are still processed, and so does a task directory
+// that cannot be enumerated - a missing directory stays an empty task set).
 function sweepCommand(rest) {
   let tak = false;
   let ageH = null;
@@ -1254,7 +1329,17 @@ function sweepCommand(rest) {
     const preserved = [];
     const failed = [];
     let keptAttention = false;
-    for (const id of taskIds()) {
+    let ids = [];
+    try { ids = taskIds(); }
+    catch (err) {
+      // The task set itself cannot be scanned (permissions, I/O): a failed run, not an empty one - a cleanup
+      // reported as successful without any record examined would mislead the caller. The JSON result is still
+      // printed (exit 1 through the failed count below).
+      const detail = mask(String((err && err.message) || err));
+      failed.push({ id: null, team: null, verdict: null, end: null, action: 'failed', detail });
+      console.error(`provider-task: sweep failed: ${detail}`);
+    }
+    for (const id of ids) {
       // One unreadable or undecidable record must not kill the sweep: a failure anywhere in the per-record flow (the
       // read under the task file lock held over its limit, for example) lands in `failed`, the remaining tasks are
       // still processed, and the JSON result is still printed (exit 1 through the failed count below).
@@ -1308,9 +1393,10 @@ switch (argv[0]) {
   case '_sweep': sweepInternal(); break;
   case 'status': statusCommand(argv.slice(1)); break;
   case 'result': resultCommand(argv.slice(1)); break;
-  case 'kill': killCommand(argv.slice(1)); break;
-  // rejectCommand is async: a throw inside it (the task file lock held over its limit) would end as an unhandled
-  // rejection (on the supported Node 20+ runtimes that exits without a result); reported like the sweep backstop.
+  // killCommand and rejectCommand are async: a throw inside them (the task file lock held over its limit) would
+  // end as an unhandled rejection (on the supported Node 20+ runtimes that exits without a result); reported like
+  // the sweep backstop.
+  case 'kill': killCommand(argv.slice(1)).catch((err) => fail(EXIT.FAILURE, `kill failed: ${(err && err.message) || err}`)); break;
   case 'reject': rejectCommand(argv.slice(1)).catch((err) => fail(EXIT.FAILURE, `reject failed: ${(err && err.message) || err}`)); break;
   case 'sweep': sweepCommand(argv.slice(1)); break;
   case 'list': listCommand(argv.slice(1)); break;
