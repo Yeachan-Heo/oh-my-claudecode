@@ -2712,3 +2712,62 @@ describe('probes of the review of the seventh round', () => {
     ], [0, 2], { start: '/work/app', agentId: 'r7-cap-unsure' });
   });
 });
+
+// The probes of the review of the eighth round: each probe is red on the head of the seventh round and
+// green after the fixes of this one; the shapes beside them stand on every state.
+describe('probes of the review of the eighth round', () => {
+  const past = Array.from({ length: 260 }, () => ':').join('; ');
+  const after = [bash('f'), bash('cat list.csv')];
+
+  // The unread body of a definition whose text opens on a definition written with the keyword
+  // (`function g {`) was read as the definition of `g` at the call of the outer name: the body of `g`
+  // has no closing brace where a command begins, so the rest of the text was installed under the inner
+  // name and the words ran nowhere, and the call of the outer name went out with the result of the
+  // read it names.
+  it('holds a call whose unread body opens on a definition written with the keyword', async () => {
+    await expectHeld([
+      bash(`function f { function g { : } cat /data/clients/today.md; ${past}; }`),
+      ...after,
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r8-lead-keyword' });
+    await expectHeld([
+      bash(`f() { function g { : } cat /data/clients/today.md; ${past}; }`),
+      ...after,
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r8-lead-keyword-parens' });
+    await expectHeld([
+      bash(`f() { time function g { : } cat /data/clients/today.md; ${past}; }`),
+      ...after,
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r8-lead-keyword-time' });
+  });
+
+  // The `{` of a body written with the keyword opens behind its name, so a keyword definition nested in
+  // the body of another one does not cut the outer body at the closing brace of the inner one: the body
+  // of the outer name reaches the read that stands behind the inner definition, and the call of the
+  // outer name is held for it.
+  it('bounds the body of an outer definition behind a nested keyword definition', async () => {
+    await expectHeld([
+      bash('f() { function g { :; }; cat /data/clients/today.md; }'),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r8-nested-keyword-parens' });
+    await expectHeld([
+      bash('function f { function g { :; }; cat /data/clients/today.md; }'),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r8-nested-keyword' });
+    await expectHeld([
+      bash('f() { function g { cat /data/clients/today.md; }; g; }'),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r8-nested-keyword-call' });
+  });
+
+  // The shapes beside the probes: a definition word that stands where no definition begins defines
+  // nothing in an unread body, the call of a name the body defines within the cap is read by the body,
+  // and every form of a definition whose body runs past the scan holds the call that follows it.
+  it('stands on the shapes beside the probes', async () => {
+    await expectHeld([bash(`f() { g() { :; } cat /data/clients/today.md; ${past}; }`), ...after], [0, 1, 2], { start: '/work/app', agentId: 'r8-beside-parens-lead' });
+    await expectHeld([bash(`f() { :; function g { : } cat /data/clients/today.md; ${past}; }`), ...after], [0, 1, 2], { start: '/work/app', agentId: 'r8-beside-keyword-not-first' });
+    await expectHeld([bash('f() { g() { cat /data/clients/today.md; }; g; }'), ...after], [0, 1], { start: '/work/app', agentId: 'r8-beside-nested-parens' });
+    await expectHeld([bash(`function f() { ${past}; cat /data/clients/today.md; }`), ...after], [0, 1, 2], { start: '/work/app', agentId: 'r8-form-keyword-parens' });
+    await expectHeld([bash(`function f ( ${past}; cat /data/clients/today.md )`), ...after], [0, 1, 2], { start: '/work/app', agentId: 'r8-form-keyword-group' });
+    await expectHeld([bash(`f() ( ${past}; cat /data/clients/today.md )`), ...after], [0, 1, 2], { start: '/work/app', agentId: 'r8-form-group' });
+    await expectHeld([bash(`! function f { ${past}; cat /data/clients/today.md; }`), ...after], [0, 1, 2], { start: '/work/app', agentId: 'r8-form-negated' });
+  });
+});

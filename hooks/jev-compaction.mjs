@@ -2407,10 +2407,13 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
         // A brace word opens or closes the body only where a command begins: anywhere else it is an
         // argument of the command (`echo "{"`, `echo \}`), and bash runs the commands after the
         // definition all the same. A command begins at the first word of a command and after a word
-        // that heads or closes a construct (`fi }` closes the body, `then { :; }` opens a group in it).
+        // that heads or closes a construct (`fi }` closes the body, `then { :; }` opens a group in
+        // it), and the brace of a body written with the keyword opens behind the name of the
+        // definition it belongs to (`function g {` in the words of another body): a brace there is
+        // the body of the inner definition, not an argument.
         // The brace the body opens with stands where the definition says.
         const begins = r === 0 || COMMAND_STARTS_AFTER.has(ws[r - 1]);
-        if (ws[r] === '{' && (depth === 0 || begins)) depth++;
+        if (ws[r] === '{' && (depth === 0 || begins || ws[r - 2] === 'function')) depth++;
         else if (ws[r] === '}' && begins) { depth--; if (depth === 0) return q; }
       }
     }
@@ -2500,10 +2503,13 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
     if (listStarts) tables.push({ kind: 'list', map: new Map() });
     if (listStarts || c.before === '|') tables.push({ kind: 'member', map: new Map(), piped: c.before === '|' });
     // The name of a definition stands first in its command, or behind the word that opens the construct the
-    // definition stands in (`then f() { ...; }` defines, in one command).
-    const lead = c.words.length >= 2 && DEFINITION_AFTER.has(c.words[0]) ? 1 : 0;
-    const parens = (c.words.length === 1 || lead === 1) && c.after === '(' && commands[j + 1]?.after === ')' && FUNCTION_NAME.test(c.words[lead]);
-    const keyword = c.words[lead] === 'function' && c.words.length >= lead + 2 && FUNCTION_NAME_KEYWORD.test(c.words[lead + 1]);
+    // definition stands in (`then f() { ...; }` defines, in one command). The command that carries the words
+    // of an unread text defines nothing: the words of a definition it may name are words of the unread text,
+    // and the body behind them has no bound in it to read, so the walk of the call only scans the words.
+    const readable = c.unread !== true;
+    const lead = readable && c.words.length >= 2 && DEFINITION_AFTER.has(c.words[0]) ? 1 : 0;
+    const parens = readable && (c.words.length === 1 || lead === 1) && c.after === '(' && commands[j + 1]?.after === ')' && FUNCTION_NAME.test(c.words[lead]);
+    const keyword = readable && c.words[lead] === 'function' && c.words.length >= lead + 2 && FUNCTION_NAME_KEYWORD.test(c.words[lead + 1]);
     let start;
     let wordIndex = 0;
     let name;
@@ -2549,9 +2555,11 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
       }
       // A body the tracker cannot bound (its closing brace lies past the cap of commands the scan reads): the
       // commands the scan did not read are unread, so the body stands as one command that carries the words the
-      // unread text names, marked unread. The words of the definition's own header stay out of it: a body that
-      // carried them would be read as the definition again at the call of the name, and the words of the body
-      // would run nowhere. A call of the name runs it in its place: the walk reads the paths the unread words
+      // unread text names, marked unread, and no definition is read from it: the words of a definition the
+      // text may name are words of the unread text, and the body behind them has no bound in it, so the
+      // walk of the call only scans the words. The words of the definition's own header stay out of it, the
+      // way a body within the cap carries the words of the body alone. A call of the name runs it in its
+      // place: the walk reads the paths the unread words
       // name from the directory of the call, and the call counts as one that holds a change the tracker read
       // none of. Every word of the unread text is kept: a listed path may be named anywhere in it, so a limit
       // would drop the word a private read is named in when the body runs past the limit, and the copy of a
@@ -2559,7 +2567,7 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
       // parsed commands already carry), bounded by the text of the call.
       const unread = [];
       for (let q = start; q < commands.length; q++) unread.push(...(group || q > start ? commands[q].words : commands[start].words.slice(wordIndex + 1)), ...commands[q].redirects);
-      install(name, [{ words: unread, redirects: [], after: '', unexpanded: true }], unsure);
+      install(name, [{ words: unread, redirects: [], after: '', unexpanded: true, unread: true }], unsure);
       for (let q = j; q <= (parens ? j + 1 : j); q++) out.push({ ...commands[q], noEffect: true });
       endOfCommand(c.after);
       if (parens) j++;
