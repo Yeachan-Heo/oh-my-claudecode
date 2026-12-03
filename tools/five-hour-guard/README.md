@@ -416,7 +416,7 @@ you set it:
 "pause_command": ["/opt/tools/hold-workers", "--pool", "nightly"]
 ```
 
-The list is the program (an absolute path of an executable file) and its arguments; no shell reads it. The guard starts it when a
+The list is the program (an absolute path of an executable file) and its arguments; no shell reads it. On Windows the program is a file the system starts on its own (an `.exe`): no launcher is read out of the shebang line of a script there, so a command in Node names `node.exe` and carries the script as its first argument. The guard starts it when a
 pause begins, once the pause file is published (also after a restart that finds a stored pause), with a pipe as its standard input, and expects it to keep running
 and to hold whatever it holds. The pipe is closed when the pause is over, when the guard stops, and by the system when the guard
 dies in any way, so a program that ends at the end of its input never outlives the guard's pause. A program that is still running
@@ -428,6 +428,40 @@ start in a pause is logged as `pause_command started`; a later start in the same
 `--warn-every` like the other warnings. Its output goes to the output of the guard. No word of the list may be a file the guard writes (the pause file may be named, to be read).
 `--dry-run` and `--test-pause` do not run it. A configuration with a `pause_command` that is not such a list stops the guard at start
 (exit status 2).
+
+### The pool of provider workers
+
+A pool of provider workers on one profile (`omc team`, provider tasks) starts a new session only while the profile has a free
+session slot (`limits.maxSessions`, the `slots/` directory of the state, see docs/PROVIDER-WORKERS.md). When `pause_command`
+runs the slot holder that ships with the provider scripts, the guard blocks that pool for the pause:
+
+```json
+"pause_command": ["/opt/oh-my-claudecode/scripts/provider/provider-slot-hold.cjs"]
+```
+
+On Windows the holder is named the same way, with `node.exe` as the program, because a `.cjs` file is not a program the system starts on its own:
+
+```json
+"pause_command": ["C:\\Program Files\\nodejs\\node.exe", "C:\\opt\\oh-my-claudecode\\scripts\\provider\\provider-slot-hold.cjs"]
+```
+
+The holder takes every free slot, one atomic step per slot under the lock of the slot module (no look-then-take), marks the
+pause in the slot directory (one `.pause-<pid>` per holder, written at its start and removed at its release) and keeps the
+pool full with one pass every 200 ms while it runs: no start finds a free slot during the pause, a launcher or a worker
+wrapper waits out `limits.slotWaitMs` and aborts, and `provider-task start` refuses with exit 3 (its read-only check reads
+the same markers). The mark, not the race against the passes of the holder, is what keeps the pool held: while the mark of
+a holder stands, the slot module refuses a slot to every regular taker, also when a running session frees one between two
+passes (a start whose polling wins that race would take the freed capacity and keep it until its provider exits). One file
+per holder, so the claim of a second holder never replaces the marker of a live first one. A holder is exempt while its own
+marker stands; the mark of a holder that died without its release is removed by the next start like a slot of a dead owner.
+A free-slot check
+that runs in parallel (a status read) holds a slot for a moment, but cannot take one away for good. At the end of its input
+(the pause is over, the guard is stopped, the guard died) the holder releases exactly the slots it took; the slots of
+running sessions and of other holders stay. A signal (`SIGTERM`, `SIGINT`, `SIGHUP`) that reaches only the holder releases
+its slots and ends it, so the guard runs it again while the pause lasts. A holder that dies with its slots unlocks the
+pool by itself: the dead pid makes the next start remove them and the mark. The profile of the pool comes from the
+environment of the holder (`OMC_PROVIDER_PROFILES_FILE`, `OMC_PROVIDER_PROFILE`,
+`OMC_PROVIDER_STATE_DIR`, `OMC_PROVIDER_MAX_SESSIONS`), like with every provider tool; the examples name the files of the command as the absolute paths that the configuration needs.
 
 ## Order of events when a pause ends
 
