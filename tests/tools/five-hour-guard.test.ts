@@ -8363,7 +8363,16 @@ const slotEnv = (f: Fixture, limit: number): NodeJS.ProcessEnv => {
 };
 const slotsDir = (f: Fixture) => join(f.dir, 'provider-state', 'slots');
 const slotFiles = (dir: string): string[] => (existsSync(dir) ? readdirSync(dir).filter((n) => /^slot-/.test(n)).sort() : []);
-const liveSlotFiles = (dir: string): string[] => slotFiles(dir).filter((n) => { try { process.kill(readJson(join(dir, n)).pid, 0); return true; } catch { return false; } });
+// A name from a listing is not a promise that the file is still there and whole: a slot file is written in place, and the next taker removes the file
+// of a dead owner (a holder run again after a kill does it at its first take), so a read after the listing can meet a file that is gone or half
+// written. Such a file is no slot at the moment of the read: the pid is undefined and the caller's wait looks again. Any other error stays an error.
+const slotPid = (dir: string, name: string): number | undefined => {
+  try { return JSON.parse(readFileSync(join(dir, name), 'utf8')).pid; } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT' || e instanceof SyntaxError) return undefined;
+    throw e;
+  }
+};
+const liveSlotFiles = (dir: string): string[] => slotFiles(dir).filter((n) => { try { process.kill(slotPid(dir, n) as number, 0); return true; } catch { return false; } });
 const startProbe = (env: NodeJS.ProcessEnv) => {
   const r = spawnSync(process.execPath, ['-e', START_PROBE, SLOTS_LIB], { encoding: 'utf8', env, timeout: 30000 });
   expect(r.status, `the start probe: ${r.stderr}`).toBe(0);
@@ -8388,7 +8397,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard holds the provider pool during a 
         setUsage(f, 98);
         await waitFor(() => existsSync(f.pause), 20000, 'the pause');
         await waitFor(() => liveSlotFiles(slots).length === 2, 20000, 'the holder fills the pool (both slots live: the other session and its own)');
-        const pids = new Set(slotFiles(slots).map((n) => readJson(join(slots, n)).pid));
+        const pids = new Set(slotFiles(slots).map((n) => slotPid(slots, n)));
+        expect(pids.has(undefined), 'both slot files are whole and readable').toBe(false);
         expect(pids.size, 'two owners: the other session and the holder').toBe(2);
         const refused = startProbe(env);
         expect(refused.ok, 'a start finds no free slot while the pause holds').toBe(false);
@@ -8398,8 +8408,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard holds the provider pool during a 
         await waitFor(() => slotFiles(slots).length === 1, 20000, 'the holder released its own slot and left the slot of the other session alone');
         expect(slotFiles(slots), 'the surviving slot is the one of the other session').toEqual(['slot-other.json']);
         expect(startProbe(env).ok, 'a start finds a free slot again').toBe(true);
-        expect(g.out).toMatch(/holding free provider session slots \(limit 2\)/);
-        expect(g.out).toMatch(/pause_command ended \(status 0\)/);
+        // the output of the guard and of the holder reaches this process through a pipe, later than the slot file and the log line it follows
+        await waitFor(() => /holding free provider session slots \(limit 2\)/.test(g.out) && /pause_command ended \(status 0\)/.test(g.out), 20000, 'the holder and the guard have said what they did');
         expect(g.out).not.toMatch(/ERROR|WARNING \(pause-command/);
       } finally { await stopGuard(g); }
     } finally { other.kill('SIGKILL'); }
@@ -8430,14 +8440,17 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard holds the provider pool during a 
     try {
       await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
       setUsage(f, 98);
-      await waitFor(() => slotFiles(slots).length === 1, 20000, 'the holder holds the only slot');
-      const first = readJson(join(slots, slotFiles(slots)[0])).pid as number;
+      const first = await waitFor(() => { const files = slotFiles(slots); return files.length === 1 ? slotPid(slots, files[0]) : undefined; }, 20000, 'the holder holds the only slot');
       process.kill(first, 'SIGKILL');   // the holder is a child of the guard that this test started: the test ends its own process
-      await waitFor(() => {
+      // the listing and the read are two steps, and the new holder removes the slot of the dead one between them: a vanished file is looked at again
+      const second = await waitFor(() => {
         const files = slotFiles(slots);
-        return files.length === 1 && readJson(join(slots, files[0])).pid !== first;
+        const pid = files.length === 1 ? slotPid(slots, files[0]) : undefined;
+        return pid !== undefined && pid !== first ? pid : undefined;
       }, 20000, 'run again as a new process with the pool full again');
-      expect(g.out).toMatch(/WARNING \(pause-command-ended\): pause_command ended with status/);
+      expect(second, 'a new process holds the slot').not.toBe(first);
+      await waitFor(() => /WARNING \(pause-command-ended\): pause_command ended with status/.test(g.out), 20000, 'the guard says the holder ended');
+      await waitFor(() => new RegExp(`WARNING \\(pause-command-started\\): pause_command started again \\(pid ${second}\\)`).test(g.out), 20000, 'the guard says it started the holder that now holds the slot');
     } finally { await stopGuard(g); }
   });
 });
