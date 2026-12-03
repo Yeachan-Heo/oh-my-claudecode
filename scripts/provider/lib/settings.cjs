@@ -8,9 +8,10 @@
 
 const { spawnSync } = require('node:child_process');
 const { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
-const { basename, dirname, isAbsolute, join, resolve } = require('node:path');
+const { basename, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
 const { ProfileError, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
 const { providerEnv } = require('./env.cjs');
+const { canonicalPath, canonicalPattern, escapeGlob, parentOf, pathWithin } = require('./pathform.cjs');
 
 const DEFAULT_HELPER = join(__dirname, '..', 'provider-key-helper.cjs');
 const GUARD_MATCHER = 'Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob';
@@ -307,15 +308,21 @@ function projectSettingSources(dir) {
 // does at tool time) are escaped, so that the directory matches literally. A rule with
 // nothing to write in comes back as it is, as the only element of the list.
 const PROJECT_PATH_RULE = /^(Read|Edit|Write|MultiEdit)\((.*)\)$/;
-const escapeGlob = (text) => text.replace(/[\\*?[\]{}]/g, '\\$&');
-function anchorProjectRules(rule, ...dirs) {
+// The anchor and the pattern are written in the canonical spelling of pathform.cjs, so on Windows
+// (the platform argument; the default is this process) a backslash directory and a backslash
+// relative pattern come out as the same //C:/repo/... form the pre-read matches the judged paths
+// against.
+function anchorProjectRules(rule, ...dirs) { return anchorProjectRulesFor(process.platform, rule, ...dirs); }
+function anchorProjectRulesFor(platform, rule, ...dirs) {
   const m = PROJECT_PATH_RULE.exec(typeof rule === 'string' ? rule : '');
   const spec0 = m && m[2].trim();
   if (!m || !spec0) return [rule];
   // A trailing / names a directory only and matches no file path; normalized to /** before every
   // early return, so a ~/ or // rule of the same shape is normalized too (the comment above).
-  const spec = spec0.endsWith('/') ? `${spec0.replace(/\/+$/, '')}/**` : spec0;
-  const ruleOut = spec === spec0 ? rule : `${m[1]}(${spec})`;
+  const slashed = canonicalPattern(spec0, platform); // on Windows a backslash separator is a slash from here on
+  const dirOnly = slashed.endsWith('/');
+  const spec = dirOnly ? `${slashed.replace(/\/+$/, '')}/**` : slashed;
+  const ruleOut = dirOnly ? `${m[1]}(${spec0.replace(platform === 'win32' ? /[\\/]+$/ : /\/+$/, '')}/**)` : rule;
   if (spec.startsWith('//') || spec.startsWith('~') || !dirs.length) return [ruleOut];
   if (spec === '*') return [ruleOut]; // the host reads a * specifier like no specifier (Tool(*) == Tool): the whole-tool rule is carried as written
   const negation = spec.startsWith('!') ? '!' : '';
@@ -328,11 +335,11 @@ function anchorProjectRules(rule, ...dirs) {
     // paths, so a working directory given through a symlink must anchor the rules where those
     // paths lie. resolve when realpath fails (a directory that does not exist judges like before).
     let base = '';
-    if (dir.length > 1) { let d; try { d = realpathSync(dir); } catch { d = resolve(dir); } base = d.replace(/\/+$/, ''); }
+    if (dir.length > 1) { let d; try { d = realpathSync(dir); } catch { d = (platform === 'win32' ? win32Path.resolve : resolve)(dir); } base = canonicalPath(d, platform).replace(/\/+$/, ''); }
     let rest = pattern;
     for (;;) {
       if (rest.startsWith('./')) rest = rest.slice(2);
-      else if (rest.startsWith('../')) { base = base && base !== '/' ? dirname(base) : ''; rest = rest.slice(3); }
+      else if (rest.startsWith('../')) { base = parentOf(base, platform); rest = rest.slice(3); }
       else break;
     }
     if (rest.startsWith('/')) rest = rest.slice(1);
@@ -388,7 +395,7 @@ const plainObject = (value) => Boolean(value) && typeof value === 'object' && !A
 // elements that are not text, hook groups of another shape, hook events named like a member of
 // Object.prototype) is counted per file in `skipped`, so that it does not get lost without a
 // trace: the caller prints one stderr line per file and the counts into the start row.
-function projectRestrictions(sources, dir) {
+function projectRestrictions(sources, dir, platform = process.platform) {
   const restrictions = { deny: [], ask: [], hooks: Object.create(null), skipped: [] };
   for (const source of Array.isArray(sources) ? sources : []) {
     const file = typeof source === 'string' ? source : source && source.file;
@@ -411,7 +418,7 @@ function projectRestrictions(sources, dir) {
       const rules = typeof permissions[list] === 'string' ? [permissions[list]] : Array.isArray(permissions[list]) ? permissions[list] : [];
       for (const rule of rules) {
         if (typeof rule !== 'string' || !rule.trim()) { dropped.rules += 1; continue; }
-        for (const carried of anchorProjectRules(rule, ...dirs)) restrictions[list].push(carried);
+        for (const carried of anchorProjectRulesFor(platform, rule, ...dirs)) restrictions[list].push(carried);
       }
     }
     const hooks = plainObject(data.hooks) ? data.hooks : {};
@@ -441,7 +448,7 @@ function projectRestrictions(sources, dir) {
 // is not JSON or is not an object throws, like projectRestrictions: the start is refused instead of
 // running a worker on a Read boundary it could not judge. A rule that is not text is skipped (the
 // file itself is not carried anywhere).
-function restrictionsForPreRead(file, cwd, label) {
+function restrictionsForPreRead(file, cwd, label, platform = process.platform) {
   const restrictions = { deny: [], ask: [] };
   const configDir = dirname(file);
   let text;
@@ -458,14 +465,15 @@ function restrictionsForPreRead(file, cwd, label) {
       if (typeof rule !== 'string' || !rule.trim()) continue;
       const m = PROJECT_PATH_RULE.exec(rule);
       const spec = m && m[2].trim();
-      const dirs = spec && spec.startsWith('/') && !spec.startsWith('//') ? [configDir] : [cwd];
-      for (const carried of anchorProjectRules(rule, ...dirs)) restrictions[list].push(carried);
+      const slashed = spec && canonicalPattern(spec, platform);
+      const dirs = slashed && slashed.startsWith('/') && !slashed.startsWith('//') ? [configDir] : [cwd];
+      for (const carried of anchorProjectRulesFor(platform, rule, ...dirs)) restrictions[list].push(carried);
     }
   }
   return restrictions;
 }
-function userRestrictions(file, cwd) {
-  return restrictionsForPreRead(file, cwd, 'user');
+function userRestrictions(file, cwd, platform = process.platform) {
+  return restrictionsForPreRead(file, cwd, 'user', platform);
 }
 // The managed settings file of the host: the path the host documents per system (the file applies
 // above every other level; the table of the anchoring documentation has no row for the managed
@@ -479,8 +487,8 @@ function managedSettingsFile(env = process.env) {
   if (process.platform === 'win32') return join(env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json');
   return '/etc/claude-code/managed-settings.json';
 }
-function managedRestrictions(file, cwd) {
-  return restrictionsForPreRead(file, cwd, 'managed');
+function managedRestrictions(file, cwd, platform = process.platform) {
+  return restrictionsForPreRead(file, cwd, 'managed', platform);
 }
 
 // Adds the restrictions to the settings copy of the worker: the rules after the ones already there,
@@ -499,15 +507,24 @@ function addProjectRestrictions(settings, restrictions) {
 }
 
 // The root of the work tree that holds one of the `files` when git does not ignore that file there,
-// else null (no work tree, files outside it, or ignored). Paths are compared with links resolved.
-// The files need not exist: git judges a path that does not exist.
-function unignoredInWorkTree(files, cwd) {
-  const git = (...args) => { try { return spawnSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return null; } };
+// else null (no work tree, files outside it, or ignored). Paths are compared with links resolved,
+// the containment judged by pathWithin of pathform.cjs: on native Windows realpath and resolve
+// return backslash paths with a drive letter, so a slash-only prefix test would call a directory
+// inside the work tree outside it and skip the ignore check. The files need not exist: git judges
+// a path that does not exist. `platform` (the default is this process) and `runGit` (the default
+// runs git in `cwd`; it returns { status, stdout } or null) are for the tests.
+function unignoredInWorkTree(files, cwd, { platform = process.platform, runGit } = {}) {
+  const git = runGit ? (...args) => runGit(args, cwd) : (...args) => { try { return spawnSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return null; } };
+  const windows = platform === 'win32';
+  const resolvePath = windows ? win32Path.resolve : resolve;
+  const joinPaths = windows ? win32Path.join : join;
+  const dirnameOf = windows ? win32Path.dirname : dirname;
+  const basenameOf = windows ? win32Path.basename : basename;
   const real = (p) => { // the path with the links of its existing part resolved
-    let current = resolve(p);
+    let current = resolvePath(p);
     const tail = [];
     for (;;) {
-      try { return join(realpathSync(current), ...tail); } catch (e) { if ((e && e.code !== 'ENOENT' && e.code !== 'ENOTDIR') || dirname(current) === current) return join(current, ...tail); tail.unshift(basename(current)); current = dirname(current); }
+      try { return joinPaths(realpathSync(current), ...tail); } catch (e) { if ((e && e.code !== 'ENOENT' && e.code !== 'ENOTDIR') || dirnameOf(current) === current) return joinPaths(current, ...tail); tail.unshift(basenameOf(current)); current = dirnameOf(current); }
     }
   };
   const top = git('rev-parse', '--show-toplevel');
@@ -515,14 +532,12 @@ function unignoredInWorkTree(files, cwd) {
   const root = real(top.stdout.trim());
   for (const file of files.filter((f) => typeof f === 'string')) {
     const target = real(file);
-    if (target !== root && !target.startsWith(`${root}/`)) continue;
+    if (!pathWithin(target, root, platform)) continue;
     const check = git('check-ignore', '-q', '--', file);
     if (!check || check.status !== 0) return root;
   }
   return null;
 }
-
-
 
 // Turns the compaction point of the OMC_JEV judgment points off for print-mode sessions, where
 // compaction cannot run: every compaction entry becomes compaction:off, and one is appended when
@@ -584,5 +599,6 @@ module.exports = {
   managedSettingsFile,
   addProjectRestrictions,
   anchorProjectRules,
+  anchorProjectRulesFor,
   unignoredInWorkTree,
 };

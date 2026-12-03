@@ -8,9 +8,13 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { makeTmp, writeProfile } from './_helpers.mjs';
 
+const require = createRequire(import.meta.url);
+const settingsLib = require('../../../scripts/provider/lib/settings.cjs');
+const instructionsLib = require('../../../scripts/provider/lib/instructions.cjs');
 const WORKER_SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-worker.cjs', import.meta.url));
 const abs = (dir2, rest) => `Read(//${dir2.replace(/^\/+/, '')}/${rest})`;
 const TEAM = { OMC_TEAM_WORKER: 'team-a/worker-1', OMC_TEAM_NAME: 'team-a', OMC_TEAM_ROLE: 'executor' };
@@ -399,5 +403,54 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(r2.stderr).toContain('carried project deny rule');
     const text2 = readFileSync(r2.argv[r2.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
     expect(text2).not.toContain('MARKER-PS19-EDIT');
+  });
+});
+
+// The Windows spelling judged on any platform: the platform and the git runner are passed in, the
+// paths are strings (nothing of them exists, so realpath falls back to the platform resolve).
+describe('provider worker project settings: native Windows path forms', () => {
+  let tmp;
+  beforeAll(() => { tmp = makeTmp('provider-winpaths-'); });
+  afterAll(() => tmp.cleanup());
+
+  it('(PS-20) a settings file read for a Windows worker carries the rules in the form the pre-read matches: the resolved backslash path of an imported file is covered by the project, the user and the managed list', () => {
+    const file = join(tmp.dir, 'settings.json');
+    writeFileSync(file, JSON.stringify({ permissions: { deny: ['Read(private\\**)'], ask: ['Read(/notes/*.md)'] } }));
+    const project = settingsLib.projectRestrictions([{ file, dirs: ['C:\\repo'] }], 'C:\\repo', 'win32');
+    expect(project.deny).toEqual(['Read(//C:/repo/private/**)', 'Read(//C:/repo/**/private/**)']);
+    const judged = (path, list) => instructionsLib.coveredByDeny(path, list, { platform: 'win32' });
+    expect(judged('C:\\repo\\private\\notes.md', project.deny)).toBe(true);
+    expect(judged('C:\\repo\\notes\\a.md', project.ask)).toBe(true);
+    expect(judged('C:\\repo\\docs\\a.md', project.deny)).toBe(false);
+    const user = settingsLib.userRestrictions(file, 'C:\\repo', 'win32');
+    expect(judged('C:\\repo\\private\\notes.md', user.deny)).toBe(true);
+    const managed = settingsLib.managedRestrictions(file, 'C:\\repo', 'win32');
+    expect(judged('C:\\repo\\private\\notes.md', managed.deny)).toBe(true);
+    expect(judged('C:\\repo\\other\\notes.md', managed.deny)).toBe(false);
+  });
+
+  const winGit = (top, ignored = []) => {
+    const calls = [];
+    const runGit = (args) => {
+      calls.push(args);
+      if (args[0] === 'rev-parse') return { status: 0, stdout: `${top}\n` };
+      return { status: ignored.includes(args[args.length - 1]) ? 0 : 1, stdout: '' };
+    };
+    return { runGit, calls };
+  };
+  it('(PS-21) the ignore probe contains paths the Windows way: a state directory inside the work tree is probed (its file unignored is reported, ignored is not), a sibling and an outside directory are not probed', () => {
+    const file = 'C:\\repo\\state\\worker-settings\\w.json';
+    const open = winGit('C:/repo');
+    expect(settingsLib.unignoredInWorkTree([file], 'C:\\repo', { platform: 'win32', runGit: open.runGit })).toBe('C:\\repo');
+    expect(open.calls.some((args) => args[0] === 'check-ignore')).toBe(true);
+    const closed = winGit('C:/repo', [file]);
+    expect(settingsLib.unignoredInWorkTree([file], 'C:\\repo', { platform: 'win32', runGit: closed.runGit })).toBe(null);
+    for (const outside of ['C:\\repository\\w.json', 'C:\\other\\w.json', 'D:\\repo\\w.json']) {
+      const probe = winGit('C:/repo');
+      expect(settingsLib.unignoredInWorkTree([outside], 'C:\\repo', { platform: 'win32', runGit: probe.runGit }), outside).toBe(null);
+      expect(probe.calls.some((args) => args[0] === 'check-ignore'), outside).toBe(false);
+    }
+    const mixed = winGit('C:/Repo');
+    expect(settingsLib.unignoredInWorkTree(['c:/repo/State/w.json'], 'C:\\repo', { platform: 'win32', runGit: mixed.runGit })).toBe('C:\\Repo');
   });
 });

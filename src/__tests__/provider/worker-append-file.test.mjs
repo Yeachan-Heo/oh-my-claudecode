@@ -40,10 +40,10 @@ describe.skipIf(process.platform === 'win32')('provider worker append file', () 
   });
   afterAll(() => tmp.cleanup());
 
-  const fixture = () => {
+  const fixture = (overrides = {}) => {
     const dir = join(tmp.dir, `f${++counter}`);
     mkdirSync(join(dir, 'home'), { recursive: true });
-    const p = writeProfile(dir, {}, { tuned: true });
+    const p = writeProfile(dir, overrides, { tuned: true });
     const home = p.env.HOME;
     const run = (extraEnv = {}, args = ['--dangerously-skip-permissions'], { cwd, stdout = [] } = {}) => {
       const env = { ...p.env, OMC_PROVIDER_CLAUDE_BIN: realClaude, ...extraEnv };
@@ -259,6 +259,78 @@ describe.skipIf(process.platform === 'win32')('provider worker append file', () 
     const k2 = r2.argv.indexOf('--append-system-prompt');
     expect(r2.argv[k2 + 1]).toContain('MARKER-SMALL-AF10');
     expect(Buffer.byteLength(r2.argv[k2 + 1], 'utf8')).toBeLessThan(131072);
+  });
+  // A fallback road start (the caller passed their own --append-system-prompt-file) with a worker
+  // rule file of the given text; returns the run and the byte length of the one append argument.
+  const fallbackRun = (ruleText, claudeText, instructionText, extra = {}) => {
+    const ruleFile = join(tmp.dir, `rule-${counter + 1}.md`);
+    writeFileSync(ruleFile, ruleText);
+    const f = fixture({ worker: { ruleFile } });
+    const own = join(f.dir, 'own-append.txt');
+    writeFileSync(own, 'MARKER-OWN\n');
+    const repo = join(f.dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    if (instructionText !== null) writeFileSync(join(repo, 'CLAUDE.md'), instructionText);
+    const args = ['--append-system-prompt-file', own, ...(claudeText ? ['--append-system-prompt', claudeText] : [])];
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x', ...extra }, args, { cwd: repo });
+    const k = r.argv ? r.argv.indexOf('--append-system-prompt') : -1;
+    return { f, repo, r, text: k >= 0 ? r.argv[k + 1] : null, bytes: k >= 0 ? Buffer.byteLength(r.argv[k + 1], 'utf8') : null };
+  };
+  it('(AF-12) fallback budget counts the worker rule: instructions that fit beside the caller text alone but not beside the rule are skipped whole, so the one argument stays under the execve bound; a smaller section is carried beside the rule', () => {
+    const rule = `MARKER-RULE-AF12 ${'r'.repeat(30 * 1024)}`;
+    const big = fallbackRun(rule, '', `${'x'.repeat(105000)}\n`);
+    expect(big.r.status, big.r.stderr).toBe(0);
+    expect(big.r.stderr).toContain(`${join(big.repo, 'CLAUDE.md')} not carried`);
+    expect(big.text).toContain('MARKER-RULE-AF12');
+    expect(big.text).not.toContain('Contents of');
+    expect(big.bytes).toBeLessThanOrEqual(instructionsLib.ARG_BYTE_LIMIT);
+    const small = fallbackRun(rule, '', `MARKER-SMALL-AF12 ${'y'.repeat(60000)}\n`);
+    expect(small.r.status, small.r.stderr).toBe(0);
+    expect(small.text).toContain('MARKER-SMALL-AF12');
+    expect(small.text.indexOf('Contents of')).toBeLessThan(small.text.indexOf('MARKER-RULE-AF12'));
+    expect(small.bytes).toBeLessThanOrEqual(instructionsLib.ARG_BYTE_LIMIT);
+  });
+  it('(AF-13) the rule is counted in bytes of UTF-8, not in characters: a multi-byte rule takes its byte size off the instruction budget', () => {
+    const rule = `MARKER-RULE-AF13 ${'\u0119'.repeat(20000)}`; // 20017 characters, 40017 bytes
+    const big = fallbackRun(rule, '', `${'x'.repeat(95000)}\n`);
+    expect(big.r.status, big.r.stderr).toBe(0);
+    expect(big.text).not.toContain('Contents of');
+    expect(big.bytes).toBeLessThanOrEqual(instructionsLib.ARG_BYTE_LIMIT);
+    const fits = fallbackRun(rule, '', `MARKER-FITS-AF13 ${'z'.repeat(60000)}\n`);
+    expect(fits.r.status, fits.r.stderr).toBe(0);
+    expect(fits.text).toContain('MARKER-FITS-AF13');
+    expect(fits.bytes).toBeLessThanOrEqual(instructionsLib.ARG_BYTE_LIMIT);
+  });
+  it('(AF-14) a worker rule that alone exceeds one execve argument refuses the fallback start with a readable line and an aborted-bad-config row, claude is not started; the file road carries the same rule', () => {
+    const rule = `MARKER-RULE-AF14 ${'r'.repeat(140000)}`;
+    const refused = fallbackRun(rule, '', null);
+    expect(refused.r.status).toBe(2);
+    expect(refused.r.called).toBe(false);
+    expect(refused.r.stderr).toContain('execve argument');
+    expect(refused.r.stderr).toContain('worker rule');
+    expect(refused.f.rows().some((row) => row.result === 'aborted-bad-config' && String(row.reason).includes('execve argument'))).toBe(true);
+    // The file road has no execve bound: the same rule rides in the append file.
+    const ruleFile = join(tmp.dir, 'rule-af14-file.md');
+    writeFileSync(ruleFile, rule);
+    const f = fixture({ worker: { ruleFile } });
+    const repo = join(f.dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, ['--dangerously-skip-permissions'], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    expect(readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8')).toContain('MARKER-RULE-AF14');
+  });
+  it('(AF-15) the parts together are bounded: the caller text and the rule that each fit but sum over the bound refuse the start, and the sum exactly at the bound starts', () => {
+    const caller = 'c'.repeat(100000);
+    const probe = fallbackRun('r'.repeat(1000), caller, null);
+    expect(probe.r.status, probe.r.stderr).toBe(0);
+    const overhead = probe.bytes - 100000 - 1000; // what the starter adds around the two parts (its own rule text and the separators)
+    const exact = fallbackRun('r'.repeat(instructionsLib.ARG_BYTE_LIMIT - overhead - 100000), caller, null);
+    expect(exact.r.status, exact.r.stderr).toBe(0);
+    expect(exact.bytes).toBe(instructionsLib.ARG_BYTE_LIMIT);
+    const over = fallbackRun('r'.repeat(instructionsLib.ARG_BYTE_LIMIT - overhead - 100000 + 1), caller, null);
+    expect(over.r.status).toBe(2);
+    expect(over.r.called).toBe(false);
+    expect(over.r.stderr).toContain('execve argument');
   });
   it('(AF-11) the gitignore probe judges the exact files of this start: ignore rules that name only the old probe shapes refuse the start, rules that name the real files do not', () => {
     const f = fixture();

@@ -344,10 +344,18 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     // file road has its own wider total budget, the fallback road runs under the execve byte budget
     // with the bytes of the caller text already subtracted from it. An instruction file never
     // refuses the start: every refusal is one stderr line.
+    // The worker rule joins the append after the instructions (only with the advisor present), so
+    // its bytes come off the budget before the instructions are read: the budget is the smaller of
+    // the instruction cap (TOTAL_LIMIT_ARG, which keeps room for the rest of the starter appends)
+    // and what the one execve argument holds after the caller text, the rule and the two newline
+    // separators of the parts, all in bytes of UTF-8.
+    const callerBytes = Buffer.byteLength(append, 'utf8');
+    const ruleBytes = rule && advisorPresent ? Buffer.byteLength(rule, 'utf8') : 0;
+    const instructionBudget = Math.max(0, Math.min(instructionsLib.TOTAL_LIMIT_ARG, instructionsLib.ARG_BYTE_LIMIT - ruleBytes - 2) - Buffer.byteLength(append, 'utf8'));
     instructionRead = instructionsLib.projectInstructions(gitCwd, {
       home,
       configDir,
-      totalLimit: fileChannel ? instructionsLib.TOTAL_LIMIT_FILE : Math.max(0, instructionsLib.TOTAL_LIMIT_ARG - Buffer.byteLength(append, 'utf8')),
+      totalLimit: fileChannel ? instructionsLib.TOTAL_LIMIT_FILE : instructionBudget,
       denyFn: projectRestrictions ? (p) => instructionsLib.coveredByDeny(p, projectRestrictions.deny, { home }) : null,
       askFn: projectRestrictions ? (p) => instructionsLib.coveredByDeny(p, projectRestrictions.ask, { home }) : null,
       userDenyFn: userRestrictions ? (p) => instructionsLib.coveredByDeny(p, userRestrictions.deny, { home }) : null,
@@ -366,6 +374,14 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     // argument. No append at all: no flag.
     if (instructionRead.entries.length) absorb(instructionsLib.instructionsText(instructionRead.entries));
     if (rule && advisorPresent) absorb(rule);
+    // The final guard of the fallback road: whatever the parts sum to, an argument over the execve
+    // bound is refused here with the sizes, never left to fail as E2BIG at the spawn (a worker rule
+    // file or a caller text that alone exceeds the bound, a sum the budget could not keep under it).
+    if (!fileChannel && Buffer.byteLength(append, 'utf8') > instructionsLib.ARG_BYTE_LIMIT) {
+      const message = `the system-prompt append is ${Buffer.byteLength(append, 'utf8')} bytes (the caller text ${callerBytes}, the worker rule ${ruleBytes}) and one execve argument holds ${instructionsLib.ARG_BYTE_LIMIT}; shorten the caller append text or the worker rule file, or drop the own --append-system-prompt-file so the append goes through a file`;
+      record({ ...baseRow, session_id: null, result: RESULT.ABORTED_BAD_CONFIG, reason: message });
+      fail(2, `${message}; worker start aborted`);
+    }
     if (append) {
       if (fileChannel) {
         // An unwritable append file refuses the start with a readable line: the worker never starts without its append.

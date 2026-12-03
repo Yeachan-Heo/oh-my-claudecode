@@ -11,6 +11,8 @@ import { makeTmp } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const instructions = require('../../../scripts/provider/lib/instructions.cjs');
+const settings = require('../../../scripts/provider/lib/settings.cjs');
+const pathform = require('../../../scripts/provider/lib/pathform.cjs');
 
 describe.skipIf(process.platform === 'win32')('provider worker project instructions', () => {
   let tmp;
@@ -455,6 +457,16 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(instructions.coveredByDeny('/anywhere/x.md', ['Read'])).toBe(true);
     expect(instructions.coveredByDeny('/anywhere/x.md', ['Read(*)'])).toBe(true);
   });
+  it('(WI-44) the budget counts the blank line that joins the sections: a budget of exactly the bytes of the joined text carries every section, one byte less refuses the last', () => {
+    const dir = work({ 'CLAUDE.md': '- @a.md\n- @b.md\n', 'a.md': 'aaa\n', 'b.md': 'bbb\n' });
+    const all = read(dir);
+    expect(all.entries.length).toBe(3);
+    const joined = Buffer.byteLength(instructions.instructionsText(all.entries), 'utf8');
+    expect(read(dir, { totalLimit: joined }).entries.length).toBe(3);
+    const short = read(dir, { totalLimit: joined - 1 });
+    expect(short.entries.length).toBe(2);
+    expect(short.warnings.some((w) => w.includes(join(dir, 'b.md')) && w.includes('total limit'))).toBe(true);
+  });
 });
 // Platform-aware path judgments: the area containment, the secrets-directory segments and the team
 // marker must read Windows paths (both separators, letter case no boundary) and POSIX paths alike,
@@ -513,5 +525,68 @@ describe('provider worker project instructions: platform-aware path judgments', 
     expect(instructions.instructionImports('see @C:\\n\\x.md and @rel.md', 'C:\\r', 'C:\\h', 'win32')).toEqual(['C:\\n\\x.md', 'C:\\r\\rel.md']);
     expect(instructions.instructionImports('home @~/x.md', 'C:\\r', 'C:\\h', 'win32')).toEqual(['C:\\h\\x.md']);
     expect(instructions.instructionImports('see @/a/x.md and @rel.md', '/r', '/h', 'linux')).toEqual(['/a/x.md', '/r/rel.md']);
+  });
+  // The carried rules a Windows worker anchors, judged against the backslash paths the pre-read
+  // resolves (the platform is passed, so Linux can judge the Windows spelling).
+  const winRules = (...rules) => rules.flatMap((rule) => settings.anchorProjectRulesFor('win32', rule, 'C:\\repo'));
+  const winCovered = (path, rules, extra = {}) => instructions.coveredByDeny(path, rules, { platform: 'win32', home: 'C:\\Users\\me', ...extra });
+  it('(WI-39) a deny rule anchored on a Windows worker covers the resolved backslash path: the anchor and the judged path meet in one spelling, letter case and separator style do not matter, a sibling directory does not match', () => {
+    const rules = winRules('Read(private/**)', 'Read(/vault/*.md)');
+    expect(rules).toContain('Read(//C:/repo/private/**)');
+    for (const path of ['C:\\repo\\private\\notes.md', 'c:\\REPO\\Private\\notes.md', 'C:/repo/private/notes.md', 'C:\\repo\\private\\a\\b\\c.md', 'C:\\repo\\.\\x\\..\\private\\n.md', '\\\\?\\C:\\repo\\private\\n.md', 'C:\\repo\\vault\\n.md']) {
+      expect(winCovered(path, rules), path).toBe(true);
+    }
+    for (const path of ['C:\\repo\\public\\notes.md', 'C:\\repository\\private\\notes.md', 'D:\\repo\\private\\notes.md', 'C:\\repo\\vault\\sub\\n.md']) {
+      expect(winCovered(path, rules), path).toBe(false);
+    }
+  });
+  it('(WI-40) the any-depth forms, the home form and hand-written backslash rules of a Windows worker cover the backslash paths too, in the ask list as well', () => {
+    expect(winCovered('C:\\repo\\a\\secrets\\k.md', winRules('Read(secrets/**)'))).toBe(true);
+    expect(winCovered('C:\\repo\\a\\b\\.env.md', winRules('Read(*.env.md)'))).toBe(true);
+    expect(winCovered('C:\\Users\\me\\.ssh\\id.md', ['Read(~/.ssh/**)'])).toBe(true);
+    expect(winCovered('C:\\Users\\other\\.ssh\\id.md', ['Read(~/.ssh/**)'])).toBe(false);
+    expect(winCovered('C:\\Users\\me\\.ssh\\id.md', ['Read(~\\.ssh\\**)'])).toBe(true);
+    expect(winCovered('C:\\repo\\private\\n.md', ['Read(//C:\\repo\\private\\**)'])).toBe(true);
+    expect(winCovered('C:\\repo\\private\\n.md', ['Read(//c:/repo/private/**)'])).toBe(true);
+    expect(winCovered('\\\\srv\\share\\priv\\n.md', ['Read(//srv/share/priv/**)'])).toBe(true);
+    expect(winCovered('\\\\srv\\share\\priv\\n.md', ['Read(\\\\srv\\share\\priv\\**)'])).toBe(true);
+    expect(winCovered('C:\\repo\\private\\n.md', ['Read'])).toBe(true);
+    expect(winCovered('C:\\repo\\a.md', ['Edit(//C:/repo/**)'])).toBe(false);
+    expect(winCovered('C:\\repo\\private\\n.md', ['Read(!//C:/repo/private/**)'])).toBe(false);
+    expect(winCovered('C:\\repo\\a{1}.md', ['Read(//C:/repo/a\\{1\\}.md)'])).toBe(true); // a backslash before a glob character stays an escape
+  });
+  it('(WI-41) the POSIX matching is unchanged: case counts, a backslash is the escape, the home and the anchored forms match as before', () => {
+    expect(instructions.coveredByDeny('/w/private/n.md', ['Read(//w/private/**)'], { platform: 'linux' })).toBe(true);
+    expect(instructions.coveredByDeny('/w/Private/n.md', ['Read(//w/private/**)'], { platform: 'linux' })).toBe(false);
+    expect(instructions.coveredByDeny('/w/a*b', ['Read(//w/a\\*b)'], { platform: 'linux' })).toBe(true);
+    expect(instructions.coveredByDeny('/w/axb', ['Read(//w/a\\*b)'], { platform: 'linux' })).toBe(false);
+    expect(instructions.coveredByDeny('/h/.ssh/id.md', ['Read(~/.ssh/**)'], { platform: 'linux', home: '/h' })).toBe(true);
+    expect(settings.anchorProjectRulesFor('linux', 'Read(private/**)', '/w')).toEqual(['Read(//w/private/**)', 'Read(//w/**/private/**)']);
+  });
+  it('(WI-42) the anchoring writes one spelling for every directory shape of Windows: a trailing separator, a drive root, a parent step, a backslash relative pattern, a directory-only pattern', () => {
+    const anchor = (rule, dir = 'C:\\repo') => settings.anchorProjectRulesFor('win32', rule, dir);
+    expect(anchor('Read(.\\private\\**)')).toEqual(['Read(//C:/repo/private/**)', 'Read(//C:/repo/**/private/**)']);
+    expect(anchor('Read(\\private\\**)')).toEqual(['Read(//C:/repo/private/**)']);
+    expect(anchor('Read(private/**)', 'C:\\repo\\')).toEqual(['Read(//C:/repo/private/**)', 'Read(//C:/repo/**/private/**)']);
+    expect(anchor('Read(../shared/x.md)')).toEqual(['Read(//C:/shared/x.md)']);
+    expect(anchor('Read(../../shared/x.md)')).toEqual(['Read(//C:/shared/x.md)']); // above the drive root there is no parent
+    expect(anchor('Read(/x.md)', 'C:\\')).toEqual(['Read(//C:/x.md)']);
+    expect(anchor('Read(private\\)')).toEqual(['Read(//C:/repo/private/**)', 'Read(//C:/repo/**/private/**)']);
+    expect(anchor('Read(private\\)', 'C:\\a[1]')).toEqual(['Read(//C:/a\\[1\\]/private/**)', 'Read(//C:/a\\[1\\]/**/private/**)']);
+    expect(anchor('Read(//C:\\x\\**)')).toEqual(['Read(//C:\\x\\**)']); // an absolute rule passes through as written, the matcher reads it
+    expect(settings.anchorProjectRulesFor('win32', 'Read(p/x.md)', '\\\\srv\\share\\d')).toEqual(['Read(///srv/share/d/p/x.md)']);
+  });
+  it('(WI-43) the canonical form is one spelling: slashes, no trailing separator, dot segments gone, the extended prefix off, drive paths led by a slash, a UNC path with two slashes; other platforms keep the path as given', () => {
+    const canon = (p) => pathform.canonicalPath(p, 'win32');
+    expect(canon('C:\\repo\\')).toBe('/C:/repo');
+    expect(canon('C:\\')).toBe('/C:');
+    expect(canon('C:/repo//a/./b/../c')).toBe('/C:/repo/a/c');
+    expect(canon('\\\\?\\C:\\repo\\a')).toBe('/C:/repo/a');
+    expect(canon('\\\\?\\UNC\\srv\\sh\\a')).toBe('//srv/sh/a');
+    expect(canon('\\\\srv\\sh\\a')).toBe('//srv/sh/a');
+    expect(pathform.canonicalPath('/r/a\\b/', 'linux')).toBe('/r/a\\b/');
+    expect(pathform.canonicalPattern('private\\a\\*.md', 'win32')).toBe('private/a/*.md');
+    expect(pathform.canonicalPattern('!//C:\\x', 'win32')).toBe('!//C:/x');
+    expect(pathform.canonicalPattern('a\\b', 'linux')).toBe('a\\b');
   });
 });

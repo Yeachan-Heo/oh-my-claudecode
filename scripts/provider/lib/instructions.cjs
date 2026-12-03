@@ -25,7 +25,8 @@
 
 const { constants: fsConstants, existsSync, fstatSync, openSync, readSync, closeSync, readlinkSync, realpathSync, statSync } = require('node:fs');
 const { homedir } = require('node:os');
-const { dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
+const { dirname, isAbsolute, join, posix: posixPath, resolve, win32: win32Path } = require('node:path');
+const { canonicalPath, canonicalPattern, matchForms, pathWithin } = require('./pathform.cjs');
 
 // The two canonical names per directory first, then AGENTS.md, then the nested .claude files the
 // host context discovery reads as well (.claude/CLAUDE.md is where the documented local setup of
@@ -71,9 +72,18 @@ const FILE_LIMIT = 1024 * 1024;
 // On the fallback road (the caller passed their own --append-system-prompt-file, so the append goes
 // as one --append-system-prompt argument) the sections together stop at TOTAL_LIMIT_ARG BYTES OF
 // UTF-8 (not characters: outside ASCII a character is up to 4 bytes, and the bound that matters is
-// the byte limit of one execve argument, 131072 on Linux). The budget is that byte limit less a
-// 16 KiB reserve for the other appends of the starter (the git rule and the worker rule).
+// the byte limit of one execve argument, 131072 on Linux). The cap is that byte limit less a
+// 16 KiB reserve for the other appends of the starter; the worker rule and the caller text are
+// subtracted by their real byte size on top (ARG_BYTE_LIMIT below), the reserve is the headroom.
 const TOTAL_LIMIT_ARG = 131072 - 16 * 1024;
+
+// The longest one execve argument the fallback road can carry, in bytes of UTF-8: the kernel bound
+// of one argument string is 131072 bytes including its terminating NUL (MAX_ARG_STRLEN on Linux),
+// so the text itself holds 131071. The starter counts everything that goes into the one argument
+// against it (the caller text, the instruction sections with the separators between them, the
+// worker rule) and refuses the start with a readable line when the sum is over, instead of
+// letting spawn fail with E2BIG.
+const ARG_BYTE_LIMIT = 131072 - 1;
 
 // The total budget of the file road (the append file carries no execve bound). The number of
 // instruction files is unbounded (imports), the file sits in the state directory and the host reads
@@ -155,7 +165,7 @@ function readInstructionFile(file, warnings, validated) {
 // resolved base name looks like a secret (SECRET_NAME_RE). inVaultDirectory: a resolved path with a
 // vault-named segment, the segments split at the separators the platform writes (the slash, and the
 // backslash on Windows). withinArea: the resolved path lies inside one of the allowed roots
-// (pathWithin below), the roots themselves resolved through their links (a worker directory or a
+// (pathWithin of pathform.cjs), the roots themselves resolved through their links (a worker directory or a
 // HOME given through a symlink must not refuse its own imports). The judgements take the platform
 // the paths are spelled in, default the platform of this process: native Windows workers are a
 // supported layout (experimental, the docs say so), and realpath and resolve return backslash
@@ -163,19 +173,7 @@ function readInstructionFile(file, warnings, validated) {
 const isDocument = (path) => DOCUMENT_EXTENSIONS.some((r) => path.toLowerCase().endsWith(r));
 const hasSecretName = (path) => SECRET_NAME_RE.test(path);
 const inVaultDirectory = (path, platform = process.platform) => path.split(platform === 'win32' ? /[\\/]/ : '/').some(vaultNamedSegment);
-// The containment of a path in a root, the way the platform names its paths: on Windows the
-// separators are the slash and the backslash and the letter case is no boundary (realpath and
-// resolve keep the case of the input there, so a task root resolved as C:\Repo holds a file asked
-// by c:\repo\notes.md), elsewhere the separator is the slash and the case matters. The judgement
-// runs on whole segments, so a root that ends in separators (a drive root C:\) contains through
-// its last segment and a name that merely extends the root (C:\repository against C:\repo) stays
-// outside.
-const pathWithin = (path, root, platform = process.platform) => {
-  if (platform !== 'win32') return path === root || path.startsWith(`${root}/`);
-  const p = String(path).toLowerCase().split(/[\\/]+/).filter((segment) => segment !== '');
-  const r = String(root).toLowerCase().split(/[\\/]+/).filter((segment) => segment !== '');
-  return r.length > 0 && r.length <= p.length && r.every((segment, i) => p[i] === segment);
-};
+// The containment itself (pathWithin) lives in pathform.cjs with the other path comparisons.
 const withinArea = (path, area, platform = process.platform) => Array.isArray(area) && area.some((root) => {
   let k;
   try { k = realpathSync(root); } catch { k = (platform === 'win32' ? win32Path.resolve : resolve)(root); }
@@ -272,13 +270,19 @@ const compileGlob = (p) => {
   }
   return re;
 };
-function coveredByDeny(path, deny, { home } = {}) {
+function coveredByDeny(path, deny, { home, platform = process.platform } = {}) {
   if (!Array.isArray(deny)) return false;
   const homeDir = home || homedir();
+  // The path and the patterns are brought to one spelling before they meet (pathform.cjs): on
+  // Windows the judged path is a backslash path with a drive letter and the carried rules are
+  // slash-spelled //C:/repo/** forms, so both go through the canonical form, and the letter case
+  // is no difference there.
+  const forms = matchForms(path, platform);
+  const flags = platform === 'win32' ? 'i' : '';
   const anchored = (spec) => {
     if (spec.startsWith('//')) return { pattern: spec.slice(1), home: false };
     if (spec.startsWith('/')) return { pattern: spec, home: false };
-    if (spec.startsWith('~/')) return { pattern: join(homeDir, spec.slice(1)), home: false };
+    if (spec.startsWith('~/')) return { pattern: posixPath.join(canonicalPath(homeDir, platform), spec.slice(1)), home: false };
     return null;
   };
   let covered = false;
@@ -287,12 +291,12 @@ function coveredByDeny(path, deny, { home } = {}) {
     if (WHOLE_TOOL_RULES.has(rule) || WHOLE_READ_STAR.test(rule)) { covered = true; continue; } // a bare Read (or Read(*)) covers every path
     const m = /^Read\((.*)\)$/.exec(rule);
     if (!m) continue;
-    let spec = m[1].trim();
+    let spec = canonicalPattern(m[1].trim(), platform);
     const negated = spec.startsWith('!') ? (spec = spec.slice(1), true) : false;
     const a = anchored(spec);
     if (!a) continue; // a relative pattern without an anchor is not judged here (the carried list anchors it, the rest is not a path rule)
     let matched = false;
-    try { matched = new RegExp(`^${compileGlob(a.pattern)}$`).test(path); } catch { matched = false; }
+    try { const re = new RegExp(`^${compileGlob(a.pattern)}$`, flags); matched = forms.some((form) => re.test(form)); } catch { matched = false; }
     if (matched && !negated) covered = true; // a negated rule carves nothing out of the anchored rules of the list
   }
   return covered;
@@ -548,9 +552,10 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
     if (text === null || !text.trim()) continue; // null: nothing to read; empty after the byte order mark: no section
     const section = instructionsText([{ file, text }]);
     const sectionBytes = Buffer.byteLength(section, 'utf8');
-    if (total + sectionBytes > budget) { warnings.push(`instruction file ${file} not carried: its section is ${sectionBytes} bytes and the append would exceed the ${budget}-byte total limit${execveNote}`); continue; }
+    const joinBytes = entries.length ? 1 : 0; // instructionsText joins the sections with a blank line: one byte more than the trailing newlines of the single sections
+    if (total + joinBytes + sectionBytes > budget) { warnings.push(`instruction file ${file} not carried: its section is ${sectionBytes} bytes and the append would exceed the ${budget}-byte total limit${execveNote}`); continue; }
     entries.push({ file, text });
-    total += sectionBytes;
+    total += joinBytes + sectionBytes;
     if (depth >= IMPORT_DEPTH) {
       for (const imp of instructionImports(text, dirname(real), home)) if (existsSync(imp)) beyondDepth.push(imp);
       continue;
@@ -575,6 +580,7 @@ module.exports = {
   IMPORT_DEPTH,
   FILE_LIMIT,
   TOTAL_LIMIT_ARG,
+  ARG_BYTE_LIMIT,
   TOTAL_LIMIT_FILE,
   chainDirectories,
   taskDirectory,
