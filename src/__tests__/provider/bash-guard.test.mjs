@@ -38,7 +38,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const { env } = writeProfile(join(tmp.dir, 'profile'), {
       apiKey: { file: keyFile },
       guard: {
-        blockedCommands: ['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'claude-wrap'],
+        blockedCommands: ['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold', 'claude-wrap'],
         allowedCommands: ['provider-advisor'],
         extraProtectedPatterns: ['(^|[^A-Za-z0-9_])\\.acme-keys'],
       },
@@ -111,6 +111,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const yes = ['node /opt/omc/scripts/provider/provider-launch.cjs -p hi', './provider-launch.cjs -p hi', 'bash -c \'node provider-launch.cjs\'', '/opt/omc/scripts/provider/provider-launch.cjs -p hi', 'provider-launch.cjs -p hi',
       'node /opt/omc/scripts/provider/provider-worker.cjs -p hi', 'node /opt/omc/scripts/provider/provider-team.cjs 2:executor x', 'node /opt/omc/scripts/provider/provider-task.cjs start x', 'provider-task start x',
       'node --no-warnings scripts/provider/provider-launch.cjs', 'sh provider-worker.cjs', 'cd /tmp && node provider-team.cjs 1:executor x', 'sudo -E node /opt/omc/scripts/provider/provider-launch.cjs',
+      'node --no-warnings scripts/provider/provider-slot-hold.cjs', 'sudo node /opt/omc/scripts/provider/provider-slot-hold.cjs',
       '/opt/omc/scripts/provider/provider-advisor.cjs x', './provider-advisor.cjs x', 'provider-advisor.cjs x', 'node /opt/omc/scripts/provider/provider-advisor.cjs x', 'bash -c \'node provider-advisor.cjs x\''];
     const no = ['grep -n provider-launch.cjs docs/PROVIDER-WORKERS.md', 'git add scripts/provider/provider-launch.cjs', 'cat scripts/provider/provider-launch.cjs', 'echo provider-launch.cjs', 'git commit -m "provider-launch.cjs: fix"',
       'node tests/claude-wrap.mjs', 'node scripts/build.cjs', 'ls provider-task-log.cjs', 'provider-advisor "provider-launch.cjs question"',
@@ -285,6 +286,19 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(respond('provider-advisor x', 'Bash', env)).toBe(null);
     expect(respond('git status', 'Bash', env)).toBe(null);
     expect([...guard.guardConfig(env).allowed]).toEqual([]);
+  });
+  it('the pool holder of a limit pause is a blocked provider command: by name, by launcher file, through node, in a pipe and in a shell', () => {
+    // The holder fills the pool and publishes the pause marker, so a worker must not run it (a live stdin keeps it
+    // alive and the pool blocked until the child is found): it is a blocked provider command like the launcher, with
+    // its launcher file protected like the other shipped .cjs files.
+    const env = { OMC_PROVIDER: 'acme' };
+    const yes = ['provider-slot-hold', 'tail -f /dev/null | provider-slot-hold', 'provider-slot-hold.cjs', './provider-slot-hold.cjs',
+      '/opt/omc/scripts/provider/provider-slot-hold.cjs', 'node provider-slot-hold.cjs', 'node /opt/omc/scripts/provider/provider-slot-hold.cjs',
+      'tail -f /dev/null | node /opt/omc/scripts/provider/provider-slot-hold.cjs', 'bash -c "node provider-slot-hold.cjs"', 'sudo -E node provider-slot-hold.cjs'];
+    expect(yes.filter((c) => !denied(respond(c, 'Bash', env)))).toEqual([]);
+    expect(reasonOf(respond('provider-slot-hold', 'Bash', env))).toMatch(/starting claude and its wrappers/);
+    const no = ['cat scripts/provider/provider-slot-hold.cjs', 'grep -n provider-slot-hold docs/PROVIDER-WORKERS.md', 'echo provider-slot-hold', 'git add scripts/provider/provider-slot-hold.cjs'];
+    expect(no.filter((c) => denied(respond(c, 'Bash', env)))).toEqual([]);
   });
 
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
