@@ -1662,6 +1662,24 @@ process.exit(0);
     const c = spawnSync(process.execPath, [TASK, 'list'], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: f.home, OMC_PROVIDER_PROFILES_FILE: join(f.dir, 'no-such-profiles.jsonc') } });
     check(c.status === 2 && /no provider profiles file/.test(c.stderr), js({ s: c.status, e: c.stderr.slice(0, 200) }));
   });
+  it('(R1) a profile whose roles do not include executor refuses to start a task with exit 2 before any file is written (with and without --model, an empty roles list, the OMC_PROVIDER_ROLES override); a role list that keeps executor starts', async () => {
+    const f = fixture({ roles: ['debugger'] });
+    const a = await f.start(['--model', 'acme-large[1m]', 'Test the executor gate']);
+    check(a.status === 2 && /roles do not include executor/.test(a.stderr), js({ s: a.status, e: a.stderr.slice(0, 300) }));
+    const b = await f.start(['Test the executor gate without a model']);
+    check(b.status === 2 && /roles do not include executor/.test(b.stderr), js({ s: b.status, e: b.stderr.slice(0, 300) }));
+    const c = await f.start(['Test the roles override'], undefined, { OMC_PROVIDER_ROLES: 'debugger' });
+    check(c.status === 2 && /roles do not include executor/.test(c.stderr), js({ s: c.status, e: c.stderr.slice(0, 300) }));
+    const d = fixture({ roles: [] });
+    const e = await d.start(['Test an empty roles list']);
+    check(e.status === 2 && /roles do not include executor/.test(e.stderr), js({ s: e.status, e: e.stderr.slice(0, 300) }));
+    check(!existsSync(f.tasks) || readdirSync(f.tasks).length === 0, 'a task file exists after the refusals');
+    check(f.rows('1:claude:executor').length === 0, 'provider-team called despite the refusal');
+    const g = fixture({ roles: ['debugger', 'executor'] });
+    const r = await g.start(['Test the executor role back']);
+    check(r.status === 0 && /^[0-9a-f]{8}$/.test(r.id), `exit code ${r.status}, err ${r.stderr.slice(0, 300)}`);
+    check(await waitFor(() => (g.task(r.id) || {}).start_exit_code === 0), `start_exit_code: ${js(g.task(r.id))}`);
+  });
   // ===== model of one task (start --model) =====
 
   it('(M1) start --model: the record keeps the model, _start passes OMC_PROVIDER_TASK_MODEL to provider-team, status shows the model field', async () => {

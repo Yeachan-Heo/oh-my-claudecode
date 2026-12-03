@@ -425,6 +425,12 @@ async function startCommand(rest) {
   const maxToolCalls = o.maxToolCalls !== null ? Number(o.maxToolCalls) : null;
   if (env.OMC_PROVIDER || isForeignProvider(env)) fail(EXIT.CONFIG, 'a process with a foreign provider address, or a provider session, does not start a team; run from the session of the lead (Claude)');
   const profile = profileOf();
+  // The task team is one worker with the fixed role executor (`1:claude:executor` in _start): the wrapper runs
+  // only the roles of profile.roles on the provider, so a profile without the executor role would start that
+  // worker on Claude (provider variables stripped, no provider settings) and the task model would be silently
+  // ignored. Refuse before any file is written, like the checks above (the OMC_PROVIDER_ROLES override is
+  // already applied by the loaded profile).
+  if (!profile.roles.includes('executor')) fail(EXIT.CONFIG, 'start: the profile roles do not include executor; a task team runs one worker with the fixed role executor, so the worker would start on Claude and the task model would be ignored (add executor to the roles of the profile)');
   const dir = tasksDir();
   mkdirSync(dir, { recursive: true });
   const id = randomUUID().replace(/-/g, '').slice(0, 8);
