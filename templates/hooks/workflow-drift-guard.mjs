@@ -283,7 +283,7 @@ function findCompletionBlockers(cwd) {
   const trackedPaths = new Set(tracked);
   const batched = tracked.length > 0 ? addedLinesByPath(cwd) : new Map();
   for (const path of new Set([...tracked, ...untracked])) {
-    // A tracked path the batched diff did not name (a quoted name, say) takes the
+    // A tracked path the batched diff did not name (one it quotes, say) takes the
     // upstream per-path diff; it never falls back to a whole-file scan, which would
     // report TODOs committed before this session as new work.
     const lines = !trackedPaths.has(path)

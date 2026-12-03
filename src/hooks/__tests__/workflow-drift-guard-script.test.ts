@@ -427,8 +427,12 @@ describe('workflow-drift-guard Stop hook', () => {
     expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd }));
   });
 
-  it('still checks a tracked file whose name git quotes in the diff header', () => {
+  it('reads a tracked file with a non-ASCII name from the batched diff', () => {
     const cwd = makeRepo();
+    // With the default core.quotePath, git quotes this name in --name-only as well,
+    // and the guard skips the file on dev too. Pin the setting so the test checks
+    // the batched parse and does not depend on the machine's git config.
+    execFileSync('git', ['config', 'core.quotePath', 'false'], { cwd });
     writeFileSync(join(cwd, 'файл.ts'), 'export const x = 1;\n');
     execFileSync('git', ['add', '.'], { cwd });
     execFileSync('git', ['commit', '-m', 'unicode name'], { cwd, stdio: 'ignore' });
