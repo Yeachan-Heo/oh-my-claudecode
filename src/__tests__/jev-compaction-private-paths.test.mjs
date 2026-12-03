@@ -3071,3 +3071,77 @@ describe('probes of the second pass of the review of the tenth round', () => {
     ], [0, 1], { start: '/work/app', agentId: 'r10b-brace-range' });
   });
 });
+
+// The probes of the review of the eleventh round: the body of a function is read as it stands, with
+// no argument of its call bound. A call that reads its arguments (a positional parameter, `$@`, `$*`,
+// a default `${1:-x}`) where a directory may be changed is held, and the session ends in a private
+// state of an unknown directory after it, whatever the call names. Red on the merge that carries
+// the head of the review, green after.
+describe('probes of the review of the eleventh round', () => {
+  const powerShell = (command) => call('PowerShell', { command });
+  it.each([
+    ['a change by $1 and a read in the body', '/data', [bash('f() { cd "$1"; cat list.csv; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change by pushd with $1', '/data', [bash('f() { pushd "$1" >/dev/null; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change after the end of the options', '/data', [bash('f() { cd -- "$1"; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change by ${1}', '/data', [bash('f() { cd "${1}"; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change by $1 followed by a read with &&', '/data', [bash('f() { cd "$1" && cat list.csv; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change by $@', '/data', [bash('f() { cd "$@"; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change by $*', '/data', [bash('f() { cd $*; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change by ${@}', '/data', [bash('f() { cd "${@}"; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change by the default of a parameter the call leaves out', '/data', [bash('f() { cd "${1:-clients}"; }'), bash('f'), bash('cat today.md')], [1, 2]],
+    ['a change by a parameter after shift', '/data', [bash('f() { shift; cd "$1"; }'), bash('f x clients'), bash('cat today.md')], [1, 2]],
+    ['a change by a variable set from a parameter', '/data', [bash('f() { d=$1; cd "$d"; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change by the argument of getopts', '/data', [bash('f() { while getopts d: o; do cd "$OPTARG"; done; }'), bash('f -d clients'), bash('cat today.md')], [1, 2]],
+    ['a change in the keyword form', '/data', [bash('function f { cd "$1"; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change through a function that passes its argument on', '/data', [bash('g() { cd "$1"; }'), bash('f() { g "$1"; }'), bash('f clients'), bash('cat today.md')], [2, 3]],
+    ['a change in a subshell body', '/data', [bash('f() ( cd "$1"; cat list.csv )'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a call in a pipeline', '/data', [bash('f() { cd "$1"; }'), bash('f clients | cat'), bash('cat today.md')], [1, 2]],
+    ['a call behind a condition', '/data', [bash('f() { cd "$1"; }'), bash('if true; then f clients; fi'), bash('cat today.md')], [1, 2]],
+    ['a call whose argument an expansion builds', '/data', [bash('f() { cd "$1"; }'), bash('f "$X"'), bash('cat today.md')], [1, 2]],
+    ['a definition and its call in one command', '/data', [bash('f() { cd "$1"; }; f clients'), bash('cat today.md')], [0, 1]],
+    ['a change of the positional parameters, then a change by one', '/data', [bash('set -- clients; cd "$1"; cat list.csv'), bash('cat today.md')], [0, 1]],
+    ['a change by a literal path, then a read by a parameter', '/work/app', [bash('f() { cd /data; cat "$1"; }'), bash('f clients/list.csv'), bash('cat today.md')], [1, 2]],
+    ['a function named like the change that passes its arguments on', '/work/app', [bash('cd() { builtin cd "$@" && ls; }'), bash('cd /tmp'), bash('cat today.md')], [1, 2]],
+    ['a function of PowerShell that changes the location by its arguments', '/data', [powerShell('function f { Set-Location $args[0]; Get-Content list.csv }'), powerShell('f clients'), powerShell('Get-Content today.md')], [1, 2]],
+    ['a function of PowerShell with a param block', '/data', [powerShell('function f { param($d) Set-Location $d }'), powerShell('f clients'), powerShell('Get-Content today.md')], [1, 2]],
+  ])('holds the state a call leaves when its arguments may change the directory: %s', async (label, start, calls, held) => {
+    await expectHeld(calls, held, { start, agentId: `r11-args-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it.each([
+    ['a body that reads its parameter and changes nothing', '/work/app', [bash('f() { cat "$1"; }'), bash('f ok.txt'), bash('cat today.md')], []],
+    ['a body that only prints its parameter', '/work/app', [bash('f() { echo "$1"; }'), bash('f x'), bash('cat today.md')], []],
+    ['a body that changes the directory to a literal path and reads no parameter', '/work/app', [bash('f() { cd /work/app; }'), bash('f'), bash('cat today.md')], []],
+    ['a definition that is never called', '/data', [bash('f() { cd "$1"; }'), bash('cat today.md')], []],
+    ['a literal change out of the held state', '/data', [bash('f() { cd "$1"; }'), bash('f clients'), bash('cd /work/app'), bash('cat today.md')], [1]],
+  ])('keeps its reading of %s', async (label, start, calls, held) => {
+    await expectHeld(calls, held, { start, agentId: `r11-args-control-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it('carries the state of a call held for its arguments in the mark of its trace', async () => {
+    const session = await host({ ...TRACING, start: '/data' });
+    const one = await session.compact(conversation([bash('f() { cd "$1"; }'), bash('f clients')]));
+    expect(lineWith(one, 'f clients')).toContain('[dir ');
+    const second = [bash('cat today.md')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
+  });
+
+  it('reads the state of a call held for its arguments from its trace when the mark is gone', async () => {
+    const session = await host({ ...TRACING, start: '/data' });
+    // The default the call leaves in names no path: the trace says why the call is held where the path stands.
+    const one = await session.compact(conversation([bash('f() { cd "${1:-clients}"; }'), bash('f')]));
+    expect(lineWith(one, 'Bash(f ')).toContain('[private path a call that changes the directory by its arguments]');
+    const rows = one.out.messages.map((m) => (m.text?.includes('Bash(f ') ? { ...m, text: m.text.replace(/ \[dir [a-z0-9]+\]/, '') } : m));
+    const second = [bash('cat today.md')];
+    expectSent(await session.compact(followed(one, second, 100, rows)), second, 100, [0]);
+  });
+
+  it('carries the state of a call past the bound of its expansion in the mark of its trace', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const calls = [bash('f4() { cd /data; }'), bash('f3() { f4; }'), bash('f2() { f3; }'), bash('f1() { f2; }'), bash('f() { f1; }'), bash('f')];
+    const one = await session.compact(conversation(calls));
+    expect(lineWith(one, 'Bash(f ')).toContain('[dir ');
+    const second = [bash('cat clients/today.md')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
+  });
+});
