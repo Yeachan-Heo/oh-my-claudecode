@@ -2395,6 +2395,12 @@ const FUNCTION_NAME = /^(?:[\w.^!\]}=:,@~*?[{/]|[^\x00-\x7F])(?:[\w.^!\]}:,@~*?[
 // With the `function` keyword a name may also start with `-`, `+` or `.` (`function -x`).
 // eslint-disable-next-line no-control-regex -- the class of Bash beyond ASCII is everything but the control range
 const FUNCTION_NAME_KEYWORD = /^(?:[-+.]|[\w.^!\]}=:,@~*?[{/]|[^\x00-\x7F])(?:[\w.^!\]}:,@~*?[{/#!%+;-]|[^\x00-\x7F])*$/u;
+// A word a brace expansion may spell before the command lookup runs: a brace with a list of alternatives
+// inside it (`f{,}` is `f f`, `{f,g}` is `f g`, `f{1..3}` is `f1 f2 f3`), and the word it makes may be the
+// name of a body the session knows. The quotes a word lost in the tokenizer may have kept the braces
+// literal (`'{f,}'` runs nothing), so such a word is read as an expanding one, and a brace with no
+// alternatives inside (`f{}`) stays as it stands, the way bash reads it.
+const BRACE_EXPANSION = /\{[^{}]*(?:,|\.\.)[^{}]*\}/;
 function shellFunctions(commands, bodies, powershell, depth, budget = { left: SPLICE_COMMANDS_MAX }, tables = []) {
   const out = [];
   let constructs = 0; // the conditional constructs and loops a definition stands in: one of them may not run
@@ -2587,10 +2593,12 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
     const verb = commandWord(c.words, powershell);
     const called = verb === undefined ? undefined : (powershell ? verb : unescaped(verb));
     // A call of a name the shell runs behind `command` or `builtin` runs no body the session knows (the lookup of
-    // shell functions is suppressed there), and a name an expansion builds (`name=f; "$name"`, `e${x}it`) names
-    // none the tracker can read: the expansions are not read.
+    // shell functions is suppressed there), and a name an expansion builds (`name=f; "$name"`, `e${x}it`) or one
+    // a brace expansion spells before the lookup runs (`f{,}`, `{f,g}`) names none the tracker can read: the
+    // expansions are not read.
     const suppressed = !powershell && suppressedLookup(c.words);
-    const built = !powershell && called !== undefined && !suppressed && !behindWordList(c.words, powershell) && /[$`]/.test(verb);
+    const built = !powershell && called !== undefined && !suppressed && !behindWordList(c.words, powershell)
+      && (/[$`]/.test(verb) || BRACE_EXPANSION.test(verb));
     let body = called !== undefined && !suppressed ? find(called) : undefined;
     if (body === undefined && built) {
       // Conservatively the call is read for what any body the session knows would reach: the bodies stand between
@@ -2607,8 +2615,16 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
       // Out of the bound of commands one call may grow to (SPLICE_COMMANDS_MAX), or past the depth of calls
       // (`depth` deep at most): the expansion is not read, and the call counts as one that holds a change of
       // directory the tracker did not read as one, since it may have run the body anywhere: a listed path the
-      // command names or reaches holds it.
-      if (depth >= 4 || budget.left < body.length) { out.push({ ...c, unexpanded: true }); continue; }
+      // body's words name holds it (they stand in the command, see below), and one that names none keeps the
+      // directory the walk stands in.
+      if (depth >= 4 || budget.left < body.length) {
+        // The words of the body the expansion did not read stand in the command now, with the operands of
+        // its redirections: the paths the body names are read from the directory of the call, and a listed
+        // one holds the call, the way the words of an unread body do; a body that names none runs as it
+        // stood. The words are copies of what the parsed commands carry, bounded by the text of the call.
+        out.push({ ...c, unexpanded: true, words: [...c.words, ...body.flatMap((x) => x.words)], redirects: [...c.redirects, ...body.flatMap((x) => x.redirects)] });
+        continue;
+      }
       // The bodies of a name a branch redefined: the call opens the reading, a marker stands between the
       // bodies and one after the last body closes it, so runShell reads every body from the directory of
       // the call. The table of functions goes back to the state of the call between the bodies as well (a

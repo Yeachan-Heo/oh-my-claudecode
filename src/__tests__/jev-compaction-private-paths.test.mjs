@@ -2891,3 +2891,97 @@ describe('probes of the review of the ninth round', () => {
     ], [0, 2], { start: '/work/app', agentId: 'r9-unread-inner-before-outer' });
   });
 });
+
+// The probes of the review of the tenth round: a call whose expansion the walk does not read (a chain
+// of calls past the depth it follows, or past the commands one call may grow to) and a call whose
+// verb a brace expansion spells are red on the head of the ninth round and green after the fixes of
+// this one; the anchors beside them stand on every state.
+describe('probes of the review of the tenth round', () => {
+  const after = [bash('cat list.csv')];
+  const pad = (n) => Array.from({ length: n }, () => ':').join('; ');
+
+  // A chain of five functions reaches past the depth of calls the walk reads: the innermost call
+  // stood as one word (`f4`), and the read its body names never reached the paths the walk holds a
+  // call for, so the outer call went out with the result of the read. The words of the body a cap
+  // cut stand in the command now and are read from the directory of the call. The bound of commands
+  // cuts the body of `g` out the same way: the 19 calls of `f1` spend it before `g` is read, and the
+  // operands of the redirections of the body stand in the command too.
+  it('holds a call whose body the cap of the expansion cuts out', async () => {
+    await expectHeld([
+      bash('f4() { cat /data/clients/today.md; }'),
+      bash('f3() { f4; }'),
+      bash('f2() { f3; }'),
+      bash('f1() { f2; }'),
+      bash('f() { f1; }'),
+      bash('f'),
+      ...after,
+    ], [0, 5, 6], { start: '/work/app', agentId: 'r10-depth-cap' });
+    await expectHeld([
+      bash(`f1() { ${pad(207)}; }`),
+      bash(`g() { cat /data/clients/today.md; ${pad(130)}; }`),
+      bash(`f() { ${'f1; '.repeat(19)}g; }`),
+      bash('f'),
+      ...after,
+    ], [1, 3, 4], { start: '/work/app', agentId: 'r10-command-cap' });
+    // Control: a body the cap cuts out that names no listed path holds nothing; the call runs as one
+    // that names none, the way a call of a name the transcript never defined does.
+    await expectHeld([
+      bash('f4() { echo hi; }'),
+      bash('f3() { f4; }'),
+      bash('f2() { f3; }'),
+      bash('f1() { f2; }'),
+      bash('f() { f1; }'),
+      bash('f'),
+      bash('cat list.csv'),
+    ], [], { start: '/work/app', agentId: 'r10-depth-cap-public' });
+    await expectHeld([
+      bash('f4() { cat < /data/clients/today.md; }'),
+      bash('f3() { f4; }'),
+      bash('f2() { f3; }'),
+      bash('f1() { f2; }'),
+      bash('f() { f1; }'),
+      bash('f'),
+      ...after,
+    ], [0, 5, 6], { start: '/work/app', agentId: 'r10-depth-cap-redirect' });
+  });
+
+  // Under the brace expansion of Bash the word `f{,}` is `f f` and `{f,g}` is `f g`, so the call
+  // runs the body of `f` and the result of the read it named went out: the verb was read as it
+  // stands and named no body the session knows. A verb a brace list may spell is read for what any
+  // body the session knows would reach, the way a verb an expansion builds is.
+  it('holds a call whose verb a brace expansion spells', async () => {
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('f{,}'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app', agentId: 'r10-brace-comma' });
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('{f,g}'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app', agentId: 'r10-brace-list' });
+  });
+
+  it('runs the shapes beside the brace expansion as they stood', async () => {
+    // No body known: the expansion names nothing the session knows and the call runs nothing.
+    await expectHeld([bash('f{,}'), bash('cat list.csv')], [], { start: '/work/app', agentId: 'r10-brace-no-body' });
+    // The braces stand in an argument, not in the word the command runs.
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('echo {f,g}'),
+      bash('cat list.csv'),
+    ], [0], { start: '/work/app', agentId: 'r10-brace-argument' });
+    // The lookup of bodies is suppressed behind `command`, a brace list included.
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('command f{,}'),
+      bash('cat list.csv'),
+    ], [0], { start: '/work/app', agentId: 'r10-brace-command' });
+    // A brace with no alternatives inside stays as it stands (`f{}` runs nothing).
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('f{}'),
+      bash('cat list.csv'),
+    ], [0], { start: '/work/app', agentId: 'r10-brace-empty' });
+  });
+});
