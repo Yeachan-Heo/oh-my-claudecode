@@ -15,6 +15,8 @@ export const HOOK = join(TOOLS, 'five-hour-guard-hook.py');
 export const SETTINGS_TOOL = join(TOOLS, 'five-hour-guard-settings.py');
 export const ENTRY_MODULE = join(TOOLS, 'five_hour_guard_entry.py');
 export const UNIT = join(TOOLS, 'five-hour-guard.service');
+export const SLOT_HOLD = join(REPO, 'scripts', 'provider', 'provider-slot-hold.cjs');   // the provider pool holder (run as pause_command in tests)
+export const SLOTS_LIB = join(REPO, 'scripts', 'provider', 'lib', 'slots.cjs');   // the slot module the holder and the start probes use
 
 const probe = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' });
 export const HAS_PYTHON3 = probe.status === 0;

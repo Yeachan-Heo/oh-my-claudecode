@@ -387,6 +387,12 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(readme, 'a hook snapshot is kept by running sessions').toMatch(/restart each session/i);
     expect(readme, 'no claim that edits are picked up while a session runs').not.toMatch(/normally picks up edits/);
   });
+  it('the README gives the Windows form of pause_command: a script is no program there, so a Node holder runs as node.exe with the holder script as an argument', () => {
+    const readme = readFileSync(join(dirname(SETTINGS_TOOL), 'README.md'), 'utf8').replace(/\s+/g, ' ');
+    expect(readme, 'the rule for what a Windows program is').toMatch(/On Windows the program is a file the system starts on its own/);
+    expect(readme, 'the reason a script file is no program there').toMatch(/no launcher is read out of the shebang line/);
+    expect(readme, 'the holder of the provider pool on Windows').toContain('"pause_command": ["C:\\\\Program Files\\\\nodejs\\\\node.exe", "C:\\\\opt\\\\oh-my-claudecode\\\\scripts\\\\provider\\\\provider-slot-hold.cjs"]');
+  });
 
   it('add refuses an interpreter that cannot run the hook: not executable, or one that fails on the hook (so a successful add can hold calls)', () => {
     const f = fixture('settings-interpreter');
