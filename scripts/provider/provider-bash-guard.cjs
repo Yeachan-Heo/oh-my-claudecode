@@ -42,8 +42,8 @@
 // and a command line that a shell or wrapper re-parses (the bodies of -c of a shell, also behind find -exec/-execdir/-ok/-okdir, the command values of
 // su -c/env -S/flock -c/script -c, the words behind watch, eval, the action of trap, the shell command of tmux) is un-glued again where it is read.
 // Nesting deeper than the analysis limit (five nested command bodies) and a statement that hides behind more wrapper words than the prefix limit
-// (sixteen) are denied fail-closed. The escaped or quoted terminator of a find -exec group (\;, ';', $';') is read as one word of the find invocation,
-// so every -exec group of the invocation is analyzed, also the groups behind the terminator.
+// (sixteen) are denied fail-closed. The escaped or quoted terminator of a find -exec group (\;, ';', $';') and every {} placeholder of the invocation are read as one marker word of the find invocation,
+// so every -exec group of the invocation is analyzed, also the groups behind the terminator; in the words of a line that watch or eval re-parse the marker means the semicolon it came from, so the re-parsed line is analyzed as a command line again.
 // It stays a heuristic: scripts, interpreters and variables as
 // command names are not seen.
 const { basename, dirname, isAbsolute, join, normalize, resolve } = require('node:path');
@@ -167,6 +167,20 @@ const isWrapperPositional = (program, word, tookFile, remaining) => {
   if (program === 'chrt') return remaining > 1 && /^\d+$/.test(word);
   return false;
 };
+// watch: the value of -n/--interval is a required getopt_long argument and must be a number; a
+// non-numeric value makes watch itself end in its usage error before anything runs, so the guard
+// refuses fail-closed like the duration rule of flock - also when getopt would eat the command
+// word as the interval (watch --interval pkill -f worker). The glued forms carry the value in the
+// word (-n5, --interval=2, the unique abbreviation --int=2).
+const WATCH_INTERVAL_MSG = 'watch refuses a non-numeric interval (the value of -n/--interval); pass the seconds as a number';
+const WATCH_INTERVAL_OPTION = (o) => o === '-n' || o === '--interval' || longOptionAbbreviation('watch', o, new Set(['--interval'])) !== '';
+const NUMERIC_INTERVAL = /^\d+(?:\.\d+)?$/;
+const watchIntervalGlued = (o) => {
+  const short = /^-n(.+)$/.exec(o);
+  if (short) return short[1];
+  const long = /^--([^=]+)=(.*)$/.exec(o);
+  return long && longOptionAbbreviation('watch', `--${long[1]}`, new Set(['--interval'])) !== '' ? long[2] : null;
+};
 // su and runuser carry the command behind -c/--command (also behind the user word, the option parser
 // permutes), behind `--`, or (su) behind the user word; runuser takes the user behind -u, so its
 // first word without a dash already is the command (with a `--` behind it, what is behind the `--`).
@@ -244,7 +258,11 @@ const killStatementPrefix = (before) => {
     if (p === 'trap' || p === 'eval' || HOP_WORDS.has(p) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(p)) {
       words.shift();
       if ((p === 'trap' || p === 'eval') && words[0] === '--') words.shift(); // the option terminator of trap and of eval; a second -- is a command word of the evaluated line (eval -- -- kill ... runs `-- kill ...`, bash: command not found)
-      if (p === 'trap' || p === 'eval') words = ungluedWords(words); // the action of trap and the arguments of eval are re-parsed as one command line, so the quoted whitespace of 'kill -9' separates again
+      if (p === 'trap' || p === 'eval') { // the action of trap and the arguments of eval are re-parsed as one command line, so the quoted whitespace of 'kill -9' separates again
+        words = ungluedWords(words);
+        const at = markerRestartAt(words); // the find marker in the re-parsed line means ; (the word find elsewhere in the outer line must not disarm it): the statement behind the marker is the one the prefix walk continues with (eval echo find ; kill -9 $(pgrep -f x) feeds the kill)
+        if (at >= 0) words = words.slice(at + 1);
+      }
       if (p === 'time' && (words[0] === '-p' || words[0] === '--posix')) words.shift();
       continue;
     }
@@ -269,7 +287,11 @@ const killStatementPrefix = (before) => {
         else if (takesValue(program, o) && words.length) words.shift();
       } else if (!(program === 'flock' && DURATION.test(o))) { tookFile = true; }
     }
-    if (program === 'watch') words = ungluedWords(words); // watch hands the words behind its options to sh -c as one command line, so the quoted whitespace separates again (watch 'kill -9' $(pgrep -f x))
+    if (program === 'watch') {
+      words = ungluedWords(words); // watch hands the words behind its options to sh -c as one command line, so the quoted whitespace separates again (watch 'kill -9' $(pgrep -f x))
+      const at = markerRestartAt(words); // the find marker in the watch line means ;: the statement behind the marker is the one the prefix continues with
+      if (at >= 0) words = words.slice(at + 1);
+    }
   }
   if (n >= WRAPPER_LOOP_LIMIT && words.length) return WRAPPER_LIMIT_HIT; // fail-closed: the walk ended inside the wrappers, the killer position behind them is not analyzed
   return words;
@@ -541,7 +563,11 @@ function findDenial(args) {
           j++;
         }
         j--;
-        if (program === 'watch') args.splice(j, args.length, ...ungluedWords(args.slice(j))); // watch hands the words behind its options to sh -c as one command line; un-glued the walk reads them word by word (find /proc -exec watch 'kill -9 -1' \;); the words keep their positions, so the groups behind the terminator stay visible
+        if (program === 'watch') { // watch hands the words behind its options to sh -c as one command line; un-glued the walk reads them word by word (find /proc -exec watch 'kill -9 -1' \;)
+          const cut = args.findIndex((w, idx) => idx > j && w.includes(FIND_SEQ)); // the find marker in the watch line ends the statement of that line; the words behind it stay in args for the group walk
+          const stop = cut < 0 ? args.length : cut;
+          args.splice(j, args.length, ...ungluedWords(args.slice(j, stop)), ...args.slice(stop)); // the words keep their positions, so the groups behind the terminator stay visible
+        }
         continue;
       }
       if (!EXEC_SHELLS.has(b) && !w.startsWith('-')) shellRun = false;
@@ -777,7 +803,11 @@ const hopCommand = (hop) => {
         else if (takesValue(program, o) && words.length) words.shift();
       } else if (!(program === 'flock' && DURATION.test(o))) { tookFile = true; }
     }
-    if (program === 'watch') words = ungluedWords(words); // watch hands the words behind its options to sh -c as one command line (pgrep -f node | watch 'kill -9 -1')
+    if (program === 'watch') {
+      const cut = words.findIndex((w) => w.includes(FIND_SEQ)); // the find marker in the watch line ends the statement of the hop; the words behind it are the next statement, re-parsed by the reason recursion of the segment walk
+      if (cut >= 0) words = words.slice(0, cut);
+      words = ungluedWords(words); // watch hands the words behind its options to sh -c as one command line (pgrep -f node | watch 'kill -9 -1')
+    }
   }
   if (n >= WRAPPER_LOOP_LIMIT && words.length) return WRAPPER_LIMIT_HIT; // fail-closed: the walk ended inside the wrappers, the command behind them is not analyzed. Defense in depth: the only shape that exhausts this limit alone (sixteen closing words like done at the start of a hop) is a bash syntax error, and the segment walk of reason refuses the same prefix first; the sentinel stays for the enumeration analysis below (pinned by test (34c))
   return '';
@@ -909,6 +939,42 @@ const xargsShellBodyDenial = (text) => {
   }
   return null;
 };
+// The body of watch/eval read from the raw text with the quotes in place, like the shell body behind xargs:
+// watch and eval hand the words behind their options to sh -c as one command line and the shell re-parses
+// the quotes of that line (watch 'xargs -a "my pids.txt" kill -9' runs kill with the file name "my pids.txt";
+// the word-by-word walk reads the body only after the quotes are stripped, so the inner quotes of a quoted
+// value inside the body are gone). Fired only where the wrapper really stands in a command position: every
+// token before it in the statement is a reserved word, an assignment, a redirection, a wrapper word or an
+// option value (dash-led word, --, duration, number, quoted value), and the body is the quoted span (or
+// spans, joined like watch/eval join their arguments) behind the wrapper word and its option tokens.
+const LINE_BODY_PREFIX_WORD = (t) => SHELL_WORDS.has(t) || HOP_WORDS.has(t) || WRAPPERS.has(base(t)) || DURATION.test(t) || /^[A-Za-z_]\w*=/.test(t) || /^\d*[<>]/.test(t) || /^-/.test(t) || /^\d+$/.test(t);
+const wrapperLineBodyDenial = (text, config, depth) => {
+  const pieces = [];
+  for (const tok of text.match(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|[^\s]+/g) ?? []) {
+    if (/^['"]/.test(tok)) pieces.push({ quoted: true, text: tok });
+    else for (const piece of tok.split(/([;&|()]+)/)) if (piece) pieces.push({ sep: /^[;&|()]+$/.test(piece), text: piece });
+  }
+  let prefixOk = true;
+  for (let i = 0; i < pieces.length; i++) {
+    const piece = pieces[i];
+    if (piece.sep) { prefixOk = true; continue; }
+    if (piece.quoted) continue; // a value span of the prefix keeps the chain (env -C '<dir with space>' watch '...'); a body span is reached only through the wrapper word below
+    if (prefixOk && (base(piece.text) === 'watch' || base(piece.text) === 'eval')) {
+      const spans = [];
+      let j = i + 1;
+      while (j < pieces.length && !pieces[j].sep && (pieces[j].quoted || LINE_BODY_PREFIX_WORD(pieces[j].text))) {
+        if (pieces[j].quoted) spans.push(pieces[j].text.slice(1, -1));
+        j++;
+      }
+      if (spans.length) { const w = reason(spans.join(' '), config, depth + 1); if (w) return w; } // the joined spans are the command line watch/eval hand to sh -c
+      prefixOk = false; // the words behind the body belong to the re-parsed line, not to the statement prefix
+      i = j - 1;
+      continue;
+    }
+    prefixOk = prefixOk && LINE_BODY_PREFIX_WORD(piece.text); // an option word only extends an existing chain: `find . -exec watch '...'` keeps the chain broken by the word find
+  }
+  return null;
+};
 // A word that is only digits and one redirect operator ('2>', '2<&'): quoted or ANSI-C decoded it is an ordinary
 // word for bash, but raw it would trigger the redirect cut of redirectCut and hide the word behind it.
 const BARE_REDIRECT_WORD = /^(\d*)(&>>|&>|>>|>|<<|<>|<&|>&|<)$/;
@@ -920,6 +986,8 @@ const GLUE = '\x1f';
 const keepWord = (span) => (/\s/.test(span) && !/[;&|`(){}<>\n]/.test(span) ? span.replace(/\s/g, GLUE) : span); // every whitespace but the newline is glued, so the span stays one word whatever whitespace it carries (bash runs every whitespace but the newline inside quotes as part of the word; the tokenizer would otherwise split on whitespace bash does not split on); only a span without shell separators, redirects and newlines stays one word; a value that carries them is re-cut by the segment split or the redirect cut anyway and its words are checked in the positions the cut creates
 const ungluedWords = (words) => words.flatMap((w) => w.split(GLUE)).filter(Boolean); // the words of a re-parsed command line
 const ungluedLine = (line) => line.split(GLUE).join(' '); // one command line string re-parsed by a shell or a wrapper
+const restoredMarkerLine = (words) => ungluedLine(words.map((w) => (w === FIND_SEQ ? ';' : w.split(FIND_SEQ).join('\\;'))).join(' ')); // the line watch/eval re-parse with the find markers back as semicolons: a standalone marker word was the terminator argument of the outer shell (a bare ; separator of the re-parsed line), a marker inside a glued word came from a quoted span of the body (\\; stays one word of the find invocation, and reason re-applies the find marker itself)
+const markerRestartAt = (words) => { let at = -1; for (let i = 0; i < words.length; i++) if (words[i].includes(FIND_SEQ)) at = i; return at; };
 const decodeAnsiC = (text) => text.replace(ANSI_C_SPAN, (_, body) => {
   const out = body.replace(ANSI_C_ESCAPE, (_, e) => {
     if (e[0] === 'x' || e[0] === 'u' || e[0] === 'U') {
@@ -938,9 +1006,9 @@ const decodeAnsiC = (text) => text.replace(ANSI_C_SPAN, (_, body) => {
 function reason(command, config = guardConfig(), depth = 0, context = null) { // context: { text, at } of the outer command (the action of trap runs with its variables)
   if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed: a body the walk cannot reach is not checked at all, and a hook that runs into its timeout lets the command through
   let raw = String(command);
-  const decodedProbe = decodeAnsiC(raw); // the gate probe of both marker replacements below (decoded, quotes still in place)
-  if (/\btmux\b/.test(decodedProbe)) raw = raw.replace(/\\;|["'];["']|\$';'|\$'\\x3b'/gi, ` ${TMUX_SEQ} `); // the sequence separator of tmux is a word for tmux, not a shell separator (tmux ls \; kill-server); replaced before the ANSI C decode, which would leave a bare ; indistinguishable from a shell separator (tmux ls $';' kill-server, the hexadecimal escape $'\x3b'); the tmux word is looked for on the decoded copy, so an encoded word ($'\x74mux', $'tm\x75x') fires the marker too
-  if (/\bfind\b/.test(decodedProbe)) raw = raw.replace(/\\;|["'];["']|\$';'|\$'\\x3b'/gi, ` ${FIND_SEQ} `).replace(/(?<!['"]){}(?!['"])/g, ` ${FIND_SEQ} `); // the words of a find invocation that the split of the shell must not cut: the terminator of a -exec group (the backslash or the quotes go to the shell, find receives ;), also in the ANSI C form, and the {} placeholder (an ordinary word for bash and an argument for find, not a shell group); the marker keeps the whole invocation in one segment, the {} argument whole, and the group walk of findDenial reads every -exec group (find . -exec true \; -exec kill -9 -1 \;, find . -exec sh -c 'echo hi' {} + -exec kill -9 -1 \;)
+  const decodedProbe = decodeAnsiC(raw).replace(/["'\\]/g, ''); // the gate probe of both marker replacements below: decoded, without the quotes and backslashes the shell removes from the word (fi\\nd, f''ind, "find", t'm'ux), so the gate decides on the word the process really receives
+  if (/\btmux\b/.test(decodedProbe)) raw = raw.replace(/\\;|["'];["']|\$';'|\$'\\x3b'/gi, ` ${TMUX_SEQ} `); // the sequence separator of tmux is a word for tmux, not a shell separator (tmux ls \; kill-server); replaced before the ANSI C decode, which would leave a bare ; indistinguishable from a shell separator (tmux ls $';' kill-server, the hexadecimal escape $'\x3b')
+  if (/\bfind\b/.test(decodedProbe)) raw = raw.replace(/\\;|["'];["']|\$';'|\$'\\x3b'/gi, ` ${FIND_SEQ} `).replace(/\{\}/g, ` ${FIND_SEQ} `); // the words of a find invocation that the split of the shell must not cut: the terminator of a -exec group (the backslash or the quotes go to the shell, find receives ;), also in the ANSI C form, and EVERY {} placeholder of the invocation, also one touching quotes (sh -c 'ls "{}"', $'{}'); the marker keeps the whole invocation in one segment, the {} argument whole, and the group walk of findDenial reads every -exec group (find . -exec true \; -exec kill -9 -1 \;, find . -exec sh -c 'echo hi' {} + -exec kill -9 -1 \;)
   raw = decodeAnsiC(raw).replace(/(?<=\d>)&(?=[\d-])/g, '\x01'); // ANSI C quoting: the escapes are the characters the process receives; a duplicated stream (2>&1) is one redirect word, not a command separator
   // The body of -m/-F/-C of git commit/tag is a message, not a command; the parser splits on \n and ;, so a message line that starts with a blocked name
   // would block the whole `git commit -m`. The body is cut on the RAW command (quotes still there, so a multi-line body disappears whole), only when the
@@ -962,7 +1030,7 @@ function reason(command, config = guardConfig(), depth = 0, context = null) { //
     return /^#|^[&<>]/.test(inner) || BARE_REDIRECT_WORD.test(inner) ? 'q' + keepWord(inner) : keepWord(q); // the whitespace of a quoted span cannot split it: the span stays one word (env -C '/tmp/dir with space' keeps 'with' out of the command position); a redirect-ish span keeps its content visible under the q prefix; a span with shell separators keeps its words (the segment split cuts at the separators and the words are checked in the positions the cut creates)
   };
   const stripped = gitCommitTag ? raw.replace(/(-m|--message|-F|--file|-C|--reuse-message|--reedit-message)(\s+(?:"[^"]*"|'[^']*'|[^\s;&|()`"\\]+))?/g, '$1') : raw;
-  const text = stripped.replace(/"[^"]*"|'[^']*'/g, quotedNeutral).replace(/\$(?=["'])/g, '').replace(/\$\{([A-Za-z_]\w*)(\[@\])?\}/g, '$$$1$2').replace(/["'\\]/g, '').replace(/(?<=[\dq]?[<>])&(?=[\d-])/g, '\x01'); // ${name} and ${name[@]} to $name and $name[@]: the braces are parser separators, the variable is not; the quoted duplicated stream keeps its word whole (q>&2 is one word, the words behind it are the command), also with a closed descriptor (q<&-)
+  const text = stripped.replace(/"[^"]*"|'[^']*'/g, quotedNeutral).replace(/\$(?=["'])/g, '').replace(/\$\{(\w+)(\[@\])?\}/g, '$$$1$2').replace(/["'\\]/g, '').replace(/(?<=[\dq]?[<>])&(?=[\d-])/g, '\x01'); // ${name} and ${name[@]} to $name and $name[@], also digit-led names (${10} is $10): the braces are parser separators, the variable is not; the quoted duplicated stream keeps its word whole (q>&2 is one word, the words behind it are the command), also with a closed descriptor (q<&-)
   if (config.credentials.some((re) => re.test(text))) return 'reading credential files (the login of the host, copies of the session settings, provider key and profile files)';
   // Globs (* ? [) in a word with .cred: `cat /home/u/.claude/.cred*` reads credentials although the patterns above need the full name; denial fail-closed.
   if (/[*?[]/.test(text) && /(^|[^A-Za-z0-9_])\.cred/.test(text)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
@@ -978,6 +1046,8 @@ function reason(command, config = guardConfig(), depth = 0, context = null) { //
   if (listed) return listed;
   const behindXargs = xargsShellBodyDenial(stripped);
   if (behindXargs) return behindXargs;
+  const lineBody = wrapperLineBodyDenial(stripped, config, depth); // the quoted body of watch/eval, with the inner quotes of the body still in place
+  if (lineBody) return lineBody;
   let position = 0;
   const parts = [];
   for (const m of text.matchAll(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/g)) { parts.push([text.slice(position, m.index), position]); position = m.index + m[0].length; }
@@ -999,6 +1069,10 @@ function reason(command, config = guardConfig(), depth = 0, context = null) { //
       if (program === 'eval') { // eval concatenates the words behind it into one command line: the quotes are gone when the shell parses it (eval '' kill -9 -1 runs kill, eval '>&2' kill -9 -1 keeps the redirect); a leading -- is eval's option terminator (eval -- kill -9 -1 runs the kill)
         const rest = t.slice(1);
         if (rest[0] === '--') rest.shift();
+        if (rest.some((w) => w.includes(FIND_SEQ))) { // the find marker in the evaluated line means the ; it came from: the line is re-parsed by reason, which re-applies the find marker when the line really is find
+          const w = reason(restoredMarkerLine(rest), config, depth + 1);
+          if (w) return w;
+        }
         t = redirectCut(ungluedWords(rest.map((w) => (/^q[&<>#]/.test(w) ? w.slice(1) : w)).filter((w) => w !== 'q'))); // the evaluated line is re-parsed by the shell, so the quoted whitespace of 'kill -9 -1' separates again
         continue;
       }
@@ -1012,10 +1086,23 @@ function reason(command, config = guardConfig(), depth = 0, context = null) { //
           if (/^-/.test(o)) {
             const pressed = pressCommandValue(program, o, t); // su -c, env -S, flock -c: the value (glued, long or separate, with its getopt abbreviation) is the command that runs; an empty span as the value is empty and the command follows it (env -S '' kill -9 -1); flock and script keep their file word behind the value as their own, env walks on into the pressed command (env -S '-i kill -9 -1')
             if (pressed) { t = pressed.words; if (pressed.stop) break; }
-            else if (takesValue(program, o) && t.length) t.shift();
+            else {
+              const gluedInterval = program === 'watch' ? watchIntervalGlued(o) : null;
+              if (gluedInterval !== null && !NUMERIC_INTERVAL.test(gluedInterval)) return WATCH_INTERVAL_MSG; // fail-closed: watch itself refuses the invocation, and getopt_long takes the next word as the value
+              if (takesValue(program, o) && t.length) {
+                if (program === 'watch' && WATCH_INTERVAL_OPTION(o) && !NUMERIC_INTERVAL.test(t[0])) return WATCH_INTERVAL_MSG; // the value must be a number (watch --interval pkill -f worker: getopt eats the command word)
+                t.shift();
+              }
+            }
           } else if (!(program === 'flock' && DURATION.test(o))) { tookFile = true; tookAssignment = tookAssignment || /^[A-Za-z_][A-Za-z0-9_]*=/.test(o); } // a duration word after -w of flock is an option value, not the lock file
         }
-        if (program === 'watch') t = ungluedWords(t); // watch hands the words behind its options to sh -c as one command line, so the quoted whitespace separates again (watch 'kill -9 -1', watch -n 5 'pkill -f worker')
+        if (program === 'watch') {
+          if (t.some((w) => w.includes(FIND_SEQ))) { // the find marker in the watch line means the ; it came from: the line is re-parsed by reason, which re-applies the find marker when the body really is find
+            const w = reason(restoredMarkerLine(t), config, depth + 1);
+            if (w) return w;
+          }
+          t = ungluedWords(t); // watch hands the words behind its options to sh -c as one command line, so the quoted whitespace separates again (watch 'kill -9 -1', watch -n 5 'pkill -f worker')
+        }
         if (program === 'env' && !t.length && !tookAssignment) return 'printing environment variables (the session env holds the provider key)'; // env with options and no command prints the environment (env -u X, env -S '', env -i); an assignment in the option list keeps it passing (the segment split behind GIT_REAL=$(which git) can hide the pressed command)
         continue;
       }
