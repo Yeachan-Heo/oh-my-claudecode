@@ -163,10 +163,10 @@ function tryAcquireSlot(dir, limit, ownSlots = null) {
       live.push(slot);
     }
     if (live.length >= limit) return null;
-    // The claim of the holder can have been published without the lock while this critical section was open
-    // (claimPause waits a few passes for the lock of another taker and then writes the marker without it): the
-    // pause is read again right before the slot is written, so a taker that read the pause before the claim does
-    // not write a slot into the pause when it resumes after a stall in the scan.
+    // A claim of the module cannot land inside this critical section any more (claimPause publishes under the
+    // same lock), but a marker can still appear here from a writer that ignores the lock, and the slot write is
+    // the point of no return: the pause is read again right before the slot is written, so a taker that read the
+    // pause before such a marker does not write a slot into the pause when it resumes after a stall in the scan.
     const pauseAgain = readPause(dir);
     if (!own && pauseAgain.length > 0) return null;
     const file = join(dir, `slot-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
@@ -217,12 +217,13 @@ function pauseInForce(dir) {
 // one past the age limit that names no identity, one whose start identity names another life of its pid) is
 // removed, so a holder that died without its release unlocks the pool here too, also when the OS has handed its
 // pid to an unrelated process.
-// Every marker is judged on its own freshly read content at cleanup time, not against a set an earlier scan built: the claim of a holder can be published between
-// the scans (claimPause writes the marker without the lock when a taker holds the lock past its fallback window,
-// for example one stalled inside a scan), and a marker judged on a stale set would unlink the only marker of a
-// live holder, which never recreates it. The set that comes back is scanned after the cleanup: a claim published
-// while this read ran is preserved by the cleanup and stands in the returned set, so a taker (which reads the pause
-// again right before it writes its slot) cannot pass its recheck on a pre-cleanup snapshot while a live pause stands.
+// Every marker is judged on its own freshly read content at cleanup time, not against a set an earlier scan built:
+// a marker can appear between the scans (a publisher that ignores the lock writes one while a taker is stalled
+// inside its critical section; the claims of the module itself take the lock, so they cannot), and a marker judged
+// on a stale set would unlink the only marker of a live holder, which never recreates it. The set that comes back
+// is scanned after the cleanup: a marker published while this read ran is preserved by the cleanup and stands in
+// the returned set, so a taker (which reads the pause again right before it writes its slot) cannot pass its
+// recheck on a pre-cleanup snapshot while a live pause stands.
 function readPause(dir) {
   for (const name of readdirSync(dir)) {
     if (!/^\.pause-/.test(name)) continue;
@@ -237,14 +238,17 @@ function readPause(dir) {
 
 // Marks the pause in the slot directory when the holder starts: one marker file per holder (.pause-<pid>, see the
 // header), so the claim of a second holder never replaces the marker of a live first one. Under the same lock the
-// takers use, so no start sits in a critical section that misses the marker. The lock of another taker is waited for
-// a few passes at most; if it still does not come, the marker is written without it: the claim is one writeFileSync,
-// and the hold then begins one pass later than the start of the holder instead of never. A stale marker of a
-// previous life of this pid is overwritten with a fresh one. The marker names the start identity of this process
-// (start, see startIdentity), so a pid the OS later hands to another process cannot inherit the claim.
+// takers use, so the claim is serialized with every slot write and cannot land inside an open critical section
+// (between the pause reads of a taker and its slot write): a taker that saw no pause writes no slot into one. The
+// lock of another taker is waited for a few passes at most; if it still does not come, this call publishes nothing
+// and the claim is left to the caller, which retries it on its next pass (holdSlots on every take), so the hold
+// begins when the critical section that blocked it ends instead of cutting into it. A stale marker of a previous
+// life of this pid is overwritten with a fresh one. The marker names the start identity of this process (start,
+// see startIdentity), so a pid the OS later hands to another process cannot inherit the claim.
 // Returns true when a write of this call landed, false
-// when the directory refused the marker (a directory or an unwritable file at the predictable path): the caller
-// retries the claim (holdSlots on every take) instead of staying unmarked for the rest of the pause.
+// when the lock did not come or the directory refused the marker (a directory or an unwritable file at the
+// predictable path): the caller retries the claim (holdSlots on every take) instead of staying unmarked for the
+// rest of the pause.
 function claimPause(dir) {
   const file = join(dir, `.pause-${process.pid}`);
   let claimed = false;
@@ -253,7 +257,6 @@ function claimPause(dir) {
     for (let tries = 0; tries < 10 && underSlotLock(dir, claim) !== true; tries += 1) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, POLL_MS);
     }
-    if (!claimed) claim();
   } catch { /* judged by the return value: the caller retries the claim on its next pass */ }
   return claimed;
 }

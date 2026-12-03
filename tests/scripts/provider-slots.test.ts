@@ -542,8 +542,11 @@ describe('provider-task start and overlapping holders', () => {
     // The staller takes the slot lock and blocks reading the fifo in the scan of the directory: its pause check
     // is already behind it while it still holds the lock.
     await waitFor(() => existsSync(join(slotsDir, '.lock')), 10000, 'the staller holds the slot lock');
-    claimPause(slotsDir);   // the lock of the staller is waited for and then the claim is written without it
-    expect(existsSync(join(slotsDir, `.pause-${process.pid}`)), 'the claim of the holder was published without the lock').toBe(true);
+    // A claim of the module publishes only under the lock (the parked-write test below pins that), so the marker
+    // here is written the way a publisher that ignores the lock puts it there: the recheck must refuse the parked
+    // taker whatever writer it obeyed.
+    writeMarker(process.pid);
+    expect(existsSync(join(slotsDir, `.pause-${process.pid}`)), 'the marker stands while the staller holds the lock').toBe(true);
     // The write into the fifo returns only when the staller opened it for reading, so the json arrives in the scan
     // that runs after the pause check of the staller; a staller that had already finished would hang the write.
     const dead = await reapedPid();
@@ -570,7 +573,10 @@ describe('provider-task start and overlapping holders', () => {
     ].join('\n');
     tracked(spawn(process.execPath, ['-e', STALLER, SLOTS_LIB, slotsDir, report], { stdio: 'ignore' }));
     await waitFor(() => existsSync(join(slotsDir, '.lock')), 10000, 'the staller holds the slot lock');
-    claimPause(slotsDir);   // the lock of the staller is waited out and the claim is written without it
+    // The claim marker is written while the staller holds the lock, the way a publisher between the reads of the
+    // staller puts it there; a claim of the module itself publishes only under the lock (the parked-write test
+    // below pins that).
+    writeMarker(process.pid);
     expect(existsSync(join(slotsDir, `.pause-${process.pid}`)), 'the claim was published while the staller held the lock').toBe(true);
     // Live by pid but past the age limit: only the age half of the cleanup must remove it.
     const aged = tracked(spawn('sleep', ['30'], { stdio: 'ignore' }));
@@ -589,6 +595,59 @@ describe('provider-task start and overlapping holders', () => {
     expect(existsSync(fifo), 'the blocking slot file went out with the scan of the staller (not JSON)').toBe(false);
     expect(existsSync(join(slotsDir, '.pause-old')), 'the marker past the age limit is cleaned up').toBe(false);
     expect(existsSync(join(slotsDir, '.pause-dead')), 'the marker of a dead holder is cleaned up').toBe(false);
+  });
+  it.skipIf(!HAS_MKFIFO)('a claim publishes nothing while a taker sits parked at its slot write inside its critical section', async () => {
+    // The taker here is parked between its pause recheck and its slot write (a preload blocks the write on a fifo)
+    // while it still holds the lock: a claim published without the lock at this point let the resuming taker write
+    // its slot into the pause that already stood, and the slot stayed counted until the session ended. The claim
+    // of this process must come back empty handed there and land first once the critical section is closed.
+    const fifo = join(dir, 'write-park.fifo');
+    expect(spawnSync('mkfifo', [fifo]).status, 'mkfifo makes the parking fifo').toBe(0);
+    const atWrite = join(dir, 'at-slot-write.json');
+    const report = join(dir, 'parked-report.json');
+    const PARKED = [
+      'const fs = require("node:fs");',
+      'const realWriteFileSync = fs.writeFileSync;',
+      'const realReadFileSync = fs.readFileSync;',
+      'let parked = false;',
+      'fs.writeFileSync = function (path, ...rest) {',
+      '  if (!parked && typeof path === "string" && /slot-[^/]*[.]json$/.test(path)) {',
+      '    parked = true;',
+      '    realWriteFileSync(process.argv[4], "{}");',
+      '    realReadFileSync(process.argv[5]);',
+      '  }',
+      '  return realWriteFileSync.call(fs, path, ...rest);',
+      '};',
+      'const { tryAcquireSlot } = require(process.argv[1]);',
+      'const taken = tryAcquireSlot(process.argv[2], 2);',
+      'realWriteFileSync(process.argv[3], JSON.stringify({ taken }));',
+    ].join('\n');
+    tracked(spawn(process.execPath, ['-e', PARKED, SLOTS_LIB, slotsDir, report, atWrite, fifo], { stdio: 'ignore' }));
+    await waitFor(() => existsSync(join(slotsDir, '.lock')), 10000, 'the parked taker holds the slot lock');
+    await waitFor(() => existsSync(atWrite), 10000, 'the taker reached its slot write inside its critical section');
+    // The claim finds the lock of the parked taker: it must publish nothing, so the resuming taker cannot write
+    // its slot into a pause that stands.
+    expect(claimPause(slotsDir), 'the claim fails while the critical section of the taker is open').toBe(false);
+    expect(existsSync(join(slotsDir, `.pause-${process.pid}`)), 'no marker was published inside the critical section of the taker').toBe(false);
+    // The take completes before any claim stands: the feed releases the parked write and with it the lock.
+    spawnSync('sh', ['-c', 'printf x > "$1"', 'sh', fifo], { timeout: 15000 });
+    await waitFor(() => existsSync(report), 10000, 'the parked taker reports its take');
+    const parkedTake = JSON.parse(readFileSync(report, 'utf8')) as { taken: string | null };
+    expect(parkedTake.taken, 'the take of the parked taker completed before the claim landed').toBeTruthy();
+    // The claim lands first once the critical section is closed, and the standing pause keeps a fresh taker out
+    // beside the slot the first taker kept.
+    expect(claimPause(slotsDir), 'the claim lands once the critical section is closed').toBe(true);
+    expect(markerFiles(), 'exactly the marker of this holder stands').toEqual([`.pause-${process.pid}`]);
+    const FRESH = [
+      'const fs = require("node:fs");',
+      'const { tryAcquireSlot } = require(process.argv[1]);',
+      'const taken = tryAcquireSlot(process.argv[2], 2);',
+      'fs.writeFileSync(process.argv[3], JSON.stringify({ taken }), "utf8");',
+    ].join('\n');
+    const refuseReport = join(dir, 'refused-report.json');
+    tracked(spawn(process.execPath, ['-e', FRESH, SLOTS_LIB, slotsDir, refuseReport], { stdio: 'ignore' }));
+    await waitFor(() => existsSync(refuseReport), 10000, 'the fresh taker reports its attempt');
+    expect(JSON.parse(readFileSync(refuseReport, 'utf8')).taken, 'the standing pause keeps the fresh taker out').toBeNull();
   });
   it.skipIf(!HAS_MKFIFO)('the set a pause read returns names a claim published while the read ran', async () => {
     // The fifo parks the reader inside its first pass; the writer that feeds it publishes the claim first, so the
