@@ -599,12 +599,24 @@ const step1 = () => {
   } else if (!supported.length && ambiguous) {
     out.push('Channel: unknown (installed_plugins.json could not be read completely; do not guess an updater)');
   } else if (!supported.length) {
+    // An npm install records its version in .omc-version.json (read by getInstalledVersion); the cache, which may keep
+    // a version of an earlier marketplace install, answers only when that record is missing.
+    const recordFile = path.join(configDir, '.omc-version.json');
+    let recorded;
+    try {
+      const { version } = readJson(recordFile) ?? {};
+      recorded = (typeof version == 'string' && semver(version)) || null;
+    } catch (error) {
+      recorded = absent(error, recordFile) ? '' : null;
+    }
     // (none) is for nothing installed: a cache that cannot be read says nothing about that, so its version is unknown.
-    const cached = highestCached(cacheDirOf('omc'));
+    const cached = recorded === '' ? highestCached(cacheDirOf('omc')) : '';
+    const installed = recorded === null || cached === null ? '(unknown)' : recorded || cached || '(none)';
     out.push(
       'Channel: npm',
-      'Installed: ' + (cached === null ? '(unknown)' : cached || '(none)'),
+      'Installed: ' + installed,
       ...(cached === null ? ['Note: the plugin cache ' + cacheDirOf('omc') + ' cannot be read, so it is unknown whether a version is installed'] : []),
+      ...(recorded === null ? ['Note: the install record ' + recordFile + ' cannot be read, so its version is unknown'] : []),
       'Updater: omc update',
     );
   } else if (supported.some(([id, entries]) => activeEntries(id, entries, roots).unknown)) {
