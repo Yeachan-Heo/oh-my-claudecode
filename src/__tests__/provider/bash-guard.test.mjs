@@ -738,6 +738,27 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const passed = ["trap 'echo kill' $(cat notes)", "trap 'kill -0' $(pgrep -f x)", "trap 'echo hi' TERM", 'kill $(jobs -p)'];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
   });
+  it('(34a) watch re-parses the words behind its options as one sh -c line: a killer there is refused (bare, behind sudo/nohup/exec, with -n and --interval, in a pipeline hop, in the prefix of a substitution and behind find -exec), a harmless watch line and the exec form pass', () => {
+    const blocked = ["watch 'kill -9 -1'", 'watch "killall node"', "watch -n 5 'pkill -f worker'", "watch --interval 2 'kill -9 -1'", "watch -n1 'kill -9 -1'", "sudo watch 'kill -9 -1'", "nohup watch 'kill -9 -1'", "exec watch 'kill -9 -1'", "watch env 'kill -9 -1'", "find /proc -exec watch 'kill -9 -1' \\;", "pgrep -f node | watch 'kill -9 -1'", "watch 'kill -9 -1' | cat", "watch 'kill -9' $(pgrep -f x)", "watch 'kill $(cat server.pid)'", "watch bash -c 'kill -9 -1'"];
+    const passed = ["watch 'grep -c kill x'", 'watch -n1 ' + JSON.stringify('bash -c "echo hi"'), "watch -x 'kill -9'", "watch 'kill -0 $(pgrep -f x)'", "watch 'kill -l $(pgrep -f x)'"];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond("watch 'kill -9 -1'"))).toMatch(/kill to every process/);
+    expect(reasonOf(respond('watch "killall node"'))).toMatch(/pkill and killall/);
+    expect(reasonOf(respond('pgrep -f node | watch \x27kill -9 -1\x27'))).toMatch(/pids listed by pgrep/);
+    expect(reasonOf(respond("find /proc -exec watch 'kill -9 -1' \\;"))).toMatch(/find -exec of a killing command/);
+  });
+  it('(34b) every -exec group of a find invocation is analyzed whatever its terminator: a killer in a later group is refused (behind +, the escaped, quoted and ANSI C semicolon, also the {} placeholder of the group), the words of one group are read as its own', () => {
+    const blocked = ["find . -exec sh -c 'echo hi' {} + -exec kill -9 -1 \\;", 'find . -exec sh -c \'echo hi\' {} + -exec kill -9 -1 {} +', "find . -exec sh -c'echo hi' {} + -exec kill -9 -1 \\;", 'find . -exec env -S \'echo hi\' {} + -exec kill -9 -1 \\;', 'find . -exec true \\; -exec kill -9 -1 \\;', 'find . -exec true {} \\; -o -exec kill -9 -1 {} \\;', 'find . -exec true \\; -exec sh -c \'kill -9 -1\' \\;', 'find . -exec true \x27;\x27 -exec kill -9 -1 \\;', 'find . -exec true \\; -exec kill \x27-9\x27 -1 \\;', 'find . -exec true \\; -okdir sh -c \'pkill -f worker\' \\;', 'find . -exec true \\; -exec pkill -f worker \\;'];
+    const passed = ['find . -exec sh -c \'echo "$1"\' _ {} + -exec true \\;', 'find . -exec sh -c \'ls "{}"\' \\; -exec true \\;', 'find . -exec true \\; -print', "find . -name ';' -print", 'find . -exec grep -l kill {} \\; -exec true \\;', 'find . -exec true {} + -exec grep -c kill {} +', 'find . -type f -print', 'find . -exec grep \'a;b\' {} \\;', 'find . -exec true \\; \\; echo hi'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('find . -exec true \\; -exec kill -9 -1 \\;'))).toMatch(/find -exec of a killing command/);
+  });
+  it('(34c) the pipeline-hop wrapper limit is defense in depth: sixteen closing words exhaust the hop walk alone (the segment walk breaks on the first closing word, so only the hop sentinel refuses), fifteen are still walked', () => {
+    const blocked = [`${Array(16).fill('done').join(' ')} kill -9 -1 | cat`];
+    const passed = ['cat x | env env env grep y', `${Array(15).fill('done').join(' ')} kill -9 -1 | cat`];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond(`${Array(16).fill('done').join(' ')} kill -9 -1 | cat`))).toMatch(/more wrappers/);
+  });
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
     const env = { ...ENV, OMC_PROVIDER_GUARD: js({ extraProtectedPaths: [dir] }), HOME: tmp.home };
