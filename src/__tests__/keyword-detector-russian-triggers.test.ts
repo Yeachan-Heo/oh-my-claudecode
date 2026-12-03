@@ -37,7 +37,7 @@ function detectedModes(prompt: string, detectorPath = SCRIPT_PATH): string[] {
     timeout: 15000,
   }).trim();
   const context = (JSON.parse(raw) as { hookSpecificOutput?: { additionalContext?: string } }).hookSpecificOutput?.additionalContext ?? '';
-  return [...context.matchAll(/\[MAGIC KEYWORDS? (?:DETECTED: )?([A-Z-]+(?:, [A-Z-]+)*)\]/g)].flatMap((match) => match[1].split(', '));
+  return [...context.matchAll(/\[MAGIC KEYWORD(?:: |S DETECTED: )([A-Z-]+(?:, [A-Z-]+)*)\]/g)].flatMap((match) => match[1].split(', '));
 }
 
 // Command forms addressed to the agent start the mode.
