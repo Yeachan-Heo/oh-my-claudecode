@@ -12,6 +12,7 @@
 // holder, so the claim of a second holder never replaces the marker of a live first one.
 const { closeSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } = require('node:fs');
 const { join } = require('node:path');
+const { spawnSync } = require('node:child_process');
 const { ProfileError, statePath } = require('./profile.cjs');
 
 const POLL_MS = 200;
@@ -23,17 +24,36 @@ const SLOT_MAX_AGE_MS = 24 * 86400_000;
 const alive = (pid) => {
   try { process.kill(pid, 0); return true; } catch (e) { return Boolean(e && e.code === 'EPERM'); }
 };
-// The start identity of a process: field 22 of /proc/<pid>/stat, the clock ticks after boot at which the kernel
-// started it (the same field provider-task.cjs stores for a started task). Two lives of one pid get two values,
-// which separates a live holder from a recycled pid. Every reader on one machine reads the same raw field, so the
-// comparison needs no unit conversion. Null when it cannot be read: the process is gone, or there is no procfs
-// (records written there carry no identity and are judged by the pid alone, like before).
+// The start identity of a process, in the format the reader's platform provides: on Linux field 22 of
+// /proc/<pid>/stat, the clock ticks after boot at which the kernel started it (the same field provider-task.cjs
+// stores for a started task); on macOS the start time ps reports (ms after the epoch); on Windows the .NET start
+// time ticks of the process (ticks: prefix). Two lives of one pid get two values, which separates a live holder
+// from a recycled pid. Every reader on one machine reads the same raw field, so the comparison needs no unit
+// conversion. Null when it cannot be read: the process is gone, or no probe of this platform answers (records
+// written without an identity are judged by the pid alone, like before).
 const startIdentity = (pid) => {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const start = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
     return Number.isSafeInteger(start) && start > 0 ? start : null;
-  } catch { return null; }
+  } catch { /* no procfs: the probe of the platform names the start */ }
+  if (process.platform === 'darwin') {
+    try {
+      const ps = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 2000, windowsHide: true, env: { ...process.env, LC_ALL: 'C' } });
+      if (ps.status !== 0 || !ps.stdout) return null;
+      const time = new Date(ps.stdout.trim()).getTime();
+      return Number.isFinite(time) && time > 0 ? time : null;
+    } catch { return null; }
+  }
+  if (process.platform === 'win32') {
+    try {
+      const ps = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `$p = Get-Process -Id ${pid} -ErrorAction Stop; if ($p -and $p.StartTime) { $p.StartTime.ToUniversalTime().Ticks }`], { encoding: 'utf8', timeout: 3000, windowsHide: true });
+      const ticks = ps.status === 0 ? String(ps.stdout || '').trim().match(/^\d+$/)?.[0] : null;
+      return ticks ? `ticks:${ticks}` : null;
+    } catch { return null; }
+  }
+  return null;
 };
 
 // The session limit of a profile, validated the way every slot taker validates it.
@@ -188,13 +208,13 @@ function pauseInForce(dir) {
 // The live pause of the directory for a taker, with the cleanup: a parsed marker that is not live (a dead holder,
 // one past the age limit, one whose start identity names another life of its pid) is removed, so a holder that
 // died without its release unlocks the pool here too, also when the OS has handed its pid to an unrelated process.
-// Every marker is validated on its own
-// content at cleanup time, not against the set the first scan built: the claim of a holder can be published between
-// the two scans (claimPause writes the marker without the lock when a taker holds the lock past its fallback window,
-// for example one stalled inside the first scan), and a marker judged on that stale set would unlink the only marker
-// of a live holder, which never recreates it.
+// content at cleanup time, not against a set an earlier scan built: the claim of a holder can be published between
+// the scans (claimPause writes the marker without the lock when a taker holds the lock past its fallback window,
+// for example one stalled inside a scan), and a marker judged on a stale set would unlink the only marker of a
+// live holder, which never recreates it. The set that comes back is scanned after the cleanup: a claim published
+// while this read ran is preserved by the cleanup and stands in the returned set, so a taker (which reads the pause
+// again right before it writes its slot) cannot pass its recheck on a pre-cleanup snapshot while a live pause stands.
 function readPause(dir) {
-  const holders = pauseInForce(dir);
   for (const name of readdirSync(dir)) {
     if (!/^\.pause-/.test(name)) continue;
     const file = join(dir, name);
@@ -203,7 +223,7 @@ function readPause(dir) {
     const valid = pauseIsLive(pause);
     if (!valid) { try { unlinkSync(file); } catch { /* a parallel taker removed it */ } }
   }
-  return holders;
+  return pauseInForce(dir);
 }
 
 // Marks the pause in the slot directory when the holder starts: one marker file per holder (.pause-<pid>, see the
@@ -277,4 +297,4 @@ function holdSlots(dir, limit) {
 }
 
 
-module.exports = { acquireSlot, tryAcquireSlot, releaseSlot, holdSlots, sessionLimit, pauseInForce, claimPause, POLL_MS, SLOT_MAX_AGE_MS };
+module.exports = { acquireSlot, tryAcquireSlot, releaseSlot, holdSlots, sessionLimit, pauseInForce, readPause, claimPause, startIdentity, POLL_MS, SLOT_MAX_AGE_MS };

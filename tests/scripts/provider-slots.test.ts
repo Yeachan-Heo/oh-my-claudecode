@@ -50,6 +50,30 @@ const procStartTime = (pid: number): number | null => {
     return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
   } catch { return null; }
 };
+// A start identity read the way the platform probe of slots.cjs reads it on a host without procfs: ps lstart,
+// ms after the epoch; null when ps does not answer (for example on Windows).
+const psStartTime = (pid: number): number | null => {
+  const ps = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' }, timeout: 5000 });
+  if (ps.status !== 0 || !ps.stdout) return null;
+  const time = new Date(ps.stdout.trim()).getTime();
+  return Number.isFinite(time) && time > 0 ? time : null;
+};
+// A preload that turns the process that loads it into a simulated host without procfs running macOS: /proc reads
+// fail with ENOENT and the platform reports darwin, so the identity reader of slots.cjs runs its platform probe
+// (ps) the way it does on a real Mac. The preload must load before slots.cjs is required.
+const noProcfsDarwinPreload = (file: string): string => {
+  const source = [
+    'const fs = require("node:fs");',
+    'const realReadFileSync = fs.readFileSync;',
+    'fs.readFileSync = function (path, ...rest) {',
+    '  if (typeof path === "string" && path.indexOf("/proc/") === 0) { const e = new Error("ENOENT: simulated host without procfs"); e.code = "ENOENT"; throw e; }',
+    '  return realReadFileSync.call(fs, path, ...rest);',
+    '};',
+    'Object.defineProperty(process, "platform", { value: "darwin", configurable: true });',
+  ].join('\n');
+  writeFileSync(file, source, 'utf8');
+  return file;
+};
 // The marker files that stand in the slot directory right now.
 const markerFiles = (): string[] => (existsSync(slotsDir) ? readdirSync(slotsDir).filter((n) => /^\.pause-/.test(n)).sort() : []);
 
@@ -165,6 +189,67 @@ describe('session slots', () => {
     writeFileSync(file, JSON.stringify({ pid: recycled, ts: Date.now(), start: 1 }), 'utf8');
     expect(tryAcquireSlot(slotsDir, 1), 'the recycled pid does not fill the limit').toBeTruthy();
     expect(existsSync(file), 'the taker removes the slot of the recycled pid').toBe(false);
+  });
+  it.skipIf(process.platform === 'win32')('a holder without procfs names its process by the platform probe in the claim', () => {
+    // macOS has no /proc: a claim written without a start identity there is judged by the pid alone, so a holder
+    // killed without its release keeps the pool closed while the OS reuses its pid. On the simulated host the
+    // claim names the start ps reports, like the /proc identity of a Linux holder.
+    const preload = noProcfsDarwinPreload(join(dir, 'no-procfs-darwin.cjs'));
+    const claimer = [
+      'const fs = require("node:fs");',
+      `require(${JSON.stringify(preload)});`, // before slots.cjs: the simulated host is in force when the reader loads
+      'const { claimPause } = require(process.argv[1]);',
+      'const psStart = (pid) => { const { spawnSync } = require("node:child_process");',
+      '  const ps = spawnSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" }, timeout: 5000 });',
+      '  if (ps.status !== 0 || !ps.stdout) return null;',
+      '  const time = new Date(ps.stdout.trim()).getTime();',
+      '  return Number.isFinite(time) && time > 0 ? time : null; };',
+      'const ok = claimPause(process.argv[2]);',
+      'const marker = JSON.parse(fs.readFileSync(process.argv[2] + "/.pause-" + process.pid, "utf8"));',
+      'fs.writeFileSync(process.argv[3], JSON.stringify({ ok, written: marker.start, probed: psStart(process.pid) }), "utf8");',
+    ].join('\n');
+    const report = join(dir, 'claim-report.json');
+    const claimed = spawnSync(process.execPath, ['-e', claimer, SLOTS_LIB, slotsDir, report], { encoding: 'utf8', timeout: 30000 });
+    expect(claimed.status, `the claim of the simulated holder runs: ${claimed.stderr}`).toBe(0);
+    const outcome = JSON.parse(readFileSync(report, 'utf8')) as { ok: boolean; written: number | string | null; probed: number | null };
+    expect(outcome.ok, 'the claim is written').toBe(true);
+    expect(outcome.probed, 'ps answers for the simulated holder').toBeTruthy();
+    expect(outcome.written, 'the claim names the start ps reports for the holder').toBe(outcome.probed);
+  });
+  it.skipIf(process.platform === 'win32')('a pause marker identified by the platform probe stands only while that identity matches', () => {
+    // Judged on the simulated host: a marker whose ps identity matches its live holder holds the pause, the
+    // identity of another life of the pid holds nothing, and a record without the field is judged by the pid alone.
+    const preload = noProcfsDarwinPreload(join(dir, 'no-procfs-darwin-judge.cjs'));
+    const judge = [
+      'const fs = require("node:fs");',
+      `require(${JSON.stringify(preload)});`, // before slots.cjs: the simulated host is in force when the reader loads
+      'const { pauseInForce, tryAcquireSlot } = require(process.argv[1]);',
+      'const live = pauseInForce(process.argv[2]).map((h) => h.pid).sort((a, b) => a - b);',
+      'const taken = tryAcquireSlot(process.argv[2], 2);',
+      'fs.writeFileSync(process.argv[3], JSON.stringify({ live, taken }), "utf8");',
+    ].join('\n');
+    const run = (): { live: number[]; taken: string | null } => {
+      const report = join(dir, `judge-report-${Math.random().toString(36).slice(2, 8)}.json`);
+      const judged = spawnSync(process.execPath, ['-e', judge, SLOTS_LIB, slotsDir, report], { encoding: 'utf8', timeout: 30000 });
+      expect(judged.status, `the judge of the simulated host runs: ${judged.stderr}`).toBe(0);
+      return JSON.parse(readFileSync(report, 'utf8')) as { live: number[]; taken: string | null };
+    };
+    const holder = tracked(spawn('sleep', ['30'], { stdio: 'ignore' }));
+    const recycled = tracked(spawn('sleep', ['30'], { stdio: 'ignore' }));
+    const legacy = tracked(spawn('sleep', ['30'], { stdio: 'ignore' }));
+    const start = psStartTime(holder.pid as number);
+    expect(start, 'ps answers for the live holder').toBeTruthy();
+    writeFileSync(join(slotsDir, `.pause-${holder.pid}`), JSON.stringify({ pid: holder.pid, ts: Date.now(), start }), 'utf8');
+    // The identity of another life of the pid: a recycled holder holds no pause and fills no limit. The stored
+    // value is the real identity minus a day, so it differs from every live process by far more than the second
+    // resolution of the probe.
+    writeFileSync(join(slotsDir, `.pause-${recycled.pid}`), JSON.stringify({ pid: recycled.pid, ts: Date.now(), start: (psStartTime(holder.pid as number) ?? 0) - 86_400_000 }), 'utf8');
+    // A record without the field, from an older writer or a host where no probe answers: pid alone, as before.
+    writeFileSync(join(slotsDir, `.pause-${legacy.pid}`), JSON.stringify({ pid: legacy.pid, ts: Date.now() }), 'utf8');
+    const outcome = run();
+    expect(outcome.live, 'the identified holder and the pid-only record hold the pause, the recycled one holds nothing')
+      .toEqual([holder.pid as number, legacy.pid as number].sort((a, b) => a - b));
+    expect(outcome.taken, 'no take while the live markers stand').toBeNull();
   });
 
   it('holdSlots claims the pause at its start for regular takers and unmarks it at the release', () => {
@@ -448,13 +533,12 @@ describe('provider-task start and overlapping holders', () => {
     expect(existsSync(fifo), 'the blocking file went out with the scan of the staller (a dead owner)').toBe(false);
   });
   it.skipIf(!HAS_MKFIFO)('a claim published while a taker holds the lock survives the cleanup of that taker, and only dead or too old markers go', async () => {
-    // The blocking file is named like a pause marker, so the staller blocks inside its first pause scan, before
-    // the cleanup that judges every marker against the set built by that scan.
-    const fifo = join(slotsDir, '.pause-blocker');
-    expect(spawnSync('mkfifo', [fifo]).status, 'mkfifo makes the blocking marker file').toBe(0);
-    // Live by pid but past the age limit: only the age half of the cleanup must remove it.
-    const aged = tracked(spawn('sleep', ['30'], { stdio: 'ignore' }));
-    writeFileSync(join(slotsDir, '.pause-old'), JSON.stringify({ pid: aged.pid as number, ts: Date.now() - SLOT_MAX_AGE_MS - 60_000 }), 'utf8');
+    // The slot fifo parks the staller between its pause reads, so the claim and the markers that must not survive
+    // appear after its first pause read and before its recheck: the recheck judges every marker on its own freshly
+    // read content, so the live claim survives that read and refuses the taker, while the marker of a dead holder
+    // and the one past the age limit are unlinked by the same read.
+    const fifo = join(slotsDir, 'slot-stalled.json');
+    expect(spawnSync('mkfifo', [fifo]).status, 'mkfifo makes the blocking slot file').toBe(0);
     const report = join(dir, 'stalled-report.json');
     const STALLER = [
       'const fs = require("node:fs");',
@@ -466,21 +550,96 @@ describe('provider-task start and overlapping holders', () => {
     await waitFor(() => existsSync(join(slotsDir, '.lock')), 10000, 'the staller holds the slot lock');
     claimPause(slotsDir);   // the lock of the staller is waited out and the claim is written without it
     expect(existsSync(join(slotsDir, `.pause-${process.pid}`)), 'the claim was published while the staller held the lock').toBe(true);
-    // The claim lands while the staller sits blocked in its first pause scan, so the set that scan built does not
-    // contain it; the cleanup runs after the scan. One readPause reads the fifo twice (the scan and the cleanup),
-    // so it is fed twice; a feed returns only when its reader opened the file, and a staller that had already
-    // finished would hang the feed into a loud timeout.
+    // Live by pid but past the age limit: only the age half of the cleanup must remove it.
+    const aged = tracked(spawn('sleep', ['30'], { stdio: 'ignore' }));
+    writeFileSync(join(slotsDir, '.pause-old'), JSON.stringify({ pid: aged.pid as number, ts: Date.now() - SLOT_MAX_AGE_MS - 60_000 }), 'utf8');
+    // A marker of a holder that is gone: the identity half of the cleanup must remove it.
     const dead = await reapedPid();
-    const payload = JSON.stringify({ pid: dead, ts: Date.now() });
-    const feedScan = spawnSync('sh', ['-c', 'printf "%s" "$1" > "$2"', 'sh', payload, fifo], { timeout: 15000 });
-    expect(feedScan.status, 'the staller was blocked in the first pause scan when the claim was published').toBe(0);
-    const feedCleanup = spawnSync('sh', ['-c', 'printf "%s" "$1" > "$2"', 'sh', payload, fifo], { timeout: 15000 });
-    expect(feedCleanup.status, 'the cleanup of the staller read the markers after the scan').toBe(0);
+    writeFileSync(join(slotsDir, '.pause-dead'), JSON.stringify({ pid: dead, ts: Date.now() }), 'utf8');
+    // The feed returns only when the staller opened the fifo for reading; a staller that had already finished
+    // would hang the feed into a loud timeout.
+    const feed = spawnSync('sh', ['-c', 'printf "%s" "$1" > "$2"', 'sh', 'x', fifo], { timeout: 15000 });
+    expect(feed.status, 'the staller was blocked in the slot scan while the markers appeared').toBe(0);
     await waitFor(() => existsSync(report), 10000, 'the staller reports its attempt');
-    expect(markerFiles(), 'the live claim survived the cleanup of the staller').toEqual([`.pause-${process.pid}`]);
-    expect(JSON.parse(readFileSync(report, 'utf8')).taken, 'the taker still writes no slot: the claim it nearly removed refuses it').toBeNull();
+    expect(markerFiles(), 'the live claim survived the read of the staller').toEqual([`.pause-${process.pid}`]);
+    expect(JSON.parse(readFileSync(report, 'utf8')).taken, 'the taker still writes no slot: the claim the recheck read refuses it').toBeNull();
     expect(slotFiles(), 'no slot of the stalled taker is on the disk').toEqual([]);
-    expect(existsSync(fifo), 'the fed marker of a dead holder is cleaned up').toBe(false);
+    expect(existsSync(fifo), 'the blocking slot file went out with the scan of the staller (not JSON)').toBe(false);
     expect(existsSync(join(slotsDir, '.pause-old')), 'the marker past the age limit is cleaned up').toBe(false);
+    expect(existsSync(join(slotsDir, '.pause-dead')), 'the marker of a dead holder is cleaned up').toBe(false);
+  });
+  it.skipIf(!HAS_MKFIFO)('the set a pause read returns names a claim published while the read ran', async () => {
+    // The fifo parks the reader inside its first pass; the writer that feeds it publishes the claim first, so the
+    // claim lands after the pass that listed the markers and before the pass whose set the read returns. The read
+    // must name the claim, or a taker passes its recheck on a pre-cleanup snapshot and writes a slot into a live
+    // pause. The writer opens the fifo for writing first (it blocks until the reader opened it), then writes the
+    // claim, then feeds, so the claim is always inside the read. Both markers name live holders, so neither pass
+    // removes the fifo and both passes read it.
+    const fifo = join(slotsDir, '.pause-blocker');
+    expect(spawnSync('mkfifo', [fifo]).status, 'mkfifo makes the blocking marker file').toBe(0);
+    const holder = tracked(spawn('sleep', ['30'], { stdio: 'ignore' }));
+    const claimer = tracked(spawn('sleep', ['30'], { stdio: 'ignore' }));
+    const payload = JSON.stringify({ pid: holder.pid as number, ts: Date.now() });
+    const claimPath = join(slotsDir, `.pause-${claimer.pid as number}`);
+    const claimPayload = JSON.stringify({ pid: claimer.pid as number, ts: Date.now() });
+    const report = join(dir, 'pause-read-report.json');
+    const READER = [
+      'const fs = require("node:fs");',
+      'const { readPause } = require(process.argv[1]);',
+      'const holders = readPause(process.argv[2]);',
+      'fs.writeFileSync(process.argv[3], JSON.stringify(holders.map((h) => h.pid)), "utf8");',
+    ].join('\n');
+    const reader = tracked(spawn(process.execPath, ['-e', READER, SLOTS_LIB, slotsDir, report], { stdio: 'ignore' }));
+    // The reader must reach the fifo and park there; a reader that exits at once means the pause read it needs is
+    // not available (readPause internal), and no feed could ever pair with it.
+    const readerExited = new Promise<boolean>((resolve) => { reader.on('exit', () => resolve(true)); });
+    const parked = await Promise.race([readerExited, new Promise((resolve) => { setTimeout(() => resolve(false), 5000); })]);
+    expect(parked, 'the reader stays parked inside its pause read').toBe(false);
+    // First feed: blocks until the reader opened the fifo in its first pass, writes the claim while it is parked
+    // there, then hands the reader the live payload.
+    const claimAndFeed = spawnSync('sh', [
+      '-c',
+      'exec 3>"$1"; printf "%s" "$2" > "$3"; printf "%s" "$4" >&3; exec 3>&-',
+      'sh', fifo, claimPayload, claimPath, payload,
+    ], { timeout: 30000 });
+    expect(claimAndFeed.status, `the claim landed while the reader was parked in its first pass: ${claimAndFeed.stderr}`).toBe(0);
+    expect(existsSync(claimPath), 'the claim was published during the read').toBe(true);
+    // Second feed: blocks until the reader opened the fifo again (its last pass), then hands it the payload.
+    const feedLast = spawnSync('sh', ['-c', 'exec 3>"$1"; printf "%s" "$2" >&3; exec 3>&-', 'sh', fifo, payload], { timeout: 30000 });
+    expect(feedLast.status, 'the last pass of the read was still reading the markers while the claim stood').toBe(0);
+    await waitFor(() => existsSync(report), 10000, 'the reader reports the set it returned');
+    expect(JSON.parse(readFileSync(report, 'utf8')), 'the returned set names the holder of the fifo and the claim published during the read')
+      .toEqual(expect.arrayContaining([holder.pid as number, claimer.pid as number]));
+  });
+  it('the read-only start check judges a slot identified by the platform probe by that identity', () => {
+    // A slot file of a host without procfs carries a platform identity (ps on macOS); the start check must read it
+    // with the same reader as the slot module, or it miscounts the pool on that host in both directions.
+    const holder = tracked(spawn('sleep', ['30'], { stdio: 'ignore' }));
+    const start = psStartTime(holder.pid as number);
+    expect(start, 'ps answers for the live holder').toBeTruthy();
+    writeFileSync(join(slotsDir, 'slot-probe.json'), JSON.stringify({ pid: holder.pid, ts: Date.now(), start }), 'utf8');
+    const teamStub = join(dir, 'team-stub-probe.sh');
+    writeFileSync(teamStub, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const preload = noProcfsDarwinPreload(join(dir, 'no-procfs-darwin-start-check.cjs'));
+    const startEnv = envOf({
+      ANTHROPIC_BASE_URL: '',
+      CLAUDE_PLUGIN_ROOT: '',
+      OMC_PROVIDER: '',
+      OMC_STATE_DIR: join(dir, 'omc-state'),
+      OMC_PROVIDER_TASK_TEAM_BIN: teamStub,
+      OMC_PROVIDER_MAX_SESSIONS: '1',
+      NODE_OPTIONS: `--require ${preload}`,
+    });
+    const args = [PROVIDER_TASK, 'start', '--cwd', dir, 'a probe task against a platform-identified slot'];
+    const refused = spawnSync(process.execPath, args, { encoding: 'utf8', env: startEnv, timeout: 30000 });
+    expect(refused.status, `the start refuses with exit 3: ${refused.stderr}`).toBe(3);
+    expect(refused.stderr, 'the refusal names the pool, not the pause').toMatch(/no free provider session slot/);
+    // The identity of another life of the pid: the slot frees the capacity again and the start goes through. The
+    // stored value is the real identity minus a day, so it differs from every live process by far more than the
+    // second resolution of the probe.
+    writeFileSync(join(slotsDir, 'slot-probe.json'), JSON.stringify({ pid: holder.pid, ts: Date.now(), start: (psStartTime(holder.pid as number) ?? 0) - 86_400_000 }), 'utf8');
+    const started = spawnSync(process.execPath, args, { encoding: 'utf8', env: startEnv, timeout: 30000 });
+    expect(started.status, `the start goes through past the recycled slot: ${started.stderr}`).toBe(0);
+    expect(started.stdout.trim(), 'the id of the started task').toMatch(/^[0-9a-f]{8}$/);
   });
 });

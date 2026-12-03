@@ -53,7 +53,7 @@ const { executorEnv, isForeignProvider } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const { gate } = require('./lib/quota.cjs');
-const { SLOT_MAX_AGE_MS, pauseInForce } = require('./lib/slots.cjs');
+const { SLOT_MAX_AGE_MS, pauseInForce, startIdentity } = require('./lib/slots.cjs');
 const { failureClass } = require('./lib/failure-class.cjs');
 const { CAUSES, EXIT, FAILURE_CLASSES, STATUSES, taskSubject } = require('./lib/vocab.cjs');
 const { resolveOmcStateRoot } = require('../lib/state-root.cjs');
@@ -128,8 +128,9 @@ async function freeTeamName(text, cwd) {
 const LOCK_MAX_AGE_MS = 60_000;
 const isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return Boolean(e && e.code === 'EPERM'); } };
 // Start time of a process from /proc/<pid>/stat (field 22; after the last ')' the fields count from the state = field 3,
-// so the start time has index 19); null when the process is missing or the read fails. Stored by `start` (start_pid_starttime);
-// the liveness check of a _start process in the missing-task evaluation has its own copy.
+// so the start time has index 19); null when the process is missing or the read fails. Stored as start_pid_starttime
+// (task records, judged by the same reader in the evaluation); slot files are judged by startIdentity of the slot
+// module, which also names a start on hosts without procfs.
 const readStarttime = (pid) => {
   try {
     const t = readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -239,8 +240,10 @@ function liveSlots() {
     let d = null;
     try { d = JSON.parse(readFileSync(join(dir, f), 'utf8')); } catch { continue; }
     // A slot that names the start of its owner belongs to the process at that pid only while the start read there
-    // matches (readStarttime, the same field the slot module writes): a recycled pid frees the capacity again.
-    if (!d || typeof d.pid !== 'number' || !isAlive(d.pid) || d.pid === process.pid || Date.now() - (d.ts || 0) > SLOT_MAX_AGE_MS || (d.start != null && readStarttime(d.pid) !== d.start)) continue;
+    // A slot that names the start of its owner belongs to the process at that pid only while the start read there
+    // matches (startIdentity of the slot module, the same reader that judged the slot when it was written): a
+    // recycled pid frees the capacity again.
+    if (!d || typeof d.pid !== 'number' || !isAlive(d.pid) || d.pid === process.pid || Date.now() - (d.ts || 0) > SLOT_MAX_AGE_MS || (d.start != null && startIdentity(d.pid) !== d.start)) continue;
     live.push(d);
   }
   const pausedBy = pauseInForce(dir).find((h) => h.pid !== process.pid) || null;
