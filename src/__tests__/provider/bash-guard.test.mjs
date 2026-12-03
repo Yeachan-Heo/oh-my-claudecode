@@ -788,11 +788,51 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond('watch --interval pkill -f worker'))).toMatch(/non-numeric interval/);
   });
-  it('(34h) accepted shell-accurate boundaries stay as measured: a kill word behind a literal semicolon of a find line passes when find itself ends in an error (find: paths must precede expression, ls on the words, echo prints, sh opens the marker file), the second-group kill -0 keeps the old over-refusal, and a command dispatched by screen or tmux behind find -exec stays a documented gap', () => {
-    const passed = ['find . -exec true \\; kill -9 -1', 'echo find; ls \\; kill -9 -1', `find . -exec sh -c 'echo \\; kill -9 -1' \\;`, "find . -exec sh $'\\x04' -c 'kill -9 -1' \\;", 'find /proc -exec screen -dm sh -c \'kill -9 -1\' \\;', 'find /proc -exec tmux neww \'kill -9 -1\' \\;', 'screen -dm sh -c \'kill -9 -1\''];
-    const blocked = ['find . -exec true \\; -exec kill -0 {} \\;', 'find . -exec true \\; -exec pkill -0 worker \\;', 'find /proc -exec kill -0 {} \\;', "watch -x 'kill -9 -1'"];
+  it('(34h) accepted shell-accurate boundaries stay as measured: a kill word behind a literal semicolon of a find line passes when find itself ends in an error (find: paths must precede expression, ls on the words, echo prints, sh opens the marker file), the second-group kill -0 keeps the old over-refusal, a command dispatched by screen behind find -exec stays a documented gap, and the shell command of tmux behind find -exec is a re-parse layer', () => {
+    const passed = ['find . -exec true \\; kill -9 -1', 'echo find; ls \\; kill -9 -1', `find . -exec sh -c 'echo \\; kill -9 -1' \\;`, "find . -exec sh $'\\x04' -c 'kill -9 -1' \\;", 'find /proc -exec screen -dm sh -c \'kill -9 -1\' \\;', 'screen -dm sh -c \'kill -9 -1\''];
+    const blocked = ['find . -exec true \\; -exec kill -0 {} \\;', 'find . -exec true \\; -exec pkill -0 worker \\;', 'find /proc -exec kill -0 {} \\;', "watch -x 'kill -9 -1'", 'find /proc -exec tmux neww \'kill -9 -1\' \\;'];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond('find . -exec true \\; -exec kill -0 {} \\;'))).toMatch(/find -exec of a killing command/);
+  });
+  it('(34i) every re-parse layer is analyzed on the exact line it receives, one level of quoting removed per layer: a body of watch behind find -exec and a quoted semicolon that su -c, runuser -c, flock -c or script -c hand to watch or eval are refused', () => {
+    const blocked = ["find /proc -exec watch 'find . -exec kill -9 -1 \\;' \\;", `find /proc -exec watch 'find . -exec kill -9 -1 ";"' \\;`, "find /proc -exec watch 'xargs -a pids kill -9 {}' \\;", `su -c 'watch echo find ";" kill -9 -1'`, `runuser root -c 'watch echo find ";" kill -9 -1'`, `flock /tmp/l -c 'watch echo find ";" kill -9 -1'`, `script -q -c 'eval echo find ";" kill -9 -1' /dev/null`, `sh -c 'script -q -c "echo find; kill -9 -1" /dev/null'`, `su -c 'find /proc -exec sh -c "echo find; kill -9 -1" \\;'`];
+    const passed = ["find /proc -exec watch 'echo find' \\;", `su -c 'watch "grep -c kill x"'`, `su -c 'watch "echo find; ls"'`];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+  });
+  it('(34m) every combination of two re-parse layers around a kill is refused: the payload as one line and with its separator handed on as a quoted word, inside sh -c, bash -c, su -c, runuser -c, env -S, flock -c, script -c, watch, eval, xargs sh -c, find -exec sh -c and the tmux shell commands', () => {
+    // X(Y(P)): every layer around every layer around a kill, the payload as one line and with its separator handed on as a quoted word
+    const q = (s) => `'${s.replace(/'/g, "'\\''")}'`;
+    const line = {
+      'sh -c': (s) => `sh -c ${q(s)}`, 'bash -c': (s) => `bash -c ${q(s)}`, 'su -c': (s) => `su -c ${q(s)}`, 'runuser -c': (s) => `runuser root -c ${q(s)}`, 'env -S': (s) => `env -S ${q(s)}`,
+      'flock -c': (s) => `flock /tmp/l -c ${q(s)}`, 'script -c': (s) => `script -q -c ${q(s)} /dev/null`, watch: (s) => `watch ${q(s)}`, eval: (s) => `eval ${q(s)}`, 'xargs sh -c': (s) => `xargs -a pids sh -c ${q(s)}`,
+      'find -exec sh -c': (s) => `find /proc -exec sh -c ${q(s)} ';'`, 'tmux run-shell': (s) => `tmux run-shell ${q(s)}`, 'tmux if-shell': (s) => `tmux if-shell true ${q(s)}`, 'tmux neww': (s) => `tmux neww ${q(s)}`,
+    };
+    const words = (w) => w.map((x) => (/^[\w-]+$/.test(x) ? x : q(x))).join(' ');
+    const missed = [];
+    for (const payload of [['kill', '-9', '-1'], ['echo', 'find', ';', 'kill', '-9', '-1']]) {
+      const inner = [...Object.entries(line).filter(([n]) => n !== 'env -S' || payload.length === 3).map(([, f]) => f(payload.join(' '))), `watch ${words(payload)}`, `eval ${words(payload)}`]; // env -S splits words and runs no shell line, so the separator payload behind it only prints
+      for (const outer of Object.values(line)) for (const c of inner.map(outer)) if (!denied(respond(c))) missed.push(c);
+    }
+    expect(missed).toEqual([]);
+  });
+  it('(34j) the interval of watch is read like strtod reads it (.5, 1e1, 5., --int=.5) and a bare variable passes like the duration word of timeout, the command behind it still analyzed; a sign or a word as the interval stays refused', () => {
+    const passed = ["watch -n .5 'git status'", "watch -n 1e1 'git status'", "watch -n 5. 'git status'", "watch --int=.5 'git status'", `watch -n "$i" 'git status'`, "watch -n $i 'git status'", "watch -n ${i} 'git status'", "watch -n$i 'git status'", "watch --interval=$i 'git status'", "watch -n 0.5 'git status'", "watch -n 2E-1 'git status'"];
+    const blocked = ['watch -n kill -9 -1', "watch -n -5 'git status'", 'watch --interval pkill -f worker', `watch -n "$i" 'kill -9 -1'`, "watch -n .5 'kill -9 -1'", 'watch -n 1e1 pkill -f worker', "watch -n 'a b' 'git status'"];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('watch -n kill -9 -1'))).toMatch(/non-numeric interval/);
+  });
+  it('(34k) a literal marker is not a separator: a semicolon still quoted for the re-parsed line and a marker byte the user typed stay words of the line (echo prints), the quoted semicolon handed on as a word stays a separator', () => {
+    const passed = [`eval 'echo find ";" kill -9' $(pgrep -f x)`, `watch 'echo find ";" kill -9' $(pgrep -f x)`, "watch echo $'\\x04' kill -9 -1", "eval echo $'\\x04' kill -9 -1", `watch 'echo find ";" kill -9 -1'`, "bash -c 'echo find \\; kill -9 -1'", `watch 'echo find ";" kill -9 $(pgrep -f x)'`, `trap 'echo find ";" kill -9 -1' EXIT`];
+    const blocked = ["watch echo find ';' kill -9 -1", "watch echo find ';' kill -9 $(pgrep -f x)", "eval echo find ';' kill -9 $(pgrep -f x)", "watch echo $'\\x04' ';' kill -9 -1"];
+    const stillBlocked = ["find . >/dev/null; watch 'echo hi \\; kill -9 -1'"]; // the word walk strips the backslash of the escaped semicolon (fail-closed, as on the pushed head)
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    for (const c of stillBlocked) expect(denied(respond(c)), c).toBe(true);
+  });
+  it('(34l) an ANSI C body of watch keeps its inner quotes, and a separator inside the quoted body of one find -exec group does not hide the killer of the next group', () => {
+    const blocked = [`watch $'xargs -a "my pids.txt" kill -9'`, `eval $'env -u "X Y" kill -9 -1'`, "find . -exec sh -c 'true; echo hi' \\; -exec kill -9 -1 \\;", "find . -exec sh -c 'true && echo hi' \\; -exec pkill -f worker \\;", "find . -exec sh -c 'true | cat' {} + -exec kill -9 -1 \\;"];
+    const passed = [`watch $'xargs -a "my pids.txt" kill -0'`, `watch $'env -u "X Y" ls'`, "find . -exec sh -c 'true; echo hi' \\; -exec true \\;", "find . -exec sh -c 'true; echo kill -9 -1' \\;", "find . -exec grep 'a;b' {} \\; -exec echo kill \\;"];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond("find . -exec sh -c 'true; echo hi' \\; -exec kill -9 -1 \\;"))).toMatch(/find -exec of a killing command/);
   });
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
