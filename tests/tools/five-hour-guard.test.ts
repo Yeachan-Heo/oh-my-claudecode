@@ -3,12 +3,12 @@
 // (see five-hour-guard-support.ts); the guard runs with a 0.2 s tick and a 5 s heartbeat, the hook with a 0.1 s poll.
 // The budgets of the waits are generous on purpose: the tests check what happens, not how fast.
 import { afterAll, describe, expect, it } from 'vitest';
-import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
+import { spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, openSync, truncateSync, linkSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import {
   ENV, CONFIG_DIR, HOME_DIR, ENTRY_MODULE, GUARD, HOOK, SETTINGS_TOOL, UNIT, PYBIN, generatedCommand, HAS_PYTHON3, cleanup, fixture, hookHeld, hookInput, hookPasses, now, pauseDoc,
-  readJson, readText, runPyCode, runSync, shellQuote, sleep, spawnPy, spawnPyCode, startHook, waitFor, writeCache, writeCacheFull, writeGoldenCache, writePause, writePauseV3, writeTranscript, GOLDEN, type Fixture, type Proc,
+  readJson, readText, runPyCode, runSync, shellQuote, sleep, SLOT_HOLD, SLOTS_LIB, spawnPy, spawnPyCode, startHook, waitFor, writeCache, writeCacheFull, writeGoldenCache, writePause, writePauseV3, writeTranscript, GOLDEN, type Fixture, type Proc,
 } from './five-hour-guard-support.js';
 
 afterAll(cleanup);
@@ -7165,6 +7165,106 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
       writeCacheFull(f, reading({ weeklyPercent: 10, scopedWeeklyBuckets: bucket(9) }));
       await waitFor(() => /RESUMED \(weekly week reset seen early: weekly 10 %\): pause file removed/.test(readText(f.log)), 20000, 'the weekly leave');
       await waitFor(() => /end of input/.test(readText(p.report)) && /pause_command ended \(status 0\)/.test(readText(f.log)), 20000, 'pause_command ends with the pause');
+    } finally { await stopGuard(g); }
+  });
+});
+
+// The provider pool of OMC: while a pause that holds every session lasts, the guard runs the slot holder
+// (scripts/provider/provider-slot-hold.cjs) as its pause_command, and the holder keeps every free session slot
+// of the profile taken (docs/PROVIDER-WORKERS.md, session slots), so no new provider session can start. The
+// profiles file and the state directory of the holder live in the fixture directory, so the pool of the test is
+// the only one it can reach.
+const START_PROBE = [
+  'const { acquireSlot } = require(process.argv[1]);',
+  'const profile = { limits: { maxSessions: Number(process.env.OMC_PROVIDER_MAX_SESSIONS), slotWaitMs: Number(process.env.OMC_PROVIDER_SLOT_WAIT_MS) } };',
+  'const r = acquireSlot(profile, process.env);',
+  'console.log(JSON.stringify({ ok: r.ok, reason: r.ok ? undefined : r.reason }));',
+].join('\n');
+const slotEnv = (f: Fixture, limit: number): NodeJS.ProcessEnv => {
+  const profiles = join(f.dir, 'providers.jsonc');
+  writeFileSync(profiles, JSON.stringify({
+    defaultProfile: 'tests',
+    profiles: { tests: { baseUrl: 'http://127.0.0.1:9/v1', apiKey: { file: join(f.dir, 'key') }, models: { opus: { id: 'opus-tests' }, sonnet: { id: 'sonnet-tests' } } } },
+  }), 'utf8');
+  return { ...ENV, OMC_PROVIDER_PROFILES_FILE: profiles, OMC_PROVIDER_STATE_DIR: join(f.dir, 'provider-state'), OMC_PROVIDER_MAX_SESSIONS: String(limit), OMC_PROVIDER_SLOT_WAIT_MS: '300' };
+};
+const slotsDir = (f: Fixture) => join(f.dir, 'provider-state', 'slots');
+const slotFiles = (dir: string): string[] => (existsSync(dir) ? readdirSync(dir).filter((n) => /^slot-/.test(n)).sort() : []);
+const liveSlotFiles = (dir: string): string[] => slotFiles(dir).filter((n) => { try { process.kill(readJson(join(dir, n)).pid, 0); return true; } catch { return false; } });
+const startProbe = (env: NodeJS.ProcessEnv) => {
+  const r = spawnSync(process.execPath, ['-e', START_PROBE, SLOTS_LIB], { encoding: 'utf8', env, timeout: 30000 });
+  expect(r.status, `the start probe: ${r.stderr}`).toBe(0);
+  return JSON.parse(r.stdout) as { ok: boolean; reason?: string };
+};
+describe.skipIf(!HAS_PYTHON3)('five-hour guard holds the provider pool during a pause', { timeout: 90000 }, () => {
+  it('pause_command holds the free session slots of the provider pool while the pause lasts and releases only its own when it ends', async () => {
+    const f = nearLimit('pause-command-slot-hold', 50);
+    const env = slotEnv(f, 2);
+    const slots = slotsDir(f);
+    writeConfig(f, { pause_command: [process.execPath, SLOT_HOLD], settings_file: '' });
+    // a live session of another process holds one of the two slots before the pause begins
+    const other = spawn('sleep', ['30'], { env: ENV, stdio: 'ignore' });
+    try {
+      mkdirSync(slots, { recursive: true });
+      writeFileSync(join(slots, 'slot-other.json'), JSON.stringify({ pid: other.pid, ts: Date.now() }), 'utf8');
+      const g = spawnPy(GUARD, guardArgs(f), { env });
+      try {
+        await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
+        await sleep(600);
+        expect(startProbe(env).ok, 'a start finds a free slot while no pause is in force').toBe(true);
+        setUsage(f, 98);
+        await waitFor(() => existsSync(f.pause), 20000, 'the pause');
+        await waitFor(() => liveSlotFiles(slots).length === 2, 20000, 'the holder fills the pool (both slots live: the other session and its own)');
+        const pids = new Set(slotFiles(slots).map((n) => readJson(join(slots, n)).pid));
+        expect(pids.size, 'two owners: the other session and the holder').toBe(2);
+        const refused = startProbe(env);
+        expect(refused.ok, 'a start finds no free slot while the pause holds').toBe(false);
+        expect(refused.reason).toMatch(/no free provider session slot/);
+        setUsage(f, 10);
+        await waitFor(() => /RESUMED/.test(readText(f.log)), 20000, 'the resume');
+        await waitFor(() => slotFiles(slots).length === 1, 20000, 'the holder released its own slot and left the slot of the other session alone');
+        expect(slotFiles(slots), 'the surviving slot is the one of the other session').toEqual(['slot-other.json']);
+        expect(startProbe(env).ok, 'a start finds a free slot again').toBe(true);
+        expect(g.out).toMatch(/holding free provider session slots \(limit 2\)/);
+        expect(g.out).toMatch(/pause_command ended \(status 0\)/);
+        expect(g.out).not.toMatch(/ERROR|WARNING \(pause-command/);
+      } finally { await stopGuard(g); }
+    } finally { other.kill('SIGKILL'); }
+  });
+
+  it('the pool unlocks when the guard is killed: the pipe of the holder closes and its slot is released', async () => {
+    const f = nearLimit('pause-command-slot-hold-kill', 50);
+    const env = slotEnv(f, 1);
+    const slots = slotsDir(f);
+    writeConfig(f, { pause_command: [process.execPath, SLOT_HOLD], settings_file: '' });
+    const g = spawnPy(GUARD, guardArgs(f), { env });
+    try {
+      await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
+      setUsage(f, 98);
+      await waitFor(() => slotFiles(slots).length === 1, 20000, 'the holder holds the only slot');
+      g.child.kill('SIGKILL');
+      await waitFor(() => slotFiles(slots).length === 0, 20000, 'the system closed the pipe of the holder: it released its slot');
+      expect(startProbe(env).ok, 'a start finds a free slot after the guard died').toBe(true);
+    } finally { await stopGuard(g); }
+  });
+
+  it('a holder that dies during the pause is run again and fills the pool again', async () => {
+    const f = nearLimit('pause-command-slot-hold-restart', 50);
+    const env = slotEnv(f, 1);
+    const slots = slotsDir(f);
+    writeConfig(f, { pause_command: [process.execPath, SLOT_HOLD], settings_file: '' });
+    const g = spawnPy(GUARD, guardArgs(f), { env });
+    try {
+      await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
+      setUsage(f, 98);
+      await waitFor(() => slotFiles(slots).length === 1, 20000, 'the holder holds the only slot');
+      const first = readJson(join(slots, slotFiles(slots)[0])).pid as number;
+      process.kill(first, 'SIGKILL');   // the holder is a child of the guard that this test started: the test ends its own process
+      await waitFor(() => {
+        const files = slotFiles(slots);
+        return files.length === 1 && readJson(join(slots, files[0])).pid !== first;
+      }, 20000, 'run again as a new process with the pool full again');
+      expect(g.out).toMatch(/WARNING \(pause-command-ended\): pause_command ended with status/);
     } finally { await stopGuard(g); }
   });
 });
