@@ -524,8 +524,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(reasonOf(respond('pid=$!; if pid=$(pgrep -f node); then kill -9 $pid; fi'))).toMatch(/not known to be a pid/);
   });
   it('(28c) the long value options of xargs (--arg-file, --delimiter, --process-slot-var, also as abbreviations) keep their value off the command position', () => {
-    const blocked = ['xargs --arg-file pids.txt kill -9', 'xargs --arg-file=pids.txt kill -9', 'xargs --ar pids.txt kill -9', 'xargs --delimiter , kill -9', 'xargs --process-slot-var V kill -9', 'pgrep -f x | xargs --arg-file pids.txt kill -9', "xargs --arg-file pids.txt sh -c 'kill -9 {}'"];
-    const passed = ['xargs --arg-file pids.txt kill -0', 'xargs --replace echo pre_{}', 'xargs --max-procs 2 kill -9', 'xargs -a pids.txt kill -0'];
+    const blocked = ['xargs --arg-file pids.txt kill -9', 'xargs --arg-file=pids.txt kill -9', 'xargs --ar pids.txt kill -9', 'xargs --delimiter , kill -9', 'xargs --process-slot-var V kill -9', 'pgrep -f x | xargs --arg-file pids.txt kill -9', "xargs --arg-file pids.txt sh -c 'kill -9 {}'", 'xargs --max-procs 2 kill -9'];
+    const passed = ['xargs --arg-file pids.txt kill -0', 'xargs --replace echo pre_{}', 'xargs -a pids.txt kill -0'];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond('xargs --arg-file pids.txt kill -9'))).toMatch(/behind xargs/);
   });
@@ -854,6 +854,210 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const passed = [`trap 'echo find ";" kill -9 -1' EXIT`, "trap 'watch echo find' EXIT", "trap -- 'eval echo done' INT TERM", "pid=$!; trap 'kill $pid' EXIT", `pid="$!"; trap 'kill $pid' TERM`, "pid=$!; echo $(trap 'kill $pid' TERM)", "pid=$!; trap 'watch -x kill $pid' EXIT", "trap 'kill $pid' EXIT; sleep 60 & pid=$!", "echo $(trap 'kill $pid' EXIT; sleep 60 & pid=$!)"];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond(`trap 'watch echo find ";" kill -9 -1' EXIT`))).toMatch(/kill to every process/);
+  });
+  it('(35a) the options with a value of every wrapper are read from the tables of the tools (long, separate, glued, abbreviated, a variable as the value): sudo --user, stdbuf --output, xargs --max-args/--max-procs/--max-chars, timeout --signal, taskset --cpu-list with a variable, env -a/-iu, nice --adjustment, ionice --class, chrt, unshare, flock, so the killer behind them is refused and ordinary work passes', () => {
+    const blocked = [
+        "sudo --user root kill -9 -1",
+        "sudo -u root kill -9 -1",
+        "sudo -nu root kill -9 -1",
+        "sudo --use root kill -9 -1",
+        "sudo --group root kill -9 -1",
+        "sudo --prompt x kill -9 -1",
+        "sudo --user=root kill -9 -1",
+        "U=root; sudo -u \"$U\" kill -9 -1",
+        "sudo -Eu root kill -9 -1",
+        "stdbuf --output L kill -9 -1",
+        "stdbuf -o L kill -9 -1",
+        "stdbuf -oL kill -9 -1",
+        "stdbuf --out L kill -9 -1",
+        "stdbuf --output=L kill -9 -1",
+        "printf \"1\\n\" | xargs --max-args 1 kill -9 -1",
+        "printf \"1\\n\" | xargs --max-procs 1 kill -9 -1",
+        "printf \"1\\n\" | xargs --max-chars 100 kill -9 -1",
+        "xargs --arg-file /dev/null kill -9 -1",
+        "printf \"1\\n\" | xargs -n 1 kill -9 -1",
+        "printf \"1\\n\" | xargs -n1 kill -9 -1",
+        "printf \"1\\n\" | xargs --max-a 1 kill -9 -1",
+        "printf \"1\\n\" | xargs -rn 1 kill -9 -1",
+        "timeout --signal KILL 5 kill -9 -1",
+        "timeout -s KILL 5 kill -9 -1",
+        "timeout --kill-after 1 5 kill -9 -1",
+        "timeout --sig KILL 5 kill -9 -1",
+        "timeout -sKILL 5 kill -9 -1",
+        "T=5; timeout \"$T\" kill -9 -1",
+        "T=5; timeout --foreground \"$T\" kill -9 -1",
+        "CPUS=0; taskset --cpu-list \"$CPUS\" kill -9 -1",
+        "CPUS=0; taskset -c \"$CPUS\" kill -9 -1",
+        "MASK=1; taskset \"$MASK\" kill -9 -1",
+        "taskset --cpu-list 0 kill -9 -1",
+        "env --argv0 x kill -9 -1",
+        "env -a x kill -9 -1",
+        "env -iu FOO kill -9 -1",
+        "env --unset FOO kill -9 -1",
+        "env --chdir /tmp kill -9 -1",
+        "nice --adjustment 5 kill -9 -1",
+        "nice -n 5 kill -9 -1",
+        "nice -5 kill -9 -1",
+        "nice --adj 5 kill -9 -1",
+        "ionice --class 2 --classdata 4 kill -9 -1",
+        "ionice -c2 -n4 kill -9 -1",
+        "ionice --class 3 kill -9 -1",
+        "chrt --other 0 kill -9 -1",
+        "chrt -o 0 kill -9 -1",
+        "chrt --fifo 10 kill -9 -1",
+        "P=10; chrt -f \"$P\" kill -9 -1",
+        "P=10; chrt --rr \"$P\" kill -9 -1",
+        "P=0; chrt -o \"$P\" kill -9 -1",
+        "setsid --fork kill -9 -1",
+        "setsid -f kill -9 -1",
+        "setsid --wait kill -9 -1",
+        "unshare --propagation private kill -9 -1",
+        "unshare --root / kill -9 -1",
+        "unshare --wd /tmp kill -9 -1",
+        "unshare -R / kill -9 -1",
+        "unshare --setuid 0 kill -9 -1",
+        "unshare --map-root-user --user kill -9 -1",
+        "unshare --user kill -9 -1",
+        "flock --timeout 1 /dev/null kill -9 -1",
+        "flock --wait 1 /dev/null kill -9 -1",
+        "flock -E 3 /dev/null kill -9 -1",
+        "flock --conflict-exit-code 3 /dev/null kill -9 -1",
+        "F=/dev/null; flock \"$F\" kill -9 -1",
+        "timeout $(echo 5) kill -9 -1",
+        "OPTS=\"-u root\"; sudo $OPTS kill -9 -1",
+        "watch -q kill -9 -1",
+        "watch --equexit kill -9 -1",
+        "watch -q 1 kill -9 -1"
+      ];
+    const passed = [
+        "sudo --user root ls",
+        "watch -q 2 echo hi",
+        "sudo --user kill ls",
+        "sudo --us kill ls",
+        "timeout --signal KILL 5 sleep 10",
+        "taskset --cpu-list \"$CPUS\" make",
+        "stdbuf --output L tail -f log",
+        "printf 1 | xargs --max-args 1 echo",
+        "nice --adjustment 5 make",
+        "env --argv0 x ls",
+        "ionice --class 3 make",
+        "chrt --fifo 10 make",
+        "unshare --root /tmp ls",
+        "flock --timeout 1 /tmp/l make",
+        "sudo -nu root ls",
+        "env -iu FOO ls",
+        "sudo --user root kill 1234",
+        "timeout --signal KILL 5 kill 1234",
+        "printf \"1\\n\" | xargs --replace R kill -9 -1",
+        "printf \"1\\n\" | xargs --eof Z kill -9 -1",
+        "env --block-signal INT kill -9 -1"
+      ];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('sudo --user root kill -9 -1'))).toMatch(/kill to every process/);
+    expect(reasonOf(respond('timeout --signal KILL 5 kill -9 -1'))).toMatch(/kill to every process/);
+  });
+  it('(35b) an option or a word behind a wrapper that the tables cannot classify (an unknown option, a variable or a substitution where the command should stand) is read both ways: the killer behind it is refused, the same line with an ordinary command passes', () => {
+    const blocked = [
+        "sudo --unknown-opt val kill -9 -1",
+        "sudo --unknown-opt kill -9 -1",
+        "sudo -Z val kill -9 -1",
+        "timeout $(echo 5) kill -9 -1",
+        "OPTS=\"-u root\"; sudo $OPTS kill -9 -1",
+        "sudo --foo a --bar b kill -9 -1",
+        "echo $(sudo --foo val kill -9 -1)",
+        "bash -c 'sudo --foo val kill -9 -1'",
+        "find /proc -exec sudo --foo val kill -9 {} \\;",
+        "strace -Q val kill -9 -1",
+        "xargs --zzz 1 kill -9",
+        "timeout \"$T\" pkill -f worker",
+        "nice $N kill $(pgrep -f x)"
+      ];
+    const passed = [
+        "sudo --unknown-opt val ls",
+        "timeout \"$T\" sleep 1",
+        "sudo $OPTS ls -l",
+        "sudo --foo val kill 1234",
+        "pid=$!; sudo --foo val kill $pid",
+        "nice $N make test",
+        "env $VARS make",
+        "timeout $(echo 5) sleep 1"
+      ];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('sudo --unknown-opt val kill -9 -1'))).toMatch(/kill to every process/);
+  });
+  it('(35c) every write to a variable cancels the recorded pid of $!, not only the bare assignment: +=, an element or an array, read, mapfile, printf -v, declare, local, export, let, arithmetic, a for loop, a name reference, a descriptor variable, a variable name or a code word in a variable, and a function that writes it; a plain pid=$! and a literal pid above 1 keep it', () => {
+    const blocked = [
+        "pid=$!; if pid+=$'\\n'$(pgrep -f node); then kill -9 $pid; fi",
+        "pid=$!; pid+=$(pgrep -f x); kill $pid",
+        "pid=\"$! $(pgrep -f x)\"; kill $pid",
+        "pid=$!; pid[0]=$(pgrep -f x); kill $pid",
+        "pid=$!; pid=($(pgrep -f x)); kill $pid",
+        "pid=$!; read pid <<< $(pgrep -f x); kill $pid",
+        "pid=$!; mapfile -t pid <<< $(pgrep -f x); kill $pid",
+        "pid=$!; printf -v pid \"%s\" $(pgrep -f x); kill $pid",
+        "pid=$!; declare pid=$(pgrep -f x); kill $pid",
+        "f() { local pid=$!; local pid=$(pgrep -f x); kill $pid; }; f",
+        "pid=$!; export pid=$(pgrep -f x); kill $pid",
+        "pid=$!; let pid=$(pgrep -f x); kill $pid",
+        "pid=$!; ((pid=4242)); kill $pid",
+        "pid=$!; ((pid+=4242)); kill $pid",
+        "pid=$!; (( pid++ )); kill $pid",
+        "pid=$!; for pid in $(pgrep -f x); do kill $pid; done",
+        "v=pid; pid=$!; read -r \"$v\" <<< $(pgrep -f x); kill $pid",
+        "c='pid=$(pgrep -f x)'; pid=$!; eval \"$c\"; kill $pid",
+        "pid=$!; declare -n ref=pid; ref=$(pgrep -f x); kill $pid",
+        "pid=$!; exec {pid}>/dev/null; kill $pid",
+        "pid=$!; coproc pid { sleep 1; }; kill $pid",
+        "pid=$!; declare -a pid=($(pgrep -f x)); kill $pid",
+        "pid=$!; select pid in $(pgrep -f x); do kill $pid; break <<< 1; done <<< 1",
+        "pid=$!; typeset pid=$(pgrep -f x); kill $pid",
+        "pid=$!; if read pid <<< $(pgrep -f x); then kill $pid; fi",
+        "pid=$!; : $((pid=4242)); kill $pid",
+        "pid=$!; arr[pid=4242]=1; kill $pid",
+        "pid=$!; readonly pid=$(pgrep -f x); kill $pid",
+        "pid=$!; pid=$!$(pgrep -f x); kill $pid",
+        "pid=$!; { pid=$(pgrep -f x); }; kill $pid",
+        "pid=$!; f() { pid=$(pgrep -f x); }; f; kill $pid",
+        "f() { pid=$(pgrep -f x); }; pid=$!; f; kill $pid",
+        "pid=$!; for ((pid=4242; pid<4243; pid++)); do kill $pid; done",
+        "pid=$!; let \"pid += 4242\"; kill $pid",
+        "pid=$!; read -r pid <<< 4242; kill $pid",
+        "pid=$!; trap 'kill $pid' EXIT; pid+=4242",
+        "pid=$!; pid=-1; kill $pid",
+        "pid=$!; pid=1; kill $pid",
+        "pid=$!; pid=; kill $pid",
+        "pid=$!; f() { pid=$(pgrep -f x); }; kill $pid"
+      ];
+    const passed = [
+        "pid=$!; kill $pid",
+        "pid=$!; echo \"pid=$pid\"; kill $pid",
+        "pid=$!; export -n pid; kill $pid",
+        "pid=$!; echo $pid; kill $pid",
+        "pid=$!; x=$(echo hi); kill $pid",
+        "pid=$!; pid=$!; kill $pid",
+        "pid=$(pgrep -f x); pid=$!; kill $pid",
+        "pid=$!; : ${pid:=4242}; kill $pid",
+        "pid=$!; unset pid; kill $pid",
+        "echo 'pid=$(pgrep -f x)' > /tmp/nope-r3.sh 2>/dev/null; pid=$!; kill $pid",
+        "pid=$!; local pid 2>/dev/null; kill $pid",
+        "pid=$!; pid=12345; kill $pid",
+        "kill $!",
+        "pid=$!; f() { echo hi; }; kill $pid",
+        "start() { sleep 5 & pid=$!; }; start; kill $pid"
+      ];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond("pid=$!; pid+=$(pgrep -f x); kill $pid"))).toMatch(/not known to be a pid or group of this session/);
+  });
+  it('(35d) the action of trap that reads a variable is refused when any write to it follows the trap (+=, read, a for loop), not only a bare assignment', () => {
+    const blocked = [
+        "pid=$!; trap 'kill $pid' TERM; pid+=4242",
+        "pid=$!; trap 'kill $pid' EXIT; pid+=4242",
+        "pid=$!; trap 'kill $pid' EXIT; read pid",
+        "pid=$!; trap 'kill $pid' TERM; for pid in 1 2; do :; done"
+      ];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))) }).toEqual({ missed: [] });
+    expect(reasonOf(respond("pid=$!; trap 'kill $pid' EXIT; pid+=4242"))).toMatch(/not known to be a pid or group of this session/);
+    expect(reasonOf(respond("pid=$!; trap 'kill $pid' TERM; pid+=4242"))).toMatch(/assignment behind the trap/);
   });
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');

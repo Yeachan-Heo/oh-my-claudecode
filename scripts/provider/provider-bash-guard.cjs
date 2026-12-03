@@ -87,36 +87,66 @@ function guardConfig(env = process.env) {
 
 const WRAPPERS = new Set(['env', 'exec', 'sudo', 'nohup', 'command', 'time', 'nice', 'stdbuf', 'setsid', 'xargs', 'timeout', 'builtin', 'ionice', 'chrt', 'taskset', 'script', 'eval', 'doas', 'su', 'unshare', 'watch', 'flock', 'strace', 'ltrace', 'busybox', 'runuser']);
 const SHELL_WORDS = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'coproc', 'time']);
-// Wrapper options, per wrapper: the flags that take a value (a wrapper without an entry takes none)
-// and the flags whose value is the command that runs (su -c, runuser -c, env -S, flock -c, script -c);
-// the command value is pushed back into the words and checked like a command.
+// Wrapper options, per wrapper, from the usage text of the tool as installed (GNU coreutils, util-linux, procps-ng, sudo, findutils, busybox; doas, strace
+// and ltrace from their manual pages): `value` are the options with a required value (a separate word, glued as -uroot or --user=root, and every unique
+// long abbreviation), `flag` the options without one, `optional` the options whose value only comes glued (xargs -e/--eof, -i/--replace, -l/--max-lines,
+// unshare --mount[=file], script -t[file]): the word behind such an option is not its value. A wrapper without an entry has no options. The command
+// flags of the second table (su -c, runuser -c, env -S, flock -c, script -c) carry the command that runs; that value is pushed back into the words
+// and checked like a command. An option the tables of the wrapper do not list is `unknown` (optionKind): the walks cannot tell whether it takes the
+// next word, so unclassifiedAlternatives analyzes the line a second time without it.
+const optionSet = (s) => new Set(s.split(' ').filter(Boolean));
 const WRAPPER_VALUE_OPTIONS = new Map([
-  ['env', new Set(['-u', '--unset', '-C', '--chdir'])],
-  ['exec', new Set(['-a'])],
-  ['sudo', new Set(['-u', '-g', '-C', '-D', '-R', '-U', '-r', '-t', '-p', '-h'])],
-  ['nohup', new Set()],
-  ['command', new Set()],
-  ['time', new Set(['-o', '-f'])],
-  ['nice', new Set(['-n'])],
-  ['stdbuf', new Set(['-o', '-i', '-e'])],
-  ['setsid', new Set()],
-  ['xargs', new Set(['-I', '-L', '-n', '-P', '-s', '-E', '-a', '-e', '-d', '--arg-file', '--delimiter', '--process-slot-var'])], // the long options with a required value; -i/--replace, -e/--eof, -L/--max-lines etc. take their value glued only
-  ['timeout', new Set(['-k', '-s'])],
-  ['builtin', new Set()],
-  ['ionice', new Set(['-n', '-c'])],
-  ['chrt', new Set(['-r', '-f', '-b', '-T'])],
-  ['taskset', new Set(['-c'])],
-  ['script', new Set(['-t'])],
-  ['eval', new Set()],
-  ['doas', new Set(['-a', '-u', '-C'])],
-  ['su', new Set(['-s', '-w'])],
-  ['unshare', new Set(['--propagation'])],
-  ['watch', new Set(['-n', '--interval'])],
-  ['flock', new Set(['-w', '-E', '-T', '-i'])],
-  ['strace', new Set(['-e', '-o', '-p', '-s', '-S', '-u', '-E'])],
-  ['ltrace', new Set(['-e', '-o', '-p', '-n', '-s'])],
-  ['busybox', new Set()],
-  ['runuser', new Set(['-u', '--user', '-g', '--group', '-s', '--shell'])],
+  ['env', optionSet('-u --unset -C --chdir -a --argv0')],
+  ['exec', optionSet('-a')],
+  ['sudo', optionSet('-C --close-from -D --chdir -g --group -h --host -p --prompt -R --chroot -r --role -t --type -T --command-timeout -U --other-user -u --user')],
+  ['time', optionSet('-o --output -f --format')],
+  ['nice', optionSet('-n --adjustment')],
+  ['stdbuf', optionSet('-i --input -o --output -e --error')],
+  ['xargs', optionSet('-a --arg-file -d --delimiter -E -I -L -n --max-args -P --max-procs -s --max-chars --process-slot-var')],
+  ['timeout', optionSet('-k --kill-after -s --signal')],
+  ['ionice', optionSet('-c --class -n --classdata -p --pid -P --pgid -u --uid')],
+  ['chrt', optionSet('-T --sched-runtime -P --sched-period -D --sched-deadline')],
+  ['script', optionSet('-I --log-in -O --log-out -B --log-io -T --log-timing -m --logging-format -E --echo -o --output-limit')],
+  ['doas', optionSet('-a -C -u')],
+  ['su', optionSet('-s --shell -w --whitelist-environment -g --group -G --supp-group')],
+  ['unshare', optionSet('-l --load-interp --propagation -R --root -w --wd -S --setuid -G --setgid --map-user --map-group --map-users --map-groups --setgroups --monotonic --boottime')],
+  ['watch', optionSet('-n --interval -q --equexit')],
+  ['flock', optionSet('-w --timeout --wait -E --conflict-exit-code')],
+  ['strace', optionSet('-a --columns -b --detach-on -e --trace -E --env -I --interruptible -o --output -O -p --attach -P --trace-path -s --string-limit -S --summary-sort-by -u --user -U --summary-columns -X --status --signal --inject --fault --read --write')],
+  ['ltrace', optionSet('-a -A -D -e -F -l -n -o -p -s -u -w -x')],
+  ['runuser', optionSet('-u --user -g --group -G --supp-group -s --shell -w --whitelist-environment')],
+]);
+const WRAPPER_FLAG_OPTIONS = new Map([
+  ['env', optionSet('-i --ignore-environment -0 --null -v --debug --list-signal-handling --help --version')],
+  ['exec', optionSet('-c -l')],
+  ['sudo', optionSet('-A --askpass -b --background -B --bell -E --preserve-env -e --edit -H --set-home -i --login -K --remove-timestamp -k --reset-timestamp -l --list -n --non-interactive -P --preserve-groups -S --stdin -s --shell -V --version -v --validate --help')],
+  ['nohup', optionSet('--help --version')],
+  ['command', optionSet('-p -v -V')],
+  ['time', optionSet('-a --append -p --portability -q --quiet -v --verbose -V --version -h --help')],
+  ['nice', optionSet('--help --version')],
+  ['stdbuf', optionSet('--help --version')],
+  ['setsid', optionSet('-c --ctty -f --fork -w --wait -h -V --help --version')],
+  ['xargs', optionSet('-0 --null -o --open-tty -p --interactive -r --no-run-if-empty -t --verbose -x --exit --show-limits --help --version')],
+  ['timeout', optionSet('-f --foreground -p --preserve-status -v --verbose --help --version')],
+  ['ionice', optionSet('-t --ignore -h -V --help --version')],
+  ['chrt', optionSet('-a --all-tasks -b --batch -d --deadline -f --fifo -i --idle -m --max -o --other -p --pid -r --rr -R --reset-on-fork -v --verbose -h -V --help --version')],
+  ['taskset', optionSet('-a --all-tasks -p --pid -c --cpu-list -h -V --help --version')],
+  ['script', optionSet('-a --append -e --return -f --flush --force -q --quiet -h -V --help --version')],
+  ['doas', optionSet('-L -n -s')],
+  ['su', optionSet('-m -p --preserve-environment -l --login -f --fast -P --pty -T --no-pty -h -V --help --version')],
+  ['unshare', optionSet('-r --map-root-user -c --map-current-user --map-auto -f --fork --keep-caps -h -V --help --version')],
+  ['watch', optionSet('-b --beep -c --color -C --no-color -e --errexit -g --chgexit -p --precise -r --no-rerun -t --no-title -w --no-wrap -x --exec -h -v --help --version')],
+  ['flock', optionSet('-s --shared -x --exclusive -u --unlock -n --nonblock -o --close -F --no-fork --fcntl --verbose -h -V --help --version')],
+  ['strace', optionSet('-c -C -d -D -f -F -h -i -k -n -q -r -t -T -v -V -x -y -z -Z --help --version')],
+  ['ltrace', optionSet('-c -C -d -f -h -i -L -r -S -t -T -V --help --version')],
+  ['runuser', optionSet('-m -p --preserve-environment -l --login -f --fast -P --pty -T --no-pty -h -V --help --version')],
+]);
+const WRAPPER_OPTIONAL_OPTIONS = new Map([
+  ['env', optionSet('--block-signal --default-signal --ignore-signal')],
+  ['xargs', optionSet('-e --eof -i --replace -l --max-lines')],
+  ['script', optionSet('-t --timing')],
+  ['unshare', optionSet('-m --mount -u --uts -i --ipc -n --net -p --pid -U --user -C --cgroup -T --time --mount-proc --mount-binfmt --kill-child')],
+  ['watch', optionSet('-d --differences')],
 ]);
 const WRAPPER_COMMAND_VALUE = new Map([
   ['su', new Set(['-c', '--command', '--session-command'])],
@@ -160,15 +190,15 @@ const commandValueGluedArg = (program, option) => {
 };
 // Words of a wrapper that stand between its options and the command: durations (timeout 1.5, 5s,
 // 2m30s, of every wrapper, as before), assignments (env A=1), the lock file of flock (one word), the
-// cpu masks of taskset (hex, decimal, ranges and `all`) and the priority of chrt. `remaining` is the
-// word count with the current word (taskset and chrt keep the last word as the command).
+// cpu list or mask of taskset and the priority of chrt (the first word behind the options, whatever its
+// spelling: a literal, a variable, taskset --cpu-list "$CPUS"). `remaining` is the word count with the
+// current word (taskset and chrt keep the last word as the command).
 const DURATION = /^(\d+(?:\.\d+)?[smhd]?)+$/;
 const isWrapperPositional = (program, word, tookFile, remaining) => {
   if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) return true;
   if (DURATION.test(word)) return true;
   if (program === 'flock') return !tookFile;
-  if (program === 'taskset') return remaining > 1 && (/^all$|^(?:0[xX])?[0-9a-fA-F,-]+$/.test(word));
-  if (program === 'chrt') return remaining > 1 && /^\d+$/.test(word);
+  if (program === 'taskset' || program === 'chrt') return remaining > 1 && !tookFile;
   return false;
 };
 // watch: the value of -n/--interval is a required getopt_long argument and must be a number; a
@@ -179,20 +209,21 @@ const isWrapperPositional = (program, word, tookFile, remaining) => {
 // parses the value with strtod: 0.5, .5, 5., 1e1); a bare variable ($i, ${i}, "$i") passes like the
 // duration word of timeout, because the command behind it is analyzed anyway; a sign or a word
 // (-n -5, -n kill) stays refused.
-const WATCH_INTERVAL_MSG = 'watch refuses a non-numeric interval (the value of -n/--interval); pass the seconds as a number';
-const WATCH_INTERVAL_OPTION = (o) => o === '-n' || o === '--interval' || longOptionAbbreviation('watch', o, new Set(['--interval'])) !== '';
+const WATCH_INTERVAL_MSG = 'watch refuses a non-numeric interval (the value of -n/--interval, and the cycle count of -q/--equexit); pass a number';
+const WATCH_NUMBER_LONG = new Set(['--interval', '--equexit']); // -q/--equexit takes a count the same way (strtol): a word there ends watch in its usage error too
+const WATCH_INTERVAL_OPTION = (o) => o === '-n' || o === '-q' || WATCH_NUMBER_LONG.has(o) || longOptionAbbreviation('watch', o, WATCH_NUMBER_LONG) !== '';
 const NUMERIC_INTERVAL = /^(?:(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|\$[A-Za-z_]\w*)$/; // ${i} is $i after the brace strip of the text
 const watchIntervalGlued = (o) => {
-  const short = /^-n(.+)$/.exec(o);
+  const short = /^-[nq](.+)$/.exec(o);
   if (short) return short[1];
   const long = /^--([^=]+)=(.*)$/.exec(o);
-  return long && longOptionAbbreviation('watch', `--${long[1]}`, new Set(['--interval'])) !== '' ? long[2] : null;
+  return long && (WATCH_NUMBER_LONG.has(`--${long[1]}`) || longOptionAbbreviation('watch', `--${long[1]}`, WATCH_NUMBER_LONG) !== '') ? long[2] : null;
 };
 // su and runuser carry the command behind -c/--command (also behind the user word, the option parser
 // permutes), behind `--`, or (su) behind the user word; runuser takes the user behind -u, so its
 // first word without a dash already is the command (with a `--` behind it, what is behind the `--`).
 const suRunuserCommand = (program, words) => {
-  const valueOptions = program === 'su' ? ['-s', '--shell', '-w', '--whitelist-environment'] : ['-u', '--user', '-g', '--group', '-s', '--shell'];
+  const valueOptions = [...WRAPPER_VALUE_OPTIONS.get(program)];
   let at = -1;
   for (let i = 0; i < words.length; i++) {
     const x = words[i];
@@ -295,9 +326,35 @@ const killStatementPrefix = (before) => {
   if (n >= WRAPPER_LOOP_LIMIT && words.length) return WRAPPER_LIMIT_HIT; // fail-closed: the walk ended inside the wrappers, the killer position behind them is not analyzed
   return words;
 };
-// GNU xargs (findutils 4.10): the EOF string of -e comes glued (-eVALUE); a bare -e takes no separate
-// argument, so the word behind a bare -e is the command (xargs -e kill -9 runs kill -9 per input line).
-const takesValue = (program, option) => (program === 'xargs' && option === '-e' ? false : (WRAPPER_VALUE_OPTIONS.get(program) ?? new Set()).has(option) || longOptionAbbreviation(program, option, WRAPPER_VALUE_OPTIONS.get(program) ?? new Set()) !== '');
+// The kind of one option word of a wrapper, by the tables above: 'value' (the word behind it is its value), 'flag' (no separate value: a flag, an option whose
+// value only comes glued), 'glued' (the value stands in the word: --user=root, -uroot), 'end' (--) or 'unknown' (the tables of the wrapper do not list it).
+// A short cluster is read like getopt: left to right, the first letter that takes a value ends it (letters behind it are the value, none left means the next
+// word is); a long option matches any unique prefix, and a prefix that matches several options of different kinds is an error of the tool (nothing runs): flag.
+const NO_OPTIONS = new Set();
+const optionKind = (program, option) => {
+  const value = WRAPPER_VALUE_OPTIONS.get(program) ?? NO_OPTIONS;
+  const command = WRAPPER_COMMAND_VALUE.get(program) ?? NO_OPTIONS;
+  const flag = WRAPPER_FLAG_OPTIONS.get(program) ?? NO_OPTIONS;
+  const optional = WRAPPER_OPTIONAL_OPTIONS.get(program) ?? NO_OPTIONS;
+  if (option === '--') return 'end';
+  if (option.startsWith('--')) {
+    if (option.includes('=')) return 'glued';
+    const kindOf = (f) => (value.has(f) || command.has(f) ? 'value' : 'flag');
+    if (value.has(option) || command.has(option) || flag.has(option) || optional.has(option)) return kindOf(option);
+    const kinds = new Set([...value, ...command, ...flag, ...optional].filter((f) => f.startsWith('--') && f.startsWith(option)).map(kindOf));
+    if (!kinds.size) return 'unknown';
+    return kinds.size === 1 ? [...kinds][0] : 'flag';
+  }
+  if (program === 'nice' && /^-\d+$/.test(option)) return 'flag'; // nice -5 kill: the adjustment in the old spelling
+  for (let i = 1; i < option.length; i++) {
+    const f = `-${option[i]}`;
+    if (value.has(f) || command.has(f)) return i === option.length - 1 ? 'value' : 'glued';
+    if (optional.has(f)) return 'flag'; // the rest of the word is its value
+    if (!flag.has(f)) return 'unknown';
+  }
+  return 'flag';
+};
+const takesValue = (program, option) => optionKind(program, option) === 'value';
 // the command value of a glued option (-nc of flock, -lc of su, -qc of script): the last letter is the command flag and
 // the letters before it are flags that take no value
 const isCommandValueGlued = (program, option) => {
@@ -364,21 +421,102 @@ const isClaudeBinary = (t, config) => /^(~|\.\/|\.\.\/|\/)/.test(t) && (config.b
 // A pid is known to belong to this session when it is a number greater than 1 (the pids the session
 // started are known to it), the recorded pid $!, the shell pid $$, a job spec, or a variable whose
 // state at the position of the kill is still the recorded pid or a variable checked against 1 in a
-// test in the same command; a later assignment cancels the recorded pid (pid=$!; pid=$(pgrep -f x);
+// test in the same command; a later write cancels the recorded pid (pid=$!; pid=$(pgrep -f x);
 // kill $pid is a foreign pid) and a check behind the kill does not help (kill $p; [ $p -gt 1 ]).
-// The assignment can also stand in a condition or a declaration (if pid=$(pgrep -f x), while pid=,
-// a case arm `x) pid=`, declare/local/typeset/let): it counts the same way as a plain assignment.
+// Every write counts, not only the bare name=value: an appended value (pid+=...), an element or an
+// array (pid[0]=, pid=(...)), read/mapfile/readarray/getopts and printf -v / wait -p / coproc /
+// for / select with the name, a name or a code word that is a variable (read "$v", eval "$cmd":
+// unknown, so every name is written), declare/typeset/local/export/readonly/let with a value,
+// arithmetic ((pid=...), pid++, let), a descriptor variable ({pid}>file), and a name reference
+// to the variable (declare -n ref=pid, then ref=...). Only a plain name=$! with nothing appended
+// (also not by a substitution that follows in the same word) keeps the pid as the recorded one.
+// Not followed: a function body or a sourced file that assigns the name, and the two-step
+// indirection through a name that no word of the line spells.
+const SEGMENT_SPLIT = /&&|\|\||\$\(|<<<|[;|&\n(){}`]/g;
+const ASSIGN_WORD = /^([A-Za-z_]\w*)(\[[^\]]*\])?(\+?)=(.*)$/;
+const DECLARING_WORDS = new Set(['export', 'readonly', 'declare', 'typeset', 'local']);
+const TRANSPARENT_WORDS = new Set(['command', 'builtin', 'eval', 'exec']);
+const NAME_WRITERS = new Set(['read', 'mapfile', 'readarray', 'getopts']);
+const arithmeticWriteOf = (names) => {
+  const n = [...names].join('|');
+  return new RegExp(`(?<![\\w$])(?:${n})\\s*(?:\\[[^\\]]*\\]\\s*)?(?:(?:[-+*/%&^|]|<<|>>)?=(?!=)|\\+\\+|--)|(?:\\+\\+|--)\\s*(?:${n})(?!\\w)`);
+};
+const variableWrites = (name, source) => {
+  const text = source.replaceAll(GLUE, ' '); // a quoted span keeps its whitespace as the glue byte: let "pid += 1" is the words of one expression
+  const writes = []; // { index, own }
+  const names = new Set([name]);
+  const nameWord = (w) => new RegExp(`^(?:${[...names].join('|')})(?:\\[.*\\])?$`).test(w);
+  let position = 0;
+  const segments = [];
+  for (const m of text.matchAll(SEGMENT_SPLIT)) { segments.push({ from: position, line: text.slice(position, m.index), end: m[0] }); position = m.index + m[0].length; }
+  segments.push({ from: position, line: text.slice(position), end: '' });
+  for (const segment of segments) {
+    const tokens = [...segment.line.matchAll(/\S+/g)].map((m) => ({ w: m[0], at: segment.from + m.index }));
+    let i = 0;
+    while (i < tokens.length && ['if', 'while', 'until', 'elif', 'then', 'do', 'else', '!', 'time'].includes(tokens[i].w)) i++;
+    let declaring = false;
+    let reference = false;
+    for (; i < tokens.length; i++) {
+      const { w, at } = tokens[i];
+      const a = ASSIGN_WORD.exec(w);
+      if (a) {
+        if (declaring && reference && names.has(a[4])) names.add(a[1]); // declare -n ref=pid: a write to ref is a write to pid
+        if (names.has(a[1])) {
+          const plain = !a[2] && a[3] === '';
+          const recorded = plain && a[4] === '$!' && !(i === tokens.length - 1 && (segment.end === '$(' || segment.end === '`')); // $! followed by a substitution in the same word is the recorded pid with more behind it
+          writes.push({ index: at, own: recorded ? true : (plain && /^\d+$/.test(a[4]) && Number(a[4]) > 1 ? null : false) }); // a literal pid above 1 leaves the state as it was (a pid the session started is known); every other value or form cancels the recorded pid
+        }
+        continue;
+      }
+      if (declaring && w.startsWith('-')) { if (/^-[A-Za-z]*n/.test(w)) reference = true; continue; }
+      if (DECLARING_WORDS.has(w)) { declaring = true; reference = false; continue; }
+      if (TRANSPARENT_WORDS.has(w)) {
+        if (w === 'eval' && tokens.slice(i + 1).some((x) => x.w.startsWith('$'))) writes.push({ index: at, own: false }); // the code of eval is a variable: it can assign anything
+        continue;
+      }
+      const rest = tokens.slice(i + 1);
+      if (w === 'let') { if (arithmeticWriteOf(names).test(rest.map((x) => x.w).join(' '))) writes.push({ index: at, own: false }); break; } // the arguments of let are one expression each, and quoted spaces split them: let "pid += 1"
+      if (NAME_WRITERS.has(w) && rest.some((x) => nameWord(x.w) || x.w.startsWith('$'))) writes.push({ index: at, own: false });
+      else if (w === 'printf' || w === 'wait') {
+        const flag = w === 'printf' ? '-v' : '-p';
+        const k = rest.findIndex((x) => x.w === flag || (w === 'printf' && x.w.startsWith('-v')) );
+        if (k >= 0) {
+          const target = rest[k].w === flag ? rest[k + 1]?.w : rest[k].w.slice(2);
+          if (target !== undefined && (nameWord(target) || target.startsWith('$'))) writes.push({ index: at, own: false });
+        }
+      } else if ((w === 'for' || w === 'select' || w === 'coproc') && rest.length && nameWord(rest[0].w)) writes.push({ index: at, own: false });
+      break;
+    }
+  }
+  const arithmetic = arithmeticWriteOf(names);
+  for (let open = text.indexOf('(('); open >= 0; open = text.indexOf('((', open + 2)) { // ((pid=...)), $((pid++)): the span up to the closing ))
+    const close = text.indexOf('))', open + 2);
+    if (arithmetic.test(text.slice(open + 2, close < 0 ? text.length : close))) writes.push({ index: open, own: false });
+  }
+  for (const m of text.matchAll(/\w\[([^\]\n]*)\]/g)) if (arithmetic.test(m[1])) writes.push({ index: m.index, own: false }); // an index is arithmetic too: a[pid++]=x
+  for (const m of text.matchAll(/(?:\bfunction\s+[\w.-]+\s*(?:\(\s*\))?|[\w.-]+\s*\(\s*\))\s*\{/g)) { // a function body runs at every call behind it, wherever the call stands: a write in a body is a write at an unknown later place
+    let depth = 1;
+    let end = m.index + m[0].length;
+    for (; end < text.length && depth > 0; end++) { if (text[end] === '{') depth++; else if (text[end] === '}') depth--; }
+    if (variableWrites(name, text.slice(m.index + m[0].length, end)).some((w) => w.own === false)) writes.push({ index: end, own: false, always: true });
+  }
+  const descriptor = new RegExp(`(?<![$\\w])\\{(?:${[...names].join('|')})\\}\\s*(?:[<>]|&>)`, 'g'); // exec {pid}>file stores a descriptor number in pid
+  for (const m of text.matchAll(descriptor)) writes.push({ index: m.index, own: false });
+  return writes;
+};
 const variableOwnAt = (name, text, at) => {
   const before = text.slice(0, at);
-  const events = new RegExp(`(?:^|[;&|\\n(]\\s*|\\b(?:if|while|until|elif)\\s+|\\)\\s*|\\b(?:let|declare|typeset|local)\\s+)(?:export\\s+|readonly\\s+)?${name}=(\\$!?)` +
-    `|\\$\\{?${name}\\}?\\s+(?:(-gt|>)\\s+(\\d+)|(-ge|>=)\\s+(\\d+)|(-eq|==|=)\\s+\\$\\$)`, 'g');
-  let own = false;
-  for (let m = events.exec(before); m; m = events.exec(before)) {
-    if (m[1] !== undefined) own = m[1] === '$!';
-    else if (m[2] !== undefined) own = Number(m[3]) >= 1;
-    else if (m[4] !== undefined) own = Number(m[5]) >= 2;
-    else own = true;
+  const events = variableWrites(name, before).map((w) => ({ index: w.index, own: w.own, always: w.always }));
+  const checks = new RegExp(`\\$\\{?${name}\\}?\\s+(?:(-gt|>)\\s+(\\d+)|(-ge|>=)\\s+(\\d+)|(-eq|==|=)\\s+\\$\\$)`, 'g');
+  for (let m = checks.exec(before); m; m = checks.exec(before)) {
+    if (m[1] !== undefined) events.push({ index: m.index, own: Number(m[2]) >= 1 });
+    else if (m[3] !== undefined) events.push({ index: m.index, own: Number(m[4]) >= 2 });
+    else events.push({ index: m.index, own: true });
   }
+  if (events.some((e) => e.always)) return false; // a function that writes the name is defined before the position: its call can stand anywhere
+  events.sort((x, y) => x.index - y.index);
+  let own = false;
+  for (const e of events) if (e.own !== null) own = e.own;
   return own;
 };
 const ownKillTarget = (t, text, at) => {
@@ -1186,8 +1324,73 @@ const decodeAnsiC = (text) => text.replace(ANSI_C_SPAN, (_, span) => {
   return /^#|^[&<>]/.test(out) || BARE_REDIRECT_WORD.test(out) ? 'q' + keepWord(out) : keepWord(out); // $'\x3e' is the word >: an ordinary argument for bash, it must not hide a kill target; a digit-led bare redirect word ($'2>') keeps the word behind it visible for the same reason; the whitespace of the decoded span cannot split it either (env -C $'/tmp/dir with space' keeps the value whole)
 });
 
-// Returns the reason of a denial (text) or null.
-function reason(command, config = guardConfig(), depth = 0, context = null, findBody = false) { // context: { text, at } of the outer command (the action of trap runs with its variables); findBody: the line is a body that a find -exec group runs (layerWalk)
+// The net behind the option tables. A wrapper option that the tables of the wrapper do not list (a tool of another version, a spelling the tables miss) may or
+// may not take the next word, and a word that stands where the command should (a variable, a command substitution) may be an option value or a positional of the
+// wrapper (timeout "$T" kill -9 -1, sudo $OPTS kill -9 -1): the walks read one of the two and would skip the command behind the other. So the line is analyzed
+// once more for each such place, without the unknown option and its next word (or without the dynamic word): a killer behind a wrapper is found whichever way
+// the tool reads the place. The alternatives come from the line as it was written (the tokens keep their quotes), run the whole analysis again, and share one
+// budget; a line that needs more of them than the budget holds is refused (fail-closed). `su` and `runuser` read their own words (suRunuserCommand), `eval`,
+// `builtin` and `busybox` have no options.
+const NET_PROGRAMS = new Set([...WRAPPERS].filter((p) => !['su', 'runuser', 'eval', 'builtin', 'busybox'].includes(p)));
+const NET_WORD = /(?:\$'(?:[^'\\]|\\.)*'|'[^']*'|"(?:[^"\\]|\\.)*"|\\.|\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|[^\s;&|(){}`'"\\])+/g;
+const NET_LIMIT = 64;
+const NET_LIMIT_MSG = 'the command has more wrapper options or variable words behind a wrapper than the analysis limit of the guard (sixty-four readings); simplify the invocation';
+let netState = null;
+const unclassifiedAlternatives = (raw) => {
+  const out = [];
+  if (!NET_PROGRAMS_HINT.test(raw)) return out;
+  const tokens = [...raw.matchAll(NET_WORD)].map((m) => ({ w: decodeAnsiC(m[0]).replace(/["'\\]/g, ''), s: m.index, e: m.index + m[0].length }));
+  const next = (i) => i + 1 < tokens.length && /^[ \t]*$/.test(raw.slice(tokens[i].e, tokens[i + 1].s));
+  const without = (from, to) => `${raw.slice(0, tokens[from].s)}${raw.slice(tokens[to].e)}`;
+  for (let i = 0; i < tokens.length; i++) {
+    const program = base(tokens[i].w);
+    if (!NET_PROGRAMS.has(program)) continue;
+    let j = i;
+    let tookFile = false;
+    while (next(j)) {
+      j++;
+      const o = tokens[j].w;
+      if (o.startsWith('-') && o !== '-') {
+        if (isCommandValue(program, o) || commandValueGluedArg(program, o) !== null) break; // the value is the command: the walks press it
+        const kind = optionKind(program, o);
+        if (kind === 'end') break;
+        if (kind === 'value') { if (next(j)) j++; continue; }
+        if (kind === 'unknown') out.push(next(j) ? without(j, j + 1) : without(j, j));
+        continue;
+      }
+      if (isWrapperPositional(program, o, tookFile, tokens.length - j)) { if (!(program === 'flock' && DURATION.test(o))) tookFile = true; continue; }
+      if (/[$`]/.test(o)) out.push(without(j, j));
+      break;
+    }
+  }
+  for (const m of raw.matchAll(/\$\(((?:[^()]|\([^()]*\))*)\)|`([^`]*)`/g)) { // the body of a command substitution is a command line of its own
+    const inner = m[1] ?? m[2];
+    const start = m.index + (m[0][0] === '$' ? 2 : 1);
+    for (const alternative of unclassifiedAlternatives(inner)) out.push(`${raw.slice(0, start)}${alternative}${raw.slice(start + inner.length)}`);
+  }
+  return out;
+};
+const NET_PROGRAMS_HINT = new RegExp(`(?:^|[^\\w.-])(?:${[...NET_PROGRAMS].join('|')})(?![\\w-])`);
+// Returns the reason of a denial (text) or null: the analysis of the line itself (reasonCore) and, when it passes, of the readings of the net above.
+function reason(command, config = guardConfig(), depth = 0, context = null, findBody = false) {
+  const outer = netState === null;
+  if (outer) netState = { seen: new Set([String(command)]), left: NET_LIMIT };
+  try {
+    const own = reasonCore(command, config, depth, context, findBody);
+    if (own) return own;
+    for (const alternative of unclassifiedAlternatives(String(command))) {
+      if (netState.seen.has(alternative)) continue;
+      netState.seen.add(alternative);
+      if (--netState.left < 0) return NET_LIMIT_MSG;
+      const w = reason(alternative, config, depth, context, findBody);
+      if (w) return w;
+    }
+    return null;
+  } finally {
+    if (outer) netState = null;
+  }
+}
+function reasonCore(command, config = guardConfig(), depth = 0, context = null, findBody = false) { // context: { text, at } of the outer command (the action of trap runs with its variables); findBody: the line is a body that a find -exec group runs (layerWalk)
   if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed: a body the walk cannot reach is not checked at all, and a hook that runs into its timeout lets the command through
   let raw = String(command);
   const decodedProbe = decodeAnsiC(raw).replace(/["'\\]/g, ''); // the gate probe of both marker replacements below: decoded, without the quotes and backslashes the shell removes from the word (fi\\nd, f''ind, "find", t'm'ux), so the gate decides on the word the process really receives
@@ -1331,7 +1534,7 @@ function reason(command, config = guardConfig(), depth = 0, context = null, find
         const behind = text.slice(offset + t.join(' ').length + 1);
         if (!exitState) {
           const refs = [...action.join(' ').matchAll(/\$\{?([A-Za-z_]\w*)/g)].map((m) => m[1]);
-          if (refs.some((v) => new RegExp(`(?:^|[;&|\\n({]\\s*|\\b(?:then|do|else|if|elif|while|until)\\s+|\\)\\s*|\\(\\(\\s*|\\b(?:let|declare|typeset|local)\\s+)(?:export\\s+|readonly\\s+)?${v}(?:\\+)?=`).test(behind))) return 'the action of trap reads the variable when the signal arrives, and an assignment behind the trap can replace the recorded pid before that; assign before the trap'; // an assignment in a condition (while pid=...), in a case arm (x) pid=...), in arithmetic ((pid=...)), behind declare/let/typeset/local and with += counts too
+          if (refs.some((v) => variableWrites(v, behind).length > 0)) return 'the action of trap reads the variable when the signal arrives, and an assignment behind the trap can replace the recorded pid before that; assign before the trap'; // any write counts (a condition, a case arm, arithmetic, declare/let/local, +=, an array, read, printf -v, for), the same walk as the ownership of a pid
         }
         const at = exitState ? text.length : offset + t.slice(0, lead).join(' ').length + 1; // the action runs with the variables the command set before trap (pid=$!; trap 'kill $pid' EXIT)
         const w = reason(ungluedLine(action.join(' ')), config, depth + 1, { text, at }); // the action is re-parsed by the shell, so the quoted whitespace separates again
