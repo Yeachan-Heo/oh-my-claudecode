@@ -1748,7 +1748,7 @@ process.exit(0);
   // Round r10 findings: a foreign team can claim the predicted name in the allocation window of start (the
   // free-name lookup runs before the team is actually allocated). The task text of the state (config.json)
   // decides which directory belongs to this task, and no shutdown by a foreign name removes the occupant.
-  it('(R2) a foreign occupant of the predicted team name: the record learns the suffixed state of this task (the task text of the state decides), reject targets the suffixed team and the occupant survives; a state without a readable task text keeps the predicted name; a reject before our state exists records the decision without shutting the occupant down; a cancelled start without a state of this task removes nothing', async () => {
+  it('(R2) a foreign occupant of the predicted team name: the record learns the suffixed state of this task (the task text of the state decides), reject targets the suffixed team and the occupant survives; a predicted state without a readable task text loses to the suffixed state of this task; a reject before our state exists records the decision without shutting the occupant down; a cancelled start without a state of this task removes nothing', async () => {
     // (a) both directories exist: the readable foreign config disproves the predicted name, the record and the reject target the suffixed team
     const f = fixture();
     const teamDir = await teamDirOf(f);
@@ -1773,13 +1773,14 @@ process.exit(0);
       check(existsSync(join(teamDir, predicted)), 'the foreign occupant did not survive the reject');
       check(JSON.parse(f.run(['status', r.id], f.scenario({})).stdout).status === 'rejected', 'status rejected');
     } finally { try { unlinkSync(stop); } catch { /* already absent */ } }
-    // (b) the predicted directory exists but its config does not decide (broken JSON): the predicted name keeps the old preference
+    // (b) the predicted directory exists but its config does not decide (broken JSON) while a suffixed state of this task exists: the unknown
+    // ownership does not select the predicted name, the record and the reject target the suffixed state and the undecided directory survives
     const g = fixture();
     const teamDirB = await teamDirOf(g);
     mkdirSync(teamDirB, { recursive: true });
     const stopB = join(g.dir, 'team-stop-r2b');
     const textB = 'Test an unreadable config of the predicted name';
-    const rb = await g.start([textB], undefined, { FAKE_TEAM_DIR: teamDirB, FAKE_TEAM_NAME: '2', FAKE_TEAM_DIR_AFTER_STOP: '1', FAKE_TEAM_STOP: stopB, FAKE_TEAM_WAIT_MS: '30000', OMC_PROVIDER_TASK_POLL_MS: '30000', OMC_FAKE_TEAM_DIR: teamDirB });
+    const rb = await g.start([textB], undefined, { FAKE_TEAM_DIR: teamDirB, FAKE_TEAM_NAME: '2', FAKE_TEAM_DIR_AFTER_STOP: '1', FAKE_TEAM_STOP: stopB, FAKE_TEAM_WAIT_MS: '30000', FAKE_TEAM_HOLD_MS: '5000', OMC_PROVIDER_TASK_POLL_MS: '30000', OMC_FAKE_TEAM_DIR: teamDirB });
     try {
       check(rb.status === 0 && /^[0-9a-f]{8}$/.test(rb.id), `start b: ${js(rb.stdout.slice(0, 200))}`);
       check(await waitFor(() => g.rows().some((x) => 'taskModel' in x), 15000), `the fake provider-team did not start b: ${js(g.rows())}`);
@@ -1788,11 +1789,14 @@ process.exit(0);
       mkdirSync(join(teamDirB, predictedB), { recursive: true });
       writeFileSync(join(teamDirB, predictedB, 'config.json'), '{broken');
       writeFileSync(stopB, '');
+      // the undecided predicted directory does not end the name poll: the poll corrects the record while provider-team still runs
+      check(await waitFor(() => (g.task(rb.id) || {}).team === lateB, 3500), `the name poll ended on the undecided predicted name: ${js(g.task(rb.id))}`);
+      check(g.task(rb.id).start_exit_code === undefined, `the correction came only from the final write: ${js(g.task(rb.id))}`);
       check(await waitFor(() => (g.task(rb.id) || {}).start_exit_code === 0, 30000), `start_exit_code b: ${js(g.task(rb.id))}`);
-      check(g.task(rb.id).team === predictedB, `the record changed the name on a state that does not decide: ${js(g.task(rb.id))}`);
+      check(g.task(rb.id).team === lateB, `the record selected the undecided predicted name: ${js(g.task(rb.id))}`);
       const rejb = g.run(['reject', rb.id], g.scenario({}), { OMC_FAKE_TEAM_DIR: teamDirB });
-      check(rejb.status === 0 && g.shutdowns().length === 1 && js(g.shutdowns()[0].argv) === js(['team', 'shutdown', predictedB, '--force']), `reject b: ${js({ s: rejb.status, c: g.shutdowns() })}`);
-      check(existsSync(join(teamDirB, lateB)), 'the suffixed state removed without a decision of the content b');
+      check(rejb.status === 0 && g.shutdowns().length === 1 && js(g.shutdowns()[0].argv) === js(['team', 'shutdown', lateB, '--force']), `reject b: ${js({ s: rejb.status, c: g.shutdowns() })}`);
+      check(existsSync(join(teamDirB, predictedB)), 'the undecided predicted directory was removed b');
     } finally { try { unlinkSync(stopB); } catch { /* already absent */ } }
     // (c) the reject runs while only the foreign base exists: the decision is recorded, nothing is shut down by the foreign name, and the launcher removes the suffixed team afterwards
     const h = fixture();
@@ -1884,6 +1888,122 @@ process.exit(0);
     check(rs.status === 1 && outs.failed.length === 1 && outs.failed[0].id === 'aa555005' && /carries the task text of another task/.test(outs.failed[0].detail), `sweep: ${js({ s: rs.status, o: outs, e: rs.stderr.slice(0, 200) })}`);
     check(f.shutdowns().every((x) => x.argv[2] !== 'ptask-aa555005-x'), `the foreign team shut down by the sweep: ${js(f.shutdowns())}`);
     check(typeof f.task('aa555005').cleaned !== 'string', `cleaned stamped on a skipped removal: ${js(f.task('aa555005'))}`);
+  });
+  // Review round 11: the ownership of a team state is read as the team runtime reads it (readTeamConfig recovers a
+  // manifest-only state with its task text), and an unknown ownership neither selects nor shuts down the predicted name
+  // while a state of this task exists under another name.
+  it('(R6) a manifest-only foreign occupant of the predicted name is decided by the task text of manifest.json: the record learns the suffixed state, reject targets it and the occupant survives, kill refuses the occupant; an undecided predicted state with a suffixed state of this task is never shut down by the predicted name, while an undecided predicted state alone still is', async () => {
+    // (a) the launcher: a foreign team claims the predicted name with a manifest only (config.json not written)
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    mkdirSync(teamDir, { recursive: true });
+    const stop = join(f.dir, 'team-stop-r6a');
+    const text = 'Test a manifest-only foreign occupant';
+    const r = await f.start([text], undefined, { FAKE_TEAM_DIR: teamDir, FAKE_TEAM_NAME: '2', FAKE_TEAM_DIR_AFTER_STOP: '1', FAKE_TEAM_STOP: stop, FAKE_TEAM_WAIT_MS: '30000', OMC_PROVIDER_TASK_POLL_MS: '30000', OMC_FAKE_TEAM_DIR: teamDir });
+    try {
+      check(r.status === 0 && /^[0-9a-f]{8}$/.test(r.id), `start: ${js(r.stdout.slice(0, 200))}, err ${r.stderr.slice(0, 200)}`);
+      check(await waitFor(() => f.rows().some((x) => 'taskModel' in x), 15000), `the fake provider-team did not start: ${js(f.rows())}`);
+      const predicted = slugLocal(`ptask-${r.id} ${text}`);
+      const late = `ptask-${r.id}-2`;
+      mkdirSync(join(teamDir, predicted), { recursive: true });
+      writeFileSync(join(teamDir, predicted, 'manifest.json'), js({ schema_version: 2, name: predicted, task: 'a foreign team with its own task text', workers: [] }));
+      writeFileSync(stop, '');
+      check(await waitFor(() => (f.task(r.id) || {}).start_exit_code === 0, 30000), `start_exit_code: ${js(f.task(r.id))}`);
+      check(f.task(r.id).team === late, `the record kept the predicted name of a manifest-only foreign team: ${js(f.task(r.id))}`);
+      const rej = f.run(['reject', r.id], f.scenario({}), { OMC_FAKE_TEAM_DIR: teamDir });
+      check(rej.status === 0 && f.shutdowns().length === 1 && js(f.shutdowns()[0].argv) === js(['team', 'shutdown', late, '--force']), `the reject shutdown: ${js({ s: rej.status, c: f.shutdowns() })}`);
+      check(existsSync(join(teamDir, predicted)), 'the manifest-only foreign occupant did not survive the reject');
+    } finally { try { unlinkSync(stop); } catch { /* already absent */ } }
+    // (b) a record that still carries the predicted name of a manifest-only foreign team: kill refuses before the killed stamp
+    const g = fixture();
+    const teamDirB = await teamDirOf(g);
+    g.put('aa666001', { id: 'aa666001', team: 'ptask-aa666001-x', start: '2026-11-14T11:00:00.000Z', cwd: g.cwd, text: 'ptask-aa666001 x' });
+    mkdirSync(join(teamDirB, 'ptask-aa666001-x'), { recursive: true });
+    writeFileSync(join(teamDirB, 'ptask-aa666001-x', 'manifest.json'), js({ schema_version: 2, name: 'ptask-aa666001-x', task: 'a foreign team with its own task text', workers: [] }));
+    const rk = g.run(['kill', 'aa666001'], g.scenario({}));
+    check(rk.status === 1 && /carries the task text of another task/.test(rk.stderr), `kill exit code ${rk.status}, err ${rk.stderr.slice(0, 300)}`);
+    check(!('killed' in g.task('aa666001')) && g.shutdowns().length === 0, `kill on a manifest-only foreign team: ${js({ z: g.task('aa666001'), c: g.shutdowns() })}`);
+    // a manifest that carries this task text decides for this task: kill shuts the team down
+    writeFileSync(join(teamDirB, 'ptask-aa666001-x', 'manifest.json'), js({ schema_version: 2, name: 'ptask-aa666001-x', task: 'ptask-aa666001 x', workers: [] }));
+    const rk2 = g.run(['kill', 'aa666001'], g.scenario({}));
+    check(rk2.status === 0 && g.shutdowns().length === 1 && js(g.shutdowns()[0].argv) === js(['team', 'shutdown', 'ptask-aa666001-x', '--force']), `kill of an own manifest-only team: ${js({ s: rk2.status, c: g.shutdowns(), e: rk2.stderr.slice(0, 200) })}`);
+    // (c) the predicted state does not decide (no state file yet) and a suffixed state of this task exists: kill, reject and sweep refuse the predicted name
+    const h = fixture();
+    const teamDirC = await teamDirOf(h);
+    const textC = 'ptask-aa666002 Test an undecided predicted state';
+    const predictedC = slugLocal(textC);
+    h.put('aa666002', { id: 'aa666002', team: predictedC, start: new Date(Date.now() - 31 * 3600_000).toISOString(), cwd: h.cwd, text: textC, verdict: { status: 'success', cause: null, handoff: false, errors: [] }, verdict_ts: new Date(Date.now() - 30 * 3600_000).toISOString() });
+    mkdirSync(join(teamDirC, predictedC), { recursive: true });
+    mkdirSync(join(teamDirC, 'ptask-aa666002-2'), { recursive: true });
+    const extraC = { OMC_FAKE_TEAM_DIR: teamDirC };
+    const rkc = h.run(['kill', 'aa666002'], h.scenario({}), extraC);
+    check(rkc.status === 1 && /the state of this task is ptask-aa666002-2/.test(rkc.stderr), `kill on an undecided predicted name: ${js({ s: rkc.status, e: rkc.stderr.slice(0, 300) })}`);
+    check(!('killed' in h.task('aa666002')) && h.shutdowns().length === 0, `kill wrote or shut down: ${js({ z: h.task('aa666002'), c: h.shutdowns() })}`);
+    const rjc = h.run(['reject', 'aa666002'], h.scenario({}), extraC);
+    const outc = rjc.stdout ? JSON.parse(rjc.stdout) : {};
+    check(rjc.status === 1 && outc.shutdown && outc.shutdown.outcome === 'skipped' && typeof h.task('aa666002').rejected === 'string' && h.shutdowns().length === 0, `reject on an undecided predicted name: ${js({ s: rjc.status, o: outc, c: h.shutdowns() })}`);
+    const rsc = h.run(['sweep', '--tak', '--age-h', '1'], h.scenario({}), extraC);
+    const outs = JSON.parse(rsc.stdout);
+    check(rsc.status === 1 && outs.failed.length === 1 && outs.failed[0].id === 'aa666002' && /the state of this task is/.test(outs.failed[0].detail) && h.shutdowns().length === 0, `sweep on an undecided predicted name: ${js({ s: rsc.status, o: outs, c: h.shutdowns() })}`);
+    check(existsSync(join(teamDirC, predictedC)) && existsSync(join(teamDirC, 'ptask-aa666002-2')), 'a state removed');
+    // without a state of this task under another name the undecided predicted name is still the target (a team that is still starting)
+    const k = fixture();
+    const teamDirD = await teamDirOf(k);
+    const textD = 'ptask-aa666003 Test an undecided predicted state alone';
+    const predictedD = slugLocal(textD);
+    k.put('aa666003', { id: 'aa666003', team: predictedD, start: '2026-11-14T11:00:00.000Z', cwd: k.cwd, text: textD });
+    mkdirSync(join(teamDirD, predictedD), { recursive: true });
+    const rkd = k.run(['kill', 'aa666003'], k.scenario({}));
+    check(rkd.status === 0 && k.shutdowns().length === 1 && js(k.shutdowns()[0].argv) === js(['team', 'shutdown', predictedD, '--force']), `kill of an undecided predicted name alone: ${js({ s: rkd.status, c: k.shutdowns(), e: rkd.stderr.slice(0, 200) })}`);
+  }, 120000);
+  // Review round 11: on a system without /proc (macOS) start records start_pid_starttime null, so a finished launcher
+  // must not stay alive through its bare pid. The record is the one such a start writes (as the missing-task cases with
+  // a null start time do); a live peer process plays the unrelated process that reuses the pid.
+  it('(R7) a launcher that wrote its end into the record is not alive when no start time was recorded and another process holds its pid: sweep removes the finished task (start_exit_code, or the start_error of a launcher cancelled before the start); a launcher without its end still keeps the task by the bare pid', async () => {
+    const f = fixture();
+    const peer = livePeer();
+    try {
+      check(alive(peer.pid), 'the peer is not alive');
+      const done = { start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, verdict: { status: 'success', cause: null, handoff: false, errors: [] }, verdict_ts: '2026-01-01T01:00:00.000Z', start_pid: peer.pid, start_pid_starttime: null };
+      f.put('aa777001', { id: 'aa777001', team: 'ptask-aa777001-x', text: 'x', ...done, start_exit_code: 0, start_error: null });
+      f.put('aa777002', { id: 'aa777002', team: 'ptask-aa777002-y', text: 'y', ...done, rejected: '2026-01-01T02:00:00.000Z', start_error: 'cancelled before the team was started' });
+      f.put('aa777003', { id: 'aa777003', team: 'ptask-aa777003-z', text: 'z', ...done });
+      const r = f.run(['sweep', '--tak'], f.scenario({}));
+      const out = JSON.parse(r.stdout);
+      const removed = out.removed.map((x) => x.id).sort();
+      check(js(removed) === js(['aa777001', 'aa777002']), `the finished launchers kept the tasks: ${js({ s: r.status, o: out, e: r.stderr.slice(0, 300) })}`);
+      check((out.plan.find((p) => p.id === 'aa777003') || {}).reason === 'launcher_alive' && r.status === 5, `a launcher without its end: ${js({ s: r.status, o: out })}`);
+      check(typeof f.task('aa777001').cleaned === 'string' && typeof f.task('aa777002').cleaned === 'string' && typeof f.task('aa777003').cleaned !== 'string', js([f.task('aa777001'), f.task('aa777002'), f.task('aa777003')]));
+    } finally {
+      try { peer.kill('SIGKILL'); } catch { /* already gone */ }
+      await waitProcessGone(peer.pid);
+    }
+  });
+  // Review round 11: one record whose task file lock stays held over the limit must not end the opportunistic sweep
+  // (every later task would be skipped on every status/result/list) nor the list.
+  it('(R8) a record whose task file lock is held over the limit: the opportunistic sweep reports it and still removes the later rejected task, list prints every row with the failed one marked and exits 1', async () => {
+    const f = fixture();
+    const peer = livePeer();
+    try {
+      f.put('eeee1001', { id: 'eeee1001', team: 'ptask-eeee1001-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'x', rejected: '2026-01-01T03:00:00.000Z' });
+      writeFileSync(join(f.tasks, 'eeee1001.json.lock'), js({ pid: peer.pid, ts: Date.now() }));
+      f.put('eeee1002', { id: 'eeee1002', team: 'ptask-eeee1002-gone', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'y', rejected: '2026-01-01T03:00:00.000Z' });
+      const extra = { OMC_PROVIDER_TASK_LOCK_LIMIT_MS: '300' };
+      const s = f.run(['status', 'eeee1002'], f.scenario({}), extra);
+      check(s.status === 0 && JSON.parse(s.stdout).status === 'rejected', `status: ${js({ s: s.status, o: s.stdout.slice(0, 200), e: s.stderr.slice(0, 200) })}`);
+      const sweepLog = () => { try { return readFileSync(join(f.tasks, 'sweep.log'), 'utf8'); } catch { return ''; } };
+      check(await waitFor(() => /auto cleanup of eeee1002: removed ptask-eeee1002-gone/.test(sweepLog()), 10000), `the later task was not removed: ${js({ z: f.task('eeee1002'), log: sweepLog().slice(-500) })}`);
+      check(typeof f.task('eeee1002').cleaned === 'string' && /auto cleanup of eeee1001: failed \(.*lock/.test(sweepLog()), `sweep log: ${sweepLog().slice(-500)}`);
+      check(f.shutdowns().length === 1 && js(f.shutdowns()[0].argv) === js(['team', 'shutdown', 'ptask-eeee1002-gone', '--force']), js(f.shutdowns()));
+      const l = f.run(['list'], f.scenario({}), extra);
+      let rows = null;
+      try { rows = JSON.parse(l.stdout); } catch { rows = null; }
+      check(l.status === 1 && Array.isArray(rows) && rows.length === 2, `list: ${js({ s: l.status, o: l.stdout.slice(0, 300), e: l.stderr.slice(0, 300) })}`);
+      check(rows[0].id === 'eeee1001' && rows[0].status === 'unknown' && /lock/.test(rows[0].error || '') && rows[1].id === 'eeee1002' && rows[1].status === 'rejected', js(rows));
+    } finally {
+      try { peer.kill('SIGKILL'); } catch { /* already gone */ }
+      await waitProcessGone(peer.pid);
+    }
   });
   // ===== cleanup of finished tasks (reject, sweep, opportunistic sweep) =====
 
