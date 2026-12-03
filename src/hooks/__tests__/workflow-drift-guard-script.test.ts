@@ -386,6 +386,30 @@ describe('workflow-drift-guard Stop hook', () => {
     expect(result.reason).toContain('index.ts:6');
   });
 
+  it.each([
+    'Готово, всё работает.',
+    'Сделано: миграция выполнена.',
+    'Я исправил ошибку и починил тест.',
+  ])('blocks a TODO when the reply claims completion in Russian: %s', (message) => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    expect(runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }).decision).toBe('block');
+  });
+
+  it.each([
+    'Пока не готово, осталась вторая часть.',
+    'Почти готово, дорабатываю тесты.',
+    'Готово?',
+    'Исправил ли я ошибку, ещё проверяю.',
+    'Сделал первую часть, перехожу ко второй.',
+  ])('does not treat a negated, asked or partial Russian reply as a completion claim: %s', (message) => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }));
+  });
+
   it('allows TODO blockers while work is not being claimed complete', () => {
     const cwd = makeRepo();
     writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
