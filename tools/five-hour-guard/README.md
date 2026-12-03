@@ -31,7 +31,7 @@ Three scripts and one small module they share, Python 3 standard library only:
    atomically: `v`, `paused`, `since`, `resume_at` (reset time plus `--margin`, 150 s), `valid_until` (now plus
    `--heartbeat`, 300 s), `exclude`, `percent`, `pid`. While paused it rewrites the file on every tick, which renews
    `valid_until`. With a weekly or model bucket pause in force the document is version 3: the same outer fields plus a
-   `pauses` list (one entry per pause in force, `kind`, `resume_at`, `percent`, and `id` and `family` for a bucket) and
+   `pauses` list (one entry per pause in force, `kind`, `resume_at`, `percent`, `id` and `family` for a bucket, and the `since` of the pause's entry) and
    `hold_cap` (see "The weekly limit and the model buckets"). The top-level `resume_at` stays the latest resume time of
    the pauses that hold every session (the five-hour and weekly ones); a program that reads `resume_at` of the pause file
    (for example one started by `pause_command`) is not moved by a bucket pause: while only a bucket pause is in force the
@@ -449,6 +449,7 @@ whose first write or publication failed still carries the snapshot of the readin
 publishes it.
 
 The guard writes the state file (unpaused) first and removes the pause file after. If the state cannot be written, nothing changes: the pause stays in force and the next check tries again. If the pause file cannot be removed after the state was written, the removal is retried at every check and, after a restart, as a leftover (a start that cannot remove it stops with status 1 and is started again by the service manager). An entry line a leaving pause kept for a write that failed is dropped with the leave, from the memory and from the state the leave writes: a later pause of the same kind never announces it. A line whose pause did block calls (the run was killed between the publication and the announcement, and the leave is the first thing a restart or the stop does) says the `THRESHOLD` line before the `RESUMED` line of the leave. The leave says those lines before it writes the state that drops them, so a stop cannot fall between the state write and the saying: a stop after the saying leaves the line stored, and the next leave says it again (a supervisor may see a threshold twice after such a stop, never not at all). Which lines did block calls is decided per line from the pause document the file holds at the leave: a pause that never got published is in no document, so while another pause (or nothing) holds the file its kept line leaves with no line, as before, even though the file is in force for that other pause.
+The document proves a line by the identity of the pause instance: the kind, the id of a bucket and the `since` of its entry, which the state keeps with the line (a version 2 file proves the five-hour pause by its own `since`). An entry the document still holds for a pause of the same kind and id that has already left (its leave could not renew the file) is no proof for the line of the later pause: that one never blocked calls, so it leaves with no line.
 
 ## Stop and emergency release
 
