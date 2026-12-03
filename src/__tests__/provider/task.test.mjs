@@ -2005,6 +2005,151 @@ process.exit(0);
       await waitProcessGone(peer.pid);
     }
   });
+  // Review round 12: a verdict that waits for the leader must not be taken for a cancellation or for a permission to clean up.
+  // The verdicts below are produced by the real evaluator (lib/task-result.cjs), not assembled by hand: the evaluator gives
+  // a dead worker the status worker_dead with a null cause, and a blocked task any cause or none.
+  const evaluate = (input) => require(RESULT_MODULE).evaluateResult(input, { now: Date.parse('2026-01-02T00:00:00.000Z') });
+  const inProgress = { id: 't-1', status: 'in_progress', owner: 'w-1' };
+  const completed = (result) => ({ id: 't-1', status: 'completed', owner: 'w-1', result });
+  const VERDICT_CASES = [
+    { name: 'blocked_worker', input: { task: inProgress, workerStatus: { state: 'blocked', reason: 'waits for a call' }, taskFile: {} }, status: 'blocked', cause: null, waits: true },
+    { name: 'blocked_task', input: { task: { id: 't-1', status: 'blocked', owner: 'w-1', result: 'NEED: a choice' }, taskFile: {} }, status: 'blocked', cause: null, waits: true },
+    { name: 'blocked_need_failed', input: { task: { id: 't-1', status: 'failed', owner: 'w-1', error: 'NEED: a choice' }, taskFile: {} }, status: 'blocked', cause: 'needs_decision', waits: true },
+    { name: 'blocked_need_completed', input: { task: completed('NEED: a choice'), taskFile: {} }, status: 'blocked', cause: 'needs_decision', waits: true },
+    { name: 'blocked_declared_cause', input: { task: completed('Summary: stuck\nStatus: blocked\nCause: no_access'), taskFile: {} }, status: 'blocked', cause: 'no_access', waits: true },
+    { name: 'worker_dead_status', input: { task: inProgress, workerStatus: { state: 'failed' }, taskFile: {} }, status: 'worker_dead', cause: null, waits: true },
+    { name: 'worker_dead_heartbeat', input: { task: inProgress, heartbeat: { alive: false }, taskFile: {} }, status: 'worker_dead', cause: null, waits: true },
+    { name: 'unknown_declared_cause_worker_dead', input: { task: completed('Summary: lost\nStatus: failed\nCause: worker_dead'), taskFile: {} }, status: 'unknown', cause: null, waits: false },
+    { name: 'failed_error', input: { task: { id: 't-1', status: 'failed', owner: 'w-1', error: 'boom' }, taskFile: {} }, status: 'failed', cause: 'boom', waits: false },
+    { name: 'failed_no_error', input: { task: { id: 't-1', status: 'failed', owner: 'w-1' }, taskFile: {} }, status: 'failed', cause: null, waits: false },
+    { name: 'failed_empty_response', input: { task: completed(''), taskFile: {} }, status: 'failed', cause: 'empty_response', waits: false },
+    { name: 'success', input: { task: completed('Summary: done\nStatus: success'), taskFile: {} }, status: 'success', cause: null, waits: false },
+    { name: 'partial_success', input: { task: completed('Summary: half\nStatus: partial_success'), taskFile: {} }, status: 'partial_success', cause: null, waits: false },
+    { name: 'capped', input: { task: completed('Summary: cap\nStatus: capped'), taskFile: {} }, status: 'capped', cause: null, waits: false },
+    { name: 'budget_stopped', input: { task: completed('Summary: out\nStatus: budget_stopped'), taskFile: {} }, status: 'budget_stopped', cause: null, waits: false },
+    { name: 'unknown_invalid_claim', input: { task: completed('free text without a key'), taskFile: {} }, status: 'unknown', cause: null, waits: false },
+    { name: 'start_failed_environment', input: { task: null, taskFile: { start_exit_code: 1 } }, status: 'start_failed', cause: 'environment', waits: false },
+    { name: 'start_failed_quota', input: { task: null, taskFile: { start_exit_code: 4 } }, status: 'start_failed', cause: 'quota', waits: false },
+  ];
+  const verdictOfCase = (c) => {
+    const v = evaluate(c.input);
+    check(v.status === c.status && v.cause === c.cause, `the evaluator changed the verdict of ${c.name}: ${js(v)}`);
+    return v;
+  };
+  it('(R9) sweep and the opportunistic sweep keep every verdict of the real evaluator that waits for the leader (blocked with any cause, worker_dead) and clean every other one; only a rejection after such a verdict is the leader decision that cleans, a kill alone keeps it', async () => {
+    const f = fixture();
+    const ids = new Map();
+    VERDICT_CASES.forEach((c, i) => {
+      const id = `bb90${String(i).padStart(4, '0')}`;
+      ids.set(c.name, id);
+      f.put(id, { id, team: `ptask-${id}-m`, start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: c.name, verdict: verdictOfCase(c), verdict_ts: '2026-01-01T01:00:00.000Z' });
+    });
+    const dead = verdictOfCase(VERDICT_CASES.find((c) => c.name === 'worker_dead_status'));
+    const blocked = verdictOfCase(VERDICT_CASES.find((c) => c.name === 'blocked_worker'));
+    const hexKill = 'bb91a001';
+    const hexRej = 'bb91a002';
+    f.put(hexKill, { id: hexKill, team: `ptask-${hexKill}-m`, start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'k', killed: '2026-01-01T02:00:00.000Z', verdict: blocked, verdict_ts: '2026-01-01T01:00:00.000Z' });
+    f.put(hexRej, { id: hexRej, team: `ptask-${hexRej}-m`, start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'r', rejected: '2026-01-01T02:00:00.000Z', verdict: dead, verdict_ts: '2026-01-01T01:00:00.000Z' });
+    const r = f.run(['sweep', '--tak'], f.scenario({}));
+    const out = JSON.parse(r.stdout);
+    const removed = out.removed.map((x) => x.id).sort();
+    const expectRemoved = [...VERDICT_CASES.filter((c) => !c.waits).map((c) => ids.get(c.name)), hexRej].sort();
+    check(js(removed) === js(expectRemoved), `removed ${js(removed)} expected ${js(expectRemoved)}: ${js({ s: r.status, plan: out.plan })}`);
+    for (const c of VERDICT_CASES.filter((x) => x.waits)) {
+      const row = out.plan.find((p) => p.id === ids.get(c.name));
+      check(row && row.action === 'kept' && row.reason === 'waiting_for_leader', `${c.name}: ${js(row)}`);
+      check(!f.task(ids.get(c.name)).cleaned, `${c.name} was stamped cleaned`);
+    }
+    const killedRow = out.plan.find((p) => p.id === hexKill);
+    check(killedRow && killedRow.reason === 'waiting_for_leader' && !f.task(hexKill).cleaned, `kill alone: ${js(killedRow)}`);
+    check(r.status === 5, `sweep exit code ${r.status}`);
+    check(f.shutdowns().length === expectRemoved.length && !f.shutdowns().some((x) => VERDICT_CASES.some((c) => c.waits && x.argv[2] === `ptask-${ids.get(c.name)}-m`)), js(f.shutdowns()));
+    // the opportunistic sweep (a repository without worker branches is a leader event): the same split
+    const g = fixture();
+    const git = (args) => spawnSync('git', args, { cwd: g.cwd, encoding: 'utf8' });
+    check(git(['init', '-q']).status === 0, 'git init failed');
+    git(['config', 'user.email', 'test@example.com']);
+    git(['config', 'user.name', 'test']);
+    writeFileSync(join(g.cwd, 'file.txt'), 'one\n');
+    git(['add', 'file.txt']);
+    git(['commit', '-q', '-m', 'base']);
+    const pick = (name) => VERDICT_CASES.find((c) => c.name === name);
+    const sample = [['worker_dead_status', 'cc900001'], ['blocked_worker', 'cc900002'], ['unknown_declared_cause_worker_dead', 'cc900003'], ['success', 'cc900004'], ['failed_error', 'cc900005']];
+    for (const [name, id] of sample) g.put(id, { id, team: `ptask-${id}-m`, start: '2026-01-01T00:00:00.000Z', cwd: g.cwd, text: name, verdict: verdictOfCase(pick(name)), verdict_ts: '2026-01-01T01:00:00.000Z' });
+    const st = g.run(['status', 'cc900004'], g.scenario({}));
+    check(st.status === 0, `status exit code ${st.status}, err ${st.stderr.slice(0, 300)}`);
+    const sweepLog = () => { try { return readFileSync(join(g.tasks, 'sweep.log'), 'utf8'); } catch { return ''; } };
+    check(await waitFor(() => [3, 4, 5].every((n) => new RegExp(`auto cleanup of cc90000${n}: removed`).test(sweepLog())), 10000), `sweep log: ${sweepLog().slice(-600)}`);
+    for (const id of ['cc900001', 'cc900002']) {
+      check(new RegExp(`auto cleanup of ${id}: kept \\(waiting_for_leader\\)`).test(sweepLog()) && !g.task(id).cleaned, `${id}: ${sweepLog().slice(-600)}`);
+    }
+    check(g.shutdowns().length === 3 && g.shutdowns().every((x) => /cc90000[345]/.test(x.argv[2])), js(g.shutdowns()));
+  }, 120000);
+  // The launcher after provider-team ended: only killed, rejected or a start_failed verdict take the started team away.
+  const startedTeam = async (f, text, writeVerdict) => {
+    const teamDir = await teamDirOf(f);
+    mkdirSync(teamDir, { recursive: true });
+    const stop = join(f.dir, 'team-stop');
+    const r = await f.start([text], undefined, { FAKE_TEAM_DIR: teamDir, FAKE_TEAM_NAME: 'slug', FAKE_TEAM_STOP: stop, FAKE_TEAM_WAIT_MS: '30000', OMC_FAKE_TEAM_DIR: teamDir });
+    try {
+      check(r.status === 0 && /^[0-9a-f]{8}$/.test(r.id), `start: ${js(r.stdout.slice(0, 200))}, err ${r.stderr.slice(0, 200)}`);
+      check(await waitFor(() => f.rows().some((x) => 'taskModel' in x), 15000), `the fake provider-team did not start: ${js(f.rows())}`);
+      const team = slugLocal(`ptask-${r.id} ${text}`);
+      check(await waitFor(() => existsSync(join(teamDir, team)), 10000), 'the team state does not exist');
+      writeVerdict(r.id);
+      writeFileSync(stop, '');
+      check(await waitFor(() => (f.task(r.id) || {}).start_exit_code === 0, 20000), `the launcher did not end: ${js(f.task(r.id))}`);
+      return { id: r.id, team, teamDir };
+    } finally { try { unlinkSync(stop); } catch { /* already absent */ } }
+  };
+  const saveVerdict = (f, id, verdict) => {
+    const p = join(f.tasks, `${id}.json`);
+    const d = JSON.parse(readFileSync(p, 'utf8'));
+    writeFileSync(p, js({ ...d, verdict, verdict_ts: new Date().toISOString() }));
+  };
+  it('(R10) a verdict of the real evaluator saved while provider-team starts does not take the started team away unless it ends the start (start_failed): blocked, worker_dead, failed and success keep the team, its state and the record unstamped; start_failed removes it', async () => {
+    for (const name of ['blocked_worker', 'blocked_need_completed', 'worker_dead_status', 'worker_dead_heartbeat', 'unknown_declared_cause_worker_dead', 'failed_error', 'success']) {
+      const f = fixture();
+      const c = VERDICT_CASES.find((x) => x.name === name);
+      const t = await startedTeam(f, `Test a verdict ${name} while starting`, (id) => saveVerdict(f, id, verdictOfCase(c)));
+      const z = f.task(t.id);
+      check(f.shutdowns().length === 0 && existsSync(join(t.teamDir, t.team)), `${name}: the started team was shut down: ${js({ c: f.shutdowns(), z })}`);
+      check(!z.cleaned && !z.start_error && z.verdict && z.verdict.status === c.status, `${name}: ${js(z)}`);
+    }
+    const f = fixture();
+    const c = VERDICT_CASES.find((x) => x.name === 'start_failed_environment');
+    const t = await startedTeam(f, 'Test a start_failed verdict while starting', (id) => saveVerdict(f, id, verdictOfCase(c)));
+    check(await waitFor(() => f.shutdowns().length === 1, 20000) && js(f.shutdowns()[0].argv) === js(['team', 'shutdown', t.team, '--force']), `start_failed: ${js({ c: f.shutdowns(), z: f.task(t.id) })}`);
+    check(f.task(t.id).start_error === 'cancelled while the team was starting', js(f.task(t.id)));
+    // a kill that wrote its stamp while the team started is a cancellation as well, with a leader-pending verdict saved before it
+    const g = fixture();
+    const t2 = await startedTeam(g, 'Test a kill while starting', (id) => {
+      const p = join(g.tasks, `${id}.json`);
+      writeFileSync(p, js({ ...JSON.parse(readFileSync(p, 'utf8')), verdict: verdictOfCase(VERDICT_CASES.find((x) => x.name === 'blocked_worker')), verdict_ts: new Date().toISOString(), killed: new Date().toISOString() }));
+    });
+    check(await waitFor(() => g.shutdowns().length === 1, 20000) && js(g.shutdowns()[0].argv) === js(['team', 'shutdown', t2.team, '--force']), `kill: ${js({ c: g.shutdowns(), z: g.task(t2.id) })}`);
+  }, 300000);
+  it('(R11) result saves a blocked verdict while provider-team is still starting: the leader answer is awaited, the team state survives the end of the launcher and a sweep keeps it', async () => {
+    const f = fixture();
+    let id = null;
+    const t = await startedTeam(f, 'Test a blocked result while starting', (taskId) => {
+      id = taskId;
+      const scenario = f.scenario({
+        listTasks: { ok: true, data: { count: 1, tasks: [{ id: 'task-1', subject: `ptask-${taskId} Test a blocked result while starting`, status: 'in_progress', owner: 'worker-1' }] } },
+        readTask: { 'task-1': { id: 'task-1', status: 'in_progress', owner: 'worker-1' } },
+        workerStatus: { state: 'blocked', reason: 'waits for a decision' },
+      });
+      const rr = f.run(['result', taskId], scenario, { OMC_PROVIDER_TASK_RESULT_MODULE: RESULT_MODULE, OMC_PROVIDER_TASK_LOG_MODULE: LOG_MODULE });
+      check(rr.status === 0 && JSON.parse(rr.stdout).status === 'blocked', `result: ${js({ s: rr.status, o: rr.stdout.slice(0, 300), e: rr.stderr.slice(0, 300) })}`);
+    });
+    const z = f.task(id);
+    check(z.verdict && z.verdict.status === 'blocked' && !z.cleaned && f.shutdowns().length === 0 && existsSync(join(t.teamDir, t.team)), `blocked: ${js({ z, c: f.shutdowns() })}`);
+    const aged = { ...f.task(id), verdict_ts: '2026-01-01T01:00:00.000Z' };
+    f.put(id, aged);
+    const sw = f.run(['sweep', '--tak', '--age-h', '1'], f.scenario({}));
+    const row = JSON.parse(sw.stdout).plan.find((p) => p.id === id);
+    check(row && row.reason === 'waiting_for_leader' && f.shutdowns().length === 0 && existsSync(join(t.teamDir, t.team)), `sweep: ${js({ s: sw.status, o: sw.stdout.slice(0, 400), c: f.shutdowns() })}`);
+  }, 120000);
   // ===== cleanup of finished tasks (reject, sweep, opportunistic sweep) =====
 
   it('(C1) reject: rejected written before the shutdown, the exact shutdown argv, cleaned after exit 0, a second reject is a no-op, status shows rejected', () => {

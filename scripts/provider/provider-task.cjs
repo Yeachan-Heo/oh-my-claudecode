@@ -62,8 +62,9 @@
 // command never change; one record that cannot be read is reported and the scan goes on). Live signals keep a task: a
 // live launcher (start_pid with a matching start_pid_starttime, and no end written by the launcher yet), a
 // worker heartbeat with a live pid, a team state `starting`/`active` without heartbeat files (not provably dead). A
-// verdict that waits for the leader (status blocked, or cause worker_dead) is kept by every automatic path; only
-// reject decides it. The stamps in the task file: `rejected`, `cleaned` (only after a shutdown with a zero exit whose
+// verdict that waits for the leader (status blocked or worker_dead) is kept by every
+// automatic path, the removal by a launcher after its team started included (only killed, rejected or a start_failed
+// verdict cancel a started team); only reject decides it (kill alone does not). The stamps in the task file: `rejected`, `cleaned` (only after a shutdown with a zero exit whose
 // team state is really gone afterwards; a shutdown that keeps the state or the worktrees leaves the record untouched
 // and reports the reason). A `cleaned` stamp that the reject of a starting task wrote (its shutdown ended 0 because
 // no state existed yet) is cleared by the launcher when its own removal after provider-team does not remove
@@ -628,6 +629,10 @@ async function startInternal(id) {
 // The handshake does not end here: a cancel that runs while provider-team creates the state is answered after the
 // child ended (the launcher removes the team it started, see the check below).
   const isCancelled = (d) => Boolean(d && (d.killed || d.rejected || d.verdict));
+  // After the team exists only a decision that ends the task (kill, reject) or a verdict that invalidates the start itself
+  // (start_failed) takes the started team away. Any other saved verdict is a report about a team that runs, and a verdict
+  // that waits for the leader (blocked, worker_dead) is exactly the state the leader may still want to recover.
+  const cancelsStartedTeam = (d) => Boolean(d && (d.killed || d.rejected || (d.verdict && d.verdict.status === 'start_failed')));
   let cancelled = false;
   try {
     completeTask(id, env, (d) => {
@@ -739,7 +744,7 @@ async function startInternal(id) {
   try { latest = JSON.parse(readFileSync(taskPath(id), 'utf8')); } catch { /* unreadable: nothing decided */ }
   const lateName = stateTeamName();
   const cleanupTeam = lateName || correction || z.team;
-  if (isCancelled(latest)) {
+  if (cancelsStartedTeam(latest)) {
     const r = await removeTeam({ ...z, team: cleanupTeam }, env);
     selfRemoval = r.outcome;
     console.error(`_start: the task was cancelled while the team was starting (${r.outcome === 'removed' ? 'the started team was removed' : `the removal ended with ${r.outcome}${r.detail ? `: ${r.detail}` : ''}`})`);
@@ -1093,13 +1098,15 @@ function listCommand(rest) {
 // `start_pid_starttime`), a worker heartbeat with a live pid (`workers/*/heartbeat.json` of the team state), and a team
 // state whose lifecycle is `starting`/`active` (a legacy config without a lifecycle counts as active, the team runtime
 // defaults it) without heartbeat files (a pane that has not heartbeated yet is not
-// provably dead). Verdicts that wait for the leader (status `blocked`, or cause `worker_dead`) are kept by every
-// automatic path; only reject decides them.
+// provably dead). Verdicts that wait for the leader (status `blocked` or `worker_dead`) are kept by every
+// automatic path (sweep, the opportunistic sweep, the removal by a launcher); only reject decides them (kill alone does not).
 const SWEEP_AGE_DEFAULT_H = 24;
 const SWEEP_AGE_MS = 3600_000;
-// Verdict that needs a leader decision: unfinished work after a dead worker, or a decision to be made. A rejected task
+// Verdict that needs a leader decision: unfinished work after a dead worker, or a decision to be made. The evaluator
+// (lib/task-result.cjs) gives a dead worker the status `worker_dead` with a null cause (a worker cannot declare that
+// cause: it is outside the vocabulary of a DoneClaim), and a `blocked` status waits whatever its cause. A rejected task
 // no longer waits (the leader decided).
-const waitsForLeader = (z) => Boolean(z && !z.rejected && z.verdict && (z.verdict.status === STATUSES.BLOCKED || z.verdict.cause === CAUSES.WORKER_DEAD));
+const waitsForLeader = (z) => Boolean(z && !z.rejected && z.verdict && (z.verdict.status === STATUSES.BLOCKED || z.verdict.status === CAUSES.WORKER_DEAD));
 // End time of a finished task in ms, for the sweep age threshold: verdict_ts, then killed, then rejected; the mtime of
 // the task file as the last resort (the record was last written at its end). NaN when nothing is readable.
 const endTimeMs = (z, id) => {
@@ -1452,7 +1459,7 @@ const USAGE = `Usage: provider-task <subcommand>
   kill <id>      - ends the team of the task (omc team shutdown --force; killed is written first)
   reject <id>    - the leader's rejection (rejected is written first, then the same shutdown; exit 0/5/1/2)
   sweep [--tak] [--age-h H] - remove dead tasks (a finished record, no live signal) older than H hours (default 24) the same way;
-                  a task that waits for the leader (verdict blocked, or cause worker_dead) is kept (waiting_for_leader); without --tak a dry run
+                  a task that waits for the leader (verdict blocked or worker_dead) is kept (waiting_for_leader); without --tak a dry run
   list [--refresh] - tasks from the state files (statuses from the files; --refresh asks omc)`;
 switch (argv[0]) {
   case 'doctor': doctor(); break;
