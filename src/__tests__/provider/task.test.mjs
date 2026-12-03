@@ -878,6 +878,22 @@ module.exports = { STATUSES: ['success'], evaluateResult: ({ taskFile }) => {
     check(f.task('bbbb0003').killed && !Number.isNaN(Date.parse(f.task('bbbb0003').killed)), js(f.task('bbbb0003')));
     check(!existsSync(lock), 'an old lock not removed');
   });
+  it('(L30) reject under a live task file lock over the limit: the failure is reported (reject failed, exit 1, no shutdown and no rejected stamp), not an unhandled rejection that ends without a result', () => {
+    // rejectCommand is async: a throw of readTask or changeTask under the lock (held over
+    // OMC_PROVIDER_TASK_LOCK_LIMIT_MS) would end as an unhandled rejection - on the supported Node 20+ runtimes
+    // the process exits with the raw stack and without any result. The dispatcher reports the failure instead.
+    const f = fixture();
+    const peer = livePeer();
+    try {
+      f.put('ffff0001', { id: 'ffff0001', team: 'ptask-ffff0001-x', start: '2026-11-14T11:00:00.000Z' });
+      writeFileSync(join(f.tasks, 'ffff0001.json.lock'), js({ pid: peer.pid, ts: Date.now() }));
+      const r = f.run(['reject', 'ffff0001'], f.scenario({}), { OMC_PROVIDER_TASK_LOCK_LIMIT_MS: '500' });
+      check(r.status === 1, `exit code ${r.status}, err ${r.stderr.slice(0, 300)}`);
+      check(/^provider-task: reject failed: lock .* held longer than the limit/m.test(r.stderr), js(r.stderr.slice(0, 400)));
+      check(!f.task('ffff0001').rejected, `rejected written despite the lock: ${js(f.task('ffff0001'))}`);
+      check(f.omcCalls().length === 0, `shutdown with a live lock: ${js(f.omcCalls())}`);
+    } finally { peer.kill(); }
+  });
 
   it('(L27) two starts in the same --cwd (0.2 s apart): both without start_failed; the two fakes do not overlap (the start lock serializes _start); a start lock with a dead pid -> taken over at once', async () => {
     const f = fixture();
@@ -1320,6 +1336,78 @@ process.exit(0);
       check(await waitFor(() => (f.task(r.id) || {}).start_exit_code === 0, 30000), `start_exit_code: ${js(f.task(r.id))}`);
     } finally { try { unlinkSync(stop); } catch { /* already absent */ } }
   }, 90000);
+  it('(T21) a team state that appears after the poll under a suffixed name carries the actual name into the record: the launcher corrects the team field while it runs and after the child ends, and the self-removal of a cancelled task removes the team that really runs', async () => {
+    // The gap behind the slow-start persistence fix (T19): the retry of the model file looked the actual name up
+    // for the file only, so the record kept the predicted name and the post-start cancellation called removeTeam
+    // with correction || z.team - a reject could shut down the occupant of the predicted name and leave the real
+    // team running behind a record stamped cleaned. The poll cannot help here: it expires before the state exists.
+    // (a) with a task model: the record is corrected while the team still runs (the retry), the launcher removes
+    // the actual team; (b) without a task model: no retry runs, the record learns the name with the final write.
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    mkdirSync(teamDir, { recursive: true });
+    const stop = join(f.dir, 'team-stop-a21');
+    const text = 'Test a late state with a suffixed name';
+    const r = await f.start(['--model', 'acme-task[1m]', text], undefined, { FAKE_TEAM_DIR: teamDir, FAKE_TEAM_NAME: '2', FAKE_TEAM_DIR_AFTER_STOP: '1', FAKE_TEAM_STOP: stop, FAKE_TEAM_WAIT_MS: '30000', FAKE_TEAM_HOLD_MS: '8000', OMC_PROVIDER_TASK_POLL_MS: '400', OMC_FAKE_TEAM_DIR: teamDir });
+    try {
+      check(r.status === 0 && /^[0-9a-f]{8}$/.test(r.id), `start: ${js(r.stdout.slice(0, 200))}, err ${r.stderr.slice(0, 200)}`);
+      check(await waitFor(() => f.rows().some((x) => 'taskModel' in x), 15000), `the fake provider-team did not start: ${js(f.rows())}`);
+      const predicted = slugLocal(`ptask-${r.id} ${text}`);
+      const late = `ptask-${r.id}-2`;
+      check(predicted !== late, `names: ${js({ predicted, late })}`);
+      // the poll expires with no state in the directory: the correction cannot come from it
+      const startedMs = Date.parse(f.task(r.id).omc_started_at);
+      check(Number.isFinite(startedMs), js(f.task(r.id)));
+      await sleep(Math.max(0, startedMs + 900 - Date.now()));
+      check(readdirSync(teamDir).filter((n) => n.startsWith(`ptask-${r.id}`)).length === 0, `the state exists before the stop file: ${js(readdirSync(teamDir))}`);
+      // the reject runs on the stale record: its own shutdown targets the predicted name (nothing else knows the
+      // actual name yet), the launcher must answer with the actual one after the state appears
+      const rej = f.run(['reject', r.id], f.scenario({}));
+      check(rej.status === 0 && f.task(r.id).rejected && f.task(r.id).cleaned, `reject: ${js({ s: rej.status, z: f.task(r.id), c: f.shutdowns() })}`);
+      check(f.shutdowns().length === 1 && js(f.shutdowns()[0].argv) === js(['team', 'shutdown', predicted, '--force']), `the shutdown of the reject: ${js(f.shutdowns())}`);
+      writeFileSync(stop, '');
+      // (a) the record is corrected while the team still runs (the retry of the model-file persistence)
+      check(await waitFor(() => (f.task(r.id) || {}).team === late, 5000), `the record kept the predicted name while the team runs: ${js(f.task(r.id))}`);
+      check(f.shutdowns().every((x) => js(x.argv) !== js(['team', 'shutdown', late, '--force'])), `a shutdown of the late name before the child ended: ${js(f.shutdowns())}`);
+      const modelFile = join(teamDir, late, 'provider-task-model.json');
+      check(await waitFor(() => existsSync(modelFile), 5000), `no model file under the late name: ${js(existsSync(teamDir) ? readdirSync(teamDir) : [])}`);
+      check(JSON.parse(readFileSync(modelFile, 'utf8')).model === 'acme-task[1m]', js(readFileSync(modelFile, 'utf8')));
+      // the launcher removes the team that really runs, and only that one
+      check(await waitFor(() => f.shutdowns().some((x) => js(x.argv) === js(['team', 'shutdown', late, '--force'])), 20000), `the launcher did not remove the late team: ${js(f.shutdowns())}`);
+      check(f.shutdowns().filter((x) => js(x.argv) === js(['team', 'shutdown', predicted, '--force'])).length === 1, `the predicted name was shut down again: ${js(f.shutdowns())}`);
+      check(await waitFor(() => !existsSync(join(teamDir, late)), 20000), `the late state survived the removal: ${js(f.shutdowns())}`);
+      check(await waitFor(() => (f.task(r.id) || {}).start_exit_code === 0, 20000), `start_exit_code: ${js(f.task(r.id))}`);
+      check(f.task(r.id).start_error === 'cancelled while the team was starting', js(f.task(r.id)));
+      check(JSON.parse(f.run(['status', r.id], f.scenario({})).stdout).status === 'rejected', 'status rejected');
+    } finally { try { unlinkSync(stop); } catch { /* already absent */ } }
+    // (b) without a task model no retry runs: the record still learns the actual name with the final write
+    const g = fixture();
+    const teamDirB = await teamDirOf(g);
+    mkdirSync(teamDirB, { recursive: true });
+    const stopB = join(g.dir, 'team-stop-b21');
+    const textB = 'Test a late state without a task model';
+    const rb = await g.start([textB], undefined, { FAKE_TEAM_DIR: teamDirB, FAKE_TEAM_NAME: '2', FAKE_TEAM_DIR_AFTER_STOP: '1', FAKE_TEAM_STOP: stopB, FAKE_TEAM_WAIT_MS: '30000', OMC_PROVIDER_TASK_POLL_MS: '400', OMC_FAKE_TEAM_DIR: teamDirB });
+    try {
+      check(rb.status === 0 && /^[0-9a-f]{8}$/.test(rb.id), `start b: ${js(rb.stdout.slice(0, 200))}, err ${rb.stderr.slice(0, 200)}`);
+      check(await waitFor(() => g.rows().some((x) => 'taskModel' in x), 15000), `the fake provider-team did not start: ${js(g.rows())}`);
+      const predictedB = slugLocal(`ptask-${rb.id} ${textB}`);
+      const lateB = `ptask-${rb.id}-2`;
+      const startedMsB = Date.parse(g.task(rb.id).omc_started_at);
+      check(Number.isFinite(startedMsB), js(g.task(rb.id)));
+      await sleep(Math.max(0, startedMsB + 900 - Date.now()));
+      check(readdirSync(teamDirB).filter((n) => n.startsWith(`ptask-${rb.id}`)).length === 0, `the state exists before the stop file: ${js(readdirSync(teamDirB))}`);
+      const rejB = g.run(['reject', rb.id], g.scenario({}));
+      check(rejB.status === 0 && g.task(rb.id).rejected, `reject b: ${js({ s: rejB.status, z: g.task(rb.id) })}`);
+      writeFileSync(stopB, '');
+      check(await waitFor(() => (g.task(rb.id) || {}).start_exit_code === 0, 20000), `start_exit_code b: ${js(g.task(rb.id))}`);
+      check(g.task(rb.id).team === lateB, `the record kept the predicted name after the end: ${js(g.task(rb.id))}`);
+      check(g.shutdowns().some((x) => js(x.argv) === js(['team', 'shutdown', lateB, '--force'])), `no shutdown of the late name: ${js(g.shutdowns())}`);
+      check(g.shutdowns().filter((x) => js(x.argv) === js(['team', 'shutdown', predictedB, '--force'])).length === 1, `the predicted name was shut down again: ${js(g.shutdowns())}`);
+      check(!existsSync(join(teamDirB, lateB)), `the late state survived the removal: ${js(g.shutdowns())}`);
+      check(g.task(rb.id).start_error === 'cancelled while the team was starting', js(g.task(rb.id)));
+      check(JSON.parse(g.run(['status', rb.id], g.scenario({})).stdout).status === 'rejected', 'status rejected b');
+    } finally { try { unlinkSync(stopB); } catch { /* already absent */ } }
+  }, 120000);
   it('(T9) start_error null on start_exit_code 0 with a non-empty stderr of provider-team (the stderr stays in <id>.err.log); on a non-zero code the last stderr line as before (L6)', async () => {
     const f = fixture();
     const stderrLine = '[team/tmux-session] worker start submit key sent worker=worker-1 sendStatus=0 stderr=""';

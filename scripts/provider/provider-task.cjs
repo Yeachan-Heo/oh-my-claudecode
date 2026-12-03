@@ -25,7 +25,9 @@
 // session slot without taking it (none: exit 3), the task file, then a detached `_start` process; prints the id at
 // once. `_start` takes the start lock <stateDir>/locks/start-<sha1(realpath cwd)>.lock (starts in one directory do
 // not run in parallel), records omc_started_at, runs provider-team with `1:claude:executor --no-decompose TEXT`,
-// confirms the real team name from the team state directory and records start_exit_code and start_error (the last
+// confirms the real team name from the team state directory (a state that appears after the name poll is looked up
+// again after provider-team ends: the record and the self-removal of a cancelled task use its actual name) and
+// records start_exit_code and start_error (the last
 // stderr line through the redaction; null on exit code 0). The start lock limit is counted from the ts of the owner
 // in the lock (a change of the owner restarts the count); a live owner over the limit does not start a parallel
 // start: start_exit_code 1 and start_error "start lock: process <pid> held the lock for more than <N> s".
@@ -591,6 +593,14 @@ async function startInternal(id) {
     pause(200);
   }
   if (correction) { try { completeTask(id, env, (d) => ({ ...d, team: correction })); } catch { /* the lock is busy: the name from slugifyTask stays */ } }
+  // The name of the team state: the predicted one when its directory exists, else the first directory of this task
+  // (the runtime can resolve a suffixed name when the predicted one was taken in the meantime), else null. The poll
+  // above ends after pollMs, so a state that appears later is found here and once more after the child ended.
+  const stateTeamName = () => {
+    let entries = [];
+    try { entries = readdirSync(teamDir); } catch { entries = []; }
+    return entries.includes(z.team) ? z.team : (entries.find((w) => re.test(w)) || null);
+  };
   // The resolved model of the task goes into the team state as well (next to config.json, without creating the
   // directory: where no team started there is nothing to save). A recovered pane has neither OMC_PROVIDER_TASK_MODEL
   // nor the state directory override in its environment (the recovery env of omc is an allow-list without both), so
@@ -599,11 +609,12 @@ async function startInternal(id) {
   if (taskModel) {
     const persist = () => {
       // The team state name is looked up again on every attempt (the poll above gives up after pollMs): a state that
-      // appears late can carry the corrected name `ptask-<id>-<text>` although the record still says z.team.
-      let entries = [];
-      try { entries = readdirSync(teamDir); } catch { entries = []; }
-      const name = entries.includes(z.team) ? z.team : (entries.find((w) => re.test(w)) || null);
+      // appears late can carry the corrected name `ptask-<id>-<text>` although the record still says z.team. The late
+      // name goes into the record too (best effort: a busy task file lock is not retried here, the final write of
+      // _start carries it as well), so status, result, reject and sweep target the team that really runs.
+      const name = stateTeamName();
       if (!name) return false;
+      if (name !== z.team) { try { completeTask(id, env, (d) => ({ ...d, team: name })); } catch { /* the lock is busy: the final write below carries the name */ } }
       try { writeFileSync(join(teamDir, name, 'provider-task-model.json'), `${JSON.stringify({ model: taskModel })}\n`, { encoding: 'utf8', mode: 0o600 }); return true; }
       catch { return false; } // a failed write is retried below
     };
@@ -628,14 +639,18 @@ async function startInternal(id) {
   // provider-team created the state shut down a team that did not exist yet (a zero exit, the record got the `cleaned`
   // stamp) and the team starts afterwards. One check after the child ended, for every exit code (a lock-free read of
   // the record, writes are a temp file and a rename): cancelled - the launcher removes the team it started itself,
-  // under the team name the poll confirmed. A nonzero exit is no proof of a missing team: a start can record startup
-  // failures (exit code 1) while the runtime has already persisted an active lifecycle state, so skipping the check
-  // would leave the partial team state behind and every later sweep would ignore it as already_cleaned.
+  // under the team name the state directory shows then (the correction of the poll, or a state that appeared after
+  // the poll gave up). A nonzero exit is no proof of a missing team: a start can record startup failures (exit code 1)
+  // while the runtime has already persisted an active lifecycle state, so skipping the check would leave the partial
+  // team state behind and every later sweep would ignore it as already_cleaned. The lookup of the state after the
+  // child ended also finds a state the poll missed; with the final write below it corrects the record to that name.
   let selfRemoval = null;
-  let d = null;
-  try { d = JSON.parse(readFileSync(taskPath(id), 'utf8')); } catch { /* unreadable: nothing decided */ }
-  if (isCancelled(d)) {
-    const r = await removeTeam({ ...z, team: correction || z.team }, env);
+  let latest = null;
+  try { latest = JSON.parse(readFileSync(taskPath(id), 'utf8')); } catch { /* unreadable: nothing decided */ }
+  const lateName = stateTeamName();
+  const cleanupTeam = lateName || correction || z.team;
+  if (isCancelled(latest)) {
+    const r = await removeTeam({ ...z, team: cleanupTeam }, env);
     selfRemoval = r.outcome;
     console.error(`_start: the task was cancelled while the team was starting (${r.outcome === 'removed' ? 'the started team was removed' : `the removal ended with ${r.outcome}${r.detail ? `: ${r.detail}` : ''}`})`);
   }
@@ -652,7 +667,7 @@ async function startInternal(id) {
     }
   }
   // The final write only completes the task: a missing task file (removed while _start ran) ends quietly with exit code 0, without a stub file.
-  completeTask(id, env, (d) => ({ ...d, start_exit_code: code, start_error: lastLine || (selfRemoval ? 'cancelled while the team was starting' : null) }));
+  completeTask(id, env, (d) => ({ ...d, ...(lateName && d.team !== lateName ? { team: lateName } : {}), start_exit_code: code, start_error: lastLine || (selfRemoval ? 'cancelled while the team was starting' : null) }));
   // Release of the start lock after the child ends.
   releaseStartLock();
   process.exit(0);
@@ -1153,6 +1168,8 @@ function sweepInternal() {
 // the same preservation rules. Idempotent: a task that is already rejected or already cleaned prints its row and ends
 // with 0. Exit codes: 0 removed (or nothing to do), 5 the shutdown kept the team (preserved), 1 a failed run,
 // 2 usage; the exit code is that of omc when it ends with another code (127 when it cannot be started).
+// a failure of the task file lock (held longer than its limit) is reported by the caller of the command
+// (`reject failed: ...` on stderr, exit 1) instead of ending as an unhandled rejection without a result.
 async function rejectCommand(rest) {
   const id = rest[0];
   if (!id) fail(EXIT.CONFIG, 'Usage: provider-task reject <id>');
@@ -1271,7 +1288,9 @@ switch (argv[0]) {
   case 'status': statusCommand(argv.slice(1)); break;
   case 'result': resultCommand(argv.slice(1)); break;
   case 'kill': killCommand(argv.slice(1)); break;
-  case 'reject': rejectCommand(argv.slice(1)); break;
+  // rejectCommand is async: a throw inside it (the task file lock held over its limit) would end as an unhandled
+  // rejection (on the supported Node 20+ runtimes that exits without a result); reported like the sweep backstop.
+  case 'reject': rejectCommand(argv.slice(1)).catch((err) => fail(EXIT.FAILURE, `reject failed: ${(err && err.message) || err}`)); break;
   case 'sweep': sweepCommand(argv.slice(1)); break;
   case 'list': listCommand(argv.slice(1)); break;
   default: fail(EXIT.CONFIG, USAGE);
