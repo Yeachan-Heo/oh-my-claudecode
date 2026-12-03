@@ -936,12 +936,13 @@ const xargsShellBodyDenial = (text) => {
 };
 // ---- the re-parse layers, read with the words the process receives ----
 // A command line that a program re-parses as a shell line (the body of -c of a shell, the command value of
-// su -c/runuser -c/env -S/flock -c/script -c, the words behind watch and eval, the shell command of tmux
-// run-shell/if-shell/new-window, the shell body behind xargs and behind find -exec) is analyzed by reason
-// itself, one recursion per layer, on the exact line that layer receives: the words of the outer line with
-// exactly one level of quoting removed (single and double quotes, backslash escapes, ANSI C spans), joined
-// the way the program joins them. A separator that one layer only passes on as a quoted word is a separator
-// of the next layer's line (watch echo find ';' kill -9 -1, su -c 'watch echo find ";" kill -9 -1'), and a
+// su -c/runuser -c/env -S/flock -c/script -c, the words behind watch and eval, the action of trap, the shell
+// command of tmux run-shell/if-shell/new-window, the shell body behind xargs and behind find -exec) is
+// analyzed by reason itself, one recursion per layer, on the exact line that layer receives: the words of
+// the outer line with exactly one level of quoting removed (single and double quotes, backslash escapes,
+// ANSI C spans), joined the way the program joins them. A separator that one layer only passes on as a
+// quoted word is a separator of the next layer's line (watch echo find ';' kill -9 -1, su -c 'watch echo
+// find ";" kill -9 -1', trap 'watch echo find ";" kill -9 -1' EXIT), and a
 // separator that is still quoted for the next layer stays a literal word there (watch 'echo find ";" kill -9'
 // prints); no layer assumes how many layers stand above it. The words come from a tokenizer of the raw text
 // (quotes, escapes, operators, redirections, comments; the contents of command and process substitutions
@@ -961,8 +962,9 @@ const closeParen = (s, i) => { // the index behind the ) that closes the ( in fr
 };
 const closeBacktick = (s, i) => { while (i < s.length && s[i] !== '`') i += s[i] === '\\' ? 2 : 1; return Math.min(i + 1, s.length); };
 // The simple commands of a line as lists of words { v: the value the process receives, plain: no quote or
-// escape in the word (a reserved word counts only then), assign: an assignment word }, and the contents of
-// the command and process substitutions of the line. A redirection operator and its target are no words.
+// escape in the word (a reserved word counts only then), assign: an assignment word, start: its index in the
+// line }, and the contents of the command and process substitutions of the line ({ text, from: the index of
+// the content in the line }). A redirection operator and its target are no words.
 const shellCommands = (line) => {
   const commands = [];
   const subs = [];
@@ -978,7 +980,7 @@ const shellCommands = (line) => {
     word = null;
   };
   const cut = () => { end(); if (words.length) commands.push(words); words = []; target = false; };
-  const substitution = (from, close) => { subs.push(line.slice(from, close - 1)); };
+  const substitution = (from, close) => { subs.push({ text: line.slice(from, close - 1), from }); };
   while (i < line.length) {
     const ch = line[i];
     const next = line[i + 1];
@@ -1083,8 +1085,9 @@ const watchCommandAt = (v, k) => {
 // line hands that line to reason one layer down; a wrapper and a find -exec group exec the words behind them,
 // which are walked on as the command (behind the first program word the words are arguments: no reserved
 // word, no assignment). `findBody`: the words are a find -exec group, so a layer line it runs is read in the
-// mode of its find line.
-const layerWalk = (words, config, depth, findBody = false, argv = false) => {
+// mode of its find line. `place`: { line, before } the line the words come from and the text in front of it
+// (the outer line in front of a substitution), so the action of trap reads the variables the command set.
+const layerWalk = (words, config, depth, findBody = false, argv = false, place = null) => {
   const inner = (line) => reason(line, config, depth + 1, null, findBody);
   const v = words.map((w) => w.v);
   for (let i = 0; i < v.length;) {
@@ -1093,6 +1096,17 @@ const layerWalk = (words, config, depth, findBody = false, argv = false) => {
     const args = v.slice(i + 1);
     if (SHELLS.has(program)) { for (const body of shellBodies(args)) { const r = inner(body); if (r) return r; } return null; }
     if (program === 'eval') { const body = (args[0] === '--' ? args.slice(1) : args).join(' '); return body.trim() ? inner(body) : null; } // eval joins its arguments with spaces into one line
+    if (program === 'trap') { // the shell re-parses the action when the signal arrives; the words behind it are signal specs (trap -- 'watch echo find ";" kill -9 -1' EXIT INT)
+      const k = args[0] === '--' ? 1 : 0;
+      const action = args[k];
+      if (action === undefined || !action.trim()) return null;
+      const signals = args.slice(k + 1);
+      const exitState = signals.length > 0 && signals.every((x) => /^(?:sig)?(?:exit|0)$/i.test(x)); // EXIT fires when the command (the subshell of a substitution) ends: the variables as the line left them; another signal can fire early: the variables in front of the trap
+      const start = words[i + 1 + k].start;
+      const seen = place && start !== undefined ? place.before + (exitState ? place.line : place.line.slice(0, start)) : null;
+      const state = seen === null ? null : seen.replace(/\$(?=["'])/g, '').replace(/\$\{(\w+)(\[@\])?\}/g, '$$$1$2').replace(/["'\\]/g, ''); // the spelling the variable rules read (the quote-stripped text of reason)
+      return reason(action, config, depth + 1, state === null ? null : { text: state, at: state.length }, findBody);
+    }
     if (program === 'watch') {
       const { at, exec } = watchCommandAt(v, i + 1);
       if (exec) { i = at; argv = true; continue; }
@@ -1113,7 +1127,7 @@ const layerWalk = (words, config, depth, findBody = false, argv = false) => {
         if (!FIND_EXEC.has(args[k])) continue;
         let e = k + 1;
         while (e < args.length && args[e] !== ';' && !(args[e] === '+' && args[e - 1] === '{}')) e++; // a group ends at the word ; or at + behind {}
-        const r = layerWalk(words.slice(i + 2 + k, i + 1 + e), config, depth, true, true);
+        const r = layerWalk(words.slice(i + 2 + k, i + 1 + e), config, depth, true, true, place);
         if (r) return r;
         k = e;
       }
@@ -1140,10 +1154,10 @@ const layerWalk = (words, config, depth, findBody = false, argv = false) => {
   }
   return null;
 };
-const layerDenial = (line, config, depth) => {
+const layerDenial = (line, config, depth, before = '') => {
   const { commands, subs } = shellCommands(line);
-  for (const words of commands) { const r = layerWalk(words, config, depth); if (r) return r; }
-  for (const sub of subs) { const r = layerDenial(sub, config, depth); if (r) return r; }
+  for (const words of commands) { const r = layerWalk(words, config, depth, false, false, { line, before }); if (r) return r; }
+  for (const sub of subs) { const r = layerDenial(sub.text, config, depth, before + line.slice(0, sub.from)); if (r) return r; }
   return null;
 };
 // A word that is only digits and one redirect operator ('2>', '2<&'): quoted or ANSI-C decoded it is an ordinary
