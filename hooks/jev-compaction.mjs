@@ -2376,9 +2376,11 @@ const SPLICE_COMMANDS_MAX = 4096;
 // run; runShell ends it at the marker that follows the last body.
 const UNION_SWITCH = { words: [], redirects: [], after: ';', union: 'switch' };
 // The words of Bash after which a command begins with no semicolon behind it (the reserved words that head or
-// close a construct, the negation and `time`): a brace word behind one opens or closes the body of a definition
-// (`fi }` ends it, `then { :; }` opens a group in it), where a brace of an argument closes nothing.
-const COMMAND_STARTS_AFTER = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time', 'fi', 'done', 'esac']);
+// close a construct, the negation, `time` and the word a brace group opens with): a brace word behind
+// one opens or closes the body of a definition (`fi }` ends it, `then { :; }` opens a group in it, and
+// the group that stands where the body begins opens behind the body's own brace: `{ { :; }`), where a
+// brace of an argument closes nothing.
+const COMMAND_STARTS_AFTER = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time', 'fi', 'done', 'esac', '{']);
 // The words a definition may stand behind in one command: the ones that open a construct, the negation and
 // `time` (`then f() { ...; }` defines f). A word that closes one takes none: bash refuses `fi f() { ...; }`.
 const DEFINITION_AFTER = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time']);
@@ -2402,18 +2404,24 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
     let depth = 0;
     const last = Math.min(commands.length, start + 256);
     for (let q = start; q < last; q++) {
+      // The words of a command that closes a branch of a case are the words of its pattern (a `}`
+      // quoted, bash takes it): a brace there is the pattern, it opens and closes nothing of the body.
+      if (q !== start && commands[q].after === 'c)') continue;
       const ws = commands[q].words;
       for (let r = q === start ? wordIndex : 0; r < ws.length; r++) {
         // A brace word opens or closes the body only where a command begins: anywhere else it is an
         // argument of the command (`echo "{"`, `echo \}`), and bash runs the commands after the
         // definition all the same. A command begins at the first word of a command and after a word
-        // that heads or closes a construct (`fi }` closes the body, `then { :; }` opens a group in
-        // it), and the brace of a body written with the keyword opens behind the name of the
-        // definition it belongs to (`function g {` in the words of another body): a brace there is
-        // the body of the inner definition, not an argument.
+        // that heads or closes a construct or a brace group (`fi }` closes the body, `then { :; }`
+        // opens a group in it, `{ { :; }` opens one where the body begins). The brace of a body
+        // written with the keyword opens behind the name of the definition it belongs to where the
+        // word `function` itself begins a command (`function g {`, `then function g {` in the words
+        // of another body); where `function` is an argument of the command (`echo function x {`) the
+        // brace behind the name is an argument too, and counted as a body it would swallow the read
+        // that stands behind the inner definition.
         // The brace the body opens with stands where the definition says.
         const begins = r === 0 || COMMAND_STARTS_AFTER.has(ws[r - 1]);
-        if (ws[r] === '{' && (depth === 0 || begins || ws[r - 2] === 'function')) depth++;
+        if (ws[r] === '{' && (depth === 0 || begins || ((r - 2 === 0 || COMMAND_STARTS_AFTER.has(ws[r - 3])) && ws[r - 2] === 'function'))) depth++;
         else if (ws[r] === '}' && begins) { depth--; if (depth === 0) return q; }
       }
     }

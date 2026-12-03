@@ -2713,17 +2713,18 @@ describe('probes of the review of the seventh round', () => {
   });
 });
 
-// The probes of the review of the eighth round: each probe is red on the head of the seventh round and
-// green after the fixes of this one; the shapes beside them stand on every state.
+// The probes of the review of the eighth round: the red member of the first probe is red on the head of
+// the seventh round and green after the fixes of this one; the shapes beside them stand on every state.
 describe('probes of the review of the eighth round', () => {
   const past = Array.from({ length: 260 }, () => ':').join('; ');
   const after = [bash('f'), bash('cat list.csv')];
 
   // The unread body of a definition whose text opens on a definition written with the keyword
-  // (`function g {`) was read as the definition of `g` at the call of the outer name: the body of `g`
-  // has no closing brace where a command begins, so the rest of the text was installed under the inner
-  // name and the words ran nowhere, and the call of the outer name went out with the result of the
-  // read it names.
+  // (`function g {`) was read as the definition of `g` at the call of the outer name and the call of
+  // the outer name went out with the result of the read it names. On the head of the seventh round
+  // the red member of this probe is the keyword form (r8-lead-keyword); the parens and the time
+  // members were held there already (measured), and the texts bash refuses (`: }`) stay as anchors
+  // the tracker holds fail-closed. The forms bash takes stand in the probe behind this one.
   it('holds a call whose unread body opens on a definition written with the keyword', async () => {
     await expectHeld([
       bash(`function f { function g { : } cat /data/clients/today.md; ${past}; }`),
@@ -2737,6 +2738,20 @@ describe('probes of the review of the eighth round', () => {
       bash(`f() { time function g { : } cat /data/clients/today.md; ${past}; }`),
       ...after,
     ], [0, 1, 2], { start: '/work/app', agentId: 'r8-lead-keyword-time' });
+  });
+
+  // The forms of the probe above that bash takes (`:;` before `}`, the read behind `};`): red on the
+  // head of the seventh round and green after, the leak was real there and not only in the texts
+  // bash refuses.
+  it('holds the forms of the keyword twin that bash takes', async () => {
+    await expectHeld([
+      bash(`f() { function g { :; }; cat /data/clients/today.md; ${past}; }`),
+      ...after,
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r8-lead-keyword-accepted' });
+    await expectHeld([
+      bash(`f() { time function g { :; }; cat /data/clients/today.md; ${past}; }`),
+      ...after,
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r8-lead-keyword-time-accepted' });
   });
 
   // The `{` of a body written with the keyword opens behind its name, so a keyword definition nested in
@@ -2769,5 +2784,110 @@ describe('probes of the review of the eighth round', () => {
     await expectHeld([bash(`function f ( ${past}; cat /data/clients/today.md )`), ...after], [0, 1, 2], { start: '/work/app', agentId: 'r8-form-keyword-group' });
     await expectHeld([bash(`f() ( ${past}; cat /data/clients/today.md )`), ...after], [0, 1, 2], { start: '/work/app', agentId: 'r8-form-group' });
     await expectHeld([bash(`! function f { ${past}; cat /data/clients/today.md; }`), ...after], [0, 1, 2], { start: '/work/app', agentId: 'r8-form-negated' });
+  });
+});
+
+// The probes of the review of the ninth round: the body of an inner definition that grew past its end
+// (the word `function` counted as a definition word where it is an argument) and the closes that end
+// the body too soon (the brace of a pattern of a case, a group where the body begins) are red on the
+// head of the eighth round and green after the fixes of this one; the anchors of the names a
+// definition in an unread text defines and the shapes beside them stand on every state.
+describe('probes of the review of the ninth round', () => {
+  const past = Array.from({ length: 260 }, () => ':').join('; ');
+  const after = [bash('f'), bash('cat list.csv')];
+
+  // `function` as an argument of another command (`echo function x {`) counted like the word of a
+  // definition: the body of the inner definition grew past its own closing brace and took the read
+  // that stands behind it out of the body of the outer name, so the call went out with the result of
+  // the read it names. The brace counts only where the word `function` begins a command.
+  it('counts the brace of a keyword body only where the word function begins the command', async () => {
+    await expectHeld([
+      bash('f() { g() { echo function x {; }; cat /data/clients/today.md; }'),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r9-argument-phantom' });
+    await expectHeld([
+      bash(`f() { g() { echo function x '{'; }; cat /data/clients/today.md; }`),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r9-argument-phantom-quoted' });
+    await expectHeld([
+      bash('{ :; f() { echo function g {; }; cd /data/clients; cat today.md; }'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app', agentId: 'r9-argument-group' });
+    // Control: the word stays an argument, the body runs past the scan, and the fallback holds the call.
+    await expectHeld([
+      bash(`f() { echo function g {; cat /data/clients/today.md; ${past}; }`),
+      ...after,
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r9-argument-control' });
+  });
+
+  // The close brace of a pattern of a case stands at the head of its command (`;;` cuts before it),
+  // so it closed the body too soon and the read behind the case stood outside the body. A pattern
+  // opens and closes nothing: bash takes the quoted one (`'}'`), the plain one it refuses, and the
+  // tracker bounds both.
+  it('bounds the body past the close brace of a pattern of a case', async () => {
+    await expectHeld([
+      bash(`f() { :; case x in a) : ;; '}' ) : ;; esac; cat /data/clients/today.md; }`),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r9-case-pattern-quoted' });
+    await expectHeld([
+      bash(`f() { :; case x in a) : ;; }) : ;; esac; cat /data/clients/today.md; }`),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r9-case-pattern-plain' });
+  });
+
+  // A brace group that stands where the body begins (`{ { :; }; read; }`) opened nothing behind the
+  // body's own brace and the close brace of the group ended the body: the read behind the group stood
+  // outside the body and the call of the name went out with its result.
+  it('opens the group that stands where the body of a definition begins', async () => {
+    await expectHeld([
+      bash('f() { { :; }; cat /data/clients/today.md; }'),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r9-group-first' });
+    await expectHeld([
+      bash('f() { { { :; }; cat /data/clients/today.md; }; }'),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r9-group-nested' });
+    // Control, fail closed: the two closes of one command (`} }`, the group and the body behind it)
+    // bound nothing: a `}` behind a `}` is read as an argument there (`echo } }`), so the body runs
+    // past the scan and the fallback holds the call with the reads after it.
+    await expectHeld([
+      bash('f() { { { :; }; cat /data/clients/today.md; } }'),
+      ...after,
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r9-group-closes-of-one-command' });
+    await expectHeld([
+      bash('f() { { :; }; { :; }; cat /data/clients/today.md; }'),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r9-group-siblings' });
+    // Control: a group behind a pattern of a case was bounded already.
+    await expectHeld([
+      bash(`f() { :; case x in a) { :; } ;; esac; cat /data/clients/today.md; }`),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r9-group-behind-pattern' });
+  });
+
+  // A definition in an unread text defines its name for the transcript the way a bounded body does
+  // not: the words of the unread text carry the words of the inner body, the call of the outer name
+  // holds them and leaves the session in the directory they name, so the call of the inner name after
+  // the outer one is held too. The review predicted that call out; measured in the forms bash takes,
+  // on the head of the eighth round and after the fixes of this one, held on both.
+  it('holds the calls of the names a definition in an unread text defines', async () => {
+    await expectHeld([
+      bash(`f() { function g { cat /data/clients/today.md; ${past}; }; }`),
+      bash('f'), bash('g'), bash('cat list.csv'),
+    ], [0, 1, 2, 3], { start: '/work/app', agentId: 'r9-unread-inner-keyword' });
+    await expectHeld([
+      bash(`f() { g() { cat /data/clients/today.md; ${past}; }; }`),
+      bash('f'), bash('g'), bash('cat list.csv'),
+    ], [0, 1, 2, 3], { start: '/work/app', agentId: 'r9-unread-inner-parens' });
+    await expectHeld([
+      bash(`function f { function g { cat /data/clients/today.md; ${past}; }; }`),
+      bash('f'), bash('g'), bash('cat list.csv'),
+    ], [0, 1, 2, 3], { start: '/work/app', agentId: 'r9-unread-inner-keyword-outer' });
+    // Control: before the outer name runs, bash knows no body of the inner name (the call runs
+    // nothing), and the tracker sends it.
+    await expectHeld([
+      bash(`function f { function g { cat /data/clients/today.md; ${past}; }; }`),
+      bash('g'), bash('f'),
+    ], [0, 2], { start: '/work/app', agentId: 'r9-unread-inner-before-outer' });
   });
 });
