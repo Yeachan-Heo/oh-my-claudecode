@@ -689,6 +689,29 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(killerMs, `killer tail took ${killerMs} ms`).toBeLessThan(200);
     expect(innocentMs, `innocent tail took ${innocentMs} ms`).toBeLessThan(200);
   });
+  it('(32a) nesting deeper than the analysis limit of the guard is denied fail-closed (five nested command bodies), four bodies are still evaluated', () => {
+    const nest = (cmd, n) => { for (let i = 0; i < n; i++) cmd = `bash -c ${JSON.stringify(cmd)}`; return cmd; };
+    const tmuxNest = (cmd, n) => `tmux run-shell ${JSON.stringify(nest(cmd, n))}`;
+    const blocked = [nest('kill -9 -1', 5), nest('echo hi', 5), nest('true', 5), 'bash -c bash -c bash -c bash -c bash -c kill -9 -1', tmuxNest('echo hi', 4), tmuxNest('kill -9 -1', 4), nest('kill -9 -1', 4), 'bash -c "kill -9 -1"'];
+    const passed = [nest('echo hi', 4), nest('cat notes.txt', 4), tmuxNest('echo hi', 3)];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond(nest('echo hi', 5)))).toMatch(/nesting|analysis limit/);
+    expect(reasonOf(respond(nest('kill -9 -1', 5)))).toMatch(/nesting|analysis limit/);
+  });
+  it('(32b) a quoted wrapper option value keeps its shell word boundaries: the command behind it is checked (env -C, sudo -C, xargs -a, git -C), quoted command lines of su -c, shells, eval, trap and tmux stay refused', () => {
+    const blocked = ["env -C '/tmp/dir with space' kill -9 -1", "env --chdir '/tmp/dir with space' kill -9 -1", "env --chdir='/tmp/dir with space' kill -9 -1", "env -C $'/tmp/dir with space' kill -9 -1", "xargs -a 'pids file.txt' kill -9", "sudo -C '/dev/tty with space' kill -9 -1", "git -C '/tmp/dir with space' push", "env -S'kill -9 -1'",
+      // controls of the quoted command lines that were refused before and stay refused (the value or body is re-parsed as one command line)
+      "su -c 'kill -9 -1' root", "su -lc'kill -9 -1' root", "bash -c 'kill -9 -1'", "eval 'kill -9 -1'", "trap 'kill -9 -1' EXIT", "tmux run-shell 'kill -9 -1'", "tmux -c 'kill -9 -1'", "xargs -a pids.txt -I{} sh -c 'test -f {} && kill -9 {}'", "eval 'kill -9' $(pgrep -f x)", "bash -c 'kill -9 $! $(pgrep -f x)'"];
+    const passed = ["env -C '/tmp/dir with space' ls", "env -C '/tmp/dir with space' kill 1234", "xargs -a 'pids file.txt' kill -0", "xargs -a 'pids file.txt' echo", "sudo -C '/dev/tty with space' cat hosts.txt", "git -C '/tmp/dir with space' log", "tmux -L 'my sock' kill-server", "echo 'hello world'", "git commit -m 'two words here'", "grep 'some pattern' file.txt"];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond("env -C '/tmp/dir with space' kill -9 -1"))).toMatch(/kill to every process/);
+    // the same word-boundary class in the write rule: a quoted settings file name with a space is protected
+    const writeEnv = { ...ENV, HOME: tmp.home };
+    const settings = `${join(tmp.home, '.claude', 'settings local.json')}`;
+    const writeBlocked = [`tee '${settings}'`, `cp x '${settings}'`];
+    const writePassed = [`cat '${settings}'`, `tee '${join(tmp.home, 'notes', 'my settings.txt')}'`];
+    expect({ missed: writeBlocked.filter((c) => !deniedRun(run({ tool_name: 'Bash', tool_input: { command: c } }, writeEnv))), wrong: writePassed.filter((c) => deniedRun(run({ tool_name: 'Bash', tool_input: { command: c } }, writeEnv))) }).toEqual({ missed: [], wrong: [] });
+  });
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
     const env = { ...ENV, OMC_PROVIDER_GUARD: js({ extraProtectedPaths: [dir] }), HOME: tmp.home };

@@ -38,6 +38,9 @@
 // as getopt abbreviations of the long flags, also 3 character ones (su --comm, xargs --a); env with an option and no command prints the environment and
 // is refused; busybox and runuser are wrappers; a killer fed by a substitution keeps its refusal behind wrapper options
 // (env -u FOO kill $(pgrep -f node)) and behind leading redirections; eval re-parses the words behind its -- terminator.
+// A quoted span keeps its shell word boundaries: its whitespace cannot split it (env -C '/tmp/dir with space' kill -9 -1 runs kill and is refused),
+// and a command line that a shell or wrapper re-parses (the bodies of -c, the command values of su/env -S/flock -c, eval, the action of trap, the
+// shell command of tmux) is un-glued again where it is read. Nesting deeper than the analysis limit (five nested command bodies) is denied fail-closed.
 // It stays a heuristic: scripts, interpreters and variables as
 // command names are not seen.
 const { basename, dirname, isAbsolute, join, normalize, resolve } = require('node:path');
@@ -178,7 +181,8 @@ const suRunuserCommand = (program, words) => {
       // A glued value is one shell word; the words behind it belong to the value when they carry an option or a variable
       // (the quoted value reached behind the glued word: su --comm='kill -9 -1'), and to the wrapper when they do not
       // (su --command='kill 1234' root: kill 1234 is the command, root the user word).
-      const rest = glued.split(/\s+/).filter(Boolean);
+      // eslint-disable-next-line no-control-regex -- \x1f is the byte the whitespace of a quoted span becomes, a byte no real command carries
+      const rest = glued.split(/[\s\x1f]+/).filter(Boolean); // the command value is a command line (the quoted whitespace of the value separates again)
       const behind = words.slice(at + 1);
       return behind.length && behind.some((w) => w.startsWith('-') || /[$`]/.test(w)) ? [...rest, ...behind] : rest;
     }
@@ -186,7 +190,8 @@ const suRunuserCommand = (program, words) => {
     // of the command. They return to the command when one of them carries an option or a variable (a continuation
     // of the quoted value: su -c 'timeout 5 kill -9 -1'), otherwise they are the wrapper's own
     // (su -c 'kill 1234' root runs kill 1234; root is the user word, not a kill target).
-    const rest = (words[at + 1] ?? '').split(/\s+/).filter(Boolean);
+    // eslint-disable-next-line no-control-regex -- \x1f is the byte the whitespace of a quoted span becomes, a byte no real command carries
+    const rest = (words[at + 1] ?? '').split(/[\s\x1f]+/).filter(Boolean); // the separate value is one shell word, and a quoted value keeps its command line whole until this split
     const behind = words.slice(at + 2);
     return behind.length && behind.some((w) => w.startsWith('-') || /[$`]/.test(w)) ? [...rest, ...behind] : rest;
   }
@@ -228,6 +233,7 @@ const killStatementPrefix = (before) => {
     if (p === 'trap' || p === 'eval' || HOP_WORDS.has(p) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(p)) {
       words.shift();
       if ((p === 'trap' || p === 'eval') && words[0] === '--') words.shift(); // the option terminator of trap and of eval; a second -- is a command word of the evaluated line (eval -- -- kill ... runs `-- kill ...`, bash: command not found)
+      if (p === 'eval') words = ungluedWords(words); // eval re-parses its arguments as one command line, so the quoted whitespace of 'kill -9' separates again
       if (p === 'time' && (words[0] === '-p' || words[0] === '--posix')) words.shift();
       continue;
     }
@@ -235,9 +241,10 @@ const killStatementPrefix = (before) => {
     if (program === 'su' || program === 'runuser') { const rest = suRunuserCommand(program, words.slice(1)); words.splice(0, words.length, ...rest); continue; }
     if (SHELLS.has(program)) { // the body of bash -c is the statement the substitution sits in (bash -c 'kill -9 $! $(pgrep -f x)'); the prefix walk must reach the killer inside it
       const k = words.findIndex((x, j) => j > 0 && /^-[a-z]*c$/.test(x));
-      if (k >= 0) { words.splice(0, words.length, ...words.slice(k + 1)); continue; } // the command line behind -c (also -lc of a login shell) is the rest of the statement
+      if (k >= 0) { words.splice(0, words.length, ...ungluedWords(words.slice(k + 1))); continue; } // the command line behind -c (also -lc of a login shell) is the rest of the statement; bash re-parses it, so the quoted whitespace separates again
       const glued = words.slice(1).find((x) => /^-[a-z]*c.+/.test(x));
-      if (glued) { words.splice(0, words.length, ...glued.replace(/^-[a-z]*c/, '').split(/\s+/)); continue; } // getopt takes the rest of a glued option as the value, so -ckill starts the body with kill
+      // eslint-disable-next-line no-control-regex -- \x1f is the byte the whitespace of a quoted span becomes, a byte no real command carries
+      if (glued) { words.splice(0, words.length, ...glued.replace(/^-[a-z]*c/, '').split(/[\s\x1f]+/).filter(Boolean)); continue; } // getopt takes the rest of a glued option as the value, so -ckill starts the body with kill; the body is re-parsed, the quoted whitespace separates again
       break;
     }
     if (!WRAPPERS.has(program)) break;
@@ -277,11 +284,14 @@ const pressCommandValue = (program, option, words) => {
   const glued = commandValueGluedArg(program, option);
   const longFlag = glued === null ? commandValueLong(program, option) : '';
   const behind = (rest) => (program === 'env' || !rest.length || !rest[rest.length - 1].includes('/') ? rest : rest.slice(0, -1));
-  if (longFlag) return { stop: program !== 'env', words: [...option.slice(longFlag.length + 1).split(/\s+/).filter(Boolean), ...behind(words)] };
-  if (glued !== null) return { stop: program !== 'env', words: [glued, ...behind(words)] };
+  // eslint-disable-next-line no-control-regex -- \x1f is the byte the whitespace of a quoted span becomes, a byte no real command carries
+  if (longFlag) return { stop: program !== 'env', words: [...option.slice(longFlag.length + 1).split(/[\s\x1f]+/).filter(Boolean), ...behind(words)] }; // the value behind = is a command line (a quoted value keeps it whole until here)
+  // eslint-disable-next-line no-control-regex -- \x1f is the byte the whitespace of a quoted span becomes, a byte no real command carries
+  if (glued !== null) return { stop: program !== 'env', words: [...glued.split(/[\s\x1f]+/).filter(Boolean), ...behind(words)] }; // a glued value is one shell word, and a quoted value keeps its command line whole until this split
   if (isCommandValue(program, option) && words.length) {
     const v = unquote(words[0]);
-    const rest = v === 'q' ? [] : v.split(/\s+/).filter(Boolean);
+    // eslint-disable-next-line no-control-regex -- \x1f is the byte the whitespace of a quoted span becomes, a byte no real command carries
+    const rest = v === 'q' ? [] : v.split(/[\s\x1f]+/).filter(Boolean); // the value is a command line; a quoted value keeps it whole until here
     return { stop: program !== 'env', words: [...rest, ...behind(words.slice(1))] };
   }
   return null;
@@ -665,7 +675,7 @@ const tmuxShellCommandWalk = (args, run, work) => {
         const behind = glued ? [glued[1], ...group.slice(i + 1)] : group.slice(i + 1);
         const end = tmuxValueEnd(behind, glued !== null);
         const value = behind.slice(0, end);
-        if (value.length) { const w = run(value.join(' ')); if (w) return w; }
+        if (value.length) { const w = run(ungluedLine(value.join(' '))); if (w) return w; } // the shell command of the option is re-parsed by a shell, so the quoted whitespace separates again
         if (!glued && end === 0 && behind.length) { // a tmux command word directly behind the bare option: it is either the value (tmux -c ls neww 'kill -9 -1') or an empty glued value vanished and it is the command (tmux -c'' neww 'kill -9 -1'); both readings are checked
           const endA = tmuxValueEnd(behind, true);
           if (endA > 1 && endA < behind.length) { const r = tmuxShellCommandDenial(['tmux', ...behind.slice(endA)], run, work); if (r) return r; } // the value is the multi-word span behind the option (its quotes are gone) and the invocation behind it decides; the reading with one word behind the option is the getopt reading of the next line (the same suffix, not repeated)
@@ -690,9 +700,9 @@ const tmuxShellCommandWalk = (args, run, work) => {
       words.push(t);
     }
     if (command === 'if-shell' || command === 'if') {
-      for (let j = 0; j < words.length; j++) { const w = run(words.slice(j).join(' ')); if (w) return w; } // the condition and the two commands are separate command lines and the word boundaries between them are gone after the quotes are stripped, so every suffix is a command line of its own; a condition whose words make a kill with a word target is refused too (the price of the unknown boundaries)
+      for (let j = 0; j < words.length; j++) { const w = run(ungluedLine(words.slice(j).join(' '))); if (w) return w; } // the condition and the two commands are separate command lines and the word boundaries between them are gone after the quotes are stripped, so every suffix is a command line of its own; a condition whose words make a kill with a word target is refused too (the price of the unknown boundaries); each line is re-parsed, the quoted whitespace separates again
     } else if (words.length) {
-      const w = run(words.join(' ')); // one command line; the reason splits it on the shell separators itself (tmux neww 'grep -c kill server.log')
+      const w = run(ungluedLine(words.join(' '))); // one command line; the reason splits it on the shell separators itself (tmux neww 'grep -c kill server.log'); the line is re-parsed, the quoted whitespace separates again
       if (w) return w;
     }
   }
@@ -863,6 +873,14 @@ const xargsShellBodyDenial = (text) => {
 // A word that is only digits and one redirect operator ('2>', '2<&'): quoted or ANSI-C decoded it is an ordinary
 // word for bash, but raw it would trigger the redirect cut of redirectCut and hide the word behind it.
 const BARE_REDIRECT_WORD = /^(\d*)(&>>|&>|>>|>|<<|<>|<&|>&|<)$/;
+// The byte the whitespace inside a quoted span becomes: the span stays ONE shell word through the whitespace splits, so a wrapper option value keeps its
+// boundaries (env -C '/tmp/dir with space' keeps 'with' out of the command position and the kill behind it visible). A command line that a shell or a
+// wrapper re-parses as a whole (the body of -c, the pressed value of env -S, the command value of su -c, eval's arguments, the action of trap, the shell
+// command of tmux) is un-glued again where it is read, because that re-parse splits on the whitespace it receives.
+const GLUE = '\x1f';
+const keepWord = (span) => (/[ \t]/.test(span) && !/[;&|`(){}<>\n]/.test(span) ? span.replace(/[ \t]+/g, GLUE) : span); // only a span without shell separators, redirects and newlines stays one word; a value that carries them is re-cut by the segment split or the redirect cut anyway and its words are checked in the positions the cut creates
+const ungluedWords = (words) => words.flatMap((w) => w.split(GLUE)).filter(Boolean); // the words of a re-parsed command line
+const ungluedLine = (line) => line.split(GLUE).join(' '); // one command line string re-parsed by a shell or a wrapper
 const decodeAnsiC = (text) => text.replace(ANSI_C_SPAN, (_, body) => {
   const out = body.replace(ANSI_C_ESCAPE, (_, e) => {
     if (e[0] === 'x' || e[0] === 'u' || e[0] === 'U') {
@@ -874,12 +892,12 @@ const decodeAnsiC = (text) => text.replace(ANSI_C_SPAN, (_, body) => {
     const named = { n: '\n', t: '\t', r: '\r', e: '\x1b', a: '\x07', b: '\b', f: '\f', v: '\v' };
     return e in named ? named[e] : `\\${e}`;
   });
-  return /^#|^[&<>]/.test(out) || BARE_REDIRECT_WORD.test(out) ? 'q' + out : out; // $'\x3e' is the word >: an ordinary argument for bash, it must not hide a kill target; a digit-led bare redirect word ($'2>') keeps the word behind it visible for the same reason
+  return /^#|^[&<>]/.test(out) || BARE_REDIRECT_WORD.test(out) ? 'q' + keepWord(out) : keepWord(out); // $'\x3e' is the word >: an ordinary argument for bash, it must not hide a kill target; a digit-led bare redirect word ($'2>') keeps the word behind it visible for the same reason; the whitespace of the decoded span cannot split it either (env -C $'/tmp/dir with space' keeps the value whole)
 });
 
 // Returns the reason of a denial (text) or null.
 function reason(command, config = guardConfig(), depth = 0, context = null) { // context: { text, at } of the outer command (the action of trap runs with its variables)
-  if (depth > 4) return null;
+  if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed: a body the walk cannot reach is not checked at all, and a hook that runs into its timeout lets the command through
   let raw = String(command);
   if (/\btmux\b/.test(decodeAnsiC(raw))) raw = raw.replace(/\\;|["'];["']|\$';'|\$'\\x3b'/gi, ` ${TMUX_SEQ} `); // the sequence separator of tmux is a word for tmux, not a shell separator (tmux ls \; kill-server); replaced before the ANSI C decode, which would leave a bare ; indistinguishable from a shell separator (tmux ls $';' kill-server, the hexadecimal escape $'\x3b'); the tmux word is looked for on the decoded copy, so an encoded word ($'\x74mux', $'tm\x75x') fires the marker too
   raw = decodeAnsiC(raw).replace(/(?<=\d>)&(?=[\d-])/g, '\x01'); // ANSI C quoting: the escapes are the characters the process receives; a duplicated stream (2>&1) is one redirect word, not a command separator
@@ -900,7 +918,7 @@ function reason(command, config = guardConfig(), depth = 0, context = null) { //
       const standalone = (at === 0 || /[\s;&|]/.test(s[at - 1])) && (at + q.length >= s.length || /[\s;&|]/.test(s[at + q.length]));
       return standalone ? 'q' : '';
     }
-    return /^#|^[&<>]/.test(inner) || BARE_REDIRECT_WORD.test(inner) ? 'q' + inner : q;
+    return /^#|^[&<>]/.test(inner) || BARE_REDIRECT_WORD.test(inner) ? 'q' + keepWord(inner) : keepWord(q); // the whitespace of a quoted span cannot split it: the span stays one word (env -C '/tmp/dir with space' keeps 'with' out of the command position); a redirect-ish span keeps its content visible under the q prefix; a span with shell separators keeps its words (the segment split cuts at the separators and the words are checked in the positions the cut creates)
   };
   const stripped = gitCommitTag ? raw.replace(/(-m|--message|-F|--file|-C|--reuse-message|--reedit-message)(\s+(?:"[^"]*"|'[^']*'|[^\s;&|()`"\\]+))?/g, '$1') : raw;
   const text = stripped.replace(/"[^"]*"|'[^']*'/g, quotedNeutral).replace(/\$(?=["'])/g, '').replace(/\$\{([A-Za-z_]\w*)(\[@\])?\}/g, '$$$1$2').replace(/["'\\]/g, '').replace(/(?<=[\dq]?[<>])&(?=[\d-])/g, '\x01'); // ${name} and ${name[@]} to $name and $name[@]: the braces are parser separators, the variable is not; the quoted duplicated stream keeps its word whole (q>&2 is one word, the words behind it are the command), also with a closed descriptor (q<&-)
@@ -939,7 +957,7 @@ function reason(command, config = guardConfig(), depth = 0, context = null) { //
       if (program === 'eval') { // eval concatenates the words behind it into one command line: the quotes are gone when the shell parses it (eval '' kill -9 -1 runs kill, eval '>&2' kill -9 -1 keeps the redirect); a leading -- is eval's option terminator (eval -- kill -9 -1 runs the kill)
         const rest = t.slice(1);
         if (rest[0] === '--') rest.shift();
-        t = redirectCut(rest.map((w) => (/^q[&<>#]/.test(w) ? w.slice(1) : w)).filter((w) => w !== 'q'));
+        t = redirectCut(ungluedWords(rest.map((w) => (/^q[&<>#]/.test(w) ? w.slice(1) : w)).filter((w) => w !== 'q'))); // the evaluated line is re-parsed by the shell, so the quoted whitespace of 'kill -9 -1' separates again
         continue;
       }
       if (program === 'xargs') { const r = killerBehindXargs(t.join(' ')); if (r.denial) return r.denial; } // kill behind xargs also without a pipeline (xargs -a pids.txt kill -9)
@@ -1013,7 +1031,7 @@ function reason(command, config = guardConfig(), depth = 0, context = null) { //
           if (refs.some((v) => new RegExp(`(?:^|[;&|\\n({]\\s*|\\b(?:then|do|else|if|elif|while|until)\\s+|\\)\\s*|\\(\\(\\s*|\\b(?:let|declare|typeset|local)\\s+)(?:export\\s+|readonly\\s+)?${v}(?:\\+)?=`).test(behind))) return 'the action of trap reads the variable when the signal arrives, and an assignment behind the trap can replace the recorded pid before that; assign before the trap'; // an assignment in a condition (while pid=...), in a case arm (x) pid=...), in arithmetic ((pid=...)), behind declare/let/typeset/local and with += counts too
         }
         const at = exitState ? text.length : offset + t.slice(0, lead).join(' ').length + 1; // the action runs with the variables the command set before trap (pid=$!; trap 'kill $pid' EXIT)
-        const w = reason(action.join(' '), config, depth + 1, { text, at });
+        const w = reason(ungluedLine(action.join(' ')), config, depth + 1, { text, at }); // the action is re-parsed by the shell, so the quoted whitespace separates again
         if (w) return w;
       }
     }
@@ -1021,8 +1039,8 @@ function reason(command, config = guardConfig(), depth = 0, context = null) { //
     if (name === 'printenv' || (name === 'env' && t.length === 1) || (name === 'export' && t[1] === '-p') || (name === 'declare' && /^-[a-z]*x/.test(t[1] || '')) || (name === 'set' && t.length === 1)) return 'printing environment variables (the session env holds the provider key)';
     if (SHELLS.has(name)) { // the body behind -c is checked like a command line; a value glued to the option (-c'kill -9 -1' -> -ckill after the strip) starts the body
       const k = t.findIndex((x) => /^-[a-z]*c$/.test(x));
-      if (k >= 0 && t[k + 1]) { const w = reason(t.slice(k + 1).join(' '), config, depth + 1); if (w) return w; }
-      else { const glued = t.slice(1).find((x) => /^-[a-z]*c.+/.test(x)); if (glued) { const w = reason([...glued.replace(/^-[a-z]*c/, '').split(/\s+/), ...t.slice(t.indexOf(glued) + 1)].join(' '), config, depth + 1); if (w) return w; } }
+      if (k >= 0 && t[k + 1]) { const w = reason(ungluedLine(t.slice(k + 1).join(' ')), config, depth + 1); if (w) return w; } // the body is re-parsed by the shell, so the quoted whitespace separates again
+      else { const glued = t.slice(1).find((x) => /^-[a-z]*c.+/.test(x)); if (glued) { const w = reason(ungluedLine([...glued.replace(/^-[a-z]*c/, '').split(/\s+/), ...t.slice(t.indexOf(glued) + 1)].join(' ')), config, depth + 1); if (w) return w; } }
     }
     for (const x of args) if (!READERS.has(name) && isClaudeBinary(x, config)) return 'starting claude and its wrappers (a binary path in the command)'; // arguments of a file reader are not checked for a binary
   }
@@ -1062,7 +1080,7 @@ function inExtraPaths(path, config, home = homedir()) {
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
 function bashWritesSupervision(command, config = guardConfig()) {
-  const text = String(command).replace(/["'\\]/g, '');
+  const text = String(command).replace(/"[^"]*"|'[^']*'/g, (q) => keepWord(q)).replace(/["'\\]/g, ''); // the same word boundaries as the kill parser above: a quoted write target keeps its name whole (tee '/home/u/.claude/settings local.json')
   const segments = text.split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   const isProtected = (x) => writesSupervision(x) || inExtraPaths(x, config);
   for (const segment of segments) {
