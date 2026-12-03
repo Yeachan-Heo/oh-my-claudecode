@@ -151,7 +151,10 @@ a holder that died without its release is removed by the next taker like a slot 
 Marker and slot files carry the start identity of their process (field 22 of `/proc/<pid>/stat` on Linux, the start
 time `ps` reports on macOS, the .NET start time ticks on Windows; records of writers that could not read an identity
 are judged by the pid alone), so a pid the OS hands to an unrelated process can neither keep a dead pause in force
-nor inherit the exemption of its previous life. The live set a taker reads back is scanned after its cleanup, so a
+nor inherit the exemption of its previous life. Only an identity that is read and differs counts as another life: when
+the reader cannot read it (a `ps` or PowerShell probe that fails or times out, a procfs that hides the process) the
+record is judged by the pid alone, so a failed probe never removes the marker of a live holder. A taker reads the
+identities of all records it judges with one probe, so its scan under `slots/.lock` stays short on a near-full pool. The live set a taker reads back is scanned after its cleanup, so a
 claim published while the taker read the directory refuses the taker instead of being missed.
 The read-only free-slot check of `provider-task start` refuses with exit 3 on the same marker state, so a start cannot
 slip past it while the pool is held but not yet refilled. It is meant

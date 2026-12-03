@@ -32,32 +32,66 @@ const alive = (pid) => {
 // stores for a started task); on macOS the start time ps reports (ms after the epoch); on Windows the .NET start
 // time ticks of the process (ticks: prefix). Two lives of one pid get two values, which separates a live holder
 // from a recycled pid. Every reader on one machine reads the same raw field, so the comparison needs no unit
-// conversion. Null when it cannot be read: the process is gone, or no probe of this platform answers (records
-// written without an identity are judged by the pid alone, like before).
-const startIdentity = (pid) => {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+// conversion. Null when it cannot be read: the process is gone, its procfs entry is hidden from this reader, or
+// no probe of this platform answers in time. Null is not knowledge (see namesAnotherLife): records written
+// without an identity are judged by the pid alone, and so is an identified record whose identity the reader
+// cannot read back.
+// startIdentities reads the identities of a whole set of pids with one probe of the platform: a Map from each
+// valid pid to its identity or null. One probe process for the set, not one per pid: a taker judges every record
+// of the slot directory under the slot lock, and on a host without procfs one probe process per record (a
+// PowerShell start each on Windows) for a near-full pool of up to 1024 slots outlasts the lease of the lock
+// (LOCK_MAX_AGE_MS), so another taker takes the lock of the live scan over as stale and counts the same free
+// capacity. With one probe per scan of the records the critical section stays within a few probe timeouts,
+// however many records stand.
+function startIdentities(pids) {
+  const ids = new Map();
+  const probe = [];
+  for (const pid of pids) {
+    if (!Number.isSafeInteger(pid) || pid <= 0 || ids.has(pid)) continue;
+    ids.set(pid, null);
+    let stat;
+    try { stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); } catch { probe.push(pid); continue; } // no procfs: the probe of the platform names the start
     const start = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
-    return Number.isSafeInteger(start) && start > 0 ? start : null;
-  } catch { /* no procfs: the probe of the platform names the start */ }
-  if (process.platform === 'darwin') {
-    try {
-      const ps = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 2000, windowsHide: true, env: { ...process.env, LC_ALL: 'C' } });
-      if (ps.status !== 0 || !ps.stdout) return null;
-      const time = new Date(ps.stdout.trim()).getTime();
-      return Number.isFinite(time) && time > 0 ? time : null;
-    } catch { return null; }
+    if (Number.isSafeInteger(start) && start > 0) ids.set(pid, start);
   }
-  if (process.platform === 'win32') {
+  if (probe.length === 0) return ids;
+  const platform = process.platform;
+  // One output line per process that answered; a pid without a line stays null. Output of a probe that failed
+  // to run, timed out or was killed is not parsed: a partial line could name a wrong start. The ps columns are
+  // asked for with one -o each: BSD ps reads everything after the first = of a format as the header text of
+  // that column, so pid=,lstart= in one argument would print no start there.
+  const answered = (ps, parse) => {
+    if (!ps || ps.error || ps.signal) return;
+    for (const line of String(ps.stdout || '').split(/\r?\n/)) {
+      const m = /^\s*(\d+)\s+(\S.*?)\s*$/.exec(line);
+      if (!m || !ids.has(Number(m[1]))) continue;
+      const start = parse(m[2]);
+      if (start != null) ids.set(Number(m[1]), start);
+    }
+  };
+  if (platform === 'darwin') {
     try {
-      const ps = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `$p = Get-Process -Id ${pid} -ErrorAction Stop; if ($p -and $p.StartTime) { $p.StartTime.ToUniversalTime().Ticks }`], { encoding: 'utf8', timeout: 3000, windowsHide: true });
-      const ticks = ps.status === 0 ? String(ps.stdout || '').trim().match(/^\d+$/)?.[0] : null;
-      return ticks ? `ticks:${ticks}` : null;
-    } catch { return null; }
+      answered(spawnSync('ps', ['-p', probe.join(','), '-o', 'pid=', '-o', 'lstart='], { encoding: 'utf8', timeout: 2000, windowsHide: true, env: { ...process.env, LC_ALL: 'C' } }), (text) => {
+        const time = new Date(text).getTime();
+        return Number.isFinite(time) && time > 0 ? time : null;
+      });
+    } catch { /* no answer: the identities stay unknown */ }
+  } else if (platform === 'win32') {
+    try {
+      const script = `Get-Process -Id ${probe.join(',')} -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.StartTime) { '{0} {1}' -f $_.Id, $_.StartTime.ToUniversalTime().Ticks } } catch { } }`;
+      answered(spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', timeout: 3000, windowsHide: true }), (text) => (/^\d+$/.test(text) ? `ticks:${text}` : null));
+    } catch { /* no answer: the identities stay unknown */ }
   }
-  return null;
-};
+  return ids;
+}
+const startIdentity = (pid) => startIdentities([pid]).get(pid) ?? null;
+// True only when an identity read now proves that the process at the pid of a record lives another life than the
+// one the record names (start, see startIdentity): a recycled pid. An identity that could not be read (null)
+// proves nothing, so the record is judged by the pid alone: deleting the marker of a live holder whose probe
+// timed out lets starts into its pause (the holder stays claimed and never restores it), and dropping the slot of
+// a live session frees capacity that is in use. Such a record is not judged by the age limit either: it names an
+// identity, and the age limit would end a live hold of weeks on the first probe that fails.
+const namesAnotherLife = (record, current) => record.start != null && current != null && current !== record.start;
 
 // The session limit of a profile, validated the way every slot taker validates it.
 function sessionLimit(profile) {
@@ -143,6 +177,7 @@ function tryAcquireSlot(dir, limit, ownSlots = null) {
     const own = pause.some((h) => h.pid === process.pid);
     if (!own && pause.length > 0) return null;
     const live = [];
+    const slots = [];
     for (const name of readdirSync(dir)) {
       if (!/^slot-/.test(name)) continue;
       const file = join(dir, name);
@@ -151,12 +186,17 @@ function tryAcquireSlot(dir, limit, ownSlots = null) {
         try { unlinkSync(file); } catch { /* race */ }
         continue;
       }
+      slots.push({ file, slot });
+    }
+    // The identities of every identified slot of a live other process come from one probe (startIdentities).
+    const ids = startIdentities(slots.filter(({ file, slot }) => !ownSlots?.has(file) && slot?.start != null && slot.pid !== process.pid && alive(slot.pid)).map(({ slot }) => slot.pid));
+    for (const { file, slot } of slots) {
       // A slot whose writer chose to be identified beyond the pid (start, see startIdentity) belongs to the
-      // process at that pid only while the start read there matches: a recycled pid frees the capacity again.
-      // Such a slot of a process that still lives in that life stays counted however old it is (the held slots
-      // of a holder of a pause of weeks, a session that runs for weeks); only a slot that names no identity is
-      // judged by its age.
-      if (!ownSlots?.has(file) && (!alive(slot.pid) || slot.pid === process.pid || (slot.start == null && Date.now() - slot.ts > SLOT_MAX_AGE_MS) || (slot.start != null && startIdentity(slot.pid) !== slot.start))) {
+      // process at that pid only while no start read there names another life (namesAnotherLife): a recycled
+      // pid frees the capacity again, an identity this reader cannot read frees nothing. Such a slot of a
+      // process that still lives in that life stays counted however old it is (the held slots of a holder of a
+      // pause of weeks, a session that runs for weeks); only a slot that names no identity is judged by its age.
+      if (!ownSlots?.has(file) && (!alive(slot.pid) || slot.pid === process.pid || (slot.start == null && Date.now() - slot.ts > SLOT_MAX_AGE_MS) || namesAnotherLife(slot, ids.get(slot.pid) ?? null))) {
         try { unlinkSync(file); } catch { /* race */ }
         continue;
       }
@@ -186,38 +226,44 @@ function releaseSlot(file) {
 
 // One predicate for every judgement of a pause marker: a marker is live when the identity it claims still holds.
 // A marker that names the start of its writer (start, see startIdentity) belongs to the process at that pid only
-// while the start read there matches, so a recycled pid fails the check although signal 0 still reaches it. A
+// while no start read there names another life (namesAnotherLife; current is the identity read for its pid, null
+// when it cannot be read), so a recycled pid fails the check although signal 0 still reaches it. A
 // marker of a process that still lives in the life it names is live however old it is: the hold of a pause that
 // lasts for weeks outruns any fixed age, and an aged-out marker would be deleted by the next taker while the
 // holder keeps running, so starts get into the continuing pause. The age limit judges the markers that cannot
 // prove their life (no field, from an older writer or a system without procfs): pid alone, and not too old.
 // Beyond that a marker is this process's own (the holder is exempt while its own marker stands).
-const pauseIsLive = (pause) => Boolean(pause)
-  && (pause.start == null || startIdentity(pause.pid) === pause.start)
+const pauseIsLive = (pause, current) => Boolean(pause)
+  && !namesAnotherLife(pause, current)
   && (pause.pid === process.pid || (alive(pause.pid) && (pause.start != null || Date.now() - pause.ts <= SLOT_MAX_AGE_MS)));
+// The judgement of a set of parsed markers: the live ones, with the identities of all identified markers read in
+// one probe (startIdentities), not one probe per marker.
+const liveMarkers = (markers) => {
+  const ids = startIdentities(markers.filter((pause) => pause?.start != null).map((pause) => pause.pid));
+  return markers.filter((pause) => pauseIsLive(pause, pause ? ids.get(pause.pid) ?? null : null));
+};
 // One read-only scan of the pause markers in the slot directory: the entries ({ pid, ts, start }) of the live
 // holders (pauseIsLive above; see holdSlots). Markers of dead holders are ignored here, not removed: the
 // scan of a read-only consumer (the free-slot check of provider-task start) changes nothing, the cleanup is the next
 // taker's (readPause). Unreadable content is ignored and blocks nothing: a concurrent claim can be caught mid-write,
 // and a corrupt marker can never become valid again on its own.
 function pauseInForce(dir) {
-  const holders = [];
+  const markers = [];
   let entries = [];
-  try { entries = readdirSync(dir); } catch { return holders; }
+  try { entries = readdirSync(dir); } catch { return markers; }
   for (const name of entries) {
     if (!/^\.pause-/.test(name)) continue;
-    let pause = null;
-    try { pause = JSON.parse(readFileSync(join(dir, name), 'utf8')); } catch { continue; }
-    if (pauseIsLive(pause)) holders.push(pause);
+    try { markers.push(JSON.parse(readFileSync(join(dir, name), 'utf8'))); } catch { continue; }
   }
-  return holders;
+  return liveMarkers(markers);
 }
 
 // The live pause of the directory for a taker, with the cleanup: a parsed marker that is not live (a dead holder,
 // one past the age limit that names no identity, one whose start identity names another life of its pid) is
 // removed, so a holder that died without its release unlocks the pool here too, also when the OS has handed its
 // pid to an unrelated process.
-// Every marker is judged on its own freshly read content at cleanup time, not against a set an earlier scan built:
+// Every marker is judged on its own content freshly read by this cleanup (the identities of all of them from one
+// probe, see liveMarkers), not against a set an earlier scan built:
 // a marker can appear between the scans (a publisher that ignores the lock writes one while a taker is stalled
 // inside its critical section; the claims of the module itself take the lock, so they cannot), and a marker judged
 // on a stale set would unlink the only marker of a live holder, which never recreates it. The set that comes back
@@ -225,13 +271,15 @@ function pauseInForce(dir) {
 // the returned set, so a taker (which reads the pause again right before it writes its slot) cannot pass its
 // recheck on a pre-cleanup snapshot while a live pause stands.
 function readPause(dir) {
+  const read = [];
   for (const name of readdirSync(dir)) {
     if (!/^\.pause-/.test(name)) continue;
     const file = join(dir, name);
-    let pause = null;
-    try { pause = JSON.parse(readFileSync(file, 'utf8')); } catch { continue; }
-    const valid = pauseIsLive(pause);
-    if (!valid) { try { unlinkSync(file); } catch { /* a parallel taker removed it */ } }
+    try { read.push({ file, pause: JSON.parse(readFileSync(file, 'utf8')) }); } catch { continue; }
+  }
+  const live = new Set(liveMarkers(read.map(({ pause }) => pause)));
+  for (const { file, pause } of read) {
+    if (!live.has(pause)) { try { unlinkSync(file); } catch { /* a parallel taker removed it */ } }
   }
   return pauseInForce(dir);
 }
@@ -309,4 +357,4 @@ function holdSlots(dir, limit) {
 }
 
 
-module.exports = { acquireSlot, tryAcquireSlot, releaseSlot, holdSlots, sessionLimit, pauseInForce, readPause, claimPause, startIdentity, POLL_MS, SLOT_MAX_AGE_MS };
+module.exports = { acquireSlot, tryAcquireSlot, releaseSlot, holdSlots, sessionLimit, pauseInForce, readPause, claimPause, startIdentity, startIdentities, namesAnotherLife, POLL_MS, SLOT_MAX_AGE_MS };

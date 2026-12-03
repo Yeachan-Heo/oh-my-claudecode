@@ -65,22 +65,62 @@ const psStartTime = (pid: number): number | null => {
 // on: paired with a proc-only read, a suite that is green on Linux fails on a Mac, where the claim names the
 // start ps reports and a record without the field is judged by the pid alone and ages out.
 const startIdentityOf = (pid: number): number | null => procStartTime(pid) ?? (process.platform === 'darwin' ? psStartTime(pid) : null);
-// A preload that turns the process that loads it into a simulated host without procfs running macOS: /proc reads
-// fail with ENOENT and the platform reports darwin, so the identity reader of slots.cjs runs its platform probe
-// (ps) the way it does on a real Mac. The preload must load before slots.cjs is required.
-const noProcfsDarwinPreload = (file: string): string => {
+// A preload that turns the process that loads it into a simulated host: the platform reports the given name, and
+// /proc reads fail the way that host fails them. 'all' is a host without procfs (every /proc read fails with
+// ENOENT, so the identity reader of slots.cjs runs the probe of the platform the way it does on a real Mac or
+// Windows machine); 'others' is a Linux host that hides the processes of other users (hidepid): the process reads
+// its own /proc entry, every other one fails with EACCES. The preload must load before slots.cjs is required.
+const simulatedHostPreload = (file: string, platform: NodeJS.Platform, hidden: 'all' | 'others'): string => {
   const source = [
     'const fs = require("node:fs");',
     'const realReadFileSync = fs.readFileSync;',
+    `const hidden = ${JSON.stringify(hidden)};`,
     'fs.readFileSync = function (path, ...rest) {',
-    '  if (typeof path === "string" && path.indexOf("/proc/") === 0) { const e = new Error("ENOENT: simulated host without procfs"); e.code = "ENOENT"; throw e; }',
+    '  const entry = typeof path === "string" ? /^\\/proc\\/(\\d+)\\//.exec(path) : null;',
+    '  if (typeof path === "string" && path.indexOf("/proc/") === 0 && (hidden === "all" || (entry && Number(entry[1]) !== process.pid))) {',
+    '    const e = new Error(hidden === "all" ? "ENOENT: simulated host without procfs" : "EACCES: simulated host that hides other processes");',
+    '    e.code = hidden === "all" ? "ENOENT" : "EACCES";',
+    '    throw e;',
+    '  }',
     '  return realReadFileSync.call(fs, path, ...rest);',
     '};',
-    'Object.defineProperty(process, "platform", { value: "darwin", configurable: true });',
+    `Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)}, configurable: true });`,
   ].join('\n');
   writeFileSync(file, source, 'utf8');
   return file;
 };
+const noProcfsDarwinPreload = (file: string): string => simulatedHostPreload(file, 'darwin', 'all');
+// The absolute path of the real ps, which the stand-in probe of a simulated macOS host forwards to.
+const REAL_PS = spawnSync('sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout.trim();
+// A stand-in for the identity probe of a simulated host, put first on the PATH of the process under test: ps for
+// macOS (forwards to the real ps, so the identities are the real ones), powershell for Windows (answers from a
+// table of pid -> start ticks the test writes, printing what the script asks for: the ticks, preceded by the id
+// when the script prints the id). Every call appends the pids it was asked about to the log as one JSON line;
+// with fail set it answers nothing and exits 1, a probe that cannot read the identity.
+const probeStandIn = (binDir: string, platform: 'darwin' | 'win32', log: string, table: Record<number, string> = {}, fail = false): string => {
+  mkdirSync(binDir, { recursive: true });
+  const source = [
+    `#!${process.execPath}`,
+    'const fs = require("node:fs");',
+    `const log = ${JSON.stringify(log)};`,
+    `const table = ${JSON.stringify(table)};`,
+    `const fail = ${JSON.stringify(fail)};`,
+    'const args = process.argv.slice(2);',
+    platform === 'darwin'
+      ? 'const list = args[args.indexOf("-p") + 1] || "";'
+      : 'const script = args[args.length - 1] || ""; const list = (/-Id\\s+([\\d,\\s]+)/.exec(script) || ["", ""])[1];',
+    'const ids = list.split(/[,\\s]+/).filter(Boolean).map(Number);',
+    'fs.appendFileSync(log, JSON.stringify(ids) + "\\n");',
+    'if (fail) process.exit(1);',
+    platform === 'darwin'
+      ? `const real = require("node:child_process").spawnSync(${JSON.stringify(REAL_PS)}, args, { encoding: "utf8" }); process.stdout.write(real.stdout || ""); process.exit(real.status ?? 1);`
+      : 'const named = /\\.Id\\b/.test(script); for (const id of ids) if (table[id]) process.stdout.write((named ? id + " " : "") + table[id] + "\\n");',
+  ].join('\n');
+  writeFileSync(join(binDir, platform === 'darwin' ? 'ps' : 'powershell'), source, { mode: 0o755 });
+  return binDir;
+};
+// The calls of a probe stand-in, each the list of pids it was asked about.
+const probeCalls = (log: string): number[][] => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as number[]) : []);
 // The marker files that stand in the slot directory right now.
 const markerFiles = (): string[] => (existsSync(slotsDir) ? readdirSync(slotsDir).filter((n) => /^\.pause-/.test(n)).sort() : []);
 
@@ -280,6 +320,127 @@ describe('session slots', () => {
       .toEqual([holder.pid as number, legacy.pid as number].sort((a, b) => a - b));
     expect(outcome.taken, 'no take while the live markers stand').toBeNull();
   });
+  // A reader that cannot read the start identity of a live owner learns nothing about its life: a probe that times
+  // out or fails, or a procfs that hides the processes of other users. Judging that unknown as another life deletes
+  // the marker of a live holder, which never restores it (it stays claimed), and lets starts into the pause; the
+  // same judgement frees the slots of live sessions. Only an identity that was read and differs names another life.
+  const UNREADABLE_HOSTS = [
+    { host: 'a Linux host whose procfs hides the processes of other users', platform: 'linux', hidden: 'others', probe: null },
+    { host: 'a Windows host whose probe fails', platform: 'win32', hidden: 'all', probe: 'win32' },
+    { host: 'a macOS host whose probe fails', platform: 'darwin', hidden: 'all', probe: 'darwin' },
+  ] as const;
+  for (const { host, platform, hidden, probe } of UNREADABLE_HOSTS) {
+    it.skipIf(process.platform === 'win32')(`on ${host} a record whose identity cannot be read is judged by the pid alone, not removed as another life`, () => {
+      const holder = sleeperPid();
+      const owner = sleeperPid();
+      // The identities the writers named in their own lives; the reader cannot read them back.
+      const named = (pid: number): number | string | null => (platform === 'win32' ? `ticks:63900${String(pid).padStart(13, '0')}` : platform === 'darwin' ? psStartTime(pid) : procStartTime(pid));
+      expect(named(holder), 'the writer of the marker named an identity').toBeTruthy();
+      const markerPath = join(slotsDir, `.pause-${holder}`);
+      const slotPath = join(slotsDir, 'slot-unreadable.json');
+      writeFileSync(markerPath, JSON.stringify({ pid: holder, ts: Date.now(), start: named(holder) }), 'utf8');
+      writeFileSync(slotPath, JSON.stringify({ pid: owner, ts: Date.now(), start: named(owner) }), 'utf8');
+      const preload = simulatedHostPreload(join(dir, `unreadable-${platform}.cjs`), platform, hidden);
+      const log = join(dir, `unreadable-${platform}-probe.log`);
+      const path = probe ? `${probeStandIn(join(dir, `unreadable-${platform}-bin`), probe, log, {}, true)}:${process.env.PATH ?? ''}` : process.env.PATH ?? '';
+      const judge = [
+        'const fs = require("node:fs");',
+        `require(${JSON.stringify(preload)});`,
+        'const { pauseInForce, tryAcquireSlot } = require(process.argv[1]);',
+        'const [, , dir, report, markerPath, slotPath] = process.argv;',
+        'const live = pauseInForce(dir).map((h) => h.pid);',
+        'const pauseTake = tryAcquireSlot(dir, 2);',
+        'const markerStays = fs.existsSync(markerPath);',
+        'fs.rmSync(markerPath, { force: true });',
+        'const poolTake = tryAcquireSlot(dir, 1);',
+        'fs.writeFileSync(report, JSON.stringify({ live, pauseTake, markerStays, poolTake, slotStays: fs.existsSync(slotPath) }), "utf8");',
+      ].join('\n');
+      const report = join(dir, `unreadable-${platform}-report.json`);
+      const judged = spawnSync(process.execPath, ['-e', judge, SLOTS_LIB, slotsDir, report, markerPath, slotPath], { encoding: 'utf8', env: { ...process.env, PATH: path }, timeout: 30000 });
+      expect(judged.status, `the judge of the simulated host runs: ${judged.stderr}`).toBe(0);
+      if (probe) expect(probeCalls(log).flat(), 'the reader asked the probe of the platform about the holder').toContain(holder);
+      const outcome = JSON.parse(readFileSync(report, 'utf8')) as { live: number[]; pauseTake: string | null; markerStays: boolean; poolTake: string | null; slotStays: boolean };
+      expect(outcome.live, 'the read-only scan reports the live holder whose identity it cannot read').toEqual([holder]);
+      expect(outcome.pauseTake, 'a regular taker takes nothing while that pause stands').toBeNull();
+      expect(outcome.markerStays, 'the cleanup of the taker keeps the marker of the live holder').toBe(true);
+      expect(outcome.poolTake, 'the slot of the live owner whose identity cannot be read fills the limit').toBeNull();
+      expect(outcome.slotStays, 'the scan of the taker keeps the slot of the live owner').toBe(true);
+    });
+  }
+  it.skipIf(process.platform === 'win32')('the read-only start check counts a slot whose owner identity cannot be read', () => {
+    // The same judgement in the free-slot check of provider-task start, on a Linux host whose procfs hides the
+    // processes of other users: the slot of a live owner stays counted, the start refuses.
+    const owner = sleeperPid();
+    writeFileSync(join(slotsDir, 'slot-unreadable.json'), JSON.stringify({ pid: owner, ts: Date.now(), start: procStartTime(owner) }), 'utf8');
+    const teamStub = join(dir, 'team-stub-unreadable.sh');
+    writeFileSync(teamStub, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const preload = simulatedHostPreload(join(dir, 'hidden-procfs-start-check.cjs'), 'linux', 'others');
+    const startEnv = envOf({
+      ANTHROPIC_BASE_URL: '',
+      CLAUDE_PLUGIN_ROOT: '',
+      OMC_PROVIDER: '',
+      OMC_STATE_DIR: join(dir, 'omc-state'),
+      OMC_PROVIDER_TASK_TEAM_BIN: teamStub,
+      OMC_PROVIDER_MAX_SESSIONS: '1',
+      NODE_OPTIONS: `--require ${preload}`,
+    });
+    const args = [PROVIDER_TASK, 'start', '--cwd', dir, 'a probe task against a slot whose owner cannot be read'];
+    const refused = spawnSync(process.execPath, args, { encoding: 'utf8', env: startEnv, timeout: 30000 });
+    expect(refused.status, `the start refuses with exit 3: ${refused.stderr}`).toBe(3);
+    expect(refused.stderr, 'the refusal names the pool, not the pause').toMatch(/no free provider session slot/);
+  });
+  // The scan of a taker runs under the slot lock: one probe process per live record of a near-full pool (up to
+  // 1024 slots, a PowerShell start each on Windows) outlasts the lease of the lock, another taker takes the lock
+  // of the live scan over as stale and counts the same free capacity. The identities of a scan come from one probe.
+  for (const platform of ['win32', 'darwin'] as const) {
+    it.skipIf(process.platform === 'win32')(`on a simulated ${platform} host without procfs one probe names every record a scan judges, however many stand`, () => {
+      const live = Array.from({ length: 6 }, () => sleeperPid());
+      const recycled = sleeperPid();
+      const holders = Array.from({ length: 3 }, () => sleeperPid());
+      const recycledHolder = sleeperPid();
+      const table: Record<number, string> = {};
+      for (const pid of [...live, recycled, ...holders, recycledHolder]) table[pid] = `63900${String(pid).padStart(13, '0')}`;
+      // The identity a reader of this host reads for a live process, and one of another life of the pid.
+      const identity = (pid: number): number | string | null => (platform === 'win32' ? `ticks:${table[pid]}` : psStartTime(pid));
+      const another = (pid: number): number | string => (platform === 'win32' ? 'ticks:1' : (psStartTime(pid) ?? 0) - 86_400_000);
+      for (const pid of holders) writeFileSync(join(slotsDir, `.pause-${pid}`), JSON.stringify({ pid, ts: Date.now(), start: identity(pid) }), 'utf8');
+      writeFileSync(join(slotsDir, `.pause-${recycledHolder}`), JSON.stringify({ pid: recycledHolder, ts: Date.now(), start: another(recycledHolder) }), 'utf8');
+      for (const pid of live) writeFileSync(join(slotsDir, `slot-live-${pid}.json`), JSON.stringify({ pid, ts: Date.now(), start: identity(pid) }), 'utf8');
+      writeFileSync(join(slotsDir, 'slot-recycled.json'), JSON.stringify({ pid: recycled, ts: Date.now(), start: another(recycled) }), 'utf8');
+      const preload = simulatedHostPreload(join(dir, `batch-${platform}.cjs`), platform, 'all');
+      const log = join(dir, `batch-${platform}-probe.log`);
+      const bin = probeStandIn(join(dir, `batch-${platform}-bin`), platform, log, table);
+      const judge = [
+        'const fs = require("node:fs");',
+        `require(${JSON.stringify(preload)});`,
+        'const { pauseInForce, tryAcquireSlot } = require(process.argv[1]);',
+        'const [, , dir, report, log, limit] = process.argv;',
+        'const holders = pauseInForce(dir).map((h) => h.pid).sort((a, b) => a - b);',
+        'fs.appendFileSync(log, "[]\\n");',
+        'for (const name of fs.readdirSync(dir)) if (name.startsWith(".pause-")) fs.rmSync(dir + "/" + name);',
+        'const taken = tryAcquireSlot(dir, Number(limit));',
+        'fs.writeFileSync(report, JSON.stringify({ holders, taken }), "utf8");',
+      ].join('\n');
+      const report = join(dir, `batch-${platform}-report.json`);
+      const judged = spawnSync(process.execPath, ['-e', judge, SLOTS_LIB, slotsDir, report, log, String(live.length + 1)], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}` }, timeout: 60000 });
+      expect(judged.status, `the judge of the simulated host runs: ${judged.stderr}`).toBe(0);
+      const outcome = JSON.parse(readFileSync(report, 'utf8')) as { holders: number[]; taken: string | null };
+      expect(outcome.holders, 'the live holders hold the pause, the recycled one holds nothing').toEqual([...holders].sort((a, b) => a - b));
+      expect(outcome.taken, 'the live slots leave one free slot once the recycled slot is gone').toBeTruthy();
+      expect(existsSync(join(slotsDir, 'slot-recycled.json')), 'the slot of the recycled pid is removed').toBe(false);
+      expect(slotFiles().filter((n) => n.startsWith('slot-live-')).length, 'every live slot stays').toBe(live.length);
+      const calls = probeCalls(log);
+      const split = calls.findIndex((pids) => pids.length === 0);
+      const records = new Set([...live, recycled, ...holders, recycledHolder]);
+      const asking = (part: number[][]): number[][] => part.filter((pids) => pids.some((pid) => records.has(pid)));
+      const markerCalls = asking(calls.slice(0, split));
+      const slotCalls = asking(calls.slice(split + 1));
+      expect(markerCalls.length, `one probe for the markers of the pause scan, not one per marker: ${JSON.stringify(markerCalls)}`).toBe(1);
+      expect([...markerCalls[0]].sort((a, b) => a - b), 'that probe names every identified marker').toEqual([...holders, recycledHolder].sort((a, b) => a - b));
+      expect(slotCalls.length, `one probe for the slots of the take, not one per slot: ${JSON.stringify(slotCalls)}`).toBe(1);
+      expect([...slotCalls[0]].sort((a, b) => a - b), 'that probe names every identified slot').toEqual([...live, recycled].sort((a, b) => a - b));
+    });
+  }
 
   it('holdSlots claims the pause at its start for regular takers and unmarks it at the release', () => {
     const holder = holdSlots(slotsDir, 2);
