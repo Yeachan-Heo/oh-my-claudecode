@@ -45,7 +45,7 @@ Every field has a neutral default. Unknown fields are a warning on stderr, not a
 | `errorCodes.quota`, `errorCodes.throttle` | integer[] | `[]`, `[]` | Provider error codes classified as quota or throttle. |
 | `proxy.port`, `proxy.maxConcurrency`, `proxy.idleTimeoutSeconds`, `proxy.clientToken`, `proxy.hostCheck`, `proxy.nonRetryableBodyPatterns` | see proxy chapter | port null, `4`, `0`, `auto`, `true`, `[]` | Local proxy. |
 | `proxy.retryMaxAttempts`, `proxy.retryBaseDelayMs`, `proxy.retryMaxDelayMs`, `proxy.retryAfterCapMs`, `proxy.retryJitterMs`, `proxy.maxBufferedBodyBytes`, `proxy.heldBodyCapBytes`, `proxy.connectTimeoutMs`, `proxy.responseHeaderTimeoutMs`, `proxy.stopGraceMs`, `proxy.logMaxBytes` | whole numbers (see the option table of the proxy chapter for the ranges) | `0`, `1000`, `30000`, `120000`, `0`, 64 MiB, 64 KiB, `30000`, `300000`, `2000`, 8 MiB | Tuning of the local proxy. |
-| `guard.blockedCommands`, `guard.allowedCommands`, `guard.extraProtectedPatterns`, `guard.extraProtectedPaths` | string[] | `claude`, `claude-code`, `provider-launch`, `provider-worker`, `provider-team`, `provider-task`; `provider-advisor`; `[]`; `[]` | Lists of the Bash guard. A blocked name is also matched with a `.cjs` or `.mjs` extension, by path and as the script run through `node` or a shell (`node provider-launch.cjs`); the advisor file is refused unless called by its bare command name. |
+| `guard.blockedCommands`, `guard.allowedCommands`, `guard.extraProtectedPatterns`, `guard.extraProtectedPaths` | string[] | `claude`, `claude-code`, `provider-launch`, `provider-worker`, `provider-team`, `provider-task`, `provider-slot-hold`; `provider-advisor`; `[]`; `[]` | Lists of the Bash guard. A blocked name is also matched with a `.cjs` or `.mjs` extension, by path and as the script run through `node` or a shell (`node provider-launch.cjs`); the advisor file is refused unless called by its bare command name. |
 | `advisor.claudeBinary`, `advisor.commandName`, `advisor.defaultModel`, `advisor.models`, `advisor.timeoutSeconds`, `advisor.roleFile` | path or null, string, string, string[], integer, path or null | null, `provider-advisor`, `opus`, `["opus","sonnet","fable"]`, `600`, null | Advisor consultation (see the advisor chapter). |
 | `advisor.limits.perTask`, `advisor.limits.perGroup`, `advisor.limits.topSlots`, `advisor.limits.queueWaitMs` | integer | `4`, `4`, `2`, `15000` | Consultation limit per task and per group, top-model bucket slots and the wait in its queue. |
 | `rescue.mode`, `rescue.threshold`, `rescue.advisorLimit` | `off`, `shadow`, `active`; integers | `off`, `2`, `2` | Rescue hooks. |
@@ -133,6 +133,43 @@ Profile fields: `quota.adapter` (`monitor-limits` or `none`), `quota.url` (full 
 - `provider-quota-guard.cjs --once` runs one round. Without `quota.pool.dir` or `quota.stopPattern` (or their variables) it exits with code 2 and writes nothing. The guard reads the quota every 60 s (every 20 s from 85 %). At the pause threshold it creates the `PAUSE` marker. At the stop threshold it also creates `STOP` and sends SIGTERM to processes matching `quota.stopPattern` together with their descendants; survivors get SIGKILL after `OMC_PROVIDER_STOP_KILL_MS`. Each stopped match is recorded in `aborted.tsv` (time, pid, `--settings` file, cwd, session id). The state file `QUOTA-STATE` and the log `quota-guard.log` are written next to the markers.
 - The gate before a worker start refuses with code 4 when a breaker is set, when a pool marker exists, when the key is rejected, or when a window is at or above a threshold. A failed read lets the start through (fail-open), but an existing pool marker still refuses. A refusal caused by quota writes `breaker.json` in the state directory until the reset time.
 - Files in the state directory: `breaker.json`, `quota-cache.json` (successful responses only, cache lifetime `quota.cacheSeconds`), `slots/` (one `slot-*.json` per running session; the lock is `slots/.lock`).
+
+
+## Holding the session slots during a pause
+
+`provider-slot-hold.cjs` keeps new provider sessions from starting while it runs: it takes every free session slot of the
+profile (each take is one atomic `tryAcquireSlot` under `slots/.lock`, no separate look-then-take), marks the pause in the
+slot directory (one `.pause-<pid>` per holder, claimed at the start and removed at the release; a claim the directory
+refuses is retried on every pass, and until the marker stands the holder takes no slot, so the hold never degrades to
+the passes alone) and keeps the pool full
+with one pass every 200 ms. The mark makes the pause visible to every regular taker: while it stands, `tryAcquireSlot`
+refuses a slot to everything but a holder, also when a running session frees one between the passes of the holder -
+without it, a start whose polling wins the race against the next pass takes the freed capacity and keeps it until its
+provider exits, spending the quota the pause protects. One file per holder, so overlapping holders keep their own claims
+and the end of one does not unmark the pause of another. A holder is exempt while its own marker stands, and a marker of
+a holder that died without its release is removed by the next taker like a slot of a dead owner: the pool unlocks itself.
+Marker and slot files carry the start identity of their process (field 22 of `/proc/<pid>/stat` on Linux, the start
+time `ps` reports on macOS, the .NET start time ticks on Windows; records of writers that could not read an identity
+are judged by the pid alone), so a pid the OS hands to an unrelated process can neither keep a dead pause in force
+nor inherit the exemption of its previous life. Only an identity that is read and differs counts as another life: when
+the reader cannot read it (a `ps` or PowerShell probe that fails or times out, a procfs that hides the process) the
+record is judged by the pid alone, so a failed probe never removes the marker of a live holder. A taker reads the
+identities of all records it judges with one probe, so its scan under `slots/.lock` stays short on a near-full pool. The live set a taker reads back is scanned after its cleanup, so a
+claim published while the taker read the directory refuses the taker instead of being missed.
+The read-only free-slot check of `provider-task start` refuses with exit 3 on the same marker state, so a start cannot
+slip past it while the pool is held but not yet refilled. It is meant
+to run as the `pause_command` of the five-hour limit guard (see `tools/five-hour-guard/README.md`): the guard starts it when
+a pause that holds every session begins and closes its standard input when the pause is over, when the guard is stopped and
+when the guard dies, so the pool is blocked exactly while the pause lasts. At the end of its input the holder releases
+exactly the slots it took (a slot of another live process stays), so a parallel free-slot check can hold a slot for a
+moment but cannot take one away for good. A signal (`SIGTERM`, `SIGINT`, `SIGHUP`) that reaches only the holder releases
+its slots, removes its marker and ends it, so the guard runs it again while the pause lasts. It prints one line when the
+first slot is held (`holding free provider session slots (limit N)`)
+and one at the release (`released N held provider session slot(s)`); a failed pass goes to stderr, at most one line per
+minute. Profile and state directory come from the environment like with every provider tool
+(`OMC_PROVIDER_PROFILES_FILE`, `OMC_PROVIDER_PROFILE`, `OMC_PROVIDER_STATE_DIR`, `OMC_PROVIDER_MAX_SESSIONS`); a profile
+that cannot be loaded ends the holder with exit 2. Tests: `tests/scripts/provider-slots.test.ts` and the provider pool
+cases in `tests/tools/five-hour-guard.test.ts`.
 
 ## Task result and journal
 
