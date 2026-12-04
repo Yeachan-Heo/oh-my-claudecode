@@ -4,13 +4,13 @@
 // slots or very old ones that name no identity are removed while a slot is taken, unless the taker names them as
 // slots it still holds (ownSlots, how holdSlots keeps its own).
 // Starts above the limit wait (polling) for profile.limits.slotWaitMs; 0 means refuse at once.
-// Races between parallel starts are serialized by a lock file (O_EXCL, owner pid and timestamp inside).
+// Races between parallel starts are serialized by a lock file (owner pid and timestamp inside; created complete in one step, see createLock).
 // A limit pause in force is a set of pause markers, one .pause-<pid> ({ pid, ts, start }) per live pool holder, written at
 // the holder's start and removed at its release: while a live marker of another process stands, tryAcquireSlot refuses
 // every regular taker (a holder is exempt while its own marker stands), so the pool stays held between the holder's
 // refill passes instead of leaking a freed slot to a start that wins the race against the next pass. One file per
 // holder, so the claim of a second holder never replaces the marker of a live first one.
-const { closeSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } = require('node:fs');
+const { closeSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } = require('node:fs');
 const { join } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { ProfileError, statePath } = require('./profile.cjs');
@@ -122,19 +122,55 @@ function acquireSlot(profile, env = process.env) {
   }
 }
 
+// Creates the lock file with its content already in it, in one step: the content goes into a private file first and
+// that file is linked to the lock path (linkSync fails with EEXIST when a lock stands, as openSync(wx) does). A lock
+// that is visible is therefore never empty: an owner killed at any point leaves no lock, or one that names it (a dead
+// pid, taken over by the next taker at once), and never the empty file of the gap between openSync(wx) and writeSync,
+// which a taker has to treat as a live owner's for LOCK_MAX_AGE_MS. A file system without hard links falls back to
+// that exclusive create. Returns false when a lock stands. A private file that a kill left behind is removed once it
+// is older than the lock lease (dropStalePrivateLocks).
+function createLock(dir, lock, text) {
+  const mine = join(dir, `.lock-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+  writeFileSync(mine, text, { flag: 'wx' });
+  try {
+    linkSync(mine, lock);
+    return true;
+  } catch (e) {
+    if (e && e.code === 'EEXIST') return false;
+    if (!(e && ['EPERM', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(e.code))) throw e;
+  } finally {
+    try { unlinkSync(mine); } catch { /* gone */ }
+  }
+  let fd;
+  try { fd = openSync(lock, 'wx'); } catch (e) {
+    if (e && e.code === 'EEXIST') return false;
+    throw e;
+  }
+  try { writeSync(fd, text); } finally { closeSync(fd); }
+  return true;
+}
+function dropStalePrivateLocks(dir) {
+  for (const name of readdirSync(dir)) {
+    if (!name.startsWith('.lock-')) continue;
+    try {
+      const file = join(dir, name);
+      if (Date.now() - statSync(file).mtimeMs > LOCK_MAX_AGE_MS) unlinkSync(file);
+    } catch { /* gone, or taken by another taker */ }
+  }
+}
+
 // Runs fn in the critical section of the slot lock. Returns what fn returns; undefined means the lock could not
 // be taken (a live owner, one fresh with unreadable content, or a stale one taken over) and the caller waits
 // for its next attempt.
 function underSlotLock(dir, fn) {
   const lock = join(dir, '.lock');
-  let fd;
-  try {
-    fd = openSync(lock, 'wx');
-  } catch (e) {
-    if (e && e.code !== 'EEXIST') throw e;
+  // The owner is recognised by a token written into the lock, not by the inode: a file system hands the number of a removed file to the
+  // next file it creates, so after a takeover the lock of the next owner can have the same inode as this one.
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  if (!createLock(dir, lock, JSON.stringify({ pid: process.pid, ts: Date.now(), token }))) {
     let owner = null;
     try { owner = JSON.parse(readFileSync(lock, 'utf8')); } catch {
-      // Unreadable content (an empty file) is the gap between openSync(wx) and writeSync of a live owner, not a dead lock: the age comes from the
+      // Unreadable content (a corrupt file; the module itself never publishes an empty one, see createLock) is judged by the age from the
       // mtime of the lock file, as for the other locks of this package. A fresh one is waited for like a live owner's lock, one older than
       // LOCK_MAX_AGE_MS is taken over; taking it over at once would let two starts count the same free capacity.
       let st = null;
@@ -145,19 +181,13 @@ function underSlotLock(dir, fn) {
     try { unlinkSync(lock); } catch { /* another process took it over */ }
     return undefined;
   }
-  // The owner is recognised by a token written into the lock, not by the inode: a file system hands the number of a removed file to the
-  // next file it creates, so after a takeover the lock of the next owner can have the same inode as this one.
-  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  let written = false;
   try {
-    writeSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now(), token }));
-    written = true;
+    dropStalePrivateLocks(dir);
     return fn();
   } finally {
-    closeSync(fd);
     // Removed only while it still holds this process's token: after a long stall the lock may have been taken over, and the file at
     // this path then belongs to another owner, whose critical section this must not open to a third start.
-    try { if (written && JSON.parse(readFileSync(lock, 'utf8')).token === token) unlinkSync(lock); } catch { /* gone, or taken over by another process */ }
+    try { if (JSON.parse(readFileSync(lock, 'utf8')).token === token) unlinkSync(lock); } catch { /* gone, or taken over by another process */ }
   }
 }
 

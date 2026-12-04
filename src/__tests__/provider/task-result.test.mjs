@@ -38,6 +38,14 @@ describe.skipIf(process.platform === 'win32')('provider task result validator', 
     const w = evaluateResult({ task: { status: 'completed', result: DONECLAIM }, taskFile: { killed: '2026-11-14T20:00:00.000Z' } });
     assert.deepEqual(w, evaluation({ status: 'killed' }), js(w));
   });
+  it('(2b) rejected is not overwritten by a late completed, wins over killed when both stamps are present, and holds without an OMC task', () => {
+    const w = evaluateResult({ task: { status: 'completed', result: DONECLAIM }, taskFile: { rejected: '2026-11-14T20:00:00.000Z' } });
+    assert.deepEqual(w, evaluation({ status: 'rejected' }), js(w));
+    const both = evaluateResult({ task: { status: 'completed', result: DONECLAIM }, taskFile: { rejected: '2026-11-14T20:00:00.000Z', killed: '2026-11-14T20:01:00.000Z' } });
+    assert.equal(both.status, 'rejected', js(both)); // the same precedence as status and list
+    const noTask = evaluateResult({ task: null, taskFile: { rejected: '2026-11-14T20:00:00.000Z' } });
+    assert.deepEqual(noTask, evaluation({ status: 'rejected' }), js(noTask));
+  });
 
   it('(3) a payload outside the dictionary gives unknown (an invalid document goes to review)', () => {
     const w = evaluateResult({ task: { status: 'completed', result: 'Summary: x\nStatus: super' } });
@@ -201,6 +209,9 @@ describe.skipIf(process.platform === 'win32')('provider task result validator', 
     const killed = evaluateResult({ task: { status: 'completed', result: DONECLAIM }, taskFile: { killed: '2026-11-14T20:00:00.000Z' }, facts });
     assert.equal(killed.status, 'killed', js(killed));
     assert.ok(!marked(killed), js(killed));
+    const rejected = evaluateResult({ task: { status: 'completed', result: DONECLAIM }, taskFile: { rejected: '2026-11-14T20:00:00.000Z' }, facts });
+    assert.equal(rejected.status, 'rejected', js(rejected)); // the leader's decision keeps its place, like killed
+    assert.ok(!marked(rejected), js(rejected));
     const clean = evaluateResult({ task: { status: 'completed', result: 'NEED: which database to use?' }, facts: { class: 'other' } });
     assert.equal(clean.status, 'blocked', js(clean));
   });
