@@ -31,7 +31,7 @@ Three scripts and one small module they share, Python 3 standard library only:
    atomically: `v`, `paused`, `since`, `resume_at` (reset time plus `--margin`, 150 s), `valid_until` (now plus
    `--heartbeat`, 300 s), `exclude`, `percent`, `pid`. While paused it rewrites the file on every tick, which renews
    `valid_until`. With a weekly or model bucket pause in force the document is version 3: the same outer fields plus a
-   `pauses` list (one entry per pause in force, `kind`, `resume_at`, `percent`, and `id` and `family` for a bucket) and
+   `pauses` list (one entry per pause in force, `kind`, `resume_at`, `percent`, `id` and `family` for a bucket, and the `since` of the pause's entry) and
    `hold_cap` (see "The weekly limit and the model buckets"). The top-level `resume_at` stays the latest resume time of
    the pauses that hold every session (the five-hour and weekly ones); a program that reads `resume_at` of the pause file
    (for example one started by `pause_command`) is not moved by a bucket pause: while only a bucket pause is in force the
@@ -463,9 +463,29 @@ pool by itself: the dead pid makes the next start remove them and the mark. The 
 environment of the holder (`OMC_PROVIDER_PROFILES_FILE`, `OMC_PROVIDER_PROFILE`,
 `OMC_PROVIDER_STATE_DIR`, `OMC_PROVIDER_MAX_SESSIONS`), like with every provider tool; the examples name the files of the command as the absolute paths that the configuration needs.
 
-## Order of events when a pause ends
+## Order of events when a pause begins and ends
 
-The guard writes the state file (unpaused) first and removes the pause file after. If the state cannot be written, nothing changes: the pause stays in force and the next check tries again. If the pause file cannot be removed after the state was written, the removal is retried at every check and, after a restart, as a leftover (a start that cannot remove it stops with status 1 and is started again by the service manager).
+A pause begins in this order: after the checks of the pause path and of the programs of the settings, the guard
+checks the hook entry (the hold cap it reads goes into a version 3 pause file), writes the state file (the durable state
+first), then publishes the pause file, and only then logs the `THRESHOLD` line of the entry and starts `pause_command`
+(started before the state is written again without the kept line: the command waits for no write). The pause file
+precedes its `THRESHOLD` line, so whoever reads the line (a supervisor that relays it) sees a pause already in force;
+when the state or the pause file cannot be written at the entry, nothing is stored or published and the line is not
+logged then: the entry keeps the line in the state, and the first tick that stores and publishes the pause announces it
+(a pause that leaves before any publication succeeded is announced by no line), so a supervisor never misses the
+threshold of a pause the file holds.
+The line comes out once: after the announcement the state is written again without the kept line (that write is tried a
+few times before the run returns, so a transient failure does not leave the line stored for the next run to announce
+again), so a restart, or a supervisor that runs the guard again with --once while the pause lasts, never sees the same
+entry twice. The usage
+snapshot that a model bucket entry keeps beside the log is written before the state file and the pause file, so a pause
+whose first write or publication failed still carries the snapshot of the reading that entered it when a later tick
+publishes it.
+
+The guard writes the state file (unpaused) first and removes the pause file after. If the state cannot be written, nothing changes: the pause stays in force and the next check tries again. If the pause file cannot be removed after the state was written, the removal is retried at every check and, after a restart, as a leftover (a start that cannot remove it stops with status 1 and is started again by the service manager). An entry line a leaving pause kept for a write that failed is dropped with the leave, from the memory and from the state the leave writes: a later pause of the same kind never announces it. A line whose pause did block calls (the run was killed between the publication and the announcement, and the leave is the first thing a restart or the stop does) says the `THRESHOLD` line before the `RESUMED` line of the leave. The leave says those lines before it writes the state that drops them, so a stop cannot fall between the state write and the saying: a stop after the saying leaves the line stored, and the next leave says it again (a supervisor may see a threshold twice after such a stop, never not at all). Which lines did block calls is decided per line from the pause document the file holds at the leave: a pause that never got published is in no document, so while another pause (or nothing) holds the file its kept line leaves with no line, as before, even though the file is in force for that other pause.
+The document proves a line by the identity of the pause instance: the kind, the id of a bucket and the `since` of its entry, which the state keeps with the line (a version 2 file proves the five-hour pause by its own `since`). An entry the document still holds for a pause of the same kind and id that has already left (its leave could not renew the file) is no proof for the line of the later pause: that one never blocked calls, so it leaves with no line.
+(A line that a guard before per-pause identity kept, an entry without a `since` in the state, is proved the same way: through the `since` that its pause carries in the state the leave drops it from, which a version 2 file names at the top level and a version 3 entry names; a document from that time names no per-pause `since`, and there the kind and the id of the entry are the proof, as they were then.)
+A line the guard keeps when it loads the state is one the pause it names backs: the loaded state must hold a pause of the same kind and id, so a leftover of an older build that kept the line past its pause (the state holds no pause of its kind and id, or none the guard believes) is dropped at the load, and a later pause of the same kind announces no line of a pause that never blocked calls.
 
 ## Stop and emergency release
 

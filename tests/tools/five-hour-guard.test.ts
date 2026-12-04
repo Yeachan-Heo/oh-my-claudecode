@@ -111,6 +111,231 @@ const TORN_CACHE_DRIVER = [
   'sys.argv = sys.argv[4:]',
   "runpy.run_path(sys.argv[0], run_name='__main__')",
 ].join('\n');
+// The guard runs with sys.stdout.write watched: at the moment a THRESHOLD line is printed, the pause file must already
+// hold the pause the line announces and the state file must have stored it (argv: pause file, state file, kind), so a
+// reader of the log never sees a threshold announced with no pause behind it; anything else fails the run.
+const THRESHOLD_LINE_DRIVER = [
+  'import json, runpy, sys',
+  'pause, state, kind = sys.argv[1], sys.argv[2], sys.argv[3]',
+  'real = sys.stdout.write',
+  'def checked(text):',
+  "    if 'THRESHOLD' in text:",
+  '        try:',
+  '            with open(pause) as f:',
+  '                doc = json.load(f)',
+  '        except (OSError, ValueError):',
+  "            raise AssertionError(f'{kind}: the THRESHOLD line was printed and {pause} holds no pause document yet')",
+  "        if kind == 'five_hour':",
+  "            pause_ok = doc.get('paused') is True and doc.get('v') == 2",
+  '        else:',
+  "            pause_ok = any(p.get('kind') == kind for p in doc.get('pauses', []))",
+  '        try:',
+  '            with open(state) as f:',
+  '                stored = json.load(f)',
+  '        except (OSError, ValueError):',
+  '            stored = {}',
+  "        stored_ok = stored.get('paused') is True if kind == 'five_hour' else bool(stored.get(kind))",
+  '        if not (pause_ok and stored_ok):',
+  "            raise AssertionError(f'{kind}: the THRESHOLD line was printed while the files hold pause={doc!r} stored={stored!r}')",
+  '    return real(text)',
+  'sys.stdout.write = checked',
+  'sys.argv = sys.argv[4:]',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
+// The first write of the state file fails once (the state file appears meanwhile), so the pause is kept in memory only
+// and the next ticks take the already-paused renewal path. The run ends after a few seconds. At the moment a THRESHOLD
+// line is printed the pause file must already hold the pause and the state file must have stored it (argv: state file,
+// pause file, kind), and the line must come out exactly once: a pause in force is never left with no THRESHOLD line,
+// and never announced twice.
+const THRESHOLD_AFTER_FAILED_WRITE_DRIVER = [
+  'import json, os, runpy, sys, time',
+  'real_link, real_time, state, pause, kind, t0, failed, ended = os.link, time.time, sys.argv[1], sys.argv[2], sys.argv[3], time.time(), [], []',
+  'def link(src, dst, *args, **kwargs):',
+  '    if str(dst) == state and not failed:',
+  '        failed.append(1)   # the state file appeared meanwhile: the first write of the state fails, the next tick retries',
+  '        raise FileExistsError(17, "appeared meanwhile")',
+  '    return real_link(src, dst, *args, **kwargs)',
+  'os.link = link',
+  'def timed():',
+  '    now = real_time()',
+  '    if now - t0 > 6 and not ended:',
+  '        ended.append(1)',
+  '        sys.exit(0)   # a few ticks have run: the announcement had its chance, the run ends',
+  '    return now',
+  'time.time = timed',
+  'real_write = sys.stdout.write',
+  'def checked(text):',
+  '    if "THRESHOLD" in text:',
+  '        try:',
+  '            with open(pause) as f:',
+  '                doc = json.load(f)',
+  '        except (OSError, ValueError):',
+  "            raise AssertionError(f'{kind}: the THRESHOLD line was printed and {pause} holds no pause document yet')",
+  '        in_file = doc.get("v") == 2 if kind == "five_hour" else any(p.get("kind") == kind for p in doc.get("pauses", []))',
+  '        try:',
+  '            with open(state) as f:',
+  '                stored = json.load(f)',
+  '        except (OSError, ValueError):',
+  '            stored = {}',
+  "        in_state = stored.get('paused') is True if kind == 'five_hour' else bool(stored.get(kind))",
+  '        if not (in_file and doc.get("paused") is True and in_state):',
+  "            raise AssertionError(f'{kind}: the THRESHOLD line was printed while the files hold pause={doc!r} stored={stored!r}')",
+  '    return real_write(text)',
+  'sys.stdout.write = checked',
+  'sys.argv = sys.argv[4:]',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
+// The write that persists the announced line fails once (the temporary file of the state cannot be created, as when the
+// disk is short for a moment), after the THRESHOLD line came out (argv: state file): the run must try the write again
+// before it returns, or the marker stays stored and the next run announces the same entry line again.
+const ACK_WRITE_FAILS_ONCE_DRIVER = [
+  'import os, runpy, sys',
+  'state = sys.argv[1]',
+  'said, failed = [], []',
+  'real_open, real_write = os.open, sys.stdout.write',
+  'def opened(path, *args, **kwargs):',
+  '    if str(path).startswith(state + ".") and str(path).endswith(".tmp") and said and not failed:',
+  '        failed.append(1)   # a transient failure of the write that persists the announced line: it is tried again before the run returns',
+  '        raise OSError(28, "No space left on device")',
+  '    return real_open(path, *args, **kwargs)',
+  'def checked(text):',
+  '    if "THRESHOLD" in text:',
+  '        said.append(1)',
+  '    return real_write(text)',
+  'os.open = opened',
+  'sys.stdout.write = checked',
+  'sys.argv = sys.argv[2:]',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
+// The publication of the pause file fails once at the entry (the file appears meanwhile), so the pause is stored with
+// its THRESHOLD line still kept (threshold_pending) and the run ends without announcing the line: a later run that
+// stores and publishes the pause announces it then (argv: pause file).
+const PUBLISH_FAILS_ONCE_DRIVER = [
+  'import os, runpy, sys',
+  'pause = sys.argv[1]',
+  'failed = []',
+  'real_link = os.link',
+  'def link(src, dst, *args, **kwargs):',
+  '    if str(dst) == pause and not failed:',
+  '        failed.append(1)   # the pause file appeared meanwhile: the publication fails once, a later tick retries',
+  '        raise FileExistsError(17, "appeared meanwhile")',
+  '    return real_link(src, dst, *args, **kwargs)',
+  'os.link = link',
+  'sys.argv = sys.argv[2:]',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
+// The publication of the pause file fails once at the entry although a pause file is already in force (its temporary
+// file cannot be created, as when the disk is short for a moment), so the pause is stored with its THRESHOLD line still
+// kept (threshold_pending) while the file at the path holds another pause of this guard: a leave that finds the line
+// must not announce it, the document the file holds is not the one of the kept line (argv: pause file).
+const PUBLISH_TMP_FAILS_ONCE_DRIVER = [
+  'import os, runpy, sys',
+  'pause = sys.argv[1]',
+  'failed = []',
+  'real_open = os.open',
+  'def opened(path, *args, **kwargs):',
+  '    if str(path).startswith(pause + ".") and str(path).endswith(".tmp") and not failed:',
+  '        failed.append(1)   # the temporary file of the publication cannot be created: the publication fails once, a later tick retries',
+  '        raise OSError(28, "No space left on device")',
+  '    return real_open(path, *args, **kwargs)',
+  'os.open = opened',
+  'sys.argv = sys.argv[2:]',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
+// The run ends at the moment the THRESHOLD line would be printed, after the pause file was published (argv: none):
+// a run killed between the publication and the announcement leaves the line stored with a pause that blocks calls,
+// and the leave that ends it has to say the threshold before it says the resume.
+const KILL_BEFORE_THRESHOLD_DRIVER = [
+  'import runpy, sys',
+  'real = sys.stdout.write',
+  'def checked(text):',
+  '    if "THRESHOLD" in text:',
+  '        raise SystemExit("killed between the publication and the THRESHOLD line")',
+  '    return real(text)',
+  'sys.stdout.write = checked',
+  'sys.argv = sys.argv[1:]',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
+// The run stops the moment the leave's state write is in place and the kept lines are dropped from it, before the leave
+// says anything (argv: state file): a threshold of a pause that blocked calls must not be lost in that stop, the leave
+// owes what it has not said yet and the next leave says it (the leave says its lines before the write that drops them).
+const KILL_AFTER_LEAVE_WRITE_DRIVER = [
+  'import os, runpy, sys',
+  'state, done = sys.argv[1], []',
+  'real_link, real_replace, real_unlink = os.link, os.replace, os.unlink',
+  'def linked(src, dst, *args, **kwargs):',
+  '    r = real_link(src, dst, *args, **kwargs)',
+  '    if str(dst) == state and not done:',
+  '        done.append(1)',
+  '        raise SystemExit("killed after the leave wrote the state")',
+  '    return r',
+  'def replaced(src, dst, *args, **kwargs):',
+  '    r = real_replace(src, dst, *args, **kwargs)',
+  '    if str(dst) == state and not done:',
+  '        done.append(1)',
+  '        raise SystemExit("killed after the leave wrote the state")',
+  '    return r',
+  'def unlinked(path, *args, **kwargs):',
+  '    r = real_unlink(path, *args, **kwargs)',
+  '    if str(path).startswith(state + ".") and str(path).endswith(".tmp") and not done:',
+  '        done.append(1)',
+  '        raise SystemExit("killed after the leave wrote the state")',
+  '    return r',
+  'os.link, os.replace, os.unlink = linked, replaced, unlinked',
+  'sys.argv = sys.argv[2:]',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
+// Every write of the state file fails once the THRESHOLD line has come out (argv: state file): the write that persists
+// the announced line loses all of its retries, the run raises like any state write that fails, and pause_command must
+// already have been started by then.
+const ACK_WRITE_FAILS_ALWAYS_DRIVER = [
+  'import os, runpy, sys',
+  'state = sys.argv[1]',
+  'said = []',
+  'real_open, real_write = os.open, sys.stdout.write',
+  'def opened(path, *args, **kwargs):',
+  '    if str(path).startswith(state + ".") and str(path).endswith(".tmp") and said:',
+  '        raise OSError(28, "No space left on device")   # every try of the write that persists the announced line fails',
+  '    return real_open(path, *args, **kwargs)',
+  'def checked(text):',
+  '    if "THRESHOLD" in text:',
+  '        said.append(1)',
+  '    return real_write(text)',
+  'os.open = opened',
+  'sys.stdout.write = checked',
+  'sys.argv = sys.argv[2:]',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
+// settings.json is rewritten (the same entry with another timeout that covers a pause) at the first reading of the usage
+// cache that follows the wiring check of the start: between the last wiring check and the entry. The document the entry
+// publishes must carry the hold cap of the rewritten settings (argv: settings.json, the document that replaces it, the
+// usage cache, the pause file, the timeout of the rewritten entry), checked at the moment the THRESHOLD line is printed.
+const REWRITE_BEFORE_ENTRY_DRIVER = [
+  'import builtins, json, runpy, shutil, sys',
+  'real, settings, replacement, cache, pause, cap = builtins.open, sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])',
+  'checked, done = [], []',
+  'def spy(path, *args, **kwargs):',
+  '    p = str(path)',
+  '    if p == settings and not checked and sys._getframe(1).f_code.co_name == "check_wiring":',
+  '        checked.append(1)   # the wiring check of the start reads the settings as they were',
+  '    elif p == cache and checked and not done:',
+  '        done.append(1)   # the first reading of a tick: settings.json is rewritten before the entry',
+  '        shutil.copyfile(replacement, settings)',
+  '    return real(path, *args, **kwargs)',
+  'builtins.open = spy',
+  'real_write = sys.stdout.write',
+  'def cap_checked(text):',
+  '    if "THRESHOLD" in text:',
+  '        with open(pause) as f:',
+  '            got = json.load(f).get("hold_cap")',
+  '        if got != cap:',
+  "            print(f'the entry published hold_cap {got!r}, not the {cap} s of the rewritten settings', file=sys.stderr)",
+  '            sys.exit(3)',
+  '    return real_write(text)',
+  'sys.stdout.write = cap_checked',
+  'sys.argv = sys.argv[6:]',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
 const FAST = ['--interval', '0.2', '--heartbeat', '5', '--margin', '1'];
 const guardArgs = (f: Fixture, extra: string[] = []) => ['--config', f.cfg, ...FAST, ...extra];
 const startGuard = (f: Fixture, extra: string[] = []) => spawnPy(GUARD, guardArgs(f, extra));
@@ -166,7 +391,275 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(d.stdout).toMatch(/THRESHOLD/);
     expect(existsSync(dry.pause) || existsSync(dry.state) || existsSync(dry.log), '--dry-run writes nothing').toBe(false);
   });
+  it('the pause file precedes its THRESHOLD line: the line is printed only after the file and the state hold the pause', () => {
+    const f = nearLimit('threshold-line-order');
+    const r = runPyCode(THRESHOLD_LINE_DRIVER, [f.pause, f.state, 'five_hour', GUARD, ...guardArgs(f, ['--once'])]);
+    expect(r.status, `guard --once exited ${r.status}: ${r.stderr}`).toBe(0);
+    expect(r.stdout).toMatch(/THRESHOLD: 5h 98\.0 %/);
+    expect(r.stdout).not.toMatch(/ERROR/);
+    const doc = readJson(f.pause);
+    expect(doc.v, 'the five-hour pause alone publishes version 2').toBe(2);
+    expect(doc.paused).toBe(true);
+    expect(doc.percent).toBe(98);
+    expect(doc.resume_at).toBeGreaterThan(now());
+    expect(readJson(f.state).paused, 'the state has stored the pause').toBe(true);
+  });
+  it('the THRESHOLD line survives a state write that failed at the entry: the tick that first stores and publishes the pause announces it', () => {
+    const f = nearLimit('threshold-line-after-failed-write');
+    const r = runPyCode(THRESHOLD_AFTER_FAILED_WRITE_DRIVER, [f.state, f.pause, 'five_hour', GUARD, ...guardArgs(f)]);
+    expect(r.status, `guard exited ${r.status}: ${r.stderr}`).toBe(0);
+    expect(r.stdout).toMatch(/ERROR: tick failed/);   // the simulated failure of the first state write
+    expect(r.stdout.match(/THRESHOLD: 5h 98\.0 %/g)?.length, r.stdout).toBe(1);   // announced once, at the first successful publication
+  });
+  it('a stored pause whose entry was never announced announces its THRESHOLD line at the first publish after the restart', () => {
+    const f = nearLimit('threshold-line-pending-restart');
+    writeFileSync(f.state, JSON.stringify({
+      paused: true, since: now() - 60, resume_at: now() + 3600,
+      threshold_pending: [{ kind: 'five_hour', line: 'THRESHOLD: 5h 98.0 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    const r = guardOnce(f);
+    expect(r.stdout.match(/THRESHOLD: 5h 98\.0 %/g)?.length, r.stdout).toBe(1);   // the renewal that publishes the stored pause says the threshold
+    expect(r.stdout).toMatch(/start during a pause/);
+    expect(r.stdout).not.toMatch(/ERROR/);
+  });
+  it('the entry of a five-hour pause leaves no threshold marker on disk: a repeated --once does not announce the line again', () => {
+    const f = nearLimit('threshold-line-cleared-after-entry');
+    guardOnce(f);
+    expect(readJson(f.pause).paused, 'the pause is in force').toBe(true);
+    expect(readJson(f.state).threshold_pending, 'the cleared marker is persisted, not only dropped in memory').toBeUndefined();
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);
+    expect(r.stdout, r.stdout).not.toMatch(/ERROR/);
+  });
+  it('a pause announced by the first tick after a restart leaves no marker on disk: the next --once does not announce it again', () => {
+    const f = nearLimit('threshold-line-cleared-after-restart-announce');
+    writeFileSync(f.state, JSON.stringify({
+      paused: true, since: now() - 60, resume_at: now() + 3600,
+      threshold_pending: [{ kind: 'five_hour', line: 'THRESHOLD: 5h 98.0 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    const first = guardOnce(f);
+    expect(first.stdout.match(/THRESHOLD: 5h 98\.0 %/g)?.length, first.stdout).toBe(1);   // announced once, at the first publish
+    expect(readJson(f.state).threshold_pending, 'the marker is gone from the disk after the announcement').toBeUndefined();
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('the persisted acknowledgement is tried again when its write fails once: the next --once does not announce the entry line again', () => {
+    const f = nearLimit('threshold-ack-retried-after-entry');
+    const r = runPyCode(ACK_WRITE_FAILS_ONCE_DRIVER, [f.state, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(r.status, `guard exited ${r.status}: ${r.stdout}${r.stderr}`).toBe(0);
+    expect(readJson(f.state).threshold_pending, 'the acknowledged line is gone from the disk despite the failed write').toBeUndefined();
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('the acknowledgement of a pause announced after a restart is tried again when its write fails once: the next --once does not announce the line again', () => {
+    const f = nearLimit('threshold-ack-retried-after-restart');
+    writeFileSync(f.state, JSON.stringify({
+      paused: true, since: now() - 60, resume_at: now() + 3600,
+      threshold_pending: [{ kind: 'five_hour', line: 'THRESHOLD: 5h 98.0 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    const first = runPyCode(ACK_WRITE_FAILS_ONCE_DRIVER, [f.state, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(first.status, `guard exited ${first.status}: ${first.stdout}${first.stderr}`).toBe(0);
+    expect(first.stdout.match(/THRESHOLD: 5h 98\.0 %/g)?.length, first.stdout).toBe(1);   // announced once, at the first publish
+    expect(readJson(f.state).threshold_pending, 'the marker is gone from the disk despite the failed write').toBeUndefined();
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('the leave of a pause whose line was never announced drops the kept line from the state', () => {
+    const f = nearLimit('threshold-line-dropped-on-leave');
+    const failed = runPyCode(PUBLISH_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);   // the run ends while the publication fails: the pause is stored, its line kept
+    expect(failed.stdout).toMatch(/ERROR: tick failed/);
+    expect(readJson(f.state).paused, 'the pause is stored').toBe(true);
+    setUsage(f, 10);
+    const r = guardOnce(f);
+    expect(r.stdout).toMatch(/RESUMED/);
+    expect(readJson(f.state).paused).toBe(false);
+    expect(readJson(f.state).threshold_pending, 'the kept line does not survive the leave').toBeUndefined();
+  });
+  it('a pause entered after such a leave announces only its own line at the first successful publish', () => {
+    const f = nearLimit('threshold-line-single-after-leave');
+    const failed = runPyCode(PUBLISH_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);
+    setUsage(f, 10);
+    guardOnce(f);   // the leave drops the line of the pause that never got published
+    setUsage(f, 98);
+    const failedAgain = runPyCode(PUBLISH_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failedAgain.status, `guard exited ${failedAgain.status}: ${failedAgain.stdout}${failedAgain.stderr}`).toBe(1);   // the new entry keeps its line too
+    const r = guardOnce(f);   // the first successful publish announces the line
+    expect(r.stdout.match(/THRESHOLD: 5h 98\.0 %/g)?.length, r.stdout).toBe(1);   // the line of the pause that left is not announced with it
+    expect(readJson(f.state).threshold_pending).toBeUndefined();
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('a stored line whose pause the state does not hold announces nothing at a later pause of the same kind', () => {
+    const f = nearLimit('orphan-line-five-hour');
+    writeFileSync(f.state, JSON.stringify({
+      paused: false, since: null, resume_at: null,
+      threshold_pending: [{ kind: 'five_hour', since: now() - 7200, line: 'THRESHOLD: 5h 96.0 %, reset 11:00; pause until 11:01' }],
+    }), 'utf8');
+    const failed = runPyCode(PUBLISH_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);   // the new entry keeps its line: the publication failed once
+    expect(failed.stdout, failed.stdout).not.toMatch(/THRESHOLD/);
+    const r = guardOnce(f);   // the retry of the failed publication announces the new pause alone
+    expect(r.stdout.match(/THRESHOLD/g)?.length, r.stdout).toBe(1);
+    expect(r.stdout.match(/THRESHOLD: 5h 98\.0 %/g)?.length, r.stdout).toBe(1);
+    expect(r.stdout, r.stdout).not.toMatch(/5h 96\.0 %/);   // the leftover of a pause that never blocked calls says nothing
+    expect(readJson(f.state).threshold_pending).toBeUndefined();
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('a stored line whose pause is not validated into the loaded state announces nothing at a later pause of the same kind', () => {
+    const f = nearLimit('orphan-line-invalid-pause');
+    writeFileSync(f.state, JSON.stringify({
+      paused: true, since: 'not a number', resume_at: null,
+      threshold_pending: [{ kind: 'five_hour', since: now() - 7200, line: 'THRESHOLD: 5h 96.0 %, reset 11:00; pause until 11:01' }],
+    }), 'utf8');
+    const failed = runPyCode(PUBLISH_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);   // the new entry keeps its line: the publication failed once
+    expect(failed.stdout, failed.stdout).not.toMatch(/THRESHOLD/);
+    const r = guardOnce(f);   // the retry of the failed publication announces the new pause alone
+    expect(r.stdout.match(/THRESHOLD/g)?.length, r.stdout).toBe(1);
+    expect(r.stdout.match(/THRESHOLD: 5h 98\.0 %/g)?.length, r.stdout).toBe(1);
+    expect(r.stdout, r.stdout).not.toMatch(/5h 96\.0 %/);   // the leftover is judged by the state as loaded, not by the raw file
+    expect(readJson(f.state).threshold_pending).toBeUndefined();
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('a stored line kept without a since whose pause the state does not hold announces nothing at a later pause of the same kind', () => {
+    const f = nearLimit('orphan-line-without-since');
+    writeFileSync(f.state, JSON.stringify({
+      paused: false, since: null, resume_at: null,
+      threshold_pending: [{ kind: 'five_hour', line: 'THRESHOLD: 5h 96.0 %, reset 11:00; pause until 11:01' }],
+    }), 'utf8');
+    const failed = runPyCode(PUBLISH_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);   // the new entry keeps its line: the publication failed once
+    expect(failed.stdout, failed.stdout).not.toMatch(/THRESHOLD/);
+    const r = guardOnce(f);   // the retry of the failed publication announces the new pause alone
+    expect(r.stdout.match(/THRESHOLD/g)?.length, r.stdout).toBe(1);
+    expect(r.stdout.match(/THRESHOLD: 5h 98\.0 %/g)?.length, r.stdout).toBe(1);
+    expect(r.stdout, r.stdout).not.toMatch(/5h 96\.0 %/);   // the leftover of a pause that never blocked calls says nothing, with no since too
+    expect(readJson(f.state).threshold_pending).toBeUndefined();
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('a stored line of another kind announces nothing at a later pause: a line of a pause that never blocked calls stays silent', () => {
+    const f = nearLimit('orphan-line-other-kind');
+    writeFileSync(f.state, JSON.stringify({
+      paused: false, since: null, resume_at: null,
+      threshold_pending: [{ kind: 'weekly', since: now() - 7200, line: 'THRESHOLD: weekly 96 %, reset 11:00; pause until 11:01' }],
+    }), 'utf8');
+    const failed = runPyCode(PUBLISH_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);   // the new entry keeps its line: the publication failed once
+    expect(failed.stdout, failed.stdout).not.toMatch(/THRESHOLD/);
+    const r = guardOnce(f);   // the retry announces the five-hour pause alone, the line of the other kind is no part of it
+    expect(r.stdout.match(/THRESHOLD/g)?.length, r.stdout).toBe(1);
+    expect(r.stdout, r.stdout).not.toMatch(/weekly/);
+    expect(readJson(f.state).threshold_pending).toBeUndefined();
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('a pause whose run ended between the publication and the THRESHOLD line announces the line at its leave', () => {
+    const f = nearLimit('threshold-line-announced-at-leave');
+    const killed = runPyCode(KILL_BEFORE_THRESHOLD_DRIVER, [GUARD, ...guardArgs(f, ['--once'])]);
+    expect(killed.status, `the run ends before the line: ${killed.stdout}${killed.stderr}`).toBe(1);
+    expect(killed.stdout, killed.stdout).not.toMatch(/THRESHOLD/);
+    expect(readJson(f.pause).paused, 'the pause is in force').toBe(true);
+    expect(readJson(f.state).threshold_pending, 'the line is still kept with the pause').toBeTruthy();
+    setUsage(f, 10);
+    const r = guardOnce(f);
+    expect(r.stdout.match(/THRESHOLD: 5h 98\.0 %/g)?.length, r.stdout).toBe(1);   // the leave says the threshold the run never printed
+    expect(r.stdout).toMatch(/RESUMED \(window reset seen early: 5h 10\.0 %\)/);
+    expect(r.stdout.indexOf('THRESHOLD'), 'the threshold comes out before the resume').toBeLessThan(r.stdout.indexOf('RESUMED'));
+    expect(readJson(f.state).paused).toBe(false);
+    expect(readJson(f.state).threshold_pending, 'the line does not survive the leave').toBeUndefined();
+    expect(existsSync(f.pause), 'the leave removed the pause file').toBe(false);
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('a stored pause whose run ended between the publication and the THRESHOLD line announces the line when the pause is already over at start', () => {
+    const f = nearLimit('threshold-line-announced-at-start-leave');
+    const killed = runPyCode(KILL_BEFORE_THRESHOLD_DRIVER, [GUARD, ...guardArgs(f, ['--once'])]);
+    expect(killed.status, `the run ends before the line: ${killed.stdout}${killed.stderr}`).toBe(1);
+    expect(killed.stdout, killed.stdout).not.toMatch(/THRESHOLD/);
+    setUsage(f, 10);   // below the threshold: the tick after the start leave must not enter a new pause
+    const st = readJson(f.state);   // the window ended while the guard was down
+    writeFileSync(f.state, JSON.stringify({ ...st, since: now() - 120, resume_at: now() - 30 }), 'utf8');
+    const r = guardOnce(f);
+    expect(r.stdout.match(/THRESHOLD: 5h 98\.0 %/g)?.length, r.stdout).toBe(1);
+    expect(r.stdout).toMatch(/RESUMED \(stored pause already over at start\)/);
+    expect(r.stdout.indexOf('THRESHOLD'), 'the threshold comes out before the resume').toBeLessThan(r.stdout.indexOf('RESUMED'));
+    expect(readJson(f.state).paused).toBe(false);
+    expect(readJson(f.state).threshold_pending, 'the line does not survive the leave').toBeUndefined();
+    expect(existsSync(f.pause), 'the leave removed the pause file').toBe(false);
+  });
+  it('a five-hour leave notice outlives a run stopped between the state write and the announcement: the restart still says the threshold', () => {
+    const f = nearLimit('leave-notice-survives-stop-before-announce');
+    const killed = runPyCode(KILL_BEFORE_THRESHOLD_DRIVER, [GUARD, ...guardArgs(f, ['--once'])]);
+    expect(killed.status, `the run ends before the line: ${killed.stdout}${killed.stderr}`).toBe(1);
+    expect(killed.stdout, killed.stdout).not.toMatch(/THRESHOLD/);
+    expect(readJson(f.pause).paused, 'the pause is in force').toBe(true);
+    setUsage(f, 10);   // below the threshold: the leave is the first thing the next run does
+    const st = readJson(f.state);   // the window ended while the guard was down
+    writeFileSync(f.state, JSON.stringify({ ...st, since: now() - 120, resume_at: now() - 30 }), 'utf8');
+    const stopped = runPyCode(KILL_AFTER_LEAVE_WRITE_DRIVER, [f.state, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(stopped.status, `the run stops after the leave wrote the state: ${stopped.stdout}${stopped.stderr}`).toBe(1);
+    expect(stopped.stderr, stopped.stderr).toMatch(/killed after the leave wrote the state/);
+    expect(readJson(f.state).paused, 'the stop is past the write that dropped the pause').toBe(false);
+    expect(readJson(f.state).threshold_pending, 'the stop is past the write that dropped the line').toBeUndefined();
+    expect(existsSync(f.pause), 'the stop is before the leave touched the pause file').toBe(true);
+    const r = guardOnce(f);   // the restart removes the leftover pause file: the supervisor must not have missed the threshold
+    expect(existsSync(f.pause), 'the restart removed the leftover pause file').toBe(false);
+    expect((stopped.stdout + r.stdout).match(/THRESHOLD: 5h 98\.0 %/g)?.length, `${stopped.stdout}${r.stdout}`).toBe(1);
+    expect(r.stdout, r.stdout).not.toMatch(/ERROR/);
+  });
 
+  it('a leave notice that an older guard kept without a since says its threshold while the version 2 file holds its own pause', () => {
+    const f = nearLimit('legacy-notice-own-v2-pause');
+    const since = now() - 120;
+    writeFileSync(f.state, JSON.stringify({
+      paused: true, since, resume_at: now() + 3600,
+      threshold_pending: [{ kind: 'five_hour', line: 'THRESHOLD: 5h 98.0 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    writeFileSync(f.pause, JSON.stringify({ v: 2, paused: true, since, resume_at: now() + 3600, valid_until: now() + 60, exclude: [], percent: 98, pid: 1 }), 'utf8');
+    setUsage(f, 10);
+    const r = guardOnce(f);
+    expect(r.stdout.match(/THRESHOLD: 5h 98\.0 %/g)?.length, r.stdout).toBe(1);   // the state still carries the since of the pause the line belongs to, and the file names it at the top level
+    expect(r.stdout).toMatch(/RESUMED \(window reset seen early: 5h 10\.0 %\)/);
+    expect(r.stdout.indexOf('THRESHOLD'), 'the threshold comes out before the resume').toBeLessThan(r.stdout.indexOf('RESUMED'));
+    expect(readJson(f.state).paused).toBe(false);
+    expect(readJson(f.state).threshold_pending, 'the line does not survive the leave').toBeUndefined();
+    expect(existsSync(f.pause), 'the leave removed the pause file').toBe(false);
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('a leave notice that an older guard kept without a since says no threshold while the version 2 file holds an older five-hour pause', () => {
+    const f = nearLimit('legacy-notice-older-v2-pause');
+    writeFileSync(f.state, JSON.stringify({
+      paused: true, since: now() - 60, resume_at: now() + 3600,
+      threshold_pending: [{ kind: 'five_hour', line: 'THRESHOLD: 5h 98.0 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    writeFileSync(f.pause, JSON.stringify({ v: 2, paused: true, since: now() - 7200, resume_at: now() + 3600, valid_until: now() + 60, exclude: [], percent: 98, pid: 1 }), 'utf8');
+    setUsage(f, 10);
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);   // the file holds the entry of an older pause: no proof for the line kept without a since
+    expect(r.stdout).toMatch(/RESUMED \(window reset seen early: 5h 10\.0 %\)/);
+    expect(readJson(f.state).paused).toBe(false);
+    expect(readJson(f.state).threshold_pending, 'the line does not survive the leave').toBeUndefined();
+    expect(existsSync(f.pause), 'the leave removed the pause file').toBe(false);
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
   it('a refresh that failed or was rate limited keeps old data under a fresh timestamp: the age counts from the last success', () => {
     const resetMs = Date.now() + HOUR_MS;
     const oldSuccess = Date.now() - 600e3;
@@ -6161,6 +6654,35 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard pause_command', { timeout: 90000 
     expect(g.out).not.toMatch(/ERROR|WARNING \(pause-command/);
   });
 
+  it('pause_command starts at the entry also when every write that persists the announced line fails', () => {
+    const f = nearLimit('pause-command-started-before-ack');
+    const p = pauseProgram(f, 'quit');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: '', pause_command: p.command }), 'utf8');
+    const r = runPyCode(ACK_WRITE_FAILS_ALWAYS_DRIVER, [f.state, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(r.status, `the acknowledgement is lost: ${r.stdout}${r.stderr}`).toBe(1);
+    expect(r.stdout).toMatch(/THRESHOLD: 5h 98\.0 %/);
+    expect(r.stdout, 'the command does not wait for the failed write').toMatch(/pause_command started \(pid \d+\)/);
+    expect(r.stdout).toMatch(/ERROR: tick failed/);
+    expect(starts(p.report), 'the command ran once').toBe(1);
+    expect(readJson(f.state).threshold_pending, 'the marker is still stored: every write of it failed').toBeTruthy();
+  });
+
+  it('pause_command starts at the tick that announces the kept lines of a restart also when every write that persists them fails', () => {
+    const f = nearLimit('pause-command-started-before-restart-ack');
+    const p = pauseProgram(f, 'quit');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: '', pause_command: p.command }), 'utf8');
+    writeFileSync(f.state, JSON.stringify({
+      paused: true, since: now() - 60, resume_at: now() + 3600,
+      threshold_pending: [{ kind: 'five_hour', line: 'THRESHOLD: 5h 98.0 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    const r = runPyCode(ACK_WRITE_FAILS_ALWAYS_DRIVER, [f.state, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(r.status, `the acknowledgement is lost: ${r.stdout}${r.stderr}`).toBe(1);
+    expect(r.stdout).toMatch(/THRESHOLD: 5h 98\.0 %/);   // the restart announces the kept line
+    expect(r.stdout, 'the command does not wait for the failed write').toMatch(/pause_command started \(pid \d+\)/);
+    expect(r.stdout).toMatch(/ERROR: tick failed/);
+    expect(starts(p.report), 'the command ran once').toBe(1);
+  });
+
   it.each([
     ['an early resume', 0],
     ['the resume time', 7200],
@@ -6427,6 +6949,657 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
     expect(existsSync(f2.pause), 'a weekly percentage under the cutoff ends the weekly pause').toBe(false);
     expect(readJson(f2.state).weekly ?? null, 'the weekly channel is cleared in the state').toBeFalsy();
     expect(readText(f2.log)).toMatch(/RESUMED \(weekly week reset seen early: weekly 10 %\)/);
+  });
+
+  it('the weekly pause file precedes its THRESHOLD line: the line is printed only after the file and the state hold the pause', () => {
+    const f = fixture('weekly-threshold-line-order');
+    writeGoldenCache(f, 'derived-weekly-99');
+    modules(f);
+    const r = runPyCode(THRESHOLD_LINE_DRIVER, [f.pause, f.state, 'weekly', GUARD, ...guardArgs(f, ['--once'])]);
+    expect(r.status, `guard --once exited ${r.status}: ${r.stderr}`).toBe(0);
+    expect(r.stdout).toMatch(/THRESHOLD: weekly 99 %/);
+    expect(r.stdout).not.toMatch(/ERROR/);
+    const doc = readJson(f.pause);
+    expect(doc.v, 'the weekly pause publishes version 3').toBe(3);
+    expect(doc.pauses).toEqual([expect.objectContaining({ kind: 'weekly', percent: 99 })]);
+    expect(doc.resume_at, 'six days out, the reset of the real cache plus the margin').toBeGreaterThan(now() + 5 * 86400e3 / 1000);
+    expect(readJson(f.state).weekly, 'the state has stored the pause').toEqual(expect.objectContaining({ percent: 99 }));
+  });
+  it('the weekly THRESHOLD line survives a state write that failed at the entry: the tick that first publishes the pause announces it', () => {
+    const f = fixture('weekly-threshold-line-after-failed-write');
+    writeGoldenCache(f, 'derived-weekly-99');
+    modules(f);
+    const r = runPyCode(THRESHOLD_AFTER_FAILED_WRITE_DRIVER, [f.state, f.pause, 'weekly', GUARD, ...guardArgs(f)]);
+    expect(r.status, `guard exited ${r.status}: ${r.stderr}`).toBe(0);
+    expect(r.stdout).toMatch(/ERROR: tick failed/);   // the simulated failure of the first state write
+    expect(lines(r.stdout, /THRESHOLD: weekly 99 %/), r.stdout).toBe(1);   // announced once, at the first successful publication
+  });
+
+  it('the model bucket pause file precedes its THRESHOLD line: the line is printed only after the file and the state hold the pause', () => {
+    const f = fixture('bucket-threshold-line-order');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f);
+    const r = runPyCode(THRESHOLD_LINE_DRIVER, [f.pause, f.state, 'model_weekly', GUARD, ...guardArgs(f, ['--once'])]);
+    expect(r.status, `guard --once exited ${r.status}: ${r.stderr}`).toBe(0);
+    expect(r.stdout).toMatch(/THRESHOLD: model bucket Fable 99 %/);
+    expect(r.stdout).not.toMatch(/ERROR/);
+    const doc = readJson(f.pause);
+    expect(doc.v, 'the bucket pause publishes version 3').toBe(3);
+    expect(doc.pauses).toEqual([expect.objectContaining({ kind: 'model_weekly', id: 'fable', family: 'Fable', percent: 99 })]);
+    expect(readJson(f.state).model_weekly.fable, 'the state has stored the pause').toEqual(expect.objectContaining({ percent: 99 }));
+  });
+  it('the model bucket THRESHOLD line survives a state write that failed at the entry: the tick that first publishes the pause announces it', () => {
+    const f = fixture('bucket-threshold-line-after-failed-write');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f);
+    const r = runPyCode(THRESHOLD_AFTER_FAILED_WRITE_DRIVER, [f.state, f.pause, 'model_weekly', GUARD, ...guardArgs(f)]);
+    expect(r.status, `guard exited ${r.status}: ${r.stderr}`).toBe(0);
+    expect(r.stdout).toMatch(/ERROR: tick failed/);   // the simulated failure of the first state write
+    expect(lines(r.stdout, /THRESHOLD: model bucket Fable 99 %/), r.stdout).toBe(1);   // announced once, at the first successful publication
+  });
+  it('the pause file of a weekly entry carries the hold cap of the settings as they are at the entry, not of the last check before it', () => {
+    const f = fixture('weekly-hold-cap-at-entry');
+    writeGoldenCache(f, 'derived-weekly-99');
+    weekly(f, { settings_file: f.settings });
+    const entry = (timeout: number) => JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout }] }] } });
+    writeFileSync(f.settings, entry(21600), 'utf8');
+    writeFileSync(join(f.dir, 'settings-rewritten.json'), entry(30000), 'utf8');
+    const r = runPyCode(REWRITE_BEFORE_ENTRY_DRIVER, [f.settings, join(f.dir, 'settings-rewritten.json'), f.cache, f.pause, '30000', GUARD, ...guardArgs(f, ['--once'])]);
+    expect(r.status, `guard exited ${r.status}: ${r.stdout}${r.stderr}`).toBe(0);
+    expect(lines(r.stdout, /THRESHOLD: weekly 99 %/), r.stdout).toBe(1);   // announced once: the cap was checked at its print
+  });
+  it('the pause file of a bucket entry carries the hold cap of the settings as they are at the entry, not of the last check before it', () => {
+    const f = fixture('bucket-hold-cap-at-entry');
+    writeGoldenCache(f, 'derived-fable-99');
+    weekly(f, { settings_file: f.settings });
+    const entry = (timeout: number) => JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout }] }] } });
+    writeFileSync(f.settings, entry(21600), 'utf8');
+    writeFileSync(join(f.dir, 'settings-rewritten.json'), entry(30000), 'utf8');
+    const r = runPyCode(REWRITE_BEFORE_ENTRY_DRIVER, [f.settings, join(f.dir, 'settings-rewritten.json'), f.cache, f.pause, '30000', GUARD, ...guardArgs(f, ['--once'])]);
+    expect(r.status, `guard exited ${r.status}: ${r.stdout}${r.stderr}`).toBe(0);
+    expect(lines(r.stdout, /THRESHOLD: model bucket Fable 99 %/), r.stdout).toBe(1);   // announced once: the cap was checked at its print
+  });
+  it('the entry of a weekly pause leaves no threshold marker on disk: a repeated --once does not announce the line again', () => {
+    const f = fixture('weekly-threshold-line-cleared-after-entry');
+    writeGoldenCache(f, 'derived-weekly-99');
+    weekly(f);
+    guardOnce(f);
+    expect(readJson(f.pause).paused, 'the weekly pause is in force').toBe(true);
+    expect(readJson(f.state).threshold_pending, 'the cleared marker is persisted, not only dropped in memory').toBeUndefined();
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);
+    expect(r.stdout, r.stdout).not.toMatch(/ERROR/);
+  });
+  it('the entry of a model bucket pause leaves no threshold marker on disk: a repeated --once does not announce the line again', () => {
+    const f = fixture('bucket-threshold-line-cleared-after-entry');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f);
+    guardOnce(f);
+    expect(readJson(f.pause).paused, 'the bucket pause is in force').toBe(true);
+    expect(readJson(f.state).threshold_pending, 'the cleared marker is persisted, not only dropped in memory').toBeUndefined();
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);
+    expect(r.stdout, r.stdout).not.toMatch(/ERROR/);
+  });
+  it('a model bucket pause whose entry write failed still gets its usage snapshot: the snapshot is taken before the fallible writes', () => {
+    const f = fixture('bucket-snapshot-after-failed-write');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f);
+    const r = runPyCode(THRESHOLD_AFTER_FAILED_WRITE_DRIVER, [f.state, f.pause, 'model_weekly', GUARD, ...guardArgs(f)]);
+    expect(r.status, `guard exited ${r.status}: ${r.stderr}`).toBe(0);
+    expect(r.stdout).toMatch(/ERROR: tick failed/);   // the simulated failure of the first state write
+    expect(lines(r.stdout, /THRESHOLD: model bucket Fable 99 %/), r.stdout).toBe(1);   // announced once, at the first successful publication
+    const snaps = readdirSync(f.dir).filter((n) => n.startsWith('usage-snapshot-')).sort();
+    expect(snaps.length, `one usage snapshot despite the failed first write: ${r.stdout}`).toBe(1);
+    expect(readJson(join(f.dir, snaps[0])).data.scopedWeeklyBuckets[0].label, 'the snapshot keeps the reading of the entry').toBe('Fable');
+  });
+  it('the leave of a weekly pause whose line was never announced drops the kept line from the state', () => {
+    const f = fixture('weekly-threshold-line-dropped-on-leave');
+    writeGoldenCache(f, 'derived-weekly-99');
+    weekly(f);
+    const failed = runPyCode(PUBLISH_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);   // the publication fails: the weekly pause is stored, its line kept
+    expect(readJson(f.state).weekly, 'the weekly pause is stored with its line kept').toBeTruthy();
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays() });
+    const r = guardOnce(f);
+    expect(r.stdout).toMatch(/RESUMED \(weekly week reset seen early: weekly 10 %\)/);
+    expect(readJson(f.state).weekly ?? null).toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the kept line does not survive the leave').toBeUndefined();
+  });
+  it('a stored weekly line whose pause the state does not hold announces nothing at a later pause of the same kind', () => {
+    const f = fixture('weekly-orphan-line');
+    writeGoldenCache(f, 'derived-weekly-99');
+    weekly(f);
+    writeFileSync(f.state, JSON.stringify({
+      paused: false, since: null, resume_at: null,
+      threshold_pending: [{ kind: 'weekly', since: now() - 7200, line: 'THRESHOLD: weekly 96 %, reset 11:00; pause until 11:01' }],
+    }), 'utf8');
+    const failed = runPyCode(PUBLISH_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);   // the new weekly entry keeps its line: the publication failed once
+    expect(failed.stdout, failed.stdout).not.toMatch(/THRESHOLD/);
+    const r = guardOnce(f);   // the retry of the failed publication announces the new weekly pause alone
+    expect(lines(r.stdout, /THRESHOLD/g), r.stdout).toBe(1);
+    expect(r.stdout.match(/THRESHOLD: weekly 99 %/g)?.length, r.stdout).toBe(1);
+    expect(r.stdout, r.stdout).not.toMatch(/weekly 96 %/);   // the leftover of a pause that never blocked calls says nothing
+    expect(readJson(f.state).threshold_pending).toBeUndefined();
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('the leave of a model bucket pause whose line was never announced drops the kept line from the state', () => {
+    const f = fixture('bucket-threshold-line-dropped-on-leave');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f);
+    const failed = runPyCode(PUBLISH_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);   // the publication fails: the bucket pause is stored, its line kept
+    expect(storedBuckets(f), 'the bucket pause is stored with its line kept').toBeTruthy();
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [{ ...FABLE_99, percent: 10 }] });
+    const r = guardOnce(f);
+    expect(r.stdout).toMatch(/RESUMED \(model bucket Fable, week reset seen early: 10 %/);
+    expect(storedBuckets(f) ?? null).toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the kept line does not survive the leave').toBeUndefined();
+  });
+  it('a stored bucket line whose pause the state does not hold announces nothing at a later pause of the same id', () => {
+    const f = fixture('bucket-orphan-line');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f);
+    writeFileSync(f.state, JSON.stringify({
+      paused: false, since: null, resume_at: null,
+      threshold_pending: [{ kind: 'model_weekly', id: 'fable', since: now() - 7200, line: 'THRESHOLD: model bucket Fable 96 %, reset 11:00; pause until 11:01' }],
+    }), 'utf8');
+    const failed = runPyCode(PUBLISH_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);   // the new bucket entry keeps its line: the publication failed once
+    expect(failed.stdout, failed.stdout).not.toMatch(/THRESHOLD/);
+    const r = guardOnce(f);   // the retry of the failed publication announces the new bucket pause alone
+    expect(lines(r.stdout, /THRESHOLD/g), r.stdout).toBe(1);
+    expect(r.stdout.match(/THRESHOLD: model bucket Fable 99 %/g)?.length, r.stdout).toBe(1);
+    expect(r.stdout, r.stdout).not.toMatch(/Fable 96 %/);   // the leftover of a pause that never blocked calls says nothing
+    expect(readJson(f.state).threshold_pending).toBeUndefined();
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('the leave of every bucket pause at once (the module off) drops the kept lines from the state', () => {
+    const f = fixture('bucket-threshold-line-dropped-module-off');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f);
+    const failed = runPyCode(PUBLISH_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);
+    expect(storedBuckets(f), 'the bucket pause is stored with its line kept').toBeTruthy();
+    modules(f, { model_weekly_pause: false });
+    const r = guardOnce(f);
+    expect(r.stdout).toMatch(/RESUMED \(model buckets module off\)/);
+    expect(storedBuckets(f) ?? null).toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the kept lines do not survive the leave').toBeUndefined();
+  });
+
+  it('a weekly pause whose run ended between the publication and the THRESHOLD line announces the line at its leave', () => {
+    const f = fixture('weekly-threshold-line-announced-at-leave');
+    writeGoldenCache(f, 'derived-weekly-99');
+    weekly(f);
+    const killed = runPyCode(KILL_BEFORE_THRESHOLD_DRIVER, [GUARD, ...guardArgs(f, ['--once'])]);
+    expect(killed.status, `the run ends before the line: ${killed.stdout}${killed.stderr}`).toBe(1);
+    expect(killed.stdout, killed.stdout).not.toMatch(/THRESHOLD/);
+    expect(readJson(f.state).weekly, 'the weekly pause is stored with its line kept').toBeTruthy();
+    expect(existsSync(f.pause), 'the pause is in force').toBe(true);
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays() });
+    const r = guardOnce(f);
+    expect(r.stdout.match(/THRESHOLD: weekly 99 %/g)?.length, r.stdout).toBe(1);   // the leave says the threshold the run never printed
+    expect(r.stdout).toMatch(/RESUMED \(weekly week reset seen early: weekly 10 %\)/);
+    expect(r.stdout.indexOf('THRESHOLD'), 'the threshold comes out before the resume').toBeLessThan(r.stdout.indexOf('RESUMED'));
+    expect(readJson(f.state).weekly ?? null).toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the line does not survive the leave').toBeUndefined();
+    expect(existsSync(f.pause), 'the leave removed the pause file').toBe(false);
+  });
+
+  it('a model bucket pause whose run ended between the publication and the THRESHOLD line announces the line at its leave', () => {
+    const f = fixture('bucket-threshold-line-announced-at-leave');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f);
+    const killed = runPyCode(KILL_BEFORE_THRESHOLD_DRIVER, [GUARD, ...guardArgs(f, ['--once'])]);
+    expect(killed.status, `the run ends before the line: ${killed.stdout}${killed.stderr}`).toBe(1);
+    expect(killed.stdout, killed.stdout).not.toMatch(/THRESHOLD/);
+    expect(storedBuckets(f), 'the bucket pause is stored with its line kept').toBeTruthy();
+    expect(existsSync(f.pause), 'the pause is in force').toBe(true);
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [{ ...FABLE_99, percent: 10 }] });
+    const r = guardOnce(f);
+    expect(r.stdout.match(/THRESHOLD: model bucket Fable 99 %/g)?.length, r.stdout).toBe(1);   // the leave says the threshold the run never printed
+    expect(r.stdout).toMatch(/RESUMED \(model bucket Fable, week reset seen early: 10 %\)/);
+    expect(r.stdout.indexOf('THRESHOLD'), 'the threshold comes out before the resume').toBeLessThan(r.stdout.indexOf('RESUMED'));
+    expect(storedBuckets(f) ?? null).toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the line does not survive the leave').toBeUndefined();
+    expect(existsSync(f.pause), 'the leave removed the pause file').toBe(false);
+  });
+
+  it('every bucket pause at once (the module off) whose run ended between the publication and the THRESHOLD lines announces the lines at its leave', () => {
+    const f = fixture('bucket-threshold-lines-announced-module-off');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f);
+    const killed = runPyCode(KILL_BEFORE_THRESHOLD_DRIVER, [GUARD, ...guardArgs(f, ['--once'])]);
+    expect(killed.status, `the run ends before the line: ${killed.stdout}${killed.stderr}`).toBe(1);
+    expect(storedBuckets(f), 'the bucket pause is stored with its line kept').toBeTruthy();
+    modules(f, { model_weekly_pause: false });
+    const r = guardOnce(f);
+    expect(r.stdout.match(/THRESHOLD: model bucket Fable 99 %/g)?.length, r.stdout).toBe(1);
+    expect(r.stdout).toMatch(/RESUMED \(model buckets module off\)/);
+    expect(r.stdout.indexOf('THRESHOLD'), 'the threshold comes out before the resume').toBeLessThan(r.stdout.indexOf('RESUMED'));
+    expect(storedBuckets(f) ?? null).toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the lines do not survive the leave').toBeUndefined();
+  });
+  it('a weekly leave notice outlives a run stopped between the state write and the announcement: the restart still says the threshold', () => {
+    const f = fixture('weekly-leave-notice-survives-stop');
+    writeGoldenCache(f, 'derived-weekly-99');
+    weekly(f);
+    const killed = runPyCode(KILL_BEFORE_THRESHOLD_DRIVER, [GUARD, ...guardArgs(f, ['--once'])]);
+    expect(killed.status, `the run ends before the line: ${killed.stdout}${killed.stderr}`).toBe(1);
+    expect(killed.stdout, killed.stdout).not.toMatch(/THRESHOLD/);
+    expect(readJson(f.state).weekly, 'the weekly pause is stored with its line kept').toBeTruthy();
+    expect(existsSync(f.pause), 'the pause is in force').toBe(true);
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays() });
+    const stopped = runPyCode(KILL_AFTER_LEAVE_WRITE_DRIVER, [f.state, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(stopped.status, `the run stops after the leave wrote the state: ${stopped.stdout}${stopped.stderr}`).toBe(1);
+    expect(stopped.stderr, stopped.stderr).toMatch(/killed after the leave wrote the state/);
+    expect(readJson(f.state).weekly ?? null, 'the stop is past the write that dropped the weekly pause').toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the stop is past the write that dropped the line').toBeUndefined();
+    expect(existsSync(f.pause), 'the stop is before the leave touched the pause file').toBe(true);
+    const r = guardOnce(f);   // the restart removes the leftover pause file: the supervisor must not have missed the threshold
+    expect(existsSync(f.pause), 'the restart removed the leftover pause file').toBe(false);
+    expect((stopped.stdout + r.stdout).match(/THRESHOLD: weekly 99 %/g)?.length, `${stopped.stdout}${r.stdout}`).toBe(1);
+    expect(r.stdout, r.stdout).not.toMatch(/ERROR/);
+  });
+  it('a bucket leave notice outlives a run stopped between the state write and the announcement: the restart still says the threshold', () => {
+    const f = fixture('bucket-leave-notice-survives-stop');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f);
+    const killed = runPyCode(KILL_BEFORE_THRESHOLD_DRIVER, [GUARD, ...guardArgs(f, ['--once'])]);
+    expect(killed.status, `the run ends before the line: ${killed.stdout}${killed.stderr}`).toBe(1);
+    expect(killed.stdout, killed.stdout).not.toMatch(/THRESHOLD/);
+    expect(storedBuckets(f), 'the bucket pause is stored with its line kept').toBeTruthy();
+    expect(existsSync(f.pause), 'the pause is in force').toBe(true);
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [{ ...FABLE_99, percent: 10 }] });
+    const stopped = runPyCode(KILL_AFTER_LEAVE_WRITE_DRIVER, [f.state, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(stopped.status, `the run stops after the leave wrote the state: ${stopped.stdout}${stopped.stderr}`).toBe(1);
+    expect(stopped.stderr, stopped.stderr).toMatch(/killed after the leave wrote the state/);
+    expect(storedBuckets(f) ?? null, 'the stop is past the write that dropped the bucket pause').toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the stop is past the write that dropped the line').toBeUndefined();
+    expect(existsSync(f.pause), 'the stop is before the leave touched the pause file').toBe(true);
+    const r = guardOnce(f);   // the restart removes the leftover pause file: the supervisor must not have missed the threshold
+    expect(existsSync(f.pause), 'the restart removed the leftover pause file').toBe(false);
+    expect((stopped.stdout + r.stdout).match(/THRESHOLD: model bucket Fable 99 %/g)?.length, `${stopped.stdout}${r.stdout}`).toBe(1);
+    expect(r.stdout, r.stdout).not.toMatch(/ERROR/);
+  });
+  it('every bucket leave notice at once (the module off) outlives a run stopped between the state write and the announcement: the restart still says the thresholds', () => {
+    const f = fixture('bucket-leave-notices-survive-stop-module-off');
+    writeGoldenCache(f, 'derived-fable-99');
+    modules(f);
+    const killed = runPyCode(KILL_BEFORE_THRESHOLD_DRIVER, [GUARD, ...guardArgs(f, ['--once'])]);
+    expect(killed.status, `the run ends before the line: ${killed.stdout}${killed.stderr}`).toBe(1);
+    expect(storedBuckets(f), 'the bucket pause is stored with its line kept').toBeTruthy();
+    modules(f, { model_weekly_pause: false });
+    const stopped = runPyCode(KILL_AFTER_LEAVE_WRITE_DRIVER, [f.state, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(stopped.status, `the run stops after the leave wrote the state: ${stopped.stdout}${stopped.stderr}`).toBe(1);
+    expect(stopped.stderr, stopped.stderr).toMatch(/killed after the leave wrote the state/);
+    expect(storedBuckets(f) ?? null, 'the stop is past the write that dropped the buckets').toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the stop is past the write that dropped the lines').toBeUndefined();
+    expect(existsSync(f.pause), 'the stop is before the leave touched the pause file').toBe(true);
+    const r = guardOnce(f);   // the restart removes the leftover pause file: the supervisor must not have missed the thresholds
+    expect(existsSync(f.pause), 'the restart removed the leftover pause file').toBe(false);
+    expect((stopped.stdout + r.stdout).match(/THRESHOLD: model bucket Fable 99 %/g)?.length, `${stopped.stdout}${r.stdout}`).toBe(1);
+    expect(r.stdout, r.stdout).not.toMatch(/ERROR/);
+  });
+
+  it('the leave of a five-hour pause that never published announces no line while a weekly pause holds the file', () => {
+    const f = fixture('threshold-line-kept-while-weekly-holds-file');
+    writeGoldenCache(f, 'derived-weekly-99');
+    weekly(f);
+    guardOnce(f);
+    expect(readJson(f.pause).paused, 'the weekly pause is in force').toBe(true);
+    writeCacheFull(f, { fiveHourPercent: 98, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 99, weeklyResetsAt: inSixDays() });
+    const failed = runPyCode(PUBLISH_TMP_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);   // the publication fails: the five-hour pause is stored, its line kept
+    expect(failed.stdout).toMatch(/ERROR: tick failed/);
+    expect(readJson(f.state).paused, 'the five-hour pause is stored').toBe(true);
+    expect(readJson(f.state).threshold_pending.map((e: { kind: string }) => e.kind), 'the five-hour line is the one kept').toEqual(['five_hour']);
+    expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind), 'the file still holds the weekly pause alone').toEqual(['weekly']);
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 99, weeklyResetsAt: inSixDays() });
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);   // the file never held the five-hour pause: no line at its leave
+    expect(r.stdout).toMatch(/RESUMED \(window reset seen early: 5h 10\.0 %\); the pause file stays in force for the remaining pause\(s\)/);
+    expect(readJson(f.state).paused).toBe(false);
+    expect(readJson(f.state).weekly, 'the weekly pause stays').toBeTruthy();
+    expect(readJson(f.state).threshold_pending, 'the kept line does not survive the leave').toBeUndefined();
+    expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind), 'the file stays in force for the weekly pause').toEqual(['weekly']);
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+
+  it('the leave of a weekly pause that never published announces no line while the five-hour pause holds the file', () => {
+    const f = fixture('weekly-line-kept-while-five-hour-holds-file');
+    weekly(f, { model_weekly_pause: false });
+    setUsage(f, 98);
+    guardOnce(f);
+    expect(readJson(f.pause).paused, 'the five-hour pause is in force').toBe(true);
+    expect(readJson(f.pause).v, 'the file holds the five-hour pause alone: version 2').toBe(2);
+    writeCacheFull(f, { fiveHourPercent: 98, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 99, weeklyResetsAt: inSixDays() });
+    const failed = runPyCode(PUBLISH_TMP_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);   // the publication fails: the weekly pause is stored, its line kept
+    expect(failed.stdout).toMatch(/ERROR: tick failed/);
+    expect(readJson(f.state).weekly, 'the weekly pause is stored with its line kept').toBeTruthy();
+    expect(readJson(f.pause).v, 'the file still holds the five-hour pause alone').toBe(2);
+    weekly(f, { model_weekly_pause: false, weekly_pause: false });
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);   // the file never held the weekly pause: no line at its leave
+    expect(r.stdout).toMatch(/RESUMED \(weekly module off\); the pause file stays in force for the remaining pause\(s\)/);
+    expect(readJson(f.state).paused, 'the five-hour pause stays').toBe(true);
+    expect(readJson(f.state).weekly ?? null).toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the kept line does not survive the leave').toBeUndefined();
+    expect(readJson(f.pause).v, 'the file stays in force for the five-hour pause: version 2').toBe(2);
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+
+  it('the leave of a bucket that never published announces no line while another bucket holds the file', () => {
+    const f = fixture('bucket-line-kept-while-another-bucket-holds-file');
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [{ ...FABLE_99 }] });
+    modules(f);
+    guardOnce(f);
+    expect(readJson(f.pause).paused, 'the Fable bucket is in force').toBe(true);
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [{ ...FABLE_99 }, { id: 'trantor', label: 'Trantor', percent: 99, resetsAt: inSixDays() }] });
+    const failed = runPyCode(PUBLISH_TMP_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);   // the publication fails: the Trantor pause is stored, its line kept
+    expect(failed.stdout).toMatch(/ERROR: tick failed/);
+    expect(Object.keys(storedBuckets(f)).sort(), 'both buckets are stored').toEqual(['fable', 'trantor']);
+    expect(readJson(f.state).threshold_pending.map((e: { id?: string }) => e.id), 'only the Trantor line is kept').toEqual(['trantor']);
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [{ ...FABLE_99 }, { id: 'trantor', label: 'Trantor', percent: 10, resetsAt: inSixDays() }] });
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);   // the file holds Fable, never Trantor: no line at the Trantor leave
+    expect(r.stdout).toMatch(/RESUMED \(model bucket Trantor, week reset seen early: 10 %\); the pause file stays in force for the remaining pause\(s\)/);
+    expect(Object.keys(storedBuckets(f)), 'the Fable bucket stays').toEqual(['fable']);
+    expect(readJson(f.state).threshold_pending, 'the kept line does not survive the leave').toBeUndefined();
+    expect(readJson(f.pause).pauses.map((e: { id?: string }) => e.id), 'the file stays in force for the Fable bucket').toEqual(['fable']);
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+
+  it('every bucket at once (the module off) that never published announces no line while the five-hour pause holds the file', () => {
+    const f = fixture('bucket-lines-kept-while-five-hour-holds-file');
+    setUsage(f, 98);
+    guardOnce(f);
+    expect(readJson(f.pause).paused, 'the five-hour pause is in force').toBe(true);
+    expect(readJson(f.pause).v, 'the file holds the five-hour pause alone: version 2').toBe(2);
+    writeCacheFull(f, { fiveHourPercent: 98, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [{ ...FABLE_99 }] });
+    modules(f);
+    const failed = runPyCode(PUBLISH_TMP_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);   // the publication fails: the bucket pause is stored, its line kept
+    expect(failed.stdout).toMatch(/ERROR: tick failed/);
+    expect(storedBuckets(f), 'the bucket pause is stored with its line kept').toBeTruthy();
+    expect(readJson(f.pause).v, 'the file still holds the five-hour pause alone').toBe(2);
+    modules(f, { model_weekly_pause: false });
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);   // the file never held the bucket pause: no line at its leave
+    expect(r.stdout).toMatch(/RESUMED \(model buckets module off\): the pause file stays in force for the remaining pause\(s\)/);
+    expect(readJson(f.state).paused, 'the five-hour pause stays').toBe(true);
+    expect(storedBuckets(f) ?? null).toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the kept line does not survive the leave').toBeUndefined();
+    expect(readJson(f.pause).v, 'the file stays in force for the five-hour pause: version 2').toBe(2);
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+
+  it('a re-entered weekly pause whose predecessor the file still holds announces no line for the pause that never published', () => {
+    const f = fixture('weekly-reentry-stale-entry-in-file');
+    setUsage(f, 98);
+    weekly(f);
+    guardOnce(f);   // the five-hour pause enters (version 2), the weekly module has no data yet
+    expect(readJson(f.pause).v, 'the five-hour pause is in force').toBe(2);
+    writeCacheFull(f, { fiveHourPercent: 98, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 99, weeklyResetsAt: inSixDays() });
+    guardOnce(f);   // the first weekly pause enters and announces its line
+    expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind), 'the first weekly pause is in force beside the five-hour one').toEqual(['five_hour', 'weekly']);
+    expect(readJson(f.state).threshold_pending, 'the first line was announced').toBeUndefined();
+    weekly(f, { weekly_pause: false });
+    const left = runPyCode(PUBLISH_TMP_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(left.status, `guard exited ${left.status}: ${left.stdout}${left.stderr}`).toBe(1);   // the renewal for the remaining pause fails: the file keeps the weekly entry of the pause that has left
+    expect(left.stdout).toMatch(/ERROR: tick failed/);
+    expect(readJson(f.state).weekly ?? null, 'the state on disk dropped the weekly pause').toBeFalsy();
+    expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind), 'the file still holds the weekly entry of the pause that has left').toEqual(['five_hour', 'weekly']);
+    weekly(f);
+    writeCacheFull(f, { fiveHourPercent: 98, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 99, weeklyResetsAt: inSixDays() });
+    const failed = runPyCode(PUBLISH_TMP_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);   // the publication of the re-entered pause fails too: its line is kept
+    expect(failed.stdout).toMatch(/ERROR: tick failed/);
+    expect(readJson(f.state).weekly, 'the new weekly pause is stored').toBeTruthy();
+    expect(readJson(f.state).threshold_pending.map((e: { kind: string }) => e.kind), 'the new line is the one kept').toEqual(['weekly']);
+    expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind), 'the file still holds only the stale entries').toEqual(['five_hour', 'weekly']);
+    writeCacheFull(f, { fiveHourPercent: 98, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays() });
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);   // the stale entry is no proof for the new pause: this one never published
+    expect(r.stdout).toMatch(/RESUMED \(weekly week reset seen early: weekly 10 %\)/);
+    expect(readJson(f.state).weekly ?? null).toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the kept line does not survive the leave').toBeUndefined();
+    expect(readJson(f.pause).v, 'the renewal succeeded after the leave: the file holds the five-hour pause alone').toBe(2);
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+
+  it('a re-entered model bucket whose predecessor the file still holds announces no line for the pause that never published', () => {
+    const f = fixture('bucket-reentry-stale-entry-in-file');
+    setUsage(f, 98);
+    modules(f);
+    guardOnce(f);   // the five-hour pause enters (version 2)
+    expect(readJson(f.pause).v, 'the five-hour pause is in force').toBe(2);
+    writeCacheFull(f, { fiveHourPercent: 98, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [{ ...FABLE_99 }] });
+    guardOnce(f);   // the first Fable pause enters and announces its line
+    expect(readJson(f.pause).pauses.filter((e: { kind: string }) => e.kind === 'model_weekly').map((e: { id?: string }) => e.id), 'the first Fable pause is in force beside the five-hour one').toEqual(['fable']);
+    expect(readJson(f.state).threshold_pending, 'the first line was announced').toBeUndefined();
+    modules(f, { model_weekly_pause: false });
+    const left = runPyCode(PUBLISH_TMP_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(left.status, `guard exited ${left.status}: ${left.stdout}${left.stderr}`).toBe(1);   // the renewal for the remaining pause fails: the file keeps the bucket entry of the pause that has left
+    expect(left.stdout).toMatch(/ERROR: tick failed/);
+    expect(storedBuckets(f) ?? null, 'the state on disk dropped the bucket pause').toBeFalsy();
+    expect(readJson(f.pause).pauses.filter((e: { kind: string }) => e.kind === 'model_weekly').map((e: { id?: string }) => e.id), 'the file still holds the bucket entry of the pause that has left').toEqual(['fable']);
+    modules(f);
+    writeCacheFull(f, { fiveHourPercent: 98, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [{ ...FABLE_99 }] });
+    const failed = runPyCode(PUBLISH_TMP_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);   // the publication of the re-entered pause fails too: its line is kept
+    expect(failed.stdout).toMatch(/ERROR: tick failed/);
+    expect(storedBuckets(f), 'the new bucket pause is stored').toBeTruthy();
+    expect(readJson(f.state).threshold_pending.map((e: { kind: string }) => e.kind), 'the new line is the one kept').toEqual(['model_weekly']);
+    expect(readJson(f.pause).pauses.filter((e: { kind: string }) => e.kind === 'model_weekly').map((e: { id?: string }) => e.id), 'the file still holds only the stale entries').toEqual(['fable']);
+    writeCacheFull(f, { fiveHourPercent: 98, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [{ ...FABLE_99, percent: 10 }] });
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);   // the stale entry is no proof for the new pause: this one never published
+    expect(r.stdout).toMatch(/RESUMED \(model bucket Fable, week reset seen early: 10 %\)/);
+    expect(storedBuckets(f) ?? null).toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the kept line does not survive the leave').toBeUndefined();
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+
+  it('a re-entered five-hour pause whose predecessor the file still holds announces no line for the pause that never published', () => {
+    const f = fixture('five-hour-reentry-stale-entry-in-file');
+    writeGoldenCache(f, 'derived-weekly-99');
+    weekly(f);
+    guardOnce(f);   // the weekly pause enters (version 3) and announces its line
+    expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind), 'the weekly pause is in force').toEqual(['weekly']);
+    setUsage(f, 98);
+    guardOnce(f);   // the first five-hour pause enters beside it and announces its line
+    expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind), 'both pauses are in force').toEqual(['five_hour', 'weekly']);
+    expect(readJson(f.state).threshold_pending, 'the first lines were announced').toBeUndefined();
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 99, weeklyResetsAt: inSixDays() });
+    const left = runPyCode(PUBLISH_TMP_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(left.status, `guard exited ${left.status}: ${left.stdout}${left.stderr}`).toBe(1);   // the renewal for the weekly pause fails: the file keeps the five-hour entry of the pause that has left
+    expect(left.stdout).toMatch(/ERROR: tick failed/);
+    expect(readJson(f.state).paused, 'the state on disk dropped the five-hour pause').toBe(false);
+    expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind), 'the file still holds the five-hour entry of the pause that has left').toEqual(['five_hour', 'weekly']);
+    setUsage(f, 98);
+    const failed = runPyCode(PUBLISH_TMP_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);   // the publication of the re-entered pause fails too: its line is kept
+    expect(failed.stdout).toMatch(/ERROR: tick failed/);
+    expect(readJson(f.state).paused, 'the new five-hour pause is stored').toBe(true);
+    expect(readJson(f.state).threshold_pending.map((e: { kind: string }) => e.kind), 'the new line is the one kept').toEqual(['five_hour']);
+    expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind), 'the file still holds only the stale entries').toEqual(['five_hour', 'weekly']);
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 99, weeklyResetsAt: inSixDays() });
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);   // the stale entry is no proof for the new pause: this one never published
+    expect(r.stdout).toMatch(/RESUMED \(window reset seen early: 5h 10\.0 %\); the pause file stays in force for the remaining pause\(s\)/);
+    expect(readJson(f.state).paused).toBe(false);
+    expect(readJson(f.state).threshold_pending, 'the kept line does not survive the leave').toBeUndefined();
+    expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind), 'the renewal succeeded after the leave: the file holds the weekly pause alone').toEqual(['weekly']);
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+
+  it('every re-entered bucket pause at once (the module off) whose predecessor the file still holds announces no line for the pauses that never published', () => {
+    const f = fixture('bucket-reentry-stale-entry-module-off');
+    setUsage(f, 98);
+    modules(f);
+    guardOnce(f);   // the five-hour pause enters (version 2)
+    expect(readJson(f.pause).v, 'the five-hour pause is in force').toBe(2);
+    writeCacheFull(f, { fiveHourPercent: 98, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [{ ...FABLE_99 }] });
+    guardOnce(f);   // the first Fable pause enters and announces its line
+    expect(readJson(f.pause).pauses.filter((e: { kind: string }) => e.kind === 'model_weekly').map((e: { id?: string }) => e.id), 'the first Fable pause is in force beside the five-hour one').toEqual(['fable']);
+    expect(readJson(f.state).threshold_pending, 'the first line was announced').toBeUndefined();
+    modules(f, { model_weekly_pause: false });
+    const left = runPyCode(PUBLISH_TMP_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(left.status, `guard exited ${left.status}: ${left.stdout}${left.stderr}`).toBe(1);   // the renewal for the remaining pause fails: the file keeps the bucket entry of the pause that has left
+    expect(left.stdout).toMatch(/ERROR: tick failed/);
+    expect(storedBuckets(f) ?? null, 'the state on disk dropped the bucket pause').toBeFalsy();
+    expect(readJson(f.pause).pauses.filter((e: { kind: string }) => e.kind === 'model_weekly').map((e: { id?: string }) => e.id), 'the file still holds the bucket entry of the pause that has left').toEqual(['fable']);
+    modules(f);
+    writeCacheFull(f, { fiveHourPercent: 98, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [{ ...FABLE_99 }] });
+    const failed = runPyCode(PUBLISH_TMP_FAILS_ONCE_DRIVER, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(failed.status, `guard exited ${failed.status}: ${failed.stdout}${failed.stderr}`).toBe(1);   // the publication of the re-entered pause fails too: its line is kept
+    expect(failed.stdout).toMatch(/ERROR: tick failed/);
+    expect(storedBuckets(f), 'the new bucket pause is stored').toBeTruthy();
+    expect(readJson(f.state).threshold_pending.map((e: { kind: string }) => e.kind), 'the new line is the one kept').toEqual(['model_weekly']);
+    modules(f, { model_weekly_pause: false });
+    writeCacheFull(f, { fiveHourPercent: 98, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays(), scopedWeeklyBuckets: [{ ...FABLE_99, percent: 10 }] });
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);   // the stale entry is no proof for the new pause: this one never published
+    expect(r.stdout).toMatch(/RESUMED \(model buckets module off\): the pause file stays in force for the remaining pause\(s\)/);
+    expect(storedBuckets(f) ?? null).toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the kept line does not survive the leave').toBeUndefined();
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('a leave notice that an older guard kept without a since says its threshold while an old version 3 file holds its entry without a since', () => {
+    const f = fixture('legacy-notice-old-v3-entry');
+    weekly(f);
+    const since = now() - 120;
+    writeFileSync(f.state, JSON.stringify({
+      paused: true, since, resume_at: now() + 3600,
+      weekly: { since: now() - 60, resume_at: now() + 5 * 86400, percent: 99 },
+      threshold_pending: [{ kind: 'five_hour', line: 'THRESHOLD: 5h 98.0 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    writeFileSync(f.pause, JSON.stringify({
+      v: 3, paused: true, since, resume_at: now() + 3600, valid_until: now() + 60, exclude: [], percent: 98, pid: 1,
+      pauses: [{ kind: 'five_hour', resume_at: now() + 3600 }, { kind: 'weekly', resume_at: now() + 5 * 86400, percent: 99 }],
+      hold_cap: 21600,
+    }), 'utf8');
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 99, weeklyResetsAt: inSixDays() });
+    const r = guardOnce(f);
+    expect(r.stdout.match(/THRESHOLD: 5h 98\.0 %/g)?.length, r.stdout).toBe(1);   // the old document names no per-pause since: the kind and the id are the proof, as they were then
+    expect(r.stdout).toMatch(/RESUMED \(window reset seen early: 5h 10\.0 %\); the pause file stays in force for the remaining pause\(s\)/);
+    expect(readJson(f.state).paused).toBe(false);
+    expect(readJson(f.state).threshold_pending, 'the line does not survive the leave').toBeUndefined();
+    expect(readJson(f.pause).pauses.map((e: { kind: string }) => e.kind), 'the renewal keeps the weekly pause alone').toEqual(['weekly']);
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('a leave notice named with its since says no threshold while an old version 3 file holds an entry without a since', () => {
+    const f = fixture('since-named-notice-old-v3-entry');
+    weekly(f);
+    const since = now() - 120;
+    writeFileSync(f.state, JSON.stringify({
+      paused: true, since, resume_at: now() + 3600,
+      weekly: { since: now() - 60, resume_at: now() + 5 * 86400, percent: 99 },
+      threshold_pending: [{ kind: 'five_hour', since, line: 'THRESHOLD: 5h 98.0 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    writeFileSync(f.pause, JSON.stringify({
+      v: 3, paused: true, since, resume_at: now() + 3600, valid_until: now() + 60, exclude: [], percent: 98, pid: 1,
+      pauses: [{ kind: 'five_hour', resume_at: now() + 3600 }, { kind: 'weekly', resume_at: now() + 5 * 86400, percent: 99 }],
+      hold_cap: 21600,
+    }), 'utf8');
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 99, weeklyResetsAt: inSixDays() });
+    const r = guardOnce(f);
+    expect(r.stdout, r.stdout).not.toMatch(/THRESHOLD/);   // the old document names no per-entry since: it cannot prove the line's pause
+    expect(r.stdout).toMatch(/RESUMED \(window reset seen early: 5h 10\.0 %\); the pause file stays in force for the remaining pause\(s\)/);
+    expect(readJson(f.state).paused).toBe(false);
+    expect(readJson(f.state).threshold_pending, 'the line does not survive the leave').toBeUndefined();
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('a weekly leave notice that an older guard kept without a since says its threshold while the file holds its own pause', () => {
+    const f = fixture('legacy-notice-own-weekly-pause');
+    weekly(f);
+    const since = now() - 120;
+    writeFileSync(f.state, JSON.stringify({
+      weekly: { since, resume_at: now() + 5 * 86400, percent: 99 },
+      threshold_pending: [{ kind: 'weekly', line: 'THRESHOLD: weekly 99 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    writeFileSync(f.pause, JSON.stringify({
+      v: 3, paused: true, since, resume_at: now() + 5 * 86400, valid_until: now() + 60, exclude: [], percent: null, pid: 1,
+      pauses: [{ kind: 'weekly', since, resume_at: now() + 5 * 86400, percent: 99 }],
+      hold_cap: 21600,
+    }), 'utf8');
+    writeCacheFull(f, { fiveHourPercent: 10, fiveHourResetsAt: new Date(Date.now() + HOUR_MS).toISOString(), weeklyPercent: 10, weeklyResetsAt: inSixDays() });
+    const r = guardOnce(f);
+    expect(r.stdout.match(/THRESHOLD: weekly 99 %/g)?.length, r.stdout).toBe(1);   // the file names the since of the weekly pause the state still carries for the line
+    expect(r.stdout).toMatch(/RESUMED \(weekly week reset seen early: weekly 10 %\): pause file removed/);
+    expect(r.stdout.indexOf('THRESHOLD'), 'the threshold comes out before the resume').toBeLessThan(r.stdout.indexOf('RESUMED'));
+    expect(readJson(f.state).weekly ?? null).toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the line does not survive the leave').toBeUndefined();
+    expect(existsSync(f.pause), 'the leave removed the pause file').toBe(false);
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('a bucket leave notice that an older guard kept without a since says its threshold while the file holds its own pause', () => {
+    const f = fixture('legacy-notice-own-bucket-pause');
+    modules(f, { model_weekly_pause: false });
+    const since = now() - 120;
+    writeFileSync(f.state, JSON.stringify({
+      model_weekly: { fable: { since, resume_at: now() + 5 * 86400, family: 'Fable', percent: 99 } },
+      threshold_pending: [{ kind: 'model_weekly', id: 'fable', line: 'THRESHOLD: model bucket Fable 99 %, reset 17:00; pause until 17:01' }],
+    }), 'utf8');
+    writeFileSync(f.pause, JSON.stringify({
+      v: 3, paused: true, since, resume_at: now() + 5 * 86400, valid_until: now() + 60, exclude: [], percent: null, pid: 1,
+      pauses: [{ kind: 'model_weekly', id: 'fable', family: 'Fable', since, resume_at: now() + 5 * 86400, percent: 99 }],
+      hold_cap: 21600,
+    }), 'utf8');
+    setUsage(f, 10);
+    const r = guardOnce(f);
+    expect(r.stdout.match(/THRESHOLD: model bucket Fable 99 %/g)?.length, r.stdout).toBe(1);   // the file names the since of the bucket pause the state still carries for the line
+    expect(r.stdout).toMatch(/RESUMED \(model buckets module off\): pause file removed/);
+    expect(r.stdout.indexOf('THRESHOLD'), 'the threshold comes out before the resume').toBeLessThan(r.stdout.indexOf('RESUMED'));
+    expect(storedBuckets(f) ?? null).toBeFalsy();
+    expect(readJson(f.state).threshold_pending, 'the line does not survive the leave').toBeUndefined();
+    expect(existsSync(f.pause), 'the leave removed the pause file').toBe(false);
+    const second = guardOnce(f);
+    expect(second.stdout, second.stdout).not.toMatch(/THRESHOLD/);
+    expect(second.stdout, second.stdout).not.toMatch(/ERROR/);
+  });
+  it('pause_command starts at the weekly entry also when every write that persists the announced line fails', () => {
+    const f = fixture('weekly-pause-command-started-before-ack');
+    writeGoldenCache(f, 'derived-weekly-99');
+    const p = pauseProgram(f, 'quit');
+    weekly(f, { settings_file: '', pause_command: p.command });
+    const r = runPyCode(ACK_WRITE_FAILS_ALWAYS_DRIVER, [f.state, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(r.status, `the acknowledgement is lost: ${r.stdout}${r.stderr}`).toBe(1);
+    expect(r.stdout).toMatch(/THRESHOLD: weekly 99 %/);
+    expect(r.stdout, 'the command does not wait for the failed write').toMatch(/pause_command started \(pid \d+\)/);
+    expect(r.stdout).toMatch(/ERROR: tick failed/);
+    expect(starts(p.report), 'the command ran once').toBe(1);
   });
 
   it('both modules off (the default): a 99 % weekly cache holds nothing; the same cache with the module on pauses', () => {
@@ -7190,7 +8363,16 @@ const slotEnv = (f: Fixture, limit: number): NodeJS.ProcessEnv => {
 };
 const slotsDir = (f: Fixture) => join(f.dir, 'provider-state', 'slots');
 const slotFiles = (dir: string): string[] => (existsSync(dir) ? readdirSync(dir).filter((n) => /^slot-/.test(n)).sort() : []);
-const liveSlotFiles = (dir: string): string[] => slotFiles(dir).filter((n) => { try { process.kill(readJson(join(dir, n)).pid, 0); return true; } catch { return false; } });
+// A name from a listing is not a promise that the file is still there and whole: a slot file is written in place, and the next taker removes the file
+// of a dead owner (a holder run again after a kill does it at its first take), so a read after the listing can meet a file that is gone or half
+// written. Such a file is no slot at the moment of the read: the pid is undefined and the caller's wait looks again. Any other error stays an error.
+const slotPid = (dir: string, name: string): number | undefined => {
+  try { return JSON.parse(readFileSync(join(dir, name), 'utf8')).pid; } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT' || e instanceof SyntaxError) return undefined;
+    throw e;
+  }
+};
+const liveSlotFiles = (dir: string): string[] => slotFiles(dir).filter((n) => { try { process.kill(slotPid(dir, n) as number, 0); return true; } catch { return false; } });
 const startProbe = (env: NodeJS.ProcessEnv) => {
   const r = spawnSync(process.execPath, ['-e', START_PROBE, SLOTS_LIB], { encoding: 'utf8', env, timeout: 30000 });
   expect(r.status, `the start probe: ${r.stderr}`).toBe(0);
@@ -7215,7 +8397,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard holds the provider pool during a 
         setUsage(f, 98);
         await waitFor(() => existsSync(f.pause), 20000, 'the pause');
         await waitFor(() => liveSlotFiles(slots).length === 2, 20000, 'the holder fills the pool (both slots live: the other session and its own)');
-        const pids = new Set(slotFiles(slots).map((n) => readJson(join(slots, n)).pid));
+        const pids = new Set(slotFiles(slots).map((n) => slotPid(slots, n)));
+        expect(pids.has(undefined), 'both slot files are whole and readable').toBe(false);
         expect(pids.size, 'two owners: the other session and the holder').toBe(2);
         const refused = startProbe(env);
         expect(refused.ok, 'a start finds no free slot while the pause holds').toBe(false);
@@ -7225,8 +8408,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard holds the provider pool during a 
         await waitFor(() => slotFiles(slots).length === 1, 20000, 'the holder released its own slot and left the slot of the other session alone');
         expect(slotFiles(slots), 'the surviving slot is the one of the other session').toEqual(['slot-other.json']);
         expect(startProbe(env).ok, 'a start finds a free slot again').toBe(true);
-        expect(g.out).toMatch(/holding free provider session slots \(limit 2\)/);
-        expect(g.out).toMatch(/pause_command ended \(status 0\)/);
+        // the output of the guard and of the holder reaches this process through a pipe, later than the slot file and the log line it follows
+        await waitFor(() => /holding free provider session slots \(limit 2\)/.test(g.out) && /pause_command ended \(status 0\)/.test(g.out), 20000, 'the holder and the guard have said what they did');
         expect(g.out).not.toMatch(/ERROR|WARNING \(pause-command/);
       } finally { await stopGuard(g); }
     } finally { other.kill('SIGKILL'); }
@@ -7257,14 +8440,17 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard holds the provider pool during a 
     try {
       await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
       setUsage(f, 98);
-      await waitFor(() => slotFiles(slots).length === 1, 20000, 'the holder holds the only slot');
-      const first = readJson(join(slots, slotFiles(slots)[0])).pid as number;
+      const first = await waitFor(() => { const files = slotFiles(slots); return files.length === 1 ? slotPid(slots, files[0]) : undefined; }, 20000, 'the holder holds the only slot');
       process.kill(first, 'SIGKILL');   // the holder is a child of the guard that this test started: the test ends its own process
-      await waitFor(() => {
+      // the listing and the read are two steps, and the new holder removes the slot of the dead one between them: a vanished file is looked at again
+      const second = await waitFor(() => {
         const files = slotFiles(slots);
-        return files.length === 1 && readJson(join(slots, files[0])).pid !== first;
+        const pid = files.length === 1 ? slotPid(slots, files[0]) : undefined;
+        return pid !== undefined && pid !== first ? pid : undefined;
       }, 20000, 'run again as a new process with the pool full again');
-      expect(g.out).toMatch(/WARNING \(pause-command-ended\): pause_command ended with status/);
+      expect(second, 'a new process holds the slot').not.toBe(first);
+      await waitFor(() => /WARNING \(pause-command-ended\): pause_command ended with status/.test(g.out), 20000, 'the guard says the holder ended');
+      await waitFor(() => new RegExp(`WARNING \\(pause-command-started\\): pause_command started again \\(pid ${second}\\)`).test(g.out), 20000, 'the guard says it started the holder that now holds the slot');
     } finally { await stopGuard(g); }
   });
 });
