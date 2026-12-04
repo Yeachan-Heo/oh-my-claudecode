@@ -18,7 +18,12 @@ export default defineConfig({
       'tests/**/*.bench.ts',
       'tests/**/*.{test,spec}.ts',
     ],
-    exclude: ['node_modules', 'dist', '.omc'],
+    exclude: [
+      'node_modules',
+      'dist',
+      '.omc',
+      ...(process.env.EXCLUDE_MEMORY_GUARD === 'true' ? ['tests/tools/memory-guard.test.ts'] : []),
+    ],
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json', 'html'],

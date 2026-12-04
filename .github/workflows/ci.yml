@@ -67,7 +67,12 @@ jobs:
         run: npx tsc
 
       - name: Run functional tests
+        env:
+          EXCLUDE_MEMORY_GUARD: 'true'
         run: npm test -- --run
+
+      - name: Run memory-guard tests
+        run: npm exec vitest -- run tests/tools/memory-guard.test.ts --fileParallelism=false --maxWorkers=1
 
       - name: Run subagent-lock performance test
         run: npm exec vitest -- run tests/perf/subagent-lock.bench.ts --fileParallelism=false --maxWorkers=1
@@ -584,7 +589,12 @@ jobs:
         run: npm run build
 
       - name: Run functional tests
+        env:
+          EXCLUDE_MEMORY_GUARD: 'true'
         run: npm test -- --run
+
+      - name: Run memory-guard tests
+        run: npm exec vitest -- run tests/tools/memory-guard.test.ts --fileParallelism=false --maxWorkers=1
 
       - name: Run subagent-lock performance test
         run: npm exec vitest -- run tests/perf/subagent-lock.bench.ts --fileParallelism=false --maxWorkers=1
