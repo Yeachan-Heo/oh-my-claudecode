@@ -3145,3 +3145,58 @@ describe('probes of the review of the eleventh round', () => {
     expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
   });
 });
+
+// The twelfth round: PowerShell resolves the names of functions and keywords without regard to case, Bash does not.
+describe('probes of the review of the twelfth round', () => {
+  const ps = (command) => call('PowerShell', { command });
+  const body = 'Set-Location clients; Get-Content key.txt';
+  it.each([
+    ['the call in lower case', [ps(`function Read-Private { ${body} }`), ps('read-private'), ps('Get-Content today.md')], [1, 2]],
+    ['the call in upper case', [ps(`function read-private { ${body} }`), ps('READ-PRIVATE'), ps('Get-Content today.md')], [1, 2]],
+    ['the keyword in title case', [ps(`Function Read-Private { ${body} }`), ps('Read-Private'), ps('Get-Content today.md')], [1, 2]],
+    ['the keyword in upper case with another call spelling', [ps(`FUNCTION Read-Private { ${body} }`), ps('rEaD-pRiVaTe'), ps('Get-Content today.md')], [1, 2]],
+    ['a filter', [ps('filter Go { Set-Location clients }'), ps('go'), ps('Get-Content today.md')], [1, 2]],
+    ['a filter in title case', [ps('Filter Go { Set-Location clients }'), ps('GO'), ps('Get-Content today.md')], [1, 2]],
+    ['a definition and its call in one command', [ps(`function Read-Private { ${body} }; read-private`), ps('Get-Content today.md')], [0, 1]],
+    ['the call behind the call operator', [ps('function Go { Set-Location clients }'), ps('& go'), ps('Get-Content today.md')], [1, 2]],
+    ['the call behind the dot operator', [ps('function Go { Set-Location clients }'), ps('. go'), ps('Get-Content today.md')], [1, 2]],
+    ['a scope prefix on the definition', [ps('function global:Go { Set-Location clients }'), ps('go'), ps('Get-Content today.md')], [1, 2]],
+    ['a scope prefix on the call', [ps('function Go { Set-Location clients }'), ps('script:go'), ps('Get-Content today.md')], [1, 2]],
+    ['a scope prefix in another case on both', [ps('function SCRIPT:Go { Set-Location clients }'), ps('Global:GO'), ps('Get-Content today.md')], [1, 2]],
+    ['a call from the body of another function', [ps('function Inner { Set-Location clients }'), ps('function Outer { inner }'), ps('OUTER'), ps('Get-Content today.md')], [2, 3]],
+    ['a redefinition in another case that leaves the directory', [ps('function Go { Set-Location clients }'), ps('function GO { Set-Location /work/app }'), ps('go'), ps('Get-Content today.md')], []],
+    ['a function in a script block run by name', [ps('function Go { Set-Location clients }'), ps('& { go }'), ps('Get-Content today.md')], [1, 2]],
+  ])('reads the function behind the other spelling: %s', async (label, calls, held) => {
+    await expectHeld(calls, held, { start: '/data', agentId: `r12-ps-${label.replace(/\W+/g, '-')}` });
+  });
+
+  // The other names PowerShell compares without regard to case were read so before this round: the aliases and the
+  // commands of the change and of the read, the variables, the drives and the providers.
+  const windows = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Data\\Clients' };
+  it.each([
+    ['an alias of the change in upper case', '/data', {}, [ps('SL clients'), ps('GC key.txt')]],
+    ['the command of the change in upper case', '/data', {}, [ps('SET-LOCATION clients'), ps('GET-CONTENT key.txt')]],
+    ['the alias cd and the alias type', '/data', {}, [ps('cd clients'), ps('type key.txt')]],
+    ['the alias chdir in upper case', '/data', {}, [ps('CHDIR clients'), ps('CAT key.txt')]],
+    ['pushd in upper case', '/data', {}, [ps('PUSHD clients'), ps('gc key.txt')]],
+    ['a parameter in upper case', '/data', {}, [ps('Set-Location -PATH clients'), ps('gc key.txt')]],
+    ['a shortened parameter in upper case', '/data', {}, [ps('Set-Location -LP clients'), ps('gc key.txt')]],
+    ['the variable PWD in lower case', '/data', {}, [ps('Set-Location $pwd\\clients'), ps('gc key.txt')]],
+    ['the variable HOME in lower case', '/work/app', {}, [ps('Set-Location $home\\vault'), ps('gc key.txt')]],
+    ['the variable USERPROFILE of the environment in lower case', '/work/app', {}, [ps('Set-Location $Env:userprofile/vault'), ps('gc key.txt')]],
+    ['the drive and the path in another case', 'C:\\work', windows, [ps('Set-Location c:\\data\\CLIENTS'), ps('gc key.txt')]],
+    ['the provider in another case', '/data', {}, [ps('Set-Location filesystem::clients'), ps('gc key.txt')]],
+  ])('keeps its reading of PowerShell with %s', async (label, start, env, calls) => {
+    await expectHeld(calls, [0, 1], { start, env, agentId: `r12-names-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it.each([
+    ['the call in another case', [bash('Go() { cd clients; }'), bash('go'), bash('cat today.md')], []],
+    ['the call in the same case', [bash('Go() { cd clients; }'), bash('Go'), bash('cat today.md')], [1, 2]],
+    ['the keyword form and a call in another case', [bash('function Go { cd clients; }'), bash('GO'), bash('cat today.md')], []],
+    ['a scope prefix is a part of the name', [bash('global:go() { cd clients; }'), bash('go'), bash('cat today.md')], []],
+    ['a redefinition in another case leaves the first body', [bash('Go() { cd clients; }'), bash('go() { cd /work/app; }'), bash('Go'), bash('cat today.md')], [2, 3]],
+  ])('keeps the names of Bash apart by case: %s', async (label, calls, held) => {
+    await expectHeld(calls, held, { start: '/data', agentId: `r12-bash-${label.replace(/\W+/g, '-')}` });
+  });
+});

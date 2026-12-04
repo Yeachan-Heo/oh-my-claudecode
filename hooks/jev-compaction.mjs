@@ -2416,6 +2416,14 @@ const FUNCTION_NAME_KEYWORD = /^(?:[-+.]|[\w.^!\]}=:,@~*?[{/]|[^\x00-\x7F])(?:[\
 // such a word is read as an expanding one, and a word with neither a comma nor a range in it (`f{}`)
 // stays as it stands, the way bash reads it.
 const BRACE_EXPANSION = (verb) => verb.includes('{') && (verb.includes(',') || verb.includes('..'));
+// PowerShell reads its keywords without regard to case, `filter` defines a function as `function` does, and a name of a
+// function stands behind the scope it lives in (`global:`, `script:`, `local:`, `private:`) or none: a call finds the
+// function by its name alone. A name has its backtick escapes dropped (the word of a call does too) and is read in lower
+// case, which is all the key a PowerShell definition and the call of it share.
+const POWERSHELL_FUNCTION_KEYWORD = /^(?:function|filter)$/i;
+const functionKey = (name, powershell) => (powershell
+  ? name.replace(/`(.)/g, '$1').toLowerCase().replace(/^(?:global|script|local|private):/, '')
+  : name);
 function shellFunctions(commands, bodies, powershell, depth, budget = { left: SPLICE_COMMANDS_MAX }, tables = []) {
   const out = [];
   let constructs = 0; // the conditional constructs and loops a definition stands in: one of them may not run
@@ -2466,15 +2474,19 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
   // finds the definitions its shell has, the ones of the shells around it and the ones of the session, and the
   // table of a shell that runs apart dies with it.
   const base = tables.length;
+  // The one place a name is read: PowerShell finds a function by the name it was defined with in either case, and
+  // behind a scope prefix or none (so both the definition and the lookup go through here), where Bash tells
+  // two spellings apart.
   const find = (name) => {
-    for (let i = tables.length - 1; i >= 0; i--) { const body = tables[i].map.get(name); if (body !== undefined) return body; }
-    return bodies.get(name);
+    const key = functionKey(name, powershell);
+    for (let i = tables.length - 1; i >= 0; i--) { const body = tables[i].map.get(key); if (body !== undefined) return body; }
+    return bodies.get(key);
   };
   const install = (name, fresh, unsure) => {
     const value = unsure ? [...(find(name) ?? []), UNION_SWITCH, ...fresh] : fresh;
     const top = tables[tables.length - 1];
-    if (top !== undefined) top.map.set(name, value);
-    else bodies.set(name, value);
+    if (top !== undefined) top.map.set(functionKey(name, powershell), value);
+    else bodies.set(functionKey(name, powershell), value);
   };
   // The table of a shell that ends: its definitions go to the shell that opened it, or die with a shell that ran
   // apart (a member behind a pipe, an asynchronous list, a subshell).
@@ -2538,7 +2550,7 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
     const readable = c.unread !== true;
     const lead = readable && c.words.length >= 2 && DEFINITION_AFTER.has(c.words[0]) ? 1 : 0;
     const parens = readable && (c.words.length === 1 || lead === 1) && c.after === '(' && commands[j + 1]?.after === ')' && FUNCTION_NAME.test(c.words[lead]);
-    const keyword = readable && c.words[lead] === 'function' && c.words.length >= lead + 2 && FUNCTION_NAME_KEYWORD.test(c.words[lead + 1]);
+    const keyword = readable && (powershell ? POWERSHELL_FUNCTION_KEYWORD.test(c.words[lead]) : c.words[lead] === 'function') && c.words.length >= lead + 2 && FUNCTION_NAME_KEYWORD.test(c.words[lead + 1]);
     let start;
     let wordIndex = 0;
     let name;
@@ -2606,7 +2618,9 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
     // The word the command runs, read as Bash names it: a backslash before a character of a name is dropped
     // (`read\it` runs `readit`), the way commandName reads the verbs it knows.
     const verb = commandWord(c.words, powershell);
-    const called = verb === undefined ? undefined : (powershell ? verb : unescaped(verb));
+    // The dot operator of PowerShell runs the function its next word names, in the scope of the call.
+    const dotted = powershell && verb === '.' ? c.words[c.words.indexOf(verb) + 1] : undefined;
+    const called = verb === undefined ? undefined : (powershell ? dotted ?? verb : unescaped(verb));
     // A call of a name the shell runs behind `command` or `builtin` runs no body the session knows (the lookup of
     // shell functions is suppressed there), and a name an expansion builds (`name=f; "$name"`, `e${x}it`) or one
     // a brace expansion spells before the lookup runs (`f{,}`, `{f,g}`) names none the tracker can read: the
