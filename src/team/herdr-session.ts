@@ -4,7 +4,6 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import { existsSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { createHash } from "node:crypto";
 
 /**
  * Herdr team runtime backend (issue #3241, Phase 2).
@@ -31,9 +30,7 @@ import { createHash } from "node:crypto";
  */
 
 export const HERDR_TEAM_WORKSPACE_LABEL_PREFIX = "omc-team-";
-const HERDR_AGENT_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
 const HERDR_DEFAULT_EXEC_TIMEOUT_MS = 20_000;
-const HERDR_AGENT_START_TIMEOUT_MS = 60_000;
 const HERDR_SERVER_START_TIMEOUT_MS = 10_000;
 const HERDR_SERVER_POLL_INTERVAL_MS = 250;
 
@@ -326,38 +323,6 @@ export function buildTabCreateArgs(
   return args;
 }
 
-export function buildAgentStartArgs(
-  name: string,
-  kind: string,
-  paneId: string,
-  agentArgs: readonly string[] = [],
-  timeoutMs = HERDR_AGENT_START_TIMEOUT_MS,
-): string[] {
-  const args = [
-    "agent",
-    "start",
-    name,
-    "--kind",
-    kind,
-    "--pane",
-    paneId,
-    "--timeout",
-    String(timeoutMs),
-  ];
-  if (agentArgs.length > 0) {
-    args.push("--", ...agentArgs);
-  }
-  return args;
-}
-
-export function buildAgentPromptArgs(name: string, text: string): string[] {
-  return ["agent", "prompt", name, text];
-}
-
-export function buildAgentGetArgs(name: string): string[] {
-  return ["agent", "get", name];
-}
-
 export function buildPaneReadArgs(paneId: string, lines: number): string[] {
   return [
     "pane",
@@ -368,43 +333,6 @@ export function buildPaneReadArgs(paneId: string, lines: number): string[] {
     "--lines",
     String(lines),
   ];
-}
-
-export function buildAgentSendKeysArgs(name: string, key: string): string[] {
-  return ["agent", "send-keys", name, key];
-}
-
-export function buildTabCloseArgs(tabId: string): string[] {
-  return ["tab", "close", tabId];
-}
-
-export function buildWorkspaceCloseArgs(workspaceId: string): string[] {
-  return ["workspace", "close", workspaceId];
-}
-
-/**
- * Herdr agent names must match /^[a-z][a-z0-9_-]{0,31}$/ and be unique among
- * live agents. Build a deterministic, collision-resistant name:
- * `omx-<team[:10]>-<hash4>-w<index>`.
- */
-export function buildHerdrAgentName(
-  teamName: string,
-  workerIndex: number,
-): string {
-  const sanitized =
-    teamName
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]/g, "")
-      .slice(0, 10) || "team";
-  const hash = createHash("sha256").update(teamName).digest("hex").slice(0, 4);
-  const name = `omx-${sanitized}-${hash}-w${workerIndex}`;
-  if (!HERDR_AGENT_NAME_PATTERN.test(name)) {
-    throw new HerdrError(
-      "invalid_agent_name",
-      `derived agent name is invalid: ${name}`,
-    );
-  }
-  return name;
 }
 
 export function herdrWorkspaceIdFromPaneId(paneId: string): string {
@@ -581,50 +509,6 @@ export async function listHerdrAgents(
   );
 }
 
-/** Readiness probe: the recognized agent occupying the pane, or null. */
-export async function herdrAgentInfo(
-  paneId: string,
-  options: {
-    env?: NodeJS.ProcessEnv;
-    execFn?: HerdrExecOptions["execFn"];
-  } = {},
-): Promise<HerdrAgentLikeInfo | null> {
-  const result = await runHerdrResult<{ agent?: HerdrAgentLikeInfo }>(
-    ["agent", "get", paneId],
-    { env: options.env, execFn: options.execFn },
-  );
-  return result?.agent ?? null;
-}
-
-/** Submit a task to a worker through the semantic agent surface. */
-export async function submitToHerdrWorker(
-  agentName: string,
-  text: string,
-  options: {
-    env?: NodeJS.ProcessEnv;
-    execFn?: HerdrExecOptions["execFn"];
-  } = {},
-): Promise<void> {
-  await runHerdr(buildAgentPromptArgs(agentName, text), {
-    env: options.env,
-    execFn: options.execFn,
-  });
-}
-
-/** Interrupt the agent turn (Ctrl+C equivalent). */
-export async function interruptHerdrWorker(
-  agentName: string,
-  options: {
-    env?: NodeJS.ProcessEnv;
-    execFn?: HerdrExecOptions["execFn"];
-  } = {},
-): Promise<void> {
-  await runHerdr(buildAgentSendKeysArgs(agentName, "ctrl+c"), {
-    env: options.env,
-    execFn: options.execFn,
-  });
-}
-
 /**
  * Capture worker output for the shared pane-text classifiers
  * (`paneLooksReady` / `paneHasActiveTask`, src/scripts/tmux-hook-engine).
@@ -765,7 +649,7 @@ export async function destroyHerdrTeam(
     execFn?: HerdrExecOptions["execFn"];
   } = {},
 ): Promise<void> {
-  await runHerdr(buildWorkspaceCloseArgs(workspaceId), {
+  await runHerdr(["workspace", "close", workspaceId], {
     env: options.env,
     execFn: options.execFn,
   });
