@@ -2098,6 +2098,92 @@ function relativeTails(dir, privatePaths) {
   }
   return tails;
 }
+// Whether the segment `seg` of a target that cannot be told statically may be the name `name`: the segment is read as a glob, a variable or a
+// substitution in it stands for any run of characters (an arithmetic expansion for a number), ~user and a brace or an extended pattern for any name, and
+// any other text for itself.
+function mayBeName(seg, name) {
+  if (/^~|[{(]/.test(seg.replace(/\$\{[^}]*\}|\$\(\(.*?\)\)|\$\([^)]*\)/g, '$'))) return true;
+  const escape = (ch) => ch.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+  let re = '';
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i];
+    if (ch === '\\' && i + 1 < seg.length) re += escape(seg[++i]);
+    else if (ch === '$' && seg.startsWith('$((', i)) {
+      const end = seg.indexOf('))', i);
+      re += '-?[0-9]+';
+      i = end < 0 ? seg.length : end + 1;
+    } else if (ch === '$' || ch === '`') {
+      re += '.*';
+      i = seg.length; // what follows a variable or a substitution may be anything
+    } else if (ch === '*') re += '.*';
+    else if (ch === '?') re += '.';
+    else if (ch === '[' && seg.indexOf(']', i + 2) > 0) {
+      const end = seg.indexOf(']', i + 2);
+      re += `[${seg.slice(i + 1, end).replace(/^[!^]/, '^').replace(/\\/g, '\\\\')}]`;
+      i = end;
+    } else re += escape(ch);
+  }
+  return new RegExp(`^${re}$`, 'i').test(name);
+}
+// The listed path a change of directory may lead into when its target cannot be told statically (a pattern, a variable, a substitution, ~user, the way
+// back when it is not known, a name CDPATH may resolve), from the directory `dir` the change runs in: the first listed entry a target of this shape may
+// name or lie above, or undefined when none can be (the target is a pattern no entry matches, or no entry is below the directory). `target` is undefined
+// for a target that is not written (the way back): any entry below `dir` may be it. With `any` (a name CDPATH may resolve against any directory) every
+// entry may be. A directory that is not known leads nowhere.
+function unknownTarget(target, dir, privatePaths, home, any) {
+  const entries = privatePaths.filter((p) => p !== '' && !p.startsWith('~'));
+  if (any) return entries[0] ?? privatePaths[0];
+  const start = dir?.replace(/^\/\//, '/');
+  // The segments of a target up to the first one a variable builds (what follows it may be any number of segments).
+  const segments = (text) => {
+    const out = [];
+    for (const seg of shellPath(text, home).split('/')) {
+      if (seg === '') continue;
+      out.push(seg);
+      if (/[$`]/.test(seg)) break;
+    }
+    return out;
+  };
+  const fits = (wanted, names) => wanted.every((seg, i) => i >= names.length || mayBeName(seg, names[i]));
+  const readings = target === undefined ? [undefined] : target.includes('\\') ? [target, unescaped(target)] : [target];
+  for (const reading of readings) {
+    const written = reading === undefined ? undefined : shellPath(reading, home);
+    const absolute = written !== undefined && isAbsolutePath(written) && !written.startsWith('~');
+    let wanted = reading === undefined ? [] : segments(reading);
+    let from = start;
+    if (absolute) {
+      // `..` and `.` of a path from the root are resolved (the segments after the first variable are not read).
+      const out = [];
+      for (const seg of wanted) {
+        if (seg === '..') out.pop();
+        else if (seg !== '.') out.push(seg);
+      }
+      wanted = out;
+    } else {
+      // A change up the tree first (`../cl*`): the segments after it are read from the directory it leads to; a `..` later in the target is not followed.
+      let k = 0;
+      while (k < wanted.length && (wanted[k] === '.' || wanted[k] === '..')) k++;
+      if (from !== undefined) {
+        const up = from.split('/');
+        for (const seg of wanted.slice(0, k)) if (seg === '..' && up.length > 1) up.pop();
+        from = up.join('/');
+      }
+      wanted = wanted.slice(k);
+      if (wanted.includes('..')) wanted = [];
+    }
+    // A relative entry (secrets) is a directory of that name in any directory: it is named by a pattern or a literal, never by a variable alone.
+    const named = wanted.length > 0 && !/^[$`~]|[$`]/.test(wanted[0]);
+    for (const p of entries) {
+      let rest;
+      if (isAbsolutePath(p)) rest = absolute ? p : from !== undefined && p.startsWith(`${from}/`) ? p.slice(from.length + 1) : undefined;
+      else if (!absolute && named) rest = p;
+      if (rest !== undefined && fits(wanted, rest.split('/').filter(Boolean))) return p;
+    }
+    // An entry that is named below a directory by its tail only (`clients/2026` from a directory that ends in `clients`).
+    if (!absolute) for (const [tail, p] of relativeTails(from, privatePaths)) if (fits(wanted, tail.split('/').filter(Boolean))) return p;
+  }
+  return undefined;
+}
 // The private path a word of a command or a pattern reaches from `dir`: an absolute one (also by ~ or $HOME), one with . or .. segments, or a relative one
 // that is a tail of an entry or goes below it. The parts of a word are read as well (`--file=x`, `@x`, a quoted script, a line of a here-document).
 function privateWord(word, dir, tails, privatePaths, home) {
@@ -2969,6 +3055,8 @@ function setWordAt(words) {
 }
 // The operators after which a new list starts.
 // A word that binds the variable PWD: an assignment (`PWD=x`, `local PWD=x`) or the name behind a command that reads or declares it.
+// A word that names the variable CDPATH (not $CDPATH, which only reads it).
+const CDPATH_WORD = /(?<![\w$])CDPATH\b/;
 const PWD_BINDING = /(?<![\w$])PWD(?:\+?=|\[|$)/;
 const SEPARATORS = new Set([';', '&', '', '(']);
 // Runs a command in the shell `shell` ({ at, oldpwd, stack }: its directory, the one before the last change and the stack of pushd, which the command
@@ -3001,6 +3089,9 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   // Once a command binds the variable PWD (`local PWD=/data/clients`, `PWD=x`, `read PWD`), $PWD no longer stands for the directory of the shell until
   // the next change of directory sets it again: a target that reads it cannot be told. It holds the private path the call named when it bound it.
   let pwdBound = shell.pwdBound;
+  // Once a command mentions CDPATH (an assignment, an export, an env prefix), a name that is no path (`cd app`) may be searched in the directories it names
+  // for the rest of the session, so a change by one cannot be told. Nothing unsets it here: a later `unset CDPATH` is not followed.
+  const cdpath = shell.cdpath === true || (!powershell && CDPATH_WORD.test(command));
   const text = String(result?.text ?? '');
   const failed = result?.isError || /\b(?:cd|pushd|popd|set-location|push-location|pop-location) ?: /i.test(text);
   // The way back: within the command it is known. The one of an earlier call may not have been kept by the shell of the host, so it leads into a
@@ -3021,13 +3112,20 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     if (here) target = target.slice(here[0].length).replace(/^[\\/]+/, '');
     const base = old === undefined ? now : back();
     const path = old === undefined ? target : target.slice(old.length).replace(/^[\\/]+/, '');
-    if (old !== undefined && !path) return base;
-    const dir = unknownHome || shadowed || /[*?[{]/.test(path) || (old !== undefined && base?.dir === undefined) ? undefined : resolvePath(base?.dir, path, home);
+    // The way back (`cd -`, $OLDPWD) that is not known may lead into any listed directory below this one.
+    if (old !== undefined && !path) return base?.dir === undefined && base?.held === undefined ? { dir: undefined, held: now.held ?? named ?? unknownTarget(undefined, now.dir, privatePaths, home) } : base;
+    // CDPATH searches a name that does not start with / or . or .. in the directories it lists before the current one: the change leads into a listed
+    // directory when one of them holds it, so it is read as one that cannot be told unless it already leads into a listed one.
+    const searched = cdpath && old === undefined && !/^(?:[\\/]|~|\.\.?(?:[\\/]|$)|[a-z]:)/i.test(path);
+    const resolved = unknownHome || shadowed || /[*?[{]|[@+!]\(/.test(path) || (old !== undefined && base?.dir === undefined) ? undefined : resolvePath(base?.dir, path, home);
+    const dir = searched && (resolved === undefined || privateEntry(resolved, privatePaths) === undefined) ? undefined : resolved;
     // A path relative to another drive (C: or C:x from D:) leads to the location kept on that drive, which is not tracked: it may be any entry on that
     // drive, or one that names no drive.
     const drive = dir === undefined ? /^([a-z]:)(?![\\/])/i.exec(path)?.[1].toLowerCase() : undefined;
     const onDrive = drive && privatePaths.find((p) => !/^[a-z]:/.test(p) || `${p}/`.startsWith(`${drive}/`));
     return { dir, held: dir === undefined ? base?.held ?? now.held ?? named ?? (shadowed ? (typeof pwdBound === 'string' ? pwdBound : hit) : undefined) ?? (onDrive || undefined) ?? privateName(shellPath(target, home), privatePaths)
+      // A target that cannot be told leads into a listed directory when one below this one (or one that matches its pattern) may be it.
+      ?? unknownTarget(old === undefined ? path : undefined, now.dir, privatePaths, home, searched)
       : privateEntry(dir, privatePaths) };
   };
   // In Bash a target with a backslash is read as Bash does and as a Windows path (first the reading its start suggests); a private reading stands.
@@ -3218,6 +3316,8 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
         if (!swap) shell.stack.push(x);
         else if (was) shell.stack.top = { x, below: was.below, held: x.held ?? was.below?.held };
       } else if (push && !turn) shell.stack.push(now);
+      // The way back that is not known (no change before it) may lead into any listed directory below this one.
+      if (target === '-' && to?.dir === undefined && to?.held === undefined) to = { dir: undefined, held: now.held ?? named ?? unknownTarget(undefined, now.dir, privatePaths, home) };
       to ??= { dir: undefined, held: now.held ?? named };
       // A stack the tracker cannot follow exactly (a turn, an option such as -n, a call that failed and may have left the stack as it was) is replaced
       // by one that never ends and holds the private state of the shell, of the stack before and of the target in every entry: any popd after it
@@ -3298,7 +3398,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     if (now.held === undefined) now = told;
     else if (told.held !== undefined && told.dir !== now.dir) now = { dir: undefined, held: now.held };
   }
-  return { at: now, oldpwd: previous ?? shell.oldpwd, hit, dirs, moved, noexec, pwdBound };
+  return { at: now, oldpwd: previous ?? shell.oldpwd, hit, dirs, moved, noexec, pwdBound, cdpath };
 }
 // The punctuation of prose that ends a word, taken off before the word is read as a path.
 const PROSE_END = /(?<=[\w/])[.:!?\]}]+(?=\s|$)/g;
@@ -3337,12 +3437,12 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
     // the calls define are kept too (a body runs where its function is called) and go on across compactions: the
     // snapshot of the last summary and of every row the module installed carries them, so a call after it is read
     // by the body its transcript defined. The noexec mode of `set -n` is kept as well.
-    const shell = { at: from.at, oldpwd: from.oldpwd, stack: shellStack(from.top), functions: new Map(from.functions), noexec: from.noexec === true, pwdBound: from.pwdBound };
+    const shell = { at: from.at, oldpwd: from.oldpwd, stack: shellStack(from.top), functions: new Map(from.functions), noexec: from.noexec === true, pwdBound: from.pwdBound, cdpath: from.cdpath === true };
     // The snapshot carries the table itself, not a copy: a table lives from the start of the walk (or from a row
     // that restored it) to the next row that restores one, and a definition the walk meets stands in it from then
     // on, in every snapshot of that span. That is the table the shell keeps: a definition stands until another
     // one replaces it, wherever in the transcript it stands, so a row carries what the calls after it meet.
-    const snapshot = () => ({ at: shell.at, oldpwd: shell.oldpwd, top: shell.stack.top, functions: shell.functions, noexec: shell.noexec, pwdBound: shell.pwdBound });
+    const snapshot = () => ({ at: shell.at, oldpwd: shell.oldpwd, top: shell.stack.top, functions: shell.functions, noexec: shell.noexec, pwdBound: shell.pwdBound, cdpath: shell.cdpath });
     const read = new Set(); // the marked rows read: only the first row of a text is the installed one
     const tokens = new Map(); // each mark read, with its row
     const trail = []; // by row, for the assistant rows: the shell after the row
@@ -3385,7 +3485,7 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
           // A call still awaiting its result may yet fail (cd /missing): a change by it out of a private directory, or within one, is not taken.
           const unsure = !results.has(id) && shell.at.held !== undefined;
           if (!apart && !unsure) { shell.at = run.at; shell.oldpwd = run.oldpwd; }
-          if (!apart) { shell.noexec = run.noexec === true; shell.pwdBound = run.pwdBound; } // a `set -n` holds whether its result arrived or not
+          if (!apart) { shell.noexec = run.noexec === true; shell.pwdBound = run.pwdBound; shell.cdpath = run.cdpath; } // a `set -n` holds whether its result arrived or not
         } else if (Object.hasOwn(FILE_PATH_FIELDS, tool)) {
           const path = input?.[FILE_PATH_FIELDS[tool]];
           if (typeof path === 'string') hit = opened(path);
@@ -3413,6 +3513,7 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
         shell.stack = shellStack(mark.end.top);
         shell.functions = new Map(mark.end.functions); // the rows carry the table the walk leaves the session with: a definition the transcript makes after the row stands in it too, the way it stands in the shell
         shell.pwdBound = mark.end.pwdBound;
+        shell.cdpath = mark.end.cdpath === true;
         shell.noexec = mark.end.noexec === true; // the rows carry the mode the walk leaves the session in, as the summary snapshot does
         for (const token of mark.tokens) tokens.set(token, i);
       }

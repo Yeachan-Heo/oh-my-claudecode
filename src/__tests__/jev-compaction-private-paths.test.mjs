@@ -198,7 +198,8 @@ describe('private paths reached through the shell directory', () => {
   it('is not entered by a change it cannot follow, unless the command names a private path', async () => {
     await expectHeld([bash('cd "$SOMEWHERE"'), bash('cat build.log'), bash('cd reports && cat a'), bash('for d in a b; do cd "$d"; done'), bash('ls')], []);
     await expectHeld([bash('D=/data/clients; cd "$D"'), bash('cat list.csv')], [0, 1]);
-    await expectHeld([bash('cd /data/clie?ts'), bash('cat list.csv')], []);
+    await expectHeld([bash('cd /data/clie?ts'), bash('cat list.csv')], [1]);
+    await expectHeld([bash('cd /data/zz?ts'), bash('cat list.csv')], []);
   });
 
   it.each([
@@ -3707,3 +3708,128 @@ describe('probes of the review of the sixteenth round', () => {
   });
 });
 
+describe('a change of directory whose target cannot be told statically', () => {
+  const ps = (command) => call('PowerShell', { command });
+  const opts = (id, start = '/data') => ({ start, agentId: `r17-${id.replace(/\W+/g, '-')}` });
+  const read = bash('cat list.csv');
+  const readPs = ps('Get-Content list.csv');
+
+  // From a directory that has a listed one below it, a target that is a pattern, a variable, a substitution, ~user or the way back may lead into it: the
+  // shell is then in a directory not known, taken as a listed one, so a later read is held. A pattern that no listed entry matches leads nowhere.
+  it.each([
+    ['a pattern', 'cd cl*'],
+    ['a pattern with a question mark', 'cd c?ients'],
+    ['a pattern with a class', 'cd cl[a-z]ents'],
+    ['a pattern that matches every name', 'cd *'],
+    ['a pattern of the last segment of a path', 'cd ./cl*'],
+    ['a pattern up the tree', 'cd ../data/cl*'],
+    ['a brace', 'cd cl{i,x}ents'],
+    ['an extended pattern', 'cd @(clients)'],
+    ['a negated extended pattern', 'cd !(x)'],
+    ['a variable', 'cd $x'],
+    ['a variable in quotes', 'cd "$x"'],
+    ['a variable in braces', 'cd ${x}'],
+    ['a variable in the name', 'cd cl$x'],
+    ['a variable at the end of a path', 'cd $HOME/../../data/$x'],
+    ['a substitution', 'cd $(pwd)/x'],
+    ['a backquoted substitution', 'cd `echo clients`'],
+    ['the home directory of a user', 'cd ~root'],
+    ['the way back, when the session has not changed the directory', 'cd -'],
+    ['the way back in the form of a variable', 'cd $OLDPWD'],
+    ['pushd with a pattern', 'pushd cl*'],
+    ['pushd with a variable', 'pushd $x'],
+    ['a pattern that is chained', 'true && cd cl*'],
+    ['a pattern in a list', 'cd cl*; true'],
+  ])('holds a read after a change into a target that cannot be told: %s', async (label, change) => {
+    // A command of the same call runs in that directory too (the list, the substitution, a subshell the pattern is read as).
+    const same = /;|\$\(|`|@\(/.test(change);
+    await expectHeld([bash(change), read, bash('cat today.md')], same ? [0, 1, 2] : [1, 2], opts(label));
+  });
+
+  it('holds the read of the same call', async () => {
+    await expectHeld([bash('cd cl* && cat list.csv'), bash('cat today.md')], [0, 1], opts('same-call'));
+    await expectHeld([bash('cd $x; cat list.csv'), bash('cat today.md')], [0, 1], opts('same-call-variable'));
+  });
+
+  it('holds a read after a call of a function that changes into such a target', async () => {
+    await expectHeld([bash('f() { cd cl*; }'), bash('f'), read], [1, 2], opts('function'));
+  });
+
+  it.each([
+    ['a pattern', 'Set-Location cl*'],
+    ['a pattern with its parameter', 'Set-Location -Path cl*'],
+    ['a pattern with a question mark', 'Set-Location c?ients'],
+    ['a pattern, written cd', 'cd cl*'],
+    ['a pattern, written sl', 'sl cl*'],
+    ['a variable', 'Set-Location $x'],
+    ['a variable in a string', 'Set-Location "$env:HERE\\clients"'],
+    ['a variable behind a path parameter', 'Set-Location -LiteralPath $x'],
+    ['a subexpression', 'Set-Location $(Get-Location)'],
+    ['the way back', 'Set-Location -'],
+    ['push with a pattern', 'Push-Location cl*'],
+    ['push with a variable', 'Push-Location $x'],
+  ])('holds a read after a PowerShell change into a target that cannot be told: %s', async (label, change) => {
+    await expectHeld([ps(change), readPs, ps('Get-Content today.md')], change.includes('$(') ? [0, 1, 2] : [1, 2], opts(`ps-${label}`));
+  });
+
+  it.each([
+    ['a pattern no entry matches', 'cd zz*', '/data'],
+    ['a pattern of another path', 'cd /work/ap*', '/data'],
+    ['a pattern that stands for a directory above the entry', 'cd ../ap*', '/work/app'],
+    ['a variable where no entry is below the directory', 'cd $x', '/work/app'],
+    ['a variable, from the directory of the entry', 'cd "$SOMEWHERE"', '/work/app'],
+    ['a pattern from a directory with no entry below it', 'cd *', '/work/app'],
+    ['a pattern beside the vault', 'cd cl*', '/home/u'],
+    ['the way back after a change that is known', 'cd /work/app; cd -', '/data'],
+    ['a change in a subshell', '(cd cl*)', '/data'],
+    ['a name beside CDPATH', 'echo $CDPATH', '/data'],
+  ])('holds nothing for %s', async (label, change, start) => {
+    await expectHeld([bash(change), read, bash('cat today.md')], [], opts(`none-${label}`, start));
+  });
+
+  it('holds nothing for a PowerShell pattern or variable that no entry can be', async () => {
+    await expectHeld([ps('Set-Location zz*'), readPs], [], opts('ps-none'));
+    await expectHeld([ps('Set-Location $x'), readPs], [], opts('ps-none-variable', '/work/app'));
+    await expectHeld([ps('Set-Location cl*'), readPs], [], opts('ps-none-home', '/home/u'));
+  });
+
+  it('reads a pattern that matches an entry of the home directory', async () => {
+    await expectHeld([bash('cd v*'), read], [1], opts('home', '/home/u'));
+    await expectHeld([bash('cd ~/v*'), read], [1], opts('home-tilde', '/work/app'));
+    await expectHeld([bash('cd $HOME/va*'), read], [1], opts('home-variable', '/work/app'));
+  });
+
+  it('leaves the state of an unknown directory by a plain change to a literal path', async () => {
+    await expectHeld([bash('cd cl*'), bash('cd /work/app'), read], [], opts('leave'));
+    await expectHeld([bash('cd $x'), bash('cd /work/app'), read], [], opts('leave-variable'));
+    await expectHeld([bash('cd cl*'), bash('cd ..'), read], [2], opts('stay-relative'));
+    await expectHeld([bash('cd cl*'), bash('cd $y'), bash('cd /work/app'), read], [], opts('leave-two'));
+  });
+
+  // CDPATH makes a name that is no path a name searched in the directories it lists: `cd reports` may lead into a listed directory from anywhere.
+  it.each([
+    ['set by an earlier call', ['export CDPATH=/data/clients', 'cd reports', 'cat a.csv']],
+    ['set without an export', ['CDPATH=/data/clients', 'cd reports', 'cat a.csv']],
+    ['set for the command', ['CDPATH=/data/clients cd reports', 'cat a.csv']],
+    ['set in the same call', ['export CDPATH=/data/clients; cd reports; cat a.csv']],
+    ['set with an append', ['CDPATH+=:/data/clients', 'cd reports', 'cat a.csv']],
+    ['set in the form of declare', ['declare -x CDPATH=/data/clients', 'cd app', 'cat a.csv']],
+  ])('reads a name that CDPATH may resolve into a listed directory: %s', async (label, commands) => {
+    // The call that sets CDPATH to a listed directory names it, and the read after the change is held.
+    const held = commands.map((_, i) => i).filter((i) => commands[i].includes('cat') || commands[i].includes('/data/clients'));
+    await expectHeld(commands.map((c) => bash(c)), held, opts(`cdpath-${label}`, '/work/app'));
+  });
+
+  it('reads a name that CDPATH does not search as the path it is', async () => {
+    for (const change of ['cd ./reports', 'cd ../reports', 'cd /work/app/reports', 'cd .']) {
+      await expectHeld([bash('export CDPATH=/data/clients'), bash(change), bash('cat a.csv')], [0], opts(`cdpath-path-${change}`, '/work/app'));
+    }
+    await expectHeld([bash('cd reports'), bash('cat a.csv')], [], opts('cdpath-unset', '/work/app'));
+    await expectHeld([bash('echo $CDPATH'), bash('cd reports'), bash('cat a.csv')], [], opts('cdpath-read', '/work/app'));
+  });
+
+  it('leaves the state a name of CDPATH made by a literal path, and makes it after one', async () => {
+    await expectHeld([bash('export CDPATH=/data/clients'), bash('cd reports'), bash('cd /work/app'), bash('cat a.csv')], [0], opts('cdpath-leave', '/work/app'));
+    await expectHeld([bash('export CDPATH=/data/clients'), bash('cd /work/app'), bash('cd reports'), bash('cat a.csv')], [0, 3], opts('cdpath-after', '/work/app'));
+  });
+});
