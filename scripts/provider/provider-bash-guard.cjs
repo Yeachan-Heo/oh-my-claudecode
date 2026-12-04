@@ -26,7 +26,8 @@
 // redirections and comments behind the targets pass), pkill and killall by name pattern (the LAST signal specification wins: pkill -0 -9 node sends 9;
 // signal 0, listing, help and pkill narrowed to children with -P pass), a signal to the pids of a process enumeration (pgrep -f x | xargs kill, kill
 // $(pgrep), also read out of a process substitution or of /proc; a recorded pid or a signal name before the substitution does not clear it, kill -s KILL $(pgrep -f node), kill -9 $! $(pgrep -f node)); the substitution inside the body of bash -c/sh -c sits in the same statement (the body behind -c, -lc and a glued value is walked, so bash -c 'kill -9 $! $(pgrep -f x)' is refused), kill behind xargs (every line of the input becomes a target; kill -0 asks; the long value
-// options --arg-file, --delimiter and --process-slot-var keep their value off the command), find -exec
+// options --arg-file, --delimiter and --process-slot-var keep their value off the command; the command behind the options of xargs is walked behind wrappers like a command at the start of a line, xargs -a pids.txt env kill -9;
+// parallel, chroot, nsenter and the other launchers without an option table refuse a killer word behind them), find -exec
 // of a killing command also behind wrappers (find /proc -exec timeout 5 kill -9 {} \;) and of a quoted array expansion ($@, ${a[@]}), fuser -k, tmux
 // kill-server and kill-session|kill-window -a of the shared default server (the socket options count before the first command only; measured: tmux keeps the default connection behind a separator), the shell command of
 // its run commands (tmux run-shell 'kill -9 -1', the shell-command argument of new-session, the global -c option; one option-value boundary: the value ends at the next tmux command word or socket option, a tmux command word directly behind a bare option is read both as the value and as the command, so an empty glued value -c'' hides nothing and a multi-word value hides no kill-server; the last of repeated socket options wins inside the boundary), the \\; sequence separator of tmux (the escaped form, a quoted ; and $';', with the tmux word looked for on the decoded text, so $'\\x74mux' ls \\; kill-server fires too) and a killer behind it also when tmux is only a word of another command (echo tmux \\; kill -9 -1), systemctl stop|restart|kill|freeze of a systemd slice (the
@@ -1112,9 +1113,13 @@ const killerBehindXargs = (hop) => {
   let cmd = '';
   let rest = [];
   if (i < words.length) {
+    // the command behind the options of xargs is walked like a command at the start of a line (env, timeout, nice, sudo, flock, nested xargs, a shell -c body ...); xargs appends every input line to it
+    const walked = killStatementPrefix(words.slice(i).join(' '));
+    if (walked === WRAPPER_LIMIT_HIT) return { behind: true, denial: WRAPPER_LIMIT_MSG };
+    if (walked && walked.length && KILLERS.has(base(walked[0])) && base(walked[0]) !== 'killall5') { cmd = base(walked[0]); rest = redirectCut(walked.slice(1)); }
     const b = base(words[i]);
-    if (KILLERS.has(b) && b !== 'killall5') { cmd = b; rest = words.slice(i + 1); }
-    else if (SHELLS.has(b)) {
+    if (!cmd && KILLERS.has(b) && b !== 'killall5') { cmd = b; rest = words.slice(i + 1); }
+    else if (!cmd && SHELLS.has(b)) { // the walk stops at a shell cluster like -ce, which this reading still covers
       const k = words.findIndex((x, j) => j > i && /^-[a-z]*c[a-z]*$/.test(x)); // the body of the shell behind -c runs per input line as well
       if (k >= 0 && k + 1 < words.length && KILLERS.has(base(words[k + 1])) && base(words[k + 1]) !== 'killall5') { cmd = base(words[k + 1]); rest = words.slice(k + 2); }
     }
@@ -1148,6 +1153,7 @@ const processLoopDenial = (plain) => {
             const spec = killSignalSpec(words.slice(k + 1));
             if (spec !== 'list' && spec !== 'zero') return ENUM_REASON;
           }
+          if (killerBehindXargs(chain).denial) return ENUM_REASON; // the killer behind wrappers and options (xargs -a <(pgrep -f x) env kill -s KILL)
         } else if (words.slice(0, ax).every((w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || WRAPPERS.has(base(w)) || /^-/.test(w) || DURATION.test(w))) {
           const r = killerBehindXargs(chain);
           if (r.denial) return r.denial;
@@ -1168,6 +1174,17 @@ const processLoopDenial = (plain) => {
     }
   }
   return null;
+};
+// Programs that run the command behind their options, with arguments the guard has no option table for (GNU parallel appends the input lines like xargs;
+// chroot, nsenter, setpriv, prlimit, numactl, runcon, systemd-run, pkexec, setarch, sg, fakeroot, a proxy or sandbox launcher run it as it stands). The command
+// is not walked: a killer word anywhere behind such a program in the same input is refused (fail-closed; a legitimate kill of the recorded pid after such a
+// call is written as a separate command in its own call). Words are the names in the text, split on every character a name does not carry.
+const OPAQUE_LAUNCHERS = new Set(['parallel', 'chroot', 'nsenter', 'setpriv', 'prlimit', 'numactl', 'runcon', 'systemd-run', 'pkexec', 'setarch', 'linux32', 'linux64', 'sg', 'fakeroot', 'fakechroot', 'dbus-run-session', 'xvfb-run', 'torsocks', 'proxychains', 'proxychains4', 'tsocks', 'faketime', 'unbuffer', 'sshpass', 'cpulimit', 'bwrap', 'firejail', 'nsjail', 'start-stop-daemon', 'rush', 'dtach']);
+const launcherKillerDenial = (text) => {
+  const names = (text.match(/[\w./-]+/g) ?? []).map(base);
+  const at = names.findIndex((n) => OPAQUE_LAUNCHERS.has(n));
+  if (at < 0 || !names.slice(at + 1).some((n) => KILLERS.has(n))) return null;
+  return `a killing command behind ${names[at]}: it runs the command behind its options (parallel and xargs-like launchers append every input line), and the guard cannot read its arguments; kill the pid you recorded ($!) in a command of its own`;
 };
 // The shell body behind xargs runs once per input line, and a killer behind && or ; inside the body
 // kills a pid of every line (xargs -a pids.txt -I{} sh -c 'test -f {} && kill -9 {}'). The body is read
@@ -1788,6 +1805,8 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
   if (listed) return listed;
   const behindXargs = xargsShellBodyDenial(stripped);
   if (behindXargs) return behindXargs;
+  const behindLauncher = launcherKillerDenial(text);
+  if (behindLauncher) return behindLauncher;
   let position = 0;
   let bareWords = null;
   const parts = [];
