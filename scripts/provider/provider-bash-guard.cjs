@@ -25,6 +25,10 @@
 // abbreviations, --signal, -s, -R); systemctl kill and the stop of a slice, scope, user manager or glob; loginctl and machinectl kill and terminate verbs;
 // busctl, gdbus and dbus-send calls of the systemd and logind managers; init, telinit, halt, poweroff, reboot and shutdown; screen -X and zellij kill and
 // delete; writes naming cgroup.kill or sysrq-trigger. They go through the same walks as kill (wrappers, xargs, find -exec, launchers, shell bodies).
+// The programs that pass text to another shell are read as shell commands too (REMOTE_SHELLS): ssh and its relatives (the command behind the host, also with
+// options, quotes, -- and several words, -o RemoteCommand/ProxyCommand/LocalCommand), mosh, autossh, sshpass, rsh, telnet, rsync -e/--rsh, GIT_SSH_COMMAND, docker/podman/
+// kubectl/lxc/incus exec, machinectl shell, nsenter, systemd-run, tmux send-keys and paste-buffer, screen -X, at, batch and crontab: a killer word in the statement behind
+// them is refused, and when the text cannot be read (a variable, a file, a here-string, a pipe into it) a killer word anywhere in the same input is refused.
 // It refuses the kill rules of the machine guard: kill to every process, to init or to a whole group (kill -9 -1, kill 0, killall5), kill to a target that
 // is not known to be a pid of this session (a variable without a check, the output of a substitution; a pid recorded with $!, a pid checked in a test, an
 // assignment in an if/while condition, a case arm or behind declare also updates the state, and
@@ -962,8 +966,8 @@ function tmuxDenialWalk(args, carriedSocketName, carriedSocketPath, work) {
 // new-session|new-window|split-window|respawn-pane|respawn-window and of run-shell, the condition and
 // the commands of if-shell. The words are checked like one command line; only if-shell scans every
 // suffix, because its three arguments are separate command lines and the word boundaries between
-// them are gone after the quotes are stripped. send-keys stays data: the
-// keys go to the application of the pane, not to a shell of the guard's knowledge.
+// them are gone after the quotes are stripped. send-keys is read by the
+// remote shell rule (remoteShellDenial): the keys can type a killer into a shell of the pane.
 const TMUX_SHELL_COMMANDS = new Set(['new-session', 'new', 'neww', 'new-window', 'split-window', 'splitw', 'respawn-pane', 'respawnp', 'respawn-window', 'respawnw', 'run-shell', 'run', 'if-shell', 'if', 'pipe-pane', 'pipep', 'display-popup', 'popup']);
 const TMUX_COMMAND_WORDS = new Set([...TMUX_SHELL_COMMANDS, 'kill-server', 'kill-session', 'kill-window', 'kill-pane', 'send-keys', 'send', 'bind-key', 'bind', 'list-sessions', 'ls', 'list-windows', 'lsw', 'list-panes', 'listp', 'list-clients', 'attach', 'attach-session', 'detach', 'detach-client', 'display-message', 'display', 'has-session', 'has', 'source-file', 'source', 'start-server', 'start', 'switch-client', 'switchc', 'set-option', 'set', 'set-window-option', 'setw', 'show-options', 'show', 'copy-mode', 'select-pane', 'selectp', 'select-window', 'selectw', 'resize-pane', 'resizep']); // words that can stand at the command position of the invocation (the boundary of an option value whose quoted extent is gone)
 const TMUX_VALUE_OPTIONS = new Map([
@@ -1224,6 +1228,56 @@ const launcherKillerDenial = (text) => {
   const at = names.findIndex((n) => OPAQUE_LAUNCHERS.has(n));
   if (at < 0 || !names.slice(at + 1).some((n) => KILLERS.has(n) || SYSTEMD_LAUNCHER_VERBS.has(n) || POWER_COMMANDS.has(n) || (names[at] !== 'start-stop-daemon' && names.includes('start-stop-daemon') && START_STOP_SIGNAL.test(n) && names.indexOf(n) < (names.includes('--') ? names.indexOf('--') : names.length)))) return null;
   return `a killing command behind ${names[at]}: it runs the command behind its options (parallel and xargs-like launchers append every input line), and the guard cannot read its arguments; kill the pid you recorded ($!) in a command of its own`;
+};
+// Programs that pass text to another shell, a remote one or a shell of a container, a session, a multiplexer pane or a later job: ssh and its relatives
+// (ssh host 'kill -9 -1' runs the command on a host that can be this machine), docker/kubectl/lxc exec, machinectl shell, tmux send-keys, at, batch, crontab.
+// The text is read in two ways. (1) A killer word in the same statement behind the program is refused (the options -o RemoteCommand=, ProxyCommand= and
+// LocalCommand= are words of the statement too). (2) When the text cannot be read (a variable or substitution behind it, a file option, a here-string, a
+// file redirect, or a pipe in front of it that feeds its stdin) a killer word ANYWHERE in the same input is refused. `verbs` are the words that must stand
+// behind the program for it to count (docker exec, tmux send-keys); `file` the options that name a file of commands or settings.
+const remoteShell = (verbs = null, file = null, operand = true) => ({ verbs: verbs && new Set(verbs), file, operand });
+const REMOTE_SHELLS = new Map([
+  ...['ssh', 'slogin', 'mosh', 'autossh', 'rsh', 'remsh', 'rlogin', 'plink', 'dbclient'].map((n) => [n, remoteShell(null, /^-F$/)]),
+  ...['telnet', 'rsync', 'scp'].map((n) => [n, remoteShell(null, /^-F$/, false)]),
+  ['sftp', remoteShell(null, /^-[Fb]$/, false)],
+  ...['docker', 'podman', 'nerdctl'].map((n) => [n, remoteShell(['exec', 'run'])]),
+  ...['kubectl', 'oc'].map((n) => [n, remoteShell(['exec', 'rsh'])]),
+  ...['lxc', 'incus', 'crictl'].map((n) => [n, remoteShell(['exec'])]),
+  ['lxc-attach', remoteShell()],
+  ['machinectl', remoteShell(['shell', 'login'])],
+  ['tmux', remoteShell(['send-keys', 'send', 'paste-buffer', 'pasteb'], /^(?:paste-buffer|pasteb)$/)], // paste-buffer types a buffer filled elsewhere (load-buffer, set-buffer): unread text
+  ['at', remoteShell(null, /^-f$/, false)],
+  ['batch', remoteShell(null, null, false)],
+  ['crontab', remoteShell(null, null, false)],
+  ['git_ssh_command', remoteShell(null, null, false)], ['core.sshcommand', remoteShell(null, null, false)], ['git_proxy_command', remoteShell(null, null, false)], ['core.gitproxy', remoteShell(null, null, false)], ['rsync_rsh', remoteShell(null, null, false)], ['--rsh', remoteShell(null, null, false)],
+]);
+const REMOTE_WORD_LIMIT = 64; // the words behind such a program that are read as a command of their own; a longer invocation is refused (fail-closed)
+const remoteShellDenial = (text) => {
+  const tokens = [...text.matchAll(/[\w./-]+/g)].map((m) => ({ name: base(m[0]).toLowerCase(), at: m.index, end: m.index + m[0].length }));
+  const hot = (n) => KILLERS.has(n) || SYSTEMD_LAUNCHER_VERBS.has(n) || POWER_COMMANDS.has(n);
+  for (const [k, token] of tokens.entries()) {
+    const entry = REMOTE_SHELLS.get(token.name);
+    if (!entry || text.startsWith('://', token.end)) continue; // ssh://host is a URL, not the program
+    const from = text.slice(0, token.at).search(/[^;&\n]*$/); // the statement: between the separators (a pipe stays inside, it feeds the program)
+    const to = text.slice(token.end).search(/[;&\n]/);
+    const upTo = to < 0 ? text.length : token.end + to;
+    const behind = tokens.slice(k + 1).filter((t) => t.at < upTo);
+    if (entry.verbs && !behind.some((t) => entry.verbs.has(t.name))) continue;
+    const message = `a killing command behind ${token.name}: it passes the text to another shell (a remote host that can be this machine, a container, a pane, a later job), and a signal there reaches processes of other sessions; kill the pid you recorded ($!) in a command of its own`;
+    if (behind.some((t) => hot(t.name))) return message;
+    const unread = text.slice(from, token.at).includes('|') || text.slice(from, upTo).includes('<') || /[$`]/.test(text.slice(token.at, upTo)) || (entry.file !== null && text.slice(token.end, upTo).split(/\s+/).some((w) => entry.file.test(w)));
+    if (unread && tokens.some((t) => hot(t.name))) return message;
+  }
+  return null;
+};
+// The words behind a program that passes them to another shell (ssh -p 22 host systemctl stop user-1000.slice, docker exec c sh -c '...'): the guard does not
+// know where the options end, so every suffix of the words is read as a command line of its own, one recursion each.
+const remoteOperandDenial = (name, args, check) => {
+  const entry = REMOTE_SHELLS.get(name);
+  if (!entry || !entry.operand || (entry.verbs && !args.some((a) => entry.verbs.has(String(a).toLowerCase())))) return null;
+  if (args.length > REMOTE_WORD_LIMIT) return `${name} with more than ${REMOTE_WORD_LIMIT} words: the command it passes to another shell is too long to read; simplify the invocation`;
+  for (let j = 0; j < args.length; j++) { const w = check(ungluedLine(args.slice(j).join(' '))); if (w) return w; }
+  return null;
 };
 // The shell body behind xargs runs once per input line, and a killer behind && or ; inside the body
 // kills a pid of every line (xargs -a pids.txt -I{} sh -c 'test -f {} && kill -9 {}'). The body is read
@@ -1845,7 +1899,7 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
   if (listed) return listed;
   const behindXargs = xargsShellBodyDenial(stripped);
   if (behindXargs) return behindXargs;
-  const behindLauncher = launcherKillerDenial(text);
+  const behindLauncher = launcherKillerDenial(text) || remoteShellDenial(text);
   if (behindLauncher) return behindLauncher;
   let position = 0;
   let bareWords = null;
@@ -1943,6 +1997,7 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
     if (REFUSED_BY_NAME.has(name)) return `${name} signals processes selected by user, terminal, command or session, also those of other sessions of the same account; kill the pid you recorded ($!)`;
     if (POWER_COMMANDS.has(name)) return `${name} ends every process of the machine (run level or power change); the lead does it on the host`;
     { const w = signalToolDenial(name, args); if (w) return w; }
+    { const w = remoteOperandDenial(name, args, (cmd) => reason(cmd, config, depth + 1)); if (w) return w; }
     if (name === 'kill') { const w = killDenial(redirectCut(args), context ? context.text : text, context ? context.at : offset, context ? context.scope : offset, context ? context.quoted : quoted); if (w) return w; }
     if (name === 'pkill' || name === 'killall') { const w = pkillDenial(name, args, context ? context.text : text, context ? context.at : offset, context ? context.scope : offset, context ? context.quoted : quoted); if (w) return w; }
     if (name === 'jobs') { // jobs -x COMMAND [ARGS] runs the command after it replaced the job specifications in the arguments: the command is read like any other line
