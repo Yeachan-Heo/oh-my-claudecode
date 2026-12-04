@@ -2556,8 +2556,12 @@ process.exit(0);
     // (b) the opportunistic sweep of a rejected, stamped record whose stopped team is still there
     state('ptask-bb222222-x', 'ptask-bb222222 x');
     f.put('bb222222', { id: 'bb222222', team: 'ptask-bb222222-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-bb222222 x', rejected: '2026-01-01T03:00:00.000Z', cleaned: stamped });
+    state('ptask-dd666666-x', 'ptask-dd666666 x', 'active');
+    f.put('dd666666', { id: 'dd666666', team: 'ptask-dd666666-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-dd666666 x', rejected: '2026-01-01T03:00:00.000Z', cleaned: stamped });
     const st = f.run(['list'], f.scenario({}), extra);
     check(st.status === 0, `list: ${st.status} ${st.stderr.slice(0, 200)}`);
+    const sweepLog = () => { try { return readFileSync(join(f.tasks, 'sweep.log'), 'utf8'); } catch { return ''; } };
+    check(await waitFor(() => /auto cleanup of dd666666: kept \(team_state_active\)/.test(sweepLog()), 15000), `the stamped live team is not reported: ${sweepLog().slice(-400)}`);
     check(await waitFor(() => !existsSync(join(teamDir, 'ptask-bb222222-x')) && f.shutdowns().length === 2, 15000), `the opportunistic sweep did not remove the team behind the stamp: ${js(f.shutdowns())}`);
     // (c) a state of ANOTHER task under the recorded name does not make the stamp stale: no shutdown
     state('ptask-cc333333-x', 'ptask-dd444444 another task', 'active');
@@ -2566,7 +2570,7 @@ process.exit(0);
     f.put('ee555555', { id: 'ee555555', team: 'ptask-ee555555-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-ee555555 x', rejected: '2026-01-01T03:00:00.000Z', cleaned: stamped });
     const sw = f.run(['sweep', '--tak'], f.scenario({}), { ...extra, ...sweepNow() });
     const out = JSON.parse(sw.stdout);
-    check(sw.status === 0 && js(out.plan) === '[]' && out.removed.length === 0 && out.failed.length === 0 && f.shutdowns().length === 2, `sweep: ${js({ s: sw.status, o: out })}`);
+    check(sw.status === 5 && js(out.plan.map((x) => x.id)) === '["dd666666"]' && out.removed.length === 0 && out.failed.length === 0 && f.shutdowns().length === 2, `sweep: ${js({ s: sw.status, o: out })}`);
     check(existsSync(join(teamDir, 'ptask-cc333333-x')), 'the foreign state was touched');
   }, 120000);
   const CORRUPT_FILES = {
