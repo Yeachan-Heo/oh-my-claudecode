@@ -210,14 +210,14 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // only is carried into the settings copy (addProjectRestrictions below); the host itself loads no
   // project settings (--setting-sources user in workerArgs). A file that cannot be read, is not JSON
   // or is not an object aborts the start here, with an event row that names the failure. What a file
-  // holds beyond the carried rules and hook groups leaves one stderr line per file (the count also
+  // holds beyond the carried rules (every hook group, never carried) leaves one stderr line per file (the count also
   // goes into the start row), so nothing of the file disappears without a trace.
   let projectRestrictions = null;
   let instructionRead = null; // the instruction entries for a provider role, read below; null for a Claude role
   if (onProvider) {
     try { projectRestrictions = settingsLib.projectRestrictions(settingsLib.projectSettingSources(gitCwd), gitCwd); }
     catch (e) { record({ ...baseRow, session_id: null, result: RESULT.ABORTED_PROJECT_SETTINGS, reason: String((e && e.message) || e).slice(0, 200) }); fail(2, `${e && e.message || e}; worker start aborted`); }
-    for (const s of projectRestrictions.skipped) console.error(`provider-worker: project settings file ${mask(s.file)}: ${s.rules} permission rule(s) and ${s.hooks} hook group(s) not carried (only deny and ask rules and command hooks are carried)`);
+    for (const s of projectRestrictions.skipped) console.error(`provider-worker: project settings file ${mask(s.file)}: ${s.rules} permission rule(s) and ${s.hooks} hook group(s) not carried (only deny and ask rules are carried)`);
   }
   // The deny and ask rules of the user settings file (the child runs with --setting-sources user,
   // so the host judges these same rules at tool time): they filter the instruction pre-read like the
@@ -320,7 +320,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     }
     addRescue(settings, { env: rescueEnv, team, script: join(__dirname, 'provider-hook-rescue.cjs'), profile });
     // What restricts only, from the project settings read above: the rules after the rules of the
-    // worker, the hook groups after the hooks of the worker. A copy without any restriction in the
+    // worker. Hooks of the project files are not carried. A copy without any restriction in the
     // project files stays as it was.
     settingsLib.addProjectRestrictions(settings, projectRestrictions);
     writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });

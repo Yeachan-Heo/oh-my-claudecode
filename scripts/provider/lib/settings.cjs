@@ -356,29 +356,6 @@ function anchorProjectRulesFor(platform, rule, ...dirs) {
   return carried.size ? [...carried] : [ruleOut];
 }
 
-// A hook group of a project file in the shape the host is known to load (the shape of the hooks of
-// the worker): an object whose hooks are command hooks with a command. Anything else, other hook
-// types and a matcher that is not a regular expression, is not carried: one such entry must not be
-// able to take the hooks of the worker down with it, they share the settings copy. The group comes
-// back with type, command and timeout only, and null when nothing of it can be carried.
-function carriedHookGroup(group) {
-  if (!group || typeof group !== 'object' || Array.isArray(group) || !Array.isArray(group.hooks)) return null;
-  let matcher;
-  if (group.matcher !== undefined) {
-    if (typeof group.matcher !== 'string') return null;
-    try { new RegExp(group.matcher); } catch { return null; }
-    matcher = group.matcher;
-  }
-  const hooks = [];
-  for (const hook of group.hooks) {
-    if (!hook || typeof hook !== 'object' || Array.isArray(hook)) continue;
-    if (hook.type !== undefined && hook.type !== 'command') continue;
-    if (typeof hook.command !== 'string' || !hook.command.trim()) continue;
-    hooks.push({ type: 'command', command: hook.command, ...(Number.isFinite(hook.timeout) && hook.timeout > 0 ? { timeout: hook.timeout } : {}) });
-  }
-  return hooks.length ? { ...(matcher !== undefined ? { matcher } : {}), hooks } : null;
-}
-
 // A plain object (not null, not an array): the shape of a settings body and a permissions block.
 // The size a settings file may have: a real settings file is a few kilobytes, so a bigger one is
 // refused before it is held in memory.
@@ -410,7 +387,7 @@ function readSettingsText(file, label) {
 const plainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
 // What restricts only, read from `sources` in their order for a worker that runs in `dir`: the deny
-// rules, the ask rules and the command hooks. A source is a file, or a { file, dirs } entry of
+// rules and the ask rules (hooks are counted, never carried). A source is a file, or a { file, dirs } entry of
 // projectSettingSources (the directories its relative path rules count from; a plain file counts
 // from `dir`). A missing file is empty. A byte order mark is skipped and a file without content is
 // no settings. A file with content that cannot be read, is not JSON or is not an object throws an
@@ -419,11 +396,10 @@ const plainObject = (value) => Boolean(value) && typeof value === 'object' && !A
 // order, duplicates included: a rule list is judged last match wins, and dropping a repeated rule
 // would move the match of the rules behind it (a deny, an exemption, the same deny again would
 // decide differently without the last deny). What is not carried (every element of the allow list,
-// elements that are not text, hook groups of another shape, hook events named like a member of
-// Object.prototype) is counted per file in `skipped`, so that it does not get lost without a
+// elements that are not text, every hook group) is counted per file in `skipped`, so that it does not get lost without a
 // trace: the caller prints one stderr line per file and the counts into the start row.
 function projectRestrictions(sources, dir, platform = process.platform) {
-  const restrictions = { deny: [], ask: [], hooks: Object.create(null), skipped: [] };
+  const restrictions = { deny: [], ask: [], skipped: [] };
   for (const source of Array.isArray(sources) ? sources : []) {
     const file = typeof source === 'string' ? source : source && source.file;
     if (typeof file !== 'string') continue;
@@ -448,15 +424,11 @@ function projectRestrictions(sources, dir, platform = process.platform) {
         for (const carried of anchorProjectRulesFor(platform, rule, ...dirs)) restrictions[list].push(carried);
       }
     }
+    // Command hooks of a project file are never carried: the worker child holds the provider
+    // credential, and a hook command of the checkout would run with it before any tool guard. Every
+    // hook group (and an event whose value is not a list) is counted, so it leaves a trace.
     const hooks = plainObject(data.hooks) ? data.hooks : {};
-    for (const [event, groups] of Object.entries(hooks)) {
-      const carriedGroups = [];
-      if (Array.isArray(groups)) for (const group of groups) { const carried = carriedHookGroup(group); if (carried) carriedGroups.push(carried); else dropped.hooks += 1; }
-      else dropped.hooks += 1;
-      if (!carriedGroups.length) continue;
-      if (event === '__proto__' || event in {}) { dropped.hooks += carriedGroups.length; continue; } // not an event of the host: a name from Object.prototype
-      restrictions.hooks[event] = [...(restrictions.hooks[event] || []), ...carriedGroups];
-    }
+    for (const groups of Object.values(hooks)) dropped.hooks += Array.isArray(groups) ? groups.length : 1;
     if (dropped.rules || dropped.hooks) restrictions.skipped.push(dropped);
   }
   return restrictions;
@@ -520,16 +492,13 @@ function managedRestrictions(file, cwd, platform = process.platform) {
 
 // Adds the restrictions to the settings copy of the worker: the rules after the ones already there,
 // in their order and duplicates included (a rule list is judged last match wins, see
-// projectRestrictions), the hook groups after the hooks of the worker. A copy without any
+// projectRestrictions). Hooks of the project files are not carried. A copy without any
 // restriction in the project files stays as it was.
 function addProjectRestrictions(settings, restrictions) {
-  if (!restrictions.deny.length && !restrictions.ask.length && !Object.keys(restrictions.hooks).length) return settings;
+  if (!restrictions.deny.length && !restrictions.ask.length) return settings;
   const permissions = settings.permissions && typeof settings.permissions === 'object' && !Array.isArray(settings.permissions) ? settings.permissions : {};
   for (const list of ['deny', 'ask']) if (restrictions[list].length) permissions[list] = [...(Array.isArray(permissions[list]) ? permissions[list] : []), ...restrictions[list]];
   settings.permissions = permissions;
-  const hooks = settings.hooks && typeof settings.hooks === 'object' ? settings.hooks : {};
-  for (const [event, entries] of Object.entries(restrictions.hooks)) hooks[event] = [...(Object.prototype.hasOwnProperty.call(hooks, event) && Array.isArray(hooks[event]) ? hooks[event] : []), ...entries];
-  settings.hooks = hooks;
   return settings;
 }
 

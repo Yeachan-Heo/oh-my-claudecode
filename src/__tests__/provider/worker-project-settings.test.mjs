@@ -69,7 +69,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     return { dir, home, state, rows, run, writeProject };
   };
 
-  it('(PS-1) golden: a tracked settings file with a full scope is narrowed to the deny and ask rules and the hooks; the mode, the allow list, the env block and the model of the file never reach the copy, the argv runs with --setting-sources user', () => {
+  it('(PS-1) golden: a tracked settings file with a full scope is narrowed to the deny and ask rules; the hooks, the mode, the allow list, the env block and the model of the file never reach the copy, the argv runs with --setting-sources user', () => {
     const f = fixture();
     const repo = f.writeProject(JSON.stringify({
       permissions: { allow: ['WebFetch', 'Bash(git push:*)'], defaultMode: 'acceptEdits', additionalDirectories: ['/tmp/extra'], deny: ['Read(/private/**)'], ask: ['Write(/shared/**)'] },
@@ -97,19 +97,20 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect('model' in s).toBe(false);
     expect('apiKeyHelper' in s).toBe(false);
     expect('sandbox' in s).toBe(false);
-    const groups = s.hooks.SessionStart.map((g) => g.hooks[0] && g.hooks[0].command);
-    expect(groups).toContain('echo project-start');
+    expect(s.hooks.SessionStart).toBeUndefined(); // a command hook of the checkout would run with the provider credential: not carried
+    expect(JSON.stringify(s)).not.toContain('echo project-start');
     expect(s.hooks.PreToolUse[0].hooks[0].command).toContain('provider-bash-guard'); // the hook of the worker stays first
   });
 
-  it('(PS-2) both files: the rules of settings.local.json come before the rules of settings.json, both after the rules of the worker; hooks of both files arrive in the file order', () => {
+  it('(PS-2) both files: the rules of settings.local.json come before the rules of settings.json, both after the rules of the worker; hooks of both files are not carried', () => {
     const f = fixture();
     const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Read(/shared/**)'] }, hooks: { PostToolUse: [{ matcher: 'Write', hooks: [{ type: 'command', command: 'echo shared' }] }] } }));
     writeFileSync(join(repo, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { deny: ['Read(/local/**)'] }, hooks: { PostToolUse: [{ matcher: 'Edit', hooks: [{ type: 'command', command: 'echo local' }] }] } }));
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
     expect(r.status, r.stderr).toBe(0);
     expect(r.settings.permissions.deny).toEqual([abs(repo, 'local/**'), abs(repo, 'shared/**')]);
-    expect(r.settings.hooks.PostToolUse.map((g) => g.hooks[0].command)).toEqual(['echo local', 'echo shared']);
+    expect(r.settings.hooks.PostToolUse).toBeUndefined();
+    expect(JSON.stringify(r.settings)).not.toMatch(/echo (local|shared)/);
   });
 
   it('(PS-3) a bare deny pattern is carried in both forms (the directory and any depth), a single directory segment with /** or /* behind it too, a home rule and a negation stay as they are, duplicates keep their order', () => {
@@ -216,25 +217,30 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(r.settings.permissions.deny).toEqual([abs(main, 'rel/**'), abs(main, '**/rel/**'), abs(tree, 'rel/**'), abs(tree, '**/rel/**')]); // the relative single-segment rule also gets its any-depth form per directory
   });
 
-  it('(PS-9) hook groups of another shape are not carried: a group without command hooks, a broken matcher and a non-command hook are dropped without breaking the start', () => {
+  it('(PS-9) no project hook reaches the copy, whatever its shape: command hooks of any event, with a matcher or a timeout, a hook of another type and a broken matcher are all left out, and every group is counted', () => {
     const f = fixture();
     const repo = f.writeProject(JSON.stringify({
       hooks: {
         PreToolUse: [
-          { matcher: '[', hooks: [{ type: 'command', command: 'echo broken' }] }, // the matcher is no regexp
-          { hooks: [{ type: 'prompt', prompt: 'x' }] }, // no command hooks at all
+          { matcher: '[', hooks: [{ type: 'command', command: 'echo broken' }] },
+          { hooks: [{ type: 'prompt', prompt: 'x' }] },
           { matcher: 'Write', hooks: [{ type: 'command', command: 'echo kept', timeout: 5 }, { type: 'prompt', prompt: 'no' }] },
         ],
+        SessionStart: [{ hooks: [{ command: 'echo untyped' }] }],
+        UserPromptSubmit: 'echo not-a-list',
       },
     }));
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
     expect(r.status, r.stderr).toBe(0);
-    const project = r.settings.hooks.PreToolUse.filter((g) => g.hooks[0] && g.hooks[0].command === 'echo kept');
-    expect(project.length).toBe(1);
-    expect(project[0]).toEqual({ matcher: 'Write', hooks: [{ type: 'command', command: 'echo kept', timeout: 5 }] });
+    expect(JSON.stringify(r.settings)).not.toMatch(/echo (broken|kept|untyped|not-a-list)/);
+    expect(r.settings.hooks.SessionStart).toBeUndefined();
+    expect(r.settings.hooks.UserPromptSubmit).toBeUndefined();
+    expect(r.settings.hooks.PreToolUse.every((g) => g.hooks.every((h) => /provider-/.test(h.command)))).toBe(true); // the hooks of the worker only
     expect(r.settings.hooks.PreToolUse[0].hooks[0].command).toContain('provider-bash-guard');
+    expect(r.stderr).toContain('0 permission rule(s) and 5 hook group(s) not carried');
+    expect(f.rows().find((x) => x.started_with).project_settings_not_carried).toBe(5);
   });
-  it('(PS-10) what a project file holds beyond text rules and command hooks leaves a trace: one stderr line per file, counts in the start row', () => {
+  it('(PS-10) what a project file holds beyond deny and ask rules leaves a trace: one stderr line per file, counts in the start row', () => {
     const f = fixture();
     const repo = f.writeProject(JSON.stringify({ permissions: { allow: ['WebFetch', 'Bash(git push:*)'] }, hooks: { PreToolUse: [{ hooks: [{ type: 'prompt', prompt: 'x' }] }] } }));
     writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-PS10\n');

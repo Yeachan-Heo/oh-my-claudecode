@@ -459,6 +459,48 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(carried(r)).not.toContain(join(dir, 'private.md'));
     expect(carried(r)).toContain(join(dir, 'shown.md'));
   });
+  it('(WI-48) a fenced block of a CRLF or CR file closes like one of an LF file: the import behind it is read and the one inside it is not', () => {
+    const imports = (text) => instructions.instructionImports(text, '/d', '/h');
+    for (const eol of ['\r\n', '\r', '\n']) {
+      const lines = (...l) => `${l.join(eol)}${eol}`;
+      expect(imports(lines('```', '@hidden.md', '```', '@shown.md')), JSON.stringify(eol)).toEqual(['/d/shown.md']);
+      expect(imports(lines('~~~~', '@hidden.md', '~~~~  ', '@shown.md')), JSON.stringify(eol)).toEqual(['/d/shown.md']); // trailing blanks after the closer
+      expect(imports(lines('``` js', '@hidden.md', '```', '', '    @indented.md', '', '@shown.md')), JSON.stringify(eol)).toEqual(['/d/shown.md']);
+      expect(imports(lines('`` a', 'b @hidden.md ``', '@shown.md')), JSON.stringify(eol)).toEqual(['/d/shown.md']); // a span across a CRLF line break
+      expect(imports(lines('```', '@open.md')), JSON.stringify(eol)).toEqual([]); // a fence that never closes hides the rest
+    }
+    const dir = work({ 'CLAUDE.md': ['```', '@hidden.md', '```', '- @shown.md', ''].join('\r\n') });
+    for (const name of ['hidden.md', 'shown.md']) writeFileSync(join(dir, name), `MARKER-${name}\n`);
+    const r = read(dir);
+    expect(carried(r)).toContain(join(dir, 'shown.md'));
+    expect(carried(r)).not.toContain(join(dir, 'hidden.md'));
+  });
+  it('(WI-49) repeated ** and **/ in a rule are matched in bounded time, and the matching is the same as before: any number of directories, a run, a brace group with ** inside', () => {
+    const covered = (rule, p) => instructions.coveredByDeny(p, [rule], { home: join(tmp.dir, 'home') });
+    const deep = `/${'a/'.repeat(30)}c.md`;
+    const timed = (rule, p) => { const t = Date.now(); const v = covered(rule, p); return { v, ms: Date.now() - t }; };
+    const stress = timed(`Read(//${'**/a/'.repeat(10)}b)`, deep); // no match at the end: every split of the 30 directories fails
+    expect(stress.v).toBe(false);
+    expect(stress.ms).toBeLessThan(500);
+    const braced = timed(`Read(//{${'**/a/'.repeat(10)}x,y}b)`, deep);
+    expect(braced.v).toBe(false);
+    expect(braced.ms).toBeLessThan(500);
+    const mixed = timed(`Read(//${'**/a*/**'.repeat(8)}/b)`, deep);
+    expect(mixed.v).toBe(false);
+    expect(mixed.ms).toBeLessThan(500);
+    expect(covered(`Read(//${'**/a/'.repeat(10)}c.md)`, deep)).toBe(true); // the same shape that matches
+    expect(covered('Read(//a/**/b.md)', '/a/b.md')).toBe(true); // zero directories
+    expect(covered('Read(//a/**/b.md)', '/a/x/y/b.md')).toBe(true);
+    expect(covered('Read(//a/**/b.md)', '/a/xb.md')).toBe(false); // whole directories only
+    expect(covered('Read(//a/**/**/b.md)', '/a/b.md')).toBe(true);
+    expect(covered('Read(//**/b.md)', '/b.md')).toBe(true);
+    expect(covered('Read(//a/*/b.md)', '/a/x/y/b.md')).toBe(false); // * stops at a separator
+    expect(covered('Read(//a/**)', '/a/x/y')).toBe(true);
+    expect(covered('Read(//a/x**y)', '/a/x/q/y')).toBe(true); // ** is any run, separators included
+    expect(covered('Read(//a/{p/**/q,r}/s.md)', '/a/p/m/n/q/s.md')).toBe(true);
+    expect(covered('Read(//a/{p/**/q,r}/s.md)', '/a/r/s.md')).toBe(true);
+    expect(covered('Read(//a/{p/**/q,r}/s.md)', '/a/p/m/s.md')).toBe(false);
+  });
   it('(WI-26) the pre-read opens the validated resolved target: a queue link retargeted after the validation cannot smuggle the new target in', () => {
     const dir = work({ 'CLAUDE.md': '- @link.md\n' });
     writeFileSync(join(dir, 'plain.md'), 'MARKER-PLAIN-WI26\n');

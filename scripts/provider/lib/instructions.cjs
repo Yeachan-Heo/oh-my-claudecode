@@ -232,10 +232,9 @@ const classAt = (p, start) => {
   return null;
 };
 // One brace group, p[start] === '{': the alternatives are the parts between the top-level commas,
-// each compiled on its own (a nested group or a class belongs to one alternative). Returns the
-// regular-expression source and the index behind the closing brace, or null when the group never
-// closes.
-const braceAt = (p, start) => {
+// each parsed on its own (a nested group or a class belongs to one alternative). Returns the
+// alternatives and the index behind the closing brace, or null when the group never closes.
+const braceAt = (p, start, flags, lists) => {
   const alts = [''];
   let depth = 0;
   let i = start + 1;
@@ -244,7 +243,7 @@ const braceAt = (p, start) => {
     if (c === '\\') { alts[alts.length - 1] += c + (p[i + 1] === undefined ? '' : p[i + 1]); if (p[i + 1] !== undefined) i += 1; continue; }
     if (c === '{') { depth += 1; alts[alts.length - 1] += c; continue; }
     if (c === '}') {
-      if (depth === 0) return { source: `(?:${alts.map((alt) => compileGlob(alt)).join('|')})`, end: i + 1 };
+      if (depth === 0) return { alts: alts.map((alt) => parseGlob(alt, flags, lists)), end: i + 1 };
       depth -= 1;
       alts[alts.length - 1] += c;
       continue;
@@ -254,22 +253,63 @@ const braceAt = (p, start) => {
   }
   return null;
 };
-// A whole pattern, or one brace alternative of it: the tokens above in sequence, everything else
-// literal.
-const compileGlob = (p) => {
-  let re = '';
+// A whole pattern, or one brace alternative of it, as a list of tokens: a character test (a
+// literal, ? or a class), * (a run without a separator), ** (any run), **/ (any number of whole
+// directories) and a brace group; everything else is literal. A class that cannot be compiled
+// throws, which covers nothing, as before. Every list gets an id for the memo of the matcher.
+const parseGlob = (p, flags, lists) => {
+  const list = { id: lists.length, tokens: [] };
+  lists.push(list);
+  const char = (source) => list.tokens.push({ kind: 'char', re: new RegExp(`^${source}$`, flags) });
   for (let i = 0; i < p.length; i++) {
     const c = p[i];
-    if (c === '\\') { i += 1; if (i < p.length) re += escapeLiteral(p[i]); continue; }
-    if (p.startsWith('**/', i)) { re += '(?:[^/]*/)*'; i += 2; continue; }
-    if (p.startsWith('**', i)) { re += '.*'; i += 1; continue; }
-    if (c === '*') { re += '[^/]*'; continue; }
-    if (c === '?') { re += '[^/]'; continue; }
-    if (c === '[') { const k = classAt(p, i); if (k) { re += k.source; i = k.end - 1; } else re += '\\['; continue; }
-    if (c === '{') { const k = braceAt(p, i); if (k) { re += k.source; i = k.end - 1; } else re += '\\{'; continue; }
-    re += escapeLiteral(c);
+    if (c === '\\') { i += 1; if (i < p.length) char(escapeLiteral(p[i])); continue; }
+    if (p.startsWith('**/', i)) { list.tokens.push({ kind: 'dirs' }); i += 2; continue; }
+    if (p.startsWith('**', i)) { list.tokens.push({ kind: 'any' }); i += 1; continue; }
+    if (c === '*') { list.tokens.push({ kind: 'star' }); continue; }
+    if (c === '?') { char('[^/]'); continue; }
+    if (c === '[') { const k = classAt(p, i); if (k) { char(k.source); i = k.end - 1; } else char('\\['); continue; }
+    if (c === '{') { const k = braceAt(p, i, flags, lists); if (k) { list.tokens.push({ kind: 'brace', alts: k.alts }); i = k.end - 1; } else char('\\{'); continue; }
+    char(escapeLiteral(c));
   }
-  return re;
+  return list;
+};
+// Whether the whole of `text` matches the parsed pattern. A backtracking matcher that remembers
+// the (list, token, position) states that failed: a list always continues the same way (an
+// alternative of a brace group continues behind the group), so a failed state fails again, and
+// the work is polynomial in the pattern and the text however many ** or **/ the pattern holds (a
+// regular expression with one nested group per **/ backtracked exponentially).
+const matchesGlob = (root, text) => {
+  const failed = new Set();
+  const end = text.length;
+  const run = (list, ti, pos, next) => {
+    if (ti === list.tokens.length) return next(pos);
+    const key = `${list.id}:${ti}:${pos}`;
+    if (failed.has(key)) return false;
+    const token = list.tokens[ti];
+    let ok = false;
+    if (token.kind === 'char') ok = pos < end && token.re.test(text[pos]) && run(list, ti + 1, pos + 1, next);
+    else if (token.kind === 'star') {
+      for (let k = pos; !ok; k++) {
+        if (run(list, ti + 1, k, next)) ok = true;
+        else if (k >= end || text[k] === '/') break;
+      }
+    } else if (token.kind === 'any') {
+      for (let k = pos; k <= end && !ok; k++) ok = run(list, ti + 1, k, next);
+    } else if (token.kind === 'dirs') {
+      for (let k = pos; ;) {
+        if (run(list, ti + 1, k, next)) { ok = true; break; }
+        const slash = text.indexOf('/', k);
+        if (slash < 0) break;
+        k = slash + 1;
+      }
+    } else {
+      for (const alt of token.alts) if (run(alt, 0, pos, (after) => run(list, ti + 1, after, next))) { ok = true; break; }
+    }
+    if (!ok) failed.add(key);
+    return ok;
+  };
+  return run(root, 0, 0, (pos) => pos === end);
 };
 function coveredByDeny(path, deny, { home, platform = process.platform } = {}) {
   if (!Array.isArray(deny)) return false;
@@ -297,7 +337,7 @@ function coveredByDeny(path, deny, { home, platform = process.platform } = {}) {
     const a = anchored(spec);
     if (!a) continue; // a relative pattern without an anchor is not judged here (the carried list anchors it, the rest is not a path rule)
     let matched = false;
-    try { const re = new RegExp(`^${compileGlob(a.pattern)}$`, flags); matched = forms.some((form) => re.test(form)); } catch { matched = false; }
+    try { const list = parseGlob(a.pattern, flags, []); matched = forms.some((form) => matchesGlob(list, form)); } catch { matched = false; }
     if (matched && !negated) covered = true; // a negated rule carves nothing out of the anchored rules of the list
   }
   return covered;
@@ -440,9 +480,11 @@ function scanLines(lines, spans, afterBlank = true, indentedBlock = false) {
 // behind it opens a block too) and stays open over its consecutive indented lines and the blank
 // lines inside it, until a line that is neither ends it (a fence opens above it and ends it too),
 // so a list item continued on the next line (no blank line before) stays prose. The host does not
-// evaluate an @import inside code, so the import scan runs on this text.
+// evaluate an @import inside code, so the import scan runs on this text. A line ends at CRLF, CR or
+// LF (the host normalizes them the same way): the lines carry no terminal carriage return, so a
+// closing fence of a CRLF file is recognized, and the result is joined with LF.
 function withoutCodeRanges(text) {
-  return scanLines(text.split('\n'), true).lines.join('\n');
+  return scanLines(text.split(/\r\n|\r|\n/), true).lines.join('\n');
 }
 // The @path imports of one file's text, resolved against the directory of the file (its real path);
 // ~ expands to the home directory (the home of the worker) and absolute paths stay as written. The
