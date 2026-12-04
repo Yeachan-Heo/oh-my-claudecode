@@ -3866,6 +3866,13 @@ describe('a change of directory whose target cannot be told statically', () => {
     }
   });
 
+  it('does not take a value assigned where it may not stand as the value of the shell', async () => {
+    for (const [label, assign] of [['a subshell', '(E=/work/app/x)'], ['a list after &&', 'true && E=/work/app/x'], ['a conditional', 'if x; then E=/work/app/x; fi'], ['a background list', 'E=/work/app/x &']]) {
+      const run = await compact([bash(assign), bash('cd "$E"'), read], opts(`unsure-${label}`, '/work/app'));
+      expect(run.body, label).not.toContain(mark(2));
+    }
+  });
+
   it('reads the assignment a function makes when it is called', async () => {
     const calls = [bash('D=/work/app'), bash('f() { D=/data/clients; }'), bash('f'), bash('cd "$D"'), read];
     const run = await compact(calls, opts('far-function', '/work/app'));
