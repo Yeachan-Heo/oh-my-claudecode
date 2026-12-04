@@ -3203,3 +3203,153 @@ describe('probes of the review of the twelfth round', () => {
     await expectHeld(calls, held, { start, agentId: `r12-bash-${label.replace(/\W+/g, '-')}` });
   });
 });
+
+// The thirteenth round: what the walk reads a function to do against what the shell runs. A call runs its body in the
+// shell of the call and nothing before it, a definition behind a return or an exit is never made, and a definition that
+// fails (a function held by readonly -f, a call that failed) leaves the body the name had.
+describe('probes of the review of the thirteenth round', () => {
+  const ps = (command) => call('PowerShell', { command });
+  const failing = (command) => bash(command, { isError: true, text: (m) => `${m} bash: line 1: g: readonly function` });
+  const readsKey = bash('g() { cd clients; cat key.txt; }');
+
+  it.each([
+    ['a call in a subshell that has changed the directory', '/work/app', [bash('f() { cd clients; cat key.txt; }'), bash('(cd /data; f)'), bash('cat today.md')], [1]],
+    ['a call behind the change in a subshell, then a read after it', '/work/app', [bash('f() { cd /work/app; }'), bash('(cd /data; f); cat clients/key.txt'), bash('cat today.md')], []],
+    ['a call in a nested subshell', '/work/app', [bash('f() { cd clients; cat key.txt; }'), bash('(cd /data; (f); cat today.md)'), bash('cat today.md')], [1]],
+    ['a call as the last of a subshell with a list behind it', '/work/app', [bash('f() { cd clients; cat key.txt; }'), bash('(cd /data; f) && cat today.md'), bash('cat today.md')], [1]],
+    ['a function named like the change that reads where it stands', '/data', [bash('cd() { cat clients/key.txt; }'), bash('cd /work/app'), bash('cat today.md')], [1]],
+    ['a function named like the change that reads where the change would not lead', '/work/app', [bash('cd() { cat clients/key.txt; }'), bash('cd /data'), bash('cat today.md')], []],
+    ['a function named like the change that leaves the directory as it is', '/data/clients', [bash('cd() { :; }'), bash('cd /work/app'), bash('cat key.txt')], [1, 2]],
+    ['a call in a subshell of a union of two bodies', '/work/app', [bash('f() { cd clients; cat key.txt; }'), bash('[ -n "$X" ] && f() { cd /work/app; }'), bash('(cd /data; f)'), bash('cat today.md')], [2]],
+  ])('runs the body of a call in the shell of the call: %s', async (label, start, calls, held) => {
+    await expectHeld(calls, held, { start, agentId: `r13-call-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it.each([
+    ['a return', 'f() { return; g() { :; }; }'],
+    ['a return with a status', 'f() { return 1; g() { :; }; }'],
+    ['a return behind builtin', 'f() { builtin return; g() { :; }; }'],
+    ['a return behind command', 'f() { command return 0; g() { :; }; }'],
+    ['a return behind a negation', 'f() { ! return; g() { :; }; }'],
+    ['an exit', 'f() { exit; g() { :; }; }'],
+    ['an exec of a command', 'f() { exec true; g() { :; }; }'],
+    ['a return and a definition in the keyword form', 'f() { return; function g { :; }; }'],
+    ['a return and a definition of the other form in the keyword form', 'function f { return; g() { :; }; }'],
+    ['a return in a body that is a definition itself', 'f() { h() { return; }; return; g() { :; }; }'],
+    ['a return and a definition of a body that reads', 'f() { return; g() { cat today.md; }; }'],
+  ])('keeps the body a name had when a definition stands behind %s', async (label, define) => {
+    await expectHeld([readsKey, bash(define), bash('f'), bash('g'), bash('cat today.md')], [3, 4], { start: '/data', agentId: `r13-return-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it.each([
+    ['a return that may not run', 'f() { [ -n "$X" ] && return; g() { :; }; }'],
+    ['a return in a condition', 'f() { if [ -n "$X" ]; then return; fi; g() { :; }; }'],
+    ['a return behind ||', 'f() { false || return; g() { :; }; }'],
+    ['a return in a loop', 'f() { while true; do return; done; g() { :; }; }'],
+    ['a return in a brace group', 'f() { { return; }; g() { :; }; }'],
+    ['an exit in a condition', 'f() { [ -n "$X" ] && exit; g() { :; }; }'],
+    ['an eval that holds a return', 'f() { eval return; g() { :; }; }'],
+    ['an eval that holds an exit', 'f() { eval "cd /tmp; exit"; g() { :; }; }'],
+    ['a sourced file', 'f() { . ./setup.sh; g() { :; }; }'],
+    ['a sourced file by the word source', 'f() { source ./setup.sh; g() { :; }; }'],
+    ['a trap that returns', 'f() { trap return DEBUG; g() { :; }; }'],
+    ['a kill of the shell itself', 'f() { kill -9 $$; g() { :; }; }'],
+    ['set -e', 'f() { set -e; false; g() { :; }; }'],
+    ['set -o errexit', 'f() { set -o errexit; false; g() { :; }; }'],
+  ])('keeps both bodies of a name when a definition stands behind %s', async (label, define) => {
+    await expectHeld([readsKey, bash(define), bash('f'), bash('g'), bash('cat today.md')], [3, 4], { start: '/data', agentId: `r13-maybe-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it.each([
+    ['a return that ends another function', 'f() { h; g() { :; }; }', [bash('h() { return; }')]],
+    ['a return in a subshell', 'f() { (return); g() { :; }; }', []],
+    ['an exit in a subshell', 'f() { (exit); g() { :; }; }', []],
+    ['an exec with no command', 'f() { exec 3>/dev/null; g() { :; }; }', []],
+    ['a word that only names a return', 'f() { echo return; g() { :; }; }', []],
+    ['a description of a return', 'f() { command -v return; g() { :; }; }', []],
+    ['a return in another case', 'f() { RETURN; g() { :; }; }', []],
+    ['a definition before the return', 'f() { g() { :; }; return; }', []],
+    ['a return in a pipeline, which ends the member alone', 'f() { return | cat; g() { :; }; }', []],
+  ])('still makes the definition when it stands behind %s', async (label, define, before) => {
+    await expectHeld([...before, readsKey, bash(define), bash('f'), bash('g'), bash('cat today.md')], [], { start: '/data', agentId: `r13-made-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it('keeps the body of a name when a function that a body calls exits the shell', async () => {
+    await expectHeld([readsKey, bash('h() { exit; }'), bash('f() { h; g() { :; }; }'), bash('f'), bash('g'), bash('cat today.md')], [4, 5], { start: '/data', agentId: 'r13-exit-called' });
+  });
+
+  it('keeps both bodies of a name when a function that a body calls may exit the shell', async () => {
+    await expectHeld([readsKey, bash('h() { [ -n "$X" ] && exit; }'), bash('f() { h; g() { :; }; }'), bash('f'), bash('g'), bash('cat today.md')], [4, 5], { start: '/data', agentId: 'r13-exit-called-maybe' });
+  });
+
+  it('makes the definition behind a call of a function that returns', async () => {
+    await expectHeld([readsKey, bash('h() { return; }'), bash('f() { h; g() { :; }; }'), bash('f'), bash('g'), bash('cat today.md')], [], { start: '/data', agentId: 'r13-return-called' });
+  });
+
+  it('reads no change of directory behind a return of the body', async () => {
+    await expectHeld([bash('f() { cd clients; return; cd /work/app; }'), bash('f'), bash('cat key.txt')], [1, 2], { start: '/data', agentId: 'r13-dead-cd' });
+  });
+
+  it('keeps the closing operator of a call whose body ends in a definition', async () => {
+    await expectHeld([bash('f() { cd clients; cat key.txt; g() { :; }; }'), bash('(cd /data; f); cat today.md'), bash('cat today.md')], [1], { start: '/work/app', agentId: 'r13-close-def' });
+  });
+
+  it('forgets a definition behind an exit of the same command', async () => {
+    await expectHeld([readsKey, bash('exit; g() { :; }'), bash('g'), bash('cat today.md')], [2, 3], { start: '/data', agentId: 'r13-exit-top' });
+  });
+
+  it('keeps both bodies when a return stands at the top of the command', async () => {
+    await expectHeld([readsKey, bash('return; g() { :; }'), bash('g'), bash('cat today.md')], [2, 3], { start: '/data', agentId: 'r13-return-top' });
+  });
+
+  it.each([
+    ['a call that failed', [readsKey, bash('g() { :; }', { isError: true }), bash('g'), bash('cat today.md')], [2, 3]],
+    ['a call whose text says the function is read-only', [readsKey, failing('g() { :; }; true'), bash('g'), bash('cat today.md')], [2, 3]],
+    ['a call whose text says the function is read-only, in the other spelling', [readsKey, bash('g() { :; }; true', { text: (m) => `${m} zsh: read-only function: g` }), bash('g'), bash('cat today.md')], [2, 3]],
+    ['a definition made by a body of a call that failed', [readsKey, bash('f() { g() { :; }; }'), bash('f', { isError: true }), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a definition in the keyword form in a call that failed', [readsKey, bash('function g { :; }', { isError: true }), bash('g'), bash('cat today.md')], [2, 3]],
+    ['a definition of a body in a subshell in a call that failed', [readsKey, bash('g() ( :; )', { isError: true }), bash('g'), bash('cat today.md')], [2, 3]],
+    ['a redefinition after readonly -f that the text does not show', [readsKey, bash('readonly -f g'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition after declare -fr', [readsKey, bash('declare -fr g'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition after typeset -fr', [readsKey, bash('typeset -fr g'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition after declare -r -f', [readsKey, bash('declare -r -f g'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition after readonly -f with other names', [readsKey, bash('readonly -f h g'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition in the same call as readonly -f', [readsKey, bash('readonly -f g; g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [2, 3]],
+    ['a redefinition that a second one follows', [readsKey, bash('readonly -f g'), bash('g() { :; } 2>/dev/null; true'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [4, 5]],
+    ['a redefinition after a readonly -f that an eval runs', [readsKey, bash('eval "readonly -f g"'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition after a readonly -f of a name an expansion builds', [readsKey, bash('n=g; readonly -f "$n"'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition after a readonly -f of a pattern', [readsKey, bash('readonly -f "g*"'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition after readonly -f behind another prefix', [readsKey, bash('command readonly -f g'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+  ])('keeps the body of a name a definition may have failed to replace: %s', async (label, calls, held) => {
+    await expectHeld(calls, held, { start: '/data', agentId: `r13-fail-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it.each([
+    ['a redefinition that succeeded', [readsKey, bash('g() { :; }'), bash('g'), bash('cat today.md')]],
+    ['a readonly of a variable', [readsKey, bash('readonly g'), bash('g() { :; }'), bash('g'), bash('cat today.md')]],
+    ['declare -f that prints the body', [readsKey, bash('declare -f g'), bash('g() { :; }'), bash('g'), bash('cat today.md')]],
+    ['readonly -f of another name', [readsKey, bash('readonly -f h'), bash('g() { :; }'), bash('g'), bash('cat today.md')]],
+  ])('still replaces the body of a name with %s', async (label, calls) => {
+    await expectHeld(calls, [], { start: '/data', agentId: `r13-replace-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it.each([
+    ['unset -f', [readsKey, bash('unset -f g'), bash('g'), bash('cat today.md')], [2, 3]],
+    ['a definition in a subshell', [readsKey, bash('( g() { :; } )'), bash('g'), bash('cat today.md')], [2, 3]],
+    ['a definition in a branch that may not run', [readsKey, bash('[ -n "$X" ] && g() { :; }'), bash('g'), bash('cat today.md')], [2, 3]],
+  ])('keeps the body for the neighbour %s', async (label, calls, held) => {
+    await expectHeld(calls, held, { start: '/data', agentId: `r13-near-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it('keeps the body of a function of PowerShell a failed redefinition left', async () => {
+    await expectHeld([ps('function Go { Set-Location clients; Get-Content key.txt }'), call('PowerShell', { command: 'function Go { 1 }' }, { isError: true }), ps('Go'), ps('Get-Content today.md')], [2, 3], { start: '/data', agentId: 'r13-ps-fail' });
+  });
+
+  it('keeps the body of a function of PowerShell a read-only option holds', async () => {
+    await expectHeld([ps('function Go { Set-Location clients; Get-Content key.txt }'), ps('Set-Item function:Go -Options ReadOnly'), ps('function Go { 1 }'), ps('Go'), ps('Get-Content today.md')], [3, 4], { start: '/data', agentId: 'r13-ps-readonly' });
+  });
+
+  it('keeps both bodies of a function of PowerShell a return may have left', async () => {
+    await expectHeld([ps('function Go { Set-Location clients; Get-Content key.txt }'), ps('function F { return; function Go { 1; }; }'), ps('F'), ps('Go'), ps('Get-Content today.md')], [3, 4], { start: '/data', agentId: 'r13-ps-return' });
+  });
+});
