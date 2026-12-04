@@ -3833,3 +3833,102 @@ describe('a change of directory whose target cannot be told statically', () => {
     await expectHeld([bash('export CDPATH=/data/clients'), bash('cd /work/app'), bash('cd reports'), bash('cat a.csv')], [0, 3], opts('cdpath-after', '/work/app'));
   });
 });
+
+describe('a target of a change of directory that a variable of the shell holds', () => {
+  const ps = (command) => call('PowerShell', { command });
+  const opts = (id, start = '/work/app') => ({ start, agentId: `r18-${id.replace(/\W+/g, '-')}` });
+  const read = bash('cat today.md');
+
+  // $_ is the last argument of the command before: no change by it can be told, in a function or a list.
+  it.each([
+    ['in a function', ['f() { cd "$_"; }', 'f', 'cat today.md'], [1, 2]],
+    ['in a function, unquoted', ['f() { cd $_; }', 'f', 'cat today.md'], [1, 2]],
+    ['in braces', ['f() { cd "${_}"; }', 'f', 'cat today.md'], [1, 2]],
+    ['behind a command that names the path', ['f() { printf x /data/clients >/dev/null; cd "$_"; }', 'f', 'cat today.md'], [0, 1, 2]],
+    ['with a path after it', ['f() { cd "$_/x"; }', 'f', 'cat today.md'], [1, 2]],
+    ['in the call', ['mkdir -p x && cd $_', 'cat today.md'], [0, 1]],
+  ])('reads $_ as a directory not told: %s', async (label, commands, held) => {
+    await expectHeld(commands.map((c) => bash(c)), held, opts(`under-${label}`));
+  });
+
+  it('reads $_ as a name when it only reads, and a variable of another name as it stood', async () => {
+    await expectHeld([bash('echo $_'), bash('ls $_'), read], [], opts('under-read'));
+    await expectHeld([bash('cd $_x'), read], [], opts('under-other-name'));
+    await expectHeld([bash('f() { cd "${_x}"; }'), bash('f'), read], [], opts('under-other-braces'));
+  });
+
+  it.each([
+    ['in a block', 'Get-ChildItem | ForEach-Object { Set-Location $_ }'],
+    ['of the pipeline item', 'Get-ChildItem | ForEach-Object { Set-Location $PSItem }'],
+    ['in a function', 'function Go { Set-Location $_ }; Go'],
+  ])('reads $_ of PowerShell as a directory not told: %s', async (label, command) => {
+    await expectHeld([ps(command), ps('Get-Content today.md')], [0, 1], opts(`ps-under-${label}`));
+  });
+
+  // A binding of OLDPWD (a local one in a function included) is what $OLDPWD, ~- and cd - read.
+  it.each([
+    ['local, then $OLDPWD', 'f() { local OLDPWD=/data/clients; cd "$OLDPWD"; }'],
+    ['local, then cd -', 'f() { local OLDPWD=/data/clients; cd -; }'],
+    ['local, then ~-', 'f() { local OLDPWD=/data/clients; cd ~-; }'],
+    ['local, then a path behind ~-', 'f() { local OLDPWD=/data/clients; cd ~-/x; }'],
+    ['declare', 'f() { declare OLDPWD=/data/clients; cd "$OLDPWD"; }'],
+    ['export', 'f() { export OLDPWD=/data/clients; cd "${OLDPWD}"; }'],
+    ['an assignment', 'f() { OLDPWD=/data/clients; cd -; }'],
+    ['read', 'f() { read OLDPWD <<<"/data/clients"; cd "$OLDPWD"; }'],
+  ])('reads OLDPWD as the directory it was bound to: %s', async (label, define) => {
+    await expectHeld([bash(define), bash('f'), read], [0, 1, 2], opts(`oldpwd-${label}`));
+  });
+
+  it('reads a bound OLDPWD in another call, and in a word', async () => {
+    await expectHeld([bash('OLDPWD=/data/clients'), bash('cd -'), read], [0, 2], opts('oldpwd-call'));
+    await expectHeld([bash('OLDPWD=/data/clients'), bash('cat $OLDPWD/list.csv')], [0, 1], opts('oldpwd-word'));
+    await expectHeld([bash('f() { local OLDPWD=$X; cd "$OLDPWD"; }'), bash('f'), read], [1, 2], opts('oldpwd-unnamed', '/data'));
+    await expectHeld([bash('f() { local OLDPWD=$X; cd "$OLDPWD"; }'), bash('f'), read], [1, 2], opts('oldpwd-unnamed-public'));
+  });
+
+  it('reads OLDPWD as the shell sets it once a change ran, and when nothing binds it', async () => {
+    await expectHeld([bash('OLDPWD=/data/clients'), bash('cd /work/app'), bash('cd /work'), bash('cd -'), read], [0], opts('oldpwd-reset'));
+    await expectHeld([bash('cd /work'), bash('cd -'), read], [], opts('oldpwd-plain'));
+  });
+
+  // HOME bound apart from the one the module knows.
+  it.each([
+    ['cd with no target', 'f() { local HOME=/data/clients; cd; }'],
+    ['cd ~', 'f() { local HOME=/data/clients; cd ~; }'],
+    ['cd $HOME', 'f() { local HOME=/data/clients; cd "$HOME"; }'],
+    ['cd ${HOME}', 'f() { local HOME=/data/clients; cd "${HOME}"; }'],
+    ['an assignment', 'f() { HOME=/data/clients; cd; }'],
+    ['an env prefix', 'f() { HOME=/data/clients cd; }'],
+  ])('reads HOME as the directory it was bound to: %s', async (label, define) => {
+    await expectHeld([bash(define), bash('f'), read], [0, 1, 2], opts(`home-${label}`));
+  });
+
+  it('reads HOME bound to a part of a listed path as any listed directory, and as the home directory of the shell when nothing binds it', async () => {
+    await expectHeld([bash('f() { local HOME=/data; cd ~/clients; }'), bash('f'), read], [1, 2], opts('home-part'));
+    await expectHeld([bash('cd'), read], [], opts('home-plain', '/work/app'));
+    await expectHeld([bash('cd ~'), bash('cd /work/app'), read], [], opts('home-left', '/work/app'));
+  });
+
+  // The stack of pushd by its index, and the name of a variable that cdablevars of zsh reads.
+  it.each([
+    ['~1', 'cd ~1'],
+    ['~+1', 'cd ~+1'],
+    ['~-1', 'cd ~-1'],
+    ['an element of DIRSTACK', 'cd "${DIRSTACK[1]}"'],
+  ])('reads a place of the stack of pushd as a listed directory when the stack holds one: %s', async (label, change) => {
+    await expectHeld([bash('pushd /data/clients'), bash('pushd /work/app'), bash('cd /work/app'), bash(change), read], [0, 4], opts(`stack-${label}`));
+  });
+
+  it('reads a name as a variable when cdablevars is on', async () => {
+    await expectHeld([bash('setopt cdablevars'), bash('cd proj'), read], [2], opts('cdablevars'));
+    await expectHeld([bash('setopt cdable_vars'), bash('cd proj'), read], [2], opts('cdable_vars'));
+    await expectHeld([bash('cd proj'), read], [], opts('cdablevars-off'));
+  });
+
+  it('reads the PowerShell forms of the change that need no binding as they were', async () => {
+    await expectHeld([ps('Set-Location $PWD'), ps('Get-Content today.md')], [], opts('ps-pwd', '/work/app'));
+    await expectHeld([ps('Set-Location /work/app'), ps('Set-Location -'), ps('Get-Content today.md')], [], opts('ps-back-known', '/data'));
+    await expectHeld([ps('Push-Location /work/app'), ps('Pop-Location'), ps('Get-Content today.md')], [], opts('ps-pop-known', '/data'));
+  });
+});
+
