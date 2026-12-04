@@ -12,9 +12,11 @@
 //  2. OMC_TEAM_WORKER is set (a worker started by omc team): a role listed in the profile runs on the provider: --settings
 //     with the provider env and the key helper, the key as ANTHROPIC_AUTH_TOKEN in the process env (not in the file), so a
 //     child that inherits the env (absolute-path `claude`, sudo -E) sends the provider key to the provider address and never
-//     a subscription token. The model and effort come from the profile (worker.model, worker.effort). Without a key the start
+//     a subscription token. Without a key the start
 //     is aborted with exit 3. Claude roles: provider variables are removed from the env. Without OMC_TEAM_ROLE the role comes from
 //     the persistent team state (config.json, then manifest.json); exit 5 when no source names the role.
+//     The model of a task team comes from the task itself (see the task model section below), the model and effort of
+//     other teams from the profile (worker.model, worker.effort).
 //  3. otherwise: the real `claude` with the arguments unchanged; with a foreign ANTHROPIC_BASE_URL in the env and no provider
 //     settings the call is refused (exit 3), because without provider credentials a subscription token would go to that address.
 //
@@ -243,9 +245,41 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     // The worker rule is appended to the existing --append-system-prompt (one flag: claude may not accumulate repeated flags and would drop the git rule), or becomes its own.
     if (rule && advisorPresent) { const k = base.indexOf('--append-system-prompt'); if (k >= 0) base[k + 1] += `\n${rule}`; else base = withFlag(base, '--append-system-prompt', rule); }
   }
+  // The model of one task. A task team is `ptask-<id>`: that check comes before every source, so an ambient
+  // OMC_PROVIDER_TASK_MODEL (a shell export forwarded into the panes by the env passthrough of provider-team) never
+  // reaches a team that is not a task team. Inside a task team the sources are: the pane environment
+  // (OMC_PROVIDER_TASK_MODEL, set by provider-task _start and delivered through the env passthrough of provider-team),
+  // then the `model` field of the task record <stateDir>/tasks/<id>.json, then the file provider-task-model.json in the
+  // team state (OMC_TEAM_STATE_ROOT, written by _start), then worker.model of the profile. The environment of a
+  // recovered pane is rebuilt from the getWorkerEnv allowlist, which carries neither OMC_PROVIDER_TASK_MODEL nor a
+  // state directory override, so for a task started with an override the record lookup reads the default state
+  // directory and misses; the team state file is the source that survives recovery. A value with a bad shape is
+  // ignored (start and _start validate the name, the files win). Only provider roles are switched; a Claude role never
+  // reads the value.
+  const taskModel = (() => {
+    if (!onProvider) return null;
+    const m = TASK_TEAM_RE.exec(String(team || ''));
+    const id = m ? m[1] : null;
+    if (!id) return null;
+    const shape = (v) => Boolean(v) && /^[A-Za-z0-9][A-Za-z0-9._\-[\]]*$/.test(v);
+    const fromEnv = typeof env.OMC_PROVIDER_TASK_MODEL === 'string' ? env.OMC_PROVIDER_TASK_MODEL.trim() : '';
+    if (shape(fromEnv)) return { value: fromEnv, source: 'env' };
+    let fromRecord = '';
+    try {
+      const record = JSON.parse(readFileSync(join(statePath(profile, env, 'tasks'), `${id}.json`), 'utf8'));
+      fromRecord = record && typeof record.model === 'string' ? record.model.trim() : '';
+    } catch { fromRecord = ''; } // no record here: a state directory override the env does not carry, or none at all
+    if (shape(fromRecord)) return { value: fromRecord, source: 'record' };
+    if (!env.OMC_TEAM_STATE_ROOT) return null;
+    try {
+      const saved = JSON.parse(readFileSync(join(env.OMC_TEAM_STATE_ROOT, 'provider-task-model.json'), 'utf8'));
+      const fromTeam = saved && typeof saved.model === 'string' ? saved.model.trim() : '';
+      return shape(fromTeam) ? { value: fromTeam, source: 'team_state' } : null;
+    } catch { return null; }
+  })();
   let finalArgs = [...base];
   if (onProvider) {
-    strip(finalArgs, '--model'); finalArgs = withFlag(finalArgs, '--model', profile.worker.model);
+    strip(finalArgs, '--model'); finalArgs = withFlag(finalArgs, '--model', (taskModel && taskModel.value) || profile.worker.model);
     strip(finalArgs, '--effort'); finalArgs = withFlag(finalArgs, '--effort', profile.worker.effort);
   }
   // The variable of an `env` key source (apiKey.env) reaches every pane, because provider-team forwards it so that a provider role can read the key; the
@@ -259,7 +293,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   };
   const childEnv = onProvider ? executorEnv(env, { explicit: { ANTHROPIC_AUTH_TOKEN: token }, profile }) : withoutKeyVariable(isForeignProvider(env) ? stripProviderEnv(env) : env);
   const baseRow = { role: `worker-${role}`, name: env.OMC_TEAM_WORKER, team, provider, session_id: sessionId, role_source: roleSource };
-  record({ ...baseRow, started_with: { model: onProvider ? profile.worker.model : null, effort: onProvider ? profile.worker.effort : null }, ...(!onProvider && childEnv !== env ? { provider_env_stripped: true } : {}) });
+  record({ ...baseRow, started_with: { model: onProvider ? (taskModel && taskModel.value) || profile.worker.model : null, effort: onProvider ? profile.worker.effort : null, ...(onProvider && taskModel ? { model_source: taskModel.source } : {}) }, ...(!onProvider && childEnv !== env ? { provider_env_stripped: true } : {}) });
   // Working directory of the worker: OMC_TEAM_WORKER_CWD (set for teams with a worktree), otherwise the process cwd (a team without worktrees).
   const gitCwd = env.OMC_TEAM_WORKER_CWD || process.cwd();
   // Session slots of provider workers: taken before `claude` starts (a start over the limit waits up to slotWaitMs or refuses), released after `claude` ends,

@@ -146,6 +146,7 @@ jobs:
           src/__tests__/omc-doctor-config-dir-lexical.test.ts
           src/__tests__/omc-doctor-large-version-parts.test.ts
           src/__tests__/omc-doctor-npm-latest.test.ts
+          src/__tests__/omc-doctor-npm-installed-version.test.ts
           src/__tests__/omc-doctor-shared-sections.test.ts
           src/__tests__/omc-doctor-step4-special-files.test.ts
           src/__tests__/omc-doctor-cache-links-occupancy.test.ts
