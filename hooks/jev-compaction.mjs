@@ -2377,13 +2377,17 @@ const UNBOUNDED_HOLD = 'a call past the bound of its expansion';
 // command that runs where a directory is changed or code is run that may change it: the walk binds no argument, so it cannot
 // tell where the call left the shell, and a private state of an unknown directory is held instead.
 const ARGUMENTS_HOLD = 'a call that changes the directory by its arguments';
+// The state a session ends in when a PowerShell call defines a function inside a block (`if ($x) { function Go { ... } }`): the walk reads a
+// definition only at the start of a command, so whether the block ran, and which body the name has after it, is not told. The call is held, and a
+// private state of an unknown directory with it.
+const BLOCK_DEFINITION_HOLD = 'a call that defines a function inside a block';
 // A reading of a positional parameter or a list of them: `$1`..`$9`, `${1}`, `${1:-x}`, `${!1}`, `$@`, `$*`, `$#`, `${@}`, and
 // the argument `getopts` takes off them (`$OPTARG`).
 const POSITIONAL_WORD = /\$\{?!?(?:[1-9@*#]|OPTARG\b)/;
 // The same in PowerShell: the automatic variables a function reads its arguments by, and the `param` block that names them.
 const POSITIONAL_POWERSHELL = /\$(?:args|PSBoundParameters|MyInvocation|PSCmdlet|input)\b|^param\b|\bparam\s*\(/i;
 // The mark a trace carries for a call held for a reason that names no path (markedSummary writes it where the path stands).
-const HOLD_MARK = new RegExp(` \\[private path (${[UNBOUNDED_HOLD, ARGUMENTS_HOLD].join('|')})(?:, directory changed)?\\]$`);
+const HOLD_MARK = new RegExp(` \\[private path (${[UNBOUNDED_HOLD, ARGUMENTS_HOLD, BLOCK_DEFINITION_HOLD].join('|')})(?:, directory changed)?\\]$`);
 // The marker between the bodies of a name a branch redefined: the walk reads each body from the directory of the
 // call, and runShell returns the shell to it at the marker. The call of the name carries `union` while its bodies
 // run; runShell ends it at the marker that follows the last body.
@@ -2630,7 +2634,8 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
     // and the body behind them has no bound in it to read, so the walk of the call only scans the words.
     const readable = c.unread !== true;
     const lead = readable && c.words.length >= 2 && DEFINITION_AFTER.has(c.words[0]) ? 1 : 0;
-    const parens = readable && (c.words.length === 1 || lead === 1) && c.after === '(' && commands[j + 1]?.after === ')' && FUNCTION_NAME.test(c.words[lead]);
+    // PowerShell has no `name () { ... }` definition: `if ($x) {` and `foreach ($i in $l) {` are statements, not a function named `if`.
+    const parens = !powershell && readable && (c.words.length === 1 || lead === 1) && c.after === '(' && commands[j + 1]?.after === ')' && FUNCTION_NAME.test(c.words[lead]);
     const keyword = readable && (powershell ? POWERSHELL_FUNCTION_KEYWORD.test(c.words[lead]) : c.words[lead] === 'function') && c.words.length >= lead + 2 && FUNCTION_NAME_KEYWORD.test(c.words[lead + 1]);
     let start;
     let wordIndex = 0;
@@ -3014,6 +3019,8 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   };
   const argumentsHold = commands.some((c) => !c.noEffect && readsArguments(c))
     && commands.some((c) => !c.noEffect && (c.unexpanded || changeWords(c) > 0 || opaqueWord(commandWord(c.words, powershell), powershell)));
+  // A definition in PowerShell that stands inside a block (the word behind an opening brace): it is no definition the walk reads.
+  const blockDefinition = powershell && commands.some((c) => !c.noEffect && c.words.some((w, k) => k > 0 && POWERSHELL_FUNCTION_KEYWORD.test(w) && c.words[k - 1].endsWith('{')));
   const decides = new Array(commands.length);
   // Read from the end: `chained` is whether every command after this one but the last follows by &&, `later` whether there is a command after it.
   for (let j = commands.length - 1, chained = true, later = false; j >= 0; j--) {
@@ -3110,6 +3117,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     // words name a listed path: it may have read anywhere from where it runs.
     if (c.unbounded) hit ??= named ?? now.held ?? UNBOUNDED_HOLD;
     if (argumentsHold) hit ??= named ?? now.held ?? ARGUMENTS_HOLD;
+    if (blockDefinition) hit ??= named ?? now.held ?? BLOCK_DEFINITION_HOLD;
     // The last command of a Bash pipeline runs in the shell itself when lastpipe is on (shopt -s lastpipe, here, in an earlier call or a startup file):
     // its change of directory may stay, so it is taken as uncertain.
     const lastInPipeline = !powershell && before === '|';
@@ -3211,7 +3219,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   // Fail closed into a private directory: a call that names one, or reaches one by a relative word, and holds a word of a change that was not read as
   // one (behind syntax the tracker does not model, "$(Set-Location Private)" in PowerShell) is taken to have entered it.
   const reached = named ?? hit;
-  if (reached !== undefined && now.held === undefined && (cdWords > changed || argumentsHold)) {
+  if (reached !== undefined && now.held === undefined && (cdWords > changed || argumentsHold || blockDefinition)) {
     now = { dir: undefined, held: reached };
     moved = true; // the call left the shell in a state the next compaction reads from the mark of its trace
   }

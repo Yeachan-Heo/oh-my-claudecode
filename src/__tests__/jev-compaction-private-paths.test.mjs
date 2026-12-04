@@ -3387,7 +3387,6 @@ describe('probes of the review of the fifteenth round', () => {
     ['a function a called function defines in lower case and with the filter keyword', [reads, ps('function Replace { filter read-private { 1; }; }'), ps('Replace'), ps('Read-Private'), ps('Get-Content today.md')]],
     ['a function two called functions down', [reads, ps('function Inner { function Read-Private { 1; }; }'), ps('function Outer { Inner }'), ps('Outer'), ps('Read-Private'), ps('Get-Content today.md')]],
     ['a function a called function defines with the one name and a call that fails', [reads, ps('function Replace { function Read-Private { 1; }; }'), call('PowerShell', { command: 'Replace' }, { isError: true }), ps('Read-Private'), ps('Get-Content today.md')]],
-    ['a function a script block defines', [reads, ps('& { function Read-Private { 1; }; }'), ps('Read-Private'), ps('Get-Content today.md')]],
   ])('keeps the function of the caller when the call of another defines one of the name: %s', async (label, calls) => {
     await expectHeld(calls, [calls.length - 2, calls.length - 1], opts(label));
   });
@@ -3425,7 +3424,7 @@ describe('probes of the review of the fifteenth round', () => {
   });
 
   it('keeps the bodies both ways when a union of two bodies defines the name behind global: in one of them', async () => {
-    const calls = [reads, ps('function Pick { 1 }'), ps('if ($x) { function Pick { function global:Read-Private { 1; }; } }'), ps('Pick'), ps('Read-Private'), ps('Get-Content today.md')];
+    const calls = [reads, ps('function Pick { 1; }'), call('PowerShell', { command: 'function Pick { function global:Read-Private { 1; }; }' }, { isError: true }), ps('Pick'), ps('Read-Private'), ps('Get-Content today.md')];
     await expectHeld(calls, [4, 5], opts('union-global'));
   });
 
@@ -3441,16 +3440,59 @@ describe('probes of the review of the fifteenth round', () => {
     await expectHeld([reads, ps('function Replace { function Read-Private { 1; }; global:Read-Private; }'), ps('Replace'), ps('Read-Private'), ps('Get-Content today.md')], [2, 3, 4], opts('global-call'));
   });
 
+  it('reads each body of a union with the functions of the shell as the call found them', async () => {
+    await expectHeld([reads, ps('function Pick { function global:Read-Private { 1; }; }'), call('PowerShell', { command: 'function Pick { Read-Private; }' }, { isError: true }), ps('Pick'), ps('Get-Content today.md')], [3, 4], opts('union-bodies'));
+  });
+
   it('keeps a function defined before the call of a union in the same command', async () => {
-    await expectHeld([ps('function Pick { 1; }'), ps('if ($x) { function Pick { 2; } }'), ps('function Read-Private { Set-Location clients; Get-Content key.txt; }; Pick; Read-Private'), ps('Get-Content today.md')], [2, 3], opts('union-same-command'));
+    await expectHeld([ps('function Pick { 1; }'), call('PowerShell', { command: 'function Pick { 2; }' }, { isError: true }), ps('function Read-Private { Set-Location clients; Get-Content key.txt; }; Pick; Read-Private'), ps('Get-Content today.md')], [2, 3], opts('union-same-command'));
   });
 
   it('keeps the read-only hold a called function sets on a function of the session after the call returns', async () => {
     await expectHeld([reads, ps('function Pin { Set-Item function:Read-Private -Options ReadOnly; }'), ps('Pin'), ps('function Read-Private { 1; };'), ps('Read-Private'), ps('Get-Content today.md')], [4, 5], opts('pin-in-body'));
   });
 
-  it('holds the function of the caller when a dot-sourced script block defines one of the name, a block the walk does not read', async () => {
-    await expectHeld([reads, ps('. { function Read-Private { 1; }; }'), ps('Read-Private'), ps('Get-Content today.md')], [2, 3], opts('dot-block'));
+  it.each([
+    ['a script block run by the call operator', '& { function Read-Private { 1; }; }'],
+    ['a script block that is dot-sourced', '. { function Read-Private { 1; }; }'],
+  ])('holds the function of the caller when %s defines one of the name, a block the walk does not read', async (label, define) => {
+    await expectHeld([reads, ps(define), ps('Read-Private'), ps('Get-Content today.md')], [1, 2, 3], opts(`script-block-${label}`));
+  });
+
+  it.each([
+    ['if', 'if ($true) { Set-Location clients; }'],
+    ['if without the semicolon', 'if ($true) { Set-Location clients }'],
+    ['if with an else', 'if ($true) { Set-Location clients; } else { 1; }'],
+    ['foreach', 'foreach ($i in 1) { Set-Location clients; }'],
+    ['while', 'while ($true) { Set-Location clients; break; }'],
+  ])('reads a statement of PowerShell with a block as statements, not as a function named after its keyword: %s', async (label, statement) => {
+    await expectHeld([ps(statement), ps('Get-Content key.txt')], [0, 1], opts(`statement-${label}`));
+  });
+
+  it('reads a statement of PowerShell with a block that changes nothing as a call that runs in no private path', async () => {
+    await expectHeld([ps('if ($true) { 1; }'), ps('Get-Content today.md')], [], opts('statement-public'));
+  });
+
+  it('still reads a function of PowerShell written with an empty parameter list', async () => {
+    await expectHeld([ps('function Go() { Set-Location clients; }'), ps('Go'), ps('Get-Content key.txt')], [1, 2], opts('empty-parameters'));
+  });
+
+  it.each([
+    ['an if block', 'if ($x) { function Read-Private { 1; }; }'],
+    ['an if block behind a negation', 'if (-not (Test-Path function:Read-Private)) { function Read-Private { 1; }; }'],
+    ['a try block', 'try { function Read-Private { 1; }; } catch { }'],
+    ['a block that defines the function behind global:', 'if ($x) { function global:Read-Private { 1; }; }'],
+    ['a block with the filter keyword in upper case', 'if ($x) { FILTER Read-Private { 1; }; }'],
+  ])('holds a call that defines a function inside a block of PowerShell, which the walk does not read: %s', async (label, define) => {
+    await expectHeld([reads, ps(define), ps('Read-Private'), ps('Get-Content today.md')], [1, 2, 3], opts(`block-${label}`));
+  });
+
+  it('holds the read after a block that may have redefined a function with a body that reads a private directory', async () => {
+    await expectHeld([ps('function R { 1; }'), ps('if ($x) { function R { Set-Location clients; }; }'), ps('R'), ps('Get-Content key.txt')], [1, 2, 3], opts('block-redefinition'));
+  });
+
+  it('does not hold a call that names the word function behind no opening brace', async () => {
+    await expectHeld([reads, ps('Write-Output function Read-Private'), ps('Get-Content today.md')], [], opts('block-word'));
   });
 
   it('keeps a Bash function a called function does not define', async () => {
