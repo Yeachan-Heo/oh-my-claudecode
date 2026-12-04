@@ -28,7 +28,7 @@ const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { dirname, join } = require('node:path');
 const { ProfileError, loadProfile, stateDirOf, statePath } = require('./lib/profile.cjs');
-const { advisorControls, executorEnv, isForeignProvider, stripProviderEnv } = require('./lib/env.cjs');
+const { advisorControls, configDirOf, executorEnv, isForeignProvider, stripProviderEnv } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const instructionsLib = require('./lib/instructions.cjs');
@@ -133,7 +133,6 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   const { profile } = loadedProfile;
   const binary = realBinary(profile);
   const home = env.HOME || homedir();
-  const configDir = env.CLAUDE_CONFIG_DIR || join(home, '.claude');
   let role = env.OMC_TEAM_ROLE || '';
   let roleSource = role ? 'env' : null; // env, config or manifest: the field role_source of the event row
   const [team, name] = String(env.OMC_TEAM_WORKER).split('/');
@@ -165,6 +164,20 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   const onProvider = profile.roles.includes(role);
   const maxToolCalls = profile.worker.maxToolCalls;
   const provider = onProvider ? profile.name : 'claude';
+  // The variable of an `env` key source (apiKey.env) reaches every pane, because provider-team forwards it so that a provider role can read the key; the
+  // roles that stay on Claude must not keep it (the key stays away from them). A provider role gets the key only as ANTHROPIC_AUTH_TOKEN, from the allow-list env.
+  const keyVariable = profile.apiKey && profile.apiKey.env;
+  const withoutKeyVariable = (e) => {
+    if (!keyVariable || !(keyVariable in e)) return e;
+    const copy = { ...e };
+    delete copy[keyVariable];
+    return copy;
+  };
+  const childEnvFor = (authToken) => (onProvider ? executorEnv(env, { explicit: { ANTHROPIC_AUTH_TOKEN: authToken }, profile }) : withoutKeyVariable(isForeignProvider(env) ? stripProviderEnv(env) : env));
+  // The config directory of the CHILD (its user settings, its transcripts, its user instruction file), judged on the environment the
+  // child is given, not on the wrapper own: the allow-list of a provider worker drops CLAUDE_CONFIG_DIR unless the profile passes it
+  // through, and a pre-read from a directory the child does not load would judge other rules than the ones that bind it.
+  const configDir = configDirOf(childEnvFor(undefined), home);
   const helperPath = join(__dirname, 'provider-key-helper.cjs');
   const advisorFile = join(dirname(self), 'provider-advisor.cjs');
   const advisorPresent = existsSync(advisorFile);
@@ -402,16 +415,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     strip(finalArgs, '--model'); finalArgs = withFlag(finalArgs, '--model', profile.worker.model);
     strip(finalArgs, '--effort'); finalArgs = withFlag(finalArgs, '--effort', profile.worker.effort);
   }
-  // The variable of an `env` key source (apiKey.env) reaches every pane, because provider-team forwards it so that a provider role can read the key; the
-  // roles that stay on Claude must not keep it (the key stays away from them). A provider role gets the key only as ANTHROPIC_AUTH_TOKEN, from the allow-list env.
-  const keyVariable = profile.apiKey && profile.apiKey.env;
-  const withoutKeyVariable = (e) => {
-    if (!keyVariable || !(keyVariable in e)) return e;
-    const copy = { ...e };
-    delete copy[keyVariable];
-    return copy;
-  };
-  const childEnv = onProvider ? executorEnv(env, { explicit: { ANTHROPIC_AUTH_TOKEN: token }, profile }) : withoutKeyVariable(isForeignProvider(env) ? stripProviderEnv(env) : env);
+  const childEnv = childEnvFor(token);
   // What the wrapper did not carry from the project files, and how many instruction sections it
   // read: in the start row of a provider role, next to the per-file stderr lines above.
   const notCarried = projectRestrictions ? projectRestrictions.skipped.reduce((n, s) => n + s.rules + s.hooks, 0) : 0;

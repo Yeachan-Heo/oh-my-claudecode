@@ -302,6 +302,20 @@ function coveredByDeny(path, deny, { home, platform = process.platform } = {}) {
   return covered;
 }
 
+// The index of the first backtick run of exactly the length of `run` in `line` at or after `from`
+// (a longer or a shorter run does not close a span, even when it contains the opener text), -1 when
+// there is none. `from` sits outside a run: at the start of a line, behind an opener or behind a closer.
+const findRun = (line, run, from = 0) => {
+  let i = from;
+  while (i < line.length) {
+    if (line[i] !== '`') { i += 1; continue; }
+    let j = i;
+    while (j < line.length && line[j] === '`') j += 1;
+    if (j - i === run.length) return i;
+    i = j;
+  }
+  return -1;
+};
 // One line with its inline code spans blanked: a run of backticks opens a span when the same run
 // appears again later in the line; opener, content and closer become spaces, an unmatched run is an
 // ordinary character. Returns the blanked line and the run left unmatched at its end (the span a
@@ -317,7 +331,7 @@ const blankInlineSpans = (line) => {
     let j = i;
     while (j < line.length && line[j] === '`') j += 1;
     const run = line.slice(i, j);
-    const close = line.indexOf(run, j);
+    const close = findRun(line, run, j);
     if (close < 0) {
       out += run;
       if (open === null) open = run;
@@ -362,7 +376,7 @@ function scanLines(lines, spans, afterBlank = true, indentedBlock = false) {
       // line is a lazy continuation like any other line of the paragraph.
       if (!line.trim() || /^[ \t]{0,3}(`{3,}|~{3,})/.test(line)) dropSpan();
       else {
-        const close = line.indexOf(span);
+        const close = findRun(line, span);
         if (close < 0) { pending.push(line); out.push(blankLine(line)); continue; }
         const rest = line.slice(close + span.length);
         const r = blankInlineSpans(rest);

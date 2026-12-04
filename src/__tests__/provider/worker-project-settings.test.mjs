@@ -31,6 +31,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
       "const fs = require('node:fs');",
       'const home = process.env.HOME;',
       "fs.writeFileSync(home + '/fake.argv', JSON.stringify(process.argv.slice(2)));",
+      "fs.writeFileSync(home + '/fake.cfg', JSON.stringify(process.env.CLAUDE_CONFIG_DIR ?? null));",
       'process.exit(0);',
       '',
     ].join('\n'), { mode: 0o755 });
@@ -38,10 +39,10 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
   });
   afterAll(() => tmp.cleanup());
 
-  const fixture = () => {
+  const fixture = (overrides = {}) => {
     const dir = join(tmp.dir, `f${++counter}`);
     mkdirSync(join(dir, 'home'), { recursive: true });
-    const p = writeProfile(dir, {}, { tuned: true });
+    const p = writeProfile(dir, overrides, { tuned: true });
     const home = p.env.HOME;
     const run = (extraEnv = {}, args = ['--dangerously-skip-permissions', '--model', 'sonnet'], { cwd } = {}) => {
       const env = { ...p.env, OMC_PROVIDER_CLAUDE_BIN: realClaude, ...extraEnv };
@@ -50,7 +51,9 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
       let argv = null;
       try { argv = JSON.parse(readFileSync(join(home, 'fake.argv'), 'utf8')); } catch { /* claude not called */ }
       const settings = argv && argv.lastIndexOf('--settings') >= 0 ? JSON.parse(readFileSync(argv[argv.lastIndexOf('--settings') + 1], 'utf8')) : null;
-      return { status: r.status, stderr: r.stderr, argv, called: argv !== null, settings };
+      let childConfigDir; // what the child saw in CLAUDE_CONFIG_DIR (null: not set); undefined when claude was not called
+      try { childConfigDir = JSON.parse(readFileSync(join(home, 'fake.cfg'), 'utf8')); } catch { /* claude not called */ }
+      return { status: r.status, stderr: r.stderr, argv, called: argv !== null, settings, childConfigDir };
     };
     const state = () => join(dir, 'state');
     const rows = () => {
@@ -339,6 +342,62 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(text).not.toContain('MARKER-PS16-ASKED');
     expect(text).toContain('MARKER-PS16-KEPT'); // the user rules widen only to the depth the host gives them
     expect(r.settings.permissions.deny).toBeUndefined(); // the copy holds no user rules, the child loads the user file itself
+  });
+  it('(PS-22) the pre-read judges the user rules of the config directory the child loads: a CLAUDE_CONFIG_DIR the allow-list drops is not read, one the profile passes through is, in both directions of a mismatch', () => {
+    const settings = (deny) => JSON.stringify({ permissions: { deny } });
+    const setup = (f, defaultDeny, customDeny) => {
+      const repo = join(f.dir, 'repo');
+      mkdirSync(join(repo, 'vendor', 'secrets'), { recursive: true });
+      writeFileSync(join(repo, 'CLAUDE.md'), '- @vendor/secrets/notes.md\n');
+      writeFileSync(join(repo, 'vendor', 'secrets', 'notes.md'), 'MARKER-PS22-SECRET\n');
+      mkdirSync(join(f.home, '.claude'), { recursive: true });
+      writeFileSync(join(f.home, '.claude', 'settings.json'), settings(defaultDeny));
+      const custom = join(f.dir, 'custom-config');
+      mkdirSync(custom, { recursive: true });
+      writeFileSync(join(custom, 'settings.json'), settings(customDeny));
+      return { repo, custom };
+    };
+    const carriedText = (r) => readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    // not passed through: the child loads the default directory, so the default rules filter the pre-read (a custom file that allows it changes nothing)
+    const f1 = fixture();
+    const a = setup(f1, ['Read(secrets/**)'], []);
+    const r1 = f1.run({ ...TEAM, ANTHROPIC_API_KEY: 'x', CLAUDE_CONFIG_DIR: a.custom }, [], { cwd: a.repo });
+    expect(r1.status, r1.stderr).toBe(0);
+    expect(r1.childConfigDir).toBe(null); // the child does not get the variable, it loads the default directory
+    expect(carriedText(r1)).not.toContain('MARKER-PS22-SECRET');
+    expect(r1.stderr).toContain('user deny rule');
+    // the inverse: the custom file denies, the default does not; the child does not load the custom file, so its rules do not filter the pre-read either
+    const f2 = fixture();
+    const b = setup(f2, [], ['Read(secrets/**)']);
+    const r2 = f2.run({ ...TEAM, ANTHROPIC_API_KEY: 'x', CLAUDE_CONFIG_DIR: b.custom }, [], { cwd: b.repo });
+    expect(r2.status, r2.stderr).toBe(0);
+    expect(r2.childConfigDir).toBe(null);
+    expect(carriedText(r2)).toContain('MARKER-PS22-SECRET');
+    // passed through by the profile: the child loads the custom directory and the pre-read judges its rules
+    const f3 = fixture({ envPassthrough: { names: ['CLAUDE_CONFIG_DIR'] } });
+    const c = setup(f3, [], ['Read(secrets/**)']);
+    const r3 = f3.run({ ...TEAM, ANTHROPIC_API_KEY: 'x', CLAUDE_CONFIG_DIR: c.custom }, [], { cwd: c.repo });
+    expect(r3.status, r3.stderr).toBe(0);
+    expect(r3.childConfigDir).toBe(c.custom);
+    expect(carriedText(r3)).not.toContain('MARKER-PS22-SECRET');
+    expect(r3.stderr).toContain('user deny rule');
+    const f4 = fixture({ envPassthrough: { names: ['CLAUDE_CONFIG_DIR'] } });
+    const d = setup(f4, ['Read(secrets/**)'], []);
+    const r4 = f4.run({ ...TEAM, ANTHROPIC_API_KEY: 'x', CLAUDE_CONFIG_DIR: d.custom }, [], { cwd: d.repo });
+    expect(r4.status, r4.stderr).toBe(0);
+    expect(r4.childConfigDir).toBe(d.custom);
+    expect(carriedText(r4)).toContain('MARKER-PS22-SECRET'); // the default file the child does not load is not judged
+    // an unreadable custom file refuses the start only when the child loads it
+    const f5 = fixture();
+    const e = setup(f5, [], []);
+    writeFileSync(join(e.custom, 'settings.json'), '{ not json');
+    expect(f5.run({ ...TEAM, ANTHROPIC_API_KEY: 'x', CLAUDE_CONFIG_DIR: e.custom }, [], { cwd: e.repo }).status).toBe(0);
+    const f6 = fixture({ envPassthrough: { names: ['CLAUDE_CONFIG_DIR'] } });
+    const g = setup(f6, [], []);
+    writeFileSync(join(g.custom, 'settings.json'), '{ not json');
+    const r6 = f6.run({ ...TEAM, ANTHROPIC_API_KEY: 'x', CLAUDE_CONFIG_DIR: g.custom }, [], { cwd: g.repo });
+    expect(r6.status).toBe(2);
+    expect(r6.stderr).toContain(join(g.custom, 'settings.json'));
   });
   it('(PS-17) a user settings file that cannot be judged refuses the start like a project file: exit 2, an aborted-project-settings row, the file named in the reason', () => {
     const f = fixture();

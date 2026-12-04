@@ -399,6 +399,25 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(carried(r)).toContain(join(dir, 'closed-line.md')); // the prose behind that span's closer on its own line is scanned again
     expect(r.warnings.every((w) => !w.includes('crossed.md'))).toBe(true); // hidden, so not refused either
   });
+  it('(WI-45) a code span closes only on a backtick run of exactly the length of its opener: a longer or a shorter run inside does not close it, on one line and across lines, and an opener without such a closer stays an ordinary character', () => {
+    const imports = (text) => instructions.instructionImports(text, '/d', '/h');
+    expect(imports('`` a ``` @hidden.md `` @shown.md')).toEqual(['/d/shown.md']); // the three-tick run inside a two-tick span is content
+    expect(imports('` a `` @hidden.md ` @shown.md')).toEqual(['/d/shown.md']); // so is a two-tick run inside a one-tick span
+    expect(imports('x ``` a `` @hidden.md ` @inner.md ``` @shown.md')).toEqual(['/d/shown.md']); // shorter runs inside a three-tick span
+    expect(imports('`` @open.md ```')).toEqual(['/d/open.md']); // no run of two closes it: the opener is an ordinary character
+    expect(imports('x ``` @open.md ``')).toEqual(['/d/open.md']);
+    expect(imports('`` a `` @shown.md')).toEqual(['/d/shown.md']); // equal runs still close
+    expect(imports(['``', 'x ``` @hidden.md', 'y `` @shown.md', ''].join('\n'))).toEqual(['/d/shown.md']); // across lines: the longer run on the second line is content
+    expect(imports(['x ```', 'x `` @hidden.md', 'y ` @hidden2.md', 'z ``` @shown.md', ''].join('\n'))).toEqual(['/d/shown.md']); // shorter runs on the lines in between
+    expect(imports(['``', 'x ``` @open.md', ''].join('\n'))).toEqual(['/d/open.md']); // the text ends inside the span: it never closed
+    const dir = work({ 'CLAUDE.md': ['`` a ``` @hidden.md `` @shown.md', '', '``', 'x ``` @hidden2.md', 'y `` @shown2.md', ''].join('\n') });
+    for (const name of ['hidden.md', 'hidden2.md', 'shown.md', 'shown2.md']) writeFileSync(join(dir, name), `MARKER-${name}\n`);
+    const r = read(dir);
+    expect(carried(r)).toContain(join(dir, 'shown.md'));
+    expect(carried(r)).toContain(join(dir, 'shown2.md'));
+    expect(carried(r)).not.toContain(join(dir, 'hidden.md'));
+    expect(carried(r)).not.toContain(join(dir, 'hidden2.md'));
+  });
   it('(WI-26) the pre-read opens the validated resolved target: a queue link retargeted after the validation cannot smuggle the new target in', () => {
     const dir = work({ 'CLAUDE.md': '- @link.md\n' });
     writeFileSync(join(dir, 'plain.md'), 'MARKER-PLAIN-WI26\n');
