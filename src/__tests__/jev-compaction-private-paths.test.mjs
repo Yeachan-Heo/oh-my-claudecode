@@ -196,7 +196,9 @@ describe('private paths reached through the shell directory', () => {
   });
 
   it('is not entered by a change it cannot follow, unless the command names a private path', async () => {
-    await expectHeld([bash('cd "$SOMEWHERE"'), bash('cat build.log'), bash('cd reports && cat a'), bash('for d in a b; do cd "$d"; done'), bash('ls')], []);
+    await expectHeld([bash('cd reports && cat a'), bash('ls')], []);
+    await expectHeld([bash('cd "$SOMEWHERE"'), bash('cat build.log')], [1]);
+    await expectHeld([bash('for d in a b; do cd "$d"; done'), bash('ls')], [0, 1]);
     await expectHeld([bash('D=/data/clients; cd "$D"'), bash('cat list.csv')], [0, 1]);
     await expectHeld([bash('cd /data/clie?ts'), bash('cat list.csv')], [1]);
     await expectHeld([bash('cd /data/zz?ts'), bash('cat list.csv')], []);
@@ -3776,8 +3778,6 @@ describe('a change of directory whose target cannot be told statically', () => {
     ['a pattern no entry matches', 'cd zz*', '/data'],
     ['a pattern of another path', 'cd /work/ap*', '/data'],
     ['a pattern that stands for a directory above the entry', 'cd ../ap*', '/work/app'],
-    ['a variable where no entry is below the directory', 'cd $x', '/work/app'],
-    ['a variable, from the directory of the entry', 'cd "$SOMEWHERE"', '/work/app'],
     ['a pattern from a directory with no entry below it', 'cd *', '/work/app'],
     ['a pattern beside the vault', 'cd cl*', '/home/u'],
     ['the way back after a change that is known', 'cd /work/app; cd -', '/data'],
@@ -3789,8 +3789,87 @@ describe('a change of directory whose target cannot be told statically', () => {
 
   it('holds nothing for a PowerShell pattern or variable that no entry can be', async () => {
     await expectHeld([ps('Set-Location zz*'), readPs], [], opts('ps-none'));
-    await expectHeld([ps('Set-Location $x'), readPs], [], opts('ps-none-variable', '/work/app'));
     await expectHeld([ps('Set-Location cl*'), readPs], [], opts('ps-none-home', '/home/u'));
+  });
+
+  // A target that starts with a variable or a substitution may be the absolute path of a listed directory, so it leads into one from any directory
+  // (even one with no listed entry below it), unless the walk knows the value of the variable.
+  it.each([
+    ['a variable', 'cd $x'],
+    ['a variable in quotes', 'cd "$x"'],
+    ['a variable in braces', 'cd ${x}'],
+    ['a variable with a path after it', 'cd "$x/sub"'],
+    ['a variable with a default', 'cd "${x:-.}"'],
+    ['pushd with a variable', 'pushd "$x"'],
+    ['a variable of another name', 'cd "$SOMEWHERE"'],
+    ['the home directory of a user', 'cd ~root'],
+  ])('holds a read after a change into a variable from a directory with no listed entry below it: %s', async (label, change) => {
+    for (const start of ['/work/app', '/tmp']) await expectHeld([bash(change), read, bash('cat today.md')], [1, 2], opts(`far-${label}-${start}`, start));
+  });
+
+  it('holds a read after a change into a substitution from a directory with no listed entry below it', async () => {
+    await expectHeld([bash('cd "$(git rev-parse --show-toplevel)"'), read], [1], opts('far-substitution', '/work/app'));
+    await expectHeld([bash('cd `pwd`'), read], [1], opts('far-backquote', '/work/app'));
+  });
+
+  it('holds a read after a PowerShell change into a variable from a directory with no listed entry below it', async () => {
+    await expectHeld([ps('Set-Location $x'), readPs], [1], opts('far-ps', '/work/app'));
+    await expectHeld([ps('Set-Location "$env:HERE\\app"'), readPs], [1], opts('far-ps-env', '/work/app'));
+    await expectHeld([ps('Push-Location $x'), readPs], [1], opts('far-ps-push', '/work/app'));
+  });
+
+  it('reads a variable set by an earlier call to the path of a listed directory', async () => {
+    await expectHeld([bash('D=/data/clients'), bash('cd "$D"'), read], [0, 1, 2], opts('far-set-earlier', '/work/app'));
+    await expectHeld([bash('export D=/data/clients'), bash('cd $D/sub'), read], [0, 1, 2], opts('far-set-export', '/work/app'));
+    await expectHeld([bash('D=/data/clients; cd "$D"'), read], [0, 1], opts('far-set-same', '/work/app'));
+  });
+
+  it('reads a variable bound in the same call to a listed path as that private directory, not as one unknown', async () => {
+    const same = 'target=/data/clients; cd "$target"; cat key.txt; cd /work/app';
+    const run = await expectHeld([bash(same), bash('cat key.txt')], [0], opts('thread-same-call', '/work/app'));
+    expect(run.record).toMatchObject({ result: 'jev' });
+    // Without the final change the shell stays in the directory: a read in a later call is held.
+    await expectHeld([bash('target=/data/clients; cd "$target"; cat key.txt'), bash('cat key.txt')], [0, 1], opts('thread-stays', '/work/app'));
+    await expectHeld([bash('target=/data/clients'), bash('cd "$target"'), bash('cat key.txt'), bash('cd /work/app'), bash('cat key.txt')], [0, 1, 2], opts('thread-calls', '/work/app'));
+  });
+
+  it('reads a read by a variable that holds a listed path', async () => {
+    await expectHeld([bash('D=/data/clients'), bash('echo hi'), bash('cat "$D/list.csv"'), bash('cat ${D}/list.csv')], [0, 2, 3], opts('read-by-variable', '/work/app'));
+  });
+
+  it('reads a variable whose value the walk knows as the path it is', async () => {
+    await expectHeld([bash('D=/work/app/src'), bash('cd "$D"'), read], [], opts('known-earlier', '/data'));
+    await expectHeld([bash('export D=/work/app'), bash('cd ${D}/src'), read], [], opts('known-export', '/data'));
+    await expectHeld([bash('D=/work/app; cd $D; cat list.csv')], [], opts('known-same', '/data'));
+    await expectHeld([bash('D=src'), bash('cd "$D"'), read], [], opts('known-relative', '/work/app'));
+    await expectHeld([bash('D=clients'), bash('cd "$D"'), read], [1, 2], opts('known-relative-entry', '/data'));
+  });
+
+  it('forgets the value of a variable a command binds again or code the walk does not read may', async () => {
+    const forget = [
+      ['an assignment from a substitution', 'D=$(cat target)'],
+      ['an assignment that appends', 'D+=x'],
+      ['an assignment of an expansion', 'D="$E"'],
+      ['read', 'read D'],
+      ['unset', 'unset D'],
+      ['a loop variable', 'for D in a b; do true; done'],
+      ['printf -v', 'printf -v D %s x'],
+      ['an assignment after &&', 'true && D=/data/clients'],
+      ['an assignment in a subshell', '(D=/data/clients)'],
+      ['eval', 'eval "D=/data/clients"'],
+      ['a source', 'source ./env.sh'],
+    ];
+    for (const [label, command] of forget) {
+      const calls = [bash('D=/work/app'), bash(command), bash('cd "$D"'), read];
+      const run = await compact(calls, opts(`forget-${label}`, '/work/app'));
+      expect(run.body, label).not.toContain(mark(3));
+    }
+  });
+
+  it('reads the assignment a function makes when it is called', async () => {
+    const calls = [bash('D=/work/app'), bash('f() { D=/data/clients; }'), bash('f'), bash('cd "$D"'), read];
+    const run = await compact(calls, opts('far-function', '/work/app'));
+    expect(run.body).not.toContain(mark(4));
   });
 
   it('reads a pattern that matches an entry of the home directory', async () => {
@@ -3851,10 +3930,10 @@ describe('a target of a change of directory that a variable of the shell holds',
     await expectHeld(commands.map((c) => bash(c)), held, opts(`under-${label}`));
   });
 
-  it('reads $_ as a name when it only reads, and a variable of another name as it stood', async () => {
+  it('reads $_ as a name when it only reads, and a variable of another name as a variable not known', async () => {
     await expectHeld([bash('echo $_'), bash('ls $_'), read], [], opts('under-read'));
-    await expectHeld([bash('cd $_x'), read], [], opts('under-other-name'));
-    await expectHeld([bash('f() { cd "${_x}"; }'), bash('f'), read], [], opts('under-other-braces'));
+    await expectHeld([bash('cd $_x'), read], [1], opts('under-other-name'));
+    await expectHeld([bash('f() { cd "${_x}"; }'), bash('f'), read], [1, 2], opts('under-other-braces'));
   });
 
   it.each([
