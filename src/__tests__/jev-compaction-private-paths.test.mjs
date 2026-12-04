@@ -3437,6 +3437,14 @@ describe('probes of the review of the fifteenth round', () => {
     await expectHeld(calls, [], opts(`bash-${label}`));
   });
 
+  it('runs the function of the shell when a call is written behind global:, though a local one has the name', async () => {
+    await expectHeld([reads, ps('function Replace { function Read-Private { 1; }; global:Read-Private; }'), ps('Replace'), ps('Read-Private'), ps('Get-Content today.md')], [2, 3, 4], opts('global-call'));
+  });
+
+  it('keeps a function defined before the call of a union in the same command', async () => {
+    await expectHeld([ps('function Pick { 1; }'), ps('if ($x) { function Pick { 2; } }'), ps('function Read-Private { Set-Location clients; Get-Content key.txt; }; Pick; Read-Private'), ps('Get-Content today.md')], [2, 3], opts('union-same-command'));
+  });
+
   it('keeps the read-only hold a called function sets on a function of the session after the call returns', async () => {
     await expectHeld([reads, ps('function Pin { Set-Item function:Read-Private -Options ReadOnly; }'), ps('Pin'), ps('function Read-Private { 1; };'), ps('Read-Private'), ps('Get-Content today.md')], [4, 5], opts('pin-in-body'));
   });
