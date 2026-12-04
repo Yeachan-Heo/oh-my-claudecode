@@ -447,6 +447,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(imports(['x ` a `` b `` @hidden.md', 'c ` @shown.md', ''].join('\n'))).toEqual(['/d/shown.md']); // the pair of two does not clear the open one
     expect(imports(['x ` a ``` b ``` @hidden.md', 'c ` @shown.md', ''].join('\n'))).toEqual(['/d/shown.md']);
     expect(imports(['x ``` a ` b ` @hidden.md', 'c ``` @shown.md', ''].join('\n'))).toEqual(['/d/shown.md']);
+    expect(imports(['x ` @hidden.md `` @alsohidden.md', 'c ` @shown.md', ''].join('\n'))).toEqual(['/d/shown.md']); // of two unmatched runs of different length the first holds the span
     expect(imports(['x ` @hidden.md', 'c ` @shown.md', ''].join('\n'))).toEqual(['/d/shown.md']); // the tail of the opener line itself
     expect(imports(['x @before.md ` @hidden.md', 'c ` @shown.md', ''].join('\n'))).toEqual(['/d/before.md', '/d/shown.md']); // the text before the opener stays prose
     expect(imports(['x ` a `` b `` @a.md', 'c `` @b.md `` d ` @c.md', ''].join('\n'))).toEqual(['/d/c.md']); // a second span opened on the closer line holds the same way
