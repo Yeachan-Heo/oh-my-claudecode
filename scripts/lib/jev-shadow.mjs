@@ -580,6 +580,7 @@ export function recordJevShadow({ point, state, questions, heuristic, permission
           ],
           {
             stdio: ["ignore", "pipe", "ignore"],
+            windowsHide: true,
             // With the breaker the resolver learns when this hook kills it and
             // ends its own request 100 ms earlier (OMC_JEV_HOOK_DEADLINE).
             env: breakerSettings?.breaker

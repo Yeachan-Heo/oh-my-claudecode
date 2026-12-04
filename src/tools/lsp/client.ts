@@ -317,7 +317,8 @@ export class LspClient {
       this.process = spawn(command, args, {
         cwd: this.workspaceRoot,
         stdio: ['pipe', 'pipe', 'pipe'],
-        shell: !this.devContainerContext && process.platform === 'win32'
+        shell: !this.devContainerContext && process.platform === 'win32',
+        windowsHide: true
       });
       const child = this.process;
 
