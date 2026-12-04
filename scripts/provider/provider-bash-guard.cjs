@@ -310,6 +310,14 @@ const killStatementPrefix = (before) => {
       if (glued) { words.splice(0, words.length, ...glued.replace(/^-[a-z]*c/, '').split(/[\s\x1f]+/).filter(Boolean)); continue; } // getopt takes the rest of a glued option as the value, so -ckill starts the body with kill; the body is re-parsed, the quoted whitespace separates again
       break;
     }
+    if (program === 'jobs') { // jobs -x COMMAND runs the command; without -x it runs nothing
+      words.shift();
+      let runs = false;
+      while (words.length && words[0].startsWith('-') && words[0] !== '--' && words[0].length > 1) { if (words[0].includes('x')) runs = true; words.shift(); }
+      if (words[0] === '--') words.shift();
+      if (!runs) return null;
+      continue;
+    }
     if (!WRAPPERS.has(program)) break;
     words.shift();
     let tookFile = false;
@@ -443,7 +451,62 @@ const arithmeticWriteOf = (names) => {
   const n = [...names].join('|');
   return new RegExp(`(?<![\\w$])(?:${n})\\s*(?:\\[[^\\]]*\\]\\s*)?(?:(?:[-+*/%&^|]|<<|>>)?=(?!=)|\\+\\+|--)|(?:\\+\\+|--)\\s*(?:${n})(?!\\w)`);
 };
-const variableWrites = (name, source) => {
+// The nesting of function bodies that the write walk follows; a deeper nest is one write at an unknown place (the walk answers fail-closed, and the
+// time stays linear in the length of the text times this limit).
+const FUNCTION_NEST_LIMIT = 32;
+// What a segment of the text is run in, for the grant of ownership: `frames` are the open scopes it stands in (a group, a function body, a subshell, a
+// command substitution, a branch or loop body, a case), by identity, and `ok` is false when the segment may not run or runs in another process (behind
+// && or ||, next to a pipe, before a background &). An assignment of $! proves ownership at a later kill only when it ran for certain in the shell of
+// the kill: every scope it stood in is still open where the kill stands, so pid=-1; false && pid=$!; kill "$pid" (signals -1) and pid=-1; (pid=$!);
+// kill "$pid" and a function that is defined and never called grant nothing, while a kill inside the same loop body, the same trap in a subshell or behind
+// a brace group that ran for certain does.
+const BODY_OPENERS = new Set(['if', 'while', 'until', 'for', 'select', 'case']);
+const BODY_WORDS = new Set(['then', 'do', 'else', 'elif']);
+const BODY_CLOSERS = new Set(['fi', 'done', 'esac']);
+const segmentScopes = (segments) => {
+  const stack = [];
+  const scopes = [];
+  let previous = '';
+  let closedGroup = null; // the brace group the last segment closed: a pipe or a background & right behind it runs the group in another process
+  let functionNext = false; // the segments since `name ( )` are empty: the { that follows opens a function body
+  const innermost = (kinds) => { for (let k = stack.length - 1; k >= 0; k--) if (kinds.includes(stack[k].kind)) return k; return -1; };
+  for (const segment of segments) {
+    const words = segment.line.trim().split(/\s+/).filter(Boolean);
+    for (const w of words) { // the reserved words at the command position; the words behind for/while/if/case are its header
+      if (BODY_OPENERS.has(w)) { stack.push({ kind: 'body' }); break; }
+      if (BODY_CLOSERS.has(w)) { const k = innermost(['body']); if (k >= 0) stack.splice(k, 1); continue; }
+      if (BODY_WORDS.has(w) || w === '!' || w === 'time') continue;
+      break;
+    }
+    const end = segment.end;
+    if (closedGroup && words.length === 0 && (segment.end === '&' || segment.end === '|')) closedGroup.skip = true;
+    closedGroup = null;
+    const ok = previous !== '&&' && previous !== '||' && previous !== '|' && end !== '|' && end !== '&';
+    scopes.push({ ok, frames: stack.slice() });
+    if (end === '(') { stack.push({ kind: 'sub', fn: (words.length === 1 && !words[0].includes('=')) || (words[0] === 'function' && words.length <= 2) }); functionNext = false; }
+    else if (end === '$(') { stack.push({ kind: 'sub' }); functionNext = false; }
+    else if (end === '{') { stack.push({ kind: 'group', skip: functionNext || (words[0] === 'function' && words.length <= 2) || !ok }); functionNext = false; } // a brace group runs in this shell when it runs at all; a function body runs when it is called
+    else if (end === '`') { const top = stack[stack.length - 1]; if (top && top.kind === 'tick') stack.pop(); else stack.push({ kind: 'tick' }); functionNext = false; }
+    else if (end === ')') { const top = stack[stack.length - 1]; if (top && top.kind === 'sub') { stack.pop(); functionNext = top.fn === true && words.length === 0; } else functionNext = false; } // behind a case pattern it closes nothing
+    else if (end === '}') { const top = stack[stack.length - 1]; if (top && top.kind === 'group') { stack.pop(); closedGroup = top; } functionNext = false; }
+    else if (words.length) functionNext = false;
+    previous = end;
+  }
+  return scopes;
+};
+const scopeIndexAfter = (segments, at) => { let k = 0; while (k < segments.length && segments[k].from <= at) k++; return k; }; // the first segment that starts behind the position
+// The ranges of the text that are data and not a run: a comment and the body of a here-document. (The ranges of quoted spans come with the text.)
+const inertRanges = (text) => {
+  const out = [];
+  for (const m of text.matchAll(/(?:^|[\s;&|])(#[^\n]*)/g)) out.push([m.index + m[0].length - m[1].length, m.index + m[0].length]);
+  for (const m of text.matchAll(/(?<!<)<<-?[ \t]*([A-Za-z_]\w*)[^\n]*\n/g)) {
+    const from = m.index + m[0].length;
+    const end = text.slice(from).search(new RegExp(`^\\t*${m[1]}\\s*$`, 'm'));
+    out.push([from, end < 0 ? text.length : from + end]);
+  }
+  return out;
+};
+const variableWrites = (name, source, nest = 0, scopeAt = Infinity, quoted = [], base = 0) => {
   const text = source.replaceAll(GLUE, ' '); // a quoted span keeps its whitespace as the glue byte: let "pid += 1" is the words of one expression
   const writes = []; // { index, own }
   const names = new Set([name]);
@@ -452,7 +515,14 @@ const variableWrites = (name, source) => {
   const segments = [];
   for (const m of text.matchAll(SEGMENT_SPLIT)) { segments.push({ from: position, line: text.slice(position, m.index), end: m[0] }); position = m.index + m[0].length; }
   segments.push({ from: position, line: text.slice(position), end: '' });
-  for (const segment of segments) {
+  const scopes = segmentScopes(segments);
+  let scopeIndex = 0; // the segment the kill (or the trap that runs it) stands in: the assignments of $! that count ran in scopes that are still open there
+  while (scopeIndex + 1 < segments.length && segments[scopeIndex + 1].from <= scopeAt) scopeIndex++;
+  const open = new Set(scopes[scopeIndex].frames);
+  const dead = [...quoted.map(([from, to]) => [from - base, to - base]), ...inertRanges(text)]; // a string, a comment or a here-document body is text: an assignment in it grants nothing unless the kill stands in the same span
+  const grantable = (position) => dead.every(([from, to]) => position < from || position >= to || (scopeAt >= from && scopeAt < to));
+  const certain = scopes.map((x) => x.ok && x.frames.every((f) => open.has(f) || (f.kind === 'group' && !f.skip)));
+  for (const [segmentIndex, segment] of segments.entries()) {
     const tokens = [...segment.line.matchAll(/\S+/g)].map((m) => ({ w: m[0], at: segment.from + m.index }));
     let i = 0;
     while (i < tokens.length && ['if', 'while', 'until', 'elif', 'then', 'do', 'else', '!', 'time'].includes(tokens[i].w)) i++;
@@ -466,7 +536,7 @@ const variableWrites = (name, source) => {
         if (names.has(a[1])) {
           const plain = !a[2] && a[3] === '';
           const recorded = plain && a[4] === '$!' && !(i === tokens.length - 1 && (segment.end === '$(' || segment.end === '`')); // $! followed by a substitution in the same word is the recorded pid with more behind it
-          writes.push({ index: at, own: recorded ? true : (plain && /^\d+$/.test(a[4]) && Number(a[4]) > 1 ? null : false) }); // a literal pid above 1 leaves the state as it was (a pid the session started is known); every other value or form cancels the recorded pid
+          writes.push({ index: at, own: recorded ? (certain[segmentIndex] && grantable(at) ? true : null) : (plain && /^\d+$/.test(a[4]) && Number(a[4]) > 1 ? null : false) }); // a literal pid above 1 leaves the state as it was (a pid the session started is known); every other value or form cancels the recorded pid
         }
         continue;
       }
@@ -496,29 +566,41 @@ const variableWrites = (name, source) => {
     if (arithmetic.test(text.slice(open + 2, close < 0 ? text.length : close))) writes.push({ index: open, own: false });
   }
   for (const m of text.matchAll(/\w\[([^\]\n]*)\]/g)) if (arithmetic.test(m[1])) writes.push({ index: m.index, own: false }); // an index is arithmetic too: a[pid++]=x
-  for (const m of text.matchAll(/(?:\bfunction\s+[\w.-]+\s*(?:\(\s*\))?|[\w.-]+\s*\(\s*\))\s*\{/g)) { // a function body runs at every call behind it, wherever the call stands: a write in a body is a write at an unknown later place
+  let bodyEnd = 0; // the end of the last body walked: a function defined inside it is part of that walk (walking it again for every enclosing definition is exponential in the nesting)
+  for (const m of text.matchAll(/(?:\bfunction\s+([\w.-]+)\s*(?:\(\s*\))?|([\w.-]+)\s*\(\s*\))\s*\{/g)) { // a function body runs at every call behind it, wherever the call stands: a write in a body is a write at an unknown later place
+    if (m.index < bodyEnd) continue;
+    if (nest >= FUNCTION_NEST_LIMIT) { writes.push({ index: text.length, own: false, always: true }); break; } // deeper than the walk follows: a write at an unknown place (fail-closed)
     let depth = 1;
     let end = m.index + m[0].length;
     for (; end < text.length && depth > 0; end++) { if (text[end] === '{') depth++; else if (text[end] === '}') depth--; }
-    if (variableWrites(name, text.slice(m.index + m[0].length, end)).some((w) => w.own === false)) writes.push({ index: end, own: false, always: true });
+    bodyEnd = end;
+    const bodyText = text.slice(m.index + m[0].length, end);
+    const body = variableWrites(name, bodyText, nest + 1, bodyText.length - 1, quoted, base + m.index + m[0].length);
+    if (body.some((w) => w.own === false)) { writes.push({ index: end, own: false, always: true }); continue; }
+    const last = body.filter((w) => w.own !== null).sort((x, y) => x.index - y.index).pop();
+    if (!last || !last.own) continue;
+    const fname = m[1] ?? m[2]; // the body records $! only when the function runs: a call behind the definition that runs for certain in this scope
+    for (let k = scopeIndexAfter(segments, end); k < segments.length; k++) {
+      if (segments[k].line.trim().split(/\s+/)[0] === fname && certain[k] && grantable(segments[k].from)) writes.push({ index: segments[k].from + segments[k].line.indexOf(fname), own: true });
+    }
   }
   const descriptor = new RegExp(`(?<![$\\w])\\{(?:${[...names].join('|')})\\}\\s*(?:[<>]|&>)`, 'g'); // exec {pid}>file stores a descriptor number in pid
   for (const m of text.matchAll(descriptor)) writes.push({ index: m.index, own: false });
   return writes;
 };
-const variableOwnAt = (name, text, at) => {
-  const events = variableWrites(name, text.slice(0, at)).map((w) => ({ index: w.index, own: w.own, always: w.always }));
+const variableOwnAt = (name, text, at, scope = at, quoted = []) => {
+  const events = variableWrites(name, text.slice(0, at), 0, scope, quoted).map((w) => ({ index: w.index, own: w.own, always: w.always }));
   if (events.some((e) => e.always)) return false; // a function that writes the name is defined before the position: its call can stand anywhere
   events.sort((x, y) => x.index - y.index);
   let own = false;
   for (const e of events) if (e.own !== null) own = e.own;
   return own;
 };
-const ownKillTarget = (t, text, at) => {
-  if (/^-?\d+$/.test(t)) return Math.abs(Number(t)) > 1;
+const ownKillTarget = (t, text, at, scope = at, quoted = []) => {
+  if (/^-?\d+$/.test(t)) return /^\d+$/.test(t) && Number(t) > 1; // a negative number is a process group, never a pid of this session
   if (t.startsWith('%') || t === '$!' || t === '$$') return true;
   const m = /^\$\{?([A-Za-z_]\w*)\}?$/.exec(t);
-  return Boolean(m) && variableOwnAt(m[1], text, at);
+  return Boolean(m) && variableOwnAt(m[1], text, at, scope, quoted);
 };
 // Redirection operators with their file and a comment are not kill targets (kill 1234 2>/dev/null,
 // kill $! >/dev/null 2>&1, kill %1 # note). A comment runs from the word `#` to the end of the segment.
@@ -535,71 +617,121 @@ const redirectCut = (args) => {
   }
   return out;
 };
-// The LAST signal specification wins (kill -s 0 -s 9 -1 sends 9); a signal list anywhere
-// (-l/-L/--list/-t/--table) never signals (kill -L -9 -1 lists). The spec index is returned, null
-// means "no spec and nothing is sent" (a list, signal 0), 'end' means everything behind `--` is a
-// target. A bare kill -1 has no targets behind; it is refused as a target below (fail-closed).
-const killSignalSpec = (args) => {
+// Read like the kill builtin of bash: -s/-n with a value and --signal= always set the signal (the last one wins: kill -s 0 -s 9 -1 sends 9), a bare
+// -SIGSPEC counts only while no signal has been seen (kill -9 -1 sends 9 to the group -1: the second dash word is a target, and so is -0 in kill -9 -0
+// and -12345 in kill -9 -12345, a process group), and the first word that is no signal option ends the options (so does `--`, which keeps the signal
+// chosen before it: kill -0 -- $$ asks only). A signal list anywhere in the options (-l/-L/--list/-t/--table) never signals (kill -L -9 -1 lists).
+// `start` is the index of the first target word.
+const killOptions = (args) => {
   let spec = null;
-  for (let i = 0; i < args.length; i++) {
+  let seen = false;
+  let i = 0;
+  for (; i < args.length; i++) {
     const x = args[i];
-    if (x === '--') return 'end';
+    if (x === '--') { i++; break; }
     if (!x.startsWith('-') || x.length < 2) break; // the first word without a dash is a target: getopts stops there
-    if (SIGNAL_LIST.has(x)) return 'list'; // listing signal names never signals
-    let next = spec;
-    if (x === '-s' || x === '--signal' || x === '-n') { if (i + 1 < args.length) { i++; next = { at: i, value: args[i] }; } }
-    else if (x.startsWith('--signal=')) next = { at: i, value: x.slice(9) };
-    else if (/^-(?:\d+|[A-Za-z]+)$/.test(x)) next = { at: i, value: x.slice(1) };
-    spec = next;
+    if (SIGNAL_LIST.has(x)) return { list: true, spec, start: args.length };
+    if (x === '-s' || x === '--signal' || x === '-n') { seen = true; if (i + 1 < args.length) { i++; spec = { at: i, value: args[i] }; } continue; }
+    if (x.startsWith('--signal=')) { seen = true; spec = { at: i, value: x.slice(9) }; continue; }
+    if (seen || !/^-(?:\d+|[A-Za-z]+)$/.test(x)) break; // a second dash word is a target (a process group), not a signal
+    seen = true;
+    spec = { at: i, value: x.slice(1) };
   }
-  if (!spec) return null;
-  return /^0+$/.test(String(spec.value)) ? 'zero' : spec.at;
+  // Zero only when every signal-like word of the dash prefix is zero: bash reads the first one, other implementations the last, and the words behind the
+  // first one are process groups for bash (kill -0 -9 -1 asks bash and ends everything for a kill that reads the last one).
+  const likes = [];
+  for (let j = 0; j < args.length; j++) {
+    const x = args[j];
+    if (x === '--' || !x.startsWith('-') || x.length < 2) break;
+    if (x === '-s' || x === '--signal' || x === '-n') { if (j + 1 < args.length) likes.push(args[++j]); }
+    else if (x.startsWith('--signal=')) likes.push(x.slice(9));
+    else if (/^-(?:\d+|[A-Za-z]+)$/.test(x)) likes.push(x.slice(1));
+  }
+  return { list: false, spec, start: i, zero: likes.length > 0 && likes.every((v) => /^0+$/.test(v)) };
 };
-function killDenial(args, text, at) {
-  const spec = killSignalSpec(args);
-  if (spec === 'list' || spec === 'zero') return null;
-  let specAt = spec === 'end' ? null : spec;
-  if (specAt !== null && args[specAt] === '-1' && !args.slice(specAt + 1).some((x) => !x.startsWith('-'))) specAt = null; // a bare kill -1: -1 is the target below
-  const targets = [];
-  let afterDashDash = false;
-  for (let i = 0; i < args.length; i++) {
-    if (specAt !== null && i === specAt) continue; // the winning specification is not a target
-    const x = args[i];
-    if (!afterDashDash && (x === '-s' || x === '--signal' || x === '-n')) { if (i + 1 < args.length) i++; continue; } // a further signal specification and its value
-    if (!afterDashDash && x === '--') { afterDashDash = true; continue; }
-    if (!afterDashDash && x.startsWith('-') && x.length > 1 && x !== '-1' && x !== '-0') continue; // another option after the spec
-    targets.push(x);
-  }
+// The spec index is returned, null means "no spec and nothing is sent" (a list, signal 0), 'end' means a `--` with no signal before it: everything
+// behind it is a target. A bare kill -1 has no targets behind; it is refused as a target in killDenial (fail-closed).
+const killSignalSpec = (args) => {
+  const o = killOptions(args);
+  if (o.list) return 'list';
+  if (!o.spec) return args.includes('--') && args.indexOf('--') < o.start ? 'end' : null;
+  return o.zero ? 'zero' : o.spec.at;
+};
+function killDenial(args, text, at, scope = at, quoted = []) {
+  const o = killOptions(args);
+  if (o.list || o.zero) return null;
+  const targets = args.slice(o.start); // every word behind the options is a target, one that starts with a dash too (a process group)
+  if (!targets.length && o.spec && args[o.spec.at] === '-1') targets.push('-1'); // a bare kill -1: -1 is the target (fail-closed)
   for (const t of targets) {
     if (t === '-1' || t === '0' || t === '1' || t === '-0') return 'kill to every process (-1), to init (1) or to a whole process group (0) ends processes of other sessions; kill a pid of this session (a number greater than 1)';
-    if (!ownKillTarget(t, text, at)) return 'kill to a value that is not known to be a pid or group of this session (a variable, a substitution, a name); kill the pid you recorded ($!) or a number greater than 1';
+    if (!ownKillTarget(t, text, at, scope, quoted)) return 'kill to a value that is not known to be a pid or group of this session (a variable, a substitution, a name); kill the pid you recorded ($!) or a number greater than 1';
   }
   return null;
 }
-// pkill and killall kill every process matching the pattern. The LAST signal specification wins
-// (pkill -0 -9 node sends 9). A signal 0 only asks whether a process exists; pkill narrowed to the
-// children of this session (-P $!, -P $$, -P <number greater than 1>, also --parent=) reaches only
-// processes it started.
-function pkillDenial(program, args, text, at) {
-  const filtered = redirectCut(args);
-  let signalZero = false;
-  let parent = false;
-  for (let i = 0; i < filtered.length; i++) {
-    const t = filtered[i];
-    if (t === '--' || !t.startsWith('-') || t.length === 1) break; // the name pattern follows
-    if (PKILL_INFO.has(t)) return null;
-    if (/^-\d+$/.test(t) || /^-[A-Z][A-Za-z0-9]*$/.test(t)) signalZero = t === '-0'; // a signal by number or name, a later one wins
-    else if (t === '--signal=0') signalZero = true;
-    else if (t.startsWith('--signal=')) signalZero = t.slice(9) === '0';
-    const takesSignalValue = program === 'pkill' ? t === '--signal' : t === '-s' || t === '--signal'; // -s of pkill is a session number
-    if (takesSignalValue && i + 1 < filtered.length) { i++; signalZero = filtered[i] === '0'; }
-    if (t.startsWith('--parent=')) parent = ownKillTarget(t.slice(9), text, at);
-    else if (program === 'pkill' && (t === '-P' || t === '--parent') && i + 1 < filtered.length) {
-      i++;
-      parent = ownKillTarget(filtered[i], text, at);
+// The options of pkill and killall, read like getopt_long reads them (procps-ng pkill 4.0.4 and psmisc killall 23.7, from their --help): the
+// options may stand behind the pattern too (pkill -0 -f node --signal 9 sends 9), a long option matches any unique prefix, a short cluster ends at
+// the first letter that takes a value (the rest of the word, or the next word), and `--` ends the options. The separate value of an option is no
+// pattern and no signal. Measured on pkill 4.0.4: with several signal specifications (-9 and --signal 0) the process was ended, so no order is
+// trusted: the signal is zero only when EVERY specification is zero. Returns { info, signals, parents }: info is a help/version/list request
+// (nothing is sent), signals the values of every specification, parents the values of every parent option (pkill -P).
+const KILLER_OPTIONS = {
+  pkill: {
+    shortValue: 'qgGOPstuUFr', shortInfo: 'hV', shortFlag: 'HecfinoxLAvlw',
+    long: { '--queue': 'value', '--pgroup': 'value', '--group': 'value', '--older': 'value', '--parent': 'value', '--session': 'value', '--signal': 'value', '--terminal': 'value', '--euid': 'value', '--uid': 'value', '--pidfile': 'value', '--runstates': 'value', '--cgroup': 'value', '--ns': 'value', '--nslist': 'value', '--require-handler': 'flag', '--echo': 'flag', '--count': 'flag', '--full': 'flag', '--ignore-case': 'flag', '--newest': 'flag', '--oldest': 'flag', '--exact': 'flag', '--logpidfile': 'flag', '--ignore-ancestors': 'flag', '--inverse': 'flag', '--help': 'info', '--version': 'info', '--list-name': 'info', '--list-full': 'info' },
+  },
+  killall: {
+    shortValue: 'yosuZn', shortInfo: 'lVh', shortFlag: 'eIgiqrvw',
+    long: { '--younger-than': 'value', '--older-than': 'value', '--signal': 'value', '--user': 'value', '--ns': 'value', '--context': 'value', '--exact': 'flag', '--ignore-case': 'flag', '--process-group': 'flag', '--interactive': 'flag', '--quiet': 'flag', '--regexp': 'flag', '--verbose': 'flag', '--wait': 'flag', '--list': 'info', '--version': 'info', '--help': 'info' },
+  },
+};
+const killerOptionKind = (table, name) => {
+  if (table.long[name]) return name;
+  const matches = Object.keys(table.long).filter((k) => k.startsWith(name));
+  return matches.length === 1 ? matches[0] : null; // an ambiguous or unknown long option is an error of the tool: nothing runs
+};
+const killerOptions = (program, args) => {
+  const table = KILLER_OPTIONS[program] ?? KILLER_OPTIONS.pkill; // killall5 is refused by name before an option is read
+  const out = { info: false, signals: [], parents: [] };
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i];
+    if (t === '--') break;
+    if (!t.startsWith('-') || t.length === 1) continue; // the pattern; options may follow it
+    if (PKILL_INFO.has(t)) { out.info = true; continue; }
+    if (t.startsWith('--')) {
+      const eq = t.indexOf('=');
+      const key = killerOptionKind(table, eq < 0 ? t : t.slice(0, eq));
+      if (key === null) continue;
+      const kind = table.long[key];
+      if (kind === 'info') { out.info = true; continue; }
+      let value;
+      if (kind === 'value') { if (eq >= 0) value = t.slice(eq + 1); else if (i + 1 < args.length) value = args[++i]; }
+      if (key === '--signal') out.signals.push(value ?? '');
+      else if (key === '--parent') out.parents.push(value ?? '');
+      continue;
+    }
+    const lone = t.length === 2 && (table.shortValue + table.shortFlag + table.shortInfo).includes(t[1]); // -P, -U, -H: an option letter, no signal name
+    if (!lone && (/^-\d+$/.test(t) || /^-[A-Z][A-Za-z0-9]*$/.test(t))) { out.signals.push(t.slice(1)); continue; } // -9, -KILL: a signal by number or name
+    for (let k = 1; k < t.length; k++) {
+      const letter = t[k];
+      if (table.shortInfo.includes(letter)) out.info = true;
+      if (!table.shortValue.includes(letter)) continue;
+      const value = k + 1 < t.length ? t.slice(k + 1) : args[++i]; // glued rest of the word, or the next word
+      if (letter === 's' && program === 'killall') out.signals.push(value ?? '');
+      else if (letter === 'P' && program === 'pkill') out.parents.push(value ?? '');
+      break;
     }
   }
-  if (signalZero || parent) return null;
+  return out;
+};
+const killerIsZero = (o) => o.signals.length > 0 && o.signals.every((v) => /^0+$/.test(v));
+// pkill and killall kill every process matching the pattern. A signal 0 only asks whether a process exists; pkill narrowed to the
+// children of this session (-P $!, -P $$, -P <number greater than 1>, also --parent=) reaches only
+// processes it started.
+function pkillDenial(program, args, text, at, scope = at, quoted = []) {
+  const o = killerOptions(program, redirectCut(args));
+  if (o.info) return null;
+  const parent = o.parents.length > 0 && o.parents.every((v) => ownKillTarget(v, text, at, scope, quoted)); // every parent option must name a pid of this session
+  if (killerIsZero(o) || parent) return null;
   return 'pkill and killall by name pattern kill every matching process of the machine; kill the pid you recorded ($!), check existence with signal 0 or narrow pkill to children of this session with -P';
 }
 // A word behind the killer that is no flag, no pid token of this session ($!, $$, a job spec, a
@@ -608,13 +740,18 @@ function pkillDenial(program, args, text, at) {
 // (-s KILL, -n TERM, --signal=INT) is a signal name, not a target.
 const targetBehindKiller = (behind, text, at) => {
   const signalValue = new Set();
+  let seen = false;
+  let optionsEnd = 0; // the words before it are options of the killer; a dash number behind it is a process group, a target of its own
   for (let i = 0; i < behind.length; i++) {
     const x = behind[i];
     if (x === '--' || !x.startsWith('-') || x.length < 2 || SIGNAL_LIST.has(x)) break;
-    if (x === '-s' || x === '--signal' || x === '-n') { signalValue.add(i); if (i + 1 < behind.length) { signalValue.add(i + 1); i++; } }
-    else if (x.startsWith('--signal=')) signalValue.add(i);
+    if (x === '-s' || x === '--signal' || x === '-n') { signalValue.add(i); if (i + 1 < behind.length) { signalValue.add(i + 1); i++; } seen = true; }
+    else if (x.startsWith('--signal=')) { signalValue.add(i); seen = true; }
+    else if (seen) break;
+    else seen = true;
+    optionsEnd = i + 1;
   }
-  return behind.find((x, i) => !signalValue.has(i) && !/^(?:-\S+|\d+(?:\.\d+)?[smhd]?|[0-9a-fA-FxX,-]+|all|\$!|\$\$|%\S+)$/.test(x) && !ownKillTarget(x, text, at));
+  return behind.find((x, i) => !signalValue.has(i) && ((i >= optionsEnd && /^-\d+$/.test(x)) || (!/^(?:-\S+|\d+(?:\.\d+)?[smhd]?|[0-9a-fA-FxX,-]+|all|\$!|\$\$|%\S+)$/.test(x) && !ownKillTarget(x, text, at))));
 };
 // kill fed by a command substitution: the statement prefix is a kill at the start (assignments,
 // reserved words, trap, leading redirections and wrappers with their options before it, so
@@ -810,7 +947,7 @@ function tmuxDenialWalk(args, carriedSocketName, carriedSocketPath, work) {
 // suffix, because its three arguments are separate command lines and the word boundaries between
 // them are gone after the quotes are stripped. send-keys stays data: the
 // keys go to the application of the pane, not to a shell of the guard's knowledge.
-const TMUX_SHELL_COMMANDS = new Set(['new-session', 'neww', 'new-window', 'split-window', 'splitw', 'respawn-pane', 'respawnp', 'respawn-window', 'run-shell', 'run', 'if-shell', 'if']);
+const TMUX_SHELL_COMMANDS = new Set(['new-session', 'new', 'neww', 'new-window', 'split-window', 'splitw', 'respawn-pane', 'respawnp', 'respawn-window', 'respawnw', 'run-shell', 'run', 'if-shell', 'if', 'pipe-pane', 'pipep', 'display-popup', 'popup']);
 const TMUX_COMMAND_WORDS = new Set([...TMUX_SHELL_COMMANDS, 'kill-server', 'kill-session', 'kill-window', 'kill-pane', 'send-keys', 'send', 'bind-key', 'bind', 'list-sessions', 'ls', 'list-windows', 'lsw', 'list-panes', 'listp', 'list-clients', 'attach', 'attach-session', 'detach', 'detach-client', 'display-message', 'display', 'has-session', 'has', 'source-file', 'source', 'start-server', 'start', 'switch-client', 'switchc', 'set-option', 'set', 'set-window-option', 'setw', 'show-options', 'show', 'copy-mode', 'select-pane', 'selectp', 'select-window', 'selectw', 'resize-pane', 'resizep']); // words that can stand at the command position of the invocation (the boundary of an option value whose quoted extent is gone)
 const TMUX_VALUE_OPTIONS = new Map([
   ['new-session', new Set(['-c', '-e', '-F', '-f', '-n', '-s', '-t', '-x', '-y'])],
@@ -821,6 +958,12 @@ const TMUX_VALUE_OPTIONS = new Map([
   ['respawn-pane', new Set(['-c', '-e', '-t'])],
   ['respawnp', new Set(['-c', '-e', '-t'])],
   ['respawn-window', new Set(['-c', '-e', '-t'])],
+  ['respawnw', new Set(['-c', '-e', '-t'])],
+  ['new', new Set(['-c', '-e', '-F', '-f', '-n', '-s', '-t', '-x', '-y'])],
+  ['pipe-pane', new Set(['-t'])],
+  ['pipep', new Set(['-t'])],
+  ['display-popup', new Set(['-b', '-c', '-d', '-e', '-h', '-s', '-S', '-t', '-T', '-w', '-x', '-y'])],
+  ['popup', new Set(['-b', '-c', '-d', '-e', '-h', '-s', '-S', '-t', '-T', '-w', '-x', '-y'])],
   ['run-shell', new Set(['-c', '-d', '-t'])],
   ['run', new Set(['-c', '-d', '-t'])],
   ['if-shell', new Set(['-t'])],
@@ -950,17 +1093,8 @@ const hopEnumerates = (cmd, hop) => ENUMERATORS.has(cmd) || /\b(?:pgrep|pidof|ls
 // The signal analysis of the killer is shared with the shell body walk (killerSignalDenial).
 const killerSignalDenial = (cmd, rest) => {
   if (cmd !== 'kill') {
-    let zero = false;
-    for (let j = 0; j < rest.length; j++) {
-      const t = rest[j];
-      if (t === '--' || !t.startsWith('-') || t.length === 1) break;
-      if (PKILL_INFO.has(t)) return null;
-      if (/^-\d+$/.test(t) || /^-[A-Z][A-Za-z0-9]*$/.test(t)) zero = t === '-0';
-      else if (t === '--signal=0') zero = true;
-      else if (t.startsWith('--signal=')) zero = t.slice(9) === '0';
-      else if ((t === '--signal' || (cmd === 'killall' && t === '-s')) && j + 1 < rest.length) { j++; zero = rest[j] === '0'; }
-    }
-    return zero ? null : 'pkill and killall behind xargs run for every line of the input; kill the pid you recorded ($!)';
+    const o = killerOptions(cmd, rest);
+    return o.info || killerIsZero(o) ? null : 'pkill and killall behind xargs run for every line of the input; kill the pid you recorded ($!)';
   }
   const spec = killSignalSpec(rest);
   return spec === 'list' || spec === 'zero' ? null : 'kill behind xargs takes every line of the input as a target (the whole list); kill the pid you recorded ($!)';
@@ -1324,6 +1458,22 @@ const BARE_REDIRECT_WORD = /^(\d*)(&>>|&>|>>|>|<<|<>|<&|>&|<)$/;
 // command of tmux) is un-glued again where it is read, because that re-parse splits on the whitespace it receives.
 const GLUE = '\x1f';
 const keepWord = (span) => (/\s/.test(span) && !/[;&|`(){}<>\n]/.test(span) ? span.replace(/\s/g, GLUE) : span); // every whitespace but the newline is glued, so the span stays one word whatever whitespace it carries (bash runs every whitespace but the newline inside quotes as part of the word; the tokenizer would otherwise split on whitespace bash does not split on); only a span without shell separators, redirects and newlines stays one word; a value that carries them is re-cut by the segment split or the redirect cut anyway and its words are checked in the positions the cut creates
+// The two bytes that bracket a quoted span with shell separators while the text is built; unmarkQuotes removes them and returns the ranges of the spans in
+// the coordinates of the text (the checks read the words of such a span as segments of their own, and the grant of ownership must know they are a string).
+const QUOTE_OPEN = '\x05';
+const QUOTE_CLOSE = '\x06';
+const unmarkQuotes = (marked) => {
+  if (!marked.includes(QUOTE_OPEN)) return { text: marked, quoted: [] };
+  const quoted = [];
+  const open = [];
+  let text = '';
+  for (const ch of marked) {
+    if (ch === QUOTE_OPEN) open.push(text.length);
+    else if (ch === QUOTE_CLOSE) { const from = open.pop(); if (from !== undefined) quoted.push([from, text.length]); }
+    else text += ch;
+  }
+  return { text, quoted };
+};
 const ungluedWords = (words) => words.flatMap((w) => w.split(GLUE)).filter(Boolean); // the words of a re-parsed command line
 const ungluedLine = (line) => line.split(GLUE).join(' '); // one command line string re-parsed by a shell or a wrapper
 const decodeAnsiCBody = (body) => body.replace(ANSI_C_ESCAPE, (_, e) => { // the characters the process receives for the body of one $'...' span
@@ -1571,6 +1721,15 @@ function reason(command, config = guardConfig(), depth = 0, context = null, find
     };
     const first = reading(command);
     if (first) return first;
+    if (String(command).includes('\\\n')) { // a backslash before a newline is removed by the shell with the newline (kill \<newline>-9 -1 runs kill -9 -1), also in the body of a nested shell; the reading above keeps it (inside a comment the pair is no continuation), this one joins the lines, and either reading can refuse
+      const joined = String(command).replace(/\\\n/g, '');
+      if (!netState.seen.has(joined)) {
+        netState.seen.add(joined);
+        if (--netState.left < 0) return NET_LIMIT_MSG;
+        const w = reading(joined);
+        if (w) return w;
+      }
+    }
     const rebound = rebindWords(String(command)); // the words behind an alias, a hash -p or a function that runs its arguments, read as what they stand for
     if (rebound.denial) return rebound.denial;
     if (rebound.text === null || netState.seen.has(rebound.text)) return null;
@@ -1583,7 +1742,8 @@ function reason(command, config = guardConfig(), depth = 0, context = null, find
 }
 function reasonCore(command, config = guardConfig(), depth = 0, context = null, findBody = false) { // context: { text, at } of the outer command (the action of trap runs with its variables); findBody: the line is a body that a find -exec group runs (layerWalk)
   if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed: a body the walk cannot reach is not checked at all, and a hook that runs into its timeout lets the command through
-  let raw = String(command);
+  // eslint-disable-next-line no-control-regex -- \x05 and \x06 mark the quoted spans below, bytes no real command carries
+  let raw = String(command).replace(/[\x05\x06]/g, '');
   const decodedProbe = decodeAnsiC(raw).replace(/["'\\]/g, ''); // the gate probe of both marker replacements below: decoded, without the quotes and backslashes the shell removes from the word (fi\\nd, f''ind, "find", t'm'ux), so the gate decides on the word the process really receives
   if (/\btmux\b/.test(decodedProbe)) raw = raw.replace(/\\;|["'];["']|\$';'|\$'\\x3b'/gi, ` ${TMUX_SEQ} `); // the sequence separator of tmux is a word for tmux, not a shell separator (tmux ls \; kill-server); replaced before the ANSI C decode, which would leave a bare ; indistinguishable from a shell separator (tmux ls $';' kill-server, the hexadecimal escape $'\x3b')
   if (findBody || /\bfind\b/.test(decodedProbe)) raw = raw.replace(/\\;|["'];["']|\$';'|\$'\\x3b'/gi, ` ${FIND_SEQ} `).replace(/\{\}/g, ` ${FIND_SEQ} `); // the words of a find invocation that the split of the shell must not cut: the terminator of a -exec group (the backslash or the quotes go to the shell, find receives ;), also in the ANSI C form, and EVERY {} placeholder of the invocation, also one touching quotes (sh -c 'ls "{}"', $'{}'); the marker keeps the whole invocation in one segment, the {} argument whole, and the group walk of findDenial reads every -exec group (find . -exec true \; -exec kill -9 -1 \;, find . -exec sh -c 'echo hi' {} + -exec kill -9 -1 \;); a body that a find -exec group runs is read in the mode of its find line, so its escaped or quoted ; stays a word of the body (find . -exec sh -c 'echo \; kill -9 -1' \; prints)
@@ -1605,10 +1765,12 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
       const standalone = (at === 0 || /[\s;&|]/.test(s[at - 1])) && (at + q.length >= s.length || /[\s;&|]/.test(s[at + q.length]));
       return standalone ? 'q' : '';
     }
-    return /^#|^[&<>]/.test(inner) || BARE_REDIRECT_WORD.test(inner) ? 'q' + keepWord(inner) : keepWord(q); // the whitespace of a quoted span cannot split it: the span stays one word (env -C '/tmp/dir with space' keeps 'with' out of the command position); a redirect-ish span keeps its content visible under the q prefix; a span with shell separators keeps its words (the segment split cuts at the separators and the words are checked in the positions the cut creates)
+    const marked = /[;&|`(){}\n]/.test(inner);
+    if (/^#|^[&<>]/.test(inner) || BARE_REDIRECT_WORD.test(inner)) return marked ? 'q' + QUOTE_OPEN + keepWord(inner) + QUOTE_CLOSE : 'q' + keepWord(inner);
+    return marked ? q[0] + QUOTE_OPEN + inner + QUOTE_CLOSE + q[q.length - 1] : keepWord(q); // a span with separators stays split into the segments of its words for the checks, and its range is kept for the grant of ownership: an assignment of $! inside a string is text, not a run (the markers leave the text again below). // the whitespace of a quoted span cannot split it: the span stays one word (env -C '/tmp/dir with space' keeps 'with' out of the command position); a redirect-ish span keeps its content visible under the q prefix; a span with shell separators keeps its words (the segment split cuts at the separators and the words are checked in the positions the cut creates)
   };
   const stripped = gitCommitTag ? raw.replace(/(-m|--message|-F|--file|-C|--reuse-message|--reedit-message)(\s+(?:"[^"]*"|'[^']*'|[^\s;&|()`"\\]+))?/g, '$1') : raw;
-  const text = stripped.replace(/"[^"]*"|'[^']*'/g, quotedNeutral).replace(/\$(?=["'])/g, '').replace(/\$\{(\w+)(\[@\])?\}/g, '$$$1$2').replace(/["'\\]/g, '').replace(/(?<=[\dq]?[<>])&(?=[\d-])/g, '\x01'); // ${name} and ${name[@]} to $name and $name[@], also digit-led names (${10} is $10): the braces are parser separators, the variable is not; the quoted duplicated stream keeps its word whole (q>&2 is one word, the words behind it are the command), also with a closed descriptor (q<&-)
+  const { text, quoted } = unmarkQuotes(stripped.replace(/"[^"]*"|'[^']*'/g, quotedNeutral).replace(/\$(?=["'])/g, '').replace(/\$\{(\w+)(\[@\])?\}/g, '$$$1$2').replace(/["'\\]/g, '').replace(/(?<=[\dq]?[<>])&(?=[\d-])/g, '\x01')); // ${name} and ${name[@]} to $name and $name[@], also digit-led names (${10} is $10): the braces are parser separators, the variable is not; the quoted duplicated stream keeps its word whole (q>&2 is one word, the words behind it are the command), also with a closed descriptor (q<&-)
   if (config.credentials.some((re) => re.test(text))) return 'reading credential files (the login of the host, copies of the session settings, provider key and profile files)';
   // Globs (* ? [) in a word with .cred: `cat /home/u/.claude/.cred*` reads credentials although the patterns above need the full name; denial fail-closed.
   if (/[*?[]/.test(text) && /(^|[^A-Za-z0-9_])\.cred/.test(text)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
@@ -1719,8 +1881,18 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
     }
     const args = t.slice(1);
     if (name === 'killall5') return 'killall5 signals every process of the machine except its own process group and the calling shell; end only the processes you started';
-    if (name === 'kill') { const w = killDenial(redirectCut(args), context ? context.text : text, context ? context.at : offset); if (w) return w; }
-    if (name === 'pkill' || name === 'killall') { const w = pkillDenial(name, args, context ? context.text : text, context ? context.at : offset); if (w) return w; }
+    if (name === 'kill') { const w = killDenial(redirectCut(args), context ? context.text : text, context ? context.at : offset, context ? context.scope : offset, context ? context.quoted : quoted); if (w) return w; }
+    if (name === 'pkill' || name === 'killall') { const w = pkillDenial(name, args, context ? context.text : text, context ? context.at : offset, context ? context.scope : offset, context ? context.quoted : quoted); if (w) return w; }
+    if (name === 'jobs') { // jobs -x COMMAND [ARGS] runs the command after it replaced the job specifications in the arguments: the command is read like any other line
+      let k = 0;
+      let runs = false;
+      for (; k < args.length; k++) {
+        if (args[k] === '--') { k++; break; }
+        if (!args[k].startsWith('-') || args[k].length < 2) break;
+        if (args[k].includes('x')) runs = true;
+      }
+      if (runs && k < args.length) { const w = reason(ungluedLine(args.slice(k).join(' ')), config, depth + 1, { text: context ? context.text : text, at: context ? context.at : offset, scope: context ? context.scope : offset, quoted: context ? context.quoted : quoted }); if (w) return w; }
+    }
     if (name === 'find') { const w = findDenial(args); if (w) return w; }
     if (name === 'fuser' && args.some((x) => x.startsWith('-') && /k/i.test(x))) return 'fuser -k signals every process using the file, also processes of other sessions; kill the pid you recorded';
     if (name === 'tmux') { const work = tmuxWork(); const w = tmuxDenial(args, null, null, work); if (w) return w; const r = tmuxShellCommandDenial([name, ...args], (cmd) => reason(cmd, config, depth + 1), work); if (r) return r; } // the shell command of the run commands of tmux is checked like a command; both walks share the memo and the work budget of this evaluation
@@ -1744,7 +1916,7 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
           if (refs.some((v) => variableWrites(v, behind).length > 0)) return 'the action of trap reads the variable when the signal arrives, and an assignment behind the trap can replace the recorded pid before that; assign before the trap'; // any write counts (a condition, a case arm, arithmetic, declare/let/local, +=, an array, read, printf -v, for), the same walk as the ownership of a pid
         }
         const at = exitState ? text.length : offset + t.slice(0, lead).join(' ').length + 1; // the action runs with the variables the command set before trap (pid=$!; trap 'kill $pid' EXIT)
-        const w = reason(ungluedLine(action.join(' ')), config, depth + 1, { text, at }); // the action is re-parsed by the shell, so the quoted whitespace separates again
+        const w = reason(ungluedLine(action.join(' ')), config, depth + 1, { text, at, scope: offset, quoted }); // the action is re-parsed by the shell, so the quoted whitespace separates again
         if (w) return w;
       }
     }

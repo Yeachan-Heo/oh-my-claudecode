@@ -301,8 +301,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     ENV_TASK_TOOL = { OMC_PROVIDER: 'acme', OMC_PROVIDER_GUARD: settings.guardEnv(profile), OMC_PROVIDER_STATE_DIR: STATE_DIR };
   });
   it('(26) kill to every process, to init or to a whole group is refused (kill -9 -1, kill 0, kill 1, killall5), also in wrappers and behind a substitution; an explicit pid or group number, the recorded pid and the job specs pass', () => {
-    const blocked = ['kill -9 -1', 'kill 0', 'kill 1', 'kill -- -1', 'kill -1', 'killall5', 'busybox kill -9 -1', 'sudo kill -9 -1', 'nice kill -9 -1', 'kill -9 -1 &', 'bash -c "kill -9 -1"', 'timeout 30 kill -9 -1 2>/dev/null', 'kill -9 -1; ls', 'kill -s KILL -- -1', 'kill -0 -9 -1'];
-    const passed = ['kill 12345', 'kill -9 1234', 'kill -9 -0 1234', 'kill -- -1234', 'kill -TERM 12345', 'kill %1', 'kill $!', 'kill $$', 'kill', 'kill -l', 'kill --list', 'kill -t', 'kill -0 1234', 'kill -s TERM 1234', 'kill -n 9 1234', 'kill 12345; ls', 'echo kill', 'pkill -0 finder']; // kill -9 -0: the LAST signal specification wins, so -0 only asks
+    const blocked = ['kill -9 -1', 'kill 0', 'kill 1', 'kill -- -1', 'kill -1', 'killall5', 'busybox kill -9 -1', 'sudo kill -9 -1', 'nice kill -9 -1', 'kill -9 -1 &', 'bash -c "kill -9 -1"', 'timeout 30 kill -9 -1 2>/dev/null', 'kill -9 -1; ls', 'kill -s KILL -- -1', 'kill -0 -9 -1', 'kill -9 -0 1234', 'kill -- -1234'];
+    const passed = ['kill 12345', 'kill -9 1234', 'kill -TERM 12345', 'kill %1', 'kill $!', 'kill $$', 'kill', 'kill -l', 'kill --list', 'kill -t', 'kill -0 1234', 'kill -s TERM 1234', 'kill -n 9 1234', 'kill 12345; ls', 'echo kill', 'pkill -0 finder']; // kill -9 -0 1234: bash reads the first signal and takes -0 for a process group (the caller's), so it ends a group
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond('kill -9 -1'))).toMatch(/kill to every process/);
     expect(reasonOf(respond('killall5'))).toMatch(/killall5/);
@@ -359,9 +359,9 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const blocked = ['kill -9 -1 2>/dev/null', 'kill -1 >/dev/null', 'pid=$!; pid=$(pgrep -f x); kill $pid 2>/dev/null || true'];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
   });
-  it('(26j) the LAST signal specification wins: kill -s 0 -s 9 -1 and pkill -0 -9 node are refused, the reverse order only asks and passes', () => {
-    const blocked = ['kill -s 0 -s 9 -1', 'kill --signal 0 --signal 9 -1', 'kill -n 0 -n 9 -1', 'kill -0 -9 -1', 'pkill -0 -9 node', 'pkill --signal 0 -9 node', 'killall -0 -9 node'];
-    const passed = ['kill -s 9 -s 0 1234', 'kill -s 0 -s 9 1234', 'pkill -9 -0 node'];
+  it('(26j) a signal 0 only asks when every signal specification of the command is zero: kill -s 0 -s 9 -1, pkill -0 -9 node and the reverse pkill -9 -0 node are refused', () => {
+    const blocked = ['kill -s 0 -s 9 -1', 'kill --signal 0 --signal 9 -1', 'kill -n 0 -n 9 -1', 'kill -0 -9 -1', 'pkill -0 -9 node', 'pkill --signal 0 -9 node', 'killall -0 -9 node', 'pkill -9 -0 node'];
+    const passed = ['kill -s 9 -s 0 1234', 'kill -s 0 -s 9 1234'];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond('kill -s 0 -s 9 -1'))).toMatch(/kill to every process/);
   });
@@ -1209,6 +1209,58 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const passed = ['PATH=$PATH:./bin\nls', 'PATH+=:./bin\nls', 'export PATH="$PATH:$HOME/.local/bin"\nls', 'echo $PATH', 'echo "$PATH" | tr : "\\n"', 'enable -n kill\ntype -t kill', 'enable -n echo\necho hi', 'MYPATH=x ls'];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond('PATH=./bin:$PATH ls'))).toMatch(/assigning PATH other than by appending/);
+  });
+  const verdicts = (blocked, passed) => ({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) });
+  it('(37a) nested function definitions before a kill of a variable are read in linear time: 20 and 26 levels answer at once, and a nest deeper than the walk follows (40) is refused', () => {
+    const nest = (n) => `${Array.from({ length: n }, (_, i) => `f${i}() {`).join(' ')} :; ${Array.from({ length: n }, () => '};').join(' ')}`;
+    const started = Date.now();
+    const answers = [
+      respond(`pid=-1; ${nest(20)} kill -9 "$pid"`),
+      respond(`sleep 5 & pid=$!; ${nest(20)} kill "$pid"`),
+      respond(`pid=-1; ${nest(26)} kill -9 "$pid"`),
+      respond(`sleep 5 & pid=$!; ${nest(40)} kill "$pid"`),
+    ];
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(answers.map(denied)).toEqual([true, false, true, true]);
+    expect(denied(respond(`pid=-1; ${nest(12)}  g() { pid=$!; }; kill -9 "$pid"`))).toBe(true);
+    expect(denied(respond(`pid=-1; f() { g() { pid=$(cat x); }; }; kill -9 "$pid"`))).toBe(true);
+  });
+  it('(37b) a pid is the sessions own only when the assignment of $! ran in the shell of the kill: behind && or ||, in a branch or loop body that closed, a subshell, a pipe, a background command and a function that is not called grant nothing', () => {
+    const blocked = ['pid=-1; false && pid=$!; kill -9 "$pid"', 'pid=-1; true || pid=$!; kill -9 "$pid"', 'pid=-1; if false; then pid=$!; fi; kill -9 "$pid"', 'pid=-1; (pid=$!); kill -9 "$pid"', 'pid=-1; f() { pid=$!; }; kill -9 "$pid"', 'pid=-1; for i in 1; do pid=$!; done; kill -9 "$pid"', 'pid=-1; case x in y) pid=$!;; esac; kill -9 "$pid"', 'pid=-1; echo | pid=$!; kill -9 "$pid"', 'pid=-1; pid=$! & kill -9 "$pid"', 'pid=-1; false && { pid=$!; }; kill -9 "$pid"', 'pid=-1; x=$(pid=$!); kill -9 "$pid"', 'pid=-1; while false; do pid=$!; done; kill -9 "$pid"', 'pid=-1; false && pid=$!; kill -9 $pid', 'pid=-1; true && true || pid=$!; kill "$pid"', 'pid=-1; sleep 1 & pid=$!; false && pid=-1; kill "$pid"', 'pid=-1; echo "x; pid=$!"; kill -9 "$pid"', "pid=-1; echo 'x; pid=$!'; kill -9 \"$pid\"", 'pid=-1; cat <<EOF\npid=$!\nEOF\nkill -9 "$pid"', 'pid=-1; echo hi # x; pid=$!\nkill -9 "$pid"', 'pid=-1; { sleep 1 & pid=$!; } & kill "$pid"', 'pid=-1; { sleep 1 & pid=$!; } | cat; kill "$pid"', 'pid=-1; echo | { pid=$!; }; kill "$pid"', 'pid=-1; f() { pid=$!; }; true && f; kill "$pid"', 'pid=-1; f() { pid=$!; }; g() { f; }; g; kill "$pid"', 'pid=-1; : $(pid=$!); kill "$pid"', 'pid=-1; pid=$! |& cat; kill "$pid"'];
+    const passed = ['sleep 1 & pid=$!; kill "$pid"', 'sleep 1 & pid=$!; false && kill "$pid"', 'if true; then sleep 1 & pid=$!; kill "$pid"; fi', 'for i in 1 2; do sleep 1 & pid=$!; kill "$pid"; done', 'f() { sleep 1 & p=$!; kill "$p"; }', 'start() { sleep 5 & pid=$!; }; start; kill $pid', '( sleep 1 & pid=$!; kill "$pid" )', '{ sleep 1 & pid=$!; }; kill "$pid"', 'pid=$!; false && pid=$!; kill "$pid"', 'while true; do sleep 1 & pid=$!; kill "$pid"; break; done', 'bash -c "sleep 1 & pid=\\$!; kill \\$pid"', "sh -c 'sleep 1 & pid=$!; kill $pid'", 'sleep 1 & pid=$!; echo "done; ok"; kill "$pid"', 'sleep 1 & pid=$!; { echo a; } | cat; kill "$pid"', 'sleep 1 & pid=$!; cat <<EOF\nx\nEOF\nkill "$pid"'];
+    expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
+  });
+  it('(37c) the options of pkill and killall are read to the end: a signal behind the pattern, a long option or an abbreviation, a glued value and the value of another option keep a signal zero and a parent from passing', () => {
+    const blocked = ['pkill -0 -f node --signal 9', 'pkill -0 -f node --signal TERM', 'pkill -0 node --sig 9', 'pkill -0 node --signal=KILL', 'pkill node -9', 'pkill -0 node -KILL', 'pkill -0 -9 node', 'pkill -9 -0 node', 'pkill -9 node --signal 0', 'killall -0 node --signal 9', 'killall -0 node -s 9', 'killall -0 node -sKILL', 'killall node -9', 'killall -0 node --sig=9', 'pkill -P $! node --signal 9 -P 1', 'pkill -P 1 node', 'pkill node -P 1', 'pkill -P $! -P 1 node', 'pkill -P -5 node', 'xargs pkill -0 node --signal 9', 'echo x | xargs killall -0 node --signal 9'];
+    const passed = ['pkill -0 -f node', 'pkill -0 node', 'pkill -0 -x -u root node', 'pkill -0 node -s 9', 'pkill -0 -s 9 node', 'pkill --signal 0 node', 'pkill node --signal=0', 'pkill -P $! node', 'pkill -P $! -f node', 'pkill node -P $!', 'pkill --parent=$! node', 'pkill -l', 'pkill --help', 'pkill node --help', 'killall -0 node', 'killall node -s 0', 'killall -l', 'pkill -P $! node --signal 9', 'pkill -0 -u 1000 node'];
+    expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
+  });
+  it('(37d) the signal chosen before the option terminator stays: kill -0 -- $$ and kill -s 0 -- $! ask and pass, a signal that ends a process before it still needs an owned target', () => {
+    const blocked = ['kill -9 -- $pid', 'kill -s KILL -- $(cat x)', 'kill -- $pid', 'kill -9 -- 0', 'kill -- 1'];
+    const passed = ['kill -0 -- $$', 'kill -s 0 -- $$', 'kill -n 0 -- $!', 'kill -0 -- $pid', 'kill -0 -- -1234', 'kill -9 -- $$', 'kill -9 -- $!', 'kill -TERM -- 1234'];
+    expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
+  });
+  it('(37e) a negative number is a process group, never a pid of this session: kill -9 -- -12345, kill -9 -12345 and kill -s 9 -12345 are refused with every spelling, a second dash number behind the signal too', () => {
+    const blocked = ['kill -9 -- -12345', 'kill -9 -12345', 'kill -s 9 -12345', 'kill -s 9 -- -12345', 'kill -- -12345', 'kill -TERM -12345', 'kill -9 12345 -12345', 'kill -9 -0', 'kill -9 -1 -12345', 'sudo kill -9 -12345', 'bash -c "kill -9 -- -12345"', 'kill $(jobs -p) -12345', 'kill -9 $$ -12345', 'pkill -P -12345 node', 'echo x | xargs kill -9 -12345'];
+    const passed = ['kill -9 12345', 'kill 12345', 'kill -0 -- -12345', 'kill -9 %1', 'kill -l', 'kill -9 $!'];
+    expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('kill -9 -- -12345'))).toMatch(/not known to be a pid|whole process group|kill to every process/);
+  });
+  it('(37f) jobs -x runs its command after replacing job specifications: the command is read like a line of its own, also behind options, --, a wrapper and a substitution', () => {
+    const blocked = ['jobs -x kill -9 -1', 'jobs -lx kill -9 -1', 'jobs -xl kill -9 -1', 'jobs -l -x kill -9 -1', 'jobs -x -- kill -9 -1', 'jobs -x kill $pid', 'jobs -x pkill -f node', 'jobs -x sh -c "kill -9 -1"', 'jobs -x jobs -x kill -9 -1', 'sleep 1 & jobs -x kill -9 -- -1', 'jobs -x kill -9 $(pgrep -f x)', 'jobs -x kill -9 $! $(cat pids)', 'jobs -x killall node', 'jobs -x tmux kill-server', 'sudo jobs -x kill -9 -1', 'command jobs -x kill -9 -1', 'builtin jobs -x kill -9 -1'];
+    const passed = ['jobs', 'jobs -l', 'jobs -p', 'jobs -x echo %1', 'jobs -x kill %1', 'sleep 1 & pid=$!; jobs -x kill "$pid"', 'jobs -x ls'];
+    expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
+  });
+  it('(37g) a backslash before a newline is removed by the shell with the newline, so the line it joins is read as one: kill \\<newline>-9 -1 in a nested shell, a body of eval, watch, su and an ANSI C body; a comment keeps the pair as two lines', () => {
+    const nl = '\\\n';
+    const blocked = [`kill ${nl}-9 -1`, `bash -c 'kill ${nl}-9 -1'`, `bash -c "kill ${nl}-9 -1"`, `bash -c $'kill ${nl}-9 -1'`, `sh -c 'ki${nl}ll -9 -1'`, `eval 'kill ${nl}-9 -1'`, `su -c 'kill ${nl}-9 -1'`, `watch 'kill ${nl}-9 -1'`, `bash -c 'bash -c "kill ${nl}-9 -1"'`, `trap 'kill ${nl}-9 -1' EXIT`, `kill -9 ${nl}-1`, `find /proc -exec kill -9 ${nl}{} \\;`, `echo hi # note ${nl}kill -9 -1`, `pkill ${nl}-f node`, `xargs ${nl}kill -9 <<< 1`];
+    const passed = [`echo a${nl}b`, `bash -c 'echo a ${nl}b'`, `ls ${nl}-l`, `kill ${nl}-0 $$`, `kill -9 ${nl}$!`, `git commit -m 'a ${nl}b'`];
+    expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
+  });
+  it('(37h) tmux commands that run a shell command are read: pipe-pane (with -t, -o and the alias pipep), display-popup (popup), the aliases new and respawnw, behind a sequence separator and a socket option; a pipe-pane that only closes the pipe passes', () => {
+    const blocked = ["tmux pipe-pane 'kill -9 -1'", "tmux pipe-pane -o -t %1 'kill -9 -1'", "tmux pipe-pane -t %1 'pkill -f node'", "tmux pipep 'kill -9 -1'", "tmux display-popup 'kill -9 -1'", "tmux display-popup -E -w 80 -h 20 -t %1 'kill -9 -1'", "tmux popup -E 'pkill node'", "tmux new -d 'kill -9 -1'", "tmux respawnw -k 'kill -9 -1'", "tmux -L w pipe-pane 'kill -9 -1'", "tmux ls \\; pipe-pane 'kill -9 -1'", "tmux -f /dev/null pipe-pane -t x 'kill -9 -1'", "tmux pipe-pane -O 'kill $pid'", "tmux pipe-pane -I 'tmux kill-server'", "bash -c \"tmux pipe-pane 'kill -9 -1'\"", "tmux display-popup -d /tmp 'tmux kill-server'"];
+    const passed = ['tmux pipe-pane -t %1', 'tmux pipe-pane', "tmux pipe-pane -o 'cat >> /tmp/pane.log'", "tmux pipe-pane -t %1 'cat > out.txt'", "tmux display-popup 'echo hi'", "tmux popup -E 'less log.txt'", "tmux send-keys 'kill -9 -1' Enter", "tmux bind-key x run-shell 'kill -9 -1'"];
+    expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
   });
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
