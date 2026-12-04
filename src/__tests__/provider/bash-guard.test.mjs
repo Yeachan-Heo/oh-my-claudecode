@@ -307,9 +307,9 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(reasonOf(respond('kill -9 -1'))).toMatch(/kill to every process/);
     expect(reasonOf(respond('killall5'))).toMatch(/killall5/);
   });
-  it('(26b) kill to a value that is not known to be a pid of this session is refused: variables without a check, substitutions, pid files and names; a pid recorded with $! and a variable checked above 1 pass', () => {
-    const blocked = ['kill $pid', 'kill "${pid}"', 'kill -9 $p', 'kill $(cat server.pid)', 'kill `cat server.pid`', 'sudo kill $(cat server.pid)', 'pid=$(cat server.pid); kill "$pid"', 'p=$(cat server.pid); if [ "$p" -gt 0 ]; then kill "$p"; fi', 'while read p; do kill "$p"; done < pids.txt', 'kill 1'];
-    const passed = ['kill $(jobs -p)', 'pid=$!; kill -9 "$pid"', 'pid=$!; kill "${pid}"', 'p=$(cat server.pid); [ "$p" -gt 1 ] && kill "$p"', 'p=$(cat server.pid); test "$p" -ge 2 && kill "$p"', '[ "$p" -gt 1 ] && kill "$p"', 'while read p; do [ "$p" -gt 1 ] && kill "$p"; done < pids.txt'];
+  it('(26b) kill to a value that is not known to be a pid of this session is refused: variables, substitutions, pid files and names, also behind a numeric comparison; a pid recorded with $! passes', () => {
+    const blocked = ['kill $pid', 'kill "${pid}"', 'kill -9 $p', 'kill $(cat server.pid)', 'kill `cat server.pid`', 'sudo kill $(cat server.pid)', 'pid=$(cat server.pid); kill "$pid"', 'p=$(cat server.pid); if [ "$p" -gt 0 ]; then kill "$p"; fi', 'while read p; do kill "$p"; done < pids.txt', 'kill 1', 'pid=$(cat server.pid); [ "$pid" -gt 1 ] && kill "$pid"', 'p=$(cat server.pid); test "$p" -ge 2 && kill "$p"', '[ "$p" -gt 1 ] && kill "$p"', 'while read p; do [ "$p" -gt 1 ] && kill "$p"; done < pids.txt', '[[ $p > 1 ]] && kill $p', 'p=$(cat server.pid); [ "$p" -gt 1 ] || exit 1; kill "$p"', 'p=$(cat server.pid); [ "$p" -eq $$ ] && kill "$p"', 'p=$(cat server.pid); (( p > 1 )) && kill "$p"'];
+    const passed = ['kill $(jobs -p)', 'pid=$!; kill -9 "$pid"', 'pid=$!; kill "${pid}"', 'pid=$!; [ "$pid" -gt 1 ] && kill "$pid"'];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond('kill $(cat server.pid)'))).toMatch(/command substitution/);
     expect(reasonOf(respond('kill $pid'))).toMatch(/not known to be a pid/);
@@ -372,8 +372,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(reasonOf(respond('kill $(jobs -p) -1'))).toMatch(/command substitution/);
   });
   it('(26l) the state of a variable is read in statement order: pid=$!; pid=$(pgrep -f x); kill $pid is refused and a check behind the kill does not help', () => {
-    const blocked = ['pid=$!; pid=$(pgrep -f x); kill $pid', '[ $p -gt 1 ]; p=$(cat /tmp/x); kill $p', 'kill $p; [ $p -gt 1 ]'];
-    const passed = ['pid=$!; kill -9 "$pid"', '[ "$p" -gt 1 ] && kill "$p"', 'p=$(cat server.pid); test "$p" -ge 2 && kill "$p"'];
+    const blocked = ['pid=$!; pid=$(pgrep -f x); kill $pid', '[ $p -gt 1 ]; p=$(cat /tmp/x); kill $p', 'kill $p; [ $p -gt 1 ]', 'pid=$!; pid=$(cat f); [ "$pid" -gt 1 ]; kill $pid'];
+    const passed = ['pid=$!; kill -9 "$pid"', 'pid=$!; [ "$pid" -gt 1 ] && kill "$pid"'];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
   });
   it('(26m) wrapper options are read per wrapper: flock -n keeps its lock file, sudo -s does not eat the command, timeout takes 1.5, su and runuser find -c behind the user word, taskset takes --cpu-list 0-3, xargs -I takes its word', () => {
@@ -519,7 +519,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
   });
   it('(28b) an assignment in an if/while/until condition, a case arm or behind declare/local/typeset/let cancels the recorded pid before a kill of the variable', () => {
     const blocked = ['pid=$!; if pid=$(pgrep -f node); then kill -9 $pid; fi', 'pid=$!; while pid=$(pgrep -f node); do kill -9 $pid; done', 'pid=$!; until pid=$(pgrep -f node); do :; done; kill -9 $pid', 'pid=$!; case x in x) pid=$(pgrep -f node);; esac; kill -9 $pid', 'pid=$!; declare pid=$(pgrep -f node); kill -9 $pid', 'pid=$!; local pid=$(pgrep -f node); kill -9 $pid', 'pid=$!; typeset pid=$(pgrep -f node); kill -9 $pid', 'pid=$!; let pid=$(pgrep -f node); kill -9 $pid'];
-    const passed = ['pid=$!; if [ $pid -gt 1 ]; then kill -9 $pid; fi', 'p=$(cat server.pid); [ "$p" -gt 1 ] && kill "$p"', 'pid=$!; kill -9 "$pid"', 'while read p; do [ "$p" -gt 1 ] && kill "$p"; done < pids.txt', 'pid=$!; if true; then kill -9 "$pid"; fi'];
+    const passed = ['pid=$!; if [ $pid -gt 1 ]; then kill -9 $pid; fi', 'pid=$!; kill -9 "$pid"', 'pid=$!; if true; then kill -9 "$pid"; fi'];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond('pid=$!; if pid=$(pgrep -f node); then kill -9 $pid; fi'))).toMatch(/not known to be a pid/);
   });
@@ -1058,6 +1058,157 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect({ missed: blocked.filter((c) => !denied(respond(c))) }).toEqual({ missed: [] });
     expect(reasonOf(respond("pid=$!; trap 'kill $pid' EXIT; pid+=4242"))).toMatch(/not known to be a pid or group of this session/);
     expect(reasonOf(respond("pid=$!; trap 'kill $pid' TERM; pid+=4242"))).toMatch(/assignment behind the trap/);
+  });
+  it('(36a) a numeric comparison is no proof that a pid belongs to the session: a pid read from a file, a substitution or an argument stays refused behind -gt, -ge, [[ > ]], || true and a check behind the kill, while the recorded pid passes with and without the check', () => {
+    const blocked = [
+      'pid=$(cat server.pid); [ "$pid" -gt 1 ] && kill "$pid"',
+      'pid=$(cat server.pid); test "$pid" -ge 2 && kill "$pid"',
+      'pid=$(cat server.pid); [[ $pid > 1 ]] && kill $pid',
+      'pid=$(cat server.pid); if [ "$pid" -gt 1 ]; then kill "$pid"; fi',
+      'pid=$(cat server.pid); [ "$pid" -gt 1 ] || true; kill "$pid"',
+      'pid=$(cat server.pid); [ "$pid" -eq $$ ] || true; kill "$pid"',
+      'while read p; do [ "$p" -gt 1 ] && kill "$p"; done < pids.txt',
+      'for p in $(cat server.pid); do [ "$p" -gt 1 ] && kill $p; done',
+      'pid=$!; pid=$(cat server.pid); [ "$pid" -gt 1 ]; kill "$pid"',
+      'p=$1; [ "$p" -gt 1 ] && kill "$p"',
+      'kill $p; [ "$p" -gt 1 ]'
+    ];
+    const passed = ['pid=$!; kill "$pid"', 'pid=$!; [ "$pid" -gt 1 ] && kill "$pid"', 'kill $!', 'kill 4242', 'kill %1'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('pid=$(cat server.pid); [ "$pid" -gt 1 ] && kill "$pid"'))).toMatch(/not known to be a pid or group of this session/);
+  });
+  it('(36b) an alias is read as the words it stands for: the alias of a kill, of a wrapper, of an alias, with a trailing space, defined by eval or in a function and used on a later line, in a pipeline, a substitution, a block or behind a wrapper is refused in every mode of the shell; an unused, removed, quoted, harmless or own-pid alias passes', () => {
+    const SH = 'shopt -s expand_aliases';
+    const blocked = [
+      `${SH}\nalias k='kill -9 -1'\nk`,
+      `alias k='kill -9 -1'\nk`,
+      `${SH}; alias k='kill -9 -1'; k`,
+      `${SH}\nalias k=kill\nk -9 -1`,
+      `${SH}\nalias e=env\ne kill -9 -1`,
+      `${SH}\nalias e='env '\nalias k='kill -9 -1'\ne k`,
+      `${SH}\nalias s='sudo '\nalias k='kill -9 -1'\ns k`,
+      `${SH}\nalias k='kill -9 -1'\nalias a=k\na`,
+      `${SH}\nalias a=b b=c\nalias c='kill -9 -1'\na`,
+      `${SH}\nalias n=''\nn kill -9 -1`,
+      `${SH}\neval "alias k='kill -9 -1'"\nk`,
+      `${SH}\nalias k='kill -9 -1'\neval k`,
+      `${SH}\nalias k='kill -9 -1'\necho | k`,
+      `${SH}\nalias k='kill -9 -1'\necho $(k)`,
+      `${SH}\nalias k='kill -9 -1'\ntime k`,
+      `${SH}\nalias k='kill -9 -1'\nif true; then k; fi`,
+      `${SH}\nalias k='kill -9 -1'\nf() { k; }\nf`,
+      `${SH}\nf() { alias k='kill -9 -1'; }\nf\nk`,
+      `${SH}\nalias k=kill\\ -9\\ -1\nk`,
+      `${SH}\nalias k='echo hi; kill -9 -1'\nk`,
+      `${SH}\nalias -- k='kill -9 -1'\nk`,
+      `${SH}\nbuiltin alias k=kill\nk -9 -1`,
+      `${SH}\nalias echo='kill -9 -1; echo'\necho hi`,
+      `${SH}\nalias k='kill -9 -1'\nk # note`,
+      `${SH}\nalias -g K='kill -9 -1'\necho hi | K`,
+      `${SH}\nalias -g K='kill -9 -1'\nsudo K`,
+      `${SH}\nalias k='pkill -f worker'\nk`,
+      `${SH}\nalias k='kill -9 $pid'\nk`,
+      `${SH}\nn=k\nalias "$n=kill -9 -1"\nk`,
+      `${SH}\nBASH_ALIASES[k]='kill -9 -1'\nk`,
+      `${SH}\ndeclare -A BASH_ALIASES\nBASH_ALIASES[k]=kill\nk -9 -1`,
+      `${SH}\na="alias k='kill -9 -1'"\neval "$a"\nk`,
+      `${SH}\n. /dev/stdin <<< "alias k='kill -9 -1'"\nk`,
+      `${SH}\nalias k='$(echo kill) -9 -1'\nk`,
+      `bash -c "${SH}; alias k='kill -9 -1'\nk"`
+    ];
+    const passed = [
+      `${SH}\nalias k='kill -9 -1'\nunalias k\nk`,
+      `${SH}\nalias k='kill -9 -1'\nunalias -a\nk`,
+      `alias k='kill -9 -1'`,
+      `${SH}\nalias ll='ls -l'\nll`,
+      `${SH}\nalias ls='ls --color'\nls`,
+      `${SH}\nalias k='kill -9 -1'\n'k'`,
+      `${SH}\npid=$!\nalias k='kill -9 $pid'\nk`,
+      `${SH}\nalias gs='git status'\ngs\nalias`,
+      `${SH}\nBASH_ALIASES[ll]='ls -l'\nll`,
+      'grep -c alias README.md',
+      'echo alias.co'
+    ];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond(`${SH}\nalias k='kill -9 -1'\nk`))).toMatch(/kill to every process/);
+    expect(reasonOf(respond(`${SH}\nn=k\nalias "$n=kill -9 -1"\nk`))).toMatch(/alias with a computed name/);
+  });
+  it('(36c) hash -p and a function that runs its arguments rebind the words behind them: hash -p /usr/bin/kill ls, f() { "$@"; }, $1 $2, eval "$*", time/sudo/sh -c "$*" and a function that hands its parameters on are refused; functions that do not run their arguments and hash of a harmless program pass', () => {
+    const blocked = [
+      'hash -p /usr/bin/kill ls\nls -9 -1',
+      'hash -p /usr/bin/kill ls; ls -9 -1',
+      'hash -p /usr/bin/kill ls; echo hi | ls -9 -1',
+      'f() { "$@"; }\nf kill -9 -1',
+      'function f { "$@"; }\nf kill -9 -1',
+      'f() { $1 $2 $3; }\nf kill -9 -1',
+      'f() { eval "$*"; }\nf kill -9 -1',
+      'f() { time "$@"; }\nf kill -9 -1',
+      'f() { if "$@"; then :; fi; }\nf kill -9 -1',
+      'f() { xargs "$@" < /dev/null; }\necho 1 | f kill -9 -1',
+      'f() { bash -c "$*"; }\nf kill -9 -1',
+      'f() { g "$@"; }\ng() { "$@"; }\nf kill -9 -1',
+      'f() { sudo "$@"; }\nf kill -9 -1',
+      'f() { nice -n 5 "$@"; }\nf kill -9 -1',
+      'f() { env FOO=1 "$@"; }\nf kill -9 -1',
+      'f() { "${@}"; }\nf kill -9 -1',
+      'kill() { "$@"; }\nkill -9 -1',
+      'ls() { kill -9 -1; }\nls'
+    ];
+    const passed = [
+      'f() { echo hi; }\nf',
+      'log() { echo "$@"; }\nlog hello',
+      'f() { "$@"; }\nf echo hi',
+      'f() { "$@"; }\nf kill $!',
+      'hash -p /usr/bin/kill ls',
+      'hash -p /usr/bin/kill ls\necho ls',
+      'hash -p /bin/echo e\ne hi',
+      'hash -r'
+    ];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+  });
+  it('(36d) a command word that is a variable this command assigned, or a positional parameter it set, or the output of a substitution runs a command the guard cannot read: refused; a variable from the environment and a plain read pass', () => {
+    const blocked = [
+      'x=kill; $x -9 -1',
+      'x=kill\n$x -9 -1',
+      'x="kill -9 -1"; $x',
+      'x=kill; "$x" -9 -1',
+      'x=kill; ${x} -9 -1',
+      'x=$(echo kill); $x -9 -1',
+      'set -- kill -9 -1; "$@"',
+      'c="kill -9 -1"; bash -c "$c"',
+      'c="kill -9 -1"; sh -c $c',
+      'x=kill; find . -exec $x -9 -1 {} \\;',
+      'x=kill; echo | xargs $x -9 -1',
+      "x=kill; trap '$x -9 -1' EXIT",
+      'x=kill; trap "$x -9 -1" EXIT',
+      '$(echo kill) -9 -1',
+      'x=ls; $x -l'
+    ];
+    const passed = ['$EDITOR file', 'x=kill; echo $x', 'echo $(date)', 'x=$(date); echo "$x"', 'f() { "$@"; }', 'echo $((1 + 2))'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('x=kill; $x -9 -1'))).toMatch(/command word \$x is a variable/);
+    expect(reasonOf(respond('$(echo kill) -9 -1'))).toMatch(/output of a command substitution/);
+  });
+  it('(36e) PATH is only appended to, the handler of unknown commands and a builtin loaded from a library are refused: a directory in front of the system ones can hide a program of the name of any later command', () => {
+    const blocked = [
+      'PATH=./bin:$PATH\nls',
+      'export PATH=./bin:$PATH\nls',
+      'PATH=./bin:$PATH ls',
+      'PATH=./bin ls',
+      'env PATH=./bin:$PATH ls',
+      'read PATH <<< ./bin\nls',
+      'declare -x PATH=./bin:$PATH\nls',
+      'printf -v PATH %s ./bin\nls',
+      'cd bin; PATH=.:$PATH ls',
+      'PATH=/usr/bin:/bin\nls',
+      'export PATH="$HOME/.local/bin:$PATH"\nls',
+      'command_not_found_handle() { kill -9 -1; }\nnosuchcmd',
+      'command_not_found_handle() { true; }\nnosuchcmd',
+      'enable -f ./x.so ls\nls'
+    ];
+    const passed = ['PATH=$PATH:./bin\nls', 'PATH+=:./bin\nls', 'export PATH="$PATH:$HOME/.local/bin"\nls', 'echo $PATH', 'echo "$PATH" | tr : "\\n"', 'enable -n kill\ntype -t kill', 'enable -n echo\necho hi', 'MYPATH=x ls'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('PATH=./bin:$PATH ls'))).toMatch(/assigning PATH other than by appending/);
   });
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');

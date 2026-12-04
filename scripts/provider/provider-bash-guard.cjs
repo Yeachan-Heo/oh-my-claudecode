@@ -418,11 +418,13 @@ const gitSubcommand = (t) => { for (let i = 0; i < t.length; i++) { if (GIT_OPTI
 const isClaudeBinary = (t, config) => /^(~|\.\/|\.\.\/|\/)/.test(t) && (config.binary.test(t) || /\/claude\/versions\//.test(t) || /\/versions\/\d+\.\d+\.\d+/.test(t));
 
 // ---- kill rules: the worker ends only processes of its own session ----
-// A pid is known to belong to this session when it is a number greater than 1 (the pids the session
-// started are known to it), the recorded pid $!, the shell pid $$, a job spec, or a variable whose
-// state at the position of the kill is still the recorded pid or a variable checked against 1 in a
-// test in the same command; a later write cancels the recorded pid (pid=$!; pid=$(pgrep -f x);
-// kill $pid is a foreign pid) and a check behind the kill does not help (kill $p; [ $p -gt 1 ]).
+// A pid is known to belong to this session when it is a number greater than 1 (a number the command
+// itself spells), the recorded pid $!, the shell pid $$, a job spec, or a variable whose state at the
+// position of the kill is still the recorded pid; a later write cancels the recorded pid (pid=$!;
+// pid=$(pgrep -f x); kill $pid is a foreign pid). A comparison is no proof of ownership: a lower bound
+// ([ "$pid" -gt 1 ], test "$pid" -ge 2, [[ $pid > 1 ]]) excludes init and not the processes of other
+// sessions, a pid read from a file, a substitution or an argument stays foreign after it, and a test
+// that does not guard the kill (a check behind it, `|| true`) proves nothing at all.
 // Every write counts, not only the bare name=value: an appended value (pid+=...), an element or an
 // array (pid[0]=, pid=(...)), read/mapfile/readarray/getopts and printf -v / wait -p / coproc /
 // for / select with the name, a name or a code word that is a variable (read "$v", eval "$cmd":
@@ -505,14 +507,7 @@ const variableWrites = (name, source) => {
   return writes;
 };
 const variableOwnAt = (name, text, at) => {
-  const before = text.slice(0, at);
-  const events = variableWrites(name, before).map((w) => ({ index: w.index, own: w.own, always: w.always }));
-  const checks = new RegExp(`\\$\\{?${name}\\}?\\s+(?:(-gt|>)\\s+(\\d+)|(-ge|>=)\\s+(\\d+)|(-eq|==|=)\\s+\\$\\$)`, 'g');
-  for (let m = checks.exec(before); m; m = checks.exec(before)) {
-    if (m[1] !== undefined) events.push({ index: m.index, own: Number(m[2]) >= 1 });
-    else if (m[3] !== undefined) events.push({ index: m.index, own: Number(m[4]) >= 2 });
-    else events.push({ index: m.index, own: true });
-  }
+  const events = variableWrites(name, text.slice(0, at)).map((w) => ({ index: w.index, own: w.own, always: w.always }));
   if (events.some((e) => e.always)) return false; // a function that writes the name is defined before the position: its call can stand anywhere
   events.sort((x, y) => x.index - y.index);
   let own = false;
@@ -1225,11 +1220,32 @@ const watchCommandAt = (v, k) => {
 // word, no assignment). `findBody`: the words are a find -exec group, so a layer line it runs is read in the
 // mode of its find line. `place`: { line, before } the line the words come from and the text in front of it
 // (the outer line in front of a substitution), so the action of trap reads the variables the command set.
+// A command word that is a variable stands for the command its value holds, and the value is not read: when the same input assigned the
+// variable (x=kill; $x -9 -1), or set the positional parameters (set -- kill -9 -1; "$@"), the command is refused. Variables of the environment
+// and of the arguments of a function are not state of this input. The layer walks read the whole input: a body of sh -c, eval, su -c, a find -exec
+// group and the like is not given the position of its own line.
+const WORD_STATE = /^\$\{?([A-Za-z_]\w*)\}?$|^\$([@*0-9])$/;
+const WORD_STATE_MESSAGE = (word) => `the command word ${word} is a variable this command assigns; its value is the command that runs and is not checked, write the command out`;
+const spelledAsRead = (s) => s.replace(/\$(?=["'])/g, '').replace(/\$\{(\w+)(\[@\])?\}/g, '$$$1$2').replace(/["'\\]/g, ''); // the spelling the variable rules read (the quote-stripped text of reason)
+const layerWordAssigned = (word, place) => {
+  if (!place || !String(word).includes('$')) return false;
+  const m = WORD_STATE.exec(String(word).replace(/^["']|["']$/g, ''));
+  if (!m) return false;
+  const holder = place.holder;
+  if (m[1] === undefined) return /(?<![\w$])set\s+--?(?:\s|$)/.test(holder.seen);
+  if (!holder.assigned.has(m[1])) holder.assigned.set(m[1], new RegExp(`(?<![\\w$])${m[1]}(?!\\w)`).test(holder.seen) && variableWrites(m[1], holder.seen).length > 0); // a name that never stands in the text without a $ before it is not written there: the cheap test keeps the walk over the writes off the long lines that only read variables
+  return holder.assigned.get(m[1]);
+};
 const layerWalk = (words, config, depth, findBody = false, argv = false, place = null) => {
-  const inner = (line) => reason(line, config, depth + 1, null, findBody);
+  const inner = (line) => {
+    const lead = String(line).includes('$') ? /^\s*(\$\{?[A-Za-z_]\w*\}?|\$[@*0-9])(?=\s|$)/.exec(String(line).replace(/^\s*["']/, '')) : null;
+    if (lead && layerWordAssigned(lead[1], place)) return WORD_STATE_MESSAGE(lead[1]);
+    return reason(line, config, depth + 1, null, findBody);
+  };
   const v = words.map((w) => w.v);
   for (let i = 0; i < v.length;) {
     if (!argv && (words[i].assign || (words[i].plain && HOP_WORDS.has(v[i])))) { i++; if (v[i - 1] === 'time' && /^-(?:p|-posix)$/.test(v[i] ?? '')) i++; continue; }
+    if (v[i].includes('$') && layerWordAssigned(v[i], place)) return WORD_STATE_MESSAGE(v[i]);
     const program = base(v[i]);
     const args = v.slice(i + 1);
     if (SHELLS.has(program)) { for (const body of shellBodies(args)) { const r = inner(body); if (r) return r; } return null; }
@@ -1294,7 +1310,8 @@ const layerWalk = (words, config, depth, findBody = false, argv = false, place =
 };
 const layerDenial = (line, config, depth, before = '') => {
   const { commands, subs } = shellCommands(line);
-  for (const words of commands) { const r = layerWalk(words, config, depth, false, false, { line, before }); if (r) return r; }
+  const holder = { seen: spelledAsRead(before + line), assigned: new Map() };
+  for (const words of commands) { const r = layerWalk(words, config, depth, false, false, { line, before, holder }); if (r) return r; }
   for (const sub of subs) { const r = layerDenial(sub.text, config, depth, before + line.slice(0, sub.from)); if (r) return r; }
   return null;
 };
@@ -1335,6 +1352,170 @@ const NET_PROGRAMS = new Set([...WRAPPERS].filter((p) => !['su', 'runuser', 'eva
 const NET_WORD = /(?:\$'(?:[^'\\]|\\.)*'|'[^']*'|"(?:[^"\\]|\\.)*"|\\.|\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|[^\s;&|(){}`'"\\])+/g;
 const NET_LIMIT = 64;
 const NET_LIMIT_MSG = 'the command has more wrapper options or variable words behind a wrapper than the analysis limit of the guard (sixty-four readings); simplify the invocation';
+// ---- state that rebinds a later command word: alias, hash -p, a function that runs its arguments ----
+// The analysis reads one segment at a time and the words of a segment as they stand, so a word that an earlier
+// part of the same input gave a new meaning would pass as the harmless word it spells (alias k='kill -9 -1', then
+// k on the next line; hash -p /usr/bin/kill ls, then ls -9 -1; f() { "$@"; }, then f kill -9 -1). The definitions
+// are read from the text with its quotes (the value of an alias is the unquoted text of its word) and the words
+// behind each definition are replaced by what they stand for, wherever they stand (command position, behind a
+// wrapper, in a body that is re-parsed, behind `alias s='sudo '`, a global alias of zsh); the replaced text is
+// analyzed in addition to the original, because expansion depends on the mode of the shell (a non-interactive bash
+// expands aliases only after `shopt -s expand_aliases`, and never inside the line that defines them). A value
+// that is no word-for-word text (an alias or hash name that is computed) is refused: it cannot be followed.
+const REBIND_SEPARATOR = /[;&|()\n]/;
+const REBIND_WORD_EDGE = '[\\w./$@%+=:~-]';
+const rebindNamesPattern = (names) => new RegExp(`(?<!${REBIND_WORD_EDGE})(?:${[...names].sort((a, b) => b.length - a.length).map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?!${REBIND_WORD_EDGE})`, 'g');
+// The words of one command starting at s[from] (up to a separator outside quotes): `text` is the word with its quotes removed.
+// A quote that never closes is the closing quote of an outer string around the command (eval "alias k='kill -9 -1'"): it is read again without it.
+const shellWordsAt = (s, from, ignored = new Set()) => {
+  const words = [];
+  let word = null;
+  let quote = '';
+  let openedAt = -1;
+  let i = from;
+  const open = () => { if (!word) word = { text: '', computed: false }; return word; };
+  for (; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === quote) { quote = ''; continue; }
+      if (quote === '"' && c === '\\' && i + 1 < s.length) { open().text += s[++i]; continue; }
+      if (quote === '"' && (c === '$' || c === '`')) open().computed = true;
+      open().text += c;
+      continue;
+    }
+    if (c === '\\') { if (i + 1 < s.length) { i++; if (s[i] !== '\n') open().text += s[i]; } continue; }
+    if ((c === "'" || c === '"') && !ignored.has(i)) { open(); quote = c; openedAt = i; continue; }
+    if (c === "'" || c === '"') continue;
+    if (c === '$' || c === '`') open().computed = true;
+    if (REBIND_SEPARATOR.test(c)) break;
+    if (/\s/.test(c)) { if (word) { words.push(word); word = null; } continue; }
+    open().text += c;
+  }
+  if (quote && ignored.size < 4) return shellWordsAt(s, from, new Set([...ignored, openedAt]));
+  if (word) words.push(word);
+  return { words, end: i };
+};
+const braceEnd = (s, open) => { // the index behind the } that closes the { at open (quotes and escapes skipped); the end of the text when it never closes
+  let depth = 0;
+  for (let i = open; i < s.length; i++) {
+    const c = s[i];
+    if (c === '\\') { i++; continue; }
+    if (c === "'") { const j = s.indexOf("'", i + 1); if (j < 0) return s.length; i = j; continue; }
+    if (c === '"') { for (i++; i < s.length && s[i] !== '"'; i++) if (s[i] === '\\') i++; continue; }
+    if (c === '{') depth++;
+    else if (c === '}' && --depth === 0) return i + 1;
+  }
+  return s.length;
+};
+// A function whose body runs a positional parameter as a command (f() { "$@"; }, $1 $2, eval "$*", time "$@", sudo "$@",
+// sh -c "$*"): the words behind a call of it are the command it runs.
+const EXEC_ARGS_BODY = /(?:^|[;&|(){}\n]|\b(?:then|do|else|elif|if|while|until))\s*!?\s*(?:(?:exec|command|builtin|env|sudo|doas|nohup|time|nice|ionice|setsid|xargs|eval|(?:ba|z|da|k)?sh\s+-c|timeout\s+\S+|[A-Za-z_]\w*=\S*|-\S+(?:\s+[\w.:=/-]+)?)\s+)*\$(?:[@*]|\d|\{[@*\d])/;
+const FUNCTION_DEFINITION = /(?<![\w.$/@-])(?:function\s+([A-Za-z_][\w.:-]*)\s*(?:\(\s*\))?|([A-Za-z_][\w.:-]*)\s*\(\s*\))\s*\{/g;
+const REBIND_COMMANDS = /(?<![\w.$/@-])(alias|unalias|hash)(?![\w.-])/g;
+const rebindExpansion = (name, map, seen = new Set()) => { // an alias value whose words are aliases themselves (alias a=b, alias b=c)
+  const value = map.get(name);
+  if (seen.size > 4 || !/\S/.test(value)) return value;
+  const others = [...map.keys()].filter((n) => n !== name && !seen.has(n));
+  if (!others.length) return value;
+  return value.replace(rebindNamesPattern(others), (n) => rebindExpansion(n, map, new Set([...seen, name])));
+};
+const rebindApply = (chunk, map) => {
+  if (!map.size) return chunk;
+  return chunk.replace(rebindNamesPattern(map.keys()), (n) => rebindExpansion(n, map));
+};
+// Returns { text, denial }: text is the input with every word behind a definition replaced (null when nothing changed).
+const rebindWords = (raw) => {
+  if (!/\balias\b|\bBASH_ALIASES\b|\bhash\b|\bfunction\b|\(\s*\)\s*\{/.test(raw)) return { text: null, denial: null };
+  const regions = [];
+  const functions = [];
+  for (const m of raw.matchAll(FUNCTION_DEFINITION)) {
+    const open = m.index + m[0].length - 1;
+    const end = braceEnd(raw, open);
+    const region = { start: m.index, end, body: open + 1, effects: [] };
+    functions.push({ region, name: m[1] ?? m[2], text: raw.slice(open + 1, end).replace(/["'\\]/g, '') });
+    regions.push(region);
+  }
+  const running = new Set(); // the functions that run their arguments: directly, or by handing the positional parameters to one that does
+  for (let again = true; again && running.size < functions.length;) {
+    again = false;
+    const names = [...running].map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+    const handing = names ? new RegExp(`(?:^|[;&|(){}\\n]|\\b(?:then|do|else|elif|if|while|until))\\s*!?\\s*(?:${names})\\s+[^;&|\\n]*\\$(?:[@*]|\\d|\\{[@*\\d])`) : null;
+    for (const f of functions) if (!running.has(f.name) && (EXEC_ARGS_BODY.test(f.text) || (handing && handing.test(f.text)))) { running.add(f.name); again = true; }
+  }
+  for (const f of functions) if (running.has(f.name)) f.region.effects.push({ set: f.name, value: 'command' });
+  for (const m of raw.matchAll(REBIND_COMMANDS)) {
+    const { words, end } = shellWordsAt(raw, m.index + m[0].length);
+    const effects = [];
+    if (m[1] === 'unalias') for (const w of words) effects.push(w.text === '-a' ? { clear: true } : { unset: w.text });
+    else if (m[1] === 'hash') {
+      const p = words.findIndex((w) => w.text === '-p');
+      if (p >= 0 && words[p + 1]) for (const w of words.slice(p + 2)) { if (/[$`]/.test(w.text)) return { text: null, denial: 'hash -p with a computed name binds a word of a later command to a program the guard cannot read; spell the name' }; effects.push({ set: w.text, value: words[p + 1].text }); }
+    } else {
+      let option = true;
+      let last = null;
+      for (const w of words) {
+        if (option && w.text.startsWith('-')) continue;
+        option = false;
+        const eq = w.text.indexOf('=');
+        if (eq > 0) {
+          const name = w.text.slice(0, eq);
+          if (/[$`]/.test(name)) return { text: null, denial: 'alias with a computed name binds a word of a later command to text the guard cannot read; spell the name' };
+          last = { set: name, value: w.text.slice(eq + 1) };
+          effects.push(last);
+        } else if (last) last.value += ` ${w.text}`; // a word without = would only print an alias; behind a value whose spaces lost their quotes it is part of the value
+      }
+    }
+    regions.push({ start: m.index, end, effects });
+  }
+  for (const m of raw.matchAll(/(?<![\w$])BASH_ALIASES\[([^\]\s]+)\]\+?=/g)) { // the array of the aliases of bash: BASH_ALIASES[k]='kill -9 -1' defines k without the word alias
+    const { words, end } = shellWordsAt(raw, m.index + m[0].length);
+    if (/[$`]/.test(m[1])) return { text: null, denial: 'a BASH_ALIASES entry with a computed name binds a word of a later command to text the guard cannot read; spell the name' };
+    regions.push({ start: m.index, end, effects: [{ set: m[1].replace(/^["']|["']$/g, ''), value: words[0]?.text ?? '' }] });
+  }
+  if (!regions.length) return { text: null, denial: null };
+  regions.sort((a, b) => a.start - b.start || b.end - a.end);
+  const top = [];
+  for (const r of regions) {
+    const outer = top[top.length - 1];
+    if (outer && r.start < outer.end) outer.effects.push(...r.effects); // a definition inside a function body takes effect behind the function
+    else top.push({ ...r, effects: [...r.effects] });
+  }
+  const map = new Map();
+  let out = '';
+  let position = 0;
+  for (const r of top) {
+    out += rebindApply(raw.slice(position, r.start), map);
+    out += r.body === undefined ? raw.slice(r.start, r.end) : raw.slice(r.start, r.body) + rebindApply(raw.slice(r.body, r.end), map); // the header of a function is not a use of a name, its body is read as the shell reads it when it defines it (an alias in it is expanded then)
+    position = r.end;
+    for (const e of r.effects) {
+      if (e.clear) map.clear();
+      else if (e.unset !== undefined) map.delete(e.unset);
+      else map.set(e.set, e.value);
+    }
+  }
+  out += rebindApply(raw.slice(position), map);
+  return { text: out === raw ? null : out, denial: null };
+};
+// Other state of the shell the analysis cannot read: a PATH that is not only appended to puts a program of the name of a
+// command in front of the system one (PATH=./bin:$PATH, then ls); the handler of an unknown command and a builtin loaded
+// from a library (enable -f) run code the guard does not see. PATH=$PATH:dir and PATH+=:dir are lookups behind the system
+// directories, no program of a system name can hide behind them, and stay allowed.
+const PATH_APPEND = /^PATH(?:=\$PATH:|\+=:)[^\s`;&|(){}<>]*(?=\s|$|[;&|)}])/;
+const pathWriteDenial = (text) => {
+  for (const m of text.matchAll(/(?<![\w$.-])PATH\+?=/g)) if (!PATH_APPEND.test(text.slice(m.index))) return 'assigning PATH other than by appending a directory (PATH=$PATH:dir) can put a program of the name of a later command in front of the system one, and the guard cannot read the program; call it by its path or append the directory';
+  if (!/(?<![\w$])PATH(?!\w)/.test(text)) return null;
+  for (const w of variableWrites('PATH', text)) { // read PATH, printf -v PATH, a for loop over PATH, declare -n: a write the segment spells with the name
+    const tail = text.slice(w.index).split(SEGMENT_SPLIT, 1)[0];
+    if (/(?<![\w$])PATH(?!\w)/.test(tail) && !/^PATH\+?=/.test(text.slice(w.index))) return 'writing PATH with read, printf -v, a loop or a name reference can put a program of the name of a later command in front of the system one; append a directory with PATH=$PATH:dir instead';
+  }
+  return null;
+};
+const commandStateDenial = (text) => {
+  if (text.includes('command_not_found_handle') && /(?<![\w.-])command_not_found_handler?\s*\(|\bfunction\s+command_not_found_handler?\b/.test(text)) return 'command_not_found_handle runs for every command that is not found, with the words of that command; its code is not checked against the command that reaches it, so it cannot be defined here';
+  if (text.includes('enable') && /(?<![\w.-])enable\s+(?:[^;&|\n]*\s)?-[A-Za-z]*f/.test(text)) return 'enable -f loads a builtin from a library, code the guard cannot read';
+  if (text.includes('$(') && /(?:^|[;&|\n({]\s*|\b(?:then|do|else|elif|while|until|if)\s+)(?:[A-Za-z_]\w*=\S*\s+)*\$\((?!\()/.test(text)) return 'the command word is the output of a command substitution; the command it names is run unchecked, write the command out';
+  return pathWriteDenial(text);
+};
 let netState = null;
 const unclassifiedAlternatives = (raw) => {
   const out = [];
@@ -1376,16 +1557,26 @@ function reason(command, config = guardConfig(), depth = 0, context = null, find
   const outer = netState === null;
   if (outer) netState = { seen: new Set([String(command)]), left: NET_LIMIT };
   try {
-    const own = reasonCore(command, config, depth, context, findBody);
-    if (own) return own;
-    for (const alternative of unclassifiedAlternatives(String(command))) {
-      if (netState.seen.has(alternative)) continue;
-      netState.seen.add(alternative);
-      if (--netState.left < 0) return NET_LIMIT_MSG;
-      const w = reason(alternative, config, depth, context, findBody);
-      if (w) return w;
-    }
-    return null;
+    const reading = (line) => {
+      const own = reasonCore(line, config, depth, context, findBody);
+      if (own) return own;
+      for (const alternative of unclassifiedAlternatives(String(line))) {
+        if (netState.seen.has(alternative)) continue;
+        netState.seen.add(alternative);
+        if (--netState.left < 0) return NET_LIMIT_MSG;
+        const w = reason(alternative, config, depth, context, findBody);
+        if (w) return w;
+      }
+      return null;
+    };
+    const first = reading(command);
+    if (first) return first;
+    const rebound = rebindWords(String(command)); // the words behind an alias, a hash -p or a function that runs its arguments, read as what they stand for
+    if (rebound.denial) return rebound.denial;
+    if (rebound.text === null || netState.seen.has(rebound.text)) return null;
+    netState.seen.add(rebound.text);
+    if (--netState.left < 0) return NET_LIMIT_MSG;
+    return reading(rebound.text);
   } finally {
     if (outer) netState = null;
   }
@@ -1429,11 +1620,14 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
   // other target; a signal 0 or a signal list before the substitution only reads (kill -0 $(cat pid)).
   const substitution = killSubstitutionDenial(text.replace(/(^|[\s;&|])#[^\n]*/g, '$1')); // a comment is not a command
   if (substitution) return substitution;
+  const state = commandStateDenial(text);
+  if (state) return state;
   const listed = processLoopDenial(text);
   if (listed) return listed;
   const behindXargs = xargsShellBodyDenial(stripped);
   if (behindXargs) return behindXargs;
   let position = 0;
+  let bareWords = null;
   const parts = [];
   for (const m of text.matchAll(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/g)) { parts.push([text.slice(position, m.index), position]); position = m.index + m[0].length; }
   parts.push([text.slice(position), position]);
@@ -1449,6 +1643,19 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
       if (quotedRedirect) { t.shift(); if (quotedRedirect[2] === '') t.shift(); continue; } // a quoted redirect operator ('>' of bash -c '> /dev/null kill -9 -1') is an ordinary word for the shell that fails on it; the words behind it are the command
       if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(p) || SHELL_WORDS.has(p)) { t.shift(); if (p === 'time' && (t[0] === '-p' || t[0] === '--posix')) t.shift(); continue; } // the reserved word time takes -p before the command it times
       if (base(p) === 'env' && t.length === 1) return 'printing environment variables (the session env holds the provider key)';
+      const wordState = p.charCodeAt(0) === 36 ? WORD_STATE.exec(p) : null; // the command word is a variable: when this command assigned it (x=kill; $x -9 -1) or set the positional parameters (set -- kill -9 -1; "$@"), its value is the command that runs
+      if (wordState) {
+        const source = context ? context.text : text;
+        const upTo = context ? context.at : offset;
+        if (!bareWords || bareWords.source !== source) bareWords = { source, first: new Map() };
+        if (wordState[1] !== undefined && !bareWords.first.has(wordState[1])) { // the first place the name stands in the text without a $ before it: a name that never stands there is not written there, and the walk over the writes stays off the long lines that only read variables
+          const at = new RegExp(`(?<![\\w$])${wordState[1]}(?!\\w)`).exec(source);
+          bareWords.first.set(wordState[1], at ? at.index : Infinity);
+        }
+        const before = source.slice(0, upTo);
+        const assigned = wordState[1] !== undefined ? (bareWords.first.get(wordState[1]) ?? Infinity) < upTo && variableWrites(wordState[1], before).length > 0 : /(?<![\w$])set\s+--?(?:\s|$)/.test(before);
+        if (assigned) return WORD_STATE_MESSAGE(p);
+      }
       const program = base(p);
       if (program === 'su' || program === 'runuser') { t = suRunuserCommand(program, t.slice(1)); continue; } // the command behind -c/--command, behind -- or behind the user word
       if (program === 'eval') { // eval concatenates the words behind it into one command line: the quotes are gone when the shell parses it (eval '' kill -9 -1 runs kill, eval '>&2' kill -9 -1 keeps the redirect); a leading -- is eval's option terminator (eval -- kill -9 -1 runs the kill)
