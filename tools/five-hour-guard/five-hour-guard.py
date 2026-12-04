@@ -1395,7 +1395,7 @@ def write_json(path, obj, no_clobber=False, replaces=None):
 def load_state():
     """The stored state, or a fresh one when the file is missing or does not have the shape this guard writes. Every
     pause kind is validated on its own (a weekly reset time can sit seven days ahead; the five-hour one not) and is kept
-    only when it has the shape this guard writes."""
+    only when it has the shape this guard writes. The entry lines of pauses not announced yet are kept the same way while the pause they name is in force in the loaded state too; a line of a pause the state does not hold (a leftover of an older build that kept the line past its pause) is dropped at the load, so a later pause of the same kind announces no line of a pause that never blocked calls."""
     try:
         with open(STATE) as f:
             st = load_json(f)
@@ -1434,6 +1434,26 @@ def load_state():
                 out['model_weekly'] = kept
         if st.get('unlink_pending') is True:
             out['unlink_pending'] = True   # a removal that failed: the next tick (and a restart) tries it again
+        pending = st.get('threshold_pending')
+        if isinstance(pending, list):
+            kept = []
+            for entry in pending:
+                if not (isinstance(entry, dict) and entry.get('kind') in ('five_hour', 'weekly', 'model_weekly')
+                        and isinstance(entry.get('line'), str) and entry['line']):
+                    continue
+                kept_entry = {'kind': entry['kind'], 'line': entry['line']}
+                since = entry.get('since')
+                if type(since) in (int, float) and not isinstance(since, bool) and math.isfinite(since):
+                    kept_entry['since'] = since   # the identity of the pause the line belongs to: a leave announces the line only for the entry of this pause in the document (an entry without it, from a state of a guard before this field, is proved at the leave through the since of its pause in the same state, or by an old document with no per-pause since either)
+                if entry['kind'] == 'model_weekly':
+                    if not isinstance(entry.get('id'), str) or not entry['id']:
+                        continue
+                    kept_entry['id'] = entry['id']
+                if not pending_in_force(out, kept_entry):
+                    continue   # a line whose pause the loaded state does not hold is a leftover of an older build that kept it past its pause: no pause of this guard backs it, and the kind-and-id look a retry announces by would take it for the line of a later pause of the same kind
+                kept.append(kept_entry)
+            if kept:
+                out['threshold_pending'] = kept   # the entry lines of the stored pauses still in force, not announced yet: the first publish announces them
         return out
     except Exception:
         pass
@@ -1682,7 +1702,7 @@ def check_pause_path():
 def publish(state, pct=None, only=None):
     """(Re)write the pause file the hook reads. Atomic; called every tick while any pause is in force. The document is
     version 2 (today's exact shape) while only the five-hour pause is in force, and version 3 with a pauses list (one
-    entry per pause: five_hour, weekly, model_weekly with id and family) and the hold cap of the hook entry while a
+    entry per pause: five_hour, weekly, model_weekly with id and family, each with the since of its entry) and the hold cap of the hook entry while a
     weekly or model weekly pause is in force too. The top-level resume_at stays the latest resume time of the pauses
     that hold every session (what pause_command reads; with buckets only it is the latest bucket resume time)."""
     now = time.time()
@@ -1698,19 +1718,22 @@ def publish(state, pct=None, only=None):
 
 
 def v3_document(state, pct5, now):
-    """The version 3 pause document: the same outer fields plus a pauses list and hold_cap."""
+    """The version 3 pause document: the same outer fields plus a pauses list and hold_cap. Every pause names its own
+    `since` (the moment of its entry, which never changes while the pause lasts): a leave that says the kept line of a
+    pause matches that `since` against the document, so an entry a document still holds for a pause that has left is
+    no proof for a later pause of the same kind and id."""
     pauses, everyone = [], []
     if state.get('paused'):
-        pauses.append({'kind': 'five_hour', 'resume_at': state['resume_at'], 'percent': pct5})
+        pauses.append({'kind': 'five_hour', 'since': state['since'], 'resume_at': state['resume_at'], 'percent': pct5})
         everyone.append(state['resume_at'])
     weekly = state.get('weekly')
     if weekly:
-        pauses.append({'kind': 'weekly', 'resume_at': weekly['resume_at'], 'percent': weekly.get('percent')})
+        pauses.append({'kind': 'weekly', 'since': weekly['since'], 'resume_at': weekly['resume_at'], 'percent': weekly.get('percent')})
         everyone.append(weekly['resume_at'])
     buckets = state.get('model_weekly') or {}
     bucket_resumes = []
     for bid, st in sorted(buckets.items()):
-        pauses.append({'kind': 'model_weekly', 'id': bid, 'family': st.get('family') or bid, 'resume_at': st['resume_at'], 'percent': st.get('percent')})
+        pauses.append({'kind': 'model_weekly', 'id': bid, 'family': st.get('family') or bid, 'since': st['since'], 'resume_at': st['resume_at'], 'percent': st.get('percent')})
         bucket_resumes.append(st['resume_at'])
     since = min([st['since'] for st in (state.get('paused') and [state] or []) + ([weekly] if weekly else []) + list(buckets.values())] or [now])
     return {'v': 3, 'paused': True,
@@ -1816,13 +1839,19 @@ def enter_pause(state, pct, reset_ts):
             raise OSError(f'the {label} {path} is the {out_label} of this guard: a pause would replace the program, so none is stored ({fix_hint(label)})')
         refuse_program_overwrite(*[x for x in (STATE, PAUSE_FILE) if x])   # also, beside a command that is not read to its end, a file that holds something else: no pause is remembered that cannot be written
     state.update(paused=True, since=time.time(), resume_at=reset_ts + A.margin)
-    log(f'THRESHOLD: 5h {pct} %, reset {ts(reset_ts)}; pause until {ts(state["resume_at"])}')
-    hook_check('pause start')
+    threshold = f'THRESHOLD: 5h {pct} %, reset {ts(reset_ts)}; pause until {ts(state["resume_at"])}'
     if A.dry_run:
+        log(threshold)   # in a dry run nothing is written: the line says what would happen, no pause file backs it
+        hook_check('pause start')
         return
+    hook_check('pause start')   # before anything is written: the warnings come before a pause exists, and the hold cap of a version 3 pause file is the one of this check
+    state.setdefault('threshold_pending', []).append({'kind': 'five_hour', 'since': state['since'], 'line': threshold})   # the line survives a write that fails: whichever tick first stores and publishes the pause announces it (the since names this pause, so a leave announces it by no entry of an older pause of the same kind)
     write_json(STATE, state)   # the durable state first: a pause file with no stored pause behind it would be removed as a leftover after a crash
-    publish(state, pct)
-    run_pause_command(state['since'])
+    publish(state, pct)   # the pause file precedes its THRESHOLD line: whoever reads the line (a supervisor that relays it) sees a pause already in force
+    log(threshold)
+    run_pause_command(state['since'])   # started before the acknowledgement is persisted: the command waits for no write (the write that fails here is the next tick's to store)
+    if announced(state, 'five_hour'):
+        persist_announced(state)   # the cleared marker is persisted too: a restart (or --once) never announces the entry line twice
 
 
 def leave_pause(state, why):
@@ -1831,23 +1860,35 @@ def leave_pause(state, why):
     state write fails the pause stays as it is (in memory, on disk and as a file) and the next tick tries again. When the
     file cannot be renewed and no other pause stays, the removal is retried at the next tick. Where no lock names the
     owner, a pause file of a live process that is not this one is its pause (see live_owner): the state is not written
-    then and the file is left alone. The locks are looked at again first, right before anything is written or removed."""
+    then and the file is left alone. The locks are looked at again first, right before anything is written or removed. The
+    entry line kept for this pause (threshold_pending) is dropped with it: a pause that has left before any publication
+    succeeded is announced by no line, and one the pause file holds says its THRESHOLD line first (a run killed
+    between the publication and the announcement at the entry leaves the line kept with a pause that blocked calls).
+    The saying comes before the write that drops the lines: a stop in the gap after that write could never say them,
+    and a stop after the saying leaves the line stored, so the next leave says it again (a threshold is said twice
+    rather than missed)."""
     if not keep_locks():
         raise OSError('a lock file of this guard was removed or replaced and another guard holds the new one: no state is written and no pause is removed')
     owner = live_owner()
     if owner is not None:
         state.update(paused=False, since=None, resume_at=None)   # this guard has no five-hour pause to keep any more
         state.pop('unlink_pending', None)
+        discard_gone_pending(state)   # the line kept for this pause goes with it: no later pause of the same kind announces it
         log(f'the pause file {PAUSE_FILE} belongs to the running process {owner}: the state is left as it is and the pause is left alone')
         if not (state.get('weekly') or state.get('paused')):
             end_pause_command()
         return
     try:
-        write_json(STATE, {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'paused': False, 'since': None, 'resume_at': None})
+        out = {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'paused': False, 'since': None, 'resume_at': None}
+        gone = gone_pending(out)   # the five-hour entries the leave drops: their lines come out below when the pause was published
+        discard_gone_pending(out)   # the pause that leaves is announced by no line: the line kept for a write that failed does not survive it on disk
+        announce_gone_pending(gone, {('five_hour', None): state.get('since')})   # said before the write drops the lines from the state (a stop in the gap after the write could never say them, a stop after the saying says them again at the next leave); the state still holds the since of the pause that leaves here, and the since proves a line a guard before per-pause identity kept
+        write_json(STATE, out)
     except Exception:
         end_pause_command()   # the failed tick does not renew the pause file: the sessions are released when it lapses
         raise
     state.update(paused=False, since=None, resume_at=None)
+    discard_gone_pending(state)
     if state.get('weekly') or state.get('model_weekly'):
         publish(state)   # the pause file is renewed for the pauses that stay
         log(f'RESUMED ({why}); the pause file stays in force for the remaining pause(s)')
@@ -1931,40 +1972,199 @@ def snapshot_usage(doc):
         log(f'WARNING (usage snapshot): cannot write the usage snapshot next to {anchor}: {e!r}')
 
 
+def pending_in_force(state, entry):
+    """Whether the pause a pending entry line belongs to is in force: the kind decides, and for a bucket pause the id."""
+    return state.get('paused') if entry['kind'] == 'five_hour' else state.get('weekly') if entry['kind'] == 'weekly' else entry.get('id') in (state.get('model_weekly') or {})
+
+
+def discard_gone_pending(state):
+    """Drop the pending entry lines whose pause is no longer in force: a pause that has left before any publication
+    succeeded is announced by no line (announce_gone_pending says the lines of the ones the file holds, before the
+    RESUMED line), and a line kept for a pause that left must not survive the leave, where the kind-and-id look of
+    announce_pending would one day take it for the line of a later pause of the same kind and both lines would come out.
+    True when entries were dropped (the caller then writes the state, so the drop does not stay in memory only)."""
+    entries = state.get('threshold_pending')
+    if not entries:
+        return False
+    kept = [entry for entry in entries if pending_in_force(state, entry)]
+    if len(kept) == len(entries):
+        return False
+    if kept:
+        state['threshold_pending'] = kept
+    else:
+        del state['threshold_pending']
+    return True
+
+
+def gone_pending(state):
+    """The pending entry lines the state drops at a leave (the pauses no longer in force there), read before
+    discard_gone_pending drops them: the leave announces the ones the pause file holds."""
+    entries = state.get('threshold_pending')
+    return [entry for entry in entries if not pending_in_force(state, entry)] if entries else []
+
+
+def document_pauses(doc):
+    """The (kind, id, since) triples of the pauses a guard pause document holds: version 2 is the five-hour pause alone
+    (its since at the top level), version 3 names every pause in its pauses list (a bucket by its id, every pause with
+    the since of its entry). The since tells one pause of a kind from a later one of the same kind and id: an entry a
+    document still holds for a pause that has left is no proof for the line of the later pause."""
+    if doc.get('v') == 3:
+        return {(p['kind'], p.get('id'), p.get('since')) for p in doc['pauses']}
+    return {('five_hour', None, doc.get('since'))}
+
+
+def pause_document_in_force():
+    """The pause document the file holds while it holds a pause of this guard and no live other process owns it, None
+    otherwise (not a regular file in the shape publish writes, or a live other owner): the pending lines a leave drops
+    are announced only while this document holds their pause (the pause blocked calls, so a supervisor must see its
+    THRESHOLD line). A pause whose publication never succeeded is in no document: while another pause holds the file,
+    a leave announces its kept line by no line either."""
+    try:
+        if not stat.S_ISREG(os.lstat(PAUSE_FILE).st_mode):
+            return None
+        fd = os.open(PAUSE_FILE, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+        with os.fdopen(fd) as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            doc = guard_pause_document(load_json(f))
+    except (OSError, ValueError):
+        return None
+    return None if doc is None or live_owner() is not None else doc
+
+
+def announce_gone_pending(entries, pause_since=None):
+    """The THRESHOLD lines of the pauses a leave drops, announced while the pause file is in force and holds the pause of
+    the line: a run killed between the publication at the entry and the announcement there has left such a line stored
+    with a pause that blocked calls, and the leave (the first tick after the restart, or the stop) says the threshold
+    before it says the resume. The leave calls this before the write that drops the lines: a notice stays stored until it
+    has been said, so a stop cannot fall between the state write and the saying and lose it (a stop after the saying
+    leaves the line stored, and the next leave says it again). The lines of a pause that never published come out at no
+    leave: the document then holds another pause (or none), and the leave drops the line in silence. The document proves
+    a line's pause by the identity of the pause instance (the kind, the id of a bucket, and the since of its entry): a
+    document that still holds the entry of a pause of the same kind and id that has left (its leave could not renew the
+    file) is no proof for the line of the later pause, which never blocked calls. A line that a guard before per-pause
+    identity kept (an entry without a since) is proved through the since that its pause carries in the state the leave
+    drops it from (pause_since: the leaving pauses by kind and bucket id; a version 2 file names it at the top level and
+    a version 3 entry names it), and by the kind and the id alone when the document is from that time too (its entry has
+    no since)."""
+    if not entries:
+        return
+    doc = pause_document_in_force()
+    if doc is None:
+        return
+    held = document_pauses(doc)
+    for entry in entries:
+        key = (entry['kind'], entry.get('id'))
+        since = entry.get('since')
+        if since is not None:
+            if key + (since,) in held:
+                log(entry['line'])
+        elif key + ((pause_since or {}).get(key),) in held or key + (None,) in held:
+            log(entry['line'])
+
+def announce_pending(state):
+    """The THRESHOLD lines of pauses entered but not announced yet (threshold_pending: an entry whose state or pause file
+    could not be written kept the line with the pause in the state): whichever path first publishes the pause logs the
+    line, so a supervisor never misses the threshold of a pause the file holds. A pause that has left before any
+    publication succeeded is announced by no line: the leave drops its line (discard_gone_pending), and a line left over
+    from before that drop is dropped here. True when entries were dropped (the caller then writes the state, so the
+    marker does not survive on disk)."""
+    entries = state.pop('threshold_pending', None)
+    if not entries:
+        return False
+    for entry in entries:
+        if pending_in_force(state, entry):
+            log(entry['line'])
+    return True
+
+
+def announced(state, kind, bid=None):
+    """The THRESHOLD line of a pause has come out at its entry: the line kept for a write that fails is dropped again.
+    True when an entry was dropped (the caller then writes the state, so the marker does not survive on disk)."""
+    pending = state.get('threshold_pending')
+    if not pending:
+        return False
+    rest = [entry for entry in pending if not (entry['kind'] == kind and entry.get('id') == bid)]
+    if len(rest) == len(pending):
+        return False
+    if rest:
+        state['threshold_pending'] = rest
+    else:
+        del state['threshold_pending']
+    return True
+
+
+ACK_WRITE_TRIES = 5    # the write that clears an announced line from the disk is tried again: a run that gives up on it leaves the marker stored and the next run announces the line again
+ACK_WRITE_RETRY_S = 0.1
+
+
+def persist_announced(state):
+    """Persist the state right after an announcement dropped its marker (`announced` or `announce_pending` returned True),
+    tried a few times: between the drop in memory and this write the marker is still on the disk, so a run that gives up
+    here (a transient failure in a --once run, a daemon stopped right after the announcement) leaves the marker stored, and
+    the next run loads it and announces the same entry line again. The last failure is raised like any state write that
+    fails: the daemon then writes the state from the memory that no longer holds the marker at its next tick."""
+    for attempt in range(ACK_WRITE_TRIES):
+        try:
+            write_json(STATE, state)
+            return
+        except Exception:
+            if attempt == ACK_WRITE_TRIES - 1:
+                raise
+            time.sleep(ACK_WRITE_RETRY_S)
+
+
 def weekly_enter(state, pct, reset_ts, raw_doc=None):
     """Enter the weekly pause, in the same order as the five-hour one: the checks of the pause path and of the programs
-    of the settings, the log, the state file, the pause file (and the usage snapshot), pause_command."""
+    of the settings, the hook entry (its hold cap goes into the pause file), the state file, the pause file (and the
+    usage snapshot), the THRESHOLD line, pause_command. The pause file precedes its THRESHOLD line: whoever reads the
+    line (a supervisor that relays it) sees a pause already in force."""
     if not A.dry_run:
         check_pause_path()   # before anything is stored: a pause that cannot be published must not be remembered
         for label, path, out_label in program_collisions():
             raise OSError(f'the {label} {path} is the {out_label} of this guard: a pause would replace the program, so none is stored ({fix_hint(label)})')
         refuse_program_overwrite(*[x for x in (STATE, PAUSE_FILE) if x])
     state['weekly'] = {'since': time.time(), 'resume_at': reset_ts + A.margin, 'percent': pct}
-    log(f'THRESHOLD: weekly {pct:g} %, reset {ts(reset_ts)}; pause until {ts(state["weekly"]["resume_at"])}')
-    hook_check('pause start')
+    threshold = f'THRESHOLD: weekly {pct:g} %, reset {ts(reset_ts)}; pause until {ts(state["weekly"]["resume_at"])}'
     if A.dry_run:
+        log(threshold)   # in a dry run nothing is written: the line says what would happen, no pause file backs it
+        hook_check('pause start')
         return
+    hook_check('pause start')   # before anything is written: the warnings come before a pause exists, and the hold cap of the pause file is the one of this check
+    state.setdefault('threshold_pending', []).append({'kind': 'weekly', 'since': state['weekly']['since'], 'line': threshold})   # the line survives a write that fails: whichever tick first stores and publishes the pause announces it (the since names this pause, so a leave announces it by no entry of an older pause of the same kind)
     write_json(STATE, state)   # the durable state first
-    publish(state)
+    publish(state)   # the pause file precedes its THRESHOLD line: whoever reads the line (a supervisor that relays it) sees a pause already in force
     snapshot_usage(raw_doc)
-    run_pause_command(state['weekly']['since'])
+    log(threshold)
+    run_pause_command(state['weekly']['since'])   # started before the acknowledgement is persisted: the command waits for no write (the write that fails here is the next tick's to store)
+    if announced(state, 'weekly'):
+        persist_announced(state)   # the cleared marker is persisted too: a restart (or --once) never announces the entry line twice
 
 
 def weekly_leave(state, why, read=''):
     """End the weekly pause: the state is written first (weekly: null), then the pause file is renewed for the pauses
     that stay (the five-hour pause, the model buckets) or removed when none stays. pause_command keeps running while a
     pause that holds every session (the five-hour one) stays in force; it ends when none does. `read` (the values of
-    the reading the leave is based on, see read_values) ends each RESUMED line."""
+    the reading the leave is based on, see read_values) ends each RESUMED line. The entry line kept for the weekly pause
+    is dropped with it: a pause the pause file holds says its THRESHOLD line first (a run killed between the
+    publication and the announcement at the entry leaves the line kept with a pause that blocked calls). The saying
+    comes before the write that drops the line: a stop in the gap after that write could never say it, and a stop after
+    the saying leaves it stored, so the next leave says it again (a threshold is said twice rather than missed)."""
     if not keep_locks():
         raise OSError('a lock file of this guard was removed or replaced and another guard holds the new one: no state is written and no pause is removed')
     kept = state.get('weekly')
     state.pop('weekly', None)
     try:
-        write_json(STATE, {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'weekly': None})
+        out = {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'weekly': None}
+        gone = gone_pending(out)   # the weekly entries the leave drops: their lines come out below when the pause was published
+        discard_gone_pending(out)   # the pause that leaves is announced by no line: the line kept for a write that failed does not survive it on disk
+        announce_gone_pending(gone, {('weekly', None): (kept or {}).get('since')})   # said before the write drops the lines from the state (a stop in the gap after the write could never say them, a stop after the saying says them again at the next leave); kept is the weekly pause that leaves as the state holds it, and its since proves a line a guard before per-pause identity kept
+        write_json(STATE, out)
     except Exception:
         if kept is not None:
             state['weekly'] = kept
         raise
+    discard_gone_pending(state)
     if state.get('paused') or state.get('model_weekly'):
         publish(state)
         log(f'RESUMED (weekly {why}); the pause file stays in force for the remaining pause(s){read}')
@@ -1982,17 +2182,26 @@ def weekly_leave(state, why, read=''):
 
 def weekly_leave_buckets(state, why):
     """End every model bucket pause at once (the guard stops): the state is written first, then the pause file is renewed
-    for the pauses that stay or removed when none stays."""
+    for the pauses that stay or removed when none stays. The entry lines kept for the buckets are dropped with them: a
+    bucket the pause file holds says its THRESHOLD line first (a run killed between the publication and the
+    announcement at the entry leaves the line kept with a pause that blocked calls). The saying comes before the write
+    that drops the lines: a stop in the gap after that write could never say them, and a stop after the saying leaves
+    them stored, so the next leave says them again (a threshold is said twice rather than missed)."""
     if not keep_locks():
         raise OSError('a lock file of this guard was removed or replaced and another guard holds the new one: no state is written and no pause is removed')
     kept = state.get('model_weekly')
     state.pop('model_weekly', None)
     try:
-        write_json(STATE, {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'model_weekly': None})
+        out = {**{k: v for k, v in state.items() if k != 'unlink_pending'}, 'model_weekly': None}
+        gone = gone_pending(out)   # the entries of the buckets that leave: their lines come out below when the file was in force
+        discard_gone_pending(out)   # the pauses that leave are announced by no line: the lines kept for a write that failed do not survive them on disk
+        announce_gone_pending(gone, {('model_weekly', bid): st.get('since') for bid, st in (kept or {}).items()})   # said before the write drops the lines from the state (a stop in the gap after the write could never say them, a stop after the saying says them again at the next leave); kept is the state's own map of the bucket pauses that leave, and its sinces prove lines a guard before per-pause identity kept
+        write_json(STATE, out)
     except Exception:
         if kept is not None:
             state['model_weekly'] = kept
         raise
+    discard_gone_pending(state)
     if state.get('paused') or state.get('weekly'):
         publish(state)
         log(f'RESUMED ({why}): the pause file stays in force for the remaining pause(s)')
@@ -2127,6 +2336,7 @@ def model_weekly_tick(state, usage):
             else:
                 warn_data('model-weekly-reset-too-far', f'model bucket {b["family"]} {b["percent"]:g} %, but the reset time {ts(b["reset"])} is more than {WEEK_MAX_RESET_AHEAD_S // 86400} days ahead (a week plus the margin): the data is not believed, no pause')
     if entering and not A.dry_run:
+        hook_check('pause start')   # before anything is written: the warnings come before a pause exists, and the hold cap of the pause file is the one of this check
         # before anything is stored, the same checks as for the two other pauses: a pause that cannot be published must not be remembered
         check_pause_path()
         for label, path, out_label in program_collisions():
@@ -2136,17 +2346,26 @@ def model_weekly_tick(state, usage):
         del active[bid]
     for b in entering:
         active[b['id']] = {'since': now, 'resume_at': b['reset'] + A.margin, 'family': b['family'], 'percent': b['percent']}
-        log(f'THRESHOLD: model bucket {b["family"]} {b["percent"]:g} %, reset {ts(b["reset"])}; pause until {ts(active[b["id"]]["resume_at"])}')
-        snapshot_usage(usage['raw'])
+        snapshot_usage(usage['raw'])   # before the fallible writes: the retry that publishes a bucket whose first write or publish failed still has the snapshot of its entry reading
+        state.setdefault('threshold_pending', []).append({'kind': 'model_weekly', 'id': b['id'], 'since': now, 'line': f'THRESHOLD: model bucket {b["family"]} {b["percent"]:g} %, reset {ts(b["reset"])}; pause until {ts(b["reset"] + A.margin)}'})   # the line survives a write that fails: whichever tick first stores and publishes the pause announces it (the since names this pause, so a leave announces it by no entry of an older pause of the same id)
     if leaves or entering:
         if active:
             state['model_weekly'] = active
         else:
             state.pop('model_weekly', None)
+        gone = gone_pending(state)   # the entries of the buckets that left: their lines come out below when the file was in force
+        discard_gone_pending(state)   # the buckets that left are announced by no line: the lines kept for a write that failed do not survive them
+        announce_gone_pending(gone, {('model_weekly', bid): st.get('since') for bid, st, _why in leaves})   # said before the write drops the lines from the state (a stop in the gap after the write could never say them), before the THRESHOLD lines of the entering buckets and the RESUMED lines of the leaves; the leaves still carry the stored pause of every bucket that leaves, and its since proves a line a guard before per-pause identity kept
         write_json(STATE, state)
     stays = bool(state.get('paused') or state.get('weekly') or active)   # whether the pause file stays in force after the leaves
     if active:
-        publish(state)
+        publish(state)   # the pause file precedes its THRESHOLD lines: whoever reads one (a supervisor that relays it) sees the pauses already in force
+        dropped = False
+        for b in entering:
+            log(f'THRESHOLD: model bucket {b["family"]} {b["percent"]:g} %, reset {ts(b["reset"])}; pause until {ts(active[b["id"]]["resume_at"])}')
+            dropped = announced(state, 'model_weekly', b['id']) or dropped
+        if dropped:
+            persist_announced(state)   # the cleared markers are persisted too: a restart (or --once) never announces the entry lines twice
     elif leaves and not any_active(state):
         removed = unpublish()   # the waiting calls first, then pause_command, as in the two other paths
         end_pause_command()
@@ -2210,8 +2429,11 @@ def tick(state):
     if any_active(state):
         write_json(STATE, state)   # also here: a first write that failed has not stored the pause yet
         publish(state, pct)
+        dropped = announce_pending(state)   # the entry lines of pauses that could not be written when they began: the pause file published above announces them
         if state.get('paused') or state.get('weekly'):
-            run_pause_command(state['since'] if state.get('paused') else state['weekly']['since'])
+            run_pause_command(state['since'] if state.get('paused') else state['weekly']['since'])   # started before the acknowledgement is persisted: the command waits for no write
+        if dropped:
+            persist_announced(state)   # the dropped entries are persisted too: a restart (or --once) never announces them again
 
 
 def any_active(state):
@@ -2249,11 +2471,28 @@ def pid_alive(pid):
     return True
 
 
+def guard_pause_document(d):
+    """The document when it has the shape publish() writes, version 2 (the five-hour pause alone) or version 3 (the
+    pauses list), None otherwise: anything else is somebody else's document."""
+    if not (isinstance(d, dict) and d.get('paused') is True and type(d.get('pid')) is int
+            and type(d.get('v')) is int
+            and all(type(d.get(k)) in (int, float) and math.isfinite(d[k]) for k in ('since', 'valid_until'))):
+        return None
+    if d['v'] == 2:
+        return d if type(d.get('resume_at')) in (int, float) and math.isfinite(d['resume_at']) else None
+    if d['v'] == 3:
+        pauses = d.get('pauses')
+        return d if isinstance(pauses, list) and bool(pauses) and all(
+            isinstance(p, dict) and isinstance(p.get('kind'), str) and p.get('kind') and
+            type(p.get('resume_at')) in (int, float) and math.isfinite(p['resume_at']) for p in pauses) else None
+    return None
+
+
 def is_guard_pause(path):
-    """True when the file is a regular file (not a link, whatever it points to) with the shape publish() writes, version
-    2 (the five-hour pause alone) or version 3 (the pauses list). Anything else is somebody else's file. The file is
-    opened without following a link and the opened descriptor is checked, so a regular file that is swapped for a link
-    after the first look is not read through the link."""
+    """True when the file is a regular file (not a link, whatever it points to) whose document has the shape publish()
+    writes (guard_pause_document). Anything else is somebody else's file. The file is opened without following a link and
+    the opened descriptor is checked, so a regular file that is swapped for a link after the first look is not read
+    through the link."""
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
             return False
@@ -2261,19 +2500,7 @@ def is_guard_pause(path):
         with os.fdopen(fd) as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 return False
-            d = load_json(f)
-        if not (isinstance(d, dict) and d.get('paused') is True and type(d.get('pid')) is int
-                and type(d.get('v')) is int
-                and all(type(d.get(k)) in (int, float) and math.isfinite(d[k]) for k in ('since', 'valid_until'))):
-            return False
-        if d['v'] == 2:
-            return type(d.get('resume_at')) in (int, float) and math.isfinite(d['resume_at'])
-        if d['v'] == 3:
-            pauses = d.get('pauses')
-            return isinstance(pauses, list) and bool(pauses) and all(
-                isinstance(p, dict) and isinstance(p.get('kind'), str) and p.get('kind') and
-                type(p.get('resume_at')) in (int, float) and math.isfinite(p['resume_at']) for p in pauses)
-        return False
+            return guard_pause_document(load_json(f)) is not None
     except Exception:
         return False
 
