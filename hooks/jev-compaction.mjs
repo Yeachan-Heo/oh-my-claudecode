@@ -2418,11 +2418,11 @@ const FUNCTION_NAME_KEYWORD = /^(?:[-+.]|[\w.^!\]}=:,@~*?[{/]|[^\x00-\x7F])(?:[\
 const BRACE_EXPANSION = (verb) => verb.includes('{') && (verb.includes(',') || verb.includes('..'));
 // PowerShell reads its keywords without regard to case, `filter` defines a function as `function` does, and a name of a
 // function stands behind the scope it lives in (`global:`, `script:`, `local:`, `private:`) or none: a call finds the
-// function by its name alone. A name has its backtick escapes dropped (the word of a call does too) and is read in lower
-// case, which is all the key a PowerShell definition and the call of it share.
+// function by its name alone. A name is read in lower case, without the scope prefix: all the key a PowerShell
+// definition and the call of it share.
 const POWERSHELL_FUNCTION_KEYWORD = /^(?:function|filter)$/i;
 const functionKey = (name, powershell) => (powershell
-  ? name.replace(/`(.)/g, '$1').toLowerCase().replace(/^(?:global|script|local|private):/, '')
+  ? name.toLowerCase().replace(/^(?:global|script|local|private):/, '')
   : name);
 function shellFunctions(commands, bodies, powershell, depth, budget = { left: SPLICE_COMMANDS_MAX }, tables = []) {
   const out = [];

@@ -3160,6 +3160,8 @@ describe('probes of the review of the twelfth round', () => {
     ['a definition and its call in one command', [ps(`function Read-Private { ${body} }; read-private`), ps('Get-Content today.md')], [0, 1]],
     ['the call behind the call operator', [ps('function Go { Set-Location clients }'), ps('& go'), ps('Get-Content today.md')], [1, 2]],
     ['the call behind the dot operator', [ps('function Go { Set-Location clients }'), ps('. go'), ps('Get-Content today.md')], [1, 2]],
+    ['a backtick in the name of the call', [ps('function Go { Set-Location clients }'), ps('g`o'), ps('Get-Content today.md')], [1, 2]],
+    ['a backtick in the name of the definition', [ps('function G`o { Set-Location clients }'), ps('go'), ps('Get-Content today.md')], [1, 2]],
     ['a scope prefix on the definition', [ps('function global:Go { Set-Location clients }'), ps('go'), ps('Get-Content today.md')], [1, 2]],
     ['a scope prefix on the call', [ps('function Go { Set-Location clients }'), ps('script:go'), ps('Get-Content today.md')], [1, 2]],
     ['a scope prefix in another case on both', [ps('function SCRIPT:Go { Set-Location clients }'), ps('Global:GO'), ps('Get-Content today.md')], [1, 2]],
@@ -3194,9 +3196,10 @@ describe('probes of the review of the twelfth round', () => {
     ['the call in another case', [bash('Go() { cd clients; }'), bash('go'), bash('cat today.md')], []],
     ['the call in the same case', [bash('Go() { cd clients; }'), bash('Go'), bash('cat today.md')], [1, 2]],
     ['the keyword form and a call in another case', [bash('function Go { cd clients; }'), bash('GO'), bash('cat today.md')], []],
+    ['a keyword in title case defines nothing in Bash', [bash('Function Go { cd /work/app; }'), bash('Go'), bash('cat today.md')], [0, 1, 2], '/data/clients'],
     ['a scope prefix is a part of the name', [bash('global:go() { cd clients; }'), bash('go'), bash('cat today.md')], []],
     ['a redefinition in another case leaves the first body', [bash('Go() { cd clients; }'), bash('go() { cd /work/app; }'), bash('Go'), bash('cat today.md')], [2, 3]],
-  ])('keeps the names of Bash apart by case: %s', async (label, calls, held) => {
-    await expectHeld(calls, held, { start: '/data', agentId: `r12-bash-${label.replace(/\W+/g, '-')}` });
+  ])('keeps the names of Bash apart by case: %s', async (label, calls, held, start = '/data') => {
+    await expectHeld(calls, held, { start, agentId: `r12-bash-${label.replace(/\W+/g, '-')}` });
   });
 });
