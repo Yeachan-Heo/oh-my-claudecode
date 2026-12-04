@@ -3316,6 +3316,7 @@ describe('probes of the review of the thirteenth round', () => {
     ['a redefinition after readonly -f with other names', [readsKey, bash('readonly -f h g'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
     ['a redefinition in the same call as readonly -f', [readsKey, bash('readonly -f g; g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [2, 3]],
     ['a redefinition that a second one follows', [readsKey, bash('readonly -f g'), bash('g() { :; } 2>/dev/null; true'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [4, 5]],
+    ['a redefinition after a readonly -f spelled with a backslash', [readsKey, bash('re\\adonly -f g'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
     ['a redefinition after a readonly -f that an eval runs', [readsKey, bash('eval "readonly -f g"'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
     ['a redefinition after a readonly -f of a name an expansion builds', [readsKey, bash('n=g; readonly -f "$n"'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
     ['a redefinition after a readonly -f of a pattern', [readsKey, bash('readonly -f "g*"'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],

@@ -2428,6 +2428,8 @@ const functionKey = (name, powershell) => (powershell
 // later definition may fail and leave the body, and keeps both from then on.
 // The message of a shell that refused to redefine a function held by `readonly -f` (bash: `g: readonly function`).
 const READONLY_FUNCTION = /\bread-?only function\b/i;
+// The words of Bash that may hold a function against redefinition, or run a text that does (readonlyFunctions reads the rest).
+const READONLY_WORDS = new Set(['readonly', 'declare', 'typeset', 'eval']);
 const READONLY_PIN = { words: [], redirects: [], after: '', pinned: true };
 // The names a `readonly -f` holds (`declare -fr`, `typeset -fr` and the like): the operands of a command that names
 // functions (-f) and makes them read-only. '*' stands for every function the session has, where the names cannot be
@@ -2438,7 +2440,7 @@ function readonlyFunctions(words, verb, powershell) {
     if (!words.some((w) => /read-?only|constant/i.test(w))) return [];
     return words.flatMap((w) => { const m = /^(?:-\w+:)?['"]?function:\\?(.+?)['"]?$/i.exec(w); return m ? [/[*?[]/.test(m[1]) ? '*' : m[1]] : []; });
   }
-  const name = unescaped(verb); // Bash tells the case of a name apart
+  const name = verb.includes('\\') ? unescaped(verb) : verb; // Bash tells the case of a name apart
   if (name === 'eval') return words.some((w) => /\b(?:readonly|declare|typeset)\b/.test(w)) && words.some((w) => /(?:^|\s)-[a-zA-Z]*f/.test(w)) ? ['*'] : [];
   if (name !== 'readonly' && name !== 'declare' && name !== 'typeset') return [];
   let letters = '';
@@ -2450,12 +2452,15 @@ function readonlyFunctions(words, verb, powershell) {
   }
   return letters.includes('f') && (name === 'readonly' || letters.includes('r')) ? names : [];
 }
+// The words of a command that may end the body or the shell it stands in (endingWord reads the rest of the command).
+const ENDING_WORDS = new Set(['return', 'exit', 'exec', 'eval', 'trap', 'kill', 'set', 'source', '.', 'throw']);
 // What a command ends when it runs: 'return' (the function or sourced script it stands in; PowerShell's throw ends
 // the statements of the block too), 'exit' (the shell: exit, and exec with a command to run), 'eval' (a command that
 // may end either: a text it runs, a kill of the shell, `set -e`); '' for any other command.
 // `command -v exit` only describes the word.
 function endingWord(words, verb, powershell) {
-  const name = powershell ? commandName(verb, true) : unescaped(verb);
+  const name = powershell ? commandName(verb, true) : verb.includes('\\') ? unescaped(verb) : verb;
+  if (!ENDING_WORDS.has(name)) return '';
   const at = words.indexOf(verb);
   if (words.slice(0, at).some((w) => /^-[a-z]*[vV]/i.test(w)) && words.slice(0, at).includes('command')) return '';
   if (name === 'return' || (powershell && name === 'throw')) return 'return';
@@ -2711,7 +2716,7 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
     if (body === undefined && verb !== undefined && !c.unread) {
       // `readonly -f name` (and `declare -fr`, `typeset -fr`) keeps the body of a name it holds against a later
       // definition, which then fails and leaves the body: the name keeps the bodies of both from here on.
-      const held = readonlyFunctions(c.words, verb, powershell);
+      const held = powershell || READONLY_WORDS.has(verb.includes('\\') ? unescaped(verb) : verb) ? readonlyFunctions(c.words, verb, powershell) : [];
       if (held.length) {
         const names = new Set(held);
         if (names.delete('*')) {
@@ -2767,7 +2772,13 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
       // The call itself is read in its place first, for the private path its words may name, and runs nothing: the
       // body runs in the shell of the call (its directory, its subshell), and the operator that follows the call
       // closes behind the last command of the body (the record `call` is read for its words alone).
-      out.push({ ...c, after: '', call: true, ...(union ? { union: true } : {}) });
+      // (The record is the command itself, marked: nothing else reads it again, and a copy of it costs more than the
+      // walk of a call does.)
+      const closing = c.after;
+      c.after = '';
+      c.call = true;
+      if (union) c.union = true;
+      out.push(c);
       // Whether the shell has ended behind the body: the sides of a union are alternatives, the bodies of one call.
       const exitBefore = budget.exit;
       let exitLow = 2;
@@ -2784,7 +2795,7 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
           for (const [n, v] of saved) t.map.set(n, v);
           out.push(UNION_SWITCH);
         }
-        const spliced = shellFunctions(sides[s].map((x) => ({ ...x })), bodies, powershell, depth + 1, budget, tables, mayFail, apart || c.before === '|' || c.after === '|' || c.after === '&');
+        const spliced = shellFunctions(sides[s].map((x) => ({ ...x })), bodies, powershell, depth + 1, budget, tables, mayFail, apart || c.before === '|' || closing === '|' || closing === '&');
         exitLow = Math.min(exitLow, budget.exit);
         exitHigh = Math.max(exitHigh, budget.exit);
         if (spliced.length) {
@@ -2793,8 +2804,8 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
             // The operator of the call closes behind the last command of the body; behind one that runs nowhere (a
             // definition, a command after a return) it has no command to stand on, so a record of its own closes.
             const last = spliced[spliced.length - 1];
-            if (last.noEffect) spliced.push({ words: [], redirects: [], before: '', after: c.after });
-            else spliced[spliced.length - 1] = { ...last, after: c.after };
+            if (last.noEffect) spliced.push({ words: [], redirects: [], before: '', after: closing });
+            else spliced[spliced.length - 1] = { ...last, after: closing };
             closed = true;
           }
           for (const x of spliced) out.push(x);
@@ -2807,7 +2818,7 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
           for (const [n, v] of saved) t.map.set(n, v);
         }
       }
-      if (!union && !closed) out.push({ words: [], redirects: [], before: '', after: c.after });
+      if (!union && !closed) out.push({ words: [], redirects: [], before: '', after: closing });
       // The shell has ended behind the call when every body of it ended it, and may have when one did.
       budget.exit = exitLow === 2 ? 2 : exitHigh > 0 ? 1 : 0;
       if (union) {
@@ -2816,9 +2827,9 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
           for (const v of values) value = [...value, UNION_SWITCH, ...v];
           tables[tables.length - 1].map.set(n, value);
         }
-        out.push({ words: [], redirects: [], after: c.after, union: 'end' });
+        out.push({ words: [], redirects: [], after: closing, union: 'end' });
       }
-      endOfCommand(c.after);
+      endOfCommand(closing);
       continue;
     }
     for (let r = 0; r < c.words.length; r++) {
