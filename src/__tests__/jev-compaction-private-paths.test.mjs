@@ -3286,6 +3286,22 @@ describe('probes of the review of the thirteenth round', () => {
     await expectHeld([readsKey, bash('h() { return; }'), bash('f() { h; g() { :; }; }'), bash('f'), bash('g'), bash('cat today.md')], [], { start: '/data', agentId: 'r13-return-called' });
   });
 
+  it('reads no change of directory that stands behind a return of the body', async () => {
+    await expectHeld([bash('f() { return; cd clients; }'), bash('f'), bash('cat key.txt')], [], { start: '/data', agentId: 'r13-dead-cd-into' });
+  });
+
+  it('closes a subshell behind a call whose body ends in a definition', async () => {
+    await expectHeld([bash('f() { g() { :; }; }'), bash('(f); cd clients'), bash('cat key.txt')], [1, 2], { start: '/data', agentId: 'r13-close-sub' });
+  });
+
+  it('keeps the shell where it was behind a background list that holds a call', async () => {
+    await expectHeld([bash('f() { :; }'), bash('cd clients && f &'), bash('cat today.md')], [1], { start: '/data', agentId: 'r13-background-list' });
+  });
+
+  it('keeps both bodies when the return stands in a group that runs apart', async () => {
+    await expectHeld([bash('g() { :; }'), bash('f() { { true; return; } | cat; g() { cd clients; cat key.txt; }; }'), bash('f'), bash('g'), bash('cat today.md')], [3, 4], { start: '/data', agentId: 'r13-return-group-apart' });
+  });
+
   it('reads no change of directory behind a return of the body', async () => {
     await expectHeld([bash('f() { cd clients; return; cd /work/app; }'), bash('f'), bash('cat key.txt')], [1, 2], { start: '/data', agentId: 'r13-dead-cd' });
   });

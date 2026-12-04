@@ -2778,6 +2778,7 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
       c.after = '';
       c.call = true;
       if (union) c.union = true;
+      const at = out.length;
       out.push(c);
       // Whether the shell has ended behind the body: the sides of a union are alternatives, the bodies of one call.
       const exitBefore = budget.exit;
@@ -2805,7 +2806,7 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
             // definition, a command after a return) it has no command to stand on, so a record of its own closes.
             const last = spliced[spliced.length - 1];
             if (last.noEffect) spliced.push({ words: [], redirects: [], before: '', after: closing });
-            else spliced[spliced.length - 1] = { ...last, after: closing };
+            else last.after = closing;
             closed = true;
           }
           for (const x of spliced) out.push(x);
@@ -2829,6 +2830,7 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
         }
         out.push({ words: [], redirects: [], after: closing, union: 'end' });
       }
+      c.span = out.length - 1 - at; // the records behind the call that belong to it: the last one closes it
       endOfCommand(closing);
       continue;
     }
@@ -2904,6 +2906,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   // The shell at the start of the list at each depth of parentheses: a list that ends with & runs apart, and the shell after it is the one before it.
   const lists = [];
   let listStarts = true;
+  const ends = []; // the records that close the calls of functions the command is in (the lists of a body stand apart from the list of its call)
   // The calls of a name a branch redefined that run now: the state of the call (`saved`) and the private one of
   // the ends the bodies leave the shell in. A marker between two bodies returns the shell to `saved`, the one
   // after the last body stands the shell where the private one of the ends is.
@@ -2953,6 +2956,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   // replaced the body the name had: the name keeps both.
   const mayFail = result === undefined || failed || READONLY_FUNCTION.test(text);
   const commands = shellFunctions(shellCommands(command, powershell), shell.functions instanceof Map ? shell.functions : new Map(), powershell, 0, undefined, undefined, mayFail);
+  const background = !powershell && commands.some((c) => c.after === '&'); // a list is read back only at the & that ends it
   // Fail closed: a private directory is left only by a plain change that the tracker models exactly (leavesPrivate), and only in a command with none of
   // the constructs it does not model: a subshell, a substitution, a function, a background list, a brace group, and the words that run other code.
   const opaque = commands.some(({ words, before, after }) => [before, after].some((op) => op === '(' || op === ')' || op === 'c(' || op === 'c)' || op === '&')
@@ -3010,9 +3014,17 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     const setAt = !powershell && !c.noEffect && c.call !== true && before !== '|' && after !== '|' && after !== '&' && words.length ? setWordAt(words) : -1;
     if (setAt >= 0 && setNoexec(words.slice(setAt + 1))) noexec = true;
     if (c.noEffect) continue;
-    if (listStarts) lists[subshells.length] = [now, previous, shell.stack.top, noexec];
-    // The record of a call reads the words of the call and runs nothing: the body behind it starts no list.
-    listStarts = c.call !== true && SEPARATORS.has(after);
+    // The lists of a body stand apart from the list the call stands in (a call ends its list at the `&` behind it, and
+    // the commands of its body end lists of their own): each depth of calls keeps its own list of the depth of subshells.
+    // The record of a call opens a depth, and the record behind the last command of its body closes it (it carries
+    // the operator that follows the call, which belongs to the list the call stands in).
+    const closes = ends.length > 0 && j === ends[ends.length - 1];
+    if (closes) ends.pop();
+    const slot = subshells.length * 8 + ends.length;
+    if (background && listStarts && !closes && c.union !== 'switch') lists[slot] = [now, previous, shell.stack.top, noexec];
+    // The record of a call reads the words of the call and runs nothing: the body behind it starts a list.
+    listStarts = c.call === true || SEPARATORS.has(after);
+    if (c.call === true) ends.push(j + c.span);
     let k = 0;
     if (CONSTRUCT_CLOSE.has(words[0])) constructs = Math.max(0, constructs - 1);
     if (CONSTRUCT_OPEN.has(words[0])) constructs++;
@@ -3167,7 +3179,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       subshells.push([now, previous, shell.stack.top, noexec]);
       now = entering;
     } else if (!powershell && after === ')' && subshells.length) [now, previous, shell.stack.top, noexec] = subshells.pop();
-    if (!powershell && after === '&' && lists[subshells.length]) [now, previous, shell.stack.top, noexec] = lists[subshells.length];
+    if (!powershell && after === '&' && lists[slot]) [now, previous, shell.stack.top, noexec] = lists[slot];
   }
   if (subshells.length) [now, previous, shell.stack.top, noexec] = subshells[0];
   if (failed && from.held !== undefined && now.held === undefined) now = from;
