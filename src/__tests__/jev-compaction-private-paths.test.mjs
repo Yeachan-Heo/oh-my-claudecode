@@ -3604,6 +3604,60 @@ describe('probes of the review of the sixteenth round', () => {
     await expectHeld([bash('f() { cd clients; cat key.txt; }'), bash('[ -d /work/app ]'), bash('[[ -d /work/app ]]'), bash('cat today.md')], [], opts('glob-test'));
   });
 
+  // An extended pattern of Bash (extglob) names a function the way a glob does, when a file of a name that matches exists: `!(g)` is every file but g,
+  // so a call of it runs the function f. The tokenizer cut the parentheses off the word and looked up the letter inside them. Every operator is read
+  // as the sum of the bodies the session knows, in every place a command may start, and so is a name a substitution builds or a pattern of zsh.
+  it.each([
+    ['a negated pattern', '!(g)', 'f'],
+    ['a negated pattern that names the function', '!(f)', 'f'],
+    ['an alternative', '@(f|g)', 'f'],
+    ['one match', '@(f)', 'f'],
+    ['one or more', '+(f)', 'f'],
+    ['zero or one', '?(f)', 'f'],
+    ['zero or more', '*(f)', 'f'],
+    ['a pattern after a letter', 'f@(x|)', 'f'],
+    ['a pattern after a letter, one or more', 'f+(x)', 'fx'],
+    ['a pattern before a letter', '@(f)x', 'fx'],
+    ['two negated patterns', '!(g)!(h)', 'f'],
+    ['a nested pattern', '!(g|@(h|i))', 'f'],
+    ['an argument behind the pattern', '!(g) arg', 'f'],
+    ['a pattern that ends the command', '!(g);', 'f'],
+    ['a pattern in a brace group', '{ !(g); }', 'f'],
+    ['a pattern behind an assignment', 'x=1 !(g)', 'f'],
+    ['a pattern behind time', 'time !(g)', 'f'],
+    ['a pattern behind the negation', '! !(g)', 'f'],
+    ['a name a backquoted substitution builds', '`echo f`', 'f'],
+    ['a name a backquoted substitution builds, with an argument', '`echo f` arg', 'f'],
+    ['the negation of zsh', '^g', 'f'],
+    ['the exclusion of zsh', 'f~g', 'f'],
+    ['the repetition of zsh', 'f#', 'f'],
+  ])('reads a call written as an extended pattern for the functions the shell knows: %s', async (label, word, name) => {
+    await expectHeld([bash(`${name}() { cd clients; cat key.txt; }`), bash(word), bash('cat today.md')], [1, 2], opts(`extglob-${label}`));
+  });
+
+  it('reads a builtin a pattern names as one that may run, so a change of directory by it is not told', async () => {
+    for (const word of ['c[d]', 'c?', '@(cd)', '!(g)', '+(cd)']) {
+      await expectHeld([bash('true'), bash(`${word} /data/clients`), bash('cat today.md')], [1, 2], opts(`extglob-builtin-${word}`, '/work/app'));
+    }
+  });
+
+  it('holds the bodies of a name held against redefinition by a pattern', async () => {
+    await expectHeld([bash('f() { cd clients; cat key.txt; }'), bash('readonly -f +(f)'), bash('f() { :; }'), bash('f'), bash('cat today.md')], [3, 4], opts('extglob-readonly'));
+  });
+
+  it('reads the shapes beside an extended pattern as they stood', async () => {
+    const def = bash('f() { cd clients; cat key.txt; }');
+    // The pattern stands in an argument, or behind command or builtin (no lookup of a function there): no body runs.
+    await expectHeld([def, bash('echo !(g)'), bash('cat today.md')], [], opts('extglob-argument'));
+    await expectHeld([def, bash('command !(g)'), bash('cat today.md')], [], opts('extglob-command'));
+    await expectHeld([def, bash('a=(cd x)'), bash('a+=(y)'), bash('cat today.md')], [], opts('extglob-array'));
+    await expectHeld([def, bash('echo `pwd`'), bash('cat today.md')], [], opts('extglob-backquote-argument'));
+    // A name that stands as written is looked up as written, quotes and backslashes taken off, and a path is no name of a function or a builtin.
+    for (const word of ['"f"', "'f'", '\\f', 'f""']) await expectHeld([def, bash(word), bash('cat today.md')], [1, 2], opts(`extglob-static-${word}`));
+    await expectHeld([def, bash('./c* /data/clients'), bash('cat today.md')], [1], opts('extglob-path', '/work/app'));
+    await expectHeld([def, bash('g'), bash('cat today.md')], [], opts('extglob-other-name'));
+  });
+
   it.each([
     ['the call operator and a variable', '$cmd = "Read-Private"; & $cmd'],
     ['the call operator and a variable with an argument', '& $cmd -x'],

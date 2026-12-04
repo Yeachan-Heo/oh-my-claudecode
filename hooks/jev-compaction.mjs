@@ -1880,7 +1880,7 @@ const commandName = (word, powershell) => (powershell
 // Whether the word a command runs may run other code: a word of OPAQUE_SHELL_WORDS or OPAQUE_POWERSHELL_WORDS, and in Bash any word an expansion
 // builds (ex$@it, $cmd), which may be one of them.
 const opaqueWord = (word, powershell) => word !== undefined
-  && ((powershell ? OPAQUE_POWERSHELL_WORDS : OPAQUE_SHELL_WORDS).has(commandName(word, powershell)) || (!powershell && /[$`]/.test(word)));
+  && ((powershell ? OPAQUE_POWERSHELL_WORDS : OPAQUE_SHELL_WORDS).has(commandName(word, powershell)) || (!powershell && (/[$`]/.test(word) || (!word.includes('/') && word !== '[' && word !== '[[' && NAME_PATTERN.test(word)))));
 // The word a simple command runs, past its prefixes, the options of `command`, `time` and `builtin` (`command -p exit`), opening words and assignments,
 // as runShell reads its verb; undefined when it has none (`time ((x = 1<<2))`).
 function commandWord(words, powershell) {
@@ -2311,6 +2311,12 @@ function shellCommands(command, powershell) {
       // nothing of the case, and neither does a new line (bash takes `b)` after one for no pattern).
       if (!powershell && caseFrames.length && (next === ';' || next === '&')) caseFrames[caseFrames.length - 1].mode = 'patterns';
       cut(';');
+    } else if (!powershell && c === '(' && word !== undefined && '!@+?*'.includes(command[i - 1]) && extglobEnd(command, i) > 0) {
+      // An extended pattern of Bash (`!(g)`, `@(f|g)`, `+(f)`, `?(f)`, `*(f)`): the operator and the list in parentheses are one word,
+      // the way the shell reads it where extglob is on, and nothing inside it runs.
+      const end = extglobEnd(command, i);
+      word += command.slice(i, end);
+      i = end - 1;
     } else if (c === '(' || c === ')') {
       // A `(` and a `)` of the pattern list of a case (`(a)`, the `)` of `a)`) are parts of the pattern:
       // they open no subshell and close none, so they come out of the stream as operators of their own.
@@ -2318,7 +2324,13 @@ function shellCommands(command, powershell) {
       else if (!powershell && caseFrames.length && caseFrames[caseFrames.length - 1].mode === 'patterns') { cut('c)'); caseFrames[caseFrames.length - 1].mode = 'branch'; }
       else cut(')');
     }
-    else if (c === '`' && !powershell) { cut(backquoted ? ')' : '('); backquoted = !backquoted; }
+    else if (c === '`' && !powershell) {
+      // The backquote that opens a substitution stays in the word it opens in (as the `$` of `$(` does), so a command named by one is read as
+      // a name an expansion builds.
+      if (!backquoted) word = (word ?? '') + c;
+      cut(backquoted ? ')' : '(');
+      backquoted = !backquoted;
+    }
     else if (c === '|' && command[i - 1] === '>' && !powershell) continue; // >| writes over a file
     else if (c === '|') {
       // The `|` of a pattern list (`a|b)`) is the separator of the alternatives of one branch, not a pipe.
@@ -2428,6 +2440,24 @@ const FUNCTION_NAME_KEYWORD = /^(?:[-+.]|[\w.^!\]}=:,@~*?[{/]|[^\x00-\x7F])(?:[\
 // The quotes a word lost in the tokenizer may have kept the braces literal (`'{f,}'` runs nothing), so
 // such a word is read as an expanding one, and a word with neither a comma nor a range in it (`f{}`)
 // stays as it stands, the way bash reads it.
+// Where the list in parentheses of an extended pattern that opens at `at` ends (the index behind its closing parenthesis, nested lists,
+// quotes and backslashes read), or -1 when it does not close.
+function extglobEnd(command, at) {
+  let depth = 0;
+  for (let j = at; j < command.length; j++) {
+    const c = command[j];
+    if (c === '\\') j++;
+    else if (c === "'" || c === '"') {
+      for (j++; j < command.length && command[j] !== c; j++) if (c === '"' && command[j] === '\\') j++;
+    } else if (c === '(') depth++;
+    else if (c === ')' && --depth === 0) return j + 1;
+  }
+  return -1;
+}
+// A word that names a command by a pattern: a glob (`f*`, `f?`, `[f]`), an extended pattern (`!(g)`, `@(f|g)`, `+(f)`) or a pattern of zsh
+// (`^g`, `f~g`, `f#`, `<1-9>`). Where a file of the
+// name exists it expands to the name of a function or of a builtin, none of which the tracker can read from the word.
+const NAME_PATTERN = /[*?[^]|[!@+]\(|.[~#]|<\d*-\d*>/;
 const BRACE_EXPANSION = (verb) => verb.includes('{') && (verb.includes(',') || verb.includes('..'));
 // PowerShell reads its keywords without regard to case, `filter` defines a function as `function` does, and a name of a
 // function stands behind the scope it lives in (`global:`, `script:`, `local:`, `private:`) or none: a call finds the
@@ -2464,7 +2494,7 @@ function readonlyFunctions(words, verb, powershell) {
   const names = [];
   for (const w of words.slice(words.indexOf(verb) + 1)) {
     if (options && w === '--') options = false;
-    else if (options && /^[-+]./.test(w)) { if (w[0] === '-') letters += w.slice(1); } else names.push(/[$`*?[]/.test(w) ? '*' : w);
+    else if (options && /^[-+]./.test(w) && !NAME_PATTERN.test(w)) { if (w[0] === '-') letters += w.slice(1); } else names.push(/[$`*?[]/.test(w) || NAME_PATTERN.test(w) ? '*' : w);
   }
   return letters.includes('f') && (name === 'readonly' || letters.includes('r')) ? names : [];
 }
@@ -2742,7 +2772,7 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
       || (verb === '.' && (dotted === undefined ? c.after === '(' : /[$`*?[{(]/.test(dotted)))
       || (verb !== undefined && POWERSHELL_INVOKERS.has(commandName(verb, true))));
     const built = dynamic || (!powershell && called !== undefined && !suppressed && !behindWordList(c.words, powershell)
-      && (/[$`]/.test(verb) || BRACE_EXPANSION(verb) || (verb !== '[' && verb !== '[[' && /[*?[]/.test(verb))));
+      && (/[$`]/.test(verb) || BRACE_EXPANSION(verb) || (verb !== '[' && verb !== '[[' && NAME_PATTERN.test(verb))));
     let body = called !== undefined && !suppressed ? find(called) : undefined;
     if (body === undefined && built) {
       // Conservatively the call is read for what any body the session knows would reach: the bodies stand between
