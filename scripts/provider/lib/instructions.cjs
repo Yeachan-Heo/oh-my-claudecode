@@ -208,9 +208,13 @@ const WHOLE_TOOL_RULES = new Set(['Read']);
 const WHOLE_READ_STAR = /^Read\(\*\)$/; // the host reads a * specifier like no specifier (Tool(*) == Tool)
 const escapeLiteral = (c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const escapeClassMember = (c) => c.replace(/[\\\]^-]/g, '\\$&');
-// One character class, p[start] === '[': the content up to the closing bracket, a leading ! or ^
-// negates it, a ] first in the content is a member. Returns the regular-expression source and the
-// index behind the closing bracket, or null when the class never closes.
+// One character class, p[start] === '[': the content up to the closing bracket, a ] first in the
+// content is a member, and a comma or a brace inside is a member too. A leading ! or ^ is read both
+// ways: the host matches rules with the gitignore package, which takes the ! or ^ as a member (the
+// class holds the ! or ^ and the rest), while the gitignore text negates; a deny rule covers more
+// when in doubt, so the class of a leading ! or ^ is any single character without a separator (the
+// union of both readings). Returns the regular-expression source and the index behind the closing
+// bracket, or null when the class never closes.
 const classAt = (p, start) => {
   let i = start + 1;
   let negated = false;
@@ -218,7 +222,7 @@ const classAt = (p, start) => {
   let body = '';
   for (; i < p.length; i++) {
     const c = p[i];
-    if (c === ']' && body !== '') return { source: `[${negated ? '^' : ''}${body}]`, end: i + 1 };
+    if (c === ']' && body !== '') return { source: negated ? '[^/]' : `[${body}]`, end: i + 1 };
     if (c === ']') { body += '\\]'; continue; } // a ] first in the content is a member
     if (c === '\\') {
       const next = p[i + 1];
@@ -232,32 +236,42 @@ const classAt = (p, start) => {
   return null;
 };
 // One brace group, p[start] === '{': the alternatives are the parts between the top-level commas,
-// each parsed on its own (a nested group or a class belongs to one alternative). Returns the
-// alternatives and the index behind the closing brace, or null when the group never closes.
+// each parsed on its own (a nested group belongs to one alternative). A comma or a brace inside a
+// character class, and an escaped comma or brace, belong to the alternative and split or close
+// nothing. The host takes braces literally (the gitignore package has no alternation), so the
+// group always holds the literal reading of its whole text as one more alternative, and a group
+// without a top-level comma (a single word or a {1..3} range, which the host does not know either)
+// is that literal reading alone. Returns the alternatives and the index behind the closing brace,
+// or null when the group never closes.
 const braceAt = (p, start, flags, lists) => {
-  const alts = [''];
+  const raw = [''];
   let depth = 0;
   let i = start + 1;
   for (; i < p.length; i++) {
     const c = p[i];
-    if (c === '\\') { alts[alts.length - 1] += c + (p[i + 1] === undefined ? '' : p[i + 1]); if (p[i + 1] !== undefined) i += 1; continue; }
-    if (c === '{') { depth += 1; alts[alts.length - 1] += c; continue; }
-    if (c === '}') {
-      if (depth === 0) return { alts: alts.map((alt) => parseGlob(alt, flags, lists)), end: i + 1 };
+    if (c === '\\') { raw[raw.length - 1] += c + (p[i + 1] === undefined ? '' : p[i + 1]); if (p[i + 1] !== undefined) i += 1; continue; }
+    if (c === '[') {
+      const k = classAt(p, i);
+      if (k) { raw[raw.length - 1] += p.slice(i, k.end); i = k.end - 1; continue; }
+    } else if (c === '{') depth += 1;
+    else if (c === '}') {
+      if (depth === 0) {
+        const alts = raw.length > 1 ? raw.map((alt) => parseGlob(alt, flags, lists)) : [];
+        alts.push(parseGlob(p.slice(start, i + 1), flags, lists, true));
+        return { alts, end: i + 1 };
+      }
       depth -= 1;
-      alts[alts.length - 1] += c;
-      continue;
-    }
-    if (c === ',' && depth === 0) { alts.push(''); continue; }
-    alts[alts.length - 1] += c;
+    } else if (c === ',' && depth === 0) { raw.push(''); continue; }
+    raw[raw.length - 1] += c;
   }
   return null;
 };
 // A whole pattern, or one brace alternative of it, as a list of tokens: a character test (a
 // literal, ? or a class), * (a run without a separator), ** (any run), **/ (any number of whole
 // directories) and a brace group; everything else is literal. A class that cannot be compiled
-// throws, which covers nothing, as before. Every list gets an id for the memo of the matcher.
-const parseGlob = (p, flags, lists) => {
+// throws, which covers nothing, as before. Every list gets an id for the memo of the matcher. With
+// `literal` the braces are plain characters (the host reading of a group).
+const parseGlob = (p, flags, lists, literal = false) => {
   const list = { id: lists.length, tokens: [] };
   lists.push(list);
   const char = (source) => list.tokens.push({ kind: 'char', re: new RegExp(`^${source}$`, flags) });
@@ -269,7 +283,7 @@ const parseGlob = (p, flags, lists) => {
     if (c === '*') { list.tokens.push({ kind: 'star' }); continue; }
     if (c === '?') { char('[^/]'); continue; }
     if (c === '[') { const k = classAt(p, i); if (k) { char(k.source); i = k.end - 1; } else char('\\['); continue; }
-    if (c === '{') { const k = braceAt(p, i, flags, lists); if (k) { list.tokens.push({ kind: 'brace', alts: k.alts }); i = k.end - 1; } else char('\\{'); continue; }
+    if (c === '{' && !literal) { const k = braceAt(p, i, flags, lists); if (k) { list.tokens.push({ kind: 'brace', alts: k.alts }); i = k.end - 1; } else char('\\{'); continue; }
     char(escapeLiteral(c));
   }
   return list;

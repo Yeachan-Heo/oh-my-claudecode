@@ -266,13 +266,13 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(carried(r)).not.toContain(join(dir, 'empty.md'));
     expect(carried(r)).toContain(join(home, '.claude', 'config-rules.md'));
   });
-  it('(WI-16) a deny pattern judges classes and braces like the host: ranges, a negated class, nested alternatives; an unclosed class or brace group matches only its own spelling', () => {
+  it('(WI-16) a deny pattern judges classes and braces like the host: ranges, a leading ! as the union of both readings, nested alternatives; an unclosed class or brace group matches only its own spelling', () => {
     const covered = (rule, p) => instructions.coveredByDeny(p, [rule], { home: join(tmp.dir, 'home') });
     expect(covered('Read(//d/n[0-9].md)', '/d/n0.md')).toBe(true);
     expect(covered('Read(//d/n[0-9].md)', '/d/n9.md')).toBe(true);
     expect(covered('Read(//d/n[0-9].md)', '/d/na.md')).toBe(false);
     expect(covered('Read(//d/n[!0-9].md)', '/d/na.md')).toBe(true);
-    expect(covered('Read(//d/n[!0-9].md)', '/d/n5.md')).toBe(false);
+    expect(covered('Read(//d/n[!0-9].md)', '/d/n5.md')).toBe(true); // the host reads the ! as a member, the gitignore text as a negation: the rule covers both
     expect(covered('Read(//d/n?.md)', '/d/nx.md')).toBe(true);
     expect(covered('Read(//d/n?.md)', '/d/n/x.md')).toBe(false); // ? is one character, no separator
     expect(covered('Read(//d/{a,b?}/x.md)', '/d/a/x.md')).toBe(true);
@@ -500,6 +500,87 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(covered('Read(//a/{p/**/q,r}/s.md)', '/a/p/m/n/q/s.md')).toBe(true);
     expect(covered('Read(//a/{p/**/q,r}/s.md)', '/a/r/s.md')).toBe(true);
     expect(covered('Read(//a/{p/**/q,r}/s.md)', '/a/p/m/s.md')).toBe(false);
+  });
+  it('(WI-50) a comma, a brace or an escape inside a class or an escaped brace splits and closes nothing in a brace group; a group without a top-level comma and a {1..3} range are literal; the literal reading of a group is covered too', () => {
+    const covered = (rule, p) => instructions.coveredByDeny(p, [rule], { home: join(tmp.dir, 'home') });
+    // the reported shape: the comma belongs to the class
+    for (const name of ['a', 'b', ',', 'c']) expect(covered('Read(//repo/{[a,b],c}.md)', `/repo/${name}.md`), name).toBe(true);
+    expect(covered('Read(//repo/{[a,b],c}.md)', '/repo/d.md')).toBe(false);
+    expect(covered('Read(//repo/{c,[a,b]}.md)', '/repo/b.md')).toBe(true); // the class last
+    expect(covered('Read(//repo/{c,[a,b]}.md)', '/repo/,.md')).toBe(true);
+    expect(covered('Read(//repo/{c,[a,b]}.md)', '/repo/d.md')).toBe(false);
+    // a closing brace and an opening brace inside a class
+    expect(covered('Read(//repo/{[a}],c}.md)', '/repo/}.md')).toBe(true);
+    expect(covered('Read(//repo/{[a}],c}.md)', '/repo/a.md')).toBe(true);
+    expect(covered('Read(//repo/{[a}],c}.md)', '/repo/c.md')).toBe(true);
+    expect(covered('Read(//repo/{[a}],c}.md)', '/repo/d.md')).toBe(false);
+    expect(covered('Read(//repo/{[a{],c}.md)', '/repo/{.md')).toBe(true);
+    expect(covered('Read(//repo/{[a{],c}.md)', '/repo/c.md')).toBe(true);
+    // a ] first in the class, a leading ! or ^, a range and an escape inside the class
+    expect(covered('Read(//repo/{[],x],c}.md)', '/repo/].md')).toBe(true);
+    expect(covered('Read(//repo/{[],x],c}.md)', '/repo/x.md')).toBe(true);
+    expect(covered('Read(//repo/{[],x],c}.md)', '/repo/,.md')).toBe(true);
+    expect(covered('Read(//repo/{[!a,b],c}.md)', '/repo/a.md')).toBe(true); // the host reads the ! as a member
+    expect(covered('Read(//repo/{[!a,b],c}.md)', '/repo/z.md')).toBe(true); // the gitignore text negates it
+    expect(covered('Read(//repo/{[^a,b],c}.md)', '/repo/,.md')).toBe(true);
+    expect(covered('Read(//repo/{[^a,b],c}.md)', '/repo/z.md')).toBe(true);
+    expect(covered('Read(//repo/{[^a,b],c}.md)', '/repo/c.md')).toBe(true);
+    expect(covered('Read(//repo/{[a-c,x],q}.md)', '/repo/b.md')).toBe(true);
+    expect(covered('Read(//repo/{[a-c,x],q}.md)', '/repo/,.md')).toBe(true);
+    expect(covered('Read(//repo/{[a-c,x],q}.md)', '/repo/d.md')).toBe(false);
+    expect(covered('Read(//repo/{[a\\,b],c}.md)', '/repo/,.md')).toBe(true);
+    expect(covered('Read(//repo/{[a\\,b],c}.md)', '/repo/b.md')).toBe(true);
+    expect(covered('Read(//repo/{[a\\}b],c}.md)', '/repo/}.md')).toBe(true);
+    expect(covered('Read(//repo/{[a\\}b],c}.md)', '/repo/c.md')).toBe(true);
+    // an escaped comma or brace outside a class belongs to the alternative
+    expect(covered('Read(//repo/{a\\,b,c}.md)', '/repo/a,b.md')).toBe(true);
+    expect(covered('Read(//repo/{a\\,b,c}.md)', '/repo/a.md')).toBe(false);
+    expect(covered('Read(//repo/{a\\,b,c}.md)', '/repo/b.md')).toBe(false);
+    expect(covered('Read(//repo/{a\\,b,c}.md)', '/repo/c.md')).toBe(true);
+    expect(covered('Read(//repo/{a\\}b,c}.md)', '/repo/a}b.md')).toBe(true);
+    expect(covered('Read(//repo/{a\\}b,c}.md)', '/repo/c.md')).toBe(true);
+    expect(covered('Read(//repo/{a\\{b,c}.md)', '/repo/a{b.md')).toBe(true);
+    expect(covered('Read(//repo/{a\\{b,c}.md)', '/repo/c.md')).toBe(true);
+    // nested groups with classes at every level
+    expect(covered('Read(//repo/{x,{[a,b],c}}.md)', '/repo/,.md')).toBe(true);
+    expect(covered('Read(//repo/{x,{[a,b],c}}.md)', '/repo/b.md')).toBe(true);
+    expect(covered('Read(//repo/{x,{[a,b],c}}.md)', '/repo/c.md')).toBe(true);
+    expect(covered('Read(//repo/{x,{[a,b],c}}.md)', '/repo/x.md')).toBe(true);
+    expect(covered('Read(//repo/{x,{[a,b],c}}.md)', '/repo/d.md')).toBe(false);
+    expect(covered('Read(//repo/{{[a,b]},c}.md)', '/repo/a.md')).toBe(false); // a comma-less inner group is literal braces: {a} is not a
+    expect(covered('Read(//repo/{{[a,b]},c}.md)', '/repo/{a}.md')).toBe(true);
+    expect(covered('Read(//repo/{{[a,b]},c}.md)', '/repo/c.md')).toBe(true);
+    // a group without a top-level comma is literal, a range too
+    expect(covered('Read(//repo/{a}.md)', '/repo/{a}.md')).toBe(true);
+    expect(covered('Read(//repo/{a}.md)', '/repo/a.md')).toBe(false);
+    expect(covered('Read(//repo/{[a,b]}.md)', '/repo/{a}.md')).toBe(true);
+    expect(covered('Read(//repo/{[a,b]}.md)', '/repo/{,}.md')).toBe(true);
+    expect(covered('Read(//repo/{[a,b]}.md)', '/repo/a.md')).toBe(false);
+    expect(covered('Read(//repo/{1..3}.md)', '/repo/{1..3}.md')).toBe(true);
+    expect(covered('Read(//repo/{1..3}.md)', '/repo/2.md')).toBe(false);
+    // the host takes braces literally: the literal spelling of a group with commas is covered too
+    expect(covered('Read(//repo/{a,b}.md)', '/repo/{a,b}.md')).toBe(true);
+    expect(covered('Read(//repo/{a,b}.md)', '/repo/a.md')).toBe(true);
+    expect(covered('Read(//repo/{a,b}.md)', '/repo/{a.md')).toBe(false);
+    expect(covered('Read(//repo/{[a,b],c}.md)', '/repo/{b,c}.md')).toBe(true); // the class stays a class in the literal reading
+    // an unclosed group keeps matching its own spelling; a class that swallows the closing brace leaves the group open
+    expect(covered('Read(//repo/{a,[b}.md)', '/repo/{a,[b}.md')).toBe(true);
+    expect(covered('Read(//repo/{a,[b}.md)', '/repo/[b.md')).toBe(true); // an unclosed class is a literal [ of its alternative
+    expect(covered('Read(//repo/{a,[b}.md)', '/repo/c.md')).toBe(false);
+    expect(covered('Read(//repo/{a,[b}c].md)', '/repo/{a,b}c].md')).toBe(false);
+    expect(covered('Read(//repo/{a,[b}c].md)', '/repo/{a,}.md')).toBe(true);
+    expect(covered('Read(//repo/{a,b.md)', '/repo/{a,b.md')).toBe(true);
+    // the real pre-read: an import the combined rule covers never reaches the prompt
+    const dir = work({ 'CLAUDE.md': '- @a.md\n- @b.md\n- @c.md\n- @d.md\n' });
+    for (const name of ['a.md', 'b.md', 'c.md', 'd.md']) writeFileSync(join(dir, name), `MARKER-${name}\n`);
+    const rule = `Read(/${join(dir, '{[a,b],c}.md')})`; // //abs form of the anchored project rule
+    const r = read(dir, { denyFn: (p) => instructions.coveredByDeny(p, [rule], { home: join(tmp.dir, 'home') }) });
+    expect(carried(r)).toEqual([join(dir, 'CLAUDE.md'), join(dir, 'd.md')]);
+    // bounded work: many nested groups with classes parse and match in bounded time
+    const t0 = Date.now();
+    const nested = `{${'x,{[a,b],'.repeat(20)}q${'}'.repeat(20)}}`;
+    expect(covered(`Read(//repo/${nested}.md)`, '/repo/zzz.md')).toBe(false);
+    expect(Date.now() - t0).toBeLessThan(500);
   });
   it('(WI-26) the pre-read opens the validated resolved target: a queue link retargeted after the validation cannot smuggle the new target in', () => {
     const dir = work({ 'CLAUDE.md': '- @link.md\n' });
