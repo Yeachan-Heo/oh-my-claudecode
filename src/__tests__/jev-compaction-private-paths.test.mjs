@@ -2220,10 +2220,12 @@ describe('probes of the review of the first round', () => {
     await expectHeld([bash('f() { :; set -n; }'), bash('cd /data/clients'), bash('cat list.csv')], [1, 2]);
   });
 
-  // The mode turns on only where bash runs the set: a set -n in a pipeline, in the body of a definition
-  // or in a list that runs in the background turns nothing off, so the change after it still leaves.
+  // The mode turns on only where bash runs the set: a set -n in the body of a definition, in a member of a
+  // pipeline that has another behind it or in a list that runs in the background turns nothing off, so the
+  // change after it still leaves. (The last member of a pipeline runs in the shell itself under lastpipe: it
+  // may turn the mode on, and the change after it does not leave.)
   it('leaves the directory when the set -n stands where bash turns no mode on', async () => {
-    await expectHeld([bash('cd /data/clients'), bash('true | set -n'), bash('cd /work/app'), bash('cat list.csv')], [0, 1]);
+    await expectHeld([bash('cd /data/clients'), bash('set -n | cat'), bash('cd /work/app'), bash('cat list.csv')], [0, 1]);
     await expectHeld([bash('cd /data/clients'), bash('f() { :; set -n; }'), bash('cd /work/app'), bash('cat list.csv')], [0]);
     await expectHeld([bash('cd /data/clients'), bash('set -n &'), bash('cd /work/app'), bash('cat list.csv')], [0, 1]);
   });
@@ -3499,3 +3501,155 @@ describe('probes of the review of the fifteenth round', () => {
     await expectHeld([readsKey, bash('h() { :; }'), bash('h'), bash('g'), bash('cat today.md')], [3, 4], opts('bash-other'));
   });
 });
+
+// The sixteenth review: a case behind a prefix (and behind the brace of a body), a set -n in the last member of a pipeline (lastpipe), the keywords of
+// PowerShell in any case and the blocks they open, a function named by a pattern or by the call operator, and a PWD the shell was given a value of.
+describe('probes of the review of the sixteenth round', () => {
+  const ps = (command) => call('PowerShell', { command });
+  const opts = (id, start = '/data') => ({ start, agentId: `r16-${id.replace(/\W+/g, '-')}` });
+  const readPrivate = ps('function Read-Private { Set-Location clients; Get-Content key.txt }');
+  const caseBody = "case x in a) : ;; '}' ) : ;; esac";
+
+  it.each([
+    ['a negation', `! ${caseBody}`],
+    ['time', `time ${caseBody}`],
+    ['time -p', `time -p ${caseBody}`],
+    ['the brace of a body alone', caseBody],
+    ['a brace group', `{ ${caseBody}; }`],
+    ['then', `if true; then ${caseBody}; fi`],
+    ['while', `while ${caseBody}; do break; done`],
+    ['do', `for i in 1; do ${caseBody}; done`],
+    ['a negation in a group', `{ ! ${caseBody}; }`],
+  ])('reads the closing brace of a body behind a case that stands behind %s', async (label, construct) => {
+    const calls = [bash(`f() { ${construct}; cd clients; cat today.md; }`), bash('cd /data'), bash('f'), bash('cat today.md')];
+    await expectHeld(calls, [2, 3], opts(`case-${label}`, '/work/app'));
+  });
+
+  it('reads the word case in an argument as no case', async () => {
+    const calls = [bash("f() { echo case x in a; cd clients; cat today.md; }"), bash('cd /data'), bash('f'), bash('cat today.md')];
+    await expectHeld(calls, [2, 3], opts('case-argument', '/work/app'));
+  });
+
+  it.each([
+    ['true | set -n'],
+    ['echo | set -o noexec'],
+    ['true |& set -n'],
+    ['true | builtin set -n'],
+    ['true | { set -n; }'],
+    ['true | set -n; true'],
+  ])('keeps the private state after a set -n in the last member of a pipeline, which lastpipe runs in the shell: %s', async (first) => {
+    await expectHeld([bash(first), bash('cd /work/app'), bash('cat today.md')], [0, 2], opts(`lastpipe-${first}`, '/data/clients'));
+  });
+
+  it.each([
+    ['a member that has another behind it', 'set -n | cat'],
+    ['a pipeline in the background', 'true | set -n &'],
+  ])('leaves the private state after a set -n that runs in a shell of its own: %s', async (label, first) => {
+    await expectHeld([bash(first), bash('cd /work/app'), bash('cat today.md')], [0], opts(`pipe-apart-${label}`, '/data/clients'));
+  });
+
+  it.each([
+    ['If', 'If ($false) {\n function Read-Private { 1 }\n}'],
+    ['ForEach', 'FOREACH ($i in @()) {\n function Read-Private { 1 }\n}'],
+    ['foreach', 'foreach ($i in @()) {\n function Read-Private { 1 }\n}'],
+    ['While', 'While ($false) {\n function Read-Private { 1 }\n}'],
+    ['Try', 'Try {\n function Read-Private { 1 }\n} catch { }'],
+    ['try', 'try {\n function Read-Private { 1 }\n} catch { }'],
+    ['Do', 'Do {\n function Read-Private { 1 }\n} While ($false)'],
+    ['If with the brace on a line of its own', 'If ($false)\n{\n function Read-Private { 1 }\n}'],
+    ['a script block run by the call operator', '& {\n function Read-Private { 1 }\n}'],
+    ['ForEach-Object', '1 | ForEach-Object {\n function Read-Private { 1 }\n}'],
+  ])('keeps the body of a function a block of PowerShell may not have redefined: %s', async (label, block) => {
+    await expectHeld([ps('function Read-Private { Set-Location clients }'), ps(block), ps('Read-Private'), ps('Get-Content today.md')], [2, 3], opts(`block-${label}`));
+  });
+
+  it.each([
+    ['IF on one line', 'IF ($false) { function Read-Private { 1 } }'],
+    ['Switch', 'Switch (1) {\n 2 { function Read-Private { 1 } }\n}'],
+    ['a script block that is dot-sourced', '. {\n function Read-Private { 1 }\n}'],
+  ])('holds a call of PowerShell that defines a function inside a block, whatever its case: %s', async (label, block) => {
+    await expectHeld([ps('function Read-Private { Set-Location clients }'), ps(block), ps('Read-Private'), ps('Get-Content today.md')], [1, 2, 3], opts(`block-held-${label}`));
+  });
+
+  // PowerShell has no word that ends a statement with a block (Bash has fi, done and esac), so what follows one in the call is read as conditional too.
+  it.each([
+    ['if'], ['If'], ['IF'], ['foreach'], ['ForEach'], ['while'], ['While'], ['switch'], ['Switch'], ['try'], ['Try'], ['for'], ['FOR'],
+  ])('reads the keyword %s of a statement with a block in any case, so a definition after it may not have run', async (word) => {
+    const head = word.toLowerCase() === 'switch' ? `${word} (1) { 2 { 1 } }` : word.toLowerCase() === 'try' ? `${word} { 1 } catch { }` : `${word} ($false) { 1 }`;
+    await expectHeld([ps('function Read-Private { Set-Location clients }'), ps(`${head}; function Read-Private { 1 }`), ps('Read-Private'), ps('Get-Content today.md')], [2, 3], opts(`keyword-${word}`));
+  });
+
+  it('redefines the function when the definition stands behind no block', async () => {
+    await expectHeld([ps('function Read-Private { Set-Location clients }'), ps('function Read-Private { 1 }'), ps('Read-Private'), ps('Get-Content today.md')], [], opts('block-none'));
+  });
+
+  it.each([
+    ['If', "If ($false) {\n Set-Location /work/app\n}"],
+    ['Try', "Try {\n Set-Location /work/app\n} finally { }"],
+  ])('does not leave a private directory by a change inside a block of PowerShell that may not run: %s', async (label, block) => {
+    await expectHeld([ps(block), ps('Get-Content today.md')], [0, 1], opts(`block-leave-${label}`, '/data/clients'));
+  });
+
+  it.each([
+    ['a pattern with a star', 'f*'],
+    ['a pattern with a question mark', 'f?'],
+    ['a bracket expression', '[f]'],
+    ['a bracket expression with a star', '[f]*'],
+  ])('reads a call written as a pattern for the functions the shell knows: %s', async (label, word) => {
+    const name = word === 'f?' || word === '[f]*' ? 'fx' : 'f';
+    await expectHeld([bash(`${name}() { cd clients; cat key.txt; }`), bash(word), bash('cat today.md')], [1, 2], opts(`glob-${label}`));
+  });
+
+  it('does not read the test command as a pattern for a function', async () => {
+    await expectHeld([bash('f() { cd clients; cat key.txt; }'), bash('[ -d /work/app ]'), bash('[[ -d /work/app ]]'), bash('cat today.md')], [], opts('glob-test'));
+  });
+
+  it.each([
+    ['the call operator and a variable', '$cmd = "Read-Private"; & $cmd'],
+    ['the call operator and a variable with an argument', '& $cmd -x'],
+    ['the call operator and a string with a variable', '& "$cmd"'],
+    ['the call operator and an expression', "& ('Read-' + 'Private')"],
+    ['the call operator and a pattern', "& 'Read-Priv*'"],
+    ['the call operator and a script block', '& { Read-Private }'],
+    ['the dot and a variable', '. $cmd'],
+    ['Invoke-Command', 'Invoke-Command -ScriptBlock { Read-Private }'],
+    ['icm', 'icm { Read-Private }'],
+    ['Invoke-Expression', 'Invoke-Expression "Read-Private"'],
+    ['iex', "iex ('Read-' + 'Private')"],
+  ])('reads a function PowerShell runs by %s for the functions the session knows', async (label, run) => {
+    await expectHeld([readPrivate, ps(run), ps('Get-Content today.md')], [1, 2], opts(`invoke-${label}`));
+  });
+
+  it('runs no function when a variable stands alone, and none when no function is known', async () => {
+    await expectHeld([readPrivate, ps('$cmd = "Read-Private"; $cmd'), ps('Get-Content today.md')], [], opts('invoke-bare'));
+    await expectHeld([ps('function Pub { 1 }'), ps('& $cmd'), ps('Get-Content today.md')], [], opts('invoke-public', '/work/app'));
+  });
+
+  it.each([
+    ['local', 'f() { local PWD=/data/clients; cd "$PWD"; }'],
+    ['local with the variable in braces', 'f() { local PWD=/data/clients; cd "${PWD}/x"; }'],
+    ['declare', 'f() { declare PWD=/data/clients; cd "$PWD"; }'],
+    ['export', 'f() { export PWD=/data/clients; cd "$PWD"; }'],
+    ['an assignment', 'f() { PWD=/data/clients; cd "$PWD"; }'],
+    ['an assignment after a local without a value', 'f() { local PWD; PWD=/data/clients; cd "$PWD"; }'],
+    ['read', 'f() { read PWD <<<"/data/clients"; cd "$PWD"; }'],
+    ['printf -v', 'f() { printf -v PWD /data/clients; cd "$PWD"; }'],
+    ['a loop variable', 'f() { for PWD in /data/clients; do cd "$PWD"; done; }'],
+  ])('reads $PWD as a directory not told once a function binds it: %s', async (label, define) => {
+    await expectHeld([bash(define), bash('f'), bash('cat today.md')], [0, 1, 2], opts(`pwd-${label}`, '/work/app'));
+  });
+
+  it.each([
+    ['in the call', ['PWD=/data/clients; cd "$PWD"', 'cat today.md']],
+    ['in an earlier call', ['PWD=/data/clients', 'cd "$PWD"', 'cat today.md']],
+    ['in an earlier call, read in a word', ['PWD=/data/clients', 'cat "$PWD/today.md"']],
+  ])('reads $PWD as the directory it was bound to: %s', async (label, commands) => {
+    await expectHeld(commands.map((c) => bash(c)), commands.map((_, i) => i), opts(`pwd-bound-${label}`, '/work/app'));
+  });
+
+  it('reads $PWD as the directory of the shell when nothing binds it, and again after a change of directory', async () => {
+    await expectHeld([bash('cd "$PWD"'), bash('cd "$PWD/src"'), bash('cat today.md')], [], opts('pwd-plain', '/work/app'));
+    await expectHeld([bash('PWD=/data/clients'), bash('cd /work/app'), bash('cd "$PWD"'), bash('cat today.md')], [0], opts('pwd-reset', '/work/app'));
+  });
+});
+

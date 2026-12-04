@@ -1865,6 +1865,12 @@ const OPAQUE_POWERSHELL_WORDS = new Set(['function', 'filter', '.', '&', 'iex', 
 // A word that assigns a variable for the command after it (X=1, X+=1, a[1]=x): not the verb.
 const ASSIGNMENT = /^\w+(?:\[[^\]]*\])?\+?=/;
 const CONSTRUCT_OPEN = new Set(['if', 'while', 'until', 'for', 'case', 'select']);
+// The statements of PowerShell with a block that may not run, or may run more than once. Its keywords are not case sensitive (`If`, `FOREACH`).
+const POWERSHELL_CONSTRUCT_OPEN = new Set(['if', 'elseif', 'else', 'while', 'until', 'for', 'foreach', 'switch', 'try', 'catch', 'finally', 'do', 'trap']);
+const opensConstruct = (word, powershell) => (powershell ? POWERSHELL_CONSTRUCT_OPEN.has(word.toLowerCase()) : CONSTRUCT_OPEN.has(word));
+// A command of PowerShell that ends with an opening brace opens a block (`& {`, `. {`, `ForEach-Object {`, `Invoke-Command -ScriptBlock {`, or
+// the brace of `if (...)` on a line of its own): the commands of the block may not run, so no definition or change in it is certain.
+const opensBlock = (words, powershell) => powershell && words.length > 0 && words[words.length - 1].endsWith('{');
 // The name of a command as its shell runs it, lower case: in Bash with the backslashes before a character of a name taken off (`c\d` is `cd`); in
 // PowerShell with a backtick before a character taken off (Set-Locati`on), a leading backslash and a module that qualifies it
 // (Microsoft.PowerShell.Management\Set-Location).
@@ -2189,7 +2195,9 @@ function shellCommands(command, powershell) {
         words.push(word);
         // The frame of a case opens at its word, takes the patterns at `in` and closes at the word `esac`,
         // so the parens and the `|` of the pattern list come out of the tokenizer as operators of their own.
-        if (!powershell && words.length === 1 && word === 'case') caseFrames.push({ mode: 'init' });
+        // The word `case` opens one wherever a command starts: first, or behind the words that open a construct, the
+        // negation and `time` (`! case x in ...`).
+        if (!powershell && word === 'case' && words.every((w, k) => k === words.length - 1 || CASE_AFTER.has(w) || (w === '-p' && words[k - 1] === 'time'))) caseFrames.push({ mode: 'init' });
         else if (!powershell && caseFrames.length) {
           if (words.length === 1 && word === 'esac') caseFrames.pop();
           else if (caseFrames[caseFrames.length - 1].mode === 'init' && word === 'in') caseFrames[caseFrames.length - 1].mode = 'patterns';
@@ -2400,6 +2408,7 @@ const UNION_SWITCH = { words: [], redirects: [], after: ';', union: 'switch' };
 const COMMAND_STARTS_AFTER = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time', 'fi', 'done', 'esac', '{']);
 // The words a definition may stand behind in one command: the ones that open a construct, the negation and
 // `time` (`then f() { ...; }` defines f). A word that closes one takes none: bash refuses `fi f() { ...; }`.
+const CASE_AFTER = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time', '{']);
 const DEFINITION_AFTER = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time']);
 // A name of a function Bash accepts, read off bash 5.2: a word with no `$`, backtick, backslash or `=` in it
 // (those read as an expansion, an escape, quoting or an assignment, not as the name), led by a character that
@@ -2426,6 +2435,8 @@ const BRACE_EXPANSION = (verb) => verb.includes('{') && (verb.includes(',') || v
 // definition and the call of it share.
 const POWERSHELL_FUNCTION_KEYWORD = /^(?:function|filter)$/i;
 const GLOBAL_SCOPE = /^(?:global|script):/i;
+// The commands of PowerShell that run a block or a string as code.
+const POWERSHELL_INVOKERS = new Set(['invoke-command', 'icm', 'invoke-expression', 'iex']);
 const functionKey = (name, powershell) => (powershell
   ? name.toLowerCase().replace(/^(?:global|script|local|private):/, '')
   : name);
@@ -2607,7 +2618,7 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
   for (let j = 0; j < commands.length; j++) {
     const c = commands[j];
     if (CONSTRUCT_CLOSE.has(c.words[0])) constructs = Math.max(0, constructs - 1);
-    if (CONSTRUCT_OPEN.has(c.words[0])) constructs++;
+    if (opensConstruct(c.words[0] ?? '', powershell)) constructs++;
     // The construct openers of the chain of prefixes count like the one of the first word does (`! if false; then
     // f() { :; }; fi`): a definition behind them may not have run, so the body the name keeps is the one before.
     // The chain starts at the first word, read the way the walk of a change reads it: the option of the first
@@ -2711,6 +2722,7 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
       continue;
     }
     if (c.after === '(') tables.push({ kind: 'sub', map: new Map() });
+    if (opensBlock(c.words, powershell)) constructs++;
     // The word the command runs, read as Bash names it: a backslash before a character of a name is dropped
     // (`read\it` runs `readit`), the way commandName reads the verbs it knows.
     const verb = commandWord(c.words, powershell);
@@ -2719,11 +2731,18 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
     const called = verb === undefined ? undefined : (powershell ? dotted ?? verb : unescaped(verb));
     // A call of a name the shell runs behind `command` or `builtin` runs no body the session knows (the lookup of
     // shell functions is suppressed there), and a name an expansion builds (`name=f; "$name"`, `e${x}it`) or one
-    // a brace expansion spells before the lookup runs (`f{,}`, `{f,g}`) names none the tracker can read: the
-    // expansions are not read.
+    // a brace expansion or a pattern spells before the lookup runs (`f{,}`, `{f,g}`, `f*`: the pattern matches the
+    // name of a function when a file of the name exists) names none the tracker can read: the expansions are not
+    // read. In PowerShell the call operator and the dot run a name a variable, a string or an expression gives
+    // (`& $cmd`, `& "$cmd"`, `& ('Read-' + 'Private')`, `. $cmd`, `& { Read-Private }`), and Invoke-Command and
+    // Invoke-Expression run one a block or a string holds.
     const suppressed = !powershell && suppressedLookup(c.words);
-    const built = !powershell && called !== undefined && !suppressed && !behindWordList(c.words, powershell)
-      && (/[$`]/.test(verb) || BRACE_EXPANSION(verb));
+    const dynamic = powershell && (
+      (c.before === '&' && (verb === undefined ? c.after === '(' : /[$`*?[{]/.test(verb)))
+      || (verb === '.' && (dotted === undefined ? c.after === '(' : /[$`*?[{(]/.test(dotted)))
+      || (verb !== undefined && POWERSHELL_INVOKERS.has(commandName(verb, true))));
+    const built = dynamic || (!powershell && called !== undefined && !suppressed && !behindWordList(c.words, powershell)
+      && (/[$`]/.test(verb) || BRACE_EXPANSION(verb) || (verb !== '[' && verb !== '[[' && /[*?[]/.test(verb))));
     let body = called !== undefined && !suppressed ? find(called) : undefined;
     if (body === undefined && built) {
       // Conservatively the call is read for what any body the session knows would reach: the bodies stand between
@@ -2919,6 +2938,8 @@ function setWordAt(words) {
   return -1;
 }
 // The operators after which a new list starts.
+// A word that binds the variable PWD: an assignment (`PWD=x`, `local PWD=x`) or the name behind a command that reads or declares it.
+const PWD_BINDING = /(?<![\w$])PWD(?:\+?=|\[|$)/;
 const SEPARATORS = new Set([';', '&', '', '(']);
 // Runs a command in the shell `shell` ({ at, oldpwd, stack }: its directory, the one before the last change and the stack of pushd, which the command
 // changes): the directory it leaves the shell in (`at`, `oldpwd`), the private path it reaches (`hit`: a command runs in one, a change of directory leads
@@ -2947,6 +2968,9 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   let hit;
   let moved = false;
   let noexec = shell.noexec === true; // bash reads commands without running them, from a `set -n` on
+  // Once a command binds the variable PWD (`local PWD=/data/clients`, `PWD=x`, `read PWD`), $PWD no longer stands for the directory of the shell until
+  // the next change of directory sets it again: a target that reads it cannot be told. It holds the private path the call named when it bound it.
+  let pwdBound = shell.pwdBound;
   const text = String(result?.text ?? '');
   const failed = result?.isError || /\b(?:cd|pushd|popd|set-location|push-location|pop-location) ?: /i.test(text);
   // The way back: within the command it is known. The one of an earlier call may not have been kept by the shell of the host, so it leads into a
@@ -2958,6 +2982,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     // knows are read in the case they are written: a lowercase $pwd is another variable of Bash (usually unset),
     // so the change it makes cannot be told, while PowerShell reads its variables in either case.
     const here = (powershell ? /\$\{?pwd\}?(?=$|[\\/])/i : /\$\{?PWD\}?(?=$|[\\/])/).exec(target);
+    const shadowed = here !== null && !powershell && pwdBound !== undefined;
     // A lowercase $home of Bash is another variable too (shellPath reads $HOME of either case as the home
     // directory), so a change by it cannot be told either: it keeps the private state of the shell, or takes a
     // listed path the command names.
@@ -2967,12 +2992,12 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     const base = old === undefined ? now : back();
     const path = old === undefined ? target : target.slice(old.length).replace(/^[\\/]+/, '');
     if (old !== undefined && !path) return base;
-    const dir = unknownHome || /[*?[{]/.test(path) || (old !== undefined && base?.dir === undefined) ? undefined : resolvePath(base?.dir, path, home);
+    const dir = unknownHome || shadowed || /[*?[{]/.test(path) || (old !== undefined && base?.dir === undefined) ? undefined : resolvePath(base?.dir, path, home);
     // A path relative to another drive (C: or C:x from D:) leads to the location kept on that drive, which is not tracked: it may be any entry on that
     // drive, or one that names no drive.
     const drive = dir === undefined ? /^([a-z]:)(?![\\/])/i.exec(path)?.[1].toLowerCase() : undefined;
     const onDrive = drive && privatePaths.find((p) => !/^[a-z]:/.test(p) || `${p}/`.startsWith(`${drive}/`));
-    return { dir, held: dir === undefined ? base?.held ?? now.held ?? named ?? (onDrive || undefined) ?? privateName(shellPath(target, home), privatePaths)
+    return { dir, held: dir === undefined ? base?.held ?? now.held ?? named ?? (shadowed ? (typeof pwdBound === 'string' ? pwdBound : hit) : undefined) ?? (onDrive || undefined) ?? privateName(shellPath(target, home), privatePaths)
       : privateEntry(dir, privatePaths) };
   };
   // In Bash a target with a backslash is read as Bash does and as a Windows path (first the reading its start suggests); a private reading stands.
@@ -3040,10 +3065,11 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     // runs, so the tracker takes a change of directory after it for one that may not have happened: it is read like
     // a change after && or || (it still leads into a listed directory, never out of one). The mode turns on only
     // where bash runs the set: not in the body of a definition (noEffect), not in a pipeline or a list that runs
-    // apart (a member of one runs in a shell of its own). A command that changes nothing is read as it stands all
+    // apart (a member of one but the last runs in a shell of its own; the last one runs in the shell itself when
+    // lastpipe is on, so it counts). A command that changes nothing is read as it stands all
     // the same (a call of the host may start in a shell of its own, and fail closed reads too much rather than too
     // little), and the commands a body of a function definition holds run nowhere at all.
-    const setAt = !powershell && !c.noEffect && c.call !== true && before !== '|' && after !== '|' && after !== '&' && words.length ? setWordAt(words) : -1;
+    const setAt = !powershell && !c.noEffect && c.call !== true && after !== '|' && after !== '&' && words.length ? setWordAt(words) : -1;
     if (setAt >= 0 && setNoexec(words.slice(setAt + 1))) noexec = true;
     if (c.noEffect) continue;
     // The lists of a body stand apart from the list the call stands in (a call ends its list at the `&` behind it, and
@@ -3053,13 +3079,14 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     const closes = ends.length > 0 && j === ends[ends.length - 1];
     if (closes) ends.pop();
     const slot = subshells.length * 8 + ends.length;
-    if (background && listStarts && !closes && c.union !== 'switch') lists[slot] = [now, previous, shell.stack.top, noexec];
+    if (background && listStarts && !closes && c.union !== 'switch') lists[slot] = [now, previous, shell.stack.top, noexec, pwdBound];
     // The record of a call reads the words of the call and runs nothing: the body behind it starts a list.
     listStarts = c.call === true || SEPARATORS.has(after);
     if (c.call === true) ends.push(j + c.span);
     let k = 0;
     if (CONSTRUCT_CLOSE.has(words[0])) constructs = Math.max(0, constructs - 1);
-    if (CONSTRUCT_OPEN.has(words[0])) constructs++;
+    if (opensConstruct(words[0] ?? '', powershell)) constructs++;
+    if (opensBlock(words, powershell)) constructs++;
     // A command right before || may fail with its error redirected, and the call still succeed: its change of directory is uncertain as well.
     let branch = constructs > 0 || before === '&&' || before === '||' || after === '||';
     // An opening word counts on every word of the chain of prefixes, not only as the first one (`for`, `case` and `select` are none of the prefixes, so the chain reads them); the first word is counted above, and no word counts twice.
@@ -3112,6 +3139,9 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       }
     }
     for (const r of redirects) if (hit === undefined) hit = privateWord(r, now.dir, relativeTails(now.dir, privatePaths), privatePaths, home);
+    // A word that reads $PWD after the variable was bound reads what it was bound to: the private path the call named then.
+    if (!powershell && typeof pwdBound === 'string') hit ??= words.some((w) => /\$\{?PWD\b/.test(w)) ? pwdBound : undefined;
+    if (!powershell && words.some((w) => PWD_BINDING.test(w))) pwdBound = words.map((w) => privateName(shellPath(w, home), privatePaths)).find((x) => x !== undefined) ?? hit ?? named ?? pwdBound ?? true;
     // A call past the bound of the expansion (a body the walk does not read, past the depth of calls or the
     // bound of commands one call may grow to) is held for what any body would reach, whether or not its own
     // words name a listed path: it may have read anywhere from where it runs.
@@ -3175,6 +3205,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       const way = previous ?? shell.oldpwd;
       previous = (branch || failed) && way?.held !== undefined && now.held === undefined ? way : now;
       moved = true;
+      if (!branch && !failed) pwdBound = undefined; // a change that ran sets PWD again
       // Out of a private directory only a plain `cd` (in PowerShell also Set-Location, sl, chdir) to a literal path, absolute or starting with . or ..
       // (no variable, glob, ~, - or CDPATH lookup), that is certain to run and whose status is the status of the call (decides), at the top level of a
       // call that did not fail and holds no opaque construct.
@@ -3192,29 +3223,31 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     // stands the shell where the private one of the ends the bodies leave it in stands, with the stack and the
     // mode that end leaves (before the restores of a subshell or a list that runs apart, so a call of that kind
     // leaves the shell as it found it).
-    if (c.union === true) unions.push({ saved: { now, previous, top: shell.stack.top, noexec }, end: undefined });
+    if (c.union === true) unions.push({ saved: { now, previous, top: shell.stack.top, noexec, pwdBound }, end: undefined });
     else if (c.union === 'switch' && unions.length) {
       const u = unions[unions.length - 1];
-      if (u.end === undefined || now.held !== undefined) u.end = { now, previous, top: shell.stack.top, noexec };
+      if (u.end === undefined || now.held !== undefined) u.end = { now, previous, top: shell.stack.top, noexec, pwdBound };
       ({ now, previous } = u.saved);
       shell.stack.top = u.saved.top;
       noexec = u.saved.noexec;
+      pwdBound = u.saved.pwdBound;
     } else if (c.union === 'end' && unions.length) {
       const u = unions.pop();
-      if (u.end === undefined || now.held !== undefined) u.end = { now, previous, top: shell.stack.top, noexec };
+      if (u.end === undefined || now.held !== undefined) u.end = { now, previous, top: shell.stack.top, noexec, pwdBound };
       ({ now, previous } = u.end);
       shell.stack.top = u.end.top;
       noexec = u.end.noexec;
+      pwdBound = u.end.pwdBound;
     }
     // The commands of a substitution that is the target of a change run before it, in the directory the change starts from. A subshell leaves the
     // directory and the stack of pushd as it found them.
     if (!powershell && after === '(') {
-      subshells.push([now, previous, shell.stack.top, noexec]);
+      subshells.push([now, previous, shell.stack.top, noexec, pwdBound]);
       now = entering;
-    } else if (!powershell && after === ')' && subshells.length) [now, previous, shell.stack.top, noexec] = subshells.pop();
-    if (!powershell && after === '&' && lists[slot]) [now, previous, shell.stack.top, noexec] = lists[slot];
+    } else if (!powershell && after === ')' && subshells.length) [now, previous, shell.stack.top, noexec, pwdBound] = subshells.pop();
+    if (!powershell && after === '&' && lists[slot]) [now, previous, shell.stack.top, noexec, pwdBound] = lists[slot];
   }
-  if (subshells.length) [now, previous, shell.stack.top, noexec] = subshells[0];
+  if (subshells.length) [now, previous, shell.stack.top, noexec, pwdBound] = subshells[0];
   if (failed && from.held !== undefined && now.held === undefined) now = from;
   // Fail closed into a private directory: a call that names one, or reaches one by a relative word, and holds a word of a change that was not read as
   // one (behind syntax the tracker does not model, "$(Set-Location Private)" in PowerShell) is taken to have entered it.
@@ -3235,7 +3268,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     if (now.held === undefined) now = told;
     else if (told.held !== undefined && told.dir !== now.dir) now = { dir: undefined, held: now.held };
   }
-  return { at: now, oldpwd: previous ?? shell.oldpwd, hit, dirs, moved, noexec };
+  return { at: now, oldpwd: previous ?? shell.oldpwd, hit, dirs, moved, noexec, pwdBound };
 }
 // The punctuation of prose that ends a word, taken off before the word is read as a path.
 const PROSE_END = /(?<=[\w/])[.:!?\]}]+(?=\s|$)/g;
@@ -3274,12 +3307,12 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
     // the calls define are kept too (a body runs where its function is called) and go on across compactions: the
     // snapshot of the last summary and of every row the module installed carries them, so a call after it is read
     // by the body its transcript defined. The noexec mode of `set -n` is kept as well.
-    const shell = { at: from.at, oldpwd: from.oldpwd, stack: shellStack(from.top), functions: new Map(from.functions), noexec: from.noexec === true };
+    const shell = { at: from.at, oldpwd: from.oldpwd, stack: shellStack(from.top), functions: new Map(from.functions), noexec: from.noexec === true, pwdBound: from.pwdBound };
     // The snapshot carries the table itself, not a copy: a table lives from the start of the walk (or from a row
     // that restored it) to the next row that restores one, and a definition the walk meets stands in it from then
     // on, in every snapshot of that span. That is the table the shell keeps: a definition stands until another
     // one replaces it, wherever in the transcript it stands, so a row carries what the calls after it meet.
-    const snapshot = () => ({ at: shell.at, oldpwd: shell.oldpwd, top: shell.stack.top, functions: shell.functions, noexec: shell.noexec });
+    const snapshot = () => ({ at: shell.at, oldpwd: shell.oldpwd, top: shell.stack.top, functions: shell.functions, noexec: shell.noexec, pwdBound: shell.pwdBound });
     const read = new Set(); // the marked rows read: only the first row of a text is the installed one
     const tokens = new Map(); // each mark read, with its row
     const trail = []; // by row, for the assistant rows: the shell after the row
@@ -3322,7 +3355,7 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
           // A call still awaiting its result may yet fail (cd /missing): a change by it out of a private directory, or within one, is not taken.
           const unsure = !results.has(id) && shell.at.held !== undefined;
           if (!apart && !unsure) { shell.at = run.at; shell.oldpwd = run.oldpwd; }
-          if (!apart) shell.noexec = run.noexec === true; // a `set -n` holds whether its result arrived or not
+          if (!apart) { shell.noexec = run.noexec === true; shell.pwdBound = run.pwdBound; } // a `set -n` holds whether its result arrived or not
         } else if (Object.hasOwn(FILE_PATH_FIELDS, tool)) {
           const path = input?.[FILE_PATH_FIELDS[tool]];
           if (typeof path === 'string') hit = opened(path);
@@ -3349,6 +3382,7 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
         shell.oldpwd = mark.end.oldpwd;
         shell.stack = shellStack(mark.end.top);
         shell.functions = new Map(mark.end.functions); // the rows carry the table the walk leaves the session with: a definition the transcript makes after the row stands in it too, the way it stands in the shell
+        shell.pwdBound = mark.end.pwdBound;
         shell.noexec = mark.end.noexec === true; // the rows carry the mode the walk leaves the session in, as the summary snapshot does
         for (const token of mark.tokens) tokens.set(token, i);
       }
