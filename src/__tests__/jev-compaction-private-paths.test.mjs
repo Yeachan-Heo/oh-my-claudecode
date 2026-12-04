@@ -3867,7 +3867,7 @@ describe('a change of directory whose target cannot be told statically', () => {
   });
 
   it('does not take a value assigned where it may not stand as the value of the shell', async () => {
-    for (const [label, assign] of [['a subshell', '(E=/work/app/x)'], ['a list after &&', 'true && E=/work/app/x'], ['a conditional', 'if x; then E=/work/app/x; fi'], ['a background list', 'E=/work/app/x &']]) {
+    for (const [label, assign] of [['a subshell', '(E=/work/app/x)'], ['a subshell after another command', '(true; E=/work/app/x)'], ['a list after &&', 'true && E=/work/app/x'], ['a conditional', 'if x; then E=/work/app/x; fi'], ['a background list', 'E=/work/app/x &']]) {
       const run = await compact([bash(assign), bash('cd "$E"'), read], opts(`unsure-${label}`, '/work/app'));
       expect(run.body, label).not.toContain(mark(2));
     }
