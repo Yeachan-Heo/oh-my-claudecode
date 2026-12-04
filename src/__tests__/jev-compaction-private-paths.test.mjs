@@ -3370,3 +3370,82 @@ describe('probes of the review of the thirteenth round', () => {
     await expectHeld([ps('function Go { Set-Location clients; Get-Content key.txt }'), ps('function F { return; function Go { 1; }; }'), ps('F'), ps('Go'), ps('Get-Content today.md')], [3, 4], { start: '/data', agentId: 'r13-ps-return' });
   });
 });
+
+// The fifteenth round: PowerShell gives a call of a function a scope of its own. A function a body defines is local to
+// the call and gone when it returns (unless it is named global: or script:, or the body is dot-sourced), where Bash and
+// zsh define it in the shell itself and keep it.
+describe('probes of the review of the fifteenth round', () => {
+  const ps = (command) => call('PowerShell', { command });
+  const readsKey = bash('g() { cd clients; cat key.txt; }');
+  const reads = ps('function Read-Private { Set-Location clients; Get-Content key.txt }');
+  const opts = (id) => ({ start: '/data', agentId: `r15-${id.replace(/\W+/g, '-')}` });
+
+  it.each([
+    ['a function a called function defines', [reads, ps('function Replace { function Read-Private { 1; }; }'), ps('Replace'), ps('Read-Private'), ps('Get-Content today.md')]],
+    ['a function a called function defines behind the local: prefix', [reads, ps('function Replace { function local:Read-Private { 1; }; }'), ps('Replace'), ps('Read-Private'), ps('Get-Content today.md')]],
+    ['a function a called function defines behind the private: prefix', [reads, ps('function Replace { function private:Read-Private { 1; }; }'), ps('Replace'), ps('Read-Private'), ps('Get-Content today.md')]],
+    ['a function a called function defines in lower case and with the filter keyword', [reads, ps('function Replace { filter read-private { 1; }; }'), ps('Replace'), ps('Read-Private'), ps('Get-Content today.md')]],
+    ['a function two called functions down', [reads, ps('function Inner { function Read-Private { 1; }; }'), ps('function Outer { Inner }'), ps('Outer'), ps('Read-Private'), ps('Get-Content today.md')]],
+    ['a function a called function defines with the one name and a call that fails', [reads, ps('function Replace { function Read-Private { 1; }; }'), call('PowerShell', { command: 'Replace' }, { isError: true }), ps('Read-Private'), ps('Get-Content today.md')]],
+    ['a function a script block defines', [reads, ps('& { function Read-Private { 1; }; }'), ps('Read-Private'), ps('Get-Content today.md')]],
+  ])('keeps the function of the caller when the call of another defines one of the name: %s', async (label, calls) => {
+    await expectHeld(calls, [calls.length - 2, calls.length - 1], opts(label));
+  });
+
+  it.each([
+    ['global:', 'function Replace { function global:Read-Private { 1; }; }'],
+    ['script:', 'function Replace { function script:Read-Private { 1; }; }'],
+    ['global: in upper case', 'function Replace { FUNCTION GLOBAL:read-private { 1; }; }'],
+  ])('replaces the function of the caller when the body defines it behind %s', async (label, define) => {
+    await expectHeld([reads, ps(define), ps('Replace'), ps('Read-Private'), ps('Get-Content today.md')], [], opts(`replace-${label}`));
+  });
+
+  it('replaces the function of the caller when the call of two functions down defines it behind global:', async () => {
+    await expectHeld([reads, ps('function Inner { function global:Read-Private { 1; }; }'), ps('function Outer { Inner }'), ps('Outer'), ps('Read-Private'), ps('Get-Content today.md')], [], opts('global-two-down'));
+  });
+
+  it('replaces the function of the caller when a body is dot-sourced', async () => {
+    await expectHeld([reads, ps('function Replace { function Read-Private { 1; }; }'), ps('. Replace'), ps('Read-Private'), ps('Get-Content today.md')], [], opts('dot'));
+  });
+
+  it('keeps a function a body defines for the calls inside the body', async () => {
+    await expectHeld([ps('function Outer { function Inner { Set-Location clients; Get-Content key.txt }; Inner }'), ps('Outer'), ps('Get-Content today.md')], [1, 2], opts('inner-call'));
+  });
+
+  it('drops a function a body defines when the call returns, so calling it after is no call of a body', async () => {
+    await expectHeld([ps('function Outer { function Inner { Set-Location clients; }; }'), ps('Outer'), ps('Inner'), ps('Get-Content today.md')], [], opts('inner-gone'));
+  });
+
+  it('keeps the change of location a called function makes in the session', async () => {
+    await expectHeld([ps('function Enter { Set-Location clients }'), ps('Enter'), ps('Get-Content key.txt')], [1, 2], opts('location'));
+  });
+
+  it('keeps the change of location a function makes behind a local definition', async () => {
+    await expectHeld([ps('function Outer { function Inner { 1; }; Set-Location clients; }'), ps('Outer'), ps('Get-Content key.txt')], [1, 2], opts('location-after-definition'));
+  });
+
+  it('keeps the bodies both ways when a union of two bodies defines the name behind global: in one of them', async () => {
+    const calls = [reads, ps('function Pick { 1 }'), ps('if ($x) { function Pick { function global:Read-Private { 1; }; } }'), ps('Pick'), ps('Read-Private'), ps('Get-Content today.md')];
+    await expectHeld(calls, [4, 5], opts('union-global'));
+  });
+
+  it.each([
+    ['a function a called function defines stays after the call', [readsKey, bash('h() { g() { :; }; }'), bash('h'), bash('g'), bash('cat today.md')]],
+    ['a function a called function defines stays after the call, nested twice', [readsKey, bash('k() { g() { :; }; }'), bash('h() { k; }'), bash('h'), bash('g'), bash('cat today.md')]],
+    ['a function a called function defines stays after the call, in the form with the keyword', [readsKey, bash('h() { function g { :; }; }'), bash('h'), bash('g'), bash('cat today.md')]],
+  ])('keeps Bash and zsh defining in the shell itself: %s', async (label, calls) => {
+    await expectHeld(calls, [], opts(`bash-${label}`));
+  });
+
+  it('keeps the read-only hold a called function sets on a function of the session after the call returns', async () => {
+    await expectHeld([reads, ps('function Pin { Set-Item function:Read-Private -Options ReadOnly; }'), ps('Pin'), ps('function Read-Private { 1; };'), ps('Read-Private'), ps('Get-Content today.md')], [4, 5], opts('pin-in-body'));
+  });
+
+  it('holds the function of the caller when a dot-sourced script block defines one of the name, a block the walk does not read', async () => {
+    await expectHeld([reads, ps('. { function Read-Private { 1; }; }'), ps('Read-Private'), ps('Get-Content today.md')], [2, 3], opts('dot-block'));
+  });
+
+  it('keeps a Bash function a called function does not define', async () => {
+    await expectHeld([readsKey, bash('h() { :; }'), bash('h'), bash('g'), bash('cat today.md')], [3, 4], opts('bash-other'));
+  });
+});

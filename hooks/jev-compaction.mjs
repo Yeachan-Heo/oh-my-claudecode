@@ -2421,6 +2421,7 @@ const BRACE_EXPANSION = (verb) => verb.includes('{') && (verb.includes(',') || v
 // function by its name alone. A name is read in lower case, without the scope prefix: all the key a PowerShell
 // definition and the call of it share.
 const POWERSHELL_FUNCTION_KEYWORD = /^(?:function|filter)$/i;
+const GLOBAL_SCOPE = /^(?:global|script):/i;
 const functionKey = (name, powershell) => (powershell
   ? name.toLowerCase().replace(/^(?:global|script|local|private):/, '')
   : name);
@@ -2534,13 +2535,30 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
   // two spellings apart.
   const find = (name) => {
     const key = functionKey(name, powershell);
-    for (let i = tables.length - 1; i >= 0; i--) { const body = tables[i].map.get(key); if (body !== undefined) return body; }
+    // A name behind `global:` or `script:` is the function of the shell itself, not one a call of a function defined.
+    const outer = powershell && GLOBAL_SCOPE.test(name) ? tables.findIndex((t) => t.kind === 'scope') : -1;
+    for (let i = (outer >= 0 ? outer : tables.length) - 1; i >= 0; i--) { const body = tables[i].map.get(key); if (body !== undefined) return body; }
     return bodies.get(key);
   };
-  const put = (name, value) => {
+  // The table the functions of the shell itself live in: PowerShell gives a call of a function a scope of its own (a
+  // table of kind `scope`, opened where the body of the call is read), so the shell's table is the one under the
+  // outermost scope. Bash and zsh open none: the table the walk is in is the shell's.
+  const shellTable = () => {
+    const outer = tables.findIndex((t) => t.kind === 'scope');
+    return outer < 0 ? tables[tables.length - 1]?.map ?? bodies : outer > 0 ? tables[outer - 1].map : bodies;
+  };
+  // A definition goes to the table the walk is in; behind `global:` or `script:` it goes to the shell's, where it outlives
+  // the call. A hold on a function (a read-only option) goes to the table that has the function.
+  const put = (name, value, pin = false) => {
+    const key = functionKey(name, powershell);
+    if (powershell && GLOBAL_SCOPE.test(name)) { shellTable().set(key, value); return; }
+    if (powershell && pin) {
+      const owner = tables.findLast((t) => t.map.has(key))?.map ?? (bodies.has(key) ? bodies : undefined);
+      if (owner !== undefined) { owner.set(key, value); return; }
+    }
     const top = tables[tables.length - 1];
-    if (top !== undefined) top.map.set(functionKey(name, powershell), value);
-    else bodies.set(functionKey(name, powershell), value);
+    if (top !== undefined) top.map.set(key, value);
+    else bodies.set(key, value);
   };
   // A definition that may not have replaced the body the name has (it stands where it may not run, the call it
   // stands in may have failed, a `readonly -f` may hold the name) keeps both: the bodies stand between the markers of
@@ -2725,7 +2743,7 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
         }
         for (const n of names) {
           const old = find(n);
-          if (old !== undefined && !old.some((x) => x.pinned === true)) put(n, [...old, READONLY_PIN]);
+          if (old !== undefined && !old.some((x) => x.pinned === true)) put(n, [...old, READONLY_PIN], true);
         }
       }
       // A word that ends the body the command stands in (return) or the shell (exit, exec): the definitions behind it
@@ -2767,7 +2785,10 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
         sides.push([]);
         for (const x of body) { if (x.union === 'switch') sides.push([]); else sides[sides.length - 1].push(x); }
       }
-      const saved = union ? new Map(tables[tables.length - 1].map) : undefined;
+      // The definitions a body leaves are read in the table of the shell (behind global: or script: in PowerShell, which opens
+      // a scope for the call; the other definitions of a body die with the scope).
+      const shellMap = union ? shellTable() : undefined;
+      const saved = union ? new Map(shellMap) : undefined;
       const defined = union ? new Map() : undefined;
       // The call itself is read in its place first, for the private path its words may name, and runs nothing: the
       // body runs in the shell of the call (its directory, its subshell), and the operator that follows the call
@@ -2791,12 +2812,17 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
         if (s > 0) {
           // The marker between the bodies: the definitions of the body read before it leave the table of
           // the call with the shell state the marker restores.
-          const t = tables[tables.length - 1];
-          t.map.clear();
-          for (const [n, v] of saved) t.map.set(n, v);
+          shellMap.clear();
+          for (const [n, v] of saved) shellMap.set(n, v);
           out.push(UNION_SWITCH);
         }
+        // PowerShell runs a function in a scope of its own: the functions its body defines are local and gone when it returns,
+        // except for the ones behind global: or script:, and unless the call is dot-sourced (`. Name`), which runs in the scope
+        // of the caller. Bash and zsh run a body in the shell itself.
+        const scoped = powershell && dotted === undefined;
+        if (scoped) tables.push({ kind: 'scope', map: new Map() });
         const spliced = shellFunctions(sides[s].map((x) => ({ ...x })), bodies, powershell, depth + 1, budget, tables, mayFail, apart || c.before === '|' || closing === '|' || closing === '&');
+        if (scoped) tables.pop();
         exitLow = Math.min(exitLow, budget.exit);
         exitHigh = Math.max(exitHigh, budget.exit);
         if (spliced.length) {
@@ -2813,10 +2839,9 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
         }
         if (union) {
           // The definitions the body leaves in the table of the call, and the table as the call had it.
-          const t = tables[tables.length - 1];
-          for (const [n, v] of t.map) if (saved.get(n) !== v) (defined.get(n) ?? defined.set(n, []).get(n)).push(v);
-          t.map.clear();
-          for (const [n, v] of saved) t.map.set(n, v);
+          for (const [n, v] of shellMap) if (saved.get(n) !== v) (defined.get(n) ?? defined.set(n, []).get(n)).push(v);
+          shellMap.clear();
+          for (const [n, v] of saved) shellMap.set(n, v);
         }
       }
       if (!union && !closed) out.push({ words: [], redirects: [], before: '', after: closing });
@@ -2826,7 +2851,7 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
         for (const [n, values] of defined) {
           let value = find(n) ?? [];
           for (const v of values) value = [...value, UNION_SWITCH, ...v];
-          tables[tables.length - 1].map.set(n, value);
+          shellMap.set(n, value);
         }
         out.push({ words: [], redirects: [], after: closing, union: 'end' });
       }
