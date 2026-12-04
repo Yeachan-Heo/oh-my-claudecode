@@ -156,6 +156,7 @@ the reader cannot read it (a `ps` or PowerShell probe that fails or times out, a
 record is judged by the pid alone, so a failed probe never removes the marker of a live holder. A taker reads the
 identities of all records it judges with one probe, so its scan under `slots/.lock` stays short on a near-full pool. The live set a taker reads back is scanned after its cleanup, so a
 claim published while the taker read the directory refuses the taker instead of being missed.
+The lock file is created complete, in one step (its owner is written into a private `.lock-*` file that is hard linked to `slots/.lock`), so a holder or a start that is killed inside its take never leaves an empty lock that the next taker would have to wait out for the lock lease of 60 seconds; a lock of a dead owner is taken over at once, and a private file left by a kill is removed once it is older than the lease.
 The read-only free-slot check of `provider-task start` refuses with exit 3 on the same marker state, so a start cannot
 slip past it while the pool is held but not yet refilled. It is meant
 to run as the `pause_command` of the five-hour limit guard (see `tools/five-hour-guard/README.md`): the guard starts it when
