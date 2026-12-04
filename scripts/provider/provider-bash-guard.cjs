@@ -20,6 +20,11 @@
 // git configuration (`git config` with a value, `git remote add|set-url|remove|rename|prune`) and the rules of the file tools (the task directory
 // only, no .git/.claude/.omc and no credentials). It also refuses writes to the supervision configuration (<config dir>/settings*.json, hooks/, plugins,
 // the OMC jev state) and to .git components. The hook input is handled in a try/catch (an exception = deny, fail-closed).
+// Other commands that signal processes chosen by something other than their own pid are refused too (checked against procps, psmisc, util-linux, systemd,
+// sysvinit and dpkg; the list is in the code): skill, snice, sendsigs, killproc, slay and rkill by name; start-stop-daemon in stop mode (-K, --stop and its
+// abbreviations, --signal, -s, -R); systemctl kill and the stop of a slice, scope, user manager or glob; loginctl and machinectl kill and terminate verbs;
+// busctl, gdbus and dbus-send calls of the systemd and logind managers; init, telinit, halt, poweroff, reboot and shutdown; screen -X and zellij kill and
+// delete; writes naming cgroup.kill or sysrq-trigger. They go through the same walks as kill (wrappers, xargs, find -exec, launchers, shell bodies).
 // It refuses the kill rules of the machine guard: kill to every process, to init or to a whole group (kill -9 -1, kill 0, killall5), kill to a target that
 // is not known to be a pid of this session (a variable without a check, the output of a substitution; a pid recorded with $!, a pid checked in a test, an
 // assignment in an if/while condition, a case arm or behind declare also updates the state, and
@@ -396,7 +401,16 @@ const pressCommandValue = (program, option, words) => {
   }
   return null;
 };
-const KILLERS = new Set(['kill', 'pkill', 'killall', 'killall5']);
+// Commands that signal processes chosen by something other than their own pid are refused by name wherever they stand as a command (killall5 signals
+// every process of the machine; procps skill and snice select by user, tty, command or pid for a whole user; sendsigs, killproc, slay and rkill are the
+// same kind from sysvinit, LSB and the like). The kill walks (xargs, find -exec, launchers, pipelines) treat them as killers that refuse by name.
+const REFUSED_BY_NAME = new Set(['killall5', 'skill', 'snice', 'sendsigs', 'killproc', 'slay', 'rkill']);
+const KILLERS = new Set(['kill', 'pkill', 'killall', ...REFUSED_BY_NAME]);
+// Commands that end every process of the machine or of a user (sysvinit and systemd power and run level control).
+const POWER_COMMANDS = new Set(['init', 'telinit', 'halt', 'poweroff', 'reboot', 'shutdown']);
+// Verbs of systemd tools that signal or end whole sessions, users, machines or the machine.
+const SYSTEMD_LAUNCHER_VERBS = new Set(['kill-session', 'kill-user', 'terminate-session', 'terminate-user', 'terminate-seat', 'poweroff', 'reboot', 'halt', 'kexec', 'isolate']); // the verbs that are safe to look for in the words behind a launcher (the word kill is a killer already)
+const SYSTEMD_END_VERBS = new Set(['kill', 'kill-session', 'kill-user', 'terminate', 'terminate-session', 'terminate-user', 'terminate-seat', 'poweroff', 'reboot', 'halt', 'kexec', 'soft-reboot', 'isolate', 'rescue', 'emergency', 'exit', 'switch-root', 'stop']);
 const ENUMERATORS = new Set(['pgrep', 'ps', 'pidof', 'lsof', 'fuser']);
 const XARGS_INFO = new Set(['--version', '-V', '--help', '-h']); // xargs prints and exits, no input line runs
 const HOP_WORDS = new Set([...SHELL_WORDS, 'done', 'fi', 'esac', '}']);
@@ -411,6 +425,7 @@ const SYSTEMCTL_STOPS = new Set(['stop', 'restart', 'reload-or-restart', 'try-re
 const ANSI_C_SPAN = /\$'((?:[^'\\]|\\.)*)'/g;
 const ANSI_C_ESCAPE = /\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|[^0-7xuU])/g;
 const ANSI_C_REPLACEMENT = '\uFFFD';
+const KERNEL_KILL_FILES = /cgroup\.kill|sysrq-trigger/;
 const STOP_PROXY = /\b(?:pkill|killall|kill)\b[^;&|]*\b(?:provider-proxy|_serve|proxy\.pid)/;
 const GIT_OPTIONS_WITH_ARGUMENT = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path']);
 const READERS = new Set(['cat', 'head', 'tail', 'grep', 'ls', 'sed', 'wc', 'file', 'stat', 'diff']); // a binary path as an argument of a file reader does not run it (a known false alarm)
@@ -769,7 +784,7 @@ const killSubstitutionDenial = (text) => {
     const content = close >= 0 ? text.slice(m.index + m[0].length, close) : text.slice(m.index + m[0].length).split(/&&|\|\||[;&|\n]/)[0];
     const words = killStatementPrefix(before);
     if (words === WRAPPER_LIMIT_HIT) return WRAPPER_LIMIT_MSG; // the prefix of the substitution hides behind more wrappers than the walk analyzes (fail-closed)
-    if (!words || !words.length || !KILLERS.has(base(words[0])) || words[0] === 'killall5') continue; // the walk must land on the killer; killall5 refuses by name
+    if (!words || !words.length || !KILLERS.has(base(words[0])) || REFUSED_BY_NAME.has(base(words[0]))) continue; // the walk must land on the killer; the commands refused by name (killall5, skill, snice) are refused by the name check
     const behind = redirectCut(words.slice(1)); // the flags of the killer; a redirection behind it is not a word of it (kill 2>/dev/null $(cat server.pid), kill -9 >/dev/null $(pgrep -f node))
     const spec = killSignalSpec(behind);
     const target = targetBehindKiller(behind, text, m.index - before.length); // a word beyond flags and pid tokens of this session is a target of its own; a recorded pid or a signal name before the substitution does not clear the substituted one (kill -9 $! $(pgrep -f node), kill -s KILL $(pgrep -f node))
@@ -801,6 +816,7 @@ function findDenial(args) {
     for (let j = k + 1; j < args.length; j++) {
       const w = args[j];
       const b = base(w);
+      if (shellRun && (POWER_COMMANDS.has(b) || signalToolDenial(b, args.slice(j + 1)))) return 'find -exec of a command that signals or ends processes runs it on every found file; over /proc that is every process of the machine';
       if (shellRun && KILLERS.has(b)) return 'find -exec of a killing command runs it on every found file; over /proc that is every process of the machine';
       if (shellRun && (w === '$@' || /^\$\{?[A-Za-z_]\w*\[@\]\}?$/.test(w))) return 'find -exec of a quoted array expansion ($@, ${a[@]}) runs an unknown word of the expansion on every found file; over /proc that is every process of the machine';
       if (shellRun && (b === 'su' || b === 'runuser')) { // su -c (glued -lc counts, the LAST -c wins) runs the word behind it on every found file
@@ -1056,8 +1072,31 @@ const systemctlDenial = (args) => {
     if (x.includes('=')) continue; // the value is glued to the option
     if ((SYSTEMCTL_VALUE_OPTIONS.has(x) || longOptionAbbreviation('systemctl', x, SYSTEMCTL_VALUE_OPTIONS) !== '') && i + 1 < args.length) i++;
   }
-  return SYSTEMCTL_STOPS.has(verb) && args.some((x) => x.endsWith('.slice'))
-    ? 'stopping, freezing or signalling a systemd slice ends every process of the slice, of all sessions it holds; the lead does it on the host' : null;
+  if (verb === 'kill') return 'systemctl kill signals every process of a unit (--kill-whom=all, -s KILL), also processes of other sessions; kill the pid you recorded';
+  if (SYSTEMD_END_VERBS.has(verb) && verb !== 'stop' && verb !== 'terminate' && verb !== 'kill') return `systemctl ${verb} ends the processes of the whole machine or of every session; the lead does it on the host`;
+  const holdsSessions = (x) => x.endsWith('.slice') || x.endsWith('.scope') || /^(?:user@|user-|session-)/.test(x) || /[*?[]/.test(x); // slices, scopes, the user manager and glob patterns hold or match whole sessions
+  return SYSTEMCTL_STOPS.has(verb) && args.some(holdsSessions)
+    ? 'stopping, freezing or signalling a systemd slice, scope, user manager or a glob of units ends every process they hold, of all sessions; the lead does it on the host' : null;
+};
+// Tools that signal or end processes chosen by user, session, machine or unit name instead of their own pid (systemd, util-linux, sysvinit, psmisc, dpkg).
+const START_STOP_SIGNAL = /^(?:-[A-Za-z]*[KsR]|--(?:sto|sig|ret))/; // the stop mode of start-stop-daemon: -K, --stop and its getopt abbreviations, --signal, -s, --retry, -R (a short cluster with any of the letters counts: fail-closed)
+const signalToolDenial = (name, args) => {
+  const words = args.map(String);
+  if (name === 'start-stop-daemon') {
+    const end = words.indexOf('--'); // the words behind -- belong to the started program
+    if ((end < 0 ? words : words.slice(0, end)).some((x) => x.startsWith('-') && START_STOP_SIGNAL.test(x))) return 'start-stop-daemon --stop (-K, --signal) signals every process that matches its name, user or pidfile options, also processes of other sessions; kill the pid you recorded';
+  }
+  if (name === 'loginctl' || name === 'machinectl') {
+    if (words.some((x) => SYSTEMD_END_VERBS.has(x) || /^(?:kill|terminate)/.test(x))) return `${name} kills or terminates whole sessions, users, seats or machines, also those of other sessions; the lead does it on the host`;
+  }
+  if (name === 'busctl' || name === 'gdbus' || name === 'dbus-send' || name === 'qdbus') {
+    if (words.some((x) => /kill|terminate|poweroff|reboot|halt|stopunit|org\.freedesktop\.(?:systemd1|login1|machine1)/i.test(x))) return `${name} can call the systemd and logind methods that kill units, sessions and users; the lead does it on the host`;
+  }
+  if (name === 'screen' || name === 'byobu' || name === 'byobu-screen') {
+    if (words.some((x) => /^-[A-Za-z]*X/.test(x))) return 'screen -X sends a command (quit, stuff, kill) to a shared session; end only what you started';
+  }
+  if (name === 'zellij' && words.some((x) => /^(?:kill|delete)/.test(x))) return 'zellij kill-session and kill-all-sessions end shared sessions; end only what you started';
+  return null;
 };
 // The command of a pipeline hop (after assignments, reserved words and wrappers): ps aux | grep node | xargs kill -9 has the commands ps, grep, kill.
 const hopCommand = (hop) => {
@@ -1116,12 +1155,12 @@ const killerBehindXargs = (hop) => {
     // the command behind the options of xargs is walked like a command at the start of a line (env, timeout, nice, sudo, flock, nested xargs, a shell -c body ...); xargs appends every input line to it
     const walked = killStatementPrefix(words.slice(i).join(' '));
     if (walked === WRAPPER_LIMIT_HIT) return { behind: true, denial: WRAPPER_LIMIT_MSG };
-    if (walked && walked.length && KILLERS.has(base(walked[0])) && base(walked[0]) !== 'killall5') { cmd = base(walked[0]); rest = redirectCut(walked.slice(1)); }
+    if (walked && walked.length && KILLERS.has(base(walked[0])) && !REFUSED_BY_NAME.has(base(walked[0]))) { cmd = base(walked[0]); rest = redirectCut(walked.slice(1)); }
     const b = base(words[i]);
-    if (!cmd && KILLERS.has(b) && b !== 'killall5') { cmd = b; rest = words.slice(i + 1); }
+    if (!cmd && KILLERS.has(b) && !REFUSED_BY_NAME.has(b)) { cmd = b; rest = words.slice(i + 1); }
     else if (!cmd && SHELLS.has(b)) { // the walk stops at a shell cluster like -ce, which this reading still covers
       const k = words.findIndex((x, j) => j > i && /^-[a-z]*c[a-z]*$/.test(x)); // the body of the shell behind -c runs per input line as well
-      if (k >= 0 && k + 1 < words.length && KILLERS.has(base(words[k + 1])) && base(words[k + 1]) !== 'killall5') { cmd = base(words[k + 1]); rest = words.slice(k + 2); }
+      if (k >= 0 && k + 1 < words.length && KILLERS.has(base(words[k + 1])) && !REFUSED_BY_NAME.has(base(words[k + 1]))) { cmd = base(words[k + 1]); rest = words.slice(k + 2); }
     }
   }
   if (!cmd) return { behind: false, denial: null };
@@ -1149,7 +1188,7 @@ const processLoopDenial = (plain) => {
         if (/\b(?:pgrep|pidof|lsof|fuser|ps)\b|\/proc\b/.test(chain)) {
           let k = words.length - 1;
           while (k > ax && /^-/.test(words[k])) k--;
-          if (k > ax && KILLERS.has(base(words[k])) && base(words[k]) !== 'killall5') {
+          if (k > ax && KILLERS.has(base(words[k])) && !REFUSED_BY_NAME.has(base(words[k]))) {
             const spec = killSignalSpec(words.slice(k + 1));
             if (spec !== 'list' && spec !== 'zero') return ENUM_REASON;
           }
@@ -1179,11 +1218,11 @@ const processLoopDenial = (plain) => {
 // chroot, nsenter, setpriv, prlimit, numactl, runcon, systemd-run, pkexec, setarch, sg, fakeroot, a proxy or sandbox launcher run it as it stands). The command
 // is not walked: a killer word anywhere behind such a program in the same input is refused (fail-closed; a legitimate kill of the recorded pid after such a
 // call is written as a separate command in its own call). Words are the names in the text, split on every character a name does not carry.
-const OPAQUE_LAUNCHERS = new Set(['parallel', 'chroot', 'nsenter', 'setpriv', 'prlimit', 'numactl', 'runcon', 'systemd-run', 'pkexec', 'setarch', 'linux32', 'linux64', 'sg', 'fakeroot', 'fakechroot', 'dbus-run-session', 'xvfb-run', 'torsocks', 'proxychains', 'proxychains4', 'tsocks', 'faketime', 'unbuffer', 'sshpass', 'cpulimit', 'bwrap', 'firejail', 'nsjail', 'start-stop-daemon', 'rush', 'dtach']);
+const OPAQUE_LAUNCHERS = new Set(['parallel', 'chroot', 'nsenter', 'setpriv', 'prlimit', 'numactl', 'runcon', 'systemd-run', 'pkexec', 'setarch', 'linux32', 'linux64', 'sg', 'fakeroot', 'fakechroot', 'dbus-run-session', 'xvfb-run', 'torsocks', 'proxychains', 'proxychains4', 'tsocks', 'faketime', 'unbuffer', 'sshpass', 'cpulimit', 'bwrap', 'firejail', 'nsjail', 'start-stop-daemon', 'rush', 'dtach', 'systemd-inhibit', 'systemd-cat']);
 const launcherKillerDenial = (text) => {
   const names = (text.match(/[\w./-]+/g) ?? []).map(base);
   const at = names.findIndex((n) => OPAQUE_LAUNCHERS.has(n));
-  if (at < 0 || !names.slice(at + 1).some((n) => KILLERS.has(n))) return null;
+  if (at < 0 || !names.slice(at + 1).some((n) => KILLERS.has(n) || SYSTEMD_LAUNCHER_VERBS.has(n) || POWER_COMMANDS.has(n) || (names[at] !== 'start-stop-daemon' && names.includes('start-stop-daemon') && START_STOP_SIGNAL.test(n) && names.indexOf(n) < (names.includes('--') ? names.indexOf('--') : names.length)))) return null;
   return `a killing command behind ${names[at]}: it runs the command behind its options (parallel and xargs-like launchers append every input line), and the guard cannot read its arguments; kill the pid you recorded ($!) in a command of its own`;
 };
 // The shell body behind xargs runs once per input line, and a killer behind && or ; inside the body
@@ -1208,7 +1247,7 @@ const xargsShellBodyDenial = (text) => {
       }
       if (XARGS_BODY_WRAPPERS.has(name) || DURATION.test(w)) continue; // the word behind a wrapper or a duration is the command
       command = false;
-      if (KILLERS.has(name) && name !== 'killall5') {
+      if (KILLERS.has(name) && !REFUSED_BY_NAME.has(name)) {
         // the arguments of the killer decide: a signal 0 or a signal list only asks or lists (kill -0 {}), a real signal kills a pid of every line
         const rest = words.slice(k + 1);
         const stop = rest.findIndex((x) => /[&|;]/.test(x)); // the statement of the body ends at the next separator
@@ -1793,6 +1832,7 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
   if (/[*?[]/.test(text) && /(^|[^A-Za-z0-9_])\.cred/.test(text)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
   if (TEST_VARIABLES.test(text)) return 'test variables of the provider tools (OMC_PROVIDER_ADVISOR_*, OMC_PROVIDER_CLAUDE_BIN, OMC_PROVIDER_BASE_URL, OMC_PROVIDER_API_KEY_FILE, OMC_PROVIDER_QUOTA_URL) are set only by the lead, not by the worker';
   if (TOKEN_REFERENCE.test(text)) return 'a reference to $ANTHROPIC_AUTH_TOKEN (the session token does not go into commands or the transcript)';
+  if (KERNEL_KILL_FILES.test(text)) return 'cgroup.kill and sysrq-trigger end every process of a cgroup or of the machine; the lead does it on the host';
   if (STOP_PROXY.test(text)) return 'stopping the provider proxy with kill/pkill; the lead or the user stops the proxy';
   // kill fed by a command substitution (a pid file, a process list): the split below removes $( ), so
   // the check runs before it. The exemption is narrow: exactly one plain `jobs` substitution and no
@@ -1900,6 +1940,9 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
     }
     const args = t.slice(1);
     if (name === 'killall5') return 'killall5 signals every process of the machine except its own process group and the calling shell; end only the processes you started';
+    if (REFUSED_BY_NAME.has(name)) return `${name} signals processes selected by user, terminal, command or session, also those of other sessions of the same account; kill the pid you recorded ($!)`;
+    if (POWER_COMMANDS.has(name)) return `${name} ends every process of the machine (run level or power change); the lead does it on the host`;
+    { const w = signalToolDenial(name, args); if (w) return w; }
     if (name === 'kill') { const w = killDenial(redirectCut(args), context ? context.text : text, context ? context.at : offset, context ? context.scope : offset, context ? context.quoted : quoted); if (w) return w; }
     if (name === 'pkill' || name === 'killall') { const w = pkillDenial(name, args, context ? context.text : text, context ? context.at : offset, context ? context.scope : offset, context ? context.quoted : quoted); if (w) return w; }
     if (name === 'jobs') { // jobs -x COMMAND [ARGS] runs the command after it replaced the job specifications in the arguments: the command is read like any other line
