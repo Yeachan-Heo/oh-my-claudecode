@@ -7,7 +7,7 @@
 // instruction pre-read.
 
 const { spawnSync } = require('node:child_process');
-const { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
 const { basename, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
 const { ProfileError, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
 const { providerEnv } = require('./env.cjs');
@@ -380,6 +380,33 @@ function carriedHookGroup(group) {
 }
 
 // A plain object (not null, not an array): the shape of a settings body and a permissions block.
+// The size a settings file may have: a real settings file is a few kilobytes, so a bigger one is
+// refused before it is held in memory.
+const SETTINGS_FILE_LIMIT = 1024 * 1024;
+// The text of one settings file for a read that must not hang or grow without bound: the file is
+// opened without blocking (a FIFO without a writer would hold the open), must be a regular file
+// (a FIFO, a device such as /dev/zero or a directory is refused; a link to a regular file is
+// followed) and is read up to the limit. Returns null when the file does not exist; throws an
+// Error that names the file and `label` otherwise.
+function readSettingsText(file, label) {
+  let fd;
+  try { fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK || 0)); } catch (e) { if (e && e.code === 'ENOENT') return null; throw new Error(`${label} settings file ${file} cannot be read (${(e && e.code) || 'error'})`); }
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error(`${label} settings file ${file} is not a regular file`);
+    const buffer = Buffer.alloc(SETTINGS_FILE_LIMIT + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const n = readSync(fd, buffer, length, buffer.length - length, null);
+      if (n === 0) break;
+      length += n;
+    }
+    if (length > SETTINGS_FILE_LIMIT) throw new Error(`${label} settings file ${file} is larger than ${SETTINGS_FILE_LIMIT} bytes`);
+    return buffer.toString('utf8', 0, length);
+  } catch (e) {
+    if (e instanceof Error && e.message.startsWith(`${label} settings file `)) throw e;
+    throw new Error(`${label} settings file ${file} cannot be read (${(e && e.code) || 'error'})`);
+  } finally { closeSync(fd); }
+}
 const plainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
 // What restricts only, read from `sources` in their order for a worker that runs in `dir`: the deny
@@ -401,8 +428,8 @@ function projectRestrictions(sources, dir, platform = process.platform) {
     const file = typeof source === 'string' ? source : source && source.file;
     if (typeof file !== 'string') continue;
     const dirs = typeof source !== 'string' && Array.isArray(source.dirs) && source.dirs.length ? source.dirs : [dir];
-    let text;
-    try { text = readFileSync(file, 'utf8'); } catch (e) { if (e && e.code === 'ENOENT') continue; throw new Error(`project settings file ${file} cannot be read (${(e && e.code) || 'error'})`); }
+    let text = readSettingsText(file, 'project');
+    if (text === null) continue;
     if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // the byte order mark an editor on Windows writes
     if (!text.trim()) continue; // no content: no settings
     let data;
@@ -451,8 +478,8 @@ function projectRestrictions(sources, dir, platform = process.platform) {
 function restrictionsForPreRead(file, cwd, label, platform = process.platform) {
   const restrictions = { deny: [], ask: [] };
   const configDir = dirname(file);
-  let text;
-  try { text = readFileSync(file, 'utf8'); } catch (e) { if (e && e.code === 'ENOENT') return restrictions; throw new Error(`${label} settings file ${file} cannot be read (${(e && e.code) || 'error'})`); }
+  let text = readSettingsText(file, label);
+  if (text === null) return restrictions;
   if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // the byte order mark an editor on Windows writes
   if (!text.trim()) return restrictions; // no content: no settings
   let data;

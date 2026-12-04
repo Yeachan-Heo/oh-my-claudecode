@@ -207,6 +207,7 @@ const withinArea = (path, area, platform = process.platform) => Array.isArray(ar
 const WHOLE_TOOL_RULES = new Set(['Read']);
 const WHOLE_READ_STAR = /^Read\(\*\)$/; // the host reads a * specifier like no specifier (Tool(*) == Tool)
 const escapeLiteral = (c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const escapeClassMember = (c) => c.replace(/[\\\]^-]/g, '\\$&');
 // One character class, p[start] === '[': the content up to the closing bracket, a leading ! or ^
 // negates it, a ] first in the content is a member. Returns the regular-expression source and the
 // index behind the closing bracket, or null when the class never closes.
@@ -222,7 +223,7 @@ const classAt = (p, start) => {
     if (c === '\\') {
       const next = p[i + 1];
       if (next === undefined) return null;
-      body += next === ']' ? '\\]' : `\\${next}`;
+      body += escapeClassMember(next); // \x is the literal x: never a regular-expression class escape such as \d
       i += 1;
       continue;
     }
@@ -318,13 +319,15 @@ const findRun = (line, run, from = 0) => {
 };
 // One line with its inline code spans blanked: a run of backticks opens a span when the same run
 // appears again later in the line; opener, content and closer become spaces, an unmatched run is an
-// ordinary character. Returns the blanked line and the run left unmatched at its end (the span a
-// later line may close); of several unmatched runs the first stays open, its closer carries the
+// ordinary character. Returns the blanked line, the run left unmatched at its end (the span a
+// later line may close) and its index. Of several unmatched runs the first stays open, whatever
+// matched pairs follow it: those pairs sit inside the span it opens, and the closer carries the
 // same run.
 const blankInlineSpans = (line) => {
   let out = '';
   let i = 0;
   let open = null;
+  let at = -1;
   while (i < line.length) {
     const c = line[i];
     if (c !== '`') { out += c; i += 1; continue; }
@@ -334,16 +337,18 @@ const blankInlineSpans = (line) => {
     const close = findRun(line, run, j);
     if (close < 0) {
       out += run;
-      if (open === null) open = run;
+      if (open === null) { open = run; at = i; }
       i = j;
       continue;
     }
     out += ' '.repeat(close + run.length - i);
-    open = null;
     i = close + run.length;
   }
-  return { text: out, open };
+  return { text: out, open, at };
 };
+// The line as the output holds it while a span opened on it waits for its closer on a later line:
+// everything from the opener on is inside that span, so it is blanked.
+const holdOpen = (r) => r.text.slice(0, r.at) + ' '.repeat(r.text.length - r.at);
 const blankLine = (text) => text.replace(/[^\n]/g, ' ');
 // One pass over the lines. With the spans off, every unmatched backtick run stays an ordinary
 // character of its line. With the spans on, the run opens an inline code span that a later line
@@ -380,7 +385,7 @@ function scanLines(lines, spans, afterBlank = true, indentedBlock = false) {
         if (close < 0) { pending.push(line); out.push(blankLine(line)); continue; }
         const rest = line.slice(close + span.length);
         const r = blankInlineSpans(rest);
-        out.push(' '.repeat(close + span.length) + r.text);
+        out.push(' '.repeat(close + span.length) + (r.open !== null ? holdOpen(r) : r.text));
         if (r.open !== null) {
           span = r.open;
           // The line already sits in `out` with everything before the closer blanked (it was inside
@@ -417,6 +422,8 @@ function scanLines(lines, spans, afterBlank = true, indentedBlock = false) {
       mark = out.length;
       resumeAfter = stateAfter;
       resumeIndented = stateIndented;
+      out.push(holdOpen(r));
+      continue;
     }
     out.push(r.text);
   }

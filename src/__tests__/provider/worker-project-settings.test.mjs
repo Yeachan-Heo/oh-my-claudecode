@@ -6,7 +6,7 @@
 // read aborts the start before the key is read. Claude roles stay untouched.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -47,7 +47,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     const run = (extraEnv = {}, args = ['--dangerously-skip-permissions', '--model', 'sonnet'], { cwd } = {}) => {
       const env = { ...p.env, OMC_PROVIDER_CLAUDE_BIN: realClaude, ...extraEnv };
       for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key];
-      const r = spawnSync(process.execPath, [WORKER_SCRIPT, ...args], { encoding: 'utf8', env, cwd });
+      const r = spawnSync(process.execPath, [WORKER_SCRIPT, ...args], { encoding: 'utf8', env, cwd, timeout: 60000 });
       let argv = null;
       try { argv = JSON.parse(readFileSync(join(home, 'fake.argv'), 'utf8')); } catch { /* claude not called */ }
       const settings = argv && argv.lastIndexOf('--settings') >= 0 ? JSON.parse(readFileSync(argv[argv.lastIndexOf('--settings') + 1], 'utf8')) : null;
@@ -446,6 +446,46 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(r2.stderr).toContain('is not JSON');
     expect(f.rows().at(-1)).toMatchObject({ result: 'aborted-project-settings', session_id: null, reason: expect.stringContaining('is not JSON') });
   });
+  it('(PS-23) a settings file that is not a regular file or is too large refuses the start without a hang: a FIFO and a link to a character device for the project files and the user file, a file over the size bound, while a link to a regular file is read', () => {
+    const f = fixture();
+    const repo = f.writeProject(null);
+    const project = join(repo, '.claude', 'settings.json');
+    expect(spawnSync('mkfifo', [project]).status).toBe(0);
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+    expect(r.status, r.stderr).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toContain(project);
+    expect(r.stderr).toContain('is not a regular file');
+    unlinkSync(project);
+    symlinkSync('/dev/zero', join(repo, '.claude', 'settings.local.json'));
+    const r2 = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+    expect(r2.status, r2.stderr).toBe(2);
+    expect(r2.called).toBe(false);
+    expect(r2.stderr).toContain('is not a regular file');
+    unlinkSync(join(repo, '.claude', 'settings.local.json'));
+    writeFileSync(project, `{"pad":"${'x'.repeat(1024 * 1024)}"}`);
+    const r3 = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+    expect(r3.status, r3.stderr).toBe(2);
+    expect(r3.called).toBe(false);
+    expect(r3.stderr).toContain('is larger than');
+    unlinkSync(project);
+    writeFileSync(join(f.dir, 'real.json'), JSON.stringify({ permissions: { deny: ['Read(/private/**)'] } }));
+    symlinkSync(join(f.dir, 'real.json'), project);
+    const r4 = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+    expect(r4.status, r4.stderr).toBe(0);
+    expect(r4.settings.permissions.deny).toEqual([abs(repo, 'private/**')]);
+    const g = fixture();
+    const repo2 = join(g.dir, 'repo2');
+    mkdirSync(repo2, { recursive: true });
+    mkdirSync(join(g.home, '.claude'), { recursive: true });
+    expect(spawnSync('mkfifo', [join(g.home, '.claude', 'settings.json')]).status).toBe(0);
+    const r5 = g.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo2 });
+    expect(r5.status, r5.stderr).toBe(2);
+    expect(r5.called).toBe(false);
+    expect(r5.stderr).toContain('user settings file');
+    expect(r5.stderr).toContain('is not a regular file');
+  });
+
   it('(PS-19) an Edit or Write path rule protects no read of the pre-read: an instruction file only an Edit deny covers is still carried, while a Read rule on the same path refuses it', () => {
     const f = fixture();
     const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Edit(/notes/**)'] } }));

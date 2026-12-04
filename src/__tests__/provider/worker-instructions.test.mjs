@@ -418,6 +418,46 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(carried(r)).not.toContain(join(dir, 'hidden.md'));
     expect(carried(r)).not.toContain(join(dir, 'hidden2.md'));
   });
+  it('(WI-46) an escaped class member is the literal character: [\\d] is d, not a digit, and an escaped dash, caret, bracket or backslash is a member, not a range or a negation', () => {
+    const covered = (rule, p) => instructions.coveredByDeny(p, [rule], { home: join(tmp.dir, 'home') });
+    expect(covered('Read(//r/[\\d].md)', '/r/d.md')).toBe(true);
+    expect(covered('Read(//r/[\\d].md)', '/r/5.md')).toBe(false);
+    expect(covered('Read(//r/[\\w].md)', '/r/w.md')).toBe(true);
+    expect(covered('Read(//r/[\\w].md)', '/r/a.md')).toBe(false);
+    expect(covered('Read(//r/[\\s].md)', '/r/s.md')).toBe(true);
+    expect(covered('Read(//r/[\\s].md)', '/r/ .md')).toBe(false);
+    expect(covered('Read(//r/[a\\-c].md)', '/r/-.md')).toBe(true);
+    expect(covered('Read(//r/[a\\-c].md)', '/r/b.md')).toBe(false); // an escaped dash is no range
+    expect(covered('Read(//r/[\\^a].md)', '/r/^.md')).toBe(true);
+    expect(covered('Read(//r/[\\^a].md)', '/r/b.md')).toBe(false);
+    expect(covered('Read(//r/[\\]].md)', '/r/].md')).toBe(true);
+    expect(covered('Read(//r/[\\\\].md)', '/r/\\.md')).toBe(true);
+    expect(covered('Read(//r/[a-c\\d].md)', '/r/d.md')).toBe(true); // next to a range
+    expect(covered('Read(//r/[a-c\\d].md)', '/r/b.md')).toBe(true);
+    expect(covered('Read(//r/[a-c\\d].md)', '/r/7.md')).toBe(false);
+    const dir = work({ 'CLAUDE.md': '- @d.md\n- @5.md\n' });
+    for (const name of ['d.md', '5.md']) writeFileSync(join(dir, name), `MARKER-${name}\n`);
+    const rule = `Read(/${join(dir, '[\\d].md')})`; // //abs form of the anchored project rule
+    const r = read(dir, { denyFn: (p) => instructions.coveredByDeny(p, [rule], { home: join(tmp.dir, 'home') }) });
+    expect(carried(r)).not.toContain(join(dir, 'd.md')); // the denied file never reaches the prompt
+    expect(carried(r)).toContain(join(dir, '5.md'));
+  });
+  it('(WI-47) a span opened on a line stays open across later pairs: a matched pair of another length behind the opener does not close it, and the whole opener line from the opener on is inside the span until its closer', () => {
+    const imports = (text) => instructions.instructionImports(text, '/d', '/h');
+    expect(imports(['x ` a `` b `` @hidden.md', 'c ` @shown.md', ''].join('\n'))).toEqual(['/d/shown.md']); // the pair of two does not clear the open one
+    expect(imports(['x ` a ``` b ``` @hidden.md', 'c ` @shown.md', ''].join('\n'))).toEqual(['/d/shown.md']);
+    expect(imports(['x ``` a ` b ` @hidden.md', 'c ``` @shown.md', ''].join('\n'))).toEqual(['/d/shown.md']);
+    expect(imports(['x ` @hidden.md', 'c ` @shown.md', ''].join('\n'))).toEqual(['/d/shown.md']); // the tail of the opener line itself
+    expect(imports(['x @before.md ` @hidden.md', 'c ` @shown.md', ''].join('\n'))).toEqual(['/d/before.md', '/d/shown.md']); // the text before the opener stays prose
+    expect(imports(['x ` a `` b `` @a.md', 'c `` @b.md `` d ` @c.md', ''].join('\n'))).toEqual(['/d/c.md']); // a second span opened on the closer line holds the same way
+    expect(imports(['x ` a `` b `` @open.md', 'c', ''].join('\n'))).toEqual(['/d/open.md']); // never closed: the opener is an ordinary character and the pair is a span again
+    expect(imports(['x ` a `` @hidden.md `` @shown.md', '', 'y'].join('\n'))).toEqual(['/d/shown.md']); // a blank line ends the paragraph: the line is scanned again without the span
+    const dir = work({ 'CLAUDE.md': ['see ` a `` b `` @private.md', 'and ` @shown.md', ''].join('\n') });
+    for (const name of ['private.md', 'shown.md']) writeFileSync(join(dir, name), `MARKER-${name}\n`);
+    const r = read(dir);
+    expect(carried(r)).not.toContain(join(dir, 'private.md'));
+    expect(carried(r)).toContain(join(dir, 'shown.md'));
+  });
   it('(WI-26) the pre-read opens the validated resolved target: a queue link retargeted after the validation cannot smuggle the new target in', () => {
     const dir = work({ 'CLAUDE.md': '- @link.md\n' });
     writeFileSync(join(dir, 'plain.md'), 'MARKER-PLAIN-WI26\n');
