@@ -196,9 +196,12 @@ describe('private paths reached through the shell directory', () => {
   });
 
   it('is not entered by a change it cannot follow, unless the command names a private path', async () => {
-    await expectHeld([bash('cd "$SOMEWHERE"'), bash('cat build.log'), bash('cd reports && cat a'), bash('for d in a b; do cd "$d"; done'), bash('ls')], []);
+    await expectHeld([bash('cd reports && cat a'), bash('ls')], []);
+    await expectHeld([bash('cd "$SOMEWHERE"'), bash('cat build.log')], [1]);
+    await expectHeld([bash('for d in a b; do cd "$d"; done'), bash('ls')], [0, 1]);
     await expectHeld([bash('D=/data/clients; cd "$D"'), bash('cat list.csv')], [0, 1]);
-    await expectHeld([bash('cd /data/clie?ts'), bash('cat list.csv')], []);
+    await expectHeld([bash('cd /data/clie?ts'), bash('cat list.csv')], [1]);
+    await expectHeld([bash('cd /data/zz?ts'), bash('cat list.csv')], []);
   });
 
   it.each([
@@ -2071,6 +2074,8 @@ describe('a here-document whose mark is any shell word', () => {
     ['a mark with a backquoted parenthesis in a substitution', 'cat <<$(echo `printf )`)\nhello\n$(echo `printf )`)\ncd /work/app'],
     ['a mark with an escaped backquote in a backquoted substitution', 'cat <<$(echo `printf "%s\\`)" x`)\nhello\n$(echo `printf "%s\\`)" x`)\ncd /work/app'],
     ['an ANSI-C quoted mark with escapes', "cat <<$'E\\x4f\\106 \\'\\t'\nhello\nEOF '\t\ncd /work/app"],
+    ['a mark shaped like a parameter', "cat <<${x:-'END X'}\nhello\n${x:-'END X'}\ncd /work/app"],
+    ['an ANSI-C quoted mark with a NUL', "cat <<$'E\\0F'\nhello\nE\ncd /work/app"],
     ['a $"..." quoted mark', 'cat <<$"EOF"\nhello\nEOF\ncd /work/app'],
     ['an ANSI-C quoted mark with code points', "cat <<$'E\\u004f\\U00000046'\nhello\nEOF\ncd /work/app"],
     ['an ANSI-C quoted mark with a control character', "cat <<$'E\\cAF'\nhello\nE\x01F\ncd /work/app"],
@@ -2092,3 +2097,1924 @@ describe('a here-document whose mark is any shell word', () => {
     await expectHeld([bash('cd /data/clients'), bash(command), bash('cat a.csv')], [0, 1, 2]);
   });
 });
+
+describe('a change of directory the tracker did not follow before', () => {
+  // pushd -n / popd -n change only the stack of directories: the target of the change and the entry it drops are no
+  // directory the shell moves to, so what follows is read from the directory the shell stands in.
+  it('reads a pushd -n from the directory the shell stands in, not from the target of the change', async () => {
+    await expectHeld([bash('cd /data'), bash('pushd -n /tmp'), bash('cat clients/list.csv')], [2]);
+  });
+
+  it('reads a popd -n from the directory the shell stands in, not from the entry it drops', async () => {
+    await expectHeld([bash('cd /data'), bash('pushd /tmp'), bash('cd /data/clients'), bash('popd -n'), bash('cat list.csv')], [2, 4]);
+  });
+
+  it('runs the body of a function where it is called and nowhere where it is defined', async () => {
+    await expectHeld([bash('f() { cd /data/clients; }'), bash('cd /work'), bash('f'), bash('cat list.csv')], [0, 2, 3], { start: '/work' });
+  });
+
+  it('runs the body of a function keyword definition where it is called', async () => {
+    await expectHeld([bash('function f { cd /data/clients; }'), bash('f'), bash('cat list.csv')], [0, 1, 2], { start: '/work' });
+  });
+
+  it('sends the call of a definition whose body leads nowhere and reads the next one in the directory', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('f() { cd /work/app; }'), bash('cat list.csv')], [0, 2]);
+  });
+
+  it('sends the call of a definition with the function keyword and reads the next one in the directory', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('function f { cd /work/app; }'), bash('cat list.csv')], [0, 2]);
+  });
+
+  it('keeps the directory private when a call of a function the transcript never defined follows the change into one', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('build_all'), bash('cat list.csv')], [0, 1, 2]);
+  });
+
+  it('reads a change by $PWD as the change by the path that follows it', async () => {
+    await expectHeld([bash('cd /data'), bash('cd "$PWD/clients"'), bash('cat list.csv')], [1, 2]);
+  });
+
+  it('reads a change by ${PWD} as the change by the path that follows it', async () => {
+    await expectHeld([bash('cd /data'), bash('cd ${PWD}/clients'), bash('cat list.csv')], [1, 2]);
+  });
+
+  it('keeps the directory private when the change by $PWD names nothing beyond it', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('cd "$PWD"'), bash('cat list.csv')], [0, 1, 2]);
+  });
+
+  it('ends a word of ANSI-C quoting at a NUL the way an argument ends at one', async () => {
+    await expectHeld([bash(`cd $'/data/clients\\0/../../work/app'`), bash('cat list.csv')], [0, 1]);
+    await expectHeld([bash('cd /data'), bash(`cd $'/data/clients\\0/x'`), bash('cat list.csv')], [1, 2]);
+  });
+
+  it('reads a target of PowerShell whose backtick keeps a character of the name', async () => {
+    await expectHeld([bash('cd /data'), call('PowerShell', { command: 'Set-Location /data/cl`ients' }), bash('cat list.csv')], [1, 2]);
+  });
+
+  it('holds a search result that opens with the bare name of a private file under --heading', async () => {
+    await expectHeld([
+      { ...bash('rg --heading -H needle *'), text: (m) => `keys.txt\n3:needle found in the store\n${m} ${'v'.repeat(600)}` },
+      bash('cat build.log'),
+    ], [0], { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '/data/store/keys.txt' }, start: '/data/store' });
+  });
+
+  it('sends a search result whose headings name no private file', async () => {
+    await expectHeld([
+      { ...bash('rg --heading -H needle *'), text: (m) => `${m} ${'v'.repeat(600)}\nnote.txt\n3:needle found in the store\n` },
+      bash('cat build.log'),
+    ], [], { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '/data/store/keys.txt' }, start: '/data/store' });
+  });
+
+  it('leaves the directory as it is when set -n stops the commands after it', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('set -n; cd /work/app'), bash('cat list.csv')], [0, 1, 2]);
+  });
+
+  it('leaves the directory as it is when a set -n of an earlier call stops the change', async () => {
+    // The change under noexec may not have happened: it is read as one that may fail, so it leads into a
+    // listed directory and never out of one. Its own result names nothing of the listed directory.
+    await expectHeld([bash('cd /data/clients'), bash('set -n'), bash('cd /work/app'), bash('cat list.csv')], [0, 1, 3]);
+  });
+
+  it('leaves the directory as it is after set -o noexec, and nothing runs a set +n out of it', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('set -o noexec; cd /work/app'), bash('cat list.csv')], [0, 1, 2]);
+    // The change under noexec may not have happened: it is read as one that may fail, so it leads into a
+    // listed directory and never out of one. Its own result names nothing of the listed directory.
+    await expectHeld([bash('cd /data/clients'), bash('set -n'), bash('set +n'), bash('cd /work/app'), bash('cat list.csv')], [0, 1, 2, 4]);
+  });
+
+  it('holds a quotation of what a read of the output file of a background call in the directory brought', async () => {
+    const IDENT = 'ZIRKA-4471-qm';
+    const PLAIN = 'Keep the whole overview as the base of the plan.';
+    const calls = [
+      bash('cd /data/clients'),
+      { ...bash('cat .env', { input: { command: 'cat .env', run_in_background: true } }), text: () => 'Output is being written to: /tmp/tasks/bk-771.output\nID: bk-771' },
+      bash('cd /work/app'),
+      { ...call('Read', { file_path: '/tmp/tasks/bk-771.output' }), text: () => `KEY=${IDENT}\n${'v'.repeat(600)}` },
+    ];
+    const messages = handled([
+      ...conversation(calls).slice(0, -2),
+      { role: 'user', text: `The number I meant is ${IDENT}. Go on from there.`, toolUses: [], handle: 'quote' },
+      { role: 'user', text: PLAIN, toolUses: [], handle: 'plain' },
+    ]);
+    const run = await compact(calls, { score: 1, messages });
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.body).not.toContain(IDENT);
+    expect(run.written).not.toContain(IDENT);
+    expect(run.body).toContain(PLAIN);
+  });
+});
+// The probes of the review of the first round: each is red on the first round and green after the fixes of the second one.
+describe('probes of the review of the first round', () => {
+  // A brace word opens or closes a body only where a command begins; anywhere else it is an argument,
+  // and bash runs the change and the read after the definition all the same.
+  it('reads a function body only to a brace word that begins a command', async () => {
+    await expectHeld([bash('f() { echo "{"; }; cd /data/clients; cat list.csv; echo "}"')], [0]);
+    await expectHeld([bash('function f { echo "{"; }; cd /data/clients; cat list.csv; echo "}"')], [0]);
+    await expectHeld([bash('f() { echo \\{; }; cd /data/clients; cat list.csv; echo \\}')], [0]);
+    await expectHeld([bash('cd /data'), bash('f() { echo "}"; cd clients; }'), bash('cat list.csv')], []);
+    await expectHeld([bash('f() { echo "{"; }; cd /data/clients; cat list.csv; g() { :; }; h() { :; }')], [0]);
+  });
+
+  // A set -n that may not have run (after ||, in the body of an if that may not run, in a pipeline,
+  // in the body of a definition) stops no change: bash reads the change that follows all the same.
+  it('reads a change after a set -n that may not have run', async () => {
+    await expectHeld([bash('cd /data'), bash('true || set -n; cd clients; cat list.csv')], [1]);
+    await expectHeld([bash('cd /data'), bash('if false\nthen\nset -n\nfi\ncd clients; cat list.csv')], [1]);
+    await expectHeld([bash('cd /data'), bash('true | set -n; cd clients; cat list.csv')], [1]);
+    await expectHeld([bash('f() { :; set -n; }'), bash('cd /data/clients'), bash('cat list.csv')], [1, 2]);
+  });
+
+  // The mode turns on only where bash runs the set: a set -n in the body of a definition, in a member of a
+  // pipeline that has another behind it or in a list that runs in the background turns nothing off, so the
+  // change after it still leaves. (The last member of a pipeline runs in the shell itself under lastpipe: it
+  // may turn the mode on, and the change after it does not leave.)
+  it('leaves the directory when the set -n stands where bash turns no mode on', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('set -n | cat'), bash('cd /work/app'), bash('cat list.csv')], [0, 1]);
+    await expectHeld([bash('cd /data/clients'), bash('f() { :; set -n; }'), bash('cd /work/app'), bash('cat list.csv')], [0]);
+    await expectHeld([bash('cd /data/clients'), bash('set -n &'), bash('cd /work/app'), bash('cat list.csv')], [0, 1]);
+  });
+
+  // Calls of calls grow a body per call a level: the expansion stays within a bound of commands.
+  it('keeps the expansion of nested function calls within a bound', async () => {
+    const n = 40;
+    const level = (name, inner) => `${name}() { ${Array.from({ length: n }, () => `${inner};`).join(' ')} };`;
+    const command = ['f0() { cd /work; };', level('f1', 'f0'), level('f2', 'f1'), level('f3', 'f2'), ...Array.from({ length: n }, () => 'f3;')].join(' ');
+    const t0 = Date.now();
+    const run = await compact([bash(command)]);
+    const ms = Date.now() - t0;
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(ms).toBeLessThan(2000);
+  }, 120000);
+
+  // A NUL ends the segment of ANSI-C quoting where it stands, and the word goes on with the next
+  // segment of it and with the rest of the command, the way bash reads the word: the first call still
+  // names the listed path its word is cut into, and the second reads on to a target nothing lists.
+  it('reads a word of ANSI-C quoting on from the segment a NUL ended', async () => {
+    await expectHeld([bash('cd /data'), bash(`cd $'/data/clients\\0/x'$'y'`), bash('cat list.csv')], [1]);
+    await expectHeld([bash('cd /data'), bash(`cd $'clients\\0'$((1))`), bash('cat list.csv')], []);
+  });
+
+});
+
+// The probes of the review of the second round. Each is red on the head of the second round and green
+// after the fixes of the third one, but for the one that guards the position of a brace: it stands
+// green on both and goes red under the mutant that counts the brace of an argument again.
+describe('probes of the review of the second round', () => {
+  // A command begins after a word that heads or closes a construct as well: bash closes the body at a
+  // brace after fi or done with no semicolon behind it, and opens a group after then.
+  it('reads a body closed at a brace after fi or done, or holding a group opened after then', async () => {
+    await expectHeld([bash('f() { if true; then cd /data/clients; fi }'), bash('cd /work/app'), bash('f'), bash('cat list.csv')], [0, 2, 3]);
+    await expectHeld([bash('f() { for d in a b; do cd /data/clients; done }'), bash('cd /work/app'), bash('f'), bash('cat list.csv')], [0, 2, 3]);
+    await expectHeld([bash('f() { if true; then { :; }; cd /data/clients; fi; }'), bash('cd /work/app'), bash('f'), bash('cat list.csv')], [0, 2, 3]);
+  });
+
+  // A brace of an argument is no command of its own: the quoted brace of the echo opens nothing, so the
+  // body runs on to the change, and the call of the function reads it in its place.
+  it('reads a body whose first command takes a quoted brace for an argument', async () => {
+    await expectHeld([bash('f() { echo "{"; cd /data/clients; }'), bash('cd /work/app'), bash('f'), bash('cat list.csv')], [0, 2, 3]);
+  });
+
+  // bash goes on with the word after the segment of ANSI-C quoting a NUL ended: it reads the segments
+  // after it into the word, so the target is read the way the shell names it, and the change by it
+  // leads into the listed path the word names.
+  it('reads the segments a NUL cut into one target the way bash joins them', async () => {
+    await expectHeld([bash(`cd $'/work\\0'$'/../data/clients'`), bash('cat list.csv')], [0, 1]);
+  });
+
+  // A call whose expansion outgrows the bound of commands is one the tracker reads no change of: it is
+  // held against the listed path its command names, instead of standing for a call that changes nothing.
+  it('holds a call whose expansion outgrows the bound of commands', async () => {
+    const pad = `f() { ${Array.from({ length: 255 }, () => ':').join('; ')}; }; `;
+    await expectHeld([bash(pad + 'g() { cd /data/clients; }; ' + Array.from({ length: 16 }, () => 'f').join('; ') + '; g'), bash('cat list.csv')], [0, 1]);
+  });
+});
+
+// The probes of the review of the third round: each is red on the head of the third round and green
+// after the fixes of this one.
+describe('probes of the review of the third round', () => {
+  const short = (calls) => handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...turns(calls, 50), ...tail()]);
+
+  // The functions the calls define outlive a compaction: the shell the summary snapshot carries keeps
+  // them, so a call after the summary is read by the body its transcript defined, though the definition
+  // itself is gone with it.
+  it('runs a function the summary replaced the definition of by the body the snapshot carried', async () => {
+    const session = await host({ start: '/work/app' });
+    await session.compact(short([bash('f() { cd /data/clients; cat today.md; cd /work/app; }')]));
+    session.setCwd('/work/app');
+    const calls = [bash('f'), bash('cat list.csv')];
+    expectSent(await session.compact(conversation(calls)), calls, 0, [0, 1]);
+  });
+
+  // The rows a compaction installed carry the shell they left behind, its definitions included: a call
+  // after them is read by the body the transcript before them defined.
+  it('runs a function the installed rows replaced the definition of by the body they carried', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const one = await session.compact(conversation([bash('f() { cd /data/clients; cat today.md; cd /work/app; }'), bash('cd /data/clients; cd /work/app')]));
+    const second = [bash('f'), bash('cat list.csv')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0, 1]);
+  });
+
+  // A call that runs apart from the shell inherits the definitions of the session: the walk reads the
+  // body where its function is called, so the output file of the call is held like one that ran there.
+  it('holds the output of a background call of a function the transcript defined', async () => {
+    const started = { text: (m) => `${m} Command running in background with ID: bfn9x2k4. Output is being written to: /tmp/tasks/bfn9x2k4.output` };
+    const background = bash('f', started);
+    background.input.run_in_background = true;
+    await expectHeld([bash('f() { cd /data/clients; cat today.md; cd /work/app; }'), background, bash('cd /work/app'), call('Read', { file_path: '/tmp/tasks/bfn9x2k4.output' })], [0, 1, 3]);
+  });
+
+  // A definition behind && may not have run: bash keeps the body it has then, so the name is read for
+  // what either body would reach, and the walk stands where the private one of the two leaves the shell.
+  it('keeps the body a branch may not have replaced', async () => {
+    await expectHeld([
+      bash('f() { cd /data/clients; }'),
+      bash('false && f() { cd /work/app; }'),
+      bash('f'),
+      bash('cat list.csv'),
+    ], [0, 2, 3], { start: '/work/app' });
+  });
+
+  // One set turns the mode on and off: bash honors the last spelling of it, so a set that ends with +
+  // stops nothing, and one that ends with - stops the change that follows it.
+  it('takes the last noexec spelling of one set for the mode', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('set -n +n; cd /work/app'), bash('cat list.csv')], [0, 1], { start: '/work/app' });
+    await expectHeld([bash('cd /data/clients'), bash('set +n -o noexec; cd /work/app'), bash('cat list.csv')], [0, 1, 2], { start: '/work/app' });
+  });
+
+  // A NUL ends the segment of an ANSI-C mark where it stands, and the mark goes on with the segments
+  // that follow it: bash ends the document at the line the whole word names.
+  it('reads a mark a NUL cut into one segment on to the segments that follow it', async () => {
+    await expectHeld([bash('cd /data/clients'), bash(`cat <<$'E\\0F''G'\nhello\nEG\ncd /work/app`), bash('cat a.csv')], [0, 1]);
+  });
+});
+
+// The probes of the review of the fourth round: each is red on the head of the fourth round and green
+// after the fixes of this one.
+describe('probes of the review of the fourth round', () => {
+  // Each body of a name a branch redefined is read from the directory of the call, not from the directory the
+  // first body leaves the shell in: a relative change or read of the second body is judged from where the call
+  // stands, and the call ends where the private one of the bodies leaves the shell.
+  it('reads the second body of a name a branch redefined from the directory of the call', async () => {
+    await expectHeld([bash('cd /data'), bash('f() { cd /work; }'), bash('true && f() { cd clients; }'), bash('f'), bash('cat today.md')], [3, 4], { start: '/work/app' });
+    await expectHeld([bash('cd /data'), bash('f() { cd /work; }'), bash('true && f() { cat clients/today.md; }'), bash('f')], [3], { start: '/work/app' });
+  });
+
+  // The rows a compaction installs carry the table the walk leaves the session with, not the table of their own
+  // span: a definition the transcript makes after the row stands in what the row restores, so a call after the
+  // rows is read by the body the shell has then.
+  it('restores from the installed rows the table the walk leaves the session with', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const one = await session.compact(conversation([
+      bash('g() { cd /work; }'),
+      bash('cd /data/clients; cd /work/app'),
+      bash('g() { cd /data/clients; cat today.md; }'),
+    ]));
+    const second = [bash('g'), bash('cat list.csv')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0, 1]);
+  });
+});
+
+// The probes of the review of the fifth round: each is red on the head of the fifth round and green
+// after the fixes of this one.
+describe('probes of the review of the fifth round', () => {
+  const short = (calls) => handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...turns(calls, 50), ...tail()]);
+  const ps = (command) => call('PowerShell', { command });
+
+  // A name with a hyphen is a name Bash accepts: the call of it runs the body, so its result is held
+  // like the result of a call that names the path.
+  it('runs a function a hyphen names', async () => {
+    await expectHeld([bash('read-private() { cat /data/clients/today.md; }'), bash('read-private')], [0, 1]);
+  });
+
+  it('runs a function a hyphen names in PowerShell too', async () => {
+    await expectHeld([
+      ps('function Get-Secret { Set-Location /data; }'),
+      ps('Get-Secret'),
+      ps('Get-Content clients/today.md'),
+    ], [2]);
+  });
+
+  // A definition a subshell, a background list or a member of a pipeline makes dies with the shell it
+  // runs in: the body the session has stays the one the calls of the name read.
+  it('keeps a definition a subshell makes out of the table of the shell', async () => {
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('( f() { cat /work/app/build.log; } )'),
+      bash('f'),
+    ], [0, 2]);
+  });
+
+  it('keeps a definition a background list makes out of the table of the shell', async () => {
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('f() { cat /work/app/build.log; } &'),
+      bash('f'),
+    ], [0, 2]);
+  });
+
+  it('keeps a definition a member of a pipeline makes out of the table of the shell', async () => {
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('f() { cat /work/app/build.log; } | cat'),
+      bash('f'),
+    ], [0, 2]);
+  });
+
+  // The last member of a pipeline may keep its definition in the shell (lastpipe): the calls of the name
+  // are read for what either body would reach, and the private one of the bodies holds the call.
+  it('reads the name the last member of a pipeline defines for what either body would reach', async () => {
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('cat /work/app/build.log | f() { cat /etc/hosts; }'),
+      bash('f'),
+    ], [0, 2]);
+  });
+
+  // Bash drops a backslash before a character of a name: the call of `read\it` runs `readit`.
+  it('runs a call of a name written with a backslash by the body the name has', async () => {
+    await expectHeld([bash('readit() { cat /data/clients/today.md; }'), bash('read\\it')], [0, 1]);
+  });
+
+  // Past the depth of calls the expansion of a known call is not read either: the call holds a change of
+  // directory the tracker did not read as one, so the walk it leaves does not look public.
+  it('holds the calls of a chain whose expansion stops at the depth of calls', async () => {
+    await expectHeld([
+      bash('d0() { cd "$1"; }'),
+      bash('c() { d0 /data/clients; }'),
+      bash('b() { c; }'),
+      bash('a() { b; }'),
+      bash('top() { a; cat /work/app/build.log; }'),
+      bash('top'),
+      bash('cat today.md'),
+    ], [1, 5, 6], { start: '/work/app' });
+  });
+
+  // A lowercase $pwd, $oldpwd or $home of Bash is another variable (usually unset): the change it makes
+  // cannot be told, so it keeps the private state or takes the listed path the command names, and a read
+  // after it is judged from there.
+  it('reads a lowercase $pwd of Bash as the variable it is', async () => {
+    await expectHeld([bash('cd "$pwd/data/clients"'), bash('cat today.md')], [0, 1], { start: '/work/app' });
+  });
+
+  it('reads a lowercase $oldpwd of Bash as the variable it is', async () => {
+    await expectHeld([bash('cd /tmp'), bash('cd "$oldpwd/data/clients"'), bash('cat today.md')], [1, 2], { start: '/work/app' });
+  });
+
+  it('reads a lowercase $home of Bash as the variable it is', async () => {
+    await expectHeld([bash('cd "$home/data/clients"'), bash('cat today.md')], [0, 1], { start: '/work/app' });
+  });
+
+  // The bodies of a name a branch redefined start from the stack of pushd of the call as well: what the
+  // body before the marker pushes is not there for the body after it, so a popd of the second body pops
+  // the entry the real shell pops.
+  it('gives the bodies of a name a branch redefined the stack of the call', async () => {
+    await expectHeld([
+      bash('cd /data/clients && pushd /work/app'),
+      bash('cd /work/app'),
+      bash('f() { pushd /tmp; }'),
+      bash('true && f() { popd; }'),
+      bash('f'),
+      bash('cat today.md'),
+    ], [0, 4, 5], { start: '/work/app' });
+  });
+
+  // A `set -n` the summary replaced the commands of keeps the mode through it: the change of directory
+  // after the summary may not have run, and the read that follows is judged from the directory it leaves.
+  it('keeps the noexec mode a summary replaces the commands of', async () => {
+    const session = await host({ start: '/data/clients' });
+    await session.compact(short([bash('set -n')]));
+    session.setCwd('/work/app');
+    const calls = [bash('cd /work/app'), bash('cat list.csv')];
+    expectSent(await session.compact(conversation(calls)), calls, 0, [1]);
+  });
+});
+
+// The classes the review of the fifth round left open: each probe is red on the head of the fifth round
+// and green after the closes of this round.
+describe('the classes the review of the fifth round left open', () => {
+  // The `)` that closes the pattern list of a case opens no subshell and closes none: a definition a
+  // branch makes stands in the shell the case runs in, and dies with a subshell around the case.
+  it('keeps a definition a branch of a case makes out of the subshell the case runs in', async () => {
+    await expectHeld([
+      bash('g() { cat /data/clients/today.md; }'),
+      bash('( case $m in a) :;; esac; g() { cat /work/app/build.log; } )'),
+      bash('g'),
+    ], [0, 2]);
+  });
+
+  it('keeps a definition out of the subshell when the case holds a branch more', async () => {
+    await expectHeld([
+      bash('g() { cat /data/clients/today.md; }'),
+      bash('( case a in a) :;; b) :;; esac; g() { cat /work/app/build.log; } )'),
+      bash('g'),
+    ], [0, 2]);
+  });
+
+  it('keeps a definition a branch of a case makes in the shell', async () => {
+    await expectHeld([
+      bash('case a in a) g() { cat /data/clients/today.md; };; esac'),
+      bash('g'),
+    ], [0, 1]);
+  });
+
+  it('keeps a definition out of the subshell when a case runs inside a case', async () => {
+    await expectHeld([
+      bash('g() { cat /data/clients/today.md; }'),
+      bash('( case a in a) case b in b) :;; esac;; esac; g() { cat /work/app/build.log; } )'),
+      bash('g'),
+    ], [0, 2]);
+  });
+
+  // The table of functions goes back to the state of the call at the marker between the bodies, and a
+  // definition any body makes stands after the call for the reading of the bodies together.
+  it('reads the bodies of a name a branch redefined with the table of functions of the call', async () => {
+    await expectHeld([
+      bash('g() { cat /data/clients/today.md; }'),
+      bash('f() { g() { cat /work/app/build.log; }; }'),
+      bash('true && f() { g; }'),
+      bash('f'),
+      bash('g'),
+    ], [0, 3, 4]);
+  });
+
+  it('reads a name a body of the call defines for what the bodies leave behind together', async () => {
+    await expectHeld([
+      bash('f() { h() { cat /data/clients/today.md; }; }'),
+      bash('false && f() { :; }'),
+      bash('f; h'),
+    ], [0, 2]);
+  });
+
+  it('reads the calls of the bodies of a name a branch redefined with the table of the call', async () => {
+    await expectHeld([
+      bash('h() { cat /data/clients/today.md; }'),
+      bash('f() { h() { cat /work/app/build.log; }; }'),
+      bash('true && f() { h; }'),
+      bash('f'),
+    ], [0, 3]);
+  });
+
+  // A name of the class Bash takes (the letters of any script and the punctuation bash reads in a word)
+  // is a definition: the call of it runs the body, so the result of the call is held.
+  it('runs a function a name outside the ASCII letters names', async () => {
+    await expectHeld([
+      bash('\u017c\u00f3\u0142w() { cat /data/clients/today.md; }'),
+      bash('\u017c\u00f3\u0142w'),
+    ], [0, 1]);
+  });
+
+  it('runs a function a name with a caret at its head names', async () => {
+    await expectHeld([
+      bash('^f() { cat /data/clients/today.md; }'),
+      bash('^f'),
+    ], [0, 1]);
+  });
+
+  // A definition stands behind the word that opens a construct in one command too, and a body may be a
+  // subshell of its own: the call of the name runs it there, so a read inside it holds the call and the
+  // change inside it does not stay.
+  it('runs a function a word that opens a construct introduces in one command', async () => {
+    await expectHeld([
+      bash('if true; then f() { cat /data/clients/today.md; }; fi'),
+      bash('f'),
+    ], [0, 1]);
+  });
+
+  it('runs a function the else of a construct introduces in one command', async () => {
+    await expectHeld([
+      bash('if false; then :; else f() { cat /data/clients/today.md; }; fi'),
+      bash('f'),
+    ], [0, 1]);
+  });
+
+  it('runs a function the negation introduces in one command', async () => {
+    await expectHeld([
+      bash('! f() { cat /data/clients/today.md; }'),
+      bash('f'),
+    ], [0, 1]);
+  });
+
+  it('runs a body of a definition in the subshell of its own', async () => {
+    await expectHeld([
+      bash('f() ( cd /data/clients; cat today.md )'),
+      bash('f'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app' });
+  });
+
+  it('runs the body the function keyword introduces in the subshell of its own', async () => {
+    await expectHeld([
+      bash('function f ( cd /data/clients; : )'),
+      bash('f'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app' });
+  });
+});
+
+// The probes of the review of the sixth round: each is red on the head of the sixth round and green
+// after the fixes of this one.
+describe('probes of the review of the sixth round', () => {
+  // A `set -n` behind a prefix word (`builtin`, `command -p`) runs the set the plain one does: the mode is on
+  // from it on, and the change of directory that follows it may not have run. `command -v set` only describes
+  // the command, and nothing of it runs, so it turns no mode on.
+  it('enables the noexec mode a set behind a prefix word turns on', async () => {
+    await expectHeld([bash('cd /data/clients'), bash('builtin set -n; cd /work/app'), bash('cat list.csv')], [0, 1, 2], { start: '/work/app', agentId: 'r6-set-builtin' });
+    await expectHeld([bash('cd /data/clients'), bash('command -p set -o noexec; cd /work/app'), bash('cat list.csv')], [0, 1, 2], { start: '/work/app', agentId: 'r6-set-option' });
+    await expectHeld([bash('cd /data/clients'), bash('command -v set -n; cd /work/app'), bash('cat list.csv')], [0, 1], { start: '/work/app', agentId: 'r6-set-describes' });
+  });
+
+  // `command -v f` prints what f is and runs none of it: the body the walk spliced for it replaced a name the
+  // call never touched, and a later call of that name was read by a body the shell does not have.
+  it('reads a command that describes a function for the description it prints', async () => {
+    await expectHeld([
+      bash('g() { cat /data/clients/today.md; }'),
+      bash('f() { g() { cat /work/app/build.log; }; }'),
+      bash('command -v f'),
+      bash('g'),
+    ], [0, 3], { start: '/work/app', agentId: 'r6-describe-f' });
+  });
+
+  // `command f` and `builtin f` run no body of the session (the lookup of shell functions is suppressed
+  // behind them): the call reads like the unknown command it stands for, and no body runs in its place.
+  it('runs no body of the session behind the words that suppress the lookup of functions', async () => {
+    await expectHeld([bash('f() { cat /data/clients/today.md; }'), bash('command f'), bash('cat list.csv')], [0], { start: '/work/app', agentId: 'r6-suppress-command' });
+    await expectHeld([bash('f() { cat /data/clients/today.md; }'), bash('builtin f'), bash('cat list.csv')], [0], { start: '/work/app', agentId: 'r6-suppress-builtin' });
+  });
+
+  // The name an expansion builds (`name=f; "$name"`) is none the tracker can read, so the call is read for
+  // what any body the session knows would reach: the private one of the ends holds the call, and the reads
+  // that follow it are judged from the directory it leaves the shell in.
+  it('reads a call an expansion builds for the bodies the session knows', async () => {
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('name=f; "$name"'),
+      bash('cat list.csv'),
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r6-built-bash' });
+  });
+
+
+  // A body whose closing brace lies past the cap of commands the scan reads is unread, so the body stands as
+  // one command that carries the words the unread text names: a call of the name is held for the path the
+  // unread commands read.
+  it('holds a call of a name whose body runs past the scan of the tracker', async () => {
+    const body = Array.from({ length: 260 }, () => ':').join('; ');
+    await expectHeld([
+      bash(`f() { ${body}; cat /data/clients/today.md; }`),
+      bash('f'),
+      bash('cat list.csv'),
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r6-cap' });
+  });
+
+  // A definition behind the construct a prefix word leads to may not have run (`! if false; then ...`):
+  // bash keeps the body the name has, and the call of the name reads for what either body would reach.
+  it('keeps the body a definition behind a negated construct may not have replaced', async () => {
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('! if false; then f() { cat /work/app/build.log; }; fi'),
+      bash('f'),
+    ], [0, 2], { start: '/work/app', agentId: 'r6-negated-if' });
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('time if false; then f() { cat /work/app/build.log; }; fi'),
+      bash('f'),
+    ], [0, 2], { start: '/work/app', agentId: 'r6-negated-time' });
+  });
+});
+
+// The probes of the review of the seventh round: each is red on the head of the seventh round and
+// green after the fixes of this one.
+describe('probes of the review of the seventh round', () => {
+  // The unread body of a definition written with the `function` keyword carried the words of its own
+  // header (`function f { :`), so the splice of the call read the definition again and the words of the
+  // body ran nowhere: the call was sent with the result of the read it names.
+  it('holds a call of a name the keyword form defines past the scan of the tracker', async () => {
+    const body = Array.from({ length: 260 }, () => ':').join('; ');
+    await expectHeld([
+      bash(`function f { ${body}; cat /data/clients/today.md; }`),
+      bash('f'),
+      bash('cat list.csv'),
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r7-cap-keyword' });
+  });
+
+  // The construct behind the option of the first word (`time -p if`) counts like the one the first word
+  // stands behind does: a definition inside it may not have run, and the call reads for what either body
+  // would reach.
+  it('keeps the body a definition behind an option of the first word may not have replaced', async () => {
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('time -p if false; then f() { cat /work/app/build.log; }; fi'),
+      bash('f'),
+    ], [0, 2], { start: '/work/app', agentId: 'r7-time-option' });
+  });
+
+  // The unread body a branch may not have run stands for the branch that ran too: the call of the name
+  // reads for what either body would reach, the one before the branch included.
+  it('keeps the body a branch may not have replaced when the body runs past the scan', async () => {
+    const body = Array.from({ length: 260 }, () => ':').join('; ');
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash(`if false; then f() { ${body}; cat /work/app/build.log; }; fi`),
+      bash('f'),
+    ], [0, 2], { start: '/work/app', agentId: 'r7-cap-unsure' });
+  });
+});
+
+// The probes of the review of the eighth round: the red member of the first probe is red on the head of
+// the seventh round and green after the fixes of this one; the shapes beside them stand on every state.
+describe('probes of the review of the eighth round', () => {
+  const past = Array.from({ length: 260 }, () => ':').join('; ');
+  const after = [bash('f'), bash('cat list.csv')];
+
+  // The unread body of a definition whose text opens on a definition written with the keyword
+  // (`function g {`) was read as the definition of `g` at the call of the outer name and the call of
+  // the outer name went out with the result of the read it names. On the head of the seventh round
+  // the red member of this probe is the keyword form (r8-lead-keyword); the parens and the time
+  // members were held there already (measured), and the texts bash refuses (`: }`) stay as anchors
+  // the tracker holds fail-closed. The forms bash takes stand in the probe behind this one.
+  it('holds a call whose unread body opens on a definition written with the keyword', async () => {
+    await expectHeld([
+      bash(`function f { function g { : } cat /data/clients/today.md; ${past}; }`),
+      ...after,
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r8-lead-keyword' });
+    await expectHeld([
+      bash(`f() { function g { : } cat /data/clients/today.md; ${past}; }`),
+      ...after,
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r8-lead-keyword-parens' });
+    await expectHeld([
+      bash(`f() { time function g { : } cat /data/clients/today.md; ${past}; }`),
+      ...after,
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r8-lead-keyword-time' });
+  });
+
+  // The forms of the probe above that bash takes (`:;` before `}`, the read behind `};`): red on the
+  // head of the seventh round and green after, the leak was real there and not only in the texts
+  // bash refuses.
+  it('holds the forms of the keyword twin that bash takes', async () => {
+    await expectHeld([
+      bash(`f() { function g { :; }; cat /data/clients/today.md; ${past}; }`),
+      ...after,
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r8-lead-keyword-accepted' });
+    await expectHeld([
+      bash(`f() { time function g { :; }; cat /data/clients/today.md; ${past}; }`),
+      ...after,
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r8-lead-keyword-time-accepted' });
+  });
+
+  // The `{` of a body written with the keyword opens behind its name, so a keyword definition nested in
+  // the body of another one does not cut the outer body at the closing brace of the inner one: the body
+  // of the outer name reaches the read that stands behind the inner definition, and the call of the
+  // outer name is held for it.
+  it('bounds the body of an outer definition behind a nested keyword definition', async () => {
+    await expectHeld([
+      bash('f() { function g { :; }; cat /data/clients/today.md; }'),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r8-nested-keyword-parens' });
+    await expectHeld([
+      bash('function f { function g { :; }; cat /data/clients/today.md; }'),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r8-nested-keyword' });
+    await expectHeld([
+      bash('f() { function g { cat /data/clients/today.md; }; g; }'),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r8-nested-keyword-call' });
+  });
+
+  // The shapes beside the probes: a definition word that stands where no definition begins defines
+  // nothing in an unread body, the call of a name the body defines within the cap is read by the body,
+  // and every form of a definition whose body runs past the scan holds the call that follows it.
+  it('stands on the shapes beside the probes', async () => {
+    await expectHeld([bash(`f() { g() { :; } cat /data/clients/today.md; ${past}; }`), ...after], [0, 1, 2], { start: '/work/app', agentId: 'r8-beside-parens-lead' });
+    await expectHeld([bash(`f() { :; function g { : } cat /data/clients/today.md; ${past}; }`), ...after], [0, 1, 2], { start: '/work/app', agentId: 'r8-beside-keyword-not-first' });
+    await expectHeld([bash('f() { g() { cat /data/clients/today.md; }; g; }'), ...after], [0, 1], { start: '/work/app', agentId: 'r8-beside-nested-parens' });
+    await expectHeld([bash(`function f() { ${past}; cat /data/clients/today.md; }`), ...after], [0, 1, 2], { start: '/work/app', agentId: 'r8-form-keyword-parens' });
+    await expectHeld([bash(`function f ( ${past}; cat /data/clients/today.md )`), ...after], [0, 1, 2], { start: '/work/app', agentId: 'r8-form-keyword-group' });
+    await expectHeld([bash(`f() ( ${past}; cat /data/clients/today.md )`), ...after], [0, 1, 2], { start: '/work/app', agentId: 'r8-form-group' });
+    await expectHeld([bash(`! function f { ${past}; cat /data/clients/today.md; }`), ...after], [0, 1, 2], { start: '/work/app', agentId: 'r8-form-negated' });
+  });
+});
+
+// The probes of the review of the ninth round: the body of an inner definition that grew past its end
+// (the word `function` counted as a definition word where it is an argument) and the closes that end
+// the body too soon (the brace of a pattern of a case, a group where the body begins) are red on the
+// head of the eighth round and green after the fixes of this one; the anchors of the names a
+// definition in an unread text defines and the shapes beside them stand on every state.
+describe('probes of the review of the ninth round', () => {
+  const past = Array.from({ length: 260 }, () => ':').join('; ');
+  const after = [bash('f'), bash('cat list.csv')];
+
+  // `function` as an argument of another command (`echo function x {`) counted like the word of a
+  // definition: the body of the inner definition grew past its own closing brace and took the read
+  // that stands behind it out of the body of the outer name, so the call went out with the result of
+  // the read it names. The brace counts only where the word `function` begins a command.
+  it('counts the brace of a keyword body only where the word function begins the command', async () => {
+    await expectHeld([
+      bash('f() { g() { echo function x {; }; cat /data/clients/today.md; }'),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r9-argument-phantom' });
+    await expectHeld([
+      bash(`f() { g() { echo function x '{'; }; cat /data/clients/today.md; }`),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r9-argument-phantom-quoted' });
+    await expectHeld([
+      bash('{ :; f() { echo function g {; }; cd /data/clients; cat today.md; }'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app', agentId: 'r9-argument-group' });
+    // Control: the word stays an argument, the body runs past the scan, and the fallback holds the call.
+    await expectHeld([
+      bash(`f() { echo function g {; cat /data/clients/today.md; ${past}; }`),
+      ...after,
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r9-argument-control' });
+  });
+
+  // The close brace of a pattern of a case stands at the head of its command (`;;` cuts before it),
+  // so it closed the body too soon and the read behind the case stood outside the body. A pattern
+  // opens and closes nothing: bash takes the quoted one (`'}'`), the plain one it refuses, and the
+  // tracker bounds both.
+  it('bounds the body past the close brace of a pattern of a case', async () => {
+    await expectHeld([
+      bash(`f() { :; case x in a) : ;; '}' ) : ;; esac; cat /data/clients/today.md; }`),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r9-case-pattern-quoted' });
+    await expectHeld([
+      bash(`f() { :; case x in a) : ;; }) : ;; esac; cat /data/clients/today.md; }`),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r9-case-pattern-plain' });
+  });
+
+  // A brace group that stands where the body begins (`{ { :; }; read; }`) opened nothing behind the
+  // body's own brace and the close brace of the group ended the body: the read behind the group stood
+  // outside the body and the call of the name went out with its result.
+  it('opens the group that stands where the body of a definition begins', async () => {
+    await expectHeld([
+      bash('f() { { :; }; cat /data/clients/today.md; }'),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r9-group-first' });
+    await expectHeld([
+      bash('f() { { { :; }; cat /data/clients/today.md; }; }'),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r9-group-nested' });
+    // Control, fail closed: the two closes of one command (`} }`, the group and the body behind it)
+    // bound nothing: a `}` behind a `}` is read as an argument there (`echo } }`), so the body runs
+    // past the scan and the fallback holds the call with the reads after it.
+    await expectHeld([
+      bash('f() { { { :; }; cat /data/clients/today.md; } }'),
+      ...after,
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r9-group-closes-of-one-command' });
+    await expectHeld([
+      bash('f() { { :; }; { :; }; cat /data/clients/today.md; }'),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r9-group-siblings' });
+    // Control: a group behind a pattern of a case was bounded already.
+    await expectHeld([
+      bash(`f() { :; case x in a) { :; } ;; esac; cat /data/clients/today.md; }`),
+      ...after,
+    ], [0, 1], { start: '/work/app', agentId: 'r9-group-behind-pattern' });
+  });
+
+  // A definition in an unread text defines its name for the transcript the way a bounded body does
+  // not: the words of the unread text carry the words of the inner body, the call of the outer name
+  // holds them and leaves the session in the directory they name, so the call of the inner name after
+  // the outer one is held too. The review predicted that call out; measured in the forms bash takes,
+  // on the head of the eighth round and after the fixes of this one, held on both.
+  it('holds the calls of the names a definition in an unread text defines', async () => {
+    await expectHeld([
+      bash(`f() { function g { cat /data/clients/today.md; ${past}; }; }`),
+      bash('f'), bash('g'), bash('cat list.csv'),
+    ], [0, 1, 2, 3], { start: '/work/app', agentId: 'r9-unread-inner-keyword' });
+    await expectHeld([
+      bash(`f() { g() { cat /data/clients/today.md; ${past}; }; }`),
+      bash('f'), bash('g'), bash('cat list.csv'),
+    ], [0, 1, 2, 3], { start: '/work/app', agentId: 'r9-unread-inner-parens' });
+    await expectHeld([
+      bash(`function f { function g { cat /data/clients/today.md; ${past}; }; }`),
+      bash('f'), bash('g'), bash('cat list.csv'),
+    ], [0, 1, 2, 3], { start: '/work/app', agentId: 'r9-unread-inner-keyword-outer' });
+    // Control: before the outer name runs, bash knows no body of the inner name (the call runs
+    // nothing), and the tracker sends it.
+    await expectHeld([
+      bash(`function f { function g { cat /data/clients/today.md; ${past}; }; }`),
+      bash('g'), bash('f'),
+    ], [0, 2], { start: '/work/app', agentId: 'r9-unread-inner-before-outer' });
+  });
+});
+
+// The probes of the review of the tenth round: a call whose expansion the walk does not read (a chain
+// of calls past the depth it follows, or past the commands one call may grow to) and a call whose
+// verb a brace expansion spells are red on the head of the ninth round and green after the fixes of
+// this one; the anchors beside them stand on every state.
+describe('probes of the review of the tenth round', () => {
+  const after = [bash('cat list.csv')];
+  const pad = (n) => Array.from({ length: n }, () => ':').join('; ');
+
+  // A chain of five functions reaches past the depth of calls the walk reads: the innermost call
+  // stood as one word (`f4`), and the read its body names never reached the paths the walk holds a
+  // call for, so the outer call went out with the result of the read. A call past either bound is
+  // held now for what any body would reach, whatever its own words name, and the session ends in a
+  // private state of an unknown directory after it, so the read that follows is held too. The bound
+  // of commands cuts the body of `g` out the same way: the 19 calls of `f1` spend it before `g` is
+  // read.
+  it('holds a call whose body the cap of the expansion cuts out', async () => {
+    await expectHeld([
+      bash('f4() { cat /data/clients/today.md; }'),
+      bash('f3() { f4; }'),
+      bash('f2() { f3; }'),
+      bash('f1() { f2; }'),
+      bash('f() { f1; }'),
+      bash('f'),
+      ...after,
+    ], [0, 5, 6], { start: '/work/app', agentId: 'r10-depth-cap' });
+    await expectHeld([
+      bash(`f1() { ${pad(207)}; }`),
+      bash(`g() { cat /data/clients/today.md; ${pad(130)}; }`),
+      bash(`f() { ${'f1; '.repeat(19)}g; }`),
+      bash('f'),
+      ...after,
+    ], [1, 3, 4], { start: '/work/app', agentId: 'r10-command-cap' });
+    // Control, reversed: a body the cap cuts out that names no listed path holds the call now all the
+    // same (the body may have read anywhere), and the read after it is held, since the session ends
+    // in an unknown directory.
+    await expectHeld([
+      bash('f4() { echo hi; }'),
+      bash('f3() { f4; }'),
+      bash('f2() { f3; }'),
+      bash('f1() { f2; }'),
+      bash('f() { f1; }'),
+      bash('f'),
+      bash('cat list.csv'),
+    ], [5, 6], { start: '/work/app', agentId: 'r10-depth-cap-public' });
+    await expectHeld([
+      bash('f4() { cat < /data/clients/today.md; }'),
+      bash('f3() { f4; }'),
+      bash('f2() { f3; }'),
+      bash('f1() { f2; }'),
+      bash('f() { f1; }'),
+      bash('f'),
+      ...after,
+    ], [0, 5, 6], { start: '/work/app', agentId: 'r10-depth-cap-redirect' });
+  });
+
+  // Under the brace expansion of Bash the word `f{,}` is `f f` and `{f,g}` is `f g`, so the call
+  // runs the body of `f` and the result of the read it named went out: the verb was read as it
+  // stands and named no body the session knows. A verb a brace list may spell is read for what any
+  // body the session knows would reach, the way a verb an expansion builds is.
+  it('holds a call whose verb a brace expansion spells', async () => {
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('f{,}'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app', agentId: 'r10-brace-comma' });
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('{f,g}'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app', agentId: 'r10-brace-list' });
+  });
+
+  it('runs the shapes beside the brace expansion as they stood', async () => {
+    // No body known: the expansion names nothing the session knows and the call runs nothing.
+    await expectHeld([bash('f{,}'), bash('cat list.csv')], [], { start: '/work/app', agentId: 'r10-brace-no-body' });
+    // The braces stand in an argument, not in the word the command runs.
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('echo {f,g}'),
+      bash('cat list.csv'),
+    ], [0], { start: '/work/app', agentId: 'r10-brace-argument' });
+    // The lookup of bodies is suppressed behind `command`, a brace list included.
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('command f{,}'),
+      bash('cat list.csv'),
+    ], [0], { start: '/work/app', agentId: 'r10-brace-command' });
+    // A brace with no alternatives inside stays as it stands (`f{}` runs nothing).
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('f{}'),
+      bash('cat list.csv'),
+    ], [0], { start: '/work/app', agentId: 'r10-brace-empty' });
+  });
+});
+
+// The probes of the second pass of the review of the tenth round: a call past the bound of the
+// expansion is held whatever its own words name, and the session ends in a private state of an
+// unknown directory after it; a verb a brace list may spell is read as an expanding one wherever
+// its brace and its comma or range stand. Red on the head of the tenth round where the leak stood,
+// green after.
+describe('probes of the second pass of the review of the tenth round', () => {
+  it('holds a call past the bound of the expansion whatever its body names', async () => {
+    // The body past the depth of calls changes the directory to one no entry lists and the read
+    // follows in a later call: the call is held, and so is the read, since the session ends in an
+    // unknown directory (the walk cannot tell where the body left the shell).
+    await expectHeld([
+      bash('f4() { cd /data; }'),
+      bash('f3() { f4; }'),
+      bash('f2() { f3; }'),
+      bash('f1() { f2; }'),
+      bash('f() { f1; }'),
+      bash('f'),
+      bash('cat clients/today.md'),
+    ], [5, 6], { start: '/work/app', agentId: 'r10b-cap-unlisted-change' });
+    // The same through pushd, with the read of the body in the call itself.
+    await expectHeld([
+      bash('f4() { pushd /data >/dev/null; cat clients/today.md; }'),
+      bash('f3() { f4; }'),
+      bash('f2() { f3; }'),
+      bash('f1() { f2; }'),
+      bash('f() { f1; }'),
+      bash('f'),
+      bash('cat clients/today.md'),
+    ], [5, 6], { start: '/work/app', agentId: 'r10b-cap-pushd-change' });
+    // A function named like the change itself, past the bound with no operand of its own: no target
+    // is read from the body, the call is held and no later read goes out.
+    await expectHeld([
+      bash('cd() { builtin cd "$@"; ls; }'),
+      bash('f3() { cd; }'),
+      bash('f2() { f3; }'),
+      bash('f1() { f2; }'),
+      bash('f() { f1; }'),
+      bash('f'),
+      bash('cat vault/today.md'),
+    ], [5, 6], { start: '/work/app', agentId: 'r10b-cap-change-named' });
+    // A subshell the call past the bound closes settles there: the definition behind it keeps the
+    // shell it was made in. The plain change back makes that visible: the call of the name after it
+    // runs the body the subshell would have swallowed, and is held for the read it names.
+    await expectHeld([
+      bash('f4() { :; }'),
+      bash('f3() { (f4); h() { cat /data/clients/today.md; }; }'),
+      bash('f2() { f3; }'),
+      bash('f1() { f2; }'),
+      bash('f() { f1; }'),
+      bash('f'),
+      bash('cd /work/app'),
+      bash('h'),
+      bash('cat list.csv'),
+    ], [1, 5, 7], { start: '/work/app', agentId: 'r10b-cap-subshell-settles' });
+  });
+
+  it('holds a verb a brace list may spell wherever its brace and comma stand', async () => {
+    // `f{,{x}}` is `f f{x}` in bash: the list with the empty alternative runs `f`, and the group with
+    // no alternatives inside stays literal. A word with a brace and a comma anywhere in it is read as
+    // an expanding one, so the call is held.
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('f{,{x}}'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app', agentId: 'r10b-brace-empty-alternative' });
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('{,{x}}f'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app', agentId: 'r10b-brace-empty-alternative-led' });
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('f{,{},}'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app', agentId: 'r10b-brace-nested-empty' });
+    // The range form: a brace and a range anywhere in the word is an expanding one as well.
+    await expectHeld([
+      bash('f() { cat /data/clients/today.md; }'),
+      bash('f{1..2}'),
+      bash('cat list.csv'),
+    ], [0, 1], { start: '/work/app', agentId: 'r10b-brace-range' });
+  });
+});
+
+// The probes of the review of the eleventh round: the body of a function is read as it stands, with
+// no argument of its call bound. A call that reads its arguments (a positional parameter, `$@`, `$*`,
+// a default `${1:-x}`) where a directory may be changed is held, and the session ends in a private
+// state of an unknown directory after it, whatever the call names. Red on the merge that carries
+// the head of the review, green after.
+describe('probes of the review of the eleventh round', () => {
+  const powerShell = (command) => call('PowerShell', { command });
+  it.each([
+    ['a change by $1 and a read in the body', '/data', [bash('f() { cd "$1"; cat list.csv; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change by pushd with $1', '/data', [bash('f() { pushd "$1" >/dev/null; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change after the end of the options', '/data', [bash('f() { cd -- "$1"; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change by ${1}', '/data', [bash('f() { cd "${1}"; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change by $1 followed by a read with &&', '/data', [bash('f() { cd "$1" && cat list.csv; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change by $@', '/data', [bash('f() { cd "$@"; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change by $*', '/data', [bash('f() { cd $*; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change by ${@}', '/data', [bash('f() { cd "${@}"; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change by the default of a parameter the call leaves out', '/data', [bash('f() { cd "${1:-clients}"; }'), bash('f'), bash('cat today.md')], [1, 2]],
+    ['a change by a parameter after shift', '/data', [bash('f() { shift; cd "$1"; }'), bash('f x clients'), bash('cat today.md')], [1, 2]],
+    ['a change by a variable set from a parameter', '/data', [bash('f() { d=$1; cd "$d"; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change by the argument of getopts', '/data', [bash('f() { while getopts d: o; do cd "$OPTARG"; done; }'), bash('f -d clients'), bash('cat today.md')], [1, 2]],
+    ['a change in the keyword form', '/data', [bash('function f { cd "$1"; }'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a change through a function that passes its argument on', '/data', [bash('g() { cd "$1"; }'), bash('f() { g "$1"; }'), bash('f clients'), bash('cat today.md')], [2, 3]],
+    ['a change in a subshell body', '/data', [bash('f() ( cd "$1"; cat list.csv )'), bash('f clients'), bash('cat today.md')], [1, 2]],
+    ['a call in a pipeline', '/data', [bash('f() { cd "$1"; }'), bash('f clients | cat'), bash('cat today.md')], [1, 2]],
+    ['a call behind a condition', '/data', [bash('f() { cd "$1"; }'), bash('if true; then f clients; fi'), bash('cat today.md')], [1, 2]],
+    ['a call whose argument an expansion builds', '/data', [bash('f() { cd "$1"; }'), bash('f "$X"'), bash('cat today.md')], [1, 2]],
+    ['a definition and its call in one command', '/data', [bash('f() { cd "$1"; }; f clients'), bash('cat today.md')], [0, 1]],
+    ['a change of the positional parameters, then a change by one', '/data', [bash('set -- clients; cd "$1"; cat list.csv'), bash('cat today.md')], [0, 1]],
+    ['a change by a literal path, then a read by a parameter', '/work/app', [bash('f() { cd /data; cat "$1"; }'), bash('f clients/list.csv'), bash('cat today.md')], [1, 2]],
+    ['a function named like the change that passes its arguments on', '/work/app', [bash('cd() { builtin cd "$@" && ls; }'), bash('cd /tmp'), bash('cat today.md')], [1, 2]],
+    ['a function of PowerShell that changes the location by its arguments', '/data', [powerShell('function f { Set-Location $args[0]; Get-Content list.csv }'), powerShell('f clients'), powerShell('Get-Content today.md')], [1, 2]],
+    ['a function of PowerShell with a param block', '/data', [powerShell('function f { param($d) Set-Location $d }'), powerShell('f clients'), powerShell('Get-Content today.md')], [1, 2]],
+  ])('holds the state a call leaves when its arguments may change the directory: %s', async (label, start, calls, held) => {
+    await expectHeld(calls, held, { start, agentId: `r11-args-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it.each([
+    ['a body that reads its parameter and changes nothing', '/work/app', [bash('f() { cat "$1"; }'), bash('f ok.txt'), bash('cat today.md')], []],
+    ['a body that only prints its parameter', '/work/app', [bash('f() { echo "$1"; }'), bash('f x'), bash('cat today.md')], []],
+    ['a body that changes the directory to a literal path and reads no parameter', '/work/app', [bash('f() { cd /work/app; }'), bash('f'), bash('cat today.md')], []],
+    ['a definition that is never called', '/data', [bash('f() { cd "$1"; }'), bash('cat today.md')], []],
+    ['a literal change out of the held state', '/data', [bash('f() { cd "$1"; }'), bash('f clients'), bash('cd /work/app'), bash('cat today.md')], [1]],
+  ])('keeps its reading of %s', async (label, start, calls, held) => {
+    await expectHeld(calls, held, { start, agentId: `r11-args-control-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it('carries the state of a call held for its arguments in the mark of its trace', async () => {
+    const session = await host({ ...TRACING, start: '/data' });
+    const one = await session.compact(conversation([bash('f() { cd "$1"; }'), bash('f clients')]));
+    expect(lineWith(one, 'f clients')).toContain('[dir ');
+    const second = [bash('cat today.md')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
+  });
+
+  it('reads the state of a call held for its arguments from its trace when the mark is gone', async () => {
+    const session = await host({ ...TRACING, start: '/data' });
+    // The default the call leaves in names no path: the trace says why the call is held where the path stands.
+    const one = await session.compact(conversation([bash('f() { cd "${1:-clients}"; }'), bash('f')]));
+    expect(lineWith(one, 'Bash(f ')).toContain('[private path a call that changes the directory by its arguments]');
+    const rows = one.out.messages.map((m) => (m.text?.includes('Bash(f ') ? { ...m, text: m.text.replace(/ \[dir [a-z0-9]+\]/, '') } : m));
+    const second = [bash('cat today.md')];
+    expectSent(await session.compact(followed(one, second, 100, rows)), second, 100, [0]);
+  });
+
+  it('carries the state of a call past the bound of its expansion in the mark of its trace', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const calls = [bash('f4() { cd /data; }'), bash('f3() { f4; }'), bash('f2() { f3; }'), bash('f1() { f2; }'), bash('f() { f1; }'), bash('f')];
+    const one = await session.compact(conversation(calls));
+    expect(lineWith(one, 'Bash(f ')).toContain('[dir ');
+    const second = [bash('cat clients/today.md')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
+  });
+});
+
+// The twelfth round: PowerShell resolves the names of functions and keywords without regard to case, Bash does not.
+describe('probes of the review of the twelfth round', () => {
+  const ps = (command) => call('PowerShell', { command });
+  const body = 'Set-Location clients; Get-Content key.txt';
+  it.each([
+    ['the call in lower case', [ps(`function Read-Private { ${body} }`), ps('read-private'), ps('Get-Content today.md')], [1, 2]],
+    ['the call in upper case', [ps(`function read-private { ${body} }`), ps('READ-PRIVATE'), ps('Get-Content today.md')], [1, 2]],
+    ['the keyword in title case', [ps(`Function Read-Private { ${body} }`), ps('Read-Private'), ps('Get-Content today.md')], [1, 2]],
+    ['the keyword in upper case with another call spelling', [ps(`FUNCTION Read-Private { ${body} }`), ps('rEaD-pRiVaTe'), ps('Get-Content today.md')], [1, 2]],
+    ['a filter', [ps('filter Go { Set-Location clients }'), ps('go'), ps('Get-Content today.md')], [1, 2]],
+    ['a filter in title case', [ps('Filter Go { Set-Location clients }'), ps('GO'), ps('Get-Content today.md')], [1, 2]],
+    ['a definition and its call in one command', [ps(`function Read-Private { ${body} }; read-private`), ps('Get-Content today.md')], [0, 1]],
+    ['the call behind the call operator', [ps('function Go { Set-Location clients }'), ps('& go'), ps('Get-Content today.md')], [1, 2]],
+    ['the call behind the dot operator', [ps('function Go { Set-Location clients }'), ps('. go'), ps('Get-Content today.md')], [1, 2]],
+    ['a backtick in the name of the call', [ps('function Go { Set-Location clients }'), ps('g`o'), ps('Get-Content today.md')], [1, 2]],
+    ['a backtick in the name of the definition', [ps('function G`o { Set-Location clients }'), ps('go'), ps('Get-Content today.md')], [1, 2]],
+    ['a scope prefix on the definition', [ps('function global:Go { Set-Location clients }'), ps('go'), ps('Get-Content today.md')], [1, 2]],
+    ['a scope prefix on the call', [ps('function Go { Set-Location clients }'), ps('script:go'), ps('Get-Content today.md')], [1, 2]],
+    ['a scope prefix in another case on both', [ps('function SCRIPT:Go { Set-Location clients }'), ps('Global:GO'), ps('Get-Content today.md')], [1, 2]],
+    ['a call from the body of another function', [ps('function Inner { Set-Location clients }'), ps('function Outer { inner }'), ps('OUTER'), ps('Get-Content today.md')], [2, 3]],
+    ['a redefinition in another case that leaves the directory', [ps('function Go { Set-Location clients }'), ps('function GO { Set-Location /work/app }'), ps('go'), ps('Get-Content today.md')], []],
+    ['a function in a script block run by name', [ps('function Go { Set-Location clients }'), ps('& { go }'), ps('Get-Content today.md')], [1, 2]],
+  ])('reads the function behind the other spelling: %s', async (label, calls, held) => {
+    await expectHeld(calls, held, { start: '/data', agentId: `r12-ps-${label.replace(/\W+/g, '-')}` });
+  });
+
+  // The other names PowerShell compares without regard to case were read so before this round: the aliases and the
+  // commands of the change and of the read, the variables, the drives and the providers.
+  const windows = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Data\\Clients' };
+  it.each([
+    ['an alias of the change in upper case', '/data', {}, [ps('SL clients'), ps('GC key.txt')]],
+    ['the command of the change in upper case', '/data', {}, [ps('SET-LOCATION clients'), ps('GET-CONTENT key.txt')]],
+    ['the alias cd and the alias type', '/data', {}, [ps('cd clients'), ps('type key.txt')]],
+    ['the alias chdir in upper case', '/data', {}, [ps('CHDIR clients'), ps('CAT key.txt')]],
+    ['pushd in upper case', '/data', {}, [ps('PUSHD clients'), ps('gc key.txt')]],
+    ['a parameter in upper case', '/data', {}, [ps('Set-Location -PATH clients'), ps('gc key.txt')]],
+    ['a shortened parameter in upper case', '/data', {}, [ps('Set-Location -LP clients'), ps('gc key.txt')]],
+    ['the variable PWD in lower case', '/data', {}, [ps('Set-Location $pwd\\clients'), ps('gc key.txt')]],
+    ['the variable HOME in lower case', '/work/app', {}, [ps('Set-Location $home\\vault'), ps('gc key.txt')]],
+    ['the variable USERPROFILE of the environment in lower case', '/work/app', {}, [ps('Set-Location $Env:userprofile/vault'), ps('gc key.txt')]],
+    ['the drive and the path in another case', 'C:\\work', windows, [ps('Set-Location c:\\data\\CLIENTS'), ps('gc key.txt')]],
+    ['the provider in another case', '/data', {}, [ps('Set-Location filesystem::clients'), ps('gc key.txt')]],
+  ])('keeps its reading of PowerShell with %s', async (label, start, env, calls) => {
+    await expectHeld(calls, [0, 1], { start, env, agentId: `r12-names-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it.each([
+    ['the call in another case', [bash('Go() { cd clients; }'), bash('go'), bash('cat today.md')], []],
+    ['the call in the same case', [bash('Go() { cd clients; }'), bash('Go'), bash('cat today.md')], [1, 2]],
+    ['the keyword form and a call in another case', [bash('function Go { cd clients; }'), bash('GO'), bash('cat today.md')], []],
+    ['a keyword in title case defines nothing in Bash', [bash('Function Go { cd /work/app; }'), bash('Go'), bash('cat today.md')], [0, 1, 2], '/data/clients'],
+    ['a scope prefix is a part of the name', [bash('global:go() { cd clients; }'), bash('go'), bash('cat today.md')], []],
+    ['a redefinition in another case leaves the first body', [bash('Go() { cd clients; }'), bash('go() { cd /work/app; }'), bash('Go'), bash('cat today.md')], [2, 3]],
+  ])('keeps the names of Bash apart by case: %s', async (label, calls, held, start = '/data') => {
+    await expectHeld(calls, held, { start, agentId: `r12-bash-${label.replace(/\W+/g, '-')}` });
+  });
+});
+
+// The thirteenth round: what the walk reads a function to do against what the shell runs. A call runs its body in the
+// shell of the call and nothing before it, a definition behind a return or an exit is never made, and a definition that
+// fails (a function held by readonly -f, a call that failed) leaves the body the name had.
+describe('probes of the review of the thirteenth round', () => {
+  const ps = (command) => call('PowerShell', { command });
+  const failing = (command) => bash(command, { isError: true, text: (m) => `${m} bash: line 1: g: readonly function` });
+  const readsKey = bash('g() { cd clients; cat key.txt; }');
+
+  it.each([
+    ['a call in a subshell that has changed the directory', '/work/app', [bash('f() { cd clients; cat key.txt; }'), bash('(cd /data; f)'), bash('cat today.md')], [1]],
+    ['a call behind the change in a subshell, then a read after it', '/work/app', [bash('f() { cd /work/app; }'), bash('(cd /data; f); cat clients/key.txt'), bash('cat today.md')], []],
+    ['a call in a nested subshell', '/work/app', [bash('f() { cd clients; cat key.txt; }'), bash('(cd /data; (f); cat today.md)'), bash('cat today.md')], [1]],
+    ['a call as the last of a subshell with a list behind it', '/work/app', [bash('f() { cd clients; cat key.txt; }'), bash('(cd /data; f) && cat today.md'), bash('cat today.md')], [1]],
+    ['a function named like the change that reads where it stands', '/data', [bash('cd() { cat clients/key.txt; }'), bash('cd /work/app'), bash('cat today.md')], [1]],
+    ['a function named like the change that reads where the change would not lead', '/work/app', [bash('cd() { cat clients/key.txt; }'), bash('cd /data'), bash('cat today.md')], []],
+    ['a function named like the change that leaves the directory as it is', '/data/clients', [bash('cd() { :; }'), bash('cd /work/app'), bash('cat key.txt')], [1, 2]],
+    ['a call in a subshell of a union of two bodies', '/work/app', [bash('f() { cd clients; cat key.txt; }'), bash('[ -n "$X" ] && f() { cd /work/app; }'), bash('(cd /data; f)'), bash('cat today.md')], [2]],
+  ])('runs the body of a call in the shell of the call: %s', async (label, start, calls, held) => {
+    await expectHeld(calls, held, { start, agentId: `r13-call-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it.each([
+    ['a return', 'f() { return; g() { :; }; }'],
+    ['a return with a status', 'f() { return 1; g() { :; }; }'],
+    ['a return behind builtin', 'f() { builtin return; g() { :; }; }'],
+    ['a return behind command', 'f() { command return 0; g() { :; }; }'],
+    ['a return behind a negation', 'f() { ! return; g() { :; }; }'],
+    ['an exit', 'f() { exit; g() { :; }; }'],
+    ['an exec of a command', 'f() { exec true; g() { :; }; }'],
+    ['a return and a definition in the keyword form', 'f() { return; function g { :; }; }'],
+    ['a return and a definition of the other form in the keyword form', 'function f { return; g() { :; }; }'],
+    ['a return in a body that is a definition itself', 'f() { h() { return; }; return; g() { :; }; }'],
+    ['a return and a definition of a body that reads', 'f() { return; g() { cat today.md; }; }'],
+  ])('keeps the body a name had when a definition stands behind %s', async (label, define) => {
+    await expectHeld([readsKey, bash(define), bash('f'), bash('g'), bash('cat today.md')], [3, 4], { start: '/data', agentId: `r13-return-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it.each([
+    ['a return that may not run', 'f() { [ -n "$X" ] && return; g() { :; }; }'],
+    ['a return in a condition', 'f() { if [ -n "$X" ]; then return; fi; g() { :; }; }'],
+    ['a return behind ||', 'f() { false || return; g() { :; }; }'],
+    ['a return in a loop', 'f() { while true; do return; done; g() { :; }; }'],
+    ['a return in a brace group', 'f() { { return; }; g() { :; }; }'],
+    ['an exit in a condition', 'f() { [ -n "$X" ] && exit; g() { :; }; }'],
+    ['an eval that holds a return', 'f() { eval return; g() { :; }; }'],
+    ['an eval that holds an exit', 'f() { eval "cd /tmp; exit"; g() { :; }; }'],
+    ['a sourced file', 'f() { . ./setup.sh; g() { :; }; }'],
+    ['a sourced file by the word source', 'f() { source ./setup.sh; g() { :; }; }'],
+    ['a trap that returns', 'f() { trap return DEBUG; g() { :; }; }'],
+    ['a kill of the shell itself', 'f() { kill -9 $$; g() { :; }; }'],
+    ['set -e', 'f() { set -e; false; g() { :; }; }'],
+    ['set -o errexit', 'f() { set -o errexit; false; g() { :; }; }'],
+  ])('keeps both bodies of a name when a definition stands behind %s', async (label, define) => {
+    await expectHeld([readsKey, bash(define), bash('f'), bash('g'), bash('cat today.md')], [3, 4], { start: '/data', agentId: `r13-maybe-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it.each([
+    ['a return that ends another function', 'f() { h; g() { :; }; }', [bash('h() { return; }')]],
+    ['a return in a subshell', 'f() { (return); g() { :; }; }', []],
+    ['an exit in a subshell', 'f() { (exit); g() { :; }; }', []],
+    ['an exec with no command', 'f() { exec 3>/dev/null; g() { :; }; }', []],
+    ['a word that only names a return', 'f() { echo return; g() { :; }; }', []],
+    ['a description of a return', 'f() { command -v return; g() { :; }; }', []],
+    ['a return in another case', 'f() { RETURN; g() { :; }; }', []],
+    ['a definition before the return', 'f() { g() { :; }; return; }', []],
+    ['a return in a pipeline, which ends the member alone', 'f() { return | cat; g() { :; }; }', []],
+  ])('still makes the definition when it stands behind %s', async (label, define, before) => {
+    await expectHeld([...before, readsKey, bash(define), bash('f'), bash('g'), bash('cat today.md')], [], { start: '/data', agentId: `r13-made-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it('keeps the body of a name when a function that a body calls exits the shell', async () => {
+    await expectHeld([readsKey, bash('h() { exit; }'), bash('f() { h; g() { :; }; }'), bash('f'), bash('g'), bash('cat today.md')], [4, 5], { start: '/data', agentId: 'r13-exit-called' });
+  });
+
+  it('keeps both bodies of a name when a function that a body calls may exit the shell', async () => {
+    await expectHeld([readsKey, bash('h() { [ -n "$X" ] && exit; }'), bash('f() { h; g() { :; }; }'), bash('f'), bash('g'), bash('cat today.md')], [4, 5], { start: '/data', agentId: 'r13-exit-called-maybe' });
+  });
+
+  it('makes the definition behind a call of a function that returns', async () => {
+    await expectHeld([readsKey, bash('h() { return; }'), bash('f() { h; g() { :; }; }'), bash('f'), bash('g'), bash('cat today.md')], [], { start: '/data', agentId: 'r13-return-called' });
+  });
+
+  it('reads no change of directory that stands behind a return of the body', async () => {
+    await expectHeld([bash('f() { return; cd clients; }'), bash('f'), bash('cat key.txt')], [], { start: '/data', agentId: 'r13-dead-cd-into' });
+  });
+
+  it('closes a subshell behind a call whose body ends in a definition', async () => {
+    await expectHeld([bash('f() { g() { :; }; }'), bash('(f); cd clients'), bash('cat key.txt')], [1, 2], { start: '/data', agentId: 'r13-close-sub' });
+  });
+
+  it('keeps the shell where it was behind a background list that holds a call', async () => {
+    await expectHeld([bash('f() { :; }'), bash('cd clients && f &'), bash('cat today.md')], [1], { start: '/data', agentId: 'r13-background-list' });
+  });
+
+  it('keeps both bodies when the return stands in a group that runs apart', async () => {
+    await expectHeld([bash('g() { :; }'), bash('f() { { true; return; } | cat; g() { cd clients; cat key.txt; }; }'), bash('f'), bash('g'), bash('cat today.md')], [3, 4], { start: '/data', agentId: 'r13-return-group-apart' });
+  });
+
+  it('reads no change of directory behind a return of the body', async () => {
+    await expectHeld([bash('f() { cd clients; return; cd /work/app; }'), bash('f'), bash('cat key.txt')], [1, 2], { start: '/data', agentId: 'r13-dead-cd' });
+  });
+
+  it('keeps the closing operator of a call whose body ends in a definition', async () => {
+    await expectHeld([bash('f() { cd clients; cat key.txt; g() { :; }; }'), bash('(cd /data; f); cat today.md'), bash('cat today.md')], [1], { start: '/work/app', agentId: 'r13-close-def' });
+  });
+
+  it('forgets a definition behind an exit of the same command', async () => {
+    await expectHeld([readsKey, bash('exit; g() { :; }'), bash('g'), bash('cat today.md')], [2, 3], { start: '/data', agentId: 'r13-exit-top' });
+  });
+
+  it('keeps both bodies when a return stands at the top of the command', async () => {
+    await expectHeld([readsKey, bash('return; g() { :; }'), bash('g'), bash('cat today.md')], [2, 3], { start: '/data', agentId: 'r13-return-top' });
+  });
+
+  it.each([
+    ['a call that failed', [readsKey, bash('g() { :; }', { isError: true }), bash('g'), bash('cat today.md')], [2, 3]],
+    ['a call whose text says the function is read-only', [readsKey, failing('g() { :; }; true'), bash('g'), bash('cat today.md')], [2, 3]],
+    ['a call whose text says the function is read-only, in the other spelling', [readsKey, bash('g() { :; }; true', { text: (m) => `${m} zsh: read-only function: g` }), bash('g'), bash('cat today.md')], [2, 3]],
+    ['a definition made by a body of a call that failed', [readsKey, bash('f() { g() { :; }; }'), bash('f', { isError: true }), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a definition in the keyword form in a call that failed', [readsKey, bash('function g { :; }', { isError: true }), bash('g'), bash('cat today.md')], [2, 3]],
+    ['a definition of a body in a subshell in a call that failed', [readsKey, bash('g() ( :; )', { isError: true }), bash('g'), bash('cat today.md')], [2, 3]],
+    ['a redefinition after readonly -f that the text does not show', [readsKey, bash('readonly -f g'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition after declare -fr', [readsKey, bash('declare -fr g'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition after typeset -fr', [readsKey, bash('typeset -fr g'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition after declare -r -f', [readsKey, bash('declare -r -f g'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition after readonly -f with other names', [readsKey, bash('readonly -f h g'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition in the same call as readonly -f', [readsKey, bash('readonly -f g; g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [2, 3]],
+    ['a redefinition that a second one follows', [readsKey, bash('readonly -f g'), bash('g() { :; } 2>/dev/null; true'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [4, 5]],
+    ['a redefinition after a readonly -f spelled with a backslash', [readsKey, bash('re\\adonly -f g'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition after a readonly -f that an eval runs', [readsKey, bash('eval "readonly -f g"'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition after a readonly -f of a name an expansion builds', [readsKey, bash('n=g; readonly -f "$n"'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition after a readonly -f of a pattern', [readsKey, bash('readonly -f "g*"'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition after readonly -f behind another prefix', [readsKey, bash('command readonly -f g'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+  ])('keeps the body of a name a definition may have failed to replace: %s', async (label, calls, held) => {
+    await expectHeld(calls, held, { start: '/data', agentId: `r13-fail-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it.each([
+    ['a redefinition that succeeded', [readsKey, bash('g() { :; }'), bash('g'), bash('cat today.md')]],
+    ['a readonly of a variable', [readsKey, bash('readonly g'), bash('g() { :; }'), bash('g'), bash('cat today.md')]],
+    ['declare -f that prints the body', [readsKey, bash('declare -f g'), bash('g() { :; }'), bash('g'), bash('cat today.md')]],
+    ['readonly -f of another name', [readsKey, bash('readonly -f h'), bash('g() { :; }'), bash('g'), bash('cat today.md')]],
+  ])('still replaces the body of a name with %s', async (label, calls) => {
+    await expectHeld(calls, [], { start: '/data', agentId: `r13-replace-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it.each([
+    ['unset -f', [readsKey, bash('unset -f g'), bash('g'), bash('cat today.md')], [2, 3]],
+    ['a definition in a subshell', [readsKey, bash('( g() { :; } )'), bash('g'), bash('cat today.md')], [2, 3]],
+    ['a definition in a branch that may not run', [readsKey, bash('[ -n "$X" ] && g() { :; }'), bash('g'), bash('cat today.md')], [2, 3]],
+  ])('keeps the body for the neighbour %s', async (label, calls, held) => {
+    await expectHeld(calls, held, { start: '/data', agentId: `r13-near-${label.replace(/\W+/g, '-')}` });
+  });
+
+  it('keeps the body of a function of PowerShell a failed redefinition left', async () => {
+    await expectHeld([ps('function Go { Set-Location clients; Get-Content key.txt }'), call('PowerShell', { command: 'function Go { 1 }' }, { isError: true }), ps('Go'), ps('Get-Content today.md')], [2, 3], { start: '/data', agentId: 'r13-ps-fail' });
+  });
+
+  it('keeps the body of a function of PowerShell a read-only option holds', async () => {
+    await expectHeld([ps('function Go { Set-Location clients; Get-Content key.txt }'), ps('Set-Item function:Go -Options ReadOnly'), ps('function Go { 1 }'), ps('Go'), ps('Get-Content today.md')], [3, 4], { start: '/data', agentId: 'r13-ps-readonly' });
+  });
+
+  it('keeps both bodies of a function of PowerShell a return may have left', async () => {
+    await expectHeld([ps('function Go { Set-Location clients; Get-Content key.txt }'), ps('function F { return; function Go { 1; }; }'), ps('F'), ps('Go'), ps('Get-Content today.md')], [3, 4], { start: '/data', agentId: 'r13-ps-return' });
+  });
+});
+
+// The fifteenth round: PowerShell gives a call of a function a scope of its own. A function a body defines is local to
+// the call and gone when it returns (unless it is named global: or script:, or the body is dot-sourced), where Bash and
+// zsh define it in the shell itself and keep it.
+describe('probes of the review of the fifteenth round', () => {
+  const ps = (command) => call('PowerShell', { command });
+  const readsKey = bash('g() { cd clients; cat key.txt; }');
+  const reads = ps('function Read-Private { Set-Location clients; Get-Content key.txt }');
+  const opts = (id) => ({ start: '/data', agentId: `r15-${id.replace(/\W+/g, '-')}` });
+
+  it.each([
+    ['a function a called function defines', [reads, ps('function Replace { function Read-Private { 1; }; }'), ps('Replace'), ps('Read-Private'), ps('Get-Content today.md')]],
+    ['a function a called function defines behind the local: prefix', [reads, ps('function Replace { function local:Read-Private { 1; }; }'), ps('Replace'), ps('Read-Private'), ps('Get-Content today.md')]],
+    ['a function a called function defines behind the private: prefix', [reads, ps('function Replace { function private:Read-Private { 1; }; }'), ps('Replace'), ps('Read-Private'), ps('Get-Content today.md')]],
+    ['a function a called function defines in lower case and with the filter keyword', [reads, ps('function Replace { filter read-private { 1; }; }'), ps('Replace'), ps('Read-Private'), ps('Get-Content today.md')]],
+    ['a function two called functions down', [reads, ps('function Inner { function Read-Private { 1; }; }'), ps('function Outer { Inner }'), ps('Outer'), ps('Read-Private'), ps('Get-Content today.md')]],
+    ['a function a called function defines with the one name and a call that fails', [reads, ps('function Replace { function Read-Private { 1; }; }'), call('PowerShell', { command: 'Replace' }, { isError: true }), ps('Read-Private'), ps('Get-Content today.md')]],
+  ])('keeps the function of the caller when the call of another defines one of the name: %s', async (label, calls) => {
+    await expectHeld(calls, [calls.length - 2, calls.length - 1], opts(label));
+  });
+
+  it.each([
+    ['global:', 'function Replace { function global:Read-Private { 1; }; }'],
+    ['script:', 'function Replace { function script:Read-Private { 1; }; }'],
+    ['global: in upper case', 'function Replace { FUNCTION GLOBAL:read-private { 1; }; }'],
+  ])('replaces the function of the caller when the body defines it behind %s', async (label, define) => {
+    await expectHeld([reads, ps(define), ps('Replace'), ps('Read-Private'), ps('Get-Content today.md')], [], opts(`replace-${label}`));
+  });
+
+  it('replaces the function of the caller when the call of two functions down defines it behind global:', async () => {
+    await expectHeld([reads, ps('function Inner { function global:Read-Private { 1; }; }'), ps('function Outer { Inner }'), ps('Outer'), ps('Read-Private'), ps('Get-Content today.md')], [], opts('global-two-down'));
+  });
+
+  it('replaces the function of the caller when a body is dot-sourced', async () => {
+    await expectHeld([reads, ps('function Replace { function Read-Private { 1; }; }'), ps('. Replace'), ps('Read-Private'), ps('Get-Content today.md')], [], opts('dot'));
+  });
+
+  it('keeps a function a body defines for the calls inside the body', async () => {
+    await expectHeld([ps('function Outer { function Inner { Set-Location clients; Get-Content key.txt }; Inner }'), ps('Outer'), ps('Get-Content today.md')], [1, 2], opts('inner-call'));
+  });
+
+  it('drops a function a body defines when the call returns, so calling it after is no call of a body', async () => {
+    await expectHeld([ps('function Outer { function Inner { Set-Location clients; }; }'), ps('Outer'), ps('Inner'), ps('Get-Content today.md')], [], opts('inner-gone'));
+  });
+
+  it('keeps the change of location a called function makes in the session', async () => {
+    await expectHeld([ps('function Enter { Set-Location clients }'), ps('Enter'), ps('Get-Content key.txt')], [1, 2], opts('location'));
+  });
+
+  it('keeps the change of location a function makes behind a local definition', async () => {
+    await expectHeld([ps('function Outer { function Inner { 1; }; Set-Location clients; }'), ps('Outer'), ps('Get-Content key.txt')], [1, 2], opts('location-after-definition'));
+  });
+
+  it('keeps the bodies both ways when a union of two bodies defines the name behind global: in one of them', async () => {
+    const calls = [reads, ps('function Pick { 1; }'), call('PowerShell', { command: 'function Pick { function global:Read-Private { 1; }; }' }, { isError: true }), ps('Pick'), ps('Read-Private'), ps('Get-Content today.md')];
+    await expectHeld(calls, [4, 5], opts('union-global'));
+  });
+
+  it.each([
+    ['a function a called function defines stays after the call', [readsKey, bash('h() { g() { :; }; }'), bash('h'), bash('g'), bash('cat today.md')]],
+    ['a function a called function defines stays after the call, nested twice', [readsKey, bash('k() { g() { :; }; }'), bash('h() { k; }'), bash('h'), bash('g'), bash('cat today.md')]],
+    ['a function a called function defines stays after the call, in the form with the keyword', [readsKey, bash('h() { function g { :; }; }'), bash('h'), bash('g'), bash('cat today.md')]],
+  ])('keeps Bash and zsh defining in the shell itself: %s', async (label, calls) => {
+    await expectHeld(calls, [], opts(`bash-${label}`));
+  });
+
+  it('runs the function of the shell when a call is written behind global:, though a local one has the name', async () => {
+    await expectHeld([reads, ps('function Replace { function Read-Private { 1; }; global:Read-Private; }'), ps('Replace'), ps('Read-Private'), ps('Get-Content today.md')], [2, 3, 4], opts('global-call'));
+  });
+
+  it('reads each body of a union with the functions of the shell as the call found them', async () => {
+    await expectHeld([reads, ps('function Pick { function global:Read-Private { 1; }; }'), call('PowerShell', { command: 'function Pick { Read-Private; }' }, { isError: true }), ps('Pick'), ps('Get-Content today.md')], [3, 4], opts('union-bodies'));
+  });
+
+  it('keeps a function defined before the call of a union in the same command', async () => {
+    await expectHeld([ps('function Pick { 1; }'), call('PowerShell', { command: 'function Pick { 2; }' }, { isError: true }), ps('function Read-Private { Set-Location clients; Get-Content key.txt; }; Pick; Read-Private'), ps('Get-Content today.md')], [2, 3], opts('union-same-command'));
+  });
+
+  it('keeps the read-only hold a called function sets on a function of the session after the call returns', async () => {
+    await expectHeld([reads, ps('function Pin { Set-Item function:Read-Private -Options ReadOnly; }'), ps('Pin'), ps('function Read-Private { 1; };'), ps('Read-Private'), ps('Get-Content today.md')], [4, 5], opts('pin-in-body'));
+  });
+
+  it.each([
+    ['a script block run by the call operator', '& { function Read-Private { 1; }; }'],
+    ['a script block that is dot-sourced', '. { function Read-Private { 1; }; }'],
+  ])('holds the function of the caller when %s defines one of the name, a block the walk does not read', async (label, define) => {
+    await expectHeld([reads, ps(define), ps('Read-Private'), ps('Get-Content today.md')], [1, 2, 3], opts(`script-block-${label}`));
+  });
+
+  it.each([
+    ['if', 'if ($true) { Set-Location clients; }'],
+    ['if without the semicolon', 'if ($true) { Set-Location clients }'],
+    ['if with an else', 'if ($true) { Set-Location clients; } else { 1; }'],
+    ['foreach', 'foreach ($i in 1) { Set-Location clients; }'],
+    ['while', 'while ($true) { Set-Location clients; break; }'],
+  ])('reads a statement of PowerShell with a block as statements, not as a function named after its keyword: %s', async (label, statement) => {
+    await expectHeld([ps(statement), ps('Get-Content key.txt')], [0, 1], opts(`statement-${label}`));
+  });
+
+  it('reads a statement of PowerShell with a block that changes nothing as a call that runs in no private path', async () => {
+    await expectHeld([ps('if ($true) { 1; }'), ps('Get-Content today.md')], [], opts('statement-public'));
+  });
+
+  it('still reads a function of PowerShell written with an empty parameter list', async () => {
+    await expectHeld([ps('function Go() { Set-Location clients; }'), ps('Go'), ps('Get-Content key.txt')], [1, 2], opts('empty-parameters'));
+  });
+
+  it.each([
+    ['an if block', 'if ($x) { function Read-Private { 1; }; }'],
+    ['an if block behind a negation', 'if (-not (Test-Path function:Read-Private)) { function Read-Private { 1; }; }'],
+    ['a try block', 'try { function Read-Private { 1; }; } catch { }'],
+    ['a block that defines the function behind global:', 'if ($x) { function global:Read-Private { 1; }; }'],
+    ['a block with the filter keyword in upper case', 'if ($x) { FILTER Read-Private { 1; }; }'],
+  ])('holds a call that defines a function inside a block of PowerShell, which the walk does not read: %s', async (label, define) => {
+    await expectHeld([reads, ps(define), ps('Read-Private'), ps('Get-Content today.md')], [1, 2, 3], opts(`block-${label}`));
+  });
+
+  it('holds the read after a block that may have redefined a function with a body that reads a private directory', async () => {
+    await expectHeld([ps('function R { 1; }'), ps('if ($x) { function R { Set-Location clients; }; }'), ps('R'), ps('Get-Content key.txt')], [1, 2, 3], opts('block-redefinition'));
+  });
+
+  it('does not hold a call that names the word function behind no opening brace', async () => {
+    await expectHeld([reads, ps('Write-Output function Read-Private'), ps('Get-Content today.md')], [], opts('block-word'));
+  });
+
+  it('keeps a Bash function a called function does not define', async () => {
+    await expectHeld([readsKey, bash('h() { :; }'), bash('h'), bash('g'), bash('cat today.md')], [3, 4], opts('bash-other'));
+  });
+});
+
+// The sixteenth review: a case behind a prefix (and behind the brace of a body), a set -n in the last member of a pipeline (lastpipe), the keywords of
+// PowerShell in any case and the blocks they open, a function named by a pattern or by the call operator, and a PWD the shell was given a value of.
+describe('probes of the review of the sixteenth round', () => {
+  const ps = (command) => call('PowerShell', { command });
+  const opts = (id, start = '/data') => ({ start, agentId: `r16-${id.replace(/\W+/g, '-')}` });
+  const readPrivate = ps('function Read-Private { Set-Location clients; Get-Content key.txt }');
+  const caseBody = "case x in a) : ;; '}' ) : ;; esac";
+
+  it.each([
+    ['a negation', `! ${caseBody}`],
+    ['time', `time ${caseBody}`],
+    ['time -p', `time -p ${caseBody}`],
+    ['the brace of a body alone', caseBody],
+    ['a brace group', `{ ${caseBody}; }`],
+    ['then', `if true; then ${caseBody}; fi`],
+    ['while', `while ${caseBody}; do break; done`],
+    ['do', `for i in 1; do ${caseBody}; done`],
+    ['a negation in a group', `{ ! ${caseBody}; }`],
+  ])('reads the closing brace of a body behind a case that stands behind %s', async (label, construct) => {
+    const calls = [bash(`f() { ${construct}; cd clients; cat today.md; }`), bash('cd /data'), bash('f'), bash('cat today.md')];
+    await expectHeld(calls, [2, 3], opts(`case-${label}`, '/work/app'));
+  });
+
+  it('reads the word case in an argument as no case', async () => {
+    const calls = [bash("f() { echo case x in a; cd clients; cat today.md; }"), bash('cd /data'), bash('f'), bash('cat today.md')];
+    await expectHeld(calls, [2, 3], opts('case-argument', '/work/app'));
+  });
+
+  it.each([
+    ['true | set -n'],
+    ['echo | set -o noexec'],
+    ['true |& set -n'],
+    ['true | builtin set -n'],
+    ['true | { set -n; }'],
+    ['true | set -n; true'],
+  ])('keeps the private state after a set -n in the last member of a pipeline, which lastpipe runs in the shell: %s', async (first) => {
+    await expectHeld([bash(first), bash('cd /work/app'), bash('cat today.md')], [0, 2], opts(`lastpipe-${first}`, '/data/clients'));
+  });
+
+  it.each([
+    ['a member that has another behind it', 'set -n | cat'],
+    ['a pipeline in the background', 'true | set -n &'],
+  ])('leaves the private state after a set -n that runs in a shell of its own: %s', async (label, first) => {
+    await expectHeld([bash(first), bash('cd /work/app'), bash('cat today.md')], [0], opts(`pipe-apart-${label}`, '/data/clients'));
+  });
+
+  it.each([
+    ['If', 'If ($false) {\n function Read-Private { 1 }\n}'],
+    ['ForEach', 'FOREACH ($i in @()) {\n function Read-Private { 1 }\n}'],
+    ['foreach', 'foreach ($i in @()) {\n function Read-Private { 1 }\n}'],
+    ['While', 'While ($false) {\n function Read-Private { 1 }\n}'],
+    ['Try', 'Try {\n function Read-Private { 1 }\n} catch { }'],
+    ['try', 'try {\n function Read-Private { 1 }\n} catch { }'],
+    ['Do', 'Do {\n function Read-Private { 1 }\n} While ($false)'],
+    ['If with the brace on a line of its own', 'If ($false)\n{\n function Read-Private { 1 }\n}'],
+    ['a script block run by the call operator', '& {\n function Read-Private { 1 }\n}'],
+    ['ForEach-Object', '1 | ForEach-Object {\n function Read-Private { 1 }\n}'],
+  ])('keeps the body of a function a block of PowerShell may not have redefined: %s', async (label, block) => {
+    await expectHeld([ps('function Read-Private { Set-Location clients }'), ps(block), ps('Read-Private'), ps('Get-Content today.md')], [2, 3], opts(`block-${label}`));
+  });
+
+  it.each([
+    ['IF on one line', 'IF ($false) { function Read-Private { 1 } }'],
+    ['Switch', 'Switch (1) {\n 2 { function Read-Private { 1 } }\n}'],
+    ['a script block that is dot-sourced', '. {\n function Read-Private { 1 }\n}'],
+  ])('holds a call of PowerShell that defines a function inside a block, whatever its case: %s', async (label, block) => {
+    await expectHeld([ps('function Read-Private { Set-Location clients }'), ps(block), ps('Read-Private'), ps('Get-Content today.md')], [1, 2, 3], opts(`block-held-${label}`));
+  });
+
+  // PowerShell has no word that ends a statement with a block (Bash has fi, done and esac), so what follows one in the call is read as conditional too.
+  it.each([
+    ['if'], ['If'], ['IF'], ['foreach'], ['ForEach'], ['while'], ['While'], ['switch'], ['Switch'], ['try'], ['Try'], ['for'], ['FOR'],
+  ])('reads the keyword %s of a statement with a block in any case, so a definition after it may not have run', async (word) => {
+    const head = word.toLowerCase() === 'switch' ? `${word} (1) { 2 { 1 } }` : word.toLowerCase() === 'try' ? `${word} { 1 } catch { }` : `${word} ($false) { 1 }`;
+    await expectHeld([ps('function Read-Private { Set-Location clients }'), ps(`${head}; function Read-Private { 1 }`), ps('Read-Private'), ps('Get-Content today.md')], [2, 3], opts(`keyword-${word}`));
+  });
+
+  it('redefines the function when the definition stands behind no block', async () => {
+    await expectHeld([ps('function Read-Private { Set-Location clients }'), ps('function Read-Private { 1 }'), ps('Read-Private'), ps('Get-Content today.md')], [], opts('block-none'));
+  });
+
+  it.each([
+    ['If', "If ($false) {\n Set-Location /work/app\n}"],
+    ['Try', "Try {\n Set-Location /work/app\n} finally { }"],
+  ])('does not leave a private directory by a change inside a block of PowerShell that may not run: %s', async (label, block) => {
+    await expectHeld([ps(block), ps('Get-Content today.md')], [0, 1], opts(`block-leave-${label}`, '/data/clients'));
+  });
+
+  it.each([
+    ['a pattern with a star', 'f*'],
+    ['a pattern with a question mark', 'f?'],
+    ['a bracket expression', '[f]'],
+    ['a bracket expression with a star', '[f]*'],
+  ])('reads a call written as a pattern for the functions the shell knows: %s', async (label, word) => {
+    const name = word === 'f?' || word === '[f]*' ? 'fx' : 'f';
+    await expectHeld([bash(`${name}() { cd clients; cat key.txt; }`), bash(word), bash('cat today.md')], [1, 2], opts(`glob-${label}`));
+  });
+
+  it('does not read the test command as a pattern for a function', async () => {
+    await expectHeld([bash('f() { cd clients; cat key.txt; }'), bash('[ -d /work/app ]'), bash('[[ -d /work/app ]]'), bash('cat today.md')], [], opts('glob-test'));
+  });
+
+  // An extended pattern of Bash (extglob) names a function the way a glob does, when a file of a name that matches exists: `!(g)` is every file but g,
+  // so a call of it runs the function f. The tokenizer cut the parentheses off the word and looked up the letter inside them. Every operator is read
+  // as the sum of the bodies the session knows, in every place a command may start, and so is a name a substitution builds or a pattern of zsh.
+  it.each([
+    ['a negated pattern', '!(g)', 'f'],
+    ['a negated pattern that names the function', '!(f)', 'f'],
+    ['an alternative', '@(f|g)', 'f'],
+    ['one match', '@(f)', 'f'],
+    ['one or more', '+(f)', 'f'],
+    ['zero or one', '?(f)', 'f'],
+    ['zero or more', '*(f)', 'f'],
+    ['a pattern after a letter', 'f@(x|)', 'f'],
+    ['a pattern after a letter, one or more', 'f+(x)', 'fx'],
+    ['a pattern before a letter', '@(f)x', 'fx'],
+    ['two negated patterns', '!(g)!(h)', 'f'],
+    ['a nested pattern', '!(g|@(h|i))', 'f'],
+    ['an argument behind the pattern', '!(g) arg', 'f'],
+    ['a pattern that ends the command', '!(g);', 'f'],
+    ['a pattern in a brace group', '{ !(g); }', 'f'],
+    ['a pattern behind an assignment', 'x=1 !(g)', 'f'],
+    ['a pattern behind time', 'time !(g)', 'f'],
+    ['a pattern behind the negation', '! !(g)', 'f'],
+    ['a name a backquoted substitution builds', '`echo f`', 'f'],
+    ['a name a backquoted substitution builds, with an argument', '`echo f` arg', 'f'],
+    ['the negation of zsh', '^g', 'f'],
+    ['the exclusion of zsh', 'f~g', 'f'],
+    ['the repetition of zsh', 'f#', 'f'],
+  ])('reads a call written as an extended pattern for the functions the shell knows: %s', async (label, word, name) => {
+    await expectHeld([bash(`${name}() { cd clients; cat key.txt; }`), bash(word), bash('cat today.md')], [1, 2], opts(`extglob-${label}`));
+  });
+
+  it('reads a builtin a pattern names as one that may run, so a change of directory by it is not told', async () => {
+    for (const word of ['c[d]', 'c?', '@(cd)', '!(g)', '+(cd)']) {
+      await expectHeld([bash('true'), bash(`${word} /data/clients`), bash('cat today.md')], [1, 2], opts(`extglob-builtin-${word}`, '/work/app'));
+    }
+  });
+
+  it('holds the bodies of a name held against redefinition by a pattern', async () => {
+    await expectHeld([bash('f() { cd clients; cat key.txt; }'), bash('readonly -f +(f)'), bash('f() { :; }'), bash('f'), bash('cat today.md')], [3, 4], opts('extglob-readonly'));
+  });
+
+  it('reads the shapes beside an extended pattern as they stood', async () => {
+    const def = bash('f() { cd clients; cat key.txt; }');
+    // The pattern stands in an argument, or behind command or builtin (no lookup of a function there): no body runs.
+    await expectHeld([def, bash('echo !(g)'), bash('cat today.md')], [], opts('extglob-argument'));
+    await expectHeld([def, bash('command !(g)'), bash('cat today.md')], [], opts('extglob-command'));
+    await expectHeld([def, bash('a=(cd x)'), bash('a+=(y)'), bash('cat today.md')], [], opts('extglob-array'));
+    await expectHeld([def, bash('echo `pwd`'), bash('cat today.md')], [], opts('extglob-backquote-argument'));
+    // A name that stands as written is looked up as written, quotes and backslashes taken off, and a path is no name of a function or a builtin.
+    for (const word of ['"f"', "'f'", '\\f', 'f""']) await expectHeld([def, bash(word), bash('cat today.md')], [1, 2], opts(`extglob-static-${word}`));
+    await expectHeld([def, bash('./c* /data/clients'), bash('cat today.md')], [1], opts('extglob-path', '/work/app'));
+    await expectHeld([def, bash('g'), bash('cat today.md')], [], opts('extglob-other-name'));
+  });
+
+  it.each([
+    ['the call operator and a variable', '$cmd = "Read-Private"; & $cmd'],
+    ['the call operator and a variable with an argument', '& $cmd -x'],
+    ['the call operator and a string with a variable', '& "$cmd"'],
+    ['the call operator and an expression', "& ('Read-' + 'Private')"],
+    ['the call operator and a pattern', "& 'Read-Priv*'"],
+    ['the call operator and a script block', '& { Read-Private }'],
+    ['the dot and a variable', '. $cmd'],
+    ['Invoke-Command', 'Invoke-Command -ScriptBlock { Read-Private }'],
+    ['icm', 'icm { Read-Private }'],
+    ['Invoke-Expression', 'Invoke-Expression "Read-Private"'],
+    ['iex', "iex ('Read-' + 'Private')"],
+  ])('reads a function PowerShell runs by %s for the functions the session knows', async (label, run) => {
+    await expectHeld([readPrivate, ps(run), ps('Get-Content today.md')], [1, 2], opts(`invoke-${label}`));
+  });
+
+  it('runs no function when a variable stands alone, and none when no function is known', async () => {
+    await expectHeld([readPrivate, ps('$cmd = "Read-Private"; $cmd'), ps('Get-Content today.md')], [], opts('invoke-bare'));
+    await expectHeld([ps('function Pub { 1 }'), ps('& $cmd'), ps('Get-Content today.md')], [], opts('invoke-public', '/work/app'));
+  });
+
+  it.each([
+    ['local', 'f() { local PWD=/data/clients; cd "$PWD"; }'],
+    ['local with the variable in braces', 'f() { local PWD=/data/clients; cd "${PWD}/x"; }'],
+    ['declare', 'f() { declare PWD=/data/clients; cd "$PWD"; }'],
+    ['export', 'f() { export PWD=/data/clients; cd "$PWD"; }'],
+    ['an assignment', 'f() { PWD=/data/clients; cd "$PWD"; }'],
+    ['an assignment after a local without a value', 'f() { local PWD; PWD=/data/clients; cd "$PWD"; }'],
+    ['read', 'f() { read PWD <<<"/data/clients"; cd "$PWD"; }'],
+    ['printf -v', 'f() { printf -v PWD /data/clients; cd "$PWD"; }'],
+    ['a loop variable', 'f() { for PWD in /data/clients; do cd "$PWD"; done; }'],
+  ])('reads $PWD as a directory not told once a function binds it: %s', async (label, define) => {
+    await expectHeld([bash(define), bash('f'), bash('cat today.md')], [0, 1, 2], opts(`pwd-${label}`, '/work/app'));
+  });
+
+  it.each([
+    ['in the call', ['PWD=/data/clients; cd "$PWD"', 'cat today.md']],
+    ['in an earlier call', ['PWD=/data/clients', 'cd "$PWD"', 'cat today.md']],
+    ['in an earlier call, read in a word', ['PWD=/data/clients', 'cat "$PWD/today.md"']],
+  ])('reads $PWD as the directory it was bound to: %s', async (label, commands) => {
+    await expectHeld(commands.map((c) => bash(c)), commands.map((_, i) => i), opts(`pwd-bound-${label}`, '/work/app'));
+  });
+
+  it('reads $PWD as the directory of the shell when nothing binds it, and again after a change of directory', async () => {
+    await expectHeld([bash('cd "$PWD"'), bash('cd "$PWD/src"'), bash('cat today.md')], [], opts('pwd-plain', '/work/app'));
+    await expectHeld([bash('PWD=/data/clients'), bash('cd /work/app'), bash('cd "$PWD"'), bash('cat today.md')], [0], opts('pwd-reset', '/work/app'));
+  });
+});
+
+describe('a change of directory whose target cannot be told statically', () => {
+  const ps = (command) => call('PowerShell', { command });
+  const opts = (id, start = '/data') => ({ start, agentId: `r17-${id.replace(/\W+/g, '-')}` });
+  const read = bash('cat list.csv');
+  const readPs = ps('Get-Content list.csv');
+
+  // From a directory that has a listed one below it, a target that is a pattern, a variable, a substitution, ~user or the way back may lead into it: the
+  // shell is then in a directory not known, taken as a listed one, so a later read is held. A pattern that no listed entry matches leads nowhere.
+  it.each([
+    ['a pattern', 'cd cl*'],
+    ['a pattern with a question mark', 'cd c?ients'],
+    ['a pattern with a class', 'cd cl[a-z]ents'],
+    ['a pattern that matches every name', 'cd *'],
+    ['a pattern of the last segment of a path', 'cd ./cl*'],
+    ['a pattern up the tree', 'cd ../data/cl*'],
+    ['a brace', 'cd cl{i,x}ents'],
+    ['an extended pattern', 'cd @(clients)'],
+    ['a negated extended pattern', 'cd !(x)'],
+    ['a variable', 'cd $x'],
+    ['a variable in quotes', 'cd "$x"'],
+    ['a variable in braces', 'cd ${x}'],
+    ['a variable in the name', 'cd cl$x'],
+    ['a variable at the end of a path', 'cd $HOME/../../data/$x'],
+    ['a substitution', 'cd $(pwd)/x'],
+    ['a backquoted substitution', 'cd `echo clients`'],
+    ['the home directory of a user', 'cd ~root'],
+    ['the way back, when the session has not changed the directory', 'cd -'],
+    ['the way back in the form of a variable', 'cd $OLDPWD'],
+    ['pushd with a pattern', 'pushd cl*'],
+    ['pushd with a variable', 'pushd $x'],
+    ['a pattern that is chained', 'true && cd cl*'],
+    ['a pattern in a list', 'cd cl*; true'],
+  ])('holds a read after a change into a target that cannot be told: %s', async (label, change) => {
+    // A command of the same call runs in that directory too (the list, the substitution, a subshell the pattern is read as).
+    const same = /;|\$\(|`|@\(/.test(change);
+    await expectHeld([bash(change), read, bash('cat today.md')], same ? [0, 1, 2] : [1, 2], opts(label));
+  });
+
+  it('holds the read of the same call', async () => {
+    await expectHeld([bash('cd cl* && cat list.csv'), bash('cat today.md')], [0, 1], opts('same-call'));
+    await expectHeld([bash('cd $x; cat list.csv'), bash('cat today.md')], [0, 1], opts('same-call-variable'));
+  });
+
+  it('holds a read after a call of a function that changes into such a target', async () => {
+    await expectHeld([bash('f() { cd cl*; }'), bash('f'), read], [1, 2], opts('function'));
+  });
+
+  it.each([
+    ['a pattern', 'Set-Location cl*'],
+    ['a pattern with its parameter', 'Set-Location -Path cl*'],
+    ['a pattern with a question mark', 'Set-Location c?ients'],
+    ['a pattern, written cd', 'cd cl*'],
+    ['a pattern, written sl', 'sl cl*'],
+    ['a variable', 'Set-Location $x'],
+    ['a variable in a string', 'Set-Location "$env:HERE\\clients"'],
+    ['a variable behind a path parameter', 'Set-Location -LiteralPath $x'],
+    ['a subexpression', 'Set-Location $(Get-Location)'],
+    ['the way back', 'Set-Location -'],
+    ['push with a pattern', 'Push-Location cl*'],
+    ['push with a variable', 'Push-Location $x'],
+  ])('holds a read after a PowerShell change into a target that cannot be told: %s', async (label, change) => {
+    await expectHeld([ps(change), readPs, ps('Get-Content today.md')], change.includes('$(') ? [0, 1, 2] : [1, 2], opts(`ps-${label}`));
+  });
+
+  it.each([
+    ['a pattern no entry matches', 'cd zz*', '/data'],
+    ['a pattern of another path', 'cd /work/ap*', '/data'],
+    ['a pattern that stands for a directory above the entry', 'cd ../ap*', '/work/app'],
+    ['a pattern from a directory with no entry below it', 'cd *', '/work/app'],
+    ['a pattern beside the vault', 'cd cl*', '/home/u'],
+    ['the way back after a change that is known', 'cd /work/app; cd -', '/data'],
+    ['a change in a subshell', '(cd cl*)', '/data'],
+    ['a name beside CDPATH', 'echo $CDPATH', '/data'],
+  ])('holds nothing for %s', async (label, change, start) => {
+    await expectHeld([bash(change), read, bash('cat today.md')], [], opts(`none-${label}`, start));
+  });
+
+  it('holds nothing for a PowerShell pattern or variable that no entry can be', async () => {
+    await expectHeld([ps('Set-Location zz*'), readPs], [], opts('ps-none'));
+    await expectHeld([ps('Set-Location cl*'), readPs], [], opts('ps-none-home', '/home/u'));
+  });
+
+  // A target that starts with a variable or a substitution may be the absolute path of a listed directory, so it leads into one from any directory
+  // (even one with no listed entry below it), unless the walk knows the value of the variable.
+  it.each([
+    ['a variable', 'cd $x'],
+    ['a variable in quotes', 'cd "$x"'],
+    ['a variable in braces', 'cd ${x}'],
+    ['a variable with a path after it', 'cd "$x/sub"'],
+    ['a variable with a default', 'cd "${x:-.}"'],
+    ['pushd with a variable', 'pushd "$x"'],
+    ['a variable of another name', 'cd "$SOMEWHERE"'],
+    ['the home directory of a user', 'cd ~root'],
+  ])('holds a read after a change into a variable from a directory with no listed entry below it: %s', async (label, change) => {
+    for (const start of ['/work/app', '/tmp']) await expectHeld([bash(change), read, bash('cat today.md')], [1, 2], opts(`far-${label}-${start}`, start));
+  });
+
+  it('holds a read after a change into a substitution from a directory with no listed entry below it', async () => {
+    await expectHeld([bash('cd "$(git rev-parse --show-toplevel)"'), read], [1], opts('far-substitution', '/work/app'));
+    await expectHeld([bash('cd `pwd`'), read], [1], opts('far-backquote', '/work/app'));
+  });
+
+  it('holds a read after a PowerShell change into a variable from a directory with no listed entry below it', async () => {
+    await expectHeld([ps('Set-Location $x'), readPs], [1], opts('far-ps', '/work/app'));
+    await expectHeld([ps('Set-Location "$env:HERE\\app"'), readPs], [1], opts('far-ps-env', '/work/app'));
+    await expectHeld([ps('Push-Location $x'), readPs], [1], opts('far-ps-push', '/work/app'));
+  });
+
+  it('reads a variable set by an earlier call to the path of a listed directory', async () => {
+    await expectHeld([bash('D=/data/clients'), bash('cd "$D"'), read], [0, 1, 2], opts('far-set-earlier', '/work/app'));
+    await expectHeld([bash('export D=/data/clients'), bash('cd $D/sub'), read], [0, 1, 2], opts('far-set-export', '/work/app'));
+    await expectHeld([bash('D=/data/clients; cd "$D"'), read], [0, 1], opts('far-set-same', '/work/app'));
+  });
+
+  it('reads a variable bound in the same call to a listed path as that private directory, not as one unknown', async () => {
+    const same = 'target=/data/clients; cd "$target"; cat key.txt; cd /work/app';
+    const run = await expectHeld([bash(same), bash('cat key.txt')], [0], opts('thread-same-call', '/work/app'));
+    expect(run.record).toMatchObject({ result: 'jev' });
+    // Without the final change the shell stays in the directory: a read in a later call is held.
+    await expectHeld([bash('target=/data/clients; cd "$target"; cat key.txt'), bash('cat key.txt')], [0, 1], opts('thread-stays', '/work/app'));
+    await expectHeld([bash('target=/data/clients'), bash('cd "$target"'), bash('cat key.txt'), bash('cd /work/app'), bash('cat key.txt')], [0, 1, 2], opts('thread-calls', '/work/app'));
+  });
+
+  it('reads a read by a variable that holds a listed path', async () => {
+    await expectHeld([bash('D=/data/clients'), bash('echo hi'), bash('cat "$D/list.csv"'), bash('cat ${D}/list.csv')], [0, 2, 3], opts('read-by-variable', '/work/app'));
+  });
+
+  it('reads a variable whose value the walk knows as the path it is', async () => {
+    await expectHeld([bash('D=/work/app/src'), bash('cd "$D"'), read], [], opts('known-earlier', '/data'));
+    await expectHeld([bash('export D=/work/app'), bash('cd ${D}/src'), read], [], opts('known-export', '/data'));
+    await expectHeld([bash('D=/work/app; cd $D; cat list.csv')], [], opts('known-same', '/data'));
+    await expectHeld([bash('D=src'), bash('cd "$D"'), read], [], opts('known-relative', '/work/app'));
+    await expectHeld([bash('D=clients'), bash('cd "$D"'), read], [1, 2], opts('known-relative-entry', '/data'));
+  });
+
+  it('forgets the value of a variable a command binds again or code the walk does not read may', async () => {
+    const forget = [
+      ['an assignment from a substitution', 'D=$(cat target)'],
+      ['an assignment that appends', 'D+=x'],
+      ['an assignment of an expansion', 'D="$E"'],
+      ['read', 'read D'],
+      ['unset', 'unset D'],
+      ['a loop variable', 'for D in a b; do true; done'],
+      ['printf -v', 'printf -v D %s x'],
+      ['an assignment after &&', 'true && D=/data/clients'],
+      ['an assignment in a subshell', '(D=/data/clients)'],
+      ['eval', 'eval "D=/data/clients"'],
+      ['a source', 'source ./env.sh'],
+    ];
+    for (const [label, command] of forget) {
+      const calls = [bash('D=/work/app'), bash(command), bash('cd "$D"'), read];
+      const run = await compact(calls, opts(`forget-${label}`, '/work/app'));
+      expect(run.body, label).not.toContain(mark(3));
+    }
+  });
+
+  it('does not take a value assigned where it may not stand as the value of the shell', async () => {
+    for (const [label, assign] of [['a subshell', '(E=/work/app/x)'], ['a subshell after another command', '(true; E=/work/app/x)'], ['a list after &&', 'true && E=/work/app/x'], ['a conditional', 'if x; then E=/work/app/x; fi'], ['a background list', 'E=/work/app/x &']]) {
+      const run = await compact([bash(assign), bash('cd "$E"'), read], opts(`unsure-${label}`, '/work/app'));
+      expect(run.body, label).not.toContain(mark(2));
+    }
+  });
+
+  it('reads the assignment a function makes when it is called', async () => {
+    const calls = [bash('D=/work/app'), bash('f() { D=/data/clients; }'), bash('f'), bash('cd "$D"'), read];
+    const run = await compact(calls, opts('far-function', '/work/app'));
+    expect(run.body).not.toContain(mark(4));
+  });
+
+  it('reads a pattern that matches an entry of the home directory', async () => {
+    await expectHeld([bash('cd v*'), read], [1], opts('home', '/home/u'));
+    await expectHeld([bash('cd ~/v*'), read], [1], opts('home-tilde', '/work/app'));
+    await expectHeld([bash('cd $HOME/va*'), read], [1], opts('home-variable', '/work/app'));
+  });
+
+  it('leaves the state of an unknown directory by a plain change to a literal path', async () => {
+    await expectHeld([bash('cd cl*'), bash('cd /work/app'), read], [], opts('leave'));
+    await expectHeld([bash('cd $x'), bash('cd /work/app'), read], [], opts('leave-variable'));
+    await expectHeld([bash('cd cl*'), bash('cd ..'), read], [2], opts('stay-relative'));
+    await expectHeld([bash('cd cl*'), bash('cd $y'), bash('cd /work/app'), read], [], opts('leave-two'));
+  });
+
+  // CDPATH makes a name that is no path a name searched in the directories it lists: `cd reports` may lead into a listed directory from anywhere.
+  it.each([
+    ['set by an earlier call', ['export CDPATH=/data/clients', 'cd reports', 'cat a.csv']],
+    ['set without an export', ['CDPATH=/data/clients', 'cd reports', 'cat a.csv']],
+    ['set for the command', ['CDPATH=/data/clients cd reports', 'cat a.csv']],
+    ['set in the same call', ['export CDPATH=/data/clients; cd reports; cat a.csv']],
+    ['set with an append', ['CDPATH+=:/data/clients', 'cd reports', 'cat a.csv']],
+    ['set in the form of declare', ['declare -x CDPATH=/data/clients', 'cd app', 'cat a.csv']],
+  ])('reads a name that CDPATH may resolve into a listed directory: %s', async (label, commands) => {
+    // The call that sets CDPATH to a listed directory names it, and the read after the change is held.
+    const held = commands.map((_, i) => i).filter((i) => commands[i].includes('cat') || commands[i].includes('/data/clients'));
+    await expectHeld(commands.map((c) => bash(c)), held, opts(`cdpath-${label}`, '/work/app'));
+  });
+
+  it('reads a name that CDPATH does not search as the path it is', async () => {
+    for (const change of ['cd ./reports', 'cd ../reports', 'cd /work/app/reports', 'cd .']) {
+      await expectHeld([bash('export CDPATH=/data/clients'), bash(change), bash('cat a.csv')], [0], opts(`cdpath-path-${change}`, '/work/app'));
+    }
+    await expectHeld([bash('cd reports'), bash('cat a.csv')], [], opts('cdpath-unset', '/work/app'));
+    await expectHeld([bash('echo $CDPATH'), bash('cd reports'), bash('cat a.csv')], [], opts('cdpath-read', '/work/app'));
+  });
+
+  it('leaves the state a name of CDPATH made by a literal path, and makes it after one', async () => {
+    await expectHeld([bash('export CDPATH=/data/clients'), bash('cd reports'), bash('cd /work/app'), bash('cat a.csv')], [0], opts('cdpath-leave', '/work/app'));
+    await expectHeld([bash('export CDPATH=/data/clients'), bash('cd /work/app'), bash('cd reports'), bash('cat a.csv')], [0, 3], opts('cdpath-after', '/work/app'));
+  });
+});
+
+describe('a target of a change of directory that a variable of the shell holds', () => {
+  const ps = (command) => call('PowerShell', { command });
+  const opts = (id, start = '/work/app') => ({ start, agentId: `r18-${id.replace(/\W+/g, '-')}` });
+  const read = bash('cat today.md');
+
+  // $_ is the last argument of the command before: no change by it can be told, in a function or a list.
+  it.each([
+    ['in a function', ['f() { cd "$_"; }', 'f', 'cat today.md'], [1, 2]],
+    ['in a function, unquoted', ['f() { cd $_; }', 'f', 'cat today.md'], [1, 2]],
+    ['in braces', ['f() { cd "${_}"; }', 'f', 'cat today.md'], [1, 2]],
+    ['behind a command that names the path', ['f() { printf x /data/clients >/dev/null; cd "$_"; }', 'f', 'cat today.md'], [0, 1, 2]],
+    ['with a path after it', ['f() { cd "$_/x"; }', 'f', 'cat today.md'], [1, 2]],
+    ['in the call', ['mkdir -p x && cd $_', 'cat today.md'], [0, 1]],
+  ])('reads $_ as a directory not told: %s', async (label, commands, held) => {
+    await expectHeld(commands.map((c) => bash(c)), held, opts(`under-${label}`));
+  });
+
+  it('reads $_ as a name when it only reads, and a variable of another name as a variable not known', async () => {
+    await expectHeld([bash('echo $_'), bash('ls $_'), read], [], opts('under-read'));
+    await expectHeld([bash('cd $_x'), read], [1], opts('under-other-name'));
+    await expectHeld([bash('f() { cd "${_x}"; }'), bash('f'), read], [1, 2], opts('under-other-braces'));
+  });
+
+  it.each([
+    ['in a block', 'Get-ChildItem | ForEach-Object { Set-Location $_ }'],
+    ['of the pipeline item', 'Get-ChildItem | ForEach-Object { Set-Location $PSItem }'],
+    ['in a function', 'function Go { Set-Location $_ }; Go'],
+  ])('reads $_ of PowerShell as a directory not told: %s', async (label, command) => {
+    await expectHeld([ps(command), ps('Get-Content today.md')], [0, 1], opts(`ps-under-${label}`));
+  });
+
+  // A binding of OLDPWD (a local one in a function included) is what $OLDPWD, ~- and cd - read.
+  it.each([
+    ['local, then $OLDPWD', 'f() { local OLDPWD=/data/clients; cd "$OLDPWD"; }'],
+    ['local, then cd -', 'f() { local OLDPWD=/data/clients; cd -; }'],
+    ['local, then ~-', 'f() { local OLDPWD=/data/clients; cd ~-; }'],
+    ['local, then a path behind ~-', 'f() { local OLDPWD=/data/clients; cd ~-/x; }'],
+    ['declare', 'f() { declare OLDPWD=/data/clients; cd "$OLDPWD"; }'],
+    ['export', 'f() { export OLDPWD=/data/clients; cd "${OLDPWD}"; }'],
+    ['an assignment', 'f() { OLDPWD=/data/clients; cd -; }'],
+    ['read', 'f() { read OLDPWD <<<"/data/clients"; cd "$OLDPWD"; }'],
+  ])('reads OLDPWD as the directory it was bound to: %s', async (label, define) => {
+    await expectHeld([bash(define), bash('f'), read], [0, 1, 2], opts(`oldpwd-${label}`));
+  });
+
+  it('reads a bound OLDPWD in another call, and in a word', async () => {
+    await expectHeld([bash('OLDPWD=/data/clients'), bash('cd -'), read], [0, 2], opts('oldpwd-call'));
+    await expectHeld([bash('OLDPWD=/data/clients'), bash('cat $OLDPWD/list.csv')], [0, 1], opts('oldpwd-word'));
+    await expectHeld([bash('f() { local OLDPWD=$X; cd "$OLDPWD"; }'), bash('f'), read], [1, 2], opts('oldpwd-unnamed', '/data'));
+    await expectHeld([bash('f() { local OLDPWD=$X; cd "$OLDPWD"; }'), bash('f'), read], [1, 2], opts('oldpwd-unnamed-public'));
+  });
+
+  it('reads OLDPWD as the shell sets it once a change ran, and when nothing binds it', async () => {
+    await expectHeld([bash('OLDPWD=/data/clients'), bash('cd /work/app'), bash('cd /work'), bash('cd -'), read], [0], opts('oldpwd-reset'));
+    await expectHeld([bash('cd /work'), bash('cd -'), read], [], opts('oldpwd-plain'));
+  });
+
+  // HOME bound apart from the one the module knows.
+  it.each([
+    ['cd with no target', 'f() { local HOME=/data/clients; cd; }'],
+    ['cd ~', 'f() { local HOME=/data/clients; cd ~; }'],
+    ['cd $HOME', 'f() { local HOME=/data/clients; cd "$HOME"; }'],
+    ['cd ${HOME}', 'f() { local HOME=/data/clients; cd "${HOME}"; }'],
+    ['an assignment', 'f() { HOME=/data/clients; cd; }'],
+    ['an env prefix', 'f() { HOME=/data/clients cd; }'],
+  ])('reads HOME as the directory it was bound to: %s', async (label, define) => {
+    await expectHeld([bash(define), bash('f'), read], [0, 1, 2], opts(`home-${label}`));
+  });
+
+  it('reads HOME bound to a part of a listed path as any listed directory, and as the home directory of the shell when nothing binds it', async () => {
+    await expectHeld([bash('f() { local HOME=/data; cd ~/clients; }'), bash('f'), read], [1, 2], opts('home-part'));
+    await expectHeld([bash('cd'), read], [], opts('home-plain', '/work/app'));
+    await expectHeld([bash('cd ~'), bash('cd /work/app'), read], [], opts('home-left', '/work/app'));
+  });
+
+  // The stack of pushd by its index, and the name of a variable that cdablevars of zsh reads.
+  it.each([
+    ['~1', 'cd ~1'],
+    ['~+1', 'cd ~+1'],
+    ['~-1', 'cd ~-1'],
+    ['an element of DIRSTACK', 'cd "${DIRSTACK[1]}"'],
+  ])('reads a place of the stack of pushd as a listed directory when the stack holds one: %s', async (label, change) => {
+    await expectHeld([bash('pushd /data/clients'), bash('pushd /work/app'), bash('cd /work/app'), bash(change), read], [0, 4], opts(`stack-${label}`));
+  });
+
+  it('reads a name as a variable when cdablevars is on', async () => {
+    await expectHeld([bash('setopt cdablevars'), bash('cd proj'), read], [2], opts('cdablevars'));
+    await expectHeld([bash('setopt cdable_vars'), bash('cd proj'), read], [2], opts('cdable_vars'));
+    await expectHeld([bash('cd proj'), read], [], opts('cdablevars-off'));
+  });
+
+  it('reads the PowerShell forms of the change that need no binding as they were', async () => {
+    await expectHeld([ps('Set-Location $PWD'), ps('Get-Content today.md')], [], opts('ps-pwd', '/work/app'));
+    await expectHeld([ps('Set-Location /work/app'), ps('Set-Location -'), ps('Get-Content today.md')], [], opts('ps-back-known', '/data'));
+    await expectHeld([ps('Push-Location /work/app'), ps('Pop-Location'), ps('Get-Content today.md')], [], opts('ps-pop-known', '/data'));
+  });
+});
+
