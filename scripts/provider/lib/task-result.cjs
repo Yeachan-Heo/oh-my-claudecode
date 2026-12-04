@@ -298,7 +298,11 @@ function evaluateResult({ task = null, workerStatus = null, taskFile = null, fac
     if (Number.isFinite(ts)) evaluation.heartbeat_age_s = Math.floor((now - ts) / 1000);
   }
 
-  if (taskFile?.killed) {
+  if (taskFile?.rejected) {
+    // rejected takes precedence like killed: the leader's decision is terminal and worker data cannot supersede it
+    // (the shutdown of the rejection can be preserved or failed, so the task and a late completed are still there).
+    evaluation.status = 'rejected';
+  } else if (taskFile?.killed) {
     // killed takes precedence over a late completed (a human decision is not overwritten by a worker result).
     evaluation.status = 'killed';
   } else if (typeof taskFile?.start_exit_code === 'number' && taskFile.start_exit_code !== 0 && !task) {
@@ -346,8 +350,8 @@ function evaluateResult({ task = null, workerStatus = null, taskFile = null, fac
   }
 
   // An integrity failure of the worker (it changed the shared part of .git; class integrity in the journal) rejects the result in every channel: a completed claim,
-  // a request for a decision, a blocked task and a task in progress all end as failed with a handoff. Only a human decision (killed) keeps its place.
-  if (facts?.class === vocab.FAILURE_CLASSES.INTEGRITY && evaluation.status !== 'killed') rejectIntegrity(evaluation);
+  // a request for a decision, a blocked task and a task in progress all end as failed with a handoff. Only a human decision (rejected, killed) keeps its place.
+  if (facts?.class === vocab.FAILURE_CLASSES.INTEGRITY && evaluation.status !== 'killed' && evaluation.status !== 'rejected') rejectIntegrity(evaluation);
 
   // failed, capped and unknown end with a handoff to the lead (escalation to the advisor goes through the lead).
   if ([vocab.STATUSES.FAILED, vocab.STATUSES.CAPPED, vocab.STATUSES.UNKNOWN].includes(evaluation.status)) evaluation.handoff = true;
