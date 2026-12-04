@@ -1237,7 +1237,7 @@ def kill_procs(victims: list, wait_s: float, wake_fd: Optional[int] = None, guar
             return wake_fd is not None and bool(stop.poll(0))
         except OSError:  # the stop requests cannot be read (ENOMEM): read as one, so the signalling ends where it stands, unconfirmed
             return True
-    since = _boot_ticks() - 1  # before any SIGSTOP: a process started from now on can be a child of a victim run again
+    since = _boot_ticks() - 100  # before any SIGSTOP: a process started from now on can be a child of a victim run again; a larger margin (1s at 100 HZ) accounts for scheduler latency under contention when other heavy tests run concurrently
     resumed = False
     try:
         for p in victims:
