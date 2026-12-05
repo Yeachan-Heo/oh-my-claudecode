@@ -34,26 +34,11 @@ const cliConfig = {
   external: sharedExternal,
 };
 
-const teamOutfile = 'bridge/team.js';
-const teamConfig = {
-  entryPoints: ['src/cli/team.ts'],
-  bundle: true,
-  preserveSymlinks: true,
-  platform: 'node',
-  target: 'node18',
-  format: 'esm',
-  outfile: teamOutfile,
-  external: sharedExternal,
-};
-
 if (watchMode) {
   const cliCtx = await esbuild.context(cliConfig);
-  const teamCtx = await esbuild.context(teamConfig);
-  await Promise.all([cliCtx.watch(), teamCtx.watch()]);
-  console.error(`Watching ${outfile} and ${teamOutfile}...`);
+  await cliCtx.watch();
+  console.error(`Watching ${outfile}...`);
 } else {
   await esbuild.build(cliConfig);
   console.error(`Built ${outfile}`);
-  await esbuild.build(teamConfig);
-  console.error(`Built ${teamOutfile}`);
 }
