@@ -188,6 +188,161 @@ function foldBlockScalarRows(rows: BlockScalarRow[]): string {
   );
 }
 
+const isSpace = (char: string): boolean => /\s/.test(char);
+
+/** Index just past the last non-whitespace character before `end`. */
+function trimEndIndex(text: string, end: number): number {
+  while (end > 0 && isSpace(text[end - 1])) end--;
+  return end;
+}
+
+/**
+ * Start of the longest YAML tag or anchor (`!!str`, `!local`, `&name`,
+ * `!<tag:yaml.org,2002:str>`) that ends a token at `end`, searched from `start`, or -1.
+ */
+function propertyStart(text: string, start: number, end: number): number {
+  // A tag or anchor holds no flow indicator, so it starts after the last one.
+  let last = end - 1;
+  while (last >= start && !",[]{}".includes(text[last])) last--;
+  let found = -1;
+  for (let p = last + 1; p < end; p++) {
+    if (text[p] === "!" || text[p] === "&") {
+      found = p;
+      break;
+    }
+  }
+  // A verbatim tag may hold flow indicators, but no `>` before its end.
+  if (text[end - 1] === ">") {
+    const from = Math.max(start, text.lastIndexOf(">", end - 2) + 1);
+    const p = text.indexOf("!<", from);
+    if (p >= 0 && p + 2 < end - 1 && (found < 0 || p < found)) found = p;
+  }
+  return found;
+}
+
+/**
+ * Drop the YAML tags and anchors, each followed by whitespace, that end `text`
+ * (`!!str `, `!local `, `&name `, `!<tag:yaml.org,2002:str> `). It walks back
+ * from the end, token by token, so it costs only the length it strips.
+ */
+function stripNodeProperties(text: string): string {
+  let cut = text.length;
+  let end = text.length;
+  for (;;) {
+    const tokenEnd = trimEndIndex(text, end);
+    if (tokenEnd === end || tokenEnd === 0) break;
+    let tokenStart = tokenEnd;
+    while (tokenStart > 0 && !isSpace(text[tokenStart - 1])) tokenStart--;
+    const start = propertyStart(text, tokenStart, tokenEnd);
+    if (start < 0) break;
+    cut = start;
+    // A tag that starts inside a token (`[!!str "a"]`) is the first one.
+    if (start > tokenStart) break;
+    end = tokenStart;
+  }
+  return text.slice(0, cut);
+}
+
+/**
+ * Whether a quote right after `before` opens a scalar: at the start of the
+ * value, after `[`, `{` or `,` (also with the `? ` of an explicit key), after a
+ * `:` that whitespace follows, or right after `]:` or `}:`.
+ */
+function opensScalar(before: string): boolean {
+  const end = trimEndIndex(before, before.length);
+  if (end === 0 || "[{,".includes(before[end - 1])) return true;
+  if (end < before.length && before[end - 1] === "?") {
+    const keyEnd = trimEndIndex(before, end - 1);
+    if (keyEnd === 0 || "[{,".includes(before[keyEnd - 1])) return true;
+  }
+  if (end < before.length && before[end - 1] === ":") return true;
+  if (before.endsWith(":")) {
+    const keyEnd = trimEndIndex(before, before.length - 1);
+    return keyEnd > 0 && "]}".includes(before[keyEnd - 1]);
+  }
+  return false;
+}
+
+/** Whether `text[colon]` is the `:` right after a flow collection key, as in `[k]:` or `{a: 1}:`. */
+function isColonAfterCollectionKey(text: string, colon: number): boolean {
+  if (text[colon] !== ":") return false;
+  const keyEnd = trimEndIndex(text, colon);
+  return keyEnd > 0 && "]}".includes(text[keyEnd - 1]);
+}
+
+/**
+ * Drop a trailing YAML comment from a one-line value. A `#` starts a comment only
+ * at the start of the value or after whitespace, and never inside a quoted scalar,
+ * so `a#b`, `docs/#x` and `"a #b"` are kept. Each step looks only at the end of
+ * the text before it, so a long value is read in linear time.
+ */
+function stripTrailingComment(value: string): string {
+  let quote: "'" | '"' | null = null;
+  // The `:` right after the last closed quoted key (`{"k": "v"}`), or -1.
+  let keyColon = -1;
+  // The first whitespace or `>` at or after the last verbatim tag scan.
+  let tagScan = -1;
+  for (let i = 0; i < value.length; i++) {
+    const char = value[i];
+    if (quote) {
+      if (quote === '"' && char === "\\") {
+        i++;
+      } else if (char === quote) {
+        if (quote === "'" && value[i + 1] === "'") i++;
+        else {
+          quote = null;
+          let next = i + 1;
+          while (next < value.length && isSpace(value[next])) next++;
+          keyColon = value[next] === ":" ? next : -1;
+        }
+      }
+      continue;
+    }
+    // A verbatim tag (`!<tag:example.com,2026:a'b> `) may hold quotes, so skip it whole.
+    // It may also sit right after the `:` of a quoted or collection key, as in
+    // `{"k":!<tag> 'v'}` or `{[k]:!<tag> 'v'}`.
+    if (
+      char === "!" &&
+      value[i + 1] === "<" &&
+      (i === 0 ||
+        /[\s[{,]/.test(value[i - 1]) ||
+        keyColon === i - 1 ||
+        isColonAfterCollectionKey(value, i - 1))
+    ) {
+      if (tagScan < i + 2) {
+        tagScan = i + 2;
+        while (tagScan < value.length && value[tagScan] !== ">" && !isSpace(value[tagScan])) {
+          tagScan++;
+        }
+      }
+      if (tagScan > i + 2 && value[tagScan] === ">") {
+        i = tagScan;
+        continue;
+      }
+    }
+    if (char === '"' || char === "'") {
+      // A quote opens a scalar only where a flow node can start (see opensScalar),
+      // or right after the `:` of a quoted key, as in JSON-style `{"k":"v"}`.
+      // A tag or anchor may come first (`!!str "a # b"`). In `[a:", b]` the
+      // quote is part of the plain scalar `a:"`.
+      const before = stripNodeProperties(value.slice(0, i));
+      let afterQuotedKey = false;
+      if (keyColon >= 0 && keyColon < i) {
+        const rest = stripNodeProperties(value.slice(keyColon + 1, i));
+        afterQuotedKey = trimEndIndex(rest, rest.length) === 0;
+      }
+      if (opensScalar(before) || afterQuotedKey) {
+        quote = char;
+      }
+      continue;
+    }
+    if (char === "#" && (i === 0 || value[i - 1] === " " || value[i - 1] === "\t")) {
+      return value.slice(0, i).trimEnd();
+    }
+  }
+  return value;
+}
+
 /**
  * Parse YAML-like frontmatter from markdown content.
  * Returns { metadata, body } where metadata is a flat string map.
@@ -234,7 +389,7 @@ export function parseFrontmatter(content: string): {
       if (colonIndex === -1) continue;
 
       const key = line.slice(0, colonIndex).trim();
-      const rawValue = line.slice(colonIndex + 1).trim();
+      const rawValue = stripTrailingComment(line.slice(colonIndex + 1).trim());
 
       const blockHeader = parseBlockScalarHeader(rawValue);
       if (blockHeader) {
