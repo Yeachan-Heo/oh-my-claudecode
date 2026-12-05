@@ -76,6 +76,7 @@ describe('context-guard-stop safe recovery messaging (issue #1373)', () => {
         expect(out.decision).toBe('block');
         expect(String(out.reason)).toContain('Run /compact immediately');
         expect(String(out.reason)).toContain('.omc/state');
+        expect(out.continue).toBeUndefined();
     });
     it('blocks using HUD cache when transcript and hook payload omit context_window', () => {
         const sessionId = `hud-stop-${Date.now()}`;
@@ -103,9 +104,9 @@ describe('context-guard-stop safe recovery messaging (issue #1373)', () => {
             CLAUDE_PLUGIN_ROOT: process.cwd(),
             OMC_CONTEXT_GUARD_THRESHOLD: '75',
         });
-        expect(out.continue).toBe(false);
         expect(out.decision).toBe('block');
         expect(String(out.reason)).toContain('Run /compact immediately');
+        expect(out.continue).toBeUndefined();
     });
     it.each(['abc', '', '0', '-5', '150', '95', '7.5'])('falls back to the default threshold when OMC_CONTEXT_GUARD_THRESHOLD is %j', (threshold) => {
         writeTranscriptWithContext(transcriptPath, 1000, 850); // 85%
@@ -115,9 +116,9 @@ describe('context-guard-stop safe recovery messaging (issue #1373)', () => {
             cwd: tempDir,
             stop_reason: 'normal',
         }, { OMC_CONTEXT_GUARD_THRESHOLD: threshold });
-        expect(out.continue).toBe(false);
         expect(out.decision).toBe('block');
         expect(String(out.reason)).toContain('threshold: 75%');
+        expect(out.continue).toBeUndefined();
     });
     it('honors a valid OMC_CONTEXT_GUARD_THRESHOLD override', () => {
         writeTranscriptWithContext(transcriptPath, 1000, 650); // 65%
@@ -140,6 +141,7 @@ describe('context-guard-stop safe recovery messaging (issue #1373)', () => {
         });
         expect(out.continue).toBe(true);
         expect(out.decision).toBeUndefined();
+        expect(out.suppressOutput).toBe(true);
     });
     it('ignores invalid session_id values when tracking block retries', () => {
         writeTranscriptWithContext(transcriptPath, 1000, 850); // 85%

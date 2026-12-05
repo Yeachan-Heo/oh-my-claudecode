@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { execFileSync } from 'child_process';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
-import { isSafeCommand, isSafeRepoInspectionCommand, isActiveModeRunning, processPermissionRequest, } from '../index.js';
+import { getBackgroundTaskPermissionFallback, isSafeCommand, isSafeRepoInspectionCommand, isActiveModeRunning, processPermissionRequest, } from '../index.js';
 function initializeGitRepo(directory) {
     execFileSync('git', ['init', '--quiet'], {
         cwd: directory,
@@ -486,6 +486,45 @@ describe('permission-handler', () => {
                 const result = processPermissionRequest(createInput(cmd));
                 expect(result.continue).toBe(true);
                 expect(result.hookSpecificOutput?.decision?.behavior).not.toBe('allow');
+            });
+            it('should respect ask rules in the project .claude/settings.json', () => {
+                const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+                process.env.CLAUDE_CONFIG_DIR = path.join(testDir, 'claude-config');
+                try {
+                    fs.mkdirSync(path.join(testDir, '.claude'), { recursive: true });
+                    fs.writeFileSync(path.join(testDir, '.claude', 'settings.json'), JSON.stringify({ permissions: { ask: ['Bash(git status)'] } }, null, 2));
+                    const result = processPermissionRequest(createInput('git status'));
+                    expect(result.continue).toBe(true);
+                    expect(result.hookSpecificOutput?.decision?.behavior).not.toBe('allow');
+                }
+                finally {
+                    if (previousConfigDir === undefined)
+                        delete process.env.CLAUDE_CONFIG_DIR;
+                    else
+                        process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+                }
+            });
+            it('should honor Edit and Write allow rules in the project .claude/settings.json for background tasks', () => {
+                const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+                process.env.CLAUDE_CONFIG_DIR = path.join(testDir, 'claude-config');
+                try {
+                    expect(getBackgroundTaskPermissionFallback(testDir, 'executor')).toEqual({
+                        shouldFallback: true,
+                        missingTools: ['Edit', 'Write'],
+                    });
+                    fs.mkdirSync(path.join(testDir, '.claude'), { recursive: true });
+                    fs.writeFileSync(path.join(testDir, '.claude', 'settings.json'), JSON.stringify({ permissions: { allow: ['Edit', 'Write'] } }, null, 2));
+                    expect(getBackgroundTaskPermissionFallback(testDir, 'executor')).toEqual({
+                        shouldFallback: false,
+                        missingTools: [],
+                    });
+                }
+                finally {
+                    if (previousConfigDir === undefined)
+                        delete process.env.CLAUDE_CONFIG_DIR;
+                    else
+                        process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+                }
             });
             it.each([
                 `git commit -m "$(cat <<'EOF'\nfeat: add new feature\nEOF\n)"`,
