@@ -108,6 +108,14 @@ describe.each(SCRIPTS)('%s session-idle cooldown config lookup', (_label, script
     expect(await notificationsAfterTwoStops(script)).toBe(1);
   });
 
+  posixOnly('reads $XDG_CONFIG_HOME/omc/config.json when XDG_CONFIG_HOME is set', async () => {
+    const xdgHome = join(root, 'xdg');
+    writeCooldown(join(xdgHome, 'omc'), 0);
+    writeCooldown(join(homeDir, '.config', 'omc'), 60);
+    writeCooldown(join(homeDir, '.omc'), 60);
+    expect(await notificationsAfterTwoStops(script, { XDG_CONFIG_HOME: xdgHome })).toBe(2);
+  });
+
   it('reads only $OMC_HOME/config.json when OMC_HOME is set', async () => {
     const omcHome = join(root, 'omc-home');
     writeCooldown(omcHome, 0);
