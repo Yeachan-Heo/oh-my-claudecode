@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { describe, expect, it } from 'vitest';
@@ -395,6 +395,53 @@ describe('workflow-drift-guard Stop hook', () => {
       last_assistant_message: 'I found the next implementation step and will continue after checking tests.',
       cwd,
     }));
+  });
+
+  it('finds the blocker among many changed tracked files with one batched diff', () => {
+    const cwd = makeRepo();
+    for (let index = 0; index < 60; index += 1) {
+      writeFileSync(join(cwd, `module-${index}.ts`), `export const value${index} = ${index};\n`);
+    }
+    mkdirSync(join(cwd, 'nested', 'deeper'), { recursive: true });
+    writeFileSync(join(cwd, 'nested', 'deeper', 'late.ts'), 'export const late = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd });
+    execFileSync('git', ['commit', '-m', 'many files'], { cwd, stdio: 'ignore' });
+    for (let index = 0; index < 60; index += 1) {
+      writeFileSync(join(cwd, `module-${index}.ts`), `export const value${index} = ${index + 1};\n`);
+    }
+    writeFileSync(join(cwd, 'nested', 'deeper', 'late.ts'), 'export const late = 1;\n// TODO: implement the rest\n');
+
+    const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+
+    expect(result.decision).toBe('block');
+    expect(result.reason).toContain('nested/deeper/late.ts:2');
+  });
+
+  it('does not report a blocker that was already committed before the change', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'old.ts'), 'export const old = 1;\n// TODO: implement later\n');
+    execFileSync('git', ['add', '.'], { cwd });
+    execFileSync('git', ['commit', '-m', 'old todo'], { cwd, stdio: 'ignore' });
+    writeFileSync(join(cwd, 'old.ts'), 'export const old = 2;\n// TODO: implement later\n');
+
+    expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd }));
+  });
+
+  it('reads a tracked file with a non-ASCII name from the batched diff', () => {
+    const cwd = makeRepo();
+    // With the default core.quotePath, git quotes this name in --name-only as well,
+    // and the guard skips the file on dev too. Pin the setting so the test checks
+    // the batched parse and does not depend on the machine's git config.
+    execFileSync('git', ['config', 'core.quotePath', 'false'], { cwd });
+    writeFileSync(join(cwd, 'файл.ts'), 'export const x = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd });
+    execFileSync('git', ['commit', '-m', 'unicode name'], { cwd, stdio: 'ignore' });
+    writeFileSync(join(cwd, 'файл.ts'), 'export const x = 1;\n// TODO: implement this\n');
+
+    const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+
+    expect(result.decision).toBe('block');
+    expect(result.reason).toContain('TODO');
   });
 
   it('allows detector and test fixture literals that mention blocker patterns', () => {
