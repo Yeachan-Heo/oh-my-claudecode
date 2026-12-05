@@ -246,7 +246,7 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toBe('');
   });
 
-  it('registers the guard script as the Bash PreToolUse hook with a five-second timeout', () => {
+  it('registers the guard script for the Bash and PowerShell PreToolUse tools with a five-second timeout', () => {
     const manifest = JSON.parse(
       readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8'),
     ) as {
@@ -258,7 +258,7 @@ describe('git-guardrails hook', () => {
       };
     };
     const bashHook = manifest.hooks.PreToolUse.find(
-      ({ matcher }) => matcher === 'Bash',
+      ({ matcher }) => matcher === 'Bash|PowerShell',
     );
 
     expect(bashHook).toBeDefined();
@@ -272,6 +272,20 @@ describe('git-guardrails hook', () => {
         }),
       ]),
     );
+  });
+
+  it('blocks destructive git sent through the PowerShell tool', async () => {
+    const result = await runHookInput(
+      JSON.stringify({
+        tool_name: 'PowerShell',
+        tool_input: { command: 'git status; git push origin main' },
+        cwd: root,
+      }),
+      enabled,
+    );
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('git push');
   });
 
   it('is disabled by default when there is no active mode state', async () => {
