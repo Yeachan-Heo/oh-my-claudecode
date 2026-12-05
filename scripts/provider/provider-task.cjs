@@ -66,16 +66,21 @@
 // automatic path, the removal by a launcher after its team started included (only killed, rejected or a start_failed
 // verdict cancel a started team); only reject decides it (kill alone does not). The stamps in the task file: `rejected`, `cleaned` (only after a shutdown with a zero exit whose
 // team state is really gone afterwards; a shutdown that keeps the state or the worktrees leaves the record untouched
-// and reports the reason). A `cleaned` stamp that the reject of a starting task wrote (its shutdown ended 0 because
-// no state existed yet) is cleared by the launcher when its own removal after provider-team does not remove
-// (preserved or failed): the team exists, and the stamp would make every later sweep skip it (already_cleaned).
+// and reports the reason). The stamp is a fact about the team state: it holds only while no team state of the task
+// exists (cleanedStampHolds). A stamp that the reject of a starting task wrote (its shutdown ended 0 because no state
+// existed yet) does not hold once the team appears: sweep and reject then judge the team like any other (a live signal
+// keeps it, a dead one is removed), even when the launcher died before it could answer the cancellation. The launcher
+// also clears such a stamp when its own removal after provider-team does not remove (preserved or failed).
 // Shutdowns never act on a recorded name that would hit the wrong team (its state carries a different task text, or
 // the predicted name does not prove this task's ownership while a state of this task exists under another name, see
 // wrongTeamTarget): reject records the decision and reports shutdown.outcome skipped, kill refuses before the
 // `killed` stamp, removeTeam (the sweep and the launcher's self-removal) reports the removal as skipped.
 // A task directory that cannot be enumerated (permissions, I/O) is a failed sweep or a failed list (exit 1); a
 // missing directory stays an empty task set. A single record that cannot be read is a failed row of sweep and list
-// (exit 1, the other records are still processed).
+// (exit 1, the other records are still processed). A task file that exists but is not JSON (also an empty one) or not a
+// task record is reported the same way and ends status, result, kill, reject and _start with exit 1 naming the task
+// (TaskFileError); it is never taken for a missing file and never repaired or removed. Only a file that is missing
+// (a race with another cleanup) is skipped quietly.
 // list [--refresh]: all task files with their status.
 //
 // Test variables (loopback and fakes only): OMC_PROVIDER_TASK_OMC_BIN (fake omc), OMC_PROVIDER_TASK_TEAM_BIN (fake
@@ -259,12 +264,27 @@ function underLock(file, e, fn) {
     }
   }
 }
-// Read of the task file under the lock; null when the file is missing or corrupt.
+// A task file that exists but cannot be used: not JSON (also an empty file) or JSON that is not a task record (every
+// record carries a string `id`, start writes it first). It is never treated as a missing file: a missing file is a race
+// with another cleanup, a corrupt one may hide a team that still runs. The file is left as it is.
+class TaskFileError extends Error {}
+const parseTaskFile = (id, text) => {
+  let data;
+  try { data = JSON.parse(text); } catch (err) { throw new TaskFileError(`task ${id}: the task file is corrupt (${mask(String((err && err.message) || err))}); it is left as it is`); }
+  if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.id !== 'string') throw new TaskFileError(`task ${id}: the task file is not a task record (no string id); it is left as it is`);
+  return data;
+};
+// Text of the task file, or null when it is missing (ENOENT, also when it vanishes between the check and the read).
+const readTaskText = (file) => {
+  try { return readFileSync(file, 'utf8'); } catch (err) { if (err && err.code === 'ENOENT') return null; throw err; }
+};
+// Read of the task file under the lock; null only when the file is missing. A corrupt file throws TaskFileError.
 function readTask(id, e) {
   const file = taskPath(id);
   if (!existsSync(file)) return null;
   return underLock(file, e, () => {
-    try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; }
+    const text = readTaskText(file);
+    return text === null ? null : parseTaskFile(id, text);
   });
 }
 // Write of the task file under the lock: read, change(data) returns the new object (or null for no write), atomic write
@@ -274,8 +294,9 @@ function changeTask(id, e, change) {
   const file = taskPath(id);
   let result = null;
   underLock(file, e, () => {
-    let data = {};
-    try { data = JSON.parse(readFileSync(file, 'utf8')); } catch { data = {}; }
+    // A missing file starts a new record; a corrupt one is never overwritten with a stub (TaskFileError).
+    const text = readTaskText(file);
+    const data = text === null ? {} : parseTaskFile(id, text);
     result = change(data);
     if (!result) return null;
     const tmp = `${file}.${process.pid}.tmp`;
@@ -1182,12 +1203,30 @@ async function teamLiveSignal(z) {
   if (configState === 'read') return { live: 'team_state_active' }; // starting, active, or legacy-active (missing lifecycle) without heartbeat files: a pane that has not heartbeated yet is not provably dead
   return configState === 'unreadable' ? { unavailable: true } : { live: 'team_state_active' }; // a broken config is undecided, a manifest-only state can still be starting
 }
+// A team state of this task is on disk: the recorded name unless its state carries another task's text, or a state
+// under a suffixed name of this task. False when the state root cannot be resolved or read.
+const teamRootOf = (z) => teamStateDir(z.cwd || process.cwd());
+async function taskTeamStatePresent(z, id) {
+  let root;
+  try { root = await teamRootOf(z); } catch { return false; }
+  let entries = [];
+  try { entries = readdirSync(root); } catch { return false; }
+  const subject = taskSubject(id);
+  const re = taskTeamPattern(id);
+  return entries.some((w) => (w === z.team ? ownedState(join(root, w), subject) !== false : re.test(w)));
+}
+// The `cleaned` stamp is a fact about the team state, not a verdict of its own: it holds only while no team state of
+// the task exists. A stamp written while the team was still starting (the shutdown of a reject ended 0 because no state
+// existed yet) does not hold once the team appears, so a sweep or a reject sees a running team the stamp would hide.
+async function cleanedStampHolds(z, id) {
+  return Boolean(z.cleaned) && !(await taskTeamStatePresent(z, id));
+}
 // Candidate of the automatic cleanup: a finished task (verdict, kill or rejection) that waits for no leader decision,
 // carries no cleanup stamp and shows no live signal. sweep adds the age threshold. Returns { candidate: true } or
 // { candidate: false, reason }.
 async function cleanupCandidate(z, id, e, { ageMs = null } = {}) {
   if (!z || !z.team) return { candidate: false, reason: 'no_team' };
-  if (z.cleaned) return { candidate: false, reason: 'already_cleaned' };
+  if (await cleanedStampHolds(z, id)) return { candidate: false, reason: 'already_cleaned' };
   if (!(z.verdict || z.killed || z.rejected)) return { candidate: false, reason: 'not_terminal' };
   if (waitsForLeader(z)) return { candidate: false, reason: 'waiting_for_leader' };
   if (launcherAlive(z)) return { candidate: false, reason: 'launcher_alive' };
@@ -1207,7 +1246,7 @@ async function cleanupCandidate(z, id, e, { ageMs = null } = {}) {
 // found") and for a persisted legacy config without a valid instance id ("has no valid instance ID; no shutdown
 // needed"), where the state and the worktrees remain (src/cli/commands/team.ts).
 async function teamStateGone(z) {
-  try { return !existsSync(join(await teamStateDir(z.cwd || process.cwd()), z.team)); }
+  try { return !existsSync(join(await teamRootOf(z), z.team)); }
   catch { return false; }
 }
 // Removal of one team. A shutdown whose team state is gone afterwards stamps the task file `cleaned`; anything else
@@ -1259,7 +1298,7 @@ async function opportunisticSweep(e) {
       if (!z) continue;
       const c = await cleanupCandidate(z, id, e);
       if (!c.candidate) {
-        if (z.team && !z.cleaned && (z.verdict || z.killed || z.rejected)) console.error(`provider-task: auto cleanup of ${id}: kept (${c.reason})`);
+        if (z.team && c.reason !== 'already_cleaned' && (z.verdict || z.killed || z.rejected)) console.error(`provider-task: auto cleanup of ${id}: kept (${c.reason})`);
         continue;
       }
       // Leader event: an explicit rejection, or the worker work merged (every worker branch tip an ancestor of HEAD, or
@@ -1329,7 +1368,8 @@ async function rejectCommand(rest) {
   const out = { id, team: z.team, rejected: z.rejected || null, cleaned: Boolean(z.cleaned) };
   if (z.rejected) { console.log(JSON.stringify(out)); process.exit(EXIT.OK); } // the rejection is persisted: nothing left to do
   const stamp = new Date().toISOString();
-  if (z.cleaned) {
+  if (z.cleaned && !(await cleanedStampHolds(z, id))) out.cleaned = false; // a stamp over a live state: the shutdown below runs
+  if (out.cleaned) {
     // A record that an automatic cleanup already finished (verdict saved, team state gone): nothing left to shut
     // down, but the decision itself goes into the task file before the row.
     changeTask(id, env, (d) => ({ ...d, rejected: stamp }));
@@ -1424,7 +1464,7 @@ function sweepCommand(rest) {
         const row = { id, team: z.team ?? null, verdict: verdictOf(z), end: (() => { const t = endTimeMs(z, id); return Number.isFinite(t) ? new Date(t).toISOString() : null; })() };
         const c = await cleanupCandidate(z, id, env, { ageMs });
         if (!c.candidate) {
-          const interesting = Boolean(z.team && !z.cleaned && (z.verdict || z.killed || z.rejected));
+          const interesting = Boolean(z.team && c.reason !== 'already_cleaned' && (z.verdict || z.killed || z.rejected));
           if (interesting && (c.reason === 'waiting_for_leader' || c.reason === 'launcher_alive' || c.reason === 'team_alive_heartbeat' || c.reason === 'team_state_active' || c.reason === 'team_state_unavailable')) keptAttention = true;
           if (interesting) plan.push({ ...row, action: 'kept', reason: c.reason });
           continue;
@@ -1461,13 +1501,15 @@ const USAGE = `Usage: provider-task <subcommand>
   sweep [--tak] [--age-h H] - remove dead tasks (a finished record, no live signal) older than H hours (default 24) the same way;
                   a task that waits for the leader (verdict blocked or worker_dead) is kept (waiting_for_leader); without --tak a dry run
   list [--refresh] - tasks from the state files (statuses from the files; --refresh asks omc)`;
+// A corrupt task file ends the command that needed it as a failed run (exit 1) that names the task; the file stays.
+const taskFileFailure = (err) => { if (err instanceof TaskFileError) fail(EXIT.FAILURE, err.message); throw err; };
 switch (argv[0]) {
   case 'doctor': doctor(); break;
   case 'start': startCommand(argv.slice(1)); break;
-  case '_start': startInternal(argv[1]); break;
+  case '_start': startInternal(argv[1]).catch(taskFileFailure); break;
   case '_sweep': sweepInternal(); break;
-  case 'status': statusCommand(argv.slice(1)); break;
-  case 'result': resultCommand(argv.slice(1)); break;
+  case 'status': try { statusCommand(argv.slice(1)); } catch (err) { taskFileFailure(err); } break;
+  case 'result': try { resultCommand(argv.slice(1)); } catch (err) { taskFileFailure(err); } break;
   // killCommand and rejectCommand are async: a throw inside them (the task file lock held over its limit) would
   // end as an unhandled rejection (on the supported Node 20+ runtimes that exits without a result); reported like
   // the sweep backstop.
