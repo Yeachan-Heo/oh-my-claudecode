@@ -805,7 +805,7 @@ let session = freshState();
 // the breaker, the endpoint, the state directory, the request limits, the own threshold, the private paths and the home directory.
 const BASE_ENV_KEYS = new Set([
   'OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT',
-  'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME', 'PWD',
+  'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME', 'PWD', 'CDPATH', 'BASHOPTS', 'BASH_ENV',
 ]);
 
 // Configuration from the process environment, with the settings' env as a fallback for a host that did
@@ -865,7 +865,7 @@ export async function readConfig($) {
     OS: await $.env.get('OS'),
     USERPROFILE: await $.env.get('USERPROFILE'),
     HOME: await $.env.get('HOME'),
-    // What the shell of a session inherits from the process that runs the hook and the settings, and may change where a directory is changed or where it starts.
+    // What the shell of a session inherits from the process that runs the hook, and may change where a directory is changed or where it starts (the process environment only).
     PWD: await $.env.get('PWD'),
     CDPATH: await $.env.get('CDPATH'),
     BASHOPTS: await $.env.get('BASHOPTS'),
@@ -3930,7 +3930,7 @@ function privateProse(input, dir, privatePaths, home) {
   return found;
 }
 // A shell that stands in the directory `path` the host tells, with nothing known of its earlier changes. The shell of a session inherits the environment of the
-// process that runs the hook (and the settings), so what that environment holds and the walk would take as known is taken as not known (`env`, cfg.shellEnv):
+// process that runs the hook, so what that environment holds and the walk would take as known is taken as not known (`env`, cfg.shellEnv):
 //   CDPATH that is not empty, cdable_vars in BASHOPTS   a change to a bare name may be searched elsewhere: a `cd name` leads into a directory not known
 //   PWD that is not the directory the host tells        the shell keeps a PWD that names the same directory, so $PWD may be another name of it: it is bound
 //   HOME that is not the home of the private paths      `~` and $HOME may be another directory: HOME is bound

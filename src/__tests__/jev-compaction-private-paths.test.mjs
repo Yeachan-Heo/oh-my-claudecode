@@ -5133,12 +5133,6 @@ describe('the shell a session starts with from its environment', () => {
     expectSent(run, byName, 0, [2]);
   });
 
-  it('holds a change to a bare name when the CDPATH comes from the settings of the host', async () => {
-    const session = await host({ start: '/work/app', agentId: 'env-settings' });
-    session.$.settings.read = async () => ({ CDPATH: '/data' });
-    expectSent(await session.compact(conversation(byName), { agentId: 'env-settings' }), byName, 0, [2]);
-  });
-
   it('holds the changes by $HOME and ~ when the HOME of the shell is not the home of the private paths', async () => {
     const calls = [bash('cat build.log'), bash('cd ~'), bash('cat today.md'), bash('cd /work/app'), bash('cat build.log')];
     expectSent(await compact(calls, read('home', { USERPROFILE: '/users/u', HOME: '/home/u' })), calls, 0, [2]);
