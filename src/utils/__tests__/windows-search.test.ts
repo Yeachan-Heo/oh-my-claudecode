@@ -101,7 +101,7 @@ describe('every Node entry point hardens the Windows executable search', () => {
 
   function entryPoints(): string[] {
     const found = new Set<string>();
-    // Sources of every esbuild bundle (bridge/*.cjs, bridge/team.js); the package bins load bridge/cli.cjs.
+    // Sources of every esbuild bundle (bridge/*.cjs); the package bins load bridge/cli.cjs.
     for (const name of readdirSync(join(ROOT, 'scripts')).filter((n) => /^build-.*\.mjs$/.test(n))) {
       for (const m of read(`scripts/${name}`).matchAll(/entryPoints:\s*\[([^\]]*)\]/g)) {
         for (const src of m[1].matchAll(/['"]([^'"]+)['"]/g)) if (!LIBRARY_BUNDLES.has(src[1])) found.add(src[1]);
@@ -146,7 +146,7 @@ describe('every Node entry point hardens the Windows executable search', () => {
 
   it('finds the known entry points', () => {
     const found = entryPoints();
-    for (const known of ['scripts/run.cjs', 'src/cli/index.ts', 'src/cli/team.ts', 'src/mcp/standalone-server.ts', 'src/mcp/team-server.ts',
+    for (const known of ['scripts/run.cjs', 'src/cli/index.ts', 'src/mcp/standalone-server.ts', 'src/mcp/team-server.ts',
       'src/team/runtime-cli.ts', 'scripts/cleanup-orphans.mjs', 'templates/hooks/pre-tool-use.mjs']) {
       expect(found).toContain(known);
     }

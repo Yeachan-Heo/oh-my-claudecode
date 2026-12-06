@@ -84,7 +84,6 @@ import {
   ABSOLUTE_MAX_WORKERS,
   isValidTeamInstanceId,
   isValidTmuxServerIdentity,
-  type TeamInstanceProcessIdentity,
 } from "./types.js";
 import type { TeamPhase } from "./phase-controller.js";
 import { validateTeamName } from "./team-name.js";
@@ -144,7 +143,7 @@ import {
   serializePaneTree,
   uniquePaneTrees,
 } from "./pane-tree-read.js";
-import { herdrWorkspaceIdFromSessionTarget, herdrCloseWorkspace, herdrWorkspaceExists } from "./herdr-session.js";
+import { herdrWorkspaceIdFromSessionTarget, herdrCloseWorkspace } from "./herdr-session.js";
 import { classifyPane, observePane } from "./pane-readiness.js";
 import {
   composeInitialInbox,
@@ -8973,81 +8972,6 @@ export async function cleanupStaleReservations(
   }
 }
 
-/**
- * Clean up abandoned team state when config exists but has no valid instance_id.
- * This handles partial startup failures and ensures no state is left behind.
- */
-export async function cleanupAbandonedTeamState(
-  teamName: string,
-  cwd: string,
-): Promise<void> {
-  const sanitized = sanitizeTeamName(teamName);
-
-  await withTeamInstanceLifecycleLock(
-    cwd,
-    sanitized,
-    async () => {
-      // Clean up the reservation if it exists and owner is dead or missing
-      const workspaceHash = teamWorkspaceHash(cwd, sanitized);
-      const reservationPath = canonicalTeamStatePath(
-        cwd,
-        TeamPaths.teamInstanceReservation(workspaceHash, sanitized),
-      );
-
-      if (existsSync(reservationPath)) {
-        try {
-          const contentStr = await readFile(reservationPath, "utf-8");
-          const reservation = JSON.parse(contentStr) as Record<string, unknown>;
-          const owner = reservation.owner as
-            | Pick<OwnerEpochRecord, "pid" | "process_started_at">
-            | undefined;
-
-          // Remove if owner is dead or if this process owns it
-          if (
-            !owner ||
-            isProcessIdentityDead(owner) ||
-            ownerMatchesCurrent(owner)
-          ) {
-            await unlink(reservationPath);
-          }
-        } catch {
-          // If reservation is malformed, try to remove it anyway
-          try {
-            await unlink(reservationPath);
-          } catch {
-            // Reservation removal failed; continue with state dir cleanup
-          }
-        }
-      }
-
-      // Clean up the team state directory
-      const teamRoot = teamStateRoot(cwd, sanitized);
-      if (existsSync(teamRoot)) {
-        try {
-          await rm(teamRoot, { recursive: true, force: true });
-        } catch (error) {
-          throw new Error(
-            `Failed to remove team state directory at ${teamRoot}: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-      }
-    },
-    10_000,
-  );
-}
-
-// Helper to check if owner matches current process
-function ownerMatchesCurrent(
-  owner: Pick<TeamInstanceProcessIdentity, "pid" | "process_started_at">,
-): boolean {
-  const processStartedAt = currentProcessStartIdentity();
-  return (
-    processStartedAt !== null &&
-    owner.pid === process.pid &&
-    processStartedAt === owner.process_started_at
-  );
-}
-
 // ---------------------------------------------------------------------------
 // shutdownTeam — graceful shutdown with gate, ack, force kill
 // ---------------------------------------------------------------------------
@@ -10061,67 +9985,6 @@ export async function shutdownTeamV2(
       return { outcome: "cleaned" };
     },
   );
-}
-
-// ---------------------------------------------------------------------------
-// resumeTeam — reconstruct runtime from persisted state
-// ---------------------------------------------------------------------------
-
-export async function resumeTeamV2(
-  teamName: string,
-  cwd: string,
-): Promise<TeamRuntimeV2 | null> {
-  const sanitized = sanitizeTeamName(teamName);
-  const config = await readTeamConfig(sanitized, cwd);
-  if (!config?.instance_id || (config.lifecycle_state ?? 'active') !== 'active') return null;
-
-  const sessionName = config.tmux_session || `omc-team-${sanitized}`;
-  // Herdr teams resume from persisted config: the leader pane deliberately
-  // lives outside the team workspace (it may not be pane-tracked at all), so
-  // the leader-pane ownership verification below does not apply to them.
-  // Upstream #4821 replaced the previous cmux/herdr early-return with real
-  // ownership verification, which now covers tmux and cmux targets.
-  if (isHerdrSessionTarget(sessionName)) {
-    // Verify the persisted Herdr workspace still exists before declaring resume successful.
-    // Use workspace-level existence check (not pane membership) for resume recovery.
-    const workspaceId = herdrWorkspaceIdFromSessionTarget(sessionName);
-    try {
-      const exists = await herdrWorkspaceExists(workspaceId);
-      if (exists !== 'exists') return null;
-    } catch {
-      // If the workspace query fails, treat the team as non-resumable.
-      return null;
-    }
-    return {
-      teamName: sanitized,
-      sanitizedName: sanitized,
-      instanceId: config.instance_id,
-      sessionName,
-      ownsWindow: config.tmux_window_owned === true,
-      config,
-      cwd,
-    };
-  }
-  if (!config.leader_pane_id) return null;
-  const provider = config.leader_pane_id.startsWith('%') ? 'tmux' as const : 'cmux' as const;
-  const targetOwnership = await verifyTeamTargetOwnership({
-    provider,
-    providerTarget: sessionName,
-    recipient: "leader-fixed",
-    recipientRole: "leader",
-    paneId: config.leader_pane_id,
-    ...(provider === 'tmux' ? { tmuxServerIdentity: config.tmux_server_identity } : {}),
-  });
-  if (targetOwnership.kind !== "owned") return null;
-  return {
-    teamName: sanitized,
-    sanitizedName: sanitized,
-    instanceId: config.instance_id,
-    sessionName,
-    ownsWindow: config.tmux_window_owned === true,
-    config,
-    cwd,
-  };
 }
 
 // ---------------------------------------------------------------------------
