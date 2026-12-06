@@ -4337,7 +4337,7 @@ describe('probes of the review of the seventeenth round', () => {
   });
 
   it('holds a pushd without a target behind a name reference', async () => {
-    await expectHeld([bash('declare -n r=DIRSTACK; pushd /data/clients; pushd /tmp; r[1]=/work/app; pushd; cat today.md; cd /work/app')], [0], start('swap'));
+    await expectHeld([bash('D=/data/cl; D+=ients; declare -n r=DIRSTACK; pushd /tmp; pushd /var; r[1]=$D; pushd; cat today.md; cd /work/app')], [0], start('swap'));
   });
 
   it('keeps the stack when the name reference names an array that is no stack', async () => {
@@ -4358,6 +4358,14 @@ describe('probes of the review of the seventeenth round', () => {
     ['a callback of a variable of the call', 'cb=cb; readarray -C $cb -c 1 E <<< x'],
   ])('reads the callback of mapfile as code the shell runs: %s', async (label, binding) => {
     await expectHeld([callback(binding)], [0], start(`callback-${label}`));
+  });
+
+  it('reads a place of the stack by its index as an entry the callback of mapfile may have set', async () => {
+    await expectHeld([bash('D=/data/cl; D+=ients; n=DIR; n+=STACK; pushd /tmp; cb="$n[1]=$D;:"; mapfile -C "$cb" -c 1 E <<< x; cd ~1; cat today.md; cd /work/app')], [0], start('callback-index'));
+  });
+
+  it('holds a popd behind a name reference a callback of mapfile makes', async () => {
+    await expectHeld([bash('mapfile -C "declare -n r=DIRSTACK;:" -c 1 E <<< x'), bash(body)], [1], start('callback-reference'));
   });
 
   it('keeps the stack when mapfile has no callback', async () => {
