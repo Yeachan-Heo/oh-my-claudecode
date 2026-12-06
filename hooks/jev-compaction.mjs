@@ -2508,6 +2508,19 @@ const COMMAND_STARTS_AFTER = new Set(['then', 'do', 'else', 'elif', 'if', 'while
 // `time` (`then f() { ...; }` defines f). A word that closes one takes none: bash refuses `fi f() { ...; }`.
 const CASE_AFTER = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time', '{']);
 const DEFINITION_AFTER = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time']);
+// How many words in front of the first command of a line open constructs or prefix it (`then`, `{ {` in Bash, `! time`) before the word that may name a definition.
+// A brace in PowerShell opens a script block, which a definition inside is read for by its own rule.
+// The index of the first command from `at` on that is not a line break: the tokenizer gives a newline as a command with no words and no redirects.
+const lineBreaks = (commands, at) => {
+  let q = at;
+  while (commands[q] !== undefined && commands[q].words.length === 0 && commands[q].redirects.length === 0 && commands[q].after === ';') q++;
+  return q;
+};
+const definitionLead = (words, powershell) => {
+  let n = 0;
+  while (n + 1 < words.length && (DEFINITION_AFTER.has(words[n]) || (!powershell && words[n] === '{'))) n++;
+  return n;
+};
 // A name of a function Bash accepts, read off bash 5.2: a word with no `$`, backtick, backslash or `=` in it
 // (those read as an expansion, an escape, quoting or an assignment, not as the name), led by a character that
 // starts no option, no comment and no negation (bash refuses `-`, `+` and `%` there, and `#` comments the word
@@ -2760,24 +2773,28 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
     // of an unread text defines nothing: the words of a definition it may name are words of the unread text,
     // and the body behind them has no bound in it to read, so the walk of the call only scans the words.
     const readable = c.unread !== true;
-    const lead = readable && c.words.length >= 2 && DEFINITION_AFTER.has(c.words[0]) ? 1 : 0;
+    const lead = readable ? definitionLead(c.words, powershell) : 0;
     // PowerShell has no `name () { ... }` definition: `if ($x) {` and `foreach ($i in $l) {` are statements, not a function named `if`.
-    const parens = !powershell && readable && (c.words.length === 1 || lead === 1) && c.after === '(' && commands[j + 1]?.after === ')' && FUNCTION_NAME.test(c.words[lead]);
+    const parens = !powershell && readable && (c.words.length === 1 || lead >= 1) && c.after === '(' && commands[j + 1]?.after === ')' && FUNCTION_NAME.test(c.words[lead]);
     const keyword = readable && (powershell ? POWERSHELL_FUNCTION_KEYWORD.test(c.words[lead]) : c.words[lead] === 'function') && c.words.length >= lead + 2 && FUNCTION_NAME_KEYWORD.test(c.words[lead + 1]);
     let start;
     let wordIndex = 0;
     let name;
     let group = false; // the body runs in a subshell of its own (`f() ( ...; )`)
-    if (parens && commands[j + 2]?.words[0] === '{') { start = j + 2; name = c.words[lead]; }
-    else if (parens && commands[j + 2]?.after === '(') { start = j + 2; name = c.words[lead]; group = true; }
+    // The body of `f()` may begin on a later line (the newlines come out of the tokenizer as commands without words, which stand in the way).
+    const open = parens ? lineBreaks(commands, j + 2) : -1;
+    if (parens && commands[open]?.words[0] === '{') { start = open; name = c.words[lead]; }
+    else if (parens && commands[open]?.after === '(') { start = open; name = c.words[lead]; group = true; }
     else if (keyword) {
       name = c.words[lead + 1];
-      const brace = c.words.indexOf('{');
+      const brace = c.words.indexOf('{', lead + 2);
+      const behind = c.after === '(' && commands[j + 1]?.after === ')' ? lineBreaks(commands, j + 2) : -1;
+      const next = lineBreaks(commands, j + 1);
       if (brace >= 0) { start = j; wordIndex = brace; }
-      else if (c.after === '(' && commands[j + 1]?.after === ')' && commands[j + 2]?.words[0] === '{') start = j + 2;
-      else if (c.after === '(' && commands[j + 1]?.after === ')' && commands[j + 2]?.after === '(') { start = j + 2; group = true; }
+      else if (behind >= 0 && commands[behind]?.words[0] === '{') start = behind;
+      else if (behind >= 0 && commands[behind]?.after === '(') { start = behind; group = true; }
       else if (c.after === '(') { start = j + 1; group = true; } // `function f ( ...; )`: the `(` behind the name opens the body
-      else if (commands[j + 1]?.words[0] === '{') start = j + 1;
+      else if (commands[next]?.words[0] === '{') start = next;
     }
     listStarts = SEPARATORS.has(c.after);
     // A body that has certainly returned runs nothing behind the return: the commands stay in the walk as ones that
@@ -2829,8 +2846,11 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
       // would drop the word a private read is named in when the body runs past the limit, and the copy of a
       // call past the cap costs the words of its text once per definition the cap cut (references to words the
       // parsed commands already carry), bounded by the text of the call.
+      // The words of the command q of the body: the first command of a brace body carries the header of the definition (`f() {`, `function f {`) before the
+      // brace, and the words behind it are the body's.
+      const bodyWords = (q) => (group || q > start ? commands[q].words : commands[start].words.slice(wordIndex + 1));
       const unread = [];
-      for (let q = start; q < commands.length; q++) unread.push(...(group || q > start ? commands[q].words : commands[start].words.slice(wordIndex + 1)), ...commands[q].redirects);
+      for (let q = start; q < commands.length; q++) unread.push(...bodyWords(q), ...commands[q].redirects);
       // The unread text may end the body anywhere in it, and the commands behind that point are commands of the shell the definition
       // stands in that the walk does not read: a change of directory, a definition or a binding among them takes effect there. So no
       // command of it enters the walk of that shell (a definition inside it replaces no function the walk tracks, a change or a binding
@@ -2844,12 +2864,16 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
       if (stopped() < 2) install(name, [{ ...unreadBody }], unsure || stopped() === 1);
       if (cut && stopped() < 2) {
         for (let q = start; q < commands.length; q++) {
-          const d = commands[q];
-          const dlead = d.words.length >= 2 && DEFINITION_AFTER.has(d.words[0]) ? 1 : 0;
-          const defines = !powershell && (d.words.length === 1 || dlead === 1) && d.after === '(' && commands[q + 1]?.after === ')' && FUNCTION_NAME.test(d.words[dlead]);
-          const keywords = (powershell ? POWERSHELL_FUNCTION_KEYWORD.test(d.words[dlead] ?? '') : d.words[dlead] === 'function') && d.words.length >= dlead + 2 && FUNCTION_NAME_KEYWORD.test(d.words[dlead + 1]);
-          const named = defines ? d.words[dlead] : keywords ? d.words[dlead + 1] : undefined;
-          if (named !== undefined && named !== name) install(named, [{ ...unreadBody }], true);
+          // Every word that may name a definition is taken for one, wherever the command stands in the unread text (behind a brace, a construct, a
+          // negation or a block): the name of a definition written `g() {` is the word before the parentheses, and the one written with the keyword
+          // stands behind it. A word that is none (`echo function x`) only makes a name the call of which is held.
+          const ws = bodyWords(q);
+          const defined = [];
+          if (!powershell && commands[q].after === '(' && commands[q + 1]?.after === ')' && ws.length > 0 && FUNCTION_NAME.test(ws[ws.length - 1])) defined.push(ws[ws.length - 1]);
+          for (let w = 0; w + 1 < ws.length; w++) {
+            if ((powershell ? POWERSHELL_FUNCTION_KEYWORD.test(ws[w]) : ws[w] === 'function') && FUNCTION_NAME_KEYWORD.test(ws[w + 1])) defined.push(ws[w + 1]);
+          }
+          for (const named of defined) if (named !== name) install(named, [{ ...unreadBody }], true);
         }
       }
       for (let q = j; q <= (parens ? j + 1 : j); q++) out.push({ ...commands[q], noEffect: true });
@@ -3101,13 +3125,61 @@ function changesStack(words, k, verb, powershell) {
   // The array is named by any command that binds one (`read -a DIRSTACK`, `mapfile DIRSTACK`, `declare -a DIRSTACK=(...)`, `printf -v`, a name kept in
   // a variable: `n=DIRSTACK`), so a word that names it anywhere but behind a `$` (`$DIRSTACK` only reads it) is a change; and so is a word an expansion
   // spells in the place of the name of a variable a binding command takes (`read -a "$n"`), which may name it.
-  const names = words.some((w) => /(?<![\w$])DIRSTACK(?![\w])/.test(w));
-  const targets = verb === 'printf' ? (rest.includes('-v') ? [rest[rest.indexOf('-v') + 1] ?? ''] : []) : ARRAY_BINDING_COMMANDS.has(verb) ? rest.filter((w) => !w.startsWith('-')) : [];
-  const binds = targets.some((w) => /^[^=]*[$`]/.test(w));
-  return names || binds;
+  // The words are read the way Bash reads a name: a backslash before a character is dropped (`read -a DIR\STACK` binds DIRSTACK), and the letters of
+  // an option stand glued to the name (`read -aDIRSTACK`, `printf -vDIRSTACK[1]`). A command that only prints or searches text (`grep DIRSTACK notes`)
+  // binds nothing by naming the array, but an assignment to it in a word (`DIRSTACK[1]=x`, `${DIRSTACK:=x}`) is one wherever it stands.
+  const plain = words.map((w) => (w.includes('\\') ? unescaped(w) : w));
+  const names = TEXT_COMMANDS.has(verb)
+    ? plain.some((w) => STACK_ASSIGNMENT.test(w))
+    : plain.some((w) => STACK_NAME.test(w) || (w.startsWith('-') && STACK_OPTION_NAME.test(w)));
+  const { targets, references } = bindingWords(verb, plain.slice(k + 1));
+  const binds = targets.some((w) => /^[^=]*[$`]/.test(w)) || references.some((w) => /=.*[$`]/.test(w));
+  // A word an expansion spells in the code of `eval` or in the file `source` reads may bind it by any of these forms.
+  const runs = CODE_COMMANDS.has(verb) && rest.some((w) => /[$`]/.test(w));
+  return names || binds || runs;
 }
+const STACK_NAME = /(?<![\w$])DIRSTACK(?![\w])/;
+const STACK_OPTION_NAME = /^-[A-Za-z]*DIRSTACK(?![\w])/;
+const STACK_ASSIGNMENT = /(?<![\w$])DIRSTACK(?:\[[^\]]*\])?\+?=|\$\{!?DIRSTACK(?:\[[^\]]*\])?:=/;
+// The commands that take their words as text: naming DIRSTACK to them binds nothing.
+const TEXT_COMMANDS = new Set(['echo', 'grep', 'egrep', 'fgrep', 'rg', 'cat', 'head', 'tail', 'wc', 'ls', 'less', 'more']);
+// The commands that run the text of their words (or of the file a word names) in the shell.
+const CODE_COMMANDS = new Set(['eval', 'source', '.']);
 // The commands that bind the variable a word of theirs names (`printf` does with -v), where a word an expansion builds may name DIRSTACK.
-const ARRAY_BINDING_COMMANDS = new Set(['read', 'mapfile', 'readarray', 'declare', 'typeset', 'local', 'unset', 'getopts']);
+const ARRAY_BINDING_COMMANDS = new Set(['read', 'mapfile', 'readarray', 'declare', 'typeset', 'local', 'unset', 'getopts', 'export', 'readonly']);
+// The letters of the options of a binding command that take a value, and the ones whose value is the name of a variable it binds.
+const BINDING_OPTIONS = new Map([
+  ['read', { valued: 'dinNptu', named: 'a' }],
+  ['mapfile', { valued: 'dnOsuCc', named: '' }],
+  ['readarray', { valued: 'dnOsuCc', named: '' }],
+  ['printf', { valued: '', named: 'v' }],
+]);
+// The words of a binding command that name a variable it binds (the value of an option that names one, and the words that are no option or value of one:
+// the first word of `getopts` is the list of its options, and the words of `printf` are text), and the words of a declaration that makes a name reference
+// (`declare -n r="$n"`), whose value names a variable.
+function bindingWords(verb, args) {
+  const spec = BINDING_OPTIONS.get(verb) ?? { valued: '', named: '' };
+  const nameref = verb === 'declare' || verb === 'typeset' || verb === 'local';
+  const targets = [];
+  const positional = [];
+  let references = false;
+  let ended = false;
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i];
+    if (!ended && w === '--') { ended = true; continue; }
+    if (ended || !/^[-+][A-Za-z]/.test(w)) { positional.push(w); continue; }
+    for (let p = 1; p < w.length; p++) {
+      if (nameref && w[p] === 'n') references = true;
+      if (!spec.valued.includes(w[p]) && !spec.named.includes(w[p])) continue;
+      const value = w.length > p + 1 ? w.slice(p + 1) : (args[++i] ?? '');
+      if (spec.named.includes(w[p])) targets.push(value);
+      break;
+    }
+  }
+  if (verb === 'getopts') targets.push(...positional.slice(1, 2));
+  else if (ARRAY_BINDING_COMMANDS.has(verb)) targets.push(...positional);
+  return { targets, references: references ? positional : [] };
+}
 // The variables whose value the shell sets or the walk reads by other rules (PWD, OLDPWD, HOME, CDPATH), never taken as a plain variable.
 const SPECIAL_VARIABLES = new Set(['PWD', 'OLDPWD', 'HOME', 'CDPATH']);
 // A value the walk takes as the text it is: no expansion, quote, glob, tilde or escape in it.
@@ -3362,8 +3434,9 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     if (changesWord) changed++;
     // The record of a call of a function named like a change (`cd() { ...; }`) changes nothing: its body runs behind it.
     // A Push-Location that names a stack and no target pushes the directory of the shell onto that stack and changes neither the directory nor the stack
-    // the walk keeps: it is a command that changes nothing.
-    const pushedAside = changesWord && powershell && verb.startsWith('push') && namesStack(words.slice(k + 1)) && powershellTarget(words.slice(k + 1)) === undefined && after !== '(';
+    // the walk keeps: it is a command that changes nothing. Behind a pipe the target may come from the input (`'/data' | Push-Location -StackName s`),
+    // so a command that stands behind one is a change to a directory not told.
+    const pushedAside = changesWord && powershell && verb.startsWith('push') && namesStack(words.slice(k + 1)) && powershellTarget(words.slice(k + 1)) === undefined && after !== '(' && before !== '|';
     const changes = changesWord && c.call !== true && !pushedAside;
     // The commands that change the stack of directories and not the directory (`dirs -c` empties the stack, an assignment to, a binding
     // of or an unset of DIRSTACK sets its entries, and in PowerShell Set-Location -StackName makes another stack the one a later
@@ -3409,7 +3482,8 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     if (noexec) branch = true;
     if (changes && (powershell || ((before !== '|' || lastInPipeline) && after !== '|' && after !== '&'))) {
       // A target the parentheses or backquotes hold cannot be told, and is no `cd` without a target.
-      const target = (powershell ? powershellTarget(words.slice(k + 1)) : bashTarget(words.slice(k + 1))) ?? (after === '(' ? '$' : undefined);
+      // In PowerShell the target of a change that stands behind a pipe may be the input of the pipe.
+      const target = (powershell ? powershellTarget(words.slice(k + 1)) : bashTarget(words.slice(k + 1))) ?? (after === '(' || (powershell && before === '|') ? '$' : undefined);
       const push = verb.startsWith('push');
       const pop = verb.startsWith('pop');
       // A turn of the stack (pushd +1, popd -0) cannot be followed: it keeps a private state, and takes the one of any directory in the stack.

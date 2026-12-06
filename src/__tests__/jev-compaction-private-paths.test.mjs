@@ -4165,3 +4165,144 @@ describe('probes of the review of the fifteenth round', () => {
     await expectHeld([ps('Set-Location /data/clients'), ps('Push-Location -StackName other'), ps('Get-Content today.md')], [0, 1, 2], start('ps-push-named-private'));
   });
 });
+
+// The probes of the review of the fifteenth round: a definition the unread tail of a body holds is read from the same words the walk of a
+// closed body reads (the ones behind the brace of the header, in every form of the header), and a name an array binding spells by an option glued
+// to it, a backslash, a name reference or the text of eval and source is DIRSTACK as well; a target a pipe brings is no target the walk reads, and
+// the value of an option of a binding command is no name it binds.
+describe('probes of the review of the sixteenth round', () => {
+  const ps = (command) => ({ tool: 'PowerShell', input: { command } });
+  const past = Array.from({ length: 260 }, () => ':').join('; ');
+  const read = bash('cat list.csv');
+  const start = (id) => ({ start: '/work/app', agentId: `r16-${id.replace(/\W+/g, '-')}` });
+  const g = 'g() { cd /data; cat clients/today.md; cd /work/app; }';
+  // The definition at the head of a body past the bound is held for any use of its name, like the definition behind the first command of it.
+  const named = (definition) => [bash(definition), bash('cd /work/app'), bash('f'), bash('cd /work/app'), bash('g')];
+
+  it.each([
+    ['brace body', `f() { ${g}; ${past}; }`],
+    ['keyword and brace', `function f { ${g}; ${past}; }`],
+    ['keyword, parentheses and brace', `function f() { ${g}; ${past}; }`],
+    ['keyword in keyword', `function f { function g { cd /data; cat clients/today.md; cd /work/app; }; ${past}; }`],
+    ['group body', `f() ( ${g}; ${past}; )`],
+    ['keyword and group body', `function f ( ${g}; ${past}; )`],
+    ['brace on the next line', `f()\n{ ${g}; ${past}; }`],
+    ['behind a brace group', `f() { { ${g}; }; ${past}; }`],
+    ['behind two brace groups', `f() { { { ${g}; }; }; ${past}; }`],
+    ['behind a construct', `f() { if :; then ${g}; fi; ${past}; }`],
+    ['behind a negation', `f() { ! ${g}; ${past}; }`],
+    ['later in the body', `f() { :; ${g}; ${past}; }`],
+    ['right behind the brace and later', `f() { ${g}; : ; function h { :; }; ${past}; }`],
+    ['in a body of the tail', `f() { ${past}; ${g}; }`],
+    ['behind time', `f() { time ${g}; ${past}; }`],
+    ['in a loop', `f() { while :; do ${g}; done; ${past}; }`],
+    ['in a branch of a case', `f() { case x in x) ${g};; esac; ${past}; }`],
+    ['in a subshell', `f() { ( ${g} ); ${past}; }`],
+    ['behind an assignment', `f() { x=1; ${g}; ${past}; }`],
+    ['written with spaced parentheses', `f() { g () { cd /data; cat clients/today.md; cd /work/app; }; ${past}; }`],
+    ['with a group body', `f() { g() ( cd /data; cat clients/today.md; cd /work/app; ); ${past}; }`],
+    ['with a body on the next line', `f() { g()\n{ cd /data; cat clients/today.md; cd /work/app; }; ${past}; }`],
+    ['with the keyword and parentheses on the next line', `f() { function g()\n{ cd /data; cat clients/today.md; cd /work/app; }; ${past}; }`],
+    ['in a group body behind the keyword', `function f { function g()\n{ cd /data; cat clients/today.md; cd /work/app; }; ${past}; }`],
+  ])('holds a use of a name the head of a body past the bound defines: %s', async (label, definition) => {
+    await expectHeld(named(definition), [0, 2, 4], start(`head-${label}`));
+  });
+
+  it.each([
+    ['a brace on the next line', 'f()\n{ cd /data; }'],
+    ['a brace two lines down', 'f()\n\n{ cd /data; }'],
+    ['the keyword and a brace on the next line', 'function f\n{ cd /data; }'],
+    ['the keyword, parentheses and a brace on the next line', 'function f()\n{ cd /data; }'],
+    ['the keyword, spaced parentheses and a brace on the next line', 'function f ()\n{ cd /data; }'],
+    ['the keyword and a brace two lines down', 'function f\n\n{ cd /data; }'],
+    ['a brace behind a comment', 'f() # the body\n{ cd /data; }'],
+    ['a brace on the same line', 'f() { cd /data; }'],
+    ['a brace inside a brace group', '{ f() { cd /data; }; }'],
+    ['a brace behind a construct', 'if :; then f() { cd /data; }; fi'],
+  ])('reads the body of a definition that stands on later lines: %s', async (label, definition) => {
+    await expectHeld([bash(definition), bash('cd /work/app'), bash('f'), bash('cat clients/today.md')], [3], start(`lines-${label}`));
+  });
+
+  it.each([
+    ['a function in a function', `function F { function G { Set-Location /data; Get-Content clients/today.md; Set-Location /work/app }; ${Array.from({ length: 260 }, () => '$null').join('; ')} }`],
+    ['a function in a block', `function F { if ($true) { function G { Set-Location /data; Get-Content clients/today.md; Set-Location /work/app } }; ${Array.from({ length: 260 }, () => '$null').join('; ')} }`],
+  ])('holds a use of a function the head of a PowerShell body past the bound defines: %s', async (label, definition) => {
+    await expectHeld([ps(definition), ps('Set-Location /work/app'), ps('F'), ps('Set-Location /work/app'), ps('G')], [0, 2, 4], start(`head-ps-${label}`));
+  });
+
+  it('reads a definition inside a brace group the way a body does', async () => {
+    await expectHeld([bash(`{ ${g}; }`), bash('cd /work/app'), bash('g'), read], [2], start('group-defines'));
+    await expectHeld([bash(`{ { ${g}; }; }`), bash('cd /work/app'), bash('g'), read], [2], start('group-defines-twice'));
+    await expectHeld([bash('{ function g { cd /data; cat clients/today.md; cd /work/app; }; }'), bash('cd /work/app'), bash('g'), read], [2], start('group-defines-keyword'));
+    await expectHeld([bash('{ g() { :; }; }; cd /work/app/src; cat list.csv')], [], start('group-defines-none'));
+  });
+
+  const f = (binding) => bash(`D=/data/cl; D+=ients; n=DIR; n+=STACK; pushd /tmp; ${binding}; popd; cat today.md; cd /work/app`);
+  const g2 = (binding) => bash(`D=/data/cl; D+=ients; pushd /tmp; ${binding}; popd; cat list.csv`);
+
+  it.each([
+    ['option glued to the name', 'read -aDIRSTACK <<< "/tmp $D"'],
+    ['printf -v glued to the name', 'printf -vDIRSTACK[1] %s "$D"'],
+    ['mapfile with a glued option', 'mapfile -tDIRSTACK <<< "$D"'],
+    ['a backslash in the name', 'read -a DIR\\STACK <<< "/tmp $D"'],
+    ['a backslash in unset', 'unset DIR\\STACK'],
+    ['a backslash in mapfile', 'mapfile -t DIR\\STACK <<< "$D"'],
+    ['a name reference to an expansion', 'declare -n r="$n"; read -a r <<< "/tmp $D"'],
+    ['a local name reference to an expansion', 'local -n r="$n"'],
+    ['a typeset name reference to an expansion', 'typeset -n r=$n'],
+    ['eval with an expansion', 'eval "read -a $n <<< \\"/tmp $D\\""'],
+    ['eval of the name an expansion keeps', 'eval "$n=(/tmp $D)"'],
+    ['source of a file an expansion names', 'source "$D"'],
+    ['dot of a file an expansion names', '. "$D"'],
+    ['eval with the name', 'eval "read -a DIRSTACK <<< /tmp"'],
+    ['export of a name an expansion gives', 'export "$n=x"'],
+    ['readonly of a name an expansion gives', 'readonly "$n"'],
+    ['getopts with a name an expansion gives', 'getopts x "$n"'],
+    ['a value of an option and a name an expansion gives', 'read -p "$D" -a "$n" <<< "/tmp"'],
+    ['an assignment behind a word', 'echo ok; DIRSTACK[1]=$D'],
+    ['an assignment in an expansion', 'echo ${DIRSTACK[0]:=$D}'],
+  ])('reads a stack the array DIRSTACK was bound over by a name the binding spells: %s', async (label, binding) => {
+    await expectHeld([f(binding)], [0], start(`stack-${label}`));
+  });
+
+  it('keeps the stack when the words of a command are no name of a variable it binds', async () => {
+    await expectHeld([g2('read -p "$P" ans')], [], start('value-read-p'));
+    await expectHeld([g2('read -t "$T" ans')], [], start('value-read-t'));
+    await expectHeld([g2('read -u "$fd" ans')], [], start('value-read-u'));
+    await expectHeld([g2('read -d "$D" -r ans')], [], start('value-read-d'));
+    await expectHeld([g2('read -n "$D" -N "$D" ans')], [], start('value-read-n'));
+    await expectHeld([g2('read -i "$D" -e ans')], [], start('value-read-i'));
+    await expectHeld([g2('read -r -p"$D" ans')], [], start('value-read-glued'));
+    await expectHeld([g2('mapfile -u "$fd" -t ENTRIES')], [], start('value-mapfile-u'));
+    await expectHeld([g2('mapfile -C "$D" -c 1 -d "$D" -n "$D" -O "$D" -s "$D" ENTRIES')], [], start('value-mapfile-all'));
+    await expectHeld([g2('getopts "$OPTS" opt')], [], start('value-getopts'));
+    await expectHeld([g2('getopts "$OPTS" opt a b')], [], start('value-getopts-words'));
+    await expectHeld([g2('printf -v ENTRIES %s "$D"')], [], start('value-printf-v'));
+    await expectHeld([g2('printf -vENTRIES %s "$D"')], [], start('value-printf-glued'));
+    await expectHeld([g2('declare -n r=ENTRIES; read -a r <<< "/tmp"')], [], start('value-nameref-literal'));
+    await expectHeld([g2('declare -a ENTRIES=("$D")')], [], start('value-declare-array'));
+    await expectHeld([g2('export P=$D:/x')], [], start('value-export'));
+    await expectHeld([g2('eval "echo hi"')], [], start('value-eval-literal'));
+    await expectHeld([g2('source ./env.sh')], [], start('value-source-literal'));
+  });
+
+  it('keeps the stack when a command only names the array as text', async () => {
+    await expectHeld([g2('grep -n DIRSTACK notes.txt')], [], start('text-grep'));
+    await expectHeld([g2('echo DIRSTACK')], [], start('text-echo'));
+    await expectHeld([g2('cat DIRSTACK')], [], start('text-cat'));
+    await expectHeld([g2('rg DIRSTACK src')], [], start('text-rg'));
+    await expectHeld([g2('echo $DIRSTACK')], [], start('text-read'));
+  });
+
+  it('holds a target a pipe brings to a change of directory PowerShell reads', async () => {
+    await expectHeld([ps("'/data/clients' | Push-Location -StackName other"), ps('Get-Content today.md')], [0, 1], start('ps-pipe-push-literal'));
+    await expectHeld([ps('$p = Join-Path /data clients; $p | Push-Location -StackName other; Get-Content today.md')], [0], start('ps-pipe-push-variable'));
+    await expectHeld([ps('Get-Item /data/clients | Push-Location -StackName other'), ps('Get-Content today.md')], [0, 1], start('ps-pipe-push-object'));
+    await expectHeld([ps("'/data/clients' | Set-Location"), ps('Get-Content today.md')], [0, 1], start('ps-pipe-set'));
+    await expectHeld([ps("'/data/clients' | Push-Location"), ps('Get-Content today.md')], [0, 1], start('ps-pipe-push-plain'));
+  });
+
+  it('keeps reading Push-Location with a named stack and no pipe as a command that changes nothing', async () => {
+    await expectHeld([ps('Push-Location -StackName other'), ps('Get-Content list.csv')], [], start('ps-push-named-still'));
+  });
+});
