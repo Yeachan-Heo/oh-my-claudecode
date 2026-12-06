@@ -1577,6 +1577,20 @@ const commandStateDenial = (text) => {
   if (text.includes('$(') && /(?:^|[;&|\n({]\s*|\b(?:then|do|else|elif|while|until|if)\s+)(?:[A-Za-z_]\w*=\S*\s+)*\$\((?!\()/.test(text)) return 'the command word is the output of a command substitution; the command it names is run unchecked, write the command out';
   return pathWriteDenial(text);
 };
+// The name of the program of a statement, built by an expansion or a glob: after the assignments and wrappers the walk knows, the command word holds $, a backtick, * ? [ { or a ~ that is not
+// its first character (/usr/bin/tm?x, $T, tm${x}ux, "$PYTHON"), or it stands glued to a substitution or a brace that the split of the statements cut off (k$(printf ill)-server runs a program the guard cannot name:
+// the word before the cut ends the segment without a blank, and the word behind a closing ) or } starts it). The program that runs is not the one the text names, so any verb of any program could hide behind it;
+// the guard refuses the statement whatever the rest holds. A lone [ or [[ is the test builtin, a lone $! $$ $? $# $- is no program, and name+=value and name[i]=value are assignments. The price: $EDITOR file, "$PYTHON" x.py, $HOME/bin/tool, ./*.sh.
+const BUILT_PROGRAM_MESSAGE = 'the name of the program is built by an expansion or a glob ($, `, * ? [ {, ~ inside the word), so the guard cannot tell which program runs and a program that kills or ends sessions could hide behind it; write the name of the program literally (python3 x.py, vim file, /usr/bin/ls)';
+const builtProgramName = (t, segment, offset, text) => {
+  const word = t[0];
+  if (word === '[' || word === '[[' || /^\$[!$?#-]$/.test(word) || /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/.test(word)) return false; // the test builtin, a special parameter that starts a continued line (kill -9 \<newline>$!) and an assignment that the walk of the prefix does not know (pid+=, pid[0]=)
+  if (/[$`*?[{]|.~/.test(word)) return true;
+  if (t.length !== 1) return false;
+  const end = offset + segment.length;
+  if (/\S$/.test(segment) && /^(?:\$\(|`|\{)/.test(text.slice(end, end + 2))) return true; // glued to the substitution or the brace behind it
+  return offset > 0 && /^\S/.test(segment) && /[)}]/.test(text[offset - 1]); // glued to the substitution or the brace before it
+};
 let netState = null;
 const unclassifiedAlternatives = (raw) => {
   const out = [];
@@ -1621,11 +1635,11 @@ const NET_PROGRAMS_HINT = new RegExp(`(?:^|[^\\w.-])(?:${[...NET_PROGRAMS].join(
 // The calls are plain words (no ; | & < > $ backtick ( ) { } \ newline * ? [ ~ and no # outside a format) and only the commands that change no state and run no shell, in tmux 3.5a:
 // list-sessions, list-windows, list-panes, list-clients, has-session, capture-pane -p (prints, writes no buffer), display-message -p (prints), show-options. show-environment is not among them: it prints the
 // environment of the server, the variables the guard refuses for env and printenv.
-// A format is one word in single or double quotes whose # forms are #X (one letter) and #{name} with a plain variable name: no #(, no modifier (E: T: s/ ?), no ; (tmux ends a command at an argument that ends in ;),
+// A format is one word in single or double quotes whose # forms are #X (one letter) and #{name} where name is a variable of the tmux format table (a prefix session_, window_, pane_, client_ or server_; tmux looks any other name up in the environment of the server, http_proxy included): no #(, no modifier (E: T: s/ ?), no ; (tmux ends a command at an argument that ends in ;),
 // and none of $, backtick and backslash (the shell expands them inside double quotes).
-// A target is a name of [A-Za-z0-9_.:%@-] or a session id in single quotes ('$1').
-const TMUX_TARGET = "(?:[A-Za-z0-9_.:%@-]+|'\\$[0-9]+')";
-const TMUX_FORMAT_BODY = '(?:[A-Za-z0-9 _.:,=/@%+-]|#[A-Za-z]|#\\{[a-z_]+\\})*';
+// A target is a name of [A-Za-z0-9_.:%@-], also in double quotes, or a session id in single quotes ('$1'). capture-pane takes -p or the cluster -pt target, and its other options in any order.
+const TMUX_TARGET = `(?:[A-Za-z0-9_.:%@-]+|"[A-Za-z0-9_.:%@-]+"|'\\$[0-9]+')`;
+const TMUX_FORMAT_BODY = '(?:[A-Za-z0-9 _.:,=/@%+-]|#[A-Za-z]|#\\{(?:session|window|pane|client|server)_[a-z_]+\\})*';
 const TMUX_FORMAT = `(?:'${TMUX_FORMAT_BODY}'|"${TMUX_FORMAT_BODY}")`;
 const TMUX_PANE_OPTIONS = `(?: -J| -e| -t ${TMUX_TARGET}| -[SE] -?[0-9]+)*`; // capture-pane takes its options in any order, -p among them
 const TMUX_CALLS = [
@@ -1635,7 +1649,7 @@ const TMUX_CALLS = [
   `list-panes(?: -a| -s| -t ${TMUX_TARGET}| -F ${TMUX_FORMAT})*`,
   `list-clients(?: -t ${TMUX_TARGET}| -F ${TMUX_FORMAT})*`,
   `has-session -t ${TMUX_TARGET}`,
-  `capture-pane${TMUX_PANE_OPTIONS} -p${TMUX_PANE_OPTIONS}`,
+  `capture-pane${TMUX_PANE_OPTIONS}(?: -p| -pt ${TMUX_TARGET})${TMUX_PANE_OPTIONS}`,
   `display-message -p(?: -t ${TMUX_TARGET}| -F ${TMUX_FORMAT})*(?: ${TMUX_FORMAT})?`,
   'show-options(?: -[gqsvw]+| -t [A-Za-z0-9_.:%@-]+)*(?: [A-Za-z@][A-Za-z0-9_@-]*)?',
 ].map((call) => new RegExp(`^tmux ${call}$`));
@@ -1645,6 +1659,7 @@ const TMUX_ALLOWED = 'tmux ls | list-sessions | list-windows | list-panes | list
 const TMUX_KILL_MESSAGE = 'a command whose text holds kill-server, kill-session or kill-window is refused: these verbs end the tmux server or sessions of other agents and of the user, also when a shell builds the program name, and the guard cannot tell your own session from a foreign one; instead end only what you started (kill the pid you recorded in $!), or ask the lead to end the session; to search for the word write the pattern with a character class (kill-ser[v]er)';
 const TMUX_SEND_MESSAGE = 'tmux send-keys types text into the shell of a pane, so it runs any command there unchecked, also in the pane of the lead or of another worker; instead run the command in your own shell, or report to the lead what has to be typed into a pane';
 const TMUX_ENVIRONMENT_MESSAGE = 'tmux show-environment prints the environment of the tmux server, the same variables the guard refuses for env and printenv (the session env holds the provider key); instead read one option with tmux show-options [-g] name, or ask the lead for the value you need';
+const TMUX_FORMAT_MESSAGE = 'a tmux format may name only variables of the tmux format table (#{session_name}, #{window_index}, #{pane_id}, #{client_name}, #{server_pid}): tmux looks every other name up in the environment of the server, which holds proxy credentials and keys, and a modifier or #( would run or rewrite text; instead use a format name with one of the prefixes session_, window_, pane_, client_ or server_, or ask the lead for the value';
 const TMUX_CALL_MESSAGE = `a tmux call is passed only as one plain read-only call: ${TMUX_ALLOWED}; other subcommands (new-session, split-window, run-shell, set-option, attach), wrappers, a socket (-L, -S), pipes, redirects and variables can start shells or change and end sessions of others, and the guard does not read shell syntax around tmux; instead use one of the listed calls alone, run the work in your own shell, or ask the lead`;
 const TMUX_TEXT_MESSAGE = `a command whose text holds tmux is refused unless it is one plain read-only tmux call: the guard does not read shell syntax, so it cannot tell a search for the word (rg, grep, git log --grep, man, which, echo, cat, a file name such as tmux-session.ts) from a call that a variable, wrapper, path, heredoc or script builds; instead write the pattern or name so that the word is not whole (rg 't[m]ux', src/team/tm[u]x-session.ts), use the file tools (Read, Grep, Glob), use one listed call alone (${TMUX_ALLOWED}), or ask the user`;
 const tmuxRuleDenial = (command) => {
@@ -1655,6 +1670,7 @@ const tmuxRuleDenial = (command) => {
   if (/kill-(?:server|session|window)/i.test(text)) return TMUX_KILL_MESSAGE;
   if (/^\s*tmux\s+send(?:-keys|-prefix)?(?![\w-])/i.test(text)) return TMUX_SEND_MESSAGE;
   if (/^\s*tmux\s+(?:show-environment|showenv)(?![\w-])/i.test(text)) return TMUX_ENVIRONMENT_MESSAGE;
+  if (/^\s*tmux(?![\w-])/i.test(text) && /#[{(]/.test(call) && /^tmux (?:ls|list-(?:sessions|windows|panes|clients)|display-message|has-session|capture-pane|show-options)(?![\w-])/.test(call)) return TMUX_FORMAT_MESSAGE;
   return /^\s*tmux(?![\w-])/i.test(text) ? TMUX_CALL_MESSAGE : TMUX_TEXT_MESSAGE;
 };
 // Returns the reason of a denial (text) or null: the analysis of the line itself (reasonCore) and, when it passes, of the readings of the net above.
@@ -1810,6 +1826,7 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
     }
     if (n >= WRAPPER_LOOP_LIMIT && t.length) return WRAPPER_LIMIT_MSG; // fail-closed: the walk ended inside the wrappers, the command behind them is not analyzed
     if (!t.length) continue;
+    if (builtProgramName(t, segment, offset, text)) return BUILT_PROGRAM_MESSAGE;
     const name = base(t[0]);
     const bareName = stem(name);
     const launcher = launcherName(name, t.slice(1));

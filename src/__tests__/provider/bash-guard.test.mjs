@@ -861,12 +861,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       ];
     const passed = [
         "sudo --unknown-opt val ls",
-        "timeout \"$T\" sleep 1",
-        "sudo $OPTS ls -l",
         "sudo --foo val kill 1234",
         "pid=$!; sudo --foo val kill $pid",
-        "nice $N make test",
-        "env $VARS make",
         "timeout $(echo 5) sleep 1"
       ];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
@@ -1044,8 +1040,6 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const passed = [
       'f() { echo hi; }\nf',
       'log() { echo "$@"; }\nlog hello',
-      'f() { "$@"; }\nf echo hi',
-      'f() { "$@"; }\nf kill $!',
       'hash -p /usr/bin/kill ls',
       'hash -p /usr/bin/kill ls\necho ls',
       'hash -p /bin/echo e\ne hi',
@@ -1071,7 +1065,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       '$(echo kill) -9 -1',
       'x=ls; $x -l'
     ];
-    const passed = ['$EDITOR file', 'x=kill; echo $x', 'echo $(date)', 'x=$(date); echo "$x"', 'f() { "$@"; }', 'echo $((1 + 2))'];
+    const passed = ['x=kill; echo $x', 'echo $(date)', 'x=$(date); echo "$x"', 'echo $((1 + 2))'];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond('x=kill; $x -9 -1'))).toMatch(/command word \$x is a variable/);
     expect(reasonOf(respond('$(echo kill) -9 -1'))).toMatch(/output of a command substitution/);
@@ -1169,7 +1163,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
   });
   it('(39a) the command that ssh and the other remote shells pass on is read like a shell command: options, quotes, -- and several words, -o RemoteCommand/ProxyCommand/LocalCommand, mosh, autossh, sshpass, rsh, telnet; ssh-keygen, plain remote work and a kill of the own pid pass', () => {
     const blocked = ["ssh localhost 'kill -9 -1'", 'ssh localhost kill -9 -1', "ssh -o StrictHostKeyChecking=no -p 22 -t localhost 'kill -9 -1'", 'ssh -J jump localhost -- kill -9 -1', "ssh -oRemoteCommand='kill -9 -1' localhost", "ssh -o ProxyCommand='kill -9 -1' localhost", "ssh -o LocalCommand='kill -9 -1' localhost", "ssh -t localhost 'bash -c \"kill -9 -1\"'", "ssh localhost 'k\"\"ill -9 -1'", "ssh localhost $'\\x6bill -9 -1'", 'ssh localhost pkill -u "$USER"', 'ssh localhost systemctl stop user-1000.slice', "ssh -p 22 localhost 'loginctl kill-user me'", 'ssh localhost reboot', '/usr/bin/ssh localhost kill -9 -1', 'sudo ssh localhost kill -9 -1', 'slogin localhost kill -9 -1', 'mosh localhost -- kill -9 -1', 'autossh -M 0 localhost kill -9 -1', 'sshpass -p x ssh localhost kill -9 -1', 'rsh localhost kill -9 -1', "telnet localhost <<< 'kill -9 -1'", "echo 'kill -9 -1' | telnet localhost", "echo 'kill -9 -1' | ssh localhost sh", 'CMD="kill -9 -1"; ssh localhost $CMD', 'kill $!; ssh localhost "$CMD"', 'kill $!; ssh localhost < job.sh', 'kill $!; ssh -F cfg localhost', "rsync -e 'kill -9 -1' a b", "rsync --rsh='kill -9 -1' a b", "GIT_SSH_COMMAND='kill -9 -1' git fetch", "git -c core.sshCommand='kill -9 -1' fetch", "echo 'kill -9 -1' | xargs -I{} ssh localhost {}"];
-    const passed = ['ssh localhost ls', 'ssh -p 22 -t localhost "echo hi"', 'ssh -f localhost ls', 'ssh -F cfg localhost', 'ssh localhost "$CMD"', 'ssh-keygen -t ed25519', 'ssh-add -l', 'git clone ssh://host/repo.git', 'echo ssh', 'man ssh', 'echo hi | ssh localhost cat', 'ssh localhost ls; kill $!', 'ssh localhost ls && kill $!', 'kill $!; ssh localhost ls', 'sleep 1 & kill $!; ssh localhost ls', 'rsync -a a b', 'scp a localhost:b', 'telnet localhost 80'];
+    const passed = ['ssh localhost ls', 'ssh -p 22 -t localhost "echo hi"', 'ssh -f localhost ls', 'ssh -F cfg localhost', 'ssh-keygen -t ed25519', 'ssh-add -l', 'git clone ssh://host/repo.git', 'echo ssh', 'man ssh', 'echo hi | ssh localhost cat', 'ssh localhost ls; kill $!', 'ssh localhost ls && kill $!', 'kill $!; ssh localhost ls', 'sleep 1 & kill $!; ssh localhost ls', 'rsync -a a b', 'scp a localhost:b', 'telnet localhost 80'];
     expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
     expect(denied(respond(`ssh localhost ${'a '.repeat(70)}`)), 'a command of seventy words is too long to read: refused').toBe(true);
     expect(denied(respond(`ssh localhost ${'a '.repeat(60)}`)), 'sixty words are read and pass').toBe(false);
@@ -1373,6 +1367,45 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const refused = ['tmux new-session -d -s qa-run1', 'tmux send-keys -t qa-run1 "npm start" Enter', 'tmux kill-session -t qa-run1', 'tmux attach -t psm_proj_pr-1', 'tmux list-sessions -F "#{session_name}" 2>/dev/null | grep "^psm_"', 'tmux has-session -t "psm_${id}" 2>/dev/null', 'where tmux', 'tmux split-window', 'tmux new-window'];
     expect(refused.filter((c) => !denied(respond(c)))).toEqual([]);
     for (const c of refused) expect(reasonOf(respond(c)), c).toMatch(/instead|or ask the (?:lead|user)/);
+  });
+  it('(42a) a program name built by an expansion or a glob is refused whatever the rest holds: the probes of the review and the cases of the former tmux readings', () => {
+    const blocked = ['/usr/bin/tm?x kill-ser', '/usr/bin/tm?x kill-ses -a', '/usr/bin/tm?x killp -t %0', '/usr/bin/tm?x kill-pane -a -t %0', '/usr/bin/tm?x k$(printf ill)-server', "/usr/bin/tm?x run 'kill -9 -1'", 'tm{u..u}x kill-ser',
+      '/usr/bin/tm?x kill-server', 'tmux kill-ser', '/usr/bin/tm?x respawnp -k -t %0', '/usr/bin/tm?x detach -a -P', '/usr/bin/tm?x send -t %0 C-c', '"$T" kill-ser', '$T killw -t x', '$T kill-ser$x', '$T ki$x', '$T kil$(echo l-server)',
+      '$T k?ll-server', '$(which tmux) k$(printf ill)-server', 'tm${x}ux ls', '$(printf x)ux ls', 'ls$(echo)', '/bin/l[s]', 'x~y ls', 'echo hi | $T go', 'true && $T go', "bash -c '$T go'", 'sudo $T go', 'foo=1 $T go', 'echo ok; /usr/bin/p?s'];
+    expect(blocked.filter((c) => !denied(respond(c)))).toEqual([]);
+    for (const c of ['/usr/bin/tm?x kill-ser', '"$T" kill-ser', 'tm{u..u}x kill-ser', '$EDITOR file']) {
+      expect(reasonOf(respond(c)), c).toMatch(/the name of the program is built by an expansion or a glob/);
+      expect(reasonOf(respond(c)), c).toMatch(/write the name of the program literally/);
+    }
+  });
+  it('(42b) the price of the rule for a built program name is refused, and the neighbours that name the program literally pass', () => {
+    const price = ['$EDITOR file', '"$PYTHON" x.py', 'timeout "$T" sleep 1', 'sudo $OPTS ls -l', 'nice $N make test', 'env $VARS make', 'f() { "$@"; }', 'ssh localhost "$CMD"', '$HOME/bin/tool', './*.sh'];
+    expect(price.filter((c) => !denied(respond(c)))).toEqual([]);
+    const passed = ['[ -f x ] && echo ok', '[[ -n $x ]] && echo y', 'pid[0]=1; echo done', 'echo $HOME', '~/bin/tool', 'ls *.js', 'for f in *.js; do echo $f; done', 'if [ -f a ]; then ls; fi', 'x=$(date); echo "$x"', 'echo hi | grep ?', 'FOO=1 ls', 'grep -r "a*b" src', 'echo ${x:-1}', 'python3 x.py', 'vim file', 'echo $(date)'];
+    expect(passed.filter((c) => denied(respond(c)))).toEqual([]);
+  });
+  it('(42c) a tmux format names only variables of the tmux format table, and the refusal says why: the environment of the server holds the proxy credentials and keys', () => {
+    const blocked = ['tmux show-environment -g', 'tmux show-environment -g ANTHROPIC_AUTH_TOKEN', 'tmux show-environment -t main', "tmux display-message -p '#{http_proxy}'", "tmux display-message -p '#{https_proxy}'", "tmux ls -F '#{all_proxy}'",
+      "tmux list-panes -F '#{session}'", "tmux display-message -p '#{HTTP_PROXY}'", "tmux display-message -p '#{sessionx}'", "tmux display-message -p '#{xsession_name}'", 'tmux display-message -p "#{http_proxy}"', "tmux display-message -p '#{E:session_name}'"];
+    expect(blocked.filter((c) => !denied(respond(c)))).toEqual([]);
+    for (const c of ["tmux display-message -p '#{http_proxy}'", "tmux ls -F '#{all_proxy}'", 'tmux list-panes -F "#{session}"']) {
+      expect(reasonOf(respond(c)), c).toMatch(/a tmux format may name only variables of the tmux format table/);
+      expect(reasonOf(respond(c)), c).toMatch(/tmux looks every other name up in the environment of the server/);
+      expect(reasonOf(respond(c)), c).toMatch(/instead use a format name with one of the prefixes session_, window_, pane_, client_ or server_, or ask the lead/);
+    }
+    const passed = ["tmux display-message -p '#{session_name}'", "tmux display-message -p '#{window_index}'", "tmux display-message -p '#{pane_current_path}'", "tmux ls -F '#{client_name}'", "tmux list-panes -a -F '#{server_pid} #{pane_id}'", "tmux display-message -p '#S #I #P'"];
+    expect(passed.filter((c) => denied(respond(c)))).toEqual([]);
+  });
+  it('(42d) capture-pane with the required -p and read-only options in any order passes (the call that the qa-tester agent is told to run), the control calls stay refused; a double-quoted target and -pt pass', () => {
+    const passed = ['tmux capture-pane -t qa-1 -p', 'tmux capture-pane -p -t qa-1', 'tmux capture-pane -J -t qa-1 -p -S -200', 'tmux capture-pane -pt main', 'tmux capture-pane -e -pt w:1 -J', 'tmux has-session -t "psm_omc_pr-1"', 'tmux capture-pane -p -t "qa-1"'];
+    expect(passed.filter((c) => denied(respond(c)))).toEqual([]);
+    const refused = ['tmux capture-pane -t qa-1', 'tmux capture-pane -b buf -p', 'tmux capture-pane -pb x', 'tmux capture-pane -t qa-1 -p -p', 'tmux capture-pane -p -t "$x"', 'tmux capture-pane -pt', "tmux send-keys -t qa-1 'npm test' Enter", 'tmux new-session -d -s qa-1', 'tmux kill-session -t qa-1'];
+    expect(refused.filter((c) => !denied(respond(c)))).toEqual([]);
+  });
+  it('(42e) cases outside tmux that the removed groups held, and the shapes of the thread about a socket: trap and systemctl on slices, tmux -S kill-server', () => {
+    const blocked = ['trap "killall -q node" INT', 'trap kill -9 -1 EXIT', 'systemctl restart system.slice', 'systemctl freeze foo.slice', 'systemctl kill foo.slice', 'systemctl try-restart user.slice', 'tmux -S /tmp/alias kill-server', 'tmux -S /tmp/tmux-worker/sock kill-server'];
+    const passed = ['trap cleanup EXIT', 'systemctl restart nginx', 'systemctl start app.slice'];
+    expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
   });
   it('(41a) the refusals of the kill family say why and what to do instead: the pid of this session, a signal 0, the lead on the host', () => {
     const cases = [
