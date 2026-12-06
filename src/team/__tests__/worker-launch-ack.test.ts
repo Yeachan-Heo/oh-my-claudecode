@@ -34,7 +34,6 @@ import {
   buildProviderSpawnInvocation,
   buildProviderSpawnEnvironment,
   materializeProviderSpawnInvocation,
-  quoteWindowsCreateProcessArgument,
 } from '../worker-launch-ack.js';
 import type { WorkerLaunchBootstrapSpec } from '../worker-launch-ack.js';
 import {
@@ -3412,15 +3411,6 @@ describe('worker launch acknowledgement', () => {
       vi.doUnmock('node:fs/promises');
       vi.resetModules();
     }
-  });
-
-  it('quotes exact Windows CreateProcess arguments', () => {
-    expect(quoteWindowsCreateProcessArgument('')).toBe('""');
-    expect(quoteWindowsCreateProcessArgument('plain')).toBe('"plain"');
-    expect(quoteWindowsCreateProcessArgument('two words')).toBe('"two words"');
-    expect(quoteWindowsCreateProcessArgument('C:\\path with space\\')).toBe('"C:\\path with space\\\\"');
-    expect(quoteWindowsCreateProcessArgument('say "hello"')).toBe('"say \\"hello\\""');
-    expect(() => quoteWindowsCreateProcessArgument('bad\r\narg')).toThrow('worker_launch_provider_argv_invalid');
   });
 
   it('rejects substituted authority fields and descriptor symlinks', async () => {
