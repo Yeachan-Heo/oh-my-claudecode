@@ -3171,7 +3171,7 @@ const BINDING_OPTIONS = new Map([
 ]);
 // The words of a binding command that name a variable it binds (the value of an option that names one, and the words that are no option or value of one:
 // the first word of `getopts` is the list of its options, and the words of `printf` are text), and the words of a declaration that makes a name reference
-// (`declare -n r="$n"`), whose value names a variable.
+// (`declare -n r="$n"`), whose value names a variable, and the callbacks of `mapfile -C` and `readarray -C`, which are code the shell runs.
 function bindingWords(verb, args) {
   const spec = BINDING_OPTIONS.get(verb) ?? { valued: '', named: '' };
   const nameref = verb === 'declare' || verb === 'typeset' || verb === 'local';
