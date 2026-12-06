@@ -4108,6 +4108,12 @@ describe('probes of the review of the fifteenth round', () => {
     await expectHeld([bash(`f() { ${past}; cd /data; cat clients/today.md; }`), bash('cd /work/app'), bash('f'), read], [0, 2, 3], start('tail-call'));
   });
 
+  it('reads the body of 255 commands as bounded and the body of 256 as past the bound', async () => {
+    const body = (n) => Array.from({ length: n }, () => ':').join('; ');
+    await expectHeld([bash(`f() { ${body(255)}; }; cd /work/app/src; cat list.csv`)], [], start('bound-255'));
+    await expectHeld([bash(`f() { ${body(256)}; }; cd /work/app/src; cat list.csv`)], [0], start('bound-256'));
+  });
+
   it('reads a definition with its body inside the bound as before, and a body that is never closed', async () => {
     await expectHeld([bash('f() { :; }; cd /work/app/src; cat list.csv')], [], start('body-inside'));
     await expectHeld([bash(`f() { ${past}`), bash('cd /work/app'), read], [0], start('body-unclosed'));
@@ -4136,6 +4142,12 @@ describe('probes of the review of the fifteenth round', () => {
     ['printf -v', 'printf -v "DIRSTACK[1]" %s $D'],
     ['a name kept in a variable', 'n=DIRSTACK; read -a "$n" <<< "/tmp $D"'],
     ['a name an expansion gives', 'read -a "$n" <<< "/tmp $D"'],
+    ['read of the first element', 'read DIRSTACK <<< "$D"'],
+    ['a loop variable', 'for DIRSTACK in $D; do :; done'],
+    ['getopts', 'getopts x DIRSTACK'],
+    ['typeset', 'typeset -a DIRSTACK'],
+    ['a name reference', 'declare -n r=DIRSTACK; read -a r <<< "/tmp $D"'],
+    ['unset of a name an expansion gives', 'unset "$n"'],
   ])('reads a stack the array DIRSTACK was bound over as one the walk cannot tell: %s', async (label, binding) => {
     await expectHeld([bash(`D=/data/cl; D+=ients; pushd /tmp; ${binding}; popd; cat today.md; cd /work/app`)], [0], start(`dirstack-${label}`));
   });

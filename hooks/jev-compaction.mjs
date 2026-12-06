@@ -3087,10 +3087,10 @@ const OLDPWD_BINDING = /(?<![\w$])OLDPWD(?:\+?=|\[|$)/;
 const HOME_BINDING = /(?<![\w$])HOME(?:\+?=|\[|$)/;
 const PWD_BINDING = /(?<![\w$])PWD(?:\+?=|\[|$)/;
 const SEPARATORS = new Set([';', '&', '', '(']);
-// Whether the command at `words[k]` changes the stack of directories without being a pushd or a popd: `dirs -c` (Bash, before `--`), a binding or an
-// unset of DIRSTACK, and in PowerShell a Set-Location (or its aliases) that names a stack (-StackName), which makes that stack the one Pop-Location reads.
 // Whether the arguments of a PowerShell command name a stack (-StackName, or the start of it a parameter may be written with).
 const namesStack = (args) => powershellParameters(args).some((w) => /^-[a-z]/i.test(w) && 'stackname'.startsWith(w.slice(1).split(':')[0].toLowerCase()));
+// Whether the command at `words[k]` changes the stack of directories without being a pushd or a popd: `dirs -c` (Bash, before `--`), a binding or an
+// unset of DIRSTACK or any other command that binds the array, and in PowerShell a Set-Location (or its aliases) that names a stack (-StackName), which makes that stack the one Pop-Location reads.
 function changesStack(words, k, verb, powershell) {
   const rest = words.slice(k + 1);
   if (powershell) {
@@ -3365,8 +3365,8 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     // the walk keeps: it is a command that changes nothing.
     const pushedAside = changesWord && powershell && verb.startsWith('push') && namesStack(words.slice(k + 1)) && powershellTarget(words.slice(k + 1)) === undefined && after !== '(';
     const changes = changesWord && c.call !== true && !pushedAside;
-    // The commands that change the stack of directories and not the directory (`dirs -c` empties the stack, an assignment to or
-    // an unset of DIRSTACK sets its entries, and in PowerShell Set-Location -StackName makes another stack the one a later
+    // The commands that change the stack of directories and not the directory (`dirs -c` empties the stack, an assignment to, a binding
+    // of or an unset of DIRSTACK sets its entries, and in PowerShell Set-Location -StackName makes another stack the one a later
     // Pop-Location pops from): the stack the walk keeps is no longer the one the shell has, so it is replaced the way an
     // unsure pushd or popd replaces it (the entries cannot be told, and hold the private state of the shell and of the stack).
     if (c.call !== true && !describes && !whatIf && changesStack(words, k, verb, powershell)) {
