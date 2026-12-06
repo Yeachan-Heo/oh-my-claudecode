@@ -1468,6 +1468,11 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const blocked = ['tmux kill-session -t "$s" \\; kill-server', 'tmux kill-session -t "$s" -a'];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
   });
+  it('(39w) neighbours of the closed reading: heredoc variants, arithmetic and case before tmux, wrappers without an option walk, definitions and assignments before tmux are refused; a tmux word that only names the program passes', () => {
+    const blocked = ['cat <<-E"O"F\n\tx\n\tEOF\ntmux ls $(date)', "cat <<'E'\"O\"F\nx\nEOF\ntmux kill-server $(date)", 'tmux ls $((1+1))', 'echo $(( 1 << 2 )) && tmux kill-server', 'x=$(case $y in a) tmux kill-server;; esac)', 'echo ${x:-${y:-"}"}}; tmux kill-server', 'ionice -c2 -n7 tmux ls "$x"', 'unshare -m tmux ls "$x"', 'setsid tmux ls $x', 'stdbuf -oL tmux ls $x', 'function f() { tmux ls $x; }', 'coproc { tmux ls $x; }', 'TMUX=1 tmux ls $x', 'cat <<EOF\n`tmux ls $x`\nEOF', 'if true; then case a in a) tmux kill-server;; esac; fi', 'cat <<E\\OF\ntmux\nEOF\n$(tmux ls $x)'];
+    const passed = ['ls -la | grep tmux', 'git log --grep tmux', "git commit -m 'tmux fix'", 'man tmux | head', 'which tmux', 'echo "$x" | grep -c tmux', 'cat <<E"O"F\nx\nEOF', 'echo $(( 1 << 2 ))', 'x=$(case $y in a) echo;; esac)', 'ls "$d" | grep -i tmux', 'tmux ls', 'tmux kill-session -t w', 'cat <<-E"O"F | tmux load-buffer -\nx\nEOF'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+  });
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
     const env = { ...ENV, OMC_PROVIDER_GUARD: js({ extraProtectedPaths: [dir] }), HOME: tmp.home };
