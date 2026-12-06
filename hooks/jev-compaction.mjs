@@ -58,7 +58,7 @@
  * and the result's first STATE_HEAD_CHARS and last STATE_TAIL_CHARS characters, all after secret
  * masking, with every string bounded by OMC_JEV_EXCERPT_CHARS_COMPACTION (default
  * DEFAULT_EXCERPT_CHARS). Results of calls on secret paths (and on OMC_JEV_COMPACT_PRIVATE_PATHS, which a call also reaches through
- * the directory it runs in or a relative path: see privateByDirectory) and results without text are never sent; neither is the result of an agent, message or task call
+ * the directory it runs in or a relative path: see privateByDirectory; with one configured the result of every shell call is held, see heldShell) and results without text are never sent; neither is the result of an agent, message or task call
  * whose prose names such a path (it is kept as if unanswered), nor what TaskOutput or BashOutput returns
  * (the output of a call started in the background; it is kept the same way), nor a Read or `tail` of the
  * output file of such a call on a secret or private path. A line naming such a path in a result, an
@@ -134,7 +134,7 @@
  * counted as `masked_tool` in what Jev is told); then the mask of a series (scripts/lib/jev-series-mask.mjs; the file keeps the paths of the module's own files whose files can be
  * read), and a series that keeps a line the mask cannot clear stays whole; then the same
  * check reads both masked texts, and a hit, a text beyond what it reads or no time left keeps the series whole too (not sent, not written, not counted). What leaves has the shared
- * mask of the other stages under the mask of a series. The series count in the floor like the blocks. In a direct reply the trace of a reply, of a block or of an agent's message is never merged, nor is the trace of a shell call that ends in the mark of a change of directory (OMC_JEV_COMPACT_PRIVATE_PATHS): the next compaction reads the directory of the shell from that mark. The record gets `series` (the merge) and
+ * mask of the other stages under the mask of a series. The series count in the floor like the blocks. In a direct reply the trace of a reply, of a block or of an agent's message is never merged. The record gets `series` (the merge) and
  * `f2.series_question`; `shadow` counts the candidates (`f2.candidates.series`).
  *
  * Archive of calls and results (OMC_JEV_COMPACT_ARCHIVE=off|shadow|active; off when unset or anything else; needs a state directory). With `active`, while the point itself is active and the compaction has
@@ -146,7 +146,7 @@
  * compaction cut (its trace keeps pointing at the first file, which is reused). The files are written ARCHIVE_PARALLEL at a time, none starts after ARCHIVE_BUDGET_MS from the start of the batch or
  * after the compaction's own deadline, and after one host call that hit its cap none starts at all. Neighbouring traces of one identical call (same tool, same whole input) inside one API message,
  * with nothing between them in the built conversation, merge into one line with a counter, `[compacted] Tool(input) x<n> - results of <chars> chars removed; full calls and results: <dir> (<files>)`;
- * different calls of one target never merge, nor does a trace that ends in the mark of a change of directory (OMC_JEV_COMPACT_PRIVATE_PATHS): the next compaction reads the directory of the shell from that mark, so it stays in a line of its own. `shadow` (and `active` in a compaction that is not active) only counts what `active` would archive and merge: no file, no path, the conversation is
+ * different calls of one target never merge. `shadow` (and `active` in a compaction that is not active) only counts what `active` would archive and merge: no file, no path, the conversation is
  * built as with the switch off. The record gets `archive_mode`, the counts (`archive_written`, `archive_reused`, `archive_rewritten`, `archive_bytes`, `archive_skipped` by reason, `archive_errors`,
  * `archive_timed_out`, `archive_ms`, `archive_marker`; `archive_planned` in shadow) and `merged_traces`, `merged_items`. A marker file in the session directory is touched by every compaction
  * that archives; scripts/lib/jev-compaction-state.mjs removes session directories whose newest file is older than OMC_JEV_ARCHIVE_DAYS days.
@@ -788,9 +788,10 @@ function positiveInt(raw, fallback) {
 // Session state. A Claude Code process loads the module once per session and calls register once.
 function freshState() {
   return {
-    // Following the private paths (privateByDirectory): the directory the session started in, and by loop (an agent id, undefined for the main loop) where
-    // the shell stood at the last summary of the host and what the last compaction of the module installed (its rows with marks, the calls it held).
-    startCwd: undefined, restarts: new Map(), dirRows: new Map(), dirCalls: new Map(), dirPaths: undefined,
+    // The directory the session started in (session.start), which the calls before a shell call are read from.
+    startCwd: undefined,
+    // Following the private paths (privateByDirectory), by loop (an agent id, undefined for the main loop): the calls the last compaction held, and whether a shell call stood in it.
+    dirCalls: new Map(), shellSeen: new Set(),
     sharedQueue: Promise.resolve(), compacting: 0, pausedUntil: 0, pauseReason: null, failedInRow: 0, noResponseAt: [], requests: 0,
     turnCount: 0, lastAttempt: -Infinity, hostCannot: false, compactWindow: undefined, windowTurn: -Infinity,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
@@ -805,7 +806,7 @@ let session = freshState();
 // the breaker, the endpoint, the state directory, the request limits, the own threshold, the private paths and the home directory.
 const BASE_ENV_KEYS = new Set([
   'OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT',
-  'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME', 'PWD', 'CDPATH', 'BASHOPTS', 'BASH_ENV',
+  'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME',
 ]);
 
 // Configuration from the process environment, with the settings' env as a fallback for a host that did
@@ -865,11 +866,6 @@ export async function readConfig($) {
     OS: await $.env.get('OS'),
     USERPROFILE: await $.env.get('USERPROFILE'),
     HOME: await $.env.get('HOME'),
-    // What the shell of a session inherits from the process that runs the hook, and may change where a directory is changed or where it starts (the process environment only).
-    PWD: await $.env.get('PWD'),
-    CDPATH: await $.env.get('CDPATH'),
-    BASHOPTS: await $.env.get('BASHOPTS'),
-    BASH_ENV: await $.env.get('BASH_ENV'),
   };
   // Read settings to fill activation values (OMC_JEV, TYPESAFE_API_KEY) and shared settings
   // (OMC_JEV_BREAKER, OMC_JEV_MAX_RPM), but only if they're needed. With a deadline to prevent stalls.
@@ -959,16 +955,8 @@ export async function readConfig($) {
     home: homeForState ? slash(homeForState) : undefined,
     toast: String(env.OMC_JEV_COMPACT_TOAST ?? '').trim() === '1',
     privatePaths,
-    // The home a ~ or $HOME in a command stands for, where the directory of a call is followed.
+    // The home a ~ in the path of a call stands for, where the directory of a call is read.
     privateHome: privatePaths.length && homeForPrivatePaths ? slash(homeForPrivatePaths) : undefined,
-    // What the shell of a session starts with from the environment (see standingIn): a CDPATH that is not empty, the shell option cdable_vars, a file BASH_ENV
-    // names (not read), a PWD and a HOME of its own.
-    shellEnv: {
-      cdpath: String(env.CDPATH ?? '') !== '' || /(?:^|:)cdable_vars(?::|$)/i.test(String(env.BASHOPTS ?? '')),
-      startup: String(env.BASH_ENV ?? '') !== '',
-      pwd: String(env.PWD ?? '') || undefined,
-      home: String(env.HOME ?? '') || undefined,
-    },
     pastes,
     pasteDir: stateDir ? `${stateDir}/compaction-pastes` : undefined,
     pasteMinChars: positiveInt(env.OMC_JEV_COMPACT_PASTE_MIN_CHARS, PASTE_MIN_CHARS),
@@ -1607,7 +1595,7 @@ function backgroundOutputFiles(messages, privatePaths, marks) {
   const ids = { secret: new Set(), held: new Set(), known: new Set(), privateSecret: new Set(), privateHeld: new Set() };
   // A call that reads the output file of an earlier one takes its secrecy (findCandidates holds its result the same way), and so do its own task and output file: the
   // chain of tasks is as secret as its first link. The indexes of the files so far (each file indexed once as it comes), read in the order of the calls. A file and an
-  // id whose call the private paths hold (it names one, or the walk held it for its directory) are marked private as well: a hold that came about only through
+  // id whose call the private paths hold (it names one, is a shell call, or the walk held it for its directory) are marked private as well: a hold that came about only through
   // such a link has a private cause of its own, so it is not subtracted from what the list withholds (withheldTexts).
   const secretFiles = fileIndex(out.secret);
   const heldFiles = fileIndex(out.held);
@@ -1617,9 +1605,9 @@ function backgroundOutputFiles(messages, privatePaths, marks) {
     if (m.role !== 'assistant') continue;
     for (const u of m.toolUses || []) {
       if (u.input?.run_in_background !== true || !results.has(u.tool_use_id)) continue;
-      const privateCause = namesPrivatePath(inputJson(u.input), privatePaths) || Boolean(marks?.secret.has(u.tool_use_id) || marks?.held.has(u.tool_use_id))
+      const privateCause = heldShell(u.tool, privatePaths) || namesPrivatePath(inputJson(u.input), privatePaths) || Boolean(marks?.secret.has(u.tool_use_id) || marks?.held.has(u.tool_use_id))
         || readsFile(u.input, secretPrivateFiles) || readsFile(u.input, heldPrivateFiles);
-      const list = touchesSecretPath(u.tool, u.input, privatePaths) || marks?.secret.has(u.tool_use_id) || readsFile(u.input, secretFiles) ? out.secret
+      const list = heldShell(u.tool, privatePaths) || touchesSecretPath(u.tool, u.input, privatePaths) || marks?.secret.has(u.tool_use_id) || readsFile(u.input, secretFiles) ? out.secret
         : (PROSE_TOOLS.has(u.tool) && anySecretPath(u.input, privatePaths)) || marks?.held.has(u.tool_use_id) || readsFile(u.input, heldFiles) || readsUnknownOutput(u.input, known) ? out.held : undefined;
       const head = results.get(u.tool_use_id).slice(0, OUTPUT_SCAN_CHARS);
       const named = [...head.matchAll(TASK_ID_IN_RESULT)].map((m) => m[1]);
@@ -1810,260 +1798,20 @@ function touchesSecretPath(tool, input, privatePaths) {
   return anySecretPath(input, privatePaths);
 }
 
-// --- private paths by the working directory of a call ----------------------------------------------
-// A call reaches a path of OMC_JEV_COMPACT_PRIVATE_PATHS without naming it: `cd <private directory>` in one call and `cat <file>` in the next, a relative
-// path, a Grep or Glob without a path. A row of the transcript holds no directory, so the shell's directory is followed through the commands (cd, pushd,
-// popd, Set-Location), from the directory the session started in, else from the one it stands in. A directory here is { dir, held }: the path when it can
-// be told, and the private path it is, or may be, inside. Every function is linear in the command or result it reads; none runs without a private path.
+// --- private paths by the directory of a call -------------------------------------------------------
+// A call can reach a path of OMC_JEV_COMPACT_PRIVATE_PATHS without naming it: a relative path, a Grep or Glob without a path. No shell command is read and no change
+// of directory is followed. With a private path configured, a call of a shell tool is held whole (heldShell); a call of another tool is read from the directory
+// the host tells while that is certain to be the one it ran in, and held otherwise (privateByDirectory).
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor']);
+const heldShell = (tool, privatePaths) => privatePaths.length > 0 && SHELL_TOOLS.has(tool);
 // Tools that open the path of one field, and tools that search under a directory (the session's when they name none).
 const FILE_PATH_FIELDS = { Read: 'file_path', Write: 'file_path', Edit: 'file_path', MultiEdit: 'file_path', NotebookEdit: 'notebook_path' };
 const SEARCH_TOOLS = new Set(['Grep', 'Glob', 'LS']);
-const CD_COMMANDS = new Set(['cd', 'pushd', 'popd']);
-const POWERSHELL_CD_COMMANDS = new Set([...CD_COMMANDS, 'chdir', 'set-location', 'sl', 'push-location', 'pop-location']);
-const SHELL_PREFIXES = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{', 'time', 'command', 'builtin']);
-// The prefixes after which a change may not have happened, or its failure may not show (`!` inverts the status).
-const BRANCH_PREFIXES = new Set(['then', 'elif', 'else', 'do', '!']);
-// The prefixes that take options before the command they run (`command -p cd`, `time -p cd`).
-const OPTION_PREFIXES = new Set(['command', 'time', 'builtin']);
-// The changes that may leave a private directory (runShell), the literal targets they may name, and the commands after which a call never leaves one.
-const PLAIN_CD = new Set(['cd']);
-const POWERSHELL_PLAIN_CD = new Set(['cd', 'chdir', 'set-location', 'sl']);
-// The parameters of Set-Location (and Push-Location) that take no value, and the ones whose value is the target: every other parameter, a common one
-// such as -ErrorAction included, takes the word after it (or the part after its colon) as its value. A parameter may be shortened to any prefix.
-const POWERSHELL_SWITCHES = ['passthru', 'verbose', 'debug', 'whatif', 'confirm'];
-// The aliases of the common switches, which are matched whole (-wi, of -WhatIf, makes no change at all: runShell).
-const POWERSHELL_SWITCH_ALIASES = new Set(['vb', 'db', 'cf']);
-const POWERSHELL_PATH_PARAMETERS = ['path', 'literalpath', 'pspath', 'lp'];
-// The words of a PowerShell call that may name a parameter: a dash-leading one, but not the value of a path parameter (-Path '-wi'), which is a path.
-// (The value of another parameter is kept: read as a switch it only keeps a private directory, or takes the one the command names.)
-function powershellParameters(args) {
-  const out = [];
-  for (let i = 0; i < args.length; i++) {
-    const w = args[i];
-    if (w === '-' || !w.startsWith('-')) continue;
-    out.push(w);
-    const name = w.slice(1).toLowerCase();
-    if (POWERSHELL_PATH_PARAMETERS.some((p) => p.startsWith(name))) i++; // -Path:x names no path parameter: its value is in it
-  }
-  return out;
-}
-function powershellTarget(args) {
-  for (let i = 0; i < args.length; i++) {
-    const w = args[i];
-    if (w === '-' || !w.startsWith('-')) return w;
-    if (w === '--') return args[i + 1]; // the end of the parameters: the next word is the path
-    const colon = w.indexOf(':');
-    const name = (colon < 0 ? w.slice(1) : w.slice(1, colon)).toLowerCase();
-    const path = name !== '' && POWERSHELL_PATH_PARAMETERS.some((p) => p.startsWith(name));
-    if (colon >= 0) {
-      if (path) return w.slice(colon + 1);
-      continue;
-    }
-    // the value of a path parameter is the next word, whatever it starts with (-Path '-secret'); the value of any other parameter is passed over
-    if (path) return args[i + 1];
-    if (!POWERSHELL_SWITCHES.some((s) => s.startsWith(name)) && !POWERSHELL_SWITCH_ALIASES.has(name)) i++;
-  }
-  return undefined;
-}
-const LITERAL_SHELL_TARGET = /^(?:\/|\.\.?(?:\/|$))[^$`*?[\]{}~\\'"!]*$/;
-const LITERAL_POWERSHELL_TARGET = /^(?:[a-z]:[\\/]|[\\/]|\.\.?(?:[\\/]|$))[^$`*?[\]{}~'"!]*$/i;
-// A word that leaves the rest of a command uncertain is opaque as well: `return`, `exit`, `break`, `continue` (and `throw` in PowerShell) may end the
-// script, the function or the loop before the next command runs.
-const OPAQUE_SHELL_WORDS = new Set(['function', 'eval', 'source', '.', 'exec', 'alias', 'unalias', 'trap', 'coproc', 'enable', 'declare', 'typeset',
-  'return', 'exit', 'logout', 'break', 'continue']);
-const OPAQUE_POWERSHELL_WORDS = new Set(['function', 'filter', '.', '&', 'iex', 'invoke-expression', 'invoke-command', 'icm', 'set-alias', 'new-alias', 'start-job',
-  'return', 'exit', 'break', 'continue', 'throw', 'trap']);
-// The word that opens a conditional construct or a loop (`if`, `while`, `until`, `for`, `case`, `select`) and the word that closes it: no command of the body of one is certain to run. The opening is read wherever it stands in the chain of prefixes of a command, so `for`, `case` and `select` are read even though they are none of the prefixes.
-// A word that assigns a variable for the command after it (X=1, X+=1, a[1]=x): not the verb.
-const ASSIGNMENT = /^\w+(?:\[[^\]]*\])?\+?=/;
-const CONSTRUCT_OPEN = new Set(['if', 'while', 'until', 'for', 'case', 'select']);
-// The statements of PowerShell with a block that may not run, or may run more than once. Its keywords are not case sensitive (`If`, `FOREACH`).
-const POWERSHELL_CONSTRUCT_OPEN = new Set(['if', 'elseif', 'else', 'while', 'until', 'for', 'foreach', 'switch', 'try', 'catch', 'finally', 'do', 'trap']);
-const opensConstruct = (word, powershell) => (powershell ? POWERSHELL_CONSTRUCT_OPEN.has(word.toLowerCase()) : CONSTRUCT_OPEN.has(word));
-// The words that open a loop: its body runs from where the shell stands after the round before it, so a change by a relative target leads further at every round and a pushd or
-// a popd in it runs any number of times. (A block of PowerShell never closes in the walk, so a loop of it stays open to the end of the command.)
-const LOOP_OPEN = new Set(['while', 'until', 'for', 'select']);
-const POWERSHELL_LOOP_OPEN = new Set(['while', 'until', 'for', 'foreach', 'do']);
-const opensLoop = (word, powershell) => (powershell ? POWERSHELL_LOOP_OPEN.has(word.toLowerCase()) : LOOP_OPEN.has(word));
-// A target of a change that names the same directory at every round of a loop.
-const SAME_AT_EVERY_ROUND = /^(?:[\\/]|[a-z]:|~|\$|-$)/i;
-// A command of PowerShell that ends with an opening brace opens a block (`& {`, `. {`, `ForEach-Object {`, `Invoke-Command -ScriptBlock {`, or
-// the brace of `if (...)` on a line of its own): the commands of the block may not run, so no definition or change in it is certain.
-const opensBlock = (words, powershell) => powershell && words.length > 0 && words[words.length - 1].endsWith('{');
-// The name of a command as its shell runs it, lower case: in Bash with the backslashes before a character of a name taken off (`c\d` is `cd`); in
-// PowerShell with a backtick before a character taken off (Set-Locati`on), a leading backslash and a module that qualifies it
-// (Microsoft.PowerShell.Management\Set-Location).
-const commandName = (word, powershell) => (powershell
-  ? word.replace(/`(.)/g, '$1').replace(/^\\/, '').replace(/^[a-z_][\w.]*\\(?=[^\\]+$)/i, '')
-  : unescaped(word)).toLowerCase();
-// Whether the word a command runs may run other code: a word of OPAQUE_SHELL_WORDS or OPAQUE_POWERSHELL_WORDS, and in Bash any word an expansion
-// builds (ex$@it, $cmd), which may be one of them.
-const opaqueWord = (word, powershell) => word !== undefined
-  && ((powershell ? OPAQUE_POWERSHELL_WORDS : OPAQUE_SHELL_WORDS).has(commandName(word, powershell)) || (!powershell && (/[$`]/.test(word) || (!word.includes('/') && word !== '[' && word !== '[[' && NAME_PATTERN.test(word)))));
-// The word a simple command runs, past its prefixes, the options of `command`, `time` and `builtin` (`command -p exit`), opening words and assignments,
-// as runShell reads its verb; undefined when it has none (`time ((x = 1<<2))`).
-function commandWord(words, powershell) {
-  let owner; // the prefix whose options are being read
-  for (const word of words) {
-    const plain = !powershell && word.includes('\\') ? unescaped(word) : word;
-    const w = plain === 'command' || plain === 'builtin' ? plain : word;
-    if (owner !== undefined && w.startsWith('-') && w !== '-') continue;
-    owner = OPTION_PREFIXES.has(w) ? w : undefined;
-    if (!(SHELL_PREFIXES.has(w) || CONSTRUCT_OPEN.has(w) || ASSIGNMENT.test(w))) return word;
-  }
-  return undefined;
-}
-// Whether the word a command runs stands behind `for`, `case` or `select`: the words of those constructs are
-// no commands (`case $m in ...` reads its selector word), so the word the walk reads there runs nothing.
-function behindWordList(words, powershell) {
-  let owner; // the prefix whose options are being read
-  for (const word of words) {
-    const plain = !powershell && word.includes('\\') ? unescaped(word) : word;
-    const w = plain === 'command' || plain === 'builtin' ? plain : word;
-    if (owner !== undefined && w.startsWith('-') && w !== '-') continue;
-    owner = OPTION_PREFIXES.has(w) ? w : undefined;
-    if (!(SHELL_PREFIXES.has(w) || CONSTRUCT_OPEN.has(w) || ASSIGNMENT.test(w))) return false;
-    if (WORDLIST_OPENERS.has(w)) return true;
-  }
-  return false;
-}
-// Whether the word a command runs sits behind `command` or `builtin`: both run it with the lookup of shell
-// functions suppressed (`command -v f` only describes one, `command f` and `builtin f` run no body of the
-// session), so a call whose verb stands behind either runs no body the session knows.
-function suppressedLookup(words) {
-  let owner; // the prefix whose options are being read
-  for (const word of words) {
-    const plain = word.includes('\\') ? unescaped(word) : word;
-    const w = plain === 'command' || plain === 'builtin' ? plain : word;
-    if (owner !== undefined && w.startsWith('-') && w !== '-') continue;
-    owner = OPTION_PREFIXES.has(w) ? w : undefined;
-    if (WORDLIST_OPENERS.has(w)) return false;
-    if (!(SHELL_PREFIXES.has(w) || CONSTRUCT_OPEN.has(w) || ASSIGNMENT.test(w))) return false;
-    if (w === 'command' || w === 'builtin') return true;
-  }
-  return false;
-}
-// The openers of the constructs whose words behind them are no commands (`for x in ...`, `case w in ...`,
-// `select x in ...`): the word they lead is the word of the construct, and no set or body runs behind them.
-const WORDLIST_OPENERS = new Set(['for', 'case', 'select']);
-const CONSTRUCT_CLOSE = new Set(['fi', 'done', 'esac']);
-// The text of the backslash escape of $'...' at `at` and its length (bash's ANSI-C quoting).
-const ANSI_C_ESCAPES = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?' };
-function ansiCEscape(command, at) {
-  const c = command[at + 1] ?? '';
-  if (c in ANSI_C_ESCAPES) return [ANSI_C_ESCAPES[c], 2];
-  const code = (re, base) => {
-    const m = re.exec(command.slice(at + 1));
-    const point = m ? parseInt(m[1], base) : -1;
-    return point >= 0 && point <= 0x10ffff ? [String.fromCodePoint(point), m[0].length + 1] : undefined; // beyond Unicode: kept as it stands
-  };
-  const coded = /[0-7]/.test(c) ? code(/^([0-7]{1,3})/, 8)
-    : c === 'x' ? code(/^x([0-9a-fA-F]{1,2})/, 16)
-      : c === 'u' ? code(/^u([0-9a-fA-F]{1,4})/, 16)
-        : c === 'U' ? code(/^U([0-9a-fA-F]{1,8})/, 16) : undefined;
-  if (coded) return coded;
-  if (c === 'c' && at + 2 < command.length) return [String.fromCharCode(command.charCodeAt(at + 2) & 0x1f), 3];
-  return ['\\' + c, 2]; // any other is kept as it stands
-}
-// The here-document that opens at `at` (`<<` or `<<-`, then a word): { length, mark, tabs }, the mark being the word after quote removal (`<<\)` ends at a line `)`,
-// `<<'a b'` at `a b`) and tabs whether leading tabs of its lines are dropped (`<<-`); null without a word.
-function heredocAt(command, at) {
-  let i = at + 2;
-  const tabs = command[i] === '-';
-  if (tabs) i++;
-  // blanks before the mark, also after a line continuation (removed: `<<\<newline>  EOF` is `<< EOF`)
-  while (command[i] === ' ' || command[i] === '\t' || (command[i] === '\\' && command[i + 1] === '\n')) i += command[i] === '\\' ? 2 : 1;
-  let mark = '';
-  const from = i;
-  for (; i < command.length && !/[\s;&|<>()]/.test(command[i]); i++) {
-    const c = command[i];
-    if (c === '\\' && command[i + 1] === '\n') i++; // a line continuation is removed
-    else if (c === '\\' && i + 1 < command.length) mark += command[++i];
-    else if (c === '$' && command[i + 1] === '"') continue; // $"..." is quoted like "..."
-    else if (c === '$' && command[i + 1] === '{') {
-      // a delimiter shaped like a parameter keeps its text as it stands: the word of a here-document is used with no
-      // expansion and no quote removal inside it, so its quotes stay (${x:-'END X'} ends the document, not ${x:-END X})
-      let depth = 0;
-      for (; i < command.length; i++) {
-        const ch = command[i];
-        if (ch === '{') depth++;
-        else if (ch === '}' && --depth === 0) { mark += ch; break; }
-        mark += ch;
-      }
-    }
-    else if ((c === '$' && command[i + 1] === '(') || c === '`') {
-      // a substitution in the mark is not run: its text up to its close is part of the mark (<<$(printf EOF), <<`x`)
-      let end = command.length;
-      // a backquote escaped in it closes nothing (`printf \`x\``)
-      if (c === '`') for (let j = i + 1; j < command.length; j++) { if (command[j] === '\\') j++; else if (command[j] === '`') { end = j + 1; break; } }
-      else for (let j = i + 1, depth = 0; j < command.length; j++) {
-        // a parenthesis quoted, escaped or backquoted in it opens or closes nothing ($(printf ')'), $(echo `printf )`))
-        if (command[j] === '\\') j++;
-        else if (command[j] === '`') for (j++; j < command.length && command[j] !== '`'; j++) { if (command[j] === '\\') j++; }
-        else if (command[j] === "'") j = command.indexOf("'", j + 1) < 0 ? command.length : command.indexOf("'", j + 1);
-        else if (command[j] === '"') for (j++; j < command.length && command[j] !== '"'; j++) { if (command[j] === '\\') j++; }
-        else if (command[j] === '(') depth++;
-        else if (command[j] === ')' && --depth === 0) { end = j + 1; break; }
-      }
-      mark += command.slice(i, end);
-      i = end - 1;
-    }
-    else if (c === '$' && command[i + 1] === "'") {
-      // $'...' is quoted like '...', with its backslash escapes expanded; a NUL ends this segment where it
-      // stands, and the word goes on with the segments and the parts after it (bash joins them: <<$'E\0F''G' ends at EG)
-      let text = '';
-      for (i += 2; i < command.length && command[i] !== "'"; i++) {
-        if (command[i] !== '\\') { text += command[i]; continue; }
-        const [text2, length] = ansiCEscape(command, i);
-        text += text2;
-        i += length - 1;
-      }
-      const nul = text.indexOf('\0');
-      if (nul >= 0) text = text.slice(0, nul);
-      mark += text;
-    } else if (c === "'") {
-      const close = command.indexOf("'", i + 1);
-      const end = close < 0 ? command.length : close;
-      mark += command.slice(i + 1, end);
-      i = end;
-    } else if (c === '"') {
-      // inside double quotes a backslash keeps only $, `, " and itself, and a line continuation is removed
-      for (i++; i < command.length && command[i] !== '"'; i++) {
-        if (command[i] === '\\' && command[i + 1] === '\n') { i++; continue; }
-        if (command[i] === '\\' && '$`"\\'.includes(command[i + 1] ?? ' ')) i++;
-        mark += command[i];
-      }
-    } else mark += c;
-  }
-  return i > from ? { length: i - at, mark, tabs } : null;
-}
-const RESET_NOTE = 'Shell cwd was reset to ';
-// The longest path followed (PATH_MAX of Linux): it keeps the work for each command bounded.
+// The longest path followed (PATH_MAX of Linux): it keeps the work for each path bounded.
 const PATH_CHARS_MAX = 4096;
-// The trace traceLine leaves of a shell call: the tool and the command, on one line and cut.
-const SHELL_TRACE = /^\[compacted\] (Bash|PowerShell)\((.*)\) - /gm;
-// The mark of a clipped trace of a call that changed the directory (markedSummary).
-const MOVED_MARK = / \[private path (.+), directory changed\]$/;
+// What shows that a shell ran before a row: the trace traceLine leaves of a shell call, and the tag of a command the user ran with `!`.
+const SHELL_TRACE = /^\[compacted\] (?:Bash|PowerShell|Monitor)\(/m;
 const TYPED_OPEN = '<bash-input>';
-const TYPED_CLOSE = '</bash-input>';
-// The commands a message of the user holds as run with `!`: each closed tag, found in one pass.
-function typedCommands(text) {
-  const out = [];
-  for (let open = text.indexOf(TYPED_OPEN); open >= 0;) {
-    const close = text.indexOf(TYPED_CLOSE, open + TYPED_OPEN.length);
-    if (close < 0) break;
-    out.push(text.slice(open + TYPED_OPEN.length, close));
-    open = text.indexOf(TYPED_OPEN, close);
-  }
-  return out;
-}
-
-// The private path a text names, as the names in a command or a line are matched: a part of a longer name counts.
-const privateName = (text, privatePaths) => {
-  const v = text.replace(/[\\/]+/g, '/').toLowerCase();
-  return privatePaths.find((p) => v.includes(p));
-};
 // A directory without the drive of a Windows path (c:/x, /c/x, /mnt/c/x): an entry from a root that names no drive (/x) is a start of it as well.
 const undriven = (path) => path.replace(/^(?:[a-z]:|(?:\/mnt)?\/[a-z](?=\/))/, '');
 // The private path a directory is, or is inside, by whole segments. An entry from a root (/x, ~/x, c:/x) is the start of such a directory; any other entry
@@ -2118,15 +1866,6 @@ function relativeTails(dir, privatePaths) {
   }
   return tails;
 }
-// The listed path a change of directory may lead into when its target is not known (the way back when it is not known), from the directory `dir` the
-// change runs in: the first listed entry below `dir` (or one `dir` ends in the start of), or undefined when none is. With `any` (a target that is not a
-// literal path, a name CDPATH may resolve against any directory) every entry may be it. A directory that is not known leads nowhere.
-function unknownTarget(dir, privatePaths, any) {
-  const entries = privatePaths.filter((p) => p !== '' && !p.startsWith('~'));
-  if (any) return entries[0] ?? privatePaths[0];
-  const start = dir?.replace(/^\/\//, '/');
-  return entries.find((p) => isAbsolutePath(p) && start !== undefined && p.startsWith(`${start}/`)) ?? relativeTails(start, privatePaths)[0]?.[1];
-}
 // The private path a word of a command or a pattern reaches from `dir`: an absolute one (also by ~ or $HOME), one with . or .. segments, or a relative one
 // that is a tail of an entry or goes below it. The parts of a word are read as well (`--file=x`, `@x`, a quoted script, a line of a here-document).
 function privateWord(word, dir, tails, privatePaths, home) {
@@ -2156,1712 +1895,6 @@ function privateListing(text, dirs, privatePaths) {
   }
   return undefined;
 }
-// A command as simple commands: the words of each (quotes removed), the operands of its redirections and the lines of a here-document apart
-// (`redirects`: they may stand anywhere in a simple command, also before its verb) and the operator before and after it. A parenthesis or backtick is
-// an operator of its own.
-// For each opening parenthesis of a command, the index of the one that closes it (none when it stays open), in one pass: the end of a Bash arithmetic
-// expression that opens with `((` ($((1<<2)), ((x = 1<<2))) is the one that closes its first parenthesis. Two subshells nested (((cd a); (cd b))) are
-// read as one too: a change in a subshell does not carry, and its words are searched all the same.
-function closingParentheses(command) {
-  const out = new Map();
-  const open = [];
-  const heredocs = [];
-  for (let j = 0; j < command.length; j++) {
-    // the body of a here-document is data: a quote or a parenthesis in it opens or closes nothing (<< outside a (( is no shift)
-    if (command[j] === '<' && command[j + 1] === '<' && command[j + 2] !== '<' && !open.some((o) => command[o + 1] === '(')) {
-      const here = heredocAt(command, j);
-      if (here) heredocs.push(here);
-      j += here ? here.length - 1 : 1;
-      continue;
-    }
-    if (command[j] === '\n' && heredocs.length) {
-      let at = j + 1;
-      while (heredocs.length) {
-        const { mark, tabs } = heredocs.shift();
-        while (at < command.length) {
-          const end = command.indexOf('\n', at);
-          const line = command.slice(at, end < 0 ? command.length : end);
-          at += line.length + 1;
-          if ((tabs ? line.replace(/^\t+/, '') : line) === mark) break;
-        }
-      }
-      j = at - 1;
-      continue;
-    }
-    // a parenthesis quoted, escaped or in a comment opens or closes nothing ($(( $(: '(') << 2 )), $(( $(printf 1 # ( and a newline) << 2 )))
-    if (command[j] === '\\') j++;
-    else if (command[j] === '#' && (j === 0 || /[\s;&|()]/.test(command[j - 1]))) j = command.indexOf('\n', j) < 0 ? command.length : command.indexOf('\n', j) - 1;
-    else if (command[j] === "'") j = command.indexOf("'", j + 1) < 0 ? command.length : command.indexOf("'", j + 1);
-    else if (command[j] === '"') for (j++; j < command.length && command[j] !== '"'; j++) { if (command[j] === '\\') j++; }
-    else if (command[j] === '(') open.push(j);
-    else if (command[j] === ')' && open.length) out.set(open.pop(), j);
-  }
-  return out;
-}
-// Whether only blanks stand from `at` to the end of its line (read from `at` only, so a scan of each character stays linear).
-const BLANKS_TO_LINE_END = /[ \t\r]*(?:\n|$)/y;
-const lineEndsAt = (command, at) => { BLANKS_TO_LINE_END.lastIndex = at; return BLANKS_TO_LINE_END.test(command); };
-function shellCommands(command, powershell) {
-  const out = [];
-  const heredocs = [];
-  const escape = powershell ? '`' : '\\';
-  let words = [];
-  let redirects = [];
-  let word;
-  let before = '';
-  let backquoted = false;
-  let redirecting = false; // the next word is the operand of a redirection
-  let closing; // closingParentheses, read once a (( needs it
-  const caseFrames = []; // the cases the command is in, the innermost last, each from its `case` word to its `esac`
-  const arithmeticEnd = (open) => {
-    closing ??= closingParentheses(command);
-    return closing.has(open) ? closing.get(open) + 1 : -1;
-  };
-  const endWord = () => {
-    if (word !== undefined) {
-      if (redirecting) redirects.push(word);
-      else {
-        words.push(word);
-        // The frame of a case opens at its word, takes the patterns at `in` and closes at the word `esac`,
-        // so the parens and the `|` of the pattern list come out of the tokenizer as operators of their own.
-        // The word `case` opens one wherever a command starts: first, or behind the words that open a construct, the
-        // negation and `time` (`! case x in ...`).
-        if (!powershell && word === 'case' && words.every((w, k) => k === words.length - 1 || CASE_AFTER.has(w) || (w === '-p' && words[k - 1] === 'time'))) caseFrames.push({ mode: 'init' });
-        else if (!powershell && caseFrames.length) {
-          if (words.length === 1 && word === 'esac') caseFrames.pop();
-          else if (caseFrames[caseFrames.length - 1].mode === 'init' && word === 'in') caseFrames[caseFrames.length - 1].mode = 'patterns';
-        }
-      }
-      redirecting = false;
-    }
-    word = undefined;
-  };
-  const cut = (after) => { endWord(); redirecting = false; out.push({ words, redirects, before, after }); words = []; redirects = []; before = after; };
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i];
-    const next = command[i + 1] ?? '';
-    if (powershell && c === '-' && word === undefined && command.startsWith('--%', i) && /^(?:[ \t\r\n|]|$)/.test(command.slice(i + 3, i + 4))) {
-      // The stop-parsing token of PowerShell: the rest of the line, up to a pipe, goes to the native command as it stands (a ; in it ends nothing).
-      const rest = command.slice(i + 3).search(/[\n|]/);
-      const end = rest < 0 ? command.length : i + 3 + rest;
-      words.push('--%', command.slice(i + 3, end));
-      i = end - 1;
-    } else if (!powershell && next === '(' && (c === '$' ? command[i + 2] === '(' : c === '(' && word === undefined && commandWord(words, false) === undefined)
-      && arithmeticEnd(c === '$' ? i + 1 : i) > 0) {
-      // An arithmetic expression of Bash is one word: its << and >> are shifts, not redirections.
-      const end = arithmeticEnd(c === '$' ? i + 1 : i);
-      word = (word ?? '') + command.slice(i, end);
-      i = end - 1;
-    } else if (powershell && c === '@' && (next === "'" || next === '"') && lineEndsAt(command, i + 2)) {
-      const eol = command.indexOf('\n', i + 2);
-      // A here-string of PowerShell (@' or @" at the end of a line): every line up to the one that starts with '@ or "@ is data, its quotes too.
-      const close = eol < 0 ? -1 : command.indexOf(`\n${next}@`, eol);
-      word = (word ?? '') + (eol < 0 ? '' : command.slice(eol + 1, close < 0 ? command.length : close));
-      i = close < 0 ? command.length : close + 2;
-    } else if (!powershell && c === '$' && next === "'") {
-      // ANSI-C quoting of Bash ($'cd'): the text with its backslash escapes expanded. A NUL ends the segment
-      // where it stands, and the word goes on with the next segment of it and with the rest of the command
-      // (bash turns $'/data/clients\0/x'$'y' into the word /data/clientsy and $'/work\0'$'/../clients' into
-      // /work/../clients), so the word is read the way the shell names it, and a change by it still leads
-      // into the listed path it names.
-      let text = '';
-      for (i += 2; i < command.length && command[i] !== "'"; i++) {
-        if (command[i] !== '\\') { text += command[i]; continue; }
-        const [x, length] = ansiCEscape(command, i);
-        text += x;
-        i += length - 1;
-      }
-      const nul = text.indexOf('\0');
-      if (nul >= 0) text = text.slice(0, nul);
-      word = (word ?? '') + text;
-    } else if (!powershell && c === '$' && next === '"') {
-      word ??= ''; // $"..." is quoted like "..."
-    } else if (c === "'" && powershell) {
-      // in PowerShell two single quotes in a row stand for one inside the quote ('Client''s')
-      let text = '';
-      for (i++; i < command.length && (command[i] !== "'" || command[i + 1] === "'"); i++) {
-        if (command[i] === "'") i++;
-        text += command[i];
-      }
-      word = (word ?? '') + text;
-    } else if (c === "'") {
-      const close = command.indexOf("'", i + 1);
-      const end = close < 0 ? command.length : close;
-      word = (word ?? '') + command.slice(i + 1, end);
-      i = end;
-    } else if (c === '"') {
-      let text = '';
-      for (i++; i < command.length && command[i] !== '"'; i++) {
-        if (command[i] === escape && command[i + 1] === '\n') { i++; continue; } // a line continuation is removed (a backtick one in PowerShell)
-        if (command[i] === escape && `"$\`${escape}`.includes(command[i + 1] ?? ' ')) i++;
-        text += command[i];
-      }
-      word = (word ?? '') + text;
-    } else if (c === escape && next && (powershell || !/[\w.-]/.test(next))) {
-      // A backslash of Bash keeps the character after it only where no name character follows (a backslash in a name
-      // stays in the word, read both ways later); a backtick of PowerShell keeps any character after it (Set-Locati`on,
-      // /data/cl`ients), and a backtick before a line ends it.
-      if (next !== '\n') word = (word ?? '') + next;
-      i++;
-    } else if (powershell && c === '<' && next === '#') {
-      // A block comment of PowerShell, <# to #>, over any number of lines: none of it runs.
-      const end = command.indexOf('#>', i + 2);
-      i = (end < 0 ? command.length : end + 2) - 1;
-    } else if (c === '#' && word === undefined) {
-      const end = command.indexOf('\n', i);
-      i = (end < 0 ? command.length : end) - 1;
-    } else if (c === '<' && next === '<') {
-      // A file descriptor right before the operator (3<<<, {fd}<<) is part of it, as with any redirection.
-      if (word !== undefined && /^(?:\d+|\{\w+\})$/.test(word)) word = undefined;
-      endWord();
-      const here = command[i + 2] === '<' ? null : heredocAt(command, i);
-      if (here) heredocs.push(here);
-      i += here ? here.length - 1 : command[i + 2] === '<' ? 2 : 1;
-      // The word of a here-string (<<< word) is the operand of a redirection, wherever it stands.
-      if (!here && command[i] === '<') redirecting = true;
-    } else if (c === '\n') {
-      let at = i + 1;
-      while (heredocs.length) {
-        const { mark, tabs } = heredocs.shift();
-        while (at < command.length) {
-          const end = command.indexOf('\n', at);
-          const line = command.slice(at, end < 0 ? command.length : end);
-          at += line.length + 1;
-          // The closing line is the mark alone, with no blank around it; only <<- drops its leading tabs.
-          if ((tabs ? line.replace(/^\t+/, '') : line) === mark) break;
-          redirects.push(line); // data: searched for private names, never a verb or an argument
-        }
-      }
-      // A new line after &&, || or a pipe goes on with it: the next command keeps that operator.
-      if (word !== undefined || words.length || redirects.length || !/[|&]$/.test(before) || before === '&') cut(';');
-      i = at - 1;
-    } else if (c === ';') {
-      // The end of a branch of a case (`;;`, `;&`, `;;&`): the patterns come after it. A plain `;` ends
-      // nothing of the case, and neither does a new line (bash takes `b)` after one for no pattern).
-      if (!powershell && caseFrames.length && (next === ';' || next === '&')) caseFrames[caseFrames.length - 1].mode = 'patterns';
-      cut(';');
-    } else if (!powershell && c === '(' && word !== undefined && '!@+?*'.includes(command[i - 1]) && extglobEnd(command, i) > 0) {
-      // An extended pattern of Bash (`!(g)`, `@(f|g)`, `+(f)`, `?(f)`, `*(f)`): the operator and the list in parentheses are one word,
-      // the way the shell reads it where extglob is on, and nothing inside it runs.
-      const end = extglobEnd(command, i);
-      word += command.slice(i, end);
-      i = end - 1;
-    } else if (c === '(' || c === ')') {
-      // A `(` and a `)` of the pattern list of a case (`(a)`, the `)` of `a)`) are parts of the pattern:
-      // they open no subshell and close none, so they come out of the stream as operators of their own.
-      if (c === '(') cut(!powershell && caseFrames.length && caseFrames[caseFrames.length - 1].mode === 'patterns' && word === undefined && !redirecting ? 'c(' : '(');
-      else if (!powershell && caseFrames.length && caseFrames[caseFrames.length - 1].mode === 'patterns') { cut('c)'); caseFrames[caseFrames.length - 1].mode = 'branch'; }
-      else cut(')');
-    }
-    else if (c === '`' && !powershell) {
-      // The backquote that opens a substitution stays in the word it opens in (as the `$` of `$(` does), so a command named by one is read as
-      // a name an expansion builds.
-      if (!backquoted) word = (word ?? '') + c;
-      cut(backquoted ? ')' : '(');
-      backquoted = !backquoted;
-    }
-    else if (c === '|' && command[i - 1] === '>' && !powershell) continue; // >| writes over a file
-    else if (c === '|') {
-      // The `|` of a pattern list (`a|b)`) is the separator of the alternatives of one branch, not a pipe.
-      const twice = next === '|';
-      const pattern = !powershell && caseFrames.length && caseFrames[caseFrames.length - 1].mode === 'patterns';
-      cut(pattern && !twice ? 'c|' : twice ? '||' : '|');
-      if (twice || next === '&') i++;
-    }
-    else if (c === '&' && next === '&') { cut('&&'); i++; }
-    else if (c === '&' && next !== '>' && command[i - 1] !== '>' && command[i - 1] !== '<') cut('&'); // >&, <& and &> duplicate or redirect
-    else if (c === '<' || c === '>') {
-      // A file descriptor right before the operator (2>, {fd}>) is part of it.
-      if (word !== undefined && /^(?:\d+|\{\w+\})$/.test(word)) word = undefined;
-      endWord();
-      redirecting = true;
-    } else if (' \t\r&'.includes(c)) endWord();
-    else word = (word ?? '') + c;
-  }
-  cut('');
-  return out;
-}
-// A word that stands for the directory before the last change, at the start of a path ($OLDPWD, ${OLDPWD}, ~-; the
-// name read in the case Bash writes it, in either case in PowerShell), and anywhere in a word (OLD_WORD, in either
-// case: a hit only ever holds a call back).
-const OLD_START = /^(?:~-|\$\{?OLDPWD\}?)(?=$|[\\/])/;
-const OLD_START_POWERSHELL = /^(?:~-|\$\{?oldpwd\}?)(?=$|[\\/])/i;
-const OLD_WORD = /(?:^|[\s"'`()=,;<>|&@])(?:~-(?![\w.-])|\$\{?oldpwd(?!\w))/i;
-// Bash drops a backslash before a character of a name; elsewhere in the module such a backslash is the separator of a Windows path.
-const unescaped = (word) => word.replace(/\\(?=[\w.-])/g, '');
-// The target of a Bash change: the first word that is no option, or `-`; after `--`, which ends the options, the word that follows whatever it starts with.
-function bashTarget(args) {
-  for (const [i, w] of args.entries()) {
-    if (w === '--') return args[i + 1];
-    if (w === '-' || !w.startsWith('-')) return w;
-  }
-  return undefined;
-}
-// The stack of pushd as a linked list, so that a snapshot of the shell costs nothing; `held` of its top is a private path of a directory anywhere in it.
-const shellStack = (top) => ({
-  top,
-  push(x) { this.top = { x, below: this.top, held: x.held ?? this.top?.held }; },
-  pop() { const was = this.top; this.top = was?.below; return was?.x; },
-});
-// The entries of a stack from the bottom up, or undefined when the walk cannot tell how many there are (a stack that never ends, one past the bound).
-const STACK_DEPTH_MAX = 256;
-function stackEntries(top) {
-  const entries = [];
-  for (let node = top; node !== undefined; node = node.below) {
-    if (node.below === node || entries.length >= STACK_DEPTH_MAX) return undefined;
-    entries.push(node.x);
-  }
-  return entries.reverse();
-}
-function stackOf(entries) {
-  const stack = shellStack(undefined);
-  for (const x of entries) stack.push(x);
-  return stack.top;
-}
-// The stack whose every entry is a directory the walk cannot tell, holding `held` (a stack that never ends, so that no popd comes to its bottom).
-function endlessStack(held) {
-  const endless = { x: { dir: undefined, held }, held };
-  endless.below = endless;
-  return endless;
-}
-// The joins of two states the shell may be in, where the walk cannot tell which of them it is in (the alternatives of a function, a change that may not
-// have happened, a call that has not finished, a command the user typed): the state that holds a private path stands; where neither does and they differ, the
-// one that reaches a private path by a relative path stands, and where both do (or one is unknown) the join is a state nobody can tell, private (any listed path).
-// A directory that reaches one: an unknown one, or one a relative path leads from into a listed path.
-const reachesPrivate = (x, privatePaths) => x !== undefined && (x.dir === undefined ? x.held === undefined : relativeTails(x.dir, privatePaths).length > 0);
-// The directory (or the way back, undefined when there is none) the shell may be in.
-function joinAt(a, b, privatePaths) {
-  if (a === b || (a !== undefined && b !== undefined && a.dir === b.dir && a.held === b.held)) return a;
-  if (a?.held !== undefined && b?.held !== undefined) return { dir: a.dir === b.dir ? a.dir : undefined, held: a.held };
-  if (a?.held !== undefined || b === undefined) return a;
-  if (b.held !== undefined || a === undefined) return b;
-  const reachesA = reachesPrivate(a, privatePaths);
-  const reachesB = reachesPrivate(b, privatePaths);
-  if (reachesA && reachesB) return { dir: undefined, held: unknownTarget(undefined, privatePaths, true) };
-  return reachesA ? a : b;
-}
-// The stack of directories the shell may have: the same entries when both have them, else a stack whose entries are none the walk can tell (private when an entry,
-// or the directory `at` the shell stands in where a popd of the shorter stack leaves it, may reach a private path).
-function joinTop(a, b, privatePaths, at) {
-  if (a === b) return a;
-  const x = stackEntries(a);
-  const y = stackEntries(b);
-  if (x !== undefined && y !== undefined && x.length === y.length && x.every((e, i) => e.dir === y[i].dir && e.held === y[i].held)) return a;
-  const reaches = x === undefined || y === undefined || (x.length !== y.length && reachesPrivate(at, privatePaths)) || [...x, ...y].some((e) => reachesPrivate(e, privatePaths));
-  return endlessStack(a?.held ?? b?.held ?? (reaches ? unknownTarget(undefined, privatePaths, true) : undefined));
-}
-// The private path a binding of PWD, OLDPWD or HOME holds in either of two states (the path the call named when it bound it, else that it is bound).
-const joinBound = (a, b) => (typeof a === 'string' ? a : typeof b === 'string' ? b : a ?? b);
-// The variables both states know with the same value.
-function joinVars(a, b) {
-  if (a === b) return a;
-  if (a === undefined || b === undefined) return undefined;
-  const out = {};
-  for (const [name, value] of Object.entries(a)) if (Object.hasOwn(b, name) && b[name] === value) out[name] = value;
-  return out;
-}
-// A word that is a number with a sign, an index of the stack.
-const STACK_INDEX = /^[+-]\d+$/;
-// A word that starts with an expansion, a pattern or an escape may be an option, an index or several words once the shell has read it.
-const STACK_WORD_EXPANDED = /^[$`*?[{\\]/;
-// The transition of the stack of directories of Bash, written after builtins/pushd.def of Bash 5.2.37 (pushd_builtin, popd_builtin). The list of that
-// file (pushd_directory_list) holds the entries below the directory of the shell, the last one the entry `popd` takes: `entries` here, the bottom
-// first. The directory of the shell (`now`) is no entry of the list; `dirs` shows it first.
-//   pushd DIR       cd DIR, and the directory the shell left is appended (add_dirstack_element (current_directory))
-//   pushd -n DIR    no cd, and the word DIR itself is appended (add_dirstack_element (savestring (list->word->word))); words behind DIR are not read
-//   pushd           the last entry and the directory of the shell change places (no entry: an error, nothing changes)
-//   pushd +N, -N    rotates the list with the directory of the shell as part of it and goes to the directory the rotation brings to the top; with -n the
-//                   shell stays, and the entry the rotation brings there is dropped (the C loop puts `temp` into the slot it frees and then frees it)
-//   popd            goes to the last entry and drops it; popd +0, and popd -N with N the size of the list, do the same
-//   popd +N, -N     drops another entry and changes no directory; popd -n drops what it names without a change of directory in every form
-//   an index out of range, a popd with no entry: an error, nothing changes
-// `ways.go(word)` is the place a `cd` to the word leads to, `ways.store(word)` what a word kept by pushd -n stands for when it is taken, `ways.read(word)`
-// the word with a variable the walk knows replaced by its value. Returns { top, cd } (`cd` is the place the shell moves to, undefined when it stays) or
-// undefined when the form is not read exactly (a word an expansion builds or spells, an option the walk does not know, an index into a stack whose
-// length is not known): the caller then takes the stack for one whose entries it cannot tell.
-function dirStackStep(verb, args, now, top, ways) {
-  const push = verb.startsWith('push');
-  const words = args.map((w) => ways.read(w));
-  const keep = { top, cd: undefined };
-  const swapped = () => {
-    if (top === undefined) return keep;
-    const stack = shellStack(top);
-    const x = stack.pop();
-    stack.push(now);
-    return { top: stack.top, cd: x };
-  };
-  const withEntry = (entry) => {
-    const stack = shellStack(top);
-    stack.push(entry);
-    return stack.top;
-  };
-  if (push) {
-    const skipped = words[0] === '--'; // a first `--` ends the options of pushd before they are read
-    let i = skipped ? 1 : 0;
-    if (i >= words.length) return swapped();
-    let nocd = false;
-    let num;
-    for (; !skipped && i < words.length; i++) {
-      const w = words[i];
-      if (STACK_WORD_EXPANDED.test(w) || w === '') return undefined;
-      if (w === '-n') nocd = true;
-      else if (w === '--') { i++; break; }
-      else if (w === '-') break;
-      else if (STACK_INDEX.test(w)) {
-        const size = stackEntries(top)?.length;
-        if (size === undefined) return undefined;
-        num = w[0] === '-' ? size - Number(w.slice(1)) : Number(w.slice(1));
-        if (num > size || num < 0) return keep;
-      } else if (/^[+-]/.test(w)) return undefined;
-      else break;
-    }
-    const list = words.slice(i);
-    if (num !== undefined) {
-      const entries = stackEntries(top);
-      let temp = now;
-      if (num === 0) return { top, cd: nocd ? undefined : temp };
-      do {
-        const last = entries[entries.length - 1];
-        for (let j = entries.length - 2; j > -1; j--) entries[j + 1] = entries[j];
-        entries[0] = temp;
-        temp = last;
-        num--;
-      } while (num);
-      return { top: stackOf(entries), cd: nocd ? undefined : temp };
-    }
-    if (list.length === 0) return keep;
-    if (list[0] === '' || STACK_WORD_EXPANDED.test(list[0])) return undefined;
-    if (nocd) return { top: withEntry(ways.store(list[0])), cd: undefined };
-    if (list.length !== 1) return undefined; // cd takes one directory
-    const cd = ways.go(list[0]);
-    return { top: withEntry(now), cd };
-  }
-  let nocd = false;
-  let direction = '+';
-  let which = 0;
-  for (const w of words) {
-    if (STACK_WORD_EXPANDED.test(w)) return undefined;
-    if (w === '-n') nocd = true;
-    else if (w === '--') break;
-    else if (STACK_INDEX.test(w)) { direction = w[0]; which = Number(w.slice(1)); } else return undefined;
-  }
-  const dropTop = () => ({ top: top.below, cd: nocd ? undefined : top.x });
-  if (direction === '+' && which === 0) return top === undefined ? keep : dropTop();
-  const entries = stackEntries(top);
-  if (entries === undefined) return undefined;
-  const size = entries.length;
-  if (which > size || (size === 0 && which === 0)) return keep;
-  if (direction === '-' && which === size) return dropTop();
-  const at = direction === '+' ? size - which : which;
-  if (at < 0 || at >= size) return keep;
-  entries.splice(at, 1);
-  return { top: stackOf(entries), cd: undefined };
-}
-// Whether `dirs` with these words empties the stack (builtins/pushd.def, dirs_builtin): it reads its words one after the other, `-c` is one of the letters it
-// takes as a word of its own (`-cv` is no option: an error before anything is cleared), and the stack is cleared after the loop, before any index is
-// checked. Undefined when a word starts with an expansion (it may spell `-c`).
-function dirsClears(args) {
-  let clears = false;
-  for (const w of args) {
-    if (STACK_WORD_EXPANDED.test(w) || w === '') return undefined;
-    if (w === '-c') clears = true;
-    else if (w === '--') break;
-    else if (!(w === '-l' || w === '-p' || w === '-v' || STACK_INDEX.test(w))) return false;
-  }
-  return clears;
-}
-// The commands of one call with the bodies of its function definitions taken out (they do not run where they are
-// defined) and the calls of the functions defined before, here or in an earlier call of the session, replaced by
-// their bodies, `depth` calls deep at most. A definition is a function only when a brace body follows it
-// (`name () { ...; }`, `function name { ...; }`): the parentheses of a substitution (`cd \`cat current\``) read the
-// same up to the body, so the body decides. A body runs only where its function is called; a call of a function the
-// transcript never defined changes nothing here, so it keeps the directory the walk stands in.
-// A definition that may not have run (behind && or ||, or inside a construct) does not replace the body the name
-// has: the calls of the name are read for what either body would reach, each body from the directory of the
-// call (a marker between the bodies returns the shell to it), and the call ends where the private one of the
-// bodies leaves the shell.
-// The commands one call may grow to: calls of calls add a body per call a level (n, then n^2, n^3 and n^4
-// commands out of n calls a level), which one call alone would let hold the compaction. Past the bound the
-// expansion of a call is not read, and the call is held for what any body would reach, whatever its own
-// words name: the body may have run anywhere, so the walk takes the session into a private state of an
-// unknown directory and holds the read the call names, the way the words of an unread body end it.
-const SPLICE_COMMANDS_MAX = 4096;
-// The state a session past the bound of the expansion ends in when no listed path is named anywhere in
-// the call: a private one of an unknown directory, never a word of the body it carries.
-const UNBOUNDED_HOLD = 'a call past the bound of its expansion';
-// The state a session ends in when a call reads its arguments (a positional parameter, `$@`, `$*`, a default `${1:-x}`) in a
-// command that runs where a directory is changed or code is run that may change it: the walk binds no argument, so it cannot
-// tell where the call left the shell, and a private state of an unknown directory is held instead.
-const ARGUMENTS_HOLD = 'a call that changes the directory by its arguments';
-// The state a session ends in when a PowerShell call defines a function inside a block (`if ($x) { function Go { ... } }`): the walk reads a
-// definition only at the start of a command, so whether the block ran, and which body the name has after it, is not told. The call is held, and a
-// private state of an unknown directory with it.
-const BLOCK_DEFINITION_HOLD = 'a call that defines a function inside a block';
-// A reading of a positional parameter or a list of them: `$1`..`$9`, `${1}`, `${1:-x}`, `${!1}`, `$@`, `$*`, `$#`, `${@}`, and
-// the argument `getopts` takes off them (`$OPTARG`).
-const POSITIONAL_WORD = /\$\{?!?(?:[1-9@*#]|_(?!\w)|OPTARG\b)/;
-// The same in PowerShell: the automatic variables a function reads its arguments by, and the `param` block that names them.
-const POSITIONAL_POWERSHELL = /\$(?:args|PSBoundParameters|MyInvocation|PSCmdlet|input|PSItem)\b|\$_(?!\w)|^param\b|\bparam\s*\(/i;
-// The state a session ends in when a call runs code the walk does not read (`source ./setup.sh`, `. ./setup.sh`, `eval "$(cat setup.sh)"`, `trap`, a verb an
-// expansion builds, in PowerShell dot-sourcing, Invoke-Expression, Invoke-Command): that code may change the directory of this shell, and what it changes it to
-// is not told, so the directory is not known, and a read is held as in a private one until a plain cd to a known directory.
-const UNREAD_HOLD = 'a call that runs code the walk does not read';
-// The verbs that run code the walk does not read in the shell itself (the others of OPAQUE_SHELL_WORDS and OPAQUE_POWERSHELL_WORDS leave the directory alone).
-const UNREAD_SHELL_WORDS = new Set(['eval', 'source', '.', 'trap']);
-const UNREAD_POWERSHELL_WORDS = new Set(['.', 'iex', 'invoke-expression', 'invoke-command', 'icm']);
-// The mark a trace carries for a call held for a reason that names no path (markedSummary writes it where the path stands).
-const HOLD_MARK = new RegExp(` \\[private path (${[UNBOUNDED_HOLD, ARGUMENTS_HOLD, BLOCK_DEFINITION_HOLD, UNREAD_HOLD].join('|')})(?:, directory changed)?\\]$`);
-// The marker between the bodies of a name a branch redefined: the walk reads each body from the directory of the
-// call, and runShell returns the shell to it at the marker. The call of the name carries `union` while its bodies
-// run; runShell ends it at the marker that follows the last body.
-const UNION_SWITCH = { words: [], redirects: [], after: ';', union: 'switch' };
-// The words of Bash after which a command begins with no semicolon behind it (the reserved words that head or
-// close a construct, the negation, `time` and the word a brace group opens with): a brace word behind
-// one opens or closes the body of a definition (`fi }` ends it, `then { :; }` opens a group in it, and
-// the group that stands where the body begins opens behind the body's own brace: `{ { :; }`), where a
-// brace of an argument closes nothing.
-const COMMAND_STARTS_AFTER = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time', 'fi', 'done', 'esac', '{']);
-// The words a definition may stand behind in one command: the ones that open a construct, the negation and
-// `time` (`then f() { ...; }` defines f). A word that closes one takes none: bash refuses `fi f() { ...; }`.
-const CASE_AFTER = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time', '{']);
-const DEFINITION_AFTER = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time']);
-// How many words in front of the first command of a line open constructs or prefix it (`then`, `{ {` in Bash, `! time`) before the word that may name a definition.
-// A brace in PowerShell opens a script block, which a definition inside is read for by its own rule.
-// The index of the first command from `at` on that is not a line break: the tokenizer gives a newline as a command with no words and no redirects.
-const lineBreaks = (commands, at) => {
-  let q = at;
-  while (commands[q] !== undefined && commands[q].words.length === 0 && commands[q].redirects.length === 0 && commands[q].after === ';') q++;
-  return q;
-};
-const definitionLead = (words, powershell) => {
-  let n = 0;
-  while (n + 1 < words.length && (DEFINITION_AFTER.has(words[n]) || (!powershell && words[n] === '{'))) n++;
-  return n;
-};
-// A name of a function Bash accepts, read off bash 5.2: a word with no `$`, backtick, backslash or `=` in it
-// (those read as an expansion, an escape, quoting or an assignment, not as the name), led by a character that
-// starts no option, no comment and no negation (bash refuses `-`, `+` and `%` there, and `#` comments the word
-// away; `=foo` bash takes, a `=` later in the word it refuses), and any character beyond ASCII anywhere in it.
-// The rest may hold `-`, `+`, `%`, `#` too (`foo+bar`, `foo#bar`), and `[` of a name bash refuses while this
-// class takes it: a name the tracker takes without bash holds a definition too much, never lets one through.
-// eslint-disable-next-line no-control-regex -- the class of Bash beyond ASCII is everything but the control range
-const FUNCTION_NAME = /^(?:[\w.^!\]}=:,@~*?[{/]|[^\x00-\x7F])(?:[\w.^!\]}:,@~*?[{/#!%+;-]|[^\x00-\x7F])*$/u;
-// With the `function` keyword a name may also start with `-`, `+` or `.` (`function -x`).
-// eslint-disable-next-line no-control-regex -- the class of Bash beyond ASCII is everything but the control range
-const FUNCTION_NAME_KEYWORD = /^(?:[-+.]|[\w.^!\]}=:,@~*?[{/]|[^\x00-\x7F])(?:[\w.^!\]}:,@~*?[{/#!%+;-]|[^\x00-\x7F])*$/u;
-// A word a brace expansion may spell before the command lookup runs, read conservatively: a word with a
-// brace and a comma or a range anywhere in it (`f{,}` is `f f`, `{f,g}` is `f g`, `f{1..3}` is `f1 f2 f3`,
-// and `f{,{x}}` is `f f{x}`, where the group with no alternatives inside stays literal and the list with
-// the empty alternative still runs `f`). The word it makes may be the name of a body the session knows.
-// The quotes a word lost in the tokenizer may have kept the braces literal (`'{f,}'` runs nothing), so
-// such a word is read as an expanding one, and a word with neither a comma nor a range in it (`f{}`)
-// stays as it stands, the way bash reads it.
-// Where the list in parentheses of an extended pattern that opens at `at` ends (the index behind its closing parenthesis, nested lists,
-// quotes and backslashes read), or -1 when it does not close.
-function extglobEnd(command, at) {
-  let depth = 0;
-  for (let j = at; j < command.length; j++) {
-    const c = command[j];
-    if (c === '\\') j++;
-    else if (c === "'" || c === '"') {
-      for (j++; j < command.length && command[j] !== c; j++) if (c === '"' && command[j] === '\\') j++;
-    } else if (c === '(') depth++;
-    else if (c === ')' && --depth === 0) return j + 1;
-  }
-  return -1;
-}
-// A word that names a command by a pattern: a glob (`f*`, `f?`, `[f]`), an extended pattern (`!(g)`, `@(f|g)`, `+(f)`) or a pattern of zsh
-// (`^g`, `f~g`, `f#`, `<1-9>`). Where a file of the
-// name exists it expands to the name of a function or of a builtin, none of which the tracker can read from the word.
-const NAME_PATTERN = /[*?[^]|[!@+]\(|.[~#]|<\d*-\d*>/;
-const BRACE_EXPANSION = (verb) => verb.includes('{') && (verb.includes(',') || verb.includes('..'));
-// PowerShell reads its keywords without regard to case, `filter` defines a function as `function` does, and a name of a
-// function stands behind the scope it lives in (`global:`, `script:`, `local:`, `private:`) or none: a call finds the
-// function by its name alone. A name is read in lower case, without the scope prefix: all the key a PowerShell
-// definition and the call of it share.
-const POWERSHELL_FUNCTION_KEYWORD = /^(?:function|filter)$/i;
-const GLOBAL_SCOPE = /^(?:global|script):/i;
-// The commands of PowerShell that run a block or a string as code.
-const POWERSHELL_INVOKERS = new Set(['invoke-command', 'icm', 'invoke-expression', 'iex']);
-const functionKey = (name, powershell) => (powershell
-  ? name.toLowerCase().replace(/^(?:global|script|local|private):/, '')
-  : name);
-// The record a `readonly -f` leaves at the end of the body of a name: the name is held against redefinition, so a
-// later definition may fail and leave the body, and keeps both from then on.
-// The message of a shell that refused to redefine a function held by `readonly -f` (bash: `g: readonly function`).
-const READONLY_FUNCTION = /\bread-?only function\b/i;
-// The words of Bash that may hold a function against redefinition, or run a text that does (readonlyFunctions reads the rest).
-const READONLY_WORDS = new Set(['readonly', 'declare', 'typeset', 'eval']);
-const READONLY_PIN = { words: [], redirects: [], after: '', pinned: true };
-// The names a `readonly -f` holds (`declare -fr`, `typeset -fr` and the like): the operands of a command that names
-// functions (-f) and makes them read-only. '*' stands for every function the session has, where the names cannot be
-// told: an operand an expansion or a pattern builds, the text of an eval that holds such a command, and in PowerShell
-// the option that makes a function read-only (`Set-Item function:Go -Options ReadOnly`).
-function readonlyFunctions(words, verb, powershell) {
-  if (powershell) {
-    if (!words.some((w) => /read-?only|constant/i.test(w))) return [];
-    return words.flatMap((w) => { const m = /^(?:-\w+:)?['"]?function:\\?(.+?)['"]?$/i.exec(w); return m ? [/[*?[]/.test(m[1]) ? '*' : m[1]] : []; });
-  }
-  const name = verb.includes('\\') ? unescaped(verb) : verb; // Bash tells the case of a name apart
-  if (name === 'eval') return words.some((w) => /\b(?:readonly|declare|typeset)\b/.test(w)) && words.some((w) => /(?:^|\s)-[a-zA-Z]*f/.test(w)) ? ['*'] : [];
-  if (name !== 'readonly' && name !== 'declare' && name !== 'typeset') return [];
-  let letters = '';
-  let options = true;
-  const names = [];
-  for (const w of words.slice(words.indexOf(verb) + 1)) {
-    if (options && w === '--') options = false;
-    else if (options && /^[-+]./.test(w) && !NAME_PATTERN.test(w)) { if (w[0] === '-') letters += w.slice(1); } else names.push(/[$`*?[]/.test(w) || NAME_PATTERN.test(w) ? '*' : w);
-  }
-  return letters.includes('f') && (name === 'readonly' || letters.includes('r')) ? names : [];
-}
-// The words of a command that may end the body or the shell it stands in (endingWord reads the rest of the command).
-const ENDING_WORDS = new Set(['return', 'exit', 'exec', 'eval', 'trap', 'kill', 'set', 'source', '.', 'throw']);
-// What a command ends when it runs: 'return' (the function or sourced script it stands in; PowerShell's throw ends
-// the statements of the block too), 'exit' (the shell: exit, and exec with a command to run), 'eval' (a command that
-// may end either: a text it runs, a kill of the shell, `set -e`); '' for any other command.
-// `command -v exit` only describes the word.
-function endingWord(words, verb, powershell) {
-  const name = powershell ? commandName(verb, true) : verb.includes('\\') ? unescaped(verb) : verb;
-  if (!ENDING_WORDS.has(name)) return '';
-  const at = words.indexOf(verb);
-  if (words.slice(0, at).some((w) => /^-[a-z]*[vV]/i.test(w)) && words.slice(0, at).includes('command')) return '';
-  if (name === 'return' || (powershell && name === 'throw')) return 'return';
-  if (name === 'exit' || (!powershell && name === 'exec' && words.length > at + 1)) return 'exit';
-  if (powershell) return '';
-  // The text of eval runs in the shell itself, and so does a file sourced and the handler of a trap: a return or an exit
-  // it holds may end the body or the shell. A kill of the shell itself ends it, and `set -e` makes a failing command end it.
-  const rest = words.slice(at + 1);
-  if (name === 'source' || name === '.') return 'eval';
-  if ((name === 'eval' || name === 'trap') && rest.some((w) => /(?:^|[\s;&|({])(?:return|exit)\b/.test(w))) return 'eval';
-  if (name === 'kill' && rest.some((w) => /\$\$|\$\{\$\}|\$BASHPID/.test(w))) return 'eval';
-  if (name === 'set' && rest.some((w, k) => /^-[a-z]*e/i.test(w) || (/^-o$/.test(w) && /^errexit$/i.test(rest[k + 1] ?? '')))) return 'eval';
-  return '';
-}
-// Whether a word that opens a construct or a brace group stands in the command before the word it runs.
-const OPENS_BEFORE = (words, verb) => words.slice(0, words.indexOf(verb)).some((w) => (SHELL_PREFIXES.has(w) && !OPTION_PREFIXES.has(w) && w !== '!') || CONSTRUCT_OPEN.has(w));
-function shellFunctions(commands, bodies, powershell, depth, budget = { left: SPLICE_COMMANDS_MAX, exit: 0 }, tables = [], mayFail = false, apart = false) {
-  const out = [];
-  let returned = 0; // whether this body has returned: 1 it may have, 2 it certainly has (nothing behind it runs)
-  let braces = 0; // the brace groups open at the command the walk is at
-  let constructs = 0; // the conditional constructs and loops a definition stands in: one of them may not run
-  // The command where the brace body that opens at `start`, `wordIndex` words into its first command, ends (its brace
-  // words counted like parentheses), or -1.
-  const endOf = (start, wordIndex) => {
-    let depth = 0;
-    const last = Math.min(commands.length, start + 256);
-    for (let q = start; q < last; q++) {
-      // The words of a command that closes a branch of a case are the words of its pattern (a `}`
-      // quoted, bash takes it): a brace there is the pattern, it opens and closes nothing of the body.
-      if (q !== start && commands[q].after === 'c)') continue;
-      const ws = commands[q].words;
-      for (let r = q === start ? wordIndex : 0; r < ws.length; r++) {
-        // A brace word opens or closes the body only where a command begins: anywhere else it is an
-        // argument of the command (`echo "{"`, `echo \}`), and bash runs the commands after the
-        // definition all the same. A command begins at the first word of a command and after a word
-        // that heads or closes a construct or a brace group (`fi }` closes the body, `then { :; }`
-        // opens a group in it, `{ { :; }` opens one where the body begins). The brace of a body
-        // written with the keyword opens behind the name of the definition it belongs to where the
-        // word `function` itself begins a command (`function g {`, `then function g {` in the words
-        // of another body); where `function` is an argument of the command (`echo function x {`) the
-        // brace behind the name is an argument too, and counted as a body it would swallow the read
-        // that stands behind the inner definition.
-        // The brace the body opens with stands where the definition says.
-        const begins = r === 0 || COMMAND_STARTS_AFTER.has(ws[r - 1]);
-        if (ws[r] === '{' && (depth === 0 || begins || ((r - 2 === 0 || COMMAND_STARTS_AFTER.has(ws[r - 3])) && ws[r - 2] === 'function'))) depth++;
-        else if (ws[r] === '}' && begins) { depth--; if (depth === 0) return q; }
-      }
-    }
-    return -1;
-  };
-  // The command where the subshell that opens before `start` (the body of a definition written `f() ( ...; )`,
-  // or `function f ( ...; )` where the `(` stands behind the name) closes: the command whose `)` brings the
-  // `open` parentheses of the body back to nothing, or -1. The parens of a pattern of a case come out of the
-  // tokenizer as operators of their own and count none.
-  const endOfGroup = (start, open = 0) => {
-    let depth = open;
-    const last = Math.min(commands.length, start + 256);
-    for (let q = start; q < last; q++) {
-      if (commands[q].after === '(') depth++;
-      else if (commands[q].after === ')' && --depth === 0) return q;
-    }
-    return -1;
-  };
-  // The tables of the shells the call runs in, one per open subshell, per list and per pipeline member, pushed in
-  // the order their shells open. A definition is read and written in the table of the shell it runs in: a body
-  // finds the definitions its shell has, the ones of the shells around it and the ones of the session, and the
-  // table of a shell that runs apart dies with it.
-  const base = tables.length;
-  // The one place a name is read: PowerShell finds a function by the name it was defined with in either case, and
-  // behind a scope prefix or none (so both the definition and the lookup go through here), where Bash tells
-  // two spellings apart.
-  const find = (name) => {
-    const key = functionKey(name, powershell);
-    // A name behind `global:` or `script:` is the function of the shell itself, not one a call of a function defined.
-    const outer = powershell && GLOBAL_SCOPE.test(name) ? tables.findIndex((t) => t.kind === 'scope') : -1;
-    for (let i = (outer >= 0 ? outer : tables.length) - 1; i >= 0; i--) { const body = tables[i].map.get(key); if (body !== undefined) return body; }
-    return bodies.get(key);
-  };
-  // The table the functions of the shell itself live in: PowerShell gives a call of a function a scope of its own (a
-  // table of kind `scope`, opened where the body of the call is read), so the shell's table is the one under the
-  // outermost scope. Bash and zsh open none: the table the walk is in is the shell's.
-  const shellTable = () => {
-    const outer = tables.findIndex((t) => t.kind === 'scope');
-    return outer < 0 ? tables[tables.length - 1]?.map ?? bodies : outer > 0 ? tables[outer - 1].map : bodies;
-  };
-  // A definition goes to the table the walk is in; behind `global:` or `script:` it goes to the shell's, where it outlives
-  // the call. A hold on a function (a read-only option) goes to the table that has the function.
-  const put = (name, value, pin = false) => {
-    const key = functionKey(name, powershell);
-    if (powershell && GLOBAL_SCOPE.test(name)) { shellTable().set(key, value); return; }
-    if (powershell && pin) {
-      const owner = tables.findLast((t) => t.map.has(key))?.map ?? (bodies.has(key) ? bodies : undefined);
-      if (owner !== undefined) { owner.set(key, value); return; }
-    }
-    const top = tables[tables.length - 1];
-    if (top !== undefined) top.map.set(key, value);
-    else bodies.set(key, value);
-  };
-  // A definition that may not have replaced the body the name has (it stands where it may not run, the call it
-  // stands in may have failed, a `readonly -f` may hold the name) keeps both: the bodies stand between the markers of
-  // a union, and the walk reads each of them.
-  const install = (name, fresh, unsure) => {
-    const old = find(name);
-    // A definition that may not have happened leaves the name with the body it had, or with none: the bodies are alternatives, an empty one among them.
-    put(name, unsure || mayFail || old?.some((x) => x.pinned === true) ? [...(old ?? []), UNION_SWITCH, ...fresh] : fresh);
-  };
-  // The state of the end of a body or of the shell: the larger of the two (0 none, 1 maybe, 2 certain).
-  const stopped = () => Math.max(budget.exit, returned);
-  // The table of a shell that ends: its definitions go to the shell that opened it, or die with a shell that ran
-  // apart (a member behind a pipe, an asynchronous list, a subshell).
-  const settle = (map, keep) => {
-    tables.pop();
-    if (!keep) return;
-    const under = tables[tables.length - 1];
-    for (const [name, body] of map) {
-      if (under !== undefined) under.map.set(name, body);
-      else bodies.set(name, body);
-    }
-  };
-  // The shells a list runs in: the list and its first member open at the list, a member behind `|` opens at the
-  // pipe. The member of a pipe ends there (a shell of its own: its definitions die with it), the list ends at `&`
-  // (the whole list runs apart, so none of its definitions reaches the shell) and the member and the list end at
-  // a separator (`;`, the end of the call, a subshell that opens), where they leave their definitions to the shell
-  // that runs on; a `)` takes the member, the list and the subshell with it. `&&` and `||` end neither. A body a
-  // splice reads keeps the operator of its call at its end, so what it leaves open is settled when it returns.
-  const endOfCommand = (op) => {
-    const top = tables[tables.length - 1];
-    if (op === '|') {
-      if (top?.kind === 'member') settle(top.map, false);
-    } else if (op === '&' || op === ')') {
-      if (top?.kind === 'member') settle(top.map, false);
-      if (tables[tables.length - 1]?.kind === 'list') settle(tables[tables.length - 1].map, false);
-      if (op === ')' && tables[tables.length - 1]?.kind === 'sub') settle(tables[tables.length - 1].map, false);
-    } else if (op === ';' || op === '') {
-      if (top?.kind === 'member') settle(top.map, true);
-      if (tables[tables.length - 1]?.kind === 'list') settle(tables[tables.length - 1].map, true);
-    }
-  };
-  let listStarts = true; // the command begins a list: the table of the list and of its member open here
-  for (let j = 0; j < commands.length; j++) {
-    const c = commands[j];
-    if (CONSTRUCT_CLOSE.has(c.words[0])) constructs = Math.max(0, constructs - 1);
-    if (opensConstruct(c.words[0] ?? '', powershell)) constructs++;
-    // The construct openers of the chain of prefixes count like the one of the first word does (`! if false; then
-    // f() { :; }; fi`): a definition behind them may not have run, so the body the name keeps is the one before.
-    // The chain starts at the first word, read the way the walk of a change reads it: the option of the first
-    // word is an option of the prefix it stands behind (`time -p if false; then ...` counts the `if`), which
-    // the walk above counted none of.
-    const word0 = c.words[0] ?? '';
-    const plain0 = !powershell && word0.includes('\\') ? unescaped(word0) : word0;
-    const head0 = plain0 === 'command' || plain0 === 'builtin' ? plain0 : word0;
-    let chainOwner = OPTION_PREFIXES.has(head0) ? head0 : undefined;
-    for (let k = 1; k < c.words.length; k++) {
-      const plain = !powershell && c.words[k].includes('\\') ? unescaped(c.words[k]) : c.words[k];
-      const w = plain === 'command' || plain === 'builtin' ? plain : c.words[k];
-      if (chainOwner !== undefined && w.startsWith('-') && w !== '-') continue;
-      chainOwner = undefined;
-      if (!(SHELL_PREFIXES.has(w) || CONSTRUCT_OPEN.has(w) || ASSIGNMENT.test(w))) break;
-      if (CONSTRUCT_OPEN.has(w)) constructs++;
-      if (OPTION_PREFIXES.has(w)) chainOwner = w;
-    }
-    if (listStarts) tables.push({ kind: 'list', map: new Map() });
-    if (listStarts || c.before === '|') tables.push({ kind: 'member', map: new Map(), piped: c.before === '|' });
-    // The name of a definition stands first in its command, or behind the word that opens the construct the
-    // definition stands in (`then f() { ...; }` defines, in one command). The command that carries the words
-    // of an unread text defines nothing: the words of a definition it may name are words of the unread text,
-    // and the body behind them has no bound in it to read, so the walk of the call only scans the words.
-    const readable = c.unread !== true;
-    const lead = readable ? definitionLead(c.words, powershell) : 0;
-    // PowerShell has no `name () { ... }` definition: `if ($x) {` and `foreach ($i in $l) {` are statements, not a function named `if`.
-    const parens = !powershell && readable && (c.words.length === 1 || lead >= 1) && c.after === '(' && commands[j + 1]?.after === ')' && FUNCTION_NAME.test(c.words[lead]);
-    const keyword = readable && (powershell ? POWERSHELL_FUNCTION_KEYWORD.test(c.words[lead]) : c.words[lead] === 'function') && c.words.length >= lead + 2 && FUNCTION_NAME_KEYWORD.test(c.words[lead + 1]);
-    let start;
-    let wordIndex = 0;
-    let name;
-    let group = false; // the body runs in a subshell of its own (`f() ( ...; )`)
-    // The body of `f()` may begin on a later line (the newlines come out of the tokenizer as commands without words, which stand in the way).
-    const open = parens ? lineBreaks(commands, j + 2) : -1;
-    if (parens && commands[open]?.words[0] === '{') { start = open; name = c.words[lead]; }
-    else if (parens && commands[open]?.after === '(') { start = open; name = c.words[lead]; group = true; }
-    else if (keyword) {
-      name = c.words[lead + 1];
-      const brace = c.words.indexOf('{', lead + 2);
-      const behind = c.after === '(' && commands[j + 1]?.after === ')' ? lineBreaks(commands, j + 2) : -1;
-      const next = lineBreaks(commands, j + 1);
-      if (brace >= 0) { start = j; wordIndex = brace; }
-      else if (behind >= 0 && commands[behind]?.words[0] === '{') start = behind;
-      else if (behind >= 0 && commands[behind]?.after === '(') { start = behind; group = true; }
-      else if (c.after === '(') { start = j + 1; group = true; } // `function f ( ...; )`: the `(` behind the name opens the body
-      else if (commands[next]?.words[0] === '{') start = next;
-    }
-    listStarts = SEPARATORS.has(c.after);
-    // A body that has certainly returned runs nothing behind the return: the commands stay in the walk as ones that
-    // run nowhere (a change of directory there is read, as in a definition, and takes no effect).
-    if (returned === 2) {
-      if (c.after === '(') tables.push({ kind: 'sub', map: new Map() });
-      out.push({ ...c, noEffect: true });
-      endOfCommand(c.after);
-      continue;
-    }
-    if (start !== undefined) {
-      // A definition behind && or ||, or inside a construct, may not have run: bash keeps the body the name
-      // has then. The last member of a pipeline that does not run apart may keep its definition too (lastpipe
-      // runs it in the shell). The name is read for what either body would reach: each body runs from the
-      // directory of the call (a marker between the bodies returns the shell to it), and the call ends where
-      // the private one of the bodies leaves the shell.
-      const top = tables[tables.length - 1];
-      const unsure = (constructs > 0 || c.before === '&&' || c.before === '||' || c.after === '||' || (top?.kind === 'member' && top.piped === true));
-      const end = group ? endOfGroup(start, parens ? 0 : 1) : endOf(start, wordIndex);
-      if (end >= 0) {
-        // A body in a subshell of its own closes with the `)` of the group, which belongs to the body: the
-        // definition settles with the operator that follows the group (the shell the definition stands in
-        // keeps it), the way it settles with the operator behind the brace of a brace body.
-        const settleAfter = group ? (commands[end + 1]?.after ?? '') : commands[end].after;
-        const fresh = group
-          ? (parens
-            ? [{ ...commands[start] }, ...commands.slice(start + 1, end + 1).map((x) => ({ ...x })), { words: [], redirects: [], before: ')', after: settleAfter }]
-            : [{ words: [], redirects: [], before: '(', after: '(' }, ...commands.slice(start, end + 1).map((x) => ({ ...x })), { words: [], redirects: [], before: ')', after: settleAfter }])
-          : [{ ...commands[start], words: commands[start].words.slice(wordIndex + 1) }, ...commands.slice(start + 1, end + 1).map((x) => ({ ...x }))];
-        // Nothing behind a return or an exit runs, so a definition there installs none (a body that may have returned
-        // before it keeps both bodies).
-        if (stopped() < 2) install(name, fresh, unsure || stopped() === 1);
-        for (let q = j; q <= end; q++) out.push({ ...commands[q], noEffect: true });
-        listStarts = SEPARATORS.has(settleAfter);
-        endOfCommand(settleAfter);
-        j = end;
-        continue;
-      }
-      // A body the tracker cannot bound (its closing brace lies past the cap of commands the scan reads): the
-      // commands the scan did not read are unread, so the body stands as one command that carries the words the
-      // unread text names, marked unread, and no definition is read from it: the words of a definition the
-      // text may name are words of the unread text, and the body behind them has no bound in it, so the
-      // walk of the call only scans the words. The words of the definition's own header stay out of it, the
-      // way a body within the cap carries the words of the body alone. A call of the name runs it in its
-      // place: the walk reads the paths the unread words
-      // name from the directory of the call, and the call counts as one that holds a change the tracker read
-      // none of. Every word of the unread text is kept: a listed path may be named anywhere in it, so a limit
-      // would drop the word a private read is named in when the body runs past the limit, and the copy of a
-      // call past the cap costs the words of its text once per definition the cap cut (references to words the
-      // parsed commands already carry), bounded by the text of the call.
-      // The words of the command q of the body: the first command of a brace body carries the header of the definition (`f() {`, `function f {`) before the
-      // brace, and the words behind it are the body's.
-      const bodyWords = (q) => (group || q > start ? commands[q].words : commands[start].words.slice(wordIndex + 1));
-      const unread = [];
-      for (let q = start; q < commands.length; q++) unread.push(...bodyWords(q), ...commands[q].redirects);
-      // The unread text may end the body anywhere in it, and the commands behind that point are commands of the shell the definition
-      // stands in that the walk does not read: a change of directory, a definition or a binding among them takes effect there. So no
-      // command of it enters the walk of that shell (a definition inside it replaces no function the walk tracks, a change or a binding
-      // in it takes no effect), and a text the scan could not bound is read as a call past the bound of the expansion: the call that
-      // holds it is held, the call of the body that carries its words is held, and the shell is left in a directory not told. A name
-      // the text defines stands for the unread body, whether the session had it or not, so a later use of it is held as well.
-      // A body whose end the scan did not look for past the cap (more than 256 commands from its start) stands apart; one the scan
-      // read to its end without finding the brace (an unclosed body, a PowerShell brace that no command begins with) is read as before.
-      const cut = commands.length > start + 256;
-      const unreadBody = { words: unread, redirects: [], after: '', unexpanded: true, unread: true, unbounded: cut };
-      if (stopped() < 2) install(name, [{ ...unreadBody }], unsure || stopped() === 1);
-      if (cut && stopped() < 2) {
-        for (let q = start; q < commands.length; q++) {
-          // Every word that may name a definition is taken for one, wherever the command stands in the unread text (behind a brace, a construct, a
-          // negation or a block): the name of a definition written `g() {` is the word before the parentheses, and the one written with the keyword
-          // stands behind it. A word that is none (`echo function x`) only makes a name the call of which is held.
-          const ws = bodyWords(q);
-          const defined = [];
-          if (!powershell && commands[q].after === '(' && commands[q + 1]?.after === ')' && ws.length > 0 && FUNCTION_NAME.test(ws[ws.length - 1])) defined.push(ws[ws.length - 1]);
-          for (let w = 0; w + 1 < ws.length; w++) {
-            if ((powershell ? POWERSHELL_FUNCTION_KEYWORD.test(ws[w]) : ws[w] === 'function') && FUNCTION_NAME_KEYWORD.test(ws[w + 1])) defined.push(ws[w + 1]);
-          }
-          for (const named of defined) if (named !== name) install(named, [{ ...unreadBody }], true);
-        }
-      }
-      for (let q = j; q <= (parens ? j + 1 : j); q++) out.push({ ...commands[q], noEffect: true });
-      endOfCommand(c.after);
-      if (cut) {
-        // The text behind the header is not read, and the values the walk knows are dropped, as for code it does not read; the record that
-        // stands for it is a call past the bound of the expansion.
-        out.push({ words: [], redirects: [], before: '', after: '', forgets: true, unexpanded: true, unbounded: true });
-        j = commands.length;
-      } else if (parens) j++;
-      continue;
-    }
-    if (c.after === '(') tables.push({ kind: 'sub', map: new Map() });
-    if (opensBlock(c.words, powershell)) constructs++;
-    // The word the command runs, read as Bash names it: a backslash before a character of a name is dropped
-    // (`read\it` runs `readit`), the way commandName reads the verbs it knows.
-    const verb = commandWord(c.words, powershell);
-    // The dot operator of PowerShell runs the function its next word names, in the scope of the call.
-    const dotted = powershell && verb === '.' ? c.words[c.words.indexOf(verb) + 1] : undefined;
-    const called = verb === undefined ? undefined : (powershell ? dotted ?? verb : unescaped(verb));
-    // A call of a name the shell runs behind `command` or `builtin` runs no body the session knows (the lookup of
-    // shell functions is suppressed there), and a name an expansion builds (`name=f; "$name"`, `e${x}it`) or one
-    // a brace expansion or a pattern spells before the lookup runs (`f{,}`, `{f,g}`, `f*`: the pattern matches the
-    // name of a function when a file of the name exists) names none the tracker can read: the expansions are not
-    // read. In PowerShell the call operator and the dot run a name a variable, a string or an expression gives
-    // (`& $cmd`, `& "$cmd"`, `& ('Read-' + 'Private')`, `. $cmd`, `& { Read-Private }`), and Invoke-Command and
-    // Invoke-Expression run one a block or a string holds.
-    const suppressed = !powershell && suppressedLookup(c.words);
-    const dynamic = powershell && (
-      (c.before === '&' && (verb === undefined ? c.after === '(' : /[$`*?[{]/.test(verb)))
-      || (verb === '.' && (dotted === undefined ? c.after === '(' : /[$`*?[{(]/.test(dotted)))
-      || (verb !== undefined && POWERSHELL_INVOKERS.has(commandName(verb, true))));
-    const built = dynamic || (!powershell && called !== undefined && !suppressed && !behindWordList(c.words, powershell)
-      && (/[$`]/.test(verb) || BRACE_EXPANSION(verb) || (verb !== '[' && verb !== '[[' && NAME_PATTERN.test(verb))));
-    let body = called !== undefined && !suppressed ? find(called) : undefined;
-    if (body === undefined && built) {
-      // Conservatively the call is read for what any body the session knows would reach: the bodies stand between
-      // the markers of a union, and the private one of the ends holds the call.
-      const names = new Set();
-      for (const t of tables) for (const n of t.map.keys()) names.add(n);
-      for (const n of bodies.keys()) names.add(n);
-      const parts = [];
-      for (const n of names) { const b = find(n); if (b?.length) parts.push(b); }
-      if (parts.length === 1) body = [...parts[0]];
-      else if (parts.length > 1) body = parts.flatMap((p) => [UNION_SWITCH, ...p]).slice(1);
-    }
-    if (body === undefined && verb !== undefined && !c.unread) {
-      // `readonly -f name` (and `declare -fr`, `typeset -fr`) keeps the body of a name it holds against a later
-      // definition, which then fails and leaves the body: the name keeps the bodies of both from here on.
-      const held = powershell || READONLY_WORDS.has(verb.includes('\\') ? unescaped(verb) : verb) ? readonlyFunctions(c.words, verb, powershell) : [];
-      if (held.length) {
-        const names = new Set(held);
-        if (names.delete('*')) {
-          for (const t of tables) for (const n of t.map.keys()) names.add(n);
-          for (const n of bodies.keys()) names.add(n);
-        }
-        for (const n of names) {
-          const old = find(n);
-          if (old !== undefined && !old.some((x) => x.pinned === true)) put(n, [...old, READONLY_PIN], true);
-        }
-      }
-      // A word that ends the body the command stands in (return) or the shell (exit, exec): the definitions behind it
-      // are not read as made. Certain only for a plain command of the body, in the shell itself.
-      const ends = endingWord(c.words, verb, powershell);
-      if (ends) {
-        const own = tables.slice(base);
-        const aside = (list) => list.some((t) => t.kind === 'sub' || t.piped === true);
-        const here = c.before === '|' || c.after === '|' || c.after === '&' || aside(own);
-        const sure = !powershell && constructs === 0 && braces === 0 && !OPENS_BEFORE(c.words, verb)
-          && c.before !== '&&' && c.before !== '||' && (c.after === ';' || c.after === '');
-        const certain = sure && ends !== 'eval';
-        if (ends !== 'exit' && !here) returned = Math.max(returned, certain && ends === 'return' && depth > 0 ? 2 : 1);
-        if (ends !== 'return' && !here && !apart && !aside(tables)) budget.exit = Math.max(budget.exit, certain ? 2 : 1);
-      }
-    }
-    if (body?.length) {
-      // Out of the bound of commands one call may grow to (SPLICE_COMMANDS_MAX), or past the depth of calls
-      // (`depth` deep at most): the expansion is not read, and the call is held for what any body would
-      // reach, whatever its own words name, since it may have run the body anywhere: the read it names is
-      // held and the session ends in a private state of an unknown directory (fail closed, at a cost per
-      // call that does not grow with the body). The shells the operator of the call closes settle here,
-      // the way they do on every other exit of the walk of a command.
-      if (depth >= 4 || budget.left < body.length) {
-        out.push({ ...c, unexpanded: true, unbounded: true });
-        endOfCommand(c.after);
-        continue;
-      }
-      // The bodies of a name a branch redefined: the call opens the reading, a marker stands between the
-      // bodies and one after the last body closes it, so runShell reads every body from the directory of
-      // the call. The table of functions goes back to the state of the call between the bodies as well (a
-      // definition the body before the marker makes is not in the table for the body after it), and a
-      // definition any body makes stands in the table after the call read for what the bodies leave behind
-      // together: whichever body ran, the name it defines may be in effect after the call.
-      const union = body.some((x) => x.union === 'switch');
-      const sides = [body];
-      if (union) {
-        sides.length = 0;
-        sides.push([]);
-        for (const x of body) { if (x.union === 'switch') sides.push([]); else sides[sides.length - 1].push(x); }
-      }
-      // The definitions a body leaves are read in the table of the shell (behind global: or script: in PowerShell, which opens
-      // a scope for the call; the other definitions of a body die with the scope).
-      const shellMap = union ? shellTable() : undefined;
-      const saved = union ? new Map(shellMap) : undefined;
-      const defined = union ? new Map() : undefined;
-      // The call itself is read in its place first, for the private path its words may name, and runs nothing: the
-      // body runs in the shell of the call (its directory, its subshell), and the operator that follows the call
-      // closes behind the last command of the body (the record `call` is read for its words alone).
-      // (The record is the command itself, marked: nothing else reads it again, and a copy of it costs more than the
-      // walk of a call does.)
-      const closing = c.after;
-      c.after = '';
-      c.call = true;
-      if (union) c.union = true;
-      const at = out.length;
-      out.push(c);
-      // Whether the shell has ended behind the body: the sides of a union are alternatives, the bodies of one call.
-      const exitBefore = budget.exit;
-      let exitLow = 2;
-      let exitHigh = 0;
-      let closed = false;
-      budget.left -= body.length;
-      for (let s = 0; s < sides.length; s++) {
-        budget.exit = exitBefore;
-        if (s > 0) {
-          // The marker between the bodies: the definitions of the body read before it leave the table of
-          // the call with the shell state the marker restores.
-          shellMap.clear();
-          for (const [n, v] of saved) shellMap.set(n, v);
-          out.push(UNION_SWITCH);
-        }
-        // PowerShell runs a function in a scope of its own: the functions its body defines are local and gone when it returns,
-        // except for the ones behind global: or script:, and unless the call is dot-sourced (`. Name`), which runs in the scope
-        // of the caller. Bash and zsh run a body in the shell itself.
-        const scoped = powershell && dotted === undefined;
-        if (scoped) tables.push({ kind: 'scope', map: new Map() });
-        const spliced = shellFunctions(sides[s].map((x) => ({ ...x })), bodies, powershell, depth + 1, budget, tables, mayFail, apart || c.before === '|' || closing === '|' || closing === '&');
-        if (scoped) tables.pop();
-        exitLow = Math.min(exitLow, budget.exit);
-        exitHigh = Math.max(exitHigh, budget.exit);
-        if (spliced.length) {
-          if (s === 0) spliced[0] = { ...spliced[0], before: c.before };
-          if (s === sides.length - 1 && !union) {
-            // The operator of the call closes behind the last command of the body; behind one that runs nowhere (a
-            // definition, a command after a return) it has no command to stand on, so a record of its own closes.
-            const last = spliced[spliced.length - 1];
-            if (last.noEffect) spliced.push({ words: [], redirects: [], before: '', after: closing });
-            else last.after = closing;
-            closed = true;
-          }
-          for (const x of spliced) out.push(x);
-        }
-        if (union) {
-          // The definitions the body leaves in the table of the call, and the table as the call had it.
-          for (const [n, v] of shellMap) if (saved.get(n) !== v) (defined.get(n) ?? defined.set(n, []).get(n)).push(v);
-          shellMap.clear();
-          for (const [n, v] of saved) shellMap.set(n, v);
-        }
-      }
-      if (!union && !closed) out.push({ words: [], redirects: [], before: '', after: closing });
-      // The shell has ended behind the call when every body of it ended it, and may have when one did.
-      budget.exit = exitLow === 2 ? 2 : exitHigh > 0 ? 1 : 0;
-      if (union) {
-        for (const [n, values] of defined) {
-          let value = find(n) ?? [];
-          for (const v of values) value = [...value, UNION_SWITCH, ...v];
-          shellMap.set(n, value);
-        }
-        out.push({ words: [], redirects: [], after: closing, union: 'end' });
-      }
-      c.span = out.length - 1 - at; // the records behind the call that belong to it: the last one closes it
-      endOfCommand(closing);
-      continue;
-    }
-    for (let r = 0; r < c.words.length; r++) {
-      const begins = r === 0 || COMMAND_STARTS_AFTER.has(c.words[r - 1]);
-      if (c.words[r] === '{' && begins) braces++;
-      else if (c.words[r] === '}' && begins && braces > 0) braces--;
-    }
-    out.push(c);
-    endOfCommand(c.after);
-  }
-  // What the call leaves open (the list of the end with no separator behind it, a body whose last command keeps
-  // the operator of the call, an unclosed subshell): a list and a member leave their definitions where the shell
-  // keeps them, a subshell keeps none.
-  while (tables.length > base) {
-    const top = tables[tables.length - 1];
-    settle(top.map, top.kind !== 'sub');
-  }
-  return out;
-}
-// Whether the arguments of a `set` command turn the noexec mode on (`set -n`, a cluster with n, `set -o noexec`); a
-// `+` spelling turns it off. The spellings of one set run in order and the last one wins (`set -n +n` stops nothing),
-// so every option operand is read and the final state is returned. Across commands once it is on, bash reads
-// commands without running them, a `set +n` included, so the walk only ever turns it on.
-function setNoexec(args) {
-  let on = false;
-  for (let i = 0; i < args.length; i++) {
-    const w = args[i];
-    if (w === '--' || !/^[+-]/.test(w)) break;
-    if (/^[+-]o$/i.test(w)) {
-      if (/^noexec$/i.test(args[i + 1] ?? '')) on = w[0] === '-';
-      i++;
-      continue;
-    }
-    if (/^[+-][a-z]*n[a-z]*$/i.test(w)) on = w[0] === '-';
-  }
-  return on;
-}
-// The word `set` stands at in a command, past the chain of prefixes the walk of a change reads past (`builtin
-// set -n` and `command -p set -n` run the set the plain `set -n` does), or -1 when the command runs none:
-// `command -v set` only describes the command, and nothing of it runs.
-function setWordAt(words) {
-  let owner; // the prefix whose options are being read
-  for (let k = 0; k < words.length; k++) {
-    const plain = words[k].includes('\\') ? unescaped(words[k]) : words[k];
-    const w = plain === 'command' || plain === 'builtin' ? plain : words[k];
-    if (owner !== undefined && w.startsWith('-') && w !== '-') {
-      if (owner === 'command' && /^-[a-z]*[vV]/i.test(w)) return -1;
-      continue;
-    }
-    owner = undefined;
-    if (WORDLIST_OPENERS.has(w)) return -1;
-    if (!(SHELL_PREFIXES.has(w) || CONSTRUCT_OPEN.has(w) || ASSIGNMENT.test(w))) return commandName(words[k], false) === 'set' ? k : -1;
-    if (OPTION_PREFIXES.has(w)) owner = w;
-  }
-  return -1;
-}
-// The operators after which a new list starts.
-// A word that binds the variable PWD: an assignment (`PWD=x`, `local PWD=x`) or the name behind a command that reads or declares it.
-// A word that names the variable CDPATH (not $CDPATH, which only reads it).
-const CDPATH_WORD = /(?<![\w$])CDPATH\b|cdable_?vars/i;
-// A word that binds OLDPWD or HOME (`local OLDPWD=/x`, `read HOME`): the variable no longer holds what the shell set, so `cd -`, `~-`, `~` and `$HOME` lead elsewhere.
-const OLDPWD_BINDING = /(?<![\w$])OLDPWD(?:\+?=|\[|$)/;
-const HOME_BINDING = /(?<![\w$])HOME(?:\+?=|\[|$)/;
-const PWD_BINDING = /(?<![\w$])PWD(?:\+?=|\[|$)/;
-const SEPARATORS = new Set([';', '&', '', '(']);
-// Whether the arguments of a PowerShell command name a stack (-StackName, or the start of it a parameter may be written with).
-const namesStack = (args) => powershellParameters(args).some((w) => /^-[a-z]/i.test(w) && 'stackname'.startsWith(w.slice(1).split(':')[0].toLowerCase()));
-// Whether the command at `words[k]` changes the stack of directories without being a pushd or a popd: `dirs -c` (Bash, before `--`), a binding or an
-// unset of DIRSTACK or any other command that binds the array, and in PowerShell a Set-Location (or its aliases) that names a stack (-StackName), which makes that stack the one Pop-Location reads.
-function changesStack(words, k, verb, powershell) {
-  const rest = words.slice(k + 1);
-  if (powershell) {
-    return POWERSHELL_PLAIN_CD.has(verb)
-      && namesStack(rest);
-  }
-  if (verb === 'dirs') return dirsClears(rest) !== false;
-  // The array is named by any command that binds one (`read -a DIRSTACK`, `mapfile DIRSTACK`, `declare -a DIRSTACK=(...)`, `printf -v`, a name kept in
-  // a variable: `n=DIRSTACK`), so a word that names it anywhere but behind a `$` (`$DIRSTACK` only reads it) is a change; and so is a word an expansion
-  // spells in the place of the name of a variable a binding command takes (`read -a "$n"`), which may name it.
-  // The words are read the way Bash reads a name: a backslash before a character is dropped (`read -a DIR\STACK` binds DIRSTACK), and the letters of
-  // an option stand glued to the name (`read -aDIRSTACK`, `printf -vDIRSTACK[1]`). A command that only prints or searches text (`grep DIRSTACK notes`)
-  // binds nothing by naming the array, but an assignment to it in a word (`DIRSTACK[1]=x`, `${DIRSTACK:=x}`) is one wherever it stands.
-  const plain = words.map((w) => (w.includes('\\') ? unescaped(w) : w));
-  const names = TEXT_COMMANDS.has(verb)
-    ? plain.some((w) => STACK_ASSIGNMENT.test(w))
-    : plain.some((w) => STACK_NAME.test(w) || (w.startsWith('-') && STACK_OPTION_NAME.test(w)));
-  const { targets, references, code } = bindingWords(verb, plain.slice(k + 1));
-  const binds = targets.some((w) => /^[^=]*[$`]/.test(w)) || references.some((w) => /=.*[$`]/.test(w));
-  // A word an expansion spells in the code of `eval` or in the file `source` reads may bind it by any of these forms, and the callback of
-  // `mapfile -C` is code the shell runs, whatever its words are.
-  const runs = (CODE_COMMANDS.has(verb) && rest.some((w) => /[$`]/.test(w))) || code.length > 0;
-  return names || binds || runs;
-}
-// Whether the command at `words[k]` makes a name reference that may name DIRSTACK: a declaration of one (`declare -n r=DIRSTACK`, an expansion as its
-// value, or no value, which a later `r=DIRSTACK` gives), a declaration whose option an expansion may spell, or code the shell runs that may make one.
-// Once one stands, a later assignment through it (`r[1]=x`, `read -a r`) changes the stack under a name the walk does not read, so from then on a
-// popd or a pushd without a target leads to a directory it cannot tell (the stack holds entries it did not put there).
-function makesStackReference(words, k, verb) {
-  const plain = words.slice(k + 1).map((w) => (w.includes('\\') ? unescaped(w) : w));
-  if (CODE_COMMANDS.has(verb)) return plain.some((w) => /[$`]/.test(w) || NAME_REFERENCE_TEXT.test(w));
-  const { references, code } = bindingWords(verb, plain);
-  if (code.length > 0) return true;
-  if (references.some((w) => { const at = w.indexOf('='); return at < 0 || /[$`]/.test(w.slice(at + 1)) || STACK_NAME.test(w.slice(at + 1)); })) return true;
-  return NAMEREF_DECLARATIONS.has(verb) && plain.some((w) => /^[-+]?[$`]/.test(w));
-}
-// Whether the command at `words[k]` may make a name reference to any variable (`declare -n r=D`, `local -n r=$1`, an option or a value an expansion spells, code the
-// shell runs: `eval` with an expansion or a declaration, `source` of a file, the callback of `mapfile -C`). A write through such a name (`r=x`, `read r`,
-// `printf -v r`, `mapfile r`, `declare r=x`, `for r in`, `r+=x`, `let r=1`) changes the variable it names, and a read of `$r` is the value of that one, so
-// from then on the walk keeps no value of any variable.
-function makesNameReference(words, k, verb) {
-  const plain = words.slice(k + 1).map((w) => (w.includes('\\') ? unescaped(w) : w));
-  if (verb === 'source' || verb === '.') return true;
-  if (verb === 'eval') return plain.some((w) => /[$`]/.test(w) || NAME_REFERENCE_TEXT.test(w));
-  const { nameref, code } = bindingWords(verb, plain);
-  if (nameref || code.length > 0) return true;
-  return NAMEREF_DECLARATIONS.has(verb) && plain.some((w) => /^[-+]?[$`]/.test(w));
-}
-const NAMEREF_DECLARATIONS = new Set(['declare', 'typeset', 'local']);
-const NAME_REFERENCE_TEXT = /\b(?:declare|typeset|local)\b[^;&|]*\s-[A-Za-z]*n/;
-const STACK_NAME = /(?<![\w$])DIRSTACK(?![\w])/;
-const STACK_OPTION_NAME = /^-[A-Za-z]*DIRSTACK(?![\w])/;
-const STACK_ASSIGNMENT = /(?<![\w$])DIRSTACK(?:\[[^\]]*\])?\+?=|\$\{!?DIRSTACK(?:\[[^\]]*\])?:=/;
-// The commands that take their words as text: naming DIRSTACK to them binds nothing.
-const TEXT_COMMANDS = new Set(['echo', 'grep', 'egrep', 'fgrep', 'rg', 'cat', 'head', 'tail', 'wc', 'ls', 'less', 'more']);
-// The commands that run the text of their words (or of the file a word names) in the shell.
-const CODE_COMMANDS = new Set(['eval', 'source', '.']);
-// The commands that bind the variable a word of theirs names (`printf` does with -v), where a word an expansion builds may name DIRSTACK.
-const ARRAY_BINDING_COMMANDS = new Set(['read', 'mapfile', 'readarray', 'declare', 'typeset', 'local', 'unset', 'getopts', 'export', 'readonly']);
-// The letters of the options of a binding command that take a value, and the ones whose value is the name of a variable it binds.
-const BINDING_OPTIONS = new Map([
-  ['read', { valued: 'dinNptu', named: 'a' }],
-  ['mapfile', { valued: 'dnOsuCc', named: '' }],
-  ['readarray', { valued: 'dnOsuCc', named: '' }],
-  ['printf', { valued: '', named: 'v' }],
-]);
-// The words of a binding command that name a variable it binds (the value of an option that names one, and the words that are no option or value of one:
-// the first word of `getopts` is the list of its options, and the words of `printf` are text), and the words of a declaration that makes a name reference
-// (`declare -n r="$n"`), whose value names a variable, and the callbacks of `mapfile -C` and `readarray -C`, which are code the shell runs.
-function bindingWords(verb, args) {
-  const spec = BINDING_OPTIONS.get(verb) ?? { valued: '', named: '' };
-  const nameref = verb === 'declare' || verb === 'typeset' || verb === 'local';
-  const targets = [];
-  const code = [];
-  const positional = [];
-  let references = false;
-  let ended = false;
-  for (let i = 0; i < args.length; i++) {
-    const w = args[i];
-    if (!ended && w === '--') { ended = true; continue; }
-    if (ended || !/^[-+][A-Za-z]/.test(w)) { positional.push(w); continue; }
-    for (let p = 1; p < w.length; p++) {
-      if (nameref && w[p] === 'n') references = true;
-      if (!spec.valued.includes(w[p]) && !spec.named.includes(w[p])) continue;
-      const value = w.length > p + 1 ? w.slice(p + 1) : (args[++i] ?? '');
-      if (spec.named.includes(w[p])) targets.push(value);
-      else if (w[p] === 'C') code.push(value); // the callback of mapfile and readarray: code the shell runs
-      break;
-    }
-  }
-  if (verb === 'getopts') targets.push(...positional.slice(1, 2));
-  else if (ARRAY_BINDING_COMMANDS.has(verb)) targets.push(...positional);
-  return { targets, references: references ? positional : [], code, nameref: references };
-}
-// The variables whose value the shell sets or the walk reads by other rules (PWD, OLDPWD, HOME, CDPATH), never taken as a plain variable.
-const SPECIAL_VARIABLES = new Set(['PWD', 'OLDPWD', 'HOME', 'CDPATH']);
-// A value the walk takes as the text it is: no expansion, quote, glob, tilde or escape in it.
-const LITERAL_VALUE = /^[\w./@%+:,-]+$/;
-// The commands that bind a name given as a bare word (`read d`, `unset d`, `for d in`, `printf -v d`).
-const BINDING_COMMANDS = new Set(['read', 'unset', 'printf', 'mapfile', 'readarray', 'getopts', 'for', 'select', 'declare', 'typeset', 'local', 'export', 'readonly', 'let', 'coproc']);
-// The variables the walk knows the value of after the command `c` (`vars`: name to value, never changed in place). A name the command binds in any form
-// is dropped, and so is every name when the command runs code the walk does not read; a command that is only plain assignments of literals (with
-// `export` before them) and is certain to run at the top level (`record`) sets them.
-function bindVariables(vars, c, record, nameRef) {
-  const { words } = c;
-  let next = vars;
-  const drop = (name) => {
-    if (next === undefined || !Object.hasOwn(next, name)) return;
-    next = { ...next };
-    delete next[name];
-  };
-  // Once a name reference may stand, a write through it changes a variable under another name, and a read of it reads one: no value is known, and none is taken.
-  if (nameRef || c.unbounded || c.unexpanded || c.forgets || opaqueWord(commandWord(words, false), false)) next = undefined;
-  const binds = words.some((w) => BINDING_COMMANDS.has(w));
-  for (const name of Object.keys(next ?? {})) {
-    const binding = new RegExp(`(?<![\\w$])${name}(?:\\+?=|\\[${binds ? '|$' : ''})`);
-    if (words.some((w) => binding.test(w))) drop(name);
-  }
-  // The table is cleared at every command behind a reference, before the command reads it, so a value recorded here would never be read; it is not recorded.
-  if (record && !nameRef) {
-    const rest = words.slice(words[0] === 'export' ? 1 : 0);
-    const sets = rest.map((w) => /^(\w+)=(.+)$/.exec(w));
-    if (rest.length > 0 && sets.every((m) => m !== null && !SPECIAL_VARIABLES.has(m[1]) && LITERAL_VALUE.test(m[2]))) {
-      for (const [, name, value] of sets) next = { ...next, [name]: value };
-    }
-  }
-  return next;
-}
-// Runs a command in the shell `shell` ({ at, oldpwd, stack }: its directory, the one before the last change and the stack of pushd, which the command
-// changes): the directory it leaves the shell in (`at`, `oldpwd`), the private path it reaches (`hit`: a command runs in one, a change of directory leads
-// into one, a word reaches one), the directories its commands ran in, and whether it changes the directory at all (`moved`). A change of directory that
-// cannot be followed keeps the private state, and takes it when the command names a private path; a change out of a private directory that may not have
-// happened (after && or ||, anywhere in the body of a conditional construct or a loop (the construct counts from wherever its opening word stands in the command, so also behind `then`, `do`, `else`, `!`, `time` or an assignment), in a failed call, back to the directory of an earlier call) does
-// not leave it. A change in a subshell, a pipeline or a background list (a list that ends with &, all its commands) does not carry, and a subshell or a
-// background list leaves the stack of pushd as it found it (PowerShell has none of the three). A pushd or popd that may not have happened leaves at the top
-// of the stack an entry that cannot be followed, private when the entry there or the one that would be there is.
-function runShell(command, shell, result, powershell, privatePaths, home) {
-  const from = shell.at;
-  const named = privateName(command, privatePaths);
-  const dirs = [];
-  const subshells = [];
-  // The shell at the start of the list at each depth of parentheses: a list that ends with & runs apart, and the shell after it is the one before it.
-  const lists = [];
-  let listStarts = true;
-  const ends = []; // the records that close the calls of functions the command is in (the lists of a body stand apart from the list of its call)
-  // The calls of a name a branch redefined that run now: the state of the call (`saved`) and the private one of
-  // the ends the bodies leave the shell in. A marker between two bodies returns the shell to `saved`, the one
-  // after the last body stands the shell where the private one of the ends is.
-  const unions = [];
-  let now = from;
-  let constructs = 0; // the conditional constructs and loops the command stands in: no command of their body is certain to run
-  let loops = 0; // the loops among them
-  let previous; // the directory before the last change of this command
-  let hit;
-  let moved = false;
-  let noexec = shell.noexec === true; // bash reads commands without running them, from a `set -n` on
-  // Once a command binds the variable PWD (`local PWD=/data/clients`, `PWD=x`, `read PWD`), $PWD no longer stands for the directory of the shell until
-  // the next change of directory sets it again: a target that reads it cannot be told. It holds the private path the call named when it bound it.
-  let pwdBound = shell.pwdBound;
-  // Once a command mentions CDPATH (an assignment, an export, an env prefix), a name that is no path (`cd app`) may be searched in the directories it names
-  // for the rest of the session, so a change by one cannot be told. Nothing unsets it here: a later `unset CDPATH` is not followed.
-  let oldBound = shell.oldBound;
-  let homeBound = shell.homeBound;
-  // The variables the walk knows the value of: a plain assignment of a literal (`D=/work/app`, `export D=src`) at the top level of a call, kept until a
-  // command binds the name again or runs code the walk does not read. A change by `$D` reads the value; any other variable may hold any directory.
-  let vars = shell.vars;
-  const cdpath = shell.cdpath === true || (!powershell && CDPATH_WORD.test(command));
-  // Once a command makes a name reference that may name DIRSTACK, the stack the walk keeps may be written through it: nothing unsets it here.
-  let stackRef = shell.stackRef === true;
-  // Once a command may make a name reference to any variable (or runs a body the walk does not read), nothing unsets it here: the values the walk knows are dropped.
-  let nameRef = shell.nameRef === true;
-  // The state a subshell and a list that runs apart leave as they found it (everything the walk keeps that a command of the shell itself may change).
-  // The variables the walk knows are not among them: a name a subshell binds is forgotten, not restored, so that it is any directory (a read after it is held).
-  const saveState = () => [now, previous, shell.stack.top, noexec, pwdBound, oldBound, homeBound];
-  const restoreState = (saved) => { [now, previous, shell.stack.top, noexec, pwdBound, oldBound, homeBound] = saved; };
-  const text = String(result?.text ?? '');
-  const failed = result?.isError || /\b(?:cd|pushd|popd|set-location|push-location|pop-location) ?: /i.test(text);
-  // The way back: within the command it is known. The one of an earlier call may not have been kept by the shell of the host, so it leads into a
-  // private directory and never out of one.
-  const back = () => previous ?? (shell.oldpwd?.held !== undefined || now.held === undefined ? shell.oldpwd : undefined);
-  // The stack the walk cannot follow: every entry (and so every popd after it) is a directory it cannot tell, which is the private one the shell,
-  // the stack or the call holds, else (`any`: the entries may be none the stack held, as after a turn, after dirs -c or in a stack PowerShell names) any listed one.
-  const unknownStack = (unsure, any) => {
-    shell.stack.top = endlessStack(unsure ?? (any ? unknownTarget(undefined, privatePaths, true) : undefined));
-  };
-  // The joins of two states the shell may be in (see joinAt).
-  const joinedAt = (a, b) => joinAt(a, b, privatePaths);
-  // A word with the variables the walk knows replaced by their values (`$D/list.csv`, `${D}/list.csv`): the path a read of it names.
-  const expandKnown = (word) => word.replace(/\$(?:\{(\w+)\}|(\w+))/g, (match, braced, bare) => (Object.hasOwn(vars, braced ?? bare) ? vars[braced ?? bare] : match));
-  const enter = (target) => {
-    // A variable the walk knows stands for its value (`$D`, `${D}`, `$D/sub`), as the shell expands it before the change.
-    const known = !powershell && vars !== undefined ? /^\$(?:\{(\w+)\}|(\w+))/.exec(target) : null;
-    if (known && Object.hasOwn(vars, known[1] ?? known[2])) target = vars[known[1] ?? known[2]] + target.slice(known[0].length);
-    // $PWD at the start of a target is the directory itself (as privateWord reads it in a word), so a change to
-    // "$PWD/clients" or ${PWD}/clients leads where a change to clients does. The names of the variables Bash
-    // knows are read in the case they are written: a lowercase $pwd is another variable of Bash (usually unset),
-    // so the change it makes cannot be told, while PowerShell reads its variables in either case.
-    const here = (powershell ? /^\$\{?pwd\}?(?=$|[\\/])/i : /^\$\{?PWD\}?(?=$|[\\/])/).exec(target);
-    const shadowed = here !== null && !powershell && pwdBound !== undefined;
-    // A lowercase $home of Bash is another variable too (shellPath reads $HOME of either case as the home
-    // directory), so a change by it cannot be told either: it keeps the private state of the shell, or takes a
-    // listed path the command names.
-    const unknownHome = !powershell && /^\$\{?home\}?(?=$|[\\/])/.test(target);
-    const old = (powershell ? OLD_START_POWERSHELL : OLD_START).exec(target)?.[0];
-    // A bound OLDPWD or HOME (a local one in a function included) is what the target reads, whatever the shell last set: the directory it names is
-    // not known, and is the listed path the binding named when it did.
-    const shadowedOld = old !== undefined && !powershell && oldBound !== undefined;
-    const shadowedHome = !powershell && homeBound !== undefined && /^(?:~|\$\{?HOME\}?)(?=$|[\\/])/.test(target);
-    const bound = shadowedOld ? oldBound : shadowedHome ? homeBound : undefined;
-    // The stack of pushd by its index (`~1`, `~-1`, ${DIRSTACK[1]}): the private state of any directory in it.
-    const stacked = !powershell && /^~[+-]?\d|\$\{?DIRSTACK/.test(target) ? shell.stack.top?.held : undefined;
-    if (here) target = target.slice(here[0].length).replace(/^[\\/]+/, '');
-    const base = shadowedOld ? { dir: undefined, held: typeof oldBound === 'string' ? oldBound : undefined } : old === undefined ? now : back();
-    const path = old === undefined ? target : target.slice(old.length).replace(/^[\\/]+/, '');
-    // The way back (`cd -`, $OLDPWD) that is not known may lead into any listed directory below this one.
-    if (old !== undefined && !path) return base?.dir === undefined && base?.held === undefined ? { dir: undefined, held: now.held ?? named ?? unknownTarget(now.dir, privatePaths, shadowedOld) } : base;
-    // CDPATH searches a name that does not start with / or . or .. in the directories it lists before the current one: the change leads into a listed
-    // directory when one of them holds it, so it is read as one that cannot be told unless it already leads into a listed one.
-    const searched = cdpath && old === undefined && !/^(?:[\\/]|~|\.\.?(?:[\\/]|$)|[a-z]:)/i.test(path);
-    // A target is known only as a literal path: no variable, substitution, glob or brace character (`*`, `?`, `[`, `{`, in Bash also `@(`, `!(`, `+(`), no ~ but a
-    // leading ~ when the module knows the home directory, and in Bash no backslash. Any other target (`/tmp/$x`, `~bob/x`, `cd src*`) may lead into any listed
-    // directory, wherever the change runs from, unless it is a plain change to a known one.
-    const unread = home === undefined ? path : path.replace(powershell ? /^~(?=$|[\\/])/ : /^~(?=$|\/)/, '');
-    const dynamic = powershell ? /[$`*?[~]/.test(unread) : /[$`*?[{~\\]|[@+!]\(/.test(unread);
-    const unsure = searched || dynamic || shadowed || bound !== undefined;
-    const resolved = unknownHome || shadowed || dynamic || (old !== undefined && base?.dir === undefined) ? undefined : resolvePath(base?.dir, path, home);
-    const dir = shadowedHome ? undefined : searched && (resolved === undefined || privateEntry(resolved, privatePaths) === undefined) ? undefined : resolved;
-    // A path relative to another drive (C: or C:x from D:) leads to the location kept on that drive, which is not tracked: it may be any entry on that
-    // drive, or one that names no drive.
-    const drive = dir === undefined ? /^([a-z]:)(?![\\/])/i.exec(path)?.[1].toLowerCase() : undefined;
-    const onDrive = drive && privatePaths.find((p) => !/^[a-z]:/.test(p) || `${p}/`.startsWith(`${drive}/`));
-    return { dir, held: dir === undefined ? base?.held ?? now.held ?? named ?? (shadowed ? (typeof pwdBound === 'string' ? pwdBound : hit) : undefined) ?? (typeof bound === 'string' ? bound : undefined) ?? stacked ?? (onDrive || undefined) ?? privateName(shellPath(target, home), privatePaths)
-      // A target that cannot be told leads into a listed directory when one below this one may be it.
-      ?? (old !== undefined || unsure ? unknownTarget(now.dir, privatePaths, unsure) : undefined)
-      : privateEntry(dir, privatePaths) };
-  };
-  // The functions the call defines and calls: a body does not run where it is defined, it runs where the function is called.
-  // A definition of a call that may have failed (the host marks it, its text says a function is read-only, or no result has come) may not have
-  // replaced the body the name had: the name keeps both.
-  const mayFail = result === undefined || failed || READONLY_FUNCTION.test(text);
-  const commands = shellFunctions(shellCommands(command, powershell), shell.functions instanceof Map ? shell.functions : new Map(), powershell, 0, undefined, undefined, mayFail);
-  const background = !powershell && commands.some((c) => c.after === '&'); // a list is read back only at the & that ends it
-  // Fail closed: a private directory is left only by a plain change that the tracker models exactly (leavesPrivate), and only in a command with none of
-  // the constructs it does not model: a subshell, a substitution, a function, a background list, a brace group, and the words that run other code.
-  const opaque = commands.some(({ words, before, after }) => [before, after].some((op) => op === '(' || op === ')' || op === 'c(' || op === 'c)' || op === '&')
-    || words.some((w) => /[{}]/.test(w))
-    || opaqueWord(commandWord(words, powershell), powershell));
-  // Whether the status of the command `j` is the status of the call: it is the last one, or every command after it follows it by && (so a failure
-  // of it ends the call with its status, and the call is an error). A command whose status a later command hides (`cd /missing 2>/dev/null; true`) may
-  // have failed unseen.
-  // The words of a change anywhere in the command, also inside a word (the string of eval or bash -c), and the ones read as the verb of a command.
-  // In Bash an expansion splits a word as well (cd$IFS/data: IFS splits the expanded value).
-  const changeWords = (c) => c.words.flatMap((w) => w.split(powershell ? /[\s;&|()`]+/ : /[\s;&|()`$]+/))
-    .filter((w) => (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(commandName(w, powershell))).length;
-  const cdWords = commands.reduce((n, c) => n + changeWords(c)
-    // and a word that runs other code may run one: a verb an expansion builds (c${x}d with x empty), eval, Invoke-Expression and the like, in
-    // PowerShell a variable the call operator runs (& $cmd: the & is read as an operator of its own), and a call whose expansion was not read
-    // (past the bound of commands) holds a change of its own the tracker reads none of
-    + (!c.noEffect && (c.unexpanded || opaqueWord(commandWord(c.words, powershell), powershell) || (powershell && c.before === '&' && /^\$/.test(commandWord(c.words, true) ?? ''))) ? 1 : 0), 0);
-  // A change of directory the walk passes over (in the body of a function definition) was read as one
-  // all the same: it counts here, so the words of a change the tracker did read do not look unread.
-  let changed = commands.reduce((n, c) => (c.noEffect ? n + changeWords(c) : n), 0);
-  // A call that reads its arguments where a directory may be changed (the body of a function reads `$1` and changes
-  // the directory, `set -- clients; cd "$1"`, `cd "${1:-clients}"`): the walk binds no argument, so a change by one
-  // leaves the shell in a directory it cannot tell, which may be a private one the call reached by an argument or by
-  // the default of one. The call is held and the session ends in a private state of an unknown directory.
-  const positional = powershell ? POSITIONAL_POWERSHELL : POSITIONAL_WORD;
-  const readsArguments = (c) => {
-    for (const w of c.words) if ((powershell || w.includes('$')) && positional.test(w)) return true;
-    for (const w of c.redirects) if ((powershell || w.includes('$')) && positional.test(w)) return true;
-    return false;
-  };
-  const argumentsHold = commands.some((c) => !c.noEffect && readsArguments(c))
-    && commands.some((c) => !c.noEffect && (c.unexpanded || changeWords(c) > 0 || opaqueWord(commandWord(c.words, powershell), powershell)));
-  // A definition in PowerShell that stands inside a block (the word behind an opening brace): it is no definition the walk reads.
-  const blockDefinition = powershell && commands.some((c) => !c.noEffect && c.words.some((w, k) => k > 0 && POWERSHELL_FUNCTION_KEYWORD.test(w) && c.words[k - 1].endsWith('{')));
-  // A verb an expansion builds is the first word of its command (the subject of a `case` is no verb) and no element of an array literal (`A=("$D")`).
-  const unreadCode = commands.some((c, j) => {
-    // The record of a definition whose body is not read (`unread`) runs nothing: the body runs where the name is called.
-    if (c.noEffect || c.unread) return false;
-    const verb = commandWord(c.words, powershell);
-    if (c.unexpanded || c.unbounded) return true;
-    if (verb === undefined) return false;
-    if (powershell) return UNREAD_POWERSHELL_WORDS.has(commandName(verb, true)) || (c.before === '&' && /^\$/.test(verb));
-    const element = c.before === '(' && /=$/.test(commands[j - 1]?.words.at(-1) ?? '');
-    return UNREAD_SHELL_WORDS.has(commandName(verb, false)) || (/[$`]/.test(verb) && !verb.includes('/') && verb === c.words[0] && !element);
-  });
-  const decides = new Array(commands.length);
-  // Read from the end: `chained` is whether every command after this one but the last follows by &&, `later` whether there is a command after it.
-  for (let j = commands.length - 1, chained = true, later = false; j >= 0; j--) {
-    const c = commands[j];
-    // The record of a call has no status of its own: the body behind it carries the status of the call.
-    if (c.call === true) { decides[j] = false; continue; }
-    decides[j] = !later || (c.after === '&&' && chained);
-    if (c.words.length || c.redirects.length) {
-      chained = !later || (c.after === '&&' && chained);
-      later = true;
-    }
-  }
-  for (const [j, c] of commands.entries()) {
-    const { words, redirects, before, after } = c;
-    const entering = now;
-    // set -n (set -o noexec) reads commands without running them, a later set +n included: from it on, no command
-    // runs, so the tracker takes a change of directory after it for one that may not have happened: it is read like
-    // a change after && or || (it still leads into a listed directory, never out of one). The mode turns on only
-    // where bash runs the set: not in the body of a definition (noEffect), not in a pipeline or a list that runs
-    // apart (a member of one but the last runs in a shell of its own; the last one runs in the shell itself when
-    // lastpipe is on, so it counts). A command that changes nothing is read as it stands all
-    // the same (a call of the host may start in a shell of its own, and fail closed reads too much rather than too
-    // little), and the commands a body of a function definition holds run nowhere at all.
-    const setAt = !powershell && !c.noEffect && c.call !== true && after !== '|' && after !== '&' && words.length ? setWordAt(words) : -1;
-    if (setAt >= 0 && setNoexec(words.slice(setAt + 1))) noexec = true;
-    if (c.noEffect) continue;
-    // The lists of a body stand apart from the list the call stands in (a call ends its list at the `&` behind it, and
-    // the commands of its body end lists of their own): each depth of calls keeps its own list of the depth of subshells.
-    // The record of a call opens a depth, and the record behind the last command of its body closes it (it carries
-    // the operator that follows the call, which belongs to the list the call stands in).
-    const closes = ends.length > 0 && j === ends[ends.length - 1];
-    if (closes) ends.pop();
-    const slot = subshells.length * 8 + ends.length;
-    if (background && listStarts && !closes && c.union !== 'switch') lists[slot] = saveState();
-    // The record of a call reads the words of the call and runs nothing: the body behind it starts a list.
-    listStarts = c.call === true || SEPARATORS.has(after);
-    if (c.call === true) ends.push(j + c.span);
-    let k = 0;
-    if (CONSTRUCT_CLOSE.has(words[0])) constructs = Math.max(0, constructs - 1);
-    if (words[0] === 'done') loops = Math.max(0, loops - 1);
-    if (opensConstruct(words[0] ?? '', powershell)) constructs++;
-    if (opensLoop(words[0] ?? '', powershell)) loops++;
-    if (opensBlock(words, powershell)) constructs++;
-    // A command right before || may fail with its error redirected, and the call still succeed: its change of directory is uncertain as well.
-    let branch = constructs > 0 || before === '&&' || before === '||' || after === '||';
-    // An opening word counts on every word of the chain of prefixes, not only as the first one (`for`, `case` and `select` are none of the prefixes, so the chain reads them); the first word is counted above, and no word counts twice.
-    // Options of a prefix are passed over like the prefix, every one of them and the `--` that ends them, so `command -p cd` and `command -p -- cd` are read
-    // as the change they are (`command -v cd` is marked uncertain below).
-    let owner; // the prefix whose options are being read
-    const options = []; // [prefix, option]
-    for (; k < words.length; k++) {
-      // `buil\tin` and `comm\and` are the builtins they spell (an escaped reserved word such as `\time` or `i\f` is no keyword, so only these two).
-      const plain = !powershell && words[k].includes('\\') ? unescaped(words[k]) : words[k];
-      const w = plain === 'command' || plain === 'builtin' ? plain : words[k];
-      if (owner !== undefined && w.startsWith('-') && w !== '-') {
-        options.push([owner, w]); // `--`, which ends them, is passed over the same way
-        continue;
-      }
-      owner = undefined;
-      if (!(SHELL_PREFIXES.has(w) || CONSTRUCT_OPEN.has(w) || ASSIGNMENT.test(w))) break;
-      if (k > 0 && CONSTRUCT_OPEN.has(w)) constructs++;
-      if (k > 0 && opensLoop(w, powershell)) loops++;
-      branch ||= BRANCH_PREFIXES.has(w);
-      if (OPTION_PREFIXES.has(w)) owner = w;
-    }
-    // `command -v cd` and `command -V cd` only describe the command: no change, a command that runs in the directory.
-    const describes = options.some(([prefix, w]) => prefix === 'command' && /^-[a-z]*[vV]/i.test(w));
-    // A backslash keeps the character after it in Bash (`c\d` is `cd`); in PowerShell only a leading one is passed over, and a
-    // backtick keeps the character after it (Set-Locati`on).
-    // In PowerShell a module may qualify the name (Microsoft.PowerShell.Management\Set-Location).
-    const verb = words[k] && commandName(words[k], powershell);
-    // In PowerShell -WhatIf (or its alias -wi) only tells what a change would do: no change, so a private directory is not left (and one named is taken as
-    // entered, like any word of a change not read as one).
-    // An explicit false (-WhatIf:$false, -WhatIf:0) does make the change.
-    const whatIf = powershell && powershellParameters(words.slice(k + 1)).some((w) => {
-      const [name, value] = w.startsWith('-') ? w.slice(1).toLowerCase().split(':') : [''];
-      return (name === 'wi' || (name.length >= 2 && 'whatif'.startsWith(name))) && value !== '$false' && value !== '0';
-    });
-    const changesWord = !describes && !whatIf && (powershell ? POWERSHELL_CD_COMMANDS : CD_COMMANDS).has(verb);
-    if (changesWord) changed++;
-    // The record of a call of a function named like a change (`cd() { ...; }`) changes nothing: its body runs behind it.
-    // A Push-Location that names a stack and no target pushes the directory of the shell onto that stack and changes neither the directory nor the stack
-    // the walk keeps: it is a command that changes nothing. Behind a pipe the target may come from the input (`'/data' | Push-Location -StackName s`),
-    // so a command that stands behind one is a change to a directory not told.
-    const pushedAside = changesWord && powershell && verb.startsWith('push') && namesStack(words.slice(k + 1)) && powershellTarget(words.slice(k + 1)) === undefined && after !== '(' && before !== '|';
-    const changes = changesWord && c.call !== true && !pushedAside;
-    // The commands that change the stack of directories and not the directory (`dirs -c` empties the stack, an assignment to, a binding
-    // of or an unset of DIRSTACK sets its entries, and in PowerShell Set-Location -StackName makes another stack the one a later
-    // Pop-Location pops from): the stack the walk keeps is no longer the one the shell has, so it is replaced the way an
-    // unsure pushd or popd replaces it (the entries cannot be told, and hold the private state of the shell and of the stack).
-    if (c.call !== true && !describes && !whatIf && changesStack(words, k, verb, powershell)) {
-      // `dirs -c` that is certain to run in the shell itself empties the stack; any other way to change it leaves entries the walk cannot tell.
-      const cleared = verb === 'dirs' && !powershell && !branch && !noexec && before !== '|' && after !== '|' && after !== '&' && after !== '(' ? dirsClears(words.slice(k + 1)) : undefined;
-      if (cleared === true) shell.stack.top = undefined;
-      else if (cleared === undefined) unknownStack(now.held ?? shell.stack.top?.held ?? named, true);
-    }
-    if (c.call !== true && !describes && !powershell && makesStackReference(words, k, verb)) stackRef = true;
-    if (!powershell && !describes && (c.unexpanded === true || (c.call !== true && makesNameReference(words, k, verb)))) nameRef = true;
-    if (k < words.length) {
-      if (!changes) {
-        dirs.push(now.dir);
-        hit ??= now.held;
-      }
-      const tails = hit === undefined ? relativeTails(now.dir, privatePaths) : [];
-      const old = previous ?? shell.oldpwd;
-      for (let w = changes ? k + 1 : 0; hit === undefined && w < words.length; w++) {
-        hit = privateWord(words[w], now.dir, tails, privatePaths, home);
-        if (hit === undefined && !powershell && words[w].includes('\\')) hit = privateWord(unescaped(words[w]), now.dir, tails, privatePaths, home);
-        if (hit === undefined && vars !== undefined && words[w].includes('$')) hit = privateWord(expandKnown(words[w]), now.dir, tails, privatePaths, home);
-        if (old?.held !== undefined && OLD_WORD.test(words[w])) hit ??= old.held;
-      }
-    }
-    for (const r of redirects) if (hit === undefined) hit = privateWord(r, now.dir, relativeTails(now.dir, privatePaths), privatePaths, home) ?? (vars !== undefined && r.includes('$') ? privateWord(expandKnown(r), now.dir, relativeTails(now.dir, privatePaths), privatePaths, home) : undefined);
-    // A word that reads $PWD after the variable was bound reads what it was bound to: the private path the call named then.
-    if (!powershell && typeof pwdBound === 'string') hit ??= words.some((w) => /\$\{?PWD\b/.test(w)) ? pwdBound : undefined;
-    if (!powershell && typeof oldBound === 'string') hit ??= words.some((w) => OLD_WORD.test(w)) ? oldBound : undefined;
-    if (!powershell && words.some((w) => OLDPWD_BINDING.test(w))) oldBound = words.map((w) => privateName(shellPath(w, home), privatePaths)).find((x) => x !== undefined) ?? hit ?? named ?? oldBound ?? true;
-    if (!powershell && words.some((w) => HOME_BINDING.test(w))) homeBound = words.map((w) => privateName(shellPath(w, home), privatePaths)).find((x) => x !== undefined) ?? hit ?? named ?? homeBound ?? true;
-    if (!powershell && words.some((w) => PWD_BINDING.test(w))) pwdBound = words.map((w) => privateName(shellPath(w, home), privatePaths)).find((x) => x !== undefined) ?? hit ?? named ?? pwdBound ?? true;
-    if (!powershell) vars = bindVariables(vars, c, !branch && !noexec && constructs === 0 && subshells.length === 0 && unions.length === 0 && c.call !== true && !['|', '&', '(', ')', 'c(', 'c)'].includes(before) && !['|', '&', '(', ')', 'c(', 'c)'].includes(after), nameRef);
-    // A call past the bound of the expansion (a body the walk does not read, past the depth of calls or the
-    // bound of commands one call may grow to) is held for what any body would reach, whether or not its own
-    // words name a listed path: it may have read anywhere from where it runs.
-    if (c.unbounded) hit ??= named ?? now.held ?? UNBOUNDED_HOLD;
-    if (argumentsHold) hit ??= named ?? now.held ?? ARGUMENTS_HOLD;
-    if (blockDefinition) hit ??= named ?? now.held ?? BLOCK_DEFINITION_HOLD;
-    // The last command of a Bash pipeline runs in the shell itself when lastpipe is on (shopt -s lastpipe, here, in an earlier call or a startup file):
-    // its change of directory may stay, so it is taken as uncertain.
-    const lastInPipeline = !powershell && before === '|';
-    branch ||= changes && lastInPipeline;
-    // From a set -n that may have run on, nothing runs: the change may not have happened, so it is read as
-    // one that may fail (it still leads into a listed directory, and never out of one).
-    if (noexec) branch = true;
-    if (changes && (powershell || ((before !== '|' || lastInPipeline) && after !== '|' && after !== '&'))) {
-      // A target the parentheses or backquotes hold cannot be told, and is no `cd` without a target.
-      // In PowerShell the target of a change that stands behind a pipe may be the input of the pipe.
-      const target = (powershell ? powershellTarget(words.slice(k + 1)) : bashTarget(words.slice(k + 1))) ?? (after === '(' || (powershell && before === '|') ? '$' : undefined);
-      const push = verb.startsWith('push');
-      const pop = verb.startsWith('pop');
-      // A turn of the stack (pushd +1, popd -0) cannot be followed: it keeps a private state, and takes the one of any directory in the stack.
-      // Only before `--`: after it +1 is a directory (pushd -- +1). In PowerShell a named stack (-StackName) is not followed either: the one stack
-      // kept here is not the stack it pushes to or pops from.
-      const args = words.slice(k + 1);
-      const turn = (push || pop) && (powershell
-        ? namesStack(args)
-        : args.slice(0, args.includes('--') ? args.indexOf('--') : args.length).some((w) => /^[+-]\d+$/.test(w)));
-      // A pushd without a target brings the top of the stack back (in PowerShell it stays).
-      const swap = pop || (push && target === undefined && !powershell);
-      // A pushd or a popd of Bash that is certain to run is read by dirStackStep, the way builtins/pushd.def reads it: which entry the stack gets or
-      // loses and whether the directory of the shell changes (not with -n, nor with an index of popd that names no top entry). What that function
-      // cannot read exactly (a word an expansion builds, an option it does not know) leaves a stack whose entries are none the walk can tell.
-      // A call that may not have run (a branch, a failed call, a target built by a substitution) is read below by the stack it may leave.
-      const exactStack = !powershell && (push || pop) && !branch && !failed && after !== '(';
-      // pushd -n / popd -n (Bash) change only the stack of directories, not the directory of the shell: in a call that may not have run the tracker
-      // reads the change it makes to the stack (as it reads any pushd or popd it cannot follow exactly) but leaves the
-      // directory as it is, instead of taking the target of the change or the entry it drops for the new one.
-      const noDir = !exactStack && !powershell && (push || pop)
-        && args.slice(0, args.includes('--') ? args.indexOf('--') : args.length).some((w) => /^[-+][\w-]*n/.test(w));
-      // After a name reference that may name DIRSTACK, a popd or a pushd without a target takes an entry the walk may not have put there: the stack is
-      // one whose entries it cannot tell before the entry is taken.
-      if (stackRef && !powershell && (pop || (push && target === undefined))) unknownStack(now.held ?? shell.stack.top?.held ?? named, true);
-      // A pushd or a popd in a loop runs any number of times: the stack after it is none the walk can tell.
-      if (loops > 0 && (push || pop)) unknownStack(now.held ?? shell.stack.top?.held ?? named, true);
-      const was = shell.stack.top;
-      let to;
-      // The directory a turn leaves the shell in is none the walk can tell: the private state the shell, the stack or the call holds. In PowerShell a
-      // stack by name is none the walk keeps, so the directory may be any listed one (a pop of an empty one leaves the shell where it was).
-      const turned = now.held ?? was?.held ?? named;
-      if (exactStack) {
-        const ways = {
-          read: (w) => {
-            const known = vars === undefined ? null : /^\$(?:\{(\w+)\}|(\w+))/.exec(w);
-            return known && Object.hasOwn(vars, known[1] ?? known[2]) ? vars[known[1] ?? known[2]] + w.slice(known[0].length) : w;
-          },
-          // The way back that is not known (no change before it) may lead into any listed directory below this one.
-          go: (w) => {
-            if (w !== '-') return enter(w);
-            const old = oldBound !== undefined ? enter('~-') : back();
-            return old?.dir === undefined && old?.held === undefined ? { dir: undefined, held: now.held ?? named ?? unknownTarget(now.dir, privatePaths) } : old;
-          },
-          // A word pushd -n keeps is taken as a path when popd reads it: an absolute one stands for itself, any other for a directory that depends on where the shell stands then.
-          store: (w) => (/^(?:\/|~(?:\/|$))/.test(w) ? enter(w) : { dir: undefined, held: now.held ?? was?.held ?? named ?? unknownTarget(undefined, privatePaths, true) }),
-        };
-        const step = dirStackStep(verb, args, now, was, ways);
-        if (step === undefined) {
-          const unsure = turned ?? unknownTarget(undefined, privatePaths, true);
-          unknownStack(unsure, true);
-          to = { dir: undefined, held: unsure };
-        } else {
-          shell.stack.top = step.top;
-          to = step.cd;
-        }
-      } else if (turn) to = { dir: undefined, held: turned ?? (powershell ? unknownTarget(undefined, privatePaths, true) : undefined) };
-      else if (swap) to = branch ? was?.x : shell.stack.pop();
-      else if (target === '-') to = !powershell && oldBound !== undefined ? enter('~-') : back();
-      else if (target !== undefined || !push) to = enter(target ?? '~');
-      if (exactStack) {
-        // dirStackStep has left the stack as the command leaves it.
-      } else if (branch && !turn && (push || pop)) {
-        // The stack after it is either the one before or the one it would make, so its top is either of two entries: the private one of them, or
-        // one that cannot be followed when only an entry further down the stack is private.
-        const either = (a, b) => (a?.held !== undefined ? a : b?.held !== undefined ? b : was?.held !== undefined ? { dir: undefined, held: was.held } : a ?? b);
-        const x = !swap ? either(now, was?.x) : pop ? either(was?.x, was?.below?.x) : either(was?.x, now);
-        if (!swap) shell.stack.push(x);
-        else if (was) shell.stack.top = { x, below: was.below, held: x.held ?? was.below?.held };
-      } else if (push && !turn) shell.stack.push(now);
-      // The way back that is not known (no change before it) may lead into any listed directory below this one.
-      if (!exactStack && target === '-' && to?.dir === undefined && to?.held === undefined) to = { dir: undefined, held: now.held ?? named ?? unknownTarget(now.dir, privatePaths) };
-      if (!exactStack) to ??= { dir: undefined, held: now.held ?? named };
-      // A stack the tracker cannot follow exactly (a turn, an option such as -n, a call that failed and may have left the stack as it was) is replaced
-      // by one that never ends and holds the private state of the shell, of the stack before and of the target in every entry: any popd after it
-      // leads into a private directory (fail closed), until a plain cd leaves it and no pushd or popd follows.
-      // The stack it leaves is replaced even when nothing private is known of it: the entries of a stack that was turned, cleared or
-      // changed by a name are none the tracker can tell, and a popd after it must not take the entry the tracker has left in their place.
-      if (!exactStack && (push || pop) && (turn || (!powershell && (failed || words.slice(k + 1).some((w) => /^[-+]./.test(w)))))) {
-        unknownStack(now.held ?? was?.held ?? to.held ?? named, true);
-      }
-      if (to?.dir !== undefined) hit ??= to.held;
-      // A private way back stays when the change may not have happened. A pushd or a popd that changes no directory (-n, an error, an entry dropped
-      // below the top) leaves the way back as it is.
-      // A change that may not have happened leaves either the way back it had or the directory it started from.
-      if (to !== undefined) previous = branch || failed ? joinedAt(previous ?? shell.oldpwd, now) : now;
-      moved = true;
-      if (to !== undefined && !branch && !failed) { pwdBound = undefined; oldBound = undefined; } // a change that ran sets PWD and OLDPWD again
-      // Out of a private directory only a plain `cd` (in PowerShell also Set-Location, sl, chdir) to a literal path, absolute or starting with . or ..
-      // (no variable, glob, ~, - or CDPATH lookup), that is certain to run and whose status is the status of the call (decides), at the top level of a
-      // call that did not fail and holds no opaque construct.
-      // Anything else (pushd and popd included) keeps the private state: holding back a result too many costs some compaction, a leak discloses data.
-      const plain = !opaque && !branch && !failed && !subshells.length && decides[j] && (powershell ? POWERSHELL_PLAIN_CD : PLAIN_CD).has(verb)
-        && (powershell ? LITERAL_POWERSHELL_TARGET : LITERAL_SHELL_TARGET).test(target ?? '');
-      // pushd -n / popd -n leave the directory as it is: the private state the change places on the stack or drops from
-      // it is kept, and the directory of the shell is not taken from the target or the dropped entry.
-      // A change that may not have happened, or that a loop repeats from where it left the shell (a relative target leads further at every round), leaves either
-      // the directory it started from or the one it leads to: the join of the two.
-      const repeated = loops > 0 && !SAME_AT_EVERY_ROUND.test(target ?? '/');
-      if (noDir) now = { dir: now.dir, held: now.held ?? (turn ? turned : to.held) };
-      else if (to !== undefined && (now.held === undefined || to.held !== undefined || (plain && to.dir !== undefined))) {
-        if (repeated && now.held === undefined && to.held === undefined) now = { dir: undefined, held: reachesPrivate(now, privatePaths) || reachesPrivate(to, privatePaths) ? unknownTarget(undefined, privatePaths, true) : undefined };
-        else now = branch || failed || repeated ? joinedAt(now, to) : to;
-      }
-    }
-    // A call of a name a branch redefined: the call opens the reading, each marker between the bodies returns the
-    // shell to the state of the call (the directory, the one before the last change, the stack of pushd and the
-    // noexec mode: none of what a body leaves behind may reach the body after it), and the one after the last body
-    // stands the shell where the private one of the ends the bodies leave it in stands, with the stack and the
-    // mode that end leaves (before the restores of a subshell or a list that runs apart, so a call of that kind
-    // leaves the shell as it found it).
-    // The shell where a body leaves it is joined with where each body before it left it: it may have run any of them, so the state after the call is the one that
-    // holds a private path of them and, in every field the walk keeps, what the bodies leave in common (joinAt, joinTop).
-    const where = () => ({ now, previous: previous ?? shell.oldpwd, top: shell.stack.top, noexec, pwdBound, oldBound, homeBound, vars });
-    const join = (u) => {
-      const here = where();
-      if (u.end === undefined) { u.end = here; return; }
-      const e = u.end;
-      const at = joinedAt(e.now, here.now);
-      u.end = {
-        now: at, previous: joinedAt(e.previous, here.previous), top: joinTop(e.top, here.top, privatePaths, at), noexec: e.noexec || here.noexec,
-        pwdBound: joinBound(e.pwdBound, here.pwdBound), oldBound: joinBound(e.oldBound, here.oldBound), homeBound: joinBound(e.homeBound, here.homeBound), vars: joinVars(e.vars, here.vars),
-      };
-    };
-    if (c.union === true) unions.push({ saved: { now, previous, top: shell.stack.top, noexec, pwdBound, oldBound, homeBound, vars }, end: undefined });
-    else if (c.union === 'switch' && unions.length) {
-      const u = unions[unions.length - 1];
-      join(u);
-      ({ now, previous, noexec, pwdBound, oldBound, homeBound, vars } = u.saved);
-      shell.stack.top = u.saved.top;
-    } else if (c.union === 'end' && unions.length) {
-      const u = unions.pop();
-      join(u);
-      ({ now, previous, noexec, pwdBound, oldBound, homeBound, vars } = u.end);
-      shell.stack.top = u.end.top;
-    }
-    // The commands of a substitution that is the target of a change run before it, in the directory the change starts from. A subshell leaves the
-    // directory and the stack of pushd as it found them.
-    if (!powershell && after === '(') {
-      subshells.push(saveState());
-      now = entering;
-    } else if (!powershell && after === ')' && subshells.length) restoreState(subshells.pop());
-    if (!powershell && after === '&' && lists[slot]) restoreState(lists[slot]);
-  }
-  if (subshells.length) restoreState(subshells[0]);
-  if (failed && from.held !== undefined && now.held === undefined) now = from;
-  // Fail closed into a private directory: a call that names one, or reaches one by a relative word, and holds a word of a change that was not read as
-  // one (behind syntax the tracker does not model, "$(Set-Location Private)" in PowerShell) is taken to have entered it.
-  const reached = named ?? hit;
-  if (reached !== undefined && now.held === undefined && (cdWords > changed || argumentsHold || blockDefinition)) {
-    now = { dir: undefined, held: reached };
-    moved = true; // the call left the shell in a state the next compaction reads from the mark of its trace
-  }
-  // A call that runs code the walk does not read (source, eval, dot-sourcing) may change the directory of this shell to any directory, a listed one included,
-  // whether or not it names a listed path: the directory is not known, and the call and the reads after it are held until a plain cd to a known directory.
-  if (unreadCode && now.held === undefined) {
-    hit ??= UNREAD_HOLD;
-    now = { dir: undefined, held: hit };
-    moved = true;
-  }
-  // A call that leaves the shell with a binding, the noexec mode or a reference the shell did not have changes what the next calls are read from, as a change of
-  // directory does: its trace carries the mark, so that the next compaction reads the state from it.
-  if ((noexec && shell.noexec !== true) || pwdBound !== shell.pwdBound || oldBound !== shell.oldBound || homeBound !== shell.homeBound
-    || (cdpath && shell.cdpath !== true) || (stackRef && shell.stackRef !== true) || (nameRef && shell.nameRef !== true)) moved = true;
-  // The host's note that it put the shell back, at the end of the result of the call that changed the directory.
-  const note = now === from ? -1 : text.lastIndexOf(RESET_NOTE);
-  const reset = note < 0 || (note > 0 && text[note - 1] !== '\n') ? '' : text.slice(note + RESET_NOTE.length).trimEnd();
-  if (reset && !reset.includes('\n')) {
-    const dir = resolvePath(undefined, reset, home);
-    const told = { dir, held: dir === undefined ? privateName(shellPath(reset, home), privatePaths) : privateEntry(dir, privatePaths) };
-    // The note is text in the result, which the command itself may have printed: it may lead into a private directory, never out of one,
-    // and from one private directory it leads into another only as a directory not known (a later `cd ..` could otherwise climb out of
-    // the real one, which may stand deeper than the note says).
-    if (now.held === undefined) now = told;
-    else if (told.held !== undefined && told.dir !== now.dir) now = { dir: undefined, held: now.held };
-  }
-  return { at: now, oldpwd: previous ?? shell.oldpwd, hit, dirs, moved, noexec, pwdBound, cdpath, stackRef, nameRef, oldBound, homeBound, vars };
-}
-// The fields of the shell a call may change, as they stood before it (takeShell joins them with what the call leaves).
-const shellBefore = (shell) => ({ at: shell.at, oldpwd: shell.oldpwd, top: shell.stack.top, noexec: shell.noexec, pwdBound: shell.pwdBound, oldBound: shell.oldBound, homeBound: shell.homeBound, vars: shell.vars });
-// The one place where the shell that a command leaves is taken as the shell of the session: after a call of the tool with its result, after one without
-// (it may have failed, and left the shell as it was), after a command the user typed (a call with no result tied to it), and from the trace of a call an
-// earlier compaction wrote (`tell`: the shell it ran in is not known, so its changes of directory are only told, not taken). `ran` is the shell
-// runShell was given (its stack, its table of functions and its flags are changed in it), `run` what it returns, `before` the fields as they stood
-// (shellBefore). Every field the walk keeps is taken here, exactly when the result is certain, and joined with the one before it when it is not:
-//   at, oldpwd      the directory and the way back (joinAt: the state that reaches a private path stands)
-//   stack           the stack of pushd (joinTop)
-//   noexec          a `set -n` holds whether the call ran or not
-//   pwdBound, oldBound, homeBound   the private path a binding of PWD, OLDPWD or HOME holds in either state (joinBound)
-//   vars            the variables both states know with the same value (joinVars), so a name the call may have set is not known
-//   cdpath, stackRef, nameRef       kept once set, nothing unsets them
-//   functions       the table is changed in place by runShell, and a definition stands until another replaces it
-function takeShell(shell, ran, run, before, { unsure, tell }, privatePaths) {
-  if (!tell) {
-    shell.at = unsure ? joinAt(before.at, run.at, privatePaths) : run.at;
-    shell.oldpwd = unsure ? joinAt(before.oldpwd, run.oldpwd, privatePaths) : run.oldpwd;
-  }
-  shell.stack.top = unsure ? joinTop(before.top, ran.stack.top, privatePaths, shell.at) : ran.stack.top;
-  shell.noexec = run.noexec === true || (unsure && before.noexec === true);
-  shell.pwdBound = unsure ? joinBound(before.pwdBound, run.pwdBound) : run.pwdBound;
-  shell.oldBound = unsure ? joinBound(before.oldBound, run.oldBound) : run.oldBound;
-  shell.homeBound = unsure ? joinBound(before.homeBound, run.homeBound) : run.homeBound;
-  shell.vars = unsure ? joinVars(before.vars, run.vars) : run.vars;
-  shell.cdpath = run.cdpath;
-  shell.stackRef = run.stackRef;
-  shell.nameRef = run.nameRef;
-}
 // The punctuation of prose that ends a word, taken off before the word is read as a path.
 const PROSE_END = /(?<=[\w/])[.:!?\]}]+(?=\s|$)/g;
 // The private path a word of the prose of an agent, message or task call reaches from `dir`.
@@ -3874,246 +1907,82 @@ function privateProse(input, dir, privatePaths, home) {
   });
   return found;
 }
-// A shell that stands in the directory `path` the host tells, with nothing known of its earlier changes. The shell of a session inherits the environment of the
-// process that runs the hook, so what that environment holds and the walk would take as known is taken as not known (`env`, cfg.shellEnv):
-//   CDPATH that is not empty, cdable_vars in BASHOPTS   a change to a bare name may be searched elsewhere: a `cd name` leads into a directory not known
-//   PWD that is not the directory the host tells        the shell keeps a PWD that names the same directory, so $PWD may be another name of it: it is bound
-//   HOME that is not the home of the private paths      `~` and $HOME may be another directory: HOME is bound
-//   BASH_ENV (a file every shell reads at its start)    nothing of it is read, so the shell may start in any directory with any of the above: all of them
-// OLDPWD is not taken from the environment at all (the way back of a shell with no earlier change is not known), and the files that start a shell are not read:
-// a CDPATH, HOME or directory they set stays unknown to the walk until a command of the transcript shows it (docs/HOOKS.md).
-function standingIn(path, privatePaths, home, env) {
-  const dir = typeof path === 'string' ? resolvePath(undefined, path, home) : undefined;
-  const shell = { at: { dir, held: dir === undefined ? undefined : privateEntry(dir, privatePaths) } };
-  if (!env) return shell;
-  const same = (a, b) => a !== undefined && b !== undefined && shellPath(a, home).replace(/(?<=.)\/$/, '') === shellPath(b, home).replace(/(?<=.)\/$/, '');
-  if (env.cdpath || env.startup) shell.cdpath = true;
-  if (env.pwd !== undefined && (env.startup || dir === undefined || !same(env.pwd, path))) shell.pwdBound = true;
-  if (env.startup || (env.home !== undefined && home !== undefined && !same(env.home, home))) shell.homeBound = true;
-  if (env.startup) {
-    shell.oldBound = true;
-    shell.at = { dir: undefined, held: unknownTarget(undefined, privatePaths, true) };
-  }
-  return shell;
-}
-// The calls that reach a private path through their directory: `secret` (traced and never sent, like a call that names the path) and `held` (never
-// sent, like an agent's report that may have read it), each id with the path. For the next compaction: the shell calls that change the directory
-// (`moves`, each id with its row), the marks read (`tokens`, each with its row), the shell after each assistant row (`trail`, by row) and the shell at the
-// end of the transcript (`end`). `start` is the shell at the start of the transcript, when the module knows it; `cwd` is the directory it stands in now;
-// `rows` are the rows with marks that the last compaction installed (directoryRows), `earlier` the calls it held ({ secret, held }).
-function privateByDirectory(messages, privatePaths, { start, cwd, home, shellEnv, rows, earlier }) {
+// The calls that reach a private path through the directory they run in: `secret` (traced and never sent, like a call that names the path) and `held` (never
+// sent, like an agent's report that may have read it), each id with the path or the reason. `cwd` is the directory the host tells it stands in now and `earlier` what
+// the last compaction held ({ secret, held }), which stays held: the session may have left the directory since. No shell command is read. A call of a shell tool
+// is held whole elsewhere (heldShell). The directory a call of another tool ran in is known only when the directory the session started in (`start`, from
+// session.start) and `cwd` are both given and equal, and nothing in the transcript may have moved the session (a shell call, a command typed with !, a change of
+// worktree; `moved` keeps that from an earlier compaction): in any other case a relative or missing path of the call is held, and so is the report of an agent.
+const DIRECTORY_HOLD = 'a shell call before it may have changed the directory';
+const START_HOLD = 'the directory the session started in is not known to be the one it runs in';
+const WORKTREE_TOOLS = new Set(['EnterWorktree', 'ExitWorktree']);
+function privateByDirectory(messages, privatePaths, { cwd, home, earlier, moved, start }) {
   const results = new Map();
   for (const m of messages) if (m.role === 'user') for (const r of m.toolResults || []) results.set(r.tool_use_id, r);
-  // The marks count only while every row that holds one still stands in the transcript as it was installed: a row that is gone or changed may hold a
-  // change that can no longer be told.
-  const standing = new Set(messages.map((m) => (m.role === 'assistant' ? m.text : undefined)));
-  const marked = rows && [...rows.keys()].every((text) => standing.has(text)) ? rows : undefined;
-  const walk = (from) => {
-    // What the last compaction held stays held: a call it kept may rest on a directory that can no longer be told.
-    const secret = new Map(earlier?.secret);
-    const held = new Map(earlier?.held);
-    // The stack of pushd is kept across calls: a popd may bring the shell back to a private directory. The functions
-    // the calls define are kept too (a body runs where its function is called) and go on across compactions: the
-    // snapshot of the last summary and of every row the module installed carries them, so a call after it is read
-    // by the body its transcript defined. The noexec mode of `set -n` is kept as well.
-    const shell = { at: from.at, oldpwd: from.oldpwd, stack: shellStack(from.top), functions: new Map(from.functions), noexec: from.noexec === true, pwdBound: from.pwdBound, cdpath: from.cdpath === true, stackRef: from.stackRef === true, nameRef: from.nameRef === true, oldBound: from.oldBound, homeBound: from.homeBound, vars: from.vars };
-    // The snapshot carries the table itself, not a copy: a table lives from the start of the walk (or from a row
-    // that restored it) to the next row that restores one, and a definition the walk meets stands in it from then
-    // on, in every snapshot of that span. That is the table the shell keeps: a definition stands until another
-    // one replaces it, wherever in the transcript it stands, so a row carries what the calls after it meet.
-    const snapshot = () => ({ at: shell.at, oldpwd: shell.oldpwd, top: shell.stack.top, functions: shell.functions, noexec: shell.noexec, pwdBound: shell.pwdBound, cdpath: shell.cdpath, stackRef: shell.stackRef, nameRef: shell.nameRef, oldBound: shell.oldBound, homeBound: shell.homeBound, vars: shell.vars });
-    const read = new Set(); // the marked rows read: only the first row of a text is the installed one
-    const tokens = new Map(); // each mark read, with its row
-    const trail = []; // by row, for the assistant rows: the shell after the row
-    const moves = []; // [id, row] of each shell call that changes the directory
-    const opened = (path) => {
-      const full = resolvePath(shell.at.dir, path, home);
-      return full === undefined ? shell.at.held : privateEntry(full, privatePaths);
-    };
-    for (const [i, m] of messages.entries()) {
-      // A change into a private directory that the text shows: the trace an earlier compaction left of a shell call (the directory it started from is not
-      // known, so the private path the trace names tells), or a command the user ran with `!`. Text never takes the shell out of one: it may be quoted.
-      for (const [, tool, command] of (m.text || '').matchAll(SHELL_TRACE)) {
-        // A trace shows a call that ran before the shell stood where it does now, in a directory this walk does not know: its command may have run, so
-        // what it leaves is joined with the shell as it is (takeShell, as after every call), and only a private directory it reaches is taken for `at`.
-        const before = shellBefore(shell);
-        const ran = { ...shell, at: {}, oldpwd: undefined, stack: shellStack(shell.stack.top) };
-        const run = runShell(command, ran, undefined, tool === 'PowerShell', privatePaths, home);
-        takeShell(shell, ran, run, before, { unsure: true, tell: true }, privatePaths);
-        const { at } = run;
-        const moved = MOVED_MARK.exec(command);
-        // The clipped input may have lost the change: the shell is taken into the private path, its directory unknown.
-        if (at.held !== undefined) shell.at = at;
-        else if (moved && privateEntry(moved[1], privatePaths) !== undefined) shell.at = { dir: undefined, held: moved[1] };
-        // A call held for a reason that names no path (a bound, its arguments) left the shell in a state the walk cannot tell: the mark of its trace says so.
-        else if (shell.at.held === undefined && HOLD_MARK.test(command)) shell.at = { dir: undefined, held: HOLD_MARK.exec(command)[1] };
-      }
-      if (m.role === 'user') for (const command of typedCommands(m.text || '')) {
-        // A command the user typed runs in the shell of the session, as a call does, but its result is not tied to it: it is a call with no result, which
-        // may have failed, and the shell is taken from it by the same function as after any call (takeShell).
-        const before = shellBefore(shell);
-        takeShell(shell, shell, runShell(command, shell, undefined, false, privatePaths, home), before, { unsure: true }, privatePaths);
-      }
-      if (m.role !== 'assistant') continue;
-      // A row the module installed with marks of its own is the one text that takes the shell out of a private directory: after the row the shell is as
-      // the compaction that wrote it found it.
-      const mark = marked && !read.has(m.text) ? marked.get(m.text) : undefined;
-      if (mark) read.add(m.text);
-      for (const { tool, input, tool_use_id: id } of m.toolUses || []) {
-        const result = results.get(id);
-        let hit;
-        let dirs;
-        if (SHELL_TOOLS.has(tool) && typeof input?.command === 'string') {
-          // A monitor and a background command run apart from the shell: their changes of directory do not carry, and their stack of pushd stays their own.
-          const apart = tool === 'Monitor' || input.run_in_background === true;
-          const before = shellBefore(shell);
-          const run = runShell(input.command, apart ? { ...shell, stack: shellStack(shell.stack.top), functions: new Map(shell.functions) } : shell, result, tool === 'PowerShell', privatePaths, home);
-          ({ hit, dirs } = run);
-          if (run.moved && tool !== 'Monitor') moves.push([id, i]);
-          // A call still awaiting its result may yet fail (cd /missing): a change by it out of a private directory, or within one, is not taken.
-          // Its result may be an error that left the shell as it was: the shell is then in either state, the one before the call or the one it makes (what the shell
-          // held stays held, and a stack, a way back or a binding the call changed is the join of the two).
-          if (!apart) takeShell(shell, shell, run, before, { unsure: !results.has(id) }, privatePaths);
-        } else if (Object.hasOwn(FILE_PATH_FIELDS, tool)) {
-          const path = input?.[FILE_PATH_FIELDS[tool]];
-          if (typeof path === 'string') hit = opened(path);
-        } else if (SEARCH_TOOLS.has(tool)) {
-          const path = typeof input?.path === 'string' && input.path ? input.path : '.';
-          const under = resolvePath(shell.at.dir, path, home);
+  const secret = new Map(earlier?.secret);
+  const held = new Map(earlier?.held);
+  const dir = typeof cwd === 'string' ? resolvePath(undefined, cwd, home) : undefined;
+  const began = typeof start === 'string' ? resolvePath(undefined, start, home) : undefined;
+  moved = moved || messages.some((m) => SHELL_TRACE.test(m.text || '') || (m.role === 'user' && (m.text || '').includes(TYPED_OPEN))
+    || (m.role === 'assistant' && (m.toolUses || []).some((u) => SHELL_TOOLS.has(u.tool) || WORKTREE_TOOLS.has(u.tool))));
+  const unknown = moved ? DIRECTORY_HOLD : dir === undefined || began !== dir ? START_HOLD : undefined;
+  const here = dir === undefined ? undefined : privateEntry(dir, privatePaths); // the private path the session stands in now
+  const opened = (path) => {
+    const full = resolvePath(dir, path, home);
+    return full === undefined ? here : privateEntry(full, privatePaths);
+  };
+  // A path that leads from the directory of the call, which is not known.
+  const relative = (path) => unknown !== undefined && !(typeof path === 'string' && isAbsolutePath(shellPath(path, home)));
+  const hold = (id, why) => { if (!held.has(id)) held.set(id, why); };
+  for (const m of messages) {
+    if (m.role !== 'assistant') continue;
+    for (const { tool, input, tool_use_id: id } of m.toolUses || []) {
+      if (SHELL_TOOLS.has(tool)) continue;
+      let hit;
+      let dirs;
+      if (Object.hasOwn(FILE_PATH_FIELDS, tool)) {
+        const path = input?.[FILE_PATH_FIELDS[tool]];
+        if (typeof path === 'string') { if (relative(path)) hold(id, unknown); else hit = opened(path); }
+      } else if (SEARCH_TOOLS.has(tool)) {
+        const path = typeof input?.path === 'string' && input.path ? input.path : '.';
+        if (relative(path)) hold(id, unknown);
+        else {
+          const under = resolvePath(dir, path, home);
           hit = opened(path);
           const pattern = tool === 'Glob' ? input?.pattern : input?.glob;
           if (hit === undefined && typeof pattern === 'string') hit = privateWord(pattern, under, relativeTails(under, privatePaths), privatePaths, home);
-          dirs = [shell.at.dir, under];
-        } else if (PROSE_TOOLS.has(tool)) {
-          // The report of an agent started in a private directory may hold what it read there, as may one whose prose leads there by a relative path.
-          const reached = ((tool === 'Agent' || tool === 'Task') ? shell.at.held : undefined) ?? privateProse(input, shell.at.dir, privatePaths, home);
-          if (reached !== undefined) held.set(id, reached);
+          dirs = [dir, under];
         }
-        if (hit !== undefined) secret.set(id, hit);
-        else if (dirs) {
-          const listed = privateListing(result?.text, dirs, privatePaths);
-          if (listed !== undefined) held.set(id, listed);
-        }
+      } else if (PROSE_TOOLS.has(tool)) {
+        // The report of an agent started in a private directory may hold what it read there, as may one whose prose leads there by a relative path.
+        const reached = ((tool === 'Agent' || tool === 'Task') ? (unknown ?? here) : undefined) ?? privateProse(input, dir, privatePaths, home);
+        if (reached !== undefined) hold(id, reached);
       }
-      if (mark) {
-        shell.at = mark.end.at;
-        shell.oldpwd = mark.end.oldpwd;
-        shell.stack = shellStack(mark.end.top);
-        shell.functions = new Map(mark.end.functions); // the rows carry the table the walk leaves the session with: a definition the transcript makes after the row stands in it too, the way it stands in the shell
-        shell.pwdBound = mark.end.pwdBound;
-        shell.cdpath = mark.end.cdpath === true;
-        shell.stackRef = mark.end.stackRef === true;
-        shell.nameRef = mark.end.nameRef === true;
-        shell.oldBound = mark.end.oldBound;
-        shell.homeBound = mark.end.homeBound;
-        shell.vars = mark.end.vars;
-        shell.noexec = mark.end.noexec === true; // the rows carry the mode the walk leaves the session in, as the summary snapshot does
-        for (const token of mark.tokens) tokens.set(token, i);
+      if (hit !== undefined) secret.set(id, hit);
+      else if (dirs) {
+        const listed = privateListing(results.get(id)?.text, dirs, privatePaths);
+        if (listed !== undefined) hold(id, listed);
       }
-      trail[i] = snapshot();
     }
-    return { secret, held, moves: new Map(moves), tokens, trail, end: snapshot() };
-  };
-  const now = standingIn(cwd, privatePaths, home, shellEnv);
-  const first = walk(start ?? now);
-  // A session may stand in a private directory the walk does not arrive at (a cleared conversation, a change the transcript does not show, no start
-  // seen): the calls are then read from that directory as well, and what either reading holds is held. That the first reading ends in a private directory
-  // too says nothing of the calls before it got there.
-  if (now.at.held === undefined || start === undefined) return { ...first, rows: marked };
-  const second = walk(now);
-  const either = (a, b) => (a.at.held === undefined && b.at.held !== undefined ? b : a); // the private one of two shells
-  return {
-    ...first, rows: marked,
-    secret: new Map([...first.secret, ...second.secret]), held: new Map([...first.held, ...second.held]),
-    trail: first.trail.map((shell, i) => either(shell, second.trail[i])),
-    end: either(first.end, second.end),
-  };
-}
-// The mark in the trace of a shell call that changes the directory (traceLine).
-const DIR_MARK = / \[dir ([a-z0-9]+)\]/g;
-// The trace of a call that ends in such a mark (traceLine writes it after what was removed and before the path of the archive): the next compaction reads the directory of
-// the shell from it, so it stays a line of its own, a member of no series, and never merges with the traces of identical calls.
-const DIR_TRACE = new RegExp(`^\\[compacted\\] [^\\n]*${DIR_MARK.source}(?=;|$)`);
-// The assistant rows of an installed list that carry marks of the directory, by their text, which is all the module knows them by when it reads them
-// again: a mark is a random token and its row counts only word for word, so no text of the conversation can stand for one. The marks are those of the rows
-// this compaction read and of the traces it wrote; when one of them stands in no row, none is kept, since a change of directory may be lost with it.
-function directoryRows(built, candidates, walk, group, keepFrom) {
-  const standsIn = new Map(walk.tokens); // each mark with the row of the transcript it stands in
-  for (const c of candidates) if (c.mark && (c.keep === 'trace' || c.keep === 'drop')) standsIn.set(c.mark, walk.moves.get(c.id));
-  // build puts the rows of a group before keepFrom into one row: the shell after it is the one after the last of them.
-  const joined = new Map();
-  walk.trail.forEach((shell, i) => { if (i < keepFrom) joined.set(group[i], shell); });
-  const rows = new Map();
-  const placed = new Set();
-  for (const m of built) {
-    if (m.role !== 'assistant') continue;
-    const tokens = [...(m.text || '').matchAll(DIR_MARK)].map((found) => found[1]).filter((token) => standsIn.has(token) && !placed.has(token));
-    if (!tokens.length) continue;
-    for (const token of tokens) placed.add(token);
-    const i = standsIn.get(tokens[0]);
-    rows.set(m.text, { end: i < keepFrom ? joined.get(group[i]) : walk.trail[i], tokens });
   }
-  return placed.size === standsIn.size ? rows : undefined;
+  return { secret, held, moved };
 }
-// The walk of this compaction (privateByDirectory), from the start of the session or from where the shell stood at the last summary of the host for this
-// loop, with the directory it stands in now, which the host gets CWD_MS to tell.
+// The calls of this compaction that the directory they run in holds (privateByDirectory), with the directory the host gets CWD_MS to tell. Once a shell call stands in a
+// loop, a later compaction of it reads the calls after that as ones a shell call may have moved, also when the call itself is gone from the transcript.
 async function directoryWalk($, e, cfg, messages, deadline) {
-  // A shell saved under another list of private paths is judged again under this one, so a directory the new list names is private in it.
-  const list = JSON.stringify(cfg.privatePaths);
-  if (session.dirPaths !== undefined && session.dirPaths !== list) {
-    for (const [id, s] of session.restarts) session.restarts.set(id, reclassified(s, cfg.privatePaths));
-    for (const [id, rows] of session.dirRows) {
-      if (rows) session.dirRows.set(id, new Map([...rows].map(([text, row]) => [text, { ...row, end: reclassified(row.end, cfg.privatePaths) }])));
-    }
-  }
-  session.dirPaths = list;
   const cwd = await hostValue($, () => $.session.cwd(), Math.min(deadline, Date.now() + CWD_MS));
-  const start = session.restarts.get(e.agentId) ?? (session.startCwd === undefined ? undefined : standingIn(session.startCwd, cfg.privatePaths, cfg.privateHome, cfg.shellEnv));
-  const kept = { rows: session.dirRows.get(e.agentId), earlier: session.dirCalls.get(e.agentId) };
-  return { cwd, walk: privateByDirectory(messages, cfg.privatePaths, { start, cwd, home: cfg.privateHome, shellEnv: cfg.shellEnv, ...kept }) };
+  const walk = privateByDirectory(messages, cfg.privatePaths, { cwd, home: cfg.privateHome, earlier: session.dirCalls.get(e.agentId), moved: session.shellSeen.has(e.agentId), start: session.startCwd });
+  if (walk.moved) session.shellSeen.add(e.agentId);
+  return walk;
 }
-// A saved shell with its directories judged under `privatePaths`: a known directory by the list; an unknown one stays private while its private path and
-// the list overlap either way (the old path inside a new entry, or a new entry inside the old path or named anywhere, which it may stand in). The stack is
-// copied node by node, a node that links to itself (the endless stack of an unsure pushd or popd) included.
-function reclassified(state, privatePaths) {
-  const unknownHeld = (held) => (held === undefined ? undefined
-    : privateEntry(held, privatePaths) ?? privatePaths.find((p) => !isAbsolutePath(p) || privateEntry(p, [held]) !== undefined));
-  const at = (x) => x && { ...x, held: x.dir === undefined ? unknownHeld(x.held) : privateEntry(x.dir, privatePaths) ?? unknownHeld(x.held) };
-  const copies = new Map();
-  const node = (n) => {
-    if (!n) return n;
-    if (copies.has(n)) return copies.get(n);
-    const out = { x: at(n.x) };
-    copies.set(n, out);
-    out.below = node(n.below);
-    out.held = out.x?.held ?? (out.below === out ? undefined : out.below?.held);
-    return out;
-  };
-  return state && { ...state, at: at(state.at), oldpwd: at(state.oldpwd), top: node(state.top) };
-}
-// The start of the transcript after a summary of the host, read before it replaces the messages: the shell as the commands leave it and, for the main loop,
-// in the directory the host tells. A private one of the two stands.
-// With it, the calls held for a copy of a withheld result (`copies`): a call the summary keeps open stays held when its result arrives later, when the text it
-// copied is gone; when the copies cannot be traced in time, every call still awaiting its result is held.
-async function restartAfterSummary($, e, cfg) {
+// The calls held for a copy of a withheld result (`copies`) at the start of the transcript after a summary of the host, read before it replaces the messages: a call the
+// summary keeps open stays held when its result arrives later, when the text it copied is gone; when the copies cannot be traced in time, every call still awaiting
+// its result is held.
+async function copiesBeforeSummary($, e, cfg) {
   const deadline = Date.now() + HOST_MS;
-  const { cwd, walk } = await directoryWalk($, e, cfg, e.messages, deadline);
-  const found = withheldWithCopies(e.messages, cfg, walk, deadline);
+  const found = withheldWithCopies(e.messages, cfg, await directoryWalk($, e, cfg, e.messages, deadline), deadline);
   const answered = new Set(e.messages.flatMap((m) => (m.role === 'user' ? (m.toolResults || []).map((r) => r.tool_use_id) : [])));
-  const copies = found ? found.copyHeld : new Set(e.messages.flatMap((m) => (m.role === 'assistant' ? (m.toolUses || []) : [])).map((u) => u.tool_use_id).filter((id) => !answered.has(id)));
-  if (walk.end.at.held !== undefined || e.agentId !== undefined) return { start: walk.end, copies };
-  const { at } = standingIn(cwd, cfg.privatePaths, cfg.privateHome);
-  return { start: at.dir === undefined ? walk.end : { ...walk.end, at }, copies };
-}
-// The trace of a call marked for its directory names the private path, so that every later check that reads the trace holds it too.
-// A call that changed the directory and whose input the trace clips says so in its mark (MOVED_MARK): the clipped input may have lost the change, and the
-// next compaction, reading the trace, takes the shell into the private path then.
-function markedSummary(summary, path, privatePaths, moved = false) {
-  if (path === COPY_HOLD) return COPY_HOLD; // a call held for a copy keeps no word of its input in any later compaction either
-  const clipped = summary.length > TRACE_INPUT_CHARS;
-  if (path === undefined || (!(moved && clipped) && namesPrivatePath(clip(summary, TRACE_INPUT_CHARS), privatePaths))) return summary;
-  const mark = moved && clipped ? ` [private path ${path}, directory changed]` : ` [private path ${path}]`;
-  return `${clip(summary, Math.max(0, TRACE_INPUT_CHARS - mark.length))}${mark}`;
+  return found ? found.copyHeld : new Set(e.messages.flatMap((m) => (m.role === 'assistant' ? (m.toolUses || []) : [])).map((u) => u.tool_use_id).filter((id) => !answered.has(id)));
 }
 
 // A result the host can rebuild from its text alone: anything but an image or another binary record.
@@ -4753,15 +2622,18 @@ function markMentioned(candidates, user) {
 }
 
 // What the trace of a result a private path withholds says: why it is gone and what to do instead (no parenthesis and no dash with spaces, which the readers of a trace split on).
-const HOLD_WHY = ': withheld, the call names a private path or may run in one; to read a public file give its full path, or use a plain cd to a public directory first, as cd ./name or cd with an absolute path, since a bare name may be searched through CDPATH and an expansion or a glob is not read, so write the literal path';
+const SHELL_HOLD_WHY = ': withheld, results of shell calls are not sent while private paths are configured; read files with the Read tool so that the private path check applies, or remove the private path setting';
+const HOLD_WHY = ': withheld, the call names a private path; read only public files, by their full paths';
+const LISTS_WHY = ': withheld, the call runs in or lists a private directory; give full public paths';
+const START_HOLD_WHY = ': withheld, the directory the session runs in is not known to be public; give full paths, which the private path check reads, or remove the private path setting';
+const COPY_HOLD_WHY = ': withheld, the call copies a withheld result; do not copy it';
+const OUTPUT_HOLD_WHY = ': withheld, the call reads the output of a withheld call; read public files instead';
+const DIRECTORY_HOLD_WHY = ': withheld, a shell call before it may have changed the directory it runs in, so it may reach a private path; give full paths, which the private path check reads, or remove the private path setting';
 const PROSE_HOLD_WHY = ': withheld, the prompt names a private path or may reach one; ask again without that path';
 function traceLine(c) {
   if (c.note) return `[compacted] ${NOTE_LABEL} (${clip(c.summary, TRACE_INPUT_CHARS)}) - ${c.resultChars} chars removed${archiveSuffix(c.archivePath)}`;
   const what = !c.textOnly ? 'non-text result (image or file) removed' : `${c.res.isError ? 'error' : 'result'} of ${c.resultChars} chars removed`;
-  // The mark of a change of directory (c.mark), by which the next compaction knows where the call left the shell (directoryRows).
-  const mark = c.mark ? ` [dir ${c.mark}]` : '';
-  const why = c.secret ? HOLD_WHY : c.proseSecret ? PROSE_HOLD_WHY : '';
-  return `[compacted] ${c.use.tool}(${clip(c.summary, TRACE_INPUT_CHARS)}) - ${what}${why}${mark}${archiveSuffix(c.archivePath)}`;
+  return `[compacted] ${c.use.tool}(${clip(c.summary, TRACE_INPUT_CHARS)}) - ${what}${c.why ?? ''}${archiveSuffix(c.archivePath)}`;
 }
 
 // A notification's cut keeps its summary and the first SHORT_CHARS of its <result> body (the part before it is the same fixed text in every
@@ -4941,22 +2813,30 @@ function findCandidates(messages, privatePaths, notifications = false, { blockTr
     for (const r of m.toolResults) {
       const found = uses.get(r.tool_use_id);
       if (!found || found.i >= i) continue;
+      // A call held for a copy keeps no word of its input in any later compaction either: a trace is text that a series of traces may send and write.
+      const copied = marks?.held.get(r.tool_use_id) === COPY_HOLD;
+      const shell = heldShell(found.u.tool, privatePaths);
+      const mark = marks?.held.get(r.tool_use_id);
+      const named = namesPrivatePath(inputJson(found.u.input), privatePaths);
       const c = {
         id: r.tool_use_id, resIdx: i, useIdx: found.i, use: found.u, res: r,
-        summary: markedSummary(inputSummary(found.u.tool, found.u.input), marks?.secret.get(r.tool_use_id) ?? marks?.held.get(r.tool_use_id), privatePaths,
-          Boolean(marks?.moves?.has(r.tool_use_id))),
+        summary: copied ? COPY_HOLD : inputSummary(found.u.tool, found.u.input),
         inputChars: (found.u.tool || '').length + inputJson(found.u.input).length,
         resultChars: (r.text || '').length,
-        secret: touchesSecretPath(found.u.tool, found.u.input, privatePaths) || Boolean(marks?.secret.has(r.tool_use_id)) || readsFile(found.u.input, outputs.secret),
+        shell,
+        secret: shell || touchesSecretPath(found.u.tool, found.u.input, privatePaths) || Boolean(marks?.secret.has(r.tool_use_id)) || readsFile(found.u.input, outputs.secret),
         proseSecret: (PROSE_TOOLS.has(found.u.tool) && anySecretPath(found.u.input, privatePaths)) || Boolean(marks?.held.has(r.tool_use_id)) || readsFile(found.u.input, outputs.held) || readsUnknownOutput(found.u.input, outputs.known),
         taskOutput: OUTPUT_TOOLS.has(found.u.tool),
-        // A cause of its own for a private path (its directory, a private path its input names, or the output file or task of a call the list holds), whatever other rule withholds it as well.
-        privateCause: Boolean(marks?.secret.has(r.tool_use_id) || marks?.held.has(r.tool_use_id)) || namesPrivatePath(inputJson(found.u.input), privatePaths)
+        // A cause of its own for a private path (a shell call, its directory, a private path its input names, or the output file or task of a call the list holds), whatever other rule withholds it as well.
+        privateCause: shell || Boolean(marks?.secret.has(r.tool_use_id) || marks?.held.has(r.tool_use_id)) || named
           || readsFile(found.u.input, outputs.secretPrivate) || readsFile(found.u.input, outputs.heldPrivate),
         textOnly: textOnlyResult(r),
         score: 0, asked: false, answered: false,
       };
-      if (marks?.moves.has(r.tool_use_id)) c.mark = randomId();
+      // Why it is withheld, from its private cause alone: without private paths a trace says nothing of it.
+      c.why = shell ? SHELL_HOLD_WHY : !c.privateCause ? ''
+        : mark === DIRECTORY_HOLD ? DIRECTORY_HOLD_WHY : mark === START_HOLD ? START_HOLD_WHY : mark === COPY_HOLD ? COPY_HOLD_WHY
+          : named ? (PROSE_TOOLS.has(found.u.tool) ? PROSE_HOLD_WHY : HOLD_WHY) : marks?.secret.has(r.tool_use_id) || mark !== undefined ? LISTS_WHY : OUTPUT_HOLD_WHY;
       c.trace = traceLine(c);
       c.fullCost = c.inputChars + c.resultChars;
       c.traceCost = c.trace.length + 1; // the newline that joins it to the assistant text
@@ -5037,8 +2917,7 @@ export function cascade(candidates, tokensBefore, target, rates = DEFAULT_RATES,
   }
   if (!reached()) {
     pass = 'drop';
-    // The trace of a change of directory stays (c.mark): without it the next compaction would read the calls after it from the wrong directory.
-    for (const c of candidates.filter((x) => x.keep === 'trace' && !x.mark).sort((a, b) => a.score - b.score || a.resIdx - b.resIdx)) {
+    for (const c of candidates.filter((x) => x.keep === 'trace').sort((a, b) => a.score - b.score || a.resIdx - b.resIdx)) {
       if (reached()) break;
       setKeep(c, 'drop');
     }
@@ -5046,12 +2925,10 @@ export function cascade(candidates, tokensBefore, target, rates = DEFAULT_RATES,
   return { pass, target, predicted: Math.max(0, Math.round(left())) };
 }
 
-// The floor of the cascade: the predicted tokens when every removable result (every candidate but the pinned ones) is gone with its call (the trace of
-// a change of directory stays).
+// The floor of the cascade: the predicted tokens when every removable result (every candidate but the pinned ones) is gone with its call.
 export function floorPrediction(candidates, tokensBefore, rates = DEFAULT_RATES, shape = undefined) {
   const free = candidates.filter((c) => !isPinned(c, rates, shape));
-  const end = (c) => (c.mark ? 'trace' : 'drop');
-  return tokensBefore - free.reduce((s, c) => s + itemTokens(c, rates).full - itemTokens(c, rates)[end(c)], 0) - (shape ? shape.shed(free, end) : 0);
+  return tokensBefore - free.reduce((s, c) => s + itemTokens(c, rates).full - itemTokens(c, rates).drop, 0) - (shape ? shape.shed(free, 'drop') : 0);
 }
 
 // A manual compaction at or below the usual target: only the scores decide. Every forced result goes to a trace, and so does every free result
@@ -6190,8 +4067,7 @@ async function* firstRequest($, e, next) {
   return result;
 }
 
-// session.start: keeps the directory the session starts in, which the private paths are followed from (privateByDirectory) until a summary of the host.
-// The event alone is read, and the first one is kept.
+// session.start: keeps the directory the session starts in; the first one is kept.
 function sessionStart($, e, next) {
   session.startCwd ??= e?.cwd;
   return next(e);
@@ -7561,7 +5437,7 @@ async function askBlockVerdicts($, cfg, items, opts) {
 // from every character).
 const INPUT_WORD = /[^\s"']+/g;
 const withoutPathWords = (s) => s.replace(INPUT_WORD, (w) => (w.includes('/') || w.includes('\\') ? ' ' : w));
-// The label a call held for copying a withheld result keeps in later compactions (followed.calls), where the copied result may be gone.
+// The label a call held for copying a withheld result keeps in later compactions (session.dirCalls), where the copied result may be gone.
 const COPY_HOLD = 'a copy of a withheld result';
 const QUOTE_CHARS = 32;
 const QUOTE_DIGIT_CHARS = 8;
@@ -7873,7 +5749,7 @@ async function fillBlockVerdicts($, cfg, messages, ctx) {
     const withheld = cfg.privatePaths.length
       ? () => (withheldRead ??= (async () => {
         // The copies too, as decide finds them: a message may quote what a copy derived. Without them in time nothing is asked (the error ends the pass).
-        const found = withheldWithCopies(messages, cfg, (await directoryWalk($, { agentId: undefined }, cfg, messages, ctx.deadline)).walk, ctx.deadline);
+        const found = withheldWithCopies(messages, cfg, await directoryWalk($, { agentId: undefined }, cfg, messages, ctx.deadline), ctx.deadline);
         if (!found) throw new Error('copies_timed_out');
         return found.texts;
       })())
@@ -7964,9 +5840,8 @@ function resultEntries(candidates, rates, shape) {
     const t = itemTokens(c, rates);
     const now = t[c.keep ?? 'full'];
     if (c.keep !== 'trace' && now - t.trace > 0) entries.push({ id: `w:${c.id}`, kind: 'result', score: c.score, gain: now - t.trace, tokens: t.full, c, to: 'trace' });
-    // The trace of a change of directory stays (c.mark), as in the pass `drop` of the cascade: without it the next compaction would read the calls after it from the wrong directory.
     const dropGain = Math.min(now, t.trace) - t.drop;
-    if (dropGain > 0 && !c.mark) entries.push({ id: `w:${c.id}:drop`, kind: 'result', score: c.score, gain: dropGain, tokens: t.full, c, to: 'drop', ...(c.keep !== 'trace' ? { requires: `w:${c.id}` } : {}) });
+    if (dropGain > 0) entries.push({ id: `w:${c.id}:drop`, kind: 'result', score: c.score, gain: dropGain, tokens: t.full, c, to: 'drop', ...(c.keep !== 'trace' ? { requires: `w:${c.id}` } : {}) });
   }
   return entries;
 }
@@ -8252,7 +6127,6 @@ const seriesRowOk = (m) => typeof m.text === 'string' && m.text.trim() && !(m.to
 
 // The traces of the module in a text, one per line, from the first character of the line to its end: a removed call (`[compacted] `), a reply moved to a file, an agent's
 // message moved to a file and a block moved to a file. The trace of a pasted text stands inside a line and is no span, so it ends a series like any other text.
-// The trace of a change of directory (DIR_TRACE) is fixed in every row: the mark in its end must stay in the conversation.
 function seriesSpans(text, protect = false) {
   const spans = [];
   for (let at = 0; at < text.length;) {
@@ -8260,8 +6134,8 @@ function seriesSpans(text, protect = false) {
     const end = nl < 0 ? text.length : nl;
     const kind = text.startsWith('[compacted] ', at) ? 'call' : text.startsWith(REPLY_TRACE_PREFIX, at) ? 'reply' : text.startsWith(AGENT_TRACE_PREFIX, at) || text.startsWith(BLOCK_TRACE_PREFIX, at) ? 'other' : undefined;
     if (kind) {
-      // In a direct reply (protect) the trace of a reply or of a message stays as it is, as does the trace of a change of directory in every row.
-      const fixed = (protect && kind !== 'call') || (kind === 'call' && DIR_TRACE.test(text.slice(at, end)));
+      // In a direct reply (protect) the trace of a reply or of a message stays as it is.
+      const fixed = protect && kind !== 'call';
       spans.push({ start: at, end, kind, ...(fixed ? { fixed: true } : {}) });
     }
     at = end + 1;
@@ -8756,8 +6630,8 @@ function traceEntryOf(c, msg) {
   };
 }
 
-// The trace of a notification never merges (it parts its neighbours), nor does the trace of a change of directory (its mark is read by the next compaction).
-const mergeable = (e) => e && e.kind === 'trace' && !e.note && e.textOnly !== false && !DIR_TRACE.test(e.line ?? '');
+// The trace of a notification never merges (it parts its neighbours).
+const mergeable = (e) => e && e.kind === 'trace' && !e.note && e.textOnly !== false;
 const mergeBreaks = (e) => !(e && e.kind === 'text' && !String(e.text ?? '').trim());
 
 function mergedLine(run) {
@@ -9446,8 +7320,8 @@ async function decide($, e, cfg, record, started, pending) {
   const dropRows = rowsWithoutHandle(hostAtt);
   const attachTokens = attachmentTokens(hostAtt, cfg.rates);
   // Results of the calls that keep their handles stay whole (a built row may not stand among them).
-  // Calls that reach a private path through their directory, followed from the session's; nothing is read or followed without a private path.
-  const marks = cfg.privatePaths.length ? (await directoryWalk($, e, cfg, messages, deadline)).walk : undefined;
+  // Calls that reach a private path through their directory; nothing is read without a private path.
+  const marks = cfg.privatePaths.length ? await directoryWalk($, e, cfg, messages, deadline) : undefined;
   // The results the private paths withhold in this conversation and the copies of them (withheldWithCopies), read once: the task and the instructions of every outgoing request are held against them, the verdict pass compares its blocks with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
   // A deadline that passes before the copies are traced hands the compaction to the summary.
   let withheldRead;
@@ -9460,7 +7334,7 @@ async function decide($, e, cfg, record, started, pending) {
   }
   const withheld = cfg.privatePaths.length ? () => withheldRead : undefined;
   // The candidates with the copies among the held calls: a call held for a copy is held like a prose call that names a secret path, never archived (archiveSkip remembers
-  // its first answer), and its trace names no input (markedSummary), since a trace is text that a series of traces may send and write; what it started is held with it.
+  // its first answer), and its trace names no input, since a trace is text that a series of traces may send and write; what it started is held with it.
   // With the tail by the open loop every row is looked at; the filter below leaves the loop out.
   const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined, marks: heldMarks }).filter((c) => (c.note ? c.resIdx : c.useIdx) < keepFrom);
   record.candidates = candidates.length;
@@ -9924,7 +7798,7 @@ async function decide($, e, cfg, record, started, pending) {
   // A call held for a copy stays held in later compactions, which may no longer see the result it copied.
   const heldCalls = new Map(marks?.held);
   for (const id of copyHeld) if (!heldCalls.has(id)) heldCalls.set(id, COPY_HOLD);
-  const followed = marks && { rows: directoryRows(built, candidates, marks, group, keepFrom), calls: { secret: marks.secret, held: heldCalls } };
+  const followed = marks && { secret: marks.secret, held: heldCalls };
   return { messages: built, before, after, predicted: record.tokens_after_pred, tokensBefore: tokens?.tokens, tokensAfter: record.tokens_after_pred, followed };
 }
 
@@ -10006,19 +7880,17 @@ async function compact($, e, next) {
       return { skip: decision.skipText ?? `${OWN_SKIP_PREFIX} cut under ${Math.round(HOST_MIN_CUT * 100)} % of the tokens, nothing replaced` };
     }
     if (decision.fallback || cfg.mode !== 'active') {
-      // The summary of the host replaces the transcript the private paths are followed through: where the next one starts is read before it runs.
-      const restart = cfg.privatePaths.length ? await restartAfterSummary($, e, cfg).catch(() => undefined) : undefined;
+      // The summary of the host replaces the transcript the private paths are read through: the calls held for a copy are read before it runs.
+      const copies = cfg.privatePaths.length ? await copiesBeforeSummary($, e, cfg).catch(() => undefined) : undefined;
       const out = armGrowthGate(await next(e));
-      if (restart && !out?.skip) {
-        // The summary invalidates the directory state; the copy holds stay, for the calls it keeps open.
-        session.restarts.set(e.agentId, restart.start);
-        session.dirRows.delete(e.agentId);
-        if (restart.copies.size) session.dirCalls.set(e.agentId, { secret: new Map(), held: new Map([...restart.copies].map((id) => [id, COPY_HOLD])) });
+      if (copies && !out?.skip) {
+        // The summary invalidates the directory the held calls were read from; the copy holds stay, for the calls it keeps open.
+        if (copies.size) session.dirCalls.set(e.agentId, { secret: new Map(), held: new Map([...copies].map((id) => [id, COPY_HOLD])) });
         else session.dirCalls.delete(e.agentId);
       }
       return out;
     }
-    if (decision.followed) { session.dirRows.set(e.agentId, decision.followed.rows); session.dirCalls.set(e.agentId, decision.followed.calls); }
+    if (decision.followed) session.dirCalls.set(e.agentId, decision.followed);
     if (cfg.toast) { try { $.ui.toast(`Jev compaction: ${decision.before} -> ${decision.after} chars`); } catch { /* optional */ } }
     // Host handoff (OMC_JEV_COMPACT_HOST_HANDOFF=1, opt-in with caution): the host also gets the tokens before and after this compaction. The
     // host's contract for these keys is not documented in this repository, so the switch is off by default. Off, it gets the messages only.
@@ -10191,6 +8063,5 @@ export function register(on) {
   on('turn.complete', ownThreshold);
   // A host without the event only loses the measurement.
   try { on('turn.step', firstRequest); } catch { /* no turn.step */ }
-  // A host without this one follows the private paths from the directory the session stands in.
   try { on('session.start', sessionStart); } catch { /* no session.start */ }
 }
