@@ -814,6 +814,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
       markers: `${'>'.repeat(6000)} x\nlazy\n`,
       alternatingItems: '> - a\nb\n'.repeat(20000),
       items: `${'- '.repeat(6000)}x\nlazy\n`,
+      lazyQuote: '> a\nb\n'.repeat(40000),
       deepAlternating: `${'> '.repeat(150)}a\nb\n`.repeat(300),
     };
     for (const [label, text] of Object.entries(shapes)) {
@@ -830,7 +831,16 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     const deepLazy = timed(`${'>'.repeat(150)} @deep.md\nlazy\n`);
     expect(deepLazy.found).toEqual([]); // nesting beyond the limit stays unread on the second reading too
     expect(deepLazy.notes.length).toBe(1);
+    const chain = (pairs, filler) => `${`> > a${'x'.repeat(filler)}\nb\n`.repeat(pairs)}> > @inner.md\n`;
+    expect(timed(chain(130, 0))).toMatchObject({ found: [], notes: [expect.any(String)] }); // a chain of second readings counts its depth: the levels past the limit stay unread
+    expect(timed(chain(40, 0))).toMatchObject({ found: ['/d/inner.md'], notes: [] }); // a shorter chain is read in full
+    expect(timed(chain(80, 2000))).toMatchObject({ found: [], notes: [expect.any(String)] }); // a chain over a large text runs out of the work budget, which the second readings draw from as well
+    expect(timed(chain(20, 500))).toMatchObject({ found: ['/d/inner.md'], notes: [] });
     expect(timed(`${'> '.repeat(40)}@shallow.md\nlazy\n`)).toMatchObject({ found: ['/d/shallow.md'], notes: [] }); // a document within the bounds is read in full and says nothing
+    const failing = { replace() { throw new RangeError('Maximum call stack size exceeded'); } }; // a reading that fails: no import, one note, no error
+    const failedNotes = [];
+    expect(imports(failing, failedNotes)).toEqual([]);
+    expect(failedNotes.length).toBe(1);
     const dir = work({ 'CLAUDE.md': `${'> > a\nb\n'.repeat(3000)}\n@listed.md\n`, 'listed.md': 'MARKER-LISTED-WI60\n' });
     const r = read(dir);
     expect(carried(r)).toContain(join(dir, 'CLAUDE.md')); // the start goes on

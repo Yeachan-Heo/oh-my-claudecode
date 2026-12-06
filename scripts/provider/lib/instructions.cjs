@@ -445,7 +445,7 @@ const MD = {
 // exhaust the stack nor take unbounded time.
 const MD_DEPTH_LIMIT = 100;
 const MD_WORK_FACTOR = 16;
-const MD_WORK_FLOOR = 65536;
+const MD_WORK_FLOOR = 1 << 20;
 const mdCharge = (state, size) => {
   state.work -= size;
   if (state.work >= 0) return true;
