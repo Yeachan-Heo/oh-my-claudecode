@@ -1295,9 +1295,9 @@ async function teamStateGone(z) {
   let root;
   try { root = await teamRootOf(z); } catch { return false; }
   try { statSync(join(root, z.team)); return false; } catch (err) { if (!(err && err.code === 'ENOENT')) return false; }
-  // The recorded name is gone, but that proves the removal of the team only when no state of this task exists under
-  // another name either, and a listing that fails cannot say so (an unknown is never a removal).
-  return (await taskTeamStatePresent(z, z.id)) === false;
+  // The recorded name is gone, but that proves the removal only while the names under the state root can be listed: a
+  // late team may hold a suffixed name of this task, and a failed listing cannot rule it out (an unknown is never a removal).
+  return !(await listTeamStates(z)).unknown;
 }
 // Removal of one team. A shutdown whose team state is gone afterwards stamps the task file `cleaned`; anything else
 // (preserved worktrees, unconfirmed panes, a failed cleanup, a zero exit with the state still there) leaves the record
