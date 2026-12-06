@@ -969,6 +969,9 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(covered('Read(~/vault/*)', `${home}/vault/sub/notes.md`)).toBe(true);
     expect(covered('Read(~/vault/*)', `${home}/other/sub/notes.md`)).toBe(false);
     expect(covered('Read(secrets)', '/w/a/b/secrets/sub/notes.md')).toBe(true); // a bare name matches at any depth
+    expect(covered('Read(//secrets)', '/w/a/b/secrets/sub/notes.md')).toBe(true); // so does a double-slash rule of one name: the host reads it like gitignore
+    expect(covered('Read(//secrets/**)', '/w/a/secrets/notes.md')).toBe(true);
+    expect(covered('Read(//secrets)', '/w/a/secretsx/notes.md')).toBe(false);
     expect(covered('Read(secrets/*)', '/w/a/secrets/sub/notes.md')).toBe(true); // a single directory segment before the star is carried in the any-depth form too
     expect(covered('Read(a/secrets/*)', '/w/x/a/secrets/sub/notes.md')).toBe(false); // a longer relative rule is anchored
     // The whole pre-read: the import is dropped for each spelling of the rule, in every settings source.
