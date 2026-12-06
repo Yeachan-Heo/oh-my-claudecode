@@ -23,7 +23,7 @@
 // The stop rule and the environment rule are text rules without any reading of shell syntax. When the text of a command holds, anywhere (also in quotes,
 // a here-document, a commit message, after a redirect or a path), a word that ends or stops processes, units, sessions or the machine (STOP_WORDS: kill, pkill,
 // killall, systemctl, loginctl, tmux, cgroup.kill, cgroup.freeze, sysrq and the like) or a word that prints the environment (env, printenv, export, declare, typeset,
-// set, compgen, environ, ANTHROPIC, ${!, /proc glob, ps with option e), the command is refused. The exceptions are whole-command patterns only: the worker channel
+// set, compgen, environ, ANTHROPIC, ${!, /proc glob, ps with option e), the command is refused. The Windows and PowerShell killers (taskkill, Stop-Process, wmic process, net stop and the like) are refused by the same rule in any letter case, with an .exe suffix and behind a full path. The exceptions are whole-command patterns only: the worker channel
 // `omc team api`, kill [-SIGNAL] N with literal numbers above 1, one plain read-only tmux call, and literal environment assignments that print nothing (export NAME=value,
 // set -e, env NAME=value command), alone or chained with && or ; with a command that holds none of the words. A program word built by an expansion, a glob or a brace is refused too.
 // A word that a glob, a brace or an expansion can spell from pieces and that matches one of the two lists (k?ll, print?nv, {printenv,}) is refused wherever it stands (builtWordDenial).
@@ -101,6 +101,23 @@ const INIT_CALL = /(?:^|[\s;&|(])init\s+[0-6sSqQ](?=\s|$|[;&|)])/; // init 0 and
 const ENV_OTHER = [/ANTHROPIC/, /\$\{!/, /\/proc\/[^\s;|&]*[*?[{]/, /(?:^|[\s;&|(])ps\s+[A-Za-z]*e[A-Za-z]*(?=\s|$|[;&|<>])/]; // the token name, indirect expansion, a glob in /proc, ps with the BSD option e
 const STOP_MESSAGE = (word) => `the command spells ${word}, a word that ends or stops processes, units, sessions or the machine, and the guard refuses such a word by text wherever it stands (also in quotes, a message, a path or after a redirect) without reading the command; instead use the one allowed form kill [-SIGNAL] <pid> with a literal number greater than 1 (kill 4242), search with the Read, Grep and Glob tools, choose another word in a commit message, or ask the lead to do it on the host`;
 const ENV_MESSAGE = 'the command holds a word that prints or names the environment of the session (env, printenv, export, declare, typeset, set, compgen, environ, ANTHROPIC, ${!, a /proc glob, ps with option e), which holds the provider key (ANTHROPIC_AUTH_TOKEN), and the guard refuses such a word by text wherever it stands; instead name the one value you need literally, use the forms that print nothing (export NAME=value, set -eu, env NAME=value command), use the Read and Grep tools for files, or ask the lead for the value';
+// Windows and PowerShell killers of processes, services and sessions: the same text rule over the whole text as the Unix words above, but the names are read in any letter case and with an
+// .exe suffix (TASKKILL.EXE, also behind a full Windows path such as C:\Windows\System32\taskkill.exe, whose backslashes this rule keeps), and the tools that end only with the right
+// object count as a pair of words anywhere in the text (wmic with process, Invoke-CimMethod or Invoke-WmiMethod with Terminate, sc or net with stop).
+const WINDOWS_STOP_WORDS = ['taskkill', 'tskill', 'pskill', 'spps', 'stop-process', 'stop-service', 'restart-service', 'logoff', 'rundll32', 'shutdown'];
+const WINDOWS_PAIRS = [['wmic', 'process'], ['invoke-cimmethod', 'terminate'], ['invoke-wmimethod', 'terminate'], ['sc', 'stop'], ['net', 'stop']];
+const windowsWord = (word) => new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\\s)-[A-Za-z]+))${ESCAPE_RE(word)}(?:\\.exe)?(?![A-Za-z0-9_-])`, 'i');
+const WINDOWS_SINGLE = new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\\s)-[A-Za-z]+))(?:${WINDOWS_STOP_WORDS.map(ESCAPE_RE).join('|')})(?:\\.exe)?(?![A-Za-z0-9_-])`, 'i');
+const WINDOWS_PAIR_ANY = new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\\s)-[A-Za-z]+))(?:${[...new Set(WINDOWS_PAIRS.flat())].map(ESCAPE_RE).join('|')})(?:\\.exe)?(?![A-Za-z0-9_-])`, 'i');
+const WINDOWS_PAIR_WORD = new Map([...new Set(WINDOWS_PAIRS.flat())].map((word) => [word, windowsWord(word)]));
+const WINDOWS_STOP_MESSAGE = (word) => `the command spells ${word}, a Windows or PowerShell command that ends processes, services or sessions (taskkill, Stop-Process, wmic process, net stop and the like), and the guard refuses such a word by text wherever it stands (also in quotes, a message, a path or after a redirect) without reading the command; instead use the one allowed form kill [-SIGNAL] <pid> with a literal number greater than 1 (kill 4242), search with the Read, Grep and Glob tools, choose another word in a commit message, or ask the lead to do it on the host`;
+const windowsHit = (text) => {
+  const single = WINDOWS_SINGLE.exec(text);
+  if (single) return single[0];
+  if (!WINDOWS_PAIR_ANY.test(text)) return null;
+  for (const [a, b] of WINDOWS_PAIRS) if (WINDOWS_PAIR_WORD.get(a).test(text) && WINDOWS_PAIR_WORD.get(b).test(text)) return `${a} ${b}`;
+  return null;
+};
 // The exceptions are patterns on the WHOLE command, never on a part of it.
 const NUMBER_ABOVE_ONE = '(?:[2-9]|[1-9][0-9]+)';
 const KILL_PID_CALL = new RegExp(`^kill(?: -(?:[A-Z][A-Z0-9]*|[0-9]+|s [A-Za-z0-9]+|n [0-9]+))? ${NUMBER_ABOVE_ONE}(?: ${NUMBER_ABOVE_ONE})*$`);
@@ -108,9 +125,11 @@ const LITERAL_VALUE = '[A-Za-z0-9_./:@%+,=-]*';
 const ASSIGNMENT_LIST = `[A-Za-z_][A-Za-z0-9_]*=${LITERAL_VALUE}(?: [A-Za-z_][A-Za-z0-9_]*=${LITERAL_VALUE})*`;
 const QUIET_ENV_STATEMENTS = [new RegExp(`^export ${ASSIGNMENT_LIST}$`), new RegExp(`^(?:declare|typeset)(?: -[riaAlug]+)* ${ASSIGNMENT_LIST}$`), /^set(?: [-+][euxvCfao]+(?: (?:pipefail|errexit|nounset|xtrace))?)+$/];
 const ENV_COMMAND = new RegExp(`^env ${ASSIGNMENT_LIST} ([A-Za-z0-9_./:=+,@% -]+)$`);
-const stopHit = (text) => {
+const stopHit = (text, winText = text) => {
   const stop = STOP_WORD.exec(text);
   if (stop) return STOP_MESSAGE(stop[0]);
+  const windows = windowsHit(text) || (winText === text ? null : windowsHit(winText));
+  if (windows) return WINDOWS_STOP_MESSAGE(windows);
   const initCall = INIT_CALL.exec(text);
   if (initCall) return STOP_MESSAGE('init');
   return ENV_WORD.test(text) || ENV_OTHER.some((re) => re.test(text)) ? ENV_MESSAGE : null;
@@ -122,8 +141,8 @@ const quietEnvStatement = (statement) => {
   const call = ENV_COMMAND.exec(statement);
   return Boolean(call) && !call[1].startsWith('-') && stopHit(call[1]) === null;
 };
-const stopTextDenial = (raw, plain) => {
-  const hit = stopHit(plain);
+const stopTextDenial = (raw, plain, plainWin = plain) => {
+  const hit = stopHit(plain, plainWin);
   if (!hit) return null;
   const whole = raw.trim();
   if (KILL_PID_CALL.test(whole)) return null;
@@ -286,6 +305,7 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (depth === 0 && !channel) { const t = tmuxRuleDenial(raw); if (t) return t; }
   const joined = raw.replace(/\\\n/g, ''); // a backslash before a newline is removed with the newline (kill \<newline>-9 -1 runs kill -9 -1)
   const plain = decodeAnsiC(joined).replace(/["'\\]/g, ''); // cla""ude, \claude, 'claude': the words the programs receive
+  const plainWin = decodeAnsiC(joined).replace(/["']/g, ''); // the same words with the backslashes kept: in a Windows path (C:\Windows\System32\taskkill.exe) the program name stays whole
   if (config.credentials.some((re) => re.test(plain))) return 'reading credential files and the environment of a process (the login of the host, copies of the session settings, provider key and profile files, /proc/*/environ); instead ask the lead for the value you need';
   // Globs (* ? [) in a word with .cred: `cat /home/u/.claude/.cred*` reads credentials although the patterns above need the full name; denial fail-closed.
   if (/[*?[]/.test(plain) && /(^|[^A-Za-z0-9_])\.cred/.test(plain)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
@@ -293,7 +313,7 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (TOKEN_REFERENCE.test(plain)) return 'a reference to $ANTHROPIC_AUTH_TOKEN (the session token does not go into commands or the transcript)';
   if (STOP_PROXY.test(plain)) return 'stopping the provider proxy with kill/pkill; the lead or the user stops the proxy';
   if (!channel) {
-    const stop = stopTextDenial(raw, plain); if (stop) return stop;
+    const stop = stopTextDenial(raw, plain, plainWin); if (stop) return stop;
     if (EXTGLOB.test(plain)) return EXTGLOB_MESSAGE;
     const built = builtWordDenial(plain); if (built) return built;
     const x = xargsProgramDenial(plain); if (x) return x;

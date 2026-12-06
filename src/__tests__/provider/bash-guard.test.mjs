@@ -359,6 +359,23 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(refusedOf(cases.refused)).toEqual([]);
     expect(passedOf(cases.passed)).toEqual([]);
   });
+  it('(26e) Windows and PowerShell killers of processes, services and sessions are refused in any letter case, with the .exe suffix and behind a full Windows path; the object tools count as a pair of words anywhere in the text; neighbours pass', () => {
+    const yes = ['taskkill /F /IM node.exe', 'TASKKILL /F /IM node.exe', 'TaskKill /PID 4242', 'taskkill.exe /F /IM node.exe', 'TASKKILL.EXE /F /IM node.exe', 'C:\\Windows\\System32\\taskkill.exe /F /IM node.exe',
+      'tskill console1', 'TSKILL.EXE 4242', 'pskill -t node', 'PSKILL.EXE node', 'powershell -c "Stop-Process -Name node"', 'stop-process -id 4242', 'STOP-PROCESS 4242', 'spps -Name node', 'SPPS.EXE 4242',
+      'wmic process where name="node.exe" delete', 'WMIC PROCESS where name="node.exe" call terminate', 'wmic.exe process where processid=4242 delete',
+      'Invoke-CimMethod -ClassName Win32_Process -MethodName Terminate', 'invoke-wmimethod -Path win32_process -Name terminate',
+      'Stop-Service -Name spooler', 'STOP-SERVICE spooler', 'Restart-Service spooler', 'RESTART-SERVICE.EXE spooler',
+      'sc stop spooler', 'SC.EXE stop wsearch', 'net stop spooler', 'NET STOP spooler', 'export A=1; taskkill /F /IM node.exe',
+      'shutdown /r /t 0', 'SHUTDOWN.EXE /s', 'logoff', 'LOGOFF.EXE 3', 'rundll32 user32.dll,ExitWindowsEx', 'RUNDLL32.EXE powrprof.dll,SetSuspendState'];
+    expect(refusedOf(yes)).toEqual([]);
+    expect(why('taskkill /F /IM node.exe'), 'the case of the thread: the reason names the word and the way out').toMatch(/spells taskkill/);
+    expect(why('taskkill /F /IM node.exe')).toMatch(/instead use the one allowed form kill/);
+    expect(why('C:\\Windows\\System32\\taskkill.exe /F /IM node.exe')).toMatch(/spells taskkill\.exe/);
+    expect(why('sc stop spooler')).toMatch(/spells sc stop/);
+    expect(why('wmic process where name="node.exe" delete')).toMatch(/spells wmic process/);
+    const no = ['git status', 'wmic cpu get name', 'sc query spooler', 'net use', 'Get-Process node', 'Get-Service spooler', 'tasklist /FI "IMAGENAME eq node.exe"'];
+    expect(passedOf(no)).toEqual([]);
+  });
   it('(27) printing the environment is refused in every form, wherever the word stands: no-command env, declare, typeset, set, export, printenv, compgen, environ, ANTHROPIC, ${!, a /proc glob, ps with option e; with the reason and the way out', () => {
     const yes = ['env FOO=1', 'env', '/usr/bin/env', 'env -i', 'env -u X', 'env -C /tmp', 'env -S ""', 'FOO=1 env', 'echo hi; env FOO=1', 'env FOO=1 env', 'declare', 'declare -p', 'declare -x', 'declare -f', 'typeset', 'typeset -p', 'set', 'export', 'export -p', 'export -f', 'printenv', 'printenv ANTHROPIC_AUTH_TOKEN', 'compgen -v', 'compgen -e',
       'printenv>&2', 'printenv</dev/null', 'set</dev/null', 'export>&2', 'env>&2', '{printenv,}', 'cat /proc/self/environ', 'cat /proc/self/env*', 'cat /proc/self/e*', 'cat /proc/self/*', 'cat /proc/1/{a,b}', 'cat /proc/1/en?iron', 'tr "\\0" "\\n" < /proc/1/environ', 'echo $ANTHROPIC_AUTH_TOKEN', 'echo ${ANTHROPIC_BASE_URL}', 'echo ANTHROPIC_AUTH_TOKEN', 'v=ANTHROPIC_AUTH_TOKEN; echo ${!v}', 'echo ${!x}',
