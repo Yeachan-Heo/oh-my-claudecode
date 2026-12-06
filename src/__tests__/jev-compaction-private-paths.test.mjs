@@ -5061,6 +5061,21 @@ describe('the state of the shell across the calls it passes between', () => {
     expect(fewer).toEqual([]);
   }, 900000);
 
+  describe('the calls that leave the shell as it was', () => {
+    const probe = [bash('cd clients'), bash('cat list.csv'), bash('cd /work/app')];
+    it('keeps a CDPATH that a subshell set, as nothing unsets it', async () => {
+      const calls = [bash('cat build.log'), bash('(CDPATH=/data)'), ...probe];
+      expectSent(await compact(calls, start('subshell-cdpath')), calls, 0, [3]);
+    });
+    it.each([
+      ['a call run in the background', call('Bash', { command: 'CDPATH=/data', run_in_background: true })],
+      ['a monitor', call('Monitor', { command: 'CDPATH=/data' })],
+    ])('takes nothing of %s', async (label, apart) => {
+      const calls = [bash('cat build.log'), apart, ...probe];
+      expectSent(await compact(calls, start(`apart-${label}`)), calls, 0, []);
+    });
+  });
+
   describe('the example of the thread', () => {
     it('holds the read in clients and the one back in the directory after CDPATH was typed', async () => {
       const calls = [bash('cat build.log'), typed('CDPATH=/data'), bash('cd clients'), bash('cat list.csv'), bash('cd /work/app'), bash('cat today.md')];
