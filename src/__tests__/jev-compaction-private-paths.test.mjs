@@ -4968,6 +4968,24 @@ describe('the state of the shell across the calls it passes between', () => {
     heldAt(run, probe, 100, field.at ?? probe.length - 1);
   });
 
+  // A command that changes a field away from a private state, typed or with no result: it may have failed (a typo, a missing directory), so the
+  // private state the field held stands, and the state the command makes is joined with it. A call with its result has the state it makes.
+  const undone = [
+    { name: 'the way back', pre: ['cd /data/clients', 'cd /work/app'], effect: 'cd /work/other', probe: ['cd -', 'cat today.md'] },
+    { name: 'the directory', pre: ['cd /data/clients'], effect: 'cd /work/app', probe: ['cat today.md'] },
+    { name: 'the stack of directories', pre: ['pushd -n /data/clients'], effect: 'dirs -c', probe: ['popd', 'cat today.md'] },
+    { name: 'a bound OLDPWD', pre: ['OLDPWD=/data/clients'], effect: 'OLDPWD=/work/app', probe: ['cd -', 'cat today.md'] },
+    { name: 'a bound HOME', pre: ['HOME=/data/clients'], effect: 'HOME=/work/app', probe: ['cd ~', 'cat today.md'] },
+    { name: 'a bound PWD', pre: ['PWD=/data/clients'], effect: 'PWD=/work/app', probe: ['cat $PWD/today.md'] },
+    { name: 'the noexec mode', pre: ['cd /data/clients', 'set -n'], effect: 'set +n', probe: ['cd /work/app', 'cat today.md'] },
+    { name: 'a variable the walk knows', pre: ['D=/data/clients'], effect: 'D=/work/app', probe: ['cd $D', 'cat today.md'] },
+  ];
+  it.each(undone.flatMap((field) => arrivals.slice(1).map(([how, make]) => [`${field.name} from ${how}`, field, make])))('holds the read where %s undoes a private state', async (label, field, make) => {
+    const probe = field.probe.map((c) => bash(c));
+    const calls = [bash('cat build.log'), ...field.pre.map((c) => bash(c)), ...make(field.effect), ...probe];
+    heldAt(await compact(calls, start(`undone-${label}`)), calls, 0, calls.length - 1);
+  });
+
   it('reads the same calls as sent when nothing of the state was changed', async () => {
     const calls = [bash('cat build.log'), typed('echo hi'), bash('cd clients'), bash('cat list.csv'), bash('cd /work/app'), bash('cat today.md')];
     expectSent(await compact(calls, start('control')), calls, 0, []);
