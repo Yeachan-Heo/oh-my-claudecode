@@ -4,7 +4,7 @@ import { dirname, join } from 'path';
 import { execFileSync } from 'node:child_process';
 
 import { getNativeContainedFs } from '../graph/runtime/native-contained-fs.js';
-import type { TeamConfig, TeamRecoveryAttempt, TeamRuntimeOwnerEpoch } from './types.js';
+import type { TeamRuntimeOwnerEpoch } from './types.js';
 import { absPath, TeamPaths } from './state-paths.js';
 
 export interface OwnerFence {
@@ -200,9 +200,6 @@ export function strictProcessStartIdentityForPlatform(
   return result.precise ? result.identity : null;
 }
 
-/** Alias describing the strict token in creation-identity terminology. */
-export const processCreationIdentityForPlatform = strictProcessStartIdentityForPlatform;
-
 export function isValidStrictProcessStartIdentity(
   value: unknown,
   platform: NodeJS.Platform = process.platform,
@@ -228,9 +225,6 @@ export function currentProcessStartIdentity(pid: number = process.pid): string |
 export function currentStrictProcessStartIdentity(pid: number = process.pid): string | null {
   return strictProcessStartIdentityForPlatform(pid);
 }
-
-/** Alias used by tmux resource ownership callers. */
-export const currentProcessCreationIdentity = currentStrictProcessStartIdentity;
 
 export type ProcessIdentityObservation = 'matching' | 'dead' | 'unknown';
 
@@ -339,12 +333,6 @@ export function requireOwnerProcessIdentity(
   return record;
 }
 
-export function acquireSuccessorOwnerEpoch(cwd: string, teamName: string, input: OwnerEpochInput = {}): OwnerEpochRecord {
-  const latest = readLatestOwnerEpoch(cwd, teamName);
-  if (latest && !isProcessIdentityDead(latest)) throw new Error('runtime_owner_not_confirmed_dead');
-  return publishOwnerEpoch(cwd, teamName, (latest?.epoch ?? 0) + 1, input);
-}
-
 export function checkOwnerFence(cwd: string, teamName: string, fence: OwnerFence): OwnerFenceCheck {
   let latest: OwnerEpochRecord | null;
   try { latest = readLatestOwnerEpoch(cwd, teamName); } catch { return { ok: false, reason: 'malformed' }; }
@@ -358,42 +346,4 @@ export function requireOwnerFence(cwd: string, teamName: string, fence: OwnerFen
   const result = checkOwnerFence(cwd, teamName, fence);
   if (!result.ok) throw new Error('runtime_owner_fence_lost');
   return result.record;
-}
-
-export function isFreshRecoveryElection(config: TeamConfig, fence: OwnerFence, expectedRevision: number): boolean {
-  return config.state_revision === expectedRevision
-    && config.lifecycle_state === 'active'
-    && config.runtime_owner_epoch?.epoch === fence.epoch
-    && config.runtime_owner_epoch.nonce === fence.nonce
-    && !config.active_recovery;
-}
-
-export function isSameAttemptSuccessorRebind(config: TeamConfig, prior: TeamRuntimeOwnerEpoch, successor: OwnerFence, requestId: string, recoveryId: string): boolean {
-  const active = config.active_recovery;
-  return successor.epoch === prior.epoch + 1
-    && isProcessIdentityDead(prior)
-    && !!active
-    && active.request_id === requestId
-    && active.recovery_id === recoveryId
-    && active.owner_epoch === prior.epoch
-    && active.owner_nonce === prior.nonce;
-}
-
-export function isActiveRecoveryEffect(config: TeamConfig, fence: OwnerFence, requestId: string, recoveryId: string): boolean {
-  const active: TeamRecoveryAttempt | undefined = config.active_recovery;
-  return config.runtime_owner_epoch?.epoch === fence.epoch
-    && config.runtime_owner_epoch.nonce === fence.nonce
-    && active?.request_id === requestId
-    && active.recovery_id === recoveryId
-    && active.owner_epoch === fence.epoch
-    && active.owner_nonce === fence.nonce;
-}
-
-export function isFencedServiceMaintenance(config: TeamConfig, fence: OwnerFence): boolean {
-  const marker = (config as TeamConfig & { service_recovery?: OwnerFence }).service_recovery;
-  return !config.active_recovery
-    && config.runtime_owner_epoch?.epoch === fence.epoch
-    && config.runtime_owner_epoch.nonce === fence.nonce
-    && marker?.epoch === fence.epoch
-    && marker.nonce === fence.nonce;
 }
