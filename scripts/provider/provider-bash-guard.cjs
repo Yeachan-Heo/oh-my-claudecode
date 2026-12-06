@@ -1097,7 +1097,6 @@ const TMUX_LEX_DEPTH = 24;
 const TMUX_AFTER_SEPARATOR = (w) => killsServer(w) || killsOtherSessions(w) || TMUX_SHELL_COMMANDS.has(w) || w === 'set' || tmuxPrefix(w, 'set-option', 5) || w === 'source' || tmuxPrefix(w, 'source-file', 6);
 const TMUX_CHAIN_WORDS = new Set([...WRAPPERS, ...SHELL_WORDS]);
 const TMUX_VERB_TEXT = /(?<![\w-])(?:kill-[sw]|killw)/; // the literal part of a word that an expansion completes: a prefix of a destructive verb
-const TMUX_TEXT = new RegExp(`tmux|${TMUX_VERB_TEXT.source}`);
 const TMUX_DURATION = /^\d+(?:\.\d+)?[smhd]?$/;
 // Splits a line into the commands of the shell (separators ; & | newline, groups, substitutions and backticks as commands of their own) and their words. A word keeps the text the shell hands
 // to the program and the marks that tell whether the shell composed it: bad (an expansion, a glob, braces, ANSI C or locale quoting), esc (a backslash outside quotes), dq (the whole word is one
@@ -1231,7 +1230,6 @@ const tmuxInstructionDenial = (words) => {
     break; // an ordinary program that is not tmux
   }
   if (program < 0) {
-    if (words.slice(0, p + 1).some((w) => !w.bad && (base(w.text) === 'eval' || SHELLS.has(base(w.text)))) && words.some((w) => (w.bad || w.esc) && /tmux|kill-|killw/.test(w.text))) return TMUX_LITERAL_MESSAGE; // the line that eval or a shell runs is composed by the outer shell (eval "tmux k$(echo ill-server)", bash -c "tmux $x")
     return unreadable >= 0 && words.slice(unreadable + 1).some((w) => (w.bad ? TMUX_VERB_TEXT.test(w.text) : killsServer(w.text) || killsOtherSessions(w.text))) ? TMUX_PROGRAM_MESSAGE : null;
   }
   const instruction = words.slice(program + 1);
