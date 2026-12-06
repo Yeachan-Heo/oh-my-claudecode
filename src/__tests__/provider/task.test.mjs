@@ -2702,17 +2702,22 @@ process.exit(0);
     const late = [lateTeamState(teamDir, 'aa777001'), lateTeamState(teamDir, 'aa777002')];
     f.put('aa777001', lateRecord('aa777001', f, { cleaned: '2026-01-01T03:05:00.000Z' }));
     f.put('aa777002', lateRecord('aa777002', f));
+    // a stamped record whose recorded name has its own finished state: the stamp is void (the state is there), but the listing that would settle it fails - kept, not removed on a lookup that decides nothing
+    const own = join(teamDir, 'ptask-aa777007-x');
+    mkdirSync(own, { recursive: true });
+    writeFileSync(join(own, 'config.json'), `${js({ name: 'ptask-aa777007-x', task: 'ptask-aa777007 x', lifecycle_state: 'stopped' })}\n`);
+    f.put('aa777007', lateRecord('aa777007', f, { cleaned: '2026-01-01T03:05:00.000Z' }));
     const deny = denyListing(f, teamDir);
     try {
       const dry = f.run(['sweep'], f.scenario({}), deny.env);
       const od = JSON.parse(dry.stdout);
-      check(dry.status === 5 && ['aa777001', 'aa777002'].every((id) => od.plan.some((x) => x.id === id && x.action === 'kept' && x.reason === 'team_state_unavailable')), `dry run: ${js({ s: dry.status, o: od, e: dry.stderr.slice(0, 300) })}`);
+      check(dry.status === 5 && ['aa777001', 'aa777002', 'aa777007'].every((id) => od.plan.some((x) => x.id === id && x.action === 'kept' && x.reason === 'team_state_unavailable')), `dry run: ${js({ s: dry.status, o: od, e: dry.stderr.slice(0, 300) })}`);
       const r = f.run(['sweep', '--tak'], f.scenario({}), deny.env);
       const out = JSON.parse(r.stdout);
       check(r.status === 5 && out.removed.length === 0 && out.preserved.length === 0 && out.failed.length === 0 && out.plan.every((x) => x.action === 'kept' && x.reason === 'team_state_unavailable'), `sweep --tak: ${js({ s: r.status, o: out })}`);
       check(f.shutdowns().length === 0, `shutdowns: ${js(f.shutdowns())}`);
       check(f.task('aa777001').cleaned === '2026-01-01T03:05:00.000Z' && f.task('aa777002').cleaned === undefined && f.task('aa777002').rejected === '2026-01-01T03:00:00.000Z', `a record was written: ${js({ a: f.task('aa777001'), b: f.task('aa777002') })}`);
-      check(late.every((d) => existsSync(d)), 'a late team state was removed');
+      check(late.every((d) => existsSync(d)) && existsSync(own), 'a team state was removed');
       f.run(['list'], f.scenario({}), deny.env);
       const sweepLog = () => { try { return readFileSync(join(f.tasks, 'sweep.log'), 'utf8'); } catch { return ''; } };
       check(await waitFor(() => /auto cleanup of aa777001: kept \(team_state_unavailable\)/.test(sweepLog()), 10000), `sweep log: ${sweepLog().slice(-600)}`);
