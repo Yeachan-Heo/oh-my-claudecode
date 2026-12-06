@@ -772,13 +772,38 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
       ['atx heading text', '# @p.md\n', true],
       ['span closing across lines', 'a `b\n@p.md c` d\n', false],
       ['span in an item text', '- a `@p.md`\n', false],
+      ['quote fence in an item, lazy line with a span', '- > ```\n  > a\nlazy `x @p.md y`\n', true],
+      ['quote lazy lines, equals line not at the first lazy line', '> text\nlazy\n===\n    @p.md\n', true],
+      ['quote lazy lines, dashes line not at the first lazy line', '> text\nlazy\n--\n    @p.md\n', true],
       ['span in a paragraph', 'a `@p.md` b\n', false],
+      ['span with a space before the token, paragraph', '`a @p.md x`\n', false],
+      ['span with a space before the token, item text is scanned whole', '- `a @p.md x`\n', true],
+      ['span with a space before the token, quote paragraph', '> `a @p.md x`\n', false],
       ['span opened in an item, closed after a lazy line', '- a `b\nc @p.md`\n', false],
       ['crlf line ends', '> a\r\n>     @p.md\r\n', true],
     ];
     const imports = (text) => instructions.instructionImports(text, '/d', '/h');
     const verdicts = rows.map(([label, text]) => [label, imports(text).includes('/d/p.md')]);
     expect(verdicts).toEqual(rows.map(([label, , expected]) => [label, expected]));
+  });
+  it('(WI-59) the block reading stays bounded: a list item of many lines, a text of many backtick runs and a file of nothing but container markers are read in bounded time and without an error, and a container nested beyond the depth limit is left unread', () => {
+    const imports = (text) => instructions.instructionImports(text, '/d', '/h');
+    const timed = (text) => { const t0 = Date.now(); const found = imports(text); return { found, ms: Date.now() - t0 }; };
+    const lines = Array.from({ length: 20000 }, (_, k) => `  line ${k} word word word`).join('\n');
+    const item = timed(`- start\n${lines}\n  @tail.md\n`);
+    expect(item.found).toEqual(['/d/tail.md']);
+    expect(item.ms).toBeLessThan(4000);
+    const lazy = timed(`- start\n${Array.from({ length: 20000 }, (_, k) => `lazy ${k} word word`).join('\n')}\n`);
+    expect(lazy.found).toEqual([]);
+    expect(lazy.ms).toBeLessThan(4000);
+    const runs = timed(`${Array.from({ length: 60000 }, (_, k) => '`'.repeat(1 + (k % 7)) + 'a').join(' ')}\n@after.md\n`);
+    expect(runs.ms).toBeLessThan(4000);
+    for (const marker of ['>', '> ', '- ', '> - ']) {
+      const deep = timed(`${marker.repeat(50000)}@nested.md\n`);
+      expect(deep.found).toEqual([]); // beyond the limit nothing is read, and nothing throws
+      expect(deep.ms).toBeLessThan(4000);
+    }
+    expect(imports(`${'> '.repeat(40)}@shallow.md\n`)).toEqual(['/d/shallow.md']); // within the limit the nesting is read
   });
   it('(WI-26) the pre-read opens the validated resolved target: a queue link retargeted after the validation cannot smuggle the new target in', () => {
     const dir = work({ 'CLAUDE.md': '- @link.md\n' });

@@ -93,8 +93,8 @@ const TOTAL_LIMIT_FILE = 8 * 1024 * 1024;
 
 // An import token: @ then the path, after white space, at the start of a line or after an opening
 // parenthesis; never in the middle of a word, so an e-mail address is no import. The scan runs on
-// the text with the Markdown code ranges blanked (withoutCodeRanges below): the host does not
-// evaluate an import inside a code block or a code span, so an example there must not queue a file.
+// the text the host reads (scannedText below): the host does not evaluate an import inside a code
+// block, a code span, raw html or a link definition, so an example there must not queue a file.
 const IMPORT_RE = /(?:^|(?<=[\s(]))@(\S+)/g;
 
 // The task directory of a real working directory path: the part before the LAST team marker, or the
@@ -357,316 +357,353 @@ function coveredByDeny(path, deny, { home, platform = process.platform } = {}) {
   return covered;
 }
 
-// The index of the first backtick run of exactly the length of `run` in `line` at or after `from`
-// (a longer or a shorter run does not close a span, even when it contains the opener text), -1 when
-// there is none. `from` sits outside a run: at the start of a line, behind an opener or behind a closer.
-const findRun = (line, run, from = 0) => {
-  let i = from;
-  while (i < line.length) {
-    if (line[i] !== '`') { i += 1; continue; }
-    let j = i;
-    while (j < line.length && line[j] === '`') j += 1;
-    if (j - i === run.length) return i;
-    i = j;
+// The text of one paragraph with its inline code spans blanked: a run of backticks opens a span
+// when a run of exactly the same length appears again later in the paragraph, across its lines (a
+// longer or a shorter run does not close it); opener, content and closer become spaces (line ends
+// stay), an unmatched run is an ordinary character. The runs are listed once and each is paired
+// with the next run of its length, so a text of many runs stays linear.
+const blankInlineSpans = (text) => {
+  const runs = [];
+  for (const m of text.matchAll(/`+/g)) runs.push({ at: m.index, size: m[0].length, close: -1 });
+  const next = new Map();
+  for (let r = runs.length - 1; r >= 0; r -= 1) {
+    runs[r].close = next.has(runs[r].size) ? next.get(runs[r].size) : -1;
+    next.set(runs[r].size, r);
   }
-  return -1;
-};
-// One line with its inline code spans blanked: a run of backticks opens a span when the same run
-// appears again later in the line; opener, content and closer become spaces, an unmatched run is an
-// ordinary character. Returns the blanked line, the run left unmatched at its end (the span a
-// later line may close) and its index. Of several unmatched runs the first stays open, whatever
-// matched pairs follow it: those pairs sit inside the span it opens, and the closer carries the
-// same run.
-const blankInlineSpans = (line) => {
   let out = '';
   let i = 0;
-  let open = null;
-  let at = -1;
-  while (i < line.length) {
-    const c = line[i];
-    if (c !== '`') { out += c; i += 1; continue; }
-    let j = i;
-    while (j < line.length && line[j] === '`') j += 1;
-    const run = line.slice(i, j);
-    const close = findRun(line, run, j);
-    if (close < 0) {
-      out += run;
-      if (open === null) { open = run; at = i; }
-      i = j;
-      continue;
-    }
-    out += ' '.repeat(close + run.length - i);
-    i = close + run.length;
+  for (let r = 0; r < runs.length; r += 1) {
+    if (runs[r].at < i || runs[r].close < 0) continue;
+    const end = runs[runs[r].close].at + runs[r].size;
+    out += text.slice(i, runs[r].at) + text.slice(runs[r].at, end).replace(/[^\n]/g, ' ');
+    i = end;
   }
-  return { text: out, open, at };
+  return out + text.slice(i);
 };
-// The line as the output holds it while a span opened on it waits for its closer on a later line:
-// everything from the opener on is inside that span, so it is blanked.
-const holdOpen = (r) => r.text.slice(0, r.at) + ' '.repeat(r.text.length - r.at);
-const blankLine = (text) => text.replace(/[^\n]/g, ' ');
-// One pass over the lines. With the spans off, every unmatched backtick run stays an ordinary
-// character of its line. With the spans on, the run opens an inline code span that a later line
-// closes with the same run: while it stays open the lines are hidden, and a blank line or a fence
-// (a fence interrupts a paragraph) ends the paragraph and the span with it, so the buffered lines
-// go through a fresh pass with the spans off and their final state comes back for the caller to
-// adopt. Returns { lines, fence, afterBlank, indentedBlock }.
-function scanLines(lines, spans, afterBlank = true, indentedBlock = false) {
-  const out = [];
-  let fence = null;
-  let span = null; // the backtick run of an open span
-  let pending = null; // the original lines of the open span, re-scanned when it never closes
-  let mark = 0; // the output index the span opened at
-  let resumeAfter = true; // the after-blank state the span opened under
-  let resumeIndented = false; // the indented-block state the span opened under
-  const dropSpan = () => {
-    out.length = mark;
-    const again = scanLines(pending, false, resumeAfter, resumeIndented);
-    out.push(...again.lines);
-    fence = again.fence;
-    afterBlank = again.afterBlank;
-    indentedBlock = again.indentedBlock;
-    span = null;
-    pending = null;
-  };
-  for (const line of lines) {
-    if (span !== null) {
-      // Inline content of the open paragraph: the span closes on the line that carries the same
-      // run again; a blank line or a fence ends the paragraph and the span with it; an indented
-      // line is a lazy continuation like any other line of the paragraph.
-      if (!line.trim() || /^[ \t]{0,3}(`{3,}|~{3,})/.test(line)) dropSpan();
-      else {
-        const close = findRun(line, span);
-        if (close < 0) { pending.push(line); out.push(blankLine(line)); continue; }
-        const rest = line.slice(close + span.length);
-        const r = blankInlineSpans(rest);
-        out.push(' '.repeat(close + span.length) + (r.open !== null ? holdOpen(r) : r.text));
-        if (r.open !== null) {
-          span = r.open;
-          // The line already sits in `out` with everything before the closer blanked (it was inside
-          // the closed span). Should this second span never close, dropSpan must cut that line and
-          // re-scan it from a pending copy that keeps the closed part blanked; re-scanning the raw
-          // line would surface the tokens the host reads inside the span (a mark behind the pushed
-          // line leaves both versions in the output).
-          pending = [' '.repeat(close + span.length) + rest];
-          mark = out.length - 1;
-          resumeAfter = false;
-          resumeIndented = false;
-        } else { span = null; pending = null; afterBlank = false; indentedBlock = false; }
-        continue;
-      }
+
+// The Markdown block reading of the host, ported rule for rule: the host reads an instruction file
+// with the block lexer of its bundled marked (gfm off) and scans for imports the text of the text
+// tokens only; the tokens of fenced and indented code, of raw html and of link definitions carry no
+// scanned text, and a block quote or a list item is read again as a document of its own. The
+// grammar below is the block grammar of that lexer and the functions after it are its tokenizer
+// methods for the same blocks (space, code, fences, heading, hr, block quote, list, html, def,
+// setext heading, paragraph, text), kept in the same order and with the same state (a lexer reads
+// the lines of a list item as text lines and the lines of a block quote and of the top level as
+// paragraphs, and a finished list leaves the paragraph mode on). Carrying the lexer rather than a
+// model of Markdown is what keeps the nesting of quotes, items, fences and code, the lazy lines
+// and the tabs the way the host reads them, shape for shape.
+const MD_TAGS = 'address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul';
+const MD_BULLET = '(?:[*+-]|\\d{1,9}[.)])';
+const MD_HR = ' {0,3}((?:-[\\t ]*){3,}|(?:_[ \\t]*){3,}|(?:\\*[ \\t]*){3,})(?:\\n+|$)';
+const MD_PARAGRAPH = '([^\\n]+(?:\\n(?!' + [
+  MD_HR,
+  ' {0,3}#{1,6}(?:\\s|$)',
+  ' {0,3}>',
+  ' {0,3}(?:`{3,}(?=[^`\\n]*\\n)|~{3,})[^\\n]*\\n',
+  ' {0,3}(?:[*+-]|1[.)]) ',
+  `</?(?:${MD_TAGS})(?: +|\\n|/?>)|<(?:script|pre|style|textarea|!--)`,
+  ' +\\n',
+].join('|') + ')[^\\n]+)*)';
+const MD_INTERRUPT = [
+  `${MD_BULLET} `,
+  '(?: {4}| {0,3}\\t)',
+  ' {0,3}(?:`{3,}|~{3,})',
+  ' {0,3}>',
+  ' {0,3}#{1,6}',
+  ' {0,3}<[^\\n>]+>\\n',
+].join('|');
+const MD = {
+  newline: /^(?:[ \t]*(?:\n|$))+/,
+  code: /^((?: {4}| {0,3}\t)[^\n]+(?:\n(?:[ \t]*(?:\n|$))*)?)+/,
+  fences: /^ {0,3}(`{3,}(?=[^`\n]*(?:\n|$))|~{3,})([^\n]*)(?:\n|$)(?:|([\s\S]*?)(?:\n|$))(?: {0,3}\1[~`]* *(?=\n|$)|$)/,
+  heading: /^ {0,3}(#{1,6})(?=\s|$)(.*)(?:\n+|$)/,
+  hr: new RegExp(`^${MD_HR}`),
+  blockquote: new RegExp(`^( {0,3}> ?(${MD_PARAGRAPH}|[^\\n]*)(?:\\n|$))+`),
+  list: new RegExp(`^( {0,3}${MD_BULLET})([ \\t][^\\n]+?)?(?:\\n|$)`),
+  html: new RegExp('^ {0,3}(?:'
+    + '<(script|pre|style|textarea)[\\s>][\\s\\S]*?(?:</\\1>[^\\n]*\\n+|$)'
+    + '|<!--(?:-?>|[\\s\\S]*?(?:-->|$))[^\\n]*(\\n+|$)'
+    + '|<\\?[\\s\\S]*?(?:\\?>\\n*|$)'
+    + '|<![A-Z][\\s\\S]*?(?:>\\n*|$)'
+    + '|<!\\[CDATA\\[[\\s\\S]*?(?:\\]\\]>\\n*|$)'
+    + `|</?(${MD_TAGS})(?: +|\\n|/?>)[\\s\\S]*?(?:(?:\\n[ \\t]*)+\\n|$)`
+    + '|<(?!script|pre|style|textarea)([a-z][\\w-]*)(?: +[a-zA-Z:_][\\w.:-]*(?: *= *"[^"\\n]*"| *= *\'[^\'\\n]*\'| *= *[^\\s"\'=<>`]+)?)*? */?>(?=[ \\t]*(?:\\n|$))[\\s\\S]*?(?:(?:\\n[ \\t]*)+\\n|$)'
+    + '|</(?!script|pre|style|textarea)[a-z][\\w-]*\\s*>(?=[ \\t]*(?:\\n|$))[\\s\\S]*?(?:(?:\\n[ \\t]*)+\\n|$)'
+    + ')', 'i'),
+  def: /^ {0,3}\[((?!\s*\])(?:\\[\s\S]|[^[\]\\])+)\]: *(?:\n[ \t]*)?([^<\s][^\s]*|<.*?>)(?:(?: +(?:\n[ \t]*)?| *\n[ \t]*)("(?:\\"?|[^"\\])*"|'[^'\n]*(?:\n[^'\n]+)*\n?'|\([^()]*\)))? *(?:\n+|$)/,
+  lheading: new RegExp(`^(?!${MD_INTERRUPT})((?:.|\\n(?!\\s*?\\n|${MD_INTERRUPT}))+?)\\n {0,3}(=+|-+) *(?:\\n+|$)`),
+  paragraph: new RegExp(`^${MD_PARAGRAPH}`),
+  text: /^[^\n]+/,
+};
+// The deepest nesting of block quotes and list items that is read; the content of a deeper container
+// is left unread (nothing in it is imported) so that a file of nothing but markers cannot exhaust
+// the stack.
+const MD_DEPTH_LIMIT = 100;
+const mdRtrim = (text, ch) => {
+  let end = text.length;
+  while (end > 0 && text[end - 1] === ch) end -= 1;
+  return text.slice(0, end);
+};
+const mdFirstLine = (text) => {
+  const end = text.indexOf('\n');
+  return end < 0 ? text : text.slice(0, end);
+};
+// The first line break after which the lines of a paragraph stop extending a setext heading: one
+// followed by a blank line or by a block that interrupts it.
+const MD_SETEXT_STOP = new RegExp(`\\n(?=\\s*?\\n|${MD_INTERRUPT})`);
+const MD_SETEXT_BAR = new RegExp(`^(?:${MD_INTERRUPT})`);
+// Block quote: the lines of the quote up to a line without the marker, read as a document of their
+// own with the markers peeled; the lines after it continue an open paragraph, a nested quote or a
+// nested list, and end the quote behind a code block.
+function mdBlockquote(src, state) {
+  const cap = MD.blockquote.exec(src);
+  if (!cap) return undefined;
+  let lines = mdRtrim(cap[0], '\n').split('\n');
+  let raw = '';
+  let text = '';
+  const tokens = [];
+  while (lines.length > 0) {
+    let inQuote = false;
+    const current = [];
+    let i;
+    for (i = 0; i < lines.length; i += 1) {
+      if (/^ {0,3}>/.test(lines[i])) { current.push(lines[i]); inQuote = true; } else if (!inQuote) current.push(lines[i]);
+      else break;
     }
-    if (fence) {
-      const close = /^[ \t]{0,3}(`+|~+)[ \t]*$/.exec(line);
-      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) { fence = null; out.push(''); afterBlank = true; } else out.push(blankLine(line));
-      continue;
+    lines = lines.slice(i);
+    const currentRaw = current.join('\n');
+    const currentText = currentRaw
+      .replace(/\n {0,3}((?:=+|-+) *)(?=\n|$)/g, '\n    $1') // a setext continuation must not underline
+      .replace(/^ {0,3}>[ \t]?/gm, '');
+    raw = raw ? `${raw}\n${currentRaw}` : currentRaw;
+    text = text ? `${text}\n${currentText}` : currentText;
+    const top = state.top;
+    state.top = true;
+    mdBlocks(currentText, tokens, state, true);
+    state.top = top;
+    if (lines.length === 0) break;
+    const last = tokens.at(-1);
+    if (last && last.type === 'code') break;
+    if (last && last.type === 'blockquote') {
+      const next = mdBlockquote(`${last.raw}\n${lines.join('\n')}`, state);
+      tokens[tokens.length - 1] = next;
+      raw = raw.substring(0, raw.length - last.raw.length) + next.raw;
+      text = text.substring(0, text.length - last.text.length) + next.text;
+      break;
+    } else if (last && last.type === 'list') {
+      const newText = `${last.raw}\n${lines.join('\n')}`;
+      const next = mdList(newText, state);
+      tokens[tokens.length - 1] = next;
+      raw = raw.substring(0, raw.length - last.raw.length) + next.raw;
+      text = text.substring(0, text.length - last.raw.length) + next.raw;
+      lines = newText.substring(tokens.at(-1).raw.length).split('\n');
     }
-    const open = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
-    if (open) { fence = open[1]; out.push(''); afterBlank = false; indentedBlock = false; continue; }
-    const indented = /^(?:\t| {4})/.test(line);
-    if ((afterBlank || indentedBlock) && indented) { out.push(blankLine(line)); afterBlank = false; indentedBlock = true; continue; }
-    if (indentedBlock && line.trim() === '') { out.push(blankLine(line)); continue; } // a blank line inside the block does not end it
-    const stateAfter = afterBlank;
-    const stateIndented = indentedBlock;
-    indentedBlock = false;
-    afterBlank = line.trim() === '';
-    const r = blankInlineSpans(line);
-    if (r.open !== null && spans) {
-      span = r.open;
-      pending = [line];
-      mark = out.length;
-      resumeAfter = stateAfter;
-      resumeIndented = stateIndented;
-      out.push(holdOpen(r));
-      continue;
-    }
-    out.push(r.text);
   }
-  if (span !== null) dropSpan(); // the text ends inside the span: it never closes
-  return { lines: out, fence, afterBlank, indentedBlock };
+  return { type: 'blockquote', raw, tokens, text };
 }
-// The Markdown container shapes of the import scan, read the way the host lexer reads them (the
-// bundled marked of the SDK CLI, gfm off, whose block rules and block quote, list and block token
-// methods this mirrors): a block quote line carries up to three spaces of indentation, a `>` and
-// one optional space or tab; a list marker carries up to three spaces, a bullet (`-`, `+`, `*`) or
-// an ordered marker (one to nine digits and `.` or `)`), and spaces behind it (a tab behind the
-// marker counts as none and stays, widened to three columns; more than four spaces count as one).
-const QUOTE_MARK = /^ {0,3}>[ \t]?/;
-const LIST_MARK = /^ {0,3}(?:[*+-]|\d{1,9}[.)])(?=[ \t]|$)/;
-const FENCE_MARK = /^[ \t]{0,3}(`{3,}|~{3,})/;
-const FENCE_CLOSE = /^[ \t]{0,3}(`+|~+)[ \t]*$/;
-const HEADING_MARK = /^ {0,3}#{1,6}(?:[ \t]|$)/;
-const BREAK_MARK = /^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,})$/;
-const SETEXT_MARK = /^ {0,3}(?:=+|-+)[ \t]*$/;
-const leadingColumns = (rest) => {
-  let columns = 0;
-  for (let i = 0; i < rest.length; i++) {
-    if (rest[i] === ' ') columns += 1;
-    else if (rest[i] === '\t') columns += 4;
-    else break;
+// List: the items of one bullet, each item the lines that are indented to its content, plus the
+// lazy lines of its paragraph, up to the line that starts a fence, a heading, html, a bullet or a
+// thematic break below the content column; the item is read as a document of its own.
+function mdList(src, state) {
+  let cap = MD.list.exec(src);
+  if (!cap) return undefined;
+  let bull = cap[1].trim();
+  const ordered = bull.length > 1;
+  const list = { type: 'list', raw: '', items: [] };
+  bull = ordered ? `\\d{1,9}\\${bull.slice(-1)}` : `\\${bull}`;
+  const itemRegex = new RegExp(`^( {0,3}${bull})((?:[\t ][^\\n]*)?(?:\\n|$))`);
+  while (src) {
+    let endEarly = false;
+    let raw = '';
+    let contents = '';
+    cap = itemRegex.exec(src);
+    if (!cap) break;
+    if (MD.hr.test(src)) break;
+    raw = cap[0];
+    src = src.substring(raw.length);
+    let line = mdFirstLine(cap[2]).replace(/^\t+/, (tabs) => ' '.repeat(3 * tabs.length));
+    let nextLine = mdFirstLine(src);
+    let blank = !line.trim();
+    let indent = 0;
+    if (blank) indent = cap[1].length + 1;
+    else {
+      indent = cap[2].search(/[^ ]/);
+      indent = indent > 4 ? 1 : indent;
+      contents = line.slice(indent);
+      indent += cap[1].length;
+    }
+    if (blank && /^[ \t]*$/.test(nextLine)) {
+      raw += `${nextLine}\n`;
+      src = src.substring(nextLine.length + 1);
+      endEarly = true;
+    }
+    if (!endEarly) {
+      const bound = Math.min(3, indent - 1);
+      const nextBullet = new RegExp(`^ {0,${bound}}(?:[*+-]|\\d{1,9}[.)])((?:[ \t][^\\n]*)?(?:\\n|$))`);
+      const hr = new RegExp(`^ {0,${bound}}((?:- *){3,}|(?:_ *){3,}|(?:\\* *){3,})(?:\\n+|$)`);
+      const fencesBegin = new RegExp(`^ {0,${bound}}(?:\`\`\`|~~~)`);
+      const headingBegin = new RegExp(`^ {0,${bound}}#`);
+      const htmlBegin = new RegExp(`^ {0,${bound}}<(?:[a-z].*>|!--)`, 'i');
+      while (src) {
+        const rawLine = mdFirstLine(src);
+        nextLine = rawLine;
+        const noTabs = nextLine.replace(/\t/g, '    ');
+        if (fencesBegin.test(nextLine) || headingBegin.test(nextLine) || htmlBegin.test(nextLine) || nextBullet.test(nextLine) || hr.test(nextLine)) break;
+        if (noTabs.search(/[^ ]/) >= indent || !nextLine.trim()) {
+          contents += `\n${noTabs.slice(indent)}`;
+        } else {
+          if (blank) break;
+          if (line.replace(/\t/g, '    ').search(/[^ ]/) >= 4) break;
+          if (fencesBegin.test(line) || headingBegin.test(line) || hr.test(line)) break;
+          contents += `\n${nextLine}`;
+        }
+        if (!blank && !nextLine.trim()) blank = true;
+        raw += `${rawLine}\n`;
+        src = src.substring(rawLine.length + 1);
+        line = noTabs.slice(indent);
+      }
+    }
+    list.items.push({ raw, text: contents, tokens: [] });
+    list.raw += raw;
   }
-  return columns;
-};
-// Whether `rest` starts, within `bound` spaces of indentation, one of the blocks that interrupt a
-// paragraph and close the containers around it: a fence, an ATX heading, a thematic break, a
-// setext underline of any run length, or a list marker (with whitespace or the line end behind it).
-const blockStart = (rest, bound) => {
-  const spaces = (/^ */.exec(rest) || [''])[0].length;
-  if (spaces > bound) return false;
-  const text = rest.slice(spaces);
-  return /^(`{3,}|~{3,})/.test(text)
-    || /^#{1,6}(?:[ \t]|$)/.test(text)
-    || BREAK_MARK.test(text)
-    || SETEXT_MARK.test(text)
-    || /^(?:[*+-]|\d{1,9}[.)])(?:[ \t]|$)/.test(text);
-};
-// The lines with the container prefixes of block quotes and list items stripped, so the code
-// ranges inside the containers are detected on the container content like on a top-level block.
-// The item column is the marker end plus one space when more than four follow, otherwise plus all
-// of them, and the first line keeps the spaces beyond that strip. A continuation line of an open
-// item loses the spaces up to the column (a tab counts as four columns); a line short of the
-// column continues the open paragraph of the container and keeps its text, while a container
-// whose last block is no paragraph closes (the host keeps the list of a quote alive behind a line
-// without the markers, so a quote level in between is dropped and the item rules apply). A content
-// line whose leading containers differ from the ones of the line before it starts a fresh block
-// context: the result carries an empty line before it. A heading or a thematic break line gets an
-// empty line behind it and a setext underline only ends the paragraph it underlines. The fence and
-// after-blank states are kept in step with scanLines, which decides the code ranges on the
-// stripped lines.
-function stripContainers(lines) {
-  const out = [];
-  const stack = []; // the open containers, outer first: { quote: true } or { column }
-  let lastKey = ''; // the leading containers of the last content line
-  let fence = null;
-  let afterBlank = true;
-  let indentedBlock = false;
-  const gap = () => { if (out.length && String(out[out.length - 1]).trim()) out.push(''); };
-  const paraAt = (depth) => (depth === 0 ? !fence && !indentedBlock && !afterBlank : stack[depth - 1].para);
-  // One line of the result. Without a kind the line is classified the way scanLines classifies its
-  // input, so the states stay in step with the pass that runs on the stripped lines.
-  const emit = (text, kind) => {
-    if (kind === undefined) {
-      if (fence) {
-        const close = FENCE_CLOSE.exec(text);
-        kind = close && close[1][0] === fence[0] && close[1].length >= fence[1] ? 'fence-close' : 'fence-inside';
-      } else if (!text.trim()) kind = 'blank';
-      else if (FENCE_MARK.test(text)) kind = 'fence-open';
-      else if (HEADING_MARK.test(text)) kind = 'heading';
-      else if (BREAK_MARK.test(text)) kind = 'break';
-      else if (SETEXT_MARK.test(text) && paraAt(stack.length)) kind = 'break';
-      else if (/^(?:\t| {4})/.test(text) && (afterBlank || indentedBlock)) kind = 'code';
-      else kind = 'prose';
-    }
-    if (kind === 'fence-close') { fence = null; afterBlank = true; indentedBlock = false; }
-    else if (kind === 'fence-open') { fence = FENCE_MARK.exec(text)[1]; afterBlank = false; indentedBlock = false; }
-    else if (kind === 'blank') { if (!indentedBlock) afterBlank = true; }
-    else if (kind !== 'fence-inside') { fence = null; afterBlank = false; indentedBlock = kind === 'code'; }
-    out.push(text);
-    if (kind === 'heading' || kind === 'break') { afterBlank = true; indentedBlock = false; out.push(''); }
-    return kind;
-  };
-  for (const line of lines) {
-    if (!line.trim()) {
-      emit(line, 'blank');
-      for (const level of stack) level.para = false;
+  const lastItem = list.items.at(-1);
+  if (!lastItem) return undefined;
+  lastItem.raw = lastItem.raw.trimEnd();
+  lastItem.text = lastItem.text.trimEnd();
+  list.raw = list.raw.trimEnd();
+  for (const item of list.items) {
+    state.top = false;
+    item.tokens = mdBlocks(item.text, [], state);
+  }
+  return list;
+}
+// The block tokens of `src` appended to `tokens`: { type } plus `text` for the tokens whose text the
+// host scans (paragraph, text, heading) and, for the containers (block quote and list), the `raw`
+// source that the lexer measures to cut the next block and the `tokens` or `items` inside.
+function mdBlocks(src, tokens, state, clipped = false) {
+  if (state.depth >= MD_DEPTH_LIMIT) { state.top = true; return tokens; }
+  state.depth += 1;
+  try {
+    return mdBlockTokens(src, tokens, state, clipped);
+  } finally { state.depth -= 1; }
+}
+function mdBlockTokens(src, tokens, state, clipped) {
+  let cap;
+  const total = src.length;
+  // A setext heading that fails to match at a line fails at every later line of the same unbroken
+  // run of lines too (it would find the same underline), so those attempts are skipped: the lines
+  // of a long list item are read one at a time and each attempt would scan the whole run again.
+  // The offset up to which the attempts are skipped.
+  let setextSkipTo = -1;
+  while (src) {
+    if ((cap = MD.newline.exec(src)) && cap[0].length > 0) {
+      src = src.substring(cap[0].length);
+      const last = tokens.at(-1);
+      if (cap[0].length === 1 && last !== undefined) {
+        if (last.type === 'blockquote' || last.type === 'list') last.raw += '\n';
+      } else tokens.push({ type: 'space' });
       continue;
     }
-    let rest = line;
-    let base = 0; // the column the current rest begins at
-    let depth = 0;
-    while (depth < stack.length) {
-      const level = stack[depth];
-      if (level.quote) {
-        const mark = QUOTE_MARK.exec(rest);
-        if (!mark) break;
-        base += mark[0].length;
-        rest = rest.slice(mark[0].length);
-        depth += 1;
-        continue;
-      }
-      if (leadingColumns(rest) >= level.column - base) {
-        rest = rest.replace(/\t/g, '    ').slice(level.column - base);
-        base = level.column;
-        depth += 1;
-        continue;
-      }
-      break;
-    }
-    let lazy = false;
-    if (depth < stack.length) {
-      // A quote level the line does not carry the marker of is dropped in favor of the levels
-      // behind it while they continue (the host re-reads the rest into the list the quote ends
-      // with); the first level that fails decides between a lazy continuation and the close.
-      while (depth < stack.length && stack[depth].quote && depth + 1 < stack.length) depth += 1;
-      if (depth < stack.length) {
-        const level = stack[depth];
-        const bound = level.quote ? 3 : Math.min(3, level.column - 1);
-        if (level.para && !blockStart(rest, bound)) lazy = true;
-        else stack.length = depth;
-      }
-    }
-    if (lazy) {
-      const kind = emit(rest);
-      if (stack.length) stack[stack.length - 1].para = kind === 'prose';
-      lastKey = stack.map((level) => (level.quote ? 'q' : `i${level.column}`)).join('|');
+    if ((cap = MD.code.exec(src))) {
+      src = src.substring(cap[0].length);
+      const last = tokens.at(-1);
+      if (last && (last.type === 'paragraph' || last.type === 'text')) { // indented code cannot interrupt a paragraph
+        last.text += `\n${mdRtrim(cap[0].replace(/^(?: {1,4}| {0,3}\t)/gm, ''), '\n')}`;
+      } else tokens.push({ type: 'code' });
       continue;
     }
-    let content = null;
-    const run = [];
-    for (;;) {
-      if (!rest.trim()) { emit(rest, 'blank'); break; }
-      if (BREAK_MARK.test(rest) || (SETEXT_MARK.test(rest) && paraAt(stack.length))) { emit(rest); emit('', 'blank'); break; }
-      const quote = QUOTE_MARK.exec(rest);
-      if (quote) {
-        base += quote[0].length;
-        rest = rest.slice(quote[0].length);
-        if (stack.length) stack[stack.length - 1].para = false;
-        stack.push({ quote: true, para: false });
+    if ((cap = MD.fences.exec(src))) {
+      src = src.substring(cap[0].length);
+      tokens.push({ type: 'code' });
+      continue;
+    }
+    if ((cap = MD.heading.exec(src))) {
+      src = src.substring(cap[0].length);
+      let text = cap[2].trim();
+      if (/#$/.test(text)) {
+        const trimmed = mdRtrim(text, '#');
+        if (!trimmed || / $/.test(trimmed)) text = trimmed.trim();
+      }
+      tokens.push({ type: 'heading', text });
+      continue;
+    }
+    if ((cap = MD.hr.exec(src))) {
+      src = src.substring(cap[0].length);
+      tokens.push({ type: 'hr' });
+      continue;
+    }
+    let token = mdBlockquote(src, state);
+    if (token) { src = src.substring(token.raw.length); tokens.push(token); continue; }
+    token = mdList(src, state);
+    if (token) { src = src.substring(token.raw.length); tokens.push(token); continue; }
+    if ((cap = MD.html.exec(src))) {
+      src = src.substring(cap[0].length);
+      tokens.push({ type: 'html' });
+      continue;
+    }
+    if ((cap = MD.def.exec(src))) {
+      src = src.substring(cap[0].length);
+      const last = tokens.at(-1);
+      if (last && (last.type === 'paragraph' || last.type === 'text')) {
+        last.text += `\n${cap[0]}`;
+      } else if (!state.links.has(cap[1].toLowerCase().replace(/\s+/g, ' '))) {
+        state.links.add(cap[1].toLowerCase().replace(/\s+/g, ' '));
+        tokens.push({ type: 'def' });
+      }
+      continue;
+    }
+    const at = total - src.length;
+    if (at > setextSkipTo) {
+      cap = MD.lheading.exec(src);
+      if (cap) {
+        src = src.substring(cap[0].length);
+        tokens.push({ type: 'heading', text: cap[1] });
         continue;
       }
-      const mark = LIST_MARK.exec(rest);
-      if (mark) {
-        const after = rest.slice(mark[0].length);
-        const spaces = (/^ */.exec(after) || [''])[0].length;
-        const strip = spaces > 4 ? 1 : spaces;
-        const column = base + mark[0].length + strip;
-        if (!after.slice(strip).trim()) { emit('', 'blank'); break; } // an item without content closes at its own empty line
-        if (stack.length) stack[stack.length - 1].para = false;
-        stack.push({ column, para: false });
-        base += mark[0].length + strip;
-        rest = after.slice(strip).replace(/^\t+/, (tabs) => ' '.repeat(3 * tabs.length));
-        continue;
+      if (!MD_SETEXT_BAR.test(src)) { // a line that starts a block of its own fails for that reason alone
+        const stop = src.search(MD_SETEXT_STOP);
+        setextSkipTo = stop < 0 ? Infinity : at + stop;
       }
-      content = rest;
-      break;
     }
-    if (content !== null) {
-      for (const level of stack) run.push(level.quote ? 'q' : `i${level.column}`);
-      const key = run.join('|');
-      if (key !== lastKey) gap();
-      const kind = emit(content);
-      if (stack.length) stack[stack.length - 1].para = kind === 'prose';
-      lastKey = key;
+    if (state.top && (cap = MD.paragraph.exec(src))) {
+      const text = cap[1].endsWith('\n') ? cap[1].slice(0, -1) : cap[1];
+      const last = tokens.at(-1);
+      if (clipped && last && last.type === 'paragraph') {
+        last.text += `\n${text}`;
+      } else tokens.push({ type: 'paragraph', text });
+      clipped = false;
+      src = src.substring(cap[0].length);
+      continue;
     }
+    cap = MD.text.exec(src);
+    src = src.substring(cap[0].length);
+    const last = tokens.at(-1);
+    if (last && last.type === 'text') {
+      last.text += `\n${cap[0]}`;
+    } else tokens.push({ type: 'text', text: cap[0] });
+  }
+  state.top = true;
+  return tokens;
+}
+// The text the host scans for imports, one string per paragraph, text line group and heading, in
+// the order of the document. The host skips the code span tokens inside a paragraph or a heading,
+// so their spans are blanked here; a text token of a list item carries its whole inline source as
+// its own text, spans included, and the host scans that text as it stands, so it is kept whole.
+function scannedTexts(tokens, out) {
+  for (const token of tokens) {
+    if (token.type === 'text') out.push(token.text);
+    else if (token.type === 'paragraph' || token.type === 'heading') out.push(blankInlineSpans(token.text));
+    else if (token.type === 'blockquote') scannedTexts(token.tokens, out);
+    else if (token.type === 'list') for (const item of token.items) scannedTexts(item.tokens, out);
   }
   return out;
 }
-// The text with the Markdown code ranges blanked (every character a space, the line structure
-// kept): a fenced code block (``` or ~~~, up to three spaces of indent, the closing fence of the
-// same character at least as long), an indented code block and the inline code spans of the
-// remaining lines, a span kept open across the lines until the same run closes it (a span never
-// closes across a blank line or a fence: the paragraph ends there and the opener stays an ordinary
-// character, its lines ordinary content, like the host reads them). An indented code block opens
-// after a blank or missing line (a closing fence leaves that state on, so an indented line right
-// behind it opens a block too) and stays open over its consecutive indented lines and the blank
-// lines inside it, until a line that is neither ends it (a fence opens above it and ends it too),
-// so a list item continued on the next line (no blank line before) stays prose. The container
-// prefixes of block quotes and list items are stripped first (stripContainers above), so the same
-// shapes are detected inside the containers, on the container content. The host does not evaluate
-// an @import inside code, so the import scan runs on this text. A line ends at CRLF, CR or LF (the
-// host normalizes them the same way): the lines carry no terminal carriage return, so a closing
-// fence of a CRLF file is recognized, and the result is joined with LF.
-function withoutCodeRanges(text) {
-  return scanLines(stripContainers(text.split(/\r\n|\r|\n/)), true).lines.join('\n');
+// The text the import scan runs on: the text tokens of the document the way the host lexer reads
+// it, one per line group, joined with LF. A line ends at CRLF, CR or LF (the host normalizes them
+// the same way).
+function scannedText(text) {
+  const tokens = mdBlocks(text.replace(/\r\n|\r/g, '\n'), [], { top: true, depth: 0, links: new Set() });
+  return scannedTexts(tokens, []).join('\n');
 }
 // The @path imports of one file's text, resolved against the directory of the file (its real path);
 // ~ expands to the home directory (the home of the worker) and absolute paths stay as written. The
@@ -680,7 +717,7 @@ function instructionImports(text, fileDir, home, platform = process.platform) {
   const windows = platform === 'win32';
   const absolute = windows ? win32Path.isAbsolute : isAbsolute;
   const joinPaths = windows ? win32Path.join : join;
-  for (const m of withoutCodeRanges(text).matchAll(IMPORT_RE)) {
+  for (const m of scannedText(text).matchAll(IMPORT_RE)) {
     const token = m[1];
     let end = token.length;
     while (end > 0 && ')[].,;:!?\'"?'.includes(token[end - 1])) end -= 1;
