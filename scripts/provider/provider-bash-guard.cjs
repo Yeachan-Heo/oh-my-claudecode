@@ -23,9 +23,9 @@
 // The stop rule and the environment rule are text rules without any reading of shell syntax. When the text of a command holds, anywhere (also in quotes,
 // a here-document, a commit message, after a redirect or a path), a word that ends or stops processes, units, sessions or the machine (STOP_WORDS: kill, pkill,
 // killall, systemctl, loginctl, tmux, cgroup.kill, cgroup.freeze, sysrq and the like) or a word that prints the environment (env, printenv, export, declare, typeset,
-// set, compgen, environ, ANTHROPIC, ${!, /proc glob, ps with option e), the command is refused. The Windows and PowerShell killers (taskkill, Stop-Process, wmic process, net stop and the like) are refused by the same rule in any letter case, with an .exe suffix and behind a full path. The exceptions are whole-command patterns only: the worker channel
+// set, compgen, environ, ANTHROPIC, ${!, /proc glob, ps with option e), the command is refused. The environment words are read in any letter case (ENV, Env:, gci env:, Get-Item Env:, Get-ChildItem env, Get-Variable, gv, dir variable:, GetEnvironmentVariable, GetEnvironmentVariables, %ANTHROPIC, SET), so the PowerShell, .NET and cmd forms are refused by the same rule as the shell words. The Windows and PowerShell killers (taskkill, Stop-Process, wmic process, net stop and the like) are refused by the same rule in any letter case, with an .exe suffix and behind a full path. The exceptions are whole-command patterns only: the worker channel
 // `omc team api`, kill [-SIGNAL] N with literal numbers above 1, one plain read-only tmux call, and literal environment assignments that print nothing (export NAME=value,
-// set -e, env NAME=value command), alone or chained with && or ; with a command that holds none of the words. A program word built by an expansion, a glob or a brace is refused too.
+// set -e, env NAME=value command; the exact lower-case spelling only, so SET -e or EXPORT FOO=1 hits the rule and has no exception), alone or chained with && or ; with a command that holds none of the words. A program word built by an expansion, a glob or a brace is refused too.
 // A word that a glob, a brace or an expansion can spell from pieces and that matches one of the two lists (k?ll, print?nv, {printenv,}) is refused wherever it stands (builtWordDenial).
 // Only the search for `claude` at the start of a statement reads the text without the message of git commit/tag; every other rule reads the whole text.
 const { basename, dirname, isAbsolute, join, normalize, resolve } = require('node:path');
@@ -92,15 +92,16 @@ const isClaudeBinary = (t, config) => /^(~|\.\/|\.\.\/|\/)/.test(t) && (config.b
 // the multiplexers whose verbs end shared sessions, and the kernel files that kill or freeze a cgroup or the machine. ONE list.
 const STOP_WORDS = ['kill', 'pkill', 'killall', 'killall5', 'skill', 'snice', 'sendsigs', 'killproc', 'slay', 'rkill', 'start-stop-daemon', 'systemctl', 'loginctl', 'machinectl',
   'busctl', 'gdbus', 'dbus-send', 'qdbus', 'telinit', 'halt', 'poweroff', 'reboot', 'shutdown', 'fuser', 'screen', 'byobu', 'zellij', 'tmux', 'cgroup.freeze', 'sysrq', 'sysrq-trigger'];
-const ENV_WORDS = ['env', 'printenv', 'export', 'declare', 'typeset', 'set', 'compgen', 'environ'];
-// A word is a hit when no letter, digit, underscore or dash stands next to it on either side; a kill word glued to a short option (su -c'kill 1', env -Skill) counts too.
-const wordRegex = (words) => new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\\s)-[A-Za-z]+))(?:${words.map(ESCAPE_RE).join('|')})(?![A-Za-z0-9_-])`);
+// The names that print or read the environment of the session: the shell builtins, and the PowerShell, .NET and cmd forms of the same work (the Env: drive in every spelling, $env:, gci/dir/ls env:, Get-Item Env:, Get-ChildItem env, Get-Variable, gv, dir variable:, the .NET GetEnvironmentVariable and GetEnvironmentVariables, set in cmd; %ANTHROPIC% is covered by the ANTHROPIC word of ENV_OTHER). The rule reads them in any letter case.
+const ENV_WORDS = ['env', 'printenv', 'export', 'declare', 'typeset', 'set', 'compgen', 'environ', 'getenvironmentvariables', 'getenvironmentvariable', 'get-variable', 'gv', 'variable:'];
+// A word is a hit when no letter, digit, underscore or dash stands next to it on either side; a kill word glued to a short option (su -c'kill 1', env -Skill) counts too. The stop words are read case-sensitively; the environment words take the flags argument and are read in any letter case.
+const wordRegex = (words, flags = '') => new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\\s)-[A-Za-z]+))(?:${words.map(ESCAPE_RE).join('|')})(?![A-Za-z0-9_-])`, flags);
 const STOP_WORD = wordRegex(STOP_WORDS);
-const ENV_WORD = wordRegex(ENV_WORDS);
+const ENV_WORD = wordRegex(ENV_WORDS, 'i');
 const INIT_CALL = /(?:^|[\s;&|(])init\s+[0-6sSqQ](?=\s|$|[;&|)])/; // init 0 and init 6 stop the machine; the word init alone is too common (git init)
-const ENV_OTHER = [/ANTHROPIC/, /\$\{!/, /\/proc\/[^\s;|&]*[*?[{]/, /(?:^|[\s;&|(])ps\s+[A-Za-z]*e[A-Za-z]*(?=\s|$|[;&|<>])/]; // the token name, indirect expansion, a glob in /proc, ps with the BSD option e
+const ENV_OTHER = [/ANTHROPIC/i, /\$\{!/, /\/proc\/[^\s;|&]*[*?[{]/, /(?:^|[\s;&|(])ps\s+[A-Za-z]*e[A-Za-z]*(?=\s|$|[;&|<>])/]; // the token name in any letter case, indirect expansion, a glob in /proc, ps with the BSD option e
 const STOP_MESSAGE = (word) => `the command spells ${word}, a word that ends or stops processes, units, sessions or the machine, and the guard refuses such a word by text wherever it stands (also in quotes, a message, a path or after a redirect) without reading the command; instead use the one allowed form kill [-SIGNAL] <pid> with a literal number greater than 1 (kill 4242), search with the Read, Grep and Glob tools, choose another word in a commit message, or ask the lead to do it on the host`;
-const ENV_MESSAGE = 'the command holds a word that prints or names the environment of the session (env, printenv, export, declare, typeset, set, compgen, environ, ANTHROPIC, ${!, a /proc glob, ps with option e), which holds the provider key (ANTHROPIC_AUTH_TOKEN), and the guard refuses such a word by text wherever it stands; instead name the one value you need literally, use the forms that print nothing (export NAME=value, set -eu, env NAME=value command), use the Read and Grep tools for files, or ask the lead for the value';
+const ENV_MESSAGE = 'the command holds a word that prints or names the environment of the session (env, printenv, export, declare, typeset, set, compgen, environ, the PowerShell, .NET and cmd forms Env:, Get-Variable, gv, variable:, GetEnvironmentVariable, GetEnvironmentVariables, and ANTHROPIC, all read in any letter case, ${!, a /proc glob, ps with option e), which holds the provider key (ANTHROPIC_AUTH_TOKEN), and the guard refuses such a word by text wherever it stands; instead name the one value you need literally, use the forms that print nothing (export NAME=value, set -eu, env NAME=value command), use the Read and Grep tools for files, or ask the lead for the value';
 // Windows and PowerShell killers of processes, services and sessions: the same text rule over the whole text as the Unix words above, but the names are read in any letter case and with an
 // .exe suffix (TASKKILL.EXE, also behind a full Windows path such as C:\Windows\System32\taskkill.exe, whose backslashes this rule keeps), and the tools that end only with the right
 // object count as a pair of words anywhere in the text (wmic with process, Invoke-CimMethod or Invoke-WmiMethod with Terminate, sc or net with stop).
@@ -136,7 +137,7 @@ const stopHit = (text, winText = text) => {
 };
 // One statement of a chain: a literal environment assignment that prints nothing is no hit; `env NAME=value command` is judged by the command behind it.
 const quietEnvStatement = (statement) => {
-  if (/ANTHROPIC/.test(statement)) return false;
+  if (/ANTHROPIC/i.test(statement)) return false;
   if (QUIET_ENV_STATEMENTS.some((re) => re.test(statement))) return true;
   const call = ENV_COMMAND.exec(statement);
   return Boolean(call) && !call[1].startsWith('-') && stopHit(call[1]) === null;

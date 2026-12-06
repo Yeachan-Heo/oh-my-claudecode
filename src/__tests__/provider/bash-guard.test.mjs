@@ -396,6 +396,16 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
   it('(27b) enable -f and the handler of unknown commands are refused', () => {
     expect(refusedOf(['enable -f ./x.so ls\nls', 'command_not_found_handle() { :; }'])).toEqual([]);
   });
+  it('(27c) the environment words are read in any letter case: the case of the thread (Get-ChildItem Env:) and every PowerShell, .NET and cmd form are refused in several letter cases with the environment reason; the lower-case quiet forms of the exception still pass', () => {
+    const yes = ['powershell.exe -NoProfile -Command "Get-ChildItem Env:"', 'powershell.exe -NoProfile -Command "get-childitem env:"', 'powershell -command "GCI ENV:"', 'Get-ChildItem env', 'gci ENV:', 'dir env:', 'DIR ENV:', 'ls env:', 'Get-Item Env:', 'get-item ENV:', '$env:ANTHROPIC_AUTH_TOKEN', 'echo $ENV:PATH', 'ls Env:\\',
+      '[Environment]::GetEnvironmentVariable("ANTHROPIC_AUTH_TOKEN")', '[SYSTEM.ENVIRONMENT]::GetEnvironmentVariables()', '[environment]::getenvironmentvariable("PATH")', 'GetEnvironmentVariables', 'GETENVIRONMENTVARIABLE PATH', 'Get-Variable', 'GET-VARIABLE', 'gv', 'GV', 'dir variable:', 'DIR VARIABLE:',
+      '%ANTHROPIC_AUTH_TOKEN%', 'echo %anthropic_auth_token%', 'cmd /c set', 'cmd /c SET', 'SET', 'Set-Item env:x 1', 'PrintEnv', 'PRINTENV PATH'];
+    expect(refusedOf(yes)).toEqual([]);
+    expect(why('powershell.exe -NoProfile -Command "Get-ChildItem Env:"'), 'the case of the thread: the environment reason').toMatch(/instead name the one value you need literally/);
+    expect(why('[Environment]::GetEnvironmentVariable("ANTHROPIC_AUTH_TOKEN")')).toMatch(/instead name the one value you need literally/);
+    const no = ['export FOO=bar', 'export FOO=bar BAZ=1', 'declare -r X=1', 'typeset -i N=3', 'set -e', 'set -eu', 'set -euo pipefail', 'set -o pipefail', 'env FOO=1 ls', 'env FOO=1 BAR=2 npm test', 'set -e && npm test', 'export FOO=bar; ls', 'set -eu; export A=1 && ls -l', 'FOO=1 ls'];
+    expect(passedOf(no)).toEqual([]);
+  });
   it('(26g) the answer is fast and fails closed on long input: tens of thousands of words, deep quote nests and long chains', () => {
     const started = Date.now();
     const long = `${'echo a; '.repeat(20000)}ls`;
