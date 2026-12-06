@@ -539,6 +539,45 @@ describe('parseTeamArgs comma-separated multi-type specs', () => {
     await rm(slugWd, { recursive: true, force: true });
   });
 
+  it('keeps tmux and the kill verbs of tmux out of the team name', () => {
+    const names = [
+      'fix tmux pane leak',
+      'handle kill-session race',
+      'Kill Server cleanup',
+      'drop kill-window call',
+      'TMUX tmux',
+      'tmuxtmux',
+    ].map((task) => parseTeamArgs(['--task', task]).teamName);
+    expect(names).toEqual([
+      'fix-tm-ux-pane-leak',
+      'handle-ki-ll-session-race',
+      'ki-ll-server-cleanup',
+      'drop-ki-ll-window-call',
+      'tm-ux-tm-ux',
+      'tm-uxtm-ux',
+    ]);
+    for (const name of names) expect(name).not.toMatch(/tmux|kill-(?:server|session|window)/);
+  });
+
+  it('keeps the name free of tmux when a stale launch state adds a suffix', async () => {
+    const slugWd = await mkdtemp(join(tmpdir(), 'omc-team-slug-tmux-'));
+    const originalHome = process.env.HOME;
+    const originalUserProfile = process.env.USERPROFILE;
+    process.env.HOME = slugWd;
+    process.env.USERPROFILE = slugWd;
+    try {
+      const parsed = parseTeamArgs(['--task', 'fix tmux pane leak']);
+      await mkdir(join(slugWd, '.omc', 'state', 'team', parsed.teamName), { recursive: true });
+      expect(resolveAvailableTeamName(parsed.teamName, slugWd)).toBe('fix-tm-ux-pane-leak-2');
+    } finally {
+      if (originalHome === undefined) delete process.env.HOME;
+      else process.env.HOME = originalHome;
+      if (originalUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = originalUserProfile;
+      await rm(slugWd, { recursive: true, force: true });
+    }
+  });
+
   it('treats role-only shorthand as claude workers plus a shared role', () => {
     const parsed = parseTeamArgs(['2:executor', 'fix the bug']);
     expect(parsed.workerCount).toBe(2);

@@ -1630,6 +1630,10 @@ const XARGS_RUN_MESSAGE = 'xargs runs the word behind its options for every inpu
 // optionally `--json`, and nothing else. Only that instruction is exempt from the rule of the program word (its JSON holds braces that the split of the statements cuts); every other rule reads it.
 const TEAM_API_VERBS = ['claim-task', 'transition-task-status', 'mailbox-list', 'mailbox-mark-delivered', 'read-task', 'release-task-claim', 'renew-task-claim', 'send-message', 'write-task-checkpoint'];
 const TEAM_API_CHANNEL = new RegExp(`^(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge/cli\\.cjs) team api (?:${TEAM_API_VERBS.join('|')}) --input (?:'[^']*'|"(?:[^"\\\\$\`]|\\\\["\\\\])*")(?: --json)?$`);
+// An instruction that starts like the worker channel but is not exactly its form: the refusal of the built program name gets the advice that fits `omc team api` (it takes the JSON as the --input word only, not as a file).
+const TEAM_API_PREFIX = /^(?:omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api(?![\w-])/;
+const TEAM_API_INPUT_MESSAGE = `this instruction starts like the worker channel (omc team api) but is not exactly its form, so the guard reads it as any other command and refuses a word that an expansion or a glob builds ($, backtick, * ? [ {, ~ inside the word); omc team api takes the JSON only as the word behind --input, not as a file; instead put the JSON in single quotes (omc team api <verb> --input '{"team_name":"t",...}' [--json], one verb of: ${TEAM_API_VERBS.join(', ')}) and run no other command in the same instruction; the JSON in double quotes passes only without $ and backtick`;
+const builtProgramMessage = (command) => (TEAM_API_PREFIX.test(String(command).trim()) ? TEAM_API_INPUT_MESSAGE : BUILT_PROGRAM_MESSAGE);
 const BUILT_ASSIGNMENT = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/;
 const builtWord = (word) => /[$`*?[{]|.~/.test(word);
 const builtProgramName = (t) => {
@@ -1871,7 +1875,7 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
   const statements = splitStatements(text);
   const teamChannel = TEAM_API_CHANNEL.test(String(command).trim());
   const expanded = teamChannel ? null : expansionAtCommand(text, statements);
-  if (expanded) return expanded;
+  if (expanded) return expanded === BUILT_PROGRAM_MESSAGE ? builtProgramMessage(command) : expanded;
   const listed = processLoopDenial(text);
   if (listed) return listed;
   const behindXargs = xargsShellBodyDenial(stripped);
@@ -1940,7 +1944,7 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
     }
     if (n >= WRAPPER_LOOP_LIMIT && t.length) return WRAPPER_LIMIT_MSG; // fail-closed: the walk ended inside the wrappers, the command behind them is not analyzed
     if (!t.length) continue;
-    if (!teamChannel && (builtProgramName(t) || (replacement && t[0].includes(replacement))) && !continuesCommand(text, statements, index)) return builtProgramName(t) ? BUILT_PROGRAM_MESSAGE : XARGS_RUN_MESSAGE; // the statement before the segment is only read when the word is suspect
+    if (!teamChannel && (builtProgramName(t) || (replacement && t[0].includes(replacement))) && !continuesCommand(text, statements, index)) return builtProgramName(t) ? builtProgramMessage(command) : XARGS_RUN_MESSAGE; // the statement before the segment is only read when the word is suspect
     const name = base(t[0]);
     const bareName = stem(name);
     const launcher = launcherName(name, t.slice(1));

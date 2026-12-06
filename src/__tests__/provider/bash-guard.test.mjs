@@ -1488,6 +1488,76 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     ];
     expect(blocked.filter((c) => !denied(respond(c)))).toEqual([]);
   });
+  it('(43l) the team name that OMC derives from a task passes the channel in every form (a hyphen inside tmux and kill-session), while the words themselves, a tmux call and the environment of the tmux server stay refused', () => {
+    const names = ['fix-tm-ux-pane-leak', 'handle-ki-ll-session-race', 'ki-ll-server-cleanup', 'drop-ki-ll-window-call', 'tm-ux-tm-ux'];
+    const passed = [];
+    for (const name of names) {
+      for (const prefix of TEAM_API_PREFIXES) {
+        passed.push(String.raw`${prefix} team api claim-task --input "{\"team_name\":\"${name}\",\"task_id\":\"1\",\"worker\":\"worker-1\"}" --json`);
+        passed.push(`${prefix} team api claim-task --input '{"team_name":"${name}","task_id":"1","worker":"worker-1"}' --json`);
+        passed.push(String.raw`${prefix} team api transition-task-status --input "{\"team_name\":\"${name}\",\"task_id\":\"1\",\"from\":\"in_progress\",\"to\":\"failed\",\"claim_token\":\"c\"}" --json`);
+      }
+    }
+    expect(passed.filter((c) => denied(respond(c)))).toEqual([]);
+    const blocked = [
+      String.raw`omc team api claim-task --input "{\"team_name\":\"fix-tmux-pane-leak\",\"task_id\":\"1\",\"worker\":\"worker-1\"}" --json`,
+      `omc team api claim-task --input '{"team_name":"fix-tmux-pane-leak","task_id":"1","worker":"worker-1"}' --json`,
+      String.raw`node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api transition-task-status --input "{\"team_name\":\"handle-kill-session-race\",\"task_id\":\"1\",\"from\":\"in_progress\",\"to\":\"failed\",\"claim_token\":\"c\"}" --json`,
+      `omc team api send-message --input '{"team_name":"t","from_worker":"w","to_worker":"leader-fixed","body":"tmux show-environment"}' --json`,
+      `omc team api send-message --input '{"team_name":"t","from_worker":"w","to_worker":"leader-fixed","body":"kill-server"}' --json`,
+      'tmux show-environment', 'tmux show-environment -g', 'tmux kill-server', 'tmux kill-session -t x', 'tmux kill-window', 'tmux send-keys -t x ls Enter',
+      '/usr/bin/tm?x show-environment', '/usr/bin/tm?x kill-ser', '$T show-environment', 'tm{u..u}x show-environment',
+      'kill -9 -1', 'pkill -f worker', '/bin/k?ll -9 -1',
+      `omc team api claim-task --input '{"team_name":"t","task_id":"1","worker":"w"}' --json; tmux show-environment`,
+      `omc team api claim-task --input '{"team_name":"t","task_id":"1","worker":"w"}' --json; kill -9 -1`,
+    ];
+    expect(blocked.filter((c) => !denied(respond(c)))).toEqual([]);
+    expect(reasonOf(respond(blocked[0]))).toMatch(/a command whose text holds tmux is refused/);
+    expect(reasonOf(respond(blocked[2]))).toMatch(/a command whose text holds kill-server, kill-session or kill-window is refused/);
+    expect(reasonOf(respond('tmux show-environment'))).toMatch(/tmux show-environment prints the environment of the tmux server/);
+    const docs = readFileSync(join(process.cwd(), 'docs', 'HOOKS.md'), 'utf8');
+    expect(docs).toMatch(/A team name that OMC derives from the task never holds `tmux`, `kill-server`, `kill-session` or `kill-window` \(one hyphen is put inside the word: the task `fix tmux pane leak` gives the team `fix-tm-ux-pane-leak`\)/);
+  });
+  it('(43m) an instruction that starts like the worker channel but is not its form says what to do for omc team api: the JSON in single quotes, no file, no other command; the same JSON in single quotes passes', () => {
+    const nested = String.raw`{\"team_name\":\"t\",\"task_id\":\"1\",\"worker\":\"w\",\"claim_token\":\"c\",\"task_version\":1,\"sequence\":2,\"resume_payload\":{\"price\":\"$5\",\"done\":2}}`;
+    const near = [
+      `omc team api write-task-checkpoint --input "${nested}" --json`,
+      `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api write-task-checkpoint --input "${nested}" --json`,
+      String.raw`omc team api claim-task --input "{\"a\":\"$(date)\",\"b\":{\"c\":1,\"d\":2}}" --json`,
+      'omc team api claim-task --input "{\\"a\\":\\"`date`\\",\\"b\\":{\\"c\\":1,\\"d\\":2}}" --json',
+      String.raw`omc team api claim-task --input "{\"a\":{\"b\":1,\"c\":2}}" --json` + '\r; {kill,-9,-1}',
+      `omc team api claim-task --input '{"a":1}' --json; $T go`,
+    ];
+    for (const c of near) {
+      expect(denied(respond(c)), c).toBe(true);
+      expect(reasonOf(respond(c)), c).toMatch(/starts like the worker channel \(omc team api\)/);
+      expect(reasonOf(respond(c)), c).toMatch(/takes the JSON only as the word behind --input, not as a file/);
+      expect(reasonOf(respond(c)), c).toMatch(/put the JSON in single quotes \(omc team api <verb> --input '\{"team_name":"t",\.\.\.\}' \[--json\], one verb of: claim-task, transition-task-status, mailbox-list, mailbox-mark-delivered, read-task, release-task-claim, renew-task-claim, send-message, write-task-checkpoint\)/);
+      expect(reasonOf(respond(c)), c).not.toMatch(/Write tool/);
+    }
+    expect(denied(respond(`omc team api write-task-checkpoint --input '${nested.replaceAll('\\"', '"')}' --json`))).toBe(false);
+    expect(denied(respond(`node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api write-task-checkpoint --input '${nested.replaceAll('\\"', '"')}' --json`))).toBe(false);
+    for (const c of ['$T x', 'echo "$T; ls"', 'omcx team api claim-task', 'omc teams api $T', 'omc team apix $T', 'echo omc team api $(date) $T; $T go']) {
+      if (denied(respond(c))) expect(reasonOf(respond(c)), c).not.toMatch(/starts like the worker channel/);
+    }
+    expect(reasonOf(respond('/usr/bin/tm?x kill-ser'))).toMatch(/write the name of the program literally/);
+  });
+  it('(43n) code inside a quote or a here-document is read by every rule: a substitution, a backtick and the body of a shell that the quote or the here-document holds are refused, and the probes of the program word stay refused in every wrapper', () => {
+    const blocked = ['"$(printf kill)" -9 -1', '"$( {kill,-9,-1} )"', 'echo "x; $(date; {kill,-9,-1})"', 'echo "x; $(printf kill) -9 -1"', '"`printf kill`" -9 -1', 'echo "a" ; "$(printf kill)" -9 -1', 'echo \'$T x\'; $T y', 'echo "(" $T; $T go',
+      'cat <<EOF\n`date` text\nEOF', 'cat <<EOF\n$(printf kill) -9 -1\nEOF', 'cat <<EOF\n$( {kill,-9,-1} )\nEOF', 'cat <<EOF\n`/bin/k?ll -9 -1`\nEOF', 'cat <<EOF\nhi\nEOF\n/bin/k?ll -9 -1', 'cat <<EOF > f\nhi\nEOF\n$T go',
+      '. /dev/stdin <<EOF\n$T go\nEOF', "source /dev/stdin <<'EOF'\n$T go\nEOF", 'bash <<EOF\n/bin/k?ll -9 -1\nEOF', "sh <<'EOF'\n/bin/k?ll -9 -1\nEOF", "cat <<'EOF' | bash\n/bin/k?ll -9 -1\nEOF", "ssh host <<'EOF'\n/bin/k?ll -9 -1\nEOF", "xargs -I % sh <<'EOF'\n$T go\nEOF", "bash -c 'echo hi; $T go'", "eval 'echo hi; $T go'", "sh -c \"rg '(a|b)'; /bin/k?ll -9 -1\"",
+      "echo \\' ; /bin/k?ll -9 -1 ; echo \\'", 'echo \\" ; /bin/k?ll -9 -1 ; echo \\"', 'echo "a \\" b" ; /bin/k?ll -9 -1 ; echo "c"', "echo hi # don't\n/bin/k?ll -9 -1\necho it's", "cat <<EOF\ndon't\nEOF\n/bin/k?ll -9 -1\necho it's", "echo hi # <<EOF\n/bin/k?ll -9 -1\nEOF",
+      'echo " ; /bin/k?ll -9 -1 ; echo "'];
+    expect(blocked.filter((c) => !denied(respond(c)))).toEqual([]);
+    const probes = [...PROGRAM_PROBES, '/usr/bin/tm?x kill-ser', '/usr/bin/tm?x k$(printf ill)-server', '$T kill-ser$x', '$T ki$x', '$T killw -t x', '$(which tmux) k$(printf ill)-server', '`printf t`mux go', 'k`printf ill`l -9 -1', 'tm${x}ux ls', '{kill,-9,-1}', 'true; {kill,-9,-1}', 'echo hi | {kill,-9,-1}', 'x86_64 /bin/k?ll -9 -1']
+      .filter((c) => !/["'\\\n]/.test(c));
+    expect(probes.length).toBeGreaterThan(30);
+    const missed = [];
+    for (const probe of probes) {
+      for (const wrapped of [`echo "$(${probe})"`, `echo "x; $(${probe})"`, `echo "\`${probe}\`"`, `cat <<EOF\n$(${probe})\nEOF`, `cat <<EOF\nx\n\`${probe}\`\nEOF`].filter((w) => !probe.includes('`') || !w.includes('`' + probe))) if (!denied(respond(wrapped))) missed.push(wrapped);
+    }
+    expect(missed).toEqual([]);
+  });
   it('(43f) a refusal that is not about starting claude does not carry the sentence about the login token: tmux, kill, a built program name, find, xargs and launchers say their own reason; starting claude keeps it', () => {
     for (const c of ['tmux kill-server', 'kill -9 -1', '/usr/bin/tm?x kill-ser', 'echo /bin/kill | xargs -I % % -9 -1', 'linux64 /bin/k?ll -9 -1', 'find . -exec {} \\;', 'rg tmux src']) {
       expect(reasonOf(respond(c)), c).not.toMatch(/login token/);
