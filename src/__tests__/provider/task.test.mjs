@@ -1874,7 +1874,7 @@ process.exit(0);
     const rl2 = f.run(['list'], f.scenario({}));
     check(rl2.status === 0 && JSON.parse(rl2.stdout).length === 0, `list on a missing directory: ${js({ s: rl2.status, o: rl2.stdout.slice(0, 200) })}`);
   });
-  it('(R5) a recorded team whose state carries the task text of another team is never shut down: kill refuses before the killed stamp (exit 1, no shutdown), sweep lists the candidate as failed with the reason (exit 1, no shutdown)', async () => {
+  it('(R5) a recorded team whose state carries the task text of another team is never shut down: kill refuses before the killed stamp (exit 1, no shutdown), sweep keeps the candidate as wrong_team_target in the dry run and with --tak alike (exit 5, no shutdown)', async () => {
     const f = fixture();
     f.put('aa555004', { id: 'aa555004', team: 'ptask-aa555004-x', start: '2026-11-14T11:00:00.000Z', cwd: f.cwd });
     const teamDir = await teamDirOf(f);
@@ -1889,7 +1889,9 @@ process.exit(0);
     writeFileSync(join(teamDir, 'ptask-aa555005-x', 'config.json'), js({ name: 'ptask-aa555005-x', task: 'a foreign team with its own task text', lifecycle_state: 'stopped' }));
     const rs = f.run(['sweep', '--tak', '--age-h', '1'], f.scenario({}));
     const outs = JSON.parse(rs.stdout);
-    check(rs.status === 1 && outs.failed.length === 1 && outs.failed[0].id === 'aa555005' && /carries the task text of another task/.test(outs.failed[0].detail), `sweep: ${js({ s: rs.status, o: outs, e: rs.stderr.slice(0, 200) })}`);
+    check(rs.status === 5 && outs.failed.length === 0 && outs.removed.length === 0 && outs.plan.some((x) => x.id === 'aa555005' && x.action === 'kept' && x.reason === 'wrong_team_target' && /carries the task text of another task/.test(x.detail)), `sweep: ${js({ s: rs.status, o: outs, e: rs.stderr.slice(0, 200) })}`);
+    const rd = f.run(['sweep', '--age-h', '1'], f.scenario({}));
+    check(rd.status === 5 && JSON.parse(rd.stdout).plan.some((x) => x.id === 'aa555005' && x.action === 'kept' && x.reason === 'wrong_team_target'), `the dry run decides like --tak: ${js({ s: rd.status, o: rd.stdout.slice(0, 300) })}`);
     check(f.shutdowns().every((x) => x.argv[2] !== 'ptask-aa555005-x'), `the foreign team shut down by the sweep: ${js(f.shutdowns())}`);
     check(typeof f.task('aa555005').cleaned !== 'string', `cleaned stamped on a skipped removal: ${js(f.task('aa555005'))}`);
   });
@@ -1948,7 +1950,7 @@ process.exit(0);
     check(rjc.status === 1 && outc.shutdown && outc.shutdown.outcome === 'skipped' && typeof h.task('aa666002').rejected === 'string' && h.shutdowns().length === 0, `reject on an undecided predicted name: ${js({ s: rjc.status, o: outc, c: h.shutdowns() })}`);
     const rsc = h.run(['sweep', '--tak', '--age-h', '1'], h.scenario({}), extraC);
     const outs = JSON.parse(rsc.stdout);
-    check(rsc.status === 1 && outs.failed.length === 1 && outs.failed[0].id === 'aa666002' && /the state of this task is/.test(outs.failed[0].detail) && h.shutdowns().length === 0, `sweep on an undecided predicted name: ${js({ s: rsc.status, o: outs, c: h.shutdowns() })}`);
+    check(rsc.status === 5 && outs.failed.length === 0 && outs.plan.some((x) => x.id === 'aa666002' && x.action === 'kept' && x.reason === 'wrong_team_target' && /the state of this task is/.test(x.detail)) && h.shutdowns().length === 0, `sweep on an undecided predicted name: ${js({ s: rsc.status, o: outs, c: h.shutdowns() })}`);
     check(existsSync(join(teamDirC, predictedC)) && existsSync(join(teamDirC, 'ptask-aa666002-2')), 'a state removed');
     // without a state of this task under another name the undecided predicted name is still the target (a team that is still starting)
     const k = fixture();
@@ -2768,6 +2770,59 @@ process.exit(0);
     const ok = f.run(['sweep'], f.scenario({}));
     check(ok.status === 0 && JSON.parse(ok.stdout).plan.some((x) => x.id === 'aa777006' && x.reason === 'below_age'), `with a listable root the record is judged on the evidence again: ${js({ s: ok.status, o: ok.stdout.slice(0, 300) })}`);
   }, 60000);
+  // A state of the task found under a suffixed name is judged like the recorded one: lifecycle and heartbeats decide, an
+  // undecidable one is unknown, and the dry run and --tak give the same decision for the same state.
+  it('(F14) a late team under a suffixed name that lists fine is judged by its own state: starting, active and a live heartbeat keep the finished record in the dry run and with --tak alike (exit 5, no shutdown), an unreadable config is team_state_unavailable, a finished or provably dead state is kept wrong_team_target in both (never planned for removal and then refused), and reject and kill refuse by the recorded name', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    const cases = {
+      aa888001: { want: 'team_state_active', make: (d) => writeFileSync(join(d, 'config.json'), js({ name: 'x', task: 'ptask-aa888001 x', lifecycle_state: 'starting' })) },
+      aa888002: { want: 'team_state_active', make: (d) => writeFileSync(join(d, 'config.json'), js({ name: 'x', task: 'ptask-aa888002 x', lifecycle_state: 'active' })) },
+      aa888003: { want: 'team_alive_heartbeat', make: (d) => {
+        writeFileSync(join(d, 'config.json'), js({ name: 'x', task: 'ptask-aa888003 x', lifecycle_state: 'active' }));
+        mkdirSync(join(d, 'workers', 'worker-1'), { recursive: true });
+        writeFileSync(join(d, 'workers', 'worker-1', 'heartbeat.json'), js({ pid: process.pid, alive: true, turn_count: 1, last_turn_at: '2026-01-01T00:30:00.000Z' }));
+      } },
+      aa888004: { want: 'team_state_unavailable', make: (d) => writeFileSync(join(d, 'config.json'), '{"name": "x", "task": ') },
+      aa888005: { want: 'wrong_team_target', make: (d) => writeFileSync(join(d, 'config.json'), js({ name: 'x', task: 'ptask-aa888005 x', lifecycle_state: 'stopped' })) },
+      aa888006: { want: 'wrong_team_target', make: (d) => {
+        writeFileSync(join(d, 'config.json'), js({ name: 'x', task: 'ptask-aa888006 x', lifecycle_state: 'active' }));
+        mkdirSync(join(d, 'workers', 'worker-1'), { recursive: true });
+        writeFileSync(join(d, 'workers', 'worker-1', 'heartbeat.json'), js({ pid: deadPid(), alive: false, turn_count: 3, last_turn_at: '2026-01-01T00:30:00.000Z' }));
+      } },
+    };
+    const dirs = {};
+    for (const [id, c] of Object.entries(cases)) {
+      dirs[id] = join(teamDir, `ptask-${id}-x-2`);
+      mkdirSync(dirs[id], { recursive: true });
+      c.make(dirs[id]);
+      f.put(id, lateRecord(id, f));
+    }
+    const seen = (o) => o.plan.map((x) => `${x.id}:${x.action}:${x.reason}`).sort();
+    const dry = f.run(['sweep'], f.scenario({}));
+    const od = JSON.parse(dry.stdout);
+    for (const [id, c] of Object.entries(cases)) check(od.plan.some((x) => x.id === id && x.action === 'kept' && x.reason === c.want), `dry run ${id}: ${js({ s: dry.status, o: od, e: dry.stderr.slice(0, 300) })}`);
+    check(dry.status === 5 && !od.plan.some((x) => x.action === 'would_remove'), `dry run status: ${js({ s: dry.status, o: od })}`);
+    const r = f.run(['sweep', '--tak'], f.scenario({}));
+    const out = JSON.parse(r.stdout);
+    check(r.status === 5 && out.removed.length === 0 && out.preserved.length === 0 && out.failed.length === 0, `sweep --tak: ${js({ s: r.status, o: out, e: r.stderr.slice(0, 300) })}`);
+    check(js(seen(out)) === js(seen(od)), `the dry run and --tak decide differently: ${js({ dry: seen(od), tak: seen(out) })}`);
+    check(f.shutdowns().length === 0, `shutdowns: ${js(f.shutdowns())}`);
+    check(Object.values(dirs).every((d) => existsSync(d)) && Object.keys(cases).every((id) => f.task(id).cleaned === undefined && f.task(id).rejected === '2026-01-01T03:00:00.000Z'), `a state or a record changed: ${js(Object.keys(cases).map((id) => f.task(id)))}`);
+    // reject and kill by the recorded name: refused whatever the suffixed state says
+    for (const id of ['aa888001', 'aa888005']) {
+      const rr = f.run(['reject', id], f.scenario({}));
+      const ro = JSON.parse(rr.stdout);
+      check(rr.status === 1 && ro.shutdown && ro.shutdown.outcome === 'skipped' && ro.cleaned === false, `reject ${id}: ${js({ s: rr.status, o: rr.stdout.slice(0, 300), e: rr.stderr.slice(0, 200) })}`);
+    }
+    const k = f.run(['kill', 'aa888001'], f.scenario({}));
+    check(k.status === 1 && f.task('aa888001').killed === undefined && f.shutdowns().length === 0 && Object.values(dirs).every((d) => existsSync(d)), `kill: ${js({ s: k.status, e: k.stderr.slice(0, 300) })}`);
+    // the opportunistic sweep keeps them too and logs the reason
+    f.run(['list'], f.scenario({}));
+    const sweepLog = () => { try { return readFileSync(join(f.tasks, 'sweep.log'), 'utf8'); } catch { return ''; } };
+    check(await waitFor(() => /auto cleanup of aa888001: kept \(team_state_active\)/.test(sweepLog()) && /auto cleanup of aa888005: kept \(wrong_team_target\)/.test(sweepLog()), 10000), `sweep log: ${sweepLog().slice(-600)}`);
+    check(f.shutdowns().length === 0 && Object.values(dirs).every((d) => existsSync(d)), 'the opportunistic sweep removed a state');
+  }, 120000);
   const CORRUPT_FILES = {
     aa000001: '{"id": "aa000001", "team": ',
     aa000002: '',

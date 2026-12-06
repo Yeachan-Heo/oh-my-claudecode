@@ -82,7 +82,11 @@
 // Shutdowns never act on a recorded name that would hit the wrong team (its state carries a different task text, or
 // the predicted name does not prove this task's ownership while a state of this task exists under another name, see
 // wrongTeamTarget): reject records the decision and reports shutdown.outcome skipped, kill refuses before the
-// `killed` stamp, removeTeam (the sweep and the launcher's self-removal) reports the removal as skipped.
+// `killed` stamp, removeTeam (the sweep and the launcher's self-removal) reports the removal as skipped. A state of the
+// task that is found under a suffixed name is judged like the recorded one (lifecycle and heartbeats): a live one keeps
+// the task, one that cannot be decided is team_state_unavailable. The sweep asks wrongTeamTarget before it plans a
+// removal, so the dry run and --tak decide alike: a task whose removal would be refused by name is kept in both, with
+// reason wrong_team_target (exit 5), never planned for removal and then refused.
 // A task directory that cannot be enumerated (permissions, I/O) is a failed sweep or a failed list (exit 1); a
 // missing directory stays an empty task set. A single record that cannot be read is a failed row of sweep and list
 // (exit 1, the other records are still processed). A task file that exists but is not JSON (also an empty one) or not a
@@ -223,19 +227,20 @@ const wrongTeamTarget = async (z) => {
   const other = await suffixedTeamState(z, own);
   if (!other) return null;
   if (other.unknown) return `the team states of this task cannot be listed; the recorded name ${z.team} does not prove this task's ownership`;
-  return `the state of this task is ${other.name}; the recorded name ${z.team} does not prove this task's ownership`;
+  return `the state of this task is ${other.names[0]}; the recorded name ${z.team} does not prove this task's ownership`;
 };
 // A state of this task under another name than the recorded one, for a record that still carries the predicted name
-// whose own state does not prove this task's ownership (`own` is not true): { name } when one is there, null when
-// none is (or the record does not fall in that case), { unknown: true } when the names cannot be listed - the
+// whose own state does not prove this task's ownership (`own` is not true): { root, names } when one is there, null when
+// none is (or the record does not fall in that case), with every such name in `names` and the state root in `root`,
+// { unknown: true } when the names cannot be listed - the
 // absence of a suffixed state is not proven, so no caller may read it as none (listTeamStates).
 async function suffixedTeamState(z, own) {
   if (own === true || typeof z.text !== 'string' || z.team !== slugifyTask(z.text)) return null;
   const states = await listTeamStates(z);
   if (states.unknown) return { unknown: true };
   const re = taskTeamPattern(z.id);
-  const name = states.entries.find((w) => w !== z.team && re.test(w));
-  return name ? { name } : null;
+  const names = states.entries.filter((w) => w !== z.team && re.test(w));
+  return names.length > 0 ? { root: states.root, names } : null;
 }
 
 // Lock of the task file (see the header). The limit of the lock and of the team-name poll can be shortened by test variables.
@@ -1214,6 +1219,10 @@ async function recordedTeamSignal(z) {
   if (!z.team) return { live: null };
   let dir;
   try { dir = join(await teamStateDir(z.cwd || process.cwd()), z.team); } catch { return { unavailable: true }; }
+  return stateSignal(dir);
+}
+// The signal of one team state directory (the recorded name or a suffixed one: the same judgment for every state that is found).
+function stateSignal(dir) {
   let config = null;
   let configState = 'absent';
   try { config = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')); configState = 'read'; } catch (e) { if (e && e.code !== 'ENOENT') configState = 'unreadable'; }
@@ -1231,15 +1240,25 @@ async function recordedTeamSignal(z) {
   return configState === 'unreadable' ? { unavailable: true } : { live: 'team_state_active' }; // a broken config is undecided, a manifest-only state can still be starting
 }
 // The signal of the recorded name is not the whole picture: a late team can hold a suffixed name of this task (the
-// recorded name is corrected only later), and a failed listing of the names leaves that undecided. No live signal over an
-// undecided listing is unavailable, never "no signal" (the sweep keeps the task, team_state_unavailable).
+// recorded name is corrected only later). A suffixed state that is found is judged like the recorded one (lifecycle
+// and heartbeats, stateSignal): a live one is the signal of the task, one that cannot be decided leaves the task
+// undecided. A failed listing of the names leaves it undecided as well. No live signal over an undecided listing or
+// state is unavailable, never "no signal" (the sweep keeps the task, team_state_unavailable).
 async function teamLiveSignal(z) {
   const signal = await recordedTeamSignal(z);
   if (!z.team || signal.unavailable || signal.live) return signal;
   let own;
   try { own = ownedState(join(await teamRootOf(z), z.team), taskSubject(z.id)); } catch { return { unavailable: true }; }
   const other = await suffixedTeamState(z, own);
-  return other && other.unknown ? { unavailable: true } : signal;
+  if (!other) return signal;
+  if (other.unknown) return { unavailable: true };
+  let undecided = false;
+  for (const name of other.names) {
+    const s = stateSignal(join(other.root, name));
+    if (s.live) return s;
+    if (s.unavailable) undecided = true;
+  }
+  return undecided ? { unavailable: true } : signal;
 }
 // A team state of this task is on disk: the recorded name unless its state carries another task's text, or a state
 // under a suffixed name of this task. Three results: true (a state is there), false (provably none: no entry matches,
@@ -1283,6 +1302,10 @@ async function cleanupCandidate(z, id, e, { ageMs = null } = {}) {
     if (!Number.isFinite(end)) return { candidate: false, reason: 'no_end_time' };
     if (nowMs(e) - end < ageMs) return { candidate: false, reason: 'below_age' };
   }
+  // The removal would be refused by name (removeTeam asks the same question): the dry run and --tak decide alike, so
+  // a task that would be refused is kept here, never planned for removal.
+  const wrong = await wrongTeamTarget(z);
+  if (wrong) return { candidate: false, reason: 'wrong_team_target', detail: wrong };
   return { candidate: true };
 }
 // True only when the team state directory is provably absent (ENOENT): a real removal deletes the state root, and a
@@ -1524,8 +1547,8 @@ function sweepCommand(rest) {
         const c = await cleanupCandidate(z, id, env, { ageMs });
         if (!c.candidate) {
           const interesting = Boolean(z.team && c.reason !== 'already_cleaned' && (z.verdict || z.killed || z.rejected));
-          if (interesting && (c.reason === 'waiting_for_leader' || c.reason === 'launcher_alive' || c.reason === 'team_alive_heartbeat' || c.reason === 'team_state_active' || c.reason === 'team_state_unavailable')) keptAttention = true;
-          if (interesting) plan.push({ ...row, action: 'kept', reason: c.reason });
+          if (interesting && (c.reason === 'waiting_for_leader' || c.reason === 'launcher_alive' || c.reason === 'team_alive_heartbeat' || c.reason === 'team_state_active' || c.reason === 'team_state_unavailable' || c.reason === 'wrong_team_target')) keptAttention = true;
+          if (interesting) plan.push({ ...row, action: 'kept', reason: c.reason, ...(c.detail ? { detail: c.detail } : {}) });
           continue;
         }
         if (!tak) { plan.push({ ...row, action: 'would_remove', age_h: Number(((nowMs(env) - endTimeMs(z, id)) / SWEEP_AGE_MS).toFixed(1)) }); continue; }
