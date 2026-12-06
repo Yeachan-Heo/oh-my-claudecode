@@ -204,6 +204,7 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     expect(lines[0]).toEqual({
       ts: expect.any(String),
       point: 'model-routing',
+      jev_model: null,
       applied: { subagent_type: 'oh-my-claudecode:executor', model: { from: 'sonnet', to: 'opus' }, effort: { from: null, to: 'xhigh', score: 3, confidence: null } },
     });
   }, 60_000);
@@ -917,7 +918,7 @@ describe('model-routing applied line with OMC_JEV_ROW_TELEMETRY=1', () => {
     await runHook(context, 'pre-tool-enforcer.mjs', TASK_CALL(context.cwd), 'model-routing', { OMC_JEV_ROW_TELEMETRY: '1' });
     const [line] = readLog(context, 'applied.jsonl');
     expect(line.applied).toMatchObject({ subagent_type: 'oh-my-claudecode:executor', cause: 'jev' });
-    expect(line).not.toHaveProperty('jev_model');
+    expect(line.jev_model).toBeNull();
   }, 60_000);
 
   it('without the variable the applied line has no cause', async () => {

@@ -163,6 +163,8 @@ interface ShadowLogEntry extends JevLogContext {
   durationMs: number;
   /** Jev-reported token usage; absent on degraded lines. */
   usage?: JevUsage;
+  /** The model that answered, private paths hidden (null when the response names none); absent on lines without an answer. */
+  model?: string | null;
 }
 
 /** Keep only finite, non-negative token counts; the client does not validate `usage`. */
@@ -402,6 +404,7 @@ export async function resolveJudgment<T>(resolveJudgmentArgs: ResolveJudgmentArg
         endpoint: config.endpoint,
         apiKey: config.apiKey as string,
         timeoutMs: config.timeoutMs,
+        model: config.model,
         fetchFn: args.fetchFn,
         ...(shared?.settings.breaker
           ? {
@@ -495,6 +498,15 @@ export async function resolveJudgment<T>(resolveJudgmentArgs: ResolveJudgmentArg
   return { answer: heuristic, source: 'twin', mode: 'shadow' };
 }
 
+/**
+ * The response's model for the shadow line: private paths hidden (as a cwd is), on one line, cut to the
+ * same 100 characters the compaction record cuts the model to. Undefined when the body names none.
+ */
+function servedModelForLog(model: unknown): string | null {
+  if (typeof model !== 'string' || model === '') return null;
+  const hidden = privatePathMask(process.env)?.(model) ?? model;
+  return hidden.replace(/\s+/g, ' ').trim().slice(0, 100);
+}
 /** Build one shadow-log comparison line. */
 function buildLogEntry(
   point: string,
@@ -529,6 +541,7 @@ function buildLogEntry(
     answers: response ? response.answers : null,
     confidence: jev?.confidence,
     durationMs: Date.now() - startedAt,
+    ...(response ? { model: servedModelForLog(response.model) } : {}),
     ...extra,
     ...(safeUsage ? { usage: safeUsage } : {}),
   };

@@ -1443,7 +1443,7 @@ function recordModelRoutingShadow(toolName, toolInput, updatedToolInput, permiss
     // an inherited effort stays as it is and a Jev change from it is recorded.
     const explicitEffort = typeof baseEffort === 'string' && isMaxEffortAlwaysEnabled() ? capEffort(baseEffort, maxEffort()) : baseEffort;
     const baselineEffort = explicitEffort || resolveBaselineEffort(undefined, originalInput.subagent_type, directory);
-    noteJevRouting({ model: baselineModel, effort: baselineEffort }, updatedToolInput, answers, originalInput.subagent_type, typeof toolInput.name === 'string' && toolInput.name.trim() !== '', jevResult?.jevModel);
+    noteJevRouting({ model: baselineModel, effort: baselineEffort }, updatedToolInput, answers, originalInput.subagent_type, typeof toolInput.name === 'string' && toolInput.name.trim() !== '');
   }
 
   // The marker wins over the call's own values and over Jev's answers. The effort is still
@@ -1479,11 +1479,10 @@ function recordModelRoutingShadow(toolName, toolInput, updatedToolInput, permiss
       }
     }
     recordModelRoutingOverride(stateDir, row);
-    // OMC_JEV_ROW_TELEMETRY: the applied line of a marker. A marker that changed the call is the cause of one
-    // line for the whole decision, each value with its source (marker, jev, explicit, heuristic); like a Jev
-    // answer it is written by flushJevRouting once the output carries the decided values, and it replaces any
-    // pending Jev line. A refused marker (`use max`, or a model force-inherit refuses) that sets nothing leaves
-    // its own line, unless Jev's answer changed the call: then the marker fields join the Jev line.
+    // The applied line of a marker (and its cause) arises only with OMC_JEV_ROW_TELEMETRY: one line per decision,
+    // written by flushJevRouting once the output carries the decided values, and it replaces any pending Jev line.
+    // A refused marker (`use max`, or a model force-inherit refuses) that sets nothing leaves its own line, unless
+    // Jev's answer changed the call: then the marker fields join the Jev line.
     if (isJevRowTelemetryEnabled() && isJevAppliedLogEnabled()) {
       const refusedText = marker.rejected.join(',');
       const jevApplied = pendingJevRouting ?? {};
@@ -1513,7 +1512,6 @@ function recordModelRoutingShadow(toolName, toolInput, updatedToolInput, permiss
           markerLine: line,
           ...(appliedModel ? { model: appliedModel } : {}),
           ...(appliedEffort ? { effort: appliedEffort } : {}),
-          ...(jevResult?.jevModel ? { jevModel: jevResult.jevModel } : {}),
           fallbackLogDir: join(stateDir, 'jev'),
         };
       } else if (refusedText) {
@@ -1525,7 +1523,7 @@ function recordModelRoutingShadow(toolName, toolInput, updatedToolInput, permiss
             'model-routing',
             { subagent_type: originalInput.subagent_type || null, cause: JEV_APPLIED_CAUSES.marker, ...refusedLine },
             undefined,
-            jevResult?.jevModel ? { jev_model: jevResult.jevModel } : {},
+            {},
             join(stateDir, 'jev'),
           );
         }
@@ -1557,7 +1555,7 @@ let pendingJevRouting;
 // `no-answer` are reserved for later rows.
 const JEV_APPLIED_CAUSES = { jev: 'jev', marker: 'marker', breaker: 'breaker', noAnswer: 'no-answer' };
 
-function noteJevRouting(before, updated, answers, subagentType, teamMember = false, jevModel) {
+function noteJevRouting(before, updated, answers, subagentType, teamMember = false) {
   pendingJevRouting = undefined;
   if (!updated || !isJevAppliedLogEnabled()) return;
   const applied = {};
@@ -1591,7 +1589,7 @@ function noteJevRouting(before, updated, answers, subagentType, teamMember = fal
       ...(teamMember ? { delivered: 'unknown-team-member' } : {}),
     };
   }
-  if (applied.model || applied.effort) pendingJevRouting = { subagent_type: subagentType || null, ...applied, ...(jevModel ? { jevModel } : {}) };
+  if (applied.model || applied.effort) pendingJevRouting = { subagent_type: subagentType || null, ...applied };
 }
 
 function flushJevRouting(output) {
@@ -1601,14 +1599,14 @@ function flushJevRouting(output) {
   try {
     const sent = output?.hookSpecificOutput?.updatedInput;
     if (!sent || typeof sent !== 'object') return;
-    const { subagent_type, model, effort, jevModel, cause, refusedLine, markerLine, fallbackLogDir } = pending;
+    const { subagent_type, model, effort, cause, refusedLine, markerLine, fallbackLogDir } = pending;
     const telemetry = isJevRowTelemetryEnabled();
     if (markerLine) {
       // A marker line is written whole, but only when every value the marker or Jev decided is in the
       // output; values the call already had (explicit) or the agent definition gives (heuristic) are listed, not required.
       const decided = (entry) => entry && entry.source !== 'explicit' && entry.source !== 'heuristic';
       if ((decided(model) && sent.model !== model.to) || (decided(effort) && sent.effort !== effort.to)) return;
-      recordJevApplied('model-routing', { subagent_type, cause, ...markerLine, ...(model ? { model } : {}), ...(effort ? { effort } : {}) }, undefined, jevModel ? { jev_model: jevModel } : {}, fallbackLogDir);
+      recordJevApplied('model-routing', { subagent_type, cause, ...markerLine, ...(model ? { model } : {}), ...(effort ? { effort } : {}) }, undefined, {}, fallbackLogDir);
       return;
     }
     const carried = {
@@ -1616,7 +1614,7 @@ function flushJevRouting(output) {
       ...(effort && sent.effort === effort.to ? { effort } : {}),
     };
     if (carried.model || carried.effort) {
-      recordJevApplied('model-routing', { subagent_type, ...carried, ...(telemetry ? { cause: cause ?? JEV_APPLIED_CAUSES.jev, ...(refusedLine ?? {}) } : {}) }, undefined, telemetry && jevModel ? { jev_model: jevModel } : {});
+      recordJevApplied('model-routing', { subagent_type, ...carried, ...(telemetry ? { cause: cause ?? JEV_APPLIED_CAUSES.jev, ...(refusedLine ?? {}) } : {}) }, undefined, {});
     }
   } catch {
     // The applied log is advisory: it must never cost the hook its output.

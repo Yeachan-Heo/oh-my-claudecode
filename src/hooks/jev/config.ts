@@ -25,6 +25,10 @@
  * - OMC_JEV_ENDPOINT: address of the Jev API (default JEV_DEFAULT_ENDPOINT);
  *   base URL overlay for stub servers and tests. TYPESAFE_API_KEY is sent as
  *   a bearer token.
+ * - OMC_JEV_MODEL: model named in the request body, default the `jev-latest`
+ *   alias. Surrounding whitespace is trimmed; absent or empty asks for the
+ *   default. Pin a version instead of the alias when a threshold is tuned to
+ *   one version.
  * - OMC_JEV_LOG_DIR: directory of the Jev logs, default state/jev under the
  *   state root; the hook scripts write their own logs there too
  * - OMC_JEV_LOG_MAX_MB: size limit in MiB of each Jev log file; a larger
@@ -54,6 +58,7 @@
 import { join } from 'node:path';
 
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { JEV_MODEL } from './client.js';
 
 export const JEV_DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 
@@ -98,6 +103,8 @@ export interface JevConfig {
   /** OMC_JEV_EXCERPT_CHARS_<POINT> overrides, keyed by the upper-cased variable suffix. */
   pointExcerptChars: Readonly<Record<string, number>>;
   endpoint: string;
+  /** Model named in the request body (OMC_JEV_MODEL, trimmed; default the `jev-latest` alias). */
+  model: string;
   logDir: string;
   /** Rotation limit of each log file in bytes (OMC_JEV_LOG_MAX_MB); 0 = no rotation. */
   logMaxBytes: number;
@@ -167,6 +174,7 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig 
     excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS, DEFAULT_EXCERPT_CHARS),
     pointExcerptChars,
     endpoint: env.OMC_JEV_ENDPOINT || JEV_DEFAULT_ENDPOINT,
+    model: (env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL,
     logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(), 'state', 'jev'),
     logMaxBytes: positiveInt(env.OMC_JEV_LOG_MAX_MB, 0, MAX_LOG_MB) * BYTES_PER_MB,
     logContext: isJevLogContextEnabled(env),
