@@ -5088,3 +5088,84 @@ describe('the state of the shell across the calls it passes between', () => {
     });
   });
 });
+
+// The shell of a session inherits the environment of the process that runs the hook: what that environment holds and the walk would take as known (CDPATH, a
+// PWD or HOME of its own, a file BASH_ENV names) is not known at the start of a session. Every environment is given by the case, none is read from the machine.
+describe('the shell a session starts with from its environment', () => {
+  const read = (id, env) => ({ start: '/work/app', agentId: `env-${id.replace(/\W+/g, '-')}`, env });
+  const byName = [bash('cat build.log'), bash('cd clients'), bash('cat list.csv'), bash('cd /work/app'), bash('cat today.md')];
+
+  it.each([
+    ['a CDPATH that is not empty', { CDPATH: '/data' }],
+    ['a CDPATH of one empty entry and a dot', { CDPATH: ':.' }],
+    ['the shell option cdable_vars in BASHOPTS', { BASHOPTS: 'checkwinsize:cdable_vars:cmdhist' }],
+  ])('holds a change to a bare name and the read in it with %s, until a plain change to a known directory', async (label, env) => {
+    expectSent(await compact(byName, read(label, env)), byName, 0, [2]);
+  });
+
+  it.each([
+    ['no CDPATH', {}],
+    ['an empty CDPATH', { CDPATH: '' }],
+    ['options of the shell that have nothing to do with a change', { BASHOPTS: 'checkwinsize:cmdhist:extglob' }],
+  ])('reads the same calls as sent with %s', async (label, env) => {
+    expectSent(await compact(byName, read(label, env)), byName, 0, []);
+  });
+
+  it('does not hold a change that starts with ./ or ../ or /', async () => {
+    const calls = [bash('cd ./clients'), bash('cat list.csv'), bash('cd ../app'), bash('cd /work/app/src'), bash('cat a.txt')];
+    expectSent(await compact(calls, read('plain', { CDPATH: '/data' })), calls, 0, []);
+  });
+
+  it('holds every later change to a bare name, as nothing unsets CDPATH, after a plain change released the first read', async () => {
+    const calls = [bash('cd /work/app'), bash('cat today.md'), bash('cd clients'), bash('cat list.csv')];
+    expectSent(await compact(calls, read('after-plain', { CDPATH: '/data' })), calls, 0, [3]);
+  });
+
+  it('says in the trace of a withheld result what to write instead of a bare name', async () => {
+    const run = await compact(byName, read('trace', { CDPATH: '/data' }));
+    const line = [...run.messages, ...run.out.messages].flatMap((m) => String(m.text ?? '').split('\n')).find((l) => l.startsWith('[compacted] Bash(cat list.csv'));
+    expect(line).toContain('cd ./name or cd with an absolute path');
+    expect(line).toContain('CDPATH');
+  });
+
+  it('holds the read in a directory reached by a bare name in a subagent as well', async () => {
+    const run = await compact(byName, { ...read('agent', { CDPATH: '/data' }), agentId: 'env-agent-one' });
+    expectSent(run, byName, 0, [2]);
+  });
+
+  it('holds a change to a bare name when the CDPATH comes from the settings of the host', async () => {
+    const session = await host({ start: '/work/app', agentId: 'env-settings' });
+    session.$.settings.read = async () => ({ CDPATH: '/data' });
+    expectSent(await session.compact(conversation(byName), { agentId: 'env-settings' }), byName, 0, [2]);
+  });
+
+  it('holds the changes by $HOME and ~ when the HOME of the shell is not the home of the private paths', async () => {
+    const calls = [bash('cat build.log'), bash('cd ~'), bash('cat today.md'), bash('cd /work/app'), bash('cat build.log')];
+    expectSent(await compact(calls, read('home', { USERPROFILE: '/users/u', HOME: '/home/u' })), calls, 0, [2]);
+    expectSent(await compact(calls, read('home-same', { USERPROFILE: '/home/u', HOME: '/home/u' })), calls, 0, []);
+  });
+
+  it('holds a change by $PWD when the PWD of the shell is not the directory the host tells', async () => {
+    const calls = [bash('cat build.log'), bash('cd "$PWD/clients"'), bash('cat list.csv'), bash('cd /work/app'), bash('cat today.md')];
+    expectSent(await compact(calls, read('pwd-other', { PWD: '/data/link' })), calls, 0, [2]);
+    expectSent(await compact(calls, read('pwd-same', { PWD: '/work/app/' })), calls, 0, []);
+    expectSent(await compact(calls, read('pwd-unset', {})), calls, 0, []);
+  });
+
+  it('holds a change by $PWD after a command bound PWD to a value the walk cannot tell', async () => {
+    const calls = [bash('cat build.log'), bash('PWD=$(pick-dir)'), bash('cd "$PWD/clients"'), bash('cat list.csv')];
+    expectSent(await compact(calls, read('pwd-bound', {})), calls, 0, [3]);
+  });
+
+  it('holds every read until a plain change to a known directory when a file BASH_ENV names starts the shell', async () => {
+    const calls = [bash('cat today.md'), bash('cd clients'), bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
+    expectSent(await compact(calls, read('startup', { BASH_ENV: '/home/u/.env-bash' })), calls, 0, [0, 2]);
+    expectSent(await compact(calls, read('startup-empty', { BASH_ENV: '' })), calls, 0, []);
+  });
+
+  it('reads the shell of a session that was reset to the directory the host tells with the same environment', async () => {
+    const session = await host({ start: [], cwd: '/work/app', env: { CDPATH: '/data' } });
+    const run = await session.compact(conversation(byName), { agentId: 'env-no-start' });
+    expectSent(run, byName, 0, [2]);
+  });
+});

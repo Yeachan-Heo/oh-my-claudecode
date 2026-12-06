@@ -805,7 +805,7 @@ let session = freshState();
 // the breaker, the endpoint, the state directory, the request limits, the own threshold, the private paths and the home directory.
 const BASE_ENV_KEYS = new Set([
   'OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT',
-  'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME',
+  'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME', 'PWD',
 ]);
 
 // Configuration from the process environment, with the settings' env as a fallback for a host that did
@@ -865,6 +865,11 @@ export async function readConfig($) {
     OS: await $.env.get('OS'),
     USERPROFILE: await $.env.get('USERPROFILE'),
     HOME: await $.env.get('HOME'),
+    // What the shell of a session inherits from the process that runs the hook and the settings, and may change where a directory is changed or where it starts.
+    PWD: await $.env.get('PWD'),
+    CDPATH: await $.env.get('CDPATH'),
+    BASHOPTS: await $.env.get('BASHOPTS'),
+    BASH_ENV: await $.env.get('BASH_ENV'),
   };
   // Read settings to fill activation values (OMC_JEV, TYPESAFE_API_KEY) and shared settings
   // (OMC_JEV_BREAKER, OMC_JEV_MAX_RPM), but only if they're needed. With a deadline to prevent stalls.
@@ -956,6 +961,14 @@ export async function readConfig($) {
     privatePaths,
     // The home a ~ or $HOME in a command stands for, where the directory of a call is followed.
     privateHome: privatePaths.length && homeForPrivatePaths ? slash(homeForPrivatePaths) : undefined,
+    // What the shell of a session starts with from the environment (see standingIn): a CDPATH that is not empty, the shell option cdable_vars, a file BASH_ENV
+    // names (not read), a PWD and a HOME of its own.
+    shellEnv: {
+      cdpath: String(env.CDPATH ?? '') !== '' || /(?:^|:)cdable_vars(?::|$)/i.test(String(env.BASHOPTS ?? '')),
+      startup: String(env.BASH_ENV ?? '') !== '',
+      pwd: String(env.PWD ?? '') || undefined,
+      home: String(env.HOME ?? '') || undefined,
+    },
     pastes,
     pasteDir: stateDir ? `${stateDir}/compaction-pastes` : undefined,
     pasteMinChars: positiveInt(env.OMC_JEV_COMPACT_PASTE_MIN_CHARS, PASTE_MIN_CHARS),
@@ -3519,7 +3532,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     const onDrive = drive && privatePaths.find((p) => !/^[a-z]:/.test(p) || `${p}/`.startsWith(`${drive}/`));
     return { dir, held: dir === undefined ? base?.held ?? now.held ?? named ?? (shadowed ? (typeof pwdBound === 'string' ? pwdBound : hit) : undefined) ?? (typeof bound === 'string' ? bound : undefined) ?? stacked ?? (onDrive || undefined) ?? privateName(shellPath(target, home), privatePaths)
       // A target that cannot be told leads into a listed directory when one below this one (or one that matches its pattern) may be it.
-      ?? unknownTarget(old === undefined && !shadowedHome ? path : undefined, now.dir, privatePaths, home, searched || anywhere || bound !== undefined)
+      ?? unknownTarget(old === undefined && !shadowedHome ? path : undefined, now.dir, privatePaths, home, searched || anywhere || shadowed || bound !== undefined)
       : privateEntry(dir, privatePaths) };
   };
   // In Bash a target with a backslash is read as Bash does and as a Windows path (first the reading its start suggests); a private reading stands.
@@ -3916,17 +3929,34 @@ function privateProse(input, dir, privatePaths, home) {
   });
   return found;
 }
-// A shell that stands in the directory `path` the host tells, with nothing known of its earlier changes.
-function standingIn(path, privatePaths, home) {
+// A shell that stands in the directory `path` the host tells, with nothing known of its earlier changes. The shell of a session inherits the environment of the
+// process that runs the hook (and the settings), so what that environment holds and the walk would take as known is taken as not known (`env`, cfg.shellEnv):
+//   CDPATH that is not empty, cdable_vars in BASHOPTS   a change to a bare name may be searched elsewhere: a `cd name` leads into a directory not known
+//   PWD that is not the directory the host tells        the shell keeps a PWD that names the same directory, so $PWD may be another name of it: it is bound
+//   HOME that is not the home of the private paths      `~` and $HOME may be another directory: HOME is bound
+//   BASH_ENV (a file every shell reads at its start)    nothing of it is read, so the shell may start in any directory with any of the above: all of them
+// OLDPWD is not taken from the environment at all (the way back of a shell with no earlier change is not known), and the files that start a shell are not read:
+// a CDPATH, HOME or directory they set stays unknown to the walk until a command of the transcript shows it (docs/HOOKS.md).
+function standingIn(path, privatePaths, home, env) {
   const dir = typeof path === 'string' ? resolvePath(undefined, path, home) : undefined;
-  return { at: { dir, held: dir === undefined ? undefined : privateEntry(dir, privatePaths) } };
+  const shell = { at: { dir, held: dir === undefined ? undefined : privateEntry(dir, privatePaths) } };
+  if (!env) return shell;
+  const same = (a, b) => a !== undefined && b !== undefined && shellPath(a, home).replace(/(?<=.)\/$/, '') === shellPath(b, home).replace(/(?<=.)\/$/, '');
+  if (env.cdpath || env.startup) shell.cdpath = true;
+  if (env.pwd !== undefined && (env.startup || dir === undefined || !same(env.pwd, path))) shell.pwdBound = true;
+  if (env.startup || (env.home !== undefined && home !== undefined && !same(env.home, home))) shell.homeBound = true;
+  if (env.startup) {
+    shell.oldBound = true;
+    shell.at = { dir: undefined, held: unknownTarget(undefined, undefined, privatePaths, home, true) };
+  }
+  return shell;
 }
 // The calls that reach a private path through their directory: `secret` (traced and never sent, like a call that names the path) and `held` (never
 // sent, like an agent's report that may have read it), each id with the path. For the next compaction: the shell calls that change the directory
 // (`moves`, each id with its row), the marks read (`tokens`, each with its row), the shell after each assistant row (`trail`, by row) and the shell at the
 // end of the transcript (`end`). `start` is the shell at the start of the transcript, when the module knows it; `cwd` is the directory it stands in now;
 // `rows` are the rows with marks that the last compaction installed (directoryRows), `earlier` the calls it held ({ secret, held }).
-function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, earlier }) {
+function privateByDirectory(messages, privatePaths, { start, cwd, home, shellEnv, rows, earlier }) {
   const results = new Map();
   for (const m of messages) if (m.role === 'user') for (const r of m.toolResults || []) results.set(r.tool_use_id, r);
   // The marks count only while every row that holds one still stands in the transcript as it was installed: a row that is gone or changed may hold a
@@ -4039,7 +4069,7 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
     }
     return { secret, held, moves: new Map(moves), tokens, trail, end: snapshot() };
   };
-  const now = standingIn(cwd, privatePaths, home);
+  const now = standingIn(cwd, privatePaths, home, shellEnv);
   const first = walk(start ?? now);
   // A session may stand in a private directory the walk does not arrive at (a cleared conversation, a change the transcript does not show, no start
   // seen): the calls are then read from that directory as well, and what either reading holds is held. That the first reading ends in a private directory
@@ -4093,9 +4123,9 @@ async function directoryWalk($, e, cfg, messages, deadline) {
   }
   session.dirPaths = list;
   const cwd = await hostValue($, () => $.session.cwd(), Math.min(deadline, Date.now() + CWD_MS));
-  const start = session.restarts.get(e.agentId) ?? (session.startCwd === undefined ? undefined : standingIn(session.startCwd, cfg.privatePaths, cfg.privateHome));
+  const start = session.restarts.get(e.agentId) ?? (session.startCwd === undefined ? undefined : standingIn(session.startCwd, cfg.privatePaths, cfg.privateHome, cfg.shellEnv));
   const kept = { rows: session.dirRows.get(e.agentId), earlier: session.dirCalls.get(e.agentId) };
-  return { cwd, walk: privateByDirectory(messages, cfg.privatePaths, { start, cwd, home: cfg.privateHome, ...kept }) };
+  return { cwd, walk: privateByDirectory(messages, cfg.privatePaths, { start, cwd, home: cfg.privateHome, shellEnv: cfg.shellEnv, ...kept }) };
 }
 // A saved shell with its directories judged under `privatePaths`: a known directory by the list; an unknown one stays private while its private path and
 // the list overlap either way (the old path inside a new entry, or a new entry inside the old path or named anywhere, which it may stand in). The stack is
@@ -4778,7 +4808,7 @@ function markMentioned(candidates, user) {
 }
 
 // What the trace of a result a private path withholds says: why it is gone and what to do instead (no parenthesis and no dash with spaces, which the readers of a trace split on).
-const HOLD_WHY = ': withheld, the call names a private path or may run in one; to read a public file give its full path, or use a plain cd to a public directory first';
+const HOLD_WHY = ': withheld, the call names a private path or may run in one; to read a public file give its full path, or use a plain cd to a public directory first, as cd ./name or cd with an absolute path, since a bare name may be searched through CDPATH';
 const PROSE_HOLD_WHY = ': withheld, the prompt names a private path or may reach one; ask again without that path';
 function traceLine(c) {
   if (c.note) return `[compacted] ${NOTE_LABEL} (${clip(c.summary, TRACE_INPUT_CHARS)}) - ${c.resultChars} chars removed${archiveSuffix(c.archivePath)}`;
