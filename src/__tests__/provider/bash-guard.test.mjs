@@ -1396,6 +1396,11 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const passed = ['tmux -uf /dev/null ls', 'tmux -uS /tmp/tmux-0/default ls', 'tmux -uf /dev/null kill-session -t x', 'tmux set -g status off', "tmux send-keys -t w 'ls;' Enter", 'tmux send-keys -t w "a;b" Enter', "tmux send-keys -t w 'a\\;' Enter", 'tmux set -g status-left "command"'];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
   });
+  it('(39j) the invocation behind a cut ends at the next separator of the shell outside the parentheses of the substitution: a later command with an a option passes, an a option inside the substitution is refused, wrappers do not hide the built word', () => {
+    const blocked = ['timeout 5 tmux k$(echo ill-server)', 'sudo tmux {a,b}', 'nohup tmux $x kill-server', 'time tmux kill-serv?r', 'command tmux k`echo ill-server`', 'tmux kill-session -t "$(echo a; echo -a)"'];
+    const passed = ['tmux kill-session -t "$(tmux display-message -p x)"; ls -a', 'tmux kill-session -t "$(tmux display-message -p x)" && ls -a', 'tmux kill-window -t "$(tmux display-message -p x)" | grep -a x', 'tmux kill-session -t "$(tmux display-message -p x)"\nls -a'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+  });
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
     const env = { ...ENV, OMC_PROVIDER_GUARD: js({ extraProtectedPaths: [dir] }), HOME: tmp.home };
