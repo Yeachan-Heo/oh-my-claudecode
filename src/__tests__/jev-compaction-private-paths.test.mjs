@@ -2714,7 +2714,7 @@ describe('probes of the review of the seventh round', () => {
       bash('f() { cat /data/clients/today.md; }'),
       bash(`if false; then f() { ${body}; cat /work/app/build.log; }; fi`),
       bash('f'),
-    ], [0, 2], { start: '/work/app', agentId: 'r7-cap-unsure' });
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r7-cap-unsure' });
   });
 });
 
@@ -2888,12 +2888,13 @@ describe('probes of the review of the ninth round', () => {
       bash(`function f { function g { cat /data/clients/today.md; ${past}; }; }`),
       bash('f'), bash('g'), bash('cat list.csv'),
     ], [0, 1, 2, 3], { start: '/work/app', agentId: 'r9-unread-inner-keyword-outer' });
-    // Control: before the outer name runs, bash knows no body of the inner name (the call runs
-    // nothing), and the tracker sends it.
+    // Before the outer name runs, bash knows no body of the inner name (the call runs nothing); the call that
+    // defines the outer name is past the bound and is held, and leaves the shell in a directory not told, so
+    // the calls after it are held as well.
     await expectHeld([
       bash(`function f { function g { cat /data/clients/today.md; ${past}; }; }`),
       bash('g'), bash('f'),
-    ], [0, 2], { start: '/work/app', agentId: 'r9-unread-inner-before-outer' });
+    ], [0, 1, 2], { start: '/work/app', agentId: 'r9-unread-inner-before-outer' });
   });
 });
 
@@ -4029,17 +4030,17 @@ describe('probes of the review of the fourteenth round', () => {
   const g = bash('g() { cat /data/clients/today.md; }');
 
   it('keeps the function the walk tracks when the unread tail of a body redefines the name', async () => {
-    await expectHeld([g, bash(`f() { :; g() { :; }; ${past}; }`), bash('g'), read], [0, 2, 3], { start: '/work/app', agentId: 'r14-tail-before-cap' });
-    await expectHeld([g, bash(`f() { ${past}; g() { :; }; }`), bash('g'), read], [0, 2, 3], { start: '/work/app', agentId: 'r14-tail-past-cap' });
-    await expectHeld([g, bash(`function f { ${past}; function g { :; }; }`), bash('g'), read], [0, 2, 3], { start: '/work/app', agentId: 'r14-tail-keyword' });
+    await expectHeld([g, bash(`f() { :; g() { :; }; ${past}; }`), bash('g'), read], [0, 1, 2, 3], { start: '/work/app', agentId: 'r14-tail-before-cap' });
+    await expectHeld([g, bash(`f() { ${past}; g() { :; }; }`), bash('g'), read], [0, 1, 2, 3], { start: '/work/app', agentId: 'r14-tail-past-cap' });
+    await expectHeld([g, bash(`function f { ${past}; function g { :; }; }`), bash('g'), read], [0, 1, 2, 3], { start: '/work/app', agentId: 'r14-tail-keyword' });
   });
 
   it('holds a later use of a name the unread tail of a body may define', async () => {
     await expectHeld([bash('g() { :; }'), bash(`f() { ${past}; g() { cat /data/clients/today.md; }; }`), bash('f'), bash('g'), read], [1, 2, 3, 4], { start: '/work/app', agentId: 'r14-tail-defines' });
   });
 
-  it('takes no change of directory from the unread tail of a body', async () => {
-    await expectHeld([bash('cd /work/app'), bash(`f() { ${past}; cd /work/app/src; }`), read], [], { start: '/data', agentId: 'r14-tail-public' });
+  it('reads the directory the unread tail of a body may change as one not told, also where the shell stands in a public one', async () => {
+    await expectHeld([bash('cd /work/app'), bash(`f() { ${past}; cd /work/app/src; }`), read], [1, 2], { start: '/data', agentId: 'r14-tail-public' });
   });
 
   it.each([
@@ -4070,7 +4071,82 @@ describe('probes of the review of the fourteenth round', () => {
     await expectHeld([ps('Push-Location /data -StackName other'), ps('Set-Location clients'), ps('Get-Content today.md')], [2], { start: '/work/app', agentId: 'r14-ps-push-stackname' });
   });
 
-  it('takes no binding of the unread tail of a body for the value a variable keeps', async () => {
-    await expectHeld([bash('D=/data/clients'), bash(`f() { ${past}; D=/work/app; }`), bash('cd "$D"'), bash('cat today.md')], [0, 3], { start: '/work/app', agentId: 'r14-tail-binding' });
+  it('takes no binding of the unread tail of a body for the value a variable keeps, and holds the calls after it', async () => {
+    await expectHeld([bash('D=/data/clients'), bash(`f() { ${past}; D=/work/app; }`), bash('cd "$D"'), bash('cat today.md')], [0, 1, 3], { start: '/work/app', agentId: 'r14-tail-binding' });
+  });
+});
+
+// The probes of the review of the fourteenth round: the commands behind a body the cap cuts out run in the shell and are none the walk
+// reads, so the call that holds the definition is held and leaves the shell in a directory not told, and a name the unread text defines
+// stands for it; a stack the walk cannot follow (an index, an option, a binding of the array DIRSTACK by any command) is no stack it keeps.
+describe('probes of the review of the fifteenth round', () => {
+  const ps = (command) => ({ tool: 'PowerShell', input: { command } });
+  const past = Array.from({ length: 260 }, () => ':').join('; ');
+  const read = bash('cat list.csv');
+  const start = (id) => ({ start: '/work/app', agentId: `r15-${id.replace(/\W+/g, '-')}` });
+
+  it('holds the call that defines a body past the bound together with the commands behind its closing brace', async () => {
+    await expectHeld([bash(`f() { ${past}; }; cd /data; cat clients/today.md`)], [0], start('tail-behind'));
+    await expectHeld([bash(`f() { ${past}; }; cd /data/clients && cat today.md`)], [0], start('tail-behind-private'));
+    await expectHeld([bash(`function f { ${past}; }; cd /data; cat clients/today.md`)], [0], start('tail-behind-keyword'));
+    await expectHeld([bash(`f() ( ${past}; ); cd /data; cat clients/today.md`)], [0], start('tail-behind-group'));
+    await expectHeld([ps(`function F { ${past}; }; Set-Location /data; Get-Content clients/today.md`)], [0], start('tail-behind-ps'));
+  });
+
+  it('leaves the shell in a directory not told after a body past the bound, until a plain change leaves it', async () => {
+    await expectHeld([bash(`f() { ${past}; }; cd /data`), bash('cat clients/today.md'), bash('cd /work/app'), read], [0, 1], start('tail-state'));
+  });
+
+  it('reads a name the unread tail defines as a body that may run anywhere', async () => {
+    await expectHeld([bash(`f() { ${past}; }; g() { cd /data; cat clients/today.md; cd /work/app; }`), bash('g')], [0, 1], start('tail-unknown-name'));
+    await expectHeld([bash(`f() { ${past}; }; g() { cd /data; cat clients/today.md; cd /work/app; }`), bash('cd /work/app'), bash('g'), read], [0, 2, 3], start('tail-unknown-name-later'));
+    await expectHeld([bash(`f() { g() { ${past}; }; cd /data; cat clients/today.md; }`), bash('f')], [0, 1], start('tail-nested'));
+    await expectHeld([bash(`f() { g() { ${past}; }; cd /data; cat clients/today.md; }`), bash('cd /work/app'), bash('f'), read], [0, 2, 3], start('tail-nested-later'));
+  });
+
+  it('holds a call of a body past the bound whatever directory it runs from', async () => {
+    await expectHeld([bash(`f() { ${past}; cd /data; cat clients/today.md; }`), bash('cd /work/app'), bash('f'), read], [0, 2, 3], start('tail-call'));
+  });
+
+  it('reads a definition with its body inside the bound as before, and a body that is never closed', async () => {
+    await expectHeld([bash('f() { :; }; cd /work/app/src; cat list.csv')], [], start('body-inside'));
+    await expectHeld([bash(`f() { ${past}`), bash('cd /work/app'), read], [0], start('body-unclosed'));
+  });
+
+  // The order in which Bash reads the words of pushd and popd (builtins/pushd.def of Bash 5.2.37): they are read one after the other up to
+  // the first word that is neither -n, a number nor --, and a -n anywhere among them keeps the directory, so `pushd +1 -n` turns the
+  // stack and stays where the shell is, while `pushd +1` goes to the directory the turn brings to the top.
+  it('keeps the directory of the shell when -n stands behind the index, as Bash reads the words', async () => {
+    await expectHeld([bash('pushd /data'), bash('pushd +1 -n'), bash('cat clients/today.md')], [2], start('n-behind-index'));
+    await expectHeld([bash('pushd /data'), bash('pushd -n +1'), bash('cat clients/today.md')], [2], start('n-before-index'));
+    await expectHeld([bash('pushd /data'), bash('pushd +1 -n; cat clients/today.md')], [1], start('n-same-call'));
+    await expectHeld([bash('pushd -n /tmp'), bash('pushd /data'), bash('popd +0 -n'), bash('cat clients/today.md')], [3], start('n-popd-behind-index'));
+  });
+
+  it('reads the word behind -- as a directory, the way Bash does', async () => {
+    await expectHeld([bash('pushd /data'), bash('pushd -- -n'), bash('cd /work/app'), read], [], start('dashes-dir'));
+  });
+
+  it.each([
+    ['read -a', 'read -a DIRSTACK <<< "/tmp $D"'],
+    ['mapfile', 'mapfile -t DIRSTACK <<< "$D"'],
+    ['readarray', 'readarray -t DIRSTACK <<< "$D"'],
+    ['declare', 'declare -a DIRSTACK=(/tmp $D)'],
+    ['an element', 'DIRSTACK[1]=$D'],
+    ['printf -v', 'printf -v "DIRSTACK[1]" %s $D'],
+    ['a name kept in a variable', 'n=DIRSTACK; read -a "$n" <<< "/tmp $D"'],
+    ['a name an expansion gives', 'read -a "$n" <<< "/tmp $D"'],
+  ])('reads a stack the array DIRSTACK was bound over as one the walk cannot tell: %s', async (label, binding) => {
+    await expectHeld([bash(`D=/data/cl; D+=ients; pushd /tmp; ${binding}; popd; cat today.md; cd /work/app`)], [0], start(`dirstack-${label}`));
+  });
+
+  it('keeps the stack when a command binds some other array', async () => {
+    await expectHeld([bash('D=/data/cl; D+=ients; pushd /tmp; read -a ENTRIES <<< "/tmp $D"; popd; cat list.csv')], [], start('dirstack-other'));
+    await expectHeld([bash('D=/data/cl; D+=ients; pushd /tmp; mapfile -t ENTRIES <<< "$D"; popd; cat list.csv')], [], start('dirstack-other-mapfile'));
+  });
+
+  it('reads Push-Location with a named stack and no target as a command that changes nothing', async () => {
+    await expectHeld([ps('Push-Location -StackName other'), ps('Get-Content today.md')], [], start('ps-push-named-here'));
+    await expectHeld([ps('Set-Location /data/clients'), ps('Push-Location -StackName other'), ps('Get-Content today.md')], [0, 1, 2], start('ps-push-named-private'));
   });
 });
