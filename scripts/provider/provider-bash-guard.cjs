@@ -38,7 +38,7 @@
 // options --arg-file, --delimiter and --process-slot-var keep their value off the command; the command behind the options of xargs is walked behind wrappers like a command at the start of a line, xargs -a pids.txt env kill -9;
 // parallel, chroot, nsenter and the other launchers without an option table refuse a killer word behind them), find -exec
 // of a killing command also behind wrappers (find /proc -exec timeout 5 kill -9 {} \;) and of a quoted array expansion ($@, ${a[@]}), fuser -k, tmux
-// kill-server and kill-session|kill-window -a of the shared default server (the socket options count before the first command only; measured: tmux keeps the default connection behind a separator), the shell command of
+// kill-server and kill-session|kill-window -a of the shared default server (the socket options count before the first command only; measured: tmux keeps the default connection behind a separator; the server is private only when the guard can prove it: a plain -L name, or a socket path of the socket directory of this user that is absolute, spelled differently from the default socket, free of symlinks in its resolution and not the same file as the default; an alias of the default socket (a symlink or a hard link), a path outside that directory, a relative path and a name with a directory are the shared server too), the shell command of
 // its run commands (tmux run-shell 'kill -9 -1', the shell-command argument of new-session, the global -c option; one option-value boundary: the value ends at the next tmux command word or socket option, a tmux command word directly behind a bare option is read both as the value and as the command, so an empty glued value -c'' hides nothing and a multi-word value hides no kill-server; the last of repeated socket options wins inside the boundary), the \\; sequence separator of tmux (the escaped form, a quoted ; and $';', with the tmux word looked for on the decoded text, so $'\\x74mux' ls \\; kill-server fires too) and a killer behind it also when tmux is only a word of another command (echo tmux \\; kill -9 -1), systemctl stop|restart|kill|freeze of a systemd slice (the
 // transport options -H/--host and -M/--machine keep their value off the verb),
 // the action of trap (trap 'kill -9 -1' EXIT; the signal specs are case-insensitive and may carry SIG), and ending another task (provider-task kill, also
@@ -60,9 +60,9 @@
 // word separates the line of the next layer (su -c 'watch echo find ";" kill -9 -1'), a separator still quoted for it stays a word there.
 // It stays a heuristic: scripts, interpreters and variables as
 // command names are not seen.
-const { basename, dirname, isAbsolute, join, normalize, resolve } = require('node:path');
+const { basename, dirname, isAbsolute, join, normalize, relative, resolve } = require('node:path');
 const { homedir } = require('node:os');
-const { realpathSync } = require('node:fs');
+const { lstatSync, realpathSync } = require('node:fs');
 const { GUARD_BLOCKED } = require('./lib/profile.cjs');
 const { COMMAND_NAMES } = require('./lib/settings.cjs');
 
@@ -866,7 +866,28 @@ function findDenial(args) {
   return null;
 }
 // The default tmux server is shared by every session of the user; kill-server and kill-session|kill-window -a end all of them.
+// A connection over a Unix socket follows symlinks, so an alias of the shared socket is the shared server.
 const defaultSocket = () => normalize(join(process.env.TMUX_TMPDIR || '/tmp', `tmux-${typeof process.getuid === 'function' ? process.getuid() : 0}`, 'default'));
+const socketDir = () => dirname(defaultSocket());
+const unknownSocket = (v) => /[$(]/.test(v); // a value with $ or ( is computed at run time: unknown (tmux -S /tmp/tmux-$UID/default is the shared server)
+// A path is private only when the guard can prove that it cannot reach the shared default socket: it must be readable (no $ or (); a relative path resolves against the working directory of the call, so the socket directory comparison decides it), its spelling must differ from the default socket, it must stay inside the socket directory of this user (the place tmux keeps the sockets it owns), no symlink may stand in its resolution (the final entry, or a directory between the socket directory and the path; the walk stops at the socket directory, whose parents are shared with the default socket), and it must not be the same file as the default socket (a hard link keeps the device and the inode of the default). Everything else is the shared server.
+const sharedSocketPath = (v) => {
+  if (!v || unknownSocket(v)) return true; // a relative path resolves against the working directory of the call, so the socket directory comparison below decides it
+  const p = normalize(v);
+  if (p === defaultSocket()) return true;
+  const rel = relative(socketDir(), p);
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return true; // outside the socket directory of this user
+  try { if (lstatSync(p).isSymbolicLink()) return true; } catch { /* the entry is missing: nothing lives behind it yet */ }
+  try { const d = lstatSync(defaultSocket()); const f = lstatSync(p); if (d.dev === f.dev && d.ino === f.ino) return true; } catch { /* one side is missing */ }
+  for (let dir = dirname(p); dir !== socketDir() && dir !== dirname(dir); dir = dirname(dir)) {
+    try { if (realpathSync(dir) !== resolve(dir)) return true; } catch { /* missing: one level up */ }
+  }
+  return false;
+};
+// The server of the invocation is shared unless proven private: a path (-S, or a name that carries a directory, which tmux uses as a path) through the proof above, a plain name (-L) when it is non-empty, computed nowhere and not the default name (tmux builds it inside the socket directory of this user).
+const sharedSocket = (name, path) => path !== null ? sharedSocketPath(path)
+  : name !== null && name.includes('/') ? sharedSocketPath(name)
+  : !name || unknownSocket(name) || name === 'default';
 // The word the sequence separator of tmux becomes in the text (the escaped \\; or a quoted ;): tmux
 // takes every word behind it as the next tmux command of the same invocation, so the split of the
 // shell must not cut there. The marker is a byte no real command carries.
@@ -953,11 +974,7 @@ function tmuxDenialWalk(args, carriedSocketName, carriedSocketPath, work) {
       }
     }
     // the socket path (-S) wins over the socket name (-L); without both the server is the shared default.
-    // A value with $ or ( is computed at run time: unknown, so not private (tmux -S /tmp/tmux-$UID/default is the shared server)
-    const unknownSocket = (v) => /[$(]/.test(v);
-    const privateSocket = socketPath !== null ? socketPath !== '' && !unknownSocket(socketPath) && normalize(socketPath) !== defaultSocket()
-      : socketName !== null && socketName !== '' && !unknownSocket(socketName) && socketName !== 'default';
-    if (!privateSocket && (command === 'kill-server' || ((command === 'kill-session' || command === 'kill-window') && all))) return 'tmux kill-server and kill-session|kill-window -a end every session of the shared default tmux server, also of other windows; start your own server with -L';
+    if (sharedSocket(socketName, socketPath) && (command === 'kill-server' || ((command === 'kill-session' || command === 'kill-window') && all))) return 'tmux kill-server and kill-session|kill-window -a end every session of the shared default tmux server, also of other windows; an alias of the default socket (a symlink or a hard link) and every socket the guard cannot prove private count as the shared server; start your own server with -L';
     beforeFirstCommand = false;
   }
   return null;

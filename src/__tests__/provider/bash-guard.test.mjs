@@ -3,7 +3,7 @@
 // the blocked and allowed command names, credential patterns and paths come from a fixture guard configuration.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp, writeProfile } from './_helpers.mjs';
@@ -329,8 +329,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(reasonOf(respond('find /proc -name cmd -exec kill -9 {} \\;'))).toMatch(/find -exec/);
   });
   it('(26e) tmux kill-server and kill-session|kill-window -a of the shared default server and systemctl stop of a slice are refused; a private tmux server, one session and ordinary systemctl work pass', () => {
-    const blocked = ['tmux kill-server', 'tmux kill-session -a', 'tmux kill-session -at s', 'tmux kill-window -a', 'systemctl stop user-1000.slice', 'systemctl restart system.slice', 'systemctl freeze foo.slice', 'systemctl kill foo.slice', 'systemctl try-restart user.slice'];
-    const passed = ['tmux -L worker kill-server', 'tmux --socket-name worker kill-server', 'tmux -S /tmp/tmux-worker/sock kill-server', 'tmux kill-session -t s', 'tmux kill-window -t w', 'tmux ls', 'tmux new-session -d', 'systemctl status foo.slice', 'systemctl stop app.service', 'systemctl restart nginx', 'systemctl start app.slice'];
+    const blocked = ['tmux kill-server', 'tmux kill-session -a', 'tmux kill-session -at s', 'tmux kill-window -a', 'tmux -S /tmp/tmux-worker/sock kill-server', 'systemctl stop user-1000.slice', 'systemctl restart system.slice', 'systemctl freeze foo.slice', 'systemctl kill foo.slice', 'systemctl try-restart user.slice'];
+    const passed = ['tmux -L worker kill-server', 'tmux --socket-name worker kill-server', 'tmux kill-session -t s', 'tmux kill-window -t w', 'tmux ls', 'tmux new-session -d', 'systemctl status foo.slice', 'systemctl stop app.service', 'systemctl restart nginx', 'systemctl start app.slice'];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond('tmux kill-server'))).toMatch(/tmux kill-server/);
     expect(reasonOf(respond('systemctl stop user-1000.slice'))).toMatch(/systemd slice/);
@@ -402,8 +402,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(reasonOf(respond('find /proc -exec timeout 5 kill -9 {} \\;'))).toMatch(/find -exec/);
   });
   it('(26q) tmux follows the last socket option and a socket path wins over a name; the action of trap is checked (trap kill -9 -1 EXIT)', () => {
-    const blocked = ['tmux -L x -L default kill-server', "trap 'kill -9 -1' EXIT", 'trap "killall -q node" INT', 'trap kill -9 -1 EXIT'];
-    const passed = ['tmux -L x -S /tmp/tmux-worker/sock kill-server', 'tmux -S /tmp/tmux-worker/sock -L x kill-server', 'tmux -S /tmp/sock -L default kill-server', 'trap cleanup EXIT', "trap 'echo done' TERM", 'trap -- cleanup EXIT'];
+    const blocked = ['tmux -L x -L default kill-server', 'tmux -L x -S /tmp/tmux-worker/sock kill-server', 'tmux -S /tmp/tmux-worker/sock -L x kill-server', 'tmux -S /tmp/sock -L default kill-server', "trap 'kill -9 -1' EXIT", 'trap "killall -q node" INT', 'trap kill -9 -1 EXIT'];
+    const passed = ['tmux -L default -L x kill-server', 'tmux -L x -L y kill-server', 'trap cleanup EXIT', "trap 'echo done' TERM", 'trap -- cleanup EXIT'];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond("trap 'kill -9 -1' EXIT"))).toMatch(/kill to every process/);
   });
@@ -651,15 +651,18 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(reasonOf(respond("bash -c 'kill -9 $! $(pgrep -f x)'"))).toMatch(/command substitution/);
   });
   it('(30f) a tmux command word as the value of a socket, -f, -T or -c option is read as the getopt value too: the global options behind it stay part of the invocation and the sequence keeps the socket of the value', () => {
-    const blocked = ["tmux -L ls -c 'kill -9 -1'", "tmux -S run -c 'kill -9 -1'", "tmux -f ls -c 'kill -9 -1'", "tmux -T ls -c 'kill -9 -1'", 'tmux -L ls -ckill -9 -1', "tmux -L ls -c 'pkill -f worker'", "tmux -L ls -c 'kill -9 -1' neww vim", "tmux -L ls -f x -c 'kill -9 -1'", "tmux -c ls -c 'kill -9 -1'", "tmux -c ls -c neww kill-server", "tmux --socket-name ls -c 'kill -9 -1'", "tmux --socket-path run -c 'kill -9 -1'"];
-    const passed = ['tmux -L work ls', 'tmux -L ls ls', 'tmux -L ls \\; kill-server', 'tmux -S run \\; kill-server', 'tmux -L x -L ls kill-server', 'tmux -L worker -f ls kill-server', 'tmux -L worker -c ls kill-server', 'tmux -L worker -f x kill-server', 'tmux -L ls ls \\; kill-server', 'tmux --socket-name ls \\; kill-server', 'tmux -Lls kill-server', 'tmux -L worker kill-server', 'tmux -L worker ls \\; -f ls kill-server', 'tmux -L worker ls \\; -c ls kill-server'];
+    const blocked = ["tmux -L ls -c 'kill -9 -1'", "tmux -S run -c 'kill -9 -1'", "tmux -f ls -c 'kill -9 -1'", "tmux -T ls -c 'kill -9 -1'", 'tmux -L ls -ckill -9 -1', "tmux -L ls -c 'pkill -f worker'", "tmux -L ls -c 'kill -9 -1' neww vim", "tmux -L ls -f x -c 'kill -9 -1'", "tmux -c ls -c 'kill -9 -1'", "tmux -c ls -c neww kill-server", "tmux --socket-name ls -c 'kill -9 -1'", "tmux --socket-path run -c 'kill -9 -1'", 'tmux -S run \\; kill-server'];
+    const passed = ['tmux -L work ls', 'tmux -L ls ls', 'tmux -L ls \\; kill-server', 'tmux -L x -L ls kill-server', 'tmux -L worker -f ls kill-server', 'tmux -L worker -c ls kill-server', 'tmux -L worker -f x kill-server', 'tmux -L ls ls \\; kill-server', 'tmux --socket-name ls \\; kill-server', 'tmux -Lls kill-server', 'tmux -L worker kill-server', 'tmux -L worker ls \\; -f ls kill-server', 'tmux -L worker ls \\; -c ls kill-server'];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond("tmux -L ls -c 'kill -9 -1'"))).toMatch(/kill to every process/);
   });
   it('(31a) a vanished getopt value of a socket option keeps the socket of the invocation for the command reading behind it: a private socket in front of a bare socket option stays private, the vanished value as the last socket word stays the default server', () => {
-    const passed = ['tmux -S /tmp/x -L kill-server', 'tmux -S /tmp/x --socket-name kill-server'];
-    const blocked = ['tmux -S /tmp/x -S kill-server', 'tmux -S /tmp/x --socket-path kill-server'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    const env = { ...ENV, TMUX_TMPDIR: tmp.dir };
+    const own = join(tmp.dir, `tmux-${process.getuid()}`, 'own');
+    const blocked = [`tmux -S ${own} -S kill-server`, `tmux -S ${own} --socket-path kill-server`];
+    const passed = [`tmux -S ${own} -L kill-server`, `tmux -S ${own} --socket-name kill-server`];
+    const v = (c) => deniedRun(run({ tool_name: 'Bash', tool_input: { command: c } }, env));
+    expect({ missed: blocked.filter((c) => !v(c)), wrong: passed.filter((c) => v(c)) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond('tmux -S /tmp/x -S kill-server'))).toMatch(/tmux kill-server/);
   });
   it('(31b) a chain of 40 bare socket option pairs is evaluated in bounded time: the guard process answers instead of running into the timeout of the hook, the killer tail is refused by the kill rule itself and an ordinary tail passes', () => {
@@ -1308,6 +1311,35 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const blocked = ["echo 'kill -9 -1' | at now", "at now <<< 'kill -9 -1'", "batch <<< 'kill -9 -1'", "echo '* * * * * kill -9 -1' | crontab -", 'at -f job.sh now; kill $!', 'kill $!; at -f job.sh now', 'at now + 1 minute reboot'];
     const passed = ['at now + 1 minute', 'atq', 'crontab -l', 'echo hi | at now', 'cat file.txt', 'git log --format=%at'];
     expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
+  });
+  it('(39d) a tmux socket path is private only when the guard can prove it: a symlink, a hard link of the default socket, a symlinked directory in the resolution, a path outside the socket directory, a relative path and the default spelling are the shared server (kill-server refused); a proven private socket passes', () => {
+    const env = { ...ENV, TMUX_TMPDIR: tmp.dir };
+    const root = join(tmp.dir, `tmux-${process.getuid()}`);
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, 'default'), 'x');
+    writeFileSync(join(tmp.dir, 'elsewhere'), 'x');
+    symlinkSync(join(root, 'default'), join(root, 'alias'));
+    symlinkSync(join(root, 'nowhere'), join(root, 'dangling'));
+    linkSync(join(root, 'default'), join(root, 'hard'));
+    symlinkSync(join(tmp.dir, 'elsewhere'), join(root, 'linked-dir'));
+    const blocked = [`tmux -S ${join(root, 'alias')} kill-server`, `tmux -S ${join(root, 'dangling')} kill-server`, `tmux -S ${join(root, 'hard')} kill-server`, `tmux -S ${join(root, 'linked-dir', 'x')} kill-server`, `tmux -S ${join(tmp.dir, 'outside.sock')} kill-server`, 'tmux -S relative.sock kill-server', `TMUX_TMPDIR=${join(tmp.dir, 'other')} tmux -S ${join(root, 'default')} kill-server`, `tmux -S ${join(root, 'default')} kill-server`, `tmux -S ${root} kill-server`];
+    const passed = [`tmux -S ${join(root, 'own')} kill-server`, `tmux -S ${join(root, 'own')} kill-session -a`, `tmux -L x -S ${join(root, 'own2')} kill-server`, `tmux -S ${join(root, 'own3')} ls \\; kill-server`, 'tmux ls'];
+    const bare = { ...ENV, TMUX_TMPDIR: join(tmp.dir, 'bare') };
+    const bareRoot = join(bare.TMUX_TMPDIR, `tmux-${process.getuid()}`);
+    mkdirSync(bareRoot, { recursive: true }); // the socket directory with no default socket in it: the spelling of the default socket is refused with the file absent (a server can appear there later)
+    const bareBlocked = [`tmux -S ${join(bareRoot, 'default')} kill-server`, `TMUX_TMPDIR=${join(bare.TMUX_TMPDIR, 'other')} tmux -S ${join(bareRoot, 'default')} kill-server`];
+    const v = (c) => deniedRun(run({ tool_name: 'Bash', tool_input: { command: c } }, env));
+    expect({ missed: blocked.filter((c) => !v(c)), wrong: passed.filter((c) => v(c)) }).toEqual({ missed: [], wrong: [] });
+    const vb = (c) => deniedRun(run({ tool_name: 'Bash', tool_input: { command: c } }, bare));
+    expect({ missed: bareBlocked.filter((c) => !vb(c)), wrong: [] }).toEqual({ missed: [], wrong: [] });
+    expect(JSON.parse(run({ tool_name: 'Bash', tool_input: { command: `tmux -S ${join(root, 'alias')} kill-server` } }, env).stdout).hookSpecificOutput.permissionDecisionReason).toMatch(/shared default tmux server/);
+  });
+  it('(39e) a tmux socket name that carries a directory is read as a socket path; plain names keep their server private', () => {
+    const env = { ...ENV, TMUX_TMPDIR: tmp.dir };
+    const blocked = [`tmux -L ${join(tmp.dir, 'abs')} kill-server`, 'tmux -L sub/name kill-server', 'tmux -L default kill-server'];
+    const passed = ['tmux -L worker kill-server', 'tmux --socket-name worker kill-server', 'tmux -L x -L y kill-server'];
+    const v = (c) => deniedRun(run({ tool_name: 'Bash', tool_input: { command: c } }, env));
+    expect({ missed: blocked.filter((c) => !v(c)), wrong: passed.filter((c) => v(c)) }).toEqual({ missed: [], wrong: [] });
   });
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
