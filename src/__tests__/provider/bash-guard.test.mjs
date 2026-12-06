@@ -1459,7 +1459,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
   });
   it('(39u) setw and set-window-option set server options like set does: command-alias is refused for both, other options pass (U5a-U5c)', () => {
-    const blocked = ["tmux setw 'command-alias[99]' zz=kill-server; tmux zz", "tmux set-window-option 'command-alias[99]' zz=kill-server; tmux zz", "tmux 'ls;' setw 'command-alias[99]' zz=kill-server; tmux zz", "tmux set-window-option -g 'command-alias[1]' zz=kill-server", "tmux setw -t x command-alias[2] zz=kill-server", "tmux set-w -g command-alias[2] zz=kill-server"];
+    const blocked = ["tmux setw 'command-alias[99]' zz=kill-server; tmux zz", "tmux set-window-option 'command-alias[99]' zz=kill-server; tmux zz", "tmux 'ls;' setw 'command-alias[99]' zz=kill-server; tmux zz", "tmux set-window-option -g 'command-alias[1]' zz=kill-server", "tmux setw -t x command-alias[2] zz=kill-server", "tmux set-w -g command-alias[2] zz=kill-server", "tmux 'ls;''' setw -s 'command-alias[1]' zz=kill-server", "tmux 'ls;''' set-window-option 'command-alias[1]' zz=kill-server", 'tmux ls $(date) \\; setw command-alias[3] zz=kill-server'];
     const passed = ['tmux setw -g mode-keys vi', 'tmux set-window-option -g automatic-rename off', 'tmux setw -t w synchronize-panes on'];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
   });
