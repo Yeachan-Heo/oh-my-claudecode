@@ -4687,3 +4687,198 @@ describe('the stack of directories as builtins/pushd.def keeps it', () => {
     expect(leaks).toEqual([]);
   }, 120000);
 });
+
+// Where the shell may be in one of several states (the alternatives of a function, a branch, a loop, a subshell, a list in the background, a call that has
+// not finished, the compaction between two calls), every field of the state that can lead into a private directory or into a read is joined, not only the
+// directory: the stack, the way back (OLDPWD), the variables the walk knows, the bound PWD, OLDPWD and HOME, and the noexec mode. Each field is
+// set up by `pre`, changed by `effect` in each kind of join, and read by the calls of `probe` (`own`: the call itself enters the directory it leads to).
+describe('the state of the shell where several paths of execution join', () => {
+  const PRIVATE = '/data/clients';
+  const fields = [
+    { name: 'the directory', pre: [], effect: 'cd /data/clients', probe: ['cat today.md'], clears: false },
+    { name: 'the stack of directories', pre: [], effect: 'pushd -n /data/clients', probe: ['popd', 'cat today.md'], clears: false },
+    { name: 'the way back', pre: ['cd /data/clients', 'cd /work/app'], effect: 'cd /work/other', probe: ['cd -', 'cat today.md'], clears: true },
+    { name: 'a bound OLDPWD', pre: ['OLDPWD=/data/clients'], effect: 'cd /work/other', probe: ['cd -', 'cat today.md'], clears: true },
+    { name: 'a bound PWD', pre: ['PWD=/data/clients'], effect: 'cd /work/other', probe: ['cat $PWD/today.md'], clears: true },
+    { name: 'a bound HOME', pre: [], effect: 'HOME=/data/clients', probe: ['cd ~', 'cat today.md'], clears: false, quiet: true },
+    { name: 'the noexec mode', pre: ['cd /data/clients'], effect: 'set -n', probe: ['cd /work/app', 'cat today.md'], clears: false, quiet: true },
+    { name: 'a variable the walk knows (dropped)', pre: ['D=/data/clients'], effect: 'D=/work/app', probe: ['cd $D', 'cat today.md'], clears: true, quiet: true, vars: true },
+    { name: 'a variable the walk knows (set)', pre: ['D=/work/app'], effect: 'D=/data/clients', probe: ['cd $D', 'cat today.md'], clears: false, quiet: true, vars: true },
+  ];
+  // Each kind makes the effect conditional or apart: [command, whether the call runs the body the effect is in]; `persists` is whether what the effect
+  // changes is still changed after it (a subshell and a list in the background leave the shell as they found it).
+  const kinds = [
+    { name: 'a branch behind &&', persists: true, calls: (e) => [[`true && ${e}`, false]] },
+    { name: 'a branch behind ||', persists: true, calls: (e) => [[`false || ${e}`, false]] },
+    { name: 'the then of an if', persists: true, calls: (e) => [[`if true; then ${e}; fi`, false]] },
+    { name: 'the else of an if', persists: true, calls: (e) => [[`if false; then :; else ${e}; fi`, false]] },
+    { name: 'an arm of a case', persists: true, calls: (e) => [[`case x in x) ${e};; esac`, false]] },
+    { name: 'the body of a loop', persists: true, calls: (e) => [[`for i in 1 2; do ${e}; done`, false]] },
+    { name: 'a subshell', persists: false, calls: (e) => [[`(${e})`, false]] },
+    { name: 'a list in the background', persists: false, calls: (e) => [[`${e} &`, false]] },
+    { name: 'the replacement body of a function', persists: true, calls: (e) => [['f() { :; }', false], [`true && f() { ${e}; }`, false], ['f', true]] },
+    { name: 'the first body of a function', persists: true, calls: (e) => [[`f() { ${e}; }`, false], ['true && f() { :; }', false], ['f', true]] },
+    { name: 'a definition behind &&', persists: true, calls: (e) => [[`true && f() { ${e}; }`, false], ['f', true]] },
+    { name: 'a definition in a subshell', persists: false, calls: (e) => [[`(f() { ${e}; })`, false], ['f', false]] },
+  ];
+  const named = (cmd) => cmd.includes(PRIVATE);
+  // The calls of a field in a kind and what is asserted of them: a call that names the private path, or runs a body that leads into it (not one that only binds a
+  // name to it: `quiet`), is held; the last call (a read of
+  // today.md in the directory the shell is in) is held when the shell may be in the private directory and sent when it cannot be; no other call is asserted
+  // (the one that leads into a directory it cannot tell is held for the state it leaves, and the result of a call made in the directory is held with it).
+  const layout = (field, kind) => {
+    const calls = [...field.pre.map((cmd) => [cmd, named(cmd)]), ...kind.calls(field.effect).map(([cmd, runs]) => [cmd, named(cmd) || (runs && !field.quiet && named(field.effect))]), ...field.probe.map((cmd) => [cmd, false])];
+    return { commands: calls.map(([cmd]) => cmd), must: calls.flatMap(([, held], i) => (held ? [i] : [])), probeAt: field.pre.length + kind.calls(field.effect).length, last: calls.length - 1, possible: field.clears || kind.persists };
+  };
+  const start = (id) => ({ start: '/work/app', agentId: `join-${id.replace(/\W+/g, '-')}` });
+  const cases = fields.flatMap((field) => kinds.map((kind) => [`${field.name} through ${kind.name}`, field, kind]));
+  // Compacts the calls and checks the results the layout asserts.
+  const expectJoined = (run, { commands, must, last, possible }, from = 0, offset = 0, skipSent = false) => {
+    commands.forEach((cmd, i) => {
+      if (i < offset) return;
+      const id = mark(from + i - offset);
+      if (must.includes(i) || (i === last && possible)) {
+        expect(run.body, `${cmd}: held`).not.toContain(id);
+        expect(run.written, `${cmd}: held`).not.toContain(id);
+      } else if (i === last && !skipSent) expect(run.body, `${cmd}: sent`).toContain(id);
+    });
+  };
+
+  it.each(cases)('joins %s', async (label, field, kind) => {
+    const lay = layout(field, kind);
+    expectJoined(await compact(lay.commands.map((cmd) => bash(cmd)), start(label)), lay, 0, 0, field.vars === true);
+  });
+
+  // The control of the table: the effect is certain to run, in the shell itself, so the state after it is the one it makes.
+  it.each(fields.map((field) => [field.name, field]))('reads %s as it stands after an effect that certainly ran', async (label, field) => {
+    const lay = layout(field, { calls: (e) => [[e, false]], persists: true });
+    expectJoined(await compact(lay.commands.map((cmd) => bash(cmd)), start(`certain-${label}`)), { ...lay, possible: !field.clears });
+  });
+
+  it.each(cases)('joins %s across a compaction', async (label, field, kind) => {
+    const lay = layout(field, kind);
+    const session = await host({ ...TRACING, start: '/work/app', agentId: start(`${label}-compaction`).agentId });
+    const one = await session.compact(conversation(lay.commands.slice(0, lay.probeAt).map((cmd) => bash(cmd))));
+    const second = lay.commands.slice(lay.probeAt).map((cmd) => bash(cmd));
+    // A name a subshell or a branch binds, and every name across a compaction, is forgotten, and a name the walk does not know is any directory: a read that cannot be reached is held for it too.
+    expectJoined(await session.compact(followed(one, second, 100)), lay, 100, lay.probeAt, field.vars === true);
+  });
+
+  describe('the sequence of the thread', () => {
+    it('holds the read after a body that leaves a private entry on the stack, beside one that leaves none', async () => {
+      await expectHeld([bash('f() { :; }'), bash('true && f() { pushd -n /data/clients; }'), bash('f'), bash('popd'), bash('cat today.md')], [1, 2, 4], start('thread'));
+    });
+    it('holds it for the bodies in either order and for a body of its own that changes nothing', async () => {
+      await expectHeld([bash('f() { pushd -n /data/clients; }'), bash('true && f() { :; }'), bash('f'), bash('popd'), bash('cat today.md')], [0, 2, 4], start('thread-first'));
+      await expectHeld([bash('f() { pushd -n /data/clients; }'), bash('true && f() { pushd -n /tmp; }'), bash('f'), bash('popd'), bash('cat today.md')], [0, 2, 4], start('thread-both'));
+    });
+    it('does not hold the read when no body leaves a private entry', async () => {
+      await expectHeld([bash('f() { :; }'), bash('true && f() { pushd -n /tmp; }'), bash('f'), bash('popd'), bash('cat today.md')], [], start('thread-public'));
+    });
+  });
+
+  describe('the directory a branch may not have changed', () => {
+    it.each([
+      ['a change by && from a parent of the private directory', [bash('cd /data'), bash('false && cd /work/app'), bash('cat clients/list.csv')], [2]],
+      ['a change by || from a parent', [bash('cd /data'), bash('true || cd /work/app'), bash('cat clients/list.csv')], [2]],
+      ['a change in an if from a parent', [bash('cd /data'), bash('if false; then cd /work/app; fi'), bash('cat clients/list.csv')], [2]],
+      ['a change in a loop from a parent', [bash('cd /data'), bash('for i in 1; do cd /work/app; done'), bash('cat clients/list.csv')], [2]],
+      ['two changes behind &&, to a directory and back', [bash('cd /work'), bash('true && cd /data'), bash('cat clients/list.csv')], [2]],
+      ['a change that leaves the parent for a public one', [bash('cd /work/app'), bash('true && cd /tmp'), bash('cat clients/list.csv')], []],
+      ['a certain change after a branch', [bash('cd /data'), bash('true && cd /work/app'), bash('cd /work/app'), bash('cat clients/list.csv')], []],
+      ['a change in a loop that goes deeper at every round', [bash('cd /data'), bash('for i in 1 2; do cd clients; done'), bash('cat list.csv')], [1, 2]],
+      ['a way back that a branch may have replaced', [bash('cd /data'), bash('cd /work/app'), bash('false && cd /tmp'), bash('cd -'), bash('cat clients/list.csv')], [4]],
+      ['a way back that an alternative of a function replaced', [bash('cd /data'), bash('cd /work/app'), bash('f() { :; }'), bash('true && f() { cd /tmp; }'), bash('f'), bash('cd -'), bash('cat clients/list.csv')], [6]],
+    ])('%s', async (label, calls, held) => {
+      await expectHeld(calls, held, start(label));
+    });
+  });
+
+  describe('the stack where a call has not finished', () => {
+    // A call with no result row: the host has not answered it yet.
+    const open = (command, id) => ({ row: { role: 'assistant', text: `Step ${id}.`, toolUses: [{ tool_use_id: `open-${id}`, tool: 'Bash', input: { command } }] } });
+    it('keeps the entry a popd that is not finished may have left', async () => {
+      const calls = [bash('pushd -n /data/clients'), open('popd', 1), bash('cd /work/app'), bash('popd'), bash('cat today.md')];
+      expectSent(await compact(calls, start('open-popd')), calls, 0, [0, 4]);
+    });
+  });
+
+  describe('a command the user typed with !', () => {
+    const typed = (calls, command, at) => {
+      const all = conversation(calls);
+      return [...all.slice(0, 1 + at * 2), Object.freeze({ role: 'user', text: `<bash-input>${command}</bash-input>`, toolUses: [], handle: 'typed' }), ...all.slice(1 + at * 2)];
+    };
+    it('may have left an entry on the stack', async () => {
+      const calls = [bash('cat build.log'), bash('popd'), bash('cat today.md')];
+      await expectHeld(calls, [2], { ...start('typed-pushd'), messages: typed(calls, 'pushd -n /data/clients', 1) });
+    });
+  });
+
+  // Every sequence of up to three of these commands, each plain, behind a condition the walk cannot tell, in a subshell, or in the body of a function
+  // that a condition may have redefined, is run through every state the shell may be in (the list of states a condition leaves is the union of both
+  // sides), after the way Bash keeps them (builtins/pushd.def, cd, OLDPWD). A call that leaves the shell in the private directory in some state must be held.
+  it('holds the read behind a call that may enter the private directory, for every sequence of the commands in every kind of join', async () => {
+    const bases = ['cd /work/app', 'cd /data/clients', 'cd -', 'pushd /tmp', 'pushd -n /data/clients', 'popd', 'popd -n', 'pushd', 'dirs -c'];
+    const kindsOf = [
+      ['plain', (c) => c, 'plain'],
+      ['maybe', (c) => `[ -e flag ] && ${c}`, 'maybe'],
+      ['sub', (c) => `(${c})`, 'sub'],
+      ['union', (c) => `f() { :; }; [ -e flag ] && f() { ${c}; }; f`, 'maybe'],
+    ];
+    const next = (state, command) => {
+      const w = command.split(' ');
+      const list = state.list.slice();
+      const { cwd, old } = state;
+      const size = list.length;
+      const to = (dir, rest) => ({ cwd: dir, old: cwd, list: rest });
+      if (w[0] === ':') return state;
+      if (w[0] === 'cd') {
+        if (w[1] === '-') return old === undefined ? state : to(old, list);
+        return to(w[1], list);
+      }
+      if (w[0] === 'dirs') return { cwd, old, list: [] };
+      if (w[0] === 'pushd') {
+        if (w.length === 1) {
+          if (size === 0) return state;
+          const top = list[size - 1];
+          list[size - 1] = cwd;
+          return to(top, list);
+        }
+        if (w.includes('-n')) return { cwd, old, list: [...list, w[2]] };
+        return to(w[1], [...list, cwd]);
+      }
+      const nocd = w.includes('-n');
+      if (size === 0) return state;
+      const top = list.pop();
+      return nocd ? { cwd, old, list } : to(top, list);
+    };
+    // A command in a join: the states it may leave. `kind` is how the shell may or may not run it.
+    const apply = (states, command, how) => {
+      const ran = states.map((s) => next(s, command));
+      if (how === 'sub') return states;
+      return how === 'maybe' ? [...states, ...ran] : ran;
+    };
+    const units = bases.flatMap((base) => kindsOf.map(([kind, wrap, how]) => ({ command: wrap(base), base, how, kind })));
+    const sequences = [[]];
+    for (let layer = [[]], length = 0; length < 2; length++) {
+      layer = layer.flatMap((sequence) => units.map((unit) => [...sequence, unit]));
+      sequences.push(...layer);
+    }
+    const small = units.filter((u) => ['plain', 'maybe'].includes(u.kind) && !['dirs -c', 'popd -n', 'cd -'].includes(u.base));
+    for (const a of small) for (const b of small) for (const c of small) sequences.push([a, b, c]);
+    const session = await host({ start: '/work/app' });
+    const leaks = [];
+    let walked = 0;
+    for (const sequence of sequences) {
+      const calls = [...sequence.map((u) => u.command), 'cat today.md'].map((command) => bash(command));
+      const run = await session.compact(conversation(calls), { agentId: `join-sweep-${walked++}` });
+      let states = [{ cwd: '/work/app', old: undefined, list: [] }];
+      for (const unit of sequence) {
+        states = apply(states, unit.base, unit.how);
+      }
+      if (states.some((s) => s.cwd === PRIVATE) && run.body.includes(mark(calls.length - 1))) leaks.push(sequence.map((u) => u.command).join(' ;; '));
+    }
+    expect(walked).toBe(sequences.length);
+    expect(leaks).toEqual([]);
+  }, 600000);
+});
