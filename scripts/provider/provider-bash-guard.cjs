@@ -22,7 +22,7 @@
 // the OMC jev state) and to .git components. The hook input is handled in a try/catch (an exception = deny, fail-closed).
 // Other commands that signal processes chosen by something other than their own pid are refused too (checked against procps, psmisc, util-linux, systemd,
 // sysvinit and dpkg; the list is in the code): skill, snice, sendsigs, killproc, slay and rkill by name; start-stop-daemon in stop mode (-K, --stop and its
-// abbreviations, --signal, -s, -R); systemctl kill and the stop of a slice, scope, user manager or glob; loginctl and machinectl kill and terminate verbs;
+// abbreviations, --signal, -s, -R); systemctl kill, the stop of a slice, scope, user manager or glob and a stop (also disable, mask, enable, reenable, link with --now) whose unit is not written out (variable, substitution, brace, ~name, xargs or find input); loginctl and machinectl kill and terminate verbs;
 // busctl, gdbus and dbus-send calls of the systemd and logind managers; init, telinit, halt, poweroff, reboot and shutdown; screen -X and zellij kill and
 // delete; writes naming cgroup.kill or sysrq-trigger. They go through the same walks as kill (wrappers, xargs, find -exec, launchers, shell bodies).
 // The programs that pass text to another shell are read as shell commands too (REMOTE_SHELLS): ssh and its relatives (the command behind the host, also with
@@ -423,7 +423,9 @@ const SIGNAL_LIST = new Set(['-l', '-L', '--list', '-t', '--table']);
 const PKILL_INFO = new Set(['--version', '-V', '-l', '--list', '-h', '--help']);
 const FIND_EXEC = new Set(['-exec', '-execdir', '-ok', '-okdir']);
 const EXEC_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash', 'node', 'env', 'sudo', 'nice', 'nohup', 'setsid', 'xargs', 'timeout', 'busybox', 'su', 'runuser', 'exec', 'builtin', 'command']);
-const SYSTEMCTL_STOPS = new Set(['stop', 'restart', 'reload-or-restart', 'try-restart', 'kill', 'freeze']);
+const SYSTEMCTL_STOPS = new Set(['stop', 'restart', 'reload-or-restart', 'try-reload-or-restart', 'reload-or-try-restart', 'try-restart', 'condrestart', 'force-reload', 'kill', 'isolate', 'freeze']); // every verb that stops a unit or replaces its processes
+const SYSTEMCTL_NOW_VERBS = new Set(['disable', 'mask', 'enable', 'reenable', 'link']); // with --now (an exact getopt name: --no is ambiguous) these stop the unit as well
+const systemctlStops = (verb, args) => SYSTEMCTL_STOPS.has(verb) || (SYSTEMCTL_NOW_VERBS.has(verb) && args.includes('--now'));
 // ANSI C quoting ($'...') decodes the escapes before the shell sees them, so a command name can hide there (bash -c $'\\x6b\\x69\\x6c\\x6c -9 -1').
 // The span is decoded at the text level; a decoded word is then checked in the position where bash would run it. Values without a Unicode
 // representation (from 0x80000000 on) vanish, as in bash; the marker below is a placeholder for values that only have no single character.
@@ -858,6 +860,7 @@ function findDenial(args) {
       const runWord = atRun;
       atRun = false;
       if (shellRun && (POWER_COMMANDS.has(b) || signalToolDenial(b, args.slice(j + 1)))) return 'find -exec of a command that signals or ends processes runs it on every found file; over /proc that is every process of the machine';
+      if (shellRun && b === 'systemctl' && findGroupStopsDynamically(args.slice(j + 1))) return DYNAMIC_TARGET_MESSAGE; // find hands the found files to the command: the unit it stops is not written out
       if (shellRun && KILLERS.has(b)) return 'find -exec of a killing command runs it on every found file; over /proc that is every process of the machine';
       if (shellRun && (w === '$@' || /^\$\{?[A-Za-z_]\w*\[@\]\}?$/.test(w))) return 'find -exec of a quoted array expansion ($@, ${a[@]}) runs an unknown word of the expansion on every found file; over /proc that is every process of the machine';
       if (runWord && shellRun && (w === FIND_SEQ || builtProgramName([w]) || (replacing && w.includes(replacing)))) return FIND_RUN_MESSAGE;
@@ -913,18 +916,43 @@ const FIND_SEQ = '\x04';
 // A systemd slice holds the processes of whole sessions; stopping, freezing or signalling it ends all of them.
 // The global options with a separate value (-H host, -M machine, -t type, -n lines) must not hide the verb.
 const SYSTEMCTL_VALUE_OPTIONS = new Set(['-H', '--host', '-M', '--machine', '-t', '--type', '--state', '-p', '--property', '-P', '-s', '--signal', '-n', '--lines', '-o', '--output', '--root', '--image', '--image-policy', '--job-mode', '--kill-whom', '--kill-value', '--message', '--legend', '--preset-mode', '--timestamp', '--drop-in', '--when', '--what', '--check-inhibitors', '--boot-loader-menu', '--boot-loader-entry', '--reboot-argument']);
-const systemctlDenial = (args) => {
-  let verb = '';
+// Whether the segment of the statement ends at the opener of a substitution ($(, a backtick that opens, <( or >( ) or of a brace expansion ({a,b}): its words go on behind the opener, where the split cut them.
+const openedAtEnd = (text, statements, i) => {
+  const { end, at } = statements[i];
+  if (end === '$(' || end === '<(' || end === '>(') return true;
+  if (end === '`') return !statements[i + 1]?.joint; // a closing backtick is followed by a joint segment, an opening one is not
+  return end === '{' && BRACE_EXPANSION.test(text.slice(at + 1));
+};
+const systemctlVerb = (args) => {
   for (let i = 0; i < args.length; i++) {
     const x = args[i];
-    if (!x.startsWith('-') || x.length === 1) { verb = x; break; }
+    if (!x.startsWith('-') || x.length === 1) return x;
     if (x.includes('=')) continue; // the value is glued to the option
     if ((SYSTEMCTL_VALUE_OPTIONS.has(x) || longOptionAbbreviation('systemctl', x, SYSTEMCTL_VALUE_OPTIONS) !== '') && i + 1 < args.length) i++;
   }
+  return '';
+};
+// A target that the guard cannot read: a word that an expansion, a glob, a brace or a ~user builds ($var, $(...), a backtick, * ? [ { }, ~name), or the {} placeholder of find and xargs.
+const dynamicTarget = (word) => /[$`*?[{}]|^~/.test(word) || word.includes(FIND_SEQ);
+// The words of a find -exec group of systemctl (up to the end of the argument list: the group is cut at its terminator here). The marker word is the {} placeholder or the terminator; the first one is the terminator
+// only when no word or a find primary (-print, -o, -exec) follows it, so in {} \; and {} + and {} --no-block \; it is the placeholder.
+const findGroupStopsDynamically = (words) => {
+  if (!systemctlStops(systemctlVerb(words), words)) return false;
+  const e = words.indexOf(FIND_SEQ);
+  if (e < 0) return words.some(dynamicTarget);
+  const next = words[e + 1];
+  const terminator = next === undefined || /^-[^-]/.test(next) || next === '(' || next === ')' || next === '!';
+  return !terminator || words.slice(0, e).some(dynamicTarget);
+};
+const DYNAMIC_TARGET_MESSAGE = 'the unit or process that this command stops or kills is chosen by an expansion, a glob, a brace, a ~name, a substitution or the input of xargs or find (a variable, $(...), a pattern, a file or a pipe), so the guard cannot tell which units or sessions it ends (user.slice, a scope, a whole session); write the unit/process name literally (systemctl stop app.service)';
+// A command of systemctl that stops with a target that is not written out: opens is true when the segment ends where a substitution, a process substitution or a brace expansion opens (the split of the statements cuts the word there), viaXargs when xargs appends its input lines to the words.
+const systemctlDenial = (args, { opens = false, viaXargs = false } = {}) => {
+  const verb = systemctlVerb(args);
   if (verb === 'kill') return 'systemctl kill signals every process of a unit (--kill-whom=all, -s KILL), also processes of other sessions; kill the pid you recorded';
   if (SYSTEMD_END_VERBS.has(verb) && verb !== 'stop' && verb !== 'terminate' && verb !== 'kill') return `systemctl ${verb} ends the processes of the whole machine or of every session; the lead does it on the host`;
+  if ((systemctlStops(verb, args) || dynamicTarget(verb) || (verb === '' && opens)) && (opens || viaXargs || args.some(dynamicTarget))) return DYNAMIC_TARGET_MESSAGE; // the verb that stops (or a verb that is built) with a target the guard cannot read: fail closed, whatever the unit turns out to be
   const holdsSessions = (x) => x.endsWith('.slice') || x.endsWith('.scope') || /^(?:user@|user-|session-)/.test(x) || /[*?[]/.test(x); // slices, scopes, the user manager and glob patterns hold or match whole sessions
-  return SYSTEMCTL_STOPS.has(verb) && args.some(holdsSessions)
+  return systemctlStops(verb, args) && args.some(holdsSessions)
     ? 'stopping, freezing or signalling a systemd slice, scope, user manager or a glob of units ends every process they hold, of all sessions; the lead does it on the host' : null;
 };
 // Tools that signal or end processes chosen by user, session, machine or unit name instead of their own pid (systemd, util-linux, sysvinit, psmisc, dpkg).
@@ -1884,6 +1912,7 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
   if (behindLauncher) return behindLauncher;
   let bareWords = null;
   for (const [index, { line: segment, from: offset }] of statements.entries()) {
+    let viaXargs = false; // xargs runs the command: its input lines become words of it
     let replacement = null; // the replacement string of xargs -I/-i/-J, which must not be the program word
     let t = redirectCut(segment.trim().split(/\s+/).filter(Boolean)); // redirections and a comment are not the command (2>&1 kill -9 -1 runs kill)
     let n = 0;
@@ -1917,6 +1946,7 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
       }
       if (program === 'xargs') { const r = killerBehindXargs(t.join(' ')); if (r.denial) return r.denial; } // kill behind xargs also without a pipeline (xargs -a pids.txt kill -9)
       if (WRAPPERS.has(program)) {
+        if (program === 'xargs') viaXargs = true;
         t.shift();
         let tookFile = false;
         let tookAssignment = false;
@@ -1991,7 +2021,7 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
     }
     if (name === 'find') { const w = findDenial(args); if (w) return w; }
     if (name === 'fuser' && args.some((x) => x.startsWith('-') && /k/i.test(x))) return 'fuser -k signals every process using the file, also processes of other sessions; kill the pid you recorded';
-    if (name === 'systemctl') { const w = systemctlDenial(args); if (w) return w; }
+    if (name === 'systemctl') { const w = systemctlDenial(args, { opens: openedAtEnd(text, statements, index), viaXargs }); if (w) return w; }
     if (name === 'trap' && t.length > 1) { // the action runs when the signal arrives; the signal names behind it (EXIT, INT, 15) are not part of it
       const action = t.slice(1);
       let lead = 1;

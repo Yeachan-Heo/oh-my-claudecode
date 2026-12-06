@@ -1649,4 +1649,27 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(denied(respond("tmux list-windows" + ' -a'.repeat(30000)))).toBe(false);
     expect(Date.now() - started).toBeLessThan(500);
   });
+  it('(44b) every systemctl verb that stops a unit, and disable, mask, enable, reenable, link with --now in any position, is refused on a protected unit and on a target that is not written out; without --now and the read verbs pass', () => {
+    const blocked = ['systemctl disable --now user.slice', 'systemctl mask --now user@1000.service', 'systemctl --now disable user.slice', 'systemctl enable --now session-3.scope', 'systemctl reenable --now user-1000.slice', 'systemctl link --now x.slice', 'systemctl kill user.slice', 'systemctl isolate rescue.target', 'systemctl force-reload "$u"', 'systemctl condrestart $u', 'systemctl try-reload-or-restart user.slice', 'systemctl reload-or-try-restart "$u"',
+      'systemctl disable --now "$u"', 'systemctl mask --now $(cat u)', 'systemctl --now mask "${u}"', 'systemctl disable --now {a,b}.service', 'systemctl enable --now user-*.slice', 'cat u | xargs systemctl disable --now', 'find /run -exec systemctl mask --now {} \\;'];
+    const passed = ['systemctl disable foo.service', 'systemctl mask foo.service', 'systemctl enable "$u"', 'systemctl disable user.slice', 'systemctl disable --now foo.service', 'systemctl mask --now app.service', 'systemctl status user.slice', 'systemctl force-reload app.service', 'systemctl condrestart app.service', 'systemctl is-enabled "$u"'];
+    expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('systemctl disable --now "$u"'))).toMatch(/write the unit\/process name literally/);
+    expect(reasonOf(respond('systemctl mask --now user@1000.service'))).toMatch(/systemd slice/);
+    expect(readFileSync(join(process.cwd(), 'docs', 'HOOKS.md'), 'utf8')).toMatch(/`disable`, `mask`, `enable`, `reenable`, `link` when `--now` stands anywhere/);
+  });
+  it('(44a) a command that stops or kills with a target the guard cannot read is refused whatever the target turns out to be: a variable, a substitution, a glob, a brace, a ~name, xargs or find input; the same commands with a literal target pass', () => {
+    const blocked = ['unit=user.slice; systemctl stop "$unit"', 'systemctl stop $unit', 'systemctl --user stop "${u}"', 'systemctl stop $(cat u)', 'systemctl stop "$(cat u)"', 'systemctl stop `cat u`', 'systemctl stop user-*.slice', 'systemctl stop {a,b}.service', 'systemctl stop a{,b}.service', 'systemctl stop ~root', 'systemctl stop <(cat u)',
+      'systemctl restart "$u"', 'systemctl try-restart $u', 'systemctl reload-or-restart $u', 'systemctl freeze $u', 'systemctl -H localhost stop "$u"', 'sudo systemctl stop $unit', 'env A=1 systemctl stop "$unit"', 'systemctl $verb app.service', 'systemctl "$v" "$u"', 'systemctl $(echo stop) app.service',
+      'cat units | xargs systemctl stop', 'xargs -a units systemctl stop', 'xargs -I{} systemctl restart {}', 'xargs -n1 systemctl stop app.service', "xargs -I{} sh -c 'systemctl stop {}'", "find /run -exec sh -c 'systemctl stop {}' \\;", 'find /run -name "*.pid" -exec systemctl stop {} \\;', 'find /run -exec systemctl stop {} +', 'find /run -exec systemctl stop "$u" \\;', "bash -c 'systemctl stop \"$1\"' _ u", 'for u in a b; do systemctl stop "$u"; done',
+      'loginctl terminate-session $s', 'loginctl kill-user "$u"', 'pkill -f "$pat"', 'pkill -u $USER', 'killall "$name"', 'kill $(pgrep x)', 'kill $pid', 'kill "$(cat server.pid)"', 'tmux kill-session -t "$s"', 'tmux kill-server'];
+    const passed = ['systemctl stop app.service', 'systemctl restart app.service', 'systemctl --user stop app.service', 'systemctl -H localhost stop app.service', 'sudo systemctl stop app.service', 'systemctl stop app.service && echo done', 'echo $(systemctl stop app.service)', 'echo `systemctl stop app.service`', 'x=$(systemctl stop app.service)',
+      'systemctl status "$u"', 'systemctl status $(cat u)', 'systemctl is-active $unit', 'systemctl show -p MainPID "$u"', 'systemctl list-units "*.service"', 'systemctl start "$u"', 'systemctl daemon-reload', 'xargs systemctl status', 'find /run -name x -exec systemctl stop app.service \\;', 'find /run -exec systemctl status {} \\;',
+      'loginctl list-sessions', 'loginctl show-session "$s"', 'pkill -0 -f "$pat"', 'pkill -P $$ -f x', 'kill $!', 'kill -0 $(pgrep x)', 'sleep 1 & kill $!', 'echo systemctl stop $unit', 'tmux ls'];
+    expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
+    for (const c of blocked.filter((x) => /systemctl/.test(x) && !/tmux|echo/.test(x))) expect(reasonOf(respond(c)), c).toMatch(/write the unit\/process name literally/);
+    const docs = readFileSync(join(process.cwd(), 'docs', 'HOOKS.md'), 'utf8');
+    expect(docs).toMatch(/A command that stops or ends units, sessions or processes is refused when its target is not written out/);
+    expect(docs).toMatch(/`unit=user\.slice; systemctl stop "\$unit"` stops a slice/);
+  });
 });
