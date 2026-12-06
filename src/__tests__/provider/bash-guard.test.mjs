@@ -3,7 +3,7 @@
 // the blocked and allowed command names, credential patterns and paths come from a fixture guard configuration.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp, writeProfile } from './_helpers.mjs';
@@ -1450,10 +1450,10 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const passed = ["rg '(foo|bar)$' src", 'python3 -c "import sys; print(sys.argv[1])" x', "jq -r '.tasks | keys[]' state.json", 'echo "krok 1; $HOME"', "git commit -m 'fix: handle (a|b) and *.ts; [x]'", "echo '$T x; $U y'", 'echo "$T; ls"',
       `omc team api write-task-checkpoint --input '{"team_name":"t","task_id":"1","worker":"w","claim_token":"c","task_version":1,"sequence":2,"resume_payload":{"files":["a.ts"]}}' --json`,
       `omc team api write-task-checkpoint --input '{"resume_payload":{"files":[["a.ts"],{"k":"$v"}],"note":"a; b | c"}}' --json`, "cat > notes.md <<'EOF'\n* first item\n[x] done\n$ cmd\nEOF", 'cat > notes.md <<EOF\n* first item\n[x] done\n$ cmd\nEOF',
-      "cat <<'EOF'\n`date` text\n{\"a\": 1, \"b\": [1,2]}\nEOF", "cat > x.sh <<'EOF'\n$T kill\nEOF", "python3 - <<'EOF'\nprint(a*b)\nEOF", 'echo ${f%.*}', 'ls $(pwd)/*.ts', 'cat <<< $HOME', 'echo {a,b}{c,d}', 'echo ${x:-$(date)}', 'echo $(date) $T', 'tmux capture-pane -t qa-1 -p'];
+      "cat <<'EOF'\n`date` text\n{\"a\": 1, \"b\": [1,2]}\nEOF", "cat > x.sh <<'EOF'\n$T kill\nEOF", "python3 - <<'EOF'\nprint(a*b)\nEOF", 'echo ${f%.*}', 'ls $(pwd)/*.ts', 'cat <<< $HOME', 'echo {a,b}{c,d}', 'echo ${x:-$(date)}', 'echo $(date) $T', 'echo <(date) *.ts', 'cat <(ls a) *.md', 'tmux capture-pane -t qa-1 -p'];
     const blocked = ['"$(printf kill)" -9 -1', '"$( {kill,-9,-1} )"', 'echo "x; $(date; {kill,-9,-1})"', 'echo "x; $(printf kill) -9 -1"', '"`printf kill`" -9 -1', 'echo "a" ; "$(printf kill)" -9 -1', 'echo \'$T x\'; $T y', 'echo "(" $T; $T go',
       'cat <<EOF\n`date` text\nEOF', 'cat <<EOF\n$(printf kill) -9 -1\nEOF', 'cat <<EOF\n$( {kill,-9,-1} )\nEOF', 'cat <<EOF\n`/bin/k?ll -9 -1`\nEOF', 'cat <<EOF\nhi\nEOF\n/bin/k?ll -9 -1', 'cat <<EOF > f\nhi\nEOF\n$T go',
-      'bash <<EOF\n/bin/k?ll -9 -1\nEOF', "sh <<'EOF'\n/bin/k?ll -9 -1\nEOF", "cat <<'EOF' | bash\n/bin/k?ll -9 -1\nEOF", "ssh host <<'EOF'\n/bin/k?ll -9 -1\nEOF", "xargs -I % sh <<'EOF'\n$T go\nEOF", "bash -c 'echo hi; $T go'", "eval 'echo hi; $T go'", "sh -c \"rg '(a|b)'; /bin/k?ll -9 -1\""];
+      '. /dev/stdin <<EOF\n$T go\nEOF', "source /dev/stdin <<'EOF'\n$T go\nEOF", 'bash <<EOF\n/bin/k?ll -9 -1\nEOF', "sh <<'EOF'\n/bin/k?ll -9 -1\nEOF", "cat <<'EOF' | bash\n/bin/k?ll -9 -1\nEOF", "ssh host <<'EOF'\n/bin/k?ll -9 -1\nEOF", "xargs -I % sh <<'EOF'\n$T go\nEOF", "bash -c 'echo hi; $T go'", "eval 'echo hi; $T go'", "sh -c \"rg '(a|b)'; /bin/k?ll -9 -1\""];
     expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
   });
   it('(43f) a refusal that is not about starting claude does not carry the sentence about the login token: tmux, kill, a built program name, find, xargs and launchers say their own reason; starting claude keeps it', () => {
@@ -1480,6 +1480,28 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       for (const wrapped of [`echo "$(${probe})"`, `echo "x; $(${probe})"`, `echo "\`${probe}\`"`, `cat <<EOF\n$(${probe})\nEOF`, `cat <<EOF\nx\n\`${probe}\`\nEOF`].filter((w) => !probe.includes('`') || !w.includes('`' + probe))) if (!denied(respond(wrapped))) missed.push(wrapped);
     }
     expect(missed).toEqual([]);
+  });
+  it('(43j) a quote that bash does not pair as the text does (escaped, in a comment, in a heredoc body) cannot hide a built program word', () => {
+    const hidden = [
+      "echo \\' ; /bin/k?ll -9 -1 ; echo \\'",
+      'echo \\" ; /bin/k?ll -9 -1 ; echo \\"',
+      'echo "a \\" b" ; /bin/k?ll -9 -1 ; echo "c"',
+      "echo hi # don't\n/bin/k?ll -9 -1\necho it's",
+      "cat <<EOF\ndon't\nEOF\n/bin/k?ll -9 -1\necho it's",
+      "echo hi # <<EOF\n/bin/k?ll -9 -1\nEOF",
+    ];
+    for (const c of hidden) expect(denied(respond(c)), c).toBe(true);
+    for (const c of ["rg '(foo|bar)$' src", "cat > notes.md <<'EOF'\n* it's\nEOF", 'cat <<E"O"F\n* x\nEOF']) expect(denied(respond(c)), c).toBe(false);
+  });
+  it('(43i) the qa-tester agent file and the docs say what the guard does with the tmux calls of the agent: control refused, capture-pane -p passes, the way out', () => {
+    const agent = readFileSync(join(process.cwd(), 'agents', 'qa-tester.md'), 'utf8');
+    expect(agent).toMatch(/Under a provider session the Bash hook refuses tmux control \(`tmux new-session`, `tmux send-keys`, `tmux kill-session`\) and passes `tmux capture-pane -t \{name\} -p`/);
+    expect(agent).toMatch(/start the service in the background of your own shell .* and read its log, or ask the lead/);
+    const docs = readFileSync(join(process.cwd(), 'docs', 'HOOKS.md'), 'utf8');
+    expect(docs).toMatch(/so a qa-tester agent runs under the hook there: `agents\/qa-tester\.md` says so in one sentence/);
+    expect(docs).not.toMatch(/so under a provider the instruction is not run/);
+    for (const c of ['tmux new-session -d -s qa-1', 'tmux send-keys -t qa-1 ls Enter', 'tmux kill-session -t qa-1']) expect(denied(respond(c)), c).toBe(true);
+    expect(denied(respond('tmux capture-pane -t qa-1 -p'))).toBe(false);
   });
   it('(41a) the refusals of the kill family say why and what to do instead: the pid of this session, a signal 0, the lead on the host', () => {
     const cases = [

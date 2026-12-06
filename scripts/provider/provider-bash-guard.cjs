@@ -42,7 +42,8 @@
 // transport options -H/--host and -M/--machine keep their value off the verb),
 // the action of trap (trap 'kill -9 -1' EXIT; the signal specs are case-insensitive and may carry SIG), and ending another task (provider-task kill, also
 // through node with options). A command whose text holds tmux (or kill-server, kill-session, kill-window) is refused unless the whole command is one plain call of a short list of
-// read-only tmux calls (tmuxRuleDenial): the guard does not read shell syntax for tmux. Quoting workarounds are
+// read-only tmux calls (tmuxRuleDenial): the guard does not read shell syntax for tmux. The program word of every statement (one split, splitStatements: function and case bodies, $( ), <( ), backticks, find -exec, xargs
+// with a replacement string, a launcher and the words behind it) must not be built by an expansion, a brace, a glob or a glob group; text that this shell does not run (quoted spans, here-document bodies) is no program word. Quoting workarounds are
 // dissected: ANSI C escapes are decoded ($'\\x6b\\x69\\x6c\\x6c' is kill) and the command values of wrapper options
 // (su -c and --session-command anywhere in the segment, env -S, flock -c, script -c, runuser -c) are checked, glued, in the long = form and
 // as getopt abbreviations of the long flags, also 3 character ones (su --comm, xargs --a); env with an option and no command prints the environment and
@@ -556,14 +557,14 @@ const heredocSpans = (text) => { // the bodies of the here-documents of the text
   for (const m of text.matchAll(/(?<!<)<<-?[ \t]*([A-Za-z_]\w*)[^\n]*\n/g)) {
     const from = m.index + m[0].length;
     const end = text.slice(from).search(new RegExp(`^\\t*${m[1]}\\s*$`, 'm'));
-    out.push([from, end < 0 ? text.length : from + end]);
+    out.push({ from, to: end < 0 ? text.length : from + end, name: m[1] });
   }
   return out;
 };
 const inertRanges = (text) => {
   const out = [];
   for (const m of text.matchAll(/(?:^|[\s;&|])(#[^\n]*)/g)) out.push([m.index + m[0].length - m[1].length, m.index + m[0].length]);
-  return [...out, ...heredocSpans(text)];
+  return [...out, ...heredocSpans(text).map(({ from, to }) => [from, to])];
 };
 const variableWrites = (name, source, nest = 0, scopeAt = Infinity, quoted = [], base = 0) => {
   const text = source.replaceAll(GLUE, ' '); // a quoted span keeps its whitespace as the glue byte: let "pid += 1" is the words of one expression
@@ -1628,6 +1629,78 @@ const commandStateDenial = (text) => {
 // delimiter is not quoted; a span in single quotes is read like one in double quotes, fail closed): a match that begins in the code of a substitution is read as before. The words of a nested shell (sh -c,
 // eval, trap, watch, su -c, flock -c) are read as a command line of their own by the layers, and the exemption does not touch the checks of kill, tmux and the other walks.
 // A body whose here-document is read by a shell, an interpreter of stdin or a launcher stays read as commands (bash <<EOF, sh <<'EOF' | ..., ssh host <<EOF, . /dev/stdin <<EOF).
+// The quoted spans and here-document bodies of a command read the way bash reads them: a backslash escapes the next character, a single quote ends at the next single quote, a double quote at the next
+// unescaped double quote, a # that starts a word begins a comment, and the body of a here-document runs from the line behind its operator to the line that holds the delimiter alone. The exemption of
+// inertContext relies on the pairing of quotes that the text was built with (a regular expression, which does not know escapes, comments or here-documents): it is granted only when this reading
+// pairs the quotes the same way. Returns null when the text holds what the reading does not follow (ANSI C and localized quoting, a substitution, a backtick or a ${ inside double quotes, an unterminated quote).
+const quoteScan = (s) => {
+  const spans = [];
+  const bodies = [];
+  const pending = [];
+  let i = 0;
+  const hasDelimiter = (line, h) => (h.tabs ? line.replace(/^\t+/, '') : line) === h.name;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === '\\') { i += 2; continue; }
+    if (c === '$' && (s[i + 1] === "'" || s[i + 1] === '"')) return null; // ANSI C and localized quoting
+    if (c === "'") { const e = s.indexOf("'", i + 1); if (e < 0) return null; spans.push([i, e + 1]); i = e + 1; continue; }
+    if (c === '"') {
+      let j = i + 1;
+      while (j < s.length && s[j] !== '"') {
+        if (s[j] === '\\') { j += 2; continue; }
+        if (s[j] === '`' || (s[j] === '$' && (s[j + 1] === '(' || s[j + 1] === '{'))) return null;
+        j++;
+      }
+      if (j >= s.length) return null;
+      spans.push([i, j + 1]);
+      i = j + 1;
+      continue;
+    }
+    if (c === '#' && (i === 0 || /[\s;&|()<>]/.test(s[i - 1]))) { const e = s.indexOf('\n', i); if (e < 0) break; i = e; continue; }
+    if (c === '<' && s[i + 1] === '<' && s[i + 2] !== '<' && s[i - 1] !== '<') {
+      let j = i + 2;
+      const tabs = s[j] === '-';
+      if (tabs) j++;
+      while (s[j] === ' ' || s[j] === '\t') j++;
+      let name = '';
+      let quoted = false;
+      while (j < s.length && !/[\s;&|()<>]/.test(s[j])) {
+        if (s[j] === '\\') { quoted = true; j++; if (j < s.length) name += s[j++]; }
+        else if (s[j] === "'" || s[j] === '"') { const e = s.indexOf(s[j], j + 1); if (e < 0) return null; quoted = true; spans.push([j, e + 1]); name += s.slice(j + 1, e); j = e + 1; }
+        else name += s[j++];
+      }
+      if (name) pending.push({ name, tabs, quoted });
+      i = j;
+      continue;
+    }
+    if (c === '\n' && pending.length) {
+      let at = i + 1;
+      for (const h of pending) {
+        const from = at;
+        let end = -1;
+        while (at <= s.length) {
+          const e = s.indexOf('\n', at);
+          const line = s.slice(at, e < 0 ? s.length : e);
+          if (hasDelimiter(line, h)) { end = at; at = e < 0 ? s.length + 1 : e + 1; break; }
+          if (e < 0) { at = s.length + 1; break; }
+          at = e + 1;
+        }
+        bodies.push({ from, to: end < 0 ? s.length : end, name: h.name, quoted: h.quoted });
+      }
+      pending.length = 0;
+      i = Math.min(at, s.length);
+      continue;
+    }
+    i++;
+  }
+  return { spans, bodies };
+};
+// The regular expression that pairs the quotes of the text (reasonCore) must agree with the reading above, for the spans outside the here-document bodies.
+const quotesAgree = (stripped, scan) => {
+  const inBody = (at) => scan.bodies.some((b) => at >= b.from && at < b.to);
+  const paired = [...stripped.matchAll(/"[^"]*"|'[^']*'/g)].filter((m) => !inBody(m.index));
+  return paired.length === scan.spans.length && paired.every((m, k) => m.index === scan.spans[k][0] && m.index + m[0].length === scan.spans[k][1]);
+};
 const heredocRunner = (text) => /\/dev\/(?:stdin|fd)|\/proc\/self\/fd|(?:^|[\s;&|(){}`])\.\s/.test(text) || (text.match(/[\w./-]+/g) ?? []).some((w) => HEREDOC_RUNNERS.has(base(w)));
 const inertContext = (text, quoted, heredocs) => {
   const ranges = [...quoted.map(([from, to]) => ({ from, to, code: true })), ...heredocs];
@@ -1900,8 +1973,11 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
   const state = commandStateDenial(text);
   if (state) return state;
   const statements = splitStatements(text);
-  const heredocQuoted = [...stripped.matchAll(/(?<!<)<<-?[ \t]*((?:["'\\]*[A-Za-z_]\w*)+["'\\]*)/g)].map((m) => /["'\\]/.test(m[1])); // a delimiter with a quote or a backslash makes the body literal: no substitution runs in it
-  const inert = inertContext(text, quoted, heredocRunner(text) ? [] : heredocSpans(text).map(([from, to], k) => ({ from: from - 1, to, code: heredocQuoted[k] !== true })));
+  const scan = quoteScan(stripped);
+  const trusted = scan !== null && quotesAgree(stripped, scan); // the quotes are paired as bash pairs them: only then is the text of a quoted span or a here-document body known to be text
+  const spans = trusted ? heredocSpans(text) : [];
+  const alike = trusted && spans.length === scan.bodies.length && spans.every((h, k) => h.name === scan.bodies[k].name); // the bodies of the text are the bodies of the reading, in order; a << inside a comment, a quote or behind a backslash gives a different list
+  const inert = inertContext(text, trusted ? quoted : [], alike && !heredocRunner(text) ? spans.map(({ from, to }, k) => ({ from: from - 1, to, code: !scan.bodies[k].quoted })) : []); // a delimiter with a quote or a backslash makes the body literal: no substitution runs in it
   const expanded = expansionAtCommand(text, statements, inert);
   if (expanded) return expanded;
   const listed = processLoopDenial(text);
