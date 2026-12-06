@@ -268,6 +268,29 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(text).not.toContain('MARKER-PS11-SECRET');
     expect(text).toContain('Contents of'); // the chain file itself is not covered by the ask rule
   });
+  it('(PS-24) a long valid glob of a project rule does not open the import it names, and a rule list of a shape that cannot be judged refuses the start', () => {
+    const f = fixture();
+    const repo = f.writeProject(JSON.stringify({ permissions: { deny: [`Read(${'*'.repeat(8000)}private/x.md)`] } }));
+    writeFileSync(join(repo, 'CLAUDE.md'), '- @private/x.md\n- @pub/x.md\n');
+    mkdirSync(join(repo, 'private'), { recursive: true });
+    mkdirSync(join(repo, 'pub'), { recursive: true });
+    writeFileSync(join(repo, 'private', 'x.md'), 'MARKER-PS24-SECRET\n');
+    writeFileSync(join(repo, 'pub', 'x.md'), 'MARKER-PS24-OPEN\n');
+    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    expect(text).not.toContain('MARKER-PS24-SECRET');
+    expect(text).toContain('MARKER-PS24-OPEN');
+    expect(r.stderr).toContain(join(repo, 'private', 'x.md'));
+    const bad = fixture();
+    const repo2 = bad.writeProject(JSON.stringify({ permissions: { deny: { rule: 'Read(/private/**)' } } }));
+    writeFileSync(join(repo2, 'CLAUDE.md'), 'MARKER-PS24-NEVER\n');
+    const r2 = bad.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo2 });
+    expect(r2.status).toBe(2);
+    expect(r2.called).toBe(false);
+    expect(r2.stderr).toContain('holds a deny list that is neither a text nor a list');
+    expect(bad.rows().at(-1)).toMatchObject({ result: 'aborted-project-settings', session_id: null });
+  });
   it('(PS-12) carried deny rules keep ordered duplicates: a deny, an exemption and the same deny again leave no exemption, the pre-read refuses the exempt file', () => {
     const f = fixture();
     const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Read(/private/**)', 'Read(!/private/open/**)', 'Read(/private/**)'] } }));

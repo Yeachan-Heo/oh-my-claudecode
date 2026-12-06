@@ -14,7 +14,8 @@
 // drive path led by a slash (/C:/repo/a.md), the spelling the anchored rules carry after their
 // leading slash; a UNC path keeps its two leading slashes (//server/share/a.md). Elsewhere the
 // path is returned as given.
-const { win32: win32Path } = require('node:path');
+const { realpathSync } = require('node:fs');
+const { basename, dirname, join, resolve, win32: win32Path } = require('node:path');
 
 const isWindows = (platform) => platform === 'win32';
 
@@ -86,4 +87,21 @@ function pathWithin(path, root, platform = process.platform) {
   return r.length > 0 && r.length <= p.length && r.every((segment, i) => p[i] === segment);
 }
 
-module.exports = { canonicalPath, canonicalPattern, escapeGlob, matchForms, parentOf, pathWithin };
+// The physical path of a directory: its real path, or when the directory (or the tail of its path)
+// does not exist or cannot be read, the real path of the deepest ancestor that resolves with the
+// missing tail joined back on, so a working directory given through a link keeps its physical
+// ancestors whether or not it exists. One loop over the ancestors, no recursion.
+function physicalPath(p) {
+  let current = resolve(p);
+  const tail = [];
+  for (;;) {
+    try { return join(realpathSync(current), ...tail); } catch {
+      const parent = dirname(current);
+      if (parent === current) return join(current, ...tail);
+      tail.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+
+module.exports = { canonicalPath, canonicalPattern, escapeGlob, matchForms, parentOf, pathWithin, physicalPath };

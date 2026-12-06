@@ -4,7 +4,7 @@
 // filters (document extensions, secret names, secrets directories, the task-area boundary, a
 // carried project deny rule) and the per-file and total byte budgets.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp } from './_helpers.mjs';
@@ -1108,6 +1108,166 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     const short = read(dir, { totalLimit: joined - 1 });
     expect(short.entries.length).toBe(2);
     expect(short.warnings.some((w) => w.includes(join(dir, 'b.md')) && w.includes('total limit'))).toBe(true);
+  });
+  it('(WI-68) a rule of thousands of stars is matched without recursion: the import it names is refused for the project, user and managed lists, deny and ask alike, and a path it does not name still passes', () => {
+    const home = join(tmp.dir, 'home');
+    for (const rule of [`Read(//${'*'.repeat(8000)}private/x.md)`, `Read(//${'**/'.repeat(8000)}private/x.md)`, `Read(//w/pri${'*'.repeat(8000)}vate/x.md)`]) {
+      expect(instructions.coveredByDeny('/w/private/x.md', [rule], { home, platform: 'linux' }), rule.slice(0, 20)).toBe(true);
+      expect(instructions.coveredByDeny('/w/public/y.md', [rule], { home, platform: 'linux' }), rule.slice(0, 20)).toBe(false);
+    }
+    const rule = `Read(//${'*'.repeat(8000)}private/x.md)`;
+    for (const name of ['denyFn', 'askFn', 'userDenyFn', 'userAskFn', 'managedDenyFn', 'managedAskFn']) {
+      const dir = work({ 'CLAUDE.md': '- @private/x.md\n- @pub/x.md\n', 'private/x.md': 'MARKER-PRIV-wi68\n', 'pub/x.md': 'MARKER-PUB-wi68\n' });
+      const r = read(dir, { [name]: (p) => instructions.coveredByDeny(p, [rule], { home }) });
+      expect(carried(r), name).not.toContain(join(dir, 'private/x.md'));
+      expect(carried(r), name).toContain(join(dir, 'pub/x.md'));
+    }
+  });
+  it('(WI-69) the patterns that make a backtracking matcher blow up are judged in one pass with the exact answer: star-letter runs, repeated double-star directories, long runs of classes, many brace groups, nesting up to the limit, and a rule beyond the step budget counts as covered', () => {
+    const judge = (pattern, path) => instructions.coveredByDeny(path, [`Read(//${pattern})`], { platform: 'linux', home: '/h' });
+    const started = Date.now();
+    expect(judge(`w/${'*a'.repeat(30)}b`, `/w/${'a'.repeat(50)}`)).toBe(false);
+    expect(judge(`w/${'*a'.repeat(30)}b`, `/w/${'a'.repeat(50)}b`)).toBe(true);
+    expect(judge(`w/${'**/'.repeat(500)}x.md`, '/w/a/b/c/x.md')).toBe(true);
+    expect(judge(`w/${'**/'.repeat(500)}x.md`, '/w/a/b/c/y.md')).toBe(false);
+    expect(judge(`w/${'**/'.repeat(6000)}x.md`, '/w/a/b/c/x.md')).toBe(true);
+    expect(judge(`w/${'**/'.repeat(6000)}x.md`, '/w/a/b/c/y.md')).toBe(false);
+    expect(judge(`w/${'*/**/'.repeat(300)}x.md`, `/w/${'a/'.repeat(400)}x.md`)).toBe(true);
+    expect(judge(`w/${'*/**/'.repeat(300)}x.md`, `/w/${'a/'.repeat(200)}x.md`)).toBe(false);
+    expect(judge(`w/${'[ab]'.repeat(8000)}`, `/w/${'a'.repeat(8000)}`)).toBe(true);
+    expect(judge(`w/${'[ab]'.repeat(8000)}`, `/w/${'a'.repeat(7999)}c`)).toBe(false);
+    expect(judge(`w/[${'abcdefghij'.repeat(800)}]q`, '/w/aq')).toBe(true);
+    expect(judge(`w/[${'abcdefghij'.repeat(800)}]q`, '/w/zq')).toBe(false);
+    expect(judge(`w/${'{a,b}'.repeat(500)}`, `/w/${'ab'.repeat(250)}`)).toBe(true);
+    expect(judge(`w/${'{a,b}'.repeat(500)}`, `/w/${'ab'.repeat(250)}c`)).toBe(false);
+    expect(judge(`w/${'{a,'.repeat(10)}z${'}'.repeat(10)}`, '/w/z')).toBe(true);
+    expect(judge(`w/${'{a,'.repeat(10)}z${'}'.repeat(10)}`, '/w/q')).toBe(false);
+    expect(judge(`w/${'{a,'.repeat(65)}z${'}'.repeat(65)}`, '/w/q')).toBe(true); // nesting beyond the limit cannot be read: covered
+    expect(judge(`w/${'{a,'.repeat(3000)}z${'}'.repeat(3000)}`, '/w/q')).toBe(true);
+    expect(judge(`w/${'*a'.repeat(3000)}b`, `/w/${'a'.repeat(4000)}`)).toBe(true); // beyond the step budget: covered, not guessed
+    expect(judge(`w/${'['.repeat(20000)}`, '/w/q')).toBe(true); // a rule too large to read
+    expect(Date.now() - started).toBeLessThan(20000);
+  });
+  it('(WI-70) whatever the rule list holds that cannot be judged covers the path: a list that is no list, a rule that is no text, a Read rule that does not parse, a failing option, while a class out of order and the rules of other tools cover nothing', () => {
+    const home = join(tmp.dir, 'home');
+    const covered = (rules, p = '/w/a/x.md') => instructions.coveredByDeny(p, rules, { home, platform: 'linux' });
+    expect(covered(undefined)).toBe(true);
+    expect(covered(null)).toBe(true);
+    expect(covered('Read(//w/**)')).toBe(true);
+    expect(covered({ length: 0 })).toBe(true);
+    expect(covered([42])).toBe(true);
+    expect(covered([null])).toBe(true);
+    expect(covered([{ rule: 'Read' }])).toBe(true);
+    expect(covered(['Read(//w/other/**)', 7])).toBe(true);
+    expect(covered(['Read(//w/other/**'])).toBe(true);
+    expect(covered(['Read (//w/other/**)'])).toBe(true);
+    expect(covered([' Read(//w/a/**) '])).toBe(true); // surrounding blanks do not hide the rule
+    expect(covered(['Read(//w/a/\n**)'])).toBe(false);
+    expect(covered(['Read(//w/[z-a]/x.md)'])).toBe(false); // a class out of order never matches (the host reading)
+    expect(covered(['Read(//w/[z-a]/x.md)', 'Read(//w/a/x.md)'])).toBe(true);
+    expect(covered(['Bash(git push:*)', 'WebFetch', 'Edit(//w/a/**)', 'ReadMcpResource'])).toBe(false); // other tools: nothing to judge
+    expect(covered([])).toBe(false);
+    expect(covered(['Read(~/vault/**)'], '/w/a/x.md')).toBe(false);
+    expect(instructions.coveredByDeny('/w/a/x.md', ['Read(//w/other/**)'], { get home() { throw new Error('injected'); } })).toBe(true); // an option that fails
+    expect(instructions.coveredByDeny({ toString() { throw new Error('injected'); } }, ['Read(//w/other/**)'], { home })).toBe(true); // a path that cannot be read
+    const hostile = [];
+    Object.defineProperty(hostile, 0, { get() { throw new Error('injected'); } });
+    expect(instructions.coveredByDeny('/w/a/x.md', hostile, { home })).toBe(true); // a list that fails when it is read
+  });
+  it('(WI-71) a rule predicate of the caller that throws, answers with no plain false or is no function covers the path: every file is refused, with one line, and a predicate that throws for one file refuses that file only', () => {
+    const names = ['denyFn', 'askFn', 'userDenyFn', 'userAskFn', 'managedDenyFn', 'managedAskFn'];
+    for (const name of names) {
+      for (const [label, predicate] of [['throws', () => { throw new RangeError('injected'); }], ['undefined', () => undefined], ['truthy text', () => 'no'], ['not a function', 'deny everything']]) {
+        const dir = work({ 'CLAUDE.md': '- @imp.md\n', 'imp.md': 'MARKER-IMP-wi71\n' });
+        const r = read(dir, { [name]: predicate });
+        expect(carried(r), `${name} ${label}`).toEqual([]);
+        expect(r.warnings.some((w) => w.includes(join(dir, 'CLAUDE.md'))), `${name} ${label}`).toBe(true);
+      }
+      const dir = work({ 'CLAUDE.md': '- @imp.md\n- @ok.md\n', 'imp.md': 'MARKER-IMP-wi71\n', 'ok.md': 'MARKER-OK-wi71\n' });
+      const only = read(dir, { [name]: (p) => { if (p.endsWith('imp.md')) throw new RangeError('injected'); return false; } });
+      expect(carried(only), name).toEqual([join(dir, 'CLAUDE.md'), join(dir, 'ok.md')]);
+      expect(only.warnings.some((w) => w.includes(join(dir, 'imp.md'))), name).toBe(true);
+      const none = read(dir, { [name]: null });
+      expect(carried(none), name).toEqual([join(dir, 'CLAUDE.md'), join(dir, 'imp.md'), join(dir, 'ok.md')]); // no predicate: no rule of that source
+    }
+  });
+  const loadPatched = (patches) => {
+    const modulePath = require.resolve('../../../scripts/provider/lib/instructions.cjs');
+    const originals = [];
+    delete require.cache[modulePath];
+    for (const [mod, name, patch] of patches) { originals.push([mod, name, mod[name]]); mod[name] = patch(mod[name]); }
+    try {
+      return require(modulePath); // loaded while the patches stand: the module binds the functions it finds
+    } finally {
+      for (const [mod, name, original] of originals) mod[name] = original;
+      delete require.cache[modulePath];
+    }
+  };
+  it('(WI-72) a failure injected into any file-system call of the judgement of one import refuses that import with one line, never reads it, never stops the run and leaves the other files alone', () => {
+    const fs = require('node:fs');
+    for (const name of ['existsSync', 'realpathSync', 'statSync', 'openSync', 'fstatSync', 'readSync']) {
+      const dir = work({ 'CLAUDE.md': '- @imp.md\n- @ok.md\n', 'imp.md': 'MARKER-IMP-wi72\n', 'ok.md': 'MARKER-OK-wi72\n' });
+      let target = null;
+      const patches = [];
+      if (['existsSync', 'realpathSync', 'statSync', 'openSync'].includes(name)) {
+        patches.push([fs, name, (orig) => (p, ...a) => { if (String(p).endsWith('imp.md')) throw new RangeError('injected'); return orig(p, ...a); }]);
+      } else {
+        patches.push([fs, 'openSync', (orig) => (p, ...a) => { const fd = orig(p, ...a); if (String(p).endsWith('imp.md')) target = fd; return fd; }]);
+        patches.push([fs, name, (orig) => (fd, ...a) => { if (fd === target) throw new RangeError('injected'); return orig(fd, ...a); }]);
+        patches.push([fs, 'closeSync', (orig) => (fd) => { if (fd === target) target = null; return orig(fd); }]); // a number is reused after the close
+      }
+      const patched = loadPatched(patches);
+      let r = null;
+      expect(() => { r = patched.projectInstructions(dir, { home: join(tmp.dir, 'home') }); }, name).not.toThrow();
+      const files = r.entries.map((e) => e.file).filter((f) => f.startsWith(dir));
+      expect(files, name).toEqual([join(dir, 'CLAUDE.md'), join(dir, 'ok.md')]);
+      expect(r.warnings.some((w) => w.includes(join(dir, 'imp.md'))), name).toBe(true);
+      expect(JSON.stringify(r.warnings), name).not.toContain('MARKER-IMP-wi72');
+    }
+  });
+  it('(WI-73) a failure of the Markdown reading takes no import from the file, a failure of the home directory takes none either and refuses a rule that names it, and the file itself keeps its place', () => {
+    const notes = [];
+    expect(instructions.instructionImports({ replace() { throw new RangeError('injected'); } }, '/d', '/h', 'linux', notes)).toEqual([]);
+    expect(notes.length).toBe(1);
+    const patched = loadPatched([[require('node:os'), 'homedir', () => () => { throw new Error('no home'); }]]);
+    const dir = work({ 'CLAUDE.md': '- @~/x.md\n- @a.md\n', 'a.md': 'MARKER-A-wi73\n' });
+    const r = patched.projectInstructions(dir, { configDir: join(tmp.dir, 'cfg'), area: [dir], totalLimit: null });
+    expect(r.entries.map((e) => e.file).filter((f) => f.startsWith(dir))).toEqual([join(dir, 'CLAUDE.md')]);
+    expect(r.warnings.some((w) => w.includes(join(dir, 'CLAUDE.md')) && w.includes('imports could not be read'))).toBe(true);
+    expect(patched.coveredByDeny('/w/a.md', ['Read(~/vault/**)'], { platform: 'linux' })).toBe(true); // a rule that needs the home, without one
+    expect(patched.coveredByDeny('/w/a.md', ['Read(//w/z/**)'], { platform: 'linux' })).toBe(false); // a rule that does not
+  });
+  it('(WI-74) a settings file whose permissions block, list or rule has a shape that cannot be judged refuses the start for the project, user and managed source; a blank rule and an allow list of any shape do not', () => {
+    const dir = work({});
+    const sources = (file) => [
+      ['project', () => settings.projectRestrictions([{ file, dirs: [dir] }], dir, 'linux')],
+      ['user', () => settings.userRestrictions(file, dir, 'linux')],
+      ['managed', () => settings.managedRestrictions(file, dir, 'linux')],
+    ];
+    const bad = [{ permissions: 'x' }, { permissions: [] }, { permissions: null }, { permissions: { deny: {} } }, { permissions: { deny: [1] } }, { permissions: { ask: [null] } }, { permissions: { deny: ['Read(a)', {}] } }, { permissions: { ask: 5 } }, { permissions: { deny: true } }, { permissions: { ask: [['Read(a)']] } }];
+    for (const body of bad) {
+      const file = join(dir, 'settings.json');
+      writeFileSync(file, JSON.stringify(body));
+      for (const [source, load] of sources(file)) expect(load, `${source} ${JSON.stringify(body)}`).toThrow(/settings file .* (permissions block|deny|ask)/);
+    }
+    for (const body of [{}, { permissions: {} }, { permissions: { deny: ' ' } }, { permissions: { deny: ['  ', 'Read(/a/**)'] } }, { permissions: { allow: [1, {}] } }, { permissions: { allow: 'WebFetch', deny: 'Read(/a/**)' } }]) {
+      const file = join(dir, 'settings.json');
+      writeFileSync(file, JSON.stringify(body));
+      for (const [source, load] of sources(file)) expect(load, `${source} ${JSON.stringify(body)}`).not.toThrow();
+    }
+  });
+  it('(WI-75) a rule with a line break is anchored like any other, and a relative rule is anchored on the physical path of a directory that does not exist yet behind a link', () => {
+    const rules = settings.anchorProjectRulesFor('linux', 'Read(a\nb)', '/w');
+    expect(rules).toEqual(['Read(//w/a\nb)', 'Read(//w/**/a\nb)']);
+    expect(instructions.coveredByDeny('/w/a\nb', rules, { platform: 'linux' })).toBe(true);
+    expect(instructions.coveredByDeny('/w/c', rules, { platform: 'linux' })).toBe(false);
+    const base = work({});
+    const link = join(tmp.dir, `link-wi75-${counter}`);
+    symlinkSync(base, link);
+    const anchored = settings.anchorProjectRulesFor('linux', 'Read(/private/*)', join(link, 'missing'));
+    expect(anchored).toEqual([`Read(//${join(realpathSync(base), 'missing', 'private', '*').slice(1)})`]);
+    const covered = (p) => instructions.coveredByDeny(p, anchored, { platform: 'linux' });
+    expect(covered(join(realpathSync(base), 'missing', 'private', 'sub', 'n.md'))).toBe(true);
   });
 });
 // Platform-aware path judgments: the area containment, the secrets-directory segments and the team

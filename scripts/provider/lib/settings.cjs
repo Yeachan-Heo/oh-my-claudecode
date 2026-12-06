@@ -11,7 +11,7 @@ const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, mkdi
 const { basename, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
 const { ProfileError, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
 const { providerEnv } = require('./env.cjs');
-const { canonicalPath, canonicalPattern, escapeGlob, parentOf, pathWithin } = require('./pathform.cjs');
+const { canonicalPath, canonicalPattern, escapeGlob, parentOf, pathWithin, physicalPath } = require('./pathform.cjs');
 
 const DEFAULT_HELPER = join(__dirname, '..', 'provider-key-helper.cjs');
 const GUARD_MATCHER = 'Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob';
@@ -307,7 +307,7 @@ function projectSettingSources(dir) {
 // Glob characters of a directory (braces included: the matcher judges a brace group like the host
 // does at tool time) are escaped, so that the directory matches literally. A rule with
 // nothing to write in comes back as it is, as the only element of the list.
-const PROJECT_PATH_RULE = /^(Read|Edit|Write|MultiEdit)\((.*)\)$/;
+const PROJECT_PATH_RULE = /^(Read|Edit|Write|MultiEdit)\(([\s\S]*)\)$/;
 // The anchor and the pattern are written in the canonical spelling of pathform.cjs, so on Windows
 // (the platform argument; the default is this process) a backslash directory and a backslash
 // relative pattern come out as the same //C:/repo/... form the pre-read matches the judged paths
@@ -335,7 +335,7 @@ function anchorProjectRulesFor(platform, rule, ...dirs) {
     // paths, so a working directory given through a symlink must anchor the rules where those
     // paths lie. resolve when realpath fails (a directory that does not exist judges like before).
     let base = '';
-    if (dir.length > 1) { let d; try { d = realpathSync(dir); } catch { d = (platform === 'win32' ? win32Path.resolve : resolve)(dir); } base = canonicalPath(d, platform).replace(/\/+$/, ''); }
+    if (dir.length > 1) { let d; try { d = realpathSync(dir); } catch { d = platform === 'win32' ? win32Path.resolve(dir) : physicalPath(dir); } base = canonicalPath(d, platform).replace(/\/+$/, ''); }
     let rest = pattern;
     for (;;) {
       if (rest.startsWith('./')) rest = rest.slice(2);
@@ -388,6 +388,24 @@ function readSettingsText(file, label) {
   } finally { closeSync(fd); }
 }
 const plainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+// The deny or ask rules of one permissions block, as a list of texts. A block or a list of another
+// shape, and a rule that is not text, cannot be judged: the file throws like a file that is not JSON,
+// so the start is refused instead of running a worker on a Read boundary it could not judge (the
+// host may read such a file another way, and a rule silently dropped could be the one that guards
+// the file an import names).
+function permissionsOf(data, label, file) {
+  if (data.permissions === undefined) return {};
+  if (!plainObject(data.permissions)) throw new Error(`${label} settings file ${file} holds a permissions block that is not an object`);
+  return data.permissions;
+}
+function ruleList(permissions, list, label, file) {
+  const value = permissions[list];
+  if (value === undefined) return [];
+  const rules = typeof value === 'string' ? [value] : value;
+  if (!Array.isArray(rules)) throw new Error(`${label} settings file ${file} holds a ${list} list that is neither a text nor a list`);
+  if (rules.some((rule) => typeof rule !== 'string')) throw new Error(`${label} settings file ${file} holds a ${list} rule that is not a text`);
+  return rules;
+}
 
 // What restricts only, read from `sources` in their order for a worker that runs in `dir`: the deny
 // rules and the ask rules (hooks are counted, never carried). A source is a file, or a { file, dirs } entry of
@@ -399,7 +417,7 @@ const plainObject = (value) => Boolean(value) && typeof value === 'object' && !A
 // order, duplicates included: a rule list is judged last match wins, and dropping a repeated rule
 // would move the match of the rules behind it (a deny, an exemption, the same deny again would
 // decide differently without the last deny). What is not carried (every element of the allow list,
-// elements that are not text, every hook group) is counted per file in `skipped`, so that it does not get lost without a
+// a rule that is blank, every hook group) is counted per file in `skipped`, so that it does not get lost without a
 // trace: the caller prints one stderr line per file and the counts into the start row.
 function projectRestrictions(sources, dir, platform = process.platform) {
   const restrictions = { deny: [], ask: [], skipped: [] };
@@ -415,15 +433,14 @@ function projectRestrictions(sources, dir, platform = process.platform) {
     try { data = JSON.parse(text); } catch { throw new Error(`project settings file ${file} is not JSON`); }
     if (!plainObject(data)) throw new Error(`project settings file ${file} is not a JSON object`);
     const dropped = { file, rules: 0, hooks: 0 };
-    const permissions = plainObject(data.permissions) ? data.permissions : {};
+    const permissions = permissionsOf(data, 'project', file);
     // Every element of the allow list widens the worker and is not carried: counted per file, so it
     // does not vanish without a trace.
     const allow = typeof permissions.allow === 'string' ? [permissions.allow] : Array.isArray(permissions.allow) ? permissions.allow : [];
     dropped.rules += allow.length;
     for (const list of ['deny', 'ask']) {
-      const rules = typeof permissions[list] === 'string' ? [permissions[list]] : Array.isArray(permissions[list]) ? permissions[list] : [];
-      for (const rule of rules) {
-        if (typeof rule !== 'string' || !rule.trim()) { dropped.rules += 1; continue; }
+      for (const rule of ruleList(permissions, list, 'project', file)) {
+        if (!rule.trim()) { dropped.rules += 1; continue; }
         for (const carried of anchorProjectRulesFor(platform, rule, ...dirs)) restrictions[list].push(carried);
       }
     }
@@ -448,8 +465,8 @@ function projectRestrictions(sources, dir, platform = process.platform) {
 // with /** or /* behind it, in deny and ask), while //path, ~/path, the whole-tool spellings and
 // rules of other tools pass through unchanged. A missing file is empty. A file that cannot be read,
 // is not JSON or is not an object throws, like projectRestrictions: the start is refused instead of
-// running a worker on a Read boundary it could not judge. A rule that is not text is skipped (the
-// file itself is not carried anywhere).
+// running a worker on a Read boundary it could not judge. A permissions block, a list or a rule
+// of another shape throws too (see permissionsOf); a blank rule is skipped.
 function restrictionsForPreRead(file, cwd, label, platform = process.platform) {
   const restrictions = { deny: [], ask: [] };
   const configDir = dirname(file);
@@ -460,11 +477,10 @@ function restrictionsForPreRead(file, cwd, label, platform = process.platform) {
   let data;
   try { data = JSON.parse(text); } catch { throw new Error(`${label} settings file ${file} is not JSON`); }
   if (!plainObject(data)) throw new Error(`${label} settings file ${file} is not a JSON object`);
-  const permissions = plainObject(data.permissions) ? data.permissions : {};
+  const permissions = permissionsOf(data, label, file);
   for (const list of ['deny', 'ask']) {
-    const rules = typeof permissions[list] === 'string' ? [permissions[list]] : Array.isArray(permissions[list]) ? permissions[list] : [];
-    for (const rule of rules) {
-      if (typeof rule !== 'string' || !rule.trim()) continue;
+    for (const rule of ruleList(permissions, list, label, file)) {
+      if (!rule.trim()) continue;
       const m = PROJECT_PATH_RULE.exec(rule);
       const spec = m && m[2].trim();
       const slashed = spec && canonicalPattern(spec, platform);

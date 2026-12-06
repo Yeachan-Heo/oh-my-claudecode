@@ -367,17 +367,22 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     const callerBytes = Buffer.byteLength(append, 'utf8');
     const ruleBytes = rule && advisorPresent ? Buffer.byteLength(rule, 'utf8') : 0;
     const instructionBudget = Math.max(0, Math.min(instructionsLib.TOTAL_LIMIT_ARG, instructionsLib.ARG_BYTE_LIMIT - ruleBytes - 2) - Buffer.byteLength(append, 'utf8'));
-    instructionRead = instructionsLib.projectInstructions(gitCwd, {
-      home,
-      configDir,
-      totalLimit: fileChannel ? instructionsLib.TOTAL_LIMIT_FILE : instructionBudget,
-      denyFn: projectRestrictions ? (p) => instructionsLib.coveredByDeny(p, projectRestrictions.deny, { home }) : null,
-      askFn: projectRestrictions ? (p) => instructionsLib.coveredByDeny(p, projectRestrictions.ask, { home }) : null,
-      userDenyFn: userRestrictions ? (p) => instructionsLib.coveredByDeny(p, userRestrictions.deny, { home }) : null,
-      userAskFn: userRestrictions ? (p) => instructionsLib.coveredByDeny(p, userRestrictions.ask, { home }) : null,
-      managedDenyFn: managedRestrictions ? (p) => instructionsLib.coveredByDeny(p, managedRestrictions.deny, { home }) : null,
-      managedAskFn: managedRestrictions ? (p) => instructionsLib.coveredByDeny(p, managedRestrictions.ask, { home }) : null,
-    });
+    try {
+      instructionRead = instructionsLib.projectInstructions(gitCwd, {
+        home,
+        configDir,
+        totalLimit: fileChannel ? instructionsLib.TOTAL_LIMIT_FILE : instructionBudget,
+        denyFn: projectRestrictions ? (p) => instructionsLib.coveredByDeny(p, projectRestrictions.deny, { home }) : null,
+        askFn: projectRestrictions ? (p) => instructionsLib.coveredByDeny(p, projectRestrictions.ask, { home }) : null,
+        userDenyFn: userRestrictions ? (p) => instructionsLib.coveredByDeny(p, userRestrictions.deny, { home }) : null,
+        userAskFn: userRestrictions ? (p) => instructionsLib.coveredByDeny(p, userRestrictions.ask, { home }) : null,
+        managedDenyFn: managedRestrictions ? (p) => instructionsLib.coveredByDeny(p, managedRestrictions.deny, { home }) : null,
+        managedAskFn: managedRestrictions ? (p) => instructionsLib.coveredByDeny(p, managedRestrictions.ask, { home }) : null,
+      });
+    } catch (e) {
+      // The reading itself failed (a failure the per-file guard could not contain): no instruction is carried, never a partial or unjudged one.
+      instructionRead = { entries: [], warnings: [`project instructions could not be read (${(e && e.code) || 'error'}); none carried`] };
+    }
     for (const warning of instructionRead.warnings) console.error(`provider-worker: ${mask(warning)}`);
     // The whole append of the worker goes into ONE channel. File channel (the default): the append
     // (the caller text first, with the git rule already inside it, then the instructions and the

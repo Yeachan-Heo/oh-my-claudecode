@@ -21,12 +21,15 @@
 // letter-case boundary on Windows; a chain file whose directory lies above the task working
 // directory keeps the old rule and needs no area check: it is the machine rules chain). Every
 // refusal is one line into `warnings` with the path itself and no file content;
-// the start never fails on an instruction file.
+// the start never fails on an instruction file. Whatever cannot be judged refuses (fail closed): an
+// exception, a rule beyond its bounds, a path that cannot be resolved, opened or read, a predicate
+// of the caller that fails; each refuses the one import it concerns with one line and never lets it
+// through.
 
 const { constants: fsConstants, existsSync, fstatSync, openSync, readSync, closeSync, readlinkSync, realpathSync, statSync } = require('node:fs');
 const { homedir } = require('node:os');
-const { basename, dirname, isAbsolute, join, posix: posixPath, resolve, win32: win32Path } = require('node:path');
-const { canonicalPath, canonicalPattern, matchForms, pathWithin } = require('./pathform.cjs');
+const { dirname, isAbsolute, join, posix: posixPath, resolve, win32: win32Path } = require('node:path');
+const { canonicalPath, canonicalPattern, matchForms, pathWithin, physicalPath } = require('./pathform.cjs');
 
 // The two canonical names per directory first, then AGENTS.md, then the nested .claude files the
 // host context discovery reads as well (.claude/CLAUDE.md is where the documented local setup of
@@ -116,17 +119,6 @@ function chainDirectories(dir) {
   for (let d = resolve(dir); dirname(d) !== d; d = dirname(d)) chain.push(d);
   return chain;
 }
-// The physical path of a directory: its real path, or when the directory (or the tail of its path)
-// does not exist or cannot be read, the real path of the deepest ancestor that resolves with the
-// missing tail joined back on, so a working directory given through a link keeps its physical
-// ancestors whether or not it exists.
-function physicalPath(p) {
-  const abs = resolve(p);
-  try { return realpathSync(abs); } catch {
-    const parent = dirname(abs);
-    return parent === abs ? abs : join(physicalPath(parent), basename(abs));
-  }
-}
 
 // Text of one instruction file, or null when there is nothing to carry: a missing file (silently,
 // the host skips it too), a directory or unreadable (one line into `warnings`), an empty file
@@ -213,7 +205,7 @@ const withinArea = (path, area, platform = process.platform) => Array.isArray(ar
 // ({old,new}, nested groups allowed, alternatives separated by commas) match like their
 // counterparts at tool time; \x is the literal x, every other character matches literally. A class
 // or a group that never closes matches its own spelling only (like an unmatched glob character in
-// gitignore), and a pattern that cannot be compiled covers nothing, as before. A negated rule (a
+// gitignore), and a pattern with a class out of order ([z-a], which the host reads as never matching) covers nothing. The matching itself never recurses on the rule or on the path (an automaton simulated over the path, see matchesGlob), and everything else that can go wrong fails closed: an exception, a rule that is no text, a list that is no list, a rule or a judgement beyond its bounds all count as covered. A negated rule (a
 // leading !) never releases here: the host reads a ! pattern relative to the current directory even
 // when /, ~/ or // follows the !, so a negation carves nothing out of the anchored rules the list
 // holds. The whole-tool spellings of the path rules (a rule without a specifier): the host judges a
@@ -223,22 +215,27 @@ const withinArea = (path, area, platform = process.platform) => Array.isArray(ar
 // covers nothing here.
 const WHOLE_TOOL_RULES = new Set(['Read']);
 const WHOLE_READ_STAR = /^Read\(\*\)$/; // the host reads a * specifier like no specifier (Tool(*) == Tool)
-// A canonical absolute path and the directories above it, nearest first, without the file-system
-// root (a UNC path stops before its bare slash too).
-const withAncestors = (form) => {
-  const all = [form];
-  let dir = form;
-  for (;;) {
-    const cut = dir.lastIndexOf('/');
-    if (cut <= 0) break;
-    dir = dir.slice(0, cut);
-    if (/^\/+$/.test(dir)) break;
-    all.push(dir);
-  }
-  return all;
-};
 const escapeLiteral = (c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const escapeClassMember = (c) => c.replace(/[\\\]^-]/g, '\\$&');
+// The bounds of the glob matching. A rule is data of a file the checkout may carry, so neither the
+// time nor the memory of the judgement may depend on how the rule is written: the nesting of brace
+// groups, the number of states one rule compiles to, the characters scanned while a rule is read and
+// the steps one judgement takes are all capped, and a rule or a judgement that exceeds a cap throws
+// GlobLimit, which coveredByDeny reads as covered (the import is refused, never let through).
+const GLOB_BRACE_DEPTH = 64;
+const GLOB_STATE_LIMIT = 200000;
+const GLOB_SCAN_LIMIT = 4000000;
+const GLOB_WORK_LIMIT = 8000000;
+const GLOB_CACHE_LIMIT = 256;
+class GlobLimit extends Error {}
+// A character class that no regular expression can express (a range out of order, [z-a]): the host
+// reads such a class as one that never matches, so the whole rule covers nothing; this is a defined
+// reading, not a failure.
+class GlobUnmatchable extends Error {}
+const chargeScan = (ctx, size) => {
+  ctx.scan += size;
+  if (ctx.scan > GLOB_SCAN_LIMIT) throw new GlobLimit('glob rule too large to read');
+};
 // One character class, p[start] === '[': the content up to the closing bracket, a ] first in the
 // content is a member, and a comma or a brace inside is a member too. A leading ! or ^ is read both
 // ways: the host matches rules with the gitignore package, which takes the ! or ^ as a member (the
@@ -246,7 +243,12 @@ const escapeClassMember = (c) => c.replace(/[\\\]^-]/g, '\\$&');
 // when in doubt, so the class of a leading ! or ^ is any single character without a separator (the
 // union of both readings). Returns the regular-expression source and the index behind the closing
 // bracket, or null when the class never closes.
-const classAt = (p, start) => {
+const classAt = (p, start, ctx) => {
+  const k = classScan(p, start);
+  chargeScan(ctx, (k ? k.end : p.length) - start);
+  return k;
+};
+const classScan = (p, start) => {
   let i = start + 1;
   let negated = false;
   if (p[i] === '!' || p[i] === '^') { negated = true; i += 1; }
@@ -274,91 +276,197 @@ const classAt = (p, start) => {
 // without a top-level comma (a single word or a {1..3} range, which the host does not know either)
 // is that literal reading alone. Returns the alternatives and the index behind the closing brace,
 // or null when the group never closes.
-const braceAt = (p, start, flags, lists) => {
+const braceAt = (p, start, ctx, depth) => {
+  if (depth >= GLOB_BRACE_DEPTH) throw new GlobLimit('glob rule nests too many brace groups');
   const raw = [''];
-  let depth = 0;
+  let nest = 0;
   let i = start + 1;
   for (; i < p.length; i++) {
     const c = p[i];
     if (c === '\\') { raw[raw.length - 1] += c + (p[i + 1] === undefined ? '' : p[i + 1]); if (p[i + 1] !== undefined) i += 1; continue; }
     if (c === '[') {
-      const k = classAt(p, i);
+      const k = classAt(p, i, ctx);
       if (k) { raw[raw.length - 1] += p.slice(i, k.end); i = k.end - 1; continue; }
-    } else if (c === '{') depth += 1;
+    } else if (c === '{') nest += 1;
     else if (c === '}') {
-      if (depth === 0) {
-        const alts = raw.length > 1 ? raw.map((alt) => parseGlob(alt, flags, lists)) : [];
-        alts.push(parseGlob(p.slice(start, i + 1), flags, lists, true));
+      if (nest === 0) {
+        chargeScan(ctx, i - start);
+        const alts = raw.length > 1 ? raw.map((alt) => parseGlob(alt, ctx, depth + 1)) : [];
+        alts.push(parseGlob(p.slice(start, i + 1), ctx, depth + 1, true));
         return { alts, end: i + 1 };
       }
-      depth -= 1;
-    } else if (c === ',' && depth === 0) { raw.push(''); continue; }
+      nest -= 1;
+    } else if (c === ',' && nest === 0) { raw.push(''); continue; }
     raw[raw.length - 1] += c;
   }
+  chargeScan(ctx, p.length - start);
   return null;
 };
 // A whole pattern, or one brace alternative of it, as a list of tokens: a character test (a
 // literal, ? or a class), * (a run without a separator), ** (any run), **/ (any number of whole
-// directories) and a brace group; everything else is literal. A class that cannot be compiled
-// throws, which covers nothing, as before. Every list gets an id for the memo of the matcher. With
-// `literal` the braces are plain characters (the host reading of a group).
-const parseGlob = (p, flags, lists, literal = false) => {
-  const list = { id: lists.length, tokens: [] };
-  lists.push(list);
-  const char = (source) => list.tokens.push({ kind: 'char', re: new RegExp(`^${source}$`, flags) });
+// directories) and a brace group; everything else is literal. Runs of wildcards that read the same
+// as one are merged while the list is built (** after or before * is **, **/ twice is **/ once).
+// A class that no regular expression can express throws GlobUnmatchable (the rule covers nothing,
+// as the host reads it), and a rule that exceeds a bound throws GlobLimit. With `literal` the
+// braces are plain characters (the host reading of a group). The recursion goes only as deep as the
+// brace groups nest, which GLOB_BRACE_DEPTH caps.
+const parseGlob = (p, ctx, depth, literal = false) => {
+  const tokens = [];
+  const push = (token) => {
+    ctx.size += 1;
+    if (ctx.size > GLOB_STATE_LIMIT) throw new GlobLimit('glob rule too large to compile');
+    const last = tokens[tokens.length - 1];
+    if (last) {
+      const run = (kind) => kind === 'star' || kind === 'any';
+      if (run(token.kind) && run(last.kind)) { if (token.kind === 'any') tokens[tokens.length - 1] = token; return; }
+      if (token.kind === 'dirs' && last.kind === 'dirs') return;
+    }
+    tokens.push(token);
+  };
+  const char = (source) => {
+    let re = ctx.classes.get(source);
+    if (!re) {
+      try { re = new RegExp(`^${source}$`, 'i'); } catch { throw new GlobUnmatchable('class out of order'); }
+      ctx.classes.set(source, re);
+    }
+    push({ kind: 'char', re });
+  };
   for (let i = 0; i < p.length; i++) {
     const c = p[i];
     if (c === '\\') { i += 1; if (i < p.length) char(escapeLiteral(p[i])); continue; }
-    if (p.startsWith('**/', i)) { list.tokens.push({ kind: 'dirs' }); i += 2; continue; }
-    if (p.startsWith('**', i)) { list.tokens.push({ kind: 'any' }); i += 1; continue; }
-    if (c === '*') { list.tokens.push({ kind: 'star' }); continue; }
+    if (p.startsWith('**/', i)) { push({ kind: 'dirs' }); i += 2; continue; }
+    if (p.startsWith('**', i)) { push({ kind: 'any' }); i += 1; continue; }
+    if (c === '*') { push({ kind: 'star' }); continue; }
     if (c === '?') { char('[^/]'); continue; }
-    if (c === '[') { const k = classAt(p, i); if (k) { char(k.source); i = k.end - 1; } else char('\\['); continue; }
-    if (c === '{' && !literal) { const k = braceAt(p, i, flags, lists); if (k) { list.tokens.push({ kind: 'brace', alts: k.alts }); i = k.end - 1; } else char('\\{'); continue; }
+    if (c === '[') { const k = classAt(p, i, ctx); if (k) { char(k.source); i = k.end - 1; } else char('\\['); continue; }
+    if (c === '{' && !literal) { const k = braceAt(p, i, ctx, depth); if (k) { push({ kind: 'brace', alts: k.alts }); i = k.end - 1; } else char('\\{'); continue; }
     char(escapeLiteral(c));
   }
-  return list;
+  return tokens;
 };
-// Whether the whole of `text` matches the parsed pattern. A backtracking matcher that remembers
-// the (list, token, position) states that failed: a list always continues the same way (an
-// alternative of a brace group continues behind the group), so a failed state fails again, and
-// the work is polynomial in the pattern and the text however many ** or **/ the pattern holds (a
-// regular expression with one nested group per **/ backtracked exponentially).
-const matchesGlob = (root, text) => {
-  const failed = new Set();
-  const end = text.length;
-  const run = (list, ti, pos, next) => {
-    if (ti === list.tokens.length) return next(pos);
-    const key = `${list.id}:${ti}:${pos}`;
-    if (failed.has(key)) return false;
-    const token = list.tokens[ti];
-    let ok = false;
-    if (token.kind === 'char') ok = pos < end && token.re.test(text[pos]) && run(list, ti + 1, pos + 1, next);
-    else if (token.kind === 'star') {
-      for (let k = pos; !ok; k++) {
-        if (run(list, ti + 1, k, next)) ok = true;
-        else if (k >= end || text[k] === '/') break;
-      }
-    } else if (token.kind === 'any') {
-      for (let k = pos; k <= end && !ok; k++) ok = run(list, ti + 1, k, next);
-    } else if (token.kind === 'dirs') {
-      for (let k = pos; ;) {
-        if (run(list, ti + 1, k, next)) { ok = true; break; }
-        const slash = text.indexOf('/', k);
-        if (slash < 0) break;
-        k = slash + 1;
-      }
-    } else {
-      for (const alt of token.alts) if (run(alt, 0, pos, (after) => run(list, ti + 1, after, next))) { ok = true; break; }
+// The states of the matcher. A rule compiles to a flat automaton, built from the end of the rule
+// backwards so every state knows the state that follows it: a character test, a run without a
+// separator (STAR: stays on while the character is no separator), an any run (ANY: stays on),
+// a directory run (DIRS_S and DIRS_W: S may leave to what follows at once and, on a separator, stays
+// at S, on any other character goes to W, which skips the rest of its directory name and returns to
+// S behind the next separator), a split into the alternatives of a brace group, and the end.
+const G_CHAR = 0;
+const G_STAR = 1;
+const G_ANY = 2;
+const G_DIRS_S = 3;
+const G_DIRS_W = 4;
+const G_SPLIT = 5;
+const G_END = 6;
+const compileGlob = (pattern) => {
+  const ctx = { size: 0, scan: 0, classes: new Map() };
+  const tokens = parseGlob(pattern, ctx, 0);
+  const kinds = [];
+  const arg = [];
+  const out = [];
+  const add = (kind, a, o) => { kinds.push(kind); arg.push(a); out.push(o); return kinds.length - 1; };
+  const build = (list, follow) => {
+    let next = follow;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const t = list[i];
+      if (t.kind === 'char') next = add(G_CHAR, t.re, next);
+      else if (t.kind === 'star') next = add(G_STAR, null, next);
+      else if (t.kind === 'any') next = add(G_ANY, null, next);
+      else if (t.kind === 'dirs') {
+        const s = add(G_DIRS_S, null, next);
+        const w = add(G_DIRS_W, s, -1);
+        arg[s] = w;
+        next = s;
+      } else next = add(G_SPLIT, t.alts.map((alt) => build(alt, next)), -1);
     }
-    if (!ok) failed.add(key);
-    return ok;
+    return next;
   };
-  return run(root, 0, 0, (pos) => pos === end);
+  const start = build(tokens, add(G_END, null, -1));
+  const n = kinds.length;
+  return { kinds, arg, out, start, scratch: { a: new Int32Array(n), b: new Int32Array(n), mark: new Int32Array(n), stack: new Int32Array(n), stamp: 0 } };
 };
-function coveredByDeny(path, deny, { home, platform = process.platform } = {}) {
-  if (!Array.isArray(deny)) return false;
-  const homeDir = home || homedir();
+// Whether the whole of `text` matches the compiled rule. The automaton is simulated over the text
+// with the set of states it can be in: one pass over the text, no backtracking and no recursion, so
+// the steps are at most the states of the rule times the characters of the text however the rule is
+// written (a stack of nested calls overflowed on a rule of thousands of stars, and a regular
+// expression with one nested group per **/ backtracked exponentially). `work.left` is the shared
+// budget of the steps of one judgement; running out of it throws GlobLimit. With `directories` the
+// rule also matches when it names a directory above the text: every directory above a path is a
+// prefix of it that ends before a separator (the file-system root excluded, a run of separators
+// alone is no directory), so one pass over the text answers for the text and for all of them.
+const matchesGlob = (prog, text, work, directories = false) => {
+  const { kinds, arg, out, start } = prog;
+  const sc = prog.scratch;
+  const mark = sc.mark;
+  const stack = sc.stack;
+  let cur = sc.a;
+  let nxt = sc.b;
+  let stamp = 0;
+  const fresh = () => { sc.stamp += 1; if (sc.stamp > 0x3fffffff) { mark.fill(0); sc.stamp = 1; } stamp = sc.stamp; };
+  // Adds state s0 and every state reachable from it without consuming a character.
+  const close = (s0, list, count) => {
+    let sp = 0;
+    if (mark[s0] !== stamp) { mark[s0] = stamp; stack[sp++] = s0; }
+    while (sp > 0) {
+      const s = stack[--sp];
+      list[count++] = s;
+      const kind = kinds[s];
+      if (kind === G_SPLIT) {
+        for (const o of arg[s]) if (mark[o] !== stamp) { mark[o] = stamp; stack[sp++] = o; }
+      } else if (kind === G_STAR || kind === G_ANY || kind === G_DIRS_S) {
+        const o = out[s];
+        if (mark[o] !== stamp) { mark[o] = stamp; stack[sp++] = o; }
+      }
+    }
+    return count;
+  };
+  const atEnd = (list, size) => { for (let j = 0; j < size; j++) if (kinds[list[j]] === G_END) return true; return false; };
+  fresh();
+  let count = close(start, cur, 0);
+  let named = false; // a character that is no separator has been read
+  for (let i = 0; i < text.length && count > 0; i++) {
+    work.left -= count;
+    if (work.left < 0) throw new GlobLimit('glob judgement exceeded its step budget');
+    const c = text[i];
+    const separator = c === '/';
+    if (directories && separator && named && atEnd(cur, count)) return true; // the part before this separator is a directory the rule names
+    if (!separator) named = true;
+    fresh();
+    let m = 0;
+    for (let j = 0; j < count; j++) {
+      const s = cur[j];
+      const kind = kinds[s];
+      if (kind === G_CHAR) { if (arg[s].test(c)) m = close(out[s], nxt, m); }
+      else if (kind === G_STAR) { if (!separator) m = close(s, nxt, m); }
+      else if (kind === G_ANY) m = close(s, nxt, m);
+      else if (kind === G_DIRS_S) m = close(separator ? s : arg[s], nxt, m);
+      else if (kind === G_DIRS_W) m = close(separator ? arg[s] : s, nxt, m);
+    }
+    const swap = cur; cur = nxt; nxt = swap;
+    count = m;
+  }
+  return atEnd(cur, count);
+};
+// The compiled rules, by pattern text: a rule is read once however many candidates are judged
+// against it (a failed reading is remembered too). The cache is small and starts over when full.
+const globCache = new Map();
+const globFor = (pattern) => {
+  let entry = globCache.get(pattern);
+  if (!entry) {
+    try { entry = { prog: compileGlob(pattern) }; } catch (error) { entry = { error }; }
+    if (globCache.size >= GLOB_CACHE_LIMIT) globCache.clear();
+    globCache.set(pattern, entry);
+  }
+  if (entry.error) throw entry.error;
+  return entry.prog;
+};
+// Fail closed: whatever goes wrong while a path is judged against the rules (an exception, a rule
+// that is not text or not a list, a rule that cannot be read within the bounds of the glob matching,
+// a step budget that runs out) the path counts as covered, so the import is refused and never read.
+function coveredByDeny(path, deny, options) {
+  try { return judgeAgainstRules(path, deny, options || {}); } catch { return true; }
+}
+function judgeAgainstRules(path, deny, { home, platform = process.platform }) {
+  if (!Array.isArray(deny)) return true; // a list that is not there as a list cannot be judged
   // The path and the patterns are brought to one spelling before they meet (pathform.cjs): on
   // Windows the judged path is a backslash path with a drive letter and the carried rules are
   // slash-spelled //C:/repo/** forms, so both go through the canonical form, and the letter case
@@ -367,8 +475,7 @@ function coveredByDeny(path, deny, { home, platform = process.platform } = {}) {
   // it, a rule on private/* covers private/sub/notes.md) and which ignores letter case on every
   // platform, so the judged forms are the path and each of its ancestor directories (the
   // file-system root excluded) and the patterns are compiled case-insensitively.
-  const forms = matchForms(path, platform).flatMap(withAncestors);
-  const flags = 'i';
+  const forms = matchForms(path, platform);
   const anchored = (spec) => {
     if (spec.startsWith('//')) {
       // The host drops one of the two slashes, cuts a trailing /** and then reads the rest as a
@@ -381,25 +488,33 @@ function coveredByDeny(path, deny, { home, platform = process.platform } = {}) {
       return { pattern: spec.slice(1), home: false };
     }
     if (spec.startsWith('/')) return { pattern: spec, home: false };
-    if (spec.startsWith('~/')) return { pattern: posixPath.join(canonicalPath(homeDir, platform), spec.slice(1)), home: false };
+    if (spec.startsWith('~/')) return { pattern: posixPath.join(canonicalPath(home || homedir(), platform), spec.slice(1)), home: false };
     return null;
   };
+  const work = { left: GLOB_WORK_LIMIT }; // one budget of steps for the whole judgement
   let covered = false;
   for (const rule of deny) {
-    if (typeof rule !== 'string') continue;
-    if (WHOLE_TOOL_RULES.has(rule) || WHOLE_READ_STAR.test(rule)) { covered = true; continue; } // a bare Read (or Read(*)) covers every path
-    const m = /^Read\((.*)\)$/.exec(rule);
-    if (!m) continue;
-    let spec = canonicalPattern(m[1].trim(), platform);
-    const negated = spec.startsWith('!') ? (spec = spec.slice(1), true) : false;
-    const a = anchored(spec);
-    if (!a) continue; // a relative pattern without an anchor is not judged here (the carried list anchors it, the rest is not a path rule)
+    if (typeof rule !== 'string') { covered = true; continue; } // a rule that is no text cannot be judged
+    const bare = rule.trim();
+    if (WHOLE_TOOL_RULES.has(bare) || WHOLE_READ_STAR.test(bare)) { covered = true; continue; } // a bare Read (or Read(*)) covers every path
+    const m = /^Read\(([\s\S]*)\)$/.exec(bare);
+    if (!m) {
+      if (/^Read\s*\(/.test(bare)) covered = true; // a Read rule that does not parse (an unclosed parenthesis) cannot be judged
+      continue; // the rule of another tool
+    }
+    let negated = false;
     let matched = false;
     try {
+      let spec = canonicalPattern(m[1].trim(), platform);
+      negated = spec.startsWith('!') ? (spec = spec.slice(1), true) : false;
+      const a = anchored(spec);
+      if (!a) continue; // a relative pattern without an anchor is not judged here (the carried list anchors it, the rest is not a path rule)
       // The host cuts a trailing /** before it matches, so X/** names X itself as well.
       const patterns = a.pattern.length > 3 && a.pattern.endsWith('/**') ? [a.pattern, a.pattern.slice(0, -3)] : [a.pattern];
-      matched = patterns.some((p) => { const list = parseGlob(p, flags, []); return forms.some((form) => matchesGlob(list, form)); });
-    } catch { matched = false; }
+      matched = patterns.some((p) => { const prog = globFor(p); return forms.some((form) => matchesGlob(prog, form, work, true)); });
+    } catch (error) {
+      matched = !(error instanceof GlobUnmatchable); // a class the host reads as never matching covers nothing; every other failure covers
+    }
     if (matched && !negated) covered = true; // a negated rule carves nothing out of the anchored rules of the list
   }
   return covered;
@@ -1172,12 +1287,21 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
     for (const note of notes) warnings.push(`instruction file ${file}: ${note}`);
     return found;
   };
-  const denyF = typeof denyFn === 'function' ? denyFn : () => false;
-  const askF = typeof askFn === 'function' ? askFn : () => false;
-  const userDenyF = typeof userDenyFn === 'function' ? userDenyFn : () => false;
-  const userAskF = typeof userAskFn === 'function' ? userAskFn : () => false;
-  const managedDenyF = typeof managedDenyFn === 'function' ? managedDenyFn : () => false;
-  const managedAskF = typeof managedAskFn === 'function' ? managedAskFn : () => false;
+  // A rule predicate of the caller is judged inside a guard: no predicate means no rule of that
+  // source (false); a value that is not a function cannot be judged and covers every path; a
+  // predicate that throws, or answers with anything the guard cannot read as a plain yes or no,
+  // covers the path too. The import is refused, never read.
+  const guard = (fn) => {
+    if (fn === null || fn === undefined) return () => false;
+    if (typeof fn !== 'function') return () => true;
+    return (p) => { try { return fn(p) !== false; } catch { return true; } }; // only a plain false lets the path pass
+  };
+  const denyF = guard(denyFn);
+  const askF = guard(askFn);
+  const userDenyF = guard(userDenyFn);
+  const userAskF = guard(userAskFn);
+  const managedDenyF = guard(managedDenyFn);
+  const managedAskF = guard(managedAskFn);
   // The chain walks the physical working directory (realCwd), like the host: a working directory
   // named through a link must not carry the instruction files of the ancestors of the link.
   for (const dir of chainDirectories(realCwd).reverse()) { // root first, like the host lists the files it loads
@@ -1187,53 +1311,80 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
   const beyondDepth = []; // the import targets beyond the depth limit, summarized in one line
   for (let i = 0; i < queue.length; i++) {
     const { file, depth, chain, above } = queue[i];
-    if (!existsSync(file)) continue; // a missing file: silently, like the host (no refusal line for what is not there)
-    const real = (() => { try { return realpathSync(file); } catch { return resolve(file); } })();
-    if (seen.has(real)) continue;
-    if (real === userInstructionFile) { seen.add(real); continue; } // the host loads it through the user source; queued again it would duplicate the append
-    // The resolved path judged before the file is opened at all; every refusal is one line with the
-    // path itself, no file content, and the start goes on (an instruction file never refuses the
-    // start). The identity of the resolved path is recorded before any judgement a caller predicate
-    // could race with: the descriptor opened below must still carry this device and inode, so a
-    // file replaced after this point refuses instead of carrying the replacement.
-    let id = null;
-    try { const st = statSync(real); id = { dev: st.dev, ino: st.ino }; } catch (e) {
-      warnings.push(`instruction file ${file} cannot be examined (${(e && e.code) || 'error'}); skipped`);
+    let real = null;
+    try {
+      if (!existsSync(file)) continue; // a missing file: silently, like the host (no refusal line for what is not there)
+      real = realpathSync(file);
+    } catch (e) {
+      // A file that exists but cannot be resolved is not judged on a guessed path: it is refused.
+      warnings.push(`instruction file ${file} cannot be resolved (${(e && e.code) || 'error'}); skipped`);
+      continue;
+    }
+    let text = null;
+    try {
+      if (seen.has(real)) continue;
+      if (real === userInstructionFile) { seen.add(real); continue; } // the host loads it through the user source; queued again it would duplicate the append
+      // The resolved path judged before the file is opened at all; every refusal is one line with the
+      // path itself, no file content, and the start goes on (an instruction file never refuses the
+      // start). The identity of the resolved path is recorded before any judgement a caller predicate
+      // could race with: the descriptor opened below must still carry this device and inode, so a
+      // file replaced after this point refuses instead of carrying the replacement.
+      let id = null;
+      try { const st = statSync(real); id = { dev: st.dev, ino: st.ino }; } catch (e) {
+        warnings.push(`instruction file ${file} cannot be examined (${(e && e.code) || 'error'}); skipped`);
+        seen.add(real);
+        continue;
+      }
+      if (inVaultDirectory(real)) { warnings.push(`instruction file ${file} not carried: it lies inside a secrets directory; skipped`); seen.add(real); continue; }
+      if (hasSecretName(real)) { warnings.push(`instruction file ${file} not carried: its resolved name looks like a secret file; skipped`); seen.add(real); continue; }
+      if (!isDocument(real)) { warnings.push(`instruction file ${file} not carried: it is not a text document (the extensions ${DOCUMENT_EXTENSIONS.join(', ')}); skipped`); seen.add(real); continue; }
+      // The rules are judged on the resolved path and on the requested path (the queue name): the
+      // host matches a symlinked path on either path, so a rule that covers only the name the file
+      // was asked by refuses here too.
+      if (denyF(real) || denyF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a carried project deny rule; skipped`); seen.add(real); continue; }
+      if (userDenyF(real) || userDenyF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a user deny rule; skipped`); seen.add(real); continue; }
+      if (managedDenyF(real) || managedDenyF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a managed deny rule; skipped`); seen.add(real); continue; }
+      if (askF(real) || askF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a carried project ask rule and the pre-read cannot confirm the read; skipped`); seen.add(real); continue; }
+      if (userAskF(real) || userAskF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a user ask rule and the pre-read cannot confirm the read; skipped`); seen.add(real); continue; }
+      if (managedAskF(real) || managedAskF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a managed ask rule and the pre-read cannot confirm the read; skipped`); seen.add(real); continue; }
+      if ((!chain || !above) && !withinArea(real, area2)) { warnings.push(`instruction file ${file} not carried: it lies outside the task working directory and the config directory; skipped`); seen.add(real); continue; }
+      // From here the file is settled for this run: every later reference to the same resolved path is
+      // skipped without reopening it (one warning per path, one open per path), also when the budget
+      // is already full or the read itself refuses the file (a NUL byte, a size over the per-file
+      // limit).
+      seen.add(real);
+      if (total >= budget) { warnings.push(`instruction file ${file} not carried: the ${budget}-byte total limit of the carried instructions is full`); continue; }
+      const read = readInstructionFile(real, warnings, id); // the validated target is opened, never the queue path
+      if (read === null || !read.trim()) continue; // null: nothing to read; empty after the byte order mark: no section
+      const section = instructionsText([{ file, text: read }]);
+      const sectionBytes = Buffer.byteLength(section, 'utf8');
+      const joinBytes = entries.length ? 1 : 0; // instructionsText joins the sections with a blank line: one byte more than the trailing newlines of the single sections
+      if (total + joinBytes + sectionBytes > budget) { warnings.push(`instruction file ${file} not carried: its section is ${sectionBytes} bytes and the append would exceed the ${budget}-byte total limit${execveNote}`); continue; }
+      entries.push({ file, text: read });
+      total += joinBytes + sectionBytes;
+      text = read;
+    } catch (e) {
+      // Any failure while the file is judged, opened or read (a matcher that gave up, a read error, a
+      // resource limit) refuses this file and leaves the rest of the run alone.
+      warnings.push(`instruction file ${file} could not be judged (${(e && e.code) || 'error'}); not carried`);
       seen.add(real);
       continue;
     }
-    if (inVaultDirectory(real)) { warnings.push(`instruction file ${file} not carried: it lies inside a secrets directory; skipped`); seen.add(real); continue; }
-    if (hasSecretName(real)) { warnings.push(`instruction file ${file} not carried: its resolved name looks like a secret file; skipped`); seen.add(real); continue; }
-    if (!isDocument(real)) { warnings.push(`instruction file ${file} not carried: it is not a text document (the extensions ${DOCUMENT_EXTENSIONS.join(', ')}); skipped`); seen.add(real); continue; }
-    // The rules are judged on the resolved path and on the requested path (the queue name): the
-    // host matches a symlinked path on either path, so a rule that covers only the name the file
-    // was asked by refuses here too.
-    if (denyF(real) || denyF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a carried project deny rule; skipped`); seen.add(real); continue; }
-    if (userDenyF(real) || userDenyF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a user deny rule; skipped`); seen.add(real); continue; }
-    if (managedDenyF(real) || managedDenyF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a managed deny rule; skipped`); seen.add(real); continue; }
-    if (askF(real) || askF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a carried project ask rule and the pre-read cannot confirm the read; skipped`); seen.add(real); continue; }
-    if (userAskF(real) || userAskF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a user ask rule and the pre-read cannot confirm the read; skipped`); seen.add(real); continue; }
-    if (managedAskF(real) || managedAskF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a managed ask rule and the pre-read cannot confirm the read; skipped`); seen.add(real); continue; }
-    if ((!chain || !above) && !withinArea(real, area2)) { warnings.push(`instruction file ${file} not carried: it lies outside the task working directory and the config directory; skipped`); seen.add(real); continue; }
-    // From here the file is settled for this run: every later reference to the same resolved path is
-    // skipped without reopening it (one warning per path, one open per path), also when the budget
-    // is already full or the read itself refuses the file (a NUL byte, a size over the per-file
-    // limit).
-    seen.add(real);
-    if (total >= budget) { warnings.push(`instruction file ${file} not carried: the ${budget}-byte total limit of the carried instructions is full`); continue; }
-    const text = readInstructionFile(real, warnings, id); // the validated target is opened, never the queue path
-    if (text === null || !text.trim()) continue; // null: nothing to read; empty after the byte order mark: no section
-    const section = instructionsText([{ file, text }]);
-    const sectionBytes = Buffer.byteLength(section, 'utf8');
-    const joinBytes = entries.length ? 1 : 0; // instructionsText joins the sections with a blank line: one byte more than the trailing newlines of the single sections
-    if (total + joinBytes + sectionBytes > budget) { warnings.push(`instruction file ${file} not carried: its section is ${sectionBytes} bytes and the append would exceed the ${budget}-byte total limit${execveNote}`); continue; }
-    entries.push({ file, text });
-    total += joinBytes + sectionBytes;
+    if (text === null) continue;
+    let found = [];
+    try { found = importsOf(file, text, real); } catch (e) {
+      // The imports of a carried file that cannot be read are not followed.
+      warnings.push(`instruction file ${file}: its imports could not be read (${(e && e.code) || 'error'}), so none was taken from it`);
+    }
     if (depth >= IMPORT_DEPTH) {
-      for (const imp of importsOf(file, text, real)) if (!queued.has(imp) && queued.add(imp) && existsSync(imp)) beyondDepth.push(imp);
+      try {
+        for (const imp of found) if (!queued.has(imp) && queued.add(imp) && existsSync(imp)) beyondDepth.push(imp);
+      } catch (e) {
+        warnings.push(`instruction file ${file}: its imports beyond the depth limit could not be counted (${(e && e.code) || 'error'}); none was followed`);
+      }
       continue;
     }
-    for (const imp of importsOf(file, text, real)) enqueue(imp, depth + 1, false, false);
+    for (const imp of found) enqueue(imp, depth + 1, false, false);
   }
   if (beyondDepth.length) warnings.push(`instruction imports beyond the import depth limit ${IMPORT_DEPTH}: ${beyondDepth.length} skipped (first: ${beyondDepth[0]})`);
   return { entries, warnings };
