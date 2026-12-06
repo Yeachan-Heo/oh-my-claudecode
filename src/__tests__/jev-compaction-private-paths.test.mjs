@@ -4373,3 +4373,89 @@ describe('probes of the review of the seventeenth round', () => {
     await expectHeld([callback('readarray -t E <<< x')], [], start('callback-none-readarray'));
   });
 });
+
+// The probes of the review of the seventeenth round: a name reference to any variable (declare, typeset and local with -n, however the option or the
+// value is spelled, eval, source and the callback of mapfile) means a write through its name changes the variable it names, and a read of it reads that
+// one, so no value the walk knows of any variable stands from then on.
+describe('probes of the review of the eighteenth round', () => {
+  const start = (id) => ({ start: '/work/app', agentId: `r18-${id.replace(/\W+/g, '-')}` });
+  const setup = 'D=/work/app; X=/data/clients';
+  // Compacts the calls and expects the result of the last one (a read of list.csv) in no request and no file.
+  const sealed = async (calls, id) => {
+    const run = await compact(calls, start(id));
+    expect(run.record).toMatchObject({ result: 'jev' });
+    const last = mark(calls.length - 1);
+    expect(run.body, id).not.toContain(last);
+    expect(run.written, id).not.toContain(last);
+  };
+  const sent = async (calls, id) => {
+    const run = await compact(calls, start(id));
+    expect(run.record).toMatchObject({ result: 'jev' });
+    calls.forEach((c, i) => expect(run.body, `${id} call ${i}`).toContain(mark(i)));
+  };
+
+  const makes = [
+    ['declare -n', 'declare -n ref=D'],
+    ['typeset -n', 'typeset -n ref=D'],
+    ['local -n in a function', 'f() { local -n ref=$1; }; f D'],
+    ['declare -n with no value', 'declare -n ref; ref=D'],
+    ['glued option letters', 'declare -gn ref=D'],
+    ['an option an expansion spells', 'declare $o ref=D'],
+    ['a value an expansion gives', 'n=D; declare -n ref="$n"'],
+    ['a name a function takes', 'g() { declare -n ref=$1; }; g D'],
+    ['eval of a declaration', 'eval "declare -n ref=D"'],
+    ['eval with an expansion', 'c="declare -n ref=D"; eval "$c"'],
+    ['the callback of mapfile', 'mapfile -C "declare -gn ref=D" -c 1 E <<< x'],
+    ['a sourced file', 'source ./refs.sh'],
+    ['a body the walk does not read', `h() { ${Array.from({ length: 260 }, () => ':').join('; ')}; declare -gn ref=D; }; h`],
+  ];
+  const writes = [
+    ['an assignment', 'ref=$X'],
+    ['an assignment that appends', 'ref+=x'],
+    ['read', 'read ref <<< "$X"'],
+    ['printf -v', 'printf -v ref %s "$X"'],
+    ['mapfile', 'mapfile -t ref <<< "$X"'],
+    ['declare with a value', 'declare ref=$X'],
+    ['a loop variable', 'for ref in $X; do :; done'],
+    ['let', 'let ref=1'],
+    ['an arithmetic command', '(( ref = 1 ))'],
+    ['eval', 'eval "ref=$X"'],
+    ['getopts', 'getopts x ref'],
+  ];
+
+  it.each(makes)('holds the read of a variable a write through a name reference changed, in one call: %s', async (label, make) => {
+    await sealed([bash(`${setup}; ${make}; ref=$X; cd "$D"; cat list.csv`)], `same-${label}`);
+  });
+
+  it.each(makes)('holds the read of a variable a write through a name reference changed, in calls: %s', async (label, make) => {
+    await sealed([bash(setup), bash(make), bash('ref=$X'), bash('cd "$D"'), bash('cat list.csv')], `calls-${label}`);
+  });
+
+  it.each(makes)('holds the read when the name reference stands before the value is known: %s', async (label, make) => {
+    await sealed([bash(make), bash(setup), bash('ref=$X'), bash('cd "$D"'), bash('cat list.csv')], `before-${label}`);
+    await sealed([bash(`${make}; ${setup}; ref=$X; cd "$D"; cat list.csv`)], `before-same-${label}`);
+  });
+
+  it.each(writes)('holds the read when the write through the name is %s', async (label, write) => {
+    await sealed([bash(`${setup}; declare -n ref=D; ${write}; cd "$D"; cat list.csv`)], `write-${label}`);
+    await sealed([bash(setup), bash('declare -n ref=D'), bash(write), bash('cd "$D"'), bash('cat list.csv')], `write-calls-${label}`);
+  });
+
+  it('holds the read of the thread: a function writes through a reference to the variable it was given', async () => {
+    await sealed([bash('D=/work/app; X=/data/clients; f() { local -n ref=$1; ref=$X; }; f D; cd "$D"; cat list.csv')], 'thread');
+    await sealed([bash('D=/work/app; X=/data/clients'), bash('f() { local -n ref=$1; ref=$X; }'), bash('f D'), bash('cd "$D"'), bash('cat list.csv')], 'thread-calls');
+  });
+
+  // The other way: a read through the name reads the variable it names, not a value kept under the name of the reference.
+  it('reads a variable through a name reference as the value of the variable it names', async () => {
+    await sealed([bash('declare -n ref=D; ref=/work/app; D=/data/clients; cd "$ref"; cat list.csv')], 'read-same');
+    await sealed([bash('ref=/work/app'), bash('declare -n ref=D'), bash('D=/data/clients'), bash('cd "$ref"'), bash('cat list.csv')], 'read-calls');
+    await sealed([bash('f() { local -n r=$1; cd "$r"; }; D=/data/clients; f D; cat list.csv')], 'read-function');
+    await sealed([bash('D=/data/clients; declare -n ref=D; cd ${ref}/sub; cat list.csv')], 'read-braced');
+  });
+
+  it('keeps the values the walk knows when no command makes a name reference', async () => {
+    await sent([bash('D=/work/app/src; declare -a arr=(x)'), bash('declare -i n=3; declare -r R=1; declare -x E=1; declare -A m=([a]=b)'), bash('typeset -a t; local -a l'), bash('eval "echo hi"; D=/work/app/src'), bash('cd "$D"'), bash('cat list.csv')], 'neighbors');
+    await sent([bash('declare -p; D=/work/app/src; cd "$D"; cat list.csv')], 'neighbors-same');
+  });
+});
