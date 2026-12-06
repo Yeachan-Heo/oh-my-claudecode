@@ -916,6 +916,34 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     const mixed = work({ 'CLAUDE.md': '@a.md @b.md\n', 'a.md': '@b.md\n', 'b.md': 'MARKER-B-wi63\n' });
     expect(carried(read(mixed))).toEqual(['CLAUDE.md', 'a.md', 'b.md'].map((n) => join(mixed, n)));
   });
+  it('(WI-64) the existence check runs once per distinct candidate text across the whole run, however many files and imports repeat it, and the repeats at the depth limit across files count once', () => {
+    const fs = require('node:fs');
+    const modulePath = require.resolve('../../../scripts/provider/lib/instructions.cjs');
+    const originalExists = fs.existsSync;
+    const checked = [];
+    let counted;
+    delete require.cache[modulePath];
+    fs.existsSync = (p) => { checked.push(String(p)); return originalExists(p); };
+    try {
+      counted = require(modulePath); // loaded while the probe stands: the module binds the function it finds
+    } finally {
+      fs.existsSync = originalExists;
+      delete require.cache[modulePath];
+    }
+    const list = Array.from({ length: 200 }, (_, k) => `@gone${k}.md`).join(' ');
+    const files = { 'CLAUDE.md': '@part0.md @part1.md @part2.md @part3.md\n' };
+    for (let f = 0; f < 4; f++) files[`part${f}.md`] = `${list}\n`;
+    const dir = work(files);
+    const r = counted.projectInstructions(dir, { home: join(tmp.dir, 'home'), totalLimit: null });
+    expect(r.entries.filter((e) => e.file.startsWith(dir)).length).toBe(5);
+    const gone = checked.filter((p) => p.startsWith(dir) && /gone\d+\.md$/.test(p));
+    expect(gone.length).toBe(200); // not 800: the same texts of the four files are judged once
+    expect(new Set(gone).size).toBe(200);
+    const deep = work({ 'CLAUDE.md': '@x1.md @y1.md\n', 'x1.md': '@x2.md\n', 'y1.md': '@y2.md\n', 'x2.md': '@x3.md\n', 'y2.md': '@y3.md\n', 'x3.md': '@x4.md\n', 'y3.md': '@y4.md\n', 'x4.md': '@l5.md @m5.md\n', 'y4.md': '@l5.md @m5.md\n', 'l5.md': 'L5\n', 'm5.md': 'M5\n' });
+    const d = read(deep, { totalLimit: null });
+    expect(d.warnings.filter((w) => w.includes('beyond the import depth limit')).length).toBe(1);
+    expect(d.warnings.some((w) => w.includes(': 2 skipped'))).toBe(true); // two distinct files, four references
+  });
   it('(WI-26) the pre-read opens the validated resolved target: a queue link retargeted after the validation cannot smuggle the new target in', () => {
     const dir = work({ 'CLAUDE.md': '- @link.md\n' });
     writeFileSync(join(dir, 'plain.md'), 'MARKER-PLAIN-WI26\n');
