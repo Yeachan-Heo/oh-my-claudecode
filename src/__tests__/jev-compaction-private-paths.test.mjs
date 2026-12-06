@@ -4112,6 +4112,8 @@ describe('probes of the review of the fifteenth round', () => {
     const body = (n) => Array.from({ length: n }, () => ':').join('; ');
     await expectHeld([bash(`f() { ${body(255)}; }; cd /work/app/src; cat list.csv`)], [], start('bound-255'));
     await expectHeld([bash(`f() { ${body(256)}; }; cd /work/app/src; cat list.csv`)], [0], start('bound-256'));
+    await expectHeld([bash(`f() { ${body(255)}; }`)], [], start('bound-255-alone'));
+    await expectHeld([bash(`f() { ${body(256)}; }`)], [0], start('bound-256-alone'));
   });
 
   it('reads a definition with its body inside the bound as before, and a body that is never closed', async () => {
@@ -4155,6 +4157,7 @@ describe('probes of the review of the fifteenth round', () => {
   it('keeps the stack when a command binds some other array', async () => {
     await expectHeld([bash('D=/data/cl; D+=ients; pushd /tmp; read -a ENTRIES <<< "/tmp $D"; popd; cat list.csv')], [], start('dirstack-other'));
     await expectHeld([bash('D=/data/cl; D+=ients; pushd /tmp; mapfile -t ENTRIES <<< "$D"; popd; cat list.csv')], [], start('dirstack-other-mapfile'));
+    await expectHeld([bash('D=/data/cl; D+=ients; pushd /tmp; printf "%s\\n" "$D"; read -r line <<< "$D"; declare x="$D"; local y=$D; popd; cat list.csv')], [], start('dirstack-other-expansions'));
   });
 
   it('reads Push-Location with a named stack and no target as a command that changes nothing', async () => {
