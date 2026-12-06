@@ -768,6 +768,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
       ['nested lists, lazy line', '- a\n  - b\nc @p.md\n', true],
       ['nested lists, code on the inner first line', '- a\n  - b\n\n        @p.md\n', false],
       ['setext heading', 'text\n===\n@p.md\n', true],
+      ['setext heading behind a hash line without a space, item text', '- #tag\n  foo\n  ===\n      @p.md\n', false],
       ['setext heading in an item', '- text\n  ===\n  @p.md\n', true],
       ['atx heading text', '# @p.md\n', true],
       ['span closing across lines', 'a `b\n@p.md c` d\n', false],
