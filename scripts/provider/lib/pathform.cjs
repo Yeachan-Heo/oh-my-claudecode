@@ -1,7 +1,6 @@
 'use strict';
 // One spelling of a file path for every comparison of the provider scripts that judges a path
-// against another path or against a glob: the deny and ask rule matching and the anchoring of the
-// carried rules, the containment of a path in a root, and the containment probe of the ignore
+// against another path or against a glob: the anchoring of the carried rules, the containment of a path in a root, and the containment probe of the ignore
 // check. Native Windows workers are a supported layout (experimental, the docs say so), and there
 // realpath, resolve and join return backslash paths with a drive letter (C:\repo\a.md) while the
 // carried rules are written with slashes (//C:/repo/**): a comparison that assumes the slash
@@ -25,14 +24,6 @@ function canonicalPath(path, platform = process.platform) {
   let p = win32Path.normalize(text).replace(/^\\\\[?.]\\UNC\\/i, '\\\\').replace(/^\\\\[?.]\\/, '').replace(/\\/g, '/');
   if (/^[A-Za-z]:/.test(p)) p = `/${p}`;
   return p.length > 1 ? p.replace(/\/+$/, '') || '/' : p;
-}
-
-// The forms of a path a rule pattern is matched against: the canonical form, and for a UNC path
-// also the form with one leading slash less (a //server/share rule of the host reads as the
-// absolute /server/share after the leading slash of the //path spelling is taken off).
-function matchForms(path, platform = process.platform) {
-  const canonical = canonicalPath(path, platform);
-  return isWindows(platform) && canonical.startsWith('//') ? [canonical, canonical.slice(1)] : [canonical];
 }
 
 // A rule pattern written for Windows: a backslash is a separator (the path spelling of the
@@ -104,4 +95,4 @@ function physicalPath(p) {
   }
 }
 
-module.exports = { canonicalPath, canonicalPattern, escapeGlob, matchForms, parentOf, pathWithin, physicalPath };
+module.exports = { canonicalPath, canonicalPattern, escapeGlob, parentOf, pathWithin, physicalPath };

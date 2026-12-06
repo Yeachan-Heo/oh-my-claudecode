@@ -14,9 +14,11 @@ import { makeTmp, writeProfile } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const settingsLib = require('../../../scripts/provider/lib/settings.cjs');
-const instructionsLib = require('../../../scripts/provider/lib/instructions.cjs');
 const WORKER_SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-worker.cjs', import.meta.url));
 const abs = (dir2, rest) => `Read(//${dir2.replace(/^\/+/, '')}/${rest})`;
+// The line a file with an import leaves when a Read deny or ask rule is configured: why, and what to do instead.
+const SKIPPED = 'a Read deny or ask rule is configured, so imports are not pre-read; inline the imported text in the instruction file or remove the rule';
+const appended = (r) => readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
 const TEAM = { OMC_TEAM_WORKER: 'team-a/worker-1', OMC_TEAM_NAME: 'team-a', OMC_TEAM_ROLE: 'executor' };
 
 describe.skipIf(process.platform === 'win32')('provider worker project settings', () => {
@@ -253,22 +255,24 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(row.project_instructions).toBe(1);
     expect(r.stderr).not.toContain('MARKER-PS10');
   });
-  it('(PS-11) a carried ask rule guards the instruction pre-read: a file it covers is not carried into the append and leaves its own line, the ask rules still reach the copy for tool time', () => {
+  it('(PS-11) a carried project ask rule keeps the pre-read from reading any import: the chain file is carried, the imports are not, the line says why and what to do instead, the ask rule still reaches the copy for tool time', () => {
     const f = fixture();
     const repo = f.writeProject(JSON.stringify({ permissions: { ask: ['Read(/private/**)'] } }));
-    writeFileSync(join(repo, 'CLAUDE.md'), '- @private/notes.md\n');
+    writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-PS11-CHAIN\n- @private/notes.md\n- @pub/notes.md\n');
     mkdirSync(join(repo, 'private'), { recursive: true });
+    mkdirSync(join(repo, 'pub'), { recursive: true });
     writeFileSync(join(repo, 'private', 'notes.md'), 'MARKER-PS11-SECRET\n');
+    writeFileSync(join(repo, 'pub', 'notes.md'), 'MARKER-PS11-OPEN\n');
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
     expect(r.status, r.stderr).toBe(0);
     expect(r.settings.permissions.ask).toEqual([`Read(//${repo.replace(/^\/+/, '')}/private/**)`]);
-    expect(r.stderr).toContain(join(repo, 'private', 'notes.md'));
-    expect(r.stderr).toContain('carried project ask rule');
-    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    expect(r.stderr).toContain(`instruction file ${join(repo, 'CLAUDE.md')}: 2 @path import(s) not read: ${SKIPPED}`);
+    const text = appended(r);
+    expect(text).toContain('MARKER-PS11-CHAIN');
     expect(text).not.toContain('MARKER-PS11-SECRET');
-    expect(text).toContain('Contents of'); // the chain file itself is not covered by the ask rule
+    expect(text).not.toContain('MARKER-PS11-OPEN');
   });
-  it('(PS-24) a long valid glob of a project rule does not open the import it names, and a rule list of a shape that cannot be judged refuses the start', () => {
+  it('(PS-24) a rule list of a shape that cannot be judged refuses the start with what to do, and a long glob of a rule costs nothing: no rule is matched', () => {
     const f = fixture();
     const repo = f.writeProject(JSON.stringify({ permissions: { deny: [`Read(${'*'.repeat(8000)}private/x.md)`] } }));
     writeFileSync(join(repo, 'CLAUDE.md'), '- @private/x.md\n- @pub/x.md\n');
@@ -278,20 +282,20 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     writeFileSync(join(repo, 'pub', 'x.md'), 'MARKER-PS24-OPEN\n');
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
     expect(r.status, r.stderr).toBe(0);
-    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    const text = appended(r);
     expect(text).not.toContain('MARKER-PS24-SECRET');
-    expect(text).toContain('MARKER-PS24-OPEN');
-    expect(r.stderr).toContain(join(repo, 'private', 'x.md'));
+    expect(text).not.toContain('MARKER-PS24-OPEN'); // no import is read once a Read rule exists
+    expect(r.stderr).toContain(SKIPPED);
     const bad = fixture();
     const repo2 = bad.writeProject(JSON.stringify({ permissions: { deny: { rule: 'Read(/private/**)' } } }));
     writeFileSync(join(repo2, 'CLAUDE.md'), 'MARKER-PS24-NEVER\n');
     const r2 = bad.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo2 });
     expect(r2.status).toBe(2);
     expect(r2.called).toBe(false);
-    expect(r2.stderr).toContain('holds a deny list that is neither a text nor a list');
+    expect(r2.stderr).toContain('holds a deny list that is neither a text nor a list; write it as a list of rule texts');
     expect(bad.rows().at(-1)).toMatchObject({ result: 'aborted-project-settings', session_id: null });
   });
-  it('(PS-12) carried deny rules keep ordered duplicates: a deny, an exemption and the same deny again leave no exemption, the pre-read refuses the exempt file', () => {
+  it('(PS-12) carried deny rules keep ordered duplicates in the copy: a deny, an exemption and the same deny again leave no exemption at tool time, and the pre-read reads no import', () => {
     const f = fixture();
     const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Read(/private/**)', 'Read(!/private/open/**)', 'Read(/private/**)'] } }));
     writeFileSync(join(repo, 'CLAUDE.md'), '- @private/open/notes.md\n');
@@ -300,79 +304,73 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
     expect(r.status, r.stderr).toBe(0);
     expect(r.settings.permissions.deny).toEqual([abs(repo, 'private/**'), `Read(!//${repo.replace(/^\/+/, '')}/private/open/**)`, abs(repo, 'private/**')]);
-    expect(r.stderr).toContain(join(repo, 'private', 'open', 'notes.md'));
-    expect(r.stderr).toContain('carried project deny rule');
-    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
-    expect(text).not.toContain('MARKER-PS12-SECRET');
+    expect(r.stderr).toContain(SKIPPED);
+    expect(appended(r)).not.toContain('MARKER-PS12-SECRET');
   });
-
-  it('(PS-13) a bare whole-tool ask rule covers every read in the pre-read (the chain file too) and reaches the copy unchanged', () => {
+  it('(PS-13) a bare whole-tool ask rule reaches the copy unchanged and keeps the imports out of the pre-read; the chain file is carried like the host carries it', () => {
     const f = fixture();
     const repo = f.writeProject(JSON.stringify({ permissions: { ask: ['Read'] } }));
-    writeFileSync(join(repo, 'CLAUDE.md'), '- @notes.md\n');
+    writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-PS13-CHAIN\n- @notes.md\n');
     writeFileSync(join(repo, 'notes.md'), 'MARKER-PS13-SECRET\n');
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
     expect(r.status, r.stderr).toBe(0);
     expect(r.settings.permissions.ask).toEqual(['Read']);
-    expect(r.stderr).toContain(join(repo, 'CLAUDE.md'));
-    expect(r.stderr).toContain('carried project ask rule');
-    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    expect(r.stderr).toContain(SKIPPED);
+    const text = appended(r);
+    expect(text).toContain('MARKER-PS13-CHAIN');
     expect(text).not.toContain('MARKER-PS13-SECRET');
-    expect(text).not.toContain('Contents of'); // every read is ask-protected, so the pre-read carries nothing
   });
-  it('(PS-14) a Read(*) rule is the whole-tool rule to the host: the copy holds it as written and the pre-read refuses every instruction file with it', () => {
+  it('(PS-14) a Read(*) rule is the whole-tool rule to the host: the copy holds it as written and the pre-read reads no import', () => {
     const f = fixture();
     const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Read(*)'] } }));
-    writeFileSync(join(repo, 'CLAUDE.md'), '- @notes.md\n');
+    writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-PS14-CHAIN\n- @notes.md\n');
     writeFileSync(join(repo, 'notes.md'), 'MARKER-PS14-SECRET\n');
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
     expect(r.status, r.stderr).toBe(0);
     expect(r.settings.permissions.deny).toEqual(['Read(*)']); // Tool(*) == Tool to the host: carried as written, not re-anchored
-    expect(r.stderr).toContain(join(repo, 'CLAUDE.md'));
-    expect(r.stderr).toContain('carried project deny rule');
-    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    expect(r.stderr).toContain(SKIPPED);
+    const text = appended(r);
+    expect(text).toContain('MARKER-PS14-CHAIN');
     expect(text).not.toContain('MARKER-PS14-SECRET');
-    expect(text).not.toContain('Contents of'); // every read is denied, the chain file too
   });
-  it('(PS-15) a single-segment deny rule reaches its nested copies in the pre-read: the import under vendor/secrets is refused like the host refuses it at tool time', () => {
+  it('(PS-15) a single-segment deny rule reaches its nested copies in the settings copy for tool time, and the pre-read reads no import, the unrelated one included', () => {
     const f = fixture();
     const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Read(secrets/**)'] } }));
     writeFileSync(join(repo, 'CLAUDE.md'), '- @vendor/secrets/notes.md\n- @top-notes.md\n');
     mkdirSync(join(repo, 'vendor', 'secrets'), { recursive: true });
     writeFileSync(join(repo, 'vendor', 'secrets', 'notes.md'), 'MARKER-PS15-SECRET\n');
-    writeFileSync(join(repo, 'top-notes.md'), 'MARKER-PS15-KEPT\n');
+    writeFileSync(join(repo, 'top-notes.md'), 'MARKER-PS15-OTHER\n');
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
     expect(r.status, r.stderr).toBe(0);
     expect(r.settings.permissions.deny).toEqual([abs(repo, 'secrets/**'), abs(repo, '**/secrets/**')]);
-    expect(r.stderr).toContain(join(repo, 'vendor', 'secrets', 'notes.md'));
-    expect(r.stderr).toContain('carried project deny rule');
-    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    expect(r.stderr).toContain(`2 @path import(s) not read: ${SKIPPED}`);
+    const text = appended(r);
     expect(text).not.toContain('MARKER-PS15-SECRET');
-    expect(text).toContain('MARKER-PS15-KEPT'); // the rule widens only to the depth the host gives it
+    expect(text).not.toContain('MARKER-PS15-OTHER');
   });
-  it('(PS-16) the user settings deny and ask rules guard the instruction pre-read: a file they cover is not carried and leaves its own line, the rules reach no copy (the child loads the user file itself)', () => {
+  it('(PS-16) a Read deny or ask rule of the user settings file keeps the pre-read from reading any import, the rules reach no copy (the child loads the user file itself)', () => {
     const f = fixture();
     const repo = join(f.dir, 'repo');
-    mkdirSync(join(repo, 'vendor', 'secrets'), { recursive: true });
-    writeFileSync(join(repo, 'CLAUDE.md'), '- @vendor/secrets/notes.md\n- @~/.claude/config/private.md\n- @top-notes.md\n');
-    writeFileSync(join(repo, 'vendor', 'secrets', 'notes.md'), 'MARKER-PS16-SECRET\n');
-    writeFileSync(join(repo, 'top-notes.md'), 'MARKER-PS16-KEPT\n');
-    mkdirSync(join(f.home, '.claude', 'config'), { recursive: true });
-    writeFileSync(join(f.home, '.claude', 'config', 'private.md'), 'MARKER-PS16-ASKED\n');
-    writeFileSync(join(f.home, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(secrets/**)'], ask: ['Read(~/.claude/config/**)'] } }));
-    const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
-    expect(r.status, r.stderr).toBe(0);
-    expect(r.stderr).toContain(join(repo, 'vendor', 'secrets', 'notes.md'));
-    expect(r.stderr).toContain('user deny rule'); // the relative user rule counts from the working directory, at any depth like the host judges it
-    expect(r.stderr).toContain(join(f.home, '.claude', 'config', 'private.md'));
-    expect(r.stderr).toContain('user ask rule'); // a ~/ rule of the user file is judged from the home directory
-    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
-    expect(text).not.toContain('MARKER-PS16-SECRET');
-    expect(text).not.toContain('MARKER-PS16-ASKED');
-    expect(text).toContain('MARKER-PS16-KEPT'); // the user rules widen only to the depth the host gives them
-    expect(r.settings.permissions.deny).toBeUndefined(); // the copy holds no user rules, the child loads the user file itself
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-PS16-CHAIN\n- @top-notes.md\n');
+    writeFileSync(join(repo, 'top-notes.md'), 'MARKER-PS16-OTHER\n');
+    mkdirSync(join(f.home, '.claude'), { recursive: true });
+    for (const list of ['deny', 'ask']) {
+      writeFileSync(join(f.home, '.claude', 'settings.json'), JSON.stringify({ permissions: { [list]: ['Read(secrets/**)'] } }));
+      const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr, list).toContain(`instruction file ${join(repo, 'CLAUDE.md')}: 1 @path import(s) not read: ${SKIPPED}`);
+      const text = appended(r);
+      expect(text, list).toContain('MARKER-PS16-CHAIN');
+      expect(text, list).not.toContain('MARKER-PS16-OTHER');
+      expect(r.settings.permissions[list], list).toBeUndefined(); // the copy holds no user rules, the child loads the user file itself
+    }
+    writeFileSync(join(f.home, '.claude', 'settings.json'), JSON.stringify({ permissions: { allow: ['Read(secrets/**)'], deny: ['Bash(rm:*)'] } }));
+    const r2 = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
+    expect(r2.status, r2.stderr).toBe(0);
+    expect(appended(r2)).toContain('MARKER-PS16-OTHER'); // no Read deny or ask rule: the import is read as before
   });
-  it('(PS-22) the pre-read judges the user rules of the config directory the child loads: a CLAUDE_CONFIG_DIR the allow-list drops is not read, one the profile passes through is, in both directions of a mismatch', () => {
+  it('(PS-22) the pre-read asks for the user rules of the config directory the child loads: a CLAUDE_CONFIG_DIR the allow-list drops is not read, one the profile passes through is, in both directions of a mismatch', () => {
     const settings = (deny) => JSON.stringify({ permissions: { deny } });
     const setup = (f, defaultDeny, customDeny) => {
       const repo = join(f.dir, 'repo');
@@ -394,7 +392,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(r1.status, r1.stderr).toBe(0);
     expect(r1.childConfigDir).toBe(null); // the child does not get the variable, it loads the default directory
     expect(carriedText(r1)).not.toContain('MARKER-PS22-SECRET');
-    expect(r1.stderr).toContain('user deny rule');
+    expect(r1.stderr).toContain(SKIPPED);
     // the inverse: the custom file denies, the default does not; the child does not load the custom file, so its rules do not filter the pre-read either
     const f2 = fixture();
     const b = setup(f2, [], ['Read(secrets/**)']);
@@ -409,7 +407,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(r3.status, r3.stderr).toBe(0);
     expect(r3.childConfigDir).toBe(c.custom);
     expect(carriedText(r3)).not.toContain('MARKER-PS22-SECRET');
-    expect(r3.stderr).toContain('user deny rule');
+    expect(r3.stderr).toContain(SKIPPED);
     const f4 = fixture({ envPassthrough: { names: ['CLAUDE_CONFIG_DIR'] } });
     const d = setup(f4, ['Read(secrets/**)'], []);
     const r4 = f4.run({ ...TEAM, ANTHROPIC_API_KEY: 'x', CLAUDE_CONFIG_DIR: d.custom }, [], { cwd: d.repo });
@@ -448,23 +446,21 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(r2.status).toBe(2);
     expect(r2.stderr).toContain('is not a JSON object');
   });
-  it('(PS-18) the managed settings rules guard the instruction pre-read: a file they cover is not carried and leaves its own line, the rules reach no copy, and a managed file that cannot be judged refuses the start', () => {
+  it('(PS-18) a Read rule of the managed settings file keeps the pre-read from reading any import, the rules reach no copy, and a managed file that cannot be judged refuses the start', () => {
     const f = fixture();
     const repo = join(f.dir, 'repo');
-    mkdirSync(join(repo, 'secrets'), { recursive: true });
-    writeFileSync(join(repo, 'CLAUDE.md'), '- @secrets/notes.md\n- @top-notes.md\n');
-    writeFileSync(join(repo, 'secrets', 'notes.md'), 'MARKER-PS18-MANAGED\n');
-    writeFileSync(join(repo, 'top-notes.md'), 'MARKER-PS18-KEPT\n');
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-PS18-CHAIN\n- @top-notes.md\n');
+    writeFileSync(join(repo, 'top-notes.md'), 'MARKER-PS18-OTHER\n');
     const managed = join(f.dir, 'managed-settings.json');
     writeFileSync(managed, JSON.stringify({ permissions: { deny: ['Read(./secrets/**)'] } }));
     const runEnv = () => ({ ...TEAM, ANTHROPIC_API_KEY: 'x', OMC_PROVIDER_MANAGED_SETTINGS_FILE: managed });
     const r = f.run(runEnv(), [], { cwd: repo });
     expect(r.status, r.stderr).toBe(0);
-    expect(r.stderr).toContain(join(repo, 'secrets', 'notes.md'));
-    expect(r.stderr).toContain('managed deny rule'); // the host applies managed settings above every other level
-    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
-    expect(text).not.toContain('MARKER-PS18-MANAGED');
-    expect(text).toContain('MARKER-PS18-KEPT');
+    expect(r.stderr).toContain(SKIPPED); // the host applies managed settings above every other level
+    const text = appended(r);
+    expect(text).toContain('MARKER-PS18-CHAIN');
+    expect(text).not.toContain('MARKER-PS18-OTHER');
     expect(r.settings.permissions.deny).toBeUndefined(); // the managed rules reach no copy, the host loads the file itself
     writeFileSync(managed, '{ not json');
     rmSync(join(f.home, 'fake.argv'), { force: true }); // the argv of the first run must not read as a call of this one
@@ -472,7 +468,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(r2.status).toBe(2);
     expect(r2.called).toBe(false);
     expect(r2.stderr).toContain('managed settings file');
-    expect(r2.stderr).toContain('is not JSON');
+    expect(r2.stderr).toContain('is not JSON; fix the JSON or remove the file');
     expect(f.rows().at(-1)).toMatchObject({ result: 'aborted-project-settings', session_id: null, reason: expect.stringContaining('is not JSON') });
   });
   it('(PS-23) a settings file that is not a regular file or is too large refuses the start without a hang: a FIFO and a link to a character device for the project files and the user file, a file over the size bound, while a link to a regular file is read', () => {
@@ -484,7 +480,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(r.status, r.stderr).toBe(2);
     expect(r.called).toBe(false);
     expect(r.stderr).toContain(project);
-    expect(r.stderr).toContain('is not a regular file');
+    expect(r.stderr).toContain('is not a regular file; use a plain file, not a directory, pipe or device');
     unlinkSync(project);
     symlinkSync('/dev/zero', join(repo, '.claude', 'settings.local.json'));
     const r2 = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
@@ -497,6 +493,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(r3.status, r3.stderr).toBe(2);
     expect(r3.called).toBe(false);
     expect(r3.stderr).toContain('is larger than');
+    expect(r3.stderr).toContain('; shorten it');
     unlinkSync(project);
     writeFileSync(join(f.dir, 'real.json'), JSON.stringify({ permissions: { deny: ['Read(/private/**)'] } }));
     symlinkSync(join(f.dir, 'real.json'), project);
@@ -515,22 +512,21 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(r5.stderr).toContain('is not a regular file');
   });
 
-  it('(PS-19) an Edit or Write path rule protects no read of the pre-read: an instruction file only an Edit deny covers is still carried, while a Read rule on the same path refuses it', () => {
+  it('(PS-19) an Edit or Write path rule is no Read rule: the imports are still read, while a Read rule on the same path keeps them out', () => {
     const f = fixture();
-    const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Edit(/notes/**)'] } }));
+    const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Edit(/notes/**)', 'Write(/notes/**)'] } }));
     writeFileSync(join(repo, 'CLAUDE.md'), '- @notes/x.md\n');
     mkdirSync(join(repo, 'notes'), { recursive: true });
     writeFileSync(join(repo, 'notes', 'x.md'), 'MARKER-PS19-EDIT\n');
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
     expect(r.status, r.stderr).toBe(0);
-    const text = readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
-    expect(text).toContain('MARKER-PS19-EDIT'); // the host judges an Edit rule at edit time, not at read time
+    expect(appended(r)).toContain('MARKER-PS19-EDIT'); // the host judges an Edit rule at edit time, not at read time
+    expect(r.stderr).not.toContain('not read');
     writeFileSync(join(repo, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(/notes/**)'] } }));
     const r2 = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
     expect(r2.status, r2.stderr).toBe(0);
-    expect(r2.stderr).toContain('carried project deny rule');
-    const text2 = readFileSync(r2.argv[r2.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
-    expect(text2).not.toContain('MARKER-PS19-EDIT');
+    expect(r2.stderr).toContain(SKIPPED);
+    expect(appended(r2)).not.toContain('MARKER-PS19-EDIT');
   });
 });
 
@@ -540,22 +536,6 @@ describe('provider worker project settings: native Windows path forms', () => {
   let tmp;
   beforeAll(() => { tmp = makeTmp('provider-winpaths-'); });
   afterAll(() => tmp.cleanup());
-
-  it('(PS-20) a settings file read for a Windows worker carries the rules in the form the pre-read matches: the resolved backslash path of an imported file is covered by the project, the user and the managed list', () => {
-    const file = join(tmp.dir, 'settings.json');
-    writeFileSync(file, JSON.stringify({ permissions: { deny: ['Read(private\\**)'], ask: ['Read(/notes/*.md)'] } }));
-    const project = settingsLib.projectRestrictions([{ file, dirs: ['C:\\repo'] }], 'C:\\repo', 'win32');
-    expect(project.deny).toEqual(['Read(//C:/repo/private/**)', 'Read(//C:/repo/**/private/**)']);
-    const judged = (path, list) => instructionsLib.coveredByDeny(path, list, { platform: 'win32' });
-    expect(judged('C:\\repo\\private\\notes.md', project.deny)).toBe(true);
-    expect(judged('C:\\repo\\notes\\a.md', project.ask)).toBe(true);
-    expect(judged('C:\\repo\\docs\\a.md', project.deny)).toBe(false);
-    const user = settingsLib.userRestrictions(file, 'C:\\repo', 'win32');
-    expect(judged('C:\\repo\\private\\notes.md', user.deny)).toBe(true);
-    const managed = settingsLib.managedRestrictions(file, 'C:\\repo', 'win32');
-    expect(judged('C:\\repo\\private\\notes.md', managed.deny)).toBe(true);
-    expect(judged('C:\\repo\\other\\notes.md', managed.deny)).toBe(false);
-  });
 
   const winGit = (top, ignored = []) => {
     const calls = [];

@@ -3,8 +3,8 @@
 // permissions, guard hook), the shim directory that puts a `claude` wrapper first on PATH,
 // the key-helper command, worker argument rewriting and copy cleanup, and the project
 // settings of the worker directory (what restricts only is carried into the copy), and the
-// deny and ask rules of the user settings file and of the host managed settings file for the
-// instruction pre-read.
+// question whether any settings source holds a Read deny or ask rule (the instruction pre-read reads
+// no import then).
 
 const { spawnSync } = require('node:child_process');
 const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
@@ -291,9 +291,8 @@ function projectSettingSources(dir) {
 // project file from the worker directory, in the settings copy from the directory of the copy. So
 // every directory of `dirs` is written into the rule, as the //path form, and the carried rules
 // keep matching the paths the rule matched in the file, whatever way the host counts relative
-// forms. The anchor is the real directory (realpath, resolve when realpath fails): the candidates
-// of the pre-read are judged on their real paths, so a working directory given through a symlink
-// must anchor the rules where those paths lie. /path, ./path and path count from the directory
+// forms. The anchor is the real directory (realpath, resolve when realpath fails): so a working
+// directory given through a symlink anchors the rules where its files really lie. /path, ./path and path count from the directory
 // itself, ../path from its parent; a pattern without a slash (*.env) matches at any depth, and so
 // does a single directory segment with /** or /* behind it (the host judges such a deny or ask
 // rule at any depth: Read(secrets/**) matches a directory named secrets at any depth), so both
@@ -310,8 +309,7 @@ function projectSettingSources(dir) {
 const PROJECT_PATH_RULE = /^(Read|Edit|Write|MultiEdit)\(([\s\S]*)\)$/;
 // The anchor and the pattern are written in the canonical spelling of pathform.cjs, so on Windows
 // (the platform argument; the default is this process) a backslash directory and a backslash
-// relative pattern come out as the same //C:/repo/... form the pre-read matches the judged paths
-// against.
+// relative pattern come out as the same //C:/repo/... form for every directory.
 function anchorProjectRules(rule, ...dirs) { return anchorProjectRulesFor(process.platform, rule, ...dirs); }
 function anchorProjectRulesFor(platform, rule, ...dirs) {
   const m = PROJECT_PATH_RULE.exec(typeof rule === 'string' ? rule : '');
@@ -331,9 +329,8 @@ function anchorProjectRulesFor(platform, rule, ...dirs) {
   const carried = new Set();
   for (const dir of dirs) {
     if (typeof dir !== 'string') continue;
-    // The anchor is the real directory: the candidates of the pre-read are judged on their real
-    // paths, so a working directory given through a symlink must anchor the rules where those
-    // paths lie. resolve when realpath fails (a directory that does not exist judges like before).
+    // The anchor is the real directory, so a working directory given through a symlink anchors
+    // the rules where its files really lie. resolve when realpath fails (a directory that does not exist judges like before).
     let base = '';
     if (dir.length > 1) { let d; try { d = realpathSync(dir); } catch { d = platform === 'win32' ? win32Path.resolve(dir) : physicalPath(dir); } base = canonicalPath(d, platform).replace(/\/+$/, ''); }
     let rest = pattern;
@@ -370,9 +367,9 @@ const SETTINGS_FILE_LIMIT = 1024 * 1024;
 // Error that names the file and `label` otherwise.
 function readSettingsText(file, label) {
   let fd;
-  try { fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK || 0)); } catch (e) { if (e && e.code === 'ENOENT') return null; throw new Error(`${label} settings file ${file} cannot be read (${(e && e.code) || 'error'})`); }
+  try { fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK || 0)); } catch (e) { if (e && e.code === 'ENOENT') return null; throw new Error(`${label} settings file ${file} cannot be read (${(e && e.code) || 'error'}); make it readable or remove it`); }
   try {
-    if (!fstatSync(fd).isFile()) throw new Error(`${label} settings file ${file} is not a regular file`);
+    if (!fstatSync(fd).isFile()) throw new Error(`${label} settings file ${file} is not a regular file; use a plain file, not a directory, pipe or device`);
     const buffer = Buffer.alloc(SETTINGS_FILE_LIMIT + 1);
     let length = 0;
     while (length < buffer.length) {
@@ -380,11 +377,11 @@ function readSettingsText(file, label) {
       if (n === 0) break;
       length += n;
     }
-    if (length > SETTINGS_FILE_LIMIT) throw new Error(`${label} settings file ${file} is larger than ${SETTINGS_FILE_LIMIT} bytes`);
+    if (length > SETTINGS_FILE_LIMIT) throw new Error(`${label} settings file ${file} is larger than ${SETTINGS_FILE_LIMIT} bytes; shorten it`);
     return buffer.toString('utf8', 0, length);
   } catch (e) {
     if (e instanceof Error && e.message.startsWith(`${label} settings file `)) throw e;
-    throw new Error(`${label} settings file ${file} cannot be read (${(e && e.code) || 'error'})`);
+    throw new Error(`${label} settings file ${file} cannot be read (${(e && e.code) || 'error'}); make it readable or remove it`);
   } finally { closeSync(fd); }
 }
 const plainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -395,15 +392,15 @@ const plainObject = (value) => Boolean(value) && typeof value === 'object' && !A
 // the file an import names).
 function permissionsOf(data, label, file) {
   if (data.permissions === undefined) return {};
-  if (!plainObject(data.permissions)) throw new Error(`${label} settings file ${file} holds a permissions block that is not an object`);
+  if (!plainObject(data.permissions)) throw new Error(`${label} settings file ${file} holds a permissions block that is not an object; make permissions a JSON object or remove the block`);
   return data.permissions;
 }
 function ruleList(permissions, list, label, file) {
   const value = permissions[list];
   if (value === undefined) return [];
   const rules = typeof value === 'string' ? [value] : value;
-  if (!Array.isArray(rules)) throw new Error(`${label} settings file ${file} holds a ${list} list that is neither a text nor a list`);
-  if (rules.some((rule) => typeof rule !== 'string')) throw new Error(`${label} settings file ${file} holds a ${list} rule that is not a text`);
+  if (!Array.isArray(rules)) throw new Error(`${label} settings file ${file} holds a ${list} list that is neither a text nor a list; write it as a list of rule texts`);
+  if (rules.some((rule) => typeof rule !== 'string')) throw new Error(`${label} settings file ${file} holds a ${list} rule that is not a text; write every rule as a text`);
   return rules;
 }
 
@@ -430,8 +427,8 @@ function projectRestrictions(sources, dir, platform = process.platform) {
     if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // the byte order mark an editor on Windows writes
     if (!text.trim()) continue; // no content: no settings
     let data;
-    try { data = JSON.parse(text); } catch { throw new Error(`project settings file ${file} is not JSON`); }
-    if (!plainObject(data)) throw new Error(`project settings file ${file} is not a JSON object`);
+    try { data = JSON.parse(text); } catch { throw new Error(`project settings file ${file} is not JSON; fix the JSON or remove the file`); }
+    if (!plainObject(data)) throw new Error(`project settings file ${file} is not a JSON object; make the file one JSON object or remove it`);
     const dropped = { file, rules: 0, hooks: 0 };
     const permissions = permissionsOf(data, 'project', file);
     // Every element of the allow list widens the worker and is not carried: counted per file, so it
@@ -454,44 +451,36 @@ function projectRestrictions(sources, dir, platform = process.platform) {
   return restrictions;
 }
 
-// The deny and ask rules of one settings file for the instruction pre-read (label names the source
-// in the error messages): the child runs with --setting-sources user, so the host judges the rules
-// of the user settings file at tool time, and the host applies the managed settings file above
-// every other level (the flag does not switch it off), so a file either list covers must not be
-// carried into the append either. The rules are anchored the way the host anchors the source, so
-// the pre-read judge reads what the host judges: a /path pattern resolves against the directory of
-// the settings file, a relative pattern against the working directory of the session, and both get
-// the any-depth form when the host gives one (a bare pattern, or a one-segment directory pattern
-// with /** or /* behind it, in deny and ask), while //path, ~/path, the whole-tool spellings and
-// rules of other tools pass through unchanged. A missing file is empty. A file that cannot be read,
-// is not JSON or is not an object throws, like projectRestrictions: the start is refused instead of
-// running a worker on a Read boundary it could not judge. A permissions block, a list or a rule
-// of another shape throws too (see permissionsOf); a blank rule is skipped.
-function restrictionsForPreRead(file, cwd, label, platform = process.platform) {
-  const restrictions = { deny: [], ask: [] };
-  const configDir = dirname(file);
-  let text = readSettingsText(file, label);
-  if (text === null) return restrictions;
-  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // the byte order mark an editor on Windows writes
-  if (!text.trim()) return restrictions; // no content: no settings
-  let data;
-  try { data = JSON.parse(text); } catch { throw new Error(`${label} settings file ${file} is not JSON`); }
-  if (!plainObject(data)) throw new Error(`${label} settings file ${file} is not a JSON object`);
-  const permissions = permissionsOf(data, label, file);
-  for (const list of ['deny', 'ask']) {
-    for (const rule of ruleList(permissions, list, label, file)) {
-      if (!rule.trim()) continue;
-      const m = PROJECT_PATH_RULE.exec(rule);
-      const spec = m && m[2].trim();
-      const slashed = spec && canonicalPattern(spec, platform);
-      const dirs = slashed && slashed.startsWith('/') && !slashed.startsWith('//') ? [configDir] : [cwd];
-      for (const carried of anchorProjectRulesFor(platform, rule, ...dirs)) restrictions[list].push(carried);
-    }
-  }
-  return restrictions;
+// Whether a rule list holds a rule of the Read tool: a bare Read, Read(...) or any spelling that
+// starts with the tool name, in any letter case. The instruction pre-read matches no rule against a
+// path (it does not reproduce the matching of the host), so the only question it asks of the rules
+// is whether a Read deny or ask rule exists; whatever might be one counts (a rule that is no text
+// too), because a miss would let a covered import through while a false hit only skips imports.
+const READ_RULE = /^\s*read/i;
+function readRuleHeld(rules) {
+  return !Array.isArray(rules) || rules.some((rule) => typeof rule !== 'string' || READ_RULE.test(rule));
 }
-function userRestrictions(file, cwd, platform = process.platform) {
-  return restrictionsForPreRead(file, cwd, 'user', platform);
+// Whether the carried project rules (the result of projectRestrictions) hold a Read deny or ask rule.
+function projectReadRule(restrictions) {
+  return !restrictions || readRuleHeld(restrictions.deny) || readRuleHeld(restrictions.ask);
+}
+// Whether one settings file (label names the source in the error messages) holds a Read deny or ask
+// rule. The child runs with --setting-sources user, so the host judges the rules of the user settings
+// file at tool time, and the host applies the managed settings file above every other level (the
+// flag does not switch it off). A missing file holds none. A file that cannot be read, is not JSON or
+// is not an object throws, like projectRestrictions: the start is refused instead of running a worker
+// on a Read boundary it could not judge. A permissions block, a list or a rule of another shape
+// throws too (see permissionsOf).
+function settingsReadRule(file, label) {
+  let text = readSettingsText(file, label);
+  if (text === null) return false;
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // the byte order mark an editor on Windows writes
+  if (!text.trim()) return false; // no content: no settings
+  let data;
+  try { data = JSON.parse(text); } catch { throw new Error(`${label} settings file ${file} is not JSON; fix the JSON or remove the file`); }
+  if (!plainObject(data)) throw new Error(`${label} settings file ${file} is not a JSON object; make the file one JSON object or remove it`);
+  const permissions = permissionsOf(data, label, file);
+  return ['deny', 'ask'].some((list) => readRuleHeld(ruleList(permissions, list, label, file).filter((rule) => rule.trim())));
 }
 // The managed settings file of the host: the path the host documents per system (the file applies
 // above every other level; the table of the anchoring documentation has no row for the managed
@@ -504,9 +493,6 @@ function managedSettingsFile(env = process.env) {
   if (process.platform === 'darwin') return '/Library/Application Support/ClaudeCode/managed-settings.json';
   if (process.platform === 'win32') return join(env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json');
   return '/etc/claude-code/managed-settings.json';
-}
-function managedRestrictions(file, cwd, platform = process.platform) {
-  return restrictionsForPreRead(file, cwd, 'managed', platform);
 }
 
 // Adds the restrictions to the settings copy of the worker: the rules after the ones already there,
@@ -609,8 +595,8 @@ module.exports = {
   mainCheckoutDir,
   projectSettingSources,
   projectRestrictions,
-  userRestrictions,
-  managedRestrictions,
+  projectReadRule,
+  settingsReadRule,
   managedSettingsFile,
   addProjectRestrictions,
   anchorProjectRules,

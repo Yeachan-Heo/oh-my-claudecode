@@ -12,24 +12,23 @@
 // system prompt. What is read is exactly what the host would read with the project source on, plus
 // filters judged on the resolved path of every file before it is opened at all: the resolved target
 // must be a text document, must not look like a secret file, must not lie inside a secrets
-// directory, must not be covered by a carried project deny or ask rule, nor by a deny or ask rule of
-// the user settings file or of the host managed settings file (the child loads the user file itself
-// through the user source and the host applies managed settings above every other level, so the
-// host judges the same rules at tool time; an ask rule cannot be confirmed by this pre-read, so the
-// file is skipped), and an import target must lie inside the task working directory or the config
+// directory, and an import target must lie inside the task working directory or the config
 // directory (the containment judged the way the platform names its paths, both separators and no
 // letter-case boundary on Windows; a chain file whose directory lies above the task working
-// directory keeps the old rule and needs no area check: it is the machine rules chain). Every
-// refusal is one line into `warnings` with the path itself and no file content;
-// the start never fails on an instruction file. Whatever cannot be judged refuses (fail closed): an
-// exception, a rule beyond its bounds, a path that cannot be resolved, opened or read, a predicate
-// of the caller that fails; each refuses the one import it concerns with one line and never lets it
-// through.
+// directory keeps the old rule and needs no area check: it is the machine rules chain). When a
+// Read deny or ask rule is configured in any settings source, no import is read at all: the
+// pre-read does not reproduce the rule matching of the host, so it cannot prove an import is not
+// covered by a rule, and refuses whatever it cannot prove (the chain files are carried like the host
+// carries them). Every refusal is one line into `warnings` with the path itself, why it refused and
+// what to do instead, and no file content; the start never fails on an instruction file. Whatever
+// cannot be judged refuses (fail closed): an exception, a path that cannot be resolved, opened or
+// read, a Markdown structure that cannot be read; each refuses the one file or import it concerns
+// with one line and never lets it through.
 
 const { constants: fsConstants, existsSync, fstatSync, openSync, readSync, closeSync, readlinkSync, realpathSync, statSync } = require('node:fs');
 const { homedir } = require('node:os');
-const { dirname, isAbsolute, join, posix: posixPath, resolve, win32: win32Path } = require('node:path');
-const { canonicalPath, canonicalPattern, matchForms, pathWithin, physicalPath } = require('./pathform.cjs');
+const { dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
+const { pathWithin, physicalPath } = require('./pathform.cjs');
 
 // The two canonical names per directory first, then AGENTS.md, then the nested .claude files the
 // host context discovery reads as well (.claude/CLAUDE.md is where the documented local setup of
@@ -142,7 +141,7 @@ function readInstructionFile(file, warnings, validated) {
     fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | fsConstants.O_CLOEXEC);
   } catch (e) {
     if (e && e.code === 'ENOENT') return null; // a missing file: silently, like the host
-    warnings.push(`instruction file ${file} cannot be read (${(e && e.code) || 'error'}); skipped`);
+    warnings.push(`instruction file ${file} cannot be read (${(e && e.code) || 'error'}); skipped; make it readable for the worker user or remove it`);
     return null;
   }
   try {
@@ -151,19 +150,19 @@ function readInstructionFile(file, warnings, validated) {
     // file the filters validated, against the identity recorded at the validation and against the
     // validated path itself, so a retarget after the validation refuses here instead of carrying
     // the replacement.
-    if (validated && (st.dev !== validated.dev || st.ino !== validated.ino)) { warnings.push(`instruction file ${file} no longer resolves to the file the filters judged; skipped`); return null; }
+    if (validated && (st.dev !== validated.dev || st.ino !== validated.ino)) { warnings.push(`instruction file ${file} no longer resolves to the file the filters judged (it changed while the worker started); skipped; keep the instruction files unchanged while a worker starts and start it again`); return null; }
     if (validated) {
       let location = null;
       try { location = process.platform === 'linux' ? readlinkSync(`/proc/self/fd/${fd}`).replace(/ \(deleted\)$/, '') : realpathSync(file); } catch { location = null; }
-      if (location !== file) { warnings.push(`instruction file ${file} no longer resolves to the file the filters judged; skipped`); return null; }
+      if (location !== file) { warnings.push(`instruction file ${file} no longer resolves to the file the filters judged (it changed while the worker started); skipped; keep the instruction files unchanged while a worker starts and start it again`); return null; }
     }
-    if (!st.isFile()) { warnings.push(`instruction file ${file} is not a regular file; skipped`); return null; }
+    if (!st.isFile()) { warnings.push(`instruction file ${file} is not a regular file; skipped; point the name at a plain text file, not a directory, pipe or device`); return null; }
     if (!st.size) return null; // empty: silently, like the host
-    if (st.size > FILE_LIMIT) { warnings.push(`instruction file ${file} is ${st.size} bytes, larger than ${FILE_LIMIT}; not carried`); return null; }
+    if (st.size > FILE_LIMIT) { warnings.push(`instruction file ${file} is ${st.size} bytes, larger than ${FILE_LIMIT}; not carried; shorten the file below the limit`); return null; }
     const buf = Buffer.alloc(st.size);
     const n = readSync(fd, buf, 0, st.size, null);
     const text = buf.toString('utf8', 0, n);
-    if (text.includes('\0')) { warnings.push(`instruction file ${file} contains a NUL byte; skipped`); return null; }
+    if (text.includes('\0')) { warnings.push(`instruction file ${file} contains a NUL byte; skipped; it is not a text file, remove the NUL byte`); return null; }
     return text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
   } finally { try { closeSync(fd); } catch { /* already closed */ } }
 }
@@ -186,339 +185,6 @@ const withinArea = (path, area, platform = process.platform) => Array.isArray(ar
   try { k = realpathSync(root); } catch { k = (platform === 'win32' ? win32Path.resolve : resolve)(root); }
   return pathWithin(path, k, platform);
 });
-
-// A resolved or requested path covered by a carried project deny (or ask) rule. The carried rules
-// (anchorProjectRules in settings.cjs) hold path rules of Read/Edit/Write/MultiEdit in the
-// //absolute-glob form, the bare Read and a Read(*) held as written (both cover every path: the
-// host reads a * specifier like no specifier) and rules that were never anchored (a home
-// rule like Read(~/.ssh/**), a non-path rule, a negation). Only a Read rule covers a read here,
-// whatever its spelling: the host judges an Edit rule at edit time and a Write(path) rule matches
-// nothing at tool time (the host checks file permissions against Read and Edit rules only), and a
-// bare Edit, Write or MultiEdit covers only its own tool, so a path rule of another tool protects
-// no read of the pre-read either. A rule
-// covers the path when its pattern matches the path or a directory above it (the host judges the
-// path and every ancestor directory, so a rule on a directory covers what lies below it) and letter
-// case is no difference (the host matcher ignores it on every platform): /abs and //abs count from the root, ~/x from the home,
-// ./x from the worker directory, a pattern without a separator matches at any depth. The pattern is
-// compiled the way the host judges it at tool time: * (any run without a separator), ** (any run),
-// ? (one character), a character class ([a-z], a leading ! or ^ negates it) and a brace group
-// ({old,new}, nested groups allowed, alternatives separated by commas) match like their
-// counterparts at tool time; \x is the literal x, every other character matches literally. A class
-// or a group that never closes matches its own spelling only (like an unmatched glob character in
-// gitignore), and a pattern with a class out of order ([z-a], which the host reads as never matching) covers nothing. The matching itself never recurses on the rule or on the path (an automaton simulated over the path, see matchesGlob), and everything else that can go wrong fails closed: an exception, a rule that is no text, a list that is no list, a rule or a judgement beyond its bounds all count as covered. A negated rule (a
-// leading !) never releases here: the host reads a ! pattern relative to the current directory even
-// when /, ~/ or // follows the !, so a negation carves nothing out of the anchored rules the list
-// holds. The whole-tool spellings of the path rules (a rule without a specifier): the host judges a
-// bare `Read` in `permissions.deny` as covering every read at tool time, while a bare Edit, Write
-// or MultiEdit covers only its own tool, so only the bare Read (and a Read(*), the same rule to the
-// host) covers every path here; a bare tool without paths (Bash, WebFetch) protects no read and
-// covers nothing here.
-const WHOLE_TOOL_RULES = new Set(['Read']);
-const WHOLE_READ_STAR = /^Read\(\*\)$/; // the host reads a * specifier like no specifier (Tool(*) == Tool)
-const escapeLiteral = (c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const escapeClassMember = (c) => c.replace(/[\\\]^-]/g, '\\$&');
-// The bounds of the glob matching. A rule is data of a file the checkout may carry, so neither the
-// time nor the memory of the judgement may depend on how the rule is written: the nesting of brace
-// groups, the number of states one rule compiles to, the characters scanned while a rule is read and
-// the steps one judgement takes are all capped, and a rule or a judgement that exceeds a cap throws
-// GlobLimit, which coveredByDeny reads as covered (the import is refused, never let through).
-const GLOB_BRACE_DEPTH = 64;
-const GLOB_STATE_LIMIT = 200000;
-const GLOB_SCAN_LIMIT = 4000000;
-const GLOB_WORK_LIMIT = 8000000;
-const GLOB_CACHE_LIMIT = 256;
-class GlobLimit extends Error {}
-// A character class that no regular expression can express (a range out of order, [z-a]): the host
-// reads such a class as one that never matches, so the whole rule covers nothing; this is a defined
-// reading, not a failure.
-class GlobUnmatchable extends Error {}
-const chargeScan = (ctx, size) => {
-  ctx.scan += size;
-  if (ctx.scan > GLOB_SCAN_LIMIT) throw new GlobLimit('glob rule too large to read');
-};
-// One character class, p[start] === '[': the content up to the closing bracket, a ] first in the
-// content is a member, and a comma or a brace inside is a member too. A leading ! or ^ is read both
-// ways: the host matches rules with the gitignore package, which takes the ! or ^ as a member (the
-// class holds the ! or ^ and the rest), while the gitignore text negates; a deny rule covers more
-// when in doubt, so the class of a leading ! or ^ is any single character without a separator (the
-// union of both readings). Returns the regular-expression source and the index behind the closing
-// bracket, or null when the class never closes.
-const classAt = (p, start, ctx) => {
-  const k = classScan(p, start);
-  chargeScan(ctx, (k ? k.end : p.length) - start);
-  return k;
-};
-const classScan = (p, start) => {
-  let i = start + 1;
-  let negated = false;
-  if (p[i] === '!' || p[i] === '^') { negated = true; i += 1; }
-  let body = '';
-  for (; i < p.length; i++) {
-    const c = p[i];
-    if (c === ']' && body !== '') return { source: negated ? '[^/]' : `[${body}]`, end: i + 1 };
-    if (c === ']') { body += '\\]'; continue; } // a ] first in the content is a member
-    if (c === '\\') {
-      const next = p[i + 1];
-      if (next === undefined) return null;
-      body += escapeClassMember(next); // \x is the literal x: never a regular-expression class escape such as \d
-      i += 1;
-      continue;
-    }
-    body += c;
-  }
-  return null;
-};
-// One brace group, p[start] === '{': the alternatives are the parts between the top-level commas,
-// each parsed on its own (a nested group belongs to one alternative). A comma or a brace inside a
-// character class, and an escaped comma or brace, belong to the alternative and split or close
-// nothing. The host takes braces literally (the gitignore package has no alternation), so the
-// group always holds the literal reading of its whole text as one more alternative, and a group
-// without a top-level comma (a single word or a {1..3} range, which the host does not know either)
-// is that literal reading alone. Returns the alternatives and the index behind the closing brace,
-// or null when the group never closes.
-const braceAt = (p, start, ctx, depth) => {
-  if (depth >= GLOB_BRACE_DEPTH) throw new GlobLimit('glob rule nests too many brace groups');
-  const raw = [''];
-  let nest = 0;
-  let i = start + 1;
-  for (; i < p.length; i++) {
-    const c = p[i];
-    if (c === '\\') { raw[raw.length - 1] += c + (p[i + 1] === undefined ? '' : p[i + 1]); if (p[i + 1] !== undefined) i += 1; continue; }
-    if (c === '[') {
-      const k = classAt(p, i, ctx);
-      if (k) { raw[raw.length - 1] += p.slice(i, k.end); i = k.end - 1; continue; }
-    } else if (c === '{') nest += 1;
-    else if (c === '}') {
-      if (nest === 0) {
-        chargeScan(ctx, i - start);
-        const alts = raw.length > 1 ? raw.map((alt) => parseGlob(alt, ctx, depth + 1)) : [];
-        alts.push(parseGlob(p.slice(start, i + 1), ctx, depth + 1, true));
-        return { alts, end: i + 1 };
-      }
-      nest -= 1;
-    } else if (c === ',' && nest === 0) { raw.push(''); continue; }
-    raw[raw.length - 1] += c;
-  }
-  chargeScan(ctx, p.length - start);
-  return null;
-};
-// A whole pattern, or one brace alternative of it, as a list of tokens: a character test (a
-// literal, ? or a class), * (a run without a separator), ** (any run), **/ (any number of whole
-// directories) and a brace group; everything else is literal. Runs of wildcards that read the same
-// as one are merged while the list is built (** after or before * is **, **/ twice is **/ once).
-// A class that no regular expression can express throws GlobUnmatchable (the rule covers nothing,
-// as the host reads it), and a rule that exceeds a bound throws GlobLimit. With `literal` the
-// braces are plain characters (the host reading of a group). The recursion goes only as deep as the
-// brace groups nest, which GLOB_BRACE_DEPTH caps.
-const parseGlob = (p, ctx, depth, literal = false) => {
-  const tokens = [];
-  const push = (token) => {
-    ctx.size += 1;
-    if (ctx.size > GLOB_STATE_LIMIT) throw new GlobLimit('glob rule too large to compile');
-    const last = tokens[tokens.length - 1];
-    if (last) {
-      const run = (kind) => kind === 'star' || kind === 'any';
-      if (run(token.kind) && run(last.kind)) { if (token.kind === 'any') tokens[tokens.length - 1] = token; return; }
-      if (token.kind === 'dirs' && last.kind === 'dirs') return;
-    }
-    tokens.push(token);
-  };
-  const char = (source) => {
-    let re = ctx.classes.get(source);
-    if (!re) {
-      try { re = new RegExp(`^${source}$`, 'i'); } catch { throw new GlobUnmatchable('class out of order'); }
-      ctx.classes.set(source, re);
-    }
-    push({ kind: 'char', re });
-  };
-  for (let i = 0; i < p.length; i++) {
-    const c = p[i];
-    if (c === '\\') { i += 1; if (i < p.length) char(escapeLiteral(p[i])); continue; }
-    if (p.startsWith('**/', i)) { push({ kind: 'dirs' }); i += 2; continue; }
-    if (p.startsWith('**', i)) { push({ kind: 'any' }); i += 1; continue; }
-    if (c === '*') { push({ kind: 'star' }); continue; }
-    if (c === '?') { char('[^/]'); continue; }
-    if (c === '[') { const k = classAt(p, i, ctx); if (k) { char(k.source); i = k.end - 1; } else char('\\['); continue; }
-    if (c === '{' && !literal) { const k = braceAt(p, i, ctx, depth); if (k) { push({ kind: 'brace', alts: k.alts }); i = k.end - 1; } else char('\\{'); continue; }
-    char(escapeLiteral(c));
-  }
-  return tokens;
-};
-// The states of the matcher. A rule compiles to a flat automaton, built from the end of the rule
-// backwards so every state knows the state that follows it: a character test, a run without a
-// separator (STAR: stays on while the character is no separator), an any run (ANY: stays on),
-// a directory run (DIRS_S and DIRS_W: S may leave to what follows at once and, on a separator, stays
-// at S, on any other character goes to W, which skips the rest of its directory name and returns to
-// S behind the next separator), a split into the alternatives of a brace group, and the end.
-const G_CHAR = 0;
-const G_STAR = 1;
-const G_ANY = 2;
-const G_DIRS_S = 3;
-const G_DIRS_W = 4;
-const G_SPLIT = 5;
-const G_END = 6;
-const compileGlob = (pattern) => {
-  const ctx = { size: 0, scan: 0, classes: new Map() };
-  const tokens = parseGlob(pattern, ctx, 0);
-  const kinds = [];
-  const arg = [];
-  const out = [];
-  const add = (kind, a, o) => { kinds.push(kind); arg.push(a); out.push(o); return kinds.length - 1; };
-  const build = (list, follow) => {
-    let next = follow;
-    for (let i = list.length - 1; i >= 0; i--) {
-      const t = list[i];
-      if (t.kind === 'char') next = add(G_CHAR, t.re, next);
-      else if (t.kind === 'star') next = add(G_STAR, null, next);
-      else if (t.kind === 'any') next = add(G_ANY, null, next);
-      else if (t.kind === 'dirs') {
-        const s = add(G_DIRS_S, null, next);
-        const w = add(G_DIRS_W, s, -1);
-        arg[s] = w;
-        next = s;
-      } else next = add(G_SPLIT, t.alts.map((alt) => build(alt, next)), -1);
-    }
-    return next;
-  };
-  const start = build(tokens, add(G_END, null, -1));
-  const n = kinds.length;
-  return { kinds, arg, out, start, scratch: { a: new Int32Array(n), b: new Int32Array(n), mark: new Int32Array(n), stack: new Int32Array(n), stamp: 0 } };
-};
-// Whether the whole of `text` matches the compiled rule. The automaton is simulated over the text
-// with the set of states it can be in: one pass over the text, no backtracking and no recursion, so
-// the steps are at most the states of the rule times the characters of the text however the rule is
-// written (a stack of nested calls overflowed on a rule of thousands of stars, and a regular
-// expression with one nested group per **/ backtracked exponentially). `work.left` is the shared
-// budget of the steps of one judgement; running out of it throws GlobLimit. With `directories` the
-// rule also matches when it names a directory above the text: every directory above a path is a
-// prefix of it that ends before a separator (the file-system root excluded, a run of separators
-// alone is no directory), so one pass over the text answers for the text and for all of them.
-const matchesGlob = (prog, text, work, directories = false) => {
-  const { kinds, arg, out, start } = prog;
-  const sc = prog.scratch;
-  const mark = sc.mark;
-  const stack = sc.stack;
-  let cur = sc.a;
-  let nxt = sc.b;
-  let stamp = 0;
-  const fresh = () => { sc.stamp += 1; if (sc.stamp > 0x3fffffff) { mark.fill(0); sc.stamp = 1; } stamp = sc.stamp; };
-  // Adds state s0 and every state reachable from it without consuming a character.
-  const close = (s0, list, count) => {
-    let sp = 0;
-    if (mark[s0] !== stamp) { mark[s0] = stamp; stack[sp++] = s0; }
-    while (sp > 0) {
-      const s = stack[--sp];
-      list[count++] = s;
-      const kind = kinds[s];
-      if (kind === G_SPLIT) {
-        for (const o of arg[s]) if (mark[o] !== stamp) { mark[o] = stamp; stack[sp++] = o; }
-      } else if (kind === G_STAR || kind === G_ANY || kind === G_DIRS_S) {
-        const o = out[s];
-        if (mark[o] !== stamp) { mark[o] = stamp; stack[sp++] = o; }
-      }
-    }
-    return count;
-  };
-  const atEnd = (list, size) => { for (let j = 0; j < size; j++) if (kinds[list[j]] === G_END) return true; return false; };
-  fresh();
-  let count = close(start, cur, 0);
-  let named = false; // a character that is no separator has been read
-  for (let i = 0; i < text.length && count > 0; i++) {
-    work.left -= count;
-    if (work.left < 0) throw new GlobLimit('glob judgement exceeded its step budget');
-    const c = text[i];
-    const separator = c === '/';
-    if (directories && separator && named && atEnd(cur, count)) return true; // the part before this separator is a directory the rule names
-    if (!separator) named = true;
-    fresh();
-    let m = 0;
-    for (let j = 0; j < count; j++) {
-      const s = cur[j];
-      const kind = kinds[s];
-      if (kind === G_CHAR) { if (arg[s].test(c)) m = close(out[s], nxt, m); }
-      else if (kind === G_STAR) { if (!separator) m = close(s, nxt, m); }
-      else if (kind === G_ANY) m = close(s, nxt, m);
-      else if (kind === G_DIRS_S) m = close(separator ? s : arg[s], nxt, m);
-      else if (kind === G_DIRS_W) m = close(separator ? arg[s] : s, nxt, m);
-    }
-    const swap = cur; cur = nxt; nxt = swap;
-    count = m;
-  }
-  return atEnd(cur, count);
-};
-// The compiled rules, by pattern text: a rule is read once however many candidates are judged
-// against it (a failed reading is remembered too). The cache is small and starts over when full.
-const globCache = new Map();
-const globFor = (pattern) => {
-  let entry = globCache.get(pattern);
-  if (!entry) {
-    try { entry = { prog: compileGlob(pattern) }; } catch (error) { entry = { error }; }
-    if (globCache.size >= GLOB_CACHE_LIMIT) globCache.clear();
-    globCache.set(pattern, entry);
-  }
-  if (entry.error) throw entry.error;
-  return entry.prog;
-};
-// Fail closed: whatever goes wrong while a path is judged against the rules (an exception, a rule
-// that is not text or not a list, a rule that cannot be read within the bounds of the glob matching,
-// a step budget that runs out) the path counts as covered, so the import is refused and never read.
-function coveredByDeny(path, deny, options) {
-  try { return judgeAgainstRules(path, deny, options || {}); } catch { return true; }
-}
-function judgeAgainstRules(path, deny, { home, platform = process.platform }) {
-  if (!Array.isArray(deny)) return true; // a list that is not there as a list cannot be judged
-  // The path and the patterns are brought to one spelling before they meet (pathform.cjs): on
-  // Windows the judged path is a backslash path with a drive letter and the carried rules are
-  // slash-spelled //C:/repo/** forms, so both go through the canonical form, and the letter case
-  // is no difference there. The host judges a path through the ignore package, which also asks
-  // for every ancestor directory of the path (a rule that names a directory covers what lies below
-  // it, a rule on private/* covers private/sub/notes.md) and which ignores letter case on every
-  // platform, so the judged forms are the path and each of its ancestor directories (the
-  // file-system root excluded) and the patterns are compiled case-insensitively.
-  const forms = matchForms(path, platform);
-  const anchored = (spec) => {
-    if (spec.startsWith('//')) {
-      // The host drops one of the two slashes, cuts a trailing /** and then reads the rest as a
-      // gitignore pattern: with no separator left it names a directory (or a file) at any depth,
-      // so Read(//secrets/**) covers every secrets directory below the root (Windows spells its
-      // drive roots another way and keeps the anchored reading).
-      const rest = spec.slice(2);
-      const core = (rest.endsWith('/**') ? rest.slice(0, -3) : rest).replace(/\/+$/, '');
-      if (platform !== 'win32' && core !== '' && !core.includes('/')) return { pattern: `/**/${rest}`, home: false };
-      return { pattern: spec.slice(1), home: false };
-    }
-    if (spec.startsWith('/')) return { pattern: spec, home: false };
-    if (spec.startsWith('~/')) return { pattern: posixPath.join(canonicalPath(home || homedir(), platform), spec.slice(1)), home: false };
-    return null;
-  };
-  const work = { left: GLOB_WORK_LIMIT }; // one budget of steps for the whole judgement
-  let covered = false;
-  for (const rule of deny) {
-    if (typeof rule !== 'string') { covered = true; continue; } // a rule that is no text cannot be judged
-    const bare = rule.trim();
-    if (WHOLE_TOOL_RULES.has(bare) || WHOLE_READ_STAR.test(bare)) { covered = true; continue; } // a bare Read (or Read(*)) covers every path
-    const m = /^Read\(([\s\S]*)\)$/.exec(bare);
-    if (!m) {
-      if (/^Read\s*\(/.test(bare)) covered = true; // a Read rule that does not parse (an unclosed parenthesis) cannot be judged
-      continue; // the rule of another tool
-    }
-    let negated = false;
-    let matched = false;
-    try {
-      let spec = canonicalPattern(m[1].trim(), platform);
-      negated = spec.startsWith('!') ? (spec = spec.slice(1), true) : false;
-      const a = anchored(spec);
-      if (!a) continue; // a relative pattern without an anchor is not judged here (the carried list anchors it, the rest is not a path rule)
-      // The host cuts a trailing /** before it matches, so X/** names X itself as well.
-      const patterns = a.pattern.length > 3 && a.pattern.endsWith('/**') ? [a.pattern, a.pattern.slice(0, -3)] : [a.pattern];
-      matched = patterns.some((p) => { const prog = globFor(p); return forms.some((form) => matchesGlob(prog, form, work, true)); });
-    } catch (error) {
-      matched = !(error instanceof GlobUnmatchable); // a class the host reads as never matching covers nothing; every other failure covers
-    }
-    if (matched && !negated) covered = true; // a negated rule carves nothing out of the anchored rules of the list
-  }
-  return covered;
-}
 
 // The Markdown block reading of the host, ported rule for rule: the host reads an instruction file
 // with the block lexer of its bundled marked (gfm off) and scans for imports the text of the text
@@ -865,305 +531,24 @@ function mdBlockTokens(src, tokens, state, clipped) {
   state.top = true;
   return tokens;
 }
-// The inline reading of the same lexer, ported the same way: the grammar of the inline rules of
-// marked 16.4.2 (gfm off) composed the way the library composes it (the rules below equal the
-// library rules source for source), and the tokenizer methods for escape, tag, link, reflink and
-// nolink, em and strong, code span, line break, autolink and text in the order of the library with
-// the same state (the text a token keeps, the text token that absorbs its neighbor, the character
-// before an emphasis run). The host scans the text of every inline token of type text, each on its
-// own (an import token needs a start of text or a white space in front of it, so the start of a
-// text token counts: `**@a.md**` and a text after a code span or a tag are imports, `\@a.md` is
-// not), and skips the code span, escape, html, break and image or link destinations. What these
-// tokens are, and so what stays hidden, is decided by the library rules here too: a backslash
-// before a backtick makes it a literal one, a span closes on a run of its own length only, a tag
-// or a link destination hides what it holds.
-// Divides the square of the text length charged for a candidate link (see miInlineTokens).
-const MI_LINK_DIVISOR = 256;
-// The expressions below are spelled as the library spells them, so that the port stays easy to
-// compare with its source line for line.
-/* eslint-disable no-useless-escape, no-control-regex */
-const miEdit = (regex, flags = '') => {
-  let source = typeof regex === 'string' ? regex : regex.source;
-  const obj = {
-    replace: (name, val) => { source = source.replace(name, (typeof val === 'string' ? val : val.source).replace(/(^|[^\[])\^/g, '$1')); return obj; },
-    get: () => new RegExp(source, flags),
-  };
-  return obj;
-};
-const MI_PUNCT = /[\p{P}\p{S}]/u;
-const MI_PUNCT_SPACE = /[\s\p{P}\p{S}]/u;
-const MI_NOT_PUNCT_SPACE = /[^\s\p{P}\p{S}]/u;
-const MI_BLOCK_LABEL = /(?!\s*\])(?:\\[\s\S]|[^\[\]\\])+/;
-const MI_INLINE_LABEL = /(?:\[(?:\\[\s\S]|[^\[\]\\])*\]|\\[\s\S]|`+[^`]*?`+(?!`)|[^\[\]\\`])*?/;
-const MI_COMMENT = miEdit(/<!--(?:-?>|[\s\S]*?(?:-->|$))/).replace('(?:-->|$)', '-->').get();
-const MI_REFLINK = miEdit(/^!?\[(label)\]\[(ref)\]/).replace('label', MI_INLINE_LABEL).replace('ref', MI_BLOCK_LABEL).get();
-const MI_NOLINK = miEdit(/^!?\[(ref)\](?:\[\])?/).replace('ref', MI_BLOCK_LABEL).get();
-const MI_EM_LDELIM = /^(?:\*+(?:((?!\*)punct)|[^\s*]))|^_+(?:((?!_)punct)|([^\s_]))/;
-const MI_EM_RDELIM_AST = '^[^_*]*?__[^_*]*?\\*[^_*]*?(?=__)'
-  + '|[^*]+(?=[^*])'
-  + '|(?!\\*)punct(\\*+)(?=[\\s]|$)'
-  + '|notPunctSpace(\\*+)(?!\\*)(?=punctSpace|$)'
-  + '|(?!\\*)punctSpace(\\*+)(?=notPunctSpace)'
-  + '|[\\s](\\*+)(?!\\*)(?=punct)'
-  + '|(?!\\*)punct(\\*+)(?!\\*)(?=punct)'
-  + '|notPunctSpace(\\*+)(?=notPunctSpace)';
-const MI = {
-  escape: /^\\([!"#$%&'()*+,\-./:;<=>?@\[\]\\^_`{|}~])/,
-  code: /^(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)/,
-  br: /^( {2,}|\\)\n(?!\s*$)/,
-  text: /^(`+|[^`])(?:(?= {2,}\n)|[\s\S]*?(?:(?=[\\<!\[`*_]|\b_|$)|[^ ](?= {2,}\n)))/,
-  punctuation: miEdit(/^((?![*_])punctSpace)/, 'u').replace(/punctSpace/g, MI_PUNCT_SPACE).get(),
-  blockSkip: miEdit(/link|precode-code|html/, 'g')
-    .replace('link', /\[(?:[^\[\]`]|(?<a>`+)[^`]+\k<a>(?!`))*?\]\((?:\\[\s\S]|[^\\\(\)]|\((?:\\[\s\S]|[^\\\(\)])*\))*\)/)
-    .replace('precode-', '(?<!`)()')
-    .replace('code', /(?<b>`+)[^`]+\k<b>(?!`)/)
-    .replace('html', /<(?! )[^<>]*?>/)
-    .get(),
-  emStrongLDelim: miEdit(MI_EM_LDELIM, 'u').replace(/punct/g, MI_PUNCT).get(),
-  emStrongRDelimAst: miEdit(MI_EM_RDELIM_AST, 'gu')
-    .replace(/notPunctSpace/g, MI_NOT_PUNCT_SPACE)
-    .replace(/punctSpace/g, MI_PUNCT_SPACE)
-    .replace(/punct/g, MI_PUNCT)
-    .get(),
-  emStrongRDelimUnd: miEdit('^[^_*]*?\\*\\*[^_*]*?_[^_*]*?(?=\\*\\*)'
-    + '|[^_]+(?=[^_])'
-    + '|(?!_)punct(_+)(?=[\\s]|$)'
-    + '|notPunctSpace(_+)(?!_)(?=punctSpace|$)'
-    + '|(?!_)punctSpace(_+)(?=notPunctSpace)'
-    + '|[\\s](_+)(?!_)(?=punct)'
-    + '|(?!_)punct(_+)(?!_)(?=punct)', 'gu')
-    .replace(/notPunctSpace/g, MI_NOT_PUNCT_SPACE)
-    .replace(/punctSpace/g, MI_PUNCT_SPACE)
-    .replace(/punct/g, MI_PUNCT)
-    .get(),
-  anyPunctuation: miEdit(/\\(punct)/, 'gu').replace(/punct/g, MI_PUNCT).get(),
-  autolink: miEdit(/^<(scheme:[^\s\x00-\x1f<>]*|email)>/)
-    .replace('scheme', /[a-zA-Z][a-zA-Z0-9+.-]{1,31}/)
-    .replace('email', /[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+(@)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+(?![-_])/)
-    .get(),
-  tag: miEdit('^comment'
-    + '|^</[a-zA-Z][\\w:-]*\\s*>'
-    + '|^<[a-zA-Z][\\w-]*(?:attribute)*?\\s*/?>'
-    + '|^<\\?[\\s\\S]*?\\?>'
-    + '|^<![a-zA-Z]+\\s[\\s\\S]*?>'
-    + '|^<!\\[CDATA\\[[\\s\\S]*?\\]\\]>')
-    .replace('comment', MI_COMMENT)
-    .replace('attribute', /\s+[a-zA-Z:_][\w.:-]*(?:\s*=\s*"[^"]*"|\s*=\s*'[^']*'|\s*=\s*[^\s"'=<>`]+)?/)
-    .get(),
-  link: miEdit(/^!?\[(label)\]\(\s*(href)(?:(?:[ \t]*(?:\n[ \t]*)?)(title))?\s*\)/)
-    .replace('label', MI_INLINE_LABEL)
-    .replace('href', /<(?:\\.|[^\n<>\\])+>|[^ \t\n\x00-\x1f]*/)
-    .replace('title', /"(?:\\"?|[^"\\])*"|'(?:\\'?|[^'\\])*'|\((?:\\\)?|[^)\\])*\)/)
-    .get(),
-  reflink: MI_REFLINK,
-  nolink: MI_NOLINK,
-  reflinkSearch: miEdit('reflink|nolink(?!\\()', 'g').replace('reflink', MI_REFLINK).replace('nolink', MI_NOLINK).get(),
-};
-/* eslint-enable no-useless-escape, no-control-regex */
-// The index of the bracket that closes the group opened before `str`, -1 when the text has no
-// closing bracket, -2 when it has more opening ones than closing ones (findClosingBracket).
-const miClosingParen = (str) => {
-  if (str.indexOf(')') === -1) return -1;
-  let level = 0;
-  for (let i = 0; i < str.length; i += 1) {
-    if (str[i] === '\\') i += 1;
-    else if (str[i] === '(') level += 1;
-    else if (str[i] === ')') {
-      level -= 1;
-      if (level < 0) return i;
-    }
-  }
-  return level > 0 ? -2 : -1;
-};
-// The text the em and strong rules look at: the reflinks of the document, the escaped characters
-// and the links, code spans and tags are replaced by filler of the same length (an astral character
-// behind a backslash makes the filler one unit shorter and the host search resumes one unit late;
-// the lastIndex of the loop below does the same). Each pass reads the text once.
-function miMask(src, links) {
-  let masked = src;
-  if (links.size > 0) {
-    const re = MI.reflinkSearch;
-    re.lastIndex = 0;
-    let out = '';
-    let copied = 0;
-    let m;
-    while ((m = re.exec(masked)) !== null) {
-      if (links.has(m[0].slice(m[0].lastIndexOf('[') + 1, -1))) {
-        out += `${masked.slice(copied, m.index)}[${'a'.repeat(m[0].length - 2)}]`;
-        copied = m.index + m[0].length;
-      }
-    }
-    masked = out + masked.slice(copied);
-  }
-  let re = MI.anyPunctuation;
-  re.lastIndex = 0;
-  let out = '';
-  let copied = 0;
-  let m;
-  while ((m = re.exec(masked)) !== null) {
-    out += `${masked.slice(copied, m.index)}++`;
-    copied = m.index + m[0].length;
-    re.lastIndex = m.index + 2 * m[0].length - 2;
-  }
-  masked = out + masked.slice(copied);
-  re = MI.blockSkip;
-  re.lastIndex = 0;
-  out = '';
-  copied = 0;
-  while ((m = re.exec(masked)) !== null) {
-    const offset = m[2] ? m[2].length : 0;
-    out += `${masked.slice(copied, m.index + offset)}[${'a'.repeat(m[0].length - offset - 2)}]`;
-    copied = re.lastIndex;
-  }
-  return out + masked.slice(copied);
-}
-// The em or strong token that starts `src`, or undefined (the emStrong method of the library).
-function miEmStrong(src, masked, prevChar, state) {
-  let match = MI.emStrongLDelim.exec(src);
-  if (!match) return undefined;
-  if (match[3] && /[\p{L}\p{N}]/u.test(prevChar)) return undefined; // _ cannot sit between two alphanumerics
-  const nextChar = match[1] || match[2] || '';
-  if (nextChar && prevChar && !MI.punctuation.exec(prevChar)) return undefined;
-  const lLength = [...match[0]].length - 1;
-  let delimTotal = lLength;
-  let midDelimTotal = 0;
-  const endReg = match[0][0] === '*' ? MI.emStrongRDelimAst : MI.emStrongRDelimUnd;
-  endReg.lastIndex = 0;
-  const tail = masked.slice(-1 * src.length + lLength);
-  while ((match = endReg.exec(tail)) != null) {
-    const rDelim = match[1] || match[2] || match[3] || match[4] || match[5] || match[6];
-    if (!rDelim) continue; // a single * in __abc*abc__
-    let rLength = [...rDelim].length;
-    if (match[3] || match[4]) { // another left delimiter
-      delimTotal += rLength;
-      continue;
-    } else if (match[5] || match[6]) { // a left or a right delimiter
-      if (lLength % 3 && !((lLength + rLength) % 3)) {
-        midDelimTotal += rLength;
-        continue;
-      }
-    }
-    delimTotal -= rLength;
-    if (delimTotal > 0) continue;
-    rLength = Math.min(rLength, rLength + delimTotal + midDelimTotal);
-    const lastCharLength = [...match[0]][0].length;
-    const raw = src.slice(0, lLength + match.index + lastCharLength + rLength);
-    if (Math.min(lLength, rLength) % 2) return { type: 'em', raw, tokens: miInlineTokens(raw.slice(1, -1), [], state) };
-    return { type: 'strong', raw, tokens: miInlineTokens(raw.slice(2, -2), [], state) };
-  }
-  return undefined;
-}
-// The link or image token that starts `src` (the link method of the library): the label is read
-// again as inline text, the destination and the title are not text.
-function miLink(src, state) {
-  const cap = MI.link.exec(src);
-  if (!cap) return undefined;
-  const trimmedUrl = cap[2].trim();
-  if (/^</.test(trimmedUrl)) {
-    if (!/>$/.test(trimmedUrl)) return undefined; // commonmark requires matching angle brackets
-    const rtrimSlash = mdRtrim(trimmedUrl.slice(0, -1), '\\');
-    if ((trimmedUrl.length - rtrimSlash.length) % 2 === 0) return undefined; // the closing bracket cannot be escaped
-  } else {
-    const lastParenIndex = miClosingParen(cap[2]);
-    if (lastParenIndex === -2) return undefined; // more open parentheses than closed ones
-    if (lastParenIndex > -1) {
-      const start = cap[0].indexOf('!') === 0 ? 5 : 4;
-      cap[0] = cap[0].substring(0, start + cap[1].length + lastParenIndex).trim();
-    }
-  }
-  return miOutputLink(cap, state);
-}
-// A link or an image token over the match `cap` (outputLink of the library).
-function miOutputLink(cap, state) {
-  return { type: cap[0].charAt(0) === '!' ? 'image' : 'link', raw: cap[0], tokens: miInlineTokens(cap[1].replace(/\\([[\]])/g, '$1'), [], state) };
-}
-// The reflink, nolink or plain bracket that starts `src` (the reflink method of the library): a
-// label without a definition is the single character that opens it, taken as text.
-function miReflink(src, state) {
-  const cap = MI.reflink.exec(src) || MI.nolink.exec(src);
-  if (!cap) return undefined;
-  const linkString = (cap[2] || cap[1]).replace(/\s+/g, ' ');
-  if (!state.links.has(linkString.toLowerCase())) {
-    const text = cap[0].charAt(0);
-    return { type: 'text', raw: text, text };
-  }
-  return miOutputLink(cap, state);
-}
-// The inline tokens of `src` appended to `tokens`, `state` the block reading (the definitions of
-// the document, the depth and the work). Past the depth limit or the work budget the rest is left
-// unread and `state.unread` says so; every attempt that can read on to the end of the text is
-// charged the length of the text, so the work of a text of many openers stays bounded.
-function miInlineTokens(src, tokens, state) {
-  if (state.depth >= MD_DEPTH_LIMIT) { state.unread = true; return tokens; }
-  if (!mdCharge(state, src.length)) return tokens;
-  state.depth += 1;
-  try {
-    return miRead(src, tokens, state);
-  } finally { state.depth -= 1; }
-}
-function miRead(src, tokens, state) {
-  const masked = miMask(src, state.links);
-  let keepPrevChar = false;
-  let prevChar = '';
-  const push = (token) => {
-    src = src.substring(token.raw.length);
-    tokens.push(token);
-  };
-  while (src) {
-    if (!keepPrevChar) prevChar = '';
-    keepPrevChar = false;
-    const first = src[0];
-    if (first === '[' || first === '!' || first === '<' || first === '`' || first === '*' || first === '_') {
-      // An attempt may read on to the end of the text, and the destination and title of a link
-      // are searched from every shorter end of the destination (the square of the text in the
-      // worst case), so a candidate link is charged for that.
-      const link = (first === '[' || first === '!') && src.includes('](');
-      if (!mdCharge(state, link ? Math.ceil((src.length * src.length) / MI_LINK_DIVISOR) + src.length : src.length)) break;
-    }
-    let cap;
-    let token;
-    if ((cap = MI.escape.exec(src))) { push({ type: 'escape', raw: cap[0] }); continue; }
-    if ((cap = MI.tag.exec(src))) { push({ type: 'html', raw: cap[0] }); continue; }
-    if ((token = miLink(src, state))) { push(token); continue; }
-    if ((token = miReflink(src, state))) {
-      src = src.substring(token.raw.length);
-      const last = tokens.at(-1);
-      if (token.type === 'text' && last && last.type === 'text') last.text += token.text;
-      else tokens.push(token);
-      continue;
-    }
-    if ((token = miEmStrong(src, masked, prevChar, state))) { push(token); continue; }
-    if ((cap = MI.code.exec(src))) { push({ type: 'codespan', raw: cap[0] }); continue; }
-    if ((cap = MI.br.exec(src))) { push({ type: 'br', raw: cap[0] }); continue; }
-    if ((cap = MI.autolink.exec(src))) { push({ type: 'link', raw: cap[0], tokens: [{ type: 'text', text: cap[1] }] }); continue; }
-    cap = MI.text.exec(src);
-    src = src.substring(cap[0].length);
-    if (cap[0].slice(-1) !== '_') prevChar = cap[0].slice(-1); // the character before a run of underscores
-    keepPrevChar = true;
-    const last = tokens.at(-1);
-    if (last && last.type === 'text') last.text += cap[0];
-    else tokens.push({ type: 'text', raw: cap[0], text: cap[0] });
-  }
-  return tokens;
-}
-// The text of every text token of an inline token list, nested tokens (emphasis, link and image
-// labels) in their place.
-function miTexts(tokens, out) {
-  for (const token of tokens) {
-    if (token.type === 'text') out.push(token.text);
-    if (token.tokens) miTexts(token.tokens, out);
-  }
-  return out;
-}
-// The text the host scans for imports, one string per inline text token, in the order of the
-// document. A paragraph and a heading are scanned through their inline tokens; a text token of a
-// list item is scanned as it stands as well (the host scans the text of a text token, then its
-// inline tokens).
+// The text the host scans for imports. A text token of a list item is scanned as it stands (the host
+// scans the text of a text token, spans included). The inline Markdown of a paragraph or a heading is
+// not read (the inline lexer is not ported): such a text is scanned only when it holds nothing that
+// starts an inline construct of the host lexer, because then the host lexer reads it as plain text
+// (consecutive plain pieces are one text token) and scanning the text as it stands is exactly what
+// the host does. What starts a construct: an angle bracket (html, autolink), a bracket (link, image,
+// reference), a backtick (code span), an asterisk or an underscore that is not between two letters or
+// digits (emphasis), a backslash before a punctuation character or a line end (escape, break). A text
+// with one of them hides all its tokens (an omission, never an import the host would not take), and
+// the reading says so when such a text holds a token the host may import.
+const INLINE_MARKUP = /[<[`*]|\\[\n!-/:-@[-`{-~]|(?<![\p{L}\p{N}])_|_(?![\p{L}\p{N}])/u;
+const INLINE_CANDIDATE = /(?:^|[\s(*_[])@\S/;
 function scannedTexts(tokens, out, state) {
   for (const token of tokens) {
-    if (token.type === 'text' || token.type === 'paragraph' || token.type === 'heading') {
-      if (token.type === 'text') out.push(token.text);
-      miTexts(miInlineTokens(token.text, [], state), out);
+    if (token.type === 'text') out.push(token.text);
+    else if (token.type === 'paragraph' || token.type === 'heading') {
+      if (!INLINE_MARKUP.test(token.text)) out.push(token.text);
+      else if (INLINE_CANDIDATE.test(token.text)) state.inlineSkipped = true;
     } else if (token.type === 'blockquote') scannedTexts(token.tokens, out, state);
     else if (token.type === 'list') for (const item of token.items) scannedTexts(item.tokens, out, state);
   }
@@ -1174,10 +559,11 @@ function scannedTexts(tokens, out, state) {
 // the same way).
 function scannedText(text, notes) {
   const source = text.replace(/\r\n|\r/g, '\n');
-  const state = { top: true, depth: 0, links: new Set(), work: MD_WORK_FACTOR * source.length + MD_WORK_FLOOR, unread: false };
+  const state = { top: true, depth: 0, links: new Set(), work: MD_WORK_FACTOR * source.length + MD_WORK_FLOOR, unread: false, inlineSkipped: false };
   const tokens = mdBlocks(source, [], state);
   const texts = scannedTexts(tokens, [], state);
-  if (state.unread && notes) notes.push('a part of it lies beyond the nesting or work limit of the Markdown reading and was not read for imports');
+  if (state.unread && notes) notes.push('a part of it lies beyond the nesting or work limit of the Markdown reading and was not read for imports; split the file or flatten the nesting so the imports are read');
+  if (state.inlineSkipped && notes) notes.push('an @ token in a paragraph or heading with inline markup (a backtick, asterisk, underscore, bracket, angle bracket or backslash) was not followed; put the import in a paragraph or heading without such characters, or in a list item');
   return texts.join('\n');
 }
 // The @path imports of one file's text, resolved against the directory of the file (its real path);
@@ -1197,7 +583,7 @@ function instructionImports(text, fileDir, home, platform = process.platform, no
   } catch {
     // The reading failed (a resource limit of the engine): no import is taken from the file, and the
     // caller hears of it; an instruction file never refuses the start.
-    if (notes) notes.push('its Markdown structure could not be read, so no import was taken from it');
+    if (notes) notes.push('its Markdown structure could not be read, so no import was taken from it; simplify the nesting of the file or inline the imported text');
   }
   const found = new Set(); // the host keeps one entry per path too: a repeated import is one candidate
   for (const m of scanned.matchAll(IMPORT_RE)) {
@@ -1222,16 +608,15 @@ function instructionImports(text, fileDir, home, platform = process.platform, no
 // root; default the .claude directory of home), totalLimit (the total budget of the sections; null:
 // the file-road budget TOTAL_LIMIT_FILE; a number: that many bytes, the fallback road; without it
 // TOTAL_LIMIT_ARG), area (the allowed roots of an import or link target, default: the task working
-// directory and the config directory), denyFn (a path covered by a carried project deny
-// rule), askFn (a path covered by a carried project ask rule: this pre-read cannot confirm
-// the read, so the file is skipped like a deny-covered one), userDenyFn and userAskFn (the same for
-// the deny and ask rules of the user settings file, which the child loads itself through the user
-// source), managedDenyFn and managedAskFn (the same for the deny and ask rules of the host managed
-// settings file, which the host applies above every other level). Every rule predicate is judged on
-// the resolved path and on the requested path (the host matches a symlinked path on either path).
-// Returns { entries, warnings }. Every refusal is one line into `warnings` with the path
-// itself and no file content; the start never fails on an instruction file.
-function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, askFn, userDenyFn, userAskFn, managedDenyFn, managedAskFn } = {}) {
+// directory and the config directory), readRule (true when a Read deny or ask rule is configured in
+// the project, local, user or managed settings: no import is read then, see below). Returns
+// { entries, warnings }. Every refusal is one line into `warnings` with the path itself, why it
+// refused and what to do instead, and no file content; the start never fails on an instruction file.
+// With a Read deny or ask rule configured the pre-read matches no rule against a path (the matching
+// of the host is not reproduced): the chain files are carried like the host carries them, and the
+// imports are not read at all, so what the rules protect can never be carried; one line per file
+// that names an existing import says so.
+function projectInstructions(cwd, { home, configDir, totalLimit, area, readRule } = {}) {
   const warnings = [];
   const entries = [];
   const seen = new Set();
@@ -1287,21 +672,10 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
     for (const note of notes) warnings.push(`instruction file ${file}: ${note}`);
     return found;
   };
-  // A rule predicate of the caller is judged inside a guard: no predicate means no rule of that
-  // source (false); a value that is not a function cannot be judged and covers every path; a
-  // predicate that throws, or answers with anything the guard cannot read as a plain yes or no,
-  // covers the path too. The import is refused, never read.
-  const guard = (fn) => {
-    if (fn === null || fn === undefined) return () => false;
-    if (typeof fn !== 'function') return () => true;
-    return (p) => { try { return fn(p) !== false; } catch { return true; } }; // only a plain false lets the path pass
-  };
-  const denyF = guard(denyFn);
-  const askF = guard(askFn);
-  const userDenyF = guard(userDenyFn);
-  const userAskF = guard(userAskFn);
-  const managedDenyF = guard(managedDenyFn);
-  const managedAskF = guard(managedAskFn);
+  // Whether a Read deny or ask rule is configured in any settings source (the caller decides, see
+  // readRuleHeld in settings.cjs). Anything but a plain no (undefined, null, false) counts as yes: a
+  // value the guard cannot read is a rule it cannot rule out.
+  const readRuleHeld = !(readRule === undefined || readRule === null || readRule === false);
   // The chain walks the physical working directory (realCwd), like the host: a working directory
   // named through a link must not carry the instruction files of the ancestors of the link.
   for (const dir of chainDirectories(realCwd).reverse()) { // root first, like the host lists the files it loads
@@ -1317,7 +691,7 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
       real = realpathSync(file);
     } catch (e) {
       // A file that exists but cannot be resolved is not judged on a guessed path: it is refused.
-      warnings.push(`instruction file ${file} cannot be resolved (${(e && e.code) || 'error'}); skipped`);
+      warnings.push(`instruction file ${file} cannot be resolved (${(e && e.code) || 'error'}); skipped; its path does not lead to a real file (a broken link or a missing permission), fix the link or the permission or remove the entry`);
       continue;
     }
     let text = null;
@@ -1326,47 +700,38 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
       if (real === userInstructionFile) { seen.add(real); continue; } // the host loads it through the user source; queued again it would duplicate the append
       // The resolved path judged before the file is opened at all; every refusal is one line with the
       // path itself, no file content, and the start goes on (an instruction file never refuses the
-      // start). The identity of the resolved path is recorded before any judgement a caller predicate
-      // could race with: the descriptor opened below must still carry this device and inode, so a
-      // file replaced after this point refuses instead of carrying the replacement.
+      // start). The identity of the resolved path is recorded before the judgements: the descriptor
+      // opened below must still carry this device and inode, so a file replaced after this point
+      // refuses instead of carrying the replacement.
       let id = null;
       try { const st = statSync(real); id = { dev: st.dev, ino: st.ino }; } catch (e) {
-        warnings.push(`instruction file ${file} cannot be examined (${(e && e.code) || 'error'}); skipped`);
+        warnings.push(`instruction file ${file} cannot be examined (${(e && e.code) || 'error'}); skipped; fix the permissions of the file and its directories or remove it`);
         seen.add(real);
         continue;
       }
-      if (inVaultDirectory(real)) { warnings.push(`instruction file ${file} not carried: it lies inside a secrets directory; skipped`); seen.add(real); continue; }
-      if (hasSecretName(real)) { warnings.push(`instruction file ${file} not carried: its resolved name looks like a secret file; skipped`); seen.add(real); continue; }
-      if (!isDocument(real)) { warnings.push(`instruction file ${file} not carried: it is not a text document (the extensions ${DOCUMENT_EXTENSIONS.join(', ')}); skipped`); seen.add(real); continue; }
-      // The rules are judged on the resolved path and on the requested path (the queue name): the
-      // host matches a symlinked path on either path, so a rule that covers only the name the file
-      // was asked by refuses here too.
-      if (denyF(real) || denyF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a carried project deny rule; skipped`); seen.add(real); continue; }
-      if (userDenyF(real) || userDenyF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a user deny rule; skipped`); seen.add(real); continue; }
-      if (managedDenyF(real) || managedDenyF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a managed deny rule; skipped`); seen.add(real); continue; }
-      if (askF(real) || askF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a carried project ask rule and the pre-read cannot confirm the read; skipped`); seen.add(real); continue; }
-      if (userAskF(real) || userAskF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a user ask rule and the pre-read cannot confirm the read; skipped`); seen.add(real); continue; }
-      if (managedAskF(real) || managedAskF(file)) { warnings.push(`instruction file ${file} not carried: it is covered by a managed ask rule and the pre-read cannot confirm the read; skipped`); seen.add(real); continue; }
-      if ((!chain || !above) && !withinArea(real, area2)) { warnings.push(`instruction file ${file} not carried: it lies outside the task working directory and the config directory; skipped`); seen.add(real); continue; }
+      if (inVaultDirectory(real)) { warnings.push(`instruction file ${file} not carried: it lies inside a secrets directory; skipped; move the file out of the directory named safe or inline its text in an instruction file outside it`); seen.add(real); continue; }
+      if (hasSecretName(real)) { warnings.push(`instruction file ${file} not carried: its resolved name looks like a secret file; skipped; rename the file (or the target of the link) to an ordinary document name or inline its text`); seen.add(real); continue; }
+      if (!isDocument(real)) { warnings.push(`instruction file ${file} not carried: it is not a text document (the extensions ${DOCUMENT_EXTENSIONS.join(', ')}); skipped; use a file with one of these extensions or inline its text`); seen.add(real); continue; }
+      if ((!chain || !above) && !withinArea(real, area2)) { warnings.push(`instruction file ${file} not carried: it lies outside the task working directory and the config directory; skipped; move or copy the file into the working directory or inline its text`); seen.add(real); continue; }
       // From here the file is settled for this run: every later reference to the same resolved path is
       // skipped without reopening it (one warning per path, one open per path), also when the budget
       // is already full or the read itself refuses the file (a NUL byte, a size over the per-file
       // limit).
       seen.add(real);
-      if (total >= budget) { warnings.push(`instruction file ${file} not carried: the ${budget}-byte total limit of the carried instructions is full`); continue; }
+      if (total >= budget) { warnings.push(`instruction file ${file} not carried: the ${budget}-byte total limit of the carried instructions is full; shorten the instruction files`); continue; }
       const read = readInstructionFile(real, warnings, id); // the validated target is opened, never the queue path
       if (read === null || !read.trim()) continue; // null: nothing to read; empty after the byte order mark: no section
       const section = instructionsText([{ file, text: read }]);
       const sectionBytes = Buffer.byteLength(section, 'utf8');
       const joinBytes = entries.length ? 1 : 0; // instructionsText joins the sections with a blank line: one byte more than the trailing newlines of the single sections
-      if (total + joinBytes + sectionBytes > budget) { warnings.push(`instruction file ${file} not carried: its section is ${sectionBytes} bytes and the append would exceed the ${budget}-byte total limit${execveNote}`); continue; }
+      if (total + joinBytes + sectionBytes > budget) { warnings.push(`instruction file ${file} not carried: its section is ${sectionBytes} bytes and the append would exceed the ${budget}-byte total limit${execveNote}; shorten this file or the others`); continue; }
       entries.push({ file, text: read });
       total += joinBytes + sectionBytes;
       text = read;
     } catch (e) {
       // Any failure while the file is judged, opened or read (a matcher that gave up, a read error, a
       // resource limit) refuses this file and leaves the rest of the run alone.
-      warnings.push(`instruction file ${file} could not be judged (${(e && e.code) || 'error'}); not carried`);
+      warnings.push(`instruction file ${file} could not be judged (${(e && e.code) || 'error'}); not carried; check that the file and its directories are readable and start the worker again`);
       seen.add(real);
       continue;
     }
@@ -1374,19 +739,25 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
     let found = [];
     try { found = importsOf(file, text, real); } catch (e) {
       // The imports of a carried file that cannot be read are not followed.
-      warnings.push(`instruction file ${file}: its imports could not be read (${(e && e.code) || 'error'}), so none was taken from it`);
+      warnings.push(`instruction file ${file}: its imports could not be read (${(e && e.code) || 'error'}), so none was taken from it; inline the imported text in the file`);
+    }
+    if (readRuleHeld) {
+      let named = 0;
+      for (const imp of found) { try { if (existsSync(imp)) named += 1; } catch { named += 1; } }
+      if (named) warnings.push(`instruction file ${file}: ${named} @path import(s) not read: a Read deny or ask rule is configured, so imports are not pre-read; inline the imported text in the instruction file or remove the rule`);
+      continue;
     }
     if (depth >= IMPORT_DEPTH) {
       try {
         for (const imp of found) if (!queued.has(imp) && queued.add(imp) && existsSync(imp)) beyondDepth.push(imp);
       } catch (e) {
-        warnings.push(`instruction file ${file}: its imports beyond the depth limit could not be counted (${(e && e.code) || 'error'}); none was followed`);
+        warnings.push(`instruction file ${file}: its imports beyond the depth limit could not be counted (${(e && e.code) || 'error'}); none was followed; flatten the imports of this file`);
       }
       continue;
     }
     for (const imp of found) enqueue(imp, depth + 1, false, false);
   }
-  if (beyondDepth.length) warnings.push(`instruction imports beyond the import depth limit ${IMPORT_DEPTH}: ${beyondDepth.length} skipped (first: ${beyondDepth[0]})`);
+  if (beyondDepth.length) warnings.push(`instruction imports beyond the import depth limit ${IMPORT_DEPTH}: ${beyondDepth.length} skipped (first: ${beyondDepth[0]}); flatten the imports so that no chain is deeper than ${IMPORT_DEPTH}`);
   return { entries, warnings };
 }
 
@@ -1414,7 +785,6 @@ module.exports = {
   inVaultDirectory,
   withinArea,
   pathWithin,
-  coveredByDeny,
   instructionImports,
   projectInstructions,
   instructionsText,

@@ -219,25 +219,20 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     catch (e) { record({ ...baseRow, session_id: null, result: RESULT.ABORTED_PROJECT_SETTINGS, reason: String((e && e.message) || e).slice(0, 200) }); fail(2, `${e && e.message || e}; worker start aborted`); }
     for (const s of projectRestrictions.skipped) console.error(`provider-worker: project settings file ${mask(s.file)}: ${s.rules} permission rule(s) and ${s.hooks} hook group(s) not carried (only deny and ask rules are carried)`);
   }
-  // The deny and ask rules of the user settings file (the child runs with --setting-sources user,
-  // so the host judges these same rules at tool time): they filter the instruction pre-read like the
-  // carried project rules, but they reach no settings copy. A file that cannot be judged refuses the
-  // start like a project settings file that cannot be judged.
-  let userRestrictions = null;
-  if (onProvider) {
-    try { userRestrictions = settingsLib.userRestrictions(join(configDir, 'settings.json'), gitCwd); }
-    catch (e) { record({ ...baseRow, session_id: null, result: RESULT.ABORTED_PROJECT_SETTINGS, reason: String((e && e.message) || e).slice(0, 200) }); fail(2, `${e && e.message || e}; worker start aborted`); }
-  }
-  // The deny and ask rules of the host managed settings file: the host applies managed settings
-  // above every other level and --setting-sources user does not switch them off, so they guard the
-  // pre-read like the user rules and reach no settings copy either (the host loads the file itself).
-  // A missing file means no managed rules; a file that cannot be judged refuses the start like the
-  // other settings files. The path is the documented one per system, or
+  // Whether the user settings file (the child runs with --setting-sources user, so the host judges
+  // its rules at tool time) or the host managed settings file (the host applies it above every other
+  // level and --setting-sources user does not switch it off) holds a Read deny or ask rule: with a
+  // rule in any source, with the carried project rules, the instruction pre-read reads no import. A
+  // missing file holds none; a file that cannot be judged refuses the start like a project settings
+  // file that cannot be judged. The managed path is the documented one per system, or
   // OMC_PROVIDER_MANAGED_SETTINGS_FILE for a test or an installation.
-  let managedRestrictions = null;
+  let readRule = false;
   if (onProvider) {
-    try { managedRestrictions = settingsLib.managedRestrictions(settingsLib.managedSettingsFile(env), gitCwd); }
-    catch (e) { record({ ...baseRow, session_id: null, result: RESULT.ABORTED_PROJECT_SETTINGS, reason: String((e && e.message) || e).slice(0, 200) }); fail(2, `${e && e.message || e}; worker start aborted`); }
+    try {
+      readRule = settingsLib.projectReadRule(projectRestrictions);
+      readRule = settingsLib.settingsReadRule(join(configDir, 'settings.json'), 'user') || readRule;
+      readRule = settingsLib.settingsReadRule(settingsLib.managedSettingsFile(env), 'managed') || readRule;
+    } catch (e) { record({ ...baseRow, session_id: null, result: RESULT.ABORTED_PROJECT_SETTINGS, reason: String((e && e.message) || e).slice(0, 200) }); fail(2, `${e && e.message || e}; worker start aborted`); }
   }
   let endpoint; let token;
   if (onProvider) {
@@ -351,14 +346,13 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       k += 1;
     }
     base = [...options, ...afterDashes];
-    // Project instructions of the working directory, read here because the deny and ask rules of the
-    // project files, of the user settings file and of the host managed settings file filter the
-    // files too (the pre-read cannot confirm a read, so a matching ask rule blocks the file like a
-    // deny rule; the user and managed rules reach no copy: the child loads the user file itself and
-    // the host applies the managed file above every level). The channel decides the budget: the
-    // file road has its own wider total budget, the fallback road runs under the execve byte budget
-    // with the bytes of the caller text already subtracted from it. An instruction file never
-    // refuses the start: every refusal is one stderr line.
+    // Project instructions of the working directory, read here because a Read deny or ask rule in
+    // any settings source (readRule above) keeps the pre-read from reading the imports of the
+    // instruction files: it cannot confirm a read the rules protect, so it reads none of them (each
+    // file that names imports leaves one line that says why and what to do). The channel decides
+    // the budget: the file road has its own wider total budget, the fallback road runs under the
+    // execve byte budget with the bytes of the caller text already subtracted from it. An
+    // instruction file never refuses the start: every refusal is one stderr line.
     // The worker rule joins the append after the instructions (only with the advisor present), so
     // its bytes come off the budget before the instructions are read: the budget is the smaller of
     // the instruction cap (TOTAL_LIMIT_ARG, which keeps room for the rest of the starter appends)
@@ -372,16 +366,11 @@ if (!direct && !env.OMC_TEAM_WORKER) {
         home,
         configDir,
         totalLimit: fileChannel ? instructionsLib.TOTAL_LIMIT_FILE : instructionBudget,
-        denyFn: projectRestrictions ? (p) => instructionsLib.coveredByDeny(p, projectRestrictions.deny, { home }) : null,
-        askFn: projectRestrictions ? (p) => instructionsLib.coveredByDeny(p, projectRestrictions.ask, { home }) : null,
-        userDenyFn: userRestrictions ? (p) => instructionsLib.coveredByDeny(p, userRestrictions.deny, { home }) : null,
-        userAskFn: userRestrictions ? (p) => instructionsLib.coveredByDeny(p, userRestrictions.ask, { home }) : null,
-        managedDenyFn: managedRestrictions ? (p) => instructionsLib.coveredByDeny(p, managedRestrictions.deny, { home }) : null,
-        managedAskFn: managedRestrictions ? (p) => instructionsLib.coveredByDeny(p, managedRestrictions.ask, { home }) : null,
+        readRule,
       });
     } catch (e) {
       // The reading itself failed (a failure the per-file guard could not contain): no instruction is carried, never a partial or unjudged one.
-      instructionRead = { entries: [], warnings: [`project instructions could not be read (${(e && e.code) || 'error'}); none carried`] };
+      instructionRead = { entries: [], warnings: [`project instructions could not be read (${(e && e.code) || 'error'}); none carried; check that the working directory and its instruction files are readable and start the worker again`] };
     }
     for (const warning of instructionRead.warnings) console.error(`provider-worker: ${mask(warning)}`);
     // The whole append of the worker goes into ONE channel. File channel (the default): the append
