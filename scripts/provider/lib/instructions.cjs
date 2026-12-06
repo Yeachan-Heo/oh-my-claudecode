@@ -204,7 +204,9 @@ const withinArea = (path, area, platform = process.platform) => Array.isArray(ar
 // nothing at tool time (the host checks file permissions against Read and Edit rules only), and a
 // bare Edit, Write or MultiEdit covers only its own tool, so a path rule of another tool protects
 // no read of the pre-read either. A rule
-// covers the path when its pattern matches: /abs and //abs count from the root, ~/x from the home,
+// covers the path when its pattern matches the path or a directory above it (the host judges the
+// path and every ancestor directory, so a rule on a directory covers what lies below it) and letter
+// case is no difference (the host matcher ignores it on every platform): /abs and //abs count from the root, ~/x from the home,
 // ./x from the worker directory, a pattern without a separator matches at any depth. The pattern is
 // compiled the way the host judges it at tool time: * (any run without a separator), ** (any run),
 // ? (one character), a character class ([a-z], a leading ! or ^ negates it) and a brace group
@@ -221,6 +223,20 @@ const withinArea = (path, area, platform = process.platform) => Array.isArray(ar
 // covers nothing here.
 const WHOLE_TOOL_RULES = new Set(['Read']);
 const WHOLE_READ_STAR = /^Read\(\*\)$/; // the host reads a * specifier like no specifier (Tool(*) == Tool)
+// A canonical absolute path and the directories above it, nearest first, without the file-system
+// root (a UNC path stops before its bare slash too).
+const withAncestors = (form) => {
+  const all = [form];
+  let dir = form;
+  for (;;) {
+    const cut = dir.lastIndexOf('/');
+    if (cut <= 0) break;
+    dir = dir.slice(0, cut);
+    if (/^\/+$/.test(dir)) break;
+    all.push(dir);
+  }
+  return all;
+};
 const escapeLiteral = (c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const escapeClassMember = (c) => c.replace(/[\\\]^-]/g, '\\$&');
 // One character class, p[start] === '[': the content up to the closing bracket, a ] first in the
@@ -346,11 +362,24 @@ function coveredByDeny(path, deny, { home, platform = process.platform } = {}) {
   // The path and the patterns are brought to one spelling before they meet (pathform.cjs): on
   // Windows the judged path is a backslash path with a drive letter and the carried rules are
   // slash-spelled //C:/repo/** forms, so both go through the canonical form, and the letter case
-  // is no difference there.
-  const forms = matchForms(path, platform);
-  const flags = platform === 'win32' ? 'i' : '';
+  // is no difference there. The host judges a path through the ignore package, which also asks
+  // for every ancestor directory of the path (a rule that names a directory covers what lies below
+  // it, a rule on private/* covers private/sub/notes.md) and which ignores letter case on every
+  // platform, so the judged forms are the path and each of its ancestor directories (the
+  // file-system root excluded) and the patterns are compiled case-insensitively.
+  const forms = matchForms(path, platform).flatMap(withAncestors);
+  const flags = 'i';
   const anchored = (spec) => {
-    if (spec.startsWith('//')) return { pattern: spec.slice(1), home: false };
+    if (spec.startsWith('//')) {
+      // The host drops one of the two slashes, cuts a trailing /** and then reads the rest as a
+      // gitignore pattern: with no separator left it names a directory (or a file) at any depth,
+      // so Read(//secrets/**) covers every secrets directory below the root (Windows spells its
+      // drive roots another way and keeps the anchored reading).
+      const rest = spec.slice(2);
+      const core = (rest.endsWith('/**') ? rest.slice(0, -3) : rest).replace(/\/+$/, '');
+      if (platform !== 'win32' && core !== '' && !core.includes('/')) return { pattern: `/**/${rest}`, home: false };
+      return { pattern: spec.slice(1), home: false };
+    }
     if (spec.startsWith('/')) return { pattern: spec, home: false };
     if (spec.startsWith('~/')) return { pattern: posixPath.join(canonicalPath(homeDir, platform), spec.slice(1)), home: false };
     return null;
@@ -366,35 +395,15 @@ function coveredByDeny(path, deny, { home, platform = process.platform } = {}) {
     const a = anchored(spec);
     if (!a) continue; // a relative pattern without an anchor is not judged here (the carried list anchors it, the rest is not a path rule)
     let matched = false;
-    try { const list = parseGlob(a.pattern, flags, []); matched = forms.some((form) => matchesGlob(list, form)); } catch { matched = false; }
+    try {
+      // The host cuts a trailing /** before it matches, so X/** names X itself as well.
+      const patterns = a.pattern.length > 3 && a.pattern.endsWith('/**') ? [a.pattern, a.pattern.slice(0, -3)] : [a.pattern];
+      matched = patterns.some((p) => { const list = parseGlob(p, flags, []); return forms.some((form) => matchesGlob(list, form)); });
+    } catch { matched = false; }
     if (matched && !negated) covered = true; // a negated rule carves nothing out of the anchored rules of the list
   }
   return covered;
 }
-
-// The text of one paragraph with its inline code spans blanked: a run of backticks opens a span
-// when a run of exactly the same length appears again later in the paragraph, across its lines (a
-// longer or a shorter run does not close it); opener, content and closer become spaces (line ends
-// stay), an unmatched run is an ordinary character. The runs are listed once and each is paired
-// with the next run of its length, so a text of many runs stays linear.
-const blankInlineSpans = (text) => {
-  const runs = [];
-  for (const m of text.matchAll(/`+/g)) runs.push({ at: m.index, size: m[0].length, close: -1 });
-  const next = new Map();
-  for (let r = runs.length - 1; r >= 0; r -= 1) {
-    runs[r].close = next.has(runs[r].size) ? next.get(runs[r].size) : -1;
-    next.set(runs[r].size, r);
-  }
-  let out = '';
-  let i = 0;
-  for (let r = 0; r < runs.length; r += 1) {
-    if (runs[r].at < i || runs[r].close < 0) continue;
-    const end = runs[runs[r].close].at + runs[r].size;
-    out += text.slice(i, runs[r].at) + text.slice(runs[r].at, end).replace(/[^\n]/g, ' ');
-    i = end;
-  }
-  return out + text.slice(i);
-};
 
 // The Markdown block reading of the host, ported rule for rule: the host reads an instruction file
 // with the block lexer of its bundled marked (gfm off) and scans for imports the text of the text
@@ -741,16 +750,303 @@ function mdBlockTokens(src, tokens, state, clipped) {
   state.top = true;
   return tokens;
 }
-// The text the host scans for imports, one string per paragraph, text line group and heading, in
-// the order of the document. The host skips the code span tokens inside a paragraph or a heading,
-// so their spans are blanked here; a text token of a list item carries its whole inline source as
-// its own text, spans included, and the host scans that text as it stands, so it is kept whole.
-function scannedTexts(tokens, out) {
+// The inline reading of the same lexer, ported the same way: the grammar of the inline rules of
+// marked 16.4.2 (gfm off) composed the way the library composes it (the rules below equal the
+// library rules source for source), and the tokenizer methods for escape, tag, link, reflink and
+// nolink, em and strong, code span, line break, autolink and text in the order of the library with
+// the same state (the text a token keeps, the text token that absorbs its neighbor, the character
+// before an emphasis run). The host scans the text of every inline token of type text, each on its
+// own (an import token needs a start of text or a white space in front of it, so the start of a
+// text token counts: `**@a.md**` and a text after a code span or a tag are imports, `\@a.md` is
+// not), and skips the code span, escape, html, break and image or link destinations. What these
+// tokens are, and so what stays hidden, is decided by the library rules here too: a backslash
+// before a backtick makes it a literal one, a span closes on a run of its own length only, a tag
+// or a link destination hides what it holds.
+// Divides the square of the text length charged for a candidate link (see miInlineTokens).
+const MI_LINK_DIVISOR = 256;
+const miEdit = (regex, flags = '') => {
+  let source = typeof regex === 'string' ? regex : regex.source;
+  const obj = {
+    replace: (name, val) => { source = source.replace(name, (typeof val === 'string' ? val : val.source).replace(/(^|[^\[])\^/g, '$1')); return obj; },
+    get: () => new RegExp(source, flags),
+  };
+  return obj;
+};
+const MI_PUNCT = /[\p{P}\p{S}]/u;
+const MI_PUNCT_SPACE = /[\s\p{P}\p{S}]/u;
+const MI_NOT_PUNCT_SPACE = /[^\s\p{P}\p{S}]/u;
+const MI_BLOCK_LABEL = /(?!\s*\])(?:\\[\s\S]|[^\[\]\\])+/;
+const MI_INLINE_LABEL = /(?:\[(?:\\[\s\S]|[^\[\]\\])*\]|\\[\s\S]|`+[^`]*?`+(?!`)|[^\[\]\\`])*?/;
+const MI_COMMENT = miEdit(/<!--(?:-?>|[\s\S]*?(?:-->|$))/).replace('(?:-->|$)', '-->').get();
+const MI_REFLINK = miEdit(/^!?\[(label)\]\[(ref)\]/).replace('label', MI_INLINE_LABEL).replace('ref', MI_BLOCK_LABEL).get();
+const MI_NOLINK = miEdit(/^!?\[(ref)\](?:\[\])?/).replace('ref', MI_BLOCK_LABEL).get();
+const MI_EM_LDELIM = /^(?:\*+(?:((?!\*)punct)|[^\s*]))|^_+(?:((?!_)punct)|([^\s_]))/;
+const MI_EM_RDELIM_AST = '^[^_*]*?__[^_*]*?\\*[^_*]*?(?=__)'
+  + '|[^*]+(?=[^*])'
+  + '|(?!\\*)punct(\\*+)(?=[\\s]|$)'
+  + '|notPunctSpace(\\*+)(?!\\*)(?=punctSpace|$)'
+  + '|(?!\\*)punctSpace(\\*+)(?=notPunctSpace)'
+  + '|[\\s](\\*+)(?!\\*)(?=punct)'
+  + '|(?!\\*)punct(\\*+)(?!\\*)(?=punct)'
+  + '|notPunctSpace(\\*+)(?=notPunctSpace)';
+const MI = {
+  escape: /^\\([!"#$%&'()*+,\-./:;<=>?@\[\]\\^_`{|}~])/,
+  code: /^(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)/,
+  br: /^( {2,}|\\)\n(?!\s*$)/,
+  text: /^(`+|[^`])(?:(?= {2,}\n)|[\s\S]*?(?:(?=[\\<!\[`*_]|\b_|$)|[^ ](?= {2,}\n)))/,
+  punctuation: miEdit(/^((?![*_])punctSpace)/, 'u').replace(/punctSpace/g, MI_PUNCT_SPACE).get(),
+  blockSkip: miEdit(/link|precode-code|html/, 'g')
+    .replace('link', /\[(?:[^\[\]`]|(?<a>`+)[^`]+\k<a>(?!`))*?\]\((?:\\[\s\S]|[^\\\(\)]|\((?:\\[\s\S]|[^\\\(\)])*\))*\)/)
+    .replace('precode-', '(?<!`)()')
+    .replace('code', /(?<b>`+)[^`]+\k<b>(?!`)/)
+    .replace('html', /<(?! )[^<>]*?>/)
+    .get(),
+  emStrongLDelim: miEdit(MI_EM_LDELIM, 'u').replace(/punct/g, MI_PUNCT).get(),
+  emStrongRDelimAst: miEdit(MI_EM_RDELIM_AST, 'gu')
+    .replace(/notPunctSpace/g, MI_NOT_PUNCT_SPACE)
+    .replace(/punctSpace/g, MI_PUNCT_SPACE)
+    .replace(/punct/g, MI_PUNCT)
+    .get(),
+  emStrongRDelimUnd: miEdit('^[^_*]*?\\*\\*[^_*]*?_[^_*]*?(?=\\*\\*)'
+    + '|[^_]+(?=[^_])'
+    + '|(?!_)punct(_+)(?=[\\s]|$)'
+    + '|notPunctSpace(_+)(?!_)(?=punctSpace|$)'
+    + '|(?!_)punctSpace(_+)(?=notPunctSpace)'
+    + '|[\\s](_+)(?!_)(?=punct)'
+    + '|(?!_)punct(_+)(?!_)(?=punct)', 'gu')
+    .replace(/notPunctSpace/g, MI_NOT_PUNCT_SPACE)
+    .replace(/punctSpace/g, MI_PUNCT_SPACE)
+    .replace(/punct/g, MI_PUNCT)
+    .get(),
+  anyPunctuation: miEdit(/\\(punct)/, 'gu').replace(/punct/g, MI_PUNCT).get(),
+  autolink: miEdit(/^<(scheme:[^\s\x00-\x1f<>]*|email)>/)
+    .replace('scheme', /[a-zA-Z][a-zA-Z0-9+.-]{1,31}/)
+    .replace('email', /[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+(@)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+(?![-_])/)
+    .get(),
+  tag: miEdit('^comment'
+    + '|^</[a-zA-Z][\\w:-]*\\s*>'
+    + '|^<[a-zA-Z][\\w-]*(?:attribute)*?\\s*/?>'
+    + '|^<\\?[\\s\\S]*?\\?>'
+    + '|^<![a-zA-Z]+\\s[\\s\\S]*?>'
+    + '|^<!\\[CDATA\\[[\\s\\S]*?\\]\\]>')
+    .replace('comment', MI_COMMENT)
+    .replace('attribute', /\s+[a-zA-Z:_][\w.:-]*(?:\s*=\s*"[^"]*"|\s*=\s*'[^']*'|\s*=\s*[^\s"'=<>`]+)?/)
+    .get(),
+  link: miEdit(/^!?\[(label)\]\(\s*(href)(?:(?:[ \t]*(?:\n[ \t]*)?)(title))?\s*\)/)
+    .replace('label', MI_INLINE_LABEL)
+    .replace('href', /<(?:\\.|[^\n<>\\])+>|[^ \t\n\x00-\x1f]*/)
+    .replace('title', /"(?:\\"?|[^"\\])*"|'(?:\\'?|[^'\\])*'|\((?:\\\)?|[^)\\])*\)/)
+    .get(),
+  reflink: MI_REFLINK,
+  nolink: MI_NOLINK,
+  reflinkSearch: miEdit('reflink|nolink(?!\\()', 'g').replace('reflink', MI_REFLINK).replace('nolink', MI_NOLINK).get(),
+};
+// The index of the bracket that closes the group opened before `str`, -1 when the text has no
+// closing bracket, -2 when it has more opening ones than closing ones (findClosingBracket).
+const miClosingParen = (str) => {
+  if (str.indexOf(')') === -1) return -1;
+  let level = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    if (str[i] === '\\') i += 1;
+    else if (str[i] === '(') level += 1;
+    else if (str[i] === ')') {
+      level -= 1;
+      if (level < 0) return i;
+    }
+  }
+  return level > 0 ? -2 : -1;
+};
+// The text the em and strong rules look at: the reflinks of the document, the escaped characters
+// and the links, code spans and tags are replaced by filler of the same length (an astral character
+// behind a backslash makes the filler one unit shorter and the host search resumes one unit late;
+// the lastIndex of the loop below does the same). Each pass reads the text once.
+function miMask(src, links) {
+  let masked = src;
+  if (links.size > 0) {
+    const re = MI.reflinkSearch;
+    re.lastIndex = 0;
+    let out = '';
+    let copied = 0;
+    let m;
+    while ((m = re.exec(masked)) !== null) {
+      if (links.has(m[0].slice(m[0].lastIndexOf('[') + 1, -1))) {
+        out += `${masked.slice(copied, m.index)}[${'a'.repeat(m[0].length - 2)}]`;
+        copied = m.index + m[0].length;
+      }
+    }
+    masked = out + masked.slice(copied);
+  }
+  let re = MI.anyPunctuation;
+  re.lastIndex = 0;
+  let out = '';
+  let copied = 0;
+  let m;
+  while ((m = re.exec(masked)) !== null) {
+    out += `${masked.slice(copied, m.index)}++`;
+    copied = m.index + m[0].length;
+    re.lastIndex = m.index + 2 * m[0].length - 2;
+  }
+  masked = out + masked.slice(copied);
+  re = MI.blockSkip;
+  re.lastIndex = 0;
+  out = '';
+  copied = 0;
+  while ((m = re.exec(masked)) !== null) {
+    const offset = m[2] ? m[2].length : 0;
+    out += `${masked.slice(copied, m.index + offset)}[${'a'.repeat(m[0].length - offset - 2)}]`;
+    copied = re.lastIndex;
+  }
+  return out + masked.slice(copied);
+}
+// The em or strong token that starts `src`, or undefined (the emStrong method of the library).
+function miEmStrong(src, masked, prevChar, state) {
+  let match = MI.emStrongLDelim.exec(src);
+  if (!match) return undefined;
+  if (match[3] && /[\p{L}\p{N}]/u.test(prevChar)) return undefined; // _ cannot sit between two alphanumerics
+  const nextChar = match[1] || match[2] || '';
+  if (nextChar && prevChar && !MI.punctuation.exec(prevChar)) return undefined;
+  const lLength = [...match[0]].length - 1;
+  let delimTotal = lLength;
+  let midDelimTotal = 0;
+  const endReg = match[0][0] === '*' ? MI.emStrongRDelimAst : MI.emStrongRDelimUnd;
+  endReg.lastIndex = 0;
+  const tail = masked.slice(-1 * src.length + lLength);
+  while ((match = endReg.exec(tail)) != null) {
+    const rDelim = match[1] || match[2] || match[3] || match[4] || match[5] || match[6];
+    if (!rDelim) continue; // a single * in __abc*abc__
+    let rLength = [...rDelim].length;
+    if (match[3] || match[4]) { // another left delimiter
+      delimTotal += rLength;
+      continue;
+    } else if (match[5] || match[6]) { // a left or a right delimiter
+      if (lLength % 3 && !((lLength + rLength) % 3)) {
+        midDelimTotal += rLength;
+        continue;
+      }
+    }
+    delimTotal -= rLength;
+    if (delimTotal > 0) continue;
+    rLength = Math.min(rLength, rLength + delimTotal + midDelimTotal);
+    const lastCharLength = [...match[0]][0].length;
+    const raw = src.slice(0, lLength + match.index + lastCharLength + rLength);
+    if (Math.min(lLength, rLength) % 2) return { type: 'em', raw, tokens: miInlineTokens(raw.slice(1, -1), [], state) };
+    return { type: 'strong', raw, tokens: miInlineTokens(raw.slice(2, -2), [], state) };
+  }
+  return undefined;
+}
+// The link or image token that starts `src` (the link method of the library): the label is read
+// again as inline text, the destination and the title are not text.
+function miLink(src, state) {
+  const cap = MI.link.exec(src);
+  if (!cap) return undefined;
+  const trimmedUrl = cap[2].trim();
+  if (/^</.test(trimmedUrl)) {
+    if (!/>$/.test(trimmedUrl)) return undefined; // commonmark requires matching angle brackets
+    const rtrimSlash = mdRtrim(trimmedUrl.slice(0, -1), '\\');
+    if ((trimmedUrl.length - rtrimSlash.length) % 2 === 0) return undefined; // the closing bracket cannot be escaped
+  } else {
+    const lastParenIndex = miClosingParen(cap[2]);
+    if (lastParenIndex === -2) return undefined; // more open parentheses than closed ones
+    if (lastParenIndex > -1) {
+      const start = cap[0].indexOf('!') === 0 ? 5 : 4;
+      cap[0] = cap[0].substring(0, start + cap[1].length + lastParenIndex).trim();
+    }
+  }
+  return miOutputLink(cap, state);
+}
+// A link or an image token over the match `cap` (outputLink of the library).
+function miOutputLink(cap, state) {
+  return { type: cap[0].charAt(0) === '!' ? 'image' : 'link', raw: cap[0], tokens: miInlineTokens(cap[1].replace(/\\([[\]])/g, '$1'), [], state) };
+}
+// The reflink, nolink or plain bracket that starts `src` (the reflink method of the library): a
+// label without a definition is the single character that opens it, taken as text.
+function miReflink(src, state) {
+  const cap = MI.reflink.exec(src) || MI.nolink.exec(src);
+  if (!cap) return undefined;
+  const linkString = (cap[2] || cap[1]).replace(/\s+/g, ' ');
+  if (!state.links.has(linkString.toLowerCase())) {
+    const text = cap[0].charAt(0);
+    return { type: 'text', raw: text, text };
+  }
+  return miOutputLink(cap, state);
+}
+// The inline tokens of `src` appended to `tokens`, `state` the block reading (the definitions of
+// the document, the depth and the work). Past the depth limit or the work budget the rest is left
+// unread and `state.unread` says so; every attempt that can read on to the end of the text is
+// charged the length of the text, so the work of a text of many openers stays bounded.
+function miInlineTokens(src, tokens, state) {
+  if (state.depth >= MD_DEPTH_LIMIT) { state.unread = true; return tokens; }
+  if (!mdCharge(state, src.length)) return tokens;
+  state.depth += 1;
+  try {
+    return miRead(src, tokens, state);
+  } finally { state.depth -= 1; }
+}
+function miRead(src, tokens, state) {
+  const masked = miMask(src, state.links);
+  let keepPrevChar = false;
+  let prevChar = '';
+  const push = (token) => {
+    src = src.substring(token.raw.length);
+    tokens.push(token);
+  };
+  while (src) {
+    if (!keepPrevChar) prevChar = '';
+    keepPrevChar = false;
+    const first = src[0];
+    if (first === '[' || first === '!' || first === '<' || first === '`' || first === '*' || first === '_') {
+      // An attempt may read on to the end of the text, and the destination and title of a link
+      // are searched from every shorter end of the destination (the square of the text in the
+      // worst case), so a candidate link is charged for that.
+      const link = (first === '[' || first === '!') && src.includes('](');
+      if (!mdCharge(state, link ? Math.ceil((src.length * src.length) / MI_LINK_DIVISOR) + src.length : src.length)) break;
+    }
+    let cap;
+    let token;
+    if ((cap = MI.escape.exec(src))) { push({ type: 'escape', raw: cap[0] }); continue; }
+    if ((cap = MI.tag.exec(src))) { push({ type: 'html', raw: cap[0] }); continue; }
+    if ((token = miLink(src, state))) { push(token); continue; }
+    if ((token = miReflink(src, state))) {
+      src = src.substring(token.raw.length);
+      const last = tokens.at(-1);
+      if (token.type === 'text' && last && last.type === 'text') last.text += token.text;
+      else tokens.push(token);
+      continue;
+    }
+    if ((token = miEmStrong(src, masked, prevChar, state))) { push(token); continue; }
+    if ((cap = MI.code.exec(src))) { push({ type: 'codespan', raw: cap[0] }); continue; }
+    if ((cap = MI.br.exec(src))) { push({ type: 'br', raw: cap[0] }); continue; }
+    if ((cap = MI.autolink.exec(src))) { push({ type: 'link', raw: cap[0], tokens: [{ type: 'text', text: cap[1] }] }); continue; }
+    cap = MI.text.exec(src);
+    src = src.substring(cap[0].length);
+    if (cap[0].slice(-1) !== '_') prevChar = cap[0].slice(-1); // the character before a run of underscores
+    keepPrevChar = true;
+    const last = tokens.at(-1);
+    if (last && last.type === 'text') last.text += cap[0];
+    else tokens.push({ type: 'text', raw: cap[0], text: cap[0] });
+  }
+  return tokens;
+}
+// The text of every text token of an inline token list, nested tokens (emphasis, link and image
+// labels) in their place.
+function miTexts(tokens, out) {
   for (const token of tokens) {
     if (token.type === 'text') out.push(token.text);
-    else if (token.type === 'paragraph' || token.type === 'heading') out.push(blankInlineSpans(token.text));
-    else if (token.type === 'blockquote') scannedTexts(token.tokens, out);
-    else if (token.type === 'list') for (const item of token.items) scannedTexts(item.tokens, out);
+    if (token.tokens) miTexts(token.tokens, out);
+  }
+  return out;
+}
+// The text the host scans for imports, one string per inline text token, in the order of the
+// document. A paragraph and a heading are scanned through their inline tokens; a text token of a
+// list item is scanned as it stands as well (the host scans the text of a text token, then its
+// inline tokens).
+function scannedTexts(tokens, out, state) {
+  for (const token of tokens) {
+    if (token.type === 'text' || token.type === 'paragraph' || token.type === 'heading') {
+      if (token.type === 'text') out.push(token.text);
+      miTexts(miInlineTokens(token.text, [], state), out);
+    } else if (token.type === 'blockquote') scannedTexts(token.tokens, out, state);
+    else if (token.type === 'list') for (const item of token.items) scannedTexts(item.tokens, out, state);
   }
   return out;
 }
@@ -761,8 +1057,9 @@ function scannedText(text, notes) {
   const source = text.replace(/\r\n|\r/g, '\n');
   const state = { top: true, depth: 0, links: new Set(), work: MD_WORK_FACTOR * source.length + MD_WORK_FLOOR, unread: false };
   const tokens = mdBlocks(source, [], state);
+  const texts = scannedTexts(tokens, [], state);
   if (state.unread && notes) notes.push('a part of it lies beyond the nesting or work limit of the Markdown reading and was not read for imports');
-  return scannedTexts(tokens, []).join('\n');
+  return texts.join('\n');
 }
 // The @path imports of one file's text, resolved against the directory of the file (its real path);
 // ~ expands to the home directory (the home of the worker) and absolute paths stay as written. The

@@ -348,8 +348,11 @@ function anchorProjectRulesFor(platform, rule, ...dirs) {
     // one pins it to the directory), or when a relative pattern is one directory segment with /**
     // or /* behind it: the host judges such a deny or ask rule at any depth (Read(secrets/**)
     // matches a directory named secrets at any depth), while a /path pattern stays at its
-    // anchored location in every rule type
-    const anyDepth = rest !== '' && (!pattern.replace(/\/+$/, '').includes('/') || (!pattern.startsWith('/') && /^([^/]+)\/(\*\*|\*)$/.test(rest)));
+    // anchored location in every rule type. The host reads the pattern the way gitignore does after
+    // it took off one leading ./ and a trailing /**: a name without a separator left (./x.md, x/**)
+    // is at any depth.
+    const hostForm = (pattern.startsWith('./') ? pattern.slice(2) : pattern).replace(/\/\*\*$/, '').replace(/\/+$/, '');
+    const anyDepth = rest !== '' && (!hostForm.includes('/') || (!pattern.startsWith('/') && /^([^/]+)\/(\*\*|\*)$/.test(rest)));
     carried.add(`${m[1]}(${negation}/${head}${rest})`); // the //path form: one slash more than the absolute path
     if (anyDepth) carried.add(`${m[1]}(${negation}/${head}**/${rest})`);
   }

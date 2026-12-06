@@ -944,6 +944,91 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(d.warnings.filter((w) => w.includes('beyond the import depth limit')).length).toBe(1);
     expect(d.warnings.some((w) => w.includes(': 2 skipped'))).toBe(true); // two distinct files, four references
   });
+  it('(WI-65) a deny rule covers the ancestor directories of a candidate like the host judges them: a one-star rule, a directory with and without the slash, case, the home and the double-slash forms, a symlink spelling, and every settings source', () => {
+    const home = join(tmp.dir, 'home');
+    const anchored = (rule, dir) => settings.anchorProjectRulesFor('linux', rule, dir);
+    const covered = (rule, p, dir = '/w') => instructions.coveredByDeny(p, anchored(rule, dir), { home, platform: 'linux' });
+    expect(covered('Read(private/*)', '/w/private/sub/notes.md')).toBe(true);
+    expect(covered('Read(private/*)', '/w/private/a/b/c/notes.md')).toBe(true);
+    expect(covered('Read(private/*)', '/w/private/n.md')).toBe(true);
+    expect(covered('Read(private/*)', '/w/privatex/sub/notes.md')).toBe(false);
+    expect(covered('Read(private/*)', '/w/other/sub/notes.md')).toBe(false);
+    expect(covered('Read(/private/*)', '/w/private/sub/notes.md')).toBe(true);
+    expect(covered('Read(./private/*)', '/w/private/sub/notes.md')).toBe(true);
+    expect(covered('Read(private/sub/*)', '/w/private/sub/deep/notes.md')).toBe(true);
+    expect(covered('Read(private/sub/*)', '/w/private/other/deep/notes.md')).toBe(false);
+    expect(covered('Read(private/)', '/w/private/sub/notes.md')).toBe(true);
+    expect(covered('Read(private)', '/w/private/sub/notes.md')).toBe(true);
+    expect(covered('Read(private/**)', '/w/private/sub/notes.md')).toBe(true);
+    expect(covered('Read(private/**)', '/w/private')).toBe(true);
+    expect(covered('Read(Private/*)', '/w/private/sub/notes.md')).toBe(true); // the host judges the letter case loosely
+    expect(covered('Read(private/*)', '/w/PRIVATE/Sub/notes.md')).toBe(true);
+    expect(covered('Read(//w/private/*)', '/w/private/sub/notes.md')).toBe(true);
+    expect(covered('Read(//w/private/*)', '/w/other/private/sub/notes.md')).toBe(false);
+    expect(covered('Read(//w/private)', '/w/private/sub/notes.md')).toBe(true);
+    expect(covered('Read(~/vault/*)', `${home}/vault/sub/notes.md`)).toBe(true);
+    expect(covered('Read(~/vault/*)', `${home}/other/sub/notes.md`)).toBe(false);
+    expect(covered('Read(secrets)', '/w/a/b/secrets/sub/notes.md')).toBe(true); // a bare name matches at any depth
+    expect(covered('Read(secrets/*)', '/w/a/secrets/sub/notes.md')).toBe(true); // a single directory segment before the star is carried in the any-depth form too
+    expect(covered('Read(a/secrets/*)', '/w/x/a/secrets/sub/notes.md')).toBe(false); // a longer relative rule is anchored
+    // The whole pre-read: the import is dropped for each spelling of the rule, in every settings source.
+    for (const rule of ['Read(private/*)', 'Read(private/)', 'Read(private)', 'Read(private/**)', 'Read(./private/*)', 'Read(Private/*)']) {
+      const dir = work({ 'CLAUDE.md': '- @private/sub/notes.md\n- @pub/notes.md\n', 'private/sub/notes.md': 'MARKER-PRIV-wi65\n', 'pub/notes.md': 'MARKER-PUB-wi65\n' });
+      const r = read(dir, { denyFn: (p) => instructions.coveredByDeny(p, anchored(rule, dir), { home }) });
+      expect(carried(r), rule).not.toContain(join(dir, 'private/sub/notes.md'));
+      expect(carried(r), rule).toContain(join(dir, 'pub/notes.md'));
+    }
+    const dir = work({ 'CLAUDE.md': '- @private/sub/notes.md\n- @pub/notes.md\n', 'private/sub/notes.md': 'MARKER-PRIV-wi65\n', 'pub/notes.md': 'MARKER-PUB-wi65\n' });
+    for (const name of ['settings.json', 'settings.local.json']) {
+      const file = join(dir, name);
+      writeFileSync(file, JSON.stringify({ permissions: { deny: ['Read(private/*)'], ask: ['Read(private/*)'] } }));
+      const lists = {
+        project: settings.projectRestrictions([{ file, dirs: [dir] }], dir, 'linux'),
+        user: settings.userRestrictions(file, dir, 'linux'),
+        managed: settings.managedRestrictions(file, dir, 'linux'),
+      };
+      for (const [source, list] of Object.entries(lists)) {
+        for (const kind of ['deny', 'ask']) {
+          expect(instructions.coveredByDeny(join(dir, 'private/sub/notes.md'), list[kind], { home }), `${name} ${source} ${kind}`).toBe(true);
+          expect(instructions.coveredByDeny(join(dir, 'pub/notes.md'), list[kind], { home }), `${name} ${source} ${kind}`).toBe(false);
+        }
+      }
+    }
+    // A symlink spelling: the link to a denied directory is judged by its logical and its physical path.
+    const linked = work({ 'CLAUDE.md': '- @via/sub/notes.md\n', 'private/sub/notes.md': 'MARKER-VIA-wi65\n' });
+    symlinkSync(join(linked, 'private'), join(linked, 'via'));
+    const byPhysical = read(linked, { denyFn: (p) => instructions.coveredByDeny(p, anchored('Read(private/*)', linked), { home }) });
+    expect(carried(byPhysical)).not.toContain(join(linked, 'private/sub/notes.md'));
+    expect(carried(byPhysical).filter((f) => f.endsWith('notes.md'))).toEqual([]);
+    const byLogical = read(linked, { denyFn: (p) => instructions.coveredByDeny(p, anchored('Read(via/*)', linked), { home }) });
+    expect(carried(byLogical).filter((f) => f.endsWith('notes.md'))).toEqual([]);
+  });
+  it('(WI-66) an inline code span is read like the Markdown lexer of the host reads it: an escaped backtick is no opener, runs pair by length, a span hides its token, and the other inline constructs hide or keep a token as the lexer does', () => {
+    const imports = (text) => instructions.instructionImports(text, '/d', '/h');
+    // An escaped backtick opens nothing: the real span after it hides its token, the one after the span is prose.
+    expect(imports('x \\` literal ` @hidden.md ` @shown.md\n')).toEqual(['/d/shown.md']);
+    expect(imports('x \\` @shown.md\n')).toEqual(['/d/shown.md']);
+    expect(imports('`a` @shown.md `b`\n')).toEqual(['/d/shown.md']);
+    expect(imports('`` a ` @hidden.md `` @shown.md\n')).toEqual(['/d/shown.md']); // the run of two closes on a run of two
+    expect(imports('` a `` @shown.md `\n')).toEqual([]); // a run of two does not close a run of one
+    expect(imports('`` @hidden.md `\n')).toEqual(['/d/hidden.md']); // no closing run of two: the backticks are text
+    expect(imports('\\\\` @hidden.md ` @shown.md\n')).toEqual(['/d/shown.md']); // an escaped backslash leaves the backtick an opener
+    expect(imports('\\\\\\` @shown.md ` @also.md\n')).toEqual(['/d/shown.md', '/d/also.md']);
+    expect(imports('`a\\` @shown.md` @other.md\n')).toEqual(['/d/shown.md`', '/d/other.md']); // a backslash inside a span is no escape: the span ends at the next backtick
+    // A span stays inside its paragraph: a blank line ends the search for the closing run.
+    expect(imports('` @a.md\n\n@b.md `\n')).toEqual(['/d/a.md', '/d/b.md']);
+    expect(imports('` @hidden.md\n@hidden2.md `\n')).toEqual([]);
+    // Other inline constructs.
+    expect(imports('x <!-- @hidden.md --> @shown.md\n')).toEqual(['/d/shown.md']);
+    expect(imports('x <a href="@hidden.md"> @shown.md\n')).toEqual(['/d/shown.md']);
+    expect(imports('x <https://x.example/@hidden.md> @shown.md\n')).toEqual(['/d/shown.md']);
+    expect(imports('x [label](@hidden.md) @shown.md\n')).toEqual(['/d/shown.md']);
+    expect(imports('x [label](x.md "@hidden.md") @shown.md\n')).toEqual(['/d/shown.md']);
+    expect(imports('**@a.md** and _@b.md_\n')).toEqual(['/d/a.md', '/d/b.md']);
+    expect(imports('[x][ref] @a.md\n\n[ref]: r.md\n')).toEqual(['/d/a.md']);
+    expect(imports('\\@a.md @b.md\n')).toEqual(['/d/b.md']);
+    expect(imports('a\\*b @c.md\n')).toEqual(['/d/c.md']);
+  });
   it('(WI-26) the pre-read opens the validated resolved target: a queue link retargeted after the validation cannot smuggle the new target in', () => {
     const dir = work({ 'CLAUDE.md': '- @link.md\n' });
     writeFileSync(join(dir, 'plain.md'), 'MARKER-PLAIN-WI26\n');
@@ -1100,9 +1185,9 @@ describe('provider worker project instructions: platform-aware path judgments', 
     expect(winCovered('C:\\repo\\private\\n.md', ['Read(!//C:/repo/private/**)'])).toBe(false);
     expect(winCovered('C:\\repo\\a{1}.md', ['Read(//C:/repo/a\\{1\\}.md)'])).toBe(true); // a backslash before a glob character stays an escape
   });
-  it('(WI-41) the POSIX matching is unchanged: case counts, a backslash is the escape, the home and the anchored forms match as before', () => {
+  it('(WI-41) the POSIX matching: the host judges the path case-insensitively, a backslash is the escape, the home and the anchored forms match as before', () => {
     expect(instructions.coveredByDeny('/w/private/n.md', ['Read(//w/private/**)'], { platform: 'linux' })).toBe(true);
-    expect(instructions.coveredByDeny('/w/Private/n.md', ['Read(//w/private/**)'], { platform: 'linux' })).toBe(false);
+    expect(instructions.coveredByDeny('/w/Private/n.md', ['Read(//w/private/**)'], { platform: 'linux' })).toBe(true);
     expect(instructions.coveredByDeny('/w/a*b', ['Read(//w/a\\*b)'], { platform: 'linux' })).toBe(true);
     expect(instructions.coveredByDeny('/w/axb', ['Read(//w/a\\*b)'], { platform: 'linux' })).toBe(false);
     expect(instructions.coveredByDeny('/h/.ssh/id.md', ['Read(~/.ssh/**)'], { platform: 'linux', home: '/h' })).toBe(true);
