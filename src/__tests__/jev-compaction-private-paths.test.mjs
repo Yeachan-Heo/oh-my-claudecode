@@ -5233,6 +5233,15 @@ describe('the directory after a call that runs code the walk does not read', () 
     expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
   });
 
+  it('reads the state of a call that ran code it does not read from its trace when the mark is gone', async () => {
+    const session = await host({ ...TRACING, start: '/work/app', agentId: 'unread-mark-gone' });
+    const one = await session.compact(conversation([bash('source ./setup.sh')]));
+    expect(lineWith(one, 'Bash(source ')).toContain('[private path a call that runs code the walk does not read');
+    const rows = one.out.messages.map((m) => (m.text?.includes('Bash(source ') ? { ...m, text: m.text.replace(/ \[dir [a-z0-9]+\]/, '') } : m));
+    const second = [bash('cat today.md')];
+    expectSent(await session.compact(followed(one, second, 100, rows)), second, 100, [0]);
+  });
+
   it('says in the trace what to write instead', async () => {
     const calls = [bash('source ./setup.sh'), bash('cat today.md')];
     const run = await compact(calls, where('trace'));
