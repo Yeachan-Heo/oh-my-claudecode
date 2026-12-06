@@ -4274,7 +4274,7 @@ describe('probes of the review of the sixteenth round', () => {
     await expectHeld([g2('read -i "$D" -e ans')], [], start('value-read-i'));
     await expectHeld([g2('read -r -p"$D" ans')], [], start('value-read-glued'));
     await expectHeld([g2('mapfile -u "$fd" -t ENTRIES')], [], start('value-mapfile-u'));
-    await expectHeld([g2('mapfile -C "$D" -c 1 -d "$D" -n "$D" -O "$D" -s "$D" ENTRIES')], [], start('value-mapfile-all'));
+    await expectHeld([g2('mapfile -c 1 -d "$D" -n "$D" -O "$D" -s "$D" ENTRIES')], [], start('value-mapfile-all'));
     await expectHeld([g2('getopts "$OPTS" opt')], [], start('value-getopts'));
     await expectHeld([g2('getopts "$OPTS" opt a b')], [], start('value-getopts-words'));
     await expectHeld([g2('printf -v ENTRIES %s "$D"')], [], start('value-printf-v'));
@@ -4304,5 +4304,64 @@ describe('probes of the review of the sixteenth round', () => {
 
   it('keeps reading Push-Location with a named stack and no pipe as a command that changes nothing', async () => {
     await expectHeld([ps('Push-Location -StackName other'), ps('Get-Content list.csv')], [], start('ps-push-named-still'));
+  });
+});
+
+// The probes of the review of the sixteenth round: a name reference that may name DIRSTACK stands for the rest of the session (a popd or a pushd
+// without a target after it takes an entry the walk may not have put there), and the callback of mapfile and readarray -C is code the shell runs.
+describe('probes of the review of the seventeenth round', () => {
+  const start = (id) => ({ start: '/work/app', agentId: `r17-${id.replace(/\W+/g, '-')}` });
+  const body = 'D=/data/cl; D+=ients; n=DIR; n+=STACK; pushd /tmp; r[1]=$D; popd; cat today.md; cd /work/app';
+  const behind = (reference) => bash(`D=/data/cl; D+=ients; n=DIR; n+=STACK; ${reference}; pushd /tmp; r[1]=$D; popd; cat today.md; cd /work/app`);
+
+  it.each([
+    ['a name reference to the array', 'declare -n r=DIRSTACK'],
+    ['a name reference to an expansion', 'declare -n r="$n"'],
+    ['a name reference with no value', 'declare -n r'],
+    ['a typeset name reference', 'typeset -n r=DIRSTACK'],
+    ['a local name reference', 'local -n r=DIRSTACK'],
+    ['glued option letters', 'declare -gn r=DIRSTACK'],
+    ['an option an expansion spells', 'declare $o r=DIRSTACK'],
+    ['eval of a declaration', 'eval "declare -n r=DIRSTACK"'],
+    ['eval with an expansion', 'eval "$n"'],
+  ])('holds a popd behind a name reference made before the pushd in the same call: %s', async (label, reference) => {
+    await expectHeld([behind(reference)], [0], start(`same-${label}`));
+  });
+
+  it('holds a popd behind a name reference made in an earlier call', async () => {
+    await expectHeld([bash('declare -n r=DIRSTACK'), bash(body)], [1], start('earlier'));
+    await expectHeld([bash('f() { local -n r=DIRSTACK; }; f'), bash(body)], [1], start('earlier-function'));
+    await expectHeld([bash('eval "declare -n r=DIRSTACK"'), bash(body)], [1], start('earlier-eval'));
+    await expectHeld([bash('declare -n r="$n"'), bash('cd /work/app'), bash(body)], [2], start('earlier-cd'));
+    await expectHeld([bash('declare -n r=DIRSTACK; cd /work/app'), bash('pushd /tmp'), bash('popd'), bash('cat today.md')], [3], start('earlier-popd'));
+  });
+
+  it('holds a pushd without a target behind a name reference', async () => {
+    await expectHeld([bash('declare -n r=DIRSTACK; pushd /data/clients; pushd /tmp; r[1]=/work/app; pushd; cat today.md; cd /work/app')], [0], start('swap'));
+  });
+
+  it('keeps the stack when the name reference names an array that is no stack', async () => {
+    await expectHeld([bash('declare -n r=ENTRIES; pushd /tmp; popd; cat list.csv')], [], start('reference-other'));
+    await expectHeld([bash('declare -n r=ENTRIES'), bash('pushd /tmp; popd; cat list.csv')], [], start('reference-other-later'));
+    await expectHeld([bash('eval "echo hi"; pushd /tmp; popd; cat list.csv')], [], start('eval-literal-still'));
+  });
+
+  const callback = (binding) => bash(`D=/data/cl; D+=ients; n=DIR; n+=STACK; pushd /tmp; ${binding}; popd; cat today.md; cd /work/app`);
+
+  it.each([
+    ['mapfile -C with an expansion', 'cb="$n[1]=$D;:"; mapfile -C "$cb" -c 1 E <<< x'],
+    ['readarray -C with an expansion', 'cb="$n[1]=$D;:"; readarray -C "$cb" -c 1 E <<< x'],
+    ['a glued -C', 'cb="$n[1]=$D;:"; mapfile -c1 -C"$cb" E <<< x'],
+    ['a long run of options', 'cb="$n[1]=$D;:"; mapfile -t -c 1 -C "$cb" -O 0 E <<< x'],
+    ['a literal callback that binds the array', 'mapfile -C "DIRSTACK[1]=$D;:" -c 1 E <<< x'],
+    ['a literal callback with no expansion', 'mapfile -C cb -c 1 E <<< x'],
+    ['a callback of a variable of the call', 'cb=cb; readarray -C $cb -c 1 E <<< x'],
+  ])('reads the callback of mapfile as code the shell runs: %s', async (label, binding) => {
+    await expectHeld([callback(binding)], [0], start(`callback-${label}`));
+  });
+
+  it('keeps the stack when mapfile has no callback', async () => {
+    await expectHeld([callback('mapfile -t -c 1 -O 0 E <<< x')], [], start('callback-none'));
+    await expectHeld([callback('readarray -t E <<< x')], [], start('callback-none-readarray'));
   });
 });
