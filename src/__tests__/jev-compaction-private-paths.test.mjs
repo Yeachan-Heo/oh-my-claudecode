@@ -4065,4 +4065,12 @@ describe('probes of the review of the fourteenth round', () => {
   it('reads a stack the walk cannot follow as entries it cannot tell, also when none of them is listed', async () => {
     await expectHeld([bash('pushd /tmp'), bash('pushd /data'), bash('pushd +1'), bash('cd /work/app'), bash('popd'), bash('cd clients'), bash('cat today.md')], [6], { start: '/work/app', agentId: 'r14-turned-stack' });
   });
+
+  it('reads the directory a push to a stack by its name leaves the shell in as one it cannot tell', async () => {
+    await expectHeld([ps('Push-Location /data -StackName other'), ps('Set-Location clients'), ps('Get-Content today.md')], [2], { start: '/work/app', agentId: 'r14-ps-push-stackname' });
+  });
+
+  it('takes no binding of the unread tail of a body for the value a variable keeps', async () => {
+    await expectHeld([bash('D=/data/clients'), bash(`f() { ${past}; D=/work/app; }`), bash('cd "$D"'), bash('cat today.md')], [0, 3], { start: '/work/app', agentId: 'r14-tail-binding' });
+  });
 });
