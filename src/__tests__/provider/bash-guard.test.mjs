@@ -710,7 +710,9 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const started = Date.now();
     const manyReason = guard.reason(many, guard.guardConfig(ENV));
     expect(Date.now() - started, 'many nested bodies').toBeLessThan(2000);
-    expect(manyReason === null || /limit/.test(manyReason)).toBe(true);
+    expect(manyReason).toMatch(/work limit/);
+    const few = Array.from({ length: 50 }, (x, i) => `su -c 'echo ${i}' u`).join('; ');
+    expect(guard.reason(few, guard.guardConfig(ENV))).toBe(null);
   });
   it('(32a) nesting deeper than the analysis limit of the guard is denied fail-closed (five nested command bodies), four bodies are still evaluated', () => {
     const nest = (cmd, n) => { for (let i = 0; i < n; i++) cmd = `bash -c ${JSON.stringify(cmd)}`; return cmd; };
