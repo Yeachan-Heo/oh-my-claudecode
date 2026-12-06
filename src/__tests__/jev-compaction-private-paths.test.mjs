@@ -3838,6 +3838,7 @@ describe('a change of directory whose target cannot be told statically', () => {
     ['the home directory of a user, below it', 'cd ~bob/x'],
     ['a variable of the home directory with ..', 'cd $HOME/../data/clients'],
     ['a variable after a relative prefix', 'cd src/$x'],
+    ['$PWD inside a name', 'cd ab$PWD'],
     ['a backslash', 'cd src\\app'],
     ['pushd with a variable after a prefix', 'pushd /tmp/$x'],
   ])('holds a read after a change into a target that is no literal path from any directory: %s', async (label, change) => {

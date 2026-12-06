@@ -2430,7 +2430,7 @@ function endlessStack(held) {
 // A directory that reaches one: an unknown one, or one a relative path leads from into a listed path.
 const reachesPrivate = (x, privatePaths) => x !== undefined && (x.dir === undefined ? x.held === undefined : relativeTails(x.dir, privatePaths).length > 0);
 // The directory (or the way back, undefined when there is none) the shell may be in.
-function joinAt(a, b, privatePaths, home) {
+function joinAt(a, b, privatePaths) {
   if (a === b || (a !== undefined && b !== undefined && a.dir === b.dir && a.held === b.held)) return a;
   if (a?.held !== undefined && b?.held !== undefined) return { dir: a.dir === b.dir ? a.dir : undefined, held: a.held };
   if (a?.held !== undefined || b === undefined) return a;
@@ -2442,7 +2442,7 @@ function joinAt(a, b, privatePaths, home) {
 }
 // The stack of directories the shell may have: the same entries when both have them, else a stack whose entries are none the walk can tell (private when an entry,
 // or the directory `at` the shell stands in where a popd of the shorter stack leaves it, may reach a private path).
-function joinTop(a, b, privatePaths, home, at) {
+function joinTop(a, b, privatePaths, at) {
   if (a === b) return a;
   const x = stackEntries(a);
   const y = stackEntries(b);
@@ -3418,7 +3418,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     shell.stack.top = endlessStack(unsure ?? (any ? unknownTarget(undefined, privatePaths, true) : undefined));
   };
   // The joins of two states the shell may be in (see joinAt).
-  const joinedAt = (a, b) => joinAt(a, b, privatePaths, home);
+  const joinedAt = (a, b) => joinAt(a, b, privatePaths);
   // A word with the variables the walk knows replaced by their values (`$D/list.csv`, `${D}/list.csv`): the path a read of it names.
   const expandKnown = (word) => word.replace(/\$(?:\{(\w+)\}|(\w+))/g, (match, braced, bare) => (Object.hasOwn(vars, braced ?? bare) ? vars[braced ?? bare] : match));
   const enter = (target) => {
@@ -3775,7 +3775,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       const e = u.end;
       const at = joinedAt(e.now, here.now);
       u.end = {
-        now: at, previous: joinedAt(e.previous, here.previous), top: joinTop(e.top, here.top, privatePaths, home, at), noexec: e.noexec || here.noexec,
+        now: at, previous: joinedAt(e.previous, here.previous), top: joinTop(e.top, here.top, privatePaths, at), noexec: e.noexec || here.noexec,
         pwdBound: joinBound(e.pwdBound, here.pwdBound), oldBound: joinBound(e.oldBound, here.oldBound), homeBound: joinBound(e.homeBound, here.homeBound), vars: joinVars(e.vars, here.vars),
       };
     };
@@ -3847,12 +3847,12 @@ const shellBefore = (shell) => ({ at: shell.at, oldpwd: shell.oldpwd, top: shell
 //   vars            the variables both states know with the same value (joinVars), so a name the call may have set is not known
 //   cdpath, stackRef, nameRef       kept once set, nothing unsets them
 //   functions       the table is changed in place by runShell, and a definition stands until another replaces it
-function takeShell(shell, ran, run, before, { unsure, tell }, privatePaths, home) {
+function takeShell(shell, ran, run, before, { unsure, tell }, privatePaths) {
   if (!tell) {
-    shell.at = unsure ? joinAt(before.at, run.at, privatePaths, home) : run.at;
-    shell.oldpwd = unsure ? joinAt(before.oldpwd, run.oldpwd, privatePaths, home) : run.oldpwd;
+    shell.at = unsure ? joinAt(before.at, run.at, privatePaths) : run.at;
+    shell.oldpwd = unsure ? joinAt(before.oldpwd, run.oldpwd, privatePaths) : run.oldpwd;
   }
-  shell.stack.top = unsure ? joinTop(before.top, ran.stack.top, privatePaths, home, shell.at) : ran.stack.top;
+  shell.stack.top = unsure ? joinTop(before.top, ran.stack.top, privatePaths, shell.at) : ran.stack.top;
   shell.noexec = run.noexec === true || (unsure && before.noexec === true);
   shell.pwdBound = unsure ? joinBound(before.pwdBound, run.pwdBound) : run.pwdBound;
   shell.oldBound = unsure ? joinBound(before.oldBound, run.oldBound) : run.oldBound;
@@ -3939,7 +3939,7 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, shellEnv
         const before = shellBefore(shell);
         const ran = { ...shell, at: {}, oldpwd: undefined, stack: shellStack(shell.stack.top) };
         const run = runShell(command, ran, undefined, tool === 'PowerShell', privatePaths, home);
-        takeShell(shell, ran, run, before, { unsure: true, tell: true }, privatePaths, home);
+        takeShell(shell, ran, run, before, { unsure: true, tell: true }, privatePaths);
         const { at } = run;
         const moved = MOVED_MARK.exec(command);
         // The clipped input may have lost the change: the shell is taken into the private path, its directory unknown.
@@ -3952,7 +3952,7 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, shellEnv
         // A command the user typed runs in the shell of the session, as a call does, but its result is not tied to it: it is a call with no result, which
         // may have failed, and the shell is taken from it by the same function as after any call (takeShell).
         const before = shellBefore(shell);
-        takeShell(shell, shell, runShell(command, shell, undefined, false, privatePaths, home), before, { unsure: true }, privatePaths, home);
+        takeShell(shell, shell, runShell(command, shell, undefined, false, privatePaths, home), before, { unsure: true }, privatePaths);
       }
       if (m.role !== 'assistant') continue;
       // A row the module installed with marks of its own is the one text that takes the shell out of a private directory: after the row the shell is as
@@ -3973,7 +3973,7 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, shellEnv
           // A call still awaiting its result may yet fail (cd /missing): a change by it out of a private directory, or within one, is not taken.
           // Its result may be an error that left the shell as it was: the shell is then in either state, the one before the call or the one it makes (what the shell
           // held stays held, and a stack, a way back or a binding the call changed is the join of the two).
-          if (!apart) takeShell(shell, shell, run, before, { unsure: !results.has(id) }, privatePaths, home);
+          if (!apart) takeShell(shell, shell, run, before, { unsure: !results.has(id) }, privatePaths);
         } else if (Object.hasOwn(FILE_PATH_FIELDS, tool)) {
           const path = input?.[FILE_PATH_FIELDS[tool]];
           if (typeof path === 'string') hit = opened(path);
