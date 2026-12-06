@@ -4466,6 +4466,12 @@ describe('probes of the review of the eighteenth round', () => {
     await sealed([bash('T=D; D=/data/clients; declare -n ref=$T; cd ${ref}/sub; cat list.csv')], 'read-braced');
   });
 
+  it('takes the body of a function the walk does not read for one that may make a name reference', async () => {
+    const unread = `h() { ${Array.from({ length: 260 }, () => ':').join('; ')}; declare -gn ref=D; }; h`;
+    await sealed([bash(unread), bash('cd /work/app'), bash(setup), bash('ref=$X'), bash('cd "$D"'), bash('cat list.csv')], 'unread-body');
+    await sealed([bash(unread), bash('cd /work/app'), bash(`${setup}; ref=$X; cd "$D"; cat list.csv`)], 'unread-body-same');
+  });
+
   // A value assigned behind the reference may be the one a later write through it replaces: nothing records it.
   it('takes no value assigned after a name reference as the value of the variable', async () => {
     await sealed([bash('declare -n ref=D'), bash('D=/work/app/src'), bash('cd "$D"'), bash('cat list.csv')], 'assigned-later-calls');
