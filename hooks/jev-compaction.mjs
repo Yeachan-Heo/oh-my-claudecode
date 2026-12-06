@@ -3173,7 +3173,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   // private directory and never out of one.
   const back = () => previous ?? (shell.oldpwd?.held !== undefined || now.held === undefined ? shell.oldpwd : undefined);
   // The stack the walk cannot follow: every entry (and so every popd after it) is a directory it cannot tell, which is the private one the shell,
-  // the stack or the call holds, else (`any`: the entries may be none the stack held, as after dirs -c or in a stack PowerShell names) any listed one.
+  // the stack or the call holds, else (`any`: the entries may be none the stack held, as after a turn, after dirs -c or in a stack PowerShell names) any listed one.
   const unknownStack = (unsure, any) => {
     const held = unsure ?? (any ? unknownTarget(undefined, undefined, privatePaths, home, true) : undefined);
     const endless = { x: { dir: undefined, held }, held };
@@ -3438,7 +3438,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       // The stack it leaves is replaced even when nothing private is known of it: the entries of a stack that was turned, cleared or
       // changed by a name are none the tracker can tell, and a popd after it must not take the entry the tracker has left in their place.
       if ((push || pop) && (turn || (!powershell && (failed || words.slice(k + 1).some((w) => /^[-+]./.test(w)))))) {
-        unknownStack(now.held ?? was?.held ?? to.held ?? named, powershell);
+        unknownStack(now.held ?? was?.held ?? to.held ?? named, true);
       }
       if (to.dir !== undefined) hit ??= to.held;
       // A private way back stays when the change may not have happened.
