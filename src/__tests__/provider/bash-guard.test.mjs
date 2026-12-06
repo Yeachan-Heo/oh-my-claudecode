@@ -1477,7 +1477,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(probes.length).toBeGreaterThan(30);
     const missed = [];
     for (const probe of probes) {
-      for (const wrapped of [`echo "$(${probe})"`, `echo "x; $(${probe})"`, `echo "\`${probe}\`"`, `cat <<EOF\n$(${probe})\nEOF`, `cat <<EOF\nx\n\`${probe}\`\nEOF`].filter((w) => !probe.includes('`') || !w.includes('\`' + probe))) if (!denied(respond(wrapped))) missed.push(wrapped);
+      for (const wrapped of [`echo "$(${probe})"`, `echo "x; $(${probe})"`, `echo "\`${probe}\`"`, `cat <<EOF\n$(${probe})\nEOF`, `cat <<EOF\nx\n\`${probe}\`\nEOF`].filter((w) => !probe.includes('`') || !w.includes('`' + probe))) if (!denied(respond(wrapped))) missed.push(wrapped);
     }
     expect(missed).toEqual([]);
   });
