@@ -125,13 +125,6 @@ export function classifyAllDeadRecoveryEvidence(
   return 'all_dead';
 }
 
-export function areAllAuthoritativeWorkersDead(
-  refresh: RuntimeWorkerPaneRefresh,
-  workers: TeamSnapshotV2['workers'],
-): boolean {
-  return classifyAllDeadRecoveryEvidence(refresh, workers, true) === 'all_dead';
-}
-
 function validateCanonicalRecoveryIntent(teamName: string, cwd: string, pathRecoveryId: string, path: string) {
   const intent = parseRecoveryIntent(readFileSync(path, 'utf8'));
   if (intent.team_name !== teamName || intent.recovery_id !== pathRecoveryId) throw new Error('invalid_persisted_state');
@@ -673,18 +666,6 @@ export interface TerminalCliResult {
   output: CliOutput;
   exitCode: number;
   notice: string;
-}
-
-type TerminalStatus = 'completed' | 'failed' | null;
-
-export function getTerminalStatus(
-  taskCounts: { pending: number; inProgress: number; completed: number; failed: number },
-  expectedTaskCount: number,
-): TerminalStatus {
-  const active = taskCounts.pending + taskCounts.inProgress;
-  const terminal = taskCounts.completed + taskCounts.failed;
-  if (active !== 0 || terminal !== expectedTaskCount) return null;
-  return taskCounts.failed > 0 ? 'failed' : 'completed';
 }
 
 export async function writeResultArtifact(

@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   resolveLifecycleProfile,
-  isLinkedRalphProfile,
 } from '../governance.js';
 
 afterEach(() => {
@@ -44,33 +43,5 @@ describe('resolveLifecycleProfile', () => {
       { lifecycle_profile: undefined },
       { lifecycle_profile: undefined },
     )).toBe('default');
-  });
-});
-
-describe('isLinkedRalphProfile', () => {
-  it('returns false when neither config nor manifest provided', () => {
-    expect(isLinkedRalphProfile()).toBe(false);
-  });
-
-  it('returns true when config has linked_ralph', () => {
-    expect(isLinkedRalphProfile({ lifecycle_profile: 'linked_ralph' })).toBe(true);
-  });
-
-  it('returns false when config has default', () => {
-    expect(isLinkedRalphProfile({ lifecycle_profile: 'default' })).toBe(false);
-  });
-
-  it('returns true when manifest has linked_ralph (overrides config default)', () => {
-    expect(isLinkedRalphProfile(
-      { lifecycle_profile: 'default' },
-      { lifecycle_profile: 'linked_ralph' },
-    )).toBe(true);
-  });
-
-  it('returns false when manifest has default (overrides config linked_ralph)', () => {
-    expect(isLinkedRalphProfile(
-      { lifecycle_profile: 'linked_ralph' },
-      { lifecycle_profile: 'default' },
-    )).toBe(false);
   });
 });

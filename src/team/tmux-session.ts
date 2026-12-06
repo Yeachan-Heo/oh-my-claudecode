@@ -3006,15 +3006,6 @@ export async function splitTeamWorkerPaneWithEvidence(
   }
 }
 
-export async function splitTeamWorkerPane(
-  splitTarget: string,
-  direction: "right" | "down",
-  cwd: string,
-): Promise<string | null> {
-  return (await splitTeamWorkerPaneWithEvidence(splitTarget, direction, cwd))
-    .paneId;
-}
-
 /**
  * Darwin strict identity comes only from the contained-fs native addon (no
  * sysctl/ps fallback), so a missing addon is the common cause of an unavailable
@@ -4387,14 +4378,6 @@ async function paneInputBlockReason(
   return undefined;
 }
 
-export async function killTeamPane(paneId: string): Promise<void> {
-  if (isCmuxSurfaceTarget(paneId)) {
-    await cmuxCloseSurface(paneId);
-    return;
-  }
-  throw new Error("tmux_server_identity_required");
-}
-
 /** Test seams for the pane process tree functions; production callers pass none. */
 export interface PaneProcessTreeDependencies {
   readProcessRecords?: () => Promise<Map<number, { ppid: number }>>;
@@ -5742,27 +5725,6 @@ export async function isWorkerAlive(paneId: string): Promise<boolean> {
   return (await getWorkerLiveness(paneId)) === "alive";
 }
 
-function isPaneId(value: string | undefined): value is string {
-  return (
-    typeof value === "string" &&
-    (/^%\d+$/.test(value.trim()) || isCmuxSurfaceTarget(value))
-  );
-}
-
-function dedupeWorkerPaneIds(
-  paneIds: Array<string | undefined>,
-  leaderPaneId?: string,
-): string[] {
-  const unique = new Set<string>();
-  for (const paneId of paneIds) {
-    if (!isPaneId(paneId)) continue;
-    const normalized = paneId.trim();
-    if (normalized === leaderPaneId) continue;
-    unique.add(normalized);
-  }
-  return [...unique];
-}
-
 interface TmuxSessionRecord {
   id: string;
   name: string;
@@ -5978,14 +5940,6 @@ export function normalizeDetachedSessionTarget(
   return sessionTarget && /^[^\s:]+$/.test(sessionTarget)
     ? sessionTarget
     : null;
-}
-
-export async function resolveSplitPaneWorkerPaneIds(
-  _sessionName: string,
-  recordedPaneIds?: string[],
-  leaderPaneId?: string,
-): Promise<string[]> {
-  return dedupeWorkerPaneIds(recordedPaneIds ?? [], leaderPaneId);
 }
 
 export type TeamSessionTargetPresence =

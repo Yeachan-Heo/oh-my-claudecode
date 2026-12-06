@@ -105,11 +105,3 @@ export function resolveLifecycleProfile(
   if (config?.lifecycle_profile) return config.lifecycle_profile;
   return 'default';
 }
-
-/** Returns true when the effective lifecycle profile is 'linked_ralph' */
-export function isLinkedRalphProfile(
-  config?: Pick<TeamConfig, 'lifecycle_profile'> | null,
-  manifest?: Pick<TeamManifestV2, 'lifecycle_profile'> | null,
-): boolean {
-  return resolveLifecycleProfile(config, manifest) === 'linked_ralph';
-}

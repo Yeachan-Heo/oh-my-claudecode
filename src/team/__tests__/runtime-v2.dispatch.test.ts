@@ -155,7 +155,6 @@ const mocks = vi.hoisted(() => {
     // The proof that a pane is still a pane of the team's provider target, asked before a pane tree is read (set to owned before each test).
     verifyTeamTargetOwnership: vi.fn<(target: { paneId: string }) => Promise<{ kind: string }>>(async () => ({ kind: 'owned' })),
     killTeamSession: vi.fn(async () => {}),
-    resolveSplitPaneWorkerPaneIds: vi.fn(async (_session: string | undefined, paneIds: string[]) => paneIds),
     splitTeamWorkerPaneWithEvidence: vi.fn(),
     adoptWorkerPaneOwnership: vi.fn(),
     getWorkerLiveness,
@@ -371,7 +370,6 @@ vi.mock('../tmux-session.js', async (importOriginal) => {
     terminatePaneProcessTree: mocks.terminatePaneProcessTree,
     verifyTeamTargetOwnership: mocks.verifyTeamTargetOwnership,
     killTeamSession: mocks.killTeamSession,
-    resolveSplitPaneWorkerPaneIds: mocks.resolveSplitPaneWorkerPaneIds,
     getWorkerLiveness: mocks.getWorkerLiveness,
     getOwnedWorkerLiveness: mocks.getOwnedWorkerLiveness,
   };
@@ -984,7 +982,6 @@ describe('runtime v2 startup inbox dispatch', () => {
     mocks.applyMainVerticalLayout.mockReset();
     mocks.killWorkerPanes.mockReset();
     mocks.killTeamSession.mockReset();
-    mocks.resolveSplitPaneWorkerPaneIds.mockReset();
     mocks.killOwnedWorkerPane.mockClear();
     mocks.capturePaneProcessTree.mockReset();
     mocks.capturePaneProcessTree.mockResolvedValue(null);
@@ -996,7 +993,6 @@ describe('runtime v2 startup inbox dispatch', () => {
     mocks.workerPaneBelongsToProviderTarget.mockReset();
     mocks.killTeamSession.mockResolvedValue(undefined);
     mocks.killWorkerPanes.mockResolvedValue(undefined);
-    mocks.resolveSplitPaneWorkerPaneIds.mockImplementation(async (_session: string | undefined, paneIds: string[]) => paneIds);
     mocks.getWorkerLiveness.mockImplementation(async () => mocks.killOwnedWorkerPane.mock.calls.length > 0 ? 'dead' : 'alive');
     mocks.workerPaneBelongsToOwnedProviderTarget.mockResolvedValue(true);
     mocks.execFile.mockReset();
