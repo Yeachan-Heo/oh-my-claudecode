@@ -600,12 +600,13 @@ function instructionImports(text, fileDir, home, platform = process.platform, no
 
 // Whether a Read deny or ask rule may cover a file: the conservative segment test the pre-read
 // uses instead of the rule matching of the host. The check assumes the host may expand braces,
-// groups, alternatives, negation and quotes, so any rule with such a character covers every file.
+// groups, alternatives, negation, quotes and line breaks, so any rule with such a character covers every file.
 // A gitignore pattern matches a file only when its last component matches the name of the file or
 // the name of a directory above it, and a directory match takes in all its content. So, whatever
 // the anchor of the pattern:
 // 1. a whole-tool rule (Read, Read(), Read(*), Read(**)), a rule that is no text, and a rule with
-//    any of { } ( ) [ ] | ! @ + " ' ` \ anywhere cover everything;
+//    any of { } ( ) [ ] | ! @ + " ' ` \ or a control character (U+0000 to U+001F, U+007F, a line
+//    break included) anywhere cover everything;
 // 2. so does a last component (what follows the last slash, after the trailing slashes and any
 //    trailing /** or /* are cut) that is ., .. or begins with ~, or whose literal prefix is empty (it
 //    begins with * or ?);
@@ -623,14 +624,17 @@ function instructionImports(text, fileDir, home, platform = process.platform, no
 // them, or null. An exception is the caller's to turn into a refusal (a file that cannot be judged
 // is not carried).
 const READ_FORM = /^\s*read\s*(?:\(([\s\S]*)\))?\s*$/i;
+// eslint-disable-next-line no-control-regex
+const SPECIAL = /[{}()[\]|!@+"'`\\\u0000-\u001f\u007f]/;
 const fold = (s) => Array.from(s, (c) => c.toUpperCase().toLowerCase()).join('');
 function readRuleCovers(rules, paths) {
   const segments = paths.flatMap((p) => fold(String(p).replace(/\\/g, '/')).split('/'));
   for (const rule of rules) {
     const m = rule && typeof rule.text === 'string' ? READ_FORM.exec(rule.text) : null;
     if (!m) return rule || { text: null, source: 'an unreadable source' };
-    let spec = (m[1] || '').trim();
-    if (/[{}()[\]|!@+"'`\\]/.test(spec)) return rule;
+    let spec = m[1] || '';
+    if (SPECIAL.test(spec)) return rule;
+    spec = spec.trim();
     for (let cut = true; cut;) { const t = spec.replace(/\/+$/, '').replace(/\/(\*\*|\*)$/, ''); cut = t !== spec; spec = t; }
     const last = spec.slice(spec.lastIndexOf('/') + 1);
     if (last === '.' || last === '..' || last.startsWith('~')) return rule;

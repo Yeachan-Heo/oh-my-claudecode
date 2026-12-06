@@ -913,12 +913,15 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     // A real path that differs from the queue path counts too.
     expect(covers('Read(//home/phys)', '/home/via/repo/CLAUDE.md', '/home/phys/repo/CLAUDE.md')).toBe(true);
   });
-  it('(WI-85) the segment test on special characters, letter case folding and a leading blank: a rule with a brace, a group, a class, an alternative, a negation, a quote or a backslash anywhere covers everything, characters that the case-insensitive flag of the host folds together, a name with a leading blank', () => {
+  it('(WI-85) the segment test on special characters, letter case folding and a leading blank: a rule with a brace, a group, a class, an alternative, a negation, a quote, a backslash or a control character anywhere covers everything, a case fold that equates the characters it equates, a name with a leading blank', () => {
     const covers = (text, file = '/home/u/repo/CLAUDE.md', real = file) => instructions.readRuleCovers([{ text, source: '/s.json' }], [file, real]) !== null;
     // a special character anywhere in the pattern covers everything: the host may expand it
     for (const text of ['Read(//home/u/{secrets,work/private}/**)', 'Read(//home/u/repo/{notes,y/CLAUDE.md})', 'Read(//home/u/@(secrets|work/private)/**)', 'Read(./(CLAUDE|AGENTS).md)', 'Read(//home/u/repo/CLAUDE.(md|txt))', 'Read(./a|b)', 'Read(./[a/b]/x)', 'Read(//home/u/Program Files (x86)/**)', 'Read(//home/u/x{a,b/c}y)']) expect(covers(text, '/home/u/secrets/proj/CLAUDE.md'), text).toBe(true);
     for (const text of ['Read(//home/u/repo/*".md")', 'Read(//home/u/repo/*.m""d)', 'Read(//home/u/repo/CLAUDE.md|qq/zz)', 'Read(./CLAUDE.md|qq/zz)', 'Read(//home/u/repo/"CLAUDE.md")', 'Read(//home/u/*.pem )', 'Read(!./.env)', "Read(//home/u/repo/'CLAUDE.md')", 'Read(//home/u/repo/`CLAUDE.md`)', 'Read(//home/u/repo/CLAUDE}x)', 'Read(//home/u/repo/CLAUDE)x)', 'Read(//home/u/repo/CLAUDE]x)', 'Read(//home/u/repo/CLAUDE@x)', 'Read(//home/u/repo/CLAUDE+x)', 'Read(//home/u/repo/CLAUDE!x)', 'Read(//home/u/repo/CLAUDE|x)']) expect(covers(text, '/home/u/keys.pem /repo/CLAUDE.md'), text).toBe(true);
     for (const text of ['Read(//home/u/repo/*".md")', 'Read(//home/u/repo/CLAUDE.md|qq/zz)', 'Read(//home/u/repo/"CLAUDE.md")', 'Read(!./.env)']) expect(covers(text), text).toBe(true);
+    // a control character anywhere (a line break splits a pattern in two for the host, a NUL is dropped by it)
+    for (const text of ['Read(./docs/x.md\nCLAUDE.md)', 'Read(./docs/x.md\r\nCLAUDE.md)', 'Read(./docs/x.md\rCLAUDE.md)', 'Read(//home/u/repo/CLAUDE\u0000.md)', 'Read(./docs/x.md\tCLAUDE.md)', 'Read(./docs/x.md\u007f)', 'Read(./docs/x.md\u001f)', 'Read(\n./docs/x.md)', 'Read(./docs/x.md\n)']) expect(covers(text), JSON.stringify(text)).toBe(true);
+    expect(covers('Read(./docs/x.md CLAUDE.md)')).toBe(false); // the neighbor without the control character
     // the neighbors: no special character, the last component names no segment
     for (const text of ['Read(./secrets/**)', 'Read(//home/u/other/**)', 'Read(./docs/api.md)', 'Read(//home/u/secrets/CLAUDE.md.bak)', 'Read(./.env.*)', 'Read(./.env)']) expect(covers(text), text).toBe(false);
     expect(covers('Read(//c/Users/alice/repo)')).toBe(true);
@@ -926,7 +929,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(covers('Read(//home/u/repo/CLAUDE?x)')).toBe(true);
     expect(covers('Read(//home/u/repo/CLAUDEs*)')).toBe(false);
     expect(covers('Read(//home/u/repo/LAUDE.md)')).toBe(false); // the prefix must begin the segment, not lie inside it
-    // letter case folding of the host: the micro sign and the Greek mu, the final sigma
+    // the case fold: the pairs the test equates (the micro sign and the Greek mu, the final sigma, the Kelvin sign and k)
     expect(covers('Read(//home/u/\u03a0\u0391\u03a3*)', '/home/u/\u03c0\u03b1\u03c3\u03c7\u03b1/repo/CLAUDE.md')).toBe(true);
     expect(covers('Read(//home/u/\u00b5)', '/home/u/\u03bc/repo/CLAUDE.md')).toBe(true);
     expect(covers('Read(./\u03b1\u03c3)', '/home/u/\u0391\u03a3/CLAUDE.md')).toBe(true);
