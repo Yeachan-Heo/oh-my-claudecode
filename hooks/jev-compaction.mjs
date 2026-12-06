@@ -2679,8 +2679,15 @@ const BLOCK_DEFINITION_HOLD = 'a call that defines a function inside a block';
 const POSITIONAL_WORD = /\$\{?!?(?:[1-9@*#]|_(?!\w)|OPTARG\b)/;
 // The same in PowerShell: the automatic variables a function reads its arguments by, and the `param` block that names them.
 const POSITIONAL_POWERSHELL = /\$(?:args|PSBoundParameters|MyInvocation|PSCmdlet|input|PSItem)\b|\$_(?!\w)|^param\b|\bparam\s*\(/i;
+// The state a session ends in when a call runs code the walk does not read (`source ./setup.sh`, `. ./setup.sh`, `eval "$(cat setup.sh)"`, `trap`, a verb an
+// expansion builds, in PowerShell dot-sourcing, Invoke-Expression, Invoke-Command): that code may change the directory of this shell, and what it changes it to
+// is not told, so the directory is not known, and a read is held as in a private one until a plain cd to a known directory.
+const UNREAD_HOLD = 'a call that runs code the walk does not read';
+// The verbs that run code the walk does not read in the shell itself (the others of OPAQUE_SHELL_WORDS and OPAQUE_POWERSHELL_WORDS leave the directory alone).
+const UNREAD_SHELL_WORDS = new Set(['eval', 'source', '.', 'trap']);
+const UNREAD_POWERSHELL_WORDS = new Set(['.', 'iex', 'invoke-expression', 'invoke-command', 'icm']);
 // The mark a trace carries for a call held for a reason that names no path (markedSummary writes it where the path stands).
-const HOLD_MARK = new RegExp(` \\[private path (${[UNBOUNDED_HOLD, ARGUMENTS_HOLD, BLOCK_DEFINITION_HOLD].join('|')})(?:, directory changed)?\\]$`);
+const HOLD_MARK = new RegExp(` \\[private path (${[UNBOUNDED_HOLD, ARGUMENTS_HOLD, BLOCK_DEFINITION_HOLD, UNREAD_HOLD].join('|')})(?:, directory changed)?\\]$`);
 // The marker between the bodies of a name a branch redefined: the walk reads each body from the directory of the
 // call, and runShell returns the shell to it at the marker. The call of the name carries `union` while its bodies
 // run; runShell ends it at the marker that follows the last body.
@@ -3581,6 +3588,14 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     && commands.some((c) => !c.noEffect && (c.unexpanded || changeWords(c) > 0 || opaqueWord(commandWord(c.words, powershell), powershell)));
   // A definition in PowerShell that stands inside a block (the word behind an opening brace): it is no definition the walk reads.
   const blockDefinition = powershell && commands.some((c) => !c.noEffect && c.words.some((w, k) => k > 0 && POWERSHELL_FUNCTION_KEYWORD.test(w) && c.words[k - 1].endsWith('{')));
+  const unreadCode = commands.some((c) => {
+    if (c.noEffect) return false;
+    const verb = commandWord(c.words, powershell);
+    if (c.unexpanded || c.unbounded) return true;
+    if (verb === undefined) return false;
+    if (powershell) return UNREAD_POWERSHELL_WORDS.has(commandName(verb, true)) || (c.before === '&' && /^\$/.test(verb));
+    return UNREAD_SHELL_WORDS.has(commandName(verb, false)) || (/[$`]/.test(verb) && !verb.includes('/'));
+  });
   const decides = new Array(commands.length);
   // Read from the end: `chained` is whether every command after this one but the last follows by &&, `later` whether there is a command after it.
   for (let j = commands.length - 1, chained = true, later = false; j >= 0; j--) {
@@ -3869,6 +3884,13 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   if (reached !== undefined && now.held === undefined && (cdWords > changed || argumentsHold || blockDefinition)) {
     now = { dir: undefined, held: reached };
     moved = true; // the call left the shell in a state the next compaction reads from the mark of its trace
+  }
+  // A call that runs code the walk does not read (source, eval, dot-sourcing) may change the directory of this shell to any directory, a listed one included,
+  // whether or not it names a listed path: the directory is not known, and the call and the reads after it are held until a plain cd to a known directory.
+  if (unreadCode && now.held === undefined) {
+    hit ??= UNREAD_HOLD;
+    now = { dir: undefined, held: hit };
+    moved = true;
   }
   // A call that leaves the shell with a binding, the noexec mode or a reference the shell did not have changes what the next calls are read from, as a change of
   // directory does: its trace carries the mark, so that the next compaction reads the state from it.

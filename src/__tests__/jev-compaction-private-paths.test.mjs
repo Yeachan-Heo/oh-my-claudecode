@@ -5163,3 +5163,79 @@ describe('the shell a session starts with from its environment', () => {
     expectSent(run, byName, 0, [2]);
   });
 });
+
+// A call that runs code the walk does not read (a sourced file, an eval, a dot-sourced script) may change the directory of the shell to any directory,
+// whether or not the call names a listed path: the directory is not known, and the reads after it are held until a plain cd to a known directory.
+describe('the directory after a call that runs code the walk does not read', () => {
+  const ps = (command) => call('PowerShell', { command });
+  const where = (id) => ({ start: '/work/app', agentId: `unread-${id.replace(/\W+/g, '-')}` });
+
+  it.each([
+    ['source of a file', 'source ./setup.sh'],
+    ['a dot of a file', '. ./setup.sh'],
+    ['an eval of what a file prints', 'eval "$(cat setup.sh)"'],
+    ['an eval after a command', 'make env && eval "$(./env.sh)"'],
+    ['a trap that runs on each command', "trap 'cd /data/clients' DEBUG"],
+    ['a verb an expansion builds', '$run setup.sh'],
+    ['a sourced file in a list', 'cd /work/app/src; source ../setup.sh'],
+  ])('holds the call and the read after it: %s', async (label, command) => {
+    const calls = [bash('cat build.log'), bash(command), bash('cat today.md')];
+    expectSent(await compact(calls, where(label)), calls, 0, [1, 2]);
+  });
+
+  it('holds the read until a plain cd to a known directory, and sends it after one', async () => {
+    const calls = [bash('source ./setup.sh'), bash('cat today.md'), bash('cd /work/app'), bash('cat today.md'), bash('cat build.log')];
+    expectSent(await compact(calls, where('release')), calls, 0, [0, 1]);
+  });
+
+  it('holds a read after a function that the sourced file defined is called', async () => {
+    const calls = [bash('source ./setup.sh'), bash('go'), bash('cat today.md')];
+    expectSent(await compact(calls, where('function')), calls, 0, [0, 1, 2]);
+  });
+
+  it('holds a change by a bare name after it as well, which no cd to a name releases', async () => {
+    const calls = [bash('source ./setup.sh'), bash('cd clients'), bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
+    expectSent(await compact(calls, where('bare')), calls, 0, [0, 2]);
+  });
+
+  it.each([
+    ['a script that runs apart', 'bash ./setup.sh'],
+    ['a program given by a path', '$HOME/bin/tool setup.sh'],
+    ['a word that only says cd', 'echo cd setup.sh'],
+    ['an alias and a declaration', 'alias ll=ls; declare -x A=1'],
+    ['a plain command', './setup.sh'],
+  ])('leaves the directory as it was: %s', async (label, command) => {
+    const calls = [bash('cat build.log'), bash(command), bash('cat today.md')];
+    expectSent(await compact(calls, where(label)), calls, 0, []);
+  });
+
+  it.each([
+    ['a dot-sourced script', '. ./setup.ps1'],
+    ['Invoke-Expression of what a file holds', 'Invoke-Expression (Get-Content setup.ps1 -Raw)'],
+    ['iex', 'iex (Get-Content setup.ps1 -Raw)'],
+    ['Invoke-Command of a script block', 'Invoke-Command -ScriptBlock { . ./setup.ps1 }'],
+  ])('holds the read after %s in PowerShell', async (label, command) => {
+    const calls = [ps('Get-Content build.log'), ps(command), ps('Get-Content today.md')];
+    expectSent(await compact(calls, where(`ps-${label}`)), calls, 0, [1, 2]);
+  });
+
+  it('leaves the directory of a PowerShell call that runs apart as it was', async () => {
+    const calls = [ps('Get-Content build.log'), ps('pwsh -File ./setup.ps1'), ps('Get-Content today.md')];
+    expectSent(await compact(calls, where('ps-apart')), calls, 0, []);
+  });
+
+  it('keeps the state through a compaction until a plain cd to a known directory', async () => {
+    const session = await host({ ...TRACING, start: '/work/app', agentId: 'unread-compaction' });
+    const one = await session.compact(conversation([bash('cat build.log'), bash('source ./setup.sh')]));
+    const second = [bash('cat today.md'), bash('cd /work/app'), bash('cat today.md')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
+  });
+
+  it('says in the trace what to write instead', async () => {
+    const calls = [bash('source ./setup.sh'), bash('cat today.md')];
+    const run = await compact(calls, where('trace'));
+    const line = [...run.out.messages].flatMap((m) => String(m.text ?? '').split('\n')).find((l) => l.startsWith('[compacted] Bash(cat today.md'));
+    expect(line).toContain('withheld');
+    expect(line).toContain('use a plain cd to a public directory first');
+  });
+});
