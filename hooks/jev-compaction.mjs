@@ -2118,9 +2118,8 @@ function relativeTails(dir, privatePaths) {
   }
   return tails;
 }
-// Whether the segment `seg` of a target that cannot be told statically may be the name `name`: the segment is read as a glob, a variable or a
-// substitution in it stands for any run of characters (an arithmetic expansion for a number), ~user and a brace or an extended pattern for any name, and
-// any other text for itself.
+// Whether the segment `seg` of a target that cannot be told statically may be the name `name`: a variable or a substitution in it stands for any run of
+// characters (an arithmetic expansion for a number), ~user for any name, and any other text for itself. A target with a glob character never gets here.
 function mayBeName(seg, name) {
   if (/^~|[{(]/.test(seg.replace(/\$\{[^}]*\}|\$\(\(.*?\)\)|\$\([^)]*\)/g, '$'))) return true;
   const escape = (ch) => ch.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
@@ -2135,19 +2134,13 @@ function mayBeName(seg, name) {
     } else if (ch === '$' || ch === '`') {
       re += '.*';
       i = seg.length; // what follows a variable or a substitution may be anything
-    } else if (ch === '*') re += '.*';
-    else if (ch === '?') re += '.';
-    else if (ch === '[' && seg.indexOf(']', i + 2) > 0) {
-      const end = seg.indexOf(']', i + 2);
-      re += `[${seg.slice(i + 1, end).replace(/^[!^]/, '^').replace(/\\/g, '\\\\')}]`;
-      i = end;
     } else re += escape(ch);
   }
   return new RegExp(`^${re}$`, 'i').test(name);
 }
-// The listed path a change of directory may lead into when its target cannot be told statically (a pattern, a variable, a substitution, ~user, the way
+// The listed path a change of directory may lead into when its target cannot be told statically (a variable, a substitution, ~user, the way
 // back when it is not known, a name CDPATH may resolve), from the directory `dir` the change runs in: the first listed entry a target of this shape may
-// name or lie above, or undefined when none can be (the target is a pattern no entry matches, or no entry is below the directory). `target` is undefined
+// name or lie above, or undefined when none can be (no entry is below the directory, or the segments written do not agree with one). `target` is undefined
 // for a target that is not written (the way back): any entry below `dir` may be it. With `any` (a name CDPATH may resolve against any directory) every
 // entry may be. A directory that is not known leads nowhere.
 function unknownTarget(target, dir, privatePaths, home, any) {
@@ -2180,7 +2173,7 @@ function unknownTarget(target, dir, privatePaths, home, any) {
       }
       wanted = out;
     } else {
-      // A change up the tree first (`../cl*`): the segments after it are read from the directory it leads to; a `..` later in the target is not followed.
+      // A change up the tree first (`../$x`): the segments after it are read from the directory it leads to; a `..` later in the target is not followed.
       let k = 0;
       while (k < wanted.length && (wanted[k] === '.' || wanted[k] === '..')) k++;
       if (from !== undefined) {
@@ -3531,15 +3524,18 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     // A target that starts with a variable or a substitution (or ~user) may be any directory, an absolute path to a listed entry included, wherever the
     // change runs from: it leads into a listed directory unless the walk knows the value.
     const anywhere = old === undefined && (/^[$`]/.test(shellPath(path, home)) || /^~[A-Za-z_]/.test(path));
-    const resolved = unknownHome || shadowed || /[*?[{]|[@+!]\(/.test(path) || (old !== undefined && base?.dir === undefined) ? undefined : resolvePath(base?.dir, path, home);
+    // A target with a character of a glob or of a brace or extended pattern (`*`, `?`, `[`, in Bash also `{` and `@(`, `!(`, `+(`) is not read: which name it
+    // expands to depends on what the directory holds, so the change leads into a listed directory unless it is a plain change to a known one (`cd src*` is held too).
+    const globbed = powershell ? /[*?[]/.test(path) : /[*?[{]|[@+!]\(/.test(path);
+    const resolved = unknownHome || shadowed || globbed || (old !== undefined && base?.dir === undefined) ? undefined : resolvePath(base?.dir, path, home);
     const dir = shadowedHome ? undefined : searched && (resolved === undefined || privateEntry(resolved, privatePaths) === undefined) ? undefined : resolved;
     // A path relative to another drive (C: or C:x from D:) leads to the location kept on that drive, which is not tracked: it may be any entry on that
     // drive, or one that names no drive.
     const drive = dir === undefined ? /^([a-z]:)(?![\\/])/i.exec(path)?.[1].toLowerCase() : undefined;
     const onDrive = drive && privatePaths.find((p) => !/^[a-z]:/.test(p) || `${p}/`.startsWith(`${drive}/`));
     return { dir, held: dir === undefined ? base?.held ?? now.held ?? named ?? (shadowed ? (typeof pwdBound === 'string' ? pwdBound : hit) : undefined) ?? (typeof bound === 'string' ? bound : undefined) ?? stacked ?? (onDrive || undefined) ?? privateName(shellPath(target, home), privatePaths)
-      // A target that cannot be told leads into a listed directory when one below this one (or one that matches its pattern) may be it.
-      ?? unknownTarget(old === undefined && !shadowedHome ? path : undefined, now.dir, privatePaths, home, searched || anywhere || shadowed || bound !== undefined)
+      // A target that cannot be told leads into a listed directory when one below this one may be it.
+      ?? unknownTarget(old === undefined && !shadowedHome ? path : undefined, now.dir, privatePaths, home, searched || anywhere || globbed || shadowed || bound !== undefined)
       : privateEntry(dir, privatePaths) };
   };
   // In Bash a target with a backslash is read as Bash does and as a Windows path (first the reading its start suggests); a private reading stands.
@@ -4833,7 +4829,7 @@ function markMentioned(candidates, user) {
 }
 
 // What the trace of a result a private path withholds says: why it is gone and what to do instead (no parenthesis and no dash with spaces, which the readers of a trace split on).
-const HOLD_WHY = ': withheld, the call names a private path or may run in one; to read a public file give its full path, or use a plain cd to a public directory first, as cd ./name or cd with an absolute path, since a bare name may be searched through CDPATH';
+const HOLD_WHY = ': withheld, the call names a private path or may run in one; to read a public file give its full path, or use a plain cd to a public directory first, as cd ./name or cd with an absolute path, since a bare name may be searched through CDPATH and a glob is not read, so write the full name';
 const PROSE_HOLD_WHY = ': withheld, the prompt names a private path or may reach one; ask again without that path';
 function traceLine(c) {
   if (c.note) return `[compacted] ${NOTE_LABEL} (${clip(c.summary, TRACE_INPUT_CHARS)}) - ${c.resultChars} chars removed${archiveSuffix(c.archivePath)}`;

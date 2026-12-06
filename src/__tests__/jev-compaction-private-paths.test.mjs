@@ -201,7 +201,7 @@ describe('private paths reached through the shell directory', () => {
     await expectHeld([bash('for d in a b; do cd "$d"; done'), bash('ls')], [0, 1]);
     await expectHeld([bash('D=/data/clients; cd "$D"'), bash('cat list.csv')], [0, 1]);
     await expectHeld([bash('cd /data/clie?ts'), bash('cat list.csv')], [1]);
-    await expectHeld([bash('cd /data/zz?ts'), bash('cat list.csv')], []);
+    await expectHeld([bash('cd /data/zz?ts'), bash('cat list.csv')], [1]);
   });
 
   it.each([
@@ -852,7 +852,7 @@ describe('the trace of a call held for its directory', () => {
   it('names the private path, once, also when the command is long', async () => {
     const long = `wc -l ${'a'.repeat(300)}`;
     const run = await compact([bash('cd /home/u/vault'), bash('cat today.md'), bash(long)]);
-    expect(traceOf(run, 'cat today.md')).toBe('[compacted] Bash(cat today.md [private path /home/u/vault]) - result of 611 chars removed: withheld, the call names a private path or may run in one; to read a public file give its full path, or use a plain cd to a public directory first, as cd ./name or cd with an absolute path, since a bare name may be searched through CDPATH');
+    expect(traceOf(run, 'cat today.md')).toBe('[compacted] Bash(cat today.md [private path /home/u/vault]) - result of 611 chars removed: withheld, the call names a private path or may run in one; to read a public file give its full path, or use a plain cd to a public directory first, as cd ./name or cd with an absolute path, since a bare name may be searched through CDPATH and a glob is not read, so write the full name');
     expect(traceOf(run, 'wc -l')).toContain('a [private path /home/u/vault]) - result of');
     expect(traceOf(run, 'wc -l').indexOf(')') - '[compacted] Bash('.length).toBe(200);
     expect(traceOf(run, 'cd /home/u/vault')).toMatch(/^\[compacted\] Bash\(cd \/home\/u\/vault\) - result of 611 chars removed: withheld, .* \[dir [a-z0-9]+\]$/);
@@ -3722,8 +3722,8 @@ describe('a change of directory whose target cannot be told statically', () => {
   const read = bash('cat list.csv');
   const readPs = ps('Get-Content list.csv');
 
-  // From a directory that has a listed one below it, a target that is a pattern, a variable, a substitution, ~user or the way back may lead into it: the
-  // shell is then in a directory not known, taken as a listed one, so a later read is held. A pattern that no listed entry matches leads nowhere.
+  // A target with a glob character, a variable, a substitution, ~user or the way back may lead into a listed directory: the shell is then in a directory
+  // not known, taken as a listed one, so a later read is held. A pattern is not matched against the entries: any glob character holds.
   it.each([
     ['a pattern', 'cd cl*'],
     ['a pattern with a question mark', 'cd c?ients'],
@@ -3781,11 +3781,6 @@ describe('a change of directory whose target cannot be told statically', () => {
   });
 
   it.each([
-    ['a pattern no entry matches', 'cd zz*', '/data'],
-    ['a pattern of another path', 'cd /work/ap*', '/data'],
-    ['a pattern that stands for a directory above the entry', 'cd ../ap*', '/work/app'],
-    ['a pattern from a directory with no entry below it', 'cd *', '/work/app'],
-    ['a pattern beside the vault', 'cd cl*', '/home/u'],
     ['the way back after a change that is known', 'cd /work/app; cd -', '/data'],
     ['a change in a subshell', '(cd cl*)', '/data'],
     ['a name beside CDPATH', 'echo $CDPATH', '/data'],
@@ -3793,9 +3788,43 @@ describe('a change of directory whose target cannot be told statically', () => {
     await expectHeld([bash(change), read, bash('cat today.md')], [], opts(`none-${label}`, start));
   });
 
-  it('holds nothing for a PowerShell pattern or variable that no entry can be', async () => {
-    await expectHeld([ps('Set-Location zz*'), readPs], [], opts('ps-none'));
-    await expectHeld([ps('Set-Location cl*'), readPs], [], opts('ps-none-home', '/home/u'));
+  it.each([
+    ['a thread case, a class in a class', 'cd c[[:alpha:]]*'],
+    ['a negated class', 'cd c[!x]*'],
+    ['a range', 'cd c[a-z]*'],
+    ['a brace list', 'cd {clients,x}'],
+    ['an extended pattern', 'cd @(clients)'],
+    ['an optional extended pattern', 'cd ?(clients)'],
+    ['a repeated extended pattern', 'cd +(clients)'],
+    ['a starred extended pattern', 'cd *(clients)'],
+    ['a question mark', 'cd cl?ents'],
+    ['a star after a literal start', 'cd src*'],
+    ['a pattern that no listed entry could match', 'cd zz*'],
+    ['a pattern of another path', 'cd /work/ap*'],
+    ['a pattern up the tree', 'cd ../ap*'],
+    ['pushd with a class', 'pushd c[[:alpha:]]*'],
+  ])('holds a read after a change into a target with a glob character from any directory: %s', async (label, change) => {
+    // The call itself is held from a directory with a listed one below it when its text holds a parenthesis (the shell may read it as a subshell that runs there).
+    const own = /\(/.test(change);
+    for (const start of ['/data', '/work/app', '/tmp']) await expectHeld([bash(change), read, bash('cat today.md')], own && start === '/data' ? [0, 1, 2] : [1, 2], opts(`glob-${label}-${start}`, start));
+    await expectHeld([bash('cd c[[:alpha:]]*; cat today.md')], [0], opts('glob-same-call'));
+    await expectHeld([bash(change), bash('cd /work/app'), bash('cat today.md')], own ? [0] : [], opts(`glob-leave-${label}`));
+  });
+
+  it.each([
+    ['a class', 'Set-Location c[a-z]ients'],
+    ['a star', 'Set-Location cl*'],
+    ['a star of a path of another place', 'Set-Location zz*'],
+    ['a question mark, written chdir', 'chdir c?ients'],
+    ['a star, written sl', 'sl cl*'],
+  ])('holds a read after a PowerShell change into a target with a glob character: %s', async (label, change) => {
+    for (const start of ['/data', '/work/app']) await expectHeld([ps(change), readPs, ps('Get-Content today.md')], [1, 2], opts(`ps-glob-${label}-${start}`, start));
+  });
+
+  it('keeps a plain name read as it was beside a target with a glob character', async () => {
+    await expectHeld([bash('cd clients'), read, bash('cat today.md')], [0, 1, 2], opts('glob-neighbor-private'));
+    await expectHeld([bash('cd ./src'), read, bash('cat today.md')], [], opts('glob-neighbor-public'));
+    await expectHeld([ps('Set-Location clients'), readPs], [0, 1], opts('glob-neighbor-ps-private'));
   });
 
   // A target that starts with a variable or a substitution may be the absolute path of a listed directory, so it leads into one from any directory
