@@ -369,7 +369,7 @@ describe('a call held for copying a withheld result', () => {
     const one = await session.compact(first());
     expect(one.record).toMatchObject({ result: 'jev' });
     expect(one.out.messages.map((m) => m.text ?? '').join('\n')).not.toContain(IDENT);
-    expect(traceLines(one, 'a copy of')).toEqual([expect.stringMatching(/^\[compacted\] Bash\(a copy of a withheld result\) - result of \d+ chars removed$/)]);
+    expect(traceLines(one, 'a copy of')).toEqual([expect.stringMatching(/^\[compacted\] Bash\(a copy of a withheld result\) - result of \d+ chars removed: withheld, [^;\n]*$/)]);
     session.setEnv({ OMC_JEV_COMPACT_TARGET: undefined, OMC_JEV_COMPACT_TARGET_PERCENT: '60', OMC_JEV_COMPACT_BLOCKS: 'active' });
     session.setScore(3);
     const two = await session.compact(followed(one, 100, 40, 5000));
@@ -412,7 +412,7 @@ describe('a call held for copying a withheld result', () => {
     const two = await session.compact(followed(one, 100));
     expect(two.record).toMatchObject({ result: 'jev' });
     expect(two.out.messages.map((m) => m.text ?? '').join('\n')).not.toContain(IDENT);
-    expect(traceLines(two, 'a copy of')).toEqual([expect.stringMatching(/^\[compacted\] Bash\(a copy of a withheld result\) - result of \d+ chars removed$/)]);
+    expect(traceLines(two, 'a copy of')).toEqual([expect.stringMatching(/^\[compacted\] Bash\(a copy of a withheld result\) - result of \d+ chars removed: withheld, [^;\n]*$/)]);
     session.setEnv({ OMC_JEV_COMPACT_TARGET: undefined, OMC_JEV_COMPACT_TARGET_PERCENT: '60', OMC_JEV_COMPACT_BLOCKS: 'active' });
     session.setScore(3);
     const three = await session.compact(followed(two, 200, 40, 5000));

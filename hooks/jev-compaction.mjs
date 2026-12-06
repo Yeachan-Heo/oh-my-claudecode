@@ -4758,12 +4758,16 @@ function markMentioned(candidates, user) {
   return n;
 }
 
+// What the trace of a result a private path withholds says: why it is gone and what to do instead (no parenthesis and no dash with spaces, which the readers of a trace split on).
+const HOLD_WHY = ': withheld, the call names a private path or may run in one; to read a public file give its full path, or use a plain cd to a public directory first';
+const PROSE_HOLD_WHY = ': withheld, the prompt names a private path or may reach one; ask again without that path';
 function traceLine(c) {
   if (c.note) return `[compacted] ${NOTE_LABEL} (${clip(c.summary, TRACE_INPUT_CHARS)}) - ${c.resultChars} chars removed${archiveSuffix(c.archivePath)}`;
   const what = !c.textOnly ? 'non-text result (image or file) removed' : `${c.res.isError ? 'error' : 'result'} of ${c.resultChars} chars removed`;
   // The mark of a change of directory (c.mark), by which the next compaction knows where the call left the shell (directoryRows).
   const mark = c.mark ? ` [dir ${c.mark}]` : '';
-  return `[compacted] ${c.use.tool}(${clip(c.summary, TRACE_INPUT_CHARS)}) - ${what}${mark}${archiveSuffix(c.archivePath)}`;
+  const why = c.secret ? HOLD_WHY : c.proseSecret ? PROSE_HOLD_WHY : '';
+  return `[compacted] ${c.use.tool}(${clip(c.summary, TRACE_INPUT_CHARS)}) - ${what}${why}${mark}${archiveSuffix(c.archivePath)}`;
 }
 
 // A notification's cut keeps its summary and the first SHORT_CHARS of its <result> body (the part before it is the same fixed text in every
@@ -8299,7 +8303,7 @@ export function seriesRuns(text, protect = false, archive = false) {
         stats.traces += times - 1;
         const tool = /^\[compacted\] ([^\s(]+)/.exec(line)?.[1];
         if (tool) stats.tools[tool] = (stats.tools[tool] || 0) + times;
-        if (archive ? / - error of \d+ chars removed(?:; full call and result: .*)?$/.test(line) : / - error of \d+ chars removed$/.test(line)) stats.errors++;
+        if (archive ? / - error of \d+ chars removed(?::[^;[]*)?(?:; full call and result: .*)?$/.test(line) : / - error of \d+ chars removed(?::[^;[]*)?$/.test(line)) stats.errors++;
         else if (archive) stats.errors += Number(/ chars removed, including (\d+) errors?\b/.exec(line)?.[1]) || 0;
       }
       if (/full text in | in b\/[0-9a-f]+\.txt|^\[agent message moved/.test(line) || (archive && /; full calls? and results?\b/.test(line))) stats.file = true;

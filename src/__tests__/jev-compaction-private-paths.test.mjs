@@ -852,7 +852,7 @@ describe('the trace of a call held for its directory', () => {
   it('names the private path, once, also when the command is long', async () => {
     const long = `wc -l ${'a'.repeat(300)}`;
     const run = await compact([bash('cd /home/u/vault'), bash('cat today.md'), bash(long)]);
-    expect(traceOf(run, 'cat today.md')).toBe('[compacted] Bash(cat today.md [private path /home/u/vault]) - result of 611 chars removed');
+    expect(traceOf(run, 'cat today.md')).toBe('[compacted] Bash(cat today.md [private path /home/u/vault]) - result of 611 chars removed: withheld, the call names a private path or may run in one; to read a public file give its full path, or use a plain cd to a public directory first');
     expect(traceOf(run, 'wc -l')).toContain('a [private path /home/u/vault]) - result of');
     expect(traceOf(run, 'wc -l').indexOf(')') - '[compacted] Bash('.length).toBe(200);
     expect(traceOf(run, 'cd /home/u/vault')).toMatch(/^\[compacted\] Bash\(cd \/home\/u\/vault\) - result of 611 chars removed \[dir [a-z0-9]+\]$/);
@@ -4764,6 +4764,22 @@ describe('the state of the shell where several paths of execution join', () => {
     expectJoined(await session.compact(followed(one, second, 100)), lay, 100, lay.probeAt, field.vars === true);
   });
 
+  // A result the walk holds says why it is gone and what to do instead, whichever way the shell came to be where it may be private.
+  it.each([
+    ['a read in a directory the shell entered', ['cd /data/clients', 'cat today.md']],
+    ['a read after a pushd -n entry that a popd takes', ['pushd -n /data/clients', 'cd /work/app', 'popd', 'cat today.md']],
+    ['a read after a function a branch redefined', ['f() { :; }', 'true && f() { cd /data/clients; }', 'f', 'cat today.md']],
+    ['a read after a change by a variable the walk does not know', ['cd "$SOMEWHERE"', 'cat today.md']],
+    ['a read after eval', ['eval "cd /data/clients"', 'cat today.md']],
+    ['a read after source', ['source ./env.sh', 'cd /data/clients', 'cat today.md']],
+    ['a read after a change in a loop', ['cd /data', 'for i in 1 2; do cd clients; done', 'cat list.csv']],
+  ])('tells why it holds the result of %s and what to do instead', async (label, commands) => {
+    const run = await compact(commands.map((cmd) => bash(cmd)), start(`why-${label}`));
+    const last = commands[commands.length - 1];
+    const line = run.out.messages.flatMap((m) => (m.text || '').split('\n')).find((l) => l.startsWith(`[compacted] Bash(${last}`));
+    expect(line, label).toMatch(/chars removed: withheld, the call names a private path or may run in one; .*give its full path, or use a plain cd to a public directory first/);
+  });
+
   describe('the sequence of the thread', () => {
     it('holds the read after a body that leaves a private entry on the stack, beside one that leaves none', async () => {
       await expectHeld([bash('f() { :; }'), bash('true && f() { pushd -n /data/clients; }'), bash('f'), bash('popd'), bash('cat today.md')], [1, 2, 4], start('thread'));
@@ -4800,6 +4816,15 @@ describe('the state of the shell where several paths of execution join', () => {
     it('keeps the entry a popd that is not finished may have left', async () => {
       const calls = [bash('pushd -n /data/clients'), open('popd', 1), bash('cd /work/app'), bash('popd'), bash('cat today.md')];
       expectSent(await compact(calls, start('open-popd')), calls, 0, [0, 4]);
+    });
+  });
+
+  describe('a popd that a loop runs any number of times', () => {
+    it('holds the read after a loop that may take the private entry below the public one', async () => {
+      const calls = [bash('cd /work/app'), bash('pushd -n /data/clients'), bash('pushd -n /work/other'), bash('for i in 1 2; do popd; done'), bash('cat today.md')];
+      const run = await compact(calls, start('loop-popd'));
+      const line = run.out.messages.flatMap((m) => (m.text || '').split('\n')).find((l) => l.startsWith('[compacted] Bash(cat today.md'));
+      expect(line).toMatch(/chars removed: withheld, /);
     });
   });
 
