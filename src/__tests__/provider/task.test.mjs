@@ -2573,6 +2573,51 @@ process.exit(0);
     check(sw.status === 5 && js(out.plan.map((x) => x.id)) === '["dd666666"]' && out.removed.length === 0 && out.failed.length === 0 && f.shutdowns().length === 2, `sweep: ${js({ s: sw.status, o: out })}`);
     check(existsSync(join(teamDir, 'ptask-cc333333-x')), 'the foreign state was touched');
   }, 120000);
+  it('(F5) a repeated reject over the stamp of the start window: the first reject stamped rejected and cleaned before the state existed, the launcher died, the team state appeared afterwards - the second reject does not end at the rejection fast path, it runs the shutdown over the state and removes it, and the third reject over no state ends at the fast path again', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    mkdirSync(teamDir, { recursive: true });
+    const stop = join(f.dir, 'team-stop-f5');
+    const text = 'Test a repeated reject over a stale stamp';
+    const r = await f.start([text], undefined, { FAKE_TEAM_DIR: teamDir, FAKE_TEAM_NAME: 'slug', FAKE_TEAM_DIR_AFTER_STOP: '1', FAKE_TEAM_CONFIG: 'active', FAKE_TEAM_STOP: stop, FAKE_TEAM_WAIT_MS: '30000', OMC_FAKE_TEAM_DIR: teamDir });
+    try {
+      check(r.status === 0 && /^[0-9a-f]{8}$/.test(r.id), `start: ${js(r.stdout.slice(0, 200))}, err ${r.stderr.slice(0, 200)}`);
+      check(await waitFor(() => f.rows().some((x) => 'taskModel' in x) && typeof (f.task(r.id) || {}).start_pid === 'number', 15000), `the launcher did not start the team: ${js(f.rows())} ${js(f.task(r.id))}`);
+      const team = slugLocal(`ptask-${r.id} ${text}`);
+      const rej1 = f.run(['reject', r.id], f.scenario({}));
+      check(rej1.status === 0 && f.task(r.id).rejected && f.task(r.id).cleaned, `the first reject: ${js({ s: rej1.status, z: f.task(r.id) })}`);
+      // the launcher dies before it can answer the cancellation; provider-team survives and creates the state
+      const launcher = f.task(r.id).start_pid;
+      process.kill(launcher, 'SIGKILL');
+      await waitProcessGone(launcher);
+      writeFileSync(stop, '');
+      check(await waitFor(() => existsSync(join(teamDir, team, 'config.json')), 15000), 'the team state did not appear');
+      check(f.task(r.id).cleaned && f.task(r.id).start_exit_code === undefined, `the dead launcher wrote nothing: ${js(f.task(r.id))}`);
+      const before = f.shutdowns().length;
+      // the repeated reject asks the current team state: the stamp does not hide the team, the shutdown runs over it
+      const rej2 = f.run(['reject', r.id], f.scenario({}), { OMC_FAKE_TEAM_DIR: teamDir });
+      const out2 = JSON.parse(rej2.stdout);
+      check(rej2.status === 0 && f.shutdowns().length === before + 1 && js(f.shutdowns().at(-1).argv) === js(['team', 'shutdown', team, '--force']), `the second reject: ${js({ s: rej2.status, o: rej2.stdout.slice(0, 200), c: f.shutdowns() })}`);
+      check(out2.cleaned === true && !existsSync(join(teamDir, team)), `the row after the removal: ${rej2.stdout.slice(0, 200)}`);
+      check(typeof f.task(r.id).rejected === 'string' && typeof f.task(r.id).cleaned === 'string', `the record after the removal: ${js(f.task(r.id))}`);
+      // with the state gone the stamps hold again: a third reject ends at the fast path, no shutdown call
+      const ts2 = f.task(r.id).rejected;
+      const rej3 = f.run(['reject', r.id], f.scenario({}), { OMC_FAKE_TEAM_DIR: teamDir });
+      check(rej3.status === 0 && f.shutdowns().length === before + 1 && JSON.parse(rej3.stdout).rejected === ts2 && JSON.parse(rej3.stdout).cleaned === true, `the third reject: ${js({ s: rej3.status, o: rej3.stdout.slice(0, 200) })}`);
+    } finally { try { unlinkSync(stop); } catch { /* already absent */ } }
+  }, 120000);
+  it('(F6) a repeated reject over a preserved rejection whose team state exists: the shutdown runs again and ends 5, the row reports preserved and cleaned false, the state stays', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    mkdirSync(join(teamDir, 'ptask-aa777777-x'), { recursive: true });
+    writeFileSync(join(teamDir, 'ptask-aa777777-x', 'config.json'), `${js({ name: 'ptask-aa777777-x', task: 'ptask-aa777777 x', lifecycle_state: 'active' })}\n`);
+    f.put('aa777777', { id: 'aa777777', team: 'ptask-aa777777-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-aa777777 x', rejected: '2026-01-01T03:00:00.000Z' });
+    const r = f.run(['reject', 'aa777777'], f.scenario({ preserved: true }), { OMC_FAKE_TEAM_DIR: teamDir });
+    const out = JSON.parse(r.stdout);
+    check(r.status === 5 && out.shutdown && out.shutdown.outcome === 'preserved' && out.cleaned === false, `reject: ${js({ s: r.status, o: r.stdout.slice(0, 300) })}`);
+    check(f.shutdowns().length === 1 && typeof f.task('aa777777').rejected === 'string' && f.task('aa777777').rejected !== '2026-01-01T03:00:00.000Z', `the record: ${js({ z: f.task('aa777777'), c: f.shutdowns() })}`);
+    check(existsSync(join(teamDir, 'ptask-aa777777-x', 'config.json')), 'the preserved state was touched');
+  }, 60000);
   const CORRUPT_FILES = {
     aa000001: '{"id": "aa000001", "team": ',
     aa000002: '',

@@ -69,8 +69,10 @@
 // and reports the reason). The stamp is a fact about the team state: it holds only while no team state of the task
 // exists (cleanedStampHolds). A stamp that the reject of a starting task wrote (its shutdown ended 0 because no state
 // existed yet) does not hold once the team appears: sweep and reject then judge the team like any other (a live signal
-// keeps it, a dead one is removed), even when the launcher died before it could answer the cancellation. The launcher
-// also clears such a stamp when its own removal after provider-team does not remove (preserved or failed).
+// keeps it, a dead one is removed), even when the launcher died before it could answer the cancellation; a repeated
+// reject does not end at the rejection fast path over such a team either, and a rejection whose shutdown was
+// preserved takes the shutdown again (0 removed, 5 preserved, 1 failed). The launcher also clears such a stamp when
+// its own removal after provider-team does not remove (preserved or failed).
 // Shutdowns never act on a recorded name that would hit the wrong team (its state carries a different task text, or
 // the predicted name does not prove this task's ownership while a state of this task exists under another name, see
 // wrongTeamTarget): reject records the decision and reports shutdown.outcome skipped, kill refuses before the
@@ -1349,10 +1351,12 @@ function sweepInternal() {
 // ===== reject =====
 // reject <id>: the leader's rejection. `rejected` (ISO) is written to the task file BEFORE the shutdown call, so a
 // parallel result/status sees the decision; then `omc team shutdown <team> --force` removes the team like kill, with
-// the same preservation rules. Idempotent: a task that is already rejected prints its row and ends with 0; a task
-// that is already cleaned (the automatic sweep removed it after a verdict) records the decision and prints its row
-// without a shutdown call - the row reports the timestamp the record really carries, never a fresh one that no
-// record holds. A recorded name that would hit the wrong team (its state carries a different task text, or the
+// the same preservation rules. Idempotent: a task that is already rejected with no team state of the task on disk
+// prints its row and ends with 0; a rejected task whose team state exists (the team outlived the stamp of the start
+// window, or the shutdown of the first rejection was preserved) takes the shutdown below and the row reports its
+// outcome; a task that is already cleaned (the automatic sweep removed it after a verdict) records the decision and
+// prints its row without a shutdown call - the row reports the timestamp the record really carries, never a fresh one
+// that no record holds. A recorded name that would hit the wrong team (its state carries a different task text, or the
 // predicted name is undecided while this task's state has another name, see wrongTeamTarget) records the decision
 // but shuts nothing down: the row reports shutdown.outcome skipped (exit 1), and the launcher corrects the record to
 // this task's actual name as soon as that state exists (a launcher that is still running removes it as cancelled).
@@ -1366,9 +1370,15 @@ async function rejectCommand(rest) {
   const z = readTask(id, env);
   if (!z || !z.team) fail(EXIT.CONFIG, `reject: no task file ${id} or no team field`);
   const out = { id, team: z.team, rejected: z.rejected || null, cleaned: Boolean(z.cleaned) };
-  if (z.rejected) { console.log(JSON.stringify(out)); process.exit(EXIT.OK); } // the rejection is persisted: nothing left to do
+  // Every fast path over a saved stamp first asks the current team state: the stamp and the completeness of the
+  // rejection hold only while no team state of the task exists. A stamp that the reject of a starting task wrote does
+  // not hold once the team appears (a launcher that died before it answered the cancellation included), and a
+  // rejection whose shutdown was preserved left the team behind: the shutdown below judges it like any other
+  // (0 removed, 5 preserved, 1 failed).
+  const stateGone = !(await taskTeamStatePresent(z, id));
+  if (!stateGone && z.cleaned) out.cleaned = false; // a stamp over a state that exists: the shutdown below runs
+  if (z.rejected && stateGone) { console.log(JSON.stringify(out)); process.exit(EXIT.OK); } // the rejection is persisted and no team state of the task exists: nothing left to do
   const stamp = new Date().toISOString();
-  if (z.cleaned && !(await cleanedStampHolds(z, id))) out.cleaned = false; // a stamp over a live state: the shutdown below runs
   if (out.cleaned) {
     // A record that an automatic cleanup already finished (verdict saved, team state gone): nothing left to shut
     // down, but the decision itself goes into the task file before the row.
