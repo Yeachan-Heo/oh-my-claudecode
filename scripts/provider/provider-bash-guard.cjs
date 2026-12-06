@@ -38,7 +38,7 @@
 // options --arg-file, --delimiter and --process-slot-var keep their value off the command; the command behind the options of xargs is walked behind wrappers like a command at the start of a line, xargs -a pids.txt env kill -9;
 // parallel, chroot, nsenter and the other launchers without an option table refuse a killer word behind them), find -exec
 // of a killing command also behind wrappers (find /proc -exec timeout 5 kill -9 {} \;) and of a quoted array expansion ($@, ${a[@]}), fuser -k, tmux
-// kill-server and kill-session|kill-window -a of the shared default server (the socket options count before the first command only; measured: tmux keeps the default connection behind a separator; the server is private only when the guard can prove it: a plain -L name, or a socket path of the socket directory of this user that is absolute, spelled differently from the default socket, free of symlinks in its resolution and not the same file as the default; an alias of the default socket (a symlink or a hard link), a path outside that directory, a relative path and a name with a directory are the shared server too), the shell command of
+// kill-server and kill-session|kill-window -a (also the alias killw and the unambiguous prefixes of the command names) for every socket: the guard cannot tell a private server from the shared one, since a socket name or path can be an alias of the default socket (a symlink, a hard link, a rename, an earlier command of the same line, TMUX_TMPDIR, a substitution, a glob or a brace expansion), so it refuses the verbs whatever -L/-S says and reads no socket file; tmux with a substitution, backtick or brace expansion in a line that names a kill is refused too (the socket options count before the first command only; measured: tmux keeps the default connection behind a separator), the shell command of
 // its run commands (tmux run-shell 'kill -9 -1', the shell-command argument of new-session, the global -c option; one option-value boundary: the value ends at the next tmux command word or socket option, a tmux command word directly behind a bare option is read both as the value and as the command, so an empty glued value -c'' hides nothing and a multi-word value hides no kill-server; the last of repeated socket options wins inside the boundary), the \\; sequence separator of tmux (the escaped form, a quoted ; and $';', with the tmux word looked for on the decoded text, so $'\\x74mux' ls \\; kill-server fires too) and a killer behind it also when tmux is only a word of another command (echo tmux \\; kill -9 -1), systemctl stop|restart|kill|freeze of a systemd slice (the
 // transport options -H/--host and -M/--machine keep their value off the verb),
 // the action of trap (trap 'kill -9 -1' EXIT; the signal specs are case-insensitive and may carry SIG), and ending another task (provider-task kill, also
@@ -60,9 +60,9 @@
 // word separates the line of the next layer (su -c 'watch echo find ";" kill -9 -1'), a separator still quoted for it stays a word there.
 // It stays a heuristic: scripts, interpreters and variables as
 // command names are not seen.
-const { basename, dirname, isAbsolute, join, normalize, relative, resolve } = require('node:path');
+const { basename, dirname, isAbsolute, join, normalize, resolve } = require('node:path');
 const { homedir } = require('node:os');
-const { lstatSync, realpathSync } = require('node:fs');
+const { realpathSync } = require('node:fs');
 const { GUARD_BLOCKED } = require('./lib/profile.cjs');
 const { COMMAND_NAMES } = require('./lib/settings.cjs');
 
@@ -865,29 +865,13 @@ function findDenial(args) {
   }
   return null;
 }
-// The default tmux server is shared by every session of the user; kill-server and kill-session|kill-window -a end all of them.
-// A connection over a Unix socket follows symlinks, so an alias of the shared socket is the shared server.
-const defaultSocket = () => normalize(join(process.env.TMUX_TMPDIR || '/tmp', `tmux-${typeof process.getuid === 'function' ? process.getuid() : 0}`, 'default'));
-const socketDir = () => dirname(defaultSocket());
-const unknownSocket = (v) => /[$(]/.test(v); // a value with $ or ( is computed at run time: unknown (tmux -S /tmp/tmux-$UID/default is the shared server)
-// A path is private only when the guard can prove that it cannot reach the shared default socket: it must be readable (no $ or (); a relative path resolves against the working directory of the call, so the socket directory comparison decides it), its spelling must differ from the default socket, it must stay inside the socket directory of this user (the place tmux keeps the sockets it owns), no symlink may stand in its resolution (the final entry, or a directory between the socket directory and the path; the walk stops at the socket directory, whose parents are shared with the default socket), and it must not be the same file as the default socket (a hard link keeps the device and the inode of the default). Everything else is the shared server.
-const sharedSocketPath = (v) => {
-  if (!v || unknownSocket(v)) return true; // a relative path resolves against the working directory of the call, so the socket directory comparison below decides it
-  const p = normalize(v);
-  if (p === defaultSocket()) return true;
-  const rel = relative(socketDir(), p);
-  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return true; // outside the socket directory of this user
-  try { if (lstatSync(p).isSymbolicLink()) return true; } catch { /* the entry is missing: nothing lives behind it yet */ }
-  try { const d = lstatSync(defaultSocket()); const f = lstatSync(p); if (d.dev === f.dev && d.ino === f.ino) return true; } catch { /* one side is missing */ }
-  for (let dir = dirname(p); dir !== socketDir() && dir !== dirname(dir); dir = dirname(dir)) {
-    try { if (realpathSync(dir) !== resolve(dir)) return true; } catch { /* missing: one level up */ }
-  }
-  return false;
-};
-// The server of the invocation is shared unless proven private: a path (-S, or a name that carries a directory, which tmux uses as a path) through the proof above, a plain name (-L) when it is non-empty, computed nowhere and not the default name (tmux builds it inside the socket directory of this user).
-const sharedSocket = (name, path) => path !== null ? sharedSocketPath(path)
-  : name !== null && name.includes('/') ? sharedSocketPath(name)
-  : !name || unknownSocket(name) || name === 'default';
+// kill-server and kill-session|kill-window -a end every session of the server they connect to, and the guard cannot tell from the text which server that is: a socket
+// name or path is an entry on disk that a symlink, a hard link, a rename or an earlier command of the same line can turn into the shared default socket, a value can be
+// computed (substitution, glob, brace expansion, TMUX_TMPDIR), and tmux joins the socket directory and the name with its own rules. So the three verbs are refused
+// for every socket spelling and the guard reads no socket file. tmux accepts the alias killw and any unambiguous prefix of a command name.
+const tmuxPrefix = (word, full, min) => word.length >= min && full.startsWith(word);
+const killsServer = (word) => tmuxPrefix(word, 'kill-server', 8); // kill-ser is the shortest unambiguous prefix (kill-se is also kill-session)
+const killsOtherSessions = (word) => tmuxPrefix(word, 'kill-session', 8) || tmuxPrefix(word, 'kill-window', 6) || word === 'killw';
 // The word the sequence separator of tmux becomes in the text (the escaped \\; or a quoted ;): tmux
 // takes every word behind it as the next tmux command of the same invocation, so the split of the
 // shell must not cut there. The marker is a byte no real command carries.
@@ -931,39 +915,33 @@ const tmuxGroupKillerDenial = (words) => {
 const tmuxWorkLimit = 20000; // words of fresh suffix walks charged per evaluation
 const tmuxWork = () => ({ memo: new Map(), left: tmuxWorkLimit });
 const tmuxTooComplex = 'the command is too complex to evaluate (the work limit of the tmux option walk); simplify the invocation';
-function tmuxDenial(args, carriedSocketName = null, carriedSocketPath = null, work = null) {
+function tmuxDenial(args, work = null) {
   work ??= tmuxWork();
-  const key = JSON.stringify(['D', args, carriedSocketName, carriedSocketPath]);
+  const key = JSON.stringify(['D', args]);
   const hit = work.memo.get(key);
   if (hit !== undefined) return hit;
   if (work.left <= 0) return tmuxTooComplex;
   work.left -= args.length;
-  const verdict = tmuxDenialWalk(args, carriedSocketName, carriedSocketPath, work);
+  const verdict = tmuxDenialWalk(args, work);
   work.memo.set(key, verdict);
   return verdict;
 }
-function tmuxDenialWalk(args, carriedSocketName, carriedSocketPath, work) {
-  let socketName = carriedSocketName;
-  let socketPath = carriedSocketPath;
+function tmuxDenialWalk(args, work) {
   let beforeFirstCommand = true; // the socket options of the invocation stand before the first command; measured on tmux 3.5a: behind a separator the connection stays on the default socket, so a socket word in a later group does not make the sequence private
     for (const group of tmuxGroups(args)) {
     let command = '';
     let all = false;
     for (let i = 0; i < group.length; i++) {
       const t = group[i];
-      if (beforeFirstCommand && (t === '-L' || t === '--socket-name' || t === '-S' || t === '--socket-path') && i + 1 < group.length) { const behind = group.slice(i + 1); const end = tmuxValueEnd(behind); const value = end === 0 && behind.length ? behind[0] : behind.slice(0, end).join(' '); if (t === '-L' || t === '--socket-name') socketName = value; else socketPath = value; if (end === 0 && behind.length) { const r = tmuxDenial(behind, (t === '-L' || t === '--socket-name') ? '' : socketName, (t === '-S' || t === '--socket-path') ? '' : socketPath, work); if (r) return r; } i += end === 0 && behind.length ? 1 : end < behind.length ? end : 1; } // the last -L/-S wins (tmux -L x -L default ends on the default server); the options of the whole invocation apply to every command of the sequence; the value ends at the next tmux command word or socket option (a quoted multi-word value loses its quotes in the text). A tmux command word directly behind the bare option is read as the getopt value (one word, the walk goes on behind it) and as an empty glued value that vanished (the word is the command: the invocation behind it decides on the socket of the call with the read option cleared, so a vanished value in front of a private socket keeps it private)
-      else if (beforeFirstCommand && /^-L\S/.test(t)) socketName = t.slice(2); // a glued socket name (-Lls: getopt takes the rest of the word as the value)
-      else if (beforeFirstCommand && /^-S\S/.test(t)) socketPath = t.slice(2); // a glued socket path (-Srun)
-      else if (beforeFirstCommand && t.startsWith('--socket-name=')) socketName = t.slice(t.indexOf('=') + 1);
-      else if (beforeFirstCommand && t.startsWith('--socket-path=')) socketPath = t.slice(t.indexOf('=') + 1);
+      if (beforeFirstCommand && (t === '-L' || t === '--socket-name' || t === '-S' || t === '--socket-path') && i + 1 < group.length) { const behind = group.slice(i + 1); const end = tmuxValueEnd(behind); if (end === 0 && behind.length) { const r = tmuxDenial(behind, work); if (r) return r; } else if (end > 1) { const r = tmuxDenial(behind.slice(1), work); if (r) return r; } i += end === 0 && behind.length ? 1 : end < behind.length ? end : 1; } // the value of a socket option is skipped (the server it names does not matter: the verbs below are refused for every socket); the value ends at the next tmux command word or socket option (a quoted multi-word value loses its quotes in the text). A tmux command word directly behind the bare option is read as the getopt value (one word, the walk goes on behind it) and as an empty glued value that vanished (the word is the command)
       else if (!command) {
         if (/^-[fTc]$/.test(t) || (!beforeFirstCommand && /^-[LS]$/.test(t))) { // -c, -f and -T take a value anywhere before the command, -L/-S behind a separator (the socket branches above take them before it)
           const behind = group.slice(i + 1);
           const end = tmuxValueEnd(behind);
           if (end === 0 && behind.length) { // a tmux command word directly behind the bare option: it is either the value (tmux -c ls kill-server) or an empty glued value vanished and it is the command (tmux -c'' kill-server); both readings decide
             const endA = tmuxValueEnd(behind, true);
-            if (endA > 1 && endA < behind.length) { const r = tmuxDenial(behind.slice(endA), socketName, socketPath, work); if (r) return r; } // the value is the multi-word span behind the option (its quotes are gone); the invocation behind it keeps the socket of this invocation; the reading with one word behind the option is the getopt reading of the next line (the same suffix, not repeated)
-            const a = tmuxDenial(behind.slice(1), socketName, socketPath, work); if (a) return a; // getopt takes one word (behind[0]) as the value and the global options behind it belong to this invocation
+            if (endA > 1 && endA < behind.length) { const r = tmuxDenial(behind.slice(endA), work); if (r) return r; } // the value is the multi-word span behind the option (its quotes are gone); the invocation behind it keeps the socket of this invocation; the reading with one word behind the option is the getopt reading of the next line (the same suffix, not repeated)
+            const a = tmuxDenial(behind.slice(1), work); if (a) return a; // getopt takes one word (behind[0]) as the value and the global options behind it belong to this invocation
           } else i += end < behind.length ? end : 1; // the value leaves the walk (getopt takes one word when no command word bounds it)
         }
         else if (t.startsWith('-') && t.length > 1) { /* another global option */ }
@@ -973,8 +951,8 @@ function tmuxDenialWalk(args, carriedSocketName, carriedSocketPath, work) {
         if (t.startsWith('-') && t.length > 1 && !t.startsWith('--')) all = all || t.slice(1).includes('a');
       }
     }
-    // the socket path (-S) wins over the socket name (-L); without both the server is the shared default.
-    if (sharedSocket(socketName, socketPath) && (command === 'kill-server' || ((command === 'kill-session' || command === 'kill-window') && all))) return 'tmux kill-server and kill-session|kill-window -a end every session of the shared default tmux server, also of other windows; an alias of the default socket (a symlink or a hard link) and every socket the guard cannot prove private count as the shared server; start your own server with -L';
+    // the server of the invocation does not matter: the destroying verbs are refused for every socket (see killsServer).
+    if (killsServer(command) || (killsOtherSessions(command) && all)) return 'tmux kill-server and kill-session|kill-window -a end every session of the server they connect to, also the sessions of other windows and of the team; the guard cannot tell a private server from the shared one (a socket name or path can be an alias of it), so they are refused for every socket; end your own sessions with kill-session -t or kill-window -t'
     beforeFirstCommand = false;
   }
   return null;
@@ -1910,6 +1888,8 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
   // other target; a signal 0 or a signal list before the substitution only reads (kill -0 $(cat pid)).
   const substitution = killSubstitutionDenial(text.replace(/(^|[\s;&|])#[^\n]*/g, '$1')); // a comment is not a command
   if (substitution) return substitution;
+  // A tmux command or socket assembled by a substitution, a backtick, a process substitution or a brace expansion (tmux -L defaul{t..t} kill-server, -S /tmp/tmux-0/defaul$(echo t) kill-server, tmux $(echo kill-server)): the split below cuts the line at those characters, so the word of the verb is no longer in the segment of tmux. A kill word in the same input as tmux is refused (fail-closed, as the unreadable text behind a remote shell).
+  if (/\btmux\b/.test(text) && /\$\(|`|[<>]\(|\{[^\s{}]*(?:,|\.\.)[^\s{}]*\}/.test(text) && /kill/i.test(text)) return 'tmux with a substitution, a backtick or a brace expansion in a line that names a kill: the guard cannot read which tmux command runs (kill-server and kill-session|kill-window -a end every session of the server); write the tmux command out';
   const state = commandStateDenial(text);
   if (state) return state;
   const listed = processLoopDenial(text);
@@ -2029,7 +2009,7 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
     }
     if (name === 'find') { const w = findDenial(args); if (w) return w; }
     if (name === 'fuser' && args.some((x) => x.startsWith('-') && /k/i.test(x))) return 'fuser -k signals every process using the file, also processes of other sessions; kill the pid you recorded';
-    if (name === 'tmux') { const work = tmuxWork(); const w = tmuxDenial(args, null, null, work); if (w) return w; const r = tmuxShellCommandDenial([name, ...args], (cmd) => reason(cmd, config, depth + 1), work); if (r) return r; } // the shell command of the run commands of tmux is checked like a command; both walks share the memo and the work budget of this evaluation
+    if (name === 'tmux') { const work = tmuxWork(); const w = tmuxDenial(args, work); if (w) return w; const r = tmuxShellCommandDenial([name, ...args], (cmd) => reason(cmd, config, depth + 1), work); if (r) return r; } // the shell command of the run commands of tmux is checked like a command; both walks share the memo and the work budget of this evaluation
     if (name === 'systemctl') { const w = systemctlDenial(args); if (w) return w; }
     if (name === 'trap' && t.length > 1) { // the action runs when the signal arrives; the signal names behind it (EXIT, INT, 15) are not part of it
       const action = t.slice(1);
