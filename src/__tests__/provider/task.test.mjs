@@ -2618,6 +2618,18 @@ process.exit(0);
     check(f.shutdowns().length === 1 && typeof f.task('aa777777').rejected === 'string' && f.task('aa777777').rejected !== '2026-01-01T03:00:00.000Z', `the record: ${js({ z: f.task('aa777777'), c: f.shutdowns() })}`);
     check(existsSync(join(teamDir, 'ptask-aa777777-x', 'config.json')), 'the preserved state was touched');
   }, 60000);
+  it('(F7) a repeated reject that reaches the wrong-target branch: a rejected record without a stamp, this task state under a suffixed name while the record carries the predicted name - the decision is recorded again, nothing is shut down by that name (exit 1, skipped), the state stays', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    const late = 'ptask-aa888888-actual';
+    mkdirSync(join(teamDir, late), { recursive: true });
+    writeFileSync(join(teamDir, late, 'config.json'), `${js({ name: late, task: 'ptask-aa888888 x', lifecycle_state: 'stopped' })}\n`);
+    f.put('aa888888', { id: 'aa888888', team: 'ptask-aa888888-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-aa888888 x', rejected: '2026-01-01T03:00:00.000Z' });
+    const r = f.run(['reject', 'aa888888'], f.scenario({}), { OMC_FAKE_TEAM_DIR: teamDir });
+    const out = JSON.parse(r.stdout);
+    check(r.status === 1 && out.shutdown && out.shutdown.outcome === 'skipped' && typeof f.task('aa888888').rejected === 'string' && f.task('aa888888').rejected !== '2026-01-01T03:00:00.000Z', `reject: ${js({ s: r.status, o: r.stdout.slice(0, 300), z: f.task('aa888888') })}`);
+    check(f.shutdowns().length === 0 && existsSync(join(teamDir, late)), `the wrong name was shut down: ${js(f.shutdowns())}`);
+  }, 60000);
   const CORRUPT_FILES = {
     aa000001: '{"id": "aa000001", "team": ',
     aa000002: '',
