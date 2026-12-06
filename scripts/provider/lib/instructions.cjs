@@ -764,6 +764,9 @@ function mdBlockTokens(src, tokens, state, clipped) {
 // or a link destination hides what it holds.
 // Divides the square of the text length charged for a candidate link (see miInlineTokens).
 const MI_LINK_DIVISOR = 256;
+// The expressions below are spelled as the library spells them, so that the port stays easy to
+// compare with its source line for line.
+/* eslint-disable no-useless-escape, no-control-regex */
 const miEdit = (regex, flags = '') => {
   let source = typeof regex === 'string' ? regex : regex.source;
   const obj = {
@@ -841,6 +844,7 @@ const MI = {
   nolink: MI_NOLINK,
   reflinkSearch: miEdit('reflink|nolink(?!\\()', 'g').replace('reflink', MI_REFLINK).replace('nolink', MI_NOLINK).get(),
 };
+/* eslint-enable no-useless-escape, no-control-regex */
 // The index of the bracket that closes the group opened before `str`, -1 when the text has no
 // closing bracket, -2 when it has more opening ones than closing ones (findClosingBracket).
 const miClosingParen = (str) => {
