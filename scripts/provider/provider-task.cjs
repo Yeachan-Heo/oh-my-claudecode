@@ -66,16 +66,33 @@
 // automatic path, the removal by a launcher after its team started included (only killed, rejected or a start_failed
 // verdict cancel a started team); only reject decides it (kill alone does not). The stamps in the task file: `rejected`, `cleaned` (only after a shutdown with a zero exit whose
 // team state is really gone afterwards; a shutdown that keeps the state or the worktrees leaves the record untouched
-// and reports the reason). A `cleaned` stamp that the reject of a starting task wrote (its shutdown ended 0 because
-// no state existed yet) is cleared by the launcher when its own removal after provider-team does not remove
-// (preserved or failed): the team exists, and the stamp would make every later sweep skip it (already_cleaned).
+// and reports the reason). The stamp is a fact about the team state: it holds only while the absence of a team state
+// of the task is proven (cleanedStampState). A stamp that the reject of a starting task wrote (its shutdown ended 0
+// because no state existed yet) does not hold once the team appears: sweep and reject then judge the team like any
+// other (a live signal keeps it, a dead one is removed), even when the launcher died before it could answer the
+// cancellation; a repeated reject does not end at the rejection fast path over such a team either, and a rejection
+// whose shutdown was preserved takes the shutdown again (0 removed, 5 preserved, 1 failed). A lookup of the state
+// that cannot decide (permissions, I/O, a file in the place of the state root) is unknown: it never holds a stamp -
+// sweep reports the task as kept with reason team_state_unavailable instead of skipping it as already_cleaned, and
+// the rejection fast path does not run over an unknown (the row answers honestly: skipped, or the outcome of a shutdown). The same
+// goes for the listing of the names under the state root (a suffixed name of this task next to the recorded one): a
+// failed listing is unknown, never an empty set - the recorded name alone then decides nothing (sweep keeps the task,
+// reject and kill shut nothing down by that name, a removal of the recorded name does not stamp). The
+// launcher also clears such a stamp when its own removal after provider-team does not remove (preserved or failed).
 // Shutdowns never act on a recorded name that would hit the wrong team (its state carries a different task text, or
 // the predicted name does not prove this task's ownership while a state of this task exists under another name, see
 // wrongTeamTarget): reject records the decision and reports shutdown.outcome skipped, kill refuses before the
-// `killed` stamp, removeTeam (the sweep and the launcher's self-removal) reports the removal as skipped.
+// `killed` stamp, removeTeam (the sweep and the launcher's self-removal) reports the removal as skipped. A state of the
+// task that is found under a suffixed name is judged like the recorded one (lifecycle and heartbeats): a live one keeps
+// the task, one that cannot be decided is team_state_unavailable. The sweep asks wrongTeamTarget before it plans a
+// removal, so the dry run and --tak decide alike: a task whose removal would be refused by name is kept in both, with
+// reason wrong_team_target (exit 5), never planned for removal and then refused.
 // A task directory that cannot be enumerated (permissions, I/O) is a failed sweep or a failed list (exit 1); a
 // missing directory stays an empty task set. A single record that cannot be read is a failed row of sweep and list
-// (exit 1, the other records are still processed).
+// (exit 1, the other records are still processed). A task file that exists but is not JSON (also an empty one) or not a
+// task record is reported the same way and ends status, result, kill, reject and _start with exit 1 naming the task
+// (TaskFileError); it is never taken for a missing file and never repaired or removed. Only a file that is missing
+// (a race with another cleanup) is skipped quietly.
 // list [--refresh]: all task files with their status.
 //
 // Test variables (loopback and fakes only): OMC_PROVIDER_TASK_OMC_BIN (fake omc), OMC_PROVIDER_TASK_TEAM_BIN (fake
@@ -148,6 +165,16 @@ function slugifyTask(task) {
 async function teamStateDir(cwd) {
   return join(await resolveOmcStateRoot(cwd), 'state', 'team');
 }
+const teamRootOf = (z) => teamStateDir(z.cwd || process.cwd());
+// The names under the team state directory, three results: { root, entries } (a missing root lists as no names: no
+// state can live under it), or { unknown: true } when the root cannot be resolved or the listing fails with anything
+// but its absence (permissions, I/O, a file in its place). An unknown listing is never an empty set: callers that
+// need the names of a task's states (a suffixed name next to the recorded one) must treat it as undecided.
+async function listTeamStates(z) {
+  let root;
+  try { root = await teamRootOf(z); } catch { return { unknown: true }; }
+  try { return { root, entries: readdirSync(root) }; } catch (err) { return err && err.code === 'ENOENT' ? { root, entries: [] } : { unknown: true }; }
+}
 // Free team name: the pattern of resolveAvailableTeamName of src/cli/commands/team.ts over the team state directory;
 // the first free candidate: the base slug, then the base with -2..-99 appended.
 // Mirrors src/cli/commands/team.ts
@@ -194,17 +221,27 @@ const taskTeamPattern = (id) => new RegExp(`^ptask-${id}(?:-|$)`);
 // of _start), so a refusal here is a window, not a dead end.
 const wrongTeamTarget = async (z) => {
   let root;
-  try { root = await teamStateDir(z.cwd || process.cwd()); } catch { return null; }
-  const subject = taskSubject(z.id);
-  const own = ownedState(join(root, z.team), subject);
+  try { root = await teamRootOf(z); } catch { return `the team states of this task cannot be read; the recorded name ${z.team} does not prove this task's ownership`; }
+  const own = ownedState(join(root, z.team), taskSubject(z.id));
   if (own === false) return `the state of ${z.team} carries the task text of another task`;
-  if (own === true || typeof z.text !== 'string' || z.team !== slugifyTask(z.text)) return null;
-  let entries = [];
-  try { entries = readdirSync(root); } catch { entries = []; }
-  const re = taskTeamPattern(z.id);
-  const actual = entries.find((w) => w !== z.team && re.test(w));
-  return actual ? `the state of this task is ${actual}; the recorded name ${z.team} does not prove this task's ownership` : null;
+  const other = await suffixedTeamState(z, own);
+  if (!other) return null;
+  if (other.unknown) return `the team states of this task cannot be listed; the recorded name ${z.team} does not prove this task's ownership`;
+  return `the state of this task is ${other.names[0]}; the recorded name ${z.team} does not prove this task's ownership`;
 };
+// A state of this task under another name than the recorded one, for a record that still carries the predicted name
+// whose own state does not prove this task's ownership (`own` is not true): { root, names } when one is there, null when
+// none is (or the record does not fall in that case), with every such name in `names` and the state root in `root`,
+// { unknown: true } when the names cannot be listed - the
+// absence of a suffixed state is not proven, so no caller may read it as none (listTeamStates).
+async function suffixedTeamState(z, own) {
+  if (own === true || typeof z.text !== 'string' || z.team !== slugifyTask(z.text)) return null;
+  const states = await listTeamStates(z);
+  if (states.unknown) return { unknown: true };
+  const re = taskTeamPattern(z.id);
+  const names = states.entries.filter((w) => w !== z.team && re.test(w));
+  return names.length > 0 ? { root: states.root, names } : null;
+}
 
 // Lock of the task file (see the header). The limit of the lock and of the team-name poll can be shortened by test variables.
 const LOCK_MAX_AGE_MS = 60_000;
@@ -259,12 +296,27 @@ function underLock(file, e, fn) {
     }
   }
 }
-// Read of the task file under the lock; null when the file is missing or corrupt.
+// A task file that exists but cannot be used: not JSON (also an empty file) or JSON that is not a task record (every
+// record carries a string `id`, start writes it first). It is never treated as a missing file: a missing file is a race
+// with another cleanup, a corrupt one may hide a team that still runs. The file is left as it is.
+class TaskFileError extends Error {}
+const parseTaskFile = (id, text) => {
+  let data;
+  try { data = JSON.parse(text); } catch (err) { throw new TaskFileError(`task ${id}: the task file is corrupt (${mask(String((err && err.message) || err))}); it is left as it is`); }
+  if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.id !== 'string') throw new TaskFileError(`task ${id}: the task file is not a task record (no string id); it is left as it is`);
+  return data;
+};
+// Text of the task file, or null when it is missing (ENOENT, also when it vanishes between the check and the read).
+const readTaskText = (file) => {
+  try { return readFileSync(file, 'utf8'); } catch (err) { if (err && err.code === 'ENOENT') return null; throw err; }
+};
+// Read of the task file under the lock; null only when the file is missing. A corrupt file throws TaskFileError.
 function readTask(id, e) {
   const file = taskPath(id);
   if (!existsSync(file)) return null;
   return underLock(file, e, () => {
-    try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; }
+    const text = readTaskText(file);
+    return text === null ? null : parseTaskFile(id, text);
   });
 }
 // Write of the task file under the lock: read, change(data) returns the new object (or null for no write), atomic write
@@ -274,8 +326,9 @@ function changeTask(id, e, change) {
   const file = taskPath(id);
   let result = null;
   underLock(file, e, () => {
-    let data = {};
-    try { data = JSON.parse(readFileSync(file, 'utf8')); } catch { data = {}; }
+    // A missing file starts a new record; a corrupt one is never overwritten with a stub (TaskFileError).
+    const text = readTaskText(file);
+    const data = text === null ? {} : parseTaskFile(id, text);
     result = change(data);
     if (!result) return null;
     const tmp = `${file}.${process.pid}.tmp`;
@@ -1162,10 +1215,14 @@ const heartbeatSignal = (dir) => {
 // unreadable config.json leaves the lifecycle undecidable: without a live heartbeat the signal is unavailable (kept).
 // Returns { unavailable: true } when the state cannot be resolved or decided (the cwd may be gone: nothing can be
 // decided), { live: null } when there is no live signal, else { live: reason }.
-async function teamLiveSignal(z) {
+async function recordedTeamSignal(z) {
   if (!z.team) return { live: null };
   let dir;
   try { dir = join(await teamStateDir(z.cwd || process.cwd()), z.team); } catch { return { unavailable: true }; }
+  return stateSignal(dir);
+}
+// The signal of one team state directory (the recorded name or a suffixed one: the same judgment for every state that is found).
+function stateSignal(dir) {
   let config = null;
   let configState = 'absent';
   try { config = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')); configState = 'read'; } catch (e) { if (e && e.code !== 'ENOENT') configState = 'unreadable'; }
@@ -1182,33 +1239,88 @@ async function teamLiveSignal(z) {
   if (configState === 'read') return { live: 'team_state_active' }; // starting, active, or legacy-active (missing lifecycle) without heartbeat files: a pane that has not heartbeated yet is not provably dead
   return configState === 'unreadable' ? { unavailable: true } : { live: 'team_state_active' }; // a broken config is undecided, a manifest-only state can still be starting
 }
+// The signal of the recorded name is not the whole picture: a late team can hold a suffixed name of this task (the
+// recorded name is corrected only later). A suffixed state that is found is judged like the recorded one (lifecycle
+// and heartbeats, stateSignal): a live one is the signal of the task, one that cannot be decided leaves the task
+// undecided. A failed listing of the names leaves it undecided as well. No live signal over an undecided listing or
+// state is unavailable, never "no signal" (the sweep keeps the task, team_state_unavailable).
+async function teamLiveSignal(z) {
+  const signal = await recordedTeamSignal(z);
+  if (!z.team || signal.unavailable || signal.live) return signal;
+  let own;
+  try { own = ownedState(join(await teamRootOf(z), z.team), taskSubject(z.id)); } catch { return { unavailable: true }; }
+  const other = await suffixedTeamState(z, own);
+  if (!other) return signal;
+  if (other.unknown) return { unavailable: true };
+  let undecided = false;
+  for (const name of other.names) {
+    const s = stateSignal(join(other.root, name));
+    if (s.live) return s;
+    if (s.unavailable) undecided = true;
+  }
+  return undecided ? { unavailable: true } : signal;
+}
+// A team state of this task is on disk: the recorded name unless its state carries another task's text, or a state
+// under a suffixed name of this task. Three results: true (a state is there), false (provably none: no entry matches,
+// or the state root is missing outright - no state can live under a missing root), null (unknown: the root cannot be
+// resolved, or listing it fails with something other than its absence - permissions, I/O, a file in its place). An
+// unknown never holds a stamp and never ends a fast path; the task stays judged by the live signal instead.
+async function taskTeamStatePresent(z, id) {
+  const states = await listTeamStates(z);
+  if (states.unknown) return null;
+  const subject = taskSubject(id);
+  const re = taskTeamPattern(id);
+  return states.entries.some((w) => (w === z.team ? ownedState(join(states.root, w), subject) !== false : re.test(w)));
+}
+// The `cleaned` stamp is a fact about the team state, not a verdict of its own: it holds only while the absence of a
+// team state of the task is proven. A stamp written while the team was still starting (the shutdown of a reject ended
+// 0 because no state existed yet) does not hold once the team appears, so a sweep or a reject sees a running team the
+// stamp would hide. A lookup that cannot decide (permissions, I/O, a file in the place of the state root) is unknown
+// and never holds the stamp either: sweep reports the task as kept with reason team_state_unavailable instead of
+// skipping it silently as already_cleaned. The stamp is judged in three results (cleanedStampState): 'holds' (absence
+// proven), 'void' (a state is there), 'unknown' (the lookup cannot decide); the caller keeps the unknown apart from 'void'.
+async function cleanedStampState(z, id) {
+  if (!z.cleaned) return 'none';
+  const present = await taskTeamStatePresent(z, id);
+  return present === false ? 'holds' : present === null ? 'unknown' : 'void';
+}
 // Candidate of the automatic cleanup: a finished task (verdict, kill or rejection) that waits for no leader decision,
 // carries no cleanup stamp and shows no live signal. sweep adds the age threshold. Returns { candidate: true } or
 // { candidate: false, reason }.
 async function cleanupCandidate(z, id, e, { ageMs = null } = {}) {
   if (!z || !z.team) return { candidate: false, reason: 'no_team' };
-  if (z.cleaned) return { candidate: false, reason: 'already_cleaned' };
+  const stamp = await cleanedStampState(z, id);
+  if (stamp === 'holds') return { candidate: false, reason: 'already_cleaned' };
   if (!(z.verdict || z.killed || z.rejected)) return { candidate: false, reason: 'not_terminal' };
   if (waitsForLeader(z)) return { candidate: false, reason: 'waiting_for_leader' };
   if (launcherAlive(z)) return { candidate: false, reason: 'launcher_alive' };
   const team = await teamLiveSignal(z);
-  if (team.unavailable) return { candidate: false, reason: 'team_state_unavailable' };
   if (team.live) return { candidate: false, reason: team.live };
+  if (team.unavailable || stamp === 'unknown') return { candidate: false, reason: 'team_state_unavailable' }; // an unknown stamp lookup is no proof of absence: kept, never a candidate
   if (ageMs !== null) {
     const end = endTimeMs(z, id);
     if (!Number.isFinite(end)) return { candidate: false, reason: 'no_end_time' };
     if (nowMs(e) - end < ageMs) return { candidate: false, reason: 'below_age' };
   }
+  // The removal would be refused by name (removeTeam asks the same question): the dry run and --tak decide alike, so
+  // a task that would be refused is kept here, never planned for removal.
+  const wrong = await wrongTeamTarget(z);
+  if (wrong) return { candidate: false, reason: 'wrong_team_target', detail: wrong };
   return { candidate: true };
 }
-// True when the team state directory is gone: a real removal deletes the state root, and a team without state has
-// nothing to remove. False when the state is still there or the state root cannot be resolved (nothing provable). The
-// state decides, not the exit code: `omc team shutdown` ends with 0 also for a team without state ("No team state
-// found") and for a persisted legacy config without a valid instance id ("has no valid instance ID; no shutdown
-// needed"), where the state and the worktrees remain (src/cli/commands/team.ts).
+// True only when the team state directory is provably absent (ENOENT): a real removal deletes the state root, and a
+// team without state has nothing to remove. False when the state is there, or when nothing is provable: the state
+// root cannot be resolved or read (permissions, I/O), or a file stands in its place - an unknown never stamps a
+// record (an unreadable root is not a removal). The state decides, not the exit code: `omc team shutdown` ends with 0
+// also for a team without state ("No team state found") and for a persisted legacy config without a valid instance id
+// ("has no valid instance ID; no shutdown needed"), where the state and the worktrees remain (src/cli/commands/team.ts).
 async function teamStateGone(z) {
-  try { return !existsSync(join(await teamStateDir(z.cwd || process.cwd()), z.team)); }
-  catch { return false; }
+  let root;
+  try { root = await teamRootOf(z); } catch { return false; }
+  try { statSync(join(root, z.team)); return false; } catch (err) { if (!(err && err.code === 'ENOENT')) return false; }
+  // The recorded name is gone, but that proves the removal only while the names under the state root can be listed: a
+  // late team may hold a suffixed name of this task, and a failed listing cannot rule it out (an unknown is never a removal).
+  return !(await listTeamStates(z)).unknown;
 }
 // Removal of one team. A shutdown whose team state is gone afterwards stamps the task file `cleaned`; anything else
 // (preserved worktrees, unconfirmed panes, a failed cleanup, a zero exit with the state still there) leaves the record
@@ -1259,7 +1371,7 @@ async function opportunisticSweep(e) {
       if (!z) continue;
       const c = await cleanupCandidate(z, id, e);
       if (!c.candidate) {
-        if (z.team && !z.cleaned && (z.verdict || z.killed || z.rejected)) console.error(`provider-task: auto cleanup of ${id}: kept (${c.reason})`);
+        if (z.team && c.reason !== 'already_cleaned' && (z.verdict || z.killed || z.rejected)) console.error(`provider-task: auto cleanup of ${id}: kept (${c.reason})`);
         continue;
       }
       // Leader event: an explicit rejection, or the worker work merged (every worker branch tip an ancestor of HEAD, or
@@ -1310,10 +1422,12 @@ function sweepInternal() {
 // ===== reject =====
 // reject <id>: the leader's rejection. `rejected` (ISO) is written to the task file BEFORE the shutdown call, so a
 // parallel result/status sees the decision; then `omc team shutdown <team> --force` removes the team like kill, with
-// the same preservation rules. Idempotent: a task that is already rejected prints its row and ends with 0; a task
-// that is already cleaned (the automatic sweep removed it after a verdict) records the decision and prints its row
-// without a shutdown call - the row reports the timestamp the record really carries, never a fresh one that no
-// record holds. A recorded name that would hit the wrong team (its state carries a different task text, or the
+// the same preservation rules. Idempotent: a task that is already rejected with no team state of the task on disk
+// prints its row and ends with 0; a rejected task whose team state exists (the team outlived the stamp of the start
+// window, or the shutdown of the first rejection was preserved) takes the shutdown below and the row reports its
+// outcome; a task that is already cleaned (the automatic sweep removed it after a verdict) records the decision and
+// prints its row without a shutdown call - the row reports the timestamp the record really carries, never a fresh one
+// that no record holds. A recorded name that would hit the wrong team (its state carries a different task text, or the
 // predicted name is undecided while this task's state has another name, see wrongTeamTarget) records the decision
 // but shuts nothing down: the row reports shutdown.outcome skipped (exit 1), and the launcher corrects the record to
 // this task's actual name as soon as that state exists (a launcher that is still running removes it as cancelled).
@@ -1327,9 +1441,17 @@ async function rejectCommand(rest) {
   const z = readTask(id, env);
   if (!z || !z.team) fail(EXIT.CONFIG, `reject: no task file ${id} or no team field`);
   const out = { id, team: z.team, rejected: z.rejected || null, cleaned: Boolean(z.cleaned) };
-  if (z.rejected) { console.log(JSON.stringify(out)); process.exit(EXIT.OK); } // the rejection is persisted: nothing left to do
+  // Every fast path over a saved stamp first asks the current team state: the stamp and the completeness of the
+  // rejection hold only while the absence of a team state of the task is proven. A stamp that the reject of a starting
+  // task wrote does not hold once the team appears (a launcher that died before it answered the cancellation included),
+  // and a rejection whose shutdown was preserved left the team behind. A lookup that cannot decide (permissions, I/O,
+  // a file in the place of the state root) is unknown: the fast path does not run either - the stamp does not hold in
+  // the row, and the row below answers honestly (skipped when the recorded name cannot be vouched for, else the outcome of the shutdown: 0 removed, 5 preserved, 1 failed).
+  const stateGone = (await taskTeamStatePresent(z, id)) === false; // proven absence only; an unknown never ends the fast path
+  if (!stateGone && z.cleaned) out.cleaned = false; // a stamp over a state that exists: the shutdown below runs
+  if (z.rejected && stateGone) { console.log(JSON.stringify(out)); process.exit(EXIT.OK); } // the rejection is persisted and no team state of the task exists: nothing left to do
   const stamp = new Date().toISOString();
-  if (z.cleaned) {
+  if (out.cleaned) {
     // A record that an automatic cleanup already finished (verdict saved, team state gone): nothing left to shut
     // down, but the decision itself goes into the task file before the row.
     changeTask(id, env, (d) => ({ ...d, rejected: stamp }));
@@ -1424,9 +1546,9 @@ function sweepCommand(rest) {
         const row = { id, team: z.team ?? null, verdict: verdictOf(z), end: (() => { const t = endTimeMs(z, id); return Number.isFinite(t) ? new Date(t).toISOString() : null; })() };
         const c = await cleanupCandidate(z, id, env, { ageMs });
         if (!c.candidate) {
-          const interesting = Boolean(z.team && !z.cleaned && (z.verdict || z.killed || z.rejected));
-          if (interesting && (c.reason === 'waiting_for_leader' || c.reason === 'launcher_alive' || c.reason === 'team_alive_heartbeat' || c.reason === 'team_state_active' || c.reason === 'team_state_unavailable')) keptAttention = true;
-          if (interesting) plan.push({ ...row, action: 'kept', reason: c.reason });
+          const interesting = Boolean(z.team && c.reason !== 'already_cleaned' && (z.verdict || z.killed || z.rejected));
+          if (interesting && (c.reason === 'waiting_for_leader' || c.reason === 'launcher_alive' || c.reason === 'team_alive_heartbeat' || c.reason === 'team_state_active' || c.reason === 'team_state_unavailable' || c.reason === 'wrong_team_target')) keptAttention = true;
+          if (interesting) plan.push({ ...row, action: 'kept', reason: c.reason, ...(c.detail ? { detail: c.detail } : {}) });
           continue;
         }
         if (!tak) { plan.push({ ...row, action: 'would_remove', age_h: Number(((nowMs(env) - endTimeMs(z, id)) / SWEEP_AGE_MS).toFixed(1)) }); continue; }
@@ -1461,13 +1583,15 @@ const USAGE = `Usage: provider-task <subcommand>
   sweep [--tak] [--age-h H] - remove dead tasks (a finished record, no live signal) older than H hours (default 24) the same way;
                   a task that waits for the leader (verdict blocked or worker_dead) is kept (waiting_for_leader); without --tak a dry run
   list [--refresh] - tasks from the state files (statuses from the files; --refresh asks omc)`;
+// A corrupt task file ends the command that needed it as a failed run (exit 1) that names the task; the file stays.
+const taskFileFailure = (err) => { if (err instanceof TaskFileError) fail(EXIT.FAILURE, err.message); throw err; };
 switch (argv[0]) {
   case 'doctor': doctor(); break;
   case 'start': startCommand(argv.slice(1)); break;
-  case '_start': startInternal(argv[1]); break;
+  case '_start': startInternal(argv[1]).catch(taskFileFailure); break;
   case '_sweep': sweepInternal(); break;
-  case 'status': statusCommand(argv.slice(1)); break;
-  case 'result': resultCommand(argv.slice(1)); break;
+  case 'status': try { statusCommand(argv.slice(1)); } catch (err) { taskFileFailure(err); } break;
+  case 'result': try { resultCommand(argv.slice(1)); } catch (err) { taskFileFailure(err); } break;
   // killCommand and rejectCommand are async: a throw inside them (the task file lock held over its limit) would
   // end as an unhandled rejection (on the supported Node 20+ runtimes that exits without a result); reported like
   // the sweep backstop.
