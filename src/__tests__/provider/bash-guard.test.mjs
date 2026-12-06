@@ -1378,9 +1378,9 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     }
   });
   it('(42b) the price of the rule for a built program name is refused, and the neighbours that name the program literally pass', () => {
-    const price = ['$EDITOR file', '"$PYTHON" x.py', 'timeout "$T" sleep 1', 'sudo $OPTS ls -l', 'nice $N make test', 'env $VARS make', 'f() { "$@"; }', 'ssh localhost "$CMD"', '$HOME/bin/tool', './*.sh', 'timeout $(echo 5) sleep 1', 'env -i FOO=1 "$(which ls)" x'];
+    const price = ['$EDITOR file', '"$PYTHON" x.py', 'timeout "$T" sleep 1', 'sudo $OPTS ls -l', 'nice $N make test', 'env $VARS make', 'f() { "$@"; }', 'ssh localhost "$CMD"', '$HOME/bin/tool', './*.sh', 'timeout $(echo 5) sleep 1', 'env -i FOO=1 "$(which ls)" x', '`date`', '`date` -x'];
     expect(price.filter((c) => !denied(respond(c)))).toEqual([]);
-    const passed = ['[ -f x ] && echo ok', '[[ -n $x ]] && echo y', 'pid[0]=1; echo done', 'echo $HOME', '~/bin/tool', 'ls *.js', 'for f in *.js; do echo $f; done', 'if [ -f a ]; then ls; fi', 'x=$(date); echo "$x"', 'echo hi | grep ?', 'FOO=1 ls', 'grep -r "a*b" src', 'echo ${x:-1}', 'python3 x.py', 'vim file', 'echo $(date)', '`date`', 'echo `date`', 'x=`date`; echo $x', 'x=a$(date)', 'cat <<EOF\n{"a": 1}\nEOF', 'echo {a,b}', 'f() { ls; }; f', 'echo ${x}ux', 'echo a$(date)b'];
+    const passed = ['[ -f x ] && echo ok', '[[ -n $x ]] && echo y', 'pid[0]=1; echo done', 'echo $HOME', '~/bin/tool', 'ls *.js', 'for f in *.js; do echo $f; done', 'if [ -f a ]; then ls; fi', 'x=$(date); echo "$x"', 'echo hi | grep ?', 'FOO=1 ls', 'grep -r "a*b" src', 'echo ${x:-1}', 'python3 x.py', 'vim file', 'echo $(date)', 'echo `date`', 'x=`date`; echo $x', 'x=a$(date)', 'cat <<EOF\n{"a": 1}\nEOF', 'echo {a,b}', 'f() { ls; }; f', 'echo ${x}ux', 'echo a$(date)b'];
     expect(passed.filter((c) => denied(respond(c)))).toEqual([]);
   });
   it('(42c) a tmux format names only variables of the tmux format table, and the refusal says why: the environment of the server holds the proxy credentials and keys', () => {
@@ -1405,6 +1405,81 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const blocked = ['trap "killall -q node" INT', 'trap kill -9 -1 EXIT', 'systemctl restart system.slice', 'systemctl freeze foo.slice', 'systemctl kill foo.slice', 'systemctl try-restart user.slice', 'tmux -S /tmp/alias kill-server', 'tmux -S /tmp/tmux-worker/sock kill-server'];
     const passed = ['trap cleanup EXIT', 'systemctl restart nginx', 'systemctl start app.slice'];
     expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
+  });
+  const PROGRAM_PROBES = ['f() { {kill,-9,-1}; }; f', 'f() { tm{u..u}x kill-ser; }; f', 'case a in a) {kill,-9,-1};; esac', 'case a in a) tm{u..u}x kill-ser;; esac', 'echo $(tm{u..u}x kill-ser)', 'echo $( {kill,-9,-1} )', 'f() { ki$(printf ll) -9 -1; }; f',
+      'case a in a) /usr/bin/tm?x kill-ser;; esac', 'echo $(case a in a) /bin/k?ll -9 -1;; esac)', '( {kill,-9,-1} )', 'x=$( {kill,-9,-1} )', 'diff <($T go) b', 'echo x > >($T go)', 'echo hi |& $T x', 'cat <<< x | $T go', 'if true; then /bin/k?ll -9 -1; fi',
+      'while true; do $T x; done', 'for f in a b; do /bin/k?ll -9 -1; done', '{ /bin/k?ll -9 -1; }', 'echo x && {kill,-9,-1}', 'echo x || tm{u..u}x kill-ser', 'x=$(date) /bin/k?ll -9 -1', 'env X=$(date) /bin/k?ll -9 -1', 'FOO=${x:-a} /bin/k?ll -9 -1',
+      'FOO=${x:-a} tm{u..u}x kill-ser', 'echo hi && FOO=`date` /bin/k?ll -9 -1', 'nice -n 5 $(printf k)ill -9 -1', 'sudo $(printf kill) -9 -1'];
+  it('(43a) the rule of the program word counts the start of a command with the same split as the segments: the body of a function, a branch of case, the body of $( ), <( ), >( ) and backticks, behind && || | & ; and a new line', () => {
+    const blocked = PROGRAM_PROBES;
+    expect(blocked.filter((c) => !denied(respond(c)))).toEqual([]);
+    for (const c of ['f() { {kill,-9,-1}; }; f', 'echo $( {kill,-9,-1} )', 'case a in a) /usr/bin/tm?x kill-ser;; esac']) expect(reasonOf(respond(c)), c).toMatch(/write the name of the program literally/);
+  });
+  it('(43b) a glob group in the program word is refused (@( +( *( ?( !( and a group glued to the word); a function definition, an array, an arithmetic expression and a pattern in an argument pass; a pair of backticks as the whole program word is refused', () => {
+    const blocked = ['shopt -s extglob\n/usr/bin/tm+(u)x kill-ser', '/usr/bin/tm(u)x kill-ser', '/usr/bin/tm@(u)x kill-ser', '/usr/bin/tm*(u)x kill-ser', '/usr/bin/tm?(u)x kill-ser', '/bin/ki!(x)l -9 -1', 'echo hi | /usr/bin/tm+(u)x go',
+      '`echo /usr/bin/tm?x` kill-ser', '`printf kill` -9 -1', '`date`', 'x=1 `printf kill` -9 -1', 'echo hi; `printf kill` -9 -1'];
+    const passed = ['f() { echo hi; }; f', 'function f () { echo hi; }; f', 'g=(a b); echo ${g[0]}', 'g+=(c)', 'echo $(( (1+2) ))', '[[ $f == +(a|b) ]] && echo y', 'case $f in *.sh) echo sh;; esac', 'case $f in +(a|b)) echo y;; esac', 'ls *(a)', 'echo `date`', 'x=`date`; echo $x'];
+    expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
+  });
+  it('(43c) behind a launcher every word built by an expansion or a glob is refused (linux64, setarch, x86_64, i386, uname26, ssh-agent, ...), a glued substitution or brace too; the launcher with literal words passes', () => {
+    const blocked = ['linux64 /usr/bin/tm?x kill-ser', 'setarch x86_64 /bin/k?ll -9 -1', 'x86_64 /bin/k?ll -9 -1', 'i386 /bin/k?ll -9 -1', 'i686 /bin/k?ll -9 -1', 'uname26 /bin/k?ll -9 -1', 'ssh-agent /bin/k?ll -9 -1', 'linux32 $T go', 'setarch x86_64 ki$(printf ll) -9 -1',
+      'setarch x86_64 tm{u..u}x kill-ser', 'setarch x86_64 $(printf kill) -9 -1', 'sudo setarch x86_64 /bin/k?ll -9 -1', 'nsenter -t 1 -m /bin/k?ll -9 -1', 'x86_64 kill -9 -1', 'i386 kill -9 -1', 'uname26 kill -9 -1', 'ssh-agent kill -9 -1'];
+    const passed = ['setarch x86_64 ls', 'linux64 make', 'ssh-agent bash', 'nsenter -t 1 -m ls', 'uname -m'];
+    expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
+    for (const c of ['linux64 /usr/bin/tm?x kill-ser', 'setarch x86_64 ls *.ts', 'ssh-agent /bin/k?ll -9 -1']) {
+      expect(reasonOf(respond(c)), c).toMatch(/a launcher .* runs the program that follows its options, and a word behind it that an expansion or a glob builds/);
+      expect(reasonOf(respond(c)), c).toMatch(/write the words behind the launcher out literally, or run the program without the launcher/);
+    }
+  });
+  it('(43d) the program that find -exec and xargs run is read by the same rule: a built word, the {} placeholder and the replacement string of xargs in the program position are refused', () => {
+    const blocked = ['find /etc/hostname -exec /usr/bin/tm?x kill-ser \\;', 'find /etc/hostname -exec /bin/k?ll -9 -1 \\;', 'find /usr/bin -name kill -exec {} -9 -1 \\;', 'find . -execdir {} \\;', 'find . -ok {} \\;', 'find . -exec env X=1 {} \\;', 'find . -exec timeout 5 {} \\;',
+      'find . -exec $T go \\;', 'find . -exec k$(printf ill) -9 -1 \\;', 'find . -type f -exec true \\; -exec /bin/k?ll -9 -1 \\;', 'echo /bin/kill | xargs -I % % -9 -1', 'echo /bin/kill | xargs -I{} {} -9 -1', 'echo /bin/kill | xargs -i {} -9 -1', 'echo /bin/kill | xargs -J % % -9 -1',
+      'echo /bin/kill | xargs --replace=% % -9 -1', 'echo k | xargs -I % /bin/%ill -9 -1', 'echo /bin/kill | xargs -t -I % % -9 -1', 'echo /bin/kill | xargs -0I% % -9 -1', 'echo /bin/kill | env xargs -I % % -9 -1'];
+    const passed = ['find . -name x -exec grep -l foo {} \\;', "find . -name '*.sh' -exec bash -n {} \\;", 'find . -type f -exec chmod +x {} +', "find . -exec sh -c 'echo \"$1\"' _ {} \\;", 'find . -exec ./run.sh {} \\;', 'echo hi | xargs -I % echo %', 'echo hi | xargs -I{} echo {}', 'echo hi | xargs -n1 echo', 'echo hi | xargs -i echo {}'];
+    expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
+    for (const c of ['find /etc/hostname -exec /usr/bin/tm?x kill-ser \\;', 'find /usr/bin -name kill -exec {} -9 -1 \\;']) {
+      expect(reasonOf(respond(c)), c).toMatch(/find -exec runs the word behind it on every found file; that word is built by an expansion or a glob, or it is the \{\} placeholder/);
+      expect(reasonOf(respond(c)), c).toMatch(/write the program literally \(find \. -name x -exec ls -l \{\} /);
+    }
+    for (const c of ['echo /bin/kill | xargs -I % % -9 -1', 'echo /bin/kill | xargs -i {} -9 -1']) {
+      expect(reasonOf(respond(c)), c).toMatch(/xargs runs the word behind its options for every input line, and that word holds the replacement string/);
+      expect(reasonOf(respond(c)), c).toMatch(/write the program literally and let the replacement stand only in its arguments \(xargs -I % ls -l %\)/);
+    }
+  });
+  it('(43e) text that this shell does not run is no program word: quoted spans, the JSON of omc team api, markdown and a quoted here-document pass; the code of a substitution inside them is still read', () => {
+    const passed = ["rg '(foo|bar)$' src", 'python3 -c "import sys; print(sys.argv[1])" x', "jq -r '.tasks | keys[]' state.json", 'echo "krok 1; $HOME"', "git commit -m 'fix: handle (a|b) and *.ts; [x]'", "echo '$T x; $U y'", 'echo "$T; ls"',
+      `omc team api write-task-checkpoint --input '{"team_name":"t","task_id":"1","worker":"w","claim_token":"c","task_version":1,"sequence":2,"resume_payload":{"files":["a.ts"]}}' --json`,
+      `omc team api write-task-checkpoint --input '{"resume_payload":{"files":[["a.ts"],{"k":"$v"}],"note":"a; b | c"}}' --json`, "cat > notes.md <<'EOF'\n* first item\n[x] done\n$ cmd\nEOF", 'cat > notes.md <<EOF\n* first item\n[x] done\n$ cmd\nEOF',
+      "cat <<'EOF'\n`date` text\n{\"a\": 1, \"b\": [1,2]}\nEOF", "cat > x.sh <<'EOF'\n$T kill\nEOF", "python3 - <<'EOF'\nprint(a*b)\nEOF", 'echo ${f%.*}', 'ls $(pwd)/*.ts', 'cat <<< $HOME', 'echo {a,b}{c,d}', 'echo ${x:-$(date)}', 'echo $(date) $T', 'tmux capture-pane -t qa-1 -p'];
+    const blocked = ['"$(printf kill)" -9 -1', '"$( {kill,-9,-1} )"', 'echo "x; $(date; {kill,-9,-1})"', 'echo "x; $(printf kill) -9 -1"', '"`printf kill`" -9 -1', 'echo "a" ; "$(printf kill)" -9 -1', 'echo \'$T x\'; $T y', 'echo "(" $T; $T go',
+      'cat <<EOF\n`date` text\nEOF', 'cat <<EOF\n$(printf kill) -9 -1\nEOF', 'cat <<EOF\n$( {kill,-9,-1} )\nEOF', 'cat <<EOF\n`/bin/k?ll -9 -1`\nEOF', 'cat <<EOF\nhi\nEOF\n/bin/k?ll -9 -1', 'cat <<EOF > f\nhi\nEOF\n$T go',
+      'bash <<EOF\n/bin/k?ll -9 -1\nEOF', "sh <<'EOF'\n/bin/k?ll -9 -1\nEOF", "cat <<'EOF' | bash\n/bin/k?ll -9 -1\nEOF", "ssh host <<'EOF'\n/bin/k?ll -9 -1\nEOF", "xargs -I % sh <<'EOF'\n$T go\nEOF", "bash -c 'echo hi; $T go'", "eval 'echo hi; $T go'", "sh -c \"rg '(a|b)'; /bin/k?ll -9 -1\""];
+    expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
+  });
+  it('(43f) a refusal that is not about starting claude does not carry the sentence about the login token: tmux, kill, a built program name, find, xargs and launchers say their own reason; starting claude keeps it', () => {
+    for (const c of ['tmux kill-server', 'kill -9 -1', '/usr/bin/tm?x kill-ser', 'echo /bin/kill | xargs -I % % -9 -1', 'linux64 /bin/k?ll -9 -1', 'find . -exec {} \\;', 'rg tmux src']) {
+      expect(reasonOf(respond(c)), c).not.toMatch(/login token/);
+      expect(reasonOf(respond(c)), c).toMatch(/Do it in the lead session or describe it in the report/);
+    }
+    expect(reasonOf(respond('claude -p hi'))).toMatch(/starting claude and its wrappers\)\. A claude process with the provider address could send the user's login token/);
+  });
+  it('(43g) the rule of the program word answers fast whatever the shape: thousands of continued words, braces, substitutions and quoted separators', () => {
+    const shapes = ['echo ' + '${x%.*} '.repeat(8000), 'echo ${x%.*}'.repeat(8000), 'echo ' + '{a,b}x* '.repeat(8000), 'echo ' + '"(a|b); c" '.repeat(8000), 'echo ' + '$(a)$T'.repeat(3000), 'echo ' + 'x+(a) '.repeat(8000), 'cat <<EOF\n' + '* item\n'.repeat(20000) + 'EOF'];
+    for (const c of shapes) {
+      const started = Date.now();
+      respond(c);
+      expect(Date.now() - started, `${c.slice(0, 30)} took ${Date.now() - started} ms`).toBeLessThan(1500);
+    }
+  });
+  it('(43h) the exemption of quoted text and of here-documents lets no probe through: every program-word probe of the rounds, wrapped in the code of a double-quoted substitution, a backtick pair or the body of an unquoted here-document, is still refused', () => {
+    const probes = [...PROGRAM_PROBES, '/usr/bin/tm?x kill-ser', '/usr/bin/tm?x k$(printf ill)-server', '$T kill-ser$x', '$T ki$x', '$T killw -t x', '$(which tmux) k$(printf ill)-server', '`printf t`mux go', 'k`printf ill`l -9 -1', 'tm${x}ux ls', '{kill,-9,-1}', 'true; {kill,-9,-1}', 'echo hi | {kill,-9,-1}', 'x86_64 /bin/k?ll -9 -1']
+      .filter((c) => !/["'\\\n]/.test(c));
+    expect(probes.length).toBeGreaterThan(30);
+    const missed = [];
+    for (const probe of probes) {
+      for (const wrapped of [`echo "$(${probe})"`, `echo "x; $(${probe})"`, `echo "\`${probe}\`"`, `cat <<EOF\n$(${probe})\nEOF`, `cat <<EOF\nx\n\`${probe}\`\nEOF`].filter((w) => !probe.includes('`') || !w.includes('\`' + probe))) if (!denied(respond(wrapped))) missed.push(wrapped);
+    }
+    expect(missed).toEqual([]);
   });
   it('(41a) the refusals of the kill family say why and what to do instead: the pid of this session, a signal 0, the lead on the host', () => {
     const cases = [

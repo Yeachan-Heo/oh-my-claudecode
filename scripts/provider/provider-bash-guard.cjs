@@ -462,7 +462,42 @@ const isClaudeBinary = (t, config) => /^(~|\.\/|\.\.\/|\/)/.test(t) && (config.b
 // (also not by a substitution that follows in the same word) keeps the pid as the recorded one.
 // Not followed: a function body or a sourced file that assigns the name, and the two-step
 // indirection through a name that no word of the line spells.
-const SEGMENT_SPLIT = /&&|\|\||\$\(|<<<|[;|&\n(){}`]/g;
+const SEGMENT_SPLIT = /&&|\|\||\$\(|<\(|>\(|<<<|[;|&\n(){}`]/g;
+// A brace that expands to words ({a,b}, {u..u}): a comma or .. inside, no whitespace, no nested brace. A group ({ cmd; }) and a block are not.
+const BRACE_EXPANSION = /^[^{}\s]*(?:,|\.\.)[^{}\s]*\}/;
+// THE split of a text into statements, for the segments of every walk below and for the rule of the program word: one function, so the cut and the start of a command cannot drift apart.
+// Every segment has `line` (its text), `from` (where it starts), `end` and `at` (the separator that closes it and its place), and `joint`: the separator in front of it does not start a command, so the
+// segment goes on with the statement before it (the here-string operand behind <<<, the rest of a word behind ${...} or {a,b}, behind the closing ) of a $( ) or a backtick pair). `start` is the first
+// segment of that statement: the words of a statement stand in text.slice(statements[i].start.from, ...). A `)` stays a command boundary when the text has a case (its patterns end in ) too).
+const splitStatements = (text) => {
+  const statements = [];
+  const open = []; // the brackets that are open: { kind, at } with the segment that the opening token closed
+  const caseText = /\bcase\b/.test(text);
+  let position = 0;
+  let tick = null; // the segment that the opening backtick closed, while a pair is open
+  let joint = false;
+  let joins = -1; // the segment whose statement the next segment goes on with (the one that holds the opener of the substitution that just closed), -1: the segment right before it
+  const push = (line, end, at) => {
+    const k = statements.length;
+    statements.push({ from: position, line, end, at, joint, start: joint && k > 0 ? statements[joins >= 0 ? joins : k - 1].start : k });
+    joins = -1;
+  };
+  for (const m of text.matchAll(SEGMENT_SPLIT)) {
+    const token = m[0];
+    push(text.slice(position, m.index), token, m.index);
+    const k = statements.length - 1;
+    position = m.index + token.length;
+    if (token === '$(' || token === '<(' || token === '>(') { open.push({ kind: 'sub', k }); joint = false; }
+    else if (token === '(') { open.push({ kind: 'group', k }); joint = false; }
+    else if (token === ')') { const top = open[open.length - 1]; if (top && (top.kind === 'sub' || top.kind === 'group')) open.pop(); joint = top?.kind === 'sub' && !caseText; if (joint) joins = top.k; }
+    else if (token === '{') { const inline = text[m.index - 1] === '$' || BRACE_EXPANSION.test(text.slice(m.index + 1)); open.push({ kind: inline ? 'inline' : 'block', k }); joint = inline; }
+    else if (token === '}') { const top = open[open.length - 1]; if (top && (top.kind === 'inline' || top.kind === 'block')) open.pop(); joint = top?.kind === 'inline'; }
+    else if (token === '`') { if (tick === null) { tick = k; joint = false; } else { joint = true; joins = tick; tick = null; } }
+    else joint = token === '<<<';
+  }
+  push(text.slice(position), '', text.length);
+  return statements;
+};
 const ASSIGN_WORD = /^([A-Za-z_]\w*)(\[[^\]]*\])?(\+?)=(.*)$/;
 const DECLARING_WORDS = new Set(['export', 'readonly', 'declare', 'typeset', 'local']);
 const TRANSPARENT_WORDS = new Set(['command', 'builtin', 'eval', 'exec']);
@@ -504,7 +539,7 @@ const segmentScopes = (segments) => {
     const ok = previous !== '&&' && previous !== '||' && previous !== '|' && end !== '|' && end !== '&';
     scopes.push({ ok, frames: stack.slice() });
     if (end === '(') { stack.push({ kind: 'sub', fn: (words.length === 1 && !words[0].includes('=')) || (words[0] === 'function' && words.length <= 2) }); functionNext = false; }
-    else if (end === '$(') { stack.push({ kind: 'sub' }); functionNext = false; }
+    else if (end === '$(' || end === '<(' || end === '>(') { stack.push({ kind: 'sub' }); functionNext = false; }
     else if (end === '{') { stack.push({ kind: 'group', skip: functionNext || (words[0] === 'function' && words.length <= 2) || !ok }); functionNext = false; } // a brace group runs in this shell when it runs at all; a function body runs when it is called
     else if (end === '`') { const top = stack[stack.length - 1]; if (top && top.kind === 'tick') stack.pop(); else stack.push({ kind: 'tick' }); functionNext = false; }
     else if (end === ')') { const top = stack[stack.length - 1]; if (top && top.kind === 'sub') { stack.pop(); functionNext = top.fn === true && words.length === 0; } else functionNext = false; } // behind a case pattern it closes nothing
@@ -516,9 +551,8 @@ const segmentScopes = (segments) => {
 };
 const scopeIndexAfter = (segments, at) => { let k = 0; while (k < segments.length && segments[k].from <= at) k++; return k; }; // the first segment that starts behind the position
 // The ranges of the text that are data and not a run: a comment and the body of a here-document. (The ranges of quoted spans come with the text.)
-const inertRanges = (text) => {
+const heredocSpans = (text) => { // the bodies of the here-documents of the text: [from, to) behind the line that holds the operator, up to the line of the delimiter
   const out = [];
-  for (const m of text.matchAll(/(?:^|[\s;&|])(#[^\n]*)/g)) out.push([m.index + m[0].length - m[1].length, m.index + m[0].length]);
   for (const m of text.matchAll(/(?<!<)<<-?[ \t]*([A-Za-z_]\w*)[^\n]*\n/g)) {
     const from = m.index + m[0].length;
     const end = text.slice(from).search(new RegExp(`^\\t*${m[1]}\\s*$`, 'm'));
@@ -526,15 +560,17 @@ const inertRanges = (text) => {
   }
   return out;
 };
+const inertRanges = (text) => {
+  const out = [];
+  for (const m of text.matchAll(/(?:^|[\s;&|])(#[^\n]*)/g)) out.push([m.index + m[0].length - m[1].length, m.index + m[0].length]);
+  return [...out, ...heredocSpans(text)];
+};
 const variableWrites = (name, source, nest = 0, scopeAt = Infinity, quoted = [], base = 0) => {
   const text = source.replaceAll(GLUE, ' '); // a quoted span keeps its whitespace as the glue byte: let "pid += 1" is the words of one expression
   const writes = []; // { index, own }
   const names = new Set([name]);
   const nameWord = (w) => new RegExp(`^(?:${[...names].join('|')})(?:\\[.*\\])?$`).test(w);
-  let position = 0;
-  const segments = [];
-  for (const m of text.matchAll(SEGMENT_SPLIT)) { segments.push({ from: position, line: text.slice(position, m.index), end: m[0] }); position = m.index + m[0].length; }
-  segments.push({ from: position, line: text.slice(position), end: '' });
+  const segments = splitStatements(text);
   const scopes = segmentScopes(segments);
   let scopeIndex = 0; // the segment the kill (or the trap that runs it) stands in: the assignments of $! that count ran in scopes that are still open there
   while (scopeIndex + 1 < segments.length && segments[scopeIndex + 1].from <= scopeAt) scopeIndex++;
@@ -817,12 +853,17 @@ function findDenial(args) {
   for (let k = 0; k < args.length; k++) {
     if (!FIND_EXEC.has(args[k])) continue;
     let shellRun = true;
+    let atRun = true; // the word is the program that find runs (right behind -exec, or behind the wrapper whose options were stripped; the body of a shell is read as a command line of its own): it is not built by an expansion or a glob and is not the {} placeholder, which would run the found files themselves
+    let replacing = null; // the replacement string of an xargs that runs there
     for (let j = k + 1; j < args.length; j++) {
       const w = args[j];
       const b = base(w);
+      const runWord = atRun;
+      atRun = false;
       if (shellRun && (POWER_COMMANDS.has(b) || signalToolDenial(b, args.slice(j + 1)))) return 'find -exec of a command that signals or ends processes runs it on every found file; over /proc that is every process of the machine';
       if (shellRun && KILLERS.has(b)) return 'find -exec of a killing command runs it on every found file; over /proc that is every process of the machine';
       if (shellRun && (w === '$@' || /^\$\{?[A-Za-z_]\w*\[@\]\}?$/.test(w))) return 'find -exec of a quoted array expansion ($@, ${a[@]}) runs an unknown word of the expansion on every found file; over /proc that is every process of the machine';
+      if (runWord && shellRun && (w === FIND_SEQ || builtProgramName([w]) || (replacing && w.includes(replacing)))) return FIND_RUN_MESSAGE;
       if (shellRun && (b === 'su' || b === 'runuser')) { // su -c (glued -lc counts, the LAST -c wins) runs the word behind it on every found file
         const rest = suRunuserCommand(b, args.slice(j + 1));
         if (rest.length && KILLERS.has(base(rest[0]))) return 'find -exec of a killing command runs it on every found file; over /proc that is every process of the machine';
@@ -844,6 +885,7 @@ function findDenial(args) {
         while (j < args.length && (/^-/.test(args[j]) || isWrapperPositional(program, args[j], tookFile, args.length - j))) {
           const o = args[j];
           if (/^-/.test(o)) {
+            if (program === 'xargs') replacing = xargsReplacement(o, args[j + 1]) ?? replacing;
             const pressed = pressCommandValue(program, o, args.slice(j + 1)); // the command value of the wrapper is pressed into the run position (find /proc -exec env -Skill -9 -1 \;)
             if (pressed) {
               args.splice(j + 1, args.length, ...pressed.words);
@@ -853,6 +895,7 @@ function findDenial(args) {
           j++;
         }
         j--;
+        atRun = true;
         if (program === 'watch') { // watch hands the words behind its options to sh -c as one command line; un-glued the walk reads them word by word (find /proc -exec watch 'kill -9 -1' \;)
           const cut = args.findIndex((w, idx) => idx > j && w === FIND_SEQ); // the watch words end at the terminator of the group (the standalone marker word); a marker inside a word of the body is a literal of that word, and the words behind the terminator stay in args for the group walk
           const stop = cut < 0 ? args.length : cut;
@@ -1027,7 +1070,9 @@ const processLoopDenial = (plain) => {
 // chroot, nsenter, setpriv, prlimit, numactl, runcon, systemd-run, pkexec, setarch, sg, fakeroot, a proxy or sandbox launcher run it as it stands). The command
 // is not walked: a killer word anywhere behind such a program in the same input is refused (fail-closed; a legitimate kill of the recorded pid after such a
 // call is written as a separate command in its own call). Words are the names in the text, split on every character a name does not carry.
-const OPAQUE_LAUNCHERS = new Set(['parallel', 'chroot', 'nsenter', 'setpriv', 'prlimit', 'numactl', 'runcon', 'systemd-run', 'pkexec', 'setarch', 'linux32', 'linux64', 'sg', 'fakeroot', 'fakechroot', 'dbus-run-session', 'xvfb-run', 'torsocks', 'proxychains', 'proxychains4', 'tsocks', 'faketime', 'unbuffer', 'sshpass', 'cpulimit', 'bwrap', 'firejail', 'nsjail', 'start-stop-daemon', 'rush', 'dtach', 'systemd-inhibit', 'systemd-cat']);
+const OPAQUE_LAUNCHERS = new Set(['parallel', 'chroot', 'nsenter', 'setpriv', 'prlimit', 'numactl', 'runcon', 'systemd-run', 'pkexec', 'setarch', 'linux32', 'linux64', 'sg', 'fakeroot', 'fakechroot', 'dbus-run-session', 'xvfb-run', 'torsocks', 'proxychains', 'proxychains4', 'tsocks', 'faketime', 'unbuffer', 'sshpass', 'cpulimit', 'bwrap', 'firejail', 'nsjail', 'start-stop-daemon', 'rush', 'dtach', 'systemd-inhibit', 'systemd-cat', 'x86_64', 'i386', 'i486', 'i586', 'i686', 'athlon', 'uname26', 'ssh-agent']); // setarch also runs as the name of an architecture (x86_64 prog, i386 prog, uname26 prog): the names that util-linux setarch of this host lists (its links in /usr/bin and the table of the binary), and ssh-agent prog
+// The programs that read commands from stdin or run the words they are given: the body of a here-document that one of them reads is a command line (inertContext).
+const HEREDOC_RUNNERS = new Set([...SHELLS, 'ash', 'busybox', 'source', 'eval', 'xargs', 'ssh', 'su', 'runuser', 'at', 'batch', ...OPAQUE_LAUNCHERS]);
 const launcherKillerDenial = (text) => {
   const names = (text.match(/[\w./-]+/g) ?? []).map(base);
   const at = names.findIndex((n) => OPAQUE_LAUNCHERS.has(n));
@@ -1577,37 +1622,114 @@ const commandStateDenial = (text) => {
   if (text.includes('$(') && /(?:^|[;&|\n({]\s*|\b(?:then|do|else|elif|while|until|if)\s+)(?:[A-Za-z_]\w*=\S*\s+)*\$\((?!\()/.test(text)) return 'the command word is the output of a command substitution; the command it names is run unchecked, write the command out';
   return pathWriteDenial(text);
 };
+// Text of the command that this shell does not run as a command: the content of a quoted span that holds separators (unmarkQuotes) and the body of a here-document that no shell reads.
+// A separator or a brace inside it starts no command of this shell, so the rule of the program word does not read a match that begins there (rg '(foo|bar)$' src, jq '.a | keys[]',
+// echo "step 1; $HOME", the JSON of omc team api, a markdown line of a heredoc). Inside it only a command substitution runs ($( ) and a backtick pair, in a double-quoted span and in a body whose
+// delimiter is not quoted; a span in single quotes is read like one in double quotes, fail closed): a match that begins in the code of a substitution is read as before. The words of a nested shell (sh -c,
+// eval, trap, watch, su -c, flock -c) are read as a command line of their own by the layers, and the exemption does not touch the checks of kill, tmux and the other walks.
+// A body whose here-document is read by a shell, an interpreter of stdin or a launcher stays read as commands (bash <<EOF, sh <<'EOF' | ..., ssh host <<EOF, . /dev/stdin <<EOF).
+const heredocRunner = (text) => /\/dev\/(?:stdin|fd)|\/proc\/self\/fd|(?:^|[\s;&|(){}`])\.\s/.test(text) || (text.match(/[\w./-]+/g) ?? []).some((w) => HEREDOC_RUNNERS.has(base(w)));
+const inertContext = (text, quoted, heredocs) => {
+  const ranges = [...quoted.map(([from, to]) => ({ from, to, code: true })), ...heredocs];
+  if (!ranges.length) return { data: () => false };
+  const inside = new Uint8Array(text.length + 1);
+  const running = new Uint8Array(text.length + 1); // 1: a substitution is open behind this character (the state AFTER the character)
+  for (const r of ranges) {
+    let depth = 0;
+    let tick = false;
+    const arms = /\bcase\b/.test(text.slice(r.from, r.to)); // a `)` ends a case pattern too: with a case in the span a substitution stays open to its end
+    for (let i = Math.max(r.from, 0); i < r.to && i < text.length; i++) {
+      inside[i] = 1;
+      if (!r.code) continue;
+      if (text[i] === '$' && text[i + 1] === '(') { depth++; i++; inside[i] = 1; }
+      else if (text[i] === '`') tick = !tick;
+      else if (depth > 0 && text[i] === '(') depth++;
+      else if (depth > 0 && text[i] === ')' && !arms) depth--;
+      if (depth > 0 || tick) running[i] = 1;
+    }
+  }
+  // data(at, len): the separator or brace of `len` characters at `at` stands in such text and opens no code (the token $( or a backtick that opens one is code: the state behind it is running)
+  return { data: (at, len) => inside[at] === 1 && running[at + len - 1] === 0 };
+};
 // The name of the program of a statement, built by an expansion or a glob: after the assignments and wrappers the walk knows, the command word holds $, a backtick, * ? [ { or a ~ that is not
-// its first character (/usr/bin/tm?x, $T, tm${x}ux, "$PYTHON"); a word glued to a substitution or a brace is looked for by expansionAtCommand below. The program that runs is not the one the text names,
+// its first character (/usr/bin/tm?x, $T, tm${x}ux, "$PYTHON"); a word glued to a substitution, a brace or a glob group is looked for by expansionAtCommand below. The program that runs is not the one the text names,
 // so any verb of any program could hide behind it; the guard refuses the statement whatever the rest holds. A lone [ or [[ is the test builtin, a lone $! $$ $? $# $- is no program, and name+=value and
 // name[i]=value are assignments. The price: $EDITOR file, "$PYTHON" x.py, $HOME/bin/tool, ./*.sh.
-const BUILT_PROGRAM_MESSAGE = 'the name of the program is built by an expansion or a glob ($, `, * ? [ {, ~ inside the word), so the guard cannot tell which program runs and a program that kills or ends sessions could hide behind it; write the name of the program literally (python3 x.py, vim file, /usr/bin/ls)';
+const BUILT_PROGRAM_MESSAGE = 'the name of the program is built by an expansion or a glob ($, `, * ? [ {, ~ inside the word, an extended glob such as @(a|b), a pair of backticks), so the guard cannot tell which program runs and a program that kills or ends sessions could hide behind it; write the name of the program literally (python3 x.py, vim file, /usr/bin/ls)';
+const LAUNCHER_ARGUMENT_MESSAGE = 'a launcher (setarch, linux64, x86_64, nsenter, sg, parallel, ssh-agent and the like) runs the program that follows its options, and a word behind it that an expansion or a glob builds ($, `, * ? [ {, ~) can name any program, so the guard cannot tell which program runs; write the words behind the launcher out literally, or run the program without the launcher';
+const FIND_RUN_MESSAGE = 'find -exec runs the word behind it on every found file; that word is built by an expansion or a glob, or it is the {} placeholder (it would run the found files themselves), so the guard cannot tell which program runs; write the program literally (find . -name x -exec ls -l {} \\;)';
+const XARGS_RUN_MESSAGE = 'xargs runs the word behind its options for every input line, and that word holds the replacement string (-I, -i, -J), so the input decides which program runs and the guard cannot tell which; write the program literally and let the replacement stand only in its arguments (xargs -I % ls -l %)';
 const BUILT_ASSIGNMENT = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/;
+const builtWord = (word) => /[$`*?[{]|.~/.test(word);
 const builtProgramName = (t) => {
   const word = t[0];
   if (word === '[' || word === '[[' || /^\$[!$?#-]$/.test(word) || BUILT_ASSIGNMENT.test(word)) return false; // the test builtin, a special parameter that starts a continued line (kill -9 \<newline>$!) and an assignment that the walk of the prefix does not know (pid+=, pid[0]=)
-  return /[$`*?[{]|.~/.test(word);
+  return builtWord(word);
 };
-// A substitution ($( ), a pair of backticks) or a brace expansion ({a,b}, {u..u}) that stands in the command word: the statement before it is only assignments and wrappers (or nothing), or it is a word glued to it
-// (k$(printf ill)-server, tm{u..u}x), and not the value of an assignment (x=$(date)). The split of the statements cuts the word at these characters, so the word is looked for here, on the whole text.
-// A command word that starts with $( is refused as before; one that starts with a backtick passes when the pair of backticks is the whole word (markdown in a heredoc body), and is refused when the word goes on
-// behind the closing backtick or stands glued before the opening one.
+// The replacement string that an option of xargs sets (-I R, -IR, -i[R], -J R, --replace[=R], also in a cluster of short options), or null.
+const xargsReplacement = (option, next) => {
+  const long = /^--repl(?:a(?:c(?:e)?)?)?(?:=(.*))?$/.exec(option);
+  if (long) return long[1] || FIND_SEQ; // the default replacement {} is the marker word in the text the walks read
+  if (!/^-[A-Za-z0-9]/.test(option)) return null;
+  for (let i = 1; i < option.length; i++) {
+    const c = option[i];
+    if (c === 'I' || c === 'J') return option.slice(i + 1) || next || null;
+    if (c === 'i') return option.slice(i + 1) || FIND_SEQ;
+    if ('adELnPsle'.includes(c)) return null; // takes a value: the rest of the cluster is not an option
+  }
+  return null;
+};
+// Whether the segment is the continuation of a statement that already has its program word (echo $(pwd)/*.ts, echo ${f%.*}, cat <<< $HOME): its first word is an argument, not the program.
+const continuesCommand = (text, statements, i) => {
+  if (!statements[i].joint) return false;
+  const start = statements[i].start;
+  statements.named ??= new Set(); // a statement that has its program word keeps it behind every later segment of the same statement: the words are read once
+  if (statements.named.has(start)) return true;
+  const words = killStatementPrefix(text.slice(statements[start].from, statements[i].from));
+  const named = words !== null && words !== WRAPPER_LIMIT_HIT && words.length > 0;
+  if (named) statements.named.add(start);
+  return named;
+};
+// A substitution ($( ), a pair of backticks), a brace expansion ({a,b}, {u..u}) or a glob group (@(a|b), +(a), tm(u)x) that stands in the command word: the statement before it (counted from the last command
+// boundary of the split above, the match itself left out) is only assignments and wrappers, or nothing, or it is a word glued to the match (k$(printf ill)-server, tm{u..u}x), and it is not the value of
+// an assignment (x=$(date)). The split of the statements cuts the word at these characters, so the word is looked for here, on the whole text. A command word that starts with $( or a backtick is refused;
+// behind a launcher (setarch, linux64, ...) every such match is refused, whatever stands in front of it.
+// A match that begins in text that this shell does not run as a command (a quoted span, a here-document body, see inertContext) is no program word.
 const EXPANSION_LIMIT = 2000;
-const expansionAtCommand = (text) => {
+const arithmeticRanges = (text) => { // $(( ... )): the parentheses of an arithmetic expression are no glob group
+  const out = [];
+  for (const m of text.matchAll(/\$\(\(/g)) {
+    let depth = 0;
+    for (let i = m.index + 1; i < text.length; i++) {
+      if (text[i] === '(') depth++;
+      else if (text[i] === ')' && --depth === 0) { out.push([m.index, i]); break; }
+    }
+  }
+  return out;
+};
+const expansionAtCommand = (text, statements, inert) => {
+  const endingAt = new Map(statements.map((s, i) => [s.at, i]));
+  let arithmetic = null;
   let seen = 0;
-  for (const m of text.matchAll(/\$\((?!\()|`|\{/g)) {
-    if (m[0] === '{' && (text[m.index - 1] === '$' || !/^[^{}\s]*(?:,|\.\.)[^{}\s]*\}/.test(text.slice(m.index + 1)))) continue; // ${...} and a brace that expands to nothing (a group, a block, a word without comma or ..)
-    if (m[0] === '`' && (text.slice(0, m.index).match(/`/g) || []).length % 2 === 1) continue; // a closing backtick
+  for (const m of text.matchAll(/\$\((?!\()|`|\{|(?<=[^\s;&|(){}<>`$=])\((?!\))/g)) {
+    const i = endingAt.get(m.index);
+    if (i === undefined) continue;
+    if (m[0] === '{' && (text[m.index - 1] === '$' || !BRACE_EXPANSION.test(text.slice(m.index + 1)))) continue; // ${...} and a brace that expands to nothing (a group, a block, a word without comma or ..)
+    if (m[0] === '`' && statements[i + 1].joint) continue; // a closing backtick
+    if (m[0] === '(') { // a glob group glued to a word: not the parentheses of an arithmetic expression
+      arithmetic ??= arithmeticRanges(text);
+      if (arithmetic.some(([from, to]) => m.index > from && m.index < to)) continue;
+    }
+    if (inert.data(m.index, m[0].length)) continue;
     if (++seen > EXPANSION_LIMIT) return WRAPPER_LIMIT_MSG;
-    const before = text.slice(0, m.index).split(/&&|\|\||[;&|\n]/).pop();
+    const before = text.slice(statements[statements[i].start].from, m.index);
     const glued = before.length > 0 && !/\s$/.test(before);
     if (glued && BUILT_ASSIGNMENT.test(before.trim().split(/\s+/).pop())) continue; // the value of an assignment
     const words = killStatementPrefix(before);
     if (words === WRAPPER_LIMIT_HIT) continue; // the walks of the command report the limit
+    if (words !== null && words.length > 0 && OPAQUE_LAUNCHERS.has(base(words[0]))) return LAUNCHER_ARGUMENT_MESSAGE;
     if (!(words === null || words.length === 0 || (glued && words.length === 1))) continue; // an argument of a program
-    if (m[0] !== '`') return BUILT_PROGRAM_MESSAGE;
-    const close = text.indexOf('`', m.index + 1);
-    if (glued || (close >= 0 && /[^\s;&|()<>{}]/.test(text[close + 1] ?? ' '))) return BUILT_PROGRAM_MESSAGE;
+    return BUILT_PROGRAM_MESSAGE;
   }
   return null;
 };
@@ -1738,6 +1860,7 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
   let raw = String(command).replace(/[\x05\x06]/g, '');
   const decodedProbe = decodeAnsiC(raw).replace(/["'\\]/g, ''); // the gate probe of both marker replacements below: decoded, without the quotes and backslashes the shell removes from the word (fi\\nd, f''ind, "find", t'm'ux), so the gate decides on the word the process really receives
   if (findBody || /\bfind\b/.test(decodedProbe)) raw = raw.replace(/\\;|["'];["']|\$';'|\$'\\x3b'/gi, ` ${FIND_SEQ} `).replace(/\{\}/g, ` ${FIND_SEQ} `); // the words of a find invocation that the split of the shell must not cut: the terminator of a -exec group (the backslash or the quotes go to the shell, find receives ;), also in the ANSI C form, and EVERY {} placeholder of the invocation, also one touching quotes (sh -c 'ls "{}"', $'{}'); the marker keeps the whole invocation in one segment, the {} argument whole, and the group walk of findDenial reads every -exec group (find . -exec true \; -exec kill -9 -1 \;, find . -exec sh -c 'echo hi' {} + -exec kill -9 -1 \;); a body that a find -exec group runs is read in the mode of its find line, so its escaped or quoted ; stays a word of the body (find . -exec sh -c 'echo \; kill -9 -1' \; prints)
+  if (!findBody && !/\bfind\b/.test(decodedProbe) && /\bxargs\b/.test(decodedProbe)) raw = raw.replace(/\{\}/g, ` ${FIND_SEQ} `); // the {} replacement string of xargs -I{} / -i is one word like the placeholder of find, so a program word that is the replacement is seen (and not cut at the braces)
   raw = decodeAnsiC(raw).replace(/(?<=\d>)&(?=[\d-])/g, '\x01'); // ANSI C quoting: the escapes are the characters the process receives; a duplicated stream (2>&1) is one redirect word, not a command separator
   // The body of -m/-F/-C of git commit/tag is a message, not a command; the parser splits on \n and ;, so a message line that starts with a blocked name
   // would block the whole `git commit -m`. The body is cut on the RAW command (quotes still there, so a multi-line body disappears whole), only when the
@@ -1776,7 +1899,10 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
   if (substitution) return substitution;
   const state = commandStateDenial(text);
   if (state) return state;
-  const expanded = expansionAtCommand(text);
+  const statements = splitStatements(text);
+  const heredocQuoted = [...stripped.matchAll(/(?<!<)<<-?[ \t]*((?:["'\\]*[A-Za-z_]\w*)+["'\\]*)/g)].map((m) => /["'\\]/.test(m[1])); // a delimiter with a quote or a backslash makes the body literal: no substitution runs in it
+  const inert = inertContext(text, quoted, heredocRunner(text) ? [] : heredocSpans(text).map(([from, to], k) => ({ from: from - 1, to, code: heredocQuoted[k] !== true })));
+  const expanded = expansionAtCommand(text, statements, inert);
   if (expanded) return expanded;
   const listed = processLoopDenial(text);
   if (listed) return listed;
@@ -1784,12 +1910,10 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
   if (behindXargs) return behindXargs;
   const behindLauncher = launcherKillerDenial(text) || remoteShellDenial(text);
   if (behindLauncher) return behindLauncher;
-  let position = 0;
   let bareWords = null;
-  const parts = [];
-  for (const m of text.matchAll(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/g)) { parts.push([text.slice(position, m.index), position]); position = m.index + m[0].length; }
-  parts.push([text.slice(position), position]);
-  for (const [segment, offset] of parts) {
+  for (const [index, { line: segment, from: offset }] of statements.entries()) {
+    const dataStart = index > 0 && inert.data(statements[index - 1].at, statements[index - 1].end.length); // the segment starts inside a quoted span or a here-document body: text, not a command of this shell
+    let replacement = null; // the replacement string of xargs -I/-i/-J, which must not be the program word
     let t = redirectCut(segment.trim().split(/\s+/).filter(Boolean)); // redirections and a comment are not the command (2>&1 kill -9 -1 runs kill)
     let n = 0;
     for (; n < WRAPPER_LOOP_LIMIT && t.length; n++) {
@@ -1828,6 +1952,7 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
         while (t.length && (/^-/.test(t[0]) || isWrapperPositional(program, t[0], tookFile, t.length))) {
           const o = t.shift();
           if (/^-/.test(o)) {
+            if (program === 'xargs') replacement = xargsReplacement(o, t[0]) ?? replacement;
             const pressed = pressCommandValue(program, o, t); // su -c, env -S, flock -c: the value (glued, long or separate, with its getopt abbreviation) is the command that runs; an empty span as the value is empty and the command follows it (env -S '' kill -9 -1); flock and script keep their file word behind the value as their own, env walks on into the pressed command (env -S '-i kill -9 -1')
             if (pressed) { t = pressed.words; if (pressed.stop) break; }
             else {
@@ -1848,7 +1973,8 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
     }
     if (n >= WRAPPER_LOOP_LIMIT && t.length) return WRAPPER_LIMIT_MSG; // fail-closed: the walk ended inside the wrappers, the command behind them is not analyzed
     if (!t.length) continue;
-    if (builtProgramName(t)) return BUILT_PROGRAM_MESSAGE;
+    const programRule = !dataStart; // the rules of the program word do not read a segment that is text (quoted span, here-document body)
+    if (programRule && (builtProgramName(t) || (replacement && t[0].includes(replacement))) && !continuesCommand(text, statements, index)) return builtProgramName(t) ? BUILT_PROGRAM_MESSAGE : XARGS_RUN_MESSAGE; // the statement before the segment is only read when the word is suspect
     const name = base(t[0]);
     const bareName = stem(name);
     const launcher = launcherName(name, t.slice(1));
@@ -1879,6 +2005,7 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
     if (REFUSED_BY_NAME.has(name)) return `${name} signals processes selected by user, terminal, command or session, also those of other sessions of the same account; kill the pid you recorded ($!)`;
     if (POWER_COMMANDS.has(name)) return `${name} ends every process of the machine (run level or power change); the lead does it on the host`;
     { const w = signalToolDenial(name, args); if (w) return w; }
+    if (programRule && OPAQUE_LAUNCHERS.has(name) && t.slice(1).some((w) => w !== '[' && w !== '[[' && builtWord(w))) return LAUNCHER_ARGUMENT_MESSAGE; // behind a launcher every word that is built by an expansion or a glob can name the program that runs
     { const w = remoteOperandDenial(name, args, (cmd) => reason(cmd, config, depth + 1)); if (w) return w; }
     if (name === 'kill') { const w = killDenial(redirectCut(args), context ? context.text : text, context ? context.at : offset, context ? context.scope : offset, context ? context.quoted : quoted); if (w) return w; }
     if (name === 'pkill' || name === 'killall') { const w = pkillDenial(name, args, context ? context.text : text, context ? context.at : offset, context ? context.scope : offset, context ? context.quoted : quoted); if (w) return w; }
@@ -2063,7 +2190,7 @@ function guardResponse(data, env = process.env) {
         ? `NEED: write to the supervision configuration of the provider session (${w}). Protected: the host settings files, hooks and plugins directories and the OMC jev state; the lead changes these files in a session of the host, not the provider worker.`
         : fileRule
           ? `Provider session: path blocked (${w}). File tools work only in the task directory; outside it are credential files, shared repository state (.git) and the session configuration (.claude, .omc). Do it in the lead session or describe it in the report.`
-          : `Provider session: command blocked (${w}). A claude process with the provider address could send the user's login token to that address, and the session env holds keys. Do it in the lead session or describe it in the report. Exception: omc team api (the worker channel).` } };
+          : `Provider session: command blocked (${w}).${w.startsWith('starting claude') ? " A claude process with the provider address could send the user's login token to that address, and the session env holds keys." : ''} Do it in the lead session or describe it in the report. Exception: omc team api (the worker channel).` } };
   } catch {
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
       permissionDecisionReason: 'Provider session: the guard could not safely parse the input (damaged input or a parsing error); blocked fail-closed. Discuss this command in the report to the lead.' } };
