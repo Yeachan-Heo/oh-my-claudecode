@@ -1386,7 +1386,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const passed = ["grep -n 'tmux kill' docs/{HOOKS,PROVIDER-WORKERS}.md", 'tmux kill-session -t "$(tmux display-message -p \'#S\')"', 'ls skills/{team,omc-teams} && grep -rln tmux skills/', "tmux list-windows -F '#{window_index} #{?window_active,*,-}' && tmux kill-window -t 3",
       'tmux kill-window -t 3', 'tmux kill-session -t foo', 'tmux -L "$SOCKET" ls', 'tmux -L worker new-session -d -s "$(date +%s)"', 'grep kill-server docs/HOOKS.md', 'ls skills/ && grep -rn "tmux" skills/*/SKILL.md', 'tmux send-keys -t w "echo $(date)" Enter',
       "tmux display-message -p '#{session_name}'", 'tmux kill-session -t "sess-$(date +%s)"', 'echo skills tmux killed', 'tmux list-windows -F "#{?window_active,*,-}"', 'tmux set -g status off', 'tmux set -g status-left "completed"', "tmux send-keys -t w 'ls;' Enter", 'tmux kill-pane -a', 'tmux -f ~/.tmux.conf ls',
-      'tmux ls | grep -c "^$(whoami)"', 'x=$(tmux ls); echo "$x"'];
+      'tmux ls | grep -c "^$(whoami)"', 'x=$(tmux ls); echo "$x"', "tmux -f '{x}' ls", "tmux -f '$(x)' ls", 'tmux -f "{x}" ls'];
     expect(passed.filter((c) => denied(respond(c)))).toEqual([]);
   });
   it('(39i) a cluster of tmux flags that ends in an option with a value takes the next word as the value, the command-alias option is refused, a quoted word that ends in a semicolon is a tmux separator (P1-P3)', () => {
