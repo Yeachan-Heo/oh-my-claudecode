@@ -625,6 +625,161 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(carried(r)).toContain(join(dir, 'listed.md'));
     expect(carried(r)).not.toContain(join(dir, 'private.md'));
   });
+  it('(WI-53) a fence left open inside a block quote or a list item ends with its container, like the host ends it: the fence of the top level that follows opens a block of its own and its content stays hidden, while a lazy line of an item stays inside the open fence of the item', () => {
+    const imports = (text) => instructions.instructionImports(text, '/d', '/h');
+    expect(imports(['> ```', '> cat notes', '```', '@private.md', '```', ''].join('\n'))).toEqual([]); // the quote ends, the top fence opens
+    expect(imports(['> ```', '> cat notes', '', '```', '@private.md', '```', ''].join('\n'))).toEqual([]); // a blank between them
+    expect(imports(['- ```', '  a', '```', '@private.md', '```', ''].join('\n'))).toEqual([]); // the item ends at the fence line
+    expect(imports(['- item', '    ```', '    x', '```', '@private.md', '```', ''].join('\n'))).toEqual([]); // a fence deep in the item
+    expect(imports(['> ```', '@x.md', '```', ''].join('\n'))).toEqual(['/d/x.md']); // the line without the marker is prose of the top level
+    expect(imports(['- ```', '  a', 'lazy @x.md', ''].join('\n'))).toEqual([]); // the lazy line stays inside the fence of the item
+    expect(imports(['> ~~~', '> a', '~~~', '@private.md', '~~~', ''].join('\n'))).toEqual([]); // a tilde fence
+    expect(imports(['> ````', '> a', '```', '@private.md', '```', ''].join('\n'))).toEqual([]); // a longer quote fence
+    expect(imports(['> - ```', '>   a', '```', '@private.md', '```', ''].join('\n'))).toEqual([]); // an item of the quote
+    expect(imports(['- > ```', '  > a', '```', '@private.md', '```', ''].join('\n'))).toEqual([]); // a quote of the item
+    expect(imports(['> ```', '> > @x.md', '> ```', ''].join('\n'))).toEqual([]); // a marker inside the fence is fence content
+    const dir = work({ 'CLAUDE.md': ['> ```', '> cat notes', '```', '@private.md', '```', '', '@listed.md', ''].join('\n') });
+    for (const name of ['private.md', 'listed.md']) writeFileSync(join(dir, name), `MARKER-${name}\n`);
+    const r = read(dir);
+    expect(carried(r)).toContain(join(dir, 'listed.md'));
+    expect(carried(r)).not.toContain(join(dir, 'private.md'));
+  });
+  it('(WI-54) a fence earlier in the file leaves the containers after it as they are: the quote and item content is read as on a fresh file, so the indented block, the span through a lazy quote line and the lazy line behave like the host reads them', () => {
+    const imports = (text) => instructions.instructionImports(text, '/d', '/h');
+    expect(imports(['```', 'x', '```', '> text `code', '@private.md tail`', ''].join('\n'))).toEqual([]); // the span runs through the lazy line
+    expect(imports(['```', 'x', '```', '> # h', '>     @private.md', ''].join('\n'))).toEqual([]); // code behind a heading of the quote
+    expect(imports(['```', 'x', '```', '> text', '> ===', '>     @private.md', ''].join('\n'))).toEqual([]); // code behind a setext underline
+    expect(imports(['```', 'x', '```', '> text', '    @lazy.md', ''].join('\n'))).toEqual(['/d/lazy.md']); // an indented lazy line is text
+    expect(imports(['~~~', 'x', '~~~', '- a', '-     @private.md', ''].join('\n'))).toEqual([]); // a tilde fence before, a sibling item
+    expect(imports(['```', 'x', '````', '> text', '    @lazy.md', ''].join('\n'))).toEqual(['/d/lazy.md']); // a longer closing run closes
+    expect(imports(['````', 'x', '```', '> text', '    @private.md', ''].join('\n'))).toEqual([]); // a shorter run does not close
+  });
+  it('(WI-55) a container that opens after another one starts a fresh block context: the sibling item and the reopened quote read their first line as a block of their own, so a line indented behind the marker is code', () => {
+    const imports = (text) => instructions.instructionImports(text, '/d', '/h');
+    expect(imports(['- a', '-     @private.md', ''].join('\n'))).toEqual([]); // the sibling item
+    expect(imports(['1. a', '2.      @private.md', ''].join('\n'))).toEqual([]); // the numbered sibling
+    expect(imports(['- a', '+     @private.md', ''].join('\n'))).toEqual([]); // a sibling of another bullet
+    expect(imports(['> - note', '', 'Example:', '>     @private.md', ''].join('\n'))).toEqual([]); // the quote reopened behind a paragraph
+    expect(imports(['- a', '  -     @private.md', ''].join('\n'))).toEqual([]); // the nested item
+    expect(imports(['- a', '> -     @private.md', ''].join('\n'))).toEqual([]); // an item of a quote that follows an item
+    expect(imports(['- a', '- @listed.md', ''].join('\n'))).toEqual(['/d/listed.md']); // the prose of the sibling is still scanned
+  });
+  it('(WI-56) the tab behind a list marker widens only when it directly follows the marker: a tab behind a space stays a tab and starts an indented block, like the host reads it', () => {
+    const imports = (text) => instructions.instructionImports(text, '/d', '/h');
+    expect(imports(['- \t@private.md', ''].join('\n'))).toEqual([]); // a space, then a tab
+    expect(imports(['1. \t@private.md', ''].join('\n'))).toEqual([]); // the same behind a number
+    expect(imports(['-  \t@private.md', ''].join('\n'))).toEqual([]); // two spaces, then a tab
+    expect(imports(['> - \t@private.md', ''].join('\n'))).toEqual([]); // inside a quote
+    expect(imports(['-\t@tabmarker.md', ''].join('\n'))).toEqual(['/d/tabmarker.md']); // a tab directly behind the marker is widened
+    expect(imports(['1.\t@tabmarker.md', ''].join('\n'))).toEqual(['/d/tabmarker.md']);
+    expect(imports(['\n  \t@private.md', ''].join('\n'))).toEqual([]); // two spaces and a tab are an indented block at the top level
+  });
+  it('(WI-57) a line of equals signs or of one or two dashes continues the paragraph of a block quote when it carries no marker: no setext underline ends the paragraph, so a span runs through it and an indented line behind it is text', () => {
+    const imports = (text) => instructions.instructionImports(text, '/d', '/h');
+    expect(imports(['> text', '===', '    @x.md', ''].join('\n'))).toEqual(['/d/x.md']); // text, not code
+    expect(imports(['> text `code', '===', '@private.md tail`', ''].join('\n'))).toEqual([]); // the span runs through the line
+    expect(imports(['> text', '--', '    @x.md', ''].join('\n'))).toEqual(['/d/x.md']);
+    expect(imports(['> text', '-', '    @x.md', ''].join('\n'))).toEqual(['/d/x.md']);
+    expect(imports(['> text `code', '--', '@private.md tail`', ''].join('\n'))).toEqual([]);
+    expect(imports(['> text', '---', '    @x.md', ''].join('\n'))).toEqual([]); // three dashes are a thematic break: code behind it
+    expect(imports(['> text', '> ===', '>     @private.md', ''].join('\n'))).toEqual([]); // with the marker the underline ends the paragraph
+  });
+  it('(WI-58) the import scan reads the block structure the way the host lexer reads it, shape by shape: the table holds the neighbors of the reviewed shapes (nesting of quotes, items and fences, lazy lines, tabs, fence lengths and kinds, html blocks, definitions, spans) with the verdict of the host for each', () => {
+    const rows = [
+      ['quote fence, top fence behind', '> ```\n> cat notes\n```\n@p.md\n```\n', false],
+      ['quote fence, blank, top fence behind', '> ```\n> cat notes\n\n```\n@p.md\n```\n', false],
+      ['item fence, top fence behind', '- ```\n  a\n```\n@p.md\n```\n', false],
+      ['item deep fence, top fence behind', '- item\n    ```\n    x\n```\n@p.md\n```\n', false],
+      ['quote fence, prose behind', '> ```\n@p.md\n```\n', true],
+      ['item fence, lazy line stays inside', '- ```\n  a\nlazy @p.md\n', false],
+      ['item fence, lazy line after the opener', '- ```\nlazy @p.md\n', true],
+      ['tilde quote fence, tilde behind', '> ~~~\n> a\n~~~\n@p.md\n~~~\n', false],
+      ['long quote fence, short top fence behind', '> ````\n> a\n```\n@p.md\n```\n', false],
+      ['quote fence, item behind', '> ```\n> a\n- @p.md\n', true],
+      ['quote fence, heading behind', '> ```\n> a\n# h\n@p.md\n', true],
+      ['quote fence ended by a blank, prose', '> ```\n> a\n\n@p.md\n', true],
+      ['nested quote fence, outer line behind', '> > ```\n> > a\n> @p.md\n', true],
+      ['quote item fence, top fence behind', '> - ```\n>   a\n```\n@p.md\n```\n', false],
+      ['item quote fence, top fence behind', '- > ```\n  > a\n```\n@p.md\n```\n', false],
+      ['quote fence with a quote marker inside', '> ```\n> > @p.md\n> ```\n', false],
+      ['item fence with a bullet inside is a new item', '- ```\n  - @p.md\n  ```\n', false],
+      ['item fence closed, prose after', '- ```\n  a\n  ```\n  @p.md\n', true],
+      ['sibling item after an open fence', '- ```\n  a\n- b\n@p.md\n', true],
+      ['span through a lazy quote line, fence before', '```\nx\n```\n> text `code\n@p.md tail`\n', false],
+      ['quote heading code, fence before', '```\nx\n```\n> # h\n>     @p.md\n', false],
+      ['quote setext code, fence before', '```\nx\n```\n> text\n> ===\n>     @p.md\n', false],
+      ['lazy quote line, fence before', '```\nx\n```\n> text\n    @p.md\n', true],
+      ['tilde fence before, item code', '~~~\nx\n~~~\n- a\n-     @p.md\n', false],
+      ['long fence closed by a longer run', '```\nx\n````\n> text\n    @p.md\n', true],
+      ['fence not closed by a shorter run', '````\nx\n```\n> text\n    @p.md\n', false],
+      ['fence closed by a run with trailing text is not closed', '```\nx\n``` y\n@p.md\n', false],
+      ['fence closed by tilde run behind backticks', '```\nx\n```~~\n@p.md\n', true],
+      ['sibling items, code on the first line', '- a\n-     @p.md\n', false],
+      ['sibling ordered items, code on the first line', '1. a\n2.      @p.md\n', false],
+      ['sibling items of another bullet', '- a\n+     @p.md\n', false],
+      ['quote reopened after a list, code', '> - note\n\nExample:\n>     @p.md\n', false],
+      ['quote reopened after a paragraph, code', '> a\n\ntext\n>     @p.md\n', false],
+      ['quote after an item, code', '- a\n> b\n>     @p.md\n', true],
+      ['two quotes apart, code in the second', '> a\n\n>     @p.md\n', false],
+      ['nested item, code on the first line', '- a\n  -     @p.md\n', false],
+      ['item then quote item, code', '- a\n> -     @p.md\n', false],
+      ['space then tab behind a bullet', '- \t@p.md\n', false],
+      ['space then tab behind a number', '1. \t@p.md\n', false],
+      ['tab behind a bullet', '-\t@p.md\n', true],
+      ['tab behind a number', '1.\t@p.md\n', true],
+      ['two spaces then a tab', '-  \t@p.md\n', false],
+      ['tab then spaces behind a bullet', '-\t  @p.md\n', false],
+      ['two tabs behind a bullet', '-\t\t@p.md\n', false],
+      ['space tab inside a quote item', '> - \t@p.md\n', false],
+      ['equals line after a quote paragraph, code', '> text\n===\n    @p.md\n', true],
+      ['span across an equals line', '> text `code\n===\n@p.md tail`\n', false],
+      ['dashes line after a quote paragraph, code', '> text\n--\n    @p.md\n', true],
+      ['one dash line after a quote paragraph', '> text\n-\n    @p.md\n', true],
+      ['three dashes end the quote paragraph', '> text\n---\n    @p.md\n', false],
+      ['marked equals line is an underline', '> text\n> ===\n>     @p.md\n', false],
+      ['span across a dashes line', '> text `code\n--\n@p.md tail`\n', false],
+      ['html block hides the line', '<div>\n@p.md\n</div>\n', false],
+      ['html block ends at a blank', '<div>\nx\n\n@p.md\n', true],
+      ['html comment', '<!--\n@p.md\n-->\n', false],
+      ['definition line', '[a]: @p.md\n', false],
+      ['paragraph then lazy item line', '- a\nb @p.md\n', true],
+      ['lazy line after an item code line', '-     a\nb @p.md\n', true],
+      ['lazy line after an item fence line', '- ```\nb @p.md\n', true],
+      ['lazy line after a heading in an item', '- # h\nb @p.md\n', true],
+      ['item then blank then lazy', '- a\n\nb @p.md\n', true],
+      ['quote lazy then item', '> a\nb @p.md\n', true],
+      ['quote then item marker line', '> a\n- @p.md\n', true],
+      ['ordered list not at one interrupts nothing', 'text\n2. @p.md\n', true],
+      ['ordered list at one interrupts', 'text\n1. @p.md\n', true],
+      ['code after a paragraph is a continuation', 'text\n    @p.md\n', true],
+      ['code after a blank', 'text\n\n    @p.md\n', false],
+      ['tab code after a blank', 'text\n\n\t@p.md\n', false],
+      ['two spaces and a tab are code', '\n  \t@p.md\n', false],
+      ['three spaces and a tab are code', '\n   \t@p.md\n', false],
+      ['fence indented three', '   ```\n   @p.md\n   ```\n', false],
+      ['fence indented four is code', '    ```\n@p.md\n', true],
+      ['fence opener with a backtick in the info', '``` a`b\n@p.md\n', true],
+      ['tilde fence info with backticks', '~~~ a`b\n@p.md\n~~~\n', false],
+      ['unclosed top fence', '```\n@p.md\n', false],
+      ['closing fence inside an item with a tab', '- ```\n  a\n\t```\n  @p.md\n', true],
+      ['deep nesting of quotes', '> > > > @p.md\n', true],
+      ['deep nesting of quotes, code', '> > > >     @p.md\n', false],
+      ['lazy line in nested quotes', '> > a\nb @p.md\n', true],
+      ['nested lists, lazy line', '- a\n  - b\nc @p.md\n', true],
+      ['nested lists, code on the inner first line', '- a\n  - b\n\n        @p.md\n', false],
+      ['setext heading', 'text\n===\n@p.md\n', true],
+      ['setext heading in an item', '- text\n  ===\n  @p.md\n', true],
+      ['atx heading text', '# @p.md\n', true],
+      ['span closing across lines', 'a `b\n@p.md c` d\n', false],
+      ['span in an item text', '- a `@p.md`\n', false],
+      ['span in a paragraph', 'a `@p.md` b\n', false],
+      ['span opened in an item, closed after a lazy line', '- a `b\nc @p.md`\n', false],
+      ['crlf line ends', '> a\r\n>     @p.md\r\n', true],
+    ];
+    const imports = (text) => instructions.instructionImports(text, '/d', '/h');
+    const verdicts = rows.map(([label, text]) => [label, imports(text).includes('/d/p.md')]);
+    expect(verdicts).toEqual(rows.map(([label, , expected]) => [label, expected]));
+  });
   it('(WI-26) the pre-read opens the validated resolved target: a queue link retargeted after the validation cannot smuggle the new target in', () => {
     const dir = work({ 'CLAUDE.md': '- @link.md\n' });
     writeFileSync(join(dir, 'plain.md'), 'MARKER-PLAIN-WI26\n');
