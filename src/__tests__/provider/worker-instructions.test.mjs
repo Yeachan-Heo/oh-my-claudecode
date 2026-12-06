@@ -1269,6 +1269,43 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     const covered = (p) => instructions.coveredByDeny(p, anchored, { platform: 'linux' });
     expect(covered(join(realpathSync(base), 'missing', 'private', 'sub', 'n.md'))).toBe(true);
   });
+  it('(WI-76) the automaton judges like a plain regular expression of the same rule: 6000 random rules of stars, double stars, directory runs, single characters and classes against random paths, the path and every directory above it', () => {
+    let seed = 20261206;
+    const rnd = (n) => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed % n; };
+    const atoms = ['a', 'b', '/', '/', '*', '**', '**/', '?', '[ab]', '*', 'a', '/**'];
+    // The reference reads the rule text itself: **/ any number of whole directories, ** any run, * a run without a separator.
+    const toRegex = (rule) => {
+      let source = '';
+      for (let i = 0; i < rule.length; i++) {
+        if (rule.startsWith('**/', i)) { source += '(?:[^/]*/)*'; i += 2; } else if (rule.startsWith('**', i)) { source += '.*'; i += 1; } else if (rule[i] === '*') source += '[^/]*';
+        else if (rule[i] === '?') source += '[^/]';
+        else if (rule[i] === '[') { source += '[ab]'; i += 3; } else source += rule[i].replace(/[.+^${}()|\\]/g, '\\$&');
+      }
+      return new RegExp(`^${source}$`, 's');
+    };
+    const directories = (path) => {
+      const all = [path];
+      for (let i = 1; i < path.length; i++) if (path[i] === '/' && /[^/]/.test(path.slice(0, i))) all.push(path.slice(0, i));
+      return all;
+    };
+    let agreed = 0;
+    let covered = 0;
+    for (let n = 0; n < 6000; n++) {
+      let rule = 'w/';
+      for (let k = 1 + rnd(7); k > 0; k--) rule += atoms[rnd(atoms.length)];
+      let path = '/w';
+      for (let k = 1 + rnd(5); k > 0; k--) path += `/${['a', 'b', 'ab', 'ba', '', 'aab'][rnd(6)]}`;
+      const rules = rule.length > 3 && rule.endsWith('/**') ? [rule, rule.slice(0, -3)] : [rule];
+      const expected = rules.some((r) => directories(path).some((d) => toRegex(`/${r}`).test(d)));
+      const actual = instructions.coveredByDeny(path, [`Read(//${rule})`], { platform: 'linux', home: '/h' });
+      expect(actual, `${rule} ${path}`).toBe(expected);
+      agreed += 1;
+      if (expected) covered += 1;
+    }
+    expect(agreed).toBe(6000);
+    expect(covered).toBeGreaterThan(300); // both answers are exercised
+    expect(covered).toBeLessThan(5700);
+  });
 });
 // Platform-aware path judgments: the area containment, the secrets-directory segments and the team
 // marker must read Windows paths (both separators, letter case no boundary) and POSIX paths alike,
