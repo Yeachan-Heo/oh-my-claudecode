@@ -2664,6 +2664,17 @@ process.exit(0);
     check(typeof z.rejected === 'string' && z.rejected !== '2026-01-01T03:00:00.000Z' && z.cleaned === '2026-01-01T03:05:00.000Z', `the record: ${js(z)}`);
     check(statSync(teamDir).isFile(), 'the unreadable root was touched');
   }, 60000);
+  it('(F10) the state root missing outright is a proven absence, not an unknown: a stamped finished record is skipped as already_cleaned (no team_state_unavailable row), an unstamped one is planned for removal, and a repeated reject over the stamped record ends at the fast path without a shutdown', async () => {
+    const f = fixture(); // the omc state root of the fixture is never created
+    f.put('aa999004', { id: 'aa999004', team: 'ptask-aa999004-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-aa999004 x', rejected: '2026-01-01T03:00:00.000Z', cleaned: '2026-01-01T03:05:00.000Z' });
+    f.put('aa999005', { id: 'aa999005', team: 'ptask-aa999005-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-aa999005 x', rejected: '2026-01-01T03:00:00.000Z' });
+    const dry = f.run(['sweep'], f.scenario({}));
+    const od = JSON.parse(dry.stdout);
+    check(dry.status === 0 && !od.plan.some((x) => x.id === 'aa999004') && od.plan.some((x) => x.id === 'aa999005' && x.action === 'would_remove'), `dry run: ${js({ s: dry.status, o: od, e: dry.stderr.slice(0, 300) })}`);
+    const r = f.run(['reject', 'aa999004'], f.scenario({}));
+    const out = JSON.parse(r.stdout);
+    check(r.status === 0 && out.cleaned === true && f.shutdowns().length === 0 && f.task('aa999004').rejected === '2026-01-01T03:00:00.000Z', `reject: ${js({ s: r.status, o: r.stdout.slice(0, 300), c: f.shutdowns() })}`);
+  }, 60000);
   const CORRUPT_FILES = {
     aa000001: '{"id": "aa000001", "team": ',
     aa000002: '',
