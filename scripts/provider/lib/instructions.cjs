@@ -16,11 +16,11 @@
 // directory (the containment judged the way the platform names its paths, both separators and no
 // letter-case boundary on Windows; a chain file whose directory lies above the task working
 // directory keeps the old rule and needs no area check: it is the machine rules chain). When a
-// Read deny or ask rule is configured in any settings source, no import is read at all: the
-// pre-read does not reproduce the rule matching of the host, so it cannot prove an import is not
-// covered by a rule, and refuses whatever it cannot prove (the chain files are carried like the host
-// carries them). Every refusal is one line into `warnings` with the path itself, why it refused and
-// what to do instead, and no file content; the start never fails on an instruction file. Whatever
+// Read deny or ask rule is configured in any settings source, no import is read at all, and a
+// chain file is carried only when it is reached without a link and no Read rule can cover it by a
+// conservative segment test (readRuleCovers): the pre-read does not reproduce the rule matching of
+// the host, so it refuses whatever it cannot prove. Every refusal is one line into `warnings` with
+// the path itself, why it refused and what to do instead, and no file content; the start never fails on an instruction file. Whatever
 // cannot be judged refuses (fail closed): an exception, a path that cannot be resolved, opened or
 // read, a Markdown structure that cannot be read; each refuses the one file or import it concerns
 // with one line and never lets it through.
@@ -598,6 +598,49 @@ function instructionImports(text, fileDir, home, platform = process.platform, no
   return [...found];
 }
 
+// Whether a Read deny or ask rule may cover a file: the conservative segment test the pre-read
+// uses instead of the rule matching of the host. The check assumes the host may expand braces,
+// groups, alternatives, negation and quotes, so any rule with such a character covers every file.
+// A gitignore pattern matches a file only when its last component matches the name of the file or
+// the name of a directory above it, and a directory match takes in all its content. So, whatever
+// the anchor of the pattern:
+// 1. a whole-tool rule (Read, Read(), Read(*), Read(**)), a rule that is no text, and a rule with
+//    any of { } ( ) [ ] | ! @ + " ' ` \ anywhere cover everything;
+// 2. so does a last component (what follows the last slash, after the trailing slashes and any
+//    trailing /** or /* are cut) that is ., .. or begins with ~, or whose literal prefix is empty (it
+//    begins with * or ?);
+// 3. otherwise the literal prefix of the last component (up to the first * or ?, or all of it) is
+//    compared with every segment of the path of the file and of its real path, the name of the file
+//    and the directories above it included, after each character is folded to upper case and then
+//    to lower case (this equates every pair of characters the case-insensitive flag of the host
+//    equates, and a few more, such as the Kelvin sign and k); a segment that begins with the prefix
+//    (a leading white space of the segment is ignored) is a cover.
+//    The anchor of the pattern (./, ../, /, //, ~/, a drive, a UNC path) is not looked at.
+// What stays open: a rule whose last component names a link to a directory above the file, not the
+// directory itself (//<link>, or a glob that matches only the link name), does not cover a file read
+// by its physical path; so does any other alias of a path (a bind mount).
+// `paths` are the path of the queue and the real path. Returns the first rule that may cover one of
+// them, or null. An exception is the caller's to turn into a refusal (a file that cannot be judged
+// is not carried).
+const READ_FORM = /^\s*read\s*(?:\(([\s\S]*)\))?\s*$/i;
+const fold = (s) => Array.from(s, (c) => c.toUpperCase().toLowerCase()).join('');
+function readRuleCovers(rules, paths) {
+  const segments = paths.flatMap((p) => fold(String(p).replace(/\\/g, '/')).split('/'));
+  for (const rule of rules) {
+    const m = rule && typeof rule.text === 'string' ? READ_FORM.exec(rule.text) : null;
+    if (!m) return rule || { text: null, source: 'an unreadable source' };
+    let spec = (m[1] || '').trim();
+    if (/[{}()[\]|!@+"'`\\]/.test(spec)) return rule;
+    for (let cut = true; cut;) { const t = spec.replace(/\/+$/, '').replace(/\/(\*\*|\*)$/, ''); cut = t !== spec; spec = t; }
+    const last = spec.slice(spec.lastIndexOf('/') + 1);
+    if (last === '.' || last === '..' || last.startsWith('~')) return rule;
+    const at = last.search(/[*?]/);
+    const prefix = fold(at < 0 ? last : last.slice(0, at)); // an empty prefix begins every segment
+    if (segments.some((seg) => seg.startsWith(prefix) || seg.trimStart().startsWith(prefix))) return rule;
+  }
+  return null;
+}
+
 // The instruction entries for a session that works in `cwd`: one entry per file the host would load
 // with the project source on, in the order the host lists the files it loads (the chain of
 // directories of the physical working directory, root first and without the root itself, the names
@@ -608,15 +651,16 @@ function instructionImports(text, fileDir, home, platform = process.platform, no
 // root; default the .claude directory of home), totalLimit (the total budget of the sections; null:
 // the file-road budget TOTAL_LIMIT_FILE; a number: that many bytes, the fallback road; without it
 // TOTAL_LIMIT_ARG), area (the allowed roots of an import or link target, default: the task working
-// directory and the config directory), readRule (true when a Read deny or ask rule is configured in
-// the project, local, user or managed settings: no import is read then, see below). Returns
+// directory and the config directory), readRules (the Read deny and ask rules of the project, local,
+// user and managed settings as { text, source }, see settings.cjs). Returns
 // { entries, warnings }. Every refusal is one line into `warnings` with the path itself, why it
 // refused and what to do instead, and no file content; the start never fails on an instruction file.
-// With a Read deny or ask rule configured the pre-read matches no rule against a path (the matching
-// of the host is not reproduced): the chain files are carried like the host carries them, and the
-// imports are not read at all, so what the rules protect can never be carried; one line per file
-// that names an existing import says so.
-function projectInstructions(cwd, { home, configDir, totalLimit, area, readRule } = {}) {
+// With a Read deny or ask rule configured the pre-read does not reproduce the matching of the host:
+// no import is read at all (one line per file that names an existing import says so), and a chain
+// file is carried only when it is reached without a link and no rule can cover its path or its real
+// path by the segment test of readRuleCovers; every other chain file leaves one line with the rule
+// and its source, or the link, and what to do instead.
+function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules } = {}) {
   const warnings = [];
   const entries = [];
   const seen = new Set();
@@ -672,10 +716,12 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRule 
     for (const note of notes) warnings.push(`instruction file ${file}: ${note}`);
     return found;
   };
-  // Whether a Read deny or ask rule is configured in any settings source (the caller decides, see
-  // readRuleHeld in settings.cjs). Anything but a plain no (undefined, null, false) counts as yes: a
-  // value the guard cannot read is a rule it cannot rule out.
-  const readRuleHeld = !(readRule === undefined || readRule === null || readRule === false);
+  // The Read deny and ask rules of every settings source (the caller reads them, see settings.cjs):
+  // a list of { text, source }. Anything but a plain no (undefined, null, false, an
+  // empty list) counts as a rule that covers everything: a value the guard cannot read is a rule it
+  // cannot rule out.
+  const rules = readRules === undefined || readRules === null || readRules === false ? [] : (Array.isArray(readRules) ? readRules : [{ text: null, source: 'an unreadable source' }]);
+  const readRuleHeld = rules.length > 0;
   // The chain walks the physical working directory (realCwd), like the host: a working directory
   // named through a link must not carry the instruction files of the ancestors of the link.
   for (const dir of chainDirectories(realCwd).reverse()) { // root first, like the host lists the files it loads
@@ -709,6 +755,15 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRule 
         seen.add(real);
         continue;
       }
+      // With a Read rule configured a chain file is carried only when no rule can cover it and it
+      // is reached without a link: the host judges a rule on the path it reads, the pre-read does not
+      // reproduce that judgement. The refusal does not mark the real path as seen, so the file
+      // itself, reached by its own name, is still judged on its own.
+      if (readRuleHeld) {
+        if (real !== file) { warnings.push(`instruction file ${file} not carried: a Read deny or ask rule is configured and the file is reached through a link (it resolves to ${real}), which the pre-read does not judge against the rule; replace the link with the file itself or remove the Read rule`); continue; }
+        const covering = readRuleCovers(rules, [file, real]);
+        if (covering) { warnings.push(`instruction file ${file} not carried: the Read rule ${covering.text === null ? '(unreadable)' : covering.text.slice(0, 200)} from ${covering.source} may cover it (the pre-read judges a rule by a conservative segment test, not by the matching of the host); narrow the Read rule so it cannot cover the instruction file, or remove it`); continue; }
+      }
       if (inVaultDirectory(real)) { warnings.push(`instruction file ${file} not carried: it lies inside a secrets directory; skipped; move the file out of the directory named safe or inline its text in an instruction file outside it`); seen.add(real); continue; }
       if (hasSecretName(real)) { warnings.push(`instruction file ${file} not carried: its resolved name looks like a secret file; skipped; rename the file (or the target of the link) to an ordinary document name or inline its text`); seen.add(real); continue; }
       if (!isDocument(real)) { warnings.push(`instruction file ${file} not carried: it is not a text document (the extensions ${DOCUMENT_EXTENSIONS.join(', ')}); skipped; use a file with one of these extensions or inline its text`); seen.add(real); continue; }
@@ -729,7 +784,7 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRule 
       total += joinBytes + sectionBytes;
       text = read;
     } catch (e) {
-      // Any failure while the file is judged, opened or read (a matcher that gave up, a read error, a
+      // Any failure while the file is judged, opened or read (a Read rule test that threw, a read error, a
       // resource limit) refuses this file and leaves the rest of the run alone.
       warnings.push(`instruction file ${file} could not be judged (${(e && e.code) || 'error'}); not carried; check that the file and its directories are readable and start the worker again`);
       seen.add(real);
@@ -787,5 +842,6 @@ module.exports = {
   pathWithin,
   instructionImports,
   projectInstructions,
+  readRuleCovers,
   instructionsText,
 };

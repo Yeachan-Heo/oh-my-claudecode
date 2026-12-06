@@ -415,9 +415,10 @@ function ruleList(permissions, list, label, file) {
 // would move the match of the rules behind it (a deny, an exemption, the same deny again would
 // decide differently without the last deny). What is not carried (every element of the allow list,
 // a rule that is blank, every hook group) is counted per file in `skipped`, so that it does not get lost without a
-// trace: the caller prints one stderr line per file and the counts into the start row.
+// trace: the caller prints one stderr line per file and the counts into the start row. `read` holds the
+// Read rules as written, with their file, for the instruction pre-read (readRulesOf).
 function projectRestrictions(sources, dir, platform = process.platform) {
-  const restrictions = { deny: [], ask: [], skipped: [] };
+  const restrictions = { deny: [], ask: [], read: [], skipped: [] };
   for (const source of Array.isArray(sources) ? sources : []) {
     const file = typeof source === 'string' ? source : source && source.file;
     if (typeof file !== 'string') continue;
@@ -439,6 +440,7 @@ function projectRestrictions(sources, dir, platform = process.platform) {
       for (const rule of ruleList(permissions, list, 'project', file)) {
         if (!rule.trim()) { dropped.rules += 1; continue; }
         for (const carried of anchorProjectRulesFor(platform, rule, ...dirs)) restrictions[list].push(carried);
+        restrictions.read.push(...readRulesOf([rule], file));
       }
     }
     // Command hooks of a project file are never carried: the worker child holds the provider
@@ -451,41 +453,37 @@ function projectRestrictions(sources, dir, platform = process.platform) {
   return restrictions;
 }
 
-// Whether a rule list holds a rule of the Read tool: a bare Read, Read(...) or any spelling that
-// starts with the tool name, in any letter case. The instruction pre-read matches no rule against a
-// path (it does not reproduce the matching of the host), so the only question it asks of the rules
-// is whether a Read deny or ask rule exists; whatever might be one counts (a rule that is no text
-// too), because a miss would let a covered import through while a false hit only skips imports.
+// The Read deny and ask rules of a rule list, kept as the text that was written with the file they
+// come from. The instruction pre-read does not reproduce the matching of the host: it asks of the
+// rules only what a conservative segment test can answer (see readRuleCovers in instructions.cjs),
+// so every rule that might be a Read rule is kept, in any letter case, and a rule that is no text is
+// kept as a rule of unreadable shape (text null): a miss would let a covered file through while a
+// false hit only skips a file.
 const READ_RULE = /^\s*read/i;
-function readRuleHeld(rules) {
-  return !Array.isArray(rules) || rules.some((rule) => typeof rule !== 'string' || READ_RULE.test(rule));
+function readRulesOf(rules, source) {
+  const list = Array.isArray(rules) ? rules : [null];
+  return list.filter((rule) => typeof rule !== 'string' || READ_RULE.test(rule)).map((rule) => ({ text: typeof rule === 'string' ? rule : null, source }));
 }
-// Whether the carried project rules (the result of projectRestrictions) hold a Read deny or ask rule.
-function projectReadRule(restrictions) {
-  return !restrictions || readRuleHeld(restrictions.deny) || readRuleHeld(restrictions.ask);
-}
-// Whether one settings file (label names the source in the error messages) holds a Read deny or ask
-// rule. The child runs with --setting-sources user, so the host judges the rules of the user settings
+// The Read deny and ask rules of one settings file (label names the source in the error messages).
+// The child runs with --setting-sources user, so the host judges the rules of the user settings
 // file at tool time, and the host applies the managed settings file above every other level (the
 // flag does not switch it off). A missing file holds none. A file that cannot be read, is not JSON or
 // is not an object throws, like projectRestrictions: the start is refused instead of running a worker
 // on a Read boundary it could not judge. A permissions block, a list or a rule of another shape
 // throws too (see permissionsOf).
-function settingsReadRule(file, label) {
+function settingsReadRules(file, label) {
   let text = readSettingsText(file, label);
-  if (text === null) return false;
+  if (text === null) return [];
   if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // the byte order mark an editor on Windows writes
-  if (!text.trim()) return false; // no content: no settings
+  if (!text.trim()) return []; // no content: no settings
   let data;
   try { data = JSON.parse(text); } catch { throw new Error(`${label} settings file ${file} is not JSON; fix the JSON or remove the file`); }
   if (!plainObject(data)) throw new Error(`${label} settings file ${file} is not a JSON object; make the file one JSON object or remove it`);
   const permissions = permissionsOf(data, label, file);
-  return ['deny', 'ask'].some((list) => readRuleHeld(ruleList(permissions, list, label, file).filter((rule) => rule.trim())));
+  return ['deny', 'ask'].flatMap((list) => readRulesOf(ruleList(permissions, list, label, file).filter((rule) => rule.trim()), file));
 }
 // The managed settings file of the host: the path the host documents per system (the file applies
-// above every other level; the table of the anchoring documentation has no row for the managed
-// source, so the /path anchor is the directory of the file, the same mechanism the other rows
-// describe). A test or an installation passes its own path through
+// above every other level). A test or an installation passes its own path through
 // OMC_PROVIDER_MANAGED_SETTINGS_FILE, so the documented system path is never touched by a test.
 function managedSettingsFile(env = process.env) {
   const override = env.OMC_PROVIDER_MANAGED_SETTINGS_FILE;
@@ -595,8 +593,7 @@ module.exports = {
   mainCheckoutDir,
   projectSettingSources,
   projectRestrictions,
-  projectReadRule,
-  settingsReadRule,
+  settingsReadRules,
   managedSettingsFile,
   addProjectRestrictions,
   anchorProjectRules,

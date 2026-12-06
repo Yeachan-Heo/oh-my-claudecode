@@ -226,11 +226,11 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect(protects('echo configured-pattern')).toBe(true);
     expect(protects('echo not-a-key-file.txt')).toBe(false);
   });
-  it('settingsReadRule: a Read deny or ask rule of any spelling is found, other rules and an allow list are not, a missing or blank file holds none', () => {
+  it('settingsReadRules: a Read deny or ask rule of any spelling is kept as written with its file, other rules and an allow list are not, a missing or blank file holds none', () => {
     const dir = join(tmp.dir, 'read-rule');
     mkdirSync(dir, { recursive: true });
     const file = join(dir, 'settings.json');
-    const holds = (body) => { writeFileSync(file, typeof body === 'string' ? body : JSON.stringify(body)); return settings.settingsReadRule(file, 'user'); };
+    const holds = (body) => { writeFileSync(file, typeof body === 'string' ? body : JSON.stringify(body)); return settings.settingsReadRules(file, 'user').length > 0; };
     for (const rule of ['Read', 'Read(*)', 'Read(/cfg/**)', 'Read(~/home/**)', 'Read(//abs/**)', 'Read(!//abs/**)', ' Read(x)', 'read(x)', 'Read (x)', 'Read(unclosed']) {
       expect(holds({ permissions: { deny: ['Bash(rm:*)', rule] } }), rule).toBe(true);
       expect(holds({ permissions: { ask: rule } }), rule).toBe(true); // a list given as one text
@@ -240,14 +240,19 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect(holds({ permissions: {} })).toBe(false);
     expect(holds('   \n')).toBe(false);
     expect(holds(`\uFEFF${JSON.stringify({ permissions: { deny: ['Read'] } })}`)).toBe(true);
-    expect(settings.settingsReadRule(join(dir, 'missing.json'), 'managed')).toBe(false);
+    expect(settings.settingsReadRules(join(dir, 'missing.json'), 'managed')).toEqual([]);
+    writeFileSync(file, JSON.stringify({ permissions: { deny: ['Read(./a)', 'Bash(rm:*)'], ask: ['Read(/b)'] } }));
+    expect(settings.settingsReadRules(file, 'user')).toEqual([
+      { text: 'Read(./a)', source: file },
+      { text: 'Read(/b)', source: file },
+    ]);
   });
-  it('settingsReadRule: a file that cannot be judged throws with the file, the reason and what to do', () => {
+  it('settingsReadRules: a file that cannot be judged throws with the file, the reason and what to do', () => {
     const dir = join(tmp.dir, 'read-rule-bad');
     mkdirSync(dir, { recursive: true });
     const file = join(dir, 'settings.json');
-    const throws = (text, pattern) => { writeFileSync(file, text); expect(() => settings.settingsReadRule(file, 'managed'), text).toThrow(pattern); };
-    expect(() => settings.settingsReadRule('bad\0name.json', 'user')).toThrow(/user settings file bad\0name.json cannot be read \(\w+\); make it readable or remove it$/);
+    const throws = (text, pattern) => { writeFileSync(file, text); expect(() => settings.settingsReadRules(file, 'managed'), text).toThrow(pattern); };
+    expect(() => settings.settingsReadRules('bad\0name.json', 'user')).toThrow(/user settings file bad\0name.json cannot be read \(\w+\); make it readable or remove it$/);
     throws('{ not json', new RegExp(`managed settings file ${file} is not JSON; fix the JSON or remove the file`));
     throws('[]', /is not a JSON object; make the file one JSON object or remove it/);
     throws(JSON.stringify({ permissions: 'x' }), /permissions block that is not an object; make permissions a JSON object or remove the block/);
@@ -255,16 +260,21 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     for (const permissions of [{ deny: {} }, { ask: 5 }, { deny: true }]) throws(JSON.stringify({ permissions }), /(deny|ask) list that is neither a text nor a list; write it as a list of rule texts/);
     for (const permissions of [{ deny: [1] }, { ask: [null] }, { deny: ['Read(a)', {}] }, { ask: [['Read(a)']] }]) throws(JSON.stringify({ permissions }), /(deny|ask) rule that is not a text; write every rule as a text/);
   });
-  it('projectReadRule: the carried project rules hold a Read rule when the deny or the ask list does, a missing list of rules cannot be ruled out', () => {
-    expect(settings.projectReadRule({ deny: [], ask: [] })).toBe(false);
-    expect(settings.projectReadRule({ deny: ['Bash(rm:*)', 'Edit(//r/**)'], ask: ['WebFetch'] })).toBe(false);
-    expect(settings.projectReadRule({ deny: ['Read(//r/**)'], ask: [] })).toBe(true);
-    expect(settings.projectReadRule({ deny: [], ask: ['Read'] })).toBe(true);
-    expect(settings.projectReadRule({ deny: [7], ask: [] })).toBe(true);
-    expect(settings.projectReadRule({ deny: 'Read', ask: [] })).toBe(true);
-    expect(settings.projectReadRule(null)).toBe(true);
+  it('projectRestrictions: the Read rules come back as written with the file, whatever their letter case, other rules do not', () => {
+    const dir = join(tmp.dir, 'read-rules-project');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'settings.json');
+    writeFileSync(file, JSON.stringify({ permissions: { deny: ['Read(./.env)', 'Bash(rm:*)', 'read'], ask: ['Edit(x)', 'Read(/a/**)'], allow: ['Read'] } }));
+    const r = settings.projectRestrictions([{ file, dirs: [dir, '/main'] }], dir);
+    expect(r.read).toEqual([
+      { text: 'Read(./.env)', source: file },
+      { text: 'read', source: file },
+      { text: 'Read(/a/**)', source: file },
+    ]);
+    writeFileSync(file, JSON.stringify({ permissions: { deny: ['Bash(rm:*)'] } }));
+    expect(settings.projectRestrictions([file], dir).read).toEqual([]);
   });
-  it('anchorProjectRules anchors a relative rule at the real directory: the rules reach the candidates when the directory is given through a symlink', () => {
+  it('anchorProjectRules anchors a relative rule at the real directory when the directory is given through a symlink', () => {
     const real = join(tmp.dir, 'anchor-real');
     mkdirSync(real, { recursive: true });
     const link = join(tmp.dir, 'anchor-link');

@@ -18,6 +18,11 @@ const WORKER_SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-
 const abs = (dir2, rest) => `Read(//${dir2.replace(/^\/+/, '')}/${rest})`;
 // The line a file with an import leaves when a Read deny or ask rule is configured: why, and what to do instead.
 const SKIPPED = 'a Read deny or ask rule is configured, so imports are not pre-read; inline the imported text in the instruction file or remove the rule';
+// The line of a chain file that a Read rule may cover or that is reached through a link: why, and what to do instead.
+const COVERED = 'narrow the Read rule so it cannot cover the instruction file, or remove it';
+const LINKED = 'replace the link with the file itself or remove the Read rule';
+// The text of the append, empty when the worker carried nothing into it.
+const appendedText = (r) => (r.argv.includes('--append-system-prompt-file') ? readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8') : '');
 const appended = (r) => readFileSync(r.argv[r.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
 const TEAM = { OMC_TEAM_WORKER: 'team-a/worker-1', OMC_TEAM_NAME: 'team-a', OMC_TEAM_ROLE: 'executor' };
 
@@ -250,6 +255,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(r.status, r.stderr).toBe(0);
     expect(r.stderr).toContain(join(repo, '.claude', 'settings.json'));
     expect(r.stderr).toContain('2 permission rule(s) and 1 hook group(s) not carried');
+    expect(r.stderr).toContain('only deny and ask rules are carried; put allow rules and hooks in the user settings or the profile if the worker needs them');
     const row = f.rows().find((x) => x.started_with);
     expect(row.project_settings_not_carried).toBe(3);
     expect(row.project_instructions).toBe(1);
@@ -274,7 +280,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
   });
   it('(PS-24) a rule list of a shape that cannot be judged refuses the start with what to do, and a long glob of a rule costs nothing: no rule is matched', () => {
     const f = fixture();
-    const repo = f.writeProject(JSON.stringify({ permissions: { deny: [`Read(${'*'.repeat(8000)}private/x.md)`] } }));
+    const repo = f.writeProject(JSON.stringify({ permissions: { deny: [`Read(./private/${'qq-none*'.repeat(4000)}x.md)`] } }));
     writeFileSync(join(repo, 'CLAUDE.md'), '- @private/x.md\n- @pub/x.md\n');
     mkdirSync(join(repo, 'private'), { recursive: true });
     mkdirSync(join(repo, 'pub'), { recursive: true });
@@ -304,10 +310,10 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
     expect(r.status, r.stderr).toBe(0);
     expect(r.settings.permissions.deny).toEqual([abs(repo, 'private/**'), `Read(!//${repo.replace(/^\/+/, '')}/private/open/**)`, abs(repo, 'private/**')]);
-    expect(r.stderr).toContain(SKIPPED);
+    expect(r.stderr).toContain('not carried: the Read rule'); // the ! rule covers every file, the chain file included, so no import is reached
     expect(appended(r)).not.toContain('MARKER-PS12-SECRET');
   });
-  it('(PS-13) a bare whole-tool ask rule reaches the copy unchanged and keeps the imports out of the pre-read; the chain file is carried like the host carries it', () => {
+  it('(PS-13) a bare whole-tool ask rule reaches the copy unchanged; no chain file is carried and no import is read, the line names the rule and its file and says what to do instead', () => {
     const f = fixture();
     const repo = f.writeProject(JSON.stringify({ permissions: { ask: ['Read'] } }));
     writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-PS13-CHAIN\n- @notes.md\n');
@@ -315,12 +321,13 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
     expect(r.status, r.stderr).toBe(0);
     expect(r.settings.permissions.ask).toEqual(['Read']);
-    expect(r.stderr).toContain(SKIPPED);
-    const text = appended(r);
-    expect(text).toContain('MARKER-PS13-CHAIN');
+    expect(r.stderr).toContain(`instruction file ${join(repo, 'CLAUDE.md')} not carried: the Read rule Read from ${join(repo, '.claude', 'settings.json')} may cover it`);
+    expect(r.stderr).toContain(COVERED);
+    const text = appendedText(r);
+    expect(text).not.toContain('MARKER-PS13-CHAIN');
     expect(text).not.toContain('MARKER-PS13-SECRET');
   });
-  it('(PS-14) a Read(*) rule is the whole-tool rule to the host: the copy holds it as written and the pre-read reads no import', () => {
+  it('(PS-14) a Read(*) rule is the whole-tool rule to the host: the copy holds it as written, no chain file is carried and no import is read', () => {
     const f = fixture();
     const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Read(*)'] } }));
     writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-PS14-CHAIN\n- @notes.md\n');
@@ -328,9 +335,10 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x' }, [], { cwd: repo });
     expect(r.status, r.stderr).toBe(0);
     expect(r.settings.permissions.deny).toEqual(['Read(*)']); // Tool(*) == Tool to the host: carried as written, not re-anchored
-    expect(r.stderr).toContain(SKIPPED);
-    const text = appended(r);
-    expect(text).toContain('MARKER-PS14-CHAIN');
+    expect(r.stderr).toContain(`instruction file ${join(repo, 'CLAUDE.md')} not carried: the Read rule Read(*) from ${join(repo, '.claude', 'settings.json')} may cover it`);
+    expect(r.stderr).toContain(COVERED);
+    const text = appendedText(r);
+    expect(text).not.toContain('MARKER-PS14-CHAIN');
     expect(text).not.toContain('MARKER-PS14-SECRET');
   });
   it('(PS-15) a single-segment deny rule reaches its nested copies in the settings copy for tool time, and the pre-read reads no import, the unrelated one included', () => {
@@ -446,6 +454,134 @@ describe.skipIf(process.platform === 'win32')('provider worker project settings'
     expect(r2.status).toBe(2);
     expect(r2.stderr).toContain('is not a JSON object');
   });
+  it('(PS-25) a chain file that a Read rule of any source may cover, or that is reached through a link, is not carried: a link into a directory a user rule covers (deny, ask, managed), a link above the task directory, a file named by the rule, a whole-tool rule, a pattern of the managed file; the neighbors the rules cannot cover are carried', () => {
+    const run = (f, repo, env = {}) => f.run({ ...TEAM, ANTHROPIC_API_KEY: 'x', ...env }, [], { cwd: repo });
+    const leaks = (r, ...markers) => { const text = appendedText(r); for (const m of markers) expect(text, m).not.toContain(m); };
+    // A: the link in the task directory leads into a directory a user rule covers (deny, ask, and the managed file)
+    for (const via of ['deny', 'ask', 'managed']) {
+      const f = fixture();
+      const repo = f.writeProject(null);
+      mkdirSync(join(f.home, '.claude', 'private'), { recursive: true });
+      writeFileSync(join(f.home, '.claude', 'private', 'notes.md'), 'MARKER-LEAK-A\n');
+      writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-CHAIN-A\n');
+      symlinkSync(join(f.home, '.claude', 'private', 'notes.md'), join(repo, 'CLAUDE.local.md'));
+      const body = JSON.stringify({ permissions: via === 'ask' ? { ask: ['Read(~/.claude/private/**)'] } : { deny: ['Read(~/.claude/private/**)'] } });
+      const env = {};
+      if (via === 'managed') { env.OMC_PROVIDER_MANAGED_SETTINGS_FILE = join(f.dir, 'managed.json'); writeFileSync(env.OMC_PROVIDER_MANAGED_SETTINGS_FILE, body); } else writeFileSync(join(f.home, '.claude', 'settings.json'), body);
+      const r = run(f, repo, env);
+      expect(r.status, r.stderr).toBe(0);
+      leaks(r, 'MARKER-LEAK-A');
+      expect(appendedText(r), via).toContain('MARKER-CHAIN-A');
+      expect(r.stderr, via).toContain(`instruction file ${join(repo, 'CLAUDE.local.md')} not carried: a Read deny or ask rule is configured and the file is reached through a link`);
+      expect(r.stderr, via).toContain(LINKED);
+    }
+    // B: a link in a directory above the task directory (no area check there), rules of the project and of the user file
+    for (const via of ['project', 'user']) {
+      const f = fixture();
+      const repo = f.writeProject(via === 'project' ? JSON.stringify({ permissions: { deny: ['Read(../private/**)'] } }) : null);
+      mkdirSync(join(f.dir, 'private'), { recursive: true });
+      writeFileSync(join(f.dir, 'private', 'notes.md'), 'MARKER-LEAK-B\n');
+      symlinkSync(join(f.dir, 'private', 'notes.md'), join(f.dir, 'CLAUDE.md'));
+      writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-CHAIN-B\n');
+      if (via === 'user') { mkdirSync(join(f.home, '.claude'), { recursive: true }); writeFileSync(join(f.home, '.claude', 'settings.json'), JSON.stringify({ permissions: { ask: [`Read(/${join(f.dir, 'private')}/**)`] } })); }
+      const r = run(f, repo);
+      expect(r.status, r.stderr).toBe(0);
+      leaks(r, 'MARKER-LEAK-B');
+      expect(appendedText(r), via).toContain('MARKER-CHAIN-B');
+      expect(r.stderr, via).toContain(`instruction file ${join(f.dir, 'CLAUDE.md')} not carried: a Read deny or ask rule is configured and the file is reached through a link`);
+    }
+    // C: a rule of settings.local.json names the chain file itself
+    {
+      const f = fixture();
+      const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Read(./CLAUDE.local.md)'] } }), 'settings.local.json');
+      writeFileSync(join(repo, 'CLAUDE.local.md'), 'MARKER-LEAK-C\n');
+      writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-CHAIN-C\n');
+      const r = run(f, repo);
+      expect(r.status, r.stderr).toBe(0);
+      leaks(r, 'MARKER-LEAK-C');
+      expect(appendedText(r)).toContain('MARKER-CHAIN-C');
+      expect(r.stderr).toContain(`instruction file ${join(repo, 'CLAUDE.local.md')} not carried: the Read rule Read(./CLAUDE.local.md) from ${join(repo, '.claude', 'settings.local.json')} may cover it`);
+      expect(r.stderr).toContain(COVERED);
+    }
+    // D: a whole-tool rule, bare and with a star, in the ask and the deny list
+    for (const permissions of [{ ask: ['Read'] }, { deny: ['Read(*)'] }, { deny: ['Read()'] }, { deny: ['Read(**)'] }]) {
+      const f = fixture();
+      const repo = f.writeProject(JSON.stringify({ permissions }));
+      writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-LEAK-D\n');
+      const r = run(f, repo);
+      expect(r.status, r.stderr).toBe(0);
+      leaks(r, 'MARKER-LEAK-D');
+    }
+    // E: the managed file names the file at any depth (the pattern begins with a glob, so it may match any file)
+    {
+      const f = fixture();
+      const repo = f.writeProject(null);
+      writeFileSync(join(repo, 'CLAUDE.local.md'), 'MARKER-LEAK-E\n');
+      const managed = join(f.dir, 'managed.json');
+      writeFileSync(managed, JSON.stringify({ permissions: { deny: ['Read(**/CLAUDE.local.md)'] } }));
+      const r = run(f, repo, { OMC_PROVIDER_MANAGED_SETTINGS_FILE: managed });
+      expect(r.status, r.stderr).toBe(0);
+      leaks(r, 'MARKER-LEAK-E');
+      expect(r.stderr).toContain(`the Read rule Read(**/CLAUDE.local.md) from ${managed} may cover it`);
+    }
+    // F: the anchor of a rule never decides: a managed /path rule (deny and ask), a ./ followed by a slash, a literal through a link to a directory above the file
+    for (const [list, name] of [['deny', 'CLAUDE.md'], ['ask', 'AGENTS.md']]) {
+      const f = fixture();
+      const repo = f.writeProject(null);
+      writeFileSync(join(repo, name), 'MARKER-LEAK-F1\n');
+      const managed = join(f.dir, 'managed.json');
+      writeFileSync(managed, JSON.stringify({ permissions: { [list]: [`Read(/${name})`] } }));
+      const r = run(f, repo, { OMC_PROVIDER_MANAGED_SETTINGS_FILE: managed });
+      expect(r.status, r.stderr).toBe(0);
+      leaks(r, 'MARKER-LEAK-F1');
+      expect(r.stderr).toContain(`instruction file ${join(repo, name)} not carried: the Read rule Read(/${name}) from ${managed} may cover it`);
+    }
+    {
+      const f = fixture();
+      const repo = f.writeProject(JSON.stringify({ permissions: { deny: ['Read(.//CLAUDE.local.md)'] } }), 'settings.local.json');
+      writeFileSync(join(repo, 'CLAUDE.local.md'), 'MARKER-LEAK-F2\n');
+      const r = run(f, repo);
+      expect(r.status, r.stderr).toBe(0);
+      leaks(r, 'MARKER-LEAK-F2');
+      expect(r.stderr).toContain('the Read rule Read(.//CLAUDE.local.md) from');
+    }
+    {
+      const f = fixture();
+      const phys = join(f.dir, 'phys');
+      const repo = join(phys, 'repo');
+      mkdirSync(repo, { recursive: true });
+      symlinkSync(phys, join(f.dir, 'via'));
+      writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-LEAK-F3\n');
+      mkdirSync(join(f.home, '.claude'), { recursive: true });
+      writeFileSync(join(f.home, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: [`Read(/${join(f.dir, 'via', 'repo')}/**)`, `Read(/${join(f.dir, 'via', 'repo')}/CLAUDE.md)`] } }));
+      const r = run(f, repo);
+      expect(r.status, r.stderr).toBe(0);
+      leaks(r, 'MARKER-LEAK-F3');
+    }
+    // G: a special character anywhere in the pattern (brace, group, alternative, quote, negation)
+    for (const [text, name] of [['{secrets,work/private}/**', 'CLAUDE.md'], ['(CLAUDE|AGENTS).md', 'AGENTS.md'], ['secrets/repo/*".md"', 'CLAUDE.md'], ['secrets/repo/CLAUDE.md|qq/zz', 'CLAUDE.md']]) {
+      const f = fixture();
+      const repo = join(f.dir, 'secrets', 'repo');
+      mkdirSync(repo, { recursive: true });
+      writeFileSync(join(repo, name), 'MARKER-LEAK-G\n');
+      mkdirSync(join(f.home, '.claude'), { recursive: true });
+      writeFileSync(join(f.home, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: [`Read(/${f.dir}/${text})`] } }));
+      const r = run(f, repo);
+      expect(r.status, r.stderr).toBe(0);
+      leaks(r, 'MARKER-LEAK-G');
+      expect(r.stderr, text).toContain(`instruction file ${join(repo, name)} not carried: the Read rule Read(/${f.dir}/${text}) from`);
+    }
+    // Neighbors: a rule that cannot cover a plain CLAUDE.md leaves it carried
+    for (const rule of ['Read(./.env)', 'Read(./.env.*)', 'Read(./secrets/**)', 'Read(.env)', 'Read(./docs/api.md)']) {
+      const f = fixture();
+      const repo = f.writeProject(JSON.stringify({ permissions: { deny: [rule] } }));
+      writeFileSync(join(repo, 'CLAUDE.md'), 'MARKER-NEIGHBOR\n');
+      const r = run(f, repo);
+      expect(r.status, r.stderr).toBe(0);
+      expect(appendedText(r), rule).toContain('MARKER-NEIGHBOR');
+      expect(r.stderr, rule).not.toContain('not carried: the Read rule');
+    }
+  }, 120000);
   it('(PS-18) a Read rule of the managed settings file keeps the pre-read from reading any import, the rules reach no copy, and a managed file that cannot be judged refuses the start', () => {
     const f = fixture();
     const repo = join(f.dir, 'repo');

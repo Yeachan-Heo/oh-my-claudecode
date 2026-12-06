@@ -5,7 +5,7 @@
 // carried project deny rule) and the per-file and total byte budgets.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp } from './_helpers.mjs';
 
@@ -799,20 +799,33 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(r.entries.map((e) => e.file).filter((f) => f.startsWith(dir))).toEqual([join(dir, 'CLAUDE.md')]);
     expect(r.warnings.some((w) => w.includes(join(dir, 'CLAUDE.md')) && w.includes('imports could not be read'))).toBe(true);
   });
-  it('(WI-77) a Read deny or ask rule keeps every import out of the pre-read: the chain files are carried, one line per file that names an existing import says why and what to do, a name that is no file is silent, and without a rule the imports are read as before', () => {
+  // A Read rule as the worker hands it to the pre-read: its text and the file it comes from.
+  const rule = (text, extra = {}) => ({ text, source: '/cfg/settings.json', ...extra });
+  it('(WI-77) with a Read rule that cannot cover the chain files no import is read and one line per file that names an existing import says why and what to do; a value that is no list of rules covers everything; without a rule the imports are read as before', () => {
     const files = { 'CLAUDE.md': 'MARKER-CHAIN-wi77\n- @a.md\n- @sub/b.md\n- @missing.md\n', 'AGENTS.md': '- @a.md\n', 'a.md': 'MARKER-A-wi77\n', 'sub/b.md': 'MARKER-B-wi77\n- @../c.md\n', 'c.md': 'MARKER-C-wi77\n' };
     const why = 'a Read deny or ask rule is configured, so imports are not pre-read; inline the imported text in the instruction file or remove the rule';
-    for (const readRule of [true, 'yes', 1, {}, [], 'false', 0]) {
+    {
       const dir = work(files);
-      const r = read(dir, { readRule });
-      expect(carried(r), JSON.stringify(readRule)).toEqual([join(dir, 'CLAUDE.md'), join(dir, 'AGENTS.md')]);
+      const r = read(dir, { readRules: [rule('Read(./.env)')] });
+      expect(carried(r)).toEqual([join(dir, 'CLAUDE.md'), join(dir, 'AGENTS.md')]);
       expect(r.entries[0].text).toContain('MARKER-CHAIN-wi77');
-      expect(r.warnings, JSON.stringify(readRule)).toEqual([
+      expect(r.warnings).toEqual([
         `instruction file ${join(dir, 'CLAUDE.md')}: 2 @path import(s) not read: ${why}`,
         `instruction file ${join(dir, 'AGENTS.md')}: 1 @path import(s) not read: ${why}`,
       ]);
     }
-    for (const options of [{}, { readRule: false }, { readRule: null }, { readRule: undefined }]) {
+    // A value that is no list of rules, or a rule that is no text, is a rule it cannot rule out: no chain file, no import.
+    for (const readRules of [true, 'yes', 1, {}, 'false', 0n]) {
+      const dir = work(files);
+      const r = read(dir, { readRules });
+      expect(carried(r), String(readRules)).toEqual([]);
+      expect(r.warnings, String(readRules)).toEqual([join(dir, 'CLAUDE.md'), join(dir, 'AGENTS.md')].map((f) => `instruction file ${f} not carried: the Read rule (unreadable) from an unreadable source may cover it (the pre-read judges a rule by a conservative segment test, not by the matching of the host); narrow the Read rule so it cannot cover the instruction file, or remove it`));
+    }
+    {
+      const dir = work(files);
+      expect(carried(read(dir, { readRules: [{ text: 7, source: '/cfg/s.json' }] }))).toEqual([]);
+    }
+    for (const options of [{}, { readRules: false }, { readRules: null }, { readRules: undefined }, { readRules: [] }]) {
       const dir = work(files);
       const r = read(dir, options);
       expect(carried(r), JSON.stringify(options)).toEqual([join(dir, 'CLAUDE.md'), join(dir, 'AGENTS.md'), join(dir, 'a.md'), join(dir, 'sub/b.md'), join(dir, 'c.md')]);
@@ -820,15 +833,142 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     }
     // A chain file without an import leaves no line, whatever the rule says.
     const plain = work({ 'CLAUDE.md': 'MARKER-PLAIN-wi77\n' });
-    const quiet = read(plain, { readRule: true });
+    const quiet = read(plain, { readRules: [rule('Read(./.env)')] });
     expect(carried(quiet)).toEqual([join(plain, 'CLAUDE.md')]);
     expect(quiet.warnings).toEqual([]);
     // A failing existence check cannot rule an import out: it counts as one (fail closed).
     const dir = work({ 'CLAUDE.md': '- @only.md\n', 'only.md': 'MARKER-ONLY-wi77\n' });
     const patched = loadPatched([[require('node:fs'), 'existsSync', (orig) => (p, ...a) => { if (String(p).endsWith('only.md')) throw new RangeError('injected'); return orig(p, ...a); }]]);
-    const r = patched.projectInstructions(dir, { home: join(tmp.dir, 'home'), readRule: true });
+    const r = patched.projectInstructions(dir, { home: join(tmp.dir, 'home'), readRules: [rule('Read(./.env)')] });
     expect(r.entries.map((e) => e.file).filter((f) => f.startsWith(dir))).toEqual([join(dir, 'CLAUDE.md')]);
     expect(r.warnings.filter((w) => w.includes(dir))).toEqual([`instruction file ${join(dir, 'CLAUDE.md')}: 1 @path import(s) not read: ${why}`]);
+  });
+  it('(WI-81) the segment test: a rule whose last component matches no segment of the path or the real path of a chain file leaves the file carried, every rule that may cover it refuses it, whatever the anchor of the pattern (whole-tool forms, a glob first, the last component, any depth, letter case, backslash, an unreadable shape)', () => {
+    const dir = work({ 'CLAUDE.md': 'MARKER-ROOT-wi81\n', 'CLAUDE.local.md': 'MARKER-LOCAL-wi81\n', '.claude/CLAUDE.md': 'MARKER-NESTED-wi81\n' });
+    const parent = work({ 'CLAUDE.md': 'MARKER-ANCESTOR-wi81\n', 'sub/CLAUDE.md': 'MARKER-SUB-wi81\n' });
+    const sub = join(parent, 'sub');
+    const abs = (d) => d.replace(/^\/+/, '');
+    // [rule text, the files of `dir` that stay carried]
+    const all = [join(dir, 'CLAUDE.md'), join(dir, 'CLAUDE.local.md'), join(dir, '.claude/CLAUDE.md')];
+    const noLocal = [join(dir, 'CLAUDE.md'), join(dir, '.claude/CLAUDE.md')];
+    const onlyLocal = [join(dir, 'CLAUDE.local.md')];
+    const table = [
+      // carried: the last component matches no segment
+      ['Read(./.env)', all], ['Read(./.env.*)', all], ['Read(./secrets/**)', all], ['Read(.env)', all], ['Read(secrets/)', all], ['Read(/other/**)', all],
+      ['Read(../private/**)', all], ['Read(//other/place/**)', all], [`Read(//${abs(dir)}/secrets/**)`, all], ['Read(~/notes/**)', all],
+      ['Read(./docs/api.md)', all], ['Read(./**/x.md)', all], ['Read(.//.env)', all], ['Read(//c/Users/alice/other)', all], ['Read(~someone/qq-none-x)', all],
+      // a name: the files with a segment that begins with it
+      ['Read(CLAUDE.local.md)', noLocal], ['Read(./CLAUDE.local.md)', noLocal], ['Read(/CLAUDE.local.md)', noLocal], ['Read(.//CLAUDE.local.md)', noLocal],
+      ['Read(./.claude/**)', [join(dir, 'CLAUDE.md'), join(dir, 'CLAUDE.local.md')]], ['Read(.claude)', [join(dir, 'CLAUDE.md'), join(dir, 'CLAUDE.local.md')]],
+      ['Read(CLAUDE.md)', onlyLocal], ['Read(./claude.md)', onlyLocal], ['Read(CLAUDE.m*)', onlyLocal], ['Read(./sub/CLAUDE.md)', onlyLocal], ['Read(/CLAUDE.md)', onlyLocal],
+      ['Read(.//CLAUDE.md)', onlyLocal], ['Read(/./CLAUDE.md)', onlyLocal], ['Read(sub//CLAUDE.md)', onlyLocal], [`Read(//${abs(dir)}/CLAUDE.m*)`, onlyLocal], [`Read(//${abs(dir)}/./CLAUDE.md)`, onlyLocal],
+      [`Read(//${abs(dir)}/../${basename(dir)}/CLAUDE.md)`, onlyLocal], ['Read(CLAUDE*)', []],
+      // a directory above the file: its name, whatever the anchor
+      [`Read(//${abs(dir)})`, []], [`Read(//${abs(dir)}/)`, []], [`Read(//${abs(dir)}/**)`, []], [`Read(//${abs(dir)}/*)`, []], [`Read(/${abs(dir)}/**)`, []], [`Read(//${abs(dir)}/./**)`, []],
+      [`Read(//c/${abs(dir)}/**)`, []], [`Read(//${basename(dirname(dir))}/${basename(dir)}/x/../**)`, []],
+      // everything: whole-tool forms and patterns whose last component begins with a glob character, ., .. or ~
+      ['Read', []], ['Read()', []], ['Read(*)', []], ['Read(**)', []], [' read ( * ) ', []], ['Read(', []], ['Readx(a)', []], ['Read(*.md)', []], ['Read(**/CLAUDE.md)', onlyLocal], ['Read({CLAUDE,x}.md)', []], ['Read(./[C]LAUDE.md)', []], ['Read(?LAUDE.md)', []], ['Read(!*)', []],
+      ['Read(!x)', []], ['Read(!./.env)', []], ['Read(./@(a|b))', []], ['Read(./+(a))', []], ['Read(./)', []], ['Read(.)', []], ['Read(/)', []], ['Read(/**)', []], ['Read(//)', []], ['Read(//**)', []], ['Read(~)', []], ['Read(~/**)', []], ['Read(./..)', []],
+      // a backslash
+      ['Read(CLAUDE\\.md)', []], ['Read(.\\.env)', []],
+      // an extglob in the middle of the component
+      ['Read(CLAUDE@(.md|x))', []],
+    ];
+    for (const [text, kept] of table) {
+      const r = read(dir, { readRules: [rule(text)], home: tmp.dir });
+      expect(carried(r).filter((f) => f.startsWith(dir)), text).toEqual(all.filter((f) => kept.includes(f)));
+      for (const f of all.filter((x) => !kept.includes(x))) expect(r.warnings, text).toContainEqual(expect.stringContaining(`instruction file ${f} not carried: the Read rule ${text} from /cfg/settings.json may cover it`));
+    }
+    // An ancestor file: the segments above the task directory count too.
+    const ancestor = (text) => carried(read(sub, { readRules: [rule(text)] })).filter((f) => f.startsWith(parent));
+    for (const text of ['Read(../)', 'Read(..)', 'Read(../CLAUDE.md)', 'Read(//x/CLAUDE.md)', 'Read', 'Read(*)', 'Read(**)', 'Read(*.md)', 'Read(**/CLAUDE.md)', 'Read(./[C]LAUDE.md)']) expect(ancestor(text), text).toEqual([]);
+    expect(ancestor('Read(../.env)')).toEqual([join(parent, 'CLAUDE.md'), join(sub, 'CLAUDE.md')]);
+    expect(ancestor('Read(./.env)')).toEqual([join(parent, 'CLAUDE.md'), join(sub, 'CLAUDE.md')]);
+    expect(ancestor('Read(./**/x.md)')).toEqual([join(parent, 'CLAUDE.md'), join(sub, 'CLAUDE.md')]);
+    // One rule among others is enough; the first that may cover names the line.
+    const mixed = read(dir, { readRules: [rule('Read(./.env)'), rule('Read(./CLAUDE.local.md)', { source: '/cfg/second.json' }), rule('Read(*)', { source: '/cfg/third.json' })] });
+    expect(mixed.warnings.find((w) => w.includes(join(dir, 'CLAUDE.local.md')))).toContain('from /cfg/second.json');
+    expect(mixed.warnings.find((w) => w.includes(join(dir, 'CLAUDE.md')))).toContain('Read(*) from /cfg/third.json');
+    // The rule text in the line is cut to 200 characters.
+    const long = read(dir, { readRules: [rule(`Read(${'*'.repeat(8000)})`)] });
+    expect(long.warnings[0]).toContain(`the Read rule ${`Read(${'*'.repeat(8000)})`.slice(0, 200)} from /cfg/settings.json may cover it`);
+    expect(long.warnings[0].length).toBeLessThan(700);
+    expect(long.warnings[0]).not.toContain('*'.repeat(201));
+  });
+  it('(WI-84) the segment test on the spellings of a path: a drive or UNC path with backslashes and another letter case, a link above the file, a managed or user rule whose anchor the test never looks at', () => {
+    const covers = (text, file = 'C:\\Repo\\CLAUDE.md', real = file) => instructions.readRuleCovers([{ text, source: '/s.json' }], [file, real]) !== null;
+    for (const text of ['Read(//c:/repo/**)', 'Read(//C:/REPO/CLAUDE.md)', 'Read(C:/repo/**)', 'Read(claude.md)', 'Read(CLAUDE.MD)', 'Read(*)', 'Read(repo)', 'Read(//c/Repo/**)', 'Read(//c/**)', 'Read(//C/repo/CLAUDE.md)', 'Read(//c/Repo)', 'Read(/c/Repo/**)']) expect(covers(text), text).toBe(true);
+    for (const text of ['Read(//c:/other/**)', 'Read(C:/repository/x/**)', 'Read(.env)', 'Read(secrets/)', 'Read(//c/other/**)']) expect(covers(text), text).toBe(false);
+    expect(covers('Read(//c/Users/alice/repo)', 'C:\\Users\\alice\\repo\\CLAUDE.md')).toBe(true);
+    expect(covers('Read(//c/Users/alice/repo/**)', 'C:\\Users\\alice\\repo\\CLAUDE.md')).toBe(true);
+    expect(covers('Read(//server/share/repo/**)', '\\\\server\\share\\repo\\CLAUDE.md')).toBe(true);
+    expect(covers('Read(//server/share/other/**)', '\\\\server\\share\\repo\\CLAUDE.md')).toBe(false);
+    // The anchor of a rule never decides: a managed or user rule in /path form, the forms with ./ and //.
+    for (const text of ['Read(/CLAUDE.md)', 'Read(.//CLAUDE.md)', 'Read(/./CLAUDE.md)', 'Read(//home/u/./repo/**)', 'Read(//home/u/../u/repo/CLAUDE.md)', 'Read(//home/u/repo//CLAUDE.md)']) expect(covers(text, '/home/u/repo/CLAUDE.md'), text).toBe(true);
+    // A rule that names the link to a directory above the file by its link name: the file is read by its physical path and the test does not see the rule (the one open case).
+    expect(covers('Read(//home/via/repo/**)', '/home/phys/repo/CLAUDE.md')).toBe(true); // repo
+    expect(covers('Read(//home/via/repo/CLAUDE.md)', '/home/phys/repo/CLAUDE.md')).toBe(true); // CLAUDE.md
+    expect(covers('Read(//home/via)', '/home/phys/repo/CLAUDE.md')).toBe(false); // the link name only
+    expect(covers('Read(//home/phys)', '/home/phys/repo/CLAUDE.md')).toBe(true);
+    // A real path that differs from the queue path counts too.
+    expect(covers('Read(//home/phys)', '/home/via/repo/CLAUDE.md', '/home/phys/repo/CLAUDE.md')).toBe(true);
+  });
+  it('(WI-85) the segment test on special characters, letter case folding and a leading blank: a rule with a brace, a group, a class, an alternative, a negation, a quote or a backslash anywhere covers everything, characters that the case-insensitive flag of the host folds together, a name with a leading blank', () => {
+    const covers = (text, file = '/home/u/repo/CLAUDE.md', real = file) => instructions.readRuleCovers([{ text, source: '/s.json' }], [file, real]) !== null;
+    // a special character anywhere in the pattern covers everything: the host may expand it
+    for (const text of ['Read(//home/u/{secrets,work/private}/**)', 'Read(//home/u/repo/{notes,y/CLAUDE.md})', 'Read(//home/u/@(secrets|work/private)/**)', 'Read(./(CLAUDE|AGENTS).md)', 'Read(//home/u/repo/CLAUDE.(md|txt))', 'Read(./a|b)', 'Read(./[a/b]/x)', 'Read(//home/u/Program Files (x86)/**)', 'Read(//home/u/x{a,b/c}y)']) expect(covers(text, '/home/u/secrets/proj/CLAUDE.md'), text).toBe(true);
+    for (const text of ['Read(//home/u/repo/*".md")', 'Read(//home/u/repo/*.m""d)', 'Read(//home/u/repo/CLAUDE.md|qq/zz)', 'Read(./CLAUDE.md|qq/zz)', 'Read(//home/u/repo/"CLAUDE.md")', 'Read(//home/u/*.pem )', 'Read(!./.env)', "Read(//home/u/repo/'CLAUDE.md')", 'Read(//home/u/repo/`CLAUDE.md`)', 'Read(//home/u/repo/CLAUDE}x)', 'Read(//home/u/repo/CLAUDE)x)', 'Read(//home/u/repo/CLAUDE]x)', 'Read(//home/u/repo/CLAUDE@x)', 'Read(//home/u/repo/CLAUDE+x)', 'Read(//home/u/repo/CLAUDE!x)', 'Read(//home/u/repo/CLAUDE|x)']) expect(covers(text, '/home/u/keys.pem /repo/CLAUDE.md'), text).toBe(true);
+    for (const text of ['Read(//home/u/repo/*".md")', 'Read(//home/u/repo/CLAUDE.md|qq/zz)', 'Read(//home/u/repo/"CLAUDE.md")', 'Read(!./.env)']) expect(covers(text), text).toBe(true);
+    // the neighbors: no special character, the last component names no segment
+    for (const text of ['Read(./secrets/**)', 'Read(//home/u/other/**)', 'Read(./docs/api.md)', 'Read(//home/u/secrets/CLAUDE.md.bak)', 'Read(./.env.*)', 'Read(./.env)']) expect(covers(text), text).toBe(false);
+    expect(covers('Read(//c/Users/alice/repo)')).toBe(true);
+    // the literal prefix of the last component ends at the first * or ?
+    expect(covers('Read(//home/u/repo/CLAUDE?x)')).toBe(true);
+    expect(covers('Read(//home/u/repo/CLAUDEs*)')).toBe(false);
+    expect(covers('Read(//home/u/repo/LAUDE.md)')).toBe(false); // the prefix must begin the segment, not lie inside it
+    // letter case folding of the host: the micro sign and the Greek mu, the final sigma
+    expect(covers('Read(//home/u/\u03a0\u0391\u03a3*)', '/home/u/\u03c0\u03b1\u03c3\u03c7\u03b1/repo/CLAUDE.md')).toBe(true);
+    expect(covers('Read(//home/u/\u00b5)', '/home/u/\u03bc/repo/CLAUDE.md')).toBe(true);
+    expect(covers('Read(./\u03b1\u03c3)', '/home/u/\u0391\u03a3/CLAUDE.md')).toBe(true);
+    expect(covers('Read(./\u03b1\u03c2)', '/home/u/\u0391\u03a3/CLAUDE.md')).toBe(true);
+    expect(covers('Read(//home/u/\u212aey)', '/home/u/key/CLAUDE.md')).toBe(true);
+    expect(covers('Read(//home/u/\u03b2\u03b2)', '/home/u/\u03b1\u03b1/CLAUDE.md')).toBe(false);
+    // a leading blank of a segment is not looked at
+    expect(covers('Read( tajne)', '/home/u/ tajne/repo/CLAUDE.md')).toBe(true);
+    expect(covers('Read(tajne)', '/home/u/ tajne/repo/CLAUDE.md')).toBe(true);
+    expect(covers('Read(./other)', '/home/u/ tajne/repo/CLAUDE.md')).toBe(false);
+    // a component that begins with a glob character covers everything, a suffix included
+    for (const text of ['Read(./secrets/*.key)', 'Read(./config/*.pem)', 'Read(./**/*.pem)', 'Read(./secrets/*.md)', 'Read(**/*.MD)', 'Read(//home/u/repo/*E.md)', 'Read(*.md)', 'Read(./?x)']) expect(covers(text), text).toBe(true);
+    expect(covers('Read(./*)')).toBe(true);
+  });
+  it('(WI-82) with a Read rule a chain file whose real path differs from its path in the queue is refused whatever the rule says, a link in the name or in a directory; without a rule the link is followed as before; a refused link does not hide the file it points to', () => {
+    const rules = () => [rule('Read(./.env)')];
+    const why = (f, target) => `instruction file ${f} not carried: a Read deny or ask rule is configured and the file is reached through a link (it resolves to ${target}), which the pre-read does not judge against the rule; replace the link with the file itself or remove the Read rule`;
+    const dir = work({ 'CLAUDE.md': 'MARKER-REAL-wi82\n', 'notes.md': 'MARKER-NOTES-wi82\n', 'AGENTS.md': 'MARKER-AGENTS-wi82\n', 'other/CLAUDE.md': 'MARKER-OTHERDIR-wi82\n' });
+    symlinkSync(join(dir, 'notes.md'), join(dir, 'CLAUDE.local.md'));
+    symlinkSync(join(dir, 'other'), join(dir, '.claude'));
+    const open = read(dir);
+    expect(carried(open)).toEqual([join(dir, 'CLAUDE.md'), join(dir, 'CLAUDE.local.md'), join(dir, 'AGENTS.md'), join(dir, '.claude/CLAUDE.md')]);
+    const r = read(dir, { readRules: rules() });
+    expect(carried(r)).toEqual([join(dir, 'CLAUDE.md'), join(dir, 'AGENTS.md')]);
+    expect(r.warnings).toEqual([why(join(dir, 'CLAUDE.local.md'), join(dir, 'notes.md')), why(join(dir, '.claude/CLAUDE.md'), join(dir, 'other/CLAUDE.md'))]);
+    // A link that comes first and points at a file of the chain: the link is refused, the file is carried by its own name.
+    const dir2 = work({ 'AGENTS.md': 'MARKER-TARGET-wi82\n' });
+    symlinkSync(join(dir2, 'AGENTS.md'), join(dir2, 'CLAUDE.local.md'));
+    const r2 = read(dir2, { readRules: rules() });
+    expect(carried(r2)).toEqual([join(dir2, 'AGENTS.md')]);
+    expect(r2.warnings).toEqual([why(join(dir2, 'CLAUDE.local.md'), join(dir2, 'AGENTS.md'))]);
+    // The refusal names no file content.
+    expect(JSON.stringify(r.warnings)).not.toContain('MARKER');
+  });
+  it('(WI-83) a rule test that throws refuses the file with one line that says what to do, and the other files go on', () => {
+    const dir = work({ 'CLAUDE.md': 'MARKER-ONE-wi83\n', 'AGENTS.md': 'MARKER-TWO-wi83\n' });
+    // text that throws when it is read: the test throws while it reads the rule.
+    const r = read(dir, { readRules: [{ get text() { throw new RangeError('injected'); }, source: '/cfg/s.json' }] });
+    expect(carried(r)).toEqual([]);
+    expect(r.warnings).toEqual([join(dir, 'CLAUDE.md'), join(dir, 'AGENTS.md')].map((f) => `instruction file ${f} could not be judged (error); not carried; check that the file and its directories are readable and start the worker again`));
+    // A null entry in the list is a rule that cannot be read: it covers.
+    expect(carried(read(dir, { readRules: [null] }))).toEqual([]);
   });
   it('(WI-78) the inline Markdown of a paragraph or a heading is not read: a text with nothing that starts an inline construct is scanned as it stands, a text with one hides its tokens and says so, a list item text is scanned whole', () => {
     const imports = (text, notes = null) => instructions.instructionImports(text, '/d', '/h', 'linux', notes);

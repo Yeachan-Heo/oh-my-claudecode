@@ -217,21 +217,25 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   if (onProvider) {
     try { projectRestrictions = settingsLib.projectRestrictions(settingsLib.projectSettingSources(gitCwd), gitCwd); }
     catch (e) { record({ ...baseRow, session_id: null, result: RESULT.ABORTED_PROJECT_SETTINGS, reason: String((e && e.message) || e).slice(0, 200) }); fail(2, `${e && e.message || e}; worker start aborted`); }
-    for (const s of projectRestrictions.skipped) console.error(`provider-worker: project settings file ${mask(s.file)}: ${s.rules} permission rule(s) and ${s.hooks} hook group(s) not carried (only deny and ask rules are carried)`);
+    for (const s of projectRestrictions.skipped) console.error(`provider-worker: project settings file ${mask(s.file)}: ${s.rules} permission rule(s) and ${s.hooks} hook group(s) not carried (only deny and ask rules are carried; put allow rules and hooks in the user settings or the profile if the worker needs them)`);
   }
-  // Whether the user settings file (the child runs with --setting-sources user, so the host judges
-  // its rules at tool time) or the host managed settings file (the host applies it above every other
-  // level and --setting-sources user does not switch it off) holds a Read deny or ask rule: with a
-  // rule in any source, with the carried project rules, the instruction pre-read reads no import. A
-  // missing file holds none; a file that cannot be judged refuses the start like a project settings
-  // file that cannot be judged. The managed path is the documented one per system, or
+  // The Read deny and ask rules of every settings source: the carried project rules (as written, with
+  // their file), the user settings file (the child runs with
+  // --setting-sources user, so the host judges its rules at tool time) and the host managed settings
+  // file (the host applies it above every other level and --setting-sources user does not switch it
+  // off). With a rule in any source the instruction pre-read reads no import, and carries a chain
+  // file only when no Read rule can cover it by the segment test (readRuleCovers in instructions.cjs). A missing file
+  // holds none; a file that cannot be judged refuses the start like a project settings file that
+  // cannot be judged. The managed path is the documented one per system, or
   // OMC_PROVIDER_MANAGED_SETTINGS_FILE for a test or an installation.
-  let readRule = false;
+  let readRules = [];
   if (onProvider) {
     try {
-      readRule = settingsLib.projectReadRule(projectRestrictions);
-      readRule = settingsLib.settingsReadRule(join(configDir, 'settings.json'), 'user') || readRule;
-      readRule = settingsLib.settingsReadRule(settingsLib.managedSettingsFile(env), 'managed') || readRule;
+      readRules = [
+        ...projectRestrictions.read,
+        ...settingsLib.settingsReadRules(join(configDir, 'settings.json'), 'user'),
+        ...settingsLib.settingsReadRules(settingsLib.managedSettingsFile(env), 'managed'),
+      ];
     } catch (e) { record({ ...baseRow, session_id: null, result: RESULT.ABORTED_PROJECT_SETTINGS, reason: String((e && e.message) || e).slice(0, 200) }); fail(2, `${e && e.message || e}; worker start aborted`); }
   }
   let endpoint; let token;
@@ -347,9 +351,10 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     }
     base = [...options, ...afterDashes];
     // Project instructions of the working directory, read here because a Read deny or ask rule in
-    // any settings source (readRule above) keeps the pre-read from reading the imports of the
-    // instruction files: it cannot confirm a read the rules protect, so it reads none of them (each
-    // file that names imports leaves one line that says why and what to do). The channel decides
+    // any settings source (readRules above) keeps the pre-read from reading the imports of the
+    // instruction files and from carrying a chain file that a Read rule may cover or that is
+    // reached through a link: it cannot confirm a read the rules protect, so it refuses what it
+    // cannot prove (each such file leaves one line that says why and what to do). The channel decides
     // the budget: the file road has its own wider total budget, the fallback road runs under the
     // execve byte budget with the bytes of the caller text already subtracted from it. An
     // instruction file never refuses the start: every refusal is one stderr line.
@@ -366,7 +371,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
         home,
         configDir,
         totalLimit: fileChannel ? instructionsLib.TOTAL_LIMIT_FILE : instructionBudget,
-        readRule,
+        readRules,
       });
     } catch (e) {
       // The reading itself failed (a failure the per-file guard could not contain): no instruction is carried, never a partial or unjudged one.
