@@ -25,7 +25,7 @@
 
 const { constants: fsConstants, existsSync, fstatSync, openSync, readSync, closeSync, readlinkSync, realpathSync, statSync } = require('node:fs');
 const { homedir } = require('node:os');
-const { dirname, isAbsolute, join, posix: posixPath, resolve, win32: win32Path } = require('node:path');
+const { basename, dirname, isAbsolute, join, posix: posixPath, resolve, win32: win32Path } = require('node:path');
 const { canonicalPath, canonicalPattern, matchForms, pathWithin } = require('./pathform.cjs');
 
 // The two canonical names per directory first, then AGENTS.md, then the nested .claude files the
@@ -106,11 +106,26 @@ const taskDirectory = (realCwd, platform = process.platform) => {
   const marker = platform === 'win32' ? Math.max(posix, realCwd.lastIndexOf('\\.omc\\team\\')) : posix;
   return marker > 0 ? realCwd.slice(0, marker) : realCwd;
 };
-// The directory and its ancestors up to the root of the file system, the directory first.
+// The directory and its ancestors, the directory first, the way the host lists them: it climbs from
+// its physical working directory (the real path of the process directory) while the directory is
+// not the file system root, so the root itself is not part of the chain. A directory is taken as
+// given (resolved lexically); a caller that works from a link path passes the physical path (see
+// physicalPath).
 function chainDirectories(dir) {
   const chain = [];
-  for (let d = resolve(dir); ; d = dirname(d)) { chain.push(d); if (dirname(d) === d) break; }
+  for (let d = resolve(dir); dirname(d) !== d; d = dirname(d)) chain.push(d);
   return chain;
+}
+// The physical path of a directory: its real path, or when the directory (or the tail of its path)
+// does not exist or cannot be read, the real path of the deepest ancestor that resolves with the
+// missing tail joined back on, so a working directory given through a link keeps its physical
+// ancestors whether or not it exists.
+function physicalPath(p) {
+  const abs = resolve(p);
+  try { return realpathSync(abs); } catch {
+    const parent = dirname(abs);
+    return parent === abs ? abs : join(physicalPath(parent), basename(abs));
+  }
 }
 
 // Text of one instruction file, or null when there is nothing to carry: a missing file (silently,
@@ -757,7 +772,6 @@ function scannedText(text, notes) {
 // elsewhere, default the platform of this process), so a Windows token is not joined under the
 // directory of its file; the joins use the same platform's spellings.
 function instructionImports(text, fileDir, home, platform = process.platform, notes = null) {
-  const out = [];
   const windows = platform === 'win32';
   const absolute = windows ? win32Path.isAbsolute : isAbsolute;
   const joinPaths = windows ? win32Path.join : join;
@@ -769,6 +783,7 @@ function instructionImports(text, fileDir, home, platform = process.platform, no
     // caller hears of it; an instruction file never refuses the start.
     if (notes) notes.push('its Markdown structure could not be read, so no import was taken from it');
   }
+  const found = new Set(); // the host keeps one entry per path too: a repeated import is one candidate
   for (const m of scanned.matchAll(IMPORT_RE)) {
     const token = m[1];
     let end = token.length;
@@ -776,15 +791,16 @@ function instructionImports(text, fileDir, home, platform = process.platform, no
     if (!end) continue;
     const cut = token.slice(0, end);
     const target = cut.startsWith('~') ? joinPaths(home || homedir(), cut.slice(1)) : cut;
-    out.push(absolute(target) ? target : joinPaths(fileDir, target));
+    found.add(absolute(target) ? target : joinPaths(fileDir, target));
   }
-  return out;
+  return [...found];
 }
 
 // The instruction entries for a session that works in `cwd`: one entry per file the host would load
 // with the project source on, in the order the host lists the files it loads (the chain of
-// directories root first, the names of one directory in the order of INSTRUCTION_NAMES), then the
-// files of the @path imports in the order they are found, deduplicated by resolved path, with the
+// directories of the physical working directory, root first and without the root itself, the names
+// of one directory in the order of INSTRUCTION_NAMES), then the files of the @path imports in the
+// order they are found, deduplicated by path text before any disk work and by resolved path, with the
 // import depth limit IMPORT_DEPTH (the imports beyond the depth are summarized in one line at the
 // end). Options: home (the home of the worker), configDir (the config directory, an allowed area
 // root; default the .claude directory of home), totalLimit (the total budget of the sections; null:
@@ -804,6 +820,18 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
   const entries = [];
   const seen = new Set();
   const queue = [];
+  // Every candidate path text is judged once, before any disk work: a text already queued (or already
+  // counted beyond the depth limit) stands for the same file, so a file that repeats one import many
+  // times costs one candidate, not one existence check and one path resolution per repeat. The host
+  // keeps the same set of the paths it has visited and has no other limit on the number of imports.
+  // The queue is ordered by depth, so the first occurrence of a text is the shallowest one.
+  const queued = new Set();
+  const enqueue = (file, depth, chain, above) => {
+    if (queued.has(file)) return false;
+    queued.add(file);
+    queue.push({ file, depth, chain, above });
+    return true;
+  };
   const configDirectory = configDir || join(home || homedir(), '.claude');
   // The instruction file the host loads through the user source (the child runs with
   // --setting-sources user): the user CLAUDE.md of the config directory. A chain or an import must
@@ -821,7 +849,7 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
   // directories above it as above), never the unresolved link path. A working directory without the
   // marker (a plain task directory of a team without worktrees, or a worktree layout whose state is
   // outside the repository) is its own task directory.
-  const realCwd = (() => { try { return realpathSync(cwd); } catch { return resolve(cwd); } })();
+  const realCwd = physicalPath(cwd);
   const taskDir = taskDirectory(realCwd);
   const aboveTask = (dir) => {
     let d;
@@ -849,8 +877,10 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
   const userAskF = typeof userAskFn === 'function' ? userAskFn : () => false;
   const managedDenyF = typeof managedDenyFn === 'function' ? managedDenyFn : () => false;
   const managedAskF = typeof managedAskFn === 'function' ? managedAskFn : () => false;
-  for (const dir of chainDirectories(cwd).reverse()) { // root first, like the host lists the files it loads
-    for (const name of INSTRUCTION_NAMES) queue.push({ file: join(dir, name), depth: 0, chain: true, above: aboveTask(dir) });
+  // The chain walks the physical working directory (realCwd), like the host: a working directory
+  // named through a link must not carry the instruction files of the ancestors of the link.
+  for (const dir of chainDirectories(realCwd).reverse()) { // root first, like the host lists the files it loads
+    for (const name of INSTRUCTION_NAMES) enqueue(join(dir, name), 0, true, aboveTask(dir));
   }
   let total = 0; // bytes of UTF-8 of the sections carried so far, against the budget
   const beyondDepth = []; // the import targets beyond the depth limit, summarized in one line
@@ -899,10 +929,10 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
     entries.push({ file, text });
     total += joinBytes + sectionBytes;
     if (depth >= IMPORT_DEPTH) {
-      for (const imp of importsOf(file, text, real)) if (existsSync(imp)) beyondDepth.push(imp);
+      for (const imp of importsOf(file, text, real)) if (!queued.has(imp) && queued.add(imp) && existsSync(imp)) beyondDepth.push(imp);
       continue;
     }
-    for (const imp of importsOf(file, text, real)) queue.push({ file: imp, depth: depth + 1, chain: false, above: false });
+    for (const imp of importsOf(file, text, real)) enqueue(imp, depth + 1, false, false);
   }
   if (beyondDepth.length) warnings.push(`instruction imports beyond the import depth limit ${IMPORT_DEPTH}: ${beyondDepth.length} skipped (first: ${beyondDepth[0]})`);
   return { entries, warnings };

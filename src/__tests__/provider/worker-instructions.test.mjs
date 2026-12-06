@@ -858,6 +858,64 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(many.ms).toBeLessThan(4000);
     function timed(text) { const t0 = Date.now(); const found = imports(text); return { found, ms: Date.now() - t0 }; }
   });
+  it('(WI-62) the chain walks the physical working directory like the host: a working directory named through a link carries the files of the ancestors of its target, never those of the link, and the file-system root is not part of the chain', () => {
+    expect(instructions.chainDirectories('/a/b/c')).toEqual(['/a/b/c', '/a/b', '/a']);
+    expect(instructions.chainDirectories('/')).toEqual([]);
+    const base = work({ 'real/CLAUDE.md': 'MARKER-REAL-PARENT-wi62\n', 'real/proj/AGENTS.md': 'MARKER-PROJ-wi62\n', 'alias/CLAUDE.md': 'MARKER-ALIAS-PARENT-wi62\n', 'real/proj/sub/CLAUDE.md': 'MARKER-SUB-wi62\n' });
+    symlinkSync(join(base, 'real', 'proj'), join(base, 'alias', 'link')); // the working directory itself is a link
+    symlinkSync(join(base, 'real'), join(base, 'alias', 'upper')); // an ancestor of the working directory is a link
+    symlinkSync(join(base, 'real', 'nowhere'), join(base, 'alias', 'dangling')); // a link to a directory that does not exist
+    const texts = (r) => r.entries.map((e) => e.text).join('\n');
+    for (const cwd of [join(base, 'alias', 'link'), join(base, 'alias', 'upper', 'proj'), join(base, 'alias', 'upper', 'proj', 'sub', '..')]) {
+      const r = read(cwd);
+      expect(texts(r), cwd).toContain('MARKER-REAL-PARENT-wi62');
+      expect(texts(r), cwd).toContain('MARKER-PROJ-wi62');
+      expect(texts(r), cwd).not.toContain('MARKER-ALIAS-PARENT-wi62');
+      expect(carried(r), cwd).toContain(join(base, 'real', 'CLAUDE.md')); // the files are named by their physical path, as the host names them
+      expect(r.warnings, cwd).toEqual([]);
+    }
+    const sub = read(join(base, 'alias', 'upper', 'proj', 'sub'));
+    expect(texts(sub)).toContain('MARKER-SUB-wi62');
+    expect(texts(sub)).toContain('MARKER-REAL-PARENT-wi62');
+    expect(texts(sub)).not.toContain('MARKER-ALIAS-PARENT-wi62');
+    // A working directory that does not exist keeps the physical ancestors that do: nothing throws,
+    // and the link directory above it is not walked.
+    const missing = read(join(base, 'alias', 'link', 'missing', 'deeper'));
+    expect(texts(missing)).toContain('MARKER-PROJ-wi62');
+    expect(texts(missing)).toContain('MARKER-REAL-PARENT-wi62');
+    expect(texts(missing)).not.toContain('MARKER-ALIAS-PARENT-wi62');
+    expect(() => read(join(base, 'alias', 'dangling'))).not.toThrow();
+    expect(texts(read(join(base, 'alias', 'dangling')))).toContain('MARKER-ALIAS-PARENT-wi62'); // the parent of a dangling link is a real directory and stays in the chain
+    // The area boundary follows the physical layout: a chain file above the physical task directory
+    // is the machine rules chain, an import of it from inside is refused, whichever route names it.
+    const viaLink = work({ 'real/CLAUDE.md': 'MARKER-OUT-wi62\n', 'real/proj/CLAUDE.md': '- @../CLAUDE.md\n' });
+    symlinkSync(join(viaLink, 'real', 'proj'), join(viaLink, 'door'));
+    const r = read(join(viaLink, 'door'));
+    expect(carried(r)).toContain(join(viaLink, 'real', 'CLAUDE.md')); // as a chain file above the task directory
+    expect(carried(r).filter((f) => f === join(viaLink, 'real', 'CLAUDE.md')).length).toBe(1);
+  });
+  it('(WI-63) a candidate import path is judged once before any disk work: a file that repeats one import hundreds of thousands of times is one candidate, in bounded time, and one beyond the depth limit counts once', () => {
+    const imports = (text) => instructions.instructionImports(text, '/d', '/h');
+    expect(imports('@x.md\n'.repeat(1000))).toEqual(['/d/x.md']);
+    expect(imports('@x.md @./x.md @sub/../x.md @y.md @x.md\n')).toEqual(['/d/x.md', '/d/y.md']); // one entry per path, the first occurrence orders it
+    const body = `${'@dup.md '.repeat(110000)}\n`; // about 880 KB, under the per-file limit
+    expect(Buffer.byteLength(body)).toBeLessThan(1024 * 1024);
+    const dir = work({ 'CLAUDE.md': body, 'dup.md': 'MARKER-DUP-wi63\n' });
+    const t0 = Date.now();
+    const r = read(dir, { totalLimit: null });
+    const ms = Date.now() - t0;
+    expect(carried(r)).toEqual([join(dir, 'CLAUDE.md'), join(dir, 'dup.md')]);
+    expect(r.warnings).toEqual([]);
+    expect(ms).toBeLessThan(1500);
+    // The repeats at the import depth limit are counted once as well.
+    const deep = work({ 'CLAUDE.md': '@l1.md\n', 'l1.md': '@l2.md\n', 'l2.md': '@l3.md\n', 'l3.md': '@l4.md\n', 'l4.md': `${'@l5.md '.repeat(20000)}\n`, 'l5.md': 'MARKER-L5-wi63\n' });
+    const d = read(deep, { totalLimit: null });
+    expect(carried(d)).toEqual(['CLAUDE.md', 'l1.md', 'l2.md', 'l3.md', 'l4.md'].map((n) => join(deep, n)));
+    expect(d.warnings.some((w) => w.includes('beyond the import depth limit') && w.includes(': 1 skipped'))).toBe(true);
+    // The text of an import already queued at a shallower depth is not queued again at a deeper one.
+    const mixed = work({ 'CLAUDE.md': '@a.md @b.md\n', 'a.md': '@b.md\n', 'b.md': 'MARKER-B-wi63\n' });
+    expect(carried(read(mixed))).toEqual(['CLAUDE.md', 'a.md', 'b.md'].map((n) => join(mixed, n)));
+  });
   it('(WI-26) the pre-read opens the validated resolved target: a queue link retargeted after the validation cannot smuggle the new target in', () => {
     const dir = work({ 'CLAUDE.md': '- @link.md\n' });
     writeFileSync(join(dir, 'plain.md'), 'MARKER-PLAIN-WI26\n');
