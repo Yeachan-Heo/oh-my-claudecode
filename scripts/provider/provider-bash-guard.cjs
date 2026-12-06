@@ -1578,18 +1578,38 @@ const commandStateDenial = (text) => {
   return pathWriteDenial(text);
 };
 // The name of the program of a statement, built by an expansion or a glob: after the assignments and wrappers the walk knows, the command word holds $, a backtick, * ? [ { or a ~ that is not
-// its first character (/usr/bin/tm?x, $T, tm${x}ux, "$PYTHON"), or it stands glued to a substitution or a brace that the split of the statements cut off (k$(printf ill)-server runs a program the guard cannot name:
-// the word before the cut ends the segment without a blank, and the word behind a closing ) or } starts it). The program that runs is not the one the text names, so any verb of any program could hide behind it;
-// the guard refuses the statement whatever the rest holds. A lone [ or [[ is the test builtin, a lone $! $$ $? $# $- is no program, and name+=value and name[i]=value are assignments. The price: $EDITOR file, "$PYTHON" x.py, $HOME/bin/tool, ./*.sh.
+// its first character (/usr/bin/tm?x, $T, tm${x}ux, "$PYTHON"); a word glued to a substitution or a brace is looked for by expansionAtCommand below. The program that runs is not the one the text names,
+// so any verb of any program could hide behind it; the guard refuses the statement whatever the rest holds. A lone [ or [[ is the test builtin, a lone $! $$ $? $# $- is no program, and name+=value and
+// name[i]=value are assignments. The price: $EDITOR file, "$PYTHON" x.py, $HOME/bin/tool, ./*.sh.
 const BUILT_PROGRAM_MESSAGE = 'the name of the program is built by an expansion or a glob ($, `, * ? [ {, ~ inside the word), so the guard cannot tell which program runs and a program that kills or ends sessions could hide behind it; write the name of the program literally (python3 x.py, vim file, /usr/bin/ls)';
-const builtProgramName = (t, segment, offset, text) => {
+const BUILT_ASSIGNMENT = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/;
+const builtProgramName = (t) => {
   const word = t[0];
-  if (word === '[' || word === '[[' || /^\$[!$?#-]$/.test(word) || /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/.test(word)) return false; // the test builtin, a special parameter that starts a continued line (kill -9 \<newline>$!) and an assignment that the walk of the prefix does not know (pid+=, pid[0]=)
-  if (/[$`*?[{]|.~/.test(word)) return true;
-  if (t.length !== 1) return false;
-  const end = offset + segment.length;
-  if (/\S$/.test(segment) && /^(?:\$\(|`|\{)/.test(text.slice(end, end + 2))) return true; // glued to the substitution or the brace behind it
-  return offset > 0 && /^\S/.test(segment) && /[)}]/.test(text[offset - 1]); // glued to the substitution or the brace before it
+  if (word === '[' || word === '[[' || /^\$[!$?#-]$/.test(word) || BUILT_ASSIGNMENT.test(word)) return false; // the test builtin, a special parameter that starts a continued line (kill -9 \<newline>$!) and an assignment that the walk of the prefix does not know (pid+=, pid[0]=)
+  return /[$`*?[{]|.~/.test(word);
+};
+// A substitution ($( ), a pair of backticks) or a brace expansion ({a,b}, {u..u}) that stands in the command word: the statement before it is only assignments and wrappers (or nothing), or it is a word glued to it
+// (k$(printf ill)-server, tm{u..u}x), and not the value of an assignment (x=$(date)). The split of the statements cuts the word at these characters, so the word is looked for here, on the whole text.
+// A command word that starts with $( is refused as before; one that starts with a backtick passes when the pair of backticks is the whole word (markdown in a heredoc body), and is refused when the word goes on
+// behind the closing backtick or stands glued before the opening one.
+const EXPANSION_LIMIT = 2000;
+const expansionAtCommand = (text) => {
+  let seen = 0;
+  for (const m of text.matchAll(/\$\((?!\()|`|\{/g)) {
+    if (m[0] === '{' && (text[m.index - 1] === '$' || !/^[^{}\s]*(?:,|\.\.)[^{}\s]*\}/.test(text.slice(m.index + 1)))) continue; // ${...} and a brace that expands to nothing (a group, a block, a word without comma or ..)
+    if (m[0] === '`' && (text.slice(0, m.index).match(/`/g) || []).length % 2 === 1) continue; // a closing backtick
+    if (++seen > EXPANSION_LIMIT) return WRAPPER_LIMIT_MSG;
+    const before = text.slice(0, m.index).split(/&&|\|\||[;&|\n]/).pop();
+    const glued = before.length > 0 && !/\s$/.test(before);
+    if (glued && BUILT_ASSIGNMENT.test(before.trim().split(/\s+/).pop())) continue; // the value of an assignment
+    const words = killStatementPrefix(before);
+    if (words === WRAPPER_LIMIT_HIT) continue; // the walks of the command report the limit
+    if (!(words === null || words.length === 0 || (glued && words.length === 1))) continue; // an argument of a program
+    if (m[0] !== '`') return BUILT_PROGRAM_MESSAGE;
+    const close = text.indexOf('`', m.index + 1);
+    if (glued || (close >= 0 && /[^\s;&|()<>{}]/.test(text[close + 1] ?? ' '))) return BUILT_PROGRAM_MESSAGE;
+  }
+  return null;
 };
 let netState = null;
 const unclassifiedAlternatives = (raw) => {
@@ -1756,6 +1776,8 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
   if (substitution) return substitution;
   const state = commandStateDenial(text);
   if (state) return state;
+  const expanded = expansionAtCommand(text);
+  if (expanded) return expanded;
   const listed = processLoopDenial(text);
   if (listed) return listed;
   const behindXargs = xargsShellBodyDenial(stripped);
@@ -1826,7 +1848,7 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
     }
     if (n >= WRAPPER_LOOP_LIMIT && t.length) return WRAPPER_LIMIT_MSG; // fail-closed: the walk ended inside the wrappers, the command behind them is not analyzed
     if (!t.length) continue;
-    if (builtProgramName(t, segment, offset, text)) return BUILT_PROGRAM_MESSAGE;
+    if (builtProgramName(t)) return BUILT_PROGRAM_MESSAGE;
     const name = base(t[0]);
     const bareName = stem(name);
     const launcher = launcherName(name, t.slice(1));

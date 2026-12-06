@@ -499,7 +499,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
   });
   it('(27f) env with an option and no command prints the environment and is refused (fail-closed); a command behind the options keeps the ordinary analysis', () => {
     const blocked = ["env -S ''", "env -S ' '", 'env -u X', 'env -i', 'env -C /tmp', 'env --unset X', 'env -S', 'env -u X printenv', "env -S '' printenv"];
-    const passed = ['env FOO=1 ls', 'env FOO=1', "env -S 'echo hi'", 'env -u X ls', 'env -C /tmp ls', 'env -S "-i ls"', 'env -i FOO=1 "$(which ls)" x']; // an assignment in the option list keeps env passing: the segment split behind VAR=$(...) can hide the pressed command
+    const passed = ['env FOO=1 ls', 'env FOO=1', "env -S 'echo hi'", 'env -u X ls', 'env -C /tmp ls', 'env -S "-i ls"']; // an assignment in the option list keeps env passing: the segment split behind VAR=$(...) can hide the pressed command
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond("env -S ''"))).toMatch(/printing environment/);
   });
@@ -862,8 +862,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const passed = [
         "sudo --unknown-opt val ls",
         "sudo --foo val kill 1234",
-        "pid=$!; sudo --foo val kill $pid",
-        "timeout $(echo 5) sleep 1"
+        "pid=$!; sudo --foo val kill $pid"
       ];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond('sudo --unknown-opt val kill -9 -1'))).toMatch(/kill to every process/);
@@ -1371,7 +1370,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
   it('(42a) a program name built by an expansion or a glob is refused whatever the rest holds: the probes of the review and the cases of the former tmux readings', () => {
     const blocked = ['/usr/bin/tm?x kill-ser', '/usr/bin/tm?x kill-ses -a', '/usr/bin/tm?x killp -t %0', '/usr/bin/tm?x kill-pane -a -t %0', '/usr/bin/tm?x k$(printf ill)-server', "/usr/bin/tm?x run 'kill -9 -1'", 'tm{u..u}x kill-ser',
       '/usr/bin/tm?x kill-server', 'tmux kill-ser', '/usr/bin/tm?x respawnp -k -t %0', '/usr/bin/tm?x detach -a -P', '/usr/bin/tm?x send -t %0 C-c', '"$T" kill-ser', '$T killw -t x', '$T kill-ser$x', '$T ki$x', '$T kil$(echo l-server)',
-      '$T k?ll-server', '$(which tmux) k$(printf ill)-server', 'tm${x}ux ls', '$(printf x)ux ls', 'ls$(echo)', '/bin/l[s]', 'x~y ls', 'echo hi | $T go', 'true && $T go', "bash -c '$T go'", 'sudo $T go', 'foo=1 $T go', 'echo ok; /usr/bin/p?s'];
+      '$T k?ll-server', '$(which tmux) k$(printf ill)-server', 'tm${x}ux ls', '$(printf x)ux ls', 'ls$(echo)', '/bin/l[s]', 'x~y ls', 'echo hi | $T go', 'true && $T go', "bash -c '$T go'", 'sudo $T go', 'foo=1 $T go', 'echo ok; /usr/bin/p?s', 'env $(printf t)mux kill-ser', 'nice $(printf k)ill -9 -1', 'timeout 5 $(printf t)mux go', '{kill,-9,-1}', 'true; {kill,-9,-1}', '`printf t`mux go', 'k`printf ill`l -9 -1', 'echo hi | {kill,-9,-1}'];
     expect(blocked.filter((c) => !denied(respond(c)))).toEqual([]);
     for (const c of ['/usr/bin/tm?x kill-ser', '"$T" kill-ser', 'tm{u..u}x kill-ser', '$EDITOR file']) {
       expect(reasonOf(respond(c)), c).toMatch(/the name of the program is built by an expansion or a glob/);
@@ -1379,9 +1378,9 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     }
   });
   it('(42b) the price of the rule for a built program name is refused, and the neighbours that name the program literally pass', () => {
-    const price = ['$EDITOR file', '"$PYTHON" x.py', 'timeout "$T" sleep 1', 'sudo $OPTS ls -l', 'nice $N make test', 'env $VARS make', 'f() { "$@"; }', 'ssh localhost "$CMD"', '$HOME/bin/tool', './*.sh'];
+    const price = ['$EDITOR file', '"$PYTHON" x.py', 'timeout "$T" sleep 1', 'sudo $OPTS ls -l', 'nice $N make test', 'env $VARS make', 'f() { "$@"; }', 'ssh localhost "$CMD"', '$HOME/bin/tool', './*.sh', 'timeout $(echo 5) sleep 1', 'env -i FOO=1 "$(which ls)" x'];
     expect(price.filter((c) => !denied(respond(c)))).toEqual([]);
-    const passed = ['[ -f x ] && echo ok', '[[ -n $x ]] && echo y', 'pid[0]=1; echo done', 'echo $HOME', '~/bin/tool', 'ls *.js', 'for f in *.js; do echo $f; done', 'if [ -f a ]; then ls; fi', 'x=$(date); echo "$x"', 'echo hi | grep ?', 'FOO=1 ls', 'grep -r "a*b" src', 'echo ${x:-1}', 'python3 x.py', 'vim file', 'echo $(date)'];
+    const passed = ['[ -f x ] && echo ok', '[[ -n $x ]] && echo y', 'pid[0]=1; echo done', 'echo $HOME', '~/bin/tool', 'ls *.js', 'for f in *.js; do echo $f; done', 'if [ -f a ]; then ls; fi', 'x=$(date); echo "$x"', 'echo hi | grep ?', 'FOO=1 ls', 'grep -r "a*b" src', 'echo ${x:-1}', 'python3 x.py', 'vim file', 'echo $(date)', '`date`', 'echo `date`', 'x=`date`; echo $x', 'x=a$(date)', 'cat <<EOF\n{"a": 1}\nEOF', 'echo {a,b}', 'f() { ls; }; f', 'echo ${x}ux', 'echo a$(date)b'];
     expect(passed.filter((c) => denied(respond(c)))).toEqual([]);
   });
   it('(42c) a tmux format names only variables of the tmux format table, and the refusal says why: the environment of the server holds the proxy credentials and keys', () => {
