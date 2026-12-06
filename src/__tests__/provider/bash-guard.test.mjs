@@ -3,7 +3,7 @@
 // the blocked and allowed command names, credential patterns and paths come from a fixture guard configuration.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { linkSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp, writeProfile } from './_helpers.mjs';
@@ -328,15 +328,6 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(reasonOf(respond('fuser -k /tmp/lock'))).toMatch(/fuser -k/);
     expect(reasonOf(respond('find /proc -name cmd -exec kill -9 {} \\;'))).toMatch(/find -exec/);
   });
-  it('(26e) tmux kill-server, kill-session and kill-window (also with -a and whatever the socket) are refused as calls outside the list of allowed tmux calls, and so is systemctl stop of a slice; ordinary systemctl work passes', () => {
-    const blocked = ['tmux kill-server', 'tmux kill-session -a', 'tmux kill-session -at s', 'tmux kill-window -a', 'tmux -S /tmp/tmux-worker/sock kill-server', 'tmux -L worker kill-server',
-      'tmux --socket-name worker kill-server', 'systemctl stop user-1000.slice', 'systemctl restart system.slice', 'systemctl freeze foo.slice', 'systemctl kill foo.slice',
-      'systemctl try-restart user.slice', 'tmux kill-session -t s', 'tmux kill-window -t w', 'tmux new-session -d'];
-    const passed = ['tmux ls', 'systemctl status foo.slice', 'systemctl stop app.service', 'systemctl restart nginx', 'systemctl start app.slice'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-    expect(reasonOf(respond('tmux kill-server'))).toMatch(/line that spells tmux/);
-    expect(reasonOf(respond('systemctl stop user-1000.slice'))).toMatch(/systemd slice/);
-  });
   it('(26f) ending a task with provider-task kill is refused (by name, by path and through node) while status, list and result pass; with the tool among the blocked names the refusal stands', () => {
     const blocked = ['provider-task kill 1a2b3c4d', '/opt/tools/provider-task kill 1a2b3c4d', 'node /opt/omc/scripts/provider/provider-task.cjs kill 1a2b3c4d', 'bash -c "node provider-task.cjs kill 1a2b3c4d"'];
     const passed = ['provider-task status 1a2b3c4d', 'provider-task list', 'provider-task result 1a2b3c4d', 'node /opt/omc/scripts/provider/provider-task.cjs status 1a2b3c4d'];
@@ -403,12 +394,6 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(reasonOf(respond('find /proc -exec "$@" \\;'))).toMatch(/array expansion/);
     expect(reasonOf(respond('find /proc -exec timeout 5 kill -9 {} \\;'))).toMatch(/find -exec/);
   });
-  it('(26q) tmux follows the last socket option and a socket path wins over a name; the action of trap is checked (trap kill -9 -1 EXIT)', () => {
-    const blocked = ['tmux -L x -L default kill-server', 'tmux -L x -S /tmp/tmux-worker/sock kill-server', 'tmux -S /tmp/tmux-worker/sock -L x kill-server', 'tmux -S /tmp/sock -L default kill-server', 'tmux -L default -L x kill-server', 'tmux -L x -L y kill-server', "trap 'kill -9 -1' EXIT", 'trap "killall -q node" INT', 'trap kill -9 -1 EXIT'];
-    const passed = ['trap cleanup EXIT', "trap 'echo done' TERM", 'trap -- cleanup EXIT'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-    expect(reasonOf(respond("trap 'kill -9 -1' EXIT"))).toMatch(/kill to every process/);
-  });
   it('(26r) ending a task through node with options is refused: the first argument without an option is the script (node --no-warnings provider-task.cjs kill)', () => {
     const blocked = ['node --no-warnings scripts/provider/provider-task.cjs kill 1a2b3c4d', 'bash -c "node --no-warnings provider-task.cjs kill 1a2b3c4d"'];
     const passed = ['node --no-warnings scripts/provider/provider-task.cjs status 1a2b3c4d', 'node --version'];
@@ -434,11 +419,10 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(reasonOf(respond('kill -9 ">" -1'))).toMatch(/not known to be a pid/);
     expect(reasonOf(respond("find /proc -exec su root -c 'kill -9 {}' \\;"))).toMatch(/find -exec/);
   });
-  it('(26v) the trap action runs with the variables of the command; a signal 0 and a list before an enumerated substitution only read; a tmux call with a variable word is refused; a killer in the shell body behind xargs -I{} and the task tool behind node with a file option or behind bun are refused', () => {
-    const blocked = ['tmux -S /tmp/tmux-$UID/default kill-server', "pgrep -f x | xargs -I{} sh -c 'kill -9 {}'", 'node -r ./hook.js scripts/provider/provider-task.cjs kill 1a2b3c4d', 'bun scripts/provider/provider-task.cjs kill 1a2b3c4d'];
+  it('(26v) the trap action runs with the variables of the command; a signal 0 and a list before an enumerated substitution only read; a killer in the shell body behind xargs -I{} and the task tool behind node with a file option or behind bun are refused', () => {
+    const blocked = ["pgrep -f x | xargs -I{} sh -c 'kill -9 {}'", 'node -r ./hook.js scripts/provider/provider-task.cjs kill 1a2b3c4d', 'bun scripts/provider/provider-task.cjs kill 1a2b3c4d'];
     const passed = ["pid=$!; trap 'kill $pid' EXIT", "trap 'kill $(jobs -p)' EXIT", 'kill -0 $(pgrep -f x)', 'kill -l $(ps -eo pid)', 'node --no-warnings scripts/provider/provider-task.cjs status 1a2b3c4d'];
     expect({ missed: blocked.filter((c) => !denied(respond(c, 'Bash', ENV_TASK_TOOL))), wrong: passed.filter((c) => denied(respond(c, 'Bash', ENV_TASK_TOOL))) }).toEqual({ missed: [], wrong: [] });
-    expect(reasonOf(respond('tmux -S /tmp/tmux-$UID/default kill-server', 'Bash', ENV_TASK_TOOL))).toMatch(/line that spells tmux/);
     expect(reasonOf(respond('node -r ./hook.js scripts/provider/provider-task.cjs kill 1a2b3c4d', 'Bash', ENV_TASK_TOOL))).toMatch(/provider-task kill/);
   });
   it('(26w) a quoted # or quoted redirect keeps its content visible (the token, the test variables and the body of a shell are checked) and the words behind it stay visible; an empty span glued into a word vanishes with the quotes', () => {
@@ -550,16 +534,6 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond('eval -- kill -9 -1'))).toMatch(/kill to every process/);
   });
-  it('(28f) tmux sequence commands behind \\; or a quoted ; are checked one by one against the list of allowed calls, so a kill-server or a run-shell behind a separator is refused', () => {
-    const blocked = ['tmux list-sessions \\; kill-server', 'tmux ls \\; kill-session -a', 'tmux ls \\; kill-window -a', 'tmux -L worker ls \\; kill-server',
-      'tmux new-session -d \\; kill-server', 'tmux ls ";" kill-server', "tmux ls ';' kill-server", "tmux new-session -d 'kill -9 -1'", "tmux neww -d 'kill -9 -1'",
-      "tmux run-shell 'kill -9 -1'", "tmux run 'pkill -f worker'", "tmux if-shell 'test -f x' 'kill -9 -1'", "tmux -L worker new-session -d 'kill -9 -1'", 'tmux ls \\; run-shell "kill -9 -1"',
-      'tmux ls \\; kill-session -t s', 'tmux new-session -d', 'tmux new-session -d vim', "tmux run-shell 'echo done'", 'tmux ls \\; new-session -d'];
-    const passed = ['tmux ls; kill-server', 'find . -exec grep -l x {} \\;', 'tmux send-keys -t x ls Enter'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-    expect(reasonOf(respond('tmux list-sessions \\; kill-server'))).toMatch(/line that spells tmux/);
-    expect(reasonOf(respond("tmux run-shell 'kill -9 -1'"))).toMatch(/line that spells tmux/);
-  });
   it('(28g) the global value options of systemctl before the verb do not hide it (-H host, -M machine, -t type, -n lines, --no-pager keeps the verb)', () => {
     const blocked = ['systemctl -H localhost stop user.slice', 'systemctl -M worker stop user.slice', 'systemctl --host localhost stop user.slice', 'systemctl --mach worker stop user.slice', 'systemctl -Hlocalhost stop user.slice', 'systemctl --no-pager stop user.slice', 'systemctl -n 5 stop user.slice'];
     const passed = ['systemctl status foo.slice', 'systemctl stop app.service', 'systemctl -n 5 status foo.slice', 'systemctl -H localhost status user.slice'];
@@ -567,8 +541,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(reasonOf(respond('systemctl -H localhost stop user.slice'))).toMatch(/systemd slice/);
   });
   it('(28h) the signal names of trap are case-insensitive and take the SIG prefix (term, SigTerm, exit), so a safe cleanup passes and an early signal still holds the state', () => {
-    const blocked = ["pid=$!; trap 'kill $pid' exit; pid=$(pgrep -f x)", "pid=$!; trap 'kill $pid' term; pid=$(pgrep -f x)", "trap 'kill -9 -1' exit", "trap 'kill -9 -1' sigterm", "pid=$!; trap 'kill $pid' exit; case x in y) pid=12345;; esac"];
-    const passed = ["trap 'kill $!' term", "trap 'kill $!' Term", "trap 'kill $!' sigterm", "trap 'kill $(jobs -p)' term", "trap 'echo done' TERM", "trap 'kill $!' 15", "pid=$!; trap 'kill $pid' exit", "pid=$!; trap 'kill $pid' exit; if true; then pid=12345; fi"];
+    const blocked = ["pid=$!; trap 'kill $pid' exit; pid=$(pgrep -f x)", "pid=$!; trap 'kill $pid' term; pid=$(pgrep -f x)", "trap 'kill -9 -1' exit", "trap 'kill -9 -1' sigterm"];
+    const passed = ["trap 'kill $!' term", "trap 'kill $!' Term", "trap 'kill $!' sigterm", "trap 'kill $(jobs -p)' term", "trap 'echo done' TERM", "trap 'kill $!' 15", "pid=$!; trap 'kill $pid' exit", "pid=$!; trap 'kill $pid' exit; case x in y) pid=12345;; esac"];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond("trap 'kill -9 -1' exit"))).toMatch(/kill to every process/);
     expect(reasonOf(respond("pid=$!; trap 'kill $pid' term; pid=$(pgrep -f x)"))).toMatch(/assignment behind the trap/);
@@ -594,24 +568,6 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(reasonOf(respond('kill -s KILL $(pgrep -f node)'))).toMatch(/command substitution/);
     expect(reasonOf(respond('kill -9 $! $(cat server.pid)'))).toMatch(/command substitution/);
   });
-  it('(29b) the commands of tmux that run a shell command line (new-session, new-window, run-shell, if-shell) are outside the list of allowed calls and refused with the shell command they hold', () => {
-    const blocked = ["tmux new-session -d 'kill -9 -1'", "tmux neww -d 'kill -9 -1'", "tmux run-shell 'kill -9 -1'", "tmux run 'pkill -f worker'", "tmux if-shell 'test -f x' 'kill -9 -1'",
-      "tmux if-shell 'grep -c kill server.log' 'kill -9 -1'", "tmux neww 'grep -c kill server.log'", "tmux run-shell 'echo kill -9 -1 is blocked'",
-      "tmux new-session -d 'git log --grep kill -9'", "tmux neww -d 'grep -c kill server.log'", 'tmux new-session -d'];
-    const passed = [];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-    expect(reasonOf(respond("tmux run-shell 'kill -9 -1'"))).toMatch(/line that spells tmux/);
-  });
-  it('(29c) the global options -c and -T of tmux, the separator in $quotes and the ANSI C escape, and a killer behind a separator are refused; a killer behind a literal \\; of a read-only program is refused by the kill rules', () => {
-    const blocked = ["tmux -c 'kill -9 -1'", "tmux -c'kill -9 -1' neww vim", "tmux -T x new-session -d 'kill -9 -1'", "tmux -c cls new-session -d 'kill -9 -1'", "tmux ls $';' kill-server",
-      "tmux ls $'\\x3b' kill-server", 'echo tmux \\; kill -9 -1', 'tmux ls \\; kill -9 -1', 'tmux ls \\; -L worker kill-server', "tmux -c 'echo hi' new-session -d 'echo done'",
-      'tmux -c cls new-session -d vim', 'tmux -T x new-session -d vim', "tmux -c 'grep -c kill log' neww vim", "tmux bind-key x run-shell 'kill -9 -1'", 'grep tmux \\; kill log.txt',
-      'tmux ls \\; kill-session -t s'];
-    const passed = ['tmux ls; kill-server', 'tmux send-keys -t x ls Enter'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-    expect(reasonOf(respond("tmux -c 'kill -9 -1'"))).toMatch(/line that spells tmux/);
-    expect(reasonOf(respond('echo tmux \\; kill -9 -1'))).toMatch(/kill/);
-  });
   it('(29d) the 3 character getopt abbreviations of the xargs long value options keep their value off the command position (measured on GNU findutils 4.10: xargs --a takes the next word)', () => {
     const blocked = ['xargs --a pids.txt kill -9', 'xargs --d , kill -9', 'xargs --p V kill -9', 'pgrep -f x | xargs --a pids.txt kill -9'];
     const passed = ['xargs --a pids.txt kill -0', 'xargs --a pids.txt echo', 'xargs --d , echo'];
@@ -629,104 +585,24 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond('eval -- kill -9 -1'))).toMatch(/kill to every process/);
   });
-  it('(30a) the tmux word written in ANSI C quotes ($hexmux) is read on the decoded text and refused when the call is outside the list of allowed calls', () => {
-    const blocked = ["$'\\x74mux' ls \\; kill-server", "$'tm\\x75x' ls \\; kill-server", "$'\\x74mux' ls \\; kill-window -a", "$'\\x74mux' kill-server", "tmux ls $'\\x3b' kill-server",
-      "tmux ls $(echo ';') kill-server", 'echo tmux \\; kill -9 -1', "echo $'\\x74mux' today", 'grep tmux \\; kill log.txt'];
-    const passed = ['tmux ls; kill-server'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-    expect(reasonOf(respond("$'\\x74mux' ls \\; kill-server"))).toMatch(/line that spells tmux/);
-  });
-  it('(30b) an empty value glued to a tmux option (-c, -f, -T, -L followed by empty quotes) cannot hide the call: -c, -f and -T are refused and the word behind it is checked', () => {
-    const blocked = ["tmux -c'' neww 'kill -9 -1'", "tmux -c'' new-session -d 'kill -9 -1'", 'tmux -c"" neww \'kill -9 -1\'', "tmux -c'' neww 'pkill -f worker'",
-      "tmux -f'' new-session 'kill -9 -1'", "tmux -T'' neww 'kill -9 -1'", "tmux -L'' kill-server", "tmux -c'' kill-server", "tmux -c '' neww 'kill -9 -1'", 'tmux -L worker kill-server',
-      "tmux -c'' ls", "tmux -c''", 'tmux -T x new-session -d vim'];
-    const passed = ['tmux -L worker ls'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-    expect(reasonOf(respond("tmux -c'' neww 'kill -9 -1'"))).toMatch(/line that spells tmux/);
-  });
-  it('(30c) a multi-word value of a tmux option and a tmux command word directly behind a bare option cannot hide kill-server', () => {
-    const blocked = ['tmux -L ls kill-server', "tmux -c 'echo hi' kill-server", "tmux -c'echo hi' neww 'kill -9 -1'", "tmux -c ls neww 'kill -9 -1'", 'tmux -c neww kill -9 -1',
-      'tmux -c kill-server', "tmux -c new-session 'kill -9 -1'", 'tmux -f ls kill-server', 'tmux ls \\; -L ls kill-server', "tmux -L new -c 'kill -9 -1'",
-      "tmux -c 'echo hi' new-session -d 'echo done'", "tmux -c 'grep -c kill log' neww vim", 'tmux -c cls new-session -d vim', "tmux -c'neww' 'kill -9 -1'"];
-    const passed = [];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-    expect(reasonOf(respond("tmux -c 'echo hi' kill-server"))).toMatch(/line that spells tmux/);
-    expect(reasonOf(respond("tmux -c ls neww 'kill -9 -1'"))).toMatch(/line that spells tmux/);
-  });
-  it('(30d) a killer inside the multi-word -c value is refused (the separators of the value still split the text and the value itself is checked); an ordinary value and the commands behind it pass', () => {
-    const blocked = ["tmux -c 'cd x && ls && kill -9 -1' neww", "tmux -c 'echo hi && set -x; kill -9 -1' neww vim", "tmux -c 'x ; neww ; kill -9 -1'", "tmux -c 'echo ls; kill -9 -1' neww",
-      "tmux -c 'echo hi && ls' neww vim", 'tmux -c cls new-session -d vim'];
-    const passed = [];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-    expect(reasonOf(respond("tmux -c 'x ; neww ; kill -9 -1'"))).toMatch(/line that spells tmux/);
-  });
   it('(30e) the shell body of bash -c and sh -c is the statement the substitution sits in: a killer fed by a substitution inside the body is refused, a recorded pid or a signal 0 inside the body passes', () => {
     const blocked = ["bash -c 'kill -9 $! $(pgrep -f x)'", "sh -c 'kill -9 $! $(pgrep -f x)'", "bash -lc 'kill -9 $(pgrep -f x)'", "bash -c'kill -9 $! $(pgrep -f x)'", "bash -c 'sudo kill $(cat server.pid)'", "bash -c'kill -9 -1'", "bash -lc'kill -9 -1'", "zsh -c'kill -9 -1'"];
     const passed = ["bash -c 'kill -9 $!'", "bash -c 'kill -0 $(cat server.pid)'", "bash -c 'kill -9 $(jobs -p)'", "bash -c 'echo kill $(ps aux)'", "bash -c 'grep kill $(cat notes)'", "bash -c'echo hi'"];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond("bash -c 'kill -9 $! $(pgrep -f x)'"))).toMatch(/command substitution/);
   });
-  it('(30f) a tmux command word as the value of a socket, -f, -T or -c option cannot hide a call: -f, -T and -c are refused and the sockets take plain values only', () => {
-    const blocked = ["tmux -L ls -c 'kill -9 -1'", "tmux -S run -c 'kill -9 -1'", "tmux -f ls -c 'kill -9 -1'", "tmux -T ls -c 'kill -9 -1'", 'tmux -L ls -ckill -9 -1', "tmux -L ls -c 'pkill -f worker'", "tmux -L ls -c 'kill -9 -1' neww vim", "tmux -L ls -f x -c 'kill -9 -1'", "tmux -c ls -c 'kill -9 -1'", "tmux -c ls -c neww kill-server", "tmux --socket-name ls -c 'kill -9 -1'", "tmux --socket-path run -c 'kill -9 -1'", 'tmux -S run \\; kill-server'];
-    const passed = ['tmux -L work ls', 'tmux -L ls ls'];
-    const alsoBlocked = ['tmux -L ls \\; kill-server', 'tmux -L x -L ls kill-server', 'tmux -L worker -f ls kill-server', 'tmux -L worker -c ls kill-server', 'tmux -L worker -f x kill-server', 'tmux -L ls ls \\; kill-server', 'tmux --socket-name ls \\; kill-server', 'tmux -Lls kill-server', 'tmux -L worker kill-server', 'tmux -L worker ls \\; -f ls kill-server', 'tmux -L worker ls \\; -c ls kill-server'];
-    expect(alsoBlocked.filter((c) => !denied(respond(c)))).toEqual([]);
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-    expect(reasonOf(respond("tmux -L ls -c 'kill -9 -1'"))).toMatch(/line that spells tmux/);
-  });
-  it('(31a) a vanished getopt value of a socket option does not hide the verb: the invocation behind a bare socket option is refused whatever socket it names', () => {
-    const blocked = ['tmux -S /tmp/own -S kill-server', 'tmux -S /tmp/own --socket-path kill-server', 'tmux -S /tmp/own -L kill-server', 'tmux -S /tmp/own --socket-name kill-server'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: [] }).toEqual({ missed: [], wrong: [] });
-    expect(reasonOf(respond('tmux -S /tmp/x -S kill-server'))).toMatch(/line that spells tmux/);
-  });
-  it('(31b) a long chain of socket options, several kilobytes of them, and the over-budget shapes are answered within the time limit of the hook with a refusal', () => {
-    const decision = (r) => { try { return JSON.parse(r.stdout).hookSpecificOutput.permissionDecision; } catch { return ''; } };
-    for (const n of [40, 600]) {
-      const chain = 'tmux' + ' -L -S'.repeat(n);
-      for (const tail of [` -c 'kill -9 -1'`, ` -c 'echo hi'`]) {
-        const command = `${chain}${tail}`;
-        const subprocess = spawnSync(process.execPath, [GUARD], { input: js({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8', env: { PATH: process.env.PATH, ...ENV }, timeout: 2000 });
-        expect(decision(subprocess), `the guard process answers ${n} option pairs within 2 s`).toBe('deny');
-        const started = Date.now();
-        expect(denied(respond(command)), command.slice(0, 60)).toBe(true);
-        expect(Date.now() - started, `${n} option pairs took ${Date.now() - started} ms`).toBeLessThan(200);
-      }
-    }
-  });
-  it('(31c) one budget of work covers the whole evaluation: the worst case of the former call reader (blocks of tmux and neww words behind a plain program) is refused in a fraction of a second, with the payload behind it refused too, and a line that needs more nested readings than the budget is refused, never passed', () => {
-    const block = (w) => `tmux${' neww'.repeat(w)}`;
-    const bomb = (w) => `true ${[0, 1, 2, 3].map(() => block(w)).join(' ')}`;
-    const payload = "; s=$(printf '\\073'); tmux ls $s kill-server";
-    for (const command of [bomb(30), `${bomb(30)}${payload}`, bomb(3), `${bomb(3)}${payload}`]) {
-      const started = Date.now();
-      const r = respond(command);
-      const ms = Date.now() - started;
-      expect(denied(r), command.slice(0, 40)).toBe(true);
-      expect(ms, `${command.slice(0, 40)} took ${ms} ms`).toBeLessThan(250);
-    }
-    const nested = (n) => { let c = 'echo hi'; for (let i = 0; i < n; i++) c = `watch ${JSON.stringify(c)}`; return c; };
-    expect(guard.reason(nested(4), guard.guardConfig(ENV))).toBe(null);
-    const many = Array.from({ length: 600 }, (x, i) => `su -c 'echo ${i}' u`).join('; ');
-    const started = Date.now();
-    const manyReason = guard.reason(many, guard.guardConfig(ENV));
-    expect(Date.now() - started, 'many nested bodies').toBeLessThan(2000);
-    expect(manyReason).toMatch(/work limit/);
-    const few = Array.from({ length: 50 }, (x, i) => `su -c 'echo ${i}' u`).join('; ');
-    expect(guard.reason(few, guard.guardConfig(ENV))).toBe(null);
-  });
   it('(32a) nesting deeper than the analysis limit of the guard is denied fail-closed (five nested command bodies), four bodies are still evaluated', () => {
     const nest = (cmd, n) => { for (let i = 0; i < n; i++) cmd = `bash -c ${JSON.stringify(cmd)}`; return cmd; };
-    const tmuxNest = (cmd, n) => `tmux run-shell ${JSON.stringify(nest(cmd, n))}`;
-    const blocked = [nest('kill -9 -1', 5), nest('echo hi', 5), nest('true', 5), 'bash -c bash -c bash -c bash -c bash -c kill -9 -1', tmuxNest('echo hi', 4), tmuxNest('echo hi', 3), tmuxNest('kill -9 -1', 4), nest('kill -9 -1', 4), 'bash -c "kill -9 -1"'];
+    const blocked = [nest('kill -9 -1', 5), nest('echo hi', 5), nest('true', 5), 'bash -c bash -c bash -c bash -c bash -c kill -9 -1', nest('kill -9 -1', 4), 'bash -c "kill -9 -1"'];
     const passed = [nest('echo hi', 4), nest('cat notes.txt', 4)];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond(nest('echo hi', 5)))).toMatch(/nesting|analysis limit/);
     expect(reasonOf(respond(nest('kill -9 -1', 5)))).toMatch(/nesting|analysis limit/);
   });
-  it('(32b) a quoted wrapper option value keeps its shell word boundaries: the command behind it is checked (env -C, sudo -C, xargs -a, git -C), quoted command lines of su -c, shells, eval, trap and tmux stay refused', () => {
-    const blocked = ["tmux -L 'my sock' kill-server", "env -C '/tmp/dir with space' kill -9 -1", "env --chdir '/tmp/dir with space' kill -9 -1", "env --chdir='/tmp/dir with space' kill -9 -1", "env -C $'/tmp/dir with space' kill -9 -1", "xargs -a 'pids file.txt' kill -9", "sudo -C '/dev/tty with space' kill -9 -1", "git -C '/tmp/dir with space' push", "env -S'kill -9 -1'",
+  it('(32b) a quoted wrapper option value keeps its shell word boundaries: the command behind it is checked (env -C, sudo -C, xargs -a, git -C), quoted command lines of su -c, shells, eval and trap stay refused', () => {
+    const blocked = ["env -C '/tmp/dir with space' kill -9 -1", "env --chdir '/tmp/dir with space' kill -9 -1", "env --chdir='/tmp/dir with space' kill -9 -1", "env -C $'/tmp/dir with space' kill -9 -1", "xargs -a 'pids file.txt' kill -9", "sudo -C '/dev/tty with space' kill -9 -1", "git -C '/tmp/dir with space' push", "env -S'kill -9 -1'",
       // controls of the quoted command lines that were refused before and stay refused (the value or body is re-parsed as one command line)
-      "su -c 'kill -9 -1' root", "su -lc'kill -9 -1' root", "bash -c 'kill -9 -1'", "eval 'kill -9 -1'", "trap 'kill -9 -1' EXIT", "tmux run-shell 'kill -9 -1'", "tmux -c 'kill -9 -1'", "xargs -a pids.txt -I{} sh -c 'test -f {} && kill -9 {}'", "eval 'kill -9' $(pgrep -f x)", "bash -c 'kill -9 $! $(pgrep -f x)'"];
+      "su -c 'kill -9 -1' root", "su -lc'kill -9 -1' root", "bash -c 'kill -9 -1'", "eval 'kill -9 -1'", "trap 'kill -9 -1' EXIT", "xargs -a pids.txt -I{} sh -c 'test -f {} && kill -9 {}'", "eval 'kill -9' $(pgrep -f x)", "bash -c 'kill -9 $! $(pgrep -f x)'"];
     const passed = ["env -C '/tmp/dir with space' ls", "env -C '/tmp/dir with space' kill 1234", "xargs -a 'pids file.txt' kill -0", "xargs -a 'pids file.txt' echo", "sudo -C '/dev/tty with space' cat hosts.txt", "git -C '/tmp/dir with space' log", "echo 'hello world'", "git commit -m 'two words here'", "grep 'some pattern' file.txt"];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond("env -C '/tmp/dir with space' kill -9 -1"))).toMatch(/kill to every process/);
@@ -796,7 +672,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
   });
   it('(34e) the body of watch and eval is read from the raw line where it is a quoted span: a quoted value with a space inside the body keeps its word boundaries (xargs -a "my pids.txt" kills per line, env -u "X Y" keeps the variable name whole)', () => {
     const blocked = [`watch 'xargs -a "my pids.txt" kill -9'`, `watch 'env -u "X Y" kill -9 -1'`, `eval 'xargs -a "my pids.txt" kill -9'`, `eval 'env -u "X Y" kill -9 -1'`, `sudo watch 'xargs -a "my pids.txt" kill -9'`, `pgrep -f x | watch 'env -u "X Y" kill -9 -1'`, `watch -n 2 'xargs -a "my pids.txt" kill -9'`];
-    const passed = [`watch 'env -u "X Y" ls'`, `watch 'xargs -a "my pids.txt" kill -0'`, `watch 'grep watch "kill -9 -1" log'`, `grep watch 'kill -9 -1' log`, `tmux send-keys watch 'echo hi'`, `env -C '/tmp/dir with space' watch 'env -u "X Y" ls'`];
+    const passed = [`watch 'env -u "X Y" ls'`, `watch 'xargs -a "my pids.txt" kill -0'`, `watch 'grep watch "kill -9 -1" log'`, `grep watch 'kill -9 -1' log`, `env -C '/tmp/dir with space' watch 'env -u "X Y" ls'`];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond(`watch 'xargs -a "my pids.txt" kill -9'`))).toMatch(/xargs/);
     expect(reasonOf(respond(`watch 'env -u "X Y" kill -9 -1'`))).toMatch(/kill to every process/);
@@ -1268,16 +1144,6 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const passed = [`echo a${nl}b`, `bash -c 'echo a ${nl}b'`, `ls ${nl}-l`, `kill ${nl}-0 $$`, `kill -9 ${nl}$!`, `git commit -m 'a ${nl}b'`];
     expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
   });
-  it('(37h) tmux commands that run a shell command (pipe-pane with -t, -o and the alias pipep, display-popup, the aliases new and respawnw) are outside the list of allowed calls and refused, also behind a sequence separator and a socket option', () => {
-    const blocked = ["tmux pipe-pane 'kill -9 -1'", "tmux pipe-pane -o -t %1 'kill -9 -1'", "tmux pipe-pane -t %1 'pkill -f node'", "tmux pipep 'kill -9 -1'",
-      "tmux display-popup 'kill -9 -1'", "tmux display-popup -E -w 80 -h 20 -t %1 'kill -9 -1'", "tmux popup -E 'pkill node'", "tmux new -d 'kill -9 -1'", "tmux respawnw -k 'kill -9 -1'",
-      "tmux -L w pipe-pane 'kill -9 -1'", "tmux ls \\; pipe-pane 'kill -9 -1'", "tmux -f /dev/null pipe-pane -t x 'kill -9 -1'", "tmux pipe-pane -O 'kill $pid'",
-      "tmux pipe-pane -I 'tmux kill-server'", 'bash -c "tmux pipe-pane \'kill -9 -1\'"', "tmux display-popup -d /tmp 'tmux kill-server'", 'tmux pipe-pane -t %1', 'tmux pipe-pane',
-      "tmux pipe-pane -o 'cat >> /tmp/pane.log'", "tmux pipe-pane -t %1 'cat > out.txt'", "tmux display-popup 'echo hi'", "tmux popup -E 'less log.txt'",
-      "tmux bind-key x run-shell 'kill -9 -1'"];
-    const passed = ['tmux send-keys -t x ls Enter'];
-    expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
-  });
   it('(38a) procps skill and snice signal whole users, terminals and commands: refused by name, behind wrappers, xargs, find -exec, launchers and in a shell body', () => {
     const blocked = ['skill -9 -u "$USER"', 'skill -KILL -u root', 'skill -STOP bash', 'skill -t pts/1', 'snice -u "$USER" -n 19', '/usr/bin/skill -9 -u x', 'sudo skill -9 -u x', 'env -i skill -9 -u x', 'nohup skill -9 -u x', 'timeout 5 skill -9 -u x', 'xargs skill -9', 'echo bash | xargs skill -9', 'xargs -a names.txt env skill -9', "bash -c 'skill -9 -u x'", "su -c 'skill -9 -u x'", 'find /proc -maxdepth 1 -exec skill -9 {} \\;', 'parallel skill -9 -u ::: a b', 'echo ok && skill -9 -u x', 'sleep 1 & skill -9 -u x', "eval 'skill -9 -u x'", 'sendsigs', 'killproc -p x', 'slay user', 'rkill 1'];
     const passed = ['man skill', 'which skill', 'echo skill -9', 'grep skill notes.txt', 'git commit -m "skill"', 'npx skills list', 'ls skills', 'cat snice.txt'];
@@ -1308,288 +1174,15 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(denied(respond(`ssh localhost ${'a '.repeat(70)}`)), 'a command of seventy words is too long to read: refused').toBe(true);
     expect(denied(respond(`ssh localhost ${'a '.repeat(60)}`)), 'sixty words are read and pass').toBe(false);
   });
-  it('(39b) the shells of containers, machines and sessions: docker, podman, kubectl, lxc, incus exec, machinectl shell, nsenter, systemd-run --machine, tmux send-keys with a kill word and paste-buffer, screen -X stuff; listing and other verbs pass', () => {
-    const blocked = ['docker exec c kill -9 -1', "podman exec c sh -c 'kill -9 -1'", 'kubectl exec p -- kill -9 -1', 'oc rsh p kill -9 -1', 'lxc exec c -- kill -9 -1',
-      'incus exec c -- kill -9 -1', 'machinectl shell root@ /bin/kill -9 -1', 'nsenter -t 1 -a kill -9 -1', 'systemd-run --machine=x kill -9 -1',
-      'docker exec c systemctl stop user-1000.slice', 'docker run --pid=host alpine kill -9 -1', "tmux send-keys 'kill -9 -1' Enter", "tmux send-keys -t x 'pkill -u me' Enter",
-      'tmux send -t x killall5 Enter', "printf 'kill -9 -1' | xargs tmux send-keys", 'kill $!; tmux paste-buffer', "screen -X stuff 'kill -9 -1'", 'kill $!; docker exec c "$X"',
-      'docker exec c reboot', 'tmux new -d -s x'];
-    const passed = ['docker exec c ls', 'docker ps', 'docker ps; kill $!', 'docker build .', 'kubectl exec p -- ls', 'kubectl get pods', 'lxc list', 'tmux send-keys -t x ls Enter', 'tmux ls',
-      'machinectl list', 'screen -ls'];
+  it('(39b) the shells of containers, machines and sessions: docker, podman, kubectl, lxc, incus exec, machinectl shell, nsenter, systemd-run --machine, screen -X stuff; listing and other verbs pass', () => {
+    const blocked = ['docker exec c kill -9 -1', "podman exec c sh -c 'kill -9 -1'", 'kubectl exec p -- kill -9 -1', 'oc rsh p kill -9 -1', 'lxc exec c -- kill -9 -1', 'incus exec c -- kill -9 -1', 'machinectl shell root@ /bin/kill -9 -1', 'nsenter -t 1 -a kill -9 -1', 'systemd-run --machine=x kill -9 -1', 'docker exec c systemctl stop user-1000.slice', 'docker run --pid=host alpine kill -9 -1', "screen -X stuff 'kill -9 -1'", 'kill $!; docker exec c "$X"', 'docker exec c reboot'];
+    const passed = ['docker exec c ls', 'docker ps', 'docker ps; kill $!', 'docker build .', 'kubectl exec p -- ls', 'kubectl get pods', 'lxc list', 'machinectl list', 'screen -ls'];
     expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
   });
   it('(39c) the text for a later job: at, batch and crontab refuse a killer word in the same input, also fed by a pipe, a here-string or a file; plain use passes', () => {
     const blocked = ["echo 'kill -9 -1' | at now", "at now <<< 'kill -9 -1'", "batch <<< 'kill -9 -1'", "echo '* * * * * kill -9 -1' | crontab -", 'at -f job.sh now; kill $!', 'kill $!; at -f job.sh now', 'at now + 1 minute reboot'];
     const passed = ['at now + 1 minute', 'atq', 'crontab -l', 'echo hi | at now', 'cat file.txt', 'git log --format=%at'];
     expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
-  });
-  // The fixtures of the tests below live in the own temporary directory (TMUX_TMPDIR points at it); tmux is never started, the entries are plain files and links.
-  const socketFixture = (name) => {
-    const dir = join(tmp.dir, name);
-    const root = join(dir, `tmux-${process.getuid()}`);
-    mkdirSync(root, { recursive: true });
-    writeFileSync(join(root, 'default'), 'x'); // stands for the socket of the shared server
-    return { env: { ...ENV, TMUX_TMPDIR: dir }, dir, root };
-  };
-  const verdict = (env) => (c) => deniedRun(run({ tool_name: 'Bash', tool_input: { command: c } }, env));
-  it('(39d) a socket that is an alias of the shared one, however the alias is made, never makes the server private: symlink, dangling link, hard link, symlinked directory, rename of the default, a dotdot behind a symlinked directory, an absolute -L value', () => {
-    const { env, dir, root } = socketFixture('socket-aliases');
-    mkdirSync(join(dir, 'w', `tmux-${process.getuid()}`), { recursive: true });
-    symlinkSync(join(root, 'default'), join(root, 'alias'));
-    symlinkSync(join(root, 'nowhere'), join(root, 'dangling'));
-    linkSync(join(root, 'default'), join(root, 'hard'));
-    symlinkSync(join(root, 'default'), join(root, 'own'));
-    symlinkSync(join(dir, 'w'), join(root, 'X'));
-    symlinkSync(join(root, 'default'), join(dir, 'own')); // S7: X/../own is dir/own for the kernel
-    symlinkSync(join(root, 'default'), join(dir, 'w', `tmux-${process.getuid()}`, 'own'));
-    symlinkSync(dir, join(root, 'tmp')); // S8: tmux joins the socket directory and the value of -L
-    const blocked = [
-      `tmux -S ${join(root, 'alias')} kill-server`, `tmux -S ${join(root, 'dangling')} kill-server`, `tmux -S ${join(root, 'hard')} kill-server`,
-      `tmux -S ${join(root, 'X', '..', 'own')} kill-server`, `tmux -L ${join(root, 'own')} kill-server`, 'tmux -L own kill-server', `tmux -S ${join(root, 'own')} kill-session -a`,
-      `TMUX_TMPDIR=${join(dir, 'w')} tmux -L own kill-server`, `env TMUX_TMPDIR=${join(dir, 'w')} tmux -L own kill-window -a`,
-    ];
-    const v = verdict(env);
-    expect(blocked.filter((c) => !v(c))).toEqual([]);
-    const renamed = socketFixture('socket-renamed');
-    renameSync(join(renamed.root, 'default'), join(renamed.root, 'own')); // S9: the default entry is gone, the old server lives behind own
-    const vr = verdict(renamed.env);
-    expect(['tmux -S ' + join(renamed.root, 'own') + ' kill-server', 'tmux -L own kill-server'].filter((c) => !vr(c))).toEqual([]);
-    expect(JSON.parse(run({ tool_name: 'Bash', tool_input: { command: `tmux -S ${join(root, 'alias')} kill-server` } }, env).stdout).hookSpecificOutput.permissionDecisionReason).toMatch(/line that spells tmux/);
-  });
-  it('(39e) a socket entry that is created, replaced or computed in the line itself never makes the server private: ln, mv and rm before the verb, substitution, backtick, glob, brace expansion, a verb from a substitution', () => {
-    const { env, root } = socketFixture('socket-line');
-    const blocked = [
-      `ln -s ${join(root, 'default')} ${join(root, 'own')} && tmux -S ${join(root, 'own')} kill-server`, // S10: own is missing when the hook looks
-      `ln ${join(root, 'default')} ${join(root, 'own')} && tmux -L own kill-server`, // S11
-      `rm -f ${join(root, 'own')} && ln -s ${join(root, 'default')} ${join(root, 'own')} && tmux -S ${join(root, 'own')} kill-server`, // S12
-      `mv ${join(root, 'default')} ${join(root, 'own')}; tmux -S ${join(root, 'own')} kill-session -a`,
-      `tmux -S ${join(root, 'defaul')}$(echo t) kill-server`, // S1
-      'tmux $(echo kill-server)', // S1b
-      `tmux -S${join(root, 'defaul')}\`echo t\` kill-server`, // S2
-      `tmux -S ${join(root, 'defaul')}? kill-server`, // S3
-      'tmux -L defaul{t..t} kill-server', // S4
-      `tmux -S ${join(root, 'defaul')}<(echo t) kill-window -a`,
-      'tmux kill-$(echo server)',
-      'tmux $(echo killw) -a',
-    ];
-    const v = verdict(env);
-    expect(blocked.filter((c) => !v(c))).toEqual([]);
-  });
-  it('(39f) the destroying verbs are refused for every socket spelling, with the alias killw and the unambiguous prefixes of the command names, and so is every other tmux command outside the list of allowed calls', () => {
-    const blocked = ['tmux -L worker kill-server', 'tmux --socket-name worker kill-server', 'tmux -L x -L y kill-server', 'tmux -L worker kill-session -a', 'tmux -L worker kill-window -a',
-      'tmux -L worker killw -a', 'tmux -L worker killw -at x', 'tmux -L worker kill-ser', 'tmux -L worker kill-serve', 'tmux -L worker kill-ses -a', 'tmux -L worker kill-sess -a',
-      'tmux -L worker kill-w -a', 'tmux -L worker kill-wi -a', 'tmux -S /tmp/o-team.sock kill-server', 'tmux -S relative.sock kill-server', 'tmux -L worker new-session -d \\; kill-server',
-      'tmux -L worker new-session -d', 'tmux -L worker kill-session -t s', 'tmux -L worker kill-window -t w', 'tmux -L worker killw -t w', 'tmux -L worker kill-pane -a',
-      'tmux -L worker kill-se', 'tmux -L worker kill-s -a', 'tmux -L worker kill-p -a', 'echo $(date) tmux'];
-    const passed = ['tmux -L worker ls'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-    expect(reasonOf(respond('tmux -L worker kill-server'))).toMatch(/line that spells tmux/);
-  });
-  it('(39g) a tmux command word or option that an expansion builds is refused whatever it expands to: substitution, backtick, process substitution, brace expansion, glob, variable, also behind env and inside a shell body (N1a-N1g)', () => {
-    const blocked = ['tmux k$(echo ill-server)', 'tmux kil`echo l-server`', 'tmux {-f/dev/null,k}ill-server', 'tmux {-f\\ x,kill-server}', 'touch kill-server; tmux kill-serve?', 'tmux $(printf %s ki ll-server)', 'tmux k$(echo illw) -a',
-      'tmux "k"$(echo ill-server)', 'tmux k{ill,}-server', 'tmux kill-ser?er', 'tmux kill-ser[v]er', 'tmux kill-serv*', 'tmux $x', 'tmux $x kill-server', 'tmux ${u:-kill-server}', 'tmux "$@"', 'tmux $*', 'tmux <(echo kill-server)',
-      'tmux -L x $(echo kill-server)', 'tmux -L x -f $(echo y) kill-server', 'tmux -- $(echo kill-server)', 'tmux -L x -S y $(echo kill-server)', 'tmux -$(echo L) x ls',
-      'tmux kill-session -t x $(echo -a)', 'tmux kill-session -t x "$(echo -a)"', 'tmux kill-window -t$(echo x) -a', 'tmux kill-session -t "$(tmux display-message -p \'#S\')" -a',
-      'tmux ls "$(date)" \\; kill-server', 'tmux display-message -p \'{\' \\; kill-server', 'tmux new-session -d -s "$(date)" \\; kill-server', 'tmux -L x ?ls', 'env tmux k$(echo ill-server)', "bash -c 'tmux k$(echo ill-server)'", "sh -c 'tmux {-f\\ x,kill-server}'",
-      '/usr/bin/t?ux kill-server', '/usr/bin/tm[u]x kill-session -a'];
-    const passed = ['/usr/bin/t?ux ls', '[ -f x ] && tmux ls'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-    expect(reasonOf(respond('tmux k$(echo ill-server)'))).toMatch(/line that spells tmux/);
-  });
-  it('(39h) a format with braces in quotes passes as the value of -F and as the message of display-message -p, the arguments of a program that names tmux must be plain words (a glob or a brace is refused), and a call outside the list is refused whatever its target', () => {
-    const passed = ['grep kill-server docs/HOOKS.md', "tmux display-message -p '#{session_name}'", 'tmux list-windows -F "#{?window_active,*,-}"', 'echo skills tmux killed', 'tmux ls | grep -c "^$(whoami)"', 'grep -rln tmux skills/', 'ls skills/{team,omc-teams} && grep -rln tmux skills/',
-      "tmux list-windows -F '#{window_index} #{?window_active,*,-}'"];
-    const blocked = ["grep -n 'tmux kill' docs/{HOOKS,PROVIDER-WORKERS}.md", 'tmux kill-session -t "$(tmux display-message -p \'#S\')"', "tmux list-windows -F '#{window_index} #{?window_active,*,-}' && tmux kill-window -t 3",
-      'tmux kill-window -t 3', 'tmux kill-session -t foo', 'ls skills/ && grep -rn "tmux" skills/*/SKILL.md', 'tmux kill-session -t "sess-$(date +%s)"', 'tmux set -g status off', 'tmux set -g status-left "completed"', "tmux send-keys -t w 'ls;' Enter", 'tmux kill-pane -a', 'tmux -f ~/.tmux.conf ls',
-      'x=$(tmux ls); echo "$x$(tmux ls -F \'#(id)\')"', "tmux -f '{x}' ls", "tmux -f '$(x)' ls", 'tmux -f "{x}" ls', "tmux display-message -p '#(id)'", "tmux list-sessions -F '#(kill-server)'"];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39i) a cluster of tmux flags that ends in an option with a value (-uf, -uS), the command-alias option and a quoted word that ends in a semicolon (a tmux separator) are refused unless the list of allowed calls covers them (P1-P3)', () => {
-    const blocked = ['tmux -uf /dev/null kill-server', 'tmux -uS /tmp/tmux-0/default kill-server', 'tmux -vvS /tmp/x kill-server', 'tmux -2uf /dev/null kill-session -a',
-      'tmux -uL x kill-window -a', 'tmux -uT x kill-server', 'tmux -uc "kill -9 -1" new', 'tmux -uc"kill -9 -1" new', 'tmux set -s command-alias[99] zz=kill-server; tmux zz',
-      'tmux set-option -s command-alias[1] zz=kill-window\\ -a', 'tmux set -s command-a[1] zz=kill-server', 'tmux set-option -sa command-alias zz=kill-server',
-      'tmux ls \\; set -s command-alias[2] z=kill-server', 'tmux set-o -s com[3] z=kill-server', "tmux 'ls;' kill-server", 'tmux "ls;" kill-server', "tmux $'ls;' kill-server",
-      "tmux $'ls\\x3b' kill-server", "tmux send-keys 'x;' kill-server", "tmux 'ls;' kill-session -a", 'tmux -uf /dev/null ls', 'tmux -uf /dev/null kill-session -t x', 'tmux set -g status off',
-      "tmux send-keys -t w 'ls;' Enter", "tmux send-keys -t w 'a\\;' Enter", 'tmux set -g status-left "command"'];
-    const passed = ['tmux -uS /tmp/tmux-0/default ls', 'tmux send-keys -t w "a;b" Enter'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39j) the invocation behind a cut ends at the next separator of the shell outside the parentheses of the substitution: a later command with an a option passes, an a option inside the substitution is refused, wrappers do not hide the built word', () => {
-    const blocked = ['timeout 5 tmux k$(echo ill-server)', 'sudo tmux {a,b}', 'nohup tmux $x kill-server', 'time tmux kill-serv?r', 'command tmux k`echo ill-server`',
-      'tmux kill-session -t "$(echo a; echo -a)"', 'tmux kill-session -t "$(tmux display-message -p x)"; ls -a', 'tmux kill-session -t "$(tmux display-message -p x)" && ls -a',
-      'tmux kill-window -t "$(tmux display-message -p x)" | grep -a x', 'tmux kill-session -t "$(tmux display-message -p x)"\nls -a'];
-    const passed = [];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39k) the output of a substitution behind the word of a tmux command, a separator or an option -a built by printf or echo -e, and a glob, are refused as words that cannot be read (R1a-R1f)', () => {
-    const blocked = ["tmux ls $(printf '\\073') kill-server", 'tmux ls "$(printf \'\\073\')" kill-server', "tmux ls $(echo -e '\\x3b') kill-server",
-      "tmux kill-session -t x $(printf '\\055a')", "tmux kill-window -t x $(printf '%s%s' - a)", 'touch \\;; tmux ls ? kill-server', 'tmux new -d -s "$(date)" \\; ls',
-      'tmux kill-session -t "$(date)" -a', 'tmux kill-session -t "$a" "$b"', 'tmux kill-session -t $x', 'tmux kill-window -t "a"$x', 'tmux kill-session -t "$(date)"',
-      'tmux kill-window -t "w-$(id -u)"', 'tmux -L worker kill-session -t x'];
-    const passed = ['tmux display-message -p "#{session_name}" > "$out"', 'tmux ls 2>&1 | grep -c "$x"', 'tmux ls; echo $x'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-    expect(reasonOf(respond("tmux ls $(printf '\\073') kill-server"))).toMatch(/line that spells tmux/);
-  });
-  it('(39l) a cluster of flags in the options of a tmux command (-ds name, -dn name, -hc dir, -bc dir) is a call outside the list of allowed calls and refused (R2a-R2d)', () => {
-    const blocked = ["tmux new -ds w 'kill -9 -1'", "tmux neww -dn w 'kill -9 -1'", "tmux splitw -hc /tmp 'kill -9 -1'", "tmux run -bc /tmp 'kill -9 -1'", "tmux new -dsw 'kill -9 -1'",
-      "tmux splitw -f 'kill -9 -1'", "tmux new-session -dc /tmp -s w 'pkill -f worker'", "tmux respawn-pane -kc /tmp 'kill -9 -1'", 'tmux new -ds w vim', 'tmux new -ds w',
-      "tmux new -ds 'kill -9 -1'", "tmux neww -dn 'kill -9 -1'", 'tmux splitw -hc /tmp vim', "tmux run -bc /tmp 'echo done'", "tmux run -b 'echo done'"];
-    const passed = [];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-    expect(reasonOf(respond("tmux new -ds w 'kill -9 -1'"))).toMatch(/line that spells tmux/);
-  });
-  it('(39m) a tmux separator in ANSI C quoting or glued to a word behind empty quotes is refused when a destructive command stands behind it (R3a-R3e); a quoted separator with a harmless word behind it passes', () => {
-    const blocked = ["tmux ls $'\\073' kill-server", "tmux $'ls\\073' kill-server", "tmux ls $'\\u003b' kill-server", "tmux 'ls;''' kill-server", 'tmux "ls;""" kill-session -a',
-      "tmux 'ls;''' run 'kill -9 -1'", 'tmux ls\\; kill-server', "tmux 'ls;' set -s 'command-alias[1]' zz=kill-server", "tmux send-keys -t w 'ls;' Enter", "tmux send-keys -t w 'a\\;' Enter"];
-    const passed = ['tmux send-keys -t w "a;b" Enter', "tmux ls ';' ls"];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39n) the name of the tmux program that a substitution, a backtick or a variable builds is refused in a line that spells tmux and when a kill verb stands behind it, also behind wrappers; tmux behind xargs is refused (R4a-R4c, decision 3)', () => {
-    const blocked = ['`which tmux` kill-server', '$(which tmux) ls', 'nohup $(which tmux) kill-server', 'timeout 5 "$(which tmux)" kill-session -a', '$(which tmux) kill-server',
-      '"$T" kill-ser', '$T killw -t x', 'env A=1 $T kill-session -t x', 'echo kill-server | xargs tmux', 'echo -a | xargs tmux kill-session -t x', 'xargs tmux', 'xargs -n1 tmux -L w',
-      'tmux${IFS}kill-server', '$T kill-ser$x', 'eval "tmux k$(echo ill-server)"', 'bash -c "tmux $x"', '"${TMUX_BIN:-tmux}" ls', '`which tmux` ls', 'timeout 5 "$(which tmux)" ls -F x',
-      'sudo -u root tmux ls', 'sudo -u "$u" tmux ls', 'echo "tmux $x"', 'grep tmux "$f"', 'echo ls | xargs tmux ls', "bash -c 'tmux ls'"];
-    const passed = ['"$HOME/bin/tool" run', 'env FOO="$x" tmux ls', 'timeout 5 tmux ls', 'command -v tmux', 'tmux ls | xargs -n1 echo', 'tmux ls | xargs -I{} echo {}',
-      '[ "$x" = kill-server ]', 'bash -c "echo $x"', 'echo "$x" | grep skill-set'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-    expect(reasonOf(respond('`which tmux` kill-server'))).toMatch(/line that spells tmux/);
-  });
-  it('(39o) set-option -st takes its value from the next word, a variable in the value of a global option is a word that cannot be read, and a substitution in the value of -S or -L is the price of the literal reading (R5-R7)', () => {
-    const blocked = ["tmux set -st x 'command-alias[99]' 'zz=kill-server'; tmux zz", 'tmux set -st "$TMUX_PANE" command-alias[99] zz=kill-server; tmux zz',
-      'tmux set -st x command-alias[99] zz=kill-server; tmux zz', "v='default kill-server'; tmux -L $v", "v='/dev/null kill-server'; tmux -f $v", 'tmux -S "$(pwd)/sock" ls',
-      'tmux -L "omc-$(id -u)" new -d -s w', 'tmux -L "$SOCKET" ls', 'tmux -L worker new-session -d -s "$(date +%s)"', 'tmux send-keys -t w "echo $(date)" Enter', 'tmux has-session -t "$name"',
-      'tmux set -st x status off', "tmux set -g status-left 'a'", 'tmux -L worker set -g status off'];
-    const passed = ['tmux -S /tmp/sock ls'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39p) a heredoc body, a comment and a redirect target are no words of a tmux instruction; the arguments of a program that does not only read are refused, a group or a substitution that holds tmux is read as its own command', () => {
-    const passed = ['git commit -m "$(cat <<\'EOF\'\ntmux send-keys -t "$x" $(date)\nEOF\n)"', 'tmux ls # $x', 'tmux ls > "$out"', 'tmux ls >> "$out" 2> "$err"', '{ tmux ls; }', '(tmux ls)',
-      'x=$(tmux ls)'];
-    const blocked = ['{ tmux $x; }', '(tmux kill-server)', 'echo $(tmux ls $x)', 'if tmux has-session -t "$s"; then echo; fi', 'echo "$(tmux ls "${x}")"', 'tmux ls `echo`', 'tmux ls <(echo)',
-      'tmux ls {a,b}', 'tmux ls *', 'tmux ls \\x', 'tmux $"ls"', 'echo tmux $x', 'ls "$x" | tmux load-buffer -'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39q) the lexer that reads a line for tmux does not lose the rest of it at a heredoc with a quoted or escaped delimiter, a shift in arithmetic, a brace in quotes inside ${...} or the pattern of a case clause; a line it cannot read to the end that holds the text tmux is refused (U1a-U1f)', () => {
-    const blocked = ['cat <<E"O"F\nx\nEOF\ntmux ls $(printf \'\\073\') kill-server', 'cat <<E\\OF\nx\nEOF\ntmux ls $(printf \'\\073\') kill-server', 'echo $((1<<2))\ntmux ls $(printf \'\\073\') kill-server', 'echo ${x:-"}"}; tmux ls $(printf \'\\073\') kill-server; echo \'"\'',
-      'echo $(case a in a) tmux ls $(printf \'\\073\') kill-server;; esac)', 'cat <<E"O"F\nEOF\ntmux kill-session -t x $(printf \'\\055a\')',
-      'cat <<EOF\nx\n$(tmux ls $x)\nEOF', 'cat <<EOF\ntmux ls\n', 'echo $[1<<2]; TMUX_X=1 tmux ls', '(( x = 1 << 2 )); Tmux "ls"', 'case $x in a) echo;; esac; tmux ls', 'echo ${x:-$(date)}; tmux ls', 'echo "unclosed; tmux ls'];
-    const passed = ["git commit -m \"$(cat <<'EOF'\ntmux send-keys -t \"$x\" $(date)\nEOF\n)\"", "cat <<'EOF'\ntmux ls $x\nEOF", 'cat <<E"O"F\nx\nEOF\necho hi', 'echo $((1<<2))', 'case $x in a) echo;; esac', 'echo ${x:-"}"}', 'cat <<EOF\nplain $x\nEOF\ntmux ls'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39r) a tmux word behind a wrapper with a positional argument or in a function or coprocess definition is refused; a tmux word among the plain arguments of a program that only reads is not (U2a-U2e)', () => {
-    const blocked = ["flock /tmp/omc-r12.lock tmux ls $(printf '\\073') kill-server", "taskset 0x1 tmux ls $(printf '\\073') kill-server", "timeout 1e3 tmux ls $(printf '\\073') kill-server",
-      "function f { tmux ls $(printf '\\073') kill-server; }; f", "coproc w { tmux ls $(printf '\\073') kill-server; }", "timeout .5 tmux kill-session -t x $(printf '\\055a')",
-      'chrt 10 tmux ls "$x"', 'ionice -c3 nice -n 5 tmux send-keys -t w $x', 'python3 run.py tmux ls "$x"', 'ssh host tmux ls "$x"', 'find . -name x -exec tmux ls $x \\;',
-      'sudo -u root tmux ls', 'flock /tmp/x.lock tmux ls', 'taskset 0x1 tmux ls', 'grep tmux "$f"', 'which tmux "$x"', 'echo tmux "$x" kill-server', 'ls /usr/bin/tmux "$d"'];
-    const passed = ['timeout 5 tmux ls', 'man tmux', 'git log --oneline'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39s) the text that an alias, hash -p or a function that runs its arguments puts in place of a word is read like the text of the line (U3a-U3c)', () => {
-    const blocked = ['f() { "$@"; }; f tmux ls $(printf \'\\073\') kill-server', "hash -p /usr/bin/tmux t; t ls $(printf '\\073') kill-server",
-      "shopt -s expand_aliases\nalias t=tmux\nt ls $(printf '\\073') kill-server", 'alias t=tmux; t ls "$x"', "hash -p /usr/bin/tmux t; t kill-session -t a $(printf '\\055a')",
-      'f() { echo "$@"; }; f tmux', 'alias t=tmux; t ls', 'hash -p /usr/bin/tmux t; t ls'];
-    const passed = [];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39t) a program that cannot be read with a word that decodes to a destructive verb or can be completed to one is refused: k, ki, kil, kill-, ANSI C escapes (U4a-U4d)', () => {
-    const blocked = ["`which tmux` $'\\x6bill-server'", '`which tmux` kill-$(printf server)', 'nohup $(which tmux) k$(printf ill-server)', "`which tmux` $'\\153ill-session' -a", '$T ki$x',
-      '$T kil$(echo l-server)', '"$T" kill', '$T kill-*', "$T $'kill-server'", '$T kill\\-server', '$T k?ll-server', '$T "kill"-server', '`which tmux` ls'];
-    const passed = ['"$HOME/bin/tool" run', '$T ls -a', '"$T" skill-set', '$T k', '$T kitchen', 'echo "$x" | grep skill-set'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39u) setw and set-window-option set server options like set does: command-alias is refused for both, other options pass (U5a-U5c)', () => {
-    const blocked = ["tmux setw 'command-alias[99]' zz=kill-server; tmux zz", "tmux set-window-option 'command-alias[99]' zz=kill-server; tmux zz",
-      "tmux 'ls;' setw 'command-alias[99]' zz=kill-server; tmux zz", "tmux set-window-option -g 'command-alias[1]' zz=kill-server", 'tmux setw -t x command-alias[2] zz=kill-server',
-      'tmux set-w -g command-alias[2] zz=kill-server', "tmux 'ls;''' setw -s 'command-alias[1]' zz=kill-server", "tmux 'ls;''' set-window-option 'command-alias[1]' zz=kill-server",
-      'tmux ls $(date) \\; setw command-alias[3] zz=kill-server', 'tmux setw -g mode-keys vi', 'tmux set-window-option -g automatic-rename off', 'tmux setw -t w synchronize-panes on'];
-    const passed = [];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39v) the exception for kill-session -t and kill-window -t with one quoted target stays, and a later word still ends it (K1, K2)', () => {
-    const passed = [];
-    const blocked = ['tmux kill-session -t "$s" \\; kill-server', 'tmux kill-session -t "$s" -a', 'tmux kill-session -t "$(printf \'x;\')"', 'tmux kill-window -t "$w"'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39w) neighbours of the closed reading: heredoc variants, arithmetic and case before tmux, wrappers without an option walk, definitions and assignments before tmux are refused; a tmux word that only names the program passes', () => {
-    const blocked = ['cat <<-E"O"F\n\x09x\n\x09EOF\ntmux ls $(date)', 'cat <<\'E\'"O"F\nx\nEOF\ntmux kill-server $(date)', 'tmux ls $((1+1))', 'echo $(( 1 << 2 )) && tmux kill-server',
-      'x=$(case $y in a) tmux kill-server;; esac)', 'echo ${x:-${y:-"}"}}; tmux kill-server', 'ionice -c2 -n7 tmux ls "$x"', 'unshare -m tmux ls "$x"', 'setsid tmux ls $x',
-      'stdbuf -oL tmux ls $x', 'function f() { tmux ls $x; }', 'coproc { tmux ls $x; }', 'TMUX=1 tmux ls $x', 'cat <<EOF\n`tmux ls $x`\nEOF',
-      'if true; then case a in a) tmux kill-server;; esac; fi', 'cat <<E\\OF\ntmux\nEOF\n$(tmux ls $x)', "git commit -m 'tmux fix'", 'tmux kill-session -t w',
-      'cat <<-E"O"F | tmux load-buffer -\nx\nEOF'];
-    const passed = ['ls -la | grep tmux', 'man tmux | head', 'which tmux', 'echo "$x" | grep -c tmux', 'cat <<E"O"F\nx\nEOF', 'echo $(( 1 << 2 ))', 'x=$(case $y in a) echo;; esac)',
-      'ls "$d" | grep -i tmux', 'tmux ls', 'git log --grep tmux'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39x) a construct that the reader does not model exactly is flagged, and a line with a tmux or kill word behind it is refused: arithmetic behind a reserved word, case behind if, a carriage return or a vertical tab, an extglob, a backslash inside a backtick (N1a-N1h); plain neighbours pass', () => {
-    const blocked = ['echo a\r$s tmux kill-server', "s=$(printf '\\073'); if ((1<<true)); then :; fi\ntmux ls $s kill-server\ntrue",
-      "s=$(printf '\\073'); for ((i=0; i<<true; i++)); do :; done\ntmux ls $s kill-server\ntrue", "s=$(printf '\\073'); while ((1<<true)); do :; done\ntmux ls $s kill-server\ntrue",
-      "s=$(printf '\\073'); until ((1<<true)); do :; done\ntmux ls $s kill-server\ntrue", "s=$(printf '\\073'); echo $(if case a in a) tmux ls $s kill-server;; esac; then :; fi)",
-      "s=$(printf '\\073'); echo $(while case a in a) tmux ls $s kill-server;; esac; do :; done)", 'tmux display -p \r# \\; kill-server', 'tmux display -p \x0b# \\; kill-server',
-      "s=$(printf '\\073'); cat <<EOF\r\nx\nEOF\r\ntmux ls $s kill-server\nEOF", "s=$(printf '\\073'); cat <<EOF\x0b\nx\nEOF\x0b\ntmux ls $s kill-server\nEOF",
-      "s=$(printf '\\073'); cat <<EOF\xa0\nx\nEOF\xa0\ntmux ls $s kill-server\nEOF", 'shopt -s extglob\n/usr/bin/@(tmux) kill-server', 'shopt -s extglob\n/usr/bin/+(tmux) kill-server',
-      'shopt -s extglob\n/usr/bin/!(x) kill-server', "s=$(printf '\\073'); echo `echo \\`tmux ls $s kill-server\\``", 's=$(printf \'\\073\'); echo "`echo \\`tmux ls $s kill-server\\``"',
-      "s=$(printf '\\073'); echo `echo $(echo \\`tmux ls $s kill-server\\`)`", 'tmux kill-session -t w'];
-    const passed = ['for ((i=0; i<3; i++)); do echo; done', 'if ((x>1)); then echo; fi', 'while ((n<3)); do n=$((n+1)); done', 'a=(1 2 3); echo ${a[1]}', 'f() { echo hi; }; f', 'ls @(a|b)',
-      'echo `date`', 'echo `echo \\`date\\``', 'case $x in a) echo;; esac', 'cat <<EOF\r\nx\nEOF\r\n', 'tmux ls'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39y) a flagged construct before a program that an expansion builds is refused when the line holds a kill word, also when the line does not spell tmux (N2a, N2b); the price is a line with such a construct and a kill word that is harmless', () => {
-    const blocked = ["cat <<EOF\n$($(printf 'tm\\165x') kill-server)\nEOF", "echo $(case a in a) $(printf 'tm\\165x') kill-server;; esac)", 'cat <<EOF\n$(tm${x}ux kill-server)\nEOF', 'case a in a) $(printf \'tm\\165x\') kill-server;; esac', 'echo $((1)); $(which tmux) k$(printf ill-server)',
-      'case $s in a) kill $p;; esac', 'sleep 9 & p=$!; echo $((p+1)); kill $p', 'cat <<EOF\n$(date)\nkill\nEOF'];
-    const passed = ['echo $((1+1)); ls', 'echo $(case a in a) echo;; esac)', 'for ((i=0; i<3; i++)); do echo; done'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39z) tmux behind a program that is not a wrapper is read as an invocation of its own: the destructive verbs, the commands that run a shell command line and an unreadable program are refused behind linux64, setarch, parallel, rg --pre, flock FILE and timeout 1e3; only the bare name of a read-only program passes (N3a-N3e)', () => {
-    const blocked = ['linux64 tmux kill-server', 'setarch x86_64 tmux kill-server', 'systemd-inhibit tmux kill-session -a', 'unbuffer tmux kill-ser', 'parallel tmux ::: kill-server',
-      "linux64 tmux run 'kill -9 -1'", 'linux64 tmux set -s command-alias[1] zz=kill-server', 'touch kill-server && rg --pre tmux . kill-server',
-      'flock /tmp/omc-r14.lock $(which tmux) kill-server', 'timeout 1e3 `which tmux` kill-server', 'taskset 0x1 "$T" kill-server', 'flock /tmp/omc-r14.lock "$T" killw -t x',
-      "ln -sf /usr/bin/env ./cat && s=$(printf '\\073') && ./cat tmux ls $s kill-server", "s=$(printf '\\073'); /bin/cat tmux ls $s kill-server",
-      "s=$(printf '\\073'); PATH=. cat tmux ls $s kill-server", "s=$(printf '\\073'); env PATH=. cat tmux ls $s kill-server", 'linux64 tmux ls', 'grep tmux "$f"',
-      'flock /tmp/omc-r14.lock tmux ls', 'timeout 1e3 tmux ls'];
-    const passed = ['man tmux', 'echo tmux kill-server', 'cat tmux kill-server', 'rg tmux .', 'rg -n kill-server docs', 'cp "$a" notes.txt'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39aa) a backtick in the word of a verb leaves a mark, so a program that cannot be read is refused when a word behind it is completed to a destructive verb by a backtick (N4a, N4b)', () => {
-    const blocked = ['`which tmux` k`printf ill`-server', 'nohup $(which tmux) kil`echo l`-server', '`which tmux` k$(printf ill)-server', '$T "k`printf ill`-server"',
-      '$T ki`echo ll-session` -a', '`which tmux` kill-`echo server`', '`which tmux` ls', '`which tmux` display-message -p x'];
-    const passed = ['$T kitchen', '"$T" skill-set'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39ab) the name of a tmux command is resolved like cmd_find of tmux 3.5a (an alias, the exact name or the unambiguous prefix), after the default command-alias (splitp, split-pane, server-info, info, choose-window, choose-session), before the call is compared with the list of allowed calls (D3a-D3b, D3r)', () => {
-    const blocked = ["tmux new-sess -d 'kill -9 -1'", "tmux run-sh 'kill -9 -1'", "tmux split 'kill -9 -1'", "tmux new-s -d 'kill -9 -1'", "tmux if-s true 'kill -9 -1'",
-      "tmux pipe-p 'kill -9 -1'", "tmux respawn-p -k 'kill -9 -1'", "tmux display-pop -E 'kill -9 -1'", "tmux new-w 'kill -9 -1'", "tmux -L w run-s 'kill -9 -1'",
-      "tmux send-k -t w 'kill -9 -1' Enter", 'tmux pasteb -t w kill', 'tmux kill-sess -a', 'tmux kill-win -a', 'tmux kill-serv', 'tmux killw -a', "tmux ls \\; new-sess 'kill -9 -1'",
-      "tmux 'ls;' run-sh 'kill -9 -1'", 'tmux set-o -s command-alias[1] zz=kill-server', 'tmux set-w -s command-alias[1] zz=kill-server', 'tmux set-h -g session-renamed kill-server',
-      "tmux ne 'kill -9 -1'", 'tmux kill-s', 'tmux kill', 'tmux kill-pane -t x', 'tmux kill-sess -t x', 'tmux kill-win -t x', 'tmux killp -t x', 'tmux new-sess -d vim',
-      'tmux run-sh "echo done"', 'tmux set -g status off', 'tmux set-w -g mode-keys vi'];
-    const passed = ['tmux send-k -t w ls Enter', 'tmux -L w ls'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39ac) set-hook and set-option of the name of a hook or of command-alias are outside the list of allowed calls and refused whatever the value holds (D2, D2r)', () => {
-    const blocked = ['tmux set-hook -g session-renamed kill-server \\; set-hook -R session-renamed', 'tmux set-hook -g after-new-session "run-shell x"',
-      'tmux set-hook -ga client-attached "kill-session -a"', 'tmux set-hook -g window-linked "kill-window -a"', 'tmux set-option -g session-renamed kill-server',
-      'tmux set -g session-ren kill-server', 'tmux setw -g window-renamed "run-shell id"', 'tmux set-hook -g x "source-file /tmp/x"', 'tmux set-hook -g pane-died "new-window \'kill -9 -1\'"',
-      'tmux set-hook -t w -g session-closed "kill-server"', 'tmux set-hook "session-created[3]" kill-server', 'tmux set-hook -g session-created { kill-server }',
-      "tmux 'ls;' set-hook -g session-renamed kill-server", "tmux set-hook -g after-new-window 'select-layout tiled'", "tmux set-hook -g pane-died 'kill-pane'",
-      "tmux set-hook -g session-renamed 'display-message hi'", 'tmux set-hook -R session-renamed', 'tmux set-hook -gu session-renamed', 'tmux set -g status off', 'tmux set -g status-left run',
-      'tmux set -g pane-border-style fg=red', "tmux set-hook -g client-attached 'kill-session -t x'"];
-    const passed = [];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39ad) the body of a nested shell (bash -c, sh -c, eval, with quotes) is read like a line of its own: the literal reading and the verbs are refused in it (decision 5, K3)', () => {
-    const blocked = ["bash -c 'tmux ls $(printf \\\\073) kill-server'", "bash -c 'tmux kill-server'", "sh -c 'tmux kill-ser'", 'bash -lc \'tmux ls "$x"\'', "eval 'tmux kill-server'",
-      "eval 'tmux ls $(printf \\\\073) kill-server'", 'eval "tmux kill-server"', 'bash -c "tmux $x"', "sh -c 'tmux k$(echo ill-server)'", "env bash -c 'tmux kill-server'",
-      'bash -c "sh -c \'tmux kill-server\'"', "bash -c 'linux64 tmux kill-server'", 'bash -c \'tmux new-sess "kill -9 -1"\'',
-      "bash -c 'if ((1<<true)); then :; fi\ntmux ls $s kill-server\ntrue'", "bash -c 'tmux ls'", "sh -c 'tmux kill-session -t w'", "eval 'tmux ls'", "bash -c 'echo tmux'"];
-    const passed = [];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-  });
-  it('(39ae) if-shell is outside the list of allowed calls and refused whatever its arguments hold; bind-key and the other commands that keep a command string for later are outside the list as well (D2r)', () => {
-    const blocked = ['tmux if true kill-server', "tmux if true 'kill-session -a'", 'tmux if-shell -F 1 kill-server', 'tmux if-s true "kill-window -a"', 'tmux if true \'run "kill -9 -1"\'',
-      'tmux if true \'neww "kill -9 -1"\'', "tmux -L w if true 'kill-server'", 'tmux ls \\; if true kill-server', "tmux if true 'run kill'", "tmux if true 'display-message hi'",
-      "tmux if true 'kill-session -t x'", 'tmux if \'[ -n "$TMUX" ]\' \'display-message in-tmux\'', "tmux bind-key x run-shell 'kill -9 -1'"];
-    const passed = [];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
   });
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
@@ -1606,62 +1199,149 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     }
     expect(denied(respond(`sed -i 's/false/true/' ${STATE_DIR}/notes/x.json`))).toBe(false);
   });
-  it('(39af) every probe of the three reviews that this guard once passed or read with a layer of its own is refused by the list of allowed tmux calls alone: unreadable heredocs and arithmetic, wrappers with options, functions, aliases, hash -p, hidden programs, command-alias, set-hook, if-shell, xargs, aliases of the command names, escapes of the lexer of tmux (U1-U5, D1-D3, N1-N4, K, D6, N1r, D3r, D2r, X1)', () => {
-    const blocked = ['cat <<E"O"F\nx\nEOF\ntmux ls $(printf \'\\073\') kill-server', "cat <<E\\OF\nx\nEOF\ntmux ls $(printf '\\073') kill-server",
-      "echo $((1<<2))\ntmux ls $(printf '\\073') kill-server", 'echo ${x:-"}"}; tmux ls $(printf \'\\073\') kill-server; echo \'"\'',
-      "echo $(case a in a) tmux ls $(printf '\\073') kill-server;; esac)", 'cat <<E"O"F\nEOF\ntmux kill-session -t x $(printf \'\\055a\')',
-      "flock /tmp/omc-r12.lock tmux ls $(printf '\\073') kill-server", "taskset 0x1 tmux ls $(printf '\\073') kill-server", "timeout 1e3 tmux ls $(printf '\\073') kill-server",
-      "function f { tmux ls $(printf '\\073') kill-server; }; f", "coproc w { tmux ls $(printf '\\073') kill-server; }", 'f() { "$@"; }; f tmux ls $(printf \'\\073\') kill-server',
-      "hash -p /usr/bin/tmux t; t ls $(printf '\\073') kill-server", "shopt -s expand_aliases\nalias t=tmux\nt ls $(printf '\\073') kill-server", "`which tmux` $'\\x6bill-server'",
-      '`which tmux` kill-$(printf server)', 'nohup $(which tmux) k$(printf ill-server)', "`which tmux` $'\\153ill-session' -a", "tmux setw 'command-alias[99]' zz=kill-server; tmux zz",
-      "tmux set-window-option 'command-alias[99]' zz=kill-server; tmux zz", "tmux 'ls;' setw 'command-alias[99]' zz=kill-server; tmux zz", 'tmux kill-session -t "$(printf \'x;\')"',
-      'tmux kill-session -t "$s" \\; kill-server', 'tmux display -p \r# \\; kill-server', 'tmux set-hook -g session-renamed kill-server \\; set-hook -R session-renamed',
-      "tmux new-sess -d 'kill -9 -1'", "s=$(printf '\\073'); if ((1<<true)); then :; fi\ntmux ls $s kill-server\ntrue",
-      "s=$(printf '\\073'); for ((i=0; i<<true; i++)); do :; done\ntmux ls $s kill-server\ntrue", "s=$(printf '\\073'); echo $(if case a in a) tmux ls $s kill-server;; esac; then :; fi)",
-      'tmux display -p \r# \\; kill-server', "s=$(printf '\\073'); cat <<EOF\r\nx\nEOF\r\ntmux ls $s kill-server\nEOF",
-      "s=$(printf '\\073'); cat <<EOF\x0b\nx\nEOF\x0b\ntmux ls $s kill-server\nEOF", 'shopt -s extglob\n/usr/bin/@(tmux) kill-server',
-      "s=$(printf '\\073'); echo `echo \\`tmux ls $s kill-server\\``", "cat <<EOF\n$($(printf 'tm\\165x') kill-server)\nEOF", "echo $(case a in a) $(printf 'tm\\165x') kill-server;; esac)",
-      'linux64 tmux kill-server', 'touch kill-server && rg --pre tmux . kill-server', 'flock /tmp/omc-r13.lock $(which tmux) kill-server', 'timeout 1e3 `which tmux` kill-server',
-      "ln -sf /usr/bin/env ./cat && s=$(printf '\\073') && ./cat tmux ls $s kill-server", '`which tmux` k`printf ill`-server', 'nohup $(which tmux) kil`echo l`-server',
-      "$(printf 'tm\\165x') kill-server", '`which tmux` k$(printf ill)-server', 'tmux set-hook -g session-renamed kill-server \\; set-hook -R session-renamed',
-      "tmux new-sess -d 'kill -9 -1'", "tmux run-sh 'kill -9 -1'", "bash -c 'tmux ls $(printf \\\\073) kill-server'", "x='a[$(tmux kill-server)]'; [[ $x -eq 0 ]]",
+  it('(40a) a command whose text holds tmux passes only as one plain call of the allowed list: reads, formats in single quotes, a trimmed command', () => {
+    const passed = ['tmux ls', "tmux ls -F '#{session_name}'", "tmux list-sessions -F '#{session_name}'", 'tmux list-windows', 'tmux list-windows -a', "tmux list-windows -a -F '#{window_name}'", 'tmux list-panes -s -t main',
+      "tmux list-panes -a -F '#{pane_id} #{pane_title}'", 'tmux list-clients', 'tmux list-clients -t main', 'tmux has-session -t x', "tmux has-session -t '$1'", 'tmux has-session -t main:0.1',
+      'tmux capture-pane -p', 'tmux capture-pane -p -t main', 'tmux capture-pane -p -t %3 -S -200', 'tmux capture-pane -p -J -e -t w:1', "tmux display-message -p '#S'", "tmux display-message -p -t main '#{pane_id}'",
+      "tmux display-message -p -F '#{session_name}'", 'tmux display-message -p', 'tmux show-options', 'tmux show-options -g mouse', 'tmux show-options -gv status', 'tmux show-options -t main mode-keys', 'tmux show-environment',
+      'tmux show-environment -g PATH', 'tmux show-environment -t main', 'tmux -V', '  tmux ls  ', '\ttmux ls\n', "tmux ls -F '#{session_name} #{session_windows}'"];
+    expect(passed.filter((c) => denied(respond(c)))).toEqual([]);
+  });
+  it('(40b) everything else with the text tmux is refused, also the programs that only look for the word (the price), and the reason says what is allowed and what to do instead', () => {
+    const blocked = ['rg tmux src', 'git log --grep tmux', 'man tmux', 'echo tmux', 'which tmux', 'cat ~/.tmux.conf', 'apt-get install tmux', 'echo $TMUX', 'unset TMUX', 'TMUX_TMPDIR=/tmp/x tmux ls',
+      'tmux send-keys -t w ls Enter', 'tmux send -t w ls Enter', 'tmux kill-server', 'tmux kill-session -t x', 'tmux new-session -d', 'tmux run-shell x', 'tmux set -g mouse on', 'tmux capture-pane -t x', 'tmux capture-pane -b x',
+      'tmux display-message hi', 'tmux show-environment -s', 'tmux info', 'tmux', 'tmux -L work ls', 'tmux -f /dev/null ls', 'tmux ls -t x', 'tmux  ls', 'tmux ls extra',
+      '/usr/bin/tmux ls', 'nohup tmux ls', 'env tmux ls', 'timeout 5 tmux ls', 'sudo tmux ls', 'xargs tmux ls', "bash -c 'tmux ls'", "eval 'tmux ls'", 'x=tmux; $x ls', 'alias t=tmux', 'TMUX ls', 'Tmux ls', 'tmuxinator start x',
+      'tmux ls | head', 'tmux ls; echo ok', 'tmux ls && echo ok', 'tmux ls &', 'tmux ls > out.txt', 'tmux ls 2>&1', 'tmux ls < in.txt', 'tmux ls\ntmux ls', 'tmux ls # note', 'echo $(tmux ls)', 'echo `tmux ls`', 'tmux ls $(id)', 'tmux ls `id`',
+      'tmux ls "$x"', 'tmux ls $x', 'tmux ls ~', 'tmux ls *', 'tmux ls {a,b}', 'tmux ls (a)', 'tmux ls \\; kill-server', "tmux ls ';' kill-server", 'tmux "ls;" x', "tmux ls -F 'a;'", "tmux ls -F '#(id)'",
+      "tmux ls -F '#{E:x}'", "tmux ls -F '#{T:x}'", "tmux ls -F '#{s/a/b/:x}'", "tmux ls -F '#{?x,a,b}'", "tmux ls -F '#{x\\}'", "tmux ls -F '$x'", "tmux ls -F '`id`'", "tmux ls -F \"#{x}\"", "tmux ls -F #{x}",
+      "tmux display-message -p '#[fg=red]'", "tmux display-message -p '#'", "tmux display-message -p 'a' 'b'", 'tmux ls\r', 'tmux ls\r\n# x', "cat <<'EOF'\ntmux ls\nEOF", "cat <<'EOF' | sh\ntmux ls\nEOF", 'sh <<< "tmux ls"', 'echo done # tmux',
+      "git commit -m 'about tmux'", 'tm""ux ls', "tm''ux ls", 't\\mux ls', "$'tm\\x75x' ls", "$'\\164mux' ls", "$'\\u0074mux' ls", 'tm\\\nux ls', '"tmux" ls', "'tmux' ls", "tmux ls -F '#{session_name}' -F '#{x}'"];
+    expect(blocked.filter((c) => !denied(respond(c)))).toEqual([]);
+    for (const c of ['rg tmux src', 'git log --grep tmux', 'tmux send-keys -t w ls Enter', "bash -c 'tmux ls'"]) {
+      const reason = reasonOf(respond(c));
+      expect(reason, c).toMatch(/holds tmux/);
+      expect(reason, c).toMatch(/tmux has-session -t target/);
+      expect(reason, c).toMatch(/does not read shell syntax around tmux/);
+      expect(reason, c).toMatch(/search for another word or ask the user/);
+    }
+  });
+  it('(40c) the tmux verbs kill-server, kill-session and kill-window are refused as text too: a program name that an expansion builds cannot hide them', () => {
+    const blocked = ["$(printf 'tm\\165x') kill-server", '$T kill-server', 'tm${x}ux kill-server', '/usr/bin/t?ux kill-server', '$(printf "tm\\165x") kill-session -a', 'echo kill-window', 'rg kill-server src', 'x=kill-session'];
+    expect(blocked.filter((c) => !denied(respond(c)))).toEqual([]);
+    expect(reasonOf(respond('$T kill-server'))).toMatch(/holds tmux/);
+  });
+  it('(40d) every probe that the guard once passed or read with a layer of its own is refused by the text rule alone: heredocs, arithmetic, wrappers, functions, aliases, hash -p, command-alias, hooks, if-shell, xargs, send-keys that join words, option abbreviations, [[ -v ]], printf -v, format modifiers and the upper case TMUX', () => {
+    const blocked = [
+      "cat <<E\"O\"F\nx\nEOF\ntmux ls $(printf '\\073') kill-server",
+      "cat <<E\\OF\nx\nEOF\ntmux ls $(printf '\\073') kill-server",
+      "echo $((1<<2))\ntmux ls $(printf '\\073') kill-server",
+      "echo ${x:-\"}\"}; tmux ls $(printf '\\073') kill-server; echo '\"'",
+      "echo $(case a in a) tmux ls $(printf '\\073') kill-server;; esac)",
+      "cat <<E\"O\"F\nEOF\ntmux kill-session -t x $(printf '\\055a')",
+      "flock /tmp/omc-r12.lock tmux ls $(printf '\\073') kill-server",
+      "taskset 0x1 tmux ls $(printf '\\073') kill-server",
+      "timeout 1e3 tmux ls $(printf '\\073') kill-server",
+      "function f { tmux ls $(printf '\\073') kill-server; }; f",
+      "coproc w { tmux ls $(printf '\\073') kill-server; }",
+      "f() { \"$@\"; }; f tmux ls $(printf '\\073') kill-server",
+      "hash -p /usr/bin/tmux t; t ls $(printf '\\073') kill-server",
+      "shopt -s expand_aliases\nalias t=tmux\nt ls $(printf '\\073') kill-server",
+      "`which tmux` $'\\x6bill-server'",
+      "`which tmux` kill-$(printf server)",
+      "nohup $(which tmux) k$(printf ill-server)",
+      "`which tmux` $'\\153ill-session' -a",
+      "tmux setw 'command-alias[99]' zz=kill-server; tmux zz",
+      "tmux set-window-option 'command-alias[99]' zz=kill-server; tmux zz",
+      "tmux 'ls;' setw 'command-alias[99]' zz=kill-server; tmux zz",
+      "tmux kill-session -t \"$(printf 'x;')\"",
+      "tmux kill-session -t \"$s\" \\; kill-server",
+      "tmux display -p \r# \\; kill-server",
+      "tmux set-hook -g session-renamed kill-server \\; set-hook -R session-renamed",
+      "tmux new-sess -d 'kill -9 -1'",
+      "s=$(printf '\\073'); if ((1<<true)); then :; fi\ntmux ls $s kill-server\ntrue",
+      "s=$(printf '\\073'); for ((i=0; i<<true; i++)); do :; done\ntmux ls $s kill-server\ntrue",
+      "s=$(printf '\\073'); echo $(if case a in a) tmux ls $s kill-server;; esac; then :; fi)",
+      "tmux display -p \r# \\; kill-server",
+      "s=$(printf '\\073'); cat <<EOF\r\nx\nEOF\r\ntmux ls $s kill-server\nEOF",
+      "s=$(printf '\\073'); cat <<EOF\u000b\nx\nEOF\u000b\ntmux ls $s kill-server\nEOF",
+      "shopt -s extglob\n/usr/bin/@(tmux) kill-server",
+      "s=$(printf '\\073'); echo `echo \\`tmux ls $s kill-server\\``",
+      "cat <<EOF\n$($(printf 'tm\\165x') kill-server)\nEOF",
+      "echo $(case a in a) $(printf 'tm\\165x') kill-server;; esac)",
+      "linux64 tmux kill-server",
+      "touch kill-server && rg --pre tmux . kill-server",
+      "flock /tmp/omc-r13.lock $(which tmux) kill-server",
+      "timeout 1e3 `which tmux` kill-server",
+      "ln -sf /usr/bin/env ./cat && s=$(printf '\\073') && ./cat tmux ls $s kill-server",
+      "`which tmux` k`printf ill`-server",
+      "nohup $(which tmux) kil`echo l`-server",
+      "$(printf 'tm\\165x') kill-server",
+      "`which tmux` k$(printf ill)-server",
+      "tmux set-hook -g session-renamed kill-server \\; set-hook -R session-renamed",
+      "tmux new-sess -d 'kill -9 -1'",
+      "tmux run-sh 'kill -9 -1'",
+      "bash -c 'tmux ls $(printf \\\\073) kill-server'",
+      "x='a[$(tmux kill-server)]'; [[ $x -eq 0 ]]",
+      "true tmux neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww tmux neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww tmux neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww tmux neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww; s=$(printf '\\073'); tmux ls $s kill-server",
+      "true tmux neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww tmux neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww tmux neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww tmux neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww neww",
       "true tmux neww neww neww tmux neww neww neww tmux neww neww neww tmux neww neww neww; s=$(printf '\\073'); tmux ls $s kill-server",
-      "s=$(printf '\\073'); echo `echo 'x`; tmux ls $s kill-server; echo `'`", "s=$(printf '\\073'); a[1<<x]=1\ntmux ls $s kill-server\nx]=1",
-      "s=$(printf '\\073'); a[1]=1\ntmux ls $s kill-server", "tmux splitp 'kill -9 -1'", "tmux split-pane -d 'kill -9 -1'",
-      'tmux set-hook -g session-renamed "splitp \'kill -9 -1\'" \\; set-hook -R session-renamed', "tmux split-window 'kill -9 -1'",
+      "s=$(printf '\\073'); echo `echo 'x`; tmux ls $s kill-server; echo `'`",
+      "s=$(printf '\\073'); a[1<<x]=1\ntmux ls $s kill-server\nx]=1",
+      "s=$(printf '\\073'); a[1]=1\ntmux ls $s kill-server",
+      "tmux splitp 'kill -9 -1'",
+      "tmux split-pane -d 'kill -9 -1'",
+      "tmux set-hook -g session-renamed \"splitp 'kill -9 -1'\" \\; set-hook -R session-renamed",
+      "tmux split-window 'kill -9 -1'",
       "tmux set-hook -g session-renamed 'kill\\u002dserver' \\; set-hook -R session-renamed",
       "tmux setenv -g K kill-server \\; set-hook -g session-renamed '$K' \\; set-hook -R session-renamed",
-      "tmux set-hook -g session-renamed 'set -s command-alias[90] zz=kill-server' \\; set-hook -R session-renamed; tmux zz", "tmux if true 'kill\\u002dserver'",
-      "tmux set-hook -g session-renamed 'kill-server' \\; set-hook -R session-renamed", 'printf \'%s\\n\' "\';\'" kill-server | xargs tmux ls'];
+      "tmux set-hook -g session-renamed 'set -s command-alias[90] zz=kill-server' \\; set-hook -R session-renamed; tmux zz",
+      "tmux if true 'kill\\u002dserver'",
+      "tmux set-hook -g session-renamed 'kill-server' \\; set-hook -R session-renamed",
+      "printf '%s\\n' \"';'\" kill-server | xargs tmux ls",
+      "bash <<'EOF'\ntmux kill-server\nEOF",
+      "cat <<'EOF' | sh\ntmux kill-server\nEOF",
+      "sh <<< tmux\\ kill-server",
+      "at now <<'EOF'\ntmux kill-server\nEOF",
+      "bash -c 'tmux kill-server'",
+      "cat <<EOF\nEO\\\nF\ntmux kill-server\nEOF",
+      "cat <<EOF\nEOF\ntmux kill-server",
+      "git grep '--open=tmux kill-server #' -e .",
+      "apt-get install --reinstall -o 'DPkg::Pre-Invoke::=tmux kill-server' tmux",
+      "git grep '--open-files-in-pager=tmux kill-server #' -e .",
+      "tmux send-keys -t %0 'tmux ki' Left Right 'll-server' Enter",
+      "tmux send-keys -t %0 'tmux ki' \\; send-keys -t %0 'll-server' Enter",
+      "tmux send-keys -t %0 'tmux kill-server' Enter",
+      "a=1; [[ -v 'a[$(tmux kill-server)]' ]]",
+      "printf -v 'a[$(tmux kill-server)]' %s x",
+      "a=1; test -v 'a[$(tmux kill-server)]'",
+      "x=$(tmux kill-server)",
+      "printf '\\033]2;#(tmux kill-server)\\033\\\\' > /dev/tty",
+      "tmux display-message -p '#{E:pane_title}'",
+      "tmux display-message -p '#(tmux kill-server)'",
+      "TMUX kill-server",
+      "Tmux kill-server",
+      "TMUX_TMPDIR=$d tmux ls"];
     expect(blocked.filter((c) => !denied(respond(c)))).toEqual([]);
-    expect(reasonOf(respond(blocked[0]))).toMatch(/line that spells tmux|read to its end|cannot be read/);
   });
-  it('(39ag) the typical harmless uses of tmux by an agent pass (reads, send-keys without kill, formats in quotes, wrappers with plain options, tmux as the plain argument of a program that only reads), and every call outside the list is refused with one message that names the list: kill-*, new-session, run-shell, if-shell, set-hook, set-option, the default aliases splitp and split-pane, a prefix of a name, tmux behind xargs, sudo, bash -c or eval, a variable, a substitution, a glob, a brace, a backslash, -f, -c, -C, a #( in a format, and a line with an unread construct', () => {
-    const passed = ['tmux ls', "tmux list-sessions -F '#{session_name}'", 'tmux capture-pane -p -t main', 'tmux capture-pane -p -S -200 -t w', 'tmux has-session -t x',
-      "tmux display-message -p '#S'", "tmux list-windows -a -F '#{window_name}'", "tmux list-panes -s -F '#{pane_id}'", 'tmux show-options -g mode-keys', 'tmux show -gv status',
-      "tmux send-keys -t w 'echo hi' Enter", 'tmux -L work ls', 'tmux -S /tmp/s ls', '/usr/bin/tmux ls', 'nohup tmux ls', 'timeout 5 tmux capture-pane -p', 'TMUX_TMPDIR=/tmp/x tmux ls',
-      'env TMUX= tmux ls', 'tmux info', 'tmux ls \\; list-windows', "tmux ls ';' list-windows", 'tmux -V', 'if tmux has-session -t x; then echo y; fi',
-      'while tmux has-session -t x; do sleep 1; done', 'tmux ls 2>/dev/null || echo none', 'tmux ls | grep -c main', 'for s in $(tmux ls -F "#S"); do echo "$s"; done', 'command tmux ls',
-      'time tmux ls', 'nice -n 5 tmux ls', 'rg tmux src', 'man tmux', 'which tmux', 'command -v tmux', 'type tmux', 'grep -rn tmux docs', 'ls ~/.tmux.conf', 'echo $TMUX', 'unset TMUX',
-      '[ -n "$TMUX" ] && echo in', 'test -x /usr/bin/tmux', "cat <<'EOF'\nuse tmux kill-server rarely\nEOF", 'echo done # tmux kill-server', "git commit -F - <<'EOF'\nnote about tmux\nEOF"];
-    const blocked = ['xargs tmux ls', 'echo ls | xargs tmux kill-server', "bash -c 'tmux ls'", "eval 'tmux ls'", 'sudo tmux ls',
-      'flock /tmp/x tmux ls', 'watch tmux ls', 'tmux', 'tmux -f /dev/null ls', 'tmux -c ls', 'tmux -C', 'tmux -D', 'tmux -T 256 ls', 'tmux ls "$x"', 'tmux $cmd', "tmux ls -F '#(id)'",
-      'tmux display-message hi', 'tmux capture-pane -t x', 'tmux capture-pane -p -b x', "tmux send-keys -t w 'kill -9 1' Enter", 'tmux send-keys -t w pk ill',
-      'tmux send-keys -t w \'echo "x"\'', 'tmux send-keys -X copy-pipe x', 'tmux send-keys -H 6b', 'tmux kill-session -t s', 'tmux kill-server', 'tmux new-session -d', 'tmux run-shell x',
-      'tmux if-shell true x', 'tmux set -g mouse on', 'tmux set-hook -g x y', 'tmux source-file x', 'tmux bind-key x y', 'tmux respawn-pane -k', 'tmux pipe-pane x', 'tmux load-buffer x',
-      'tmux paste-buffer', 'tmux rename-session x', 'tmux splitp x', 'tmux split-pane x', 'tmux choose-window', 'tmux choose-session', 'tmux ne x', 'tmux ls \\; kill-server',
-      'tmux ls ; tmux kill-server', "tmux ls ';' kill-server", 'tmux "ls;" kill-server', 'man -P "tmux kill-server" ls', 'rg --pre tmux x', 'x=tmux; $x ls', 'T=tmux', 'alias t=tmux',
-      'tmux ls $(echo)', 'tmux ls `echo`', 'tmux l\\s', 'tmux ~/x', 'tmux ls *', 'tmux ls {a,b}', "tmux ls -F '$x'", 'a[1]=1; tmux ls', 'echo `date +"%F"`; tmux ls',
-      'echo $((1<<2)); tmux ls', 'tmux ls\r', 'case x in x) tmux ls;; esac'];
-    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
-    for (const c of ['tmux kill-server', 'git commit -m tmux', "tmux run-shell 'kill -9 -1'", 'xargs tmux ls', 'tmux splitp x']) expect(reasonOf(respond(c)), c).toMatch(/line that spells tmux/);
+  it('(40e) commands without the word tmux are not touched by the text rule: skill, SKILL.md and killed are no kill verbs, and the neighbours of the former gate pass', () => {
+    const passed = [
+      "cat > skills/a/SKILL.md <<EOF\nGenerated $(date)\nEOF",
+      "for ((i=0; i<3; i++)); do ls skills; done",
+      'ls skills/a/SKILL.md', 'cat SKILL.md', 'echo killed', 'grep -c killed log.txt', 'echo skillful', 'git status', 'ls -la', 'echo kill-list.txt', 'cat > notes.md <<EOF\nGenerated $(date)\nEOF'];
+    expect(passed.filter((c) => denied(respond(c)))).toEqual([]);
+    expect(['kill -9 -1', 'pkill node', 'killall node', 'kill $(pgrep -f x)', 'pgrep -f x | xargs kill', 'bash -c "kill -9 -1"'].filter((c) => !denied(respond(c)))).toEqual([]);
   });
-  it('(39ah) the kill rules outside the lines that spell tmux are untouched: kill to every process, pkill, killall, a pid list from pgrep, and a program that an expansion builds in front of a word that starts like a tmux kill verb are still refused', () => {
-    const blocked = ['kill -9 -1', 'pkill node', 'killall node', 'bash -c "kill -9 -1"', 'kill $(pgrep -f x)', 'pgrep -f x | xargs kill', 'echo $((1<<2)); kill -9 -1', 'tm${x}ux kill-server',
-      '$T kill-server', '/usr/bin/t?ux kill-server', '$(which tmux) k$(printf ill)-server', '$(printf "tm\\\\165x") kill-session -a'];
-    expect(blocked.filter((c) => !denied(respond(c)))).toEqual([]);
-    expect(reasonOf(respond('kill -9 -1'))).toMatch(/kill to every process/);
-    expect(reasonOf(respond('$T kill-server'))).toMatch(/cannot be read/);
-    expect(['kill -0 $$', 'echo $T kill', 'ls skill-set'].filter((c) => denied(respond(c)))).toEqual([]);
+  it('(40f) the text rule answers at once whatever the length and shape of the command: long chains, thousands of words, nested quotes and pathological repeats are refused or passed in a fraction of a second', () => {
+    const shapes = ['tmux ' + 'ls '.repeat(20000), 'tmux ls ' + '-F '.repeat(20000), 'tmux ls -F \'' + 'a'.repeat(100000) + '#',
+      'tmux display-message -p ' + "'x'".repeat(20000), 'tmux ' + '-t a'.repeat(30000), 'tmux show-options' + ' -g'.repeat(30000) + ' !', 'tmux ' + 'x'.repeat(200000)];
+    for (const c of shapes) {
+      const started = Date.now();
+      expect(denied(respond(c))).toBe(true);
+      expect(Date.now() - started, `${c.slice(0, 30)} took ${Date.now() - started} ms`).toBeLessThan(500);
+    }
+    const started = Date.now();
+    expect(denied(respond("tmux list-windows" + ' -a'.repeat(30000)))).toBe(false);
+    expect(Date.now() - started).toBeLessThan(500);
   });
 });

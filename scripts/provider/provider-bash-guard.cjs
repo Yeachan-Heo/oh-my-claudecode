@@ -38,14 +38,11 @@
 // options --arg-file, --delimiter and --process-slot-var keep their value off the command; the command behind the options of xargs is walked behind wrappers like a command at the start of a line, xargs -a pids.txt env kill -9;
 // parallel, chroot, nsenter and the other launchers without an option table refuse a killer word behind them), find -exec
 // of a killing command also behind wrappers (find /proc -exec timeout 5 kill -9 {} \;) and of a quoted array expansion ($@, ${a[@]}), fuser -k,
-// a line that spells tmux is passed only when every tmux word in it belongs to a call that the guard proved harmless: tmux written out with plain words and a command of a short list of
-// allowed commands (reads and send-keys without kill), or tmux as a plain argument of a program that only reads (see tmuxLiteralDenial); everything else with the text tmux is refused with
-// one message that names what is allowed (kill-server, kill-session, new-session, run-shell, set-hook, tmux behind xargs, bash -c or eval, a variable, a substitution), also an unreadable
-// word in front of a word that starts like a tmux kill verb, and a line that holds a construct the lexer does not model (flagged unsure) together with the text tmux, a kill word or a k-prefix before an expansion,
 // systemctl stop|restart|kill|freeze of a systemd slice (the
 // transport options -H/--host and -M/--machine keep their value off the verb),
 // the action of trap (trap 'kill -9 -1' EXIT; the signal specs are case-insensitive and may carry SIG), and ending another task (provider-task kill, also
-// through node with options). Quoting workarounds are
+// through node with options). A command whose text holds tmux (or kill-server, kill-session, kill-window) is refused unless the whole command is one plain call of a short list of
+// read-only tmux calls (tmuxRuleDenial): the guard does not read shell syntax for tmux. Quoting workarounds are
 // dissected: ANSI C escapes are decoded ($'\\x6b\\x69\\x6c\\x6c' is kill) and the command values of wrapper options
 // (su -c and --session-command anywhere in the segment, env -S, flock -c, script -c, runuser -c) are checked, glued, in the long = form and
 // as getopt abbreviations of the long flags, also 3 character ones (su --comm, xargs --a); env with an option and no command prints the environment and
@@ -868,447 +865,11 @@ function findDenial(args) {
   }
   return null;
 }
-// The command table of tmux 3.5a (cmd.c cmd_table: the name and the alias of every command, in table order; checked against the manual page and the strings of the 3.5a binary).
-const TMUX_COMMANDS = [
-  ['attach-session', 'attach'], ['bind-key', 'bind'], ['break-pane', 'breakp'], ['capture-pane', 'capturep'], ['choose-buffer', null], ['choose-client', null], ['choose-tree', null], ['clear-history', 'clearhist'],
-  ['clear-prompt-history', 'clearphist'], ['clock-mode', null], ['command-prompt', null], ['confirm-before', 'confirm'], ['copy-mode', null], ['customize-mode', null], ['delete-buffer', 'deleteb'], ['detach-client', 'detach'],
-  ['display-menu', 'menu'], ['display-message', 'display'], ['display-popup', 'popup'], ['display-panes', 'displayp'], ['find-window', 'findw'], ['has-session', 'has'], ['if-shell', 'if'], ['join-pane', 'joinp'],
-  ['kill-pane', 'killp'], ['kill-server', null], ['kill-session', null], ['kill-window', 'killw'], ['last-pane', 'lastp'], ['last-window', 'last'], ['link-window', 'linkw'], ['list-buffers', 'lsb'],
-  ['list-clients', 'lsc'], ['list-commands', 'lscm'], ['list-keys', 'lsk'], ['list-panes', 'lsp'], ['list-sessions', 'ls'], ['list-windows', 'lsw'], ['load-buffer', 'loadb'], ['lock-server', 'lock'],
-  ['lock-client', 'lockc'], ['lock-session', 'locks'], ['move-pane', 'movep'], ['move-window', 'movew'], ['new-session', 'new'], ['new-window', 'neww'], ['next-layout', 'nextl'], ['next-window', 'next'],
-  ['paste-buffer', 'pasteb'], ['pipe-pane', 'pipep'], ['previous-layout', 'prevl'], ['previous-window', 'prev'], ['refresh-client', 'refresh'], ['rename-session', 'rename'], ['rename-window', 'renamew'], ['resize-pane', 'resizep'],
-  ['resize-window', 'resizew'], ['respawn-pane', 'respawnp'], ['respawn-window', 'respawnw'], ['rotate-window', 'rotatew'], ['run-shell', 'run'], ['save-buffer', 'saveb'], ['select-layout', 'selectl'], ['select-pane', 'selectp'],
-  ['select-window', 'selectw'], ['send-keys', 'send'], ['send-prefix', null], ['server-access', null], ['set-buffer', 'setb'], ['set-environment', 'setenv'], ['set-hook', null], ['set-option', 'set'],
-  ['set-window-option', 'setw'], ['show-buffer', 'showb'], ['show-environment', 'showenv'], ['show-hooks', null], ['show-messages', 'showmsgs'], ['show-options', 'show'], ['show-prompt-history', 'showphist'], ['show-window-options', 'showw'],
-  ['source-file', 'source'], ['split-window', 'splitw'], ['start-server', 'start'], ['suspend-client', 'suspendc'], ['swap-pane', 'swapp'], ['swap-window', 'swapw'], ['switch-client', 'switchc'], ['unbind-key', 'unbind'],
-  ['unlink-window', 'unlinkw'], ['wait-for', 'wait'],
-];
-// The default command-alias of tmux 3.5a (options-table.c): tmux replaces a first word that equals one of them before it looks the command up.
-const TMUX_DEFAULT_ALIASES = new Map([['split-pane', 'split-window'], ['splitp', 'split-window'], ['server-info', 'show-messages'], ['info', 'show-messages'], ['choose-window', 'choose-tree'], ['choose-session', 'choose-tree']]);
-// How tmux 3.5a resolves the name of a command (cmd.c cmd_find): an alias that matches exactly wins, otherwise the name that the word is a prefix of, exactly one of them (an exact name wins at once but an
-// ambiguity seen before it stays an error). Returns the full name, or null when the word names no command or several (tmux then fails and runs nothing).
-const tmuxResolved = new Map();
-const tmuxResolve = (word) => {
-  if (TMUX_DEFAULT_ALIASES.has(word)) return TMUX_DEFAULT_ALIASES.get(word);
-  if (tmuxResolved.has(word)) return tmuxResolved.get(word);
-  let found = null;
-  let ambiguous = false;
-  for (const [name, alias] of TMUX_COMMANDS) {
-    if (alias !== null && alias === word) { found = name; ambiguous = false; break; }
-    if (!name.startsWith(word)) continue;
-    if (found !== null) ambiguous = true;
-    found = name;
-    if (name === word) break;
-  }
-  const result = ambiguous ? null : found;
-  if (tmuxResolved.size < 4096) tmuxResolved.set(word, result);
-  return result;
-};
 // The word the terminator of a find -exec group becomes in the text (the escaped \\;, a quoted ; and
 // the ANSI C forms $';' and $'\\x3b'): find receives the terminator as one word and the shell does not
 // split the command there, so the split of the shell must not cut the invocation into two segments.
 // The marker is a byte no real command carries.
 const FIND_SEQ = '\x04';
-// A word that the guard cannot attribute to a program may be the destructive verb of tmux. Every destructive verb of tmux 3.5a starts with kill (kill-server, kill-session, kill-window and its alias killw), and the shorter
-// forms k, ki and kil are prefixes of them (ambiguous for tmux itself, but an expansion can complete them). A literal word is a verb candidate when it starts with kill; a word with an expansion when the text in front
-// of the first expansion starts with kill or is k, ki or kil.
-const tmuxVerbWord = (w) => {
-  if (!w.bad) return /^kill/.test(w.text);
-  const head = w.text.split(/[$*?[{}`]/)[0];
-  return /^kill|^k(?:il?)?$/.test(head);
-};
-// Splits a line into the commands of the shell (separators ; & | newline, groups, substitutions and backticks as commands of their own) and their words. A word keeps the text the shell hands
-// to the program and the marks that tell whether the shell composed it: bad (an expansion, a glob, braces, ANSI C or locale quoting), esc (a backslash outside quotes), dq (the whole word is one
-// span in double quotes). Redirections and their targets, comments and the bodies of here-documents are no words of a command.
-const lexShellLine = (src) => {
-  const commands = [];
-  const heredocs = [];
-  let overflow = false;
-  let unsure = false; // the line holds a construct that this reader does not model exactly (a heredoc it cannot end, arithmetic, a case word, a nested ${...}, a carriage return, a parenthesis glued to a word, a backslash in a backtick, an unclosed quote): what it read is not the whole line
-  const skipHeredocs = (from) => {
-    let at = from;
-    while (heredocs.length && at < src.length) {
-      const h = heredocs.shift();
-      let found = false;
-      const body = [];
-      for (;;) {
-        const end = src.indexOf('\n', at);
-        const line = src.slice(at, end < 0 ? src.length : end);
-        at = end < 0 ? src.length : end + 1;
-        if ((h.dash ? line.replace(/^\t+/, '') : line) === h.delim) { found = true; break; }
-        body.push(line);
-        if (at >= src.length) break;
-      }
-      if (!found || (!h.quoted && /`|\$[({]/.test(body.join('\n')))) unsure = true; // a heredoc that never ends, or a body of an unquoted delimiter that the shell expands (its substitutions run commands)
-    }
-    return at;
-  };
-  const heredocDelimiter = (from) => { // the delimiter word of << as the shell reads it: the quotes and backslashes are removed, and a quoted delimiter keeps the body inert
-    let j = from;
-    while (src[j] === ' ' || src[j] === '\t') j++;
-    let delim = '';
-    let quoted = false;
-    const start = j;
-    while (j < src.length && !/[ \t\n;&|()<>]/.test(src[j])) { // the delimiter ends at a blank, a newline or a metacharacter of the shell; a carriage return, a vertical tab and the other control or non-ASCII characters belong to it
-      const d = src[j];
-      if (d === "'") { const e = src.indexOf("'", j + 1); if (e < 0) { unsure = true; j = src.length; break; } delim += src.slice(j + 1, e); quoted = true; j = e + 1; }
-      else if (d === '"') {
-        let k = j + 1;
-        for (; k < src.length && src[k] !== '"'; k++) { if (src[k] === '\\' && /[$`"\\]/.test(src[k + 1] ?? '')) k++; delim += src[k]; }
-        if (k >= src.length) unsure = true;
-        quoted = true;
-        j = k + 1;
-      }
-      else if (d === '\\') { if (j + 1 < src.length) delim += src[j + 1]; quoted = true; j += 2; }
-      else { delim += d; j++; }
-    }
-    if (j === start || /[$`]/.test(delim) || /[^\x21-\x7e]/.test(delim)) unsure = true; // no delimiter, one the shell composes ($'EOF'), or one with a character outside printable ASCII (the line that ends the body is compared to it exactly, and what the reader makes of such a character is not modelled)
-    return { delim, quoted, end: j };
-  };
-  const skipArithmetic = (from, open) => { // $(( ... )), (( ... )) and $[ ... ]: read as opaque text with its parentheses counted; its operators (<<) are no redirections
-    unsure = true;
-    let j = from;
-    let d = open === '[' ? 1 : 2;
-    for (; j < src.length && d > 0; j++) {
-      const ch = src[j];
-      if (open === '[') { if (ch === '[') d++; else if (ch === ']') d--; }
-      else if (ch === '(') d++;
-      else if (ch === ')') d--;
-    }
-    return j;
-  };
-  const skipBraces = (from) => { // ${...}: the braces counted; a quote, a backslash, a backtick or a nested expansion inside is not modelled
-    let j = from + 2;
-    let d = 1;
-    for (; j < src.length && d > 0; j++) {
-      const ch = src[j];
-      if (ch === '{') d++;
-      else if (ch === '}') d--;
-      else if (ch === "'" || ch === '"' || ch === '`') unsure = true;
-      else if (ch === '\\') { unsure = true; j++; }
-      else if (ch === '$' && /[{('"]/.test(src[j + 1] ?? '')) unsure = true;
-    }
-    if (d > 0) unsure = true;
-    return j;
-  };
-  let tickDepth = 0; // how many backticks enclose the text being read
-  const parseTick = (from, depth) => { tickDepth++; const j = parse(from, '`', depth); tickDepth--; return j; };
-  const parse = (from, closer, depth) => {
-    if (depth > TMUX_LEX_DEPTH) { overflow = true; return src.length; }
-    let i = from;
-    let words = [];
-    let word = null;
-    let skip = false; // the next word is the target of a redirection
-    const open = () => { word ??= { text: '', bad: false, esc: false, parts: 0, dq: false }; return word; };
-    const endWord = () => { if (word) { if (skip) skip = false; else words.push(word); word = null; } };
-    const endCommand = () => {
-      endWord();
-      skip = false;
-      if (words.length) {
-        if (words.some((w) => !w.bad && w.text === 'case')) unsure = true; // the pattern of a case clause ends in ) and closes a substitution early (a case word behind if, while, until, a pipeline or another word that the reader does not follow counts too)
-        commands.push(words);
-      }
-      words = [];
-    };
-    while (i < src.length) {
-      const c = src[i];
-      if ((closer === ')' && c === ')') || (closer === '`' && c === '`')) { endCommand(); return i + 1; }
-      if (c === '\r') unsure = true; // a carriage return is no blank for the shell (it is a character of the word) and the other layers read it as one: the reader does not model it, and it falls through as a character of the word
-      if (c === ' ' || c === '\t') { endWord(); i++; continue; }
-      if (c === '\n') { endCommand(); i = skipHeredocs(i + 1); continue; }
-      if (c === '#' && word === null) { while (i < src.length && src[i] !== '\n') i++; continue; }
-      if (c === '&' && src[i + 1] === '>') { endWord(); i += src[i + 2] === '>' ? 3 : 2; skip = true; continue; }
-      if (c === ';' || c === '&' || c === '|') { endCommand(); i++; continue; }
-      if (c === '(' && src[i + 1] === '(' && word === null) { i = skipArithmetic(i + 2, '('); continue; } // (( ... )) behind if, while, until, for and the other reserved words too: the shell reads it as arithmetic
-      if (c === '(') {
-        if (word !== null && !(!word.bad && (word.text.endsWith('=') || (src[i + 1] === ')' && /^[A-Za-z_][\w.-]*$/.test(word.text))))) unsure = true; // a parenthesis glued to a word (the extglob @(tmux), +(a|b), a pattern list) is not a subshell: only an array assignment (a=(...)) and a function definition (f() {) are modelled
-        endCommand();
-        i = parse(i + 1, ')', depth + 1);
-        continue;
-      }
-      if (c === ')') { endCommand(); i++; continue; }
-      if (c === '<' || c === '>') {
-        if (src[i + 1] === '(') { open().bad = true; word.text += c; word.parts++; i = parse(i + 2, ')', depth + 1); continue; }
-        if (word && !word.bad && word.parts === word.text.length && /^\d+$/.test(word.text)) word = null; // the digits in front of the operator are a descriptor
-        else endWord();
-        const op = /^(?:>>|>&|>\||>|<<<|<<-|<<|<&|<>|<)/.exec(src.slice(i, i + 3))[0];
-        i += op.length;
-        if (op === '<<' || op === '<<-') {
-          const h = heredocDelimiter(i);
-          heredocs.push({ delim: h.delim, quoted: h.quoted, dash: op === '<<-' });
-        }
-        skip = true;
-        continue;
-      }
-      if ((c === '{' || c === '}') && word === null && words.length === 0 && (i + 1 >= src.length || /[\s;&|()<>]/.test(src[i + 1]))) { i++; continue; } // the keyword of a group
-      if (c === '[' && word !== null && !word.bad && /^[A-Za-z_]\w*$/.test(word.text)) unsure = true; // the subscript of an assignment (a[1<<x]=1, a[$(cmd)]=1) is part of the word for the shell, whatever it holds (a heredoc operator, a separator); the reader does not follow it
-      if (c === '{' || c === '}' || c === '*' || c === '?' || c === '[') { open().bad = true; word.text += c; word.parts++; i++; continue; }
-      if (c === '`') { open().bad = true; word.parts++; word.text += '`'; i = parseTick(i + 1, depth + 1); continue; }
-      if (c === '$') {
-        const n = src[i + 1];
-        open().bad = true;
-        word.parts++;
-        if (n === '(' && src[i + 2] === '(') { word.text += '$'; i = skipArithmetic(i + 3, '('); continue; }
-        if (n === '[') { word.text += '$'; i = skipArithmetic(i + 2, '['); continue; }
-        if (n === '(') { word.text += '$'; i = parse(i + 2, ')', depth + 1); continue; }
-        if (n === "'") { let j = i + 2; while (j < src.length && src[j] !== "'") j += src[j] === '\\' ? 2 : 1; if (j >= src.length) unsure = true; word.text += decodeAnsiCBody(src.slice(i + 2, j)); i = j + 1; continue; }
-        if (n === '"') { i++; continue; }
-        if (n === '{') { const j = skipBraces(i); word.text += src.slice(i, j); i = j; continue; }
-        word.text += '$';
-        i++;
-        continue;
-      }
-      if ((c === "'" || c === '"') && tickDepth > 0) unsure = true; // inside a backtick the shell ends the substitution at the next backtick whatever quotes stand in front of it (echo `echo 'x`), which the quote handling below does not model
-      if (c === "'") { const j = src.indexOf("'", i + 1); const end = j < 0 ? src.length : j; if (j < 0) unsure = true; open(); word.text += src.slice(i + 1, end); word.parts++; i = end + 1; continue; }
-      if (c === '"') {
-        open();
-        if (word.parts === 0) word.dq = true;
-        word.parts++;
-        i++;
-        while (i < src.length && src[i] !== '"') {
-          const d = src[i];
-          const e = src[i + 1];
-          if (d === '\\' && tickDepth > 0) unsure = true; // inside a backtick the shell removes one level of backslashes before it reads the text again, which this reader does not model
-          if (d === '\\' && e !== undefined) { if (e === '$' || e === '`' || e === '"' || e === '\\') { word.text += e; i += 2; continue; } if (e === '\n') { i += 2; continue; } }
-          else if (d === '`') { word.bad = true; word.text += '`'; i = parseTick(i + 1, depth + 1); continue; }
-          else if (d === '$' && e === '(' && src[i + 2] === '(') { word.bad = true; word.text += '$'; i = skipArithmetic(i + 3, '('); continue; }
-          else if (d === '$' && e === '[') { word.bad = true; word.text += '$'; i = skipArithmetic(i + 2, '['); continue; }
-          else if (d === '$' && e === '(') { word.bad = true; word.text += '$'; i = parse(i + 2, ')', depth + 1); continue; }
-          else if (d === '$' && e === '{') { word.bad = true; const j = skipBraces(i); word.text += src.slice(i, j); i = j; continue; }
-          else if (d === '$' && e !== undefined && /[A-Za-z_0-9@*#?$!-]/.test(e)) word.bad = true;
-          word.text += d;
-          i++;
-        }
-        if (i >= src.length) unsure = true;
-        i++;
-        continue;
-      }
-      if (c === '\\') {
-        if (tickDepth > 0) unsure = true; // see the backslash in double quotes: inside a backtick (also in a substitution inside one) the text is read twice
-        const e = src[i + 1];
-        if (e === undefined) { i++; continue; }
-        if (e === '\n') { i += 2; continue; }
-        open();
-        word.parts++;
-        if (e === ';') word.text += ';';
-        else { word.esc = true; word.text += e; }
-        i += 2;
-        continue;
-      }
-      open();
-      word.text += c;
-      word.parts++;
-      i++;
-    }
-    endCommand();
-    if (closer !== null) unsure = true; // the substitution or the backtick is not closed
-    return src.length;
-  };
-  parse(0, null, 0);
-  return { commands, overflow, unsure };
-};
-// ---- tmux: a list of allowed calls ----
-// The guard does not try to read what an arbitrary tmux call does: tmux has too many ways to run a command (aliases, hooks, if-shell, separators, the escapes and variables of its own lexer)
-// for a list of forbidden shapes to be complete. So a line that spells tmux (the quotes and backslashes taken off, the ANSI C escapes decoded, any letter case; the names TMUX, TMUX_PANE and TMUX_TMPDIR do
-// not count) is passed only when EVERY word of it that spells tmux belongs to something the guard proved:
-//  - a call: the lexer read the whole line (no unsure flag, no overflow); the program is the literal word tmux or a path that ends in /tmux, behind at most assignments without expansions,
-//    reserved words of the shell and the wrappers nohup, command, env, time, nice and timeout with their exact options; every word of the call is plain (no $, backtick, backslash, tilde, glob character or
-//    brace, no #( anywhere; a tmux format, the value of -F and -f and the message of display-message, may hold #{...}); the call is split at ; and \; and the command of every part resolves like
-//    cmd_find of tmux 3.5a (after its default command-alias) to a command of TMUX_ALLOWED with only the options listed for it;
-//  - an argument of a program of TMUX_READ_ONLY (grep tmux, man tmux, which tmux) and of git log|grep|show|diff|status and apt-get install|show|search|policy whose words are all plain.
-// Anything else with the text tmux is refused with one message that names what is allowed (tmux behind xargs, bash -c, eval, an alias, a function, flock, a variable or a substitution, and every
-// command outside the list: kill-*, new-session, run-shell, if-shell, set-hook, set-option, source-file, ...). The kill-server of a user alias of the config files cannot be seen from the text.
-// A word that composes the program (a variable, a substitution) in a line that spells tmux is refused, and so is an unreadable word before a word that starts like a tmux kill verb in any line.
-// The commands of tmux 3.5a that the list allows read state or type keys: the getopt strings below are the letters of those commands that the call may carry. send-keys types text into a pane;
-// the text is refused when it holds quotes or the letters kill (the shell of the pane would run it), the rest of the typing is outside the guard.
-const TMUX_ALLOWED = new Map([
-  ['list-sessions', { opts: 'F:f:', formats: 'Ff' }],
-  ['list-windows', { opts: 'F:f:at:', formats: 'Ff' }],
-  ['list-panes', { opts: 'asF:f:t:', formats: 'Ff' }],
-  ['list-clients', { opts: 'F:f:t:', formats: 'Ff' }],
-  ['list-buffers', { opts: 'F:f:', formats: 'Ff' }],
-  ['list-commands', { opts: 'F:', formats: 'F' }],
-  ['list-keys', { opts: '1aNP:T:', formats: '' }],
-  ['display-message', { opts: 'aplvt:F:', formats: 'F', need: 'p', format: true, max: 1 }],
-  ['capture-pane', { opts: 'aCeJNpPqS:E:t:T', formats: '', need: 'p' }],
-  ['has-session', { opts: 't:', formats: '' }],
-  ['show-options', { opts: 'AgHpqst:vw', formats: '' }],
-  ['show-window-options', { opts: 'gvt:', formats: '' }],
-  ['show-environment', { opts: 'hgst:', formats: '' }],
-  ['show-hooks', { opts: 'gpt:w', formats: '' }],
-  ['show-messages', { opts: 'JTt:', formats: '' }],
-  ['show-buffer', { opts: 'b:', formats: '' }],
-  ['send-keys', { opts: 'lN:Rt:', formats: '', keys: true }],
-]);
-// Programs that only read and run no program named by their options: a tmux word among their plain arguments is a name to look for, not a call (grep tmux file, man tmux, which tmux, rg tmux src).
-// man takes no option (-P and -H run a program), rg takes no --pre and no --hostname-bin, command only -v and -V.
-const TMUX_READ_ONLY = new Set(['echo', 'printf', 'cat', 'grep', 'egrep', 'fgrep', 'rg', 'ls', 'which', 'whereis', 'type', 'man', 'head', 'tail', 'wc', 'file', 'stat', 'realpath', 'readlink', 'basename', 'dirname', 'test', '[', '[[', 'diff', 'cmp', 'uniq', 'cut', 'tr', 'cd', 'command']);
-// Programs that read only for the listed first word (git log --grep tmux, apt-get install tmux): the first argument is the subcommand, so no option can reach a pager or a configuration.
-const TMUX_SUBCOMMAND = new Map([['git', ['log', 'grep', 'show', 'diff', 'status']], ['apt-get', ['install', 'show', 'search', 'policy']], ['apt', ['install', 'show', 'search', 'policy']]]);
-const TMUX_DURATION = /^\d+(?:\.\d+)?[smhd]?$/;
-const TMUX_ALLOWED_MESSAGE = 'a line that spells tmux is passed only when every tmux word in it is a call the guard reads to its end: tmux written out (behind at most plain assignments, nohup, command, env, time, nice or timeout) with plain words (no variable, substitution, backtick, backslash, tilde, glob or brace; a #{...} format only as the value of -F or -f or the message of display-message -p) and a command of the allowed list (list-sessions, list-windows, list-panes, list-clients, list-buffers, list-commands, list-keys, display-message -p, capture-pane -p, has-session, show-options, show-window-options, show-environment, show-hooks, show-messages, show-buffer, send-keys without kill), or tmux as a plain argument of a program that only reads (grep, rg, man, which, echo, cat, ls); everything else is refused (kill-server, kill-session, new-session, run-shell, if-shell, set-hook, set-option, tmux behind xargs, bash -c, eval, a variable or a substitution)';
-const TMUX_PROGRAM_MESSAGE = 'the program of this instruction cannot be read (a substitution, a variable, a glob or a backtick builds the name) and a word of it is a tmux verb that ends sessions (kill-server, kill-session, kill-window or a prefix or alias of them): it may run tmux; write the program name out';
-const TMUX_UNREAD_MESSAGE = 'this line holds a construct that the guard does not read to its end (a here-document whose delimiter it cannot match or whose body the shell expands, arithmetic, a case clause, a nested ${...}, a carriage return, a parenthesis glued to a word, a quote or a backslash inside a backtick, the subscript of an assignment or an unclosed quote) and a word that is or can become a kill verb: a kill may hide behind the construct; split the line or write the construct more plainly';
-const TMUX_LEX_DEPTH = 24;
-// The names of the environment of tmux are no call: $TMUX, ${TMUX_PANE}, TMUX_TMPDIR=/x, unset TMUX.
-const TMUX_ENV_NAME = /\$?\{?TMUX(?:_PANE|_TMPDIR)?\}?(?![A-Za-z0-9_])/g;
-const tmuxText = (s) => /tmux/i.test(s.replace(TMUX_ENV_NAME, ''));
-const TMUX_PLAIN_BAD = /[$`\\~*?[{]|#\(/;
-const TMUX_FORMAT_BAD = /[$`\\]|#\(/;
-const TMUX_PATH = /^(?:[\w.+-]*\/)*tmux$/;
-// The words of a call split at the separator of tmux: a word that is ; and a word that ends in ; (not in \;), the way tmux splits the vector of arguments it receives.
-const tmuxSplit = (texts) => {
-  const groups = [[]];
-  for (const t of texts) {
-    if (t === ';') groups.push([]);
-    else if (t.length > 1 && t.endsWith(';') && !t.endsWith('\\;')) { groups[groups.length - 1].push(t.slice(0, -1)); groups.push([]); }
-    else groups[groups.length - 1].push(t);
-  }
-  return groups.filter((g) => g.length);
-};
-// The options and the words of one allowed command: true when the call stays within what the list allows for it.
-const tmuxCallAllowed = (spec, args) => {
-  const plain = (v, format) => !(format ? TMUX_FORMAT_BAD : TMUX_PLAIN_BAD).test(v);
-  const seen = new Set();
-  let i = 0;
-  for (; i < args.length; i++) {
-    const w = args[i];
-    if (w === '--') { i++; break; }
-    if (w.length < 2 || w[0] !== '-') break; // tmux reads options up to the first word that is no option
-    for (let k = 1; k < w.length; k++) {
-      const at = spec.opts.indexOf(w[k]);
-      if (at < 0 || w[k] === ':') return false;
-      seen.add(w[k]);
-      if (spec.opts[at + 1] !== ':') continue;
-      const value = k + 1 < w.length ? w.slice(k + 1) : args[++i]; // the rest of the cluster, or the next word, is the value
-      if (value === undefined || !plain(value, spec.formats.includes(w[k]))) return false;
-      break;
-    }
-  }
-  const rest = args.slice(i);
-  if (spec.need && !seen.has(spec.need)) return false;
-  if (spec.max !== undefined && rest.length > spec.max) return false;
-  if (!rest.every((v) => plain(v, spec.format === true))) return false;
-  return !spec.keys || (!rest.some((v) => /['"]/.test(v)) && !/kill/i.test(rest.join('')));
-};
-// The words behind the program tmux: the global options (the getopt string of tmux is 2c:CDdf:lL:NqS:T:uUvV; only the flags 2 l N q u v V and the sockets L and S are allowed, -c and -f run or read a
-// config, -C and -D change the mode), then the commands split at the separator of tmux; every command resolves like cmd_find after the default aliases of tmux 3.5a and must be on the list.
-const tmuxInvocationAllowed = (words) => {
-  if (words.some((w) => w.bad || w.esc)) return false;
-  const groups = tmuxSplit(words.map((w) => w.text));
-  if (!groups.length) return false;
-  for (let g = 0; g < groups.length; g++) {
-    const group = groups[g];
-    let at = 0;
-    let version = false;
-    if (g === 0) {
-      for (; at < group.length; at++) {
-        const w = group[at];
-        if (w === '--') { at++; break; }
-        if (w.length < 2 || w[0] !== '-') break;
-        for (let k = 1; k < w.length; k++) {
-          const c = w[k];
-          if (c === 'V') version = true;
-          else if ('2lNquv'.includes(c)) continue;
-          else if (c === 'L' || c === 'S') {
-            const value = k + 1 < w.length ? w.slice(k + 1) : group[++at];
-            if (value === undefined || TMUX_PLAIN_BAD.test(value)) return false;
-            break;
-          } else return false;
-        }
-      }
-      if (at >= group.length) { if (version) continue; return false; } // tmux without a command starts a session
-    }
-    const spec = TMUX_ALLOWED.get(tmuxResolve(group[at]));
-    if (!spec || !tmuxCallAllowed(spec, group.slice(at + 1))) return false;
-  }
-  return true;
-};
-// The program of a command of the shell: the index of the word behind the assignments, the reserved words and the wrappers of the list (-1 when nothing is left). tainted: an assignment
-// that changes how programs are found or words split stands in front.
-const tmuxProgramAt = (words) => {
-  let i = 0;
-  let tainted = false;
-  for (let n = 0; n < WRAPPER_LOOP_LIMIT; n++) {
-    const w = words[i];
-    if (w === undefined) return { at: -1, tainted };
-    if (ASSIGN_WORD.test(w.text) && !w.dq && !w.esc) { // an assignment may carry an expansion (x=$(date)): the command behind the substitution is read as a command of its own
-      if (/^(?:PATH|ENV|BASH_ENV|LD_\w+|IFS|SHELLOPTS|BASHOPTS)\+?=/.test(w.text)) tainted = true;
-      i++;
-      continue;
-    }
-    if (w.bad || w.esc) return { at: i, tainted };
-    if (HOP_WORDS.has(w.text)) { i++; if (w.text === 'time' && words[i]?.text === '-p') i++; continue; }
-    const next = words[i + 1];
-    if (w.text === 'nohup' || w.text === 'env') { i++; continue; } // env takes assignments only: its other options end up as the program word, which is no tmux
-    if (w.text === 'command') {
-      if (next && !next.bad && (next.text === '-v' || next.text === '-V')) return { at: i, tainted }; // command -v tmux asks for the path and runs nothing
-      i += next && !next.bad && next.text === '-p' ? 2 : 1;
-      continue;
-    }
-    if (w.text === 'nice') {
-      if (next && !next.bad && next.text === '-n' && words[i + 2] && !words[i + 2].bad && /^-?\d+$/.test(words[i + 2].text)) i += 3;
-      else if (next && !next.bad && /^-\d+$/.test(next.text)) i += 2;
-      else i++;
-      continue;
-    }
-    if (w.text === 'timeout') {
-      i++;
-      for (;;) {
-        const o = words[i];
-        if (!o || o.bad || o.esc) break;
-        if (o.text === '--preserve-status' || o.text === '--foreground' || o.text === '-v') { i++; continue; }
-        if ((o.text === '-s' || o.text === '-k') && words[i + 1] && !words[i + 1].bad && /^[A-Za-z0-9]+$/.test(words[i + 1].text)) { i += 2; continue; }
-        break;
-      }
-      if (words[i] && !words[i].bad && TMUX_DURATION.test(words[i].text)) i++; // a duration that is not one (1e3) stays the program word, which is no tmux
-      continue;
-    }
-    return { at: i, tainted };
-  }
-  return { at: -1, tainted, limit: true };
-};
-const tmuxComposed = (w) => w.bad && w.text !== '[' && w.text !== '[['; // a word that an expansion composes (a literal word has no more than its text: the quotes and backslashes are removed); the word of the test command [ is flagged bad by its glob character, it is no expansion
-const tmuxUnreadable = (w) => w.esc || tmuxComposed(w); // the words of a tmux call and of a read-only program must have no backslash outside quotes either
-// One command of the shell (the words of lexShellLine): null when it passes, the message otherwise. tmuxInLine: the line spells tmux somewhere.
-const tmuxCommandDenial = (words, tmuxInLine) => {
-  const { at, tainted, limit } = tmuxProgramAt(words);
-  const program = at >= 0 ? words[at] : null;
-  const name = program && !tmuxUnreadable(program) ? program.text : null;
-  const isTmux = name !== null && TMUX_PATH.test(name);
-  const plainPrefix = at >= 0 && words.slice(0, at).every((w) => !w.bad && !w.esc && HOP_WORDS.has(w.text));
-  const readOnly = name !== null && !isTmux && plainPrefix && !tainted && (TMUX_READ_ONLY.has(name) || TMUX_SUBCOMMAND.has(name));
-  if (limit) return tmuxInLine ? TMUX_ALLOWED_MESSAGE : null; // more prefix words than the analysis limit: the program stays unknown (a line without the text tmux is left to the kill rules, which refuse it themselves)
-  if (!isTmux && !readOnly) { // a word that the guard cannot attribute: a program an expansion builds, or an unreadable word in front of a word that starts like a tmux kill verb
-    const composed = program !== null && tmuxComposed(program);
-    const from = composed ? at : words.findIndex((w, k) => k > at && tmuxComposed(w) && !w.text.startsWith('-'));
-    if (from >= 0 && ((composed && tmuxInLine) || words.slice(from + 1).some((w) => (composed || w.bad ? tmuxVerbWord(w) : /^kill-|^killw/.test(w.text))))) return tmuxInLine ? TMUX_ALLOWED_MESSAGE : TMUX_PROGRAM_MESSAGE;
-  }
-  const bearing = words.map((w) => tmuxText(w.text));
-  if (!bearing.some(Boolean)) return null;
-  if (name === null || words.slice(0, at).some((_, k) => bearing[k])) return TMUX_ALLOWED_MESSAGE;
-  const args = words.slice(at + 1);
-  if (isTmux) return tmuxInvocationAllowed(args) ? null : TMUX_ALLOWED_MESSAGE;
-  if (!readOnly || args.some((w) => w.bad || w.esc)) return TMUX_ALLOWED_MESSAGE;
-  const first = args[0]?.text;
-  if (name === 'command' && first !== '-v' && first !== '-V') return TMUX_ALLOWED_MESSAGE;
-  if (TMUX_SUBCOMMAND.has(name) && (!TMUX_SUBCOMMAND.get(name).includes(first) || args.some((w) => /^-[A-Za-z]*O|^--open-files-in-pager|^--output|^--ext-diff|^--textconv/.test(w.text)))) return TMUX_ALLOWED_MESSAGE;
-  if (name === 'man' && args.some((w) => w.text.startsWith('-'))) return TMUX_ALLOWED_MESSAGE;
-  if (name === 'rg' && args.some((w) => /^--(?:pre|hostname-bin)(?:=|$)/.test(w.text))) return TMUX_ALLOWED_MESSAGE;
-  return null;
-};
-// The tmux layer of the guard: null when the line passes. A line without the text tmux and without a kill word, or a k-prefix that an expansion can complete, is not read at all.
-const tmuxLiteralDenial = (line) => {
-  // eslint-disable-next-line no-control-regex -- \x05, \x06 and \x1e mark the quoted spans of the pipeline, bytes no real command carries
-  const text = String(line).replace(/[\x05\x06\x1e]/g, '');
-  const stripped = decodeAnsiC(text.replace(/\\\n/g, '')).replace(/["'\\]/g, ''); // the text the shell hands to the programs: no quotes, no backslashes, no line continuations, ANSI C decoded
-  const tmuxInLine = tmuxText(stripped);
-  if (!tmuxInLine && !/kill|(?:^|[^\w-])k(?:il?)?[$`*?[{]/i.test(stripped)) return null; // the gate: no word of the line can be tmux or a kill verb
-  const { commands, overflow, unsure } = lexShellLine(text);
-  if (overflow || unsure) return tmuxInLine ? TMUX_ALLOWED_MESSAGE : TMUX_UNREAD_MESSAGE; // the reader did not follow the whole line: what it lost may be the call
-  for (const words of commands) { const r = tmuxCommandDenial(words, tmuxInLine); if (r) return r; }
-  return null;
-};
 // A systemd slice holds the processes of whole sessions; stopping, freezing or signalling it ends all of them.
 // The global options with a separate value (-H host, -M machine, -t type, -n lines) must not hide the verb.
 const SYSTEMCTL_VALUE_OPTIONS = new Set(['-H', '--host', '-M', '--machine', '-t', '--type', '--state', '-p', '--property', '-P', '-s', '--signal', '-n', '--lines', '-o', '--output', '--root', '--image', '--image-policy', '--job-mode', '--kill-whom', '--kill-value', '--message', '--legend', '--preset-mode', '--timestamp', '--drop-in', '--when', '--what', '--check-inhibitors', '--boot-loader-menu', '--boot-loader-entry', '--reboot-argument']);
@@ -1473,13 +1034,13 @@ const launcherKillerDenial = (text) => {
   if (at < 0 || !names.slice(at + 1).some((n) => KILLERS.has(n) || SYSTEMD_LAUNCHER_VERBS.has(n) || POWER_COMMANDS.has(n) || (names[at] !== 'start-stop-daemon' && names.includes('start-stop-daemon') && START_STOP_SIGNAL.test(n) && names.indexOf(n) < (names.includes('--') ? names.indexOf('--') : names.length)))) return null;
   return `a killing command behind ${names[at]}: it runs the command behind its options (parallel and xargs-like launchers append every input line), and the guard cannot read its arguments; kill the pid you recorded ($!) in a command of its own`;
 };
-// Programs that pass text to another shell, a remote one or a shell of a container, a session, a multiplexer pane or a later job: ssh and its relatives
-// (ssh host 'kill -9 -1' runs the command on a host that can be this machine), docker/kubectl/lxc exec, machinectl shell, tmux send-keys, at, batch, crontab.
+// Programs that pass text to another shell, a remote one or a shell of a container, a session or a later job: ssh and its relatives
+// (ssh host 'kill -9 -1' runs the command on a host that can be this machine), docker/kubectl/lxc exec, machinectl shell, at, batch, crontab.
 // The text is read in two ways. (1) A killer word in the same statement behind the program is refused (the options -o RemoteCommand=, ProxyCommand= and
 // LocalCommand= are words of the statement too). (2) When the text cannot be read (a variable or substitution behind it, a file option, a here-string, a
 // file redirect, or a pipe in front of it that feeds its stdin) a killer word ANYWHERE in the same input is refused. `verbs` are the words that must stand
-// behind the program for it to count (docker exec, tmux send-keys); `file` the options that name a file of commands or settings.
-const remoteShell = (verbs = null, file = null, operand = true, has = null) => { const set = verbs && new Set(verbs); return { verbs: set, has: has ?? ((n) => set.has(n)), file, operand }; }; // `has` decides whether a word is one of the verbs (tmux resolves the name of a command by alias or unambiguous prefix)
+// behind the program for it to count (docker exec); `file` the options that name a file of commands or settings.
+const remoteShell = (verbs = null, file = null, operand = true) => ({ verbs: verbs && new Set(verbs), file, operand });
 const REMOTE_SHELLS = new Map([
   ...['ssh', 'slogin', 'mosh', 'autossh', 'rsh', 'remsh', 'rlogin', 'plink', 'dbclient'].map((n) => [n, remoteShell(null, /^-F$/)]),
   ...['telnet', 'rsync', 'scp'].map((n) => [n, remoteShell(null, /^-F$/, false)]),
@@ -1505,7 +1066,7 @@ const remoteShellDenial = (text) => {
     const to = text.slice(token.end).search(/[;&\n]/);
     const upTo = to < 0 ? text.length : token.end + to;
     const behind = tokens.slice(k + 1).filter((t) => t.at < upTo);
-    if (entry.verbs && !behind.some((t) => entry.has(t.name))) continue;
+    if (entry.verbs && !behind.some((t) => entry.verbs.has(t.name))) continue;
     const message = `a killing command behind ${token.name}: it passes the text to another shell (a remote host that can be this machine, a container, a pane, a later job), and a signal there reaches processes of other sessions; kill the pid you recorded ($!) in a command of its own`;
     if (behind.some((t) => hot(t.name))) return message;
     const unread = text.slice(from, token.at).includes('|') || text.slice(from, upTo).includes('<') || /[$`]/.test(text.slice(token.at, upTo)) || (entry.file !== null && text.slice(token.end, upTo).split(/\s+/).some((w) => entry.file.test(w)));
@@ -1517,7 +1078,7 @@ const remoteShellDenial = (text) => {
 // know where the options end, so every suffix of the words is read as a command line of its own, one recursion each.
 const remoteOperandDenial = (name, args, check) => {
   const entry = REMOTE_SHELLS.get(name);
-  if (!entry || !entry.operand || (entry.verbs && !args.some((a) => entry.has(String(a).toLowerCase())))) return null;
+  if (!entry || !entry.operand || (entry.verbs && !args.some((a) => entry.verbs.has(String(a).toLowerCase())))) return null;
   if (args.length > REMOTE_WORD_LIMIT) return `${name} with more than ${REMOTE_WORD_LIMIT} words: the command it passes to another shell is too long to read; simplify the invocation`;
   for (let j = 0; j < args.length; j++) { const w = check(ungluedLine(args.slice(j).join(' '))); if (w) return w; }
   return null;
@@ -1556,8 +1117,7 @@ const xargsShellBodyDenial = (text) => {
 };
 // ---- the re-parse layers, read with the words the process receives ----
 // A command line that a program re-parses as a shell line (the body of -c of a shell, the command value of
-// su -c/runuser -c/env -S/flock -c/script -c, the words behind watch and eval, the action of trap, the shell
-// command of tmux run-shell/if-shell/new-window, the shell body behind xargs and behind find -exec) is
+// su -c/runuser -c/env -S/flock -c/script -c, the words behind watch and eval, the action of trap, the shell body behind xargs and behind find -exec) is
 // analyzed by reason itself, one recursion per layer, on the exact line that layer receives: the words of
 // the outer line with exactly one level of quoting removed (single and double quotes, backslash escapes,
 // ANSI C spans), joined the way the program joins them. A separator that one layer only passes on as a
@@ -1806,24 +1366,21 @@ const layerDenial = (line, config, depth, before = '') => {
 const BARE_REDIRECT_WORD = /^(\d*)(&>>|&>|>>|>|<<|<>|<&|>&|<)$/;
 // The byte the whitespace inside a quoted span becomes: the span stays ONE shell word through the whitespace splits, so a wrapper option value keeps its
 // boundaries (env -C '/tmp/dir with space' keeps 'with' out of the command position and the kill behind it visible). A command line that a shell or a
-// wrapper re-parses as a whole (the body of -c of a shell, also behind find -exec/-execdir/-ok/-okdir, the pressed value of env -S, the command value of su -c, eval's arguments, the action of trap, the shell
-// command of tmux) is un-glued again where it is read, because that re-parse splits on the whitespace it receives.
+// wrapper re-parses as a whole (the body of -c of a shell, also behind find -exec/-execdir/-ok/-okdir, the pressed value of env -S, the command value of su -c, eval's arguments, the action of trap) is un-glued again where it is read, because that re-parse splits on the whitespace it receives.
 const GLUE = '\x1f';
 const keepWord = (span) => (/\s/.test(span) && !/[;&|`(){}<>\n]/.test(span) ? span.replace(/\s/g, GLUE) : span); // every whitespace but the newline is glued, so the span stays one word whatever whitespace it carries (bash runs every whitespace but the newline inside quotes as part of the word; the tokenizer would otherwise split on whitespace bash does not split on); only a span without shell separators, redirects and newlines stays one word; a value that carries them is re-cut by the segment split or the redirect cut anyway and its words are checked in the positions the cut creates
 // The two bytes that bracket a quoted span with shell separators while the text is built; unmarkQuotes removes them and returns the ranges of the spans in
 // the coordinates of the text (the checks read the words of such a span as segments of their own, and the grant of ownership must know they are a string).
 const QUOTE_OPEN = '\x05';
 const QUOTE_CLOSE = '\x06';
-const QUOTE_SINGLE = '\x1e'; // follows QUOTE_OPEN of a span in single quotes: the shell expands nothing in it, so a $( or a backtick there is text (the third element of a range)
 const unmarkQuotes = (marked) => {
   if (!marked.includes(QUOTE_OPEN)) return { text: marked, quoted: [] };
   const quoted = [];
   const open = [];
   let text = '';
   for (const ch of marked) {
-    if (ch === QUOTE_OPEN) open.push([text.length, false]);
-    else if (ch === QUOTE_SINGLE) { if (open.length) open[open.length - 1][1] = true; }
-    else if (ch === QUOTE_CLOSE) { const from = open.pop(); if (from !== undefined) quoted.push([from[0], text.length, from[1]]); }
+    if (ch === QUOTE_OPEN) open.push(text.length);
+    else if (ch === QUOTE_CLOSE) { const from = open.pop(); if (from !== undefined) quoted.push([from, text.length]); }
     else text += ch;
   }
   return { text, quoted };
@@ -2055,16 +1612,44 @@ const unclassifiedAlternatives = (raw) => {
   }
   return out;
 };
-const WORK_LIMIT = 512; // readings (nested bodies, alternatives, joined and rebound text) of one evaluation
-const WORK_LIMIT_MSG = 'the command needs more nested readings than the work limit of the guard (512 per command); simplify the invocation';
 const NET_PROGRAMS_HINT = new RegExp(`(?:^|[^\\w.-])(?:${[...NET_PROGRAMS].join('|')})(?![\\w-])`);
+// ---- tmux: a text rule, no reading of shell syntax ----
+// The text the shell hands to the programs (no quotes, no backslashes, no line continuations, ANSI C decoded), in any letter case: when it holds `tmux` (or one of the verbs kill-server, kill-session and
+// kill-window, which a program name that an expansion builds can run) the command is refused unless the whole
+// command (trimmed, as it stands) is one of the calls below. Nothing else is read for tmux: a program, a wrapper, a variable, a heredoc or a comment that spells tmux is refused; the price is that
+// rg tmux, git log --grep tmux, man tmux and echo tmux are refused too (search for another word or ask the user).
+// The calls are plain words (no ; | & < > $ backtick ( ) { } \ newline * ? [ ~ and no # outside a format) and only the commands that change no state and run no shell, in tmux 3.5a:
+// list-sessions, list-windows, list-panes, list-clients, has-session, capture-pane -p (prints, writes no buffer), display-message -p (prints), show-options, show-environment (no -s).
+// A format is one word in single quotes whose # forms are #X (one letter) and #{name} with a plain variable name: no #(, no modifier (E: T: s/ ?), no ; (tmux ends a command at an argument that ends in ;).
+// A target is a name of [A-Za-z0-9_.:%@-] or a session id in single quotes ('$1').
+const TMUX_TARGET = "(?:[A-Za-z0-9_.:%@-]+|'\\$[0-9]+')";
+const TMUX_FORMAT = "'(?:[A-Za-z0-9 _.:,=/@%+-]|#[A-Za-z]|#\\{[a-z_]+\\})*'";
+const TMUX_CALLS = [
+  `ls(?: -F ${TMUX_FORMAT})?`,
+  `list-sessions(?: -F ${TMUX_FORMAT})?`,
+  `list-windows(?: -a| -t ${TMUX_TARGET}| -F ${TMUX_FORMAT})*`,
+  `list-panes(?: -a| -s| -t ${TMUX_TARGET}| -F ${TMUX_FORMAT})*`,
+  `list-clients(?: -t ${TMUX_TARGET}| -F ${TMUX_FORMAT})*`,
+  `has-session -t ${TMUX_TARGET}`,
+  `capture-pane -p(?: -J| -e| -t ${TMUX_TARGET}| -[SE] -?[0-9]+)*`,
+  `display-message -p(?: -t ${TMUX_TARGET}| -F ${TMUX_FORMAT})*(?: ${TMUX_FORMAT})?`,
+  'show-options(?: -[gqsvw]+| -t [A-Za-z0-9_.:%@-]+)*(?: [A-Za-z@][A-Za-z0-9_@-]*)?',
+  `show-environment(?: -g| -t ${TMUX_TARGET})*(?: [A-Za-z_][A-Za-z0-9_]*)?`,
+].map((call) => new RegExp(`^tmux ${call}$`));
+TMUX_CALLS.push(/^tmux -V$/);
+const TMUX_MESSAGE = 'a command whose text holds tmux is passed only when it is one plain call of tmux without any other shell word: tmux ls | list-sessions | list-windows | list-panes | list-clients [-a|-s] [-t target] [-F format], tmux has-session -t target, tmux capture-pane -p [-t target], tmux display-message -p [-t target] [format], tmux show-options [-g] [name], tmux show-environment [-g] [name] and tmux -V (a format is one word in single quotes with #X and #{name} only); the guard does not read shell syntax around tmux, so grep, git, man, echo and every other program, wrapper, variable or script that spells tmux is refused (search for another word or ask the user)';
+const tmuxRuleDenial = (command) => {
+  const text = decodeAnsiC(String(command).replace(/\\\n/g, '')).replace(/["'\\]/g, '');
+  if (!/tmux|kill-(?:server|session|window)/i.test(text)) return null;
+  const call = String(command).replace(/^[ \t\n]+|[ \t\n]+$/g, ''); // blanks and newlines at the edges only: a carriage return or another control character is part of the last word
+  return TMUX_CALLS.some((re) => re.test(call)) ? null : TMUX_MESSAGE;
+};
 // Returns the reason of a denial (text) or null: the analysis of the line itself (reasonCore) and, when it passes, of the readings of the net above.
 function reason(command, config = guardConfig(), depth = 0, context = null, findBody = false) {
   const outer = netState === null;
-  if (outer) netState = { seen: new Set([String(command)]), left: NET_LIMIT, work: WORK_LIMIT };
+  if (outer) netState = { seen: new Set([String(command)]), left: NET_LIMIT };
   try {
-    if (--netState.work < 0) return WORK_LIMIT_MSG; // one budget for the whole evaluation, shared by every nested reading and body: the answer is a refusal, never a pass
-    if (outer) { const t = tmuxLiteralDenial(command); if (t) return t; } // the list of allowed tmux calls reads the whole input once (the nested bodies are text of it)
+    if (outer) { const t = tmuxRuleDenial(command); if (t) return t; }
     const reading = (line) => {
       const own = reasonCore(line, config, depth, context, findBody);
       if (own) return own;
@@ -2100,8 +1685,8 @@ function reason(command, config = guardConfig(), depth = 0, context = null, find
 }
 function reasonCore(command, config = guardConfig(), depth = 0, context = null, findBody = false) { // context: { text, at } of the outer command (the action of trap runs with its variables); findBody: the line is a body that a find -exec group runs (layerWalk)
   if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed: a body the walk cannot reach is not checked at all, and a hook that runs into its timeout lets the command through
-  // eslint-disable-next-line no-control-regex -- \x05, \x06 and \x1e mark the quoted spans below, bytes no real command carries
-  let raw = String(command).replace(/[\x05\x06\x1e]/g, '');
+  // eslint-disable-next-line no-control-regex -- \x05 and \x06 mark the quoted spans below, bytes no real command carries
+  let raw = String(command).replace(/[\x05\x06]/g, '');
   const decodedProbe = decodeAnsiC(raw).replace(/["'\\]/g, ''); // the gate probe of both marker replacements below: decoded, without the quotes and backslashes the shell removes from the word (fi\\nd, f''ind, "find", t'm'ux), so the gate decides on the word the process really receives
   if (findBody || /\bfind\b/.test(decodedProbe)) raw = raw.replace(/\\;|["'];["']|\$';'|\$'\\x3b'/gi, ` ${FIND_SEQ} `).replace(/\{\}/g, ` ${FIND_SEQ} `); // the words of a find invocation that the split of the shell must not cut: the terminator of a -exec group (the backslash or the quotes go to the shell, find receives ;), also in the ANSI C form, and EVERY {} placeholder of the invocation, also one touching quotes (sh -c 'ls "{}"', $'{}'); the marker keeps the whole invocation in one segment, the {} argument whole, and the group walk of findDenial reads every -exec group (find . -exec true \; -exec kill -9 -1 \;, find . -exec sh -c 'echo hi' {} + -exec kill -9 -1 \;); a body that a find -exec group runs is read in the mode of its find line, so its escaped or quoted ; stays a word of the body (find . -exec sh -c 'echo \; kill -9 -1' \; prints)
   raw = decodeAnsiC(raw).replace(/(?<=\d>)&(?=[\d-])/g, '\x01'); // ANSI C quoting: the escapes are the characters the process receives; a duplicated stream (2>&1) is one redirect word, not a command separator
@@ -2123,8 +1708,8 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
       return standalone ? 'q' : '';
     }
     const marked = /[;&|`(){}\n]/.test(inner);
-    if (/^#|^[&<>]/.test(inner) || BARE_REDIRECT_WORD.test(inner)) return marked ? 'q' + QUOTE_OPEN + (q[0] === "'" ? QUOTE_SINGLE : '') + keepWord(inner) + QUOTE_CLOSE : 'q' + keepWord(inner);
-    return marked ? q[0] + QUOTE_OPEN + (q[0] === "'" ? QUOTE_SINGLE : '') + inner + QUOTE_CLOSE + q[q.length - 1] : keepWord(q); // a span with separators stays split into the segments of its words for the checks, and its range is kept for the grant of ownership: an assignment of $! inside a string is text, not a run (the markers leave the text again below). // the whitespace of a quoted span cannot split it: the span stays one word (env -C '/tmp/dir with space' keeps 'with' out of the command position); a redirect-ish span keeps its content visible under the q prefix; a span with shell separators keeps its words (the segment split cuts at the separators and the words are checked in the positions the cut creates)
+    if (/^#|^[&<>]/.test(inner) || BARE_REDIRECT_WORD.test(inner)) return marked ? 'q' + QUOTE_OPEN + keepWord(inner) + QUOTE_CLOSE : 'q' + keepWord(inner);
+    return marked ? q[0] + QUOTE_OPEN + inner + QUOTE_CLOSE + q[q.length - 1] : keepWord(q); // a span with separators stays split into the segments of its words for the checks, and its range is kept for the grant of ownership: an assignment of $! inside a string is text, not a run (the markers leave the text again below). // the whitespace of a quoted span cannot split it: the span stays one word (env -C '/tmp/dir with space' keeps 'with' out of the command position); a redirect-ish span keeps its content visible under the q prefix; a span with shell separators keeps its words (the segment split cuts at the separators and the words are checked in the positions the cut creates)
   };
   const stripped = gitCommitTag ? raw.replace(/(-m|--message|-F|--file|-C|--reuse-message|--reedit-message)(\s+(?:"[^"]*"|'[^']*'|[^\s;&|()`"\\]+))?/g, '$1') : raw;
   const { text, quoted } = unmarkQuotes(stripped.replace(/"[^"]*"|'[^']*'/g, quotedNeutral).replace(/\$(?=["'])/g, '').replace(/\$\{(\w+)(\[@\])?\}/g, '$$$1$2').replace(/["'\\]/g, '').replace(/(?<=[\dq]?[<>])&(?=[\d-])/g, '\x01')); // ${name} and ${name[@]} to $name and $name[@], also digit-led names (${10} is $10): the braces are parser separators, the variable is not; the quoted duplicated stream keeps its word whole (q>&2 is one word, the words behind it are the command), also with a closed descriptor (q<&-)
