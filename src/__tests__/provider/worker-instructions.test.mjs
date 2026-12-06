@@ -582,6 +582,49 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(covered(`Read(//repo/${nested}.md)`, '/repo/zzz.md')).toBe(false);
     expect(Date.now() - t0).toBeLessThan(500);
   });
+  it('(WI-51) a code range inside a block quote container is hidden like the host hides it: the quote marker is stripped before the code is detected, so an indented block of the quote, a nested quote and a fence of the quote hide the token and no paragraph of the text before flows into the quote, while the prose of the quote and its paragraph continuation are still scanned', () => {
+    const imports = (text) => instructions.instructionImports(text, '/d', '/h');
+    expect(imports(['>     @private.md', ''].join('\n'))).toEqual([]); // the reported shape: the indented block of the quote
+    expect(imports(['> >     @private.md', ''].join('\n'))).toEqual([]); // a nested marker
+    expect(imports(['>   >     @private.md', ''].join('\n'))).toEqual([]); // a nested marker with spaces
+    expect(imports(['> ~~~', '> @fenced.md', '> ~~~', ''].join('\n'))).toEqual([]); // a tilde fence of the quote
+    expect(imports(['> ```', '> @fenced.md', '> ```', ''].join('\n'))).toEqual([]); // a backtick fence of the quote
+    expect(imports(['> ---', '>     @after-break.md', ''].join('\n'))).toEqual([]); // the thematic break ends the paragraph of the quote
+    expect(imports(['> text', '> ===', '>     @after-setext.md', ''].join('\n'))).toEqual([]); // a setext underline does too
+    expect(imports(['paragraph', '>     @later.md', ''].join('\n'))).toEqual([]); // the paragraph of the text before does not flow into the quote
+    expect(imports(['> @quoted.md', ''].join('\n'))).toEqual(['/d/quoted.md']); // the prose of the quote is still scanned
+    expect(imports(['>\t@tab.md', ''].join('\n'))).toEqual(['/d/tab.md']); // a tab behind the marker belongs to it
+    expect(imports(['>  @two.md', ''].join('\n'))).toEqual(['/d/two.md']); // only one space behind the marker is stripped
+    expect(imports(['> text', '>     @continued.md', ''].join('\n'))).toEqual(['/d/continued.md']); // the paragraph of the quote continues on the marked line
+    expect(imports(['> text', '    @outside.md', ''].join('\n'))).toEqual(['/d/outside.md']); // a line without the marker continues the paragraph too
+    expect(imports(['>     @x.md', '> prose @y.md', ''].join('\n'))).toEqual(['/d/y.md']); // the prose behind the code line is scanned again
+    const dir = work({ 'CLAUDE.md': ['example:', '', '>     @private.md', '', '> @quoted.md', ''].join('\n') });
+    for (const name of ['private.md', 'quoted.md']) writeFileSync(join(dir, name), `MARKER-${name}\n`);
+    const r = read(dir);
+    expect(carried(r)).toContain(join(dir, 'quoted.md'));
+    expect(carried(r)).not.toContain(join(dir, 'private.md'));
+    expect(r.warnings.every((w) => !w.includes('private.md'))).toBe(true); // hidden, so not refused either
+  });
+  it('(WI-52) a code range inside a list item is hidden like the host hides it: the item column is stripped before the code is detected (the first line keeps the spaces beyond four, a tab behind the marker counts as none and stays), the fence of the item and the code behind a blank hide the token, while the item prose, its paragraph continuation and the lazy line are still scanned', () => {
+    const imports = (text) => instructions.instructionImports(text, '/d', '/h');
+    expect(imports(['-      @wide.md', ''].join('\n'))).toEqual([]); // six spaces behind the marker: five stay as the text indentation
+    expect(imports(['-\t    @tabbed.md', ''].join('\n'))).toEqual([]); // a tab behind the marker counts as none and stays, widened to three columns
+    expect(imports(['1.       @ordered.md', ''].join('\n'))).toEqual([]); // more than four spaces behind the ordered marker
+    expect(imports(['- item', '  ```', '  @fenced.md', '  ```', ''].join('\n'))).toEqual([]); // a fence of the item
+    expect(imports(['- item', '', '      @code.md', ''].join('\n'))).toEqual([]); // the code behind a blank of the item
+    expect(imports(['- @listed.md', ''].join('\n'))).toEqual(['/d/listed.md']); // the item prose is still scanned
+    expect(imports(['-\t@tabmarker.md', ''].join('\n'))).toEqual(['/d/tabmarker.md']); // the widened tab leaves the text short of a code block
+    expect(imports(['- item', '  @continued.md', ''].join('\n'))).toEqual(['/d/continued.md']); // the paragraph of the item continues
+    expect(imports(['- item', '      @deep.md', ''].join('\n'))).toEqual(['/d/deep.md']); // four columns behind the column are a paragraph continuation like the host reads them
+    expect(imports(['- item', '@lazy.md', ''].join('\n'))).toEqual(['/d/lazy.md']); // a lazy line short of the column keeps its text
+    expect(imports(['- outer', '  - inner', '       @seven.md', ''].join('\n'))).toEqual(['/d/seven.md']); // the continuation of the nested item
+    expect(imports(['123456789. a', '', '            @x.md', ''].join('\n'))).toEqual(['/d/x.md']); // eleven columns of the item are stripped, one stays text
+    const dir = work({ 'CLAUDE.md': ['- item', '', '      @private.md', '', '- @listed.md', ''].join('\n') });
+    for (const name of ['private.md', 'listed.md']) writeFileSync(join(dir, name), `MARKER-${name}\n`);
+    const r = read(dir);
+    expect(carried(r)).toContain(join(dir, 'listed.md'));
+    expect(carried(r)).not.toContain(join(dir, 'private.md'));
+  });
   it('(WI-26) the pre-read opens the validated resolved target: a queue link retargeted after the validation cannot smuggle the new target in', () => {
     const dir = work({ 'CLAUDE.md': '- @link.md\n' });
     writeFileSync(join(dir, 'plain.md'), 'MARKER-PLAIN-WI26\n');

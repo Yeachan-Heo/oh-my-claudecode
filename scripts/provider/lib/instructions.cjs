@@ -484,6 +484,172 @@ function scanLines(lines, spans, afterBlank = true, indentedBlock = false) {
   if (span !== null) dropSpan(); // the text ends inside the span: it never closes
   return { lines: out, fence, afterBlank, indentedBlock };
 }
+// The Markdown container shapes of the import scan, read the way the host lexer reads them (the
+// bundled marked of the SDK CLI, gfm off, whose block rules and block quote, list and block token
+// methods this mirrors): a block quote line carries up to three spaces of indentation, a `>` and
+// one optional space or tab; a list marker carries up to three spaces, a bullet (`-`, `+`, `*`) or
+// an ordered marker (one to nine digits and `.` or `)`), and spaces behind it (a tab behind the
+// marker counts as none and stays, widened to three columns; more than four spaces count as one).
+const QUOTE_MARK = /^ {0,3}>[ \t]?/;
+const LIST_MARK = /^ {0,3}(?:[*+-]|\d{1,9}[.)])(?=[ \t]|$)/;
+const FENCE_MARK = /^[ \t]{0,3}(`{3,}|~{3,})/;
+const FENCE_CLOSE = /^[ \t]{0,3}(`+|~+)[ \t]*$/;
+const HEADING_MARK = /^ {0,3}#{1,6}(?:[ \t]|$)/;
+const BREAK_MARK = /^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,})$/;
+const SETEXT_MARK = /^ {0,3}(?:=+|-+)[ \t]*$/;
+const leadingColumns = (rest) => {
+  let columns = 0;
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === ' ') columns += 1;
+    else if (rest[i] === '\t') columns += 4;
+    else break;
+  }
+  return columns;
+};
+// Whether `rest` starts, within `bound` spaces of indentation, one of the blocks that interrupt a
+// paragraph and close the containers around it: a fence, an ATX heading, a thematic break, a
+// setext underline of any run length, or a list marker (with whitespace or the line end behind it).
+const blockStart = (rest, bound) => {
+  const spaces = (/^ */.exec(rest) || [''])[0].length;
+  if (spaces > bound) return false;
+  const text = rest.slice(spaces);
+  return /^(`{3,}|~{3,})/.test(text)
+    || /^#{1,6}(?:[ \t]|$)/.test(text)
+    || BREAK_MARK.test(text)
+    || SETEXT_MARK.test(text)
+    || /^(?:[*+-]|\d{1,9}[.)])(?:[ \t]|$)/.test(text);
+};
+// The lines with the container prefixes of block quotes and list items stripped, so the code
+// ranges inside the containers are detected on the container content like on a top-level block.
+// The item column is the marker end plus one space when more than four follow, otherwise plus all
+// of them, and the first line keeps the spaces beyond that strip. A continuation line of an open
+// item loses the spaces up to the column (a tab counts as four columns); a line short of the
+// column continues the open paragraph of the container and keeps its text, while a container
+// whose last block is no paragraph closes (the host keeps the list of a quote alive behind a line
+// without the markers, so a quote level in between is dropped and the item rules apply). A content
+// line whose leading containers differ from the ones of the line before it starts a fresh block
+// context: the result carries an empty line before it. A heading or a thematic break line gets an
+// empty line behind it and a setext underline only ends the paragraph it underlines. The fence and
+// after-blank states are kept in step with scanLines, which decides the code ranges on the
+// stripped lines.
+function stripContainers(lines) {
+  const out = [];
+  const stack = []; // the open containers, outer first: { quote: true } or { column }
+  let lastKey = ''; // the leading containers of the last content line
+  let fence = null;
+  let afterBlank = true;
+  let indentedBlock = false;
+  const gap = () => { if (out.length && String(out[out.length - 1]).trim()) out.push(''); };
+  const paraAt = (depth) => (depth === 0 ? !fence && !indentedBlock && !afterBlank : stack[depth - 1].para);
+  // One line of the result. Without a kind the line is classified the way scanLines classifies its
+  // input, so the states stay in step with the pass that runs on the stripped lines.
+  const emit = (text, kind) => {
+    if (kind === undefined) {
+      if (fence) {
+        const close = FENCE_CLOSE.exec(text);
+        kind = close && close[1][0] === fence[0] && close[1].length >= fence[1] ? 'fence-close' : 'fence-inside';
+      } else if (!text.trim()) kind = 'blank';
+      else if (FENCE_MARK.test(text)) kind = 'fence-open';
+      else if (HEADING_MARK.test(text)) kind = 'heading';
+      else if (BREAK_MARK.test(text)) kind = 'break';
+      else if (SETEXT_MARK.test(text) && paraAt(stack.length)) kind = 'break';
+      else if (/^(?:\t| {4})/.test(text) && (afterBlank || indentedBlock)) kind = 'code';
+      else kind = 'prose';
+    }
+    if (kind === 'fence-close') { fence = null; afterBlank = true; indentedBlock = false; }
+    else if (kind === 'fence-open') { fence = FENCE_MARK.exec(text)[1]; afterBlank = false; indentedBlock = false; }
+    else if (kind === 'blank') { if (!indentedBlock) afterBlank = true; }
+    else if (kind !== 'fence-inside') { fence = null; afterBlank = false; indentedBlock = kind === 'code'; }
+    out.push(text);
+    if (kind === 'heading' || kind === 'break') { afterBlank = true; indentedBlock = false; out.push(''); }
+    return kind;
+  };
+  for (const line of lines) {
+    if (!line.trim()) {
+      emit(line, 'blank');
+      for (const level of stack) level.para = false;
+      continue;
+    }
+    let rest = line;
+    let base = 0; // the column the current rest begins at
+    let depth = 0;
+    while (depth < stack.length) {
+      const level = stack[depth];
+      if (level.quote) {
+        const mark = QUOTE_MARK.exec(rest);
+        if (!mark) break;
+        base += mark[0].length;
+        rest = rest.slice(mark[0].length);
+        depth += 1;
+        continue;
+      }
+      if (leadingColumns(rest) >= level.column - base) {
+        rest = rest.replace(/\t/g, '    ').slice(level.column - base);
+        base = level.column;
+        depth += 1;
+        continue;
+      }
+      break;
+    }
+    let lazy = false;
+    if (depth < stack.length) {
+      // A quote level the line does not carry the marker of is dropped in favor of the levels
+      // behind it while they continue (the host re-reads the rest into the list the quote ends
+      // with); the first level that fails decides between a lazy continuation and the close.
+      while (depth < stack.length && stack[depth].quote && depth + 1 < stack.length) depth += 1;
+      if (depth < stack.length) {
+        const level = stack[depth];
+        const bound = level.quote ? 3 : Math.min(3, level.column - 1);
+        if (level.para && !blockStart(rest, bound)) lazy = true;
+        else stack.length = depth;
+      }
+    }
+    if (lazy) {
+      const kind = emit(rest);
+      if (stack.length) stack[stack.length - 1].para = kind === 'prose';
+      lastKey = stack.map((level) => (level.quote ? 'q' : `i${level.column}`)).join('|');
+      continue;
+    }
+    let content = null;
+    const run = [];
+    for (;;) {
+      if (!rest.trim()) { emit(rest, 'blank'); break; }
+      if (BREAK_MARK.test(rest) || (SETEXT_MARK.test(rest) && paraAt(stack.length))) { emit(rest); emit('', 'blank'); break; }
+      const quote = QUOTE_MARK.exec(rest);
+      if (quote) {
+        base += quote[0].length;
+        rest = rest.slice(quote[0].length);
+        if (stack.length) stack[stack.length - 1].para = false;
+        stack.push({ quote: true, para: false });
+        continue;
+      }
+      const mark = LIST_MARK.exec(rest);
+      if (mark) {
+        const after = rest.slice(mark[0].length);
+        const spaces = (/^ */.exec(after) || [''])[0].length;
+        const strip = spaces > 4 ? 1 : spaces;
+        const column = base + mark[0].length + strip;
+        if (!after.slice(strip).trim()) { emit('', 'blank'); break; } // an item without content closes at its own empty line
+        if (stack.length) stack[stack.length - 1].para = false;
+        stack.push({ column, para: false });
+        base += mark[0].length + strip;
+        rest = after.slice(strip).replace(/^\t+/, (tabs) => ' '.repeat(3 * tabs.length));
+        continue;
+      }
+      content = rest;
+      break;
+    }
+    if (content !== null) {
+      for (const level of stack) run.push(level.quote ? 'q' : `i${level.column}`);
+      const key = run.join('|');
+      if (key !== lastKey) gap();
+      const kind = emit(content);
+      if (stack.length) stack[stack.length - 1].para = kind === 'prose';
+      lastKey = key;
+    }
+  }
+  return out;
+}
 // The text with the Markdown code ranges blanked (every character a space, the line structure
 // kept): a fenced code block (``` or ~~~, up to three spaces of indent, the closing fence of the
 // same character at least as long), an indented code block and the inline code spans of the
@@ -493,12 +659,14 @@ function scanLines(lines, spans, afterBlank = true, indentedBlock = false) {
 // after a blank or missing line (a closing fence leaves that state on, so an indented line right
 // behind it opens a block too) and stays open over its consecutive indented lines and the blank
 // lines inside it, until a line that is neither ends it (a fence opens above it and ends it too),
-// so a list item continued on the next line (no blank line before) stays prose. The host does not
-// evaluate an @import inside code, so the import scan runs on this text. A line ends at CRLF, CR or
-// LF (the host normalizes them the same way): the lines carry no terminal carriage return, so a
-// closing fence of a CRLF file is recognized, and the result is joined with LF.
+// so a list item continued on the next line (no blank line before) stays prose. The container
+// prefixes of block quotes and list items are stripped first (stripContainers above), so the same
+// shapes are detected inside the containers, on the container content. The host does not evaluate
+// an @import inside code, so the import scan runs on this text. A line ends at CRLF, CR or LF (the
+// host normalizes them the same way): the lines carry no terminal carriage return, so a closing
+// fence of a CRLF file is recognized, and the result is joined with LF.
 function withoutCodeRanges(text) {
-  return scanLines(text.split(/\r\n|\r|\n/), true).lines.join('\n');
+  return scanLines(stripContainers(text.split(/\r\n|\r|\n/)), true).lines.join('\n');
 }
 // The @path imports of one file's text, resolved against the directory of the file (its real path);
 // ~ expands to the home directory (the home of the worker) and absolute paths stay as written. The
