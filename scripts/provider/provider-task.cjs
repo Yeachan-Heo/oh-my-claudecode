@@ -67,14 +67,17 @@
 // verdict cancel a started team); only reject decides it (kill alone does not). The stamps in the task file: `rejected`, `cleaned` (only after a shutdown with a zero exit whose
 // team state is really gone afterwards; a shutdown that keeps the state or the worktrees leaves the record untouched
 // and reports the reason). The stamp is a fact about the team state: it holds only while the absence of a team state
-// of the task is proven (cleanedStampHolds). A stamp that the reject of a starting task wrote (its shutdown ended 0
+// of the task is proven (cleanedStampState). A stamp that the reject of a starting task wrote (its shutdown ended 0
 // because no state existed yet) does not hold once the team appears: sweep and reject then judge the team like any
 // other (a live signal keeps it, a dead one is removed), even when the launcher died before it could answer the
 // cancellation; a repeated reject does not end at the rejection fast path over such a team either, and a rejection
 // whose shutdown was preserved takes the shutdown again (0 removed, 5 preserved, 1 failed). A lookup of the state
 // that cannot decide (permissions, I/O, a file in the place of the state root) is unknown: it never holds a stamp -
 // sweep reports the task as kept with reason team_state_unavailable instead of skipping it as already_cleaned, and
-// the rejection fast path does not run over an unknown (the shutdown attempt answers with its honest row). The
+// the rejection fast path does not run over an unknown (the shutdown attempt answers with its honest row). The same
+// goes for the listing of the names under the state root (a suffixed name of this task next to the recorded one): a
+// failed listing is unknown, never an empty set - the recorded name alone then decides nothing (sweep keeps the task,
+// reject and kill shut nothing down by that name, a removal of the recorded name does not stamp). The
 // launcher also clears such a stamp when its own removal after provider-team does not remove (preserved or failed).
 // Shutdowns never act on a recorded name that would hit the wrong team (its state carries a different task text, or
 // the predicted name does not prove this task's ownership while a state of this task exists under another name, see
@@ -158,6 +161,16 @@ function slugifyTask(task) {
 async function teamStateDir(cwd) {
   return join(await resolveOmcStateRoot(cwd), 'state', 'team');
 }
+const teamRootOf = (z) => teamStateDir(z.cwd || process.cwd());
+// The names under the team state directory, three results: { root, entries } (a missing root lists as no names: no
+// state can live under it), or { unknown: true } when the root cannot be resolved or the listing fails with anything
+// but its absence (permissions, I/O, a file in its place). An unknown listing is never an empty set: callers that
+// need the names of a task's states (a suffixed name next to the recorded one) must treat it as undecided.
+async function listTeamStates(z) {
+  let root;
+  try { root = await teamRootOf(z); } catch { return { unknown: true }; }
+  try { return { root, entries: readdirSync(root) }; } catch (err) { return err && err.code === 'ENOENT' ? { root, entries: [] } : { unknown: true }; }
+}
 // Free team name: the pattern of resolveAvailableTeamName of src/cli/commands/team.ts over the team state directory;
 // the first free candidate: the base slug, then the base with -2..-99 appended.
 // Mirrors src/cli/commands/team.ts
@@ -204,17 +217,26 @@ const taskTeamPattern = (id) => new RegExp(`^ptask-${id}(?:-|$)`);
 // of _start), so a refusal here is a window, not a dead end.
 const wrongTeamTarget = async (z) => {
   let root;
-  try { root = await teamStateDir(z.cwd || process.cwd()); } catch { return null; }
-  const subject = taskSubject(z.id);
-  const own = ownedState(join(root, z.team), subject);
+  try { root = await teamRootOf(z); } catch { return `the team states of this task cannot be read; the recorded name ${z.team} does not prove this task's ownership`; }
+  const own = ownedState(join(root, z.team), taskSubject(z.id));
   if (own === false) return `the state of ${z.team} carries the task text of another task`;
-  if (own === true || typeof z.text !== 'string' || z.team !== slugifyTask(z.text)) return null;
-  let entries = [];
-  try { entries = readdirSync(root); } catch { entries = []; }
-  const re = taskTeamPattern(z.id);
-  const actual = entries.find((w) => w !== z.team && re.test(w));
-  return actual ? `the state of this task is ${actual}; the recorded name ${z.team} does not prove this task's ownership` : null;
+  const other = await suffixedTeamState(z, own);
+  if (!other) return null;
+  if (other.unknown) return `the team states of this task cannot be listed; the recorded name ${z.team} does not prove this task's ownership`;
+  return `the state of this task is ${other.name}; the recorded name ${z.team} does not prove this task's ownership`;
 };
+// A state of this task under another name than the recorded one, for a record that still carries the predicted name
+// whose own state does not prove this task's ownership (`own` is not true): { name } when one is there, null when
+// none is (or the record does not fall in that case), { unknown: true } when the names cannot be listed - the
+// absence of a suffixed state is not proven, so no caller may read it as none (listTeamStates).
+async function suffixedTeamState(z, own) {
+  if (own === true || typeof z.text !== 'string' || z.team !== slugifyTask(z.text)) return null;
+  const states = await listTeamStates(z);
+  if (states.unknown) return { unknown: true };
+  const re = taskTeamPattern(z.id);
+  const name = states.entries.find((w) => w !== z.team && re.test(w));
+  return name ? { name } : null;
+}
 
 // Lock of the task file (see the header). The limit of the lock and of the team-name poll can be shortened by test variables.
 const LOCK_MAX_AGE_MS = 60_000;
@@ -1188,7 +1210,7 @@ const heartbeatSignal = (dir) => {
 // unreadable config.json leaves the lifecycle undecidable: without a live heartbeat the signal is unavailable (kept).
 // Returns { unavailable: true } when the state cannot be resolved or decided (the cwd may be gone: nothing can be
 // decided), { live: null } when there is no live signal, else { live: reason }.
-async function teamLiveSignal(z) {
+async function recordedTeamSignal(z) {
   if (!z.team) return { live: null };
   let dir;
   try { dir = join(await teamStateDir(z.cwd || process.cwd()), z.team); } catch { return { unavailable: true }; }
@@ -1208,42 +1230,54 @@ async function teamLiveSignal(z) {
   if (configState === 'read') return { live: 'team_state_active' }; // starting, active, or legacy-active (missing lifecycle) without heartbeat files: a pane that has not heartbeated yet is not provably dead
   return configState === 'unreadable' ? { unavailable: true } : { live: 'team_state_active' }; // a broken config is undecided, a manifest-only state can still be starting
 }
+// The signal of the recorded name is not the whole picture: a late team can hold a suffixed name of this task (the
+// recorded name is corrected only later), and a failed listing of the names leaves that undecided. No live signal over an
+// undecided listing is unavailable, never "no signal" (the sweep keeps the task, team_state_unavailable).
+async function teamLiveSignal(z) {
+  const signal = await recordedTeamSignal(z);
+  if (!z.team || signal.unavailable || signal.live) return signal;
+  let own;
+  try { own = ownedState(join(await teamRootOf(z), z.team), taskSubject(z.id)); } catch { return { unavailable: true }; }
+  const other = await suffixedTeamState(z, own);
+  return other && other.unknown ? { unavailable: true } : signal;
+}
 // A team state of this task is on disk: the recorded name unless its state carries another task's text, or a state
 // under a suffixed name of this task. Three results: true (a state is there), false (provably none: no entry matches,
 // or the state root is missing outright - no state can live under a missing root), null (unknown: the root cannot be
-// resolved, or reading it fails with something other than its absence - permissions, I/O, a file in its place). An
+// resolved, or listing it fails with something other than its absence - permissions, I/O, a file in its place). An
 // unknown never holds a stamp and never ends a fast path; the task stays judged by the live signal instead.
-const teamRootOf = (z) => teamStateDir(z.cwd || process.cwd());
 async function taskTeamStatePresent(z, id) {
-  let root;
-  try { root = await teamRootOf(z); } catch { return null; }
-  let entries;
-  try { entries = readdirSync(root); } catch (err) { if (err && err.code === 'ENOENT') return false; return null; } // a missing root proves the absence (no state can live under it), another failure is unknown
+  const states = await listTeamStates(z);
+  if (states.unknown) return null;
   const subject = taskSubject(id);
   const re = taskTeamPattern(id);
-  return entries.some((w) => (w === z.team ? ownedState(join(root, w), subject) !== false : re.test(w)));
+  return states.entries.some((w) => (w === z.team ? ownedState(join(states.root, w), subject) !== false : re.test(w)));
 }
 // The `cleaned` stamp is a fact about the team state, not a verdict of its own: it holds only while the absence of a
 // team state of the task is proven. A stamp written while the team was still starting (the shutdown of a reject ended
 // 0 because no state existed yet) does not hold once the team appears, so a sweep or a reject sees a running team the
 // stamp would hide. A lookup that cannot decide (permissions, I/O, a file in the place of the state root) is unknown
 // and never holds the stamp either: sweep reports the task as kept with reason team_state_unavailable instead of
-// skipping it silently as already_cleaned.
-async function cleanedStampHolds(z, id) {
-  return Boolean(z.cleaned) && (await taskTeamStatePresent(z, id)) === false;
+// skipping it silently as already_cleaned. The stamp is judged in three results (cleanedStampState): 'holds' (absence
+// proven), 'void' (a state is there), 'unknown' (the lookup cannot decide); the caller keeps the unknown apart from 'void'.
+async function cleanedStampState(z, id) {
+  if (!z.cleaned) return 'none';
+  const present = await taskTeamStatePresent(z, id);
+  return present === false ? 'holds' : present === null ? 'unknown' : 'void';
 }
 // Candidate of the automatic cleanup: a finished task (verdict, kill or rejection) that waits for no leader decision,
 // carries no cleanup stamp and shows no live signal. sweep adds the age threshold. Returns { candidate: true } or
 // { candidate: false, reason }.
 async function cleanupCandidate(z, id, e, { ageMs = null } = {}) {
   if (!z || !z.team) return { candidate: false, reason: 'no_team' };
-  if (await cleanedStampHolds(z, id)) return { candidate: false, reason: 'already_cleaned' };
+  const stamp = await cleanedStampState(z, id);
+  if (stamp === 'holds') return { candidate: false, reason: 'already_cleaned' };
   if (!(z.verdict || z.killed || z.rejected)) return { candidate: false, reason: 'not_terminal' };
   if (waitsForLeader(z)) return { candidate: false, reason: 'waiting_for_leader' };
   if (launcherAlive(z)) return { candidate: false, reason: 'launcher_alive' };
   const team = await teamLiveSignal(z);
-  if (team.unavailable) return { candidate: false, reason: 'team_state_unavailable' };
   if (team.live) return { candidate: false, reason: team.live };
+  if (team.unavailable || stamp === 'unknown') return { candidate: false, reason: 'team_state_unavailable' }; // an unknown stamp lookup is no proof of absence: kept, never a candidate
   if (ageMs !== null) {
     const end = endTimeMs(z, id);
     if (!Number.isFinite(end)) return { candidate: false, reason: 'no_end_time' };
@@ -1260,8 +1294,10 @@ async function cleanupCandidate(z, id, e, { ageMs = null } = {}) {
 async function teamStateGone(z) {
   let root;
   try { root = await teamRootOf(z); } catch { return false; }
-  try { statSync(join(root, z.team)); return false; }
-  catch (err) { return Boolean(err && err.code === 'ENOENT'); }
+  try { statSync(join(root, z.team)); return false; } catch (err) { if (!(err && err.code === 'ENOENT')) return false; }
+  // The recorded name is gone, but that proves the removal of the team only when no state of this task exists under
+  // another name either, and a listing that fails cannot say so (an unknown is never a removal).
+  return (await taskTeamStatePresent(z, z.id)) === false;
 }
 // Removal of one team. A shutdown whose team state is gone afterwards stamps the task file `cleaned`; anything else
 // (preserved worktrees, unconfirmed panes, a failed cleanup, a zero exit with the state still there) leaves the record

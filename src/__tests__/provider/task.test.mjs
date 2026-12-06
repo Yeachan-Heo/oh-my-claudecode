@@ -2675,6 +2675,94 @@ process.exit(0);
     const out = JSON.parse(r.stdout);
     check(r.status === 0 && out.cleaned === true && f.shutdowns().length === 0 && f.task('aa999004').rejected === '2026-01-01T03:00:00.000Z', `reject: ${js({ s: r.status, o: r.stdout.slice(0, 300), c: f.shutdowns() })}`);
   }, 60000);
+  // A state root whose names cannot be listed while the lookup of a child path works (the shape of a directory without
+  // the read bit): chmod 0o311 where it takes effect, and a preloaded fs wrapper (the module the script reads its
+  // directory listings from) for root, where the mode is ignored. Returns the extra environment of the child and a restore.
+  const denyListing = (f, teamDir) => {
+    if (process.getuid && process.getuid() !== 0) {
+      chmodSync(teamDir, 0o311);
+      return { env: {}, restore: () => chmodSync(teamDir, 0o755) };
+    }
+    const preload = join(f.dir, 'deny-readdir.cjs');
+    writeFileSync(preload, "const fs = require('node:fs');\nconst real = fs.readdirSync;\nfs.readdirSync = function (p, ...rest) {\n  if (String(p) === process.env.DENY_READDIR) { const e = new Error(`EACCES: permission denied, scandir '${p}'`); e.code = 'EACCES'; throw e; }\n  return real.call(this, p, ...rest);\n};\n");
+    return { env: { NODE_OPTIONS: `--require=${preload}`, DENY_READDIR: teamDir }, restore: () => {} };
+  };
+  // A late team: its state carries a suffixed name of the task (the predicted name was taken when it started), the
+  // recorded name has no state, the record still carries the predicted name.
+  const lateTeamState = (teamDir, id, lifecycle = 'active') => {
+    const dir = join(teamDir, `ptask-${id}-x-2`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'config.json'), `${js({ name: `ptask-${id}-x-2`, task: `ptask-${id} x`, lifecycle_state: lifecycle })}\n`);
+    return dir;
+  };
+  const lateRecord = (id, f, extra = {}) => ({ id, team: `ptask-${id}-x`, start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: `ptask-${id} x`, rejected: '2026-01-01T03:00:00.000Z', ...extra });
+  it('(F11) sweep with a state root whose names cannot be listed while the recorded name looks up fine: a late team under a suffixed name is not judged by the recorded name alone - stamped and unstamped records are kept team_state_unavailable (exit 5), nothing is shut down, stamped or written, and the opportunistic sweep logs the kept reason', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    const late = [lateTeamState(teamDir, 'aa777001'), lateTeamState(teamDir, 'aa777002')];
+    f.put('aa777001', lateRecord('aa777001', f, { cleaned: '2026-01-01T03:05:00.000Z' }));
+    f.put('aa777002', lateRecord('aa777002', f));
+    const deny = denyListing(f, teamDir);
+    try {
+      const dry = f.run(['sweep'], f.scenario({}), deny.env);
+      const od = JSON.parse(dry.stdout);
+      check(dry.status === 5 && ['aa777001', 'aa777002'].every((id) => od.plan.some((x) => x.id === id && x.action === 'kept' && x.reason === 'team_state_unavailable')), `dry run: ${js({ s: dry.status, o: od, e: dry.stderr.slice(0, 300) })}`);
+      const r = f.run(['sweep', '--tak'], f.scenario({}), deny.env);
+      const out = JSON.parse(r.stdout);
+      check(r.status === 5 && out.removed.length === 0 && out.preserved.length === 0 && out.failed.length === 0 && out.plan.every((x) => x.action === 'kept' && x.reason === 'team_state_unavailable'), `sweep --tak: ${js({ s: r.status, o: out })}`);
+      check(f.shutdowns().length === 0, `shutdowns: ${js(f.shutdowns())}`);
+      check(f.task('aa777001').cleaned === '2026-01-01T03:05:00.000Z' && f.task('aa777002').cleaned === undefined && f.task('aa777002').rejected === '2026-01-01T03:00:00.000Z', `a record was written: ${js({ a: f.task('aa777001'), b: f.task('aa777002') })}`);
+      check(late.every((d) => existsSync(d)), 'a late team state was removed');
+      f.run(['list'], f.scenario({}), deny.env);
+      const sweepLog = () => { try { return readFileSync(join(f.tasks, 'sweep.log'), 'utf8'); } catch { return ''; } };
+      check(await waitFor(() => /auto cleanup of aa777001: kept \(team_state_unavailable\)/.test(sweepLog()), 10000), `sweep log: ${sweepLog().slice(-600)}`);
+    } finally { deny.restore(); }
+  }, 60000);
+  it('(F12) reject and kill over a state root whose names cannot be listed, with a late team under a suffixed name: a repeated reject over a stamped record and a reject over an unstamped one record the decision but shut nothing down by the recorded name (exit 1, skipped, the stamp untouched), kill refuses before the killed stamp (exit 1)', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    const late = ['aa777003', 'aa777004', 'aa777005'].map((id) => lateTeamState(teamDir, id));
+    f.put('aa777003', lateRecord('aa777003', f, { cleaned: '2026-01-01T03:05:00.000Z' }));
+    f.put('aa777004', lateRecord('aa777004', f));
+    f.put('aa777005', lateRecord('aa777005', f, { rejected: undefined }));
+    const deny = denyListing(f, teamDir);
+    try {
+      for (const id of ['aa777003', 'aa777004']) {
+        const r = f.run(['reject', id], f.scenario({}), deny.env);
+        const out = JSON.parse(r.stdout);
+        check(r.status === 1 && out.cleaned === false && out.shutdown && out.shutdown.outcome === 'skipped' && /cannot be listed/.test(out.shutdown.detail), `reject ${id}: ${js({ s: r.status, o: r.stdout.slice(0, 400), e: r.stderr.slice(0, 200) })}`);
+        const z = f.task(id);
+        check(typeof z.rejected === 'string' && z.rejected !== '2026-01-01T03:00:00.000Z' && z.cleaned === (id === 'aa777003' ? '2026-01-01T03:05:00.000Z' : undefined), `the record ${id}: ${js(z)}`);
+      }
+      const k = f.run(['kill', 'aa777005'], f.scenario({}), deny.env);
+      check(k.status === 1 && /cannot be listed/.test(k.stderr) && f.task('aa777005').killed === undefined, `kill: ${js({ s: k.status, e: k.stderr.slice(0, 300), z: f.task('aa777005') })}`);
+      check(f.shutdowns().length === 0, `shutdowns: ${js(f.shutdowns())}`);
+      check(late.every((d) => existsSync(d)), 'a late team state was removed');
+    } finally { deny.restore(); }
+  }, 60000);
+  it('(F13) a shutdown that removes the recorded name does not stamp cleaned while the names of the state root cannot be listed: the base state of the task is its own and finished, the shutdown removes it, but a suffixed state cannot be ruled out - the row fails (exit 1), the record stays unstamped, and the next sweep keeps it as team_state_unavailable', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    const base = join(teamDir, 'ptask-aa777006-x');
+    mkdirSync(base, { recursive: true });
+    writeFileSync(join(base, 'config.json'), `${js({ name: 'ptask-aa777006-x', task: 'ptask-aa777006 x', lifecycle_state: 'stopped' })}\n`);
+    f.put('aa777006', lateRecord('aa777006', f));
+    const deny = denyListing(f, teamDir);
+    try {
+      const r = f.run(['sweep', '--tak'], f.scenario({}), { ...deny.env, OMC_FAKE_TEAM_DIR: teamDir });
+      const out = JSON.parse(r.stdout);
+      check(r.status === 1 && out.removed.length === 0 && out.failed.length === 1 && out.failed[0].id === 'aa777006', `sweep --tak: ${js({ s: r.status, o: out, e: r.stderr.slice(0, 300) })}`);
+      check(f.shutdowns().length === 1 && !existsSync(base), `shutdowns: ${js(f.shutdowns())}`);
+      check(f.task('aa777006').cleaned === undefined, `cleaned stamped over an unknown listing: ${js(f.task('aa777006'))}`);
+      const again = f.run(['sweep'], f.scenario({}), deny.env);
+      check(again.status === 5 && JSON.parse(again.stdout).plan.some((x) => x.id === 'aa777006' && x.action === 'kept' && x.reason === 'team_state_unavailable'), `next sweep: ${js({ s: again.status, o: again.stdout.slice(0, 300) })}`);
+      const r2 = f.run(['reject', 'aa777006'], f.scenario({}), { ...deny.env, OMC_FAKE_TEAM_DIR: teamDir });
+      const out2 = JSON.parse(r2.stdout);
+      check(r2.status === 1 && out2.cleaned !== true && out2.shutdown && out2.shutdown.outcome === 'skipped' && f.task('aa777006').cleaned === undefined, `reject: ${js({ s: r2.status, o: r2.stdout.slice(0, 300) })}`);
+    } finally { deny.restore(); }
+    const ok = f.run(['sweep'], f.scenario({}));
+    check(ok.status === 0 && JSON.parse(ok.stdout).plan.some((x) => x.id === 'aa777006' && x.action === 'would_remove'), `with a listable root the record is judged on the evidence again: ${js({ s: ok.status, o: ok.stdout.slice(0, 300) })}`);
+  }, 60000);
   const CORRUPT_FILES = {
     aa000001: '{"id": "aa000001", "team": ',
     aa000002: '',
