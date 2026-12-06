@@ -4532,6 +4532,10 @@ describe('the stack of directories as builtins/pushd.def keeps it', () => {
     ['popd +1 drops the entry under the directory without going there', rows('pushd -n /data/clients', 'pushd -n /tmp', 'popd +1', 'popd'), [0, 3, 4]],
     ['popd +2 drops the bottom entry', rows('pushd -n /data/clients', 'pushd -n /tmp', 'popd +2', 'popd'), [0]],
     ['popd -0 drops the bottom entry (i = which, l. 389)', rows('pushd -n /data/clients', 'pushd -n /tmp', 'popd -0', 'popd'), [0]],
+    // Three entries tell the end an index counts from: [/tmp, /data/clients, /work/other], the top last. popd +2 and popd -1 both drop the middle one (l. 389).
+    ['popd +2 on three entries drops the second from the top', rows('pushd -n /tmp', 'pushd -n /data/clients', 'pushd -n /work/other', 'popd +2', 'popd', 'popd'), [1]],
+    ['popd -1 on three entries drops the second from the bottom', rows('pushd -n /tmp', 'pushd -n /data/clients', 'pushd -n /work/other', 'popd -1', 'popd', 'popd'), [1]],
+    ['popd +1 on three entries drops the top and the next popd takes the middle one', rows('pushd -n /tmp', 'pushd -n /data/clients', 'pushd -n /work/other', 'popd +1', 'popd'), [1, 4, 5]],
     ['popd -1 drops the top entry, popd -2 is the top entry itself (l. 376)', rows('pushd -n /data/clients', 'pushd -n /tmp', 'popd -1', 'popd'), [0, 3, 4]],
     ['popd -2 on a list of two goes to the top entry and the next popd to the one under it', rows('pushd -n /data/clients', 'pushd -n /tmp', 'popd -2'), [0]],
     ['popd +0 takes the top and goes there', rows('pushd -n /data/clients', 'popd +0'), [0, 1, 2]],
@@ -4557,6 +4561,7 @@ describe('the stack of directories as builtins/pushd.def keeps it', () => {
     // The word of pushd -n is kept as it stands (savestring, l. 302) and read by the cd of a later popd, from where the shell is then.
     ['a relative word of pushd -n is read from the directory of the later popd', rows('cd /data', 'pushd -n clients', 'cd /work/app', 'popd'), [1, 4]],
     ['a word of pushd -n that an expansion builds may be any directory', rows('D=$(pick)', 'pushd -n $D', 'cd /work/app', 'popd'), [4]],
+    ['a single word an expansion builds may be -n and a directory', rows('o=$(pick)', 'pushd $o', 'cd /work/app', 'popd'), [4]],
     ['a word that may be an option or an index is no word the walk reads', rows('o=$(pick)', 'pushd $o /tmp', 'cd /work/app', 'popd'), [4]],
     ['an index an expansion builds', rows('pushd -n /data/clients', 'pushd +$n', 'cd /work/app', 'popd'), [0, 4]],
   ])('%s', async (label, calls, held) => {
