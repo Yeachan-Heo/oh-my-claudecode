@@ -66,13 +66,16 @@
 // automatic path, the removal by a launcher after its team started included (only killed, rejected or a start_failed
 // verdict cancel a started team); only reject decides it (kill alone does not). The stamps in the task file: `rejected`, `cleaned` (only after a shutdown with a zero exit whose
 // team state is really gone afterwards; a shutdown that keeps the state or the worktrees leaves the record untouched
-// and reports the reason). The stamp is a fact about the team state: it holds only while no team state of the task
-// exists (cleanedStampHolds). A stamp that the reject of a starting task wrote (its shutdown ended 0 because no state
-// existed yet) does not hold once the team appears: sweep and reject then judge the team like any other (a live signal
-// keeps it, a dead one is removed), even when the launcher died before it could answer the cancellation; a repeated
-// reject does not end at the rejection fast path over such a team either, and a rejection whose shutdown was
-// preserved takes the shutdown again (0 removed, 5 preserved, 1 failed). The launcher also clears such a stamp when
-// its own removal after provider-team does not remove (preserved or failed).
+// and reports the reason). The stamp is a fact about the team state: it holds only while the absence of a team state
+// of the task is proven (cleanedStampHolds). A stamp that the reject of a starting task wrote (its shutdown ended 0
+// because no state existed yet) does not hold once the team appears: sweep and reject then judge the team like any
+// other (a live signal keeps it, a dead one is removed), even when the launcher died before it could answer the
+// cancellation; a repeated reject does not end at the rejection fast path over such a team either, and a rejection
+// whose shutdown was preserved takes the shutdown again (0 removed, 5 preserved, 1 failed). A lookup of the state
+// that cannot decide (permissions, I/O, a file in the place of the state root) is unknown: it never holds a stamp -
+// sweep reports the task as kept with reason team_state_unavailable instead of skipping it as already_cleaned, and
+// the rejection fast path does not run over an unknown (the shutdown attempt answers with its honest row). The
+// launcher also clears such a stamp when its own removal after provider-team does not remove (preserved or failed).
 // Shutdowns never act on a recorded name that would hit the wrong team (its state carries a different task text, or
 // the predicted name does not prove this task's ownership while a state of this task exists under another name, see
 // wrongTeamTarget): reject records the decision and reports shutdown.outcome skipped, kill refuses before the
@@ -1206,22 +1209,27 @@ async function teamLiveSignal(z) {
   return configState === 'unreadable' ? { unavailable: true } : { live: 'team_state_active' }; // a broken config is undecided, a manifest-only state can still be starting
 }
 // A team state of this task is on disk: the recorded name unless its state carries another task's text, or a state
-// under a suffixed name of this task. False when the state root cannot be resolved or read.
+// under a suffixed name of this task. Three results: true (a state is there), false (provably none), null (the state
+// root cannot be resolved or read: the presence is unknown, and an unknown never holds a stamp and never ends a fast
+// path - the task stays judged by the live signal instead).
 const teamRootOf = (z) => teamStateDir(z.cwd || process.cwd());
 async function taskTeamStatePresent(z, id) {
   let root;
-  try { root = await teamRootOf(z); } catch { return false; }
-  let entries = [];
-  try { entries = readdirSync(root); } catch { return false; }
+  try { root = await teamRootOf(z); } catch { return null; }
+  let entries;
+  try { entries = readdirSync(root); } catch { return null; }
   const subject = taskSubject(id);
   const re = taskTeamPattern(id);
   return entries.some((w) => (w === z.team ? ownedState(join(root, w), subject) !== false : re.test(w)));
 }
-// The `cleaned` stamp is a fact about the team state, not a verdict of its own: it holds only while no team state of
-// the task exists. A stamp written while the team was still starting (the shutdown of a reject ended 0 because no state
-// existed yet) does not hold once the team appears, so a sweep or a reject sees a running team the stamp would hide.
+// The `cleaned` stamp is a fact about the team state, not a verdict of its own: it holds only while the absence of a
+// team state of the task is proven. A stamp written while the team was still starting (the shutdown of a reject ended
+// 0 because no state existed yet) does not hold once the team appears, so a sweep or a reject sees a running team the
+// stamp would hide. A lookup that cannot decide (permissions, I/O, a file in the place of the state root) is unknown
+// and never holds the stamp either: sweep reports the task as kept with reason team_state_unavailable instead of
+// skipping it silently as already_cleaned.
 async function cleanedStampHolds(z, id) {
-  return Boolean(z.cleaned) && !(await taskTeamStatePresent(z, id));
+  return Boolean(z.cleaned) && (await taskTeamStatePresent(z, id)) === false;
 }
 // Candidate of the automatic cleanup: a finished task (verdict, kill or rejection) that waits for no leader decision,
 // carries no cleanup stamp and shows no live signal. sweep adds the age threshold. Returns { candidate: true } or
@@ -1242,14 +1250,17 @@ async function cleanupCandidate(z, id, e, { ageMs = null } = {}) {
   }
   return { candidate: true };
 }
-// True when the team state directory is gone: a real removal deletes the state root, and a team without state has
-// nothing to remove. False when the state is still there or the state root cannot be resolved (nothing provable). The
-// state decides, not the exit code: `omc team shutdown` ends with 0 also for a team without state ("No team state
-// found") and for a persisted legacy config without a valid instance id ("has no valid instance ID; no shutdown
-// needed"), where the state and the worktrees remain (src/cli/commands/team.ts).
+// True only when the team state directory is provably absent (ENOENT): a real removal deletes the state root, and a
+// team without state has nothing to remove. False when the state is there, or when nothing is provable: the state
+// root cannot be resolved or read (permissions, I/O), or a file stands in its place - an unknown never stamps a
+// record (an unreadable root is not a removal). The state decides, not the exit code: `omc team shutdown` ends with 0
+// also for a team without state ("No team state found") and for a persisted legacy config without a valid instance id
+// ("has no valid instance ID; no shutdown needed"), where the state and the worktrees remain (src/cli/commands/team.ts).
 async function teamStateGone(z) {
-  try { return !existsSync(join(await teamRootOf(z), z.team)); }
-  catch { return false; }
+  let root;
+  try { root = await teamRootOf(z); } catch { return false; }
+  try { statSync(join(root, z.team)); return false; }
+  catch (err) { return Boolean(err && err.code === 'ENOENT'); }
 }
 // Removal of one team. A shutdown whose team state is gone afterwards stamps the task file `cleaned`; anything else
 // (preserved worktrees, unconfirmed panes, a failed cleanup, a zero exit with the state still there) leaves the record
@@ -1371,11 +1382,12 @@ async function rejectCommand(rest) {
   if (!z || !z.team) fail(EXIT.CONFIG, `reject: no task file ${id} or no team field`);
   const out = { id, team: z.team, rejected: z.rejected || null, cleaned: Boolean(z.cleaned) };
   // Every fast path over a saved stamp first asks the current team state: the stamp and the completeness of the
-  // rejection hold only while no team state of the task exists. A stamp that the reject of a starting task wrote does
-  // not hold once the team appears (a launcher that died before it answered the cancellation included), and a
-  // rejection whose shutdown was preserved left the team behind: the shutdown below judges it like any other
-  // (0 removed, 5 preserved, 1 failed).
-  const stateGone = !(await taskTeamStatePresent(z, id));
+  // rejection hold only while the absence of a team state of the task is proven. A stamp that the reject of a starting
+  // task wrote does not hold once the team appears (a launcher that died before it answered the cancellation included),
+  // and a rejection whose shutdown was preserved left the team behind. A lookup that cannot decide (permissions, I/O,
+  // a file in the place of the state root) is unknown: the fast path does not run either - the stamp does not hold in
+  // the row, and the shutdown below answers with its honest outcome (0 removed, 5 preserved, 1 failed).
+  const stateGone = (await taskTeamStatePresent(z, id)) === false; // proven absence only; an unknown never ends the fast path
   if (!stateGone && z.cleaned) out.cleaned = false; // a stamp over a state that exists: the shutdown below runs
   if (z.rejected && stateGone) { console.log(JSON.stringify(out)); process.exit(EXIT.OK); } // the rejection is persisted and no team state of the task exists: nothing left to do
   const stamp = new Date().toISOString();
