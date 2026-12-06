@@ -1435,6 +1435,39 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const blocked = ['{ tmux $x; }', '(tmux kill-server)', 'echo $(tmux ls $x)', 'if tmux has-session -t "$s"; then echo; fi', 'echo "$(tmux ls "${x}")"', 'tmux ls `echo`', 'tmux ls <(echo)', 'tmux ls {a,b}', 'tmux ls *', 'tmux ls \\x', 'tmux $"ls"'];
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
   });
+  it('(39q) the lexer that reads a line for tmux does not lose the rest of it at a heredoc with a quoted or escaped delimiter, a shift in arithmetic, a brace in quotes inside ${...} or the pattern of a case clause; a line it cannot read to the end that holds the text tmux is refused (U1a-U1f)', () => {
+    const blocked = ['cat <<E"O"F\nx\nEOF\ntmux ls $(printf \'\\073\') kill-server', 'cat <<E\\OF\nx\nEOF\ntmux ls $(printf \'\\073\') kill-server', 'echo $((1<<2))\ntmux ls $(printf \'\\073\') kill-server', 'echo ${x:-"}"}; tmux ls $(printf \'\\073\') kill-server; echo \'"\'',
+      'echo $(case a in a) tmux ls $(printf \'\\073\') kill-server;; esac)', 'cat <<E"O"F\nEOF\ntmux kill-session -t x $(printf \'\\055a\')',
+      'cat <<EOF\nx\n$(tmux ls $x)\nEOF', 'cat <<EOF\ntmux ls\n', 'echo $[1<<2]; TMUX_X=1 tmux ls', '(( x = 1 << 2 )); Tmux "ls"', 'case $x in a) echo;; esac; tmux ls', 'echo ${x:-$(date)}; tmux ls', 'echo "unclosed; tmux ls'];
+    const passed = ["git commit -m \"$(cat <<'EOF'\ntmux send-keys -t \"$x\" $(date)\nEOF\n)\"", "cat <<'EOF'\ntmux ls $x\nEOF", 'cat <<E"O"F\nx\nEOF\necho hi', 'echo $((1<<2))', 'case $x in a) echo;; esac', 'echo ${x:-"}"}', 'cat <<EOF\nplain $x\nEOF\ntmux ls'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+  });
+  it('(39r) a tmux word behind a wrapper with a positional argument or in a function or coprocess definition is a call; a tmux word among the literal arguments of a program that only reads is not (U2a-U2e)', () => {
+    const blocked = ['flock /tmp/omc-r12.lock tmux ls $(printf \'\\073\') kill-server', 'taskset 0x1 tmux ls $(printf \'\\073\') kill-server', 'timeout 1e3 tmux ls $(printf \'\\073\') kill-server', 'function f { tmux ls $(printf \'\\073\') kill-server; }; f', 'coproc w { tmux ls $(printf \'\\073\') kill-server; }',
+      'timeout .5 tmux kill-session -t x $(printf \'\\055a\')', 'chrt 10 tmux ls "$x"', 'ionice -c3 nice -n 5 tmux send-keys -t w $x', 'python3 run.py tmux ls "$x"', 'ssh host tmux ls "$x"', 'find . -name x -exec tmux ls $x \\;'];
+    const passed = ['timeout 5 tmux ls', 'sudo -u root tmux ls', 'flock /tmp/x.lock tmux ls', 'taskset 0x1 tmux ls', 'grep tmux "$f"', 'man tmux', 'which tmux "$x"', 'echo tmux "$x" kill-server', 'ls /usr/bin/tmux "$d"', 'git log --oneline'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+  });
+  it('(39s) the text that an alias, hash -p or a function that runs its arguments puts in place of a word is read like the text of the line (U3a-U3c)', () => {
+    const blocked = ['f() { "$@"; }; f tmux ls $(printf \'\\073\') kill-server', 'hash -p /usr/bin/tmux t; t ls $(printf \'\\073\') kill-server', 'shopt -s expand_aliases\nalias t=tmux\nt ls $(printf \'\\073\') kill-server', 'alias t=tmux; t ls "$x"', 'hash -p /usr/bin/tmux t; t kill-session -t a $(printf \'\\055a\')'];
+    const passed = ['f() { echo "$@"; }; f tmux', 'alias t=tmux; t ls', 'hash -p /usr/bin/tmux t; t ls'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+  });
+  it('(39t) a program that cannot be read with a word that decodes to a destructive verb or can be completed to one is refused: k, ki, kil, kill-, ANSI C escapes (U4a-U4d)', () => {
+    const blocked = ["`which tmux` $'\\x6bill-server'", '`which tmux` kill-$(printf server)', 'nohup $(which tmux) k$(printf ill-server)', "`which tmux` $'\\153ill-session' -a", '$T ki$x', '$T kil$(echo l-server)', '"$T" kill', '$T kill-*', '$T $\'kill-server\'', '$T kill\\-server', '$T k?ll-server', '$T "kill"-server'];
+    const passed = ['"$HOME/bin/tool" run', '`which tmux` ls', '$T ls -a', '"$T" skill-set', '$T k', '$T kitchen', 'echo "$x" | grep skill-set'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+  });
+  it('(39u) setw and set-window-option set server options like set does: command-alias is refused for both, other options pass (U5a-U5c)', () => {
+    const blocked = ["tmux setw 'command-alias[99]' zz=kill-server; tmux zz", "tmux set-window-option 'command-alias[99]' zz=kill-server; tmux zz", "tmux 'ls;' setw 'command-alias[99]' zz=kill-server; tmux zz", "tmux set-window-option -g 'command-alias[1]' zz=kill-server", "tmux setw -t x command-alias[2] zz=kill-server", "tmux set-w -g command-alias[2] zz=kill-server"];
+    const passed = ['tmux setw -g mode-keys vi', 'tmux set-window-option -g automatic-rename off', 'tmux setw -t w synchronize-panes on'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+  });
+  it('(39v) the exception for kill-session -t and kill-window -t with one quoted target stays, and a later word still ends it (K1, K2)', () => {
+    const passed = ['tmux kill-session -t "$(printf \'x;\')"', 'tmux kill-window -t "$w"'];
+    const blocked = ['tmux kill-session -t "$s" \\; kill-server', 'tmux kill-session -t "$s" -a'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+  });
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
     const env = { ...ENV, OMC_PROVIDER_GUARD: js({ extraProtectedPaths: [dir] }), HOME: tmp.home };
