@@ -477,7 +477,8 @@ const MD_SETEXT_STOP = new RegExp(`\\n(?=\\s*?\\n|${MD_INTERRUPT})`);
 const MD_SETEXT_BAR = new RegExp(`^(?:${MD_INTERRUPT})`);
 // Block quote: the lines of the quote up to a line without the marker, read as a document of their
 // own with the markers peeled; the lines after it continue an open paragraph, a nested quote or a
-// nested list, and end the quote behind a code block.
+// nested list, and end the quote behind a code block. The second reading of a nested quote or list
+// goes through mdAgain, so it shares the depth and the work bound of every other way down.
 function mdBlockquote(src, state) {
   const cap = MD.blockquote.exec(src);
   if (!cap) return undefined;
