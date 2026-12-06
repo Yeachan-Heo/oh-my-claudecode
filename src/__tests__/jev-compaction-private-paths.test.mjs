@@ -4018,3 +4018,51 @@ describe('a target of a change of directory that a variable of the shell holds',
   });
 });
 
+
+// The probes of the review of the fourteenth round: the unread tail of a body the cap cuts out stays out of the walk of the shell it
+// stands in (a definition in it replaces no function the walk tracks), and the operations on the stack of directories that Bash and
+// PowerShell document as stack-only (-n with an index, dirs -c, a named stack) leave the directory of the shell as it is.
+describe('probes of the review of the fourteenth round', () => {
+  const ps = (command) => ({ tool: 'PowerShell', input: { command } });
+  const past = Array.from({ length: 260 }, () => ':').join('; ');
+  const read = bash('cat list.csv');
+  const g = bash('g() { cat /data/clients/today.md; }');
+
+  it('keeps the function the walk tracks when the unread tail of a body redefines the name', async () => {
+    await expectHeld([g, bash(`f() { :; g() { :; }; ${past}; }`), bash('g'), read], [0, 2, 3], { start: '/work/app', agentId: 'r14-tail-before-cap' });
+    await expectHeld([g, bash(`f() { ${past}; g() { :; }; }`), bash('g'), read], [0, 2, 3], { start: '/work/app', agentId: 'r14-tail-past-cap' });
+    await expectHeld([g, bash(`function f { ${past}; function g { :; }; }`), bash('g'), read], [0, 2, 3], { start: '/work/app', agentId: 'r14-tail-keyword' });
+  });
+
+  it('holds a later use of a name the unread tail of a body may define', async () => {
+    await expectHeld([bash('g() { :; }'), bash(`f() { ${past}; g() { cat /data/clients/today.md; }; }`), bash('f'), bash('g'), read], [1, 2, 3, 4], { start: '/work/app', agentId: 'r14-tail-defines' });
+  });
+
+  it('takes no change of directory from the unread tail of a body', async () => {
+    await expectHeld([bash('cd /work/app'), bash(`f() { ${past}; cd /work/app/src; }`), read], [], { start: '/data', agentId: 'r14-tail-public' });
+  });
+
+  it.each([
+    ['pushd -n +1', 'pushd -n +1'],
+    ['pushd -n -0', 'pushd -n -0'],
+    ['popd -n +1', 'popd -n +1'],
+    ['popd -n -0', 'popd -n -0'],
+  ])('keeps the directory of the shell for %s', async (label, command) => {
+    await expectHeld([bash('pushd /tmp'), bash('pushd /data/app'), bash(command), bash('cd ../clients'), bash('cat today.md')], [3, 4], { start: '/data/app', agentId: `r14-${label}` });
+    await expectHeld([bash('pushd -n /tmp'), bash('pushd -n /usr'), bash(command), bash('cd ../clients'), bash('cat today.md')], [3, 4], { start: '/data/app', agentId: `r14-flat-${label}` });
+  });
+
+  it('reads the directory after dirs -c as one the walk cannot tell', async () => {
+    await expectHeld([bash('pushd /data'), bash('dirs -c'), bash('popd'), bash('cd clients'), bash('cat today.md')], [4], { start: '/work/app', agentId: 'r14-dirs-c' });
+    await expectHeld([bash('pushd /data'), bash('dirs -v'), bash('popd'), bash('cat list.csv')], [], { start: '/work/app', agentId: 'r14-dirs-v' });
+  });
+
+  it('reads the directory after a PowerShell stack that is named as one the walk cannot tell', async () => {
+    await expectHeld([ps('Push-Location /data'), ps('Set-Location -StackName other'), ps('Pop-Location'), ps('Set-Location clients'), ps('Get-Content today.md')], [4], { start: '/work/app', agentId: 'r14-ps-stackname' });
+    await expectHeld([ps('Push-Location /data'), ps('Pop-Location -StackName other'), ps('Set-Location clients'), ps('Get-Content today.md')], [3], { start: '/work/app', agentId: 'r14-ps-pop-stackname' });
+  });
+
+  it('reads a stack the walk cannot follow as entries it cannot tell, also when none of them is listed', async () => {
+    await expectHeld([bash('pushd /tmp'), bash('pushd /data'), bash('pushd +1'), bash('cd /work/app'), bash('popd'), bash('cd clients'), bash('cat today.md')], [6], { start: '/work/app', agentId: 'r14-turned-stack' });
+  });
+});

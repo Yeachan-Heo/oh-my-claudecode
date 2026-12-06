@@ -2831,10 +2831,34 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
       // parsed commands already carry), bounded by the text of the call.
       const unread = [];
       for (let q = start; q < commands.length; q++) unread.push(...(group || q > start ? commands[q].words : commands[start].words.slice(wordIndex + 1)), ...commands[q].redirects);
-      if (stopped() < 2) install(name, [{ words: unread, redirects: [], after: '', unexpanded: true, unread: true }], unsure || stopped() === 1);
+      // No command of the unread text enters the walk of the shell it stands in (a body that may end anywhere in it
+      // leaves each of its commands the body's or the shell's, and the walk cannot tell which): a definition inside it
+      // does not replace the function the walk tracks, a change of directory or a binding in it takes no effect. A name
+      // it defines that the session already has keeps both bodies, so a later use of the name is read for either.
+      const unreadBody = { words: unread, redirects: [], after: '', unexpanded: true, unread: true };
+      // A body whose end the scan did not look for past the cap (more than 256 commands from its start) stands apart; one the scan
+      // read to its end without finding the brace (an unclosed body, a PowerShell brace that no command begins with) is read as before.
+      const cut = commands.length > start + 256;
+      if (stopped() < 2) install(name, [{ ...unreadBody }], unsure || stopped() === 1);
+      if (cut && stopped() < 2) {
+        for (let q = start; q < commands.length; q++) {
+          const d = commands[q];
+          const dlead = d.words.length >= 2 && DEFINITION_AFTER.has(d.words[0]) ? 1 : 0;
+          const defines = !powershell && (d.words.length === 1 || dlead === 1) && d.after === '(' && commands[q + 1]?.after === ')' && FUNCTION_NAME.test(d.words[dlead]);
+          const keywords = (powershell ? POWERSHELL_FUNCTION_KEYWORD.test(d.words[dlead] ?? '') : d.words[dlead] === 'function') && d.words.length >= dlead + 2 && FUNCTION_NAME_KEYWORD.test(d.words[dlead + 1]);
+          const named = defines ? d.words[dlead] : keywords ? d.words[dlead + 1] : undefined;
+          if (named !== undefined && named !== name && find(named) !== undefined) install(named, [{ ...unreadBody }], true);
+        }
+      }
       for (let q = j; q <= (parens ? j + 1 : j); q++) out.push({ ...commands[q], noEffect: true });
       endOfCommand(c.after);
-      if (parens) j++;
+      if (cut) {
+        // The commands of the text run nowhere as far as the walk reads (they stay in it as ones with no effect, which the
+        // walk of the reads and of the changes counts as unread), and the values it knows are dropped, as for code it does not read.
+        for (let q = j + (parens ? 2 : 1); q < commands.length; q++) out.push({ ...commands[q], noEffect: true, tail: true });
+        out.push({ words: [], redirects: [], before: '', after: '', forgets: true });
+        j = commands.length;
+      } else if (parens) j++;
       continue;
     }
     if (c.after === '(') tables.push({ kind: 'sub', map: new Map() });
@@ -3062,6 +3086,17 @@ const OLDPWD_BINDING = /(?<![\w$])OLDPWD(?:\+?=|\[|$)/;
 const HOME_BINDING = /(?<![\w$])HOME(?:\+?=|\[|$)/;
 const PWD_BINDING = /(?<![\w$])PWD(?:\+?=|\[|$)/;
 const SEPARATORS = new Set([';', '&', '', '(']);
+// Whether the command at `words[k]` changes the stack of directories without being a pushd or a popd: `dirs -c` (Bash, before `--`), a binding or an
+// unset of DIRSTACK, and in PowerShell a Set-Location (or its aliases) that names a stack (-StackName), which makes that stack the one Pop-Location reads.
+function changesStack(words, k, verb, powershell) {
+  const rest = words.slice(k + 1);
+  if (powershell) {
+    return POWERSHELL_PLAIN_CD.has(verb)
+      && powershellParameters(rest).some((w) => /^-[a-z]/i.test(w) && 'stackname'.startsWith(w.slice(1).split(':')[0].toLowerCase()));
+  }
+  if (verb === 'dirs') return rest.slice(0, rest.includes('--') ? rest.indexOf('--') : rest.length).some((w) => /^-[a-z]*c/.test(w));
+  return words.some((w) => /(?<![\w$])DIRSTACK(?:\+?=|\[)/.test(w)) || (verb === 'unset' && rest.some((w) => w.includes('DIRSTACK')));
+}
 // The variables whose value the shell sets or the walk reads by other rules (PWD, OLDPWD, HOME, CDPATH), never taken as a plain variable.
 const SPECIAL_VARIABLES = new Set(['PWD', 'OLDPWD', 'HOME', 'CDPATH']);
 // A value the walk takes as the text it is: no expansion, quote, glob, tilde or escape in it.
@@ -3079,7 +3114,7 @@ function bindVariables(vars, c, record) {
     next = { ...next };
     delete next[name];
   };
-  if (c.unbounded || c.unexpanded || opaqueWord(commandWord(words, false), false)) next = undefined;
+  if (c.unbounded || c.unexpanded || c.forgets || opaqueWord(commandWord(words, false), false)) next = undefined;
   const binds = words.some((w) => BINDING_COMMANDS.has(w));
   for (const name of Object.keys(next ?? {})) {
     const binding = new RegExp(`(?<![\\w$])${name}(?:\\+?=|\\[${binds ? '|$' : ''})`);
@@ -3137,6 +3172,14 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   // The way back: within the command it is known. The one of an earlier call may not have been kept by the shell of the host, so it leads into a
   // private directory and never out of one.
   const back = () => previous ?? (shell.oldpwd?.held !== undefined || now.held === undefined ? shell.oldpwd : undefined);
+  // The stack the walk cannot follow: every entry (and so every popd after it) is a directory it cannot tell, which is the private one the shell,
+  // the stack or the call holds, else (`any`: the entries may be none the stack held, as after dirs -c or in a stack PowerShell names) any listed one.
+  const unknownStack = (unsure, any) => {
+    const held = unsure ?? (any ? unknownTarget(undefined, undefined, privatePaths, home, true) : undefined);
+    const endless = { x: { dir: undefined, held }, held };
+    endless.below = endless;
+    shell.stack.top = endless;
+  };
   // A word with the variables the walk knows replaced by their values (`$D/list.csv`, `${D}/list.csv`): the path a read of it names.
   const expandKnown = (word) => word.replace(/\$(?:\{(\w+)\}|(\w+))/g, (match, braced, bare) => (Object.hasOwn(vars, braced ?? bare) ? vars[braced ?? bare] : match));
   const enter = (target) => {
@@ -3214,7 +3257,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     + (!c.noEffect && (c.unexpanded || opaqueWord(commandWord(c.words, powershell), powershell) || (powershell && c.before === '&' && /^\$/.test(commandWord(c.words, true) ?? ''))) ? 1 : 0), 0);
   // A change of directory the walk passes over (in the body of a function definition) was read as one
   // all the same: it counts here, so the words of a change the tracker did read do not look unread.
-  let changed = commands.reduce((n, c) => (c.noEffect ? n + changeWords(c) : n), 0);
+  let changed = commands.reduce((n, c) => (c.noEffect && c.tail !== true ? n + changeWords(c) : n), 0);
   // A call that reads its arguments where a directory may be changed (the body of a function reads `$1` and changes
   // the directory, `set -- clients; cd "$1"`, `cd "${1:-clients}"`): the walk binds no argument, so a change by one
   // leaves the shell in a directory it cannot tell, which may be a private one the call reached by an argument or by
@@ -3308,6 +3351,13 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     if (changesWord) changed++;
     // The record of a call of a function named like a change (`cd() { ...; }`) changes nothing: its body runs behind it.
     const changes = changesWord && c.call !== true;
+    // The commands that change the stack of directories and not the directory (`dirs -c` empties the stack, an assignment to or
+    // an unset of DIRSTACK sets its entries, and in PowerShell Set-Location -StackName makes another stack the one a later
+    // Pop-Location pops from): the stack the walk keeps is no longer the one the shell has, so it is replaced the way an
+    // unsure pushd or popd replaces it (the entries cannot be told, and hold the private state of the shell and of the stack).
+    if (k < words.length && c.call !== true && !describes && !whatIf && changesStack(words, k, verb, powershell)) {
+      unknownStack(now.held ?? shell.stack.top?.held ?? named, true);
+    }
     if (k < words.length) {
       if (!changes) {
         dirs.push(now.dir);
@@ -3360,11 +3410,14 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       // pushd -n / popd -n (Bash) change only the stack of directories, not the directory of the shell: the tracker reads
       // the change it makes to the stack (as it reads any pushd or popd it cannot follow exactly) but leaves the
       // directory as it is, instead of taking the target of the change or the entry it drops for the new one.
-      const noDir = !powershell && (push || pop) && !turn
+      const noDir = !powershell && (push || pop)
         && args.slice(0, args.includes('--') ? args.indexOf('--') : args.length).some((w) => /^[-+][\w-]*n/.test(w));
       const was = shell.stack.top;
       let to;
-      if (turn) to = { dir: undefined, held: now.held ?? was?.held ?? named };
+      // The directory a turn leaves the shell in is none the walk can tell: the private state the shell, the stack or the call holds. In PowerShell a
+      // stack by name is none the walk keeps, so the directory may be any listed one (a pop of an empty one leaves the shell where it was).
+      const turned = now.held ?? was?.held ?? named;
+      if (turn) to = { dir: undefined, held: turned ?? (powershell ? unknownTarget(undefined, undefined, privatePaths, home, true) : undefined) };
       else if (swap) to = branch ? was?.x : shell.stack.pop();
       else if (target === '-') to = !powershell && oldBound !== undefined ? change('~-') : back();
       else if (target !== undefined || !push) to = change(target ?? '~');
@@ -3382,13 +3435,10 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       // A stack the tracker cannot follow exactly (a turn, an option such as -n, a call that failed and may have left the stack as it was) is replaced
       // by one that never ends and holds the private state of the shell, of the stack before and of the target in every entry: any popd after it
       // leads into a private directory (fail closed), until a plain cd leaves it and no pushd or popd follows.
+      // The stack it leaves is replaced even when nothing private is known of it: the entries of a stack that was turned, cleared or
+      // changed by a name are none the tracker can tell, and a popd after it must not take the entry the tracker has left in their place.
       if ((push || pop) && (turn || (!powershell && (failed || words.slice(k + 1).some((w) => /^[-+]./.test(w)))))) {
-        const unsure = now.held ?? was?.held ?? to.held ?? named;
-        if (unsure !== undefined) {
-          const endless = { x: { dir: undefined, held: unsure }, held: unsure };
-          endless.below = endless;
-          shell.stack.top = endless;
-        }
+        unknownStack(now.held ?? was?.held ?? to.held ?? named, powershell);
       }
       if (to.dir !== undefined) hit ??= to.held;
       // A private way back stays when the change may not have happened.
@@ -3404,7 +3454,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
         && (powershell ? LITERAL_POWERSHELL_TARGET : LITERAL_SHELL_TARGET).test(target ?? '');
       // pushd -n / popd -n leave the directory as it is: the private state the change places on the stack or drops from
       // it is kept, and the directory of the shell is not taken from the target or the dropped entry.
-      if (noDir) now = { dir: now.dir, held: now.held ?? to.held };
+      if (noDir) now = { dir: now.dir, held: now.held ?? (turn ? turned : to.held) };
       else if (now.held === undefined || to.held !== undefined || (plain && to.dir !== undefined)) now = to;
     }
     // A call of a name a branch redefined: the call opens the reading, each marker between the bodies returns the
