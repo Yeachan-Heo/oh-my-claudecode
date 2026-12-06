@@ -1482,7 +1482,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const blocked = [
       `omc team api claim-task --input ${word} --json; /bin/k?ll -9 -1`, `omc team api claim-task --input ${word} --json && {kill,-9,-1}`, `omc team api claim-task --input ${word} --json | tm{u..u}x kill-ser`, `omc team api claim-task --input ${word} --json\n/bin/k?ll -9 -1`,
       `echo x; omc team api claim-task --input ${word} --json`, `x=1 omc team api claim-task --input ${word} --json`, `omc team api shutdown --input ${word} --json`, `omc team api claim-task --input ${word} --json extra`,
-      `omc team api claim-task --input ${word} ${word} --json`, `omc team api claim-task --input ${word} --json > /bin/k?ll`, `omcx team api claim-task --input ${word} --json`, `/tmp/omc team api claim-task --input ${word} --json`,
+      `omc team api claim-task --input ${word} ${word} --json`, `omc team api claim-task --input ${word} --json > /bin/k?ll`, `omcx team api claim-task --input ${word} --json`, `./omc team api claim-task --input ${word} --json`,
       `$T team api claim-task --input ${word} --json`, `node cli.cjs team api claim-task --input ${word} --json`, `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs; /bin/k?ll -9 -1 team api claim-task --input ${word} --json`,
       String.raw`omc team api claim-task --input "{\"a\":\"$(kill -9 -1)\"}" --json`, String.raw`omc team api claim-task --input "{\"a\":\"$(date)\",\"b\":{\"c\":1,\"d\":2}}" --json`, 'omc team api claim-task --input "{\\"a\\":\\"`date`\\",\\"b\\":{\\"c\\":1,\\"d\\":2}}" --json',
     ];
