@@ -271,10 +271,6 @@ function slugifyTask(task: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/-+/g, '-')
-    // The team name is part of every instruction a worker is given for the team api. The Bash guard of the provider
-    // workers refuses a command whose text holds tmux, kill-server, kill-session or kill-window, so a name that holds
-    // one of them (fix-tmux-pane-leak) would block the worker channel: one hyphen inside the word keeps the name readable.
-    .replace(/tmux|kill-(?:server|session|window)/g, (word) => `${word.slice(0, 2)}-${word.slice(2)}`)
     .replace(/^-|-$/g, '');
   return compact.slice(0, 30).replace(/^-|-$/g, '') || 'team-task';
 }
