@@ -4524,6 +4524,12 @@ describe('the stack of directories as builtins/pushd.def keeps it', () => {
     ['pushd -- DIR reads no option: -n is the directory here (skipopt, l. 185-188)', rows('pushd /data', 'pushd -- -n', 'popd'), []],
     // pushd with no word (or only --) changes places with the last entry (l. 193-210); on an empty list it is an error and changes nothing (l. 197-201).
     ['pushd with no word on an empty list changes nothing', rows('pushd', 'cd /data/clients'), [1, 2]],
+    ['pushd with no word on an empty list leaves no entry for the popd after it', rows('cd /data/clients', 'pushd', 'cd /work/app', 'popd'), [0]],
+    ['popd -2 on a list of two is the top entry and goes there', rows('pushd -n /tmp', 'pushd -n /data/clients', 'popd -2'), [1, 2, 3]],
+    ['the words behind the directory of pushd -n are not read', rows('pushd -n /tmp extra', 'cd /work/app', 'popd'), []],
+    ['a directory a substitution ends is any directory', rows('pushd -n /data/$(pick)', 'cd /work/app', 'popd'), [3]],
+    ['a pushd -n that does not change the directory leaves the way back of cd - as it was', rows('cd /data/clients', 'cd /work/app', 'pushd -n /tmp', 'cd -'), [0, 3, 4]],
+    ['a dirs -c that may not have run may not have emptied the stack', rows('pushd -n /data/clients', 'false && dirs -c', 'popd'), [0, 3]],
     ['pushd with no word brings the last entry up', rows('pushd -n /data/clients', 'pushd'), [0, 1, 2]],
     ['pushd -- changes places the same way', rows('pushd -n /data/clients', 'pushd --'), [0, 1, 2]],
     // popd (l. 368-390): the top of the list is taken with +0, and with -N where N is the size of the list; any other index drops an entry and stays.
