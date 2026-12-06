@@ -4466,9 +4466,17 @@ describe('probes of the review of the eighteenth round', () => {
     await sealed([bash('T=D; D=/data/clients; declare -n ref=$T; cd ${ref}/sub; cat list.csv')], 'read-braced');
   });
 
+  // A value assigned behind the reference may be the one a later write through it replaces: nothing records it.
+  it('takes no value assigned after a name reference as the value of the variable', async () => {
+    await sealed([bash('declare -n ref=D'), bash('D=/work/app/src'), bash('cd "$D"'), bash('cat list.csv')], 'assigned-later-calls');
+    await sealed([bash('declare -n ref=D'), bash('D=/work/app/src; cd "$D"; cat list.csv')], 'assigned-later-call');
+    await sealed([bash('f() { local -n ref=$1; }; f D'), bash('D=/work/app/src'), bash('cd "$D"'), bash('cat list.csv')], 'assigned-after-function');
+    await sealed([bash('eval "declare -n ref=D"'), bash('D=/work/app/src'), bash('cd "$D"'), bash('cat list.csv')], 'assigned-after-eval');
+  });
+
   it('keeps the name reference for the compactions after the one that met it', async () => {
     const session = await host({ ...TRACING, start: '/work/app' });
-    const one = await session.compact(conversation([bash('X=$(pick); D=/work/app; T=D; declare -n ref=$T; cd /work/app')]));
+    const one = await session.compact(conversation([bash('declare -n ref=D; cd /work/app')]));
     expect(lineWith(one, 'declare -n')).toContain('[dir ');
     const second = [bash('D=/work/app/src; cd "$D"; cat list.csv')];
     expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
