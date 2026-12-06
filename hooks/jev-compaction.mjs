@@ -1868,6 +1868,13 @@ const CONSTRUCT_OPEN = new Set(['if', 'while', 'until', 'for', 'case', 'select']
 // The statements of PowerShell with a block that may not run, or may run more than once. Its keywords are not case sensitive (`If`, `FOREACH`).
 const POWERSHELL_CONSTRUCT_OPEN = new Set(['if', 'elseif', 'else', 'while', 'until', 'for', 'foreach', 'switch', 'try', 'catch', 'finally', 'do', 'trap']);
 const opensConstruct = (word, powershell) => (powershell ? POWERSHELL_CONSTRUCT_OPEN.has(word.toLowerCase()) : CONSTRUCT_OPEN.has(word));
+// The words that open a loop: its body runs from where the shell stands after the round before it, so a change by a relative target leads further at every round and a pushd or
+// a popd in it runs any number of times. (A block of PowerShell never closes in the walk, so a loop of it stays open to the end of the command.)
+const LOOP_OPEN = new Set(['while', 'until', 'for', 'select']);
+const POWERSHELL_LOOP_OPEN = new Set(['while', 'until', 'for', 'foreach', 'do']);
+const opensLoop = (word, powershell) => (powershell ? POWERSHELL_LOOP_OPEN.has(word.toLowerCase()) : LOOP_OPEN.has(word));
+// A target of a change that names the same directory at every round of a loop.
+const SAME_AT_EVERY_ROUND = /^(?:[\\/]|[a-z]:|~|\$|-$)/i;
 // A command of PowerShell that ends with an opening brace opens a block (`& {`, `. {`, `ForEach-Object {`, `Invoke-Command -ScriptBlock {`, or
 // the brace of `if (...)` on a line of its own): the commands of the block may not run, so no definition or change in it is certain.
 const opensBlock = (words, powershell) => powershell && words.length > 0 && words[words.length - 1].endsWith('{');
@@ -2475,6 +2482,48 @@ function stackOf(entries) {
   for (const x of entries) stack.push(x);
   return stack.top;
 }
+// The stack whose every entry is a directory the walk cannot tell, holding `held` (a stack that never ends, so that no popd comes to its bottom).
+function endlessStack(held) {
+  const endless = { x: { dir: undefined, held }, held };
+  endless.below = endless;
+  return endless;
+}
+// The joins of two states the shell may be in, where the walk cannot tell which of them it is in (the alternatives of a function, a change that may not
+// have happened, a call that has not finished, a command the user typed): the state that holds a private path stands; where neither does and they differ, the
+// one that reaches a private path by a relative path stands, and where both do (or one is unknown) the join is a state nobody can tell, private (any listed path).
+// A directory that reaches one: an unknown one, or one a relative path leads from into a listed path.
+const reachesPrivate = (x, privatePaths) => x !== undefined && (x.dir === undefined ? x.held === undefined : relativeTails(x.dir, privatePaths).length > 0);
+// The directory (or the way back, undefined when there is none) the shell may be in.
+function joinAt(a, b, privatePaths, home) {
+  if (a === b || (a !== undefined && b !== undefined && a.dir === b.dir && a.held === b.held)) return a;
+  if (a?.held !== undefined && b?.held !== undefined) return { dir: a.dir === b.dir ? a.dir : undefined, held: a.held };
+  if (a?.held !== undefined || b === undefined) return a;
+  if (b.held !== undefined || a === undefined) return b;
+  const reachesA = reachesPrivate(a, privatePaths);
+  const reachesB = reachesPrivate(b, privatePaths);
+  if (reachesA && reachesB) return { dir: undefined, held: unknownTarget(undefined, undefined, privatePaths, home, true) };
+  return reachesA ? a : b;
+}
+// The stack of directories the shell may have: the same entries when both have them, else a stack whose entries are none the walk can tell (private when an entry,
+// or the directory `at` the shell stands in where a popd of the shorter stack leaves it, may reach a private path).
+function joinTop(a, b, privatePaths, home, at) {
+  if (a === b) return a;
+  const x = stackEntries(a);
+  const y = stackEntries(b);
+  if (x !== undefined && y !== undefined && x.length === y.length && x.every((e, i) => e.dir === y[i].dir && e.held === y[i].held)) return a;
+  const reaches = x === undefined || y === undefined || (x.length !== y.length && reachesPrivate(at, privatePaths)) || [...x, ...y].some((e) => reachesPrivate(e, privatePaths));
+  return endlessStack(a?.held ?? b?.held ?? (reaches ? unknownTarget(undefined, undefined, privatePaths, home, true) : undefined));
+}
+// The private path a binding of PWD, OLDPWD or HOME holds in either of two states (the path the call named when it bound it, else that it is bound).
+const joinBound = (a, b) => (typeof a === 'string' ? a : typeof b === 'string' ? b : a ?? b);
+// The variables both states know with the same value.
+function joinVars(a, b) {
+  if (a === b) return a;
+  if (a === undefined || b === undefined) return undefined;
+  const out = {};
+  for (const [name, value] of Object.entries(a)) if (Object.hasOwn(b, name) && b[name] === value) out[name] = value;
+  return out;
+}
 // A word that is a number with a sign, an index of the stack.
 const STACK_INDEX = /^[+-]\d+$/;
 // A word that starts with an expansion, a pattern or an escape may be an option, an index or several words once the shell has read it.
@@ -2834,7 +2883,8 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
   // a union, and the walk reads each of them.
   const install = (name, fresh, unsure) => {
     const old = find(name);
-    put(name, old !== undefined && (unsure || mayFail || old.some((x) => x.pinned === true)) ? [...old, UNION_SWITCH, ...fresh] : fresh);
+    // A definition that may not have happened leaves the name with the body it had, or with none: the bodies are alternatives, an empty one among them.
+    put(name, unsure || mayFail || old?.some((x) => x.pinned === true) ? [...(old ?? []), UNION_SWITCH, ...fresh] : fresh);
   };
   // The state of the end of a body or of the shell: the larger of the two (0 none, 1 maybe, 2 certain).
   const stopped = () => Math.max(budget.exit, returned);
@@ -2937,8 +2987,7 @@ function shellFunctions(commands, bodies, powershell, depth, budget = { left: SP
       // directory of the call (a marker between the bodies returns the shell to it), and the call ends where
       // the private one of the bodies leaves the shell.
       const top = tables[tables.length - 1];
-      const unsure = find(name) !== undefined
-        && (constructs > 0 || c.before === '&&' || c.before === '||' || c.after === '||' || (top?.kind === 'member' && top.piped === true));
+      const unsure = (constructs > 0 || c.before === '&&' || c.before === '||' || c.after === '||' || (top?.kind === 'member' && top.piped === true));
       const end = group ? endOfGroup(start, parens ? 0 : 1) : endOf(start, wordIndex);
       if (end >= 0) {
         // A body in a subshell of its own closes with the `)` of the group, which belongs to the body: the
@@ -3391,6 +3440,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   const unions = [];
   let now = from;
   let constructs = 0; // the conditional constructs and loops the command stands in: no command of their body is certain to run
+  let loops = 0; // the loops among them
   let previous; // the directory before the last change of this command
   let hit;
   let moved = false;
@@ -3410,6 +3460,10 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   let stackRef = shell.stackRef === true;
   // Once a command may make a name reference to any variable (or runs a body the walk does not read), nothing unsets it here: the values the walk knows are dropped.
   let nameRef = shell.nameRef === true;
+  // The state a subshell and a list that runs apart leave as they found it (everything the walk keeps that a command of the shell itself may change).
+  // The variables the walk knows are not among them: a name a subshell binds is forgotten, not restored, so that it is any directory (a read after it is held).
+  const saveState = () => [now, previous, shell.stack.top, noexec, pwdBound, oldBound, homeBound];
+  const restoreState = (saved) => { [now, previous, shell.stack.top, noexec, pwdBound, oldBound, homeBound] = saved; };
   const text = String(result?.text ?? '');
   const failed = result?.isError || /\b(?:cd|pushd|popd|set-location|push-location|pop-location) ?: /i.test(text);
   // The way back: within the command it is known. The one of an earlier call may not have been kept by the shell of the host, so it leads into a
@@ -3418,11 +3472,10 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   // The stack the walk cannot follow: every entry (and so every popd after it) is a directory it cannot tell, which is the private one the shell,
   // the stack or the call holds, else (`any`: the entries may be none the stack held, as after a turn, after dirs -c or in a stack PowerShell names) any listed one.
   const unknownStack = (unsure, any) => {
-    const held = unsure ?? (any ? unknownTarget(undefined, undefined, privatePaths, home, true) : undefined);
-    const endless = { x: { dir: undefined, held }, held };
-    endless.below = endless;
-    shell.stack.top = endless;
+    shell.stack.top = endlessStack(unsure ?? (any ? unknownTarget(undefined, undefined, privatePaths, home, true) : undefined));
   };
+  // The joins of two states the shell may be in (see joinAt).
+  const joinedAt = (a, b) => joinAt(a, b, privatePaths, home);
   // A word with the variables the walk knows replaced by their values (`$D/list.csv`, `${D}/list.csv`): the path a read of it names.
   const expandKnown = (word) => word.replace(/\$(?:\{(\w+)\}|(\w+))/g, (match, braced, bare) => (Object.hasOwn(vars, braced ?? bare) ? vars[braced ?? bare] : match));
   const enter = (target) => {
@@ -3548,13 +3601,15 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     const closes = ends.length > 0 && j === ends[ends.length - 1];
     if (closes) ends.pop();
     const slot = subshells.length * 8 + ends.length;
-    if (background && listStarts && !closes && c.union !== 'switch') lists[slot] = [now, previous, shell.stack.top, noexec, pwdBound];
+    if (background && listStarts && !closes && c.union !== 'switch') lists[slot] = saveState();
     // The record of a call reads the words of the call and runs nothing: the body behind it starts a list.
     listStarts = c.call === true || SEPARATORS.has(after);
     if (c.call === true) ends.push(j + c.span);
     let k = 0;
     if (CONSTRUCT_CLOSE.has(words[0])) constructs = Math.max(0, constructs - 1);
+    if (words[0] === 'done') loops = Math.max(0, loops - 1);
     if (opensConstruct(words[0] ?? '', powershell)) constructs++;
+    if (opensLoop(words[0] ?? '', powershell)) loops++;
     if (opensBlock(words, powershell)) constructs++;
     // A command right before || may fail with its error redirected, and the call still succeed: its change of directory is uncertain as well.
     let branch = constructs > 0 || before === '&&' || before === '||' || after === '||';
@@ -3574,6 +3629,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       owner = undefined;
       if (!(SHELL_PREFIXES.has(w) || CONSTRUCT_OPEN.has(w) || ASSIGNMENT.test(w))) break;
       if (k > 0 && CONSTRUCT_OPEN.has(w)) constructs++;
+      if (k > 0 && opensLoop(w, powershell)) loops++;
       branch ||= BRANCH_PREFIXES.has(w);
       if (OPTION_PREFIXES.has(w)) owner = w;
     }
@@ -3673,6 +3729,8 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       // After a name reference that may name DIRSTACK, a popd or a pushd without a target takes an entry the walk may not have put there: the stack is
       // one whose entries it cannot tell before the entry is taken.
       if (stackRef && !powershell && (pop || (push && target === undefined))) unknownStack(now.held ?? shell.stack.top?.held ?? named, true);
+      // A pushd or a popd in a loop runs any number of times: the stack after it is none the walk can tell.
+      if (loops > 0 && (push || pop)) unknownStack(now.held ?? shell.stack.top?.held ?? named, true);
       const was = shell.stack.top;
       let to;
       // The directory a turn leaves the shell in is none the walk can tell: the private state the shell, the stack or the call holds. In PowerShell a
@@ -3730,8 +3788,8 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       if (to?.dir !== undefined) hit ??= to.held;
       // A private way back stays when the change may not have happened. A pushd or a popd that changes no directory (-n, an error, an entry dropped
       // below the top) leaves the way back as it is.
-      const way = previous ?? shell.oldpwd;
-      if (to !== undefined) previous = (branch || failed) && way?.held !== undefined && now.held === undefined ? way : now;
+      // A change that may not have happened leaves either the way back it had or the directory it started from.
+      if (to !== undefined) previous = branch || failed ? joinedAt(previous ?? shell.oldpwd, now) : now;
       moved = true;
       if (to !== undefined && !branch && !failed) { pwdBound = undefined; oldBound = undefined; } // a change that ran sets PWD and OLDPWD again
       // Out of a private directory only a plain `cd` (in PowerShell also Set-Location, sl, chdir) to a literal path, absolute or starting with . or ..
@@ -3742,8 +3800,14 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
         && (powershell ? LITERAL_POWERSHELL_TARGET : LITERAL_SHELL_TARGET).test(target ?? '');
       // pushd -n / popd -n leave the directory as it is: the private state the change places on the stack or drops from
       // it is kept, and the directory of the shell is not taken from the target or the dropped entry.
+      // A change that may not have happened, or that a loop repeats from where it left the shell (a relative target leads further at every round), leaves either
+      // the directory it started from or the one it leads to: the join of the two.
+      const repeated = loops > 0 && !SAME_AT_EVERY_ROUND.test(target ?? '/');
       if (noDir) now = { dir: now.dir, held: now.held ?? (turn ? turned : to.held) };
-      else if (to !== undefined && (now.held === undefined || to.held !== undefined || (plain && to.dir !== undefined))) now = to;
+      else if (to !== undefined && (now.held === undefined || to.held !== undefined || (plain && to.dir !== undefined))) {
+        if (repeated && now.held === undefined && to.held === undefined) now = { dir: undefined, held: reachesPrivate(now, privatePaths) || reachesPrivate(to, privatePaths) ? unknownTarget(undefined, undefined, privatePaths, home, true) : undefined };
+        else now = branch || failed || repeated ? joinedAt(now, to) : to;
+      }
     }
     // A call of a name a branch redefined: the call opens the reading, each marker between the bodies returns the
     // shell to the state of the call (the directory, the one before the last change, the stack of pushd and the
@@ -3751,31 +3815,40 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     // stands the shell where the private one of the ends the bodies leave it in stands, with the stack and the
     // mode that end leaves (before the restores of a subshell or a list that runs apart, so a call of that kind
     // leaves the shell as it found it).
-    if (c.union === true) unions.push({ saved: { now, previous, top: shell.stack.top, noexec, pwdBound }, end: undefined });
+    // The shell where a body leaves it is joined with where each body before it left it: it may have run any of them, so the state after the call is the one that
+    // holds a private path of them and, in every field the walk keeps, what the bodies leave in common (joinAt, joinTop).
+    const where = () => ({ now, previous: previous ?? shell.oldpwd, top: shell.stack.top, noexec, pwdBound, oldBound, homeBound, vars });
+    const join = (u) => {
+      const here = where();
+      if (u.end === undefined) { u.end = here; return; }
+      const e = u.end;
+      const at = joinedAt(e.now, here.now);
+      u.end = {
+        now: at, previous: joinedAt(e.previous, here.previous), top: joinTop(e.top, here.top, privatePaths, home, at), noexec: e.noexec || here.noexec,
+        pwdBound: joinBound(e.pwdBound, here.pwdBound), oldBound: joinBound(e.oldBound, here.oldBound), homeBound: joinBound(e.homeBound, here.homeBound), vars: joinVars(e.vars, here.vars),
+      };
+    };
+    if (c.union === true) unions.push({ saved: { now, previous, top: shell.stack.top, noexec, pwdBound, oldBound, homeBound, vars }, end: undefined });
     else if (c.union === 'switch' && unions.length) {
       const u = unions[unions.length - 1];
-      if (u.end === undefined || now.held !== undefined) u.end = { now, previous, top: shell.stack.top, noexec, pwdBound };
-      ({ now, previous } = u.saved);
+      join(u);
+      ({ now, previous, noexec, pwdBound, oldBound, homeBound, vars } = u.saved);
       shell.stack.top = u.saved.top;
-      noexec = u.saved.noexec;
-      pwdBound = u.saved.pwdBound;
     } else if (c.union === 'end' && unions.length) {
       const u = unions.pop();
-      if (u.end === undefined || now.held !== undefined) u.end = { now, previous, top: shell.stack.top, noexec, pwdBound };
-      ({ now, previous } = u.end);
+      join(u);
+      ({ now, previous, noexec, pwdBound, oldBound, homeBound, vars } = u.end);
       shell.stack.top = u.end.top;
-      noexec = u.end.noexec;
-      pwdBound = u.end.pwdBound;
     }
     // The commands of a substitution that is the target of a change run before it, in the directory the change starts from. A subshell leaves the
     // directory and the stack of pushd as it found them.
     if (!powershell && after === '(') {
-      subshells.push([now, previous, shell.stack.top, noexec, pwdBound]);
+      subshells.push(saveState());
       now = entering;
-    } else if (!powershell && after === ')' && subshells.length) [now, previous, shell.stack.top, noexec, pwdBound] = subshells.pop();
-    if (!powershell && after === '&' && lists[slot]) [now, previous, shell.stack.top, noexec, pwdBound] = lists[slot];
+    } else if (!powershell && after === ')' && subshells.length) restoreState(subshells.pop());
+    if (!powershell && after === '&' && lists[slot]) restoreState(lists[slot]);
   }
-  if (subshells.length) [now, previous, shell.stack.top, noexec, pwdBound] = subshells[0];
+  if (subshells.length) restoreState(subshells[0]);
   if (failed && from.held !== undefined && now.held === undefined) now = from;
   // Fail closed into a private directory: a call that names one, or reaches one by a relative word, and holds a word of a change that was not read as
   // one (behind syntax the tracker does not model, "$(Set-Location Private)" in PowerShell) is taken to have entered it.
@@ -3784,6 +3857,10 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     now = { dir: undefined, held: reached };
     moved = true; // the call left the shell in a state the next compaction reads from the mark of its trace
   }
+  // A call that leaves the shell with a binding, the noexec mode or a reference the shell did not have changes what the next calls are read from, as a change of
+  // directory does: its trace carries the mark, so that the next compaction reads the state from it.
+  if ((noexec && shell.noexec !== true) || pwdBound !== shell.pwdBound || oldBound !== shell.oldBound || homeBound !== shell.homeBound
+    || (cdpath && shell.cdpath !== true) || (stackRef && shell.stackRef !== true) || (nameRef && shell.nameRef !== true)) moved = true;
   // The host's note that it put the shell back, at the end of the result of the call that changed the directory.
   const note = now === from ? -1 : text.lastIndexOf(RESET_NOTE);
   const reset = note < 0 || (note > 0 && text[note - 1] !== '\n') ? '' : text.slice(note + RESET_NOTE.length).trimEnd();
@@ -3853,7 +3930,10 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
       // A change into a private directory that the text shows: the trace an earlier compaction left of a shell call (the directory it started from is not
       // known, so the private path the trace names tells), or a command the user ran with `!`. Text never takes the shell out of one: it may be quoted.
       for (const [, tool, command] of (m.text || '').matchAll(SHELL_TRACE)) {
-        const { at } = runShell(command, { at: {}, stack: shellStack() }, undefined, tool === 'PowerShell', privatePaths, home);
+        // The stack a trace shows may be one a call of the transcript left: it is the join of the stack before and the one the command makes of it.
+        const stack = shellStack(shell.stack.top);
+        const { at } = runShell(command, { at: {}, stack }, undefined, tool === 'PowerShell', privatePaths, home);
+        shell.stack.top = joinTop(shell.stack.top, stack.top, privatePaths, home, shell.at);
         const moved = MOVED_MARK.exec(command);
         // The clipped input may have lost the change: the shell is taken into the private path, its directory unknown.
         if (at.held !== undefined) shell.at = at;
@@ -3862,7 +3942,10 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
         else if (shell.at.held === undefined && HOLD_MARK.test(command)) shell.at = { dir: undefined, held: HOLD_MARK.exec(command)[1] };
       }
       if (m.role === 'user') for (const command of typedCommands(m.text || '')) {
-        const { at } = runShell(command, { ...shell, stack: shellStack() }, undefined, false, privatePaths, home);
+        // A command the user typed may have run in the shell: the stack is the join of the stack before it and the one it makes.
+        const stack = shellStack(shell.stack.top);
+        const { at } = runShell(command, { ...shell, stack }, undefined, false, privatePaths, home);
+        shell.stack.top = joinTop(shell.stack.top, stack.top, privatePaths, home, shell.at);
         if (at.held !== undefined) shell.at = at;
       }
       if (m.role !== 'assistant') continue;
@@ -3877,13 +3960,26 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
         if (SHELL_TOOLS.has(tool) && typeof input?.command === 'string') {
           // A monitor and a background command run apart from the shell: their changes of directory do not carry, and their stack of pushd stays their own.
           const apart = tool === 'Monitor' || input.run_in_background === true;
+          const before = { at: shell.at, oldpwd: shell.oldpwd, top: shell.stack.top, pwdBound: shell.pwdBound, oldBound: shell.oldBound, homeBound: shell.homeBound, noexec: shell.noexec };
           const run = runShell(input.command, apart ? { ...shell, stack: shellStack(shell.stack.top), functions: new Map(shell.functions) } : shell, result, tool === 'PowerShell', privatePaths, home);
           ({ hit, dirs } = run);
           if (run.moved && tool !== 'Monitor') moves.push([id, i]);
           // A call still awaiting its result may yet fail (cd /missing): a change by it out of a private directory, or within one, is not taken.
-          const unsure = !results.has(id) && shell.at.held !== undefined;
-          if (!apart && !unsure) { shell.at = run.at; shell.oldpwd = run.oldpwd; }
-          if (!apart) { shell.noexec = run.noexec === true; shell.pwdBound = run.pwdBound; shell.cdpath = run.cdpath; shell.stackRef = run.stackRef; shell.nameRef = run.nameRef; shell.oldBound = run.oldBound; shell.homeBound = run.homeBound; shell.vars = run.vars; } // a `set -n` holds whether its result arrived or not
+          // Its result may be an error that left the shell as it was: the shell is then in either state, the one before the call or the one it makes (what the shell
+          // held stays held, and a stack, a way back or a binding the call changed is the join of the two).
+          const unsure = !results.has(id);
+          if (!apart) {
+            const at = unsure ? joinAt(before.at, run.at, privatePaths, home) : run.at;
+            shell.at = at;
+            shell.oldpwd = unsure ? joinAt(before.oldpwd, run.oldpwd, privatePaths, home) : run.oldpwd;
+            if (unsure) shell.stack.top = joinTop(before.top, shell.stack.top, privatePaths, home, at);
+            shell.noexec = run.noexec === true || (unsure && before.noexec === true); // a `set -n` holds whether its result arrived or not
+            shell.pwdBound = unsure ? joinBound(before.pwdBound, run.pwdBound) : run.pwdBound;
+            shell.cdpath = run.cdpath; shell.stackRef = run.stackRef; shell.nameRef = run.nameRef;
+            shell.oldBound = unsure ? joinBound(before.oldBound, run.oldBound) : run.oldBound;
+            shell.homeBound = unsure ? joinBound(before.homeBound, run.homeBound) : run.homeBound;
+            shell.vars = run.vars;
+          }
         } else if (Object.hasOwn(FILE_PATH_FIELDS, tool)) {
           const path = input?.[FILE_PATH_FIELDS[tool]];
           if (typeof path === 'string') hit = opened(path);
