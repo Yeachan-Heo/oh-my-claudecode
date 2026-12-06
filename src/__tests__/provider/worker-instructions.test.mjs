@@ -1268,6 +1268,11 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(anchored).toEqual([`Read(//${join(realpathSync(base), 'missing', 'private', '*').slice(1)})`]);
     const covered = (p) => instructions.coveredByDeny(p, anchored, { platform: 'linux' });
     expect(covered(join(realpathSync(base), 'missing', 'private', 'sub', 'n.md'))).toBe(true);
+    // A tilde that is not followed by a slash is no home form: the rule is relative like any other, so it is anchored and not left to be skipped.
+    const tilde = settings.anchorProjectRulesFor('linux', 'Read(~x.md)', '/w');
+    expect(tilde).toEqual(['Read(//w/~x.md)', 'Read(//w/**/~x.md)']);
+    expect(instructions.coveredByDeny('/w/sub/~x.md', tilde, { platform: 'linux' })).toBe(true);
+    expect(instructions.coveredByDeny('/w/sub/x.md', tilde, { platform: 'linux' })).toBe(false);
   });
   it('(WI-76) the automaton judges like a plain regular expression of the same rule: 6000 random rules of stars, double stars, directory runs, single characters and classes against random paths, the path and every directory above it', () => {
     let seed = 20261206;

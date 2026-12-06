@@ -323,11 +323,11 @@ function anchorProjectRulesFor(platform, rule, ...dirs) {
   const dirOnly = slashed.endsWith('/');
   const spec = dirOnly ? `${slashed.replace(/\/+$/, '')}/**` : slashed;
   const ruleOut = dirOnly ? `${m[1]}(${spec0.replace(platform === 'win32' ? /[\\/]+$/ : /\/+$/, '')}/**)` : rule;
-  if (spec.startsWith('//') || spec.startsWith('~') || !dirs.length) return [ruleOut];
+  if (spec.startsWith('//') || spec.startsWith('~/') || !dirs.length) return [ruleOut];
   if (spec === '*') return [ruleOut]; // the host reads a * specifier like no specifier (Tool(*) == Tool): the whole-tool rule is carried as written
   const negation = spec.startsWith('!') ? '!' : '';
   const pattern = negation ? spec.slice(1) : spec;
-  if (pattern.startsWith('//') || pattern.startsWith('~')) return [ruleOut];
+  if (pattern.startsWith('//') || pattern.startsWith('~/')) return [ruleOut];
   const carried = new Set();
   for (const dir of dirs) {
     if (typeof dir !== 'string') continue;
