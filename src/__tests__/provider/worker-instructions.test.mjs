@@ -853,7 +853,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(imports(['- a\u2029b', '  c', '  ---', '      @private.md', ''].join('\n'))).toEqual([]);
     expect(imports(['- a', '  c\u2028d', '  e', '  ===', '      @private.md', ''].join('\n'))).toEqual([]);
     expect(imports(['- a\u2028b', '  c', '  d', '      @x.md', ''].join('\n'))).toEqual(['/d/x.md']); // no underline: a continuation of the paragraph, scanned
-    const many = timed(`- a\n${Array.from({ length: 20000 }, (_, k) => `  line\u2028${k} word`).join('\n')}\n  @tail.md\n`);
+    const many = timed(`- a\n${Array.from({ length: 40000 }, (_, k) => `  line\u2028${k} word`).join('\n')}\n  @tail.md\n`);
     expect(many.found).toEqual(['/d/tail.md']);
     expect(many.ms).toBeLessThan(4000);
     function timed(text) { const t0 = Date.now(); const found = imports(text); return { found, ms: Date.now() - t0 }; }
