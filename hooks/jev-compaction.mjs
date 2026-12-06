@@ -3588,13 +3588,16 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     && commands.some((c) => !c.noEffect && (c.unexpanded || changeWords(c) > 0 || opaqueWord(commandWord(c.words, powershell), powershell)));
   // A definition in PowerShell that stands inside a block (the word behind an opening brace): it is no definition the walk reads.
   const blockDefinition = powershell && commands.some((c) => !c.noEffect && c.words.some((w, k) => k > 0 && POWERSHELL_FUNCTION_KEYWORD.test(w) && c.words[k - 1].endsWith('{')));
-  const unreadCode = commands.some((c) => {
-    if (c.noEffect) return false;
+  // A verb an expansion builds is the first word of its command (the subject of a `case` is no verb) and no element of an array literal (`A=("$D")`).
+  const unreadCode = commands.some((c, j) => {
+    // The record of a definition whose body is not read (`unread`) runs nothing: the body runs where the name is called.
+    if (c.noEffect || c.unread) return false;
     const verb = commandWord(c.words, powershell);
     if (c.unexpanded || c.unbounded) return true;
     if (verb === undefined) return false;
     if (powershell) return UNREAD_POWERSHELL_WORDS.has(commandName(verb, true)) || (c.before === '&' && /^\$/.test(verb));
-    return UNREAD_SHELL_WORDS.has(commandName(verb, false)) || (/[$`]/.test(verb) && !verb.includes('/'));
+    const element = c.before === '(' && /=$/.test(commands[j - 1]?.words.at(-1) ?? '');
+    return UNREAD_SHELL_WORDS.has(commandName(verb, false)) || (/[$`]/.test(verb) && !verb.includes('/') && verb === c.words[0] && !element);
   });
   const decides = new Array(commands.length);
   // Read from the end: `chained` is whether every command after this one but the last follows by &&, `later` whether there is a command after it.

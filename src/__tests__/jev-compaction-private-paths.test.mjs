@@ -3266,7 +3266,9 @@ describe('probes of the review of the thirteenth round', () => {
     ['set -e', 'f() { set -e; false; g() { :; }; }'],
     ['set -o errexit', 'f() { set -o errexit; false; g() { :; }; }'],
   ])('keeps both bodies of a name when a definition stands behind %s', async (label, define) => {
-    await expectHeld([readsKey, bash(define), bash('f'), bash('g'), bash('cat today.md')], [3, 4], { start: '/data', agentId: `r13-maybe-${label.replace(/\W+/g, '-')}` });
+    // A body that runs code the walk does not read (an eval, a sourced file, a trap) leaves the directory not known: the call of it is held too.
+    const held = /^an eval|^a sourced file|^a trap/.test(label) ? [2, 3, 4] : [3, 4];
+    await expectHeld([readsKey, bash(define), bash('f'), bash('g'), bash('cat today.md')], held, { start: '/data', agentId: `r13-maybe-${label.replace(/\W+/g, '-')}` });
   });
 
   it.each([
@@ -3342,7 +3344,7 @@ describe('probes of the review of the thirteenth round', () => {
     ['a redefinition in the same call as readonly -f', [readsKey, bash('readonly -f g; g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [2, 3]],
     ['a redefinition that a second one follows', [readsKey, bash('readonly -f g'), bash('g() { :; } 2>/dev/null; true'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [4, 5]],
     ['a redefinition after a readonly -f spelled with a backslash', [readsKey, bash('re\\adonly -f g'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
-    ['a redefinition after a readonly -f that an eval runs', [readsKey, bash('eval "readonly -f g"'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
+    ['a redefinition after a readonly -f that an eval runs', [readsKey, bash('eval "readonly -f g"'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [1, 2, 3, 4]],
     ['a redefinition after a readonly -f of a name an expansion builds', [readsKey, bash('n=g; readonly -f "$n"'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
     ['a redefinition after a readonly -f of a pattern', [readsKey, bash('readonly -f "g*"'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
     ['a redefinition after readonly -f behind another prefix', [readsKey, bash('command readonly -f g'), bash('g() { :; } 2>/dev/null; true'), bash('g'), bash('cat today.md')], [3, 4]],
@@ -3413,7 +3415,7 @@ describe('probes of the review of the fifteenth round', () => {
   });
 
   it('replaces the function of the caller when a body is dot-sourced', async () => {
-    await expectHeld([reads, ps('function Replace { function Read-Private { 1; }; }'), ps('. Replace'), ps('Read-Private'), ps('Get-Content today.md')], [], opts('dot'));
+    await expectHeld([reads, ps('function Replace { function Read-Private { 1; }; }'), ps('. Replace'), ps('Read-Private'), ps('Get-Content today.md')], [2, 3, 4], opts('dot'));
   });
 
   it('keeps a function a body defines for the calls inside the body', async () => {
@@ -3683,7 +3685,7 @@ describe('probes of the review of the sixteenth round', () => {
 
   it('runs no function when a variable stands alone, and none when no function is known', async () => {
     await expectHeld([readPrivate, ps('$cmd = "Read-Private"; $cmd'), ps('Get-Content today.md')], [], opts('invoke-bare'));
-    await expectHeld([ps('function Pub { 1 }'), ps('& $cmd'), ps('Get-Content today.md')], [], opts('invoke-public', '/work/app'));
+    await expectHeld([ps('function Pub { 1 }'), ps('& $cmd'), ps('Get-Content today.md')], [1, 2], opts('invoke-public', '/work/app'));
   });
 
   it.each([
@@ -4285,8 +4287,8 @@ describe('probes of the review of the sixteenth round', () => {
     await expectHeld([g2('declare -n r=ENTRIES; read -a r <<< "/tmp"')], [], start('value-nameref-literal'));
     await expectHeld([g2('declare -a ENTRIES=("$D")')], [], start('value-declare-array'));
     await expectHeld([g2('export P=$D:/x')], [], start('value-export'));
-    await expectHeld([g2('eval "echo hi"')], [], start('value-eval-literal'));
-    await expectHeld([g2('source ./env.sh')], [], start('value-source-literal'));
+    await expectHeld([g2('eval "echo hi"')], [0], start('value-eval-literal'));
+    await expectHeld([g2('source ./env.sh')], [0], start('value-source-literal'));
   });
 
   it('keeps the stack when a command only names the array as text', async () => {
@@ -4334,7 +4336,7 @@ describe('probes of the review of the seventeenth round', () => {
   it('holds a popd behind a name reference made in an earlier call', async () => {
     await expectHeld([bash('declare -n r=DIRSTACK'), bash(body)], [1], start('earlier'));
     await expectHeld([bash('f() { local -n r=DIRSTACK; }; f'), bash(body)], [1], start('earlier-function'));
-    await expectHeld([bash('eval "declare -n r=DIRSTACK"'), bash(body)], [1], start('earlier-eval'));
+    await expectHeld([bash('eval "declare -n r=DIRSTACK"'), bash(body)], [0, 1], start('earlier-eval'));
     await expectHeld([bash('declare -n r="$n"'), bash('cd /work/app'), bash(body)], [2], start('earlier-cd'));
     await expectHeld([bash('declare -n r=DIRSTACK; cd /work/app'), bash('pushd /tmp'), bash('popd'), bash('cat today.md')], [3], start('earlier-popd'));
   });
@@ -4346,7 +4348,7 @@ describe('probes of the review of the seventeenth round', () => {
   it('keeps the stack when the name reference names an array that is no stack', async () => {
     await expectHeld([bash('declare -n r=ENTRIES; pushd /tmp; popd; cat list.csv')], [], start('reference-other'));
     await expectHeld([bash('declare -n r=ENTRIES'), bash('pushd /tmp; popd; cat list.csv')], [], start('reference-other-later'));
-    await expectHeld([bash('eval "echo hi"; pushd /tmp; popd; cat list.csv')], [], start('eval-literal-still'));
+    await expectHeld([bash('eval "echo hi"; pushd /tmp; popd; cat list.csv')], [0], start('eval-literal-still'));
   });
 
   const callback = (binding) => bash(`D=/data/cl; D+=ients; n=DIR; n+=STACK; pushd /tmp; ${binding}; popd; cat today.md; cd /work/app`);
@@ -4495,7 +4497,7 @@ describe('probes of the review of the eighteenth round', () => {
   });
 
   it('keeps the values the walk knows when no command makes a name reference', async () => {
-    await sent([bash('D=/work/app/src; declare -a arr=(x)'), bash('declare -i n=3; declare -r R=1; declare -x E=1; declare -A m=([a]=b)'), bash('typeset -a t; local -a l'), bash('eval "echo hi"; D=/work/app/src'), bash('cd "$D"'), bash('cat list.csv')], 'neighbors');
+    await sent([bash('D=/work/app/src; declare -a arr=(x)'), bash('declare -i n=3; declare -r R=1; declare -x E=1; declare -A m=([a]=b)'), bash('typeset -a t; local -a l'), bash('echo hi; D=/work/app/src'), bash('cd "$D"'), bash('cat list.csv')], 'neighbors');
     await sent([bash('declare -p; D=/work/app/src; cd "$D"; cat list.csv')], 'neighbors-same');
   });
 });
