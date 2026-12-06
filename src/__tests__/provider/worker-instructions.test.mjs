@@ -806,6 +806,48 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     }
     expect(imports(`${'> '.repeat(40)}@shallow.md\n`)).toEqual(['/d/shallow.md']); // within the limit the nesting is read
   });
+  it('(WI-60) every way down into a container shares one depth and one work bound: alternating nested quote and lazy lines, a long marker line with a lazy line and a list of lazy lines end without an error in bounded time, and the part that was not read is named in a warning of the start', () => {
+    const imports = (text, notes) => instructions.instructionImports(text, '/d', '/h', undefined, notes);
+    const timed = (text) => { const notes = []; const t0 = Date.now(); const found = imports(text, notes); return { found, notes, ms: Date.now() - t0 }; };
+    const shapes = {
+      alternating: '> > a\nb\n'.repeat(20000),
+      markers: `${'>'.repeat(6000)} x\nlazy\n`,
+      alternatingItems: '> - a\nb\n'.repeat(20000),
+      items: `${'- '.repeat(6000)}x\nlazy\n`,
+      deepAlternating: `${'> '.repeat(150)}a\nb\n`.repeat(300),
+    };
+    for (const [label, text] of Object.entries(shapes)) {
+      const r = timed(`${text}@after.md\n`);
+      expect(r.ms, label).toBeLessThan(4000);
+      expect(r.notes.length, label).toBeLessThanOrEqual(1);
+    }
+    const alternating = timed(shapes.alternating);
+    expect(alternating.found).toEqual([]);
+    expect(alternating.notes.length).toBe(1); // the work bound is named, not silent
+    const markers = timed(shapes.markers);
+    expect(markers.found).toEqual([]);
+    expect(markers.notes.length).toBe(1);
+    const deepLazy = timed(`${'>'.repeat(150)} @deep.md\nlazy\n`);
+    expect(deepLazy.found).toEqual([]); // nesting beyond the limit stays unread on the second reading too
+    expect(deepLazy.notes.length).toBe(1);
+    expect(timed(`${'> '.repeat(40)}@shallow.md\nlazy\n`)).toMatchObject({ found: ['/d/shallow.md'], notes: [] }); // a document within the bounds is read in full and says nothing
+    const dir = work({ 'CLAUDE.md': `${'> > a\nb\n'.repeat(3000)}\n@listed.md\n`, 'listed.md': 'MARKER-LISTED-WI60\n' });
+    const r = read(dir);
+    expect(carried(r)).toContain(join(dir, 'CLAUDE.md')); // the start goes on
+    expect(r.warnings.some((w) => w.includes(join(dir, 'CLAUDE.md')) && w.includes('not read for imports'))).toBe(true);
+  });
+  it('(WI-61) a line separator the heading rule does not match ends the skip of the setext attempts: the item text behind it is read again, so a code block behind a setext heading hides its token like in the host', () => {
+    const imports = (text) => instructions.instructionImports(text, '/d', '/h');
+    expect(imports(['- a\u2028b', '  c', '  ===', '      @private.md', ''].join('\n'))).toEqual([]);
+    expect(imports(['- a\u2028b', '  `x @private.md `', '  ===', ''].join('\n'))).toEqual([]);
+    expect(imports(['- a\u2029b', '  c', '  ---', '      @private.md', ''].join('\n'))).toEqual([]);
+    expect(imports(['- a', '  c\u2028d', '  e', '  ===', '      @private.md', ''].join('\n'))).toEqual([]);
+    expect(imports(['- a\u2028b', '  c', '  d', '      @x.md', ''].join('\n'))).toEqual(['/d/x.md']); // no underline: a continuation of the paragraph, scanned
+    const many = timed(`- a\n${Array.from({ length: 20000 }, (_, k) => `  line\u2028${k} word`).join('\n')}\n  @tail.md\n`);
+    expect(many.found).toEqual(['/d/tail.md']);
+    expect(many.ms).toBeLessThan(4000);
+    function timed(text) { const t0 = Date.now(); const found = imports(text); return { found, ms: Date.now() - t0 }; }
+  });
   it('(WI-26) the pre-read opens the validated resolved target: a queue link retargeted after the validation cannot smuggle the new target in', () => {
     const dir = work({ 'CLAUDE.md': '- @link.md\n' });
     writeFileSync(join(dir, 'plain.md'), 'MARKER-PLAIN-WI26\n');

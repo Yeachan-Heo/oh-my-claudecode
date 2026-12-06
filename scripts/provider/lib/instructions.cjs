@@ -435,10 +435,33 @@ const MD = {
   paragraph: new RegExp(`^${MD_PARAGRAPH}`),
   text: /^[^\n]+/,
 };
-// The deepest nesting of block quotes and list items that is read; the content of a deeper container
-// is left unread (nothing in it is imported) so that a file of nothing but markers cannot exhaust
-// the stack.
+// The two bounds of the block reading, shared by every way down into a container (a block quote or a
+// list item read as a document of its own, and the second reading of a block quote or a list that a
+// lazy line extends): the deepest nesting that is read, and the work, counted in characters handed
+// to a reading and drawn from one budget of the whole file (a multiple of its size plus a floor).
+// Content past either bound is left unread (nothing in it is imported, the same safe side as a file
+// that cannot be read at all) and the reading says so in `state.unread`, which the caller turns into
+// a warning; a file of nothing but markers or of alternating nested and lazy lines can neither
+// exhaust the stack nor take unbounded time.
 const MD_DEPTH_LIMIT = 100;
+const MD_WORK_FACTOR = 16;
+const MD_WORK_FLOOR = 65536;
+const mdCharge = (state, size) => {
+  state.work -= size;
+  if (state.work >= 0) return true;
+  state.unread = true;
+  return false;
+};
+// A second reading of a block quote or a list over `src` (the lines of a lazy continuation joined to
+// the container read so far); one level deeper, drawn from the same budget; undefined past a bound.
+const mdAgain = (state, src, read) => {
+  if (state.depth >= MD_DEPTH_LIMIT) { state.unread = true; return undefined; }
+  if (!mdCharge(state, src.length)) return undefined;
+  state.depth += 1;
+  try {
+    return read(src, state);
+  } finally { state.depth -= 1; }
+};
 const mdRtrim = (text, ch) => {
   let end = text.length;
   while (end > 0 && text[end - 1] === ch) end -= 1;
@@ -459,18 +482,19 @@ function mdBlockquote(src, state) {
   const cap = MD.blockquote.exec(src);
   if (!cap) return undefined;
   let lines = mdRtrim(cap[0], '\n').split('\n');
+  let pos = 0; // the lines before it are read
   let raw = '';
   let text = '';
   const tokens = [];
-  while (lines.length > 0) {
+  while (pos < lines.length) {
     let inQuote = false;
     const current = [];
     let i;
-    for (i = 0; i < lines.length; i += 1) {
+    for (i = pos; i < lines.length; i += 1) {
       if (/^ {0,3}>/.test(lines[i])) { current.push(lines[i]); inQuote = true; } else if (!inQuote) current.push(lines[i]);
       else break;
     }
-    lines = lines.slice(i);
+    pos = i;
     const currentRaw = current.join('\n');
     const currentText = currentRaw
       .replace(/\n {0,3}((?:=+|-+) *)(?=\n|$)/g, '\n    $1') // a setext continuation must not underline
@@ -481,22 +505,25 @@ function mdBlockquote(src, state) {
     state.top = true;
     mdBlocks(currentText, tokens, state, true);
     state.top = top;
-    if (lines.length === 0) break;
+    if (pos >= lines.length) break;
     const last = tokens.at(-1);
     if (last && last.type === 'code') break;
     if (last && last.type === 'blockquote') {
-      const next = mdBlockquote(`${last.raw}\n${lines.join('\n')}`, state);
+      const next = mdAgain(state, `${last.raw}\n${lines.slice(pos).join('\n')}`, mdBlockquote);
+      if (!next) { raw += `\n${lines.slice(pos).join('\n')}`; break; } // past a bound: the rest is taken into the quote unread
       tokens[tokens.length - 1] = next;
       raw = raw.substring(0, raw.length - last.raw.length) + next.raw;
       text = text.substring(0, text.length - last.text.length) + next.text;
       break;
     } else if (last && last.type === 'list') {
-      const newText = `${last.raw}\n${lines.join('\n')}`;
-      const next = mdList(newText, state);
+      const newText = `${last.raw}\n${lines.slice(pos).join('\n')}`;
+      const next = mdAgain(state, newText, mdList);
+      if (!next) { raw += `\n${lines.slice(pos).join('\n')}`; break; }
       tokens[tokens.length - 1] = next;
       raw = raw.substring(0, raw.length - last.raw.length) + next.raw;
       text = text.substring(0, text.length - last.raw.length) + next.raw;
-      lines = newText.substring(tokens.at(-1).raw.length).split('\n');
+      lines = newText.substring(next.raw.length).split('\n');
+      pos = 0;
     }
   }
   return { type: 'blockquote', raw, tokens, text };
@@ -581,7 +608,8 @@ function mdList(src, state) {
 // host scans (paragraph, text, heading) and, for the containers (block quote and list), the `raw`
 // source that the lexer measures to cut the next block and the `tokens` or `items` inside.
 function mdBlocks(src, tokens, state, clipped = false) {
-  if (state.depth >= MD_DEPTH_LIMIT) { state.top = true; return tokens; }
+  if (state.depth >= MD_DEPTH_LIMIT) { state.unread = true; state.top = true; return tokens; }
+  if (!mdCharge(state, src.length)) { state.top = true; return tokens; }
   state.depth += 1;
   try {
     return mdBlockTokens(src, tokens, state, clipped);
@@ -593,8 +621,12 @@ function mdBlockTokens(src, tokens, state, clipped) {
   // A setext heading that fails to match at a line fails at every later line of the same unbroken
   // run of lines too (it would find the same underline), so those attempts are skipped: the lines
   // of a long list item are read one at a time and each attempt would scan the whole run again.
-  // The offset up to which the attempts are skipped.
+  // The one exception is a line separator the dot of the heading rule does not match (U+2028 and
+  // U+2029, which the host does not treat as line ends): a heading cannot reach across it, so a
+  // line behind the line that holds it may match again and the skip ends with that line. The
+  // offset up to which the attempts are skipped, and the offset where the run ends.
   let setextSkipTo = -1;
+  let setextRunEnd = -1;
   while (src) {
     if ((cap = MD.newline.exec(src)) && cap[0].length > 0) {
       src = src.substring(cap[0].length);
@@ -661,8 +693,16 @@ function mdBlockTokens(src, tokens, state, clipped) {
         continue;
       }
       if (!MD_SETEXT_BAR.test(src)) { // a line that starts a block of its own fails for that reason alone
-        const stop = src.search(MD_SETEXT_STOP);
-        setextSkipTo = stop < 0 ? Infinity : at + stop;
+        if (at > setextRunEnd) {
+          const stop = src.search(MD_SETEXT_STOP);
+          setextRunEnd = stop < 0 ? Infinity : at + stop;
+        }
+        setextSkipTo = setextRunEnd;
+        const separator = src.slice(0, Math.min(setextRunEnd - at, src.length)).search(/[\u2028\u2029]/);
+        if (separator >= 0) {
+          const lineEnd = src.indexOf('\n', separator);
+          if (lineEnd >= 0 && at + lineEnd < setextSkipTo) setextSkipTo = at + lineEnd;
+        }
       }
     }
     if (state.top && (cap = MD.paragraph.exec(src))) {
@@ -701,8 +741,11 @@ function scannedTexts(tokens, out) {
 // The text the import scan runs on: the text tokens of the document the way the host lexer reads
 // it, one per line group, joined with LF. A line ends at CRLF, CR or LF (the host normalizes them
 // the same way).
-function scannedText(text) {
-  const tokens = mdBlocks(text.replace(/\r\n|\r/g, '\n'), [], { top: true, depth: 0, links: new Set() });
+function scannedText(text, notes) {
+  const source = text.replace(/\r\n|\r/g, '\n');
+  const state = { top: true, depth: 0, links: new Set(), work: MD_WORK_FACTOR * source.length + MD_WORK_FLOOR, unread: false };
+  const tokens = mdBlocks(source, [], state);
+  if (state.unread && notes) notes.push('a part of it lies beyond the nesting or work limit of the Markdown reading and was not read for imports');
   return scannedTexts(tokens, []).join('\n');
 }
 // The @path imports of one file's text, resolved against the directory of the file (its real path);
@@ -712,12 +755,20 @@ function scannedText(text) {
 // way the platform judges it (a drive letter or a leading separator on Windows, a leading slash
 // elsewhere, default the platform of this process), so a Windows token is not joined under the
 // directory of its file; the joins use the same platform's spellings.
-function instructionImports(text, fileDir, home, platform = process.platform) {
+function instructionImports(text, fileDir, home, platform = process.platform, notes = null) {
   const out = [];
   const windows = platform === 'win32';
   const absolute = windows ? win32Path.isAbsolute : isAbsolute;
   const joinPaths = windows ? win32Path.join : join;
-  for (const m of scannedText(text).matchAll(IMPORT_RE)) {
+  let scanned = '';
+  try {
+    scanned = scannedText(text, notes);
+  } catch {
+    // The reading failed (a resource limit of the engine): no import is taken from the file, and the
+    // caller hears of it; an instruction file never refuses the start.
+    if (notes) notes.push('its Markdown structure could not be read, so no import was taken from it');
+  }
+  for (const m of scanned.matchAll(IMPORT_RE)) {
     const token = m[1];
     let end = token.length;
     while (end > 0 && ')[].,;:!?\'"?'.includes(token[end - 1])) end -= 1;
@@ -783,6 +834,14 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
   // road); every other number is a fallback road that runs under the execve byte budget.
   const execveNote = totalLimit === null || totalLimit === TOTAL_LIMIT_FILE ? '' : ' (a single argument of execve holds 131072 bytes; the rest of it goes to the other appends of the worker)';
   const area2 = Array.isArray(area) && area.length ? area : [taskDir, configDirectory];
+  // The imports of one file; a part of the file the reading could not take in (past its nesting or
+  // work limit, or a failed reading) is one warning line with the path, never silent.
+  const importsOf = (file, text, real) => {
+    const notes = [];
+    const found = instructionImports(text, dirname(real), home, undefined, notes);
+    for (const note of notes) warnings.push(`instruction file ${file}: ${note}`);
+    return found;
+  };
   const denyF = typeof denyFn === 'function' ? denyFn : () => false;
   const askF = typeof askFn === 'function' ? askFn : () => false;
   const userDenyF = typeof userDenyFn === 'function' ? userDenyFn : () => false;
@@ -839,10 +898,10 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, denyFn, a
     entries.push({ file, text });
     total += joinBytes + sectionBytes;
     if (depth >= IMPORT_DEPTH) {
-      for (const imp of instructionImports(text, dirname(real), home)) if (existsSync(imp)) beyondDepth.push(imp);
+      for (const imp of importsOf(file, text, real)) if (existsSync(imp)) beyondDepth.push(imp);
       continue;
     }
-    for (const imp of instructionImports(text, dirname(real), home)) queue.push({ file: imp, depth: depth + 1, chain: false, above: false });
+    for (const imp of importsOf(file, text, real)) queue.push({ file: imp, depth: depth + 1, chain: false, above: false });
   }
   if (beyondDepth.length) warnings.push(`instruction imports beyond the import depth limit ${IMPORT_DEPTH}: ${beyondDepth.length} skipped (first: ${beyondDepth[0]})`);
   return { entries, warnings };
