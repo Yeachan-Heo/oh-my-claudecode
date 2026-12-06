@@ -852,7 +852,7 @@ describe('the trace of a call held for its directory', () => {
   it('names the private path, once, also when the command is long', async () => {
     const long = `wc -l ${'a'.repeat(300)}`;
     const run = await compact([bash('cd /home/u/vault'), bash('cat today.md'), bash(long)]);
-    expect(traceOf(run, 'cat today.md')).toBe('[compacted] Bash(cat today.md [private path /home/u/vault]) - result of 611 chars removed: withheld, the call names a private path or may run in one; to read a public file give its full path, or use a plain cd to a public directory first, as cd ./name or cd with an absolute path, since a bare name may be searched through CDPATH and a glob is not read, so write the full name');
+    expect(traceOf(run, 'cat today.md')).toBe('[compacted] Bash(cat today.md [private path /home/u/vault]) - result of 611 chars removed: withheld, the call names a private path or may run in one; to read a public file give its full path, or use a plain cd to a public directory first, as cd ./name or cd with an absolute path, since a bare name may be searched through CDPATH and a target with a variable, a substitution, a glob or a backslash is not read, so write the full literal path');
     expect(traceOf(run, 'wc -l')).toContain('a [private path /home/u/vault]) - result of');
     expect(traceOf(run, 'wc -l').indexOf(')') - '[compacted] Bash('.length).toBe(200);
     expect(traceOf(run, 'cd /home/u/vault')).toMatch(/^\[compacted\] Bash\(cd \/home\/u\/vault\) - result of 611 chars removed: withheld, .* \[dir [a-z0-9]+\]$/);
@@ -2250,10 +2250,10 @@ describe('probes of the review of the first round', () => {
 
   // A NUL ends the segment of ANSI-C quoting where it stands, and the word goes on with the next
   // segment of it and with the rest of the command, the way bash reads the word: the first call still
-  // names the listed path its word is cut into, and the second reads on to a target nothing lists.
+  // names the listed path its word is cut into, and the second reads on to a target that is no literal path (it holds an expansion).
   it('reads a word of ANSI-C quoting on from the segment a NUL ended', async () => {
     await expectHeld([bash('cd /data'), bash(`cd $'/data/clients\\0/x'$'y'`), bash('cat list.csv')], [1]);
-    await expectHeld([bash('cd /data'), bash(`cd $'clients\\0'$((1))`), bash('cat list.csv')], []);
+    await expectHeld([bash('cd /data'), bash(`cd $'clients\\0'$((1))`), bash('cat list.csv')], [2]);
   });
 
 });
@@ -3825,6 +3825,44 @@ describe('a change of directory whose target cannot be told statically', () => {
     await expectHeld([bash('cd clients'), read, bash('cat today.md')], [0, 1, 2], opts('glob-neighbor-private'));
     await expectHeld([bash('cd ./src'), read, bash('cat today.md')], [], opts('glob-neighbor-public'));
     await expectHeld([ps('Set-Location clients'), readPs], [0, 1], opts('glob-neighbor-ps-private'));
+  });
+
+  // A target is known only as a literal path. A variable the walk does not know can hold separators and `..`, so the part of the target before it does not
+  // bound where it leads (`cd /tmp/$x` with `x=../data/clients`): any target that is not literal holds, whatever its fixed part says.
+  it.each([
+    ['a variable after a fixed prefix', 'cd /tmp/$x'],
+    ['a braced variable after a prefix', 'cd /tmp/${x}'],
+    ['a quoted variable after a prefix', 'cd "/tmp/$x"'],
+    ['a substitution after a prefix', 'cd /tmp/$(cat f)'],
+    ['a backquote after a prefix', 'cd /tmp/`cat f`'],
+    ['the home directory of a user, below it', 'cd ~bob/x'],
+    ['a variable of the home directory with ..', 'cd $HOME/../data/clients'],
+    ['a variable after a relative prefix', 'cd src/$x'],
+    ['a backslash', 'cd src\\app'],
+    ['pushd with a variable after a prefix', 'pushd /tmp/$x'],
+  ])('holds a read after a change into a target that is no literal path from any directory: %s', async (label, change) => {
+    // The call itself is held only when it names a listed path (`$HOME/../data/clients`).
+    const named = /data\/clients/.test(change);
+    for (const start of ['/data', '/work/app', '/tmp']) await expectHeld([bash(change), read, bash('cat today.md')], named ? [0, 1, 2] : [1, 2], opts(`literal-${label}-${start}`, start));
+    await expectHeld([bash(change), bash('cd /work/app'), bash('cat today.md')], named ? [0] : [], opts(`literal-leave-${label}`));
+  });
+
+  it.each([
+    ['a variable of the environment', 'Set-Location $env:X'],
+    ['a variable in a string after a prefix', 'Set-Location "C:\\tmp\\$x"'],
+    ['a variable after a prefix', 'Set-Location C:\\tmp\\$x'],
+    ['push with a variable after a prefix', 'Push-Location /tmp/$x'],
+  ])('holds a read after a PowerShell change into a target that is no literal path: %s', async (label, change) => {
+    for (const start of ['/data', '/work/app']) await expectHeld([ps(change), readPs, ps('Get-Content today.md')], [1, 2], opts(`ps-literal-${label}-${start}`, start));
+  });
+
+  it('keeps a literal path read as it was beside a target that is no literal path', async () => {
+    await expectHeld([bash('cd clients'), read, bash('cat today.md')], [0, 1, 2], opts('literal-neighbor-private'));
+    await expectHeld([bash('cd ./src'), read, bash('cat today.md')], [], opts('literal-neighbor-dot'));
+    await expectHeld([bash('cd "/work/app"'), read, bash('cat today.md')], [], opts('literal-neighbor-quoted'));
+    await expectHeld([bash('cd ~'), read, bash('cat today.md')], [], opts('literal-neighbor-home', '/work/app'));
+    await expectHeld([bash('cd ~/src'), read], [], opts('literal-neighbor-home-below', '/work/app'));
+    await expectHeld([ps('Set-Location "C:\\work\\app"'), readPs], [], opts('literal-neighbor-ps', '/work/app'));
   });
 
   // A target that starts with a variable or a substitution may be the absolute path of a listed directory, so it leads into one from any directory

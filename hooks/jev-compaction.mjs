@@ -2118,84 +2118,14 @@ function relativeTails(dir, privatePaths) {
   }
   return tails;
 }
-// Whether the segment `seg` of a target that cannot be told statically may be the name `name`: a variable or a substitution in it stands for any run of
-// characters (an arithmetic expansion for a number), ~user for any name, and any other text for itself. A target with a glob character never gets here.
-function mayBeName(seg, name) {
-  if (/^~|[{(]/.test(seg.replace(/\$\{[^}]*\}|\$\(\(.*?\)\)|\$\([^)]*\)/g, '$'))) return true;
-  const escape = (ch) => ch.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
-  let re = '';
-  for (let i = 0; i < seg.length; i++) {
-    const ch = seg[i];
-    if (ch === '\\' && i + 1 < seg.length) re += escape(seg[++i]);
-    else if (ch === '$' && seg.startsWith('$((', i)) {
-      const end = seg.indexOf('))', i);
-      re += '-?[0-9]+';
-      i = end < 0 ? seg.length : end + 1;
-    } else if (ch === '$' || ch === '`') {
-      re += '.*';
-      i = seg.length; // what follows a variable or a substitution may be anything
-    } else re += escape(ch);
-  }
-  return new RegExp(`^${re}$`, 'i').test(name);
-}
-// The listed path a change of directory may lead into when its target cannot be told statically (a variable, a substitution, ~user, the way
-// back when it is not known, a name CDPATH may resolve), from the directory `dir` the change runs in: the first listed entry a target of this shape may
-// name or lie above, or undefined when none can be (no entry is below the directory, or the segments written do not agree with one). `target` is undefined
-// for a target that is not written (the way back): any entry below `dir` may be it. With `any` (a name CDPATH may resolve against any directory) every
-// entry may be. A directory that is not known leads nowhere.
-function unknownTarget(target, dir, privatePaths, home, any) {
+// The listed path a change of directory may lead into when its target is not known (the way back when it is not known), from the directory `dir` the
+// change runs in: the first listed entry below `dir` (or one `dir` ends in the start of), or undefined when none is. With `any` (a target that is not a
+// literal path, a name CDPATH may resolve against any directory) every entry may be it. A directory that is not known leads nowhere.
+function unknownTarget(dir, privatePaths, any) {
   const entries = privatePaths.filter((p) => p !== '' && !p.startsWith('~'));
   if (any) return entries[0] ?? privatePaths[0];
   const start = dir?.replace(/^\/\//, '/');
-  // The segments of a target up to the first one a variable builds (what follows it may be any number of segments).
-  const segments = (text) => {
-    const out = [];
-    for (const seg of shellPath(text, home).split('/')) {
-      if (seg === '') continue;
-      out.push(seg);
-      if (/[$`]/.test(seg)) break;
-    }
-    return out;
-  };
-  const fits = (wanted, names) => wanted.every((seg, i) => i >= names.length || mayBeName(seg, names[i]));
-  const readings = target === undefined ? [undefined] : target.includes('\\') ? [target, unescaped(target)] : [target];
-  for (const reading of readings) {
-    const written = reading === undefined ? undefined : shellPath(reading, home);
-    const absolute = written !== undefined && isAbsolutePath(written) && !written.startsWith('~');
-    let wanted = reading === undefined ? [] : segments(reading);
-    let from = start;
-    if (absolute) {
-      // `..` and `.` of a path from the root are resolved (the segments after the first variable are not read).
-      const out = [];
-      for (const seg of wanted) {
-        if (seg === '..') out.pop();
-        else if (seg !== '.') out.push(seg);
-      }
-      wanted = out;
-    } else {
-      // A change up the tree first (`../$x`): the segments after it are read from the directory it leads to; a `..` later in the target is not followed.
-      let k = 0;
-      while (k < wanted.length && (wanted[k] === '.' || wanted[k] === '..')) k++;
-      if (from !== undefined) {
-        const up = from.split('/');
-        for (const seg of wanted.slice(0, k)) if (seg === '..' && up.length > 1) up.pop();
-        from = up.join('/');
-      }
-      wanted = wanted.slice(k);
-      if (wanted.includes('..')) wanted = [];
-    }
-    // A relative entry (secrets) is a directory of that name in any directory: it is named by a pattern or a literal, never by a variable alone.
-    const named = wanted.length > 0 && !/^[$`~]|[$`]/.test(wanted[0]);
-    for (const p of entries) {
-      let rest;
-      if (isAbsolutePath(p)) rest = absolute ? p : from !== undefined && p.startsWith(`${from}/`) ? p.slice(from.length + 1) : undefined;
-      else if (!absolute && named) rest = p;
-      if (rest !== undefined && fits(wanted, rest.split('/').filter(Boolean))) return p;
-    }
-    // An entry that is named below a directory by its tail only (`clients/2026` from a directory that ends in `clients`).
-    if (!absolute) for (const [tail, p] of relativeTails(from, privatePaths)) if (fits(wanted, tail.split('/').filter(Boolean))) return p;
-  }
-  return undefined;
+  return entries.find((p) => isAbsolutePath(p) && start !== undefined && p.startsWith(`${start}/`)) ?? relativeTails(start, privatePaths)[0]?.[1];
 }
 // The private path a word of a command or a pattern reaches from `dir`: an absolute one (also by ~ or $HOME), one with . or .. segments, or a relative one
 // that is a tail of an entry or goes below it. The parts of a word are read as well (`--file=x`, `@x`, a quoted script, a line of a here-document).
@@ -2507,7 +2437,7 @@ function joinAt(a, b, privatePaths, home) {
   if (b.held !== undefined || a === undefined) return b;
   const reachesA = reachesPrivate(a, privatePaths);
   const reachesB = reachesPrivate(b, privatePaths);
-  if (reachesA && reachesB) return { dir: undefined, held: unknownTarget(undefined, undefined, privatePaths, home, true) };
+  if (reachesA && reachesB) return { dir: undefined, held: unknownTarget(undefined, privatePaths, true) };
   return reachesA ? a : b;
 }
 // The stack of directories the shell may have: the same entries when both have them, else a stack whose entries are none the walk can tell (private when an entry,
@@ -2518,7 +2448,7 @@ function joinTop(a, b, privatePaths, home, at) {
   const y = stackEntries(b);
   if (x !== undefined && y !== undefined && x.length === y.length && x.every((e, i) => e.dir === y[i].dir && e.held === y[i].held)) return a;
   const reaches = x === undefined || y === undefined || (x.length !== y.length && reachesPrivate(at, privatePaths)) || [...x, ...y].some((e) => reachesPrivate(e, privatePaths));
-  return endlessStack(a?.held ?? b?.held ?? (reaches ? unknownTarget(undefined, undefined, privatePaths, home, true) : undefined));
+  return endlessStack(a?.held ?? b?.held ?? (reaches ? unknownTarget(undefined, privatePaths, true) : undefined));
 }
 // The private path a binding of PWD, OLDPWD or HOME holds in either of two states (the path the call named when it bound it, else that it is bound).
 const joinBound = (a, b) => (typeof a === 'string' ? a : typeof b === 'string' ? b : a ?? b);
@@ -3485,7 +3415,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   // The stack the walk cannot follow: every entry (and so every popd after it) is a directory it cannot tell, which is the private one the shell,
   // the stack or the call holds, else (`any`: the entries may be none the stack held, as after a turn, after dirs -c or in a stack PowerShell names) any listed one.
   const unknownStack = (unsure, any) => {
-    shell.stack.top = endlessStack(unsure ?? (any ? unknownTarget(undefined, undefined, privatePaths, home, true) : undefined));
+    shell.stack.top = endlessStack(unsure ?? (any ? unknownTarget(undefined, privatePaths, true) : undefined));
   };
   // The joins of two states the shell may be in (see joinAt).
   const joinedAt = (a, b) => joinAt(a, b, privatePaths, home);
@@ -3499,7 +3429,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     // "$PWD/clients" or ${PWD}/clients leads where a change to clients does. The names of the variables Bash
     // knows are read in the case they are written: a lowercase $pwd is another variable of Bash (usually unset),
     // so the change it makes cannot be told, while PowerShell reads its variables in either case.
-    const here = (powershell ? /\$\{?pwd\}?(?=$|[\\/])/i : /\$\{?PWD\}?(?=$|[\\/])/).exec(target);
+    const here = (powershell ? /^\$\{?pwd\}?(?=$|[\\/])/i : /^\$\{?PWD\}?(?=$|[\\/])/).exec(target);
     const shadowed = here !== null && !powershell && pwdBound !== undefined;
     // A lowercase $home of Bash is another variable too (shellPath reads $HOME of either case as the home
     // directory), so a change by it cannot be told either: it keeps the private state of the shell, or takes a
@@ -3517,17 +3447,17 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     const base = shadowedOld ? { dir: undefined, held: typeof oldBound === 'string' ? oldBound : undefined } : old === undefined ? now : back();
     const path = old === undefined ? target : target.slice(old.length).replace(/^[\\/]+/, '');
     // The way back (`cd -`, $OLDPWD) that is not known may lead into any listed directory below this one.
-    if (old !== undefined && !path) return base?.dir === undefined && base?.held === undefined ? { dir: undefined, held: now.held ?? named ?? unknownTarget(undefined, now.dir, privatePaths, home, shadowedOld) } : base;
+    if (old !== undefined && !path) return base?.dir === undefined && base?.held === undefined ? { dir: undefined, held: now.held ?? named ?? unknownTarget(now.dir, privatePaths, shadowedOld) } : base;
     // CDPATH searches a name that does not start with / or . or .. in the directories it lists before the current one: the change leads into a listed
     // directory when one of them holds it, so it is read as one that cannot be told unless it already leads into a listed one.
     const searched = cdpath && old === undefined && !/^(?:[\\/]|~|\.\.?(?:[\\/]|$)|[a-z]:)/i.test(path);
-    // A target that starts with a variable or a substitution (or ~user) may be any directory, an absolute path to a listed entry included, wherever the
-    // change runs from: it leads into a listed directory unless the walk knows the value.
-    const anywhere = old === undefined && (/^[$`]/.test(shellPath(path, home)) || /^~[A-Za-z_]/.test(path));
-    // A target with a character of a glob or of a brace or extended pattern (`*`, `?`, `[`, in Bash also `{` and `@(`, `!(`, `+(`) is not read: which name it
-    // expands to depends on what the directory holds, so the change leads into a listed directory unless it is a plain change to a known one (`cd src*` is held too).
-    const globbed = powershell ? /[*?[]/.test(path) : /[*?[{]|[@+!]\(/.test(path);
-    const resolved = unknownHome || shadowed || globbed || (old !== undefined && base?.dir === undefined) ? undefined : resolvePath(base?.dir, path, home);
+    // A target is known only as a literal path: no variable, substitution, glob or brace character (`*`, `?`, `[`, `{`, in Bash also `@(`, `!(`, `+(`), no ~ but a
+    // leading ~ when the module knows the home directory, and in Bash no backslash. Any other target (`/tmp/$x`, `~bob/x`, `cd src*`) may lead into any listed
+    // directory, wherever the change runs from, unless it is a plain change to a known one.
+    const unread = home === undefined ? path : path.replace(powershell ? /^~(?=$|[\\/])/ : /^~(?=$|\/)/, '');
+    const dynamic = powershell ? /[$`*?[~]/.test(unread) : /[$`*?[{~\\]|[@+!]\(/.test(unread);
+    const unsure = searched || dynamic || shadowed || bound !== undefined;
+    const resolved = unknownHome || shadowed || dynamic || (old !== undefined && base?.dir === undefined) ? undefined : resolvePath(base?.dir, path, home);
     const dir = shadowedHome ? undefined : searched && (resolved === undefined || privateEntry(resolved, privatePaths) === undefined) ? undefined : resolved;
     // A path relative to another drive (C: or C:x from D:) leads to the location kept on that drive, which is not tracked: it may be any entry on that
     // drive, or one that names no drive.
@@ -3535,14 +3465,8 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     const onDrive = drive && privatePaths.find((p) => !/^[a-z]:/.test(p) || `${p}/`.startsWith(`${drive}/`));
     return { dir, held: dir === undefined ? base?.held ?? now.held ?? named ?? (shadowed ? (typeof pwdBound === 'string' ? pwdBound : hit) : undefined) ?? (typeof bound === 'string' ? bound : undefined) ?? stacked ?? (onDrive || undefined) ?? privateName(shellPath(target, home), privatePaths)
       // A target that cannot be told leads into a listed directory when one below this one may be it.
-      ?? unknownTarget(old === undefined && !shadowedHome ? path : undefined, now.dir, privatePaths, home, searched || anywhere || globbed || shadowed || bound !== undefined)
+      ?? (old !== undefined || unsure ? unknownTarget(now.dir, privatePaths, unsure) : undefined)
       : privateEntry(dir, privatePaths) };
-  };
-  // In Bash a target with a backslash is read as Bash does and as a Windows path (first the reading its start suggests); a private reading stands.
-  const change = (target) => {
-    if (powershell || !target.includes('\\')) return enter(target);
-    const readings = /^[/~$]/.test(target) ? [unescaped(target), target] : [target, unescaped(target)];
-    return readings.map(enter).find((x) => x?.held !== undefined) ?? enter(readings[0]);
   };
   // The functions the call defines and calls: a body does not run where it is defined, it runs where the function is called.
   // A definition of a call that may have failed (the host marks it, its text says a function is read-only, or no result has come) may not have
@@ -3771,26 +3695,26 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
           },
           // The way back that is not known (no change before it) may lead into any listed directory below this one.
           go: (w) => {
-            if (w !== '-') return change(w);
-            const old = oldBound !== undefined ? change('~-') : back();
-            return old?.dir === undefined && old?.held === undefined ? { dir: undefined, held: now.held ?? named ?? unknownTarget(undefined, now.dir, privatePaths, home) } : old;
+            if (w !== '-') return enter(w);
+            const old = oldBound !== undefined ? enter('~-') : back();
+            return old?.dir === undefined && old?.held === undefined ? { dir: undefined, held: now.held ?? named ?? unknownTarget(now.dir, privatePaths) } : old;
           },
           // A word pushd -n keeps is taken as a path when popd reads it: an absolute one stands for itself, any other for a directory that depends on where the shell stands then.
-          store: (w) => (/^(?:\/|~(?:\/|$))/.test(w) ? change(w) : { dir: undefined, held: now.held ?? was?.held ?? named ?? unknownTarget(undefined, undefined, privatePaths, home, true) }),
+          store: (w) => (/^(?:\/|~(?:\/|$))/.test(w) ? enter(w) : { dir: undefined, held: now.held ?? was?.held ?? named ?? unknownTarget(undefined, privatePaths, true) }),
         };
         const step = dirStackStep(verb, args, now, was, ways);
         if (step === undefined) {
-          const unsure = turned ?? unknownTarget(undefined, undefined, privatePaths, home, true);
+          const unsure = turned ?? unknownTarget(undefined, privatePaths, true);
           unknownStack(unsure, true);
           to = { dir: undefined, held: unsure };
         } else {
           shell.stack.top = step.top;
           to = step.cd;
         }
-      } else if (turn) to = { dir: undefined, held: turned ?? (powershell ? unknownTarget(undefined, undefined, privatePaths, home, true) : undefined) };
+      } else if (turn) to = { dir: undefined, held: turned ?? (powershell ? unknownTarget(undefined, privatePaths, true) : undefined) };
       else if (swap) to = branch ? was?.x : shell.stack.pop();
-      else if (target === '-') to = !powershell && oldBound !== undefined ? change('~-') : back();
-      else if (target !== undefined || !push) to = change(target ?? '~');
+      else if (target === '-') to = !powershell && oldBound !== undefined ? enter('~-') : back();
+      else if (target !== undefined || !push) to = enter(target ?? '~');
       if (exactStack) {
         // dirStackStep has left the stack as the command leaves it.
       } else if (branch && !turn && (push || pop)) {
@@ -3802,7 +3726,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
         else if (was) shell.stack.top = { x, below: was.below, held: x.held ?? was.below?.held };
       } else if (push && !turn) shell.stack.push(now);
       // The way back that is not known (no change before it) may lead into any listed directory below this one.
-      if (!exactStack && target === '-' && to?.dir === undefined && to?.held === undefined) to = { dir: undefined, held: now.held ?? named ?? unknownTarget(undefined, now.dir, privatePaths, home) };
+      if (!exactStack && target === '-' && to?.dir === undefined && to?.held === undefined) to = { dir: undefined, held: now.held ?? named ?? unknownTarget(now.dir, privatePaths) };
       if (!exactStack) to ??= { dir: undefined, held: now.held ?? named };
       // A stack the tracker cannot follow exactly (a turn, an option such as -n, a call that failed and may have left the stack as it was) is replaced
       // by one that never ends and holds the private state of the shell, of the stack before and of the target in every entry: any popd after it
@@ -3832,7 +3756,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       const repeated = loops > 0 && !SAME_AT_EVERY_ROUND.test(target ?? '/');
       if (noDir) now = { dir: now.dir, held: now.held ?? (turn ? turned : to.held) };
       else if (to !== undefined && (now.held === undefined || to.held !== undefined || (plain && to.dir !== undefined))) {
-        if (repeated && now.held === undefined && to.held === undefined) now = { dir: undefined, held: reachesPrivate(now, privatePaths) || reachesPrivate(to, privatePaths) ? unknownTarget(undefined, undefined, privatePaths, home, true) : undefined };
+        if (repeated && now.held === undefined && to.held === undefined) now = { dir: undefined, held: reachesPrivate(now, privatePaths) || reachesPrivate(to, privatePaths) ? unknownTarget(undefined, privatePaths, true) : undefined };
         else now = branch || failed || repeated ? joinedAt(now, to) : to;
       }
     }
@@ -3968,7 +3892,7 @@ function standingIn(path, privatePaths, home, env) {
   if (env.startup || (env.home !== undefined && home !== undefined && !same(env.home, home))) shell.homeBound = true;
   if (env.startup) {
     shell.oldBound = true;
-    shell.at = { dir: undefined, held: unknownTarget(undefined, undefined, privatePaths, home, true) };
+    shell.at = { dir: undefined, held: unknownTarget(undefined, privatePaths, true) };
   }
   return shell;
 }
@@ -4829,7 +4753,7 @@ function markMentioned(candidates, user) {
 }
 
 // What the trace of a result a private path withholds says: why it is gone and what to do instead (no parenthesis and no dash with spaces, which the readers of a trace split on).
-const HOLD_WHY = ': withheld, the call names a private path or may run in one; to read a public file give its full path, or use a plain cd to a public directory first, as cd ./name or cd with an absolute path, since a bare name may be searched through CDPATH and a glob is not read, so write the full name';
+const HOLD_WHY = ': withheld, the call names a private path or may run in one; to read a public file give its full path, or use a plain cd to a public directory first, as cd ./name or cd with an absolute path, since a bare name may be searched through CDPATH and a target with a variable, a substitution, a glob or a backslash is not read, so write the full literal path';
 const PROSE_HOLD_WHY = ': withheld, the prompt names a private path or may reach one; ask again without that path';
 function traceLine(c) {
   if (c.note) return `[compacted] ${NOTE_LABEL} (${clip(c.summary, TRACE_INPUT_CHARS)}) - ${c.resultChars} chars removed${archiveSuffix(c.archivePath)}`;
