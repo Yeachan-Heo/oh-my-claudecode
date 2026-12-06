@@ -6,8 +6,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PLACEHOLDER_KEY, fakeQuotaServer, makeTmp, waitProcessGone, writeProfile } from './_helpers.mjs';
 
@@ -114,6 +114,10 @@ const begin = Date.now();
 while (stop && !fs.existsSync(stop) && Date.now() - begin < waitMs) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); }
 if (teamDirName && process.env.FAKE_TEAM_DIR && process.env.FAKE_TEAM_DIR_AFTER_STOP) {
   try { fs.mkdirSync(path.join(process.env.FAKE_TEAM_DIR, teamDirName), { recursive: true }); } catch { /* ignored */ }
+}
+// FAKE_TEAM_CONFIG=<lifecycle>: the state of the started team carries a config.json, as the real runtime writes it.
+if (teamDirName && process.env.FAKE_TEAM_DIR && process.env.FAKE_TEAM_CONFIG) {
+  try { fs.writeFileSync(path.join(process.env.FAKE_TEAM_DIR, teamDirName, 'config.json'), JSON.stringify({ name: teamDirName, task: args[2], lifecycle_state: process.env.FAKE_TEAM_CONFIG }) + '\\n'); } catch { /* ignored */ }
 }
 const holdMs = Number(process.env.FAKE_TEAM_HOLD_MS) || 0;
 if (holdMs > 0) { const held = Date.now(); while (Date.now() - held < holdMs) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); } }
@@ -1870,7 +1874,7 @@ process.exit(0);
     const rl2 = f.run(['list'], f.scenario({}));
     check(rl2.status === 0 && JSON.parse(rl2.stdout).length === 0, `list on a missing directory: ${js({ s: rl2.status, o: rl2.stdout.slice(0, 200) })}`);
   });
-  it('(R5) a recorded team whose state carries the task text of another team is never shut down: kill refuses before the killed stamp (exit 1, no shutdown), sweep lists the candidate as failed with the reason (exit 1, no shutdown)', async () => {
+  it('(R5) a recorded team whose state carries the task text of another team is never shut down: kill refuses before the killed stamp (exit 1, no shutdown), sweep keeps the candidate as wrong_team_target in the dry run and with --tak alike (exit 5, no shutdown)', async () => {
     const f = fixture();
     f.put('aa555004', { id: 'aa555004', team: 'ptask-aa555004-x', start: '2026-11-14T11:00:00.000Z', cwd: f.cwd });
     const teamDir = await teamDirOf(f);
@@ -1885,7 +1889,9 @@ process.exit(0);
     writeFileSync(join(teamDir, 'ptask-aa555005-x', 'config.json'), js({ name: 'ptask-aa555005-x', task: 'a foreign team with its own task text', lifecycle_state: 'stopped' }));
     const rs = f.run(['sweep', '--tak', '--age-h', '1'], f.scenario({}));
     const outs = JSON.parse(rs.stdout);
-    check(rs.status === 1 && outs.failed.length === 1 && outs.failed[0].id === 'aa555005' && /carries the task text of another task/.test(outs.failed[0].detail), `sweep: ${js({ s: rs.status, o: outs, e: rs.stderr.slice(0, 200) })}`);
+    check(rs.status === 5 && outs.failed.length === 0 && outs.removed.length === 0 && outs.plan.some((x) => x.id === 'aa555005' && x.action === 'kept' && x.reason === 'wrong_team_target' && /carries the task text of another task/.test(x.detail)), `sweep: ${js({ s: rs.status, o: outs, e: rs.stderr.slice(0, 200) })}`);
+    const rd = f.run(['sweep', '--age-h', '1'], f.scenario({}));
+    check(rd.status === 5 && JSON.parse(rd.stdout).plan.some((x) => x.id === 'aa555005' && x.action === 'kept' && x.reason === 'wrong_team_target'), `the dry run decides like --tak: ${js({ s: rd.status, o: rd.stdout.slice(0, 300) })}`);
     check(f.shutdowns().every((x) => x.argv[2] !== 'ptask-aa555005-x'), `the foreign team shut down by the sweep: ${js(f.shutdowns())}`);
     check(typeof f.task('aa555005').cleaned !== 'string', `cleaned stamped on a skipped removal: ${js(f.task('aa555005'))}`);
   });
@@ -1944,7 +1950,7 @@ process.exit(0);
     check(rjc.status === 1 && outc.shutdown && outc.shutdown.outcome === 'skipped' && typeof h.task('aa666002').rejected === 'string' && h.shutdowns().length === 0, `reject on an undecided predicted name: ${js({ s: rjc.status, o: outc, c: h.shutdowns() })}`);
     const rsc = h.run(['sweep', '--tak', '--age-h', '1'], h.scenario({}), extraC);
     const outs = JSON.parse(rsc.stdout);
-    check(rsc.status === 1 && outs.failed.length === 1 && outs.failed[0].id === 'aa666002' && /the state of this task is/.test(outs.failed[0].detail) && h.shutdowns().length === 0, `sweep on an undecided predicted name: ${js({ s: rsc.status, o: outs, c: h.shutdowns() })}`);
+    check(rsc.status === 5 && outs.failed.length === 0 && outs.plan.some((x) => x.id === 'aa666002' && x.action === 'kept' && x.reason === 'wrong_team_target' && /the state of this task is/.test(x.detail)) && h.shutdowns().length === 0, `sweep on an undecided predicted name: ${js({ s: rsc.status, o: outs, c: h.shutdowns() })}`);
     check(existsSync(join(teamDirC, predictedC)) && existsSync(join(teamDirC, 'ptask-aa666002-2')), 'a state removed');
     // without a state of this task under another name the undecided predicted name is still the target (a team that is still starting)
     const k = fixture();
@@ -2498,4 +2504,384 @@ process.exit(0);
     const sweepLog = () => { try { return readFileSync(join(f.tasks, 'sweep.log'), 'utf8'); } catch { return ''; } };
     check(await waitFor(() => /auto cleanup of aaa11111/.test(sweepLog()), 10000), `sweep log: ${sweepLog().slice(-500)}`);
   });
+
+  // ===== a cleaned stamp written while the team was starting, and a corrupt task file =====
+  const sweepNow = () => ({ OMC_PROVIDER_TASK_NOW: String(Date.now() + 48 * 3600_000) });
+  it('(F1) a reject in the start window stamps cleaned (no state yet), the launcher is killed, the team comes up: the stamp does not hide the team - sweep keeps it while it is active (exit 5, no shutdown), removes it once it is stopped', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    mkdirSync(teamDir, { recursive: true });
+    const stop = join(f.dir, 'team-stop-f1');
+    const text = 'Test a stamp over a starting team';
+    const r = await f.start([text], undefined, { FAKE_TEAM_DIR: teamDir, FAKE_TEAM_NAME: 'slug', FAKE_TEAM_DIR_AFTER_STOP: '1', FAKE_TEAM_CONFIG: 'active', FAKE_TEAM_STOP: stop, FAKE_TEAM_WAIT_MS: '30000', OMC_FAKE_TEAM_DIR: teamDir });
+    try {
+      check(r.status === 0 && /^[0-9a-f]{8}$/.test(r.id), `start: ${js(r.stdout.slice(0, 200))}, err ${r.stderr.slice(0, 200)}`);
+      check(await waitFor(() => f.rows().some((x) => 'taskModel' in x) && typeof (f.task(r.id) || {}).start_pid === 'number', 15000), `the launcher did not start the team: ${js(f.rows())} ${js(f.task(r.id))}`);
+      const team = slugLocal(`ptask-${r.id} ${text}`);
+      const rej = f.run(['reject', r.id], f.scenario({}));
+      check(rej.status === 0 && f.task(r.id).rejected && f.task(r.id).cleaned, `reject: ${js({ s: rej.status, z: f.task(r.id) })}`);
+      // the launcher dies before it can answer the cancellation; provider-team survives and creates the state
+      const launcher = f.task(r.id).start_pid;
+      process.kill(launcher, 'SIGKILL');
+      await waitProcessGone(launcher);
+      writeFileSync(stop, '');
+      check(await waitFor(() => existsSync(join(teamDir, team, 'config.json')), 15000), 'the team state did not appear');
+      check(f.task(r.id).cleaned && f.task(r.id).start_exit_code === undefined, `the dead launcher wrote nothing: ${js(f.task(r.id))}`);
+      const before = f.shutdowns().length;
+      const s1 = f.run(['sweep', '--tak'], f.scenario({}), { ...sweepNow(), OMC_FAKE_TEAM_DIR: teamDir });
+      const o1 = JSON.parse(s1.stdout);
+      check(s1.status === 5 && o1.plan.some((x) => x.id === r.id && x.action === 'kept' && x.reason === 'team_state_active'), `sweep of the active team: ${js({ s: s1.status, o: o1 })}`);
+      check(f.shutdowns().length === before && existsSync(join(teamDir, team)), 'the active team was shut down');
+      // the team stops: the same record is now removable although it carries the stamp
+      writeFileSync(join(teamDir, team, 'config.json'), `${js({ name: team, task: `ptask-${r.id} ${text}`, lifecycle_state: 'stopped' })}\n`);
+      const s2 = f.run(['sweep', '--tak'], f.scenario({}), { ...sweepNow(), OMC_FAKE_TEAM_DIR: teamDir });
+      const o2 = JSON.parse(s2.stdout);
+      check(s2.status === 0 && o2.removed.some((x) => x.id === r.id), `sweep of the stopped team: ${js({ s: s2.status, o: o2, e: s2.stderr.slice(0, 200) })}`);
+      check(f.shutdowns().length === before + 1 && !existsSync(join(teamDir, team)) && f.task(r.id).cleaned, `the stopped team was not removed: ${js(f.shutdowns())}`);
+      // with the state gone the stamp holds again: nothing more to do
+      const s3 = f.run(['sweep', '--tak'], f.scenario({}), { ...sweepNow(), OMC_FAKE_TEAM_DIR: teamDir });
+      check(s3.status === 0 && js(JSON.parse(s3.stdout).plan) === '[]' && f.shutdowns().length === before + 1, `sweep after the removal: ${s3.stdout.slice(0, 300)}`);
+    } finally { try { unlinkSync(stop); } catch { /* already absent */ } }
+  }, 120000);
+  it('(F2) the same stamp seen by the neighbours: reject runs the shutdown over a stamped record whose team state exists, the opportunistic sweep removes a stopped team behind a stamp, a stamp over a foreign state or no state still holds', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    const state = (team, task, lifecycle = 'stopped') => { mkdirSync(join(teamDir, team), { recursive: true }); writeFileSync(join(teamDir, team, 'config.json'), `${js({ name: team, task, lifecycle_state: lifecycle })}\n`); };
+    const stamped = new Date().toISOString();
+    const extra = { OMC_FAKE_TEAM_DIR: teamDir };
+    // (a) reject of a stamped record with a team state: the shutdown runs
+    state('ptask-aa111111-x', 'ptask-aa111111 x');
+    f.put('aa111111', { id: 'aa111111', team: 'ptask-aa111111-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-aa111111 x', verdict: { status: 'success', cause: null, handoff: false, errors: [] }, verdict_ts: '2026-01-01T01:00:00.000Z', cleaned: stamped });
+    const ra = f.run(['reject', 'aa111111'], f.scenario({}), extra);
+    check(ra.status === 0 && f.task('aa111111').rejected && f.shutdowns().length === 1 && !existsSync(join(teamDir, 'ptask-aa111111-x')), `reject: ${js({ s: ra.status, o: ra.stdout.slice(0, 200), c: f.shutdowns() })}`);
+    check(JSON.parse(ra.stdout).cleaned === true, `the row: ${ra.stdout.slice(0, 200)}`);
+    // (b) the opportunistic sweep of a rejected, stamped record whose stopped team is still there
+    state('ptask-bb222222-x', 'ptask-bb222222 x');
+    f.put('bb222222', { id: 'bb222222', team: 'ptask-bb222222-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-bb222222 x', rejected: '2026-01-01T03:00:00.000Z', cleaned: stamped });
+    state('ptask-dd666666-x', 'ptask-dd666666 x', 'active');
+    f.put('dd666666', { id: 'dd666666', team: 'ptask-dd666666-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-dd666666 x', rejected: '2026-01-01T03:00:00.000Z', cleaned: stamped });
+    const st = f.run(['list'], f.scenario({}), extra);
+    check(st.status === 0, `list: ${st.status} ${st.stderr.slice(0, 200)}`);
+    const sweepLog = () => { try { return readFileSync(join(f.tasks, 'sweep.log'), 'utf8'); } catch { return ''; } };
+    check(await waitFor(() => /auto cleanup of dd666666: kept \(team_state_active\)/.test(sweepLog()), 15000), `the stamped live team is not reported: ${sweepLog().slice(-400)}`);
+    check(await waitFor(() => !existsSync(join(teamDir, 'ptask-bb222222-x')) && f.shutdowns().length === 2, 15000), `the opportunistic sweep did not remove the team behind the stamp: ${js(f.shutdowns())}`);
+    // (c) a state of ANOTHER task under the recorded name does not make the stamp stale: no shutdown
+    state('ptask-cc333333-x', 'ptask-dd444444 another task', 'active');
+    f.put('cc333333', { id: 'cc333333', team: 'ptask-cc333333-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-cc333333 x', rejected: '2026-01-01T03:00:00.000Z', cleaned: stamped });
+    // (d) no state at all: the stamp holds
+    f.put('ee555555', { id: 'ee555555', team: 'ptask-ee555555-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-ee555555 x', rejected: '2026-01-01T03:00:00.000Z', cleaned: stamped });
+    const sw = f.run(['sweep', '--tak'], f.scenario({}), { ...extra, ...sweepNow() });
+    const out = JSON.parse(sw.stdout);
+    check(sw.status === 5 && js(out.plan.map((x) => x.id)) === '["dd666666"]' && out.removed.length === 0 && out.failed.length === 0 && f.shutdowns().length === 2, `sweep: ${js({ s: sw.status, o: out })}`);
+    check(existsSync(join(teamDir, 'ptask-cc333333-x')), 'the foreign state was touched');
+  }, 120000);
+  it('(F5) a repeated reject over the stamp of the start window: the first reject stamped rejected and cleaned before the state existed, the launcher died, the team state appeared afterwards - the second reject does not end at the rejection fast path, it runs the shutdown over the state and removes it, and the third reject over no state ends at the fast path again', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    mkdirSync(teamDir, { recursive: true });
+    const stop = join(f.dir, 'team-stop-f5');
+    const text = 'Test a repeated reject over a stale stamp';
+    const r = await f.start([text], undefined, { FAKE_TEAM_DIR: teamDir, FAKE_TEAM_NAME: 'slug', FAKE_TEAM_DIR_AFTER_STOP: '1', FAKE_TEAM_CONFIG: 'active', FAKE_TEAM_STOP: stop, FAKE_TEAM_WAIT_MS: '30000', OMC_FAKE_TEAM_DIR: teamDir });
+    try {
+      check(r.status === 0 && /^[0-9a-f]{8}$/.test(r.id), `start: ${js(r.stdout.slice(0, 200))}, err ${r.stderr.slice(0, 200)}`);
+      check(await waitFor(() => f.rows().some((x) => 'taskModel' in x) && typeof (f.task(r.id) || {}).start_pid === 'number', 15000), `the launcher did not start the team: ${js(f.rows())} ${js(f.task(r.id))}`);
+      const team = slugLocal(`ptask-${r.id} ${text}`);
+      const rej1 = f.run(['reject', r.id], f.scenario({}));
+      check(rej1.status === 0 && f.task(r.id).rejected && f.task(r.id).cleaned, `the first reject: ${js({ s: rej1.status, z: f.task(r.id) })}`);
+      // the launcher dies before it can answer the cancellation; provider-team survives and creates the state
+      const launcher = f.task(r.id).start_pid;
+      process.kill(launcher, 'SIGKILL');
+      await waitProcessGone(launcher);
+      writeFileSync(stop, '');
+      check(await waitFor(() => existsSync(join(teamDir, team, 'config.json')), 15000), 'the team state did not appear');
+      check(f.task(r.id).cleaned && f.task(r.id).start_exit_code === undefined, `the dead launcher wrote nothing: ${js(f.task(r.id))}`);
+      const before = f.shutdowns().length;
+      // the repeated reject asks the current team state: the stamp does not hide the team, the shutdown runs over it
+      const rej2 = f.run(['reject', r.id], f.scenario({}), { OMC_FAKE_TEAM_DIR: teamDir });
+      const out2 = JSON.parse(rej2.stdout);
+      check(rej2.status === 0 && f.shutdowns().length === before + 1 && js(f.shutdowns().at(-1).argv) === js(['team', 'shutdown', team, '--force']), `the second reject: ${js({ s: rej2.status, o: rej2.stdout.slice(0, 200), c: f.shutdowns() })}`);
+      check(out2.cleaned === true && !existsSync(join(teamDir, team)), `the row after the removal: ${rej2.stdout.slice(0, 200)}`);
+      check(typeof f.task(r.id).rejected === 'string' && typeof f.task(r.id).cleaned === 'string', `the record after the removal: ${js(f.task(r.id))}`);
+      // with the state gone the stamps hold again: a third reject ends at the fast path, no shutdown call
+      const ts2 = f.task(r.id).rejected;
+      const rej3 = f.run(['reject', r.id], f.scenario({}), { OMC_FAKE_TEAM_DIR: teamDir });
+      check(rej3.status === 0 && f.shutdowns().length === before + 1 && JSON.parse(rej3.stdout).rejected === ts2 && JSON.parse(rej3.stdout).cleaned === true, `the third reject: ${js({ s: rej3.status, o: rej3.stdout.slice(0, 200) })}`);
+    } finally { try { unlinkSync(stop); } catch { /* already absent */ } }
+  }, 120000);
+  it('(F6) a repeated reject over a preserved rejection whose team state exists: the shutdown runs again and ends 5, the row reports preserved and cleaned false, the state stays', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    mkdirSync(join(teamDir, 'ptask-aa777777-x'), { recursive: true });
+    writeFileSync(join(teamDir, 'ptask-aa777777-x', 'config.json'), `${js({ name: 'ptask-aa777777-x', task: 'ptask-aa777777 x', lifecycle_state: 'active' })}\n`);
+    f.put('aa777777', { id: 'aa777777', team: 'ptask-aa777777-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-aa777777 x', rejected: '2026-01-01T03:00:00.000Z' });
+    const r = f.run(['reject', 'aa777777'], f.scenario({ preserved: true }), { OMC_FAKE_TEAM_DIR: teamDir });
+    const out = JSON.parse(r.stdout);
+    check(r.status === 5 && out.shutdown && out.shutdown.outcome === 'preserved' && out.cleaned === false, `reject: ${js({ s: r.status, o: r.stdout.slice(0, 300) })}`);
+    check(f.shutdowns().length === 1 && typeof f.task('aa777777').rejected === 'string' && f.task('aa777777').rejected !== '2026-01-01T03:00:00.000Z', `the record: ${js({ z: f.task('aa777777'), c: f.shutdowns() })}`);
+    check(existsSync(join(teamDir, 'ptask-aa777777-x', 'config.json')), 'the preserved state was touched');
+  }, 60000);
+  it('(F7) a repeated reject that reaches the wrong-target branch: a rejected record without a stamp, this task state under a suffixed name while the record carries the predicted name - the decision is recorded again, nothing is shut down by that name (exit 1, skipped), the state stays', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    const late = 'ptask-aa888888-actual';
+    mkdirSync(join(teamDir, late), { recursive: true });
+    writeFileSync(join(teamDir, late, 'config.json'), `${js({ name: late, task: 'ptask-aa888888 x', lifecycle_state: 'stopped' })}\n`);
+    f.put('aa888888', { id: 'aa888888', team: 'ptask-aa888888-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-aa888888 x', rejected: '2026-01-01T03:00:00.000Z' });
+    const r = f.run(['reject', 'aa888888'], f.scenario({}), { OMC_FAKE_TEAM_DIR: teamDir });
+    const out = JSON.parse(r.stdout);
+    check(r.status === 1 && out.shutdown && out.shutdown.outcome === 'skipped' && typeof f.task('aa888888').rejected === 'string' && f.task('aa888888').rejected !== '2026-01-01T03:00:00.000Z', `reject: ${js({ s: r.status, o: r.stdout.slice(0, 300), z: f.task('aa888888') })}`);
+    check(f.shutdowns().length === 0 && existsSync(join(teamDir, late)), `the wrong name was shut down: ${js(f.shutdowns())}`);
+  }, 60000);
+  it('(F8) sweep with an unknown team-state lookup (a file in the place of the state team directory): a finished record behind a cleaned stamp is not skipped as already_cleaned - the plan reports kept team_state_unavailable (exit 5), nothing is removed or written, and the opportunistic sweep logs the kept reason for the stamped record too', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    mkdirSync(dirname(teamDir), { recursive: true });
+    writeFileSync(teamDir, ''); // a regular file in the place of the directory: the readdir fails for root as well
+    f.put('aa999001', { id: 'aa999001', team: 'ptask-aa999001-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-aa999001 x', rejected: '2026-01-01T03:00:00.000Z', cleaned: '2026-01-01T03:05:00.000Z' });
+    f.put('aa999003', { id: 'aa999003', team: 'ptask-aa999003-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-aa999003 x', rejected: '2026-01-01T03:00:00.000Z' });
+    const dry = f.run(['sweep'], f.scenario({}));
+    const od = JSON.parse(dry.stdout);
+    check(dry.status === 5 && od.plan.some((x) => x.id === 'aa999001' && x.action === 'kept' && x.reason === 'team_state_unavailable'), `dry run: ${js({ s: dry.status, o: od, e: dry.stderr.slice(0, 300) })}`);
+    check(od.plan.some((x) => x.id === 'aa999003' && x.action === 'kept' && x.reason === 'team_state_unavailable'), `the unstamped record: ${js(od.plan)}`);
+    const r = f.run(['sweep', '--tak'], f.scenario({}));
+    const out = JSON.parse(r.stdout);
+    check(r.status === 5 && out.removed.length === 0 && out.preserved.length === 0 && out.failed.length === 0 && out.plan.every((x) => x.action === 'kept' && x.reason === 'team_state_unavailable'), `sweep --tak: ${js({ s: r.status, o: out })}`);
+    check(f.shutdowns().length === 0, `shutdowns: ${js(f.shutdowns())}`);
+    check(f.task('aa999001').cleaned === '2026-01-01T03:05:00.000Z' && f.task('aa999003').rejected === '2026-01-01T03:00:00.000Z', `a record was written: ${js({ a: f.task('aa999001'), b: f.task('aa999003') })}`);
+    f.run(['list'], f.scenario({}));
+    const sweepLog = () => { try { return readFileSync(join(f.tasks, 'sweep.log'), 'utf8'); } catch { return ''; } };
+    check(await waitFor(() => /auto cleanup of aa999001: kept \(team_state_unavailable\)/.test(sweepLog()), 10000), `sweep log: ${sweepLog().slice(-600)}`);
+  }, 60000);
+  it('(F9) a repeated reject whose team-state lookup is unknown: a rejected and cleaned record over a file in the place of the state team directory - the rejection fast path does not run over an unknown, no shutdown is made by a recorded name that the unlistable state root cannot vouch for, the honest row is skipped (exit 1, cleaned false), the decision is recorded and no new stamp is written', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    mkdirSync(dirname(teamDir), { recursive: true });
+    writeFileSync(teamDir, '');
+    f.put('aa999002', { id: 'aa999002', team: 'ptask-aa999002-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-aa999002 x', rejected: '2026-01-01T03:00:00.000Z', cleaned: '2026-01-01T03:05:00.000Z' });
+    const r = f.run(['reject', 'aa999002'], f.scenario({}));
+    const out = JSON.parse(r.stdout);
+    check(r.status === 1 && out.cleaned === false && out.shutdown && out.shutdown.outcome === 'skipped', `reject: ${js({ s: r.status, o: r.stdout.slice(0, 300), e: r.stderr.slice(0, 300) })}`);
+    check(f.shutdowns().length === 0, `shutdowns: ${js(f.shutdowns())}`);
+    const z = f.task('aa999002');
+    check(typeof z.rejected === 'string' && z.rejected !== '2026-01-01T03:00:00.000Z' && z.cleaned === '2026-01-01T03:05:00.000Z', `the record: ${js(z)}`);
+    check(statSync(teamDir).isFile(), 'the unreadable root was touched');
+  }, 60000);
+  it('(F10) the state root missing outright is a proven absence, not an unknown: a stamped finished record is skipped as already_cleaned (no team_state_unavailable row), an unstamped one is planned for removal, and a repeated reject over the stamped record ends at the fast path without a shutdown', async () => {
+    const f = fixture(); // the omc state root of the fixture is never created
+    f.put('aa999004', { id: 'aa999004', team: 'ptask-aa999004-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-aa999004 x', rejected: '2026-01-01T03:00:00.000Z', cleaned: '2026-01-01T03:05:00.000Z' });
+    f.put('aa999005', { id: 'aa999005', team: 'ptask-aa999005-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-aa999005 x', rejected: '2026-01-01T03:00:00.000Z' });
+    const dry = f.run(['sweep'], f.scenario({}));
+    const od = JSON.parse(dry.stdout);
+    check(dry.status === 0 && !od.plan.some((x) => x.id === 'aa999004') && od.plan.some((x) => x.id === 'aa999005' && x.action === 'would_remove'), `dry run: ${js({ s: dry.status, o: od, e: dry.stderr.slice(0, 300) })}`);
+    const r = f.run(['reject', 'aa999004'], f.scenario({}));
+    const out = JSON.parse(r.stdout);
+    check(r.status === 0 && out.cleaned === true && f.shutdowns().length === 0 && f.task('aa999004').rejected === '2026-01-01T03:00:00.000Z', `reject: ${js({ s: r.status, o: r.stdout.slice(0, 300), c: f.shutdowns() })}`);
+  }, 60000);
+  // A state root whose names cannot be listed while the lookup of a child path works (the shape of a directory without
+  // the read bit): chmod 0o311 where it takes effect, and a preloaded fs wrapper (the module the script reads its
+  // directory listings from) for root, where the mode is ignored. Returns the extra environment of the child and a restore.
+  const denyListing = (f, teamDir) => {
+    if (process.getuid && process.getuid() !== 0) {
+      chmodSync(teamDir, 0o311);
+      return { env: {}, restore: () => chmodSync(teamDir, 0o755) };
+    }
+    const preload = join(f.dir, 'deny-readdir.cjs');
+    writeFileSync(preload, "const fs = require('node:fs');\nconst real = fs.readdirSync;\nfs.readdirSync = function (p, ...rest) {\n  if (String(p) === process.env.DENY_READDIR) { const e = new Error(`EACCES: permission denied, scandir '${p}'`); e.code = 'EACCES'; throw e; }\n  return real.call(this, p, ...rest);\n};\n");
+    return { env: { NODE_OPTIONS: `--require=${preload}`, DENY_READDIR: teamDir }, restore: () => {} };
+  };
+  // A late team: its state carries a suffixed name of the task (the predicted name was taken when it started), the
+  // recorded name has no state, the record still carries the predicted name.
+  const lateTeamState = (teamDir, id, lifecycle = 'active') => {
+    const dir = join(teamDir, `ptask-${id}-x-2`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'config.json'), `${js({ name: `ptask-${id}-x-2`, task: `ptask-${id} x`, lifecycle_state: lifecycle })}\n`);
+    return dir;
+  };
+  const lateRecord = (id, f, extra = {}) => ({ id, team: `ptask-${id}-x`, start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: `ptask-${id} x`, rejected: '2026-01-01T03:00:00.000Z', ...extra });
+  it('(F11) sweep with a state root whose names cannot be listed while the recorded name looks up fine: a late team under a suffixed name is not judged by the recorded name alone - stamped and unstamped records are kept team_state_unavailable (exit 5), nothing is shut down, stamped or written, and the opportunistic sweep logs the kept reason', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    const late = [lateTeamState(teamDir, 'aa777001'), lateTeamState(teamDir, 'aa777002')];
+    f.put('aa777001', lateRecord('aa777001', f, { cleaned: '2026-01-01T03:05:00.000Z' }));
+    f.put('aa777002', lateRecord('aa777002', f));
+    // a stamped record whose recorded name has its own finished state: the stamp is void (the state is there), but the listing that would settle it fails - kept, not removed on a lookup that decides nothing
+    const own = join(teamDir, 'ptask-aa777007-x');
+    mkdirSync(own, { recursive: true });
+    writeFileSync(join(own, 'config.json'), `${js({ name: 'ptask-aa777007-x', task: 'ptask-aa777007 x', lifecycle_state: 'stopped' })}\n`);
+    f.put('aa777007', lateRecord('aa777007', f, { cleaned: '2026-01-01T03:05:00.000Z' }));
+    const deny = denyListing(f, teamDir);
+    try {
+      const dry = f.run(['sweep'], f.scenario({}), deny.env);
+      const od = JSON.parse(dry.stdout);
+      check(dry.status === 5 && ['aa777001', 'aa777002', 'aa777007'].every((id) => od.plan.some((x) => x.id === id && x.action === 'kept' && x.reason === 'team_state_unavailable')), `dry run: ${js({ s: dry.status, o: od, e: dry.stderr.slice(0, 300) })}`);
+      const r = f.run(['sweep', '--tak'], f.scenario({}), deny.env);
+      const out = JSON.parse(r.stdout);
+      check(r.status === 5 && out.removed.length === 0 && out.preserved.length === 0 && out.failed.length === 0 && out.plan.every((x) => x.action === 'kept' && x.reason === 'team_state_unavailable'), `sweep --tak: ${js({ s: r.status, o: out })}`);
+      check(f.shutdowns().length === 0, `shutdowns: ${js(f.shutdowns())}`);
+      check(f.task('aa777001').cleaned === '2026-01-01T03:05:00.000Z' && f.task('aa777002').cleaned === undefined && f.task('aa777002').rejected === '2026-01-01T03:00:00.000Z', `a record was written: ${js({ a: f.task('aa777001'), b: f.task('aa777002') })}`);
+      check(late.every((d) => existsSync(d)) && existsSync(own), 'a team state was removed');
+      f.run(['list'], f.scenario({}), deny.env);
+      const sweepLog = () => { try { return readFileSync(join(f.tasks, 'sweep.log'), 'utf8'); } catch { return ''; } };
+      check(await waitFor(() => /auto cleanup of aa777001: kept \(team_state_unavailable\)/.test(sweepLog()), 10000), `sweep log: ${sweepLog().slice(-600)}`);
+    } finally { deny.restore(); }
+  }, 60000);
+  it('(F12) reject and kill over a state root whose names cannot be listed, with a late team under a suffixed name: a repeated reject over a stamped record and a reject over an unstamped one record the decision but shut nothing down by the recorded name (exit 1, skipped, the stamp untouched), kill refuses before the killed stamp (exit 1)', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    const late = ['aa777003', 'aa777004', 'aa777005'].map((id) => lateTeamState(teamDir, id));
+    f.put('aa777003', lateRecord('aa777003', f, { cleaned: '2026-01-01T03:05:00.000Z' }));
+    f.put('aa777004', lateRecord('aa777004', f));
+    f.put('aa777005', lateRecord('aa777005', f, { rejected: undefined }));
+    const deny = denyListing(f, teamDir);
+    try {
+      for (const id of ['aa777003', 'aa777004']) {
+        const r = f.run(['reject', id], f.scenario({}), deny.env);
+        const out = JSON.parse(r.stdout);
+        check(r.status === 1 && out.cleaned === false && out.shutdown && out.shutdown.outcome === 'skipped' && /cannot be listed/.test(out.shutdown.detail), `reject ${id}: ${js({ s: r.status, o: r.stdout.slice(0, 400), e: r.stderr.slice(0, 200) })}`);
+        const z = f.task(id);
+        check(typeof z.rejected === 'string' && z.rejected !== '2026-01-01T03:00:00.000Z' && z.cleaned === (id === 'aa777003' ? '2026-01-01T03:05:00.000Z' : undefined), `the record ${id}: ${js(z)}`);
+      }
+      const k = f.run(['kill', 'aa777005'], f.scenario({}), deny.env);
+      check(k.status === 1 && /cannot be listed/.test(k.stderr) && f.task('aa777005').killed === undefined, `kill: ${js({ s: k.status, e: k.stderr.slice(0, 300), z: f.task('aa777005') })}`);
+      check(f.shutdowns().length === 0, `shutdowns: ${js(f.shutdowns())}`);
+      check(late.every((d) => existsSync(d)), 'a late team state was removed');
+    } finally { deny.restore(); }
+  }, 60000);
+  it('(F13) a shutdown that removes the recorded name does not stamp cleaned while the names of the state root cannot be listed: the base state of the task is its own and finished, the shutdown removes it, but a suffixed state cannot be ruled out - the row fails (exit 1), the record stays unstamped, and the next sweep keeps it as team_state_unavailable', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    const base = join(teamDir, 'ptask-aa777006-x');
+    mkdirSync(base, { recursive: true });
+    writeFileSync(join(base, 'config.json'), `${js({ name: 'ptask-aa777006-x', task: 'ptask-aa777006 x', lifecycle_state: 'stopped' })}\n`);
+    f.put('aa777006', lateRecord('aa777006', f));
+    const deny = denyListing(f, teamDir);
+    try {
+      const r = f.run(['sweep', '--tak'], f.scenario({}), { ...deny.env, OMC_FAKE_TEAM_DIR: teamDir });
+      const out = JSON.parse(r.stdout);
+      check(r.status === 1 && out.removed.length === 0 && out.failed.length === 1 && out.failed[0].id === 'aa777006', `sweep --tak: ${js({ s: r.status, o: out, e: r.stderr.slice(0, 300) })}`);
+      check(f.shutdowns().length === 1 && !existsSync(base), `shutdowns: ${js(f.shutdowns())}`);
+      check(f.task('aa777006').cleaned === undefined, `cleaned stamped over an unknown listing: ${js(f.task('aa777006'))}`);
+      const again = f.run(['sweep'], f.scenario({}), deny.env);
+      check(again.status === 5 && JSON.parse(again.stdout).plan.some((x) => x.id === 'aa777006' && x.action === 'kept' && x.reason === 'team_state_unavailable'), `next sweep: ${js({ s: again.status, o: again.stdout.slice(0, 300) })}`);
+      const r2 = f.run(['reject', 'aa777006'], f.scenario({}), { ...deny.env, OMC_FAKE_TEAM_DIR: teamDir });
+      const out2 = JSON.parse(r2.stdout);
+      check(r2.status === 1 && out2.cleaned !== true && out2.shutdown && out2.shutdown.outcome === 'skipped' && f.task('aa777006').cleaned === undefined, `reject: ${js({ s: r2.status, o: r2.stdout.slice(0, 300) })}`);
+    } finally { deny.restore(); }
+    const ok = f.run(['sweep'], f.scenario({}));
+    check(ok.status === 0 && JSON.parse(ok.stdout).plan.some((x) => x.id === 'aa777006' && x.reason === 'below_age'), `with a listable root the record is judged on the evidence again: ${js({ s: ok.status, o: ok.stdout.slice(0, 300) })}`);
+  }, 60000);
+  // A state of the task found under a suffixed name is judged like the recorded one: lifecycle and heartbeats decide, an
+  // undecidable one is unknown, and the dry run and --tak give the same decision for the same state.
+  it('(F14) a late team under a suffixed name that lists fine is judged by its own state: starting, active and a live heartbeat keep the finished record in the dry run and with --tak alike (exit 5, no shutdown), an unreadable config is team_state_unavailable, a finished or provably dead state is kept wrong_team_target in both (never planned for removal and then refused), and reject and kill refuse by the recorded name', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    const cases = {
+      aa888001: { want: 'team_state_active', make: (d) => writeFileSync(join(d, 'config.json'), js({ name: 'x', task: 'ptask-aa888001 x', lifecycle_state: 'starting' })) },
+      aa888002: { want: 'team_state_active', make: (d) => writeFileSync(join(d, 'config.json'), js({ name: 'x', task: 'ptask-aa888002 x', lifecycle_state: 'active' })) },
+      aa888003: { want: 'team_alive_heartbeat', make: (d) => {
+        writeFileSync(join(d, 'config.json'), js({ name: 'x', task: 'ptask-aa888003 x', lifecycle_state: 'active' }));
+        mkdirSync(join(d, 'workers', 'worker-1'), { recursive: true });
+        writeFileSync(join(d, 'workers', 'worker-1', 'heartbeat.json'), js({ pid: process.pid, alive: true, turn_count: 1, last_turn_at: '2026-01-01T00:30:00.000Z' }));
+      } },
+      aa888004: { want: 'team_state_unavailable', make: (d) => writeFileSync(join(d, 'config.json'), '{"name": "x", "task": ') },
+      aa888005: { want: 'wrong_team_target', make: (d) => writeFileSync(join(d, 'config.json'), js({ name: 'x', task: 'ptask-aa888005 x', lifecycle_state: 'stopped' })) },
+      aa888006: { want: 'wrong_team_target', make: (d) => {
+        writeFileSync(join(d, 'config.json'), js({ name: 'x', task: 'ptask-aa888006 x', lifecycle_state: 'active' }));
+        mkdirSync(join(d, 'workers', 'worker-1'), { recursive: true });
+        writeFileSync(join(d, 'workers', 'worker-1', 'heartbeat.json'), js({ pid: deadPid(), alive: false, turn_count: 3, last_turn_at: '2026-01-01T00:30:00.000Z' }));
+      } },
+    };
+    const dirs = {};
+    for (const [id, c] of Object.entries(cases)) {
+      dirs[id] = join(teamDir, `ptask-${id}-x-2`);
+      mkdirSync(dirs[id], { recursive: true });
+      c.make(dirs[id]);
+      f.put(id, lateRecord(id, f));
+    }
+    const seen = (o) => o.plan.map((x) => `${x.id}:${x.action}:${x.reason}`).sort();
+    const dry = f.run(['sweep'], f.scenario({}));
+    const od = JSON.parse(dry.stdout);
+    for (const [id, c] of Object.entries(cases)) check(od.plan.some((x) => x.id === id && x.action === 'kept' && x.reason === c.want), `dry run ${id}: ${js({ s: dry.status, o: od, e: dry.stderr.slice(0, 300) })}`);
+    check(dry.status === 5 && !od.plan.some((x) => x.action === 'would_remove'), `dry run status: ${js({ s: dry.status, o: od })}`);
+    const r = f.run(['sweep', '--tak'], f.scenario({}));
+    const out = JSON.parse(r.stdout);
+    check(r.status === 5 && out.removed.length === 0 && out.preserved.length === 0 && out.failed.length === 0, `sweep --tak: ${js({ s: r.status, o: out, e: r.stderr.slice(0, 300) })}`);
+    check(js(seen(out)) === js(seen(od)), `the dry run and --tak decide differently: ${js({ dry: seen(od), tak: seen(out) })}`);
+    check(f.shutdowns().length === 0, `shutdowns: ${js(f.shutdowns())}`);
+    check(Object.values(dirs).every((d) => existsSync(d)) && Object.keys(cases).every((id) => f.task(id).cleaned === undefined && f.task(id).rejected === '2026-01-01T03:00:00.000Z'), `a state or a record changed: ${js(Object.keys(cases).map((id) => f.task(id)))}`);
+    // reject and kill by the recorded name: refused whatever the suffixed state says
+    for (const id of ['aa888001', 'aa888005']) {
+      const rr = f.run(['reject', id], f.scenario({}));
+      const ro = JSON.parse(rr.stdout);
+      check(rr.status === 1 && ro.shutdown && ro.shutdown.outcome === 'skipped' && ro.cleaned === false, `reject ${id}: ${js({ s: rr.status, o: rr.stdout.slice(0, 300), e: rr.stderr.slice(0, 200) })}`);
+    }
+    const k = f.run(['kill', 'aa888001'], f.scenario({}));
+    check(k.status === 1 && f.task('aa888001').killed === undefined && f.shutdowns().length === 0 && Object.values(dirs).every((d) => existsSync(d)), `kill: ${js({ s: k.status, e: k.stderr.slice(0, 300) })}`);
+    // the opportunistic sweep keeps them too and logs the reason
+    f.run(['list'], f.scenario({}));
+    const sweepLog = () => { try { return readFileSync(join(f.tasks, 'sweep.log'), 'utf8'); } catch { return ''; } };
+    check(await waitFor(() => /auto cleanup of aa888001: kept \(team_state_active\)/.test(sweepLog()) && /auto cleanup of aa888005: kept \(wrong_team_target\)/.test(sweepLog()), 10000), `sweep log: ${sweepLog().slice(-600)}`);
+    check(f.shutdowns().length === 0 && Object.values(dirs).every((d) => existsSync(d)), 'the opportunistic sweep removed a state');
+  }, 120000);
+  const CORRUPT_FILES = {
+    aa000001: '{"id": "aa000001", "team": ',
+    aa000002: '',
+    aa000003: '[]',
+    aa000004: '{"team":"ptask-aa000004-x","rejected":"2026-01-01T03:00:00.000Z"}',
+    aa000005: 'null',
+    aa000006: '"text"',
+  };
+  const putCorrupt = (f) => {
+    mkdirSync(f.tasks, { recursive: true });
+    for (const [id, text] of Object.entries(CORRUPT_FILES)) writeFileSync(join(f.tasks, `${id}.json`), text);
+  };
+  const corruptIntact = (f) => Object.entries(CORRUPT_FILES).every(([id, text]) => readFileSync(join(f.tasks, `${id}.json`), 'utf8') === text);
+  it('(F3) sweep with a corrupt or non-record task file in the list: the file is reported as failed (exit 1, named), the rest of the list is still processed, the file stays untouched; a file that vanished (race with another cleanup) is no failure', async () => {
+    const f = fixture();
+    const teamDir = await teamDirOf(f);
+    putCorrupt(f);
+    f.put('bb000001', { id: 'bb000001', team: 'ptask-bb000001-gone', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'x', rejected: '2026-01-01T03:00:00.000Z' });
+    // a listed file that is not there any more when it is read: a dangling link
+    symlinkSync(join(f.dir, 'nowhere.json'), join(f.tasks, 'cc000001.json'));
+    const dry = f.run(['sweep'], f.scenario({}));
+    const od = JSON.parse(dry.stdout);
+    check(dry.status === 1 && od.failed.length === Object.keys(CORRUPT_FILES).length && od.failed.every((x) => x.action === 'failed' && /task file/.test(x.detail) && x.detail.includes(x.id)), `dry run: ${js({ s: dry.status, o: od })}`);
+    check(od.plan.some((x) => x.id === 'bb000001' && x.action === 'would_remove'), `the good record is still planned: ${js(od.plan)}`);
+    const r = f.run(['sweep', '--tak'], f.scenario({}), { OMC_FAKE_TEAM_DIR: teamDir });
+    const out = JSON.parse(r.stdout);
+    check(r.status === 1, `sweep exit code ${r.status}, err ${r.stderr.slice(0, 300)}`);
+    check(js(out.failed.map((x) => x.id).sort()) === js(Object.keys(CORRUPT_FILES).sort()), `failed: ${js(out.failed)}`);
+    check(out.removed.length === 1 && out.removed[0].id === 'bb000001' && typeof f.task('bb000001').cleaned === 'string', `the later task was not processed: ${js({ removed: out.removed, z: f.task('bb000001') })}`);
+    check(f.shutdowns().length === 1, `shutdowns: ${js(f.shutdowns())}`);
+    check(corruptIntact(f), 'a corrupt file was changed or removed');
+    check(/aa000001/.test(r.stderr) && /corrupt/.test(r.stderr), `stderr: ${r.stderr.slice(0, 400)}`);
+    // only the vanished file: no failure
+    const g = fixture();
+    mkdirSync(g.tasks, { recursive: true });
+    symlinkSync(join(g.dir, 'nowhere.json'), join(g.tasks, 'cc000001.json'));
+    const rg = g.run(['sweep', '--tak'], g.scenario({}));
+    check(rg.status === 0 && js(JSON.parse(rg.stdout).failed) === '[]', `a vanished file: ${js({ s: rg.status, o: rg.stdout.slice(0, 300) })}`);
+  }, 120000);
+  it('(F4) the other readers of a task file do not take a corrupt one for a missing one: status, result, kill and reject exit 1 naming the task (not the usage code 2), list prints an error row and exits 1, _start ends 1, nothing is shut down and the file stays', async () => {
+    const f = fixture();
+    putCorrupt(f);
+    f.put('bb000001', { id: 'bb000001', team: 'ptask-bb000001-gone', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'x', rejected: '2026-01-01T03:00:00.000Z' });
+    for (const id of Object.keys(CORRUPT_FILES)) {
+      for (const command of ['status', 'result', 'kill', 'reject', '_start']) {
+        const r = f.run([command, id], f.scenario({}));
+        check(r.status === 1 && r.stderr.includes(id) && /task file/.test(r.stderr) && r.stdout === '', `${command} ${id}: ${js({ s: r.status, o: r.stdout.slice(0, 200), e: r.stderr.slice(0, 300) })}`);
+      }
+    }
+    check(f.shutdowns().length === 0 && f.omcCalls().length === 0, `omc was called: ${js(f.omcCalls())}`);
+    check(corruptIntact(f), 'a corrupt file was changed or removed');
+    const l = f.run(['list'], f.scenario({}));
+    const rows = JSON.parse(l.stdout);
+    check(l.status === 1 && Object.keys(CORRUPT_FILES).every((id) => rows.some((x) => x.id === id && /task file/.test(x.error))), `list: ${js({ s: l.status, o: rows })}`);
+    check(rows.some((x) => x.id === 'bb000001' && x.status === 'rejected'), `the good row is listed: ${js(rows)}`);
+    // the detached sweep of the list reports each corrupt record and still removes the good one
+    const sweepLog = () => { try { return readFileSync(join(f.tasks, 'sweep.log'), 'utf8'); } catch { return ''; } };
+    check(await waitFor(() => /auto cleanup of aa000001: failed/.test(sweepLog()) && /auto cleanup of aa000005: failed/.test(sweepLog()), 10000), `sweep log: ${sweepLog().slice(-600)}`);
+    check(await waitFor(() => typeof (f.task('bb000001') || {}).cleaned === 'string', 10000), `the good record was not cleaned: ${js(f.task('bb000001'))}`);
+    check(corruptIntact(f), 'the opportunistic sweep changed a corrupt file');
+  }, 120000);
 });
