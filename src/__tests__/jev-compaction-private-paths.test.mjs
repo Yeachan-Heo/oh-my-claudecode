@@ -4907,3 +4907,153 @@ describe('the state of the shell where several paths of execution join', () => {
     expect(leaks).toEqual([]);
   }, 600000);
 });
+
+// The places where the state of the shell passes from one call to the next, and what the shell holds of each field in each of them:
+//   a call of the tool with its result     every field is the one the call leaves
+//   a call of the tool with no result      every field is joined with the one before the call
+//   a command the user typed with !        taken as a call with no result (the same function)
+//   the trace a compaction left of a call  its changes are joined with the shell as it stands; only a private directory it reaches is taken
+//   a compaction between two calls         the rows the module installed carry every field (the summary of the host does too)
+//   a subshell, a list in the background   the shell is as it was (the join table above); a CDPATH or a reference they set stays set
+//   a call run apart (Monitor, background) its own shell: nothing is taken
+// Fields: the directory, the stack of pushd, the way back, OLDPWD, PWD, HOME, CDPATH, noexec, the variables, the functions, the references. Each field
+// either passes across each of them or leaves the shell in a state nobody can tell, in which a read is held until a plain cd to a known directory.
+describe('the state of the shell across the calls it passes between', () => {
+  const PRIVATE = '/data/clients';
+  // `pre`: calls that make the state the effect changes; `effect`: the command that leads the later reads into the private directory; `probe`: the calls after it.
+  const fields = [
+    { name: 'the directory', pre: [], effect: 'cd /data/clients', probe: ['cat today.md'] },
+    { name: 'the stack of directories', pre: [], effect: 'pushd -n /data/clients', probe: ['popd', 'cat today.md'] },
+    { name: 'the way back', pre: [], effect: 'cd /data/clients', probe: ['cd /work/app', 'cd -', 'cat today.md'] },
+    { name: 'a bound OLDPWD', pre: [], effect: 'OLDPWD=/data/clients', probe: ['cd -', 'cat today.md'] },
+    { name: 'a bound PWD', pre: [], effect: 'PWD=/data/clients', probe: ['cat $PWD/today.md'] },
+    { name: 'a bound HOME', pre: [], effect: 'HOME=/data/clients', probe: ['cd ~', 'cat today.md'] },
+    { name: 'CDPATH', pre: [], effect: 'CDPATH=/data', probe: ['cd clients', 'cat list.csv', 'cd /work/app'], at: 1 },
+    { name: 'the noexec mode', pre: ['cd /data/clients'], effect: 'set -n', probe: ['cd /work/app', 'cat today.md'] },
+    { name: 'a variable the walk knows', pre: ['D=/work/app'], effect: 'D=/data/clients', probe: ['cd $D', 'cat today.md'] },
+    { name: 'a function', pre: [], effect: 'f() { cd /data/clients; }', probe: ['f', 'cat today.md'] },
+    { name: 'a reference to a variable', pre: ['D=/work/app'], effect: 'declare -n r=D', probe: ['r=/data/clients', 'cd $D', 'cat today.md'] },
+  ];
+  const open = (command, id) => ({ row: { role: 'assistant', text: `Step ${id}.`, toolUses: [{ tool_use_id: `open-${id}`, tool: 'Bash', input: { command } }] } });
+  const typed = (command) => typedByUser(`<bash-input>${command}</bash-input>`);
+  // How the effect arrives: the rows that carry it.
+  const arrivals = [
+    ['a call of the tool', (effect) => [bash(effect)]],
+    ['a call with no result', (effect) => [open(effect, 'effect')]],
+    ['a command the user typed', (effect) => [typed(effect)]],
+  ];
+  const start = (id) => ({ start: '/work/app', agentId: `across-${id.replace(/\W+/g, '-')}` });
+  // The read that ends the probe: the index of the call whose result must be held (CDPATH: the read after the change that the search may have led into the directory).
+  const readAt = (field, calls) => field.at ?? calls.length - 1;
+  const heldAt = (run, calls, from, index) => {
+    expect(run.body, `${index}`).not.toContain(mark(from + index));
+    expect(run.written, `${index}`).not.toContain(mark(from + index));
+    expect(calls.length).toBeGreaterThan(index);
+  };
+  const cases = fields.flatMap((field) => arrivals.map(([how, make]) => [`${field.name} from ${how}`, field, make]));
+
+  it.each(cases)('holds the read after %s', async (label, field, make) => {
+    const probe = field.probe.map((c) => bash(c));
+    const calls = [bash('cat build.log'), ...field.pre.map((c) => bash(c)), ...make(field.effect), ...probe];
+    const index = calls.length - probe.length + (field.at ?? probe.length - 1);
+    heldAt(await compact(calls, start(label)), calls, 0, index);
+  });
+
+  it.each(cases)('holds the read after %s, across a compaction', async (label, field, make) => {
+    const session = await host({ ...TRACING, start: '/work/app', agentId: start(`${label}-compaction`).agentId });
+    const first = [bash('cat build.log'), ...field.pre.map((c) => bash(c)), ...make(field.effect)];
+    const one = await session.compact(conversation(first));
+    const probe = field.probe.map((c) => bash(c));
+    const run = await session.compact(followed(one, probe, 100));
+    heldAt(run, probe, 100, field.at ?? probe.length - 1);
+  });
+
+  it('reads the same calls as sent when nothing of the state was changed', async () => {
+    const calls = [bash('cat build.log'), typed('echo hi'), bash('cd clients'), bash('cat list.csv'), bash('cd /work/app'), bash('cat today.md')];
+    expectSent(await compact(calls, start('control')), calls, 0, []);
+  });
+
+  // The same command given as typed and as a call of the tool gives the same state, for every sequence of the commands that change one of the fields:
+  // typed as a call with no result (it may have failed), and a call that has a result is never held more than the typed one. The reads that follow are
+  // those of the state of the shell (the directory, the stack, the way back, CDPATH, HOME, PWD and a variable). The model keeps what Bash keeps of the
+  // directory, the way back, the stack of pushd and CDPATH, with every typed command that may or may not have run; a read in a directory that is private in
+  // some state of it must be held.
+  it('reads a typed command as the same command of the tool with no result, for every sequence of commands', async () => {
+    const commands = ['cd /work/app', 'cd /data', 'cd /data/clients', 'cd -', 'pushd /tmp', 'pushd -n /data/clients', 'popd', 'CDPATH=/data', 'cd clients', 'HOME=/data/clients', 'PWD=/data/clients', 'D=/data/clients'];
+    const probes = [['cat today.md'], ['popd', 'cat today.md'], ['cd -', 'cat today.md'], ['cd clients', 'cat list.csv'], ['cd ~', 'cat today.md'], ['cd $D', 'cat today.md'], ['cat $PWD/today.md']];
+    const sequences = [[]];
+    for (let layer = [[]], length = 0; length < 2; length++) {
+      layer = layer.flatMap((sequence) => commands.map((command) => [...sequence, command]));
+      sequences.push(...layer);
+    }
+    const small = ['cd /data/clients', 'cd /work/app', 'CDPATH=/data', 'cd clients', 'popd', 'pushd -n /data/clients'];
+    for (const a of small) for (const b of small) for (const c of small) sequences.push([a, b, c]);
+    const PRIVATE_DIR = (dir) => dir === PRIVATE || dir.startsWith(`${PRIVATE}/`);
+    const outcomes = (state, command) => {
+      const w = command.split(' ');
+      const { cwd, old, list, cdpath } = state;
+      const to = (dir, rest) => ({ cwd: dir, old: cwd, list: rest, cdpath });
+      if (command === 'CDPATH=/data') return [{ ...state, cdpath: true }];
+      if (w[0] === 'cd' && w[1] === '-') return old === undefined ? [] : [to(old, list)];
+      if (w[0] === 'cd' && w[1] === 'clients') return [to(`${cwd}/clients`, list), ...(cdpath ? [to('/data/clients', list)] : [])];
+      if (w[0] === 'cd') return [to(w[1], list)];
+      if (w[0] === 'pushd' && w[1] === '-n') return [{ ...state, list: [...list, w[2]] }];
+      if (w[0] === 'pushd') return [to(w[1], [...list, cwd])];
+      if (w[0] === 'popd') return list.length === 0 ? [] : [to(list[list.length - 1], list.slice(0, -1))];
+      return [];
+    };
+    const session = await host({ start: '/work/app' });
+    const fillers = turns(Array.from({ length: 8 }, (_, k) => call('Read', { file_path: `/work/app/filler-${k}.txt` })), 500);
+    // The rows of a sequence given as calls of the tool, as calls with no result, or as commands the user typed, then the calls of the probe (their results marked).
+    const rowsOf = (sequence, probe, kind) => [
+      { role: 'user', text: 'Task: review the work.', toolUses: [] },
+      ...sequence.flatMap((command, k) => (kind === 'tool' ? turns([bash(command)], k) : kind === 'open' ? [open(command, k).row] : [typed(command).row])),
+      ...turns(probe.map((command, k) => bash(command, { text: () => `${mark(1000 + k)} ${'v'.repeat(600)}` })), 1000).map((r) => (r.role === 'assistant' ? { ...r, toolUses: r.toolUses.map((u) => ({ ...u, tool_use_id: u.tool_use_id.replace('t', 'p') })) } : { ...r, toolResults: r.toolResults.map((x) => ({ ...x, tool_use_id: x.tool_use_id.replace('t', 'p') })) })),
+      ...fillers, ...tail(),
+    ];
+    // Which results of the probe the compaction sent.
+    const sentOf = async (sequence, probe, kind, id) => {
+      const run = await session.compact(handled(rowsOf(sequence, probe, kind)), { agentId: id });
+      return probe.map((_, k) => run.body.includes(mark(1000 + k)));
+    };
+    let walked = 0;
+    const unequal = [];
+    const leaks = [];
+    const fewer = [];
+    for (const sequence of sequences) {
+      for (const probe of probes) {
+        const id = `typed-sweep-${walked++}`;
+        const tool = await sentOf(sequence, probe, 'tool', `${id}-t`);
+        const none = await sentOf(sequence, probe, 'open', `${id}-o`);
+        const typedSent = await sentOf(sequence, probe, 'typed', `${id}-y`);
+        const label = `${sequence.join(' ;; ')} ;; ${probe.join(' ;; ')}`;
+        if (none.join() !== typedSent.join()) unequal.push(label);
+        // The calls that change the directory (popd, cd -) may send their own result, which tells the path they came from; the read after them is what is held.
+        if (!tool[probe.length - 1] && typedSent[probe.length - 1]) leaks.push(label);
+        if (probe.length === 1 && probe[0] === 'cat today.md' && sequence.every((c) => !/^(?:HOME|PWD|D)=/.test(c))) {
+          let states = [{ cwd: '/work/app', old: undefined, list: [], cdpath: false }];
+          for (const command of sequence) states = [...states, ...states.flatMap((st) => outcomes(st, command))];
+          if (states.some((st) => PRIVATE_DIR(st.cwd)) && typedSent[0]) fewer.push(label);
+        }
+      }
+    }
+    expect(walked).toBe(sequences.length * probes.length);
+    expect(unequal).toEqual([]);
+    expect(leaks).toEqual([]);
+    expect(fewer).toEqual([]);
+  }, 900000);
+
+  describe('the example of the thread', () => {
+    it('holds the read in clients and the one back in the directory after CDPATH was typed', async () => {
+      const calls = [bash('cat build.log'), typed('CDPATH=/data'), bash('cd clients'), bash('cat list.csv'), bash('cd /work/app'), bash('cat today.md')];
+      const run = await compact(calls, start('thread-cdpath'));
+      expectSent(run, calls, 0, [3]);
+    });
+    it('holds it when CDPATH was typed in an earlier row of a transcript compacted since', async () => {
+      const session = await host({ ...TRACING, start: '/work/app', agentId: 'across-thread-compaction' });
+      const one = await session.compact(conversation([bash('cat build.log'), typed('CDPATH=/data')]));
+      const probe = [bash('cd clients'), bash('cat list.csv'), bash('cd /work/app'), bash('cat today.md')];
+      expectSent(await session.compact(followed(one, probe, 100)), probe, 100, [1]);
+    });
+  });
+});

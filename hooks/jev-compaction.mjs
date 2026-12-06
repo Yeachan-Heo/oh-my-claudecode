@@ -3875,6 +3875,35 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
   }
   return { at: now, oldpwd: previous ?? shell.oldpwd, hit, dirs, moved, noexec, pwdBound, cdpath, stackRef, nameRef, oldBound, homeBound, vars };
 }
+// The fields of the shell a call may change, as they stood before it (takeShell joins them with what the call leaves).
+const shellBefore = (shell) => ({ at: shell.at, oldpwd: shell.oldpwd, top: shell.stack.top, noexec: shell.noexec, pwdBound: shell.pwdBound, oldBound: shell.oldBound, homeBound: shell.homeBound, vars: shell.vars });
+// The one place where the shell that a command leaves is taken as the shell of the session: after a call of the tool with its result, after one without
+// (it may have failed, and left the shell as it was), after a command the user typed (a call with no result tied to it), and from the trace of a call an
+// earlier compaction wrote (`tell`: the shell it ran in is not known, so its changes of directory are only told, not taken). `ran` is the shell
+// runShell was given (its stack, its table of functions and its flags are changed in it), `run` what it returns, `before` the fields as they stood
+// (shellBefore). Every field the walk keeps is taken here, exactly when the result is certain, and joined with the one before it when it is not:
+//   at, oldpwd      the directory and the way back (joinAt: the state that reaches a private path stands)
+//   stack           the stack of pushd (joinTop)
+//   noexec          a `set -n` holds whether the call ran or not
+//   pwdBound, oldBound, homeBound   the private path a binding of PWD, OLDPWD or HOME holds in either state (joinBound)
+//   vars            the variables both states know with the same value (joinVars), so a name the call may have set is not known
+//   cdpath, stackRef, nameRef       kept once set, nothing unsets them
+//   functions       the table is changed in place by runShell, and a definition stands until another replaces it
+function takeShell(shell, ran, run, before, { unsure, tell }, privatePaths, home) {
+  if (!tell) {
+    shell.at = unsure ? joinAt(before.at, run.at, privatePaths, home) : run.at;
+    shell.oldpwd = unsure ? joinAt(before.oldpwd, run.oldpwd, privatePaths, home) : run.oldpwd;
+  }
+  shell.stack.top = unsure ? joinTop(before.top, ran.stack.top, privatePaths, home, shell.at) : ran.stack.top;
+  shell.noexec = run.noexec === true || (unsure && before.noexec === true);
+  shell.pwdBound = unsure ? joinBound(before.pwdBound, run.pwdBound) : run.pwdBound;
+  shell.oldBound = unsure ? joinBound(before.oldBound, run.oldBound) : run.oldBound;
+  shell.homeBound = unsure ? joinBound(before.homeBound, run.homeBound) : run.homeBound;
+  shell.vars = unsure ? joinVars(before.vars, run.vars) : run.vars;
+  shell.cdpath = run.cdpath;
+  shell.stackRef = run.stackRef;
+  shell.nameRef = run.nameRef;
+}
 // The punctuation of prose that ends a word, taken off before the word is read as a path.
 const PROSE_END = /(?<=[\w/])[.:!?\]}]+(?=\s|$)/g;
 // The private path a word of the prose of an agent, message or task call reaches from `dir`.
@@ -3930,10 +3959,13 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
       // A change into a private directory that the text shows: the trace an earlier compaction left of a shell call (the directory it started from is not
       // known, so the private path the trace names tells), or a command the user ran with `!`. Text never takes the shell out of one: it may be quoted.
       for (const [, tool, command] of (m.text || '').matchAll(SHELL_TRACE)) {
-        // The stack a trace shows may be one a call of the transcript left: it is the join of the stack before and the one the command makes of it.
-        const stack = shellStack(shell.stack.top);
-        const { at } = runShell(command, { at: {}, stack }, undefined, tool === 'PowerShell', privatePaths, home);
-        shell.stack.top = joinTop(shell.stack.top, stack.top, privatePaths, home, shell.at);
+        // A trace shows a call that ran before the shell stood where it does now, in a directory this walk does not know: its command may have run, so
+        // what it leaves is joined with the shell as it is (takeShell, as after every call), and only a private directory it reaches is taken for `at`.
+        const before = shellBefore(shell);
+        const ran = { ...shell, at: {}, oldpwd: undefined, stack: shellStack(shell.stack.top) };
+        const run = runShell(command, ran, undefined, tool === 'PowerShell', privatePaths, home);
+        takeShell(shell, ran, run, before, { unsure: true, tell: true }, privatePaths, home);
+        const { at } = run;
         const moved = MOVED_MARK.exec(command);
         // The clipped input may have lost the change: the shell is taken into the private path, its directory unknown.
         if (at.held !== undefined) shell.at = at;
@@ -3942,11 +3974,10 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
         else if (shell.at.held === undefined && HOLD_MARK.test(command)) shell.at = { dir: undefined, held: HOLD_MARK.exec(command)[1] };
       }
       if (m.role === 'user') for (const command of typedCommands(m.text || '')) {
-        // A command the user typed may have run in the shell: the stack is the join of the stack before it and the one it makes.
-        const stack = shellStack(shell.stack.top);
-        const { at } = runShell(command, { ...shell, stack }, undefined, false, privatePaths, home);
-        shell.stack.top = joinTop(shell.stack.top, stack.top, privatePaths, home, shell.at);
-        if (at.held !== undefined) shell.at = at;
+        // A command the user typed runs in the shell of the session, as a call does, but its result is not tied to it: it is a call with no result, which
+        // may have failed, and the shell is taken from it by the same function as after any call (takeShell).
+        const before = shellBefore(shell);
+        takeShell(shell, shell, runShell(command, shell, undefined, false, privatePaths, home), before, { unsure: true }, privatePaths, home);
       }
       if (m.role !== 'assistant') continue;
       // A row the module installed with marks of its own is the one text that takes the shell out of a private directory: after the row the shell is as
@@ -3960,26 +3991,14 @@ function privateByDirectory(messages, privatePaths, { start, cwd, home, rows, ea
         if (SHELL_TOOLS.has(tool) && typeof input?.command === 'string') {
           // A monitor and a background command run apart from the shell: their changes of directory do not carry, and their stack of pushd stays their own.
           const apart = tool === 'Monitor' || input.run_in_background === true;
-          const before = { at: shell.at, oldpwd: shell.oldpwd, top: shell.stack.top, pwdBound: shell.pwdBound, oldBound: shell.oldBound, homeBound: shell.homeBound, noexec: shell.noexec };
+          const before = shellBefore(shell);
           const run = runShell(input.command, apart ? { ...shell, stack: shellStack(shell.stack.top), functions: new Map(shell.functions) } : shell, result, tool === 'PowerShell', privatePaths, home);
           ({ hit, dirs } = run);
           if (run.moved && tool !== 'Monitor') moves.push([id, i]);
           // A call still awaiting its result may yet fail (cd /missing): a change by it out of a private directory, or within one, is not taken.
           // Its result may be an error that left the shell as it was: the shell is then in either state, the one before the call or the one it makes (what the shell
           // held stays held, and a stack, a way back or a binding the call changed is the join of the two).
-          const unsure = !results.has(id);
-          if (!apart) {
-            const at = unsure ? joinAt(before.at, run.at, privatePaths, home) : run.at;
-            shell.at = at;
-            shell.oldpwd = unsure ? joinAt(before.oldpwd, run.oldpwd, privatePaths, home) : run.oldpwd;
-            if (unsure) shell.stack.top = joinTop(before.top, shell.stack.top, privatePaths, home, at);
-            shell.noexec = run.noexec === true || (unsure && before.noexec === true); // a `set -n` holds whether its result arrived or not
-            shell.pwdBound = unsure ? joinBound(before.pwdBound, run.pwdBound) : run.pwdBound;
-            shell.cdpath = run.cdpath; shell.stackRef = run.stackRef; shell.nameRef = run.nameRef;
-            shell.oldBound = unsure ? joinBound(before.oldBound, run.oldBound) : run.oldBound;
-            shell.homeBound = unsure ? joinBound(before.homeBound, run.homeBound) : run.homeBound;
-            shell.vars = run.vars;
-          }
+          if (!apart) takeShell(shell, shell, run, before, { unsure: !results.has(id) }, privatePaths, home);
         } else if (Object.hasOwn(FILE_PATH_FIELDS, tool)) {
           const path = input?.[FILE_PATH_FIELDS[tool]];
           if (typeof path === 'string') hit = opened(path);
