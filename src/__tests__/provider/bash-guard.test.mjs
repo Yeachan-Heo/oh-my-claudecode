@@ -1371,6 +1371,31 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
     expect(reasonOf(respond('tmux -L worker kill-server'))).toMatch(/refused for every socket/);
   });
+  it('(39g) a tmux command word or option that an expansion builds is refused whatever it expands to: substitution, backtick, process substitution, brace expansion, glob, variable, also behind env and inside a shell body (N1a-N1g)', () => {
+    const blocked = ['tmux k$(echo ill-server)', 'tmux kil`echo l-server`', 'tmux {-f/dev/null,k}ill-server', 'tmux {-f\\ x,kill-server}', 'touch kill-server; tmux kill-serve?', 'tmux $(printf %s ki ll-server)', 'tmux k$(echo illw) -a',
+      'tmux "k"$(echo ill-server)', 'tmux k{ill,}-server', 'tmux kill-ser?er', 'tmux kill-ser[v]er', 'tmux kill-serv*', 'tmux $x', 'tmux $x kill-server', 'tmux ${u:-kill-server}', 'tmux "$@"', 'tmux $*', 'tmux <(echo kill-server)',
+      'tmux -L x $(echo kill-server)', 'tmux -L x -f $(echo y) kill-server', 'tmux -- $(echo kill-server)', 'tmux -L x -S y $(echo kill-server)', 'tmux -$(echo L) x ls',
+      'tmux kill-session -t x $(echo -a)', 'tmux kill-session -t x "$(echo -a)"', 'tmux kill-window -t$(echo x) -a', 'tmux kill-session -t "$(tmux display-message -p \'#S\')" -a',
+      'tmux ls "$(date)" \\; kill-server', 'tmux display-message -p \'{\' \\; kill-server', 'tmux new-session -d -s "$(date)" \\; kill-server', 'tmux -L x ?ls', 'env tmux k$(echo ill-server)', "bash -c 'tmux k$(echo ill-server)'", "sh -c 'tmux {-f\\ x,kill-server}'",
+      '/usr/bin/t?ux kill-server', '/usr/bin/tm[u]x kill-session -a'];
+    const passed = ['/usr/bin/t?ux ls', '[ -f x ] && tmux ls'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+    expect(reasonOf(respond('tmux k$(echo ill-server)'))).toMatch(/cannot be read/);
+  });
+  it('(39h) the rule for a built command word is structural: a read-only line that names tmux and a kill, a literal kill-session -t or kill-window -t with a substitution, a format with braces and a glob in the arguments pass (F1-F4)', () => {
+    const passed = ["grep -n 'tmux kill' docs/{HOOKS,PROVIDER-WORKERS}.md", 'tmux kill-session -t "$(tmux display-message -p \'#S\')"', 'ls skills/{team,omc-teams} && grep -rln tmux skills/', "tmux list-windows -F '#{window_index} #{?window_active,*,-}' && tmux kill-window -t 3",
+      'tmux kill-window -t 3', 'tmux kill-session -t foo', 'tmux -L "$SOCKET" ls', 'tmux -L worker new-session -d -s "$(date +%s)"', 'grep kill-server docs/HOOKS.md', 'ls skills/ && grep -rn "tmux" skills/*/SKILL.md', 'tmux send-keys -t w "echo $(date)" Enter',
+      "tmux display-message -p '#{session_name}'", 'tmux kill-session -t "sess-$(date +%s)"', 'echo skills tmux killed', 'tmux list-windows -F "#{?window_active,*,-}"', 'tmux set -g status off', 'tmux set -g status-left "completed"', "tmux send-keys -t w 'ls;' Enter", 'tmux kill-pane -a', 'tmux -f ~/.tmux.conf ls',
+      'tmux ls | grep -c "^$(whoami)"', 'x=$(tmux ls); echo "$x"'];
+    expect(passed.filter((c) => denied(respond(c)))).toEqual([]);
+  });
+  it('(39i) a cluster of tmux flags that ends in an option with a value takes the next word as the value, the command-alias option is refused, a quoted word that ends in a semicolon is a tmux separator (P1-P3)', () => {
+    const blocked = ['tmux -uf /dev/null kill-server', 'tmux -uS /tmp/tmux-0/default kill-server', 'tmux -vvS /tmp/x kill-server', 'tmux -2uf /dev/null kill-session -a', 'tmux -uL x kill-window -a', 'tmux -uT x kill-server', 'tmux -uc "kill -9 -1" new', 'tmux -uc"kill -9 -1" new',
+      'tmux set -s command-alias[99] zz=kill-server; tmux zz', 'tmux set-option -s command-alias[1] zz=kill-window\\ -a', 'tmux set -s command-a[1] zz=kill-server', 'tmux set-option -sa command-alias zz=kill-server', 'tmux ls \\; set -s command-alias[2] z=kill-server', 'tmux set-o -s com[3] z=kill-server',
+      "tmux 'ls;' kill-server", 'tmux "ls;" kill-server', "tmux $'ls;' kill-server", "tmux $'ls\\x3b' kill-server", "tmux send-keys 'x;' kill-server", "tmux 'ls;' kill-session -a"];
+    const passed = ['tmux -uf /dev/null ls', 'tmux -uS /tmp/tmux-0/default ls', 'tmux -uf /dev/null kill-session -t x', 'tmux set -g status off', "tmux send-keys -t w 'ls;' Enter", 'tmux send-keys -t w "a;b" Enter', "tmux send-keys -t w 'a\\;' Enter", 'tmux set -g status-left "command"'];
+    expect({ missed: blocked.filter((c) => !denied(respond(c))), wrong: passed.filter((c) => denied(respond(c))) }).toEqual({ missed: [], wrong: [] });
+  });
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
     const env = { ...ENV, OMC_PROVIDER_GUARD: js({ extraProtectedPaths: [dir] }), HOME: tmp.home };
