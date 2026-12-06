@@ -1617,13 +1617,17 @@ const NET_PROGRAMS_HINT = new RegExp(`(?:^|[^\\w.-])(?:${[...NET_PROGRAMS].join(
 // The text the shell hands to the programs (no quotes, no backslashes, no line continuations, ANSI C decoded), in any letter case: when it holds `tmux` (or one of the verbs kill-server, kill-session and
 // kill-window, which a program name that an expansion builds can run) the command is refused unless the whole
 // command (trimmed, as it stands) is one of the calls below. Nothing else is read for tmux: a program, a wrapper, a variable, a heredoc or a comment that spells tmux is refused; the price is that
-// rg tmux, git log --grep tmux, man tmux and echo tmux are refused too (search for another word or ask the user).
+// rg tmux, git log --grep tmux, man tmux and echo tmux are refused too (the message names the way out: another spelling of the pattern, the file tools or the user).
 // The calls are plain words (no ; | & < > $ backtick ( ) { } \ newline * ? [ ~ and no # outside a format) and only the commands that change no state and run no shell, in tmux 3.5a:
-// list-sessions, list-windows, list-panes, list-clients, has-session, capture-pane -p (prints, writes no buffer), display-message -p (prints), show-options, show-environment (no -s).
-// A format is one word in single quotes whose # forms are #X (one letter) and #{name} with a plain variable name: no #(, no modifier (E: T: s/ ?), no ; (tmux ends a command at an argument that ends in ;).
+// list-sessions, list-windows, list-panes, list-clients, has-session, capture-pane -p (prints, writes no buffer), display-message -p (prints), show-options. show-environment is not among them: it prints the
+// environment of the server, the variables the guard refuses for env and printenv.
+// A format is one word in single or double quotes whose # forms are #X (one letter) and #{name} with a plain variable name: no #(, no modifier (E: T: s/ ?), no ; (tmux ends a command at an argument that ends in ;),
+// and none of $, backtick and backslash (the shell expands them inside double quotes).
 // A target is a name of [A-Za-z0-9_.:%@-] or a session id in single quotes ('$1').
 const TMUX_TARGET = "(?:[A-Za-z0-9_.:%@-]+|'\\$[0-9]+')";
-const TMUX_FORMAT = "'(?:[A-Za-z0-9 _.:,=/@%+-]|#[A-Za-z]|#\\{[a-z_]+\\})*'";
+const TMUX_FORMAT_BODY = '(?:[A-Za-z0-9 _.:,=/@%+-]|#[A-Za-z]|#\\{[a-z_]+\\})*';
+const TMUX_FORMAT = `(?:'${TMUX_FORMAT_BODY}'|"${TMUX_FORMAT_BODY}")`;
+const TMUX_PANE_OPTIONS = `(?: -J| -e| -t ${TMUX_TARGET}| -[SE] -?[0-9]+)*`; // capture-pane takes its options in any order, -p among them
 const TMUX_CALLS = [
   `ls(?: -F ${TMUX_FORMAT})?`,
   `list-sessions(?: -F ${TMUX_FORMAT})?`,
@@ -1631,18 +1635,27 @@ const TMUX_CALLS = [
   `list-panes(?: -a| -s| -t ${TMUX_TARGET}| -F ${TMUX_FORMAT})*`,
   `list-clients(?: -t ${TMUX_TARGET}| -F ${TMUX_FORMAT})*`,
   `has-session -t ${TMUX_TARGET}`,
-  `capture-pane -p(?: -J| -e| -t ${TMUX_TARGET}| -[SE] -?[0-9]+)*`,
+  `capture-pane${TMUX_PANE_OPTIONS} -p${TMUX_PANE_OPTIONS}`,
   `display-message -p(?: -t ${TMUX_TARGET}| -F ${TMUX_FORMAT})*(?: ${TMUX_FORMAT})?`,
   'show-options(?: -[gqsvw]+| -t [A-Za-z0-9_.:%@-]+)*(?: [A-Za-z@][A-Za-z0-9_@-]*)?',
-  `show-environment(?: -g| -t ${TMUX_TARGET})*(?: [A-Za-z_][A-Za-z0-9_]*)?`,
 ].map((call) => new RegExp(`^tmux ${call}$`));
 TMUX_CALLS.push(/^tmux -V$/);
-const TMUX_MESSAGE = 'a command whose text holds tmux is passed only when it is one plain call of tmux without any other shell word: tmux ls | list-sessions | list-windows | list-panes | list-clients [-a|-s] [-t target] [-F format], tmux has-session -t target, tmux capture-pane -p [-t target], tmux display-message -p [-t target] [format], tmux show-options [-g] [name], tmux show-environment [-g] [name] and tmux -V (a format is one word in single quotes with #X and #{name} only); the guard does not read shell syntax around tmux, so grep, git, man, echo and every other program, wrapper, variable or script that spells tmux is refused (search for another word or ask the user)';
+// The messages: one per family of refusals, each with the reason and what to do instead.
+const TMUX_ALLOWED = 'tmux ls | list-sessions | list-windows | list-panes | list-clients [-a|-s] [-t target] [-F format], tmux has-session -t target, tmux capture-pane -p [-t target], tmux display-message -p [-t target] [format], tmux show-options [-g] [name] and tmux -V (a format is one word in quotes with #X and #{name} only)';
+const TMUX_KILL_MESSAGE = 'a command whose text holds kill-server, kill-session or kill-window is refused: these verbs end the tmux server or sessions of other agents and of the user, also when a shell builds the program name, and the guard cannot tell your own session from a foreign one; instead end only what you started (kill the pid you recorded in $!), or ask the lead to end the session; to search for the word write the pattern with a character class (kill-ser[v]er)';
+const TMUX_SEND_MESSAGE = 'tmux send-keys types text into the shell of a pane, so it runs any command there unchecked, also in the pane of the lead or of another worker; instead run the command in your own shell, or report to the lead what has to be typed into a pane';
+const TMUX_ENVIRONMENT_MESSAGE = 'tmux show-environment prints the environment of the tmux server, the same variables the guard refuses for env and printenv (the session env holds the provider key); instead read one option with tmux show-options [-g] name, or ask the lead for the value you need';
+const TMUX_CALL_MESSAGE = `a tmux call is passed only as one plain read-only call: ${TMUX_ALLOWED}; other subcommands (new-session, split-window, run-shell, set-option, attach), wrappers, a socket (-L, -S), pipes, redirects and variables can start shells or change and end sessions of others, and the guard does not read shell syntax around tmux; instead use one of the listed calls alone, run the work in your own shell, or ask the lead`;
+const TMUX_TEXT_MESSAGE = `a command whose text holds tmux is refused unless it is one plain read-only tmux call: the guard does not read shell syntax, so it cannot tell a search for the word (rg, grep, git log --grep, man, which, echo, cat, a file name such as tmux-session.ts) from a call that a variable, wrapper, path, heredoc or script builds; instead write the pattern or name so that the word is not whole (rg 't[m]ux', src/team/tm[u]x-session.ts), use the file tools (Read, Grep, Glob), use one listed call alone (${TMUX_ALLOWED}), or ask the user`;
 const tmuxRuleDenial = (command) => {
   const text = decodeAnsiC(String(command).replace(/\\\n/g, '')).replace(/["'\\]/g, '');
   if (!/tmux|kill-(?:server|session|window)/i.test(text)) return null;
   const call = String(command).replace(/^[ \t\n]+|[ \t\n]+$/g, ''); // blanks and newlines at the edges only: a carriage return or another control character is part of the last word
-  return TMUX_CALLS.some((re) => re.test(call)) ? null : TMUX_MESSAGE;
+  if (TMUX_CALLS.some((re) => re.test(call))) return null;
+  if (/kill-(?:server|session|window)/i.test(text)) return TMUX_KILL_MESSAGE;
+  if (/^\s*tmux\s+send(?:-keys|-prefix)?(?![\w-])/i.test(text)) return TMUX_SEND_MESSAGE;
+  if (/^\s*tmux\s+(?:show-environment|showenv)(?![\w-])/i.test(text)) return TMUX_ENVIRONMENT_MESSAGE;
+  return /^\s*tmux(?![\w-])/i.test(text) ? TMUX_CALL_MESSAGE : TMUX_TEXT_MESSAGE;
 };
 // Returns the reason of a denial (text) or null: the analysis of the line itself (reasonCore) and, when it passes, of the readings of the net above.
 function reason(command, config = guardConfig(), depth = 0, context = null, findBody = false) {

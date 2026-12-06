@@ -1203,33 +1203,35 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const passed = ['tmux ls', "tmux ls -F '#{session_name}'", "tmux list-sessions -F '#{session_name}'", 'tmux list-windows', 'tmux list-windows -a', "tmux list-windows -a -F '#{window_name}'", 'tmux list-panes -s -t main',
       "tmux list-panes -a -F '#{pane_id} #{pane_title}'", 'tmux list-clients', 'tmux list-clients -t main', 'tmux has-session -t x', "tmux has-session -t '$1'", 'tmux has-session -t main:0.1',
       'tmux capture-pane -p', 'tmux capture-pane -p -t main', 'tmux capture-pane -p -t %3 -S -200', 'tmux capture-pane -p -J -e -t w:1', "tmux display-message -p '#S'", "tmux display-message -p -t main '#{pane_id}'",
-      "tmux display-message -p -F '#{session_name}'", 'tmux display-message -p', 'tmux show-options', 'tmux show-options -g mouse', 'tmux show-options -gv status', 'tmux show-options -t main mode-keys', 'tmux show-environment',
-      'tmux show-environment -g PATH', 'tmux show-environment -t main', 'tmux -V', '  tmux ls  ', '\ttmux ls\n', "tmux ls -F '#{session_name} #{session_windows}'"];
+      "tmux display-message -p -F '#{session_name}'", 'tmux display-message -p', 'tmux show-options', 'tmux show-options -g mouse', 'tmux show-options -gv status', 'tmux show-options -t main mode-keys', 'tmux -V',
+      'tmux capture-pane -t qa-1 -p', 'tmux capture-pane -J -t qa-1 -p -S -50', 'tmux capture-pane -e -p -J', 'tmux capture-pane -S -20 -E 10 -p -t w:1',
+      'tmux list-sessions -F "#{session_name}"', 'tmux display-message -p "#{session_name}"', 'tmux display-message -p -t main "#S"', 'tmux list-panes -a -F "#{pane_id} #{pane_title}"', '  tmux ls  ', '\ttmux ls\n', "tmux ls -F '#{session_name} #{session_windows}'"];
     expect(passed.filter((c) => denied(respond(c)))).toEqual([]);
   });
   it('(40b) everything else with the text tmux is refused, also the programs that only look for the word (the price), and the reason says what is allowed and what to do instead', () => {
     const blocked = ['rg tmux src', 'git log --grep tmux', 'man tmux', 'echo tmux', 'which tmux', 'cat ~/.tmux.conf', 'apt-get install tmux', 'echo $TMUX', 'unset TMUX', 'TMUX_TMPDIR=/tmp/x tmux ls',
       'tmux send-keys -t w ls Enter', 'tmux send -t w ls Enter', 'tmux kill-server', 'tmux kill-session -t x', 'tmux new-session -d', 'tmux run-shell x', 'tmux set -g mouse on', 'tmux capture-pane -t x', 'tmux capture-pane -b x',
-      'tmux display-message hi', 'tmux show-environment -s', 'tmux info', 'tmux', 'tmux -L work ls', 'tmux -f /dev/null ls', 'tmux ls -t x', 'tmux  ls', 'tmux ls extra',
+      'tmux display-message hi', 'tmux show-environment -s', 'tmux show-environment', 'tmux show-environment -g PATH', 'tmux show-environment -t main', 'tmux show-environment -g', 'tmux showenv', 'tmux showenv -g HOME',
+      'tmux capture-pane -t x', 'tmux capture-pane -p -p', 'tmux capture-pane -t a -t b -p -b x', 'tmux display-message -p "$x"', 'tmux display-message -p "`id`"', 'tmux display-message -p "#(id)"', 'tmux list-sessions -F "a\\"b"', 'tmux list-sessions -F "#{x};"', 'tmux info', 'tmux', 'tmux -L work ls', 'tmux -f /dev/null ls', 'tmux ls -t x', 'tmux  ls', 'tmux ls extra',
       '/usr/bin/tmux ls', 'nohup tmux ls', 'env tmux ls', 'timeout 5 tmux ls', 'sudo tmux ls', 'xargs tmux ls', "bash -c 'tmux ls'", "eval 'tmux ls'", 'x=tmux; $x ls', 'alias t=tmux', 'TMUX ls', 'Tmux ls', 'tmuxinator start x',
       'tmux ls | head', 'tmux ls; echo ok', 'tmux ls && echo ok', 'tmux ls &', 'tmux ls > out.txt', 'tmux ls 2>&1', 'tmux ls < in.txt', 'tmux ls\ntmux ls', 'tmux ls # note', 'echo $(tmux ls)', 'echo `tmux ls`', 'tmux ls $(id)', 'tmux ls `id`',
       'tmux ls "$x"', 'tmux ls $x', 'tmux ls ~', 'tmux ls *', 'tmux ls {a,b}', 'tmux ls (a)', 'tmux ls \\; kill-server', "tmux ls ';' kill-server", 'tmux "ls;" x', "tmux ls -F 'a;'", "tmux ls -F '#(id)'", "tmux ls -F '#(id'", 'tmux has-session -t a;ls', 'tmux has-session -t a|ls',
-      "tmux ls -F '#{E:x}'", "tmux ls -F '#{T:x}'", "tmux ls -F '#{s/a/b/:x}'", "tmux ls -F '#{?x,a,b}'", "tmux ls -F '#{x\\}'", "tmux ls -F '$x'", "tmux ls -F '`id`'", "tmux ls -F \"#{x}\"", "tmux ls -F #{x}",
+      "tmux ls -F '#{E:x}'", "tmux ls -F '#{T:x}'", "tmux ls -F '#{s/a/b/:x}'", "tmux ls -F '#{?x,a,b}'", "tmux ls -F '#{x\\}'", "tmux ls -F '$x'", "tmux ls -F '`id`'", "tmux ls -F #{x}",
       "tmux display-message -p '#[fg=red]'", "tmux display-message -p '#'", "tmux display-message -p 'a' 'b'", 'tmux ls\r', 'tmux ls\r\n# x', "cat <<'EOF'\ntmux ls\nEOF", "cat <<'EOF' | sh\ntmux ls\nEOF", 'sh <<< "tmux ls"', 'echo done # tmux',
       "git commit -m 'about tmux'", 'tm""ux ls', "tm''ux ls", 't\\mux ls', "$'tm\\x75x' ls", "$'\\164mux' ls", "$'\\u0074mux' ls", 'tm\\\nux ls', '"tmux" ls', "'tmux' ls", "tmux ls -F '#{session_name}' -F '#{x}'"];
     expect(blocked.filter((c) => !denied(respond(c)))).toEqual([]);
-    for (const c of ['rg tmux src', 'git log --grep tmux', 'tmux send-keys -t w ls Enter', "bash -c 'tmux ls'"]) {
+    for (const c of ['rg tmux src', 'git log --grep tmux', "bash -c 'tmux ls'"]) {
       const reason = reasonOf(respond(c));
-      expect(reason, c).toMatch(/holds tmux/);
+      expect(reason, c).toMatch(/holds tmux is refused unless it is one plain read-only tmux call/);
+      expect(reason, c).toMatch(/does not read shell syntax/);
       expect(reason, c).toMatch(/tmux has-session -t target/);
-      expect(reason, c).toMatch(/does not read shell syntax around tmux/);
-      expect(reason, c).toMatch(/search for another word or ask the user/);
+      expect(reason, c).toMatch(/instead write the pattern or name so that the word is not whole/);
     }
   });
   it('(40c) the tmux verbs kill-server, kill-session and kill-window are refused as text too: a program name that an expansion builds cannot hide them', () => {
     const blocked = ["$(printf 'tm\\165x') kill-server", '$T kill-server', 'tm${x}ux kill-server', '/usr/bin/t?ux kill-server', '$(printf "tm\\165x") kill-session -a', 'echo kill-window', 'rg kill-server src', 'x=kill-session'];
     expect(blocked.filter((c) => !denied(respond(c)))).toEqual([]);
-    expect(reasonOf(respond('$T kill-server'))).toMatch(/holds tmux/);
+    expect(reasonOf(respond('$T kill-server'))).toMatch(/holds kill-server, kill-session or kill-window is refused/);
   });
   it('(40d) every probe that the guard once passed or read with a layer of its own is refused by the text rule alone: heredocs, arithmetic, wrappers, functions, aliases, hash -p, command-alias, hooks, if-shell, xargs, send-keys that join words, option abbreviations, [[ -v ]], printf -v, format modifiers and the upper case TMUX', () => {
     const blocked = [
@@ -1331,6 +1333,67 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       'ls skills/a/SKILL.md', 'cat SKILL.md', 'echo killed', 'grep -c killed log.txt', 'echo skillful', 'git status', 'ls -la', 'echo kill-list.txt', 'cat > notes.md <<EOF\nGenerated $(date)\nEOF'];
     expect(passed.filter((c) => denied(respond(c)))).toEqual([]);
     expect(['kill -9 -1', 'pkill node', 'killall node', 'kill $(pgrep -f x)', 'pgrep -f x | xargs kill', 'bash -c "kill -9 -1"'].filter((c) => !denied(respond(c)))).toEqual([]);
+  });
+  it('(40g) the refusal of every family of tmux commands says why and what to do instead (reason and way out in the text)', () => {
+    const family = (c) => reasonOf(respond(c));
+    const search = ['rg tmux src', 'git log --grep tmux', 'man tmux', 'echo tmux', 'cat src/team/tmux-session.ts', '/usr/bin/tmux ls', 'sudo tmux ls', 'echo $TMUX'];
+    for (const c of search) {
+      expect(family(c), c).toMatch(/cannot tell a search for the word .* from a call that a variable, wrapper, path, heredoc or script builds/);
+      expect(family(c), c).toMatch(/instead write the pattern or name so that the word is not whole \(rg 't\[m\]ux', src\/team\/tm\[u\]x-session\.ts\), use the file tools \(Read, Grep, Glob\)/);
+      expect(family(c), c).toMatch(/or ask the user/);
+    }
+    for (const c of ['tmux send-keys -t w ls Enter', 'tmux send -t w ls Enter', 'tmux send-prefix', 'TMUX SEND-KEYS x']) {
+      expect(family(c), c).toMatch(/types text into the shell of a pane, so it runs any command there unchecked, also in the pane of the lead/);
+      expect(family(c), c).toMatch(/instead run the command in your own shell, or report to the lead what has to be typed/);
+    }
+    for (const c of ['tmux kill-server', 'tmux kill-session -t x', 'tmux kill-window', '$T kill-server', 'rg kill-server src', 'tmux ls; tmux kill-server']) {
+      expect(family(c), c).toMatch(/end the tmux server or sessions of other agents and of the user/);
+      expect(family(c), c).toMatch(/cannot tell your own session from a foreign one/);
+      expect(family(c), c).toMatch(/instead end only what you started \(kill the pid you recorded in \$!\), or ask the lead/);
+      expect(family(c), c).toMatch(/kill-ser\[v\]er/);
+    }
+    for (const c of ['tmux show-environment', 'tmux show-environment -g PATH', 'tmux showenv', 'tmux show-environment -s']) {
+      expect(family(c), c).toMatch(/prints the environment of the tmux server, the same variables the guard refuses for env and printenv/);
+      expect(family(c), c).toMatch(/instead read one option with tmux show-options \[-g\] name, or ask the lead for the value you need/);
+    }
+    for (const c of ['tmux new-session -d -s x', 'tmux split-window', 'tmux run-shell x', 'tmux ls | head', 'tmux -L work ls', 'tmux ls extra', 'tmux']) {
+      expect(family(c), c).toMatch(/a tmux call is passed only as one plain read-only call: tmux ls \| list-sessions/);
+      expect(family(c), c).toMatch(/can start shells or change and end sessions of others, and the guard does not read shell syntax around tmux/);
+      expect(family(c), c).toMatch(/instead use one of the listed calls alone, run the work in your own shell, or ask the lead/);
+    }
+  });
+  it('(40h) the way out that the tmux messages name works: a character class spelling passes, the file tools are not under the rule, show-environment is no allowed call', () => {
+    for (const c of ["rg 't[m]ux' src", 'rg t[m]ux src', 'cat src/team/tm[u]x-session.ts', "git log --grep 't[m]ux'", 'rg kill-ser[v]er src', "man 't[m]ux'"]) expect(denied(respond(c)), c).toBe(false);
+    for (const tool of ['Read', 'Grep', 'Glob']) expect(denied(guard.guardResponse({ tool_name: tool, tool_input: { file_path: 'src/team/tmux-session.ts', pattern: 'tmux', path: 'src/team/tmux-session.ts' } }, ENV)), tool).toBe(false);
+    for (const c of ['tmux show-environment', 'tmux show-environment -g', 'tmux show-environment -g PATH', 'tmux show-environment -t main HOME']) expect(denied(respond(c)), c).toBe(true);
+  });
+  it('(40i) the tmux calls that the skills and agents of OMC tell a session to run through Bash: the read-only ones pass, the ones that start, type into or end sessions are refused with a way out', () => {
+    const passed = ['tmux -V', 'tmux capture-pane -t qa-run1 -p', 'tmux capture-pane -p -t qa-run1', 'tmux list-sessions -F "#{session_name}"', 'tmux display-message -p "#{session_name}"', 'tmux has-session -t psm_proj_pr-1'];
+    expect(passed.filter((c) => denied(respond(c)))).toEqual([]);
+    const refused = ['tmux new-session -d -s qa-run1', 'tmux send-keys -t qa-run1 "npm start" Enter', 'tmux kill-session -t qa-run1', 'tmux attach -t psm_proj_pr-1', 'tmux list-sessions -F "#{session_name}" 2>/dev/null | grep "^psm_"', 'tmux has-session -t "psm_${id}" 2>/dev/null', 'where tmux', 'tmux split-window', 'tmux new-window'];
+    expect(refused.filter((c) => !denied(respond(c)))).toEqual([]);
+    for (const c of refused) expect(reasonOf(respond(c)), c).toMatch(/instead|or ask the (?:lead|user)/);
+  });
+  it('(41a) the refusals of the kill family say why and what to do instead: the pid of this session, a signal 0, the lead on the host', () => {
+    const cases = [
+      ['kill -9 -1', /ends processes of other sessions; kill a pid of this session \(a number greater than 1\)/],
+      ['kill $PID', /not known to be a pid or group of this session .*; kill the pid you recorded \(\$!\) or a number greater than 1/],
+      ['pkill -f node', /kill every matching process of the machine; kill the pid you recorded \(\$!\), check existence with signal 0 or narrow pkill to children of this session with -P/],
+      ['killall node', /kill every matching process of the machine; kill the pid you recorded/],
+      ['kill $(pgrep -f node)', /can hit a foreign process; kill the pid you recorded \(\$!\)/],
+      ['pgrep -f node | xargs kill', /a signal to the pids listed by pgrep, ps, pidof, lsof or fuser kills processes of the whole machine, not only of this session; kill the pid you recorded \(\$!\)/],
+      ['xargs -a pids.txt kill', /takes every line of the input as a target \(the whole list\); kill the pid you recorded \(\$!\)/],
+      ['killall5 -9', /signals every process of the machine .*; end only the processes you started/],
+      ['fuser -k 8080/tcp', /also processes of other sessions; kill the pid you recorded/],
+      ['shutdown now', /ends every process of the machine .*; the lead does it on the host/],
+      ['echo 1 > /sys/fs/cgroup/x/cgroup.kill', /end every process of a cgroup or of the machine; the lead does it on the host/],
+      ['parallel kill ::: 1 2', /guard cannot read its arguments; kill the pid you recorded \(\$!\) in a command of its own/],
+    ];
+    for (const [c, re] of cases) {
+      expect(denied(respond(c)), c).toBe(true);
+      expect(reasonOf(respond(c)), c).toMatch(re);
+      expect(reasonOf(respond(c)), c).toMatch(/Do it in the lead session or describe it in the report/);
+    }
   });
   it('(40f) the text rule answers at once whatever the length and shape of the command: long chains, thousands of words, nested quotes and pathological repeats are refused or passed in a fraction of a second', () => {
     const shapes = ['tmux ' + 'ls '.repeat(20000), 'tmux ls ' + '-F '.repeat(20000), 'tmux ls -F \'' + 'a'.repeat(100000) + '#',
