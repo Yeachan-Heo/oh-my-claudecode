@@ -852,7 +852,7 @@ describe('the trace of a call held for its directory', () => {
   it('names the private path, once, also when the command is long', async () => {
     const long = `wc -l ${'a'.repeat(300)}`;
     const run = await compact([bash('cd /home/u/vault'), bash('cat today.md'), bash(long)]);
-    expect(traceOf(run, 'cat today.md')).toBe('[compacted] Bash(cat today.md [private path /home/u/vault]) - result of 611 chars removed: withheld, the call names a private path or may run in one; to read a public file give its full path, or use a plain cd to a public directory first');
+    expect(traceOf(run, 'cat today.md')).toBe('[compacted] Bash(cat today.md [private path /home/u/vault]) - result of 611 chars removed: withheld, the call names a private path or may run in one; to read a public file give its full path, or use a plain cd to a public directory first, as cd ./name or cd with an absolute path, since a bare name may be searched through CDPATH');
     expect(traceOf(run, 'wc -l')).toContain('a [private path /home/u/vault]) - result of');
     expect(traceOf(run, 'wc -l').indexOf(')') - '[compacted] Bash('.length).toBe(200);
     expect(traceOf(run, 'cd /home/u/vault')).toMatch(/^\[compacted\] Bash\(cd \/home\/u\/vault\) - result of 611 chars removed: withheld, .* \[dir [a-z0-9]+\]$/);
@@ -5163,7 +5163,7 @@ describe('the shell a session starts with from its environment', () => {
     expectSent(await compact(calls, read('startup-empty', { BASH_ENV: '' })), calls, 0, []);
   });
 
-  it('reads the shell of a session that was reset to the directory the host tells with the same environment', async () => {
+  it('holds it as well when the host told no start directory and the shell is read from the directory it stands in', async () => {
     const session = await host({ start: [], cwd: '/work/app', env: { CDPATH: '/data' } });
     const run = await session.compact(conversation(byName), { agentId: 'env-no-start' });
     expectSent(run, byName, 0, [2]);
