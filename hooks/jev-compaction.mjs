@@ -792,6 +792,8 @@ function freshState() {
     // the shell stood at the last summary of the host and what the last compaction of the module installed (its rows with marks, the calls it held).
     startCwd: undefined, restarts: new Map(), dirRows: new Map(), dirCalls: new Map(), dirPaths: undefined,
     sharedQueue: Promise.resolve(), compacting: 0, pausedUntil: 0, pauseReason: null, failedInRow: 0, noResponseAt: [], requests: 0,
+    // Requests of the module on the transport right now, for OMC_JEV_COMPACT_MAX_PARALLEL: one slot per request, taken before the call and returned when the response promise settles; a request over the limit waits for a slot within the deadline of its caller.
+    parallelOpen: 0, parallelWake: [],
     turnCount: 0, lastAttempt: -Infinity, hostCannot: false, compactWindow: undefined, windowTurn: -Infinity,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
@@ -848,6 +850,7 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_VERDICTS: await $.env.get('OMC_JEV_COMPACT_VERDICTS'),
     OMC_JEV_COMPACT_BLOCK_QUESTIONS: await $.env.get('OMC_JEV_COMPACT_BLOCK_QUESTIONS'),
     OMC_JEV_COMPACT_WINDOW_CHARS: await $.env.get('OMC_JEV_COMPACT_WINDOW_CHARS'),
+    OMC_JEV_COMPACT_MAX_PARALLEL: await $.env.get('OMC_JEV_COMPACT_MAX_PARALLEL'),
     OMC_JEV_COMPACT_FULL_INPUT: await $.env.get('OMC_JEV_COMPACT_FULL_INPUT'),
     OMC_JEV_COMPACT_OWNER_LAST: await $.env.get('OMC_JEV_COMPACT_OWNER_LAST'),
     OMC_JEV_COMPACT_ARCHIVE: await $.env.get('OMC_JEV_COMPACT_ARCHIVE'),
@@ -923,6 +926,8 @@ export async function readConfig($) {
     shared: mode === 'off' ? undefined : await sharedSettings(env, endpoint, homeForState),
     spoolDir: stateDir ? `${stateDir}/compaction-spool` : undefined,
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
+    // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module on the transport at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
+    maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
     excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS_COMPACTION, DEFAULT_EXCERPT_CHARS),
     atPercent: fraction(env.OMC_JEV_COMPACT_AT_PERCENT, undefined, 1, 99),
     target: fraction(env.OMC_JEV_COMPACT_TARGET, DEFAULT_TARGET, 0.1, 0.9),
@@ -4535,12 +4540,36 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
 const wellFormed = (text) => (typeof text.toWellFormed === 'function' ? text.toWellFormed() : text.replace(LONE_SURROGATE, '\uFFFD'));
 export const wellFormedBody = (value) => JSON.stringify(value, (_key, v) => (typeof v === 'string' ? wellFormed(v) : v));
 
-async function askJev($, cfg, state, questions) {
-  const response = await $.http.fetch(cfg.endpoint, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}` },
-    body: wellFormedBody({ model: JEV_MODEL, state, questions }),
-  });
+async function askJev($, cfg, state, questions, deadline) {
+  // OMC_JEV_COMPACT_MAX_PARALLEL: a request over the limit waits for a free slot within the deadline of its caller. A caller whose deadline passed
+  // while it waited sends nothing and answers as a timeout, as if the request had gone out (the promise here never settles, and withDeadline of
+  // the caller decides). The slot returns when the response promise settles: a server that never answers holds its slot and every later request
+  // of this process waits for it, so a slow endpoint slows the module instead of getting a burst.
+  let slot = false;
+  if (cfg.maxParallel) {
+    while (session.parallelOpen >= cfg.maxParallel) {
+      if (Date.now() >= deadline) return new Promise(() => {});
+      await new Promise((resolve) => session.parallelWake.push(resolve));
+    }
+    if (Date.now() >= deadline) return new Promise(() => {});
+    session.parallelOpen++;
+    slot = true;
+  }
+  let response;
+  try {
+    response = await $.http.fetch(cfg.endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}` },
+      body: wellFormedBody({ model: JEV_MODEL, state, questions }),
+    });
+  } finally {
+    if (slot) {
+      session.parallelOpen--;
+      const wake = session.parallelWake;
+      session.parallelWake = [];
+      for (const resolve of wake) resolve();
+    }
+  }
   if (!response.ok) {
     const failure = new Error(`HTTP ${response.status}`);
     failure.status = response.status;
@@ -4951,7 +4980,7 @@ async function askPaste($, cfg, text, deadline) {
   const t0 = Date.now();
   if (t0 >= deadline) { session.requests--; return { held: true }; }
   const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
-  const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJev($, cfg, { fragment: { text, chars: text.length } }, PASTE_QUESTIONS), timeoutMs));
+  const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJev($, cfg, { fragment: { text, chars: text.length } }, PASTE_QUESTIONS, deadline), timeoutMs));
   noteJevUsage(cfg, 'pastes', r);
   const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
   if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
@@ -6032,7 +6061,7 @@ async function askBlockVerdicts($, cfg, items, opts) {
         const t0 = Date.now();
         const timeoutMs = Math.min(opts.requestMs, opts.deadline - t0);
         if (timeoutMs < 500) { session.requests--; results[k] = { skipped: true }; continue; }
-        const r = await trackJevUsage(cfg, 'blocks', withDeadline($, askJev($, cfg, requests[k].state, requests[k].questions), timeoutMs));
+        const r = await trackJevUsage(cfg, 'blocks', withDeadline($, askJev($, cfg, requests[k].state, requests[k].questions, opts.deadline), timeoutMs));
         noteJevUsage(cfg, 'blocks', r);
         // Shared failure bookkeeping may finish later, but cannot extend the deadline.
         const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
@@ -6687,7 +6716,7 @@ async function askTie($, cfg, group, ctx) {
         items[n.name] = fields;
         questions[n.name] = { type: 'score', instructions: `${F2_QUESTION} The item is \`items.${n.name}\`.`, criteria: BLOCK_LEVELS.map((what) => ({ what })) };
       }
-      const r = await trackJevUsage(cfg, 'second_round', withDeadline($, askJev($, cfg, { ...header, items, block_rules: BLOCK_RULES }, questions), timeoutMs));
+      const r = await trackJevUsage(cfg, 'second_round', withDeadline($, askJev($, cfg, { ...header, items, block_rules: BLOCK_RULES }, questions, ctx.deadline), timeoutMs));
       noteJevUsage(cfg, 'second_round', r);
       const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
       if (Date.now() < ctx.deadline) await withDeadline($, recording, ctx.deadline - Date.now());
@@ -8192,7 +8221,7 @@ async function decide($, e, cfg, record, started, pending) {
     if (t0 >= deadline) { session.requests--; held = { mode: 'deadline' }; break; }
     const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
     runs.push(trackJevUsage(cfg, undefined,
-      withDeadline($, askJev($, cfg, state, questions), timeoutMs).then(async (r) => {
+      withDeadline($, askJev($, cfg, state, questions, deadline), timeoutMs).then(async (r) => {
         // Shared failure bookkeeping may finish later, but cannot extend this decision's budget.
         const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
         if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());

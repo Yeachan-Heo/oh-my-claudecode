@@ -23,6 +23,7 @@ import { admitRequest } from '../../scripts/lib/jev-breaker.mjs';
 import { parseJevEnv, resolveExcerptChars, serializeQuestions } from '../../scripts/jev-resolve.mjs';
 import { boundExcerpts as tsBoundExcerpts, excerptCharsFor, parseJevConfig } from '../hooks/jev/config.ts';
 import { JUDGMENT_POINTS } from '../hooks/jev/points.ts';
+import { apiOf, frozen, hostUsage, jevAnswers, ownerRow, para, pastedTag, until, withRows, conversation as tailConversation } from './jev-compaction-tail-harness.mjs';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const STATE = '/home/u/.omc/state/jev';
@@ -2914,6 +2915,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_VERDICTS', 'off', (c) => c.verdicts, 'off', 'active'],
     ['OMC_JEV_COMPACT_BLOCK_QUESTIONS', 'shared', (c) => c.blockQuestions, 'shared', 'full'],
     ['OMC_JEV_COMPACT_WINDOW_CHARS', '9000', (c) => c.windowChars, 9000, undefined],
+    ['OMC_JEV_COMPACT_MAX_PARALLEL', '2', (c) => c.maxParallel, 2, 0],
     ['OMC_JEV_COMPACT_BLOCK_RETRY_MS', '123000', (c) => c.blockRetryMs, 123000, 600000],
     ['OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS', '999000', (c) => c.blockRetryMaxMs, 999000, 21600000],
     ['OMC_JEV_COMPACT_FULL_INPUT', 'active', (c) => c.fullInput, true, false],
@@ -4754,5 +4756,239 @@ describe('jev-compaction module: pasted text (OMC_JEV_COMPACT_PASTES)', () => {
         }
       });
     });
+  });
+});
+describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPACT_MAX_PARALLEL)', () => {
+  // The limit keeps the transport of a slow endpoint free of a burst: at most N requests of the module are
+  // open on it at once in one process, and a request over the limit waits for a slot within the deadline of
+  // its caller (never held back for good: with answers at once everything is asked and the compaction ends
+  // in jev). The scenarios here are the places a request starts: the scoring of the results, the questions
+  // about the pasted tags, the verdicts of the blocks (in the decision, before the module's own request and
+  // in the background), the tie of the second round and the rating of a series, for one compaction of the
+  // main loop, one of a subagent, and several at once in one process.
+  const STAGES = { ...ACTIVE_ENV, OMC_JEV_COMPACT_PASTES: 'active', OMC_JEV_COMPACT_BLOCKS: 'active' };
+  const LIMIT1 = { ...STAGES, OMC_JEV_COMPACT_MAX_PARALLEL: '1' };
+  const kindOf = (body) => (body.questions?.pasted ? 'pastes' : body.state?.items ? 'items' : body.state?.blocks ? 'blocks' : 'scoring');
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const tieCount = (run) => run.fake.calls.fetch.filter((c) => c.body.state?.items && c.body.state.f2?.tie_group).length;
+  const seriesCount = (run) => run.fake.calls.fetch.filter((c) => c.body.state?.items && !c.body.state.f2?.tie_group).length;
+
+  // The conversation of the peak measurement: 240 results of 600 characters (six requests of scoring),
+  // 8 blocks of 15000 characters (four requests of verdicts) and 6 pasted tags, of which the 4 largest
+  // are asked (PASTE_MAX_ASKS); the blocks and the tags stand old, outside the tail.
+  const fullMessages = () => {
+    const base = tailConversation(240, { chars: 600 });
+    const rows = [];
+    for (let i = 1; i <= 8; i++) rows.push({ role: 'assistant', text: `Step block ${i} LV2 ${para('blockfill', 15000)}` });
+    for (let k = 1; k <= 6; k++) rows.push(ownerRow(`Report from the owner, keep the numbers in it: ${pastedTag('p'.repeat(2000 + k * 100), k)}`));
+    return frozen([base[0], ...rows, ...base.slice(1)]);
+  };
+
+  // A conversation for the token cascade: results of one score and blocks whose level repeats, so the
+  // choice at the target ends in a tie and the tie goes to Jev (the second round), and — with series of
+  // traces in the text of two steps — the series are rated first (the rating with rateOnly).
+  const cascadeMessages = (extra = () => '') => {
+    const rows = [ownerRow('Task: look at the notes and report.')];
+    for (let i = 1; i <= 40; i++) {
+      if (i % 8 === 0) rows.push(ownerRow(`Request ${i} (LV2) ${para('ask', 900)}`), { role: 'assistant', text: `Answer to the message ${i}.` });
+      rows.push({ role: 'assistant', text: `Step ${i} note (${['', 'LV1', 'LV2', 'LV3'][i % 4]}) ${para('detail', 900)}${extra(i)}`, toolUses: [{ tool_use_id: `t${i}`, tool: 'Bash', input: { command: `cat notes-${i}.txt` } }] });
+      rows.push({ role: 'user', text: '', toolResults: [{ tool_use_id: `t${i}`, text: `RESULT-${i} ${'x'.repeat(5000)}`, isError: false }] });
+    }
+    rows.push(ownerRow('Good, now sum up the results.'), { role: 'assistant', text: 'Summary: done.' });
+    return frozen(rows);
+  };
+  const callTrace = (n) => `[compacted] Read(file-${n}.txt) - result of ${1000 + n} chars removed`;
+  const seriesOf = (from) => [callTrace(from), callTrace(from + 1), callTrace(from + 2), callTrace(from + 3)].join('\n');
+  // The answers that keep everything (the fixture of the measured second round): every result and every
+  // block keeps the highest score, so the prediction stays above the target and the queue of the second
+  // round fills with equal scores, whose edge goes to Jev as a tie.
+  const keepAnswer = (body) => {
+    const each = (answer) => Object.fromEntries(Object.keys(body.questions).map((name) => [name, answer(name)]));
+    if (body.questions.pasted) return { pasted: { type: 'noul', noul: 0.95 } };
+    if (body.state.items) return each(() => ({ type: 'score', score: 0.5, confidence: 0.9 }));
+    return each(() => ({ type: 'score', score: 3, confidence: 0.9 }));
+  };
+
+  // Blocks that lived a turn, for the pass of the verdicts (in the background it asks only about those).
+  const bgMessages = () => withRows([ownerRow([para('pi', 700, 'LV1'), para('tau', 700, 'LV3'), para('rho', 700)].join('\n\n'))], 30, { chars: 4000 });
+
+  /**
+   * Drives the module on a fake host whose transport counts the requests open at once (peak) and of what
+   * kind. `holdMs` > 0 keeps every answer of the first wave back (the peak then does not depend on the
+   * speed of the answers) until `release()` of the drive; after it every new answer comes at once.
+   */
+  async function peakRun({ env, messages, usage, event = {}, holdMs = 0, answer }, drive) {
+    const handlers = load();
+    const t = { open: 0, peak: 0, started: 0, kinds: {} };
+    const gates = [];
+    let holding = holdMs > 0;
+    const fake = fakeDollar({
+      env, ...(usage ? { usage } : {}), messages,
+      respond: async (body) => {
+        const k = kindOf(body);
+        t.started++;
+        t.kinds[k] = (t.kinds[k] ?? 0) + 1;
+        t.open++;
+        if (t.open > t.peak) t.peak = t.open;
+        const reply = okResponse({ answers: answer ? answer(body) : jevAnswers(body) });
+        if (holding) await new Promise((resolve) => gates.push(resolve));
+        t.open--;
+        return reply;
+      },
+    });
+    const form = apiOf(messages);
+    fake.$.session.messages = async (opts) => (opts?.as === 'api' ? form : messages);
+    const release = () => { holding = false; for (const g of gates.splice(0)) g(); };
+    await drive({ handlers, fake, t, release, event, messages });
+    return { ...t, fake, records: fake.records(), record: fake.records().find((r) => r.event === 'compact') };
+  }
+
+  /** One compaction; with `holdMs` the first wave is held back that long, then released. */
+  const compactPeak = (messages, { env = LIMIT1, event, holdMs = 0, usage, answer } = {}) => peakRun({ env, messages, event, holdMs, usage, answer }, async ({ handlers, fake, release }) => {
+    const done = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages, ...event }), summaryNext());
+    if (holdMs) { await sleep(holdMs); release(); }
+    await done;
+  });
+
+  it('with the limit 1 one compaction of the main loop never keeps two requests open and still asks everything', async () => {
+    const run = await compactPeak(fullMessages(), { holdMs: 800 });
+    expect(run.peak).toBe(1);
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.kinds).toEqual({ scoring: 6, pastes: 4, blocks: 5 });
+  }, 20000);
+
+  it('with the limit 1 a compaction of a subagent never keeps two requests open and still asks everything', async () => {
+    const run = await compactPeak(fullMessages(), { event: { agentId: 'agent-1' }, holdMs: 800 });
+    expect(run.peak).toBe(1);
+    expect(run.record).toMatchObject({ result: 'jev', agent_id: 'agent-1' });
+  }, 20000);
+
+  it('with the limit 1 the pass of the verdicts in the background asks one by one', async () => {
+    const messages = bgMessages();
+    const run = await peakRun({ env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_BLOCKS: 'active', OMC_JEV_COMPACT_JEV_USAGE: '1' }, messages }, async ({ handlers, fake }) => {
+      const turn = () => handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+      await turn();
+      await turn();
+      await until(() => fake.records().some((r) => r.event === 'verdicts_fill' && r.asked > 0));
+    });
+    const fill = run.records.find((r) => r.event === 'verdicts_fill');
+    expect(fill.asked).toBeGreaterThan(0);
+    expect(run.kinds.blocks).toBeGreaterThan(0);
+    expect(run.peak).toBe(1);
+  }, 20000);
+
+  it('with the limit 1 the verdicts before the own request of the module ask one by one', async () => {
+    const run = await peakRun({ env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_BLOCKS: 'active', OMC_JEV_COMPACT_AT_PERCENT: '50' }, messages: bgMessages(), usage: hostUsage(150000) }, async ({ handlers, fake }) => {
+      await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+    });
+    const fill = run.records.find((r) => r.event === 'verdicts_fill');
+    expect(fill.asked).toBeGreaterThan(0);
+    expect(run.kinds.blocks).toBeGreaterThan(0);
+    expect(run.peak).toBe(1);
+  }, 20000);
+
+  it('with the limit 1 two compactions in one process never keep two requests open', async () => {
+    const messages = fullMessages();
+    const run = await peakRun({ env: LIMIT1, messages, holdMs: 1000 }, async ({ handlers, fake, release }) => {
+      const main = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      const sub = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages, agentId: 'agent-1' }), summaryNext());
+      await sleep(800);
+      release();
+      await Promise.all([main, sub]);
+    });
+    expect(run.peak).toBe(1);
+    const compacts = run.records.filter((r) => r.event === 'compact');
+    expect(compacts).toHaveLength(2);
+    for (const r of compacts) expect(r.result).toBe('jev');
+  }, 20000);
+
+  it('with the limit 1 the pass in the background beside two compactions never keeps two requests open', async () => {
+    const messages = bgMessages();
+    const run = await peakRun({ env: LIMIT1, messages, holdMs: 1000 }, async ({ handlers, fake, release }) => {
+      const turn = () => handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+      await turn();
+      await turn();
+      await sleep(150); // the pass in the background has started its wave and holds the answers
+      const main = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      const sub = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages, agentId: 'agent-1' }), summaryNext());
+      await sleep(800);
+      release();
+      await Promise.all([main, sub]);
+      await until(() => fake.records().some((r) => r.event === 'verdicts_fill' && r.asked > 0));
+    });
+    expect(run.peak).toBe(1);
+    const compacts = run.records.filter((r) => r.event === 'compact');
+    expect(compacts).toHaveLength(2);
+    for (const r of compacts) expect(r.result).toBe('jev');
+  }, 20000);
+
+  it('with the limit 1 the tie of the second round is asked one by one', async () => {
+    const run = await compactPeak(cascadeMessages(), { env: { ...LIMIT1, OMC_JEV_COMPACT_TARGET_PERCENT: '55' }, usage: hostUsage(190000), holdMs: 800, answer: keepAnswer });
+    expect(tieCount(run)).toBeGreaterThan(0);
+    expect(run.peak).toBe(1);
+    expect(run.record).toMatchObject({ result: 'jev' });
+  }, 20000);
+
+  it('with the limit 1 the rating of a series of traces is asked one by one', async () => {
+    const messages = cascadeMessages((i) => (i === 3 ? `\n\n${seriesOf(1)}` : i === 5 ? `\n\n${seriesOf(11)}` : ''));
+    const run = await compactPeak(messages, { env: { ...LIMIT1, OMC_JEV_COMPACT_TARGET_PERCENT: '40' }, usage: hostUsage(190000), holdMs: 800, answer: keepAnswer });
+    expect(seriesCount(run)).toBeGreaterThan(0);
+    expect(run.record.f2.series_question.items).toBeGreaterThan(0);
+    expect(run.peak).toBe(1);
+    expect(run.record).toMatchObject({ result: 'jev' });
+  }, 20000);
+
+  it('without the variable the peaks stay as measured: 14 in one compaction and 24 in two', async () => {
+    const messages = fullMessages();
+    const one = await compactPeak(messages, { env: STAGES, holdMs: 800 });
+    expect(one.peak).toBe(14);
+    expect(one.record).toMatchObject({ result: 'jev' });
+    const two = await peakRun({ env: STAGES, messages, holdMs: 1000 }, async ({ handlers, fake, release }) => {
+      const main = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      const sub = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages, agentId: 'agent-1' }), summaryNext());
+      await sleep(800);
+      release();
+      await Promise.all([main, sub]);
+    });
+    expect(two.peak).toBe(24);
+  }, 30000);
+
+  it('with the limit 1 and answers at once every question is asked and the compaction ends in jev', async () => {
+    const run = await compactPeak(fullMessages());
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.kinds).toEqual({ scoring: 6, pastes: 4, blocks: 5 });
+    expect(run.peak).toBe(1);
+  }, 30000);
+
+  it('the record of the compaction keeps the same keys with the limit 1 and without the variable', async () => {
+    const keysOf = async (env) => Object.keys((await compactPeak(fullMessages(), { env })).record).sort();
+    expect(await keysOf(LIMIT1)).toEqual(await keysOf(STAGES));
+  }, 60000);
+
+  it('with the limit 1 and a server that never answers the handler returns in time with a fallback, one request open on the transport, and no new one starts after the deadline', async () => {
+    const messages = fullMessages();
+    const handlers = load();
+    const t = { started: 0 };
+    const fake = fakeDollar({ env: LIMIT1, messages, respond: async () => { t.started++; return new Promise(() => {}); } });
+    const form = apiOf(messages);
+    fake.$.session.messages = async (opts) => (opts?.as === 'api' ? form : messages);
+    const startedAt = Date.now();
+    const out = await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+    const ms = Date.now() - startedAt;
+    const record = fake.records().find((r) => r.event === 'compact');
+    expect(record).toMatchObject({ result: 'fallback', reason: 'timeout' });
+    expect(ms).toBeLessThanOrEqual(8500); // TOTAL_MS plus the margin of the criterion
+    expect(t.started).toBe(1);
+    await sleep(300);
+    expect(t.started).toBe(1);
+    expect(out?.messages).toBeDefined();
+  }, 20000);
+
+  it('readConfig: only a positive whole number is a limit; 0, an empty or a wrong value and no variable mean no limit', async () => {
+    const of = async (value) => (await readConfig(fakeDollar({ env: { ...ACTIVE_ENV, ...(value === undefined ? {} : { OMC_JEV_COMPACT_MAX_PARALLEL: value }) } }).$)).maxParallel;
+    expect(await of(undefined)).toBe(0);
+    for (const value of ['0', '', '(', '2.5', '1x', '-1', ' 2 ']) expect(await of(value), value).toBe(0);
+    expect(await of('1')).toBe(1);
+    expect(await of('12')).toBe(12);
   });
 });
