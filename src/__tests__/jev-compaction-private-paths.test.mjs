@@ -578,14 +578,16 @@ describe('the stack of pushd across subshells and calls that run apart', () => {
     await expectHeld([bash('cd /data/clients; pushd /work/app; cd /work/app'), failed, bash('popd'), bash('cat list.csv')], [0, 3]);
   });
 
+  // The stack after the first call is [/data/clients, /work/app] (the top last) under the shell in /work/app, and each command changes it the way
+  // builtins/pushd.def does: pushd +1 rotates it to [/work/app, /data/clients] and stays in /work/app (the entry it brings up is the directory it is in), pushd -n
+  // /tmp adds /tmp on top and stays, popd -n drops /work/app and stays. The popd that follows leads to the top: /data/clients after the turn and after popd -n,
+  // /tmp after pushd -n. A popd that enters a private directory is held with the read behind it.
   it.each([
-    ['a turn of the stack', 'pushd +1', [0, 4]],
-    ['pushd -n', 'pushd -n /tmp', [0, 4]],
-    // popd -n drops an entry below the top and stays: the tracker reads it as a change it cannot follow, so its own call is held as well.
-    ['popd -n', 'popd -n', [0, 1, 4]],
-  ])('takes every entry of the stack for private after %s, through a later plain cd', async (_label, command, held) => {
-    // The popd itself prints the stack only; the read after it is the pin.
-    await expectHeld([bash('cd /data/clients; pushd /work/app; pushd /tmp; cd /work/app'), bash(command), bash('cd /work/other'), bash('popd'), bash('cat list.csv')], held);
+    ['a turn of the stack', 'pushd +1', [0, 6, 7]],
+    ['pushd -n', 'pushd -n /tmp', [0]],
+    ['popd -n', 'popd -n', [0, 6, 7]],
+  ])('follows the entries of the stack through %s, to the one a later popd takes', async (_label, command, held) => {
+    await expectHeld([bash('cd /data/clients; pushd /work/app'), bash('cd /work/app'), bash('pushd /tmp'), bash('cd /work/app'), bash(command), bash('cd /work/other'), bash('popd'), bash('cat list.csv')], held);
   });
 
   it('keeps the stack of the shell from a list that runs in the background', async () => {
@@ -1062,7 +1064,7 @@ describe('the directory of the shell at the next compactions', () => {
   it('keeps a later change into a private directory when its row is joined to the row of an earlier mark', async () => {
     const session = await host({ ...TRACING, start: '/work/app' });
     const fillers = Array.from({ length: 8 }, (_, k) => call('Read', { file_path: `/work/app/filler-${k}.txt` }));
-    const calls = [bash('cd /data/clients && pushd /tmp'), ...fillers, bash('cd /work/app && npm test'), bash('pushd +1', { text: () => 'ok' }), bash('git status')];
+    const calls = [bash('cd /data/clients && pushd /tmp'), ...fillers, bash('cd /work/app && npm test'), bash('pushd +$n', { text: () => 'ok' }), bash('git status')];
     const one = await session.compact(handled([{ role: 'user', text: 'Task: review the work.', toolUses: [] }, ...turns(calls), ...tail()]));
     expect(lineWith(one, 'npm test')).toContain('[dir ');
     expect(one.out.messages.some((m) => m.toolUses?.some((u) => u.tool_use_id === 't10'))).toBe(true);
@@ -1383,7 +1385,8 @@ describe('changes of directory in other written forms', () => {
     ['pushd -0', 'pushd -0'],
     ['popd +1', 'popd +1'],
   ])('stays held after a turn of the stack (%s) while the stack holds a private directory', async (_label, turn) => {
-    await expectHeld([bash('cd /data/clients'), bash('pushd /tmp'), bash(turn), bash('cat list.csv'), bash('cd /work/app')], [0, 3]);
+    // pushd +1 and pushd -0 bring /data/clients to the top and go there (their own call is held); popd +1 drops it and stays where the shell stands.
+    await expectHeld([bash('cd /data/clients'), bash('pushd /tmp'), bash(turn), bash('cat list.csv'), bash('cd /work/app')], turn === 'popd +1' ? [0, 3] : [0, 2, 3]);
   });
 
   it('holds nothing after a turn of a stack without a private directory', async () => {
@@ -2009,7 +2012,7 @@ describe('a list of private paths that changes between two compactions', () => {
     const get = session.$.env.get;
     session.$.env.get = async (n) => (n === 'OMC_JEV_COMPACT_PRIVATE_PATHS' ? '/data/clients' : get(n));
     const second = [bash('pushd +1'), bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
-    expectSent(await session.compact(followed(one, second, 100)), second, 100, [1]);
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0, 1]);
   });
 
   it('judges the directory a summary of the host left the shell in under the new list', async () => {
@@ -4053,8 +4056,8 @@ describe('probes of the review of the fourteenth round', () => {
     await expectHeld([bash('pushd -n /tmp'), bash('pushd -n /usr'), bash(command), bash('cd ../clients'), bash('cat today.md')], [3, 4], { start: '/data/app', agentId: `r14-flat-${label}` });
   });
 
-  it('reads the directory after dirs -c as one the walk cannot tell', async () => {
-    await expectHeld([bash('pushd /data'), bash('dirs -c'), bash('popd'), bash('cd clients'), bash('cat today.md')], [4], { start: '/work/app', agentId: 'r14-dirs-c' });
+  it('reads dirs -c as the stack it empties: the popd after it finds no entry and leaves the shell where it is', async () => {
+    await expectHeld([bash('pushd /data'), bash('dirs -c'), bash('popd'), bash('cd clients'), bash('cat today.md')], [3, 4], { start: '/work/app', agentId: 'r14-dirs-c' });
     await expectHeld([bash('pushd /data'), bash('dirs -v'), bash('popd'), bash('cat list.csv')], [], { start: '/work/app', agentId: 'r14-dirs-v' });
   });
 
@@ -4064,7 +4067,7 @@ describe('probes of the review of the fourteenth round', () => {
   });
 
   it('reads a stack the walk cannot follow as entries it cannot tell, also when none of them is listed', async () => {
-    await expectHeld([bash('pushd /tmp'), bash('pushd /data'), bash('pushd +1'), bash('cd /work/app'), bash('popd'), bash('cd clients'), bash('cat today.md')], [6], { start: '/work/app', agentId: 'r14-turned-stack' });
+    await expectHeld([bash('pushd /tmp'), bash('pushd /data'), bash('pushd +$n'), bash('cd /work/app'), bash('popd'), bash('cd clients'), bash('cat today.md')], [6], { start: '/work/app', agentId: 'r14-turned-stack' });
   });
 
   it('reads the directory a push to a stack by its name leaves the shell in as one it cannot tell', async () => {
@@ -4495,4 +4498,174 @@ describe('probes of the review of the eighteenth round', () => {
     await sent([bash('D=/work/app/src; declare -a arr=(x)'), bash('declare -i n=3; declare -r R=1; declare -x E=1; declare -A m=([a]=b)'), bash('typeset -a t; local -a l'), bash('eval "echo hi"; D=/work/app/src'), bash('cd "$D"'), bash('cat list.csv')], 'neighbors');
     await sent([bash('declare -p; D=/work/app/src; cd "$D"; cat list.csv')], 'neighbors-same');
   });
+});
+
+// The stack of directories of Bash, read the way builtins/pushd.def of Bash 5.2.37 reads it. The list of that file (pushd_directory_list) holds the
+// entries below the directory of the shell, the last one the entry popd takes; `dirs` shows the directory of the shell before them. Every row below
+// derives its held calls from that source (line numbers of the file): the shell starts in /work/app, /data/clients is the private directory, and the
+// call `cat today.md` that ends a row reads the directory the shell stands in.
+describe('the stack of directories as builtins/pushd.def keeps it', () => {
+  const start = (id) => ({ start: '/work/app', agentId: `pushd-def-${id.replace(/\W+/g, '-')}` });
+  const read = bash('cat today.md');
+  const rows = (...commands) => [...commands.map((c) => bash(c)), read];
+
+  it.each([
+    // pushd -n DIR: no cd (the cd of pushd_builtin runs only when NOCD is not set, l. 296), and the word DIR is appended (add_dirstack_element, l. 302).
+    ['pushd -n DIR stays in the directory', rows('pushd -n /data/clients'), [0]],
+    // The directory the shell is in stays /work/app, so popd takes the entry the pushd -n put on top (popd, l. 376-382) and enters /data/clients.
+    ['the entry of pushd -n is what a later popd takes', rows('pushd -n /data/clients', 'cd /work/app', 'popd'), [0, 2, 3]],
+    ['the same with a popd right after', rows('pushd -n /data/clients', 'popd'), [0, 1, 2]],
+    // cd does not touch the list: the list holds the entries below the directory of the shell.
+    ['a cd between the two leaves the list as it is', rows('pushd -n /data/clients', 'cd /work/other', 'cd /work/app', 'popd'), [0, 3, 4]],
+    ['pushd -n DIR twice puts the second on top', rows('pushd -n /data/clients', 'pushd -n /tmp', 'popd'), [0]],
+    ['and the first is taken by the next popd', rows('pushd -n /data/clients', 'pushd -n /tmp', 'popd', 'popd'), [0, 3, 4]],
+    ['-n is read before the directory and after --', rows('pushd -n -- /data/clients', 'popd'), [0, 1, 2]],
+    ['pushd -n with no directory does nothing (list == 0, l. 290)', rows('pushd -n', 'pushd -n --', 'popd'), []],
+    ['pushd -- DIR reads no option: -n is the directory here (skipopt, l. 185-188)', rows('pushd /data', 'pushd -- -n', 'popd'), []],
+    // pushd with no word (or only --) changes places with the last entry (l. 193-210); on an empty list it is an error and changes nothing (l. 197-201).
+    ['pushd with no word on an empty list changes nothing', rows('pushd', 'cd /data/clients'), [1, 2]],
+    ['pushd with no word brings the last entry up', rows('pushd -n /data/clients', 'pushd'), [0, 1, 2]],
+    ['pushd -- changes places the same way', rows('pushd -n /data/clients', 'pushd --'), [0, 1, 2]],
+    // popd (l. 368-390): the top of the list is taken with +0, and with -N where N is the size of the list; any other index drops an entry and stays.
+    ['popd -n drops the top entry and stays', rows('pushd -n /data/clients', 'popd -n', 'popd'), [0]],
+    ['popd on an empty list is an error', rows('popd', 'popd -n', 'popd +0'), []],
+    ['popd +1 drops the entry under the directory without going there', rows('pushd -n /data/clients', 'pushd -n /tmp', 'popd +1', 'popd'), [0, 3, 4]],
+    ['popd +2 drops the bottom entry', rows('pushd -n /data/clients', 'pushd -n /tmp', 'popd +2', 'popd'), [0]],
+    ['popd -0 drops the bottom entry (i = which, l. 389)', rows('pushd -n /data/clients', 'pushd -n /tmp', 'popd -0', 'popd'), [0]],
+    ['popd -1 drops the top entry, popd -2 is the top entry itself (l. 376)', rows('pushd -n /data/clients', 'pushd -n /tmp', 'popd -1', 'popd'), [0, 3, 4]],
+    ['popd -2 on a list of two goes to the top entry and the next popd to the one under it', rows('pushd -n /data/clients', 'pushd -n /tmp', 'popd -2'), [0]],
+    ['popd +0 takes the top and goes there', rows('pushd -n /data/clients', 'popd +0'), [0, 1, 2]],
+    ['popd +5 is out of range: nothing changes (l. 368)', rows('pushd -n /data/clients', 'popd +5', 'popd'), [0, 2, 3]],
+    ['popd -n +1 reads the index on either side of -n', rows('pushd -n /data/clients', 'pushd -n /tmp', 'popd -n +1', 'popd'), [0, 3, 4]],
+    ['popd +1 -n the same', rows('pushd -n /data/clients', 'pushd -n /tmp', 'popd +1 -n', 'popd'), [0, 3, 4]],
+    // pushd +N / -N rotate the list with the directory of the shell as a part of it (l. 259-286); with -n the shell stays and the entry the rotation
+    // brings to the directory is dropped (temp is freed, l. 285-286).
+    ['pushd -n +1: the list keeps the directory the shell is in and loses the entry it would have gone to', rows('pushd -n /data/clients', 'pushd -n /tmp', 'pushd -n +1', 'popd'), [0, 3, 4]],
+    ['pushd -n +2 drops the bottom one', rows('pushd -n /data/clients', 'pushd -n /tmp', 'pushd -n +2', 'popd'), [0]],
+    ['pushd +1 goes to the top entry and leaves the directory in the list', rows('pushd -n /data/clients', 'pushd -n /tmp', 'pushd +1', 'popd'), [0, 3, 4]],
+    ['pushd +2 goes to the bottom entry', rows('pushd -n /data/clients', 'pushd -n /tmp', 'pushd +2'), [0, 2, 3]],
+    ['pushd -0 is the same as pushd +N for N the size', rows('pushd -n /data/clients', 'pushd -n /tmp', 'pushd -0'), [0, 2, 3]],
+    ['pushd +0 goes where the shell is (num == 0, l. 262-267)', rows('pushd -n /data/clients', 'pushd +0', 'popd'), [0, 2, 3]],
+    ['pushd +3 is out of range and changes nothing (l. 241)', rows('pushd -n /data/clients', 'pushd +3', 'popd'), [0, 2, 3]],
+    ['an index of pushd comes before the directory: the directory is not read', rows('pushd +0 /data/clients'), [0]],
+    // dirs (l. 435-463): -c is a word of its own and empties the list; a glued -cv is no option, an error before anything is cleared.
+    ['dirs -c empties the list', rows('pushd -n /data/clients', 'dirs -c', 'popd'), [0]],
+    ['dirs -v prints and changes nothing', rows('pushd -n /data/clients', 'dirs -v', 'dirs -l -p', 'dirs +0', 'popd'), [0, 4, 5]],
+    ['dirs -cv is an error and empties nothing', rows('pushd -n /data/clients', 'dirs -cv', 'popd'), [0, 2, 3]],
+    ['dirs -l -c empties it too', rows('pushd -n /data/clients', 'dirs -l -c', 'popd'), [0]],
+    ['dirs -- -c is the end of options', rows('pushd -n /data/clients', 'dirs -- -c', 'popd'), [0, 2, 3]],
+    // The word of pushd -n is kept as it stands (savestring, l. 302) and read by the cd of a later popd, from where the shell is then.
+    ['a relative word of pushd -n is read from the directory of the later popd', rows('cd /data', 'pushd -n clients', 'cd /work/app', 'popd'), [1, 4]],
+    ['a word of pushd -n that an expansion builds may be any directory', rows('D=$(pick)', 'pushd -n $D', 'cd /work/app', 'popd'), [4]],
+    ['a word that may be an option or an index is no word the walk reads', rows('o=$(pick)', 'pushd $o /tmp', 'cd /work/app', 'popd'), [4]],
+    ['an index an expansion builds', rows('pushd -n /data/clients', 'pushd +$n', 'cd /work/app', 'popd'), [0, 4]],
+  ])('%s', async (label, calls, held) => {
+    await expectHeld(calls, held, start(label));
+  });
+
+  // The commands that may not have run, that run apart or that are written through a prefix leave the stack as Bash leaves it, or one the walk takes for unknown.
+  it.each([
+    ['a prefix before the builtin', rows('command pushd -n /data/clients', 'builtin popd'), [0, 1, 2]],
+    ['a pushd -n in a subshell leaves the stack as it was', rows('(pushd -n /data/clients)', 'popd'), [0]],
+    ['a pushd -n in a list that runs in the background leaves the stack as it was', rows('pushd -n /data/clients &', 'popd'), [0]],
+    ['a pushd -n that may not have run leaves a stack of entries it cannot tell: the popd leads nowhere it names, the read after it is held', rows('true || pushd -n /data/clients', 'cd /work/app', 'popd'), [0, 3]],
+    ['a pushd -n behind && is read the same', rows('cd /work/app && pushd -n /data/clients', 'cd /work/app', 'popd'), [0, 3]],
+    ['a pushd -n in a function runs where the function is called', rows('f() { pushd -n /data/clients; }', 'f', 'popd'), [0, 1, 2, 3]],
+  ])('%s', async (label, calls, held) => {
+    await expectHeld(calls, held, start(label));
+  });
+
+  it('keeps the entry of pushd -n through the compactions between the calls of the sequence', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const one = await session.compact(conversation([bash('pushd -n /data/clients')]));
+    const second = [bash('cd /work/app')];
+    const two = await session.compact(followed(one, second, 100));
+    expectSent(two, second, 100, []);
+    const third = [bash('popd'), bash('cat today.md')];
+    const three = await session.compact(followed(two, third, 200));
+    expectSent(three, third, 200, [0, 1]);
+  });
+
+  it('keeps a stack it cannot tell through the compactions as one whose entries it cannot tell', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const one = await session.compact(conversation([bash('o=$(pick)'), bash('pushd $o /tmp')]));
+    const second = [bash('cd /work/app')];
+    const two = await session.compact(followed(one, second, 100));
+    const third = [bash('popd'), bash('cat today.md')];
+    expectSent(await session.compact(followed(two, third, 200)), third, 200, [1]);
+  });
+
+  it('keeps the entries a rotation left, and drops the one it moved aside, through a compaction', async () => {
+    const session = await host({ ...TRACING, start: '/work/app' });
+    const one = await session.compact(conversation([bash('pushd -n /data/clients'), bash('pushd -n /tmp'), bash('pushd -n +1')]));
+    const second = [bash('popd'), bash('cat today.md')];
+    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0, 1]);
+  });
+
+  // The stack as the source keeps it, written once more as a list that is changed in place, drives a walk over every sequence of up to three of
+  // these commands. A shell in the private directory when a sequence ends must have the read behind it held, whatever the walk takes the stack for.
+  it('holds the read after any sequence of the commands that leaves the shell in the private directory', async () => {
+    const step = (state, command) => {
+      const w = command.split(' ');
+      const list = state.list.slice();
+      let { cwd } = state;
+      const size = list.length;
+      if (w[0] === 'cd') return { cwd: w[1], list };
+      if (w[0] === 'dirs') return w[1] === '-c' ? { cwd, list: [] } : state;
+      if (w[0] === 'pushd') {
+        if (w.length === 1) {
+          if (size === 0) return state;
+          [cwd, list[size - 1]] = [list[size - 1], cwd];
+          return { cwd, list };
+        }
+        const nocd = w.includes('-n');
+        const index = w.find((x) => /^[+-]\d+$/.test(x));
+        if (index === undefined) {
+          const dir = w.find((x) => x.startsWith('/'));
+          if (nocd) return { cwd, list: [...list, dir] };
+          return { cwd: dir, list: [...list, cwd] };
+        }
+        let num = Number(index.slice(1));
+        if (index[0] === '-') num = size - num;
+        if (num > size || num < 0) return state;
+        let temp = cwd;
+        if (num === 0) return { cwd: nocd ? cwd : temp, list };
+        do {
+          const top = list[size - 1];
+          for (let j = size - 2; j > -1; j--) list[j + 1] = list[j];
+          list[0] = temp;
+          temp = top;
+          num--;
+        } while (num);
+        return { cwd: nocd ? cwd : temp, list };
+      }
+      const nocd = w.includes('-n');
+      const index = w.find((x) => /^[+-]\d+$/.test(x));
+      const which = index === undefined ? 0 : Number(index.slice(1));
+      const direction = index === undefined ? '+' : index[0];
+      if (which > size || (size === 0 && which === 0)) return state;
+      if ((direction === '+' && which === 0) || (direction === '-' && which === size)) {
+        if (!nocd) cwd = list[size - 1];
+        list.pop();
+      } else list.splice(direction === '+' ? size - which : which, 1);
+      return { cwd, list };
+    };
+    const commands = ['cd /work/app', 'cd /data/clients', 'pushd /tmp', 'pushd -n /data/clients', 'pushd -n /tmp', 'popd', 'popd -n', 'pushd', 'pushd +1', 'pushd -n +1', 'popd +1', 'dirs -c'];
+    const sequences = [[]];
+    for (let layer = [[]], length = 0; length < 3; length++) {
+      layer = layer.flatMap((sequence) => commands.map((command) => [...sequence, command]));
+      sequences.push(...layer);
+    }
+    const session = await host({ start: '/work/app' });
+    const leaks = [];
+    let walked = 0;
+    for (const sequence of sequences) {
+      const calls = [...sequence, 'cat today.md'].map((command) => bash(command));
+      const run = await session.compact(conversation(calls), { agentId: `sweep-${walked++}` });
+      const where = sequence.reduce(step, { cwd: '/work/app', list: [] }).cwd;
+      if (where === '/data/clients' && run.body.includes(mark(calls.length - 1))) leaks.push(sequence.join('; '));
+    }
+    expect(walked).toBe(sequences.length);
+    expect(leaks).toEqual([]);
+  }, 120000);
 });

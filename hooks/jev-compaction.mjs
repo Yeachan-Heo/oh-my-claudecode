@@ -2460,6 +2460,131 @@ const shellStack = (top) => ({
   push(x) { this.top = { x, below: this.top, held: x.held ?? this.top?.held }; },
   pop() { const was = this.top; this.top = was?.below; return was?.x; },
 });
+// The entries of a stack from the bottom up, or undefined when the walk cannot tell how many there are (a stack that never ends, one past the bound).
+const STACK_DEPTH_MAX = 256;
+function stackEntries(top) {
+  const entries = [];
+  for (let node = top; node !== undefined; node = node.below) {
+    if (node.below === node || entries.length >= STACK_DEPTH_MAX) return undefined;
+    entries.push(node.x);
+  }
+  return entries.reverse();
+}
+function stackOf(entries) {
+  const stack = shellStack(undefined);
+  for (const x of entries) stack.push(x);
+  return stack.top;
+}
+// A word that is a number with a sign, an index of the stack.
+const STACK_INDEX = /^[+-]\d+$/;
+// A word that starts with an expansion, a pattern or an escape may be an option, an index or several words once the shell has read it.
+const STACK_WORD_EXPANDED = /^[$`*?[{\\]/;
+// The transition of the stack of directories of Bash, written after builtins/pushd.def of Bash 5.2.37 (pushd_builtin, popd_builtin). The list of that
+// file (pushd_directory_list) holds the entries below the directory of the shell, the last one the entry `popd` takes: `entries` here, the bottom
+// first. The directory of the shell (`now`) is no entry of the list; `dirs` shows it first.
+//   pushd DIR       cd DIR, and the directory the shell left is appended (add_dirstack_element (current_directory))
+//   pushd -n DIR    no cd, and the word DIR itself is appended (add_dirstack_element (savestring (list->word->word))); words behind DIR are not read
+//   pushd           the last entry and the directory of the shell change places (no entry: an error, nothing changes)
+//   pushd +N, -N    rotates the list with the directory of the shell as part of it and goes to the directory the rotation brings to the top; with -n the
+//                   shell stays, and the entry the rotation brings there is dropped (the C loop puts `temp` into the slot it frees and then frees it)
+//   popd            goes to the last entry and drops it; popd +0, and popd -N with N the size of the list, do the same
+//   popd +N, -N     drops another entry and changes no directory; popd -n drops what it names without a change of directory in every form
+//   an index out of range, a popd with no entry: an error, nothing changes
+// `ways.go(word)` is the place a `cd` to the word leads to, `ways.store(word)` what a word kept by pushd -n stands for when it is taken, `ways.read(word)`
+// the word with a variable the walk knows replaced by its value. Returns { top, cd } (`cd` is the place the shell moves to, undefined when it stays) or
+// undefined when the form is not read exactly (a word an expansion builds or spells, an option the walk does not know, an index into a stack whose
+// length is not known): the caller then takes the stack for one whose entries it cannot tell.
+function dirStackStep(verb, args, now, top, ways) {
+  const push = verb.startsWith('push');
+  const words = args.map((w) => ways.read(w));
+  const keep = { top, cd: undefined };
+  const swapped = () => {
+    if (top === undefined) return keep;
+    const stack = shellStack(top);
+    const x = stack.pop();
+    stack.push(now);
+    return { top: stack.top, cd: x };
+  };
+  const withEntry = (entry) => {
+    const stack = shellStack(top);
+    stack.push(entry);
+    return stack.top;
+  };
+  if (push) {
+    const skipped = words[0] === '--'; // a first `--` ends the options of pushd before they are read
+    let i = skipped ? 1 : 0;
+    if (i >= words.length) return swapped();
+    let nocd = false;
+    let num;
+    for (; !skipped && i < words.length; i++) {
+      const w = words[i];
+      if (STACK_WORD_EXPANDED.test(w) || w === '') return undefined;
+      if (w === '-n') nocd = true;
+      else if (w === '--') { i++; break; }
+      else if (w === '-') break;
+      else if (STACK_INDEX.test(w)) {
+        const size = stackEntries(top)?.length;
+        if (size === undefined) return undefined;
+        num = w[0] === '-' ? size - Number(w.slice(1)) : Number(w.slice(1));
+        if (num > size || num < 0) return keep;
+      } else if (/^[+-]/.test(w)) return undefined;
+      else break;
+    }
+    const list = words.slice(i);
+    if (num !== undefined) {
+      const entries = stackEntries(top);
+      let temp = now;
+      if (num === 0) return { top, cd: nocd ? undefined : temp };
+      do {
+        const last = entries[entries.length - 1];
+        for (let j = entries.length - 2; j > -1; j--) entries[j + 1] = entries[j];
+        entries[0] = temp;
+        temp = last;
+        num--;
+      } while (num);
+      return { top: stackOf(entries), cd: nocd ? undefined : temp };
+    }
+    if (list.length === 0) return keep;
+    if (list[0] === '' || STACK_WORD_EXPANDED.test(list[0])) return undefined;
+    if (nocd) return { top: withEntry(ways.store(list[0])), cd: undefined };
+    if (list.length !== 1) return undefined; // cd takes one directory
+    const cd = ways.go(list[0]);
+    return { top: withEntry(now), cd };
+  }
+  let nocd = false;
+  let direction = '+';
+  let which = 0;
+  for (const w of words) {
+    if (STACK_WORD_EXPANDED.test(w)) return undefined;
+    if (w === '-n') nocd = true;
+    else if (w === '--') break;
+    else if (STACK_INDEX.test(w)) { direction = w[0]; which = Number(w.slice(1)); } else return undefined;
+  }
+  const dropTop = () => ({ top: top.below, cd: nocd ? undefined : top.x });
+  if (direction === '+' && which === 0) return top === undefined ? keep : dropTop();
+  const entries = stackEntries(top);
+  if (entries === undefined) return undefined;
+  const size = entries.length;
+  if (which > size || (size === 0 && which === 0)) return keep;
+  if (direction === '-' && which === size) return dropTop();
+  const at = direction === '+' ? size - which : which;
+  if (at < 0 || at >= size) return keep;
+  entries.splice(at, 1);
+  return { top: stackOf(entries), cd: undefined };
+}
+// Whether `dirs` with these words empties the stack (builtins/pushd.def, dirs_builtin): it reads its words one after the other, `-c` is one of the letters it
+// takes as a word of its own (`-cv` is no option: an error before anything is cleared), and the stack is cleared after the loop, before any index is
+// checked. Undefined when a word starts with an expansion (it may spell `-c`).
+function dirsClears(args) {
+  let clears = false;
+  for (const w of args) {
+    if (STACK_WORD_EXPANDED.test(w) || w === '') return undefined;
+    if (w === '-c') clears = true;
+    else if (w === '--') break;
+    else if (!(w === '-l' || w === '-p' || w === '-v' || STACK_INDEX.test(w))) return false;
+  }
+  return clears;
+}
 // The commands of one call with the bodies of its function definitions taken out (they do not run where they are
 // defined) and the calls of the functions defined before, here or in an earlier call of the session, replaced by
 // their bodies, `depth` calls deep at most. A definition is a function only when a brace body follows it
@@ -3121,7 +3246,7 @@ function changesStack(words, k, verb, powershell) {
     return POWERSHELL_PLAIN_CD.has(verb)
       && namesStack(rest);
   }
-  if (verb === 'dirs') return rest.slice(0, rest.includes('--') ? rest.indexOf('--') : rest.length).some((w) => /^-[a-z]*c/.test(w));
+  if (verb === 'dirs') return dirsClears(rest) !== false;
   // The array is named by any command that binds one (`read -a DIRSTACK`, `mapfile DIRSTACK`, `declare -a DIRSTACK=(...)`, `printf -v`, a name kept in
   // a variable: `n=DIRSTACK`), so a word that names it anywhere but behind a `$` (`$DIRSTACK` only reads it) is a change; and so is a word an expansion
   // spells in the place of the name of a variable a binding command takes (`read -a "$n"`), which may name it.
@@ -3478,7 +3603,10 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
     // Pop-Location pops from): the stack the walk keeps is no longer the one the shell has, so it is replaced the way an
     // unsure pushd or popd replaces it (the entries cannot be told, and hold the private state of the shell and of the stack).
     if (c.call !== true && !describes && !whatIf && changesStack(words, k, verb, powershell)) {
-      unknownStack(now.held ?? shell.stack.top?.held ?? named, true);
+      // `dirs -c` that is certain to run in the shell itself empties the stack; any other way to change it leaves entries the walk cannot tell.
+      const cleared = verb === 'dirs' && !powershell && !branch && !noexec && before !== '|' && after !== '|' && after !== '&' && after !== '(' ? dirsClears(words.slice(k + 1)) : undefined;
+      if (cleared === true) shell.stack.top = undefined;
+      else if (cleared === undefined) unknownStack(now.held ?? shell.stack.top?.held ?? named, true);
     }
     if (c.call !== true && !describes && !powershell && makesStackReference(words, k, verb)) stackRef = true;
     if (!powershell && !describes && (c.unexpanded === true || (c.call !== true && makesNameReference(words, k, verb)))) nameRef = true;
@@ -3532,10 +3660,15 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
         : args.slice(0, args.includes('--') ? args.indexOf('--') : args.length).some((w) => /^[+-]\d+$/.test(w)));
       // A pushd without a target brings the top of the stack back (in PowerShell it stays).
       const swap = pop || (push && target === undefined && !powershell);
-      // pushd -n / popd -n (Bash) change only the stack of directories, not the directory of the shell: the tracker reads
-      // the change it makes to the stack (as it reads any pushd or popd it cannot follow exactly) but leaves the
+      // A pushd or a popd of Bash that is certain to run is read by dirStackStep, the way builtins/pushd.def reads it: which entry the stack gets or
+      // loses and whether the directory of the shell changes (not with -n, nor with an index of popd that names no top entry). What that function
+      // cannot read exactly (a word an expansion builds, an option it does not know) leaves a stack whose entries are none the walk can tell.
+      // A call that may not have run (a branch, a failed call, a target built by a substitution) is read below by the stack it may leave.
+      const exactStack = !powershell && (push || pop) && !branch && !failed && after !== '(';
+      // pushd -n / popd -n (Bash) change only the stack of directories, not the directory of the shell: in a call that may not have run the tracker
+      // reads the change it makes to the stack (as it reads any pushd or popd it cannot follow exactly) but leaves the
       // directory as it is, instead of taking the target of the change or the entry it drops for the new one.
-      const noDir = !powershell && (push || pop)
+      const noDir = !exactStack && !powershell && (push || pop)
         && args.slice(0, args.includes('--') ? args.indexOf('--') : args.length).some((w) => /^[-+][\w-]*n/.test(w));
       // After a name reference that may name DIRSTACK, a popd or a pushd without a target takes an entry the walk may not have put there: the stack is
       // one whose entries it cannot tell before the entry is taken.
@@ -3545,11 +3678,37 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       // The directory a turn leaves the shell in is none the walk can tell: the private state the shell, the stack or the call holds. In PowerShell a
       // stack by name is none the walk keeps, so the directory may be any listed one (a pop of an empty one leaves the shell where it was).
       const turned = now.held ?? was?.held ?? named;
-      if (turn) to = { dir: undefined, held: turned ?? (powershell ? unknownTarget(undefined, undefined, privatePaths, home, true) : undefined) };
+      if (exactStack) {
+        const ways = {
+          read: (w) => {
+            const known = vars === undefined ? null : /^\$(?:\{(\w+)\}|(\w+))/.exec(w);
+            return known && Object.hasOwn(vars, known[1] ?? known[2]) ? vars[known[1] ?? known[2]] + w.slice(known[0].length) : w;
+          },
+          // The way back that is not known (no change before it) may lead into any listed directory below this one.
+          go: (w) => {
+            if (w !== '-') return change(w);
+            const old = oldBound !== undefined ? change('~-') : back();
+            return old?.dir === undefined && old?.held === undefined ? { dir: undefined, held: now.held ?? named ?? unknownTarget(undefined, now.dir, privatePaths, home) } : old;
+          },
+          // A word pushd -n keeps is taken as a path when popd reads it: an absolute one stands for itself, any other for a directory that depends on where the shell stands then.
+          store: (w) => (/^(?:\/|~(?:\/|$))/.test(w) ? change(w) : { dir: undefined, held: now.held ?? was?.held ?? named ?? unknownTarget(undefined, undefined, privatePaths, home, true) }),
+        };
+        const step = dirStackStep(verb, args, now, was, ways);
+        if (step === undefined) {
+          const unsure = turned ?? unknownTarget(undefined, undefined, privatePaths, home, true);
+          unknownStack(unsure, true);
+          to = { dir: undefined, held: unsure };
+        } else {
+          shell.stack.top = step.top;
+          to = step.cd;
+        }
+      } else if (turn) to = { dir: undefined, held: turned ?? (powershell ? unknownTarget(undefined, undefined, privatePaths, home, true) : undefined) };
       else if (swap) to = branch ? was?.x : shell.stack.pop();
       else if (target === '-') to = !powershell && oldBound !== undefined ? change('~-') : back();
       else if (target !== undefined || !push) to = change(target ?? '~');
-      if (branch && !turn && (push || pop)) {
+      if (exactStack) {
+        // dirStackStep has left the stack as the command leaves it.
+      } else if (branch && !turn && (push || pop)) {
         // The stack after it is either the one before or the one it would make, so its top is either of two entries: the private one of them, or
         // one that cannot be followed when only an entry further down the stack is private.
         const either = (a, b) => (a?.held !== undefined ? a : b?.held !== undefined ? b : was?.held !== undefined ? { dir: undefined, held: was.held } : a ?? b);
@@ -3558,22 +3717,23 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
         else if (was) shell.stack.top = { x, below: was.below, held: x.held ?? was.below?.held };
       } else if (push && !turn) shell.stack.push(now);
       // The way back that is not known (no change before it) may lead into any listed directory below this one.
-      if (target === '-' && to?.dir === undefined && to?.held === undefined) to = { dir: undefined, held: now.held ?? named ?? unknownTarget(undefined, now.dir, privatePaths, home) };
-      to ??= { dir: undefined, held: now.held ?? named };
+      if (!exactStack && target === '-' && to?.dir === undefined && to?.held === undefined) to = { dir: undefined, held: now.held ?? named ?? unknownTarget(undefined, now.dir, privatePaths, home) };
+      if (!exactStack) to ??= { dir: undefined, held: now.held ?? named };
       // A stack the tracker cannot follow exactly (a turn, an option such as -n, a call that failed and may have left the stack as it was) is replaced
       // by one that never ends and holds the private state of the shell, of the stack before and of the target in every entry: any popd after it
       // leads into a private directory (fail closed), until a plain cd leaves it and no pushd or popd follows.
       // The stack it leaves is replaced even when nothing private is known of it: the entries of a stack that was turned, cleared or
       // changed by a name are none the tracker can tell, and a popd after it must not take the entry the tracker has left in their place.
-      if ((push || pop) && (turn || (!powershell && (failed || words.slice(k + 1).some((w) => /^[-+]./.test(w)))))) {
+      if (!exactStack && (push || pop) && (turn || (!powershell && (failed || words.slice(k + 1).some((w) => /^[-+]./.test(w)))))) {
         unknownStack(now.held ?? was?.held ?? to.held ?? named, true);
       }
-      if (to.dir !== undefined) hit ??= to.held;
-      // A private way back stays when the change may not have happened.
+      if (to?.dir !== undefined) hit ??= to.held;
+      // A private way back stays when the change may not have happened. A pushd or a popd that changes no directory (-n, an error, an entry dropped
+      // below the top) leaves the way back as it is.
       const way = previous ?? shell.oldpwd;
-      previous = (branch || failed) && way?.held !== undefined && now.held === undefined ? way : now;
+      if (to !== undefined) previous = (branch || failed) && way?.held !== undefined && now.held === undefined ? way : now;
       moved = true;
-      if (!branch && !failed) { pwdBound = undefined; oldBound = undefined; } // a change that ran sets PWD and OLDPWD again
+      if (to !== undefined && !branch && !failed) { pwdBound = undefined; oldBound = undefined; } // a change that ran sets PWD and OLDPWD again
       // Out of a private directory only a plain `cd` (in PowerShell also Set-Location, sl, chdir) to a literal path, absolute or starting with . or ..
       // (no variable, glob, ~, - or CDPATH lookup), that is certain to run and whose status is the status of the call (decides), at the top level of a
       // call that did not fail and holds no opaque construct.
@@ -3583,7 +3743,7 @@ function runShell(command, shell, result, powershell, privatePaths, home) {
       // pushd -n / popd -n leave the directory as it is: the private state the change places on the stack or drops from
       // it is kept, and the directory of the shell is not taken from the target or the dropped entry.
       if (noDir) now = { dir: now.dir, held: now.held ?? (turn ? turned : to.held) };
-      else if (now.held === undefined || to.held !== undefined || (plain && to.dir !== undefined)) now = to;
+      else if (to !== undefined && (now.held === undefined || to.held !== undefined || (plain && to.dir !== undefined))) now = to;
     }
     // A call of a name a branch redefined: the call opens the reading, each marker between the bodies returns the
     // shell to the state of the call (the directory, the one before the last change, the stack of pushd and the
