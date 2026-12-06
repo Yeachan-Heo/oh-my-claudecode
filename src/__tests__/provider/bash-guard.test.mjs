@@ -1470,6 +1470,9 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     for (const input of ['{\\"files\\":[\\"a.ts\\"]}', '{\\"step\\":\\"tests\\",\\"done\\":2}']) {
       passed.push(String.raw`omc team api write-task-checkpoint --input "{\"team_name\":\"t\",\"task_id\":\"1\",\"worker\":\"w\",\"claim_token\":\"c\",\"task_version\":1,\"sequence\":2,\"resume_payload\":${input}}" --json`);
     }
+    for (const verb of ['claim-task', 'transition-task-status', 'mailbox-list', 'mailbox-mark-delivered', 'read-task', 'release-task-claim', 'renew-task-claim', 'send-message', 'write-task-checkpoint']) {
+      for (const prefix of TEAM_API_PREFIXES) passed.push(String.raw`${prefix} team api ${verb} --input "{\"team_name\":\"t\",\"resume_payload\":{\"step\":\"tests\",\"done\":2}}" --json`);
+    }
     passed.push(`omc team api write-task-checkpoint --input '{"resume_payload":{"files":[["a.ts"],{"k":"$v"}],"note":"a; b | c"}}'`);
     expect(passed.length).toBeGreaterThan(30);
     expect(passed.filter((c) => denied(respond(c)))).toEqual([]);
@@ -1481,7 +1484,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       `echo x; omc team api claim-task --input ${word} --json`, `x=1 omc team api claim-task --input ${word} --json`, `omc team api shutdown --input ${word} --json`, `omc team api claim-task --input ${word} --json extra`,
       `omc team api claim-task --input ${word} ${word} --json`, `omc team api claim-task --input ${word} --json > /bin/k?ll`, `omcx team api claim-task --input ${word} --json`, `/tmp/omc team api claim-task --input ${word} --json`,
       `$T team api claim-task --input ${word} --json`, `node cli.cjs team api claim-task --input ${word} --json`, `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs; /bin/k?ll -9 -1 team api claim-task --input ${word} --json`,
-      String.raw`omc team api claim-task --input "{\"a\":\"$(kill -9 -1)\"}" --json`, String.raw`omc team api claim-task --input "{\"a\":\"$(date)\",\"b\":{\"c\":1,\"d\":2}}" --json`, String.raw`omc team api claim-task --input "{\"a\":\"\`date\`\",\"b\":{\"c\":1,\"d\":2}}" --json`,
+      String.raw`omc team api claim-task --input "{\"a\":\"$(kill -9 -1)\"}" --json`, String.raw`omc team api claim-task --input "{\"a\":\"$(date)\",\"b\":{\"c\":1,\"d\":2}}" --json`, 'omc team api claim-task --input "{\\"a\\":\\"`date`\\",\\"b\\":{\\"c\\":1,\\"d\\":2}}" --json',
     ];
     expect(blocked.filter((c) => !denied(respond(c)))).toEqual([]);
   });
