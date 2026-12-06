@@ -4566,6 +4566,7 @@ describe('the stack of directories as builtins/pushd.def keeps it', () => {
     ['dirs -- -c is the end of options', rows('pushd -n /data/clients', 'dirs -- -c', 'popd'), [0, 2, 3]],
     // The word of pushd -n is kept as it stands (savestring, l. 302) and read by the cd of a later popd, from where the shell is then.
     ['a relative word of pushd -n is read from the directory of the later popd', rows('cd /data', 'pushd -n clients', 'cd /work/app', 'popd'), [1, 4]],
+    ['a variable the walk knows stands for its value in the word of pushd -n', rows('D=/data/clients', 'pushd -n $D', 'cd /work/app', 'popd'), [0, 1, 3, 4]],
     ['a word of pushd -n that an expansion builds may be any directory', rows('D=$(pick)', 'pushd -n $D', 'cd /work/app', 'popd'), [4]],
     ['a single word an expansion builds may be -n and a directory', rows('o=$(pick)', 'pushd $o', 'cd /work/app', 'popd'), [4]],
     ['a word that may be an option or an index is no word the walk reads', rows('o=$(pick)', 'pushd $o /tmp', 'cd /work/app', 'popd'), [4]],
@@ -4584,6 +4585,12 @@ describe('the stack of directories as builtins/pushd.def keeps it', () => {
     ['a pushd -n in a function runs where the function is called', rows('f() { pushd -n /data/clients; }', 'f', 'popd'), [0, 1, 2, 3]],
   ])('%s', async (label, calls, held) => {
     await expectHeld(calls, held, start(label));
+  });
+
+  it('reads Push-Location and Pop-Location of PowerShell as before: the directory pushed is the one the shell leaves', async () => {
+    const ps = (command) => call('PowerShell', { command });
+    await expectHeld([ps('Push-Location /data/clients'), ps('Set-Location /work/app'), ps('Pop-Location'), ps('Get-Content today.md')], [0], start('powershell'));
+    await expectHeld([ps('Push-Location /work/other'), ps('Set-Location /data/clients'), ps('Pop-Location'), ps('Get-Content today.md')], [1, 3], start('powershell-back'));
   });
 
   it('keeps the entry of pushd -n through the compactions between the calls of the sequence', async () => {
