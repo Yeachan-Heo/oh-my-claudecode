@@ -2761,7 +2761,7 @@ process.exit(0);
       check(r2.status === 1 && out2.cleaned !== true && out2.shutdown && out2.shutdown.outcome === 'skipped' && f.task('aa777006').cleaned === undefined, `reject: ${js({ s: r2.status, o: r2.stdout.slice(0, 300) })}`);
     } finally { deny.restore(); }
     const ok = f.run(['sweep'], f.scenario({}));
-    check(ok.status === 0 && JSON.parse(ok.stdout).plan.some((x) => x.id === 'aa777006' && x.action === 'would_remove'), `with a listable root the record is judged on the evidence again: ${js({ s: ok.status, o: ok.stdout.slice(0, 300) })}`);
+    check(ok.status === 0 && JSON.parse(ok.stdout).plan.some((x) => x.id === 'aa777006' && x.reason === 'below_age'), `with a listable root the record is judged on the evidence again: ${js({ s: ok.status, o: ok.stdout.slice(0, 300) })}`);
   }, 60000);
   const CORRUPT_FILES = {
     aa000001: '{"id": "aa000001", "team": ',
