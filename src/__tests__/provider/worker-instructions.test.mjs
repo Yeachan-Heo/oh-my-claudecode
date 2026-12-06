@@ -1029,6 +1029,15 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(imports('\\@a.md @b.md\n')).toEqual(['/d/b.md']);
     expect(imports('a\\*b @c.md\n')).toEqual(['/d/c.md']);
   });
+  it('(WI-67) the inline reading stays bounded on text that offers a link at every step: many paragraphs of unclosed link openers are read in bounded time and import nothing past the work budget', () => {
+    const paragraph = '[a]('.repeat(2000);
+    const body = `${Array.from({ length: 40 }, () => paragraph).join('\n\n')}\n\n@tail.md\n`; // about 320 KB
+    const t0 = Date.now();
+    const found = instructions.instructionImports(body, '/d', '/h');
+    expect(Date.now() - t0).toBeLessThan(2500);
+    expect(found.length).toBeLessThanOrEqual(1);
+    expect(instructions.instructionImports('[a](x.md) @b.md\n', '/d', '/h')).toEqual(['/d/b.md']); // a well-formed link is read as before
+  });
   it('(WI-26) the pre-read opens the validated resolved target: a queue link retargeted after the validation cannot smuggle the new target in', () => {
     const dir = work({ 'CLAUDE.md': '- @link.md\n' });
     writeFileSync(join(dir, 'plain.md'), 'MARKER-PLAIN-WI26\n');
