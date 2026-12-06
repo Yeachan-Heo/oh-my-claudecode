@@ -43,7 +43,7 @@
 // the action of trap (trap 'kill -9 -1' EXIT; the signal specs are case-insensitive and may carry SIG), and ending another task (provider-task kill, also
 // through node with options). A command whose text holds tmux (or kill-server, kill-session, kill-window) is refused unless the whole command is one plain call of a short list of
 // read-only tmux calls (tmuxRuleDenial): the guard does not read shell syntax for tmux. The program word of every statement (one split, splitStatements: function and case bodies, $( ), <( ), backticks, find -exec, xargs
-// with a replacement string, a launcher and the words behind it) must not be built by an expansion, a brace, a glob or a glob group; text that this shell does not run (quoted spans, here-document bodies) is no program word. Quoting workarounds are
+// with a replacement string, a launcher and the words behind it) must not be built by an expansion, a brace, a glob or a glob group; the rule reads the whole text, also a quoted span and a here-document body (fail closed). Quoting workarounds are
 // dissected: ANSI C escapes are decoded ($'\\x6b\\x69\\x6c\\x6c' is kill) and the command values of wrapper options
 // (su -c and --session-command anywhere in the segment, env -S, flock -c, script -c, runuser -c) are checked, glued, in the long = form and
 // as getopt abbreviations of the long flags, also 3 character ones (su --comm, xargs --a); env with an option and no command prints the environment and
@@ -552,19 +552,15 @@ const segmentScopes = (segments) => {
 };
 const scopeIndexAfter = (segments, at) => { let k = 0; while (k < segments.length && segments[k].from <= at) k++; return k; }; // the first segment that starts behind the position
 // The ranges of the text that are data and not a run: a comment and the body of a here-document. (The ranges of quoted spans come with the text.)
-const heredocSpans = (text) => { // the bodies of the here-documents of the text: [from, to) behind the line that holds the operator, up to the line of the delimiter
-  const out = [];
-  for (const m of text.matchAll(/(?<!<)<<-?[ \t]*([A-Za-z_]\w*)[^\n]*\n/g)) {
-    const from = m.index + m[0].length;
-    const end = text.slice(from).search(new RegExp(`^\\t*${m[1]}\\s*$`, 'm'));
-    out.push({ from, to: end < 0 ? text.length : from + end, name: m[1] });
-  }
-  return out;
-};
 const inertRanges = (text) => {
   const out = [];
   for (const m of text.matchAll(/(?:^|[\s;&|])(#[^\n]*)/g)) out.push([m.index + m[0].length - m[1].length, m.index + m[0].length]);
-  return [...out, ...heredocSpans(text).map(({ from, to }) => [from, to])];
+  for (const m of text.matchAll(/(?<!<)<<-?[ \t]*([A-Za-z_]\w*)[^\n]*\n/g)) {
+    const from = m.index + m[0].length;
+    const end = text.slice(from).search(new RegExp(`^\\t*${m[1]}\\s*$`, 'm'));
+    out.push([from, end < 0 ? text.length : from + end]);
+  }
+  return out;
 };
 const variableWrites = (name, source, nest = 0, scopeAt = Infinity, quoted = [], base = 0) => {
   const text = source.replaceAll(GLUE, ' '); // a quoted span keeps its whitespace as the glue byte: let "pid += 1" is the words of one expression
@@ -1071,9 +1067,7 @@ const processLoopDenial = (plain) => {
 // chroot, nsenter, setpriv, prlimit, numactl, runcon, systemd-run, pkexec, setarch, sg, fakeroot, a proxy or sandbox launcher run it as it stands). The command
 // is not walked: a killer word anywhere behind such a program in the same input is refused (fail-closed; a legitimate kill of the recorded pid after such a
 // call is written as a separate command in its own call). Words are the names in the text, split on every character a name does not carry.
-const OPAQUE_LAUNCHERS = new Set(['parallel', 'chroot', 'nsenter', 'setpriv', 'prlimit', 'numactl', 'runcon', 'systemd-run', 'pkexec', 'setarch', 'linux32', 'linux64', 'sg', 'fakeroot', 'fakechroot', 'dbus-run-session', 'xvfb-run', 'torsocks', 'proxychains', 'proxychains4', 'tsocks', 'faketime', 'unbuffer', 'sshpass', 'cpulimit', 'bwrap', 'firejail', 'nsjail', 'start-stop-daemon', 'rush', 'dtach', 'systemd-inhibit', 'systemd-cat', 'x86_64', 'i386', 'i486', 'i586', 'i686', 'athlon', 'uname26', 'ssh-agent']); // setarch also runs as the name of an architecture (x86_64 prog, i386 prog, uname26 prog): the names that util-linux setarch of this host lists (its links in /usr/bin and the table of the binary), and ssh-agent prog
-// The programs that read commands from stdin or run the words they are given: the body of a here-document that one of them reads is a command line (inertContext).
-const HEREDOC_RUNNERS = new Set([...SHELLS, 'ash', 'busybox', 'source', 'eval', 'xargs', 'ssh', 'su', 'runuser', 'at', 'batch', ...OPAQUE_LAUNCHERS]);
+const OPAQUE_LAUNCHERS = new Set(['parallel', 'chroot', 'nsenter', 'setpriv', 'prlimit', 'numactl', 'runcon', 'systemd-run', 'pkexec', 'setarch', 'linux32', 'linux64', 'sg', 'fakeroot', 'fakechroot', 'dbus-run-session', 'xvfb-run', 'torsocks', 'proxychains', 'proxychains4', 'tsocks', 'faketime', 'unbuffer', 'sshpass', 'cpulimit', 'bwrap', 'firejail', 'nsjail', 'start-stop-daemon', 'rush', 'dtach', 'systemd-inhibit', 'systemd-cat', 'x86_64', 'i386', 'i486', 'i586', 'i686', 'athlon', 'uname26', 'ssh-agent']); // setarch also runs as the name of an architecture (x86_64 prog, i386 prog, uname26 prog): the names that setarch of util-linux 2.41.5 lists (its links in /usr/bin: x86_64, i386, linux32, linux64; the name table of the binary: uname26, i486, i586, i686, athlon), and ssh-agent prog
 const launcherKillerDenial = (text) => {
   const names = (text.match(/[\w./-]+/g) ?? []).map(base);
   const at = names.findIndex((n) => OPAQUE_LAUNCHERS.has(n));
@@ -1623,115 +1617,19 @@ const commandStateDenial = (text) => {
   if (text.includes('$(') && /(?:^|[;&|\n({]\s*|\b(?:then|do|else|elif|while|until|if)\s+)(?:[A-Za-z_]\w*=\S*\s+)*\$\((?!\()/.test(text)) return 'the command word is the output of a command substitution; the command it names is run unchecked, write the command out';
   return pathWriteDenial(text);
 };
-// Text of the command that this shell does not run as a command: the content of a quoted span that holds separators (unmarkQuotes) and the body of a here-document that no shell reads.
-// A separator or a brace inside it starts no command of this shell, so the rule of the program word does not read a match that begins there (rg '(foo|bar)$' src, jq '.a | keys[]',
-// echo "step 1; $HOME", the JSON of omc team api, a markdown line of a heredoc). Inside it only a command substitution runs ($( ) and a backtick pair, in a double-quoted span and in a body whose
-// delimiter is not quoted; a span in single quotes is read like one in double quotes, fail closed): a match that begins in the code of a substitution is read as before. The words of a nested shell (sh -c,
-// eval, trap, watch, su -c, flock -c) are read as a command line of their own by the layers, and the exemption does not touch the checks of kill, tmux and the other walks.
-// A body whose here-document is read by a shell, an interpreter of stdin or a launcher stays read as commands (bash <<EOF, sh <<'EOF' | ..., ssh host <<EOF, . /dev/stdin <<EOF).
-// The quoted spans and here-document bodies of a command read the way bash reads them: a backslash escapes the next character, a single quote ends at the next single quote, a double quote at the next
-// unescaped double quote, a # that starts a word begins a comment, and the body of a here-document runs from the line behind its operator to the line that holds the delimiter alone. The exemption of
-// inertContext relies on the pairing of quotes that the text was built with (a regular expression, which does not know escapes, comments or here-documents): it is granted only when this reading
-// pairs the quotes the same way. Returns null when the text holds what the reading does not follow (ANSI C and localized quoting, a substitution, a backtick or a ${ inside double quotes, an unterminated quote).
-const quoteScan = (s) => {
-  const spans = [];
-  const bodies = [];
-  const pending = [];
-  let i = 0;
-  const hasDelimiter = (line, h) => (h.tabs ? line.replace(/^\t+/, '') : line) === h.name;
-  while (i < s.length) {
-    const c = s[i];
-    if (c === '\\') { i += 2; continue; }
-    if (c === '$' && (s[i + 1] === "'" || s[i + 1] === '"')) return null; // ANSI C and localized quoting
-    if (c === "'") { const e = s.indexOf("'", i + 1); if (e < 0) return null; spans.push([i, e + 1]); i = e + 1; continue; }
-    if (c === '"') {
-      let j = i + 1;
-      while (j < s.length && s[j] !== '"') {
-        if (s[j] === '\\') { j += 2; continue; }
-        if (s[j] === '`' || (s[j] === '$' && (s[j + 1] === '(' || s[j + 1] === '{'))) return null;
-        j++;
-      }
-      if (j >= s.length) return null;
-      spans.push([i, j + 1]);
-      i = j + 1;
-      continue;
-    }
-    if (c === '#' && (i === 0 || /[\s;&|()<>]/.test(s[i - 1]))) { const e = s.indexOf('\n', i); if (e < 0) break; i = e; continue; }
-    if (c === '<' && s[i + 1] === '<' && s[i + 2] !== '<' && s[i - 1] !== '<') {
-      let j = i + 2;
-      const tabs = s[j] === '-';
-      if (tabs) j++;
-      while (s[j] === ' ' || s[j] === '\t') j++;
-      let name = '';
-      let quoted = false;
-      while (j < s.length && !/[\s;&|()<>]/.test(s[j])) {
-        if (s[j] === '\\') { quoted = true; j++; if (j < s.length) name += s[j++]; }
-        else if (s[j] === "'" || s[j] === '"') { const e = s.indexOf(s[j], j + 1); if (e < 0) return null; quoted = true; spans.push([j, e + 1]); name += s.slice(j + 1, e); j = e + 1; }
-        else name += s[j++];
-      }
-      if (name) pending.push({ name, tabs, quoted });
-      i = j;
-      continue;
-    }
-    if (c === '\n' && pending.length) {
-      let at = i + 1;
-      for (const h of pending) {
-        const from = at;
-        let end = -1;
-        while (at <= s.length) {
-          const e = s.indexOf('\n', at);
-          const line = s.slice(at, e < 0 ? s.length : e);
-          if (hasDelimiter(line, h)) { end = at; at = e < 0 ? s.length + 1 : e + 1; break; }
-          if (e < 0) { at = s.length + 1; break; }
-          at = e + 1;
-        }
-        bodies.push({ from, to: end < 0 ? s.length : end, name: h.name, quoted: h.quoted });
-      }
-      pending.length = 0;
-      i = Math.min(at, s.length);
-      continue;
-    }
-    i++;
-  }
-  return { spans, bodies };
-};
-// The regular expression that pairs the quotes of the text (reasonCore) must agree with the reading above, for the spans outside the here-document bodies.
-const quotesAgree = (stripped, scan) => {
-  const inBody = (at) => scan.bodies.some((b) => at >= b.from && at < b.to);
-  const paired = [...stripped.matchAll(/"[^"]*"|'[^']*'/g)].filter((m) => !inBody(m.index));
-  return paired.length === scan.spans.length && paired.every((m, k) => m.index === scan.spans[k][0] && m.index + m[0].length === scan.spans[k][1]);
-};
-const heredocRunner = (text) => /\/dev\/(?:stdin|fd)|\/proc\/self\/fd|(?:^|[\s;&|(){}`])\.\s/.test(text) || (text.match(/[\w./-]+/g) ?? []).some((w) => HEREDOC_RUNNERS.has(base(w)));
-const inertContext = (text, quoted, heredocs) => {
-  const ranges = [...quoted.map(([from, to]) => ({ from, to, code: true })), ...heredocs];
-  if (!ranges.length) return { data: () => false };
-  const inside = new Uint8Array(text.length + 1);
-  const running = new Uint8Array(text.length + 1); // 1: a substitution is open behind this character (the state AFTER the character)
-  for (const r of ranges) {
-    let depth = 0;
-    let tick = false;
-    const arms = /\bcase\b/.test(text.slice(r.from, r.to)); // a `)` ends a case pattern too: with a case in the span a substitution stays open to its end
-    for (let i = Math.max(r.from, 0); i < r.to && i < text.length; i++) {
-      inside[i] = 1;
-      if (!r.code) continue;
-      if (text[i] === '$' && text[i + 1] === '(') { depth++; i++; inside[i] = 1; }
-      else if (text[i] === '`') tick = !tick;
-      else if (depth > 0 && text[i] === '(') depth++;
-      else if (depth > 0 && text[i] === ')' && !arms) depth--;
-      if (depth > 0 || tick) running[i] = 1;
-    }
-  }
-  // data(at, len): the separator or brace of `len` characters at `at` stands in such text and opens no code (the token $( or a backtick that opens one is code: the state behind it is running)
-  return { data: (at, len) => inside[at] === 1 && running[at + len - 1] === 0 };
-};
 // The name of the program of a statement, built by an expansion or a glob: after the assignments and wrappers the walk knows, the command word holds $, a backtick, * ? [ { or a ~ that is not
 // its first character (/usr/bin/tm?x, $T, tm${x}ux, "$PYTHON"); a word glued to a substitution, a brace or a glob group is looked for by expansionAtCommand below. The program that runs is not the one the text names,
 // so any verb of any program could hide behind it; the guard refuses the statement whatever the rest holds. A lone [ or [[ is the test builtin, a lone $! $$ $? $# $- is no program, and name+=value and
 // name[i]=value are assignments. The price: $EDITOR file, "$PYTHON" x.py, $HOME/bin/tool, ./*.sh.
-const BUILT_PROGRAM_MESSAGE = 'the name of the program is built by an expansion or a glob ($, `, * ? [ {, ~ inside the word, an extended glob such as @(a|b), a pair of backticks), so the guard cannot tell which program runs and a program that kills or ends sessions could hide behind it; write the name of the program literally (python3 x.py, vim file, /usr/bin/ls)';
+const BUILT_PROGRAM_MESSAGE = 'the name of the program is built by an expansion or a glob ($, `, * ? [ {, ~ inside the word, an extended glob such as @(a|b), a pair of backticks), so the guard cannot tell which program runs and a program that kills or ends sessions could hide behind it; write the name of the program literally (python3 x.py, vim file, /usr/bin/ls); text with such characters in a quote or a here-document is read the same way: write it with the Write tool, or put it in a file and pass the file';
 const LAUNCHER_ARGUMENT_MESSAGE = 'a launcher (setarch, linux64, x86_64, nsenter, sg, parallel, ssh-agent and the like) runs the program that follows its options, and a word behind it that an expansion or a glob builds ($, `, * ? [ {, ~) can name any program, so the guard cannot tell which program runs; write the words behind the launcher out literally, or run the program without the launcher';
 const FIND_RUN_MESSAGE = 'find -exec runs the word behind it on every found file; that word is built by an expansion or a glob, or it is the {} placeholder (it would run the found files themselves), so the guard cannot tell which program runs; write the program literally (find . -name x -exec ls -l {} \\;)';
 const XARGS_RUN_MESSAGE = 'xargs runs the word behind its options for every input line, and that word holds the replacement string (-I, -i, -J), so the input decides which program runs and the guard cannot tell which; write the program literally and let the replacement stand only in its arguments (xargs -I % ls -l %)';
+// The worker channel of the team mode, as OMC renders it to a worker (src/team/worker-bootstrap.ts, src/team/runtime-v2.ts): the whole instruction is `omc` or `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs`,
+// `team api`, one verb of the closed list of the verbs a worker is told to call, `--input` with ONE word (in single quotes, or in double quotes without $ and backtick, a backslash only before " or \\) and
+// optionally `--json`, and nothing else. Only that instruction is exempt from the rule of the program word (its JSON holds braces that the split of the statements cuts); every other rule reads it.
+const TEAM_API_VERBS = ['claim-task', 'transition-task-status', 'mailbox-list', 'mailbox-mark-delivered', 'read-task', 'release-task-claim', 'renew-task-claim', 'send-message', 'write-task-checkpoint'];
+const TEAM_API_CHANNEL = new RegExp(`^(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge/cli\\.cjs) team api (?:${TEAM_API_VERBS.join('|')}) --input (?:'[^']*'|"(?:[^"\\\\$\`]|\\\\["\\\\])*")(?: --json)?$`);
 const BUILT_ASSIGNMENT = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/;
 const builtWord = (word) => /[$`*?[{]|.~/.test(word);
 const builtProgramName = (t) => {
@@ -1767,7 +1665,6 @@ const continuesCommand = (text, statements, i) => {
 // boundary of the split above, the match itself left out) is only assignments and wrappers, or nothing, or it is a word glued to the match (k$(printf ill)-server, tm{u..u}x), and it is not the value of
 // an assignment (x=$(date)). The split of the statements cuts the word at these characters, so the word is looked for here, on the whole text. A command word that starts with $( or a backtick is refused;
 // behind a launcher (setarch, linux64, ...) every such match is refused, whatever stands in front of it.
-// A match that begins in text that this shell does not run as a command (a quoted span, a here-document body, see inertContext) is no program word.
 const EXPANSION_LIMIT = 2000;
 const arithmeticRanges = (text) => { // $(( ... )): the parentheses of an arithmetic expression are no glob group
   const out = [];
@@ -1780,7 +1677,7 @@ const arithmeticRanges = (text) => { // $(( ... )): the parentheses of an arithm
   }
   return out;
 };
-const expansionAtCommand = (text, statements, inert) => {
+const expansionAtCommand = (text, statements) => {
   const endingAt = new Map(statements.map((s, i) => [s.at, i]));
   let arithmetic = null;
   let seen = 0;
@@ -1793,7 +1690,6 @@ const expansionAtCommand = (text, statements, inert) => {
       arithmetic ??= arithmeticRanges(text);
       if (arithmetic.some(([from, to]) => m.index > from && m.index < to)) continue;
     }
-    if (inert.data(m.index, m[0].length)) continue;
     if (++seen > EXPANSION_LIMIT) return WRAPPER_LIMIT_MSG;
     const before = text.slice(statements[statements[i].start].from, m.index);
     const glued = before.length > 0 && !/\s$/.test(before);
@@ -1973,12 +1869,8 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
   const state = commandStateDenial(text);
   if (state) return state;
   const statements = splitStatements(text);
-  const scan = quoteScan(stripped);
-  const trusted = scan !== null && quotesAgree(stripped, scan); // the quotes are paired as bash pairs them: only then is the text of a quoted span or a here-document body known to be text
-  const spans = trusted ? heredocSpans(text) : [];
-  const alike = trusted && spans.length === scan.bodies.length && spans.every((h, k) => h.name === scan.bodies[k].name); // the bodies of the text are the bodies of the reading, in order; a << inside a comment, a quote or behind a backslash gives a different list
-  const inert = inertContext(text, trusted ? quoted : [], alike && !heredocRunner(text) ? spans.map(({ from, to }, k) => ({ from: from - 1, to, code: !scan.bodies[k].quoted })) : []); // a delimiter with a quote or a backslash makes the body literal: no substitution runs in it
-  const expanded = expansionAtCommand(text, statements, inert);
+  const teamChannel = TEAM_API_CHANNEL.test(String(command).trim());
+  const expanded = teamChannel ? null : expansionAtCommand(text, statements);
   if (expanded) return expanded;
   const listed = processLoopDenial(text);
   if (listed) return listed;
@@ -1988,7 +1880,6 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
   if (behindLauncher) return behindLauncher;
   let bareWords = null;
   for (const [index, { line: segment, from: offset }] of statements.entries()) {
-    const dataStart = index > 0 && inert.data(statements[index - 1].at, statements[index - 1].end.length); // the segment starts inside a quoted span or a here-document body: text, not a command of this shell
     let replacement = null; // the replacement string of xargs -I/-i/-J, which must not be the program word
     let t = redirectCut(segment.trim().split(/\s+/).filter(Boolean)); // redirections and a comment are not the command (2>&1 kill -9 -1 runs kill)
     let n = 0;
@@ -2049,8 +1940,7 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
     }
     if (n >= WRAPPER_LOOP_LIMIT && t.length) return WRAPPER_LIMIT_MSG; // fail-closed: the walk ended inside the wrappers, the command behind them is not analyzed
     if (!t.length) continue;
-    const programRule = !dataStart; // the rules of the program word do not read a segment that is text (quoted span, here-document body)
-    if (programRule && (builtProgramName(t) || (replacement && t[0].includes(replacement))) && !continuesCommand(text, statements, index)) return builtProgramName(t) ? BUILT_PROGRAM_MESSAGE : XARGS_RUN_MESSAGE; // the statement before the segment is only read when the word is suspect
+    if (!teamChannel && (builtProgramName(t) || (replacement && t[0].includes(replacement))) && !continuesCommand(text, statements, index)) return builtProgramName(t) ? BUILT_PROGRAM_MESSAGE : XARGS_RUN_MESSAGE; // the statement before the segment is only read when the word is suspect
     const name = base(t[0]);
     const bareName = stem(name);
     const launcher = launcherName(name, t.slice(1));
@@ -2081,7 +1971,7 @@ function reasonCore(command, config = guardConfig(), depth = 0, context = null, 
     if (REFUSED_BY_NAME.has(name)) return `${name} signals processes selected by user, terminal, command or session, also those of other sessions of the same account; kill the pid you recorded ($!)`;
     if (POWER_COMMANDS.has(name)) return `${name} ends every process of the machine (run level or power change); the lead does it on the host`;
     { const w = signalToolDenial(name, args); if (w) return w; }
-    if (programRule && OPAQUE_LAUNCHERS.has(name) && t.slice(1).some((w) => w !== '[' && w !== '[[' && builtWord(w))) return LAUNCHER_ARGUMENT_MESSAGE; // behind a launcher every word that is built by an expansion or a glob can name the program that runs
+    if (OPAQUE_LAUNCHERS.has(name) && t.slice(1).some((w) => w !== '[' && w !== '[[' && builtWord(w))) return LAUNCHER_ARGUMENT_MESSAGE; // behind a launcher every word that is built by an expansion or a glob can name the program that runs
     { const w = remoteOperandDenial(name, args, (cmd) => reason(cmd, config, depth + 1)); if (w) return w; }
     if (name === 'kill') { const w = killDenial(redirectCut(args), context ? context.text : text, context ? context.at : offset, context ? context.scope : offset, context ? context.quoted : quoted); if (w) return w; }
     if (name === 'pkill' || name === 'killall') { const w = pkillDenial(name, args, context ? context.text : text, context ? context.at : offset, context ? context.scope : offset, context ? context.quoted : quoted); if (w) return w; }

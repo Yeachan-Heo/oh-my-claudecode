@@ -1446,15 +1446,44 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       expect(reasonOf(respond(c)), c).toMatch(/write the program literally and let the replacement stand only in its arguments \(xargs -I % ls -l %\)/);
     }
   });
-  it('(43e) text that this shell does not run is no program word: quoted spans, the JSON of omc team api, markdown and a quoted here-document pass; the code of a substitution inside them is still read', () => {
-    const passed = ["rg '(foo|bar)$' src", 'python3 -c "import sys; print(sys.argv[1])" x', "jq -r '.tasks | keys[]' state.json", 'echo "krok 1; $HOME"', "git commit -m 'fix: handle (a|b) and *.ts; [x]'", "echo '$T x; $U y'", 'echo "$T; ls"',
-      `omc team api write-task-checkpoint --input '{"team_name":"t","task_id":"1","worker":"w","claim_token":"c","task_version":1,"sequence":2,"resume_payload":{"files":["a.ts"]}}' --json`,
-      `omc team api write-task-checkpoint --input '{"resume_payload":{"files":[["a.ts"],{"k":"$v"}],"note":"a; b | c"}}' --json`, "cat > notes.md <<'EOF'\n* first item\n[x] done\n$ cmd\nEOF", 'cat > notes.md <<EOF\n* first item\n[x] done\n$ cmd\nEOF',
-      "cat <<'EOF'\n`date` text\n{\"a\": 1, \"b\": [1,2]}\nEOF", "cat > x.sh <<'EOF'\n$T kill\nEOF", "python3 - <<'EOF'\nprint(a*b)\nEOF", 'echo ${f%.*}', 'ls $(pwd)/*.ts', 'cat <<< $HOME', 'echo {a,b}{c,d}', 'echo ${x:-$(date)}', 'echo $(date) $T', 'echo <(date) *.ts', 'cat <(ls a) *.md', 'tmux capture-pane -t qa-1 -p'];
-    const blocked = ['"$(printf kill)" -9 -1', '"$( {kill,-9,-1} )"', 'echo "x; $(date; {kill,-9,-1})"', 'echo "x; $(printf kill) -9 -1"', '"`printf kill`" -9 -1', 'echo "a" ; "$(printf kill)" -9 -1', 'echo \'$T x\'; $T y', 'echo "(" $T; $T go',
-      'cat <<EOF\n`date` text\nEOF', 'cat <<EOF\n$(printf kill) -9 -1\nEOF', 'cat <<EOF\n$( {kill,-9,-1} )\nEOF', 'cat <<EOF\n`/bin/k?ll -9 -1`\nEOF', 'cat <<EOF\nhi\nEOF\n/bin/k?ll -9 -1', 'cat <<EOF > f\nhi\nEOF\n$T go',
-      '. /dev/stdin <<EOF\n$T go\nEOF', "source /dev/stdin <<'EOF'\n$T go\nEOF", 'bash <<EOF\n/bin/k?ll -9 -1\nEOF', "sh <<'EOF'\n/bin/k?ll -9 -1\nEOF", "cat <<'EOF' | bash\n/bin/k?ll -9 -1\nEOF", "ssh host <<'EOF'\n/bin/k?ll -9 -1\nEOF", "xargs -I % sh <<'EOF'\n$T go\nEOF", "bash -c 'echo hi; $T go'", "eval 'echo hi; $T go'", "sh -c \"rg '(a|b)'; /bin/k?ll -9 -1\""];
-    expect(verdicts(blocked, passed)).toEqual({ missed: [], wrong: [] });
+  // The instructions that OMC renders to a worker: src/team/worker-bootstrap.ts:96, :205-214 and :329 (double quotes with \" and the placeholders as they stand there, team-a and worker-1 for the names), src/team/runtime-v2.ts:1473-1480 (single quotes).
+  const TEAM_API_WORDS = [
+    String.raw`team api claim-task --input "{\"team_name\":\"team-a\",\"task_id\":\"<id>\",\"worker\":\"worker-1\"}" --json`,
+    String.raw`team api send-message --input "{\"team_name\":\"team-a\",\"from_worker\":\"worker-1\",\"to_worker\":\"leader-fixed\",\"body\":\"ACK: worker-1 initialized\"}" --json`,
+    String.raw`team api send-message --input "{\"team_name\":\"team-a\",\"from_worker\":\"worker-1\",\"to_worker\":\"leader-fixed\",\"body\":\"<message>\"}" --json`,
+    String.raw`team api transition-task-status --input "{\"team_name\":\"team-a\",\"task_id\":\"<id>\",\"from\":\"in_progress\",\"to\":\"completed\",\"claim_token\":\"<claim_token>\",\"result\":\"Summary: <what changed>\\nVerification: <tests/checks run>\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session\"}" --json`,
+    String.raw`team api transition-task-status --input "{\"team_name\":\"team-a\",\"task_id\":\"<id>\",\"from\":\"in_progress\",\"to\":\"failed\",\"claim_token\":\"<claim_token>\"}" --json`,
+    String.raw`team api read-task --input "{\"team_name\":\"team-a\",\"task_id\":\"<id>\"}" --json`,
+    String.raw`team api release-task-claim --input "{\"team_name\":\"team-a\",\"task_id\":\"<id>\",\"claim_token\":\"<claim_token>\",\"worker\":\"worker-1\"}" --json`,
+    String.raw`team api renew-task-claim --input "{\"team_name\":\"team-a\",\"task_id\":\"<id>\",\"claim_token\":\"<claim_token>\",\"worker\":\"worker-1\"}" --json`,
+    String.raw`team api mailbox-list --input "{\"team_name\":\"team-a\",\"worker\":\"worker-1\"}" --json`,
+    String.raw`team api mailbox-mark-delivered --input "{\"team_name\":\"team-a\",\"worker\":\"worker-1\",\"message_id\":\"<id>\"}" --json`,
+    String.raw`team api write-task-checkpoint --input "{\"team_name\":\"team-a\",\"task_id\":\"<id>\",\"worker\":\"worker-1\",\"claim_token\":\"<claim_token>\",\"task_version\":<current_task_version>,\"sequence\":<next_sequence>,\"resume_payload\":<safe_boundary_json>}" --json`,
+    String.raw`team api write-task-checkpoint --input "{\"team_name\":\"team-a\",\"task_id\":\"1\",\"worker\":\"worker-1\",\"claim_token\":\"tok\",\"task_version\":3,\"sequence\":<next_sequence>,\"resume_payload\":<safe_boundary_json>}" --json`,
+    `team api claim-task --input '${JSON.stringify({ team_name: 'team-a', task_id: '1', worker: 'worker-1' })}' --json`,
+    `team api transition-task-status --input '${JSON.stringify({ team_name: 'team-a', task_id: '1', from: 'in_progress', to: 'completed', claim_token: '<claim_token>', result: 'Summary: <what changed>\\nVerification: <tests/checks run>\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session' })}' --json`,
+    `team api transition-task-status --input '${JSON.stringify({ team_name: 'team-a', task_id: '1', from: 'in_progress', to: 'failed', claim_token: '<claim_token>' })}' --json`,
+  ];
+  const TEAM_API_PREFIXES = ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs'];
+  it('(43e) the worker channel of the team mode passes with the texts that OMC renders to a worker, in both forms of the program (omc, node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs), and with a payload that holds an array or an object with a comma', () => {
+    const passed = TEAM_API_PREFIXES.flatMap((prefix) => TEAM_API_WORDS.map((w) => `${prefix} ${w}`));
+    for (const input of ['{\\"files\\":[\\"a.ts\\"]}', '{\\"step\\":\\"tests\\",\\"done\\":2}']) {
+      passed.push(String.raw`omc team api write-task-checkpoint --input "{\"team_name\":\"t\",\"task_id\":\"1\",\"worker\":\"w\",\"claim_token\":\"c\",\"task_version\":1,\"sequence\":2,\"resume_payload\":${input}}" --json`);
+    }
+    passed.push(`omc team api write-task-checkpoint --input '{"resume_payload":{"files":[["a.ts"],{"k":"$v"}],"note":"a; b | c"}}'`);
+    expect(passed.length).toBeGreaterThan(30);
+    expect(passed.filter((c) => denied(respond(c)))).toEqual([]);
+  });
+  it('(43k) the exemption of the worker channel is anchored on the whole instruction: another program, a verb off the list, a second word, a statement before or behind it, a substitution or a backtick in the word are read by every rule', () => {
+    const word = String.raw`"{\"team_name\":\"t\",\"task_id\":\"1\",\"worker\":\"w\",\"claim_token\":\"c\",\"task_version\":1,\"sequence\":2,\"resume_payload\":{\"step\":\"tests\",\"done\":2}}"`; // the shape that the rule of the program word refuses without the exemption
+    const blocked = [
+      `omc team api claim-task --input ${word} --json; /bin/k?ll -9 -1`, `omc team api claim-task --input ${word} --json && {kill,-9,-1}`, `omc team api claim-task --input ${word} --json | tm{u..u}x kill-ser`, `omc team api claim-task --input ${word} --json\n/bin/k?ll -9 -1`,
+      `echo x; omc team api claim-task --input ${word} --json`, `x=1 omc team api claim-task --input ${word} --json`, `omc team api shutdown --input ${word} --json`, `omc team api claim-task --input ${word} --json extra`,
+      `omc team api claim-task --input ${word} ${word} --json`, `omc team api claim-task --input ${word} --json > /bin/k?ll`, `omcx team api claim-task --input ${word} --json`, `/tmp/omc team api claim-task --input ${word} --json`,
+      `$T team api claim-task --input ${word} --json`, `node cli.cjs team api claim-task --input ${word} --json`, `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs; /bin/k?ll -9 -1 team api claim-task --input ${word} --json`,
+      String.raw`omc team api claim-task --input "{\"a\":\"$(kill -9 -1)\"}" --json`, String.raw`omc team api claim-task --input "{\"a\":\"$(date)\",\"b\":{\"c\":1,\"d\":2}}" --json`, String.raw`omc team api claim-task --input "{\"a\":\"\`date\`\",\"b\":{\"c\":1,\"d\":2}}" --json`,
+    ];
+    expect(blocked.filter((c) => !denied(respond(c)))).toEqual([]);
   });
   it('(43f) a refusal that is not about starting claude does not carry the sentence about the login token: tmux, kill, a built program name, find, xargs and launchers say their own reason; starting claude keeps it', () => {
     for (const c of ['tmux kill-server', 'kill -9 -1', '/usr/bin/tm?x kill-ser', 'echo /bin/kill | xargs -I % % -9 -1', 'linux64 /bin/k?ll -9 -1', 'find . -exec {} \\;', 'rg tmux src']) {
@@ -1471,27 +1500,38 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       expect(Date.now() - started, `${c.slice(0, 30)} took ${Date.now() - started} ms`).toBeLessThan(1500);
     }
   });
-  it('(43h) the exemption of quoted text and of here-documents lets no probe through: every program-word probe of the rounds, wrapped in the code of a double-quoted substitution, a backtick pair or the body of an unquoted here-document, is still refused', () => {
-    const probes = [...PROGRAM_PROBES, '/usr/bin/tm?x kill-ser', '/usr/bin/tm?x k$(printf ill)-server', '$T kill-ser$x', '$T ki$x', '$T killw -t x', '$(which tmux) k$(printf ill)-server', '`printf t`mux go', 'k`printf ill`l -9 -1', 'tm${x}ux ls', '{kill,-9,-1}', 'true; {kill,-9,-1}', 'echo hi | {kill,-9,-1}', 'x86_64 /bin/k?ll -9 -1']
-      .filter((c) => !/["'\\\n]/.test(c));
-    expect(probes.length).toBeGreaterThan(30);
-    const missed = [];
-    for (const probe of probes) {
-      for (const wrapped of [`echo "$(${probe})"`, `echo "x; $(${probe})"`, `echo "\`${probe}\`"`, `cat <<EOF\n$(${probe})\nEOF`, `cat <<EOF\nx\n\`${probe}\`\nEOF`].filter((w) => !probe.includes('`') || !w.includes('`' + probe))) if (!denied(respond(wrapped))) missed.push(wrapped);
-    }
-    expect(missed).toEqual([]);
-  });
-  it('(43j) a quote that bash does not pair as the text does (escaped, in a comment, in a heredoc body) cannot hide a built program word', () => {
-    const hidden = [
+  it('(43h) the rule of the program word reads the whole text, so a quote, an ANSI C span, a backtick or an arithmetic shift that the guard reads differently from bash cannot hide a built program word', () => {
+    const probes = [
+      "echo $'\\x27' ; {kill,-9,-1} ; echo $'\\x27'",
+      "echo $'\\x27' ; tm{u..u}x kill-ser ; echo $'\\x27'",
+      "cat <<EOF $'\\n' ; {kill,-9,-1} ; echo $'\\n'EOF\nEOF",
+      "echo find \"x';\" ; {kill,-9,-1} ; echo \"x';\"",
+      "git commit --dry-run -m x' b' ; {kill,-9,-1} ; git commit --dry-run -m y' c'",
+      "echo `echo \\\\'; {kill,-9,-1}; echo \\\\'`",
+      "echo `echo \\\\\"; {kill,-9,-1}; echo \\\\\"`",
+      "echo `echo \\\\'; tm{u..u}x kill-ser; echo \\\\'`",
+      "echo $((1<<EOF))\n{kill,-9,-1}\nEOF",
+      "echo $((1<<EOF))\ntm{u..u}x kill-ser\nEOF",
       "echo \\' ; /bin/k?ll -9 -1 ; echo \\'",
-      'echo \\" ; /bin/k?ll -9 -1 ; echo \\"',
       'echo "a \\" b" ; /bin/k?ll -9 -1 ; echo "c"',
       "echo hi # don't\n/bin/k?ll -9 -1\necho it's",
       "cat <<EOF\ndon't\nEOF\n/bin/k?ll -9 -1\necho it's",
-      "echo hi # <<EOF\n/bin/k?ll -9 -1\nEOF",
     ];
-    for (const c of hidden) expect(denied(respond(c)), c).toBe(true);
-    for (const c of ["rg '(foo|bar)$' src", "cat > notes.md <<'EOF'\n* it's\nEOF", 'cat <<E"O"F\n* x\nEOF']) expect(denied(respond(c)), c).toBe(false);
+    expect(probes.filter((c) => !denied(respond(c)))).toEqual([]);
+  });
+  it('(43j) the price of reading the whole text: the program-word refusal of text inside a quote or a here-document says what to do instead (the Write tool, or a file passed by name); the neighbours without the characters pass', () => {
+    const price = [
+      "rg '(foo|bar)$' src", 'python3 -c "import sys; print(sys.argv[1])" x', "jq -r '.tasks | keys[]' state.json", 'echo "krok 1; $HOME"', "echo '$T x; $U y'", 'python3 -c "import json; print(json.dumps({\\"a\\": 1}))"',
+      "cat > notes.md <<'EOF'\n* look at the logs\nEOF", 'cat > notes.md <<EOF\n* first item\n[x] done\nEOF', "cat <<'EOF'\n`date` text\nEOF", "python3 - <<'EOF'\nprint(a*b)\nEOF",
+    ];
+    expect(price.filter((c) => !denied(respond(c)))).toEqual([]);
+    for (const c of price) expect(reasonOf(respond(c)), c).toMatch(/write it with the Write tool, or put it in a file and pass the file/);
+    const passed = ["jq '.a' state.json", 'echo "step 1"', "git commit -m 'fix: handle (a|b) and *.ts; [x]'", "cat <<'EOF'\n{\"a\": 1, \"b\": [1,2]}\nEOF", "cat > notes.md <<'EOF'\nfirst item\nEOF", 'python3 -c "print(1)"', 'echo ${f%.*}', 'ls $(pwd)/*.ts', 'cat <<< $HOME', 'tmux capture-pane -t qa-1 -p'];
+    expect(passed.filter((c) => denied(respond(c)))).toEqual([]);
+    const docs = readFileSync(join(process.cwd(), 'docs', 'HOOKS.md'), 'utf8');
+    expect(docs).toMatch(/so a quote or a here-document does not exempt anything\. The price is a refusal of text that only holds such characters/);
+    expect(docs).toMatch(/Instead write the text with the Write tool, or put it in a file and pass the file/);
+    expect(docs).toMatch(/The exception is the worker channel of the team mode: an instruction that consists only of `omc` or `node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs`/);
   });
   it('(43i) the qa-tester agent file and the docs say what the guard does with the tmux calls of the agent: control refused, capture-pane -p passes, the way out', () => {
     const agent = readFileSync(join(process.cwd(), 'agents', 'qa-tester.md'), 'utf8');
