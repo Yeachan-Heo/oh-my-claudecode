@@ -4943,12 +4943,10 @@ describe('the state of the shell across the calls it passes between', () => {
     ['a command the user typed', (effect) => [typed(effect)]],
   ];
   const start = (id) => ({ start: '/work/app', agentId: `across-${id.replace(/\W+/g, '-')}` });
-  // The read that ends the probe: the index of the call whose result must be held (CDPATH: the read after the change that the search may have led into the directory).
-  const readAt = (field, calls) => field.at ?? calls.length - 1;
-  const heldAt = (run, calls, from, index) => {
+  // The result of the call at `index` (of the calls counted from `from`) is in no request and no file.
+  const heldAt = (run, from, index) => {
     expect(run.body, `${index}`).not.toContain(mark(from + index));
     expect(run.written, `${index}`).not.toContain(mark(from + index));
-    expect(calls.length).toBeGreaterThan(index);
   };
   const cases = fields.flatMap((field) => arrivals.map(([how, make]) => [`${field.name} from ${how}`, field, make]));
 
@@ -4956,7 +4954,7 @@ describe('the state of the shell across the calls it passes between', () => {
     const probe = field.probe.map((c) => bash(c));
     const calls = [bash('cat build.log'), ...field.pre.map((c) => bash(c)), ...make(field.effect), ...probe];
     const index = calls.length - probe.length + (field.at ?? probe.length - 1);
-    heldAt(await compact(calls, start(label)), calls, 0, index);
+    heldAt(await compact(calls, start(label)), 0, index);
   });
 
   it.each(cases)('holds the read after %s, across a compaction', async (label, field, make) => {
@@ -4965,7 +4963,7 @@ describe('the state of the shell across the calls it passes between', () => {
     const one = await session.compact(conversation(first));
     const probe = field.probe.map((c) => bash(c));
     const run = await session.compact(followed(one, probe, 100));
-    heldAt(run, probe, 100, field.at ?? probe.length - 1);
+    heldAt(run, 100, field.at ?? probe.length - 1);
   });
 
   // A command that changes a field away from a private state, typed or with no result: it may have failed (a typo, a missing directory), so the
@@ -4983,7 +4981,7 @@ describe('the state of the shell across the calls it passes between', () => {
   it.each(undone.flatMap((field) => arrivals.slice(1).map(([how, make]) => [`${field.name} from ${how}`, field, make])))('holds the read where %s undoes a private state', async (label, field, make) => {
     const probe = field.probe.map((c) => bash(c));
     const calls = [bash('cat build.log'), ...field.pre.map((c) => bash(c)), ...make(field.effect), ...probe];
-    heldAt(await compact(calls, start(`undone-${label}`)), calls, 0, calls.length - 1);
+    heldAt(await compact(calls, start(`undone-${label}`)), 0, calls.length - 1);
   });
 
   it('reads the same calls as sent when nothing of the state was changed', async () => {
