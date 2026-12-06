@@ -1823,7 +1823,8 @@ process.exit(0);
       check(existsSync(join(teamDirC, predictedC)), 'the foreign occupant was removed by the reject c');
       writeFileSync(stopC, '');
       check(await waitFor(() => h.shutdowns().some((x) => js(x.argv) === js(['team', 'shutdown', lateC, '--force'])), 30000), `the launcher did not remove the suffixed team: ${js(h.shutdowns())}`);
-      check(await waitFor(() => (h.task(rc.id) || {}).team === lateC && (h.task(rc.id) || {}).cleaned, 30000), `the record after the self-removal: ${js(h.task(rc.id))}`);
+      // the cleaned stamp comes from the removal, start_error from the final write of the launcher: wait for the final write before reading start_error
+      check(await waitFor(() => (h.task(rc.id) || {}).team === lateC && (h.task(rc.id) || {}).cleaned && (h.task(rc.id) || {}).start_exit_code === 0, 30000), `the record after the self-removal: ${js(h.task(rc.id))}`);
       check(h.task(rc.id).start_error === 'cancelled while the team was starting', js(h.task(rc.id)));
       check(existsSync(join(teamDirC, predictedC)), 'the foreign occupant removed after the self-removal');
     } finally { try { unlinkSync(stopC); } catch { /* already absent */ } }
