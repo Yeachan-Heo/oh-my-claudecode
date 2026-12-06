@@ -1209,15 +1209,16 @@ async function teamLiveSignal(z) {
   return configState === 'unreadable' ? { unavailable: true } : { live: 'team_state_active' }; // a broken config is undecided, a manifest-only state can still be starting
 }
 // A team state of this task is on disk: the recorded name unless its state carries another task's text, or a state
-// under a suffixed name of this task. Three results: true (a state is there), false (provably none), null (the state
-// root cannot be resolved or read: the presence is unknown, and an unknown never holds a stamp and never ends a fast
-// path - the task stays judged by the live signal instead).
+// under a suffixed name of this task. Three results: true (a state is there), false (provably none: no entry matches,
+// or the state root is missing outright - no state can live under a missing root), null (unknown: the root cannot be
+// resolved, or reading it fails with something other than its absence - permissions, I/O, a file in its place). An
+// unknown never holds a stamp and never ends a fast path; the task stays judged by the live signal instead.
 const teamRootOf = (z) => teamStateDir(z.cwd || process.cwd());
 async function taskTeamStatePresent(z, id) {
   let root;
   try { root = await teamRootOf(z); } catch { return null; }
   let entries;
-  try { entries = readdirSync(root); } catch { return null; }
+  try { entries = readdirSync(root); } catch (err) { if (err && err.code === 'ENOENT') return false; return null; } // a missing root proves the absence (no state can live under it), another failure is unknown
   const subject = taskSubject(id);
   const re = taskTeamPattern(id);
   return entries.some((w) => (w === z.team ? ownedState(join(root, w), subject) !== false : re.test(w)));
