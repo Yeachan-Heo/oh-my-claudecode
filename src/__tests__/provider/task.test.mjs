@@ -2650,7 +2650,7 @@ process.exit(0);
     const sweepLog = () => { try { return readFileSync(join(f.tasks, 'sweep.log'), 'utf8'); } catch { return ''; } };
     check(await waitFor(() => /auto cleanup of aa999001: kept \(team_state_unavailable\)/.test(sweepLog()), 10000), `sweep log: ${sweepLog().slice(-600)}`);
   }, 60000);
-  it('(F9) a repeated reject whose team-state lookup is unknown: a rejected and cleaned record over a file in the place of the state team directory - the rejection fast path does not run over an unknown, the shutdown is attempted and its honest row fails (exit 1, cleaned false), the decision is recorded and no new stamp is written', async () => {
+  it('(F9) a repeated reject whose team-state lookup is unknown: a rejected and cleaned record over a file in the place of the state team directory - the rejection fast path does not run over an unknown, no shutdown is made by a recorded name that the unlistable state root cannot vouch for, the honest row is skipped (exit 1, cleaned false), the decision is recorded and no new stamp is written', async () => {
     const f = fixture();
     const teamDir = await teamDirOf(f);
     mkdirSync(dirname(teamDir), { recursive: true });
@@ -2658,8 +2658,8 @@ process.exit(0);
     f.put('aa999002', { id: 'aa999002', team: 'ptask-aa999002-x', start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: 'ptask-aa999002 x', rejected: '2026-01-01T03:00:00.000Z', cleaned: '2026-01-01T03:05:00.000Z' });
     const r = f.run(['reject', 'aa999002'], f.scenario({}));
     const out = JSON.parse(r.stdout);
-    check(r.status === 1 && out.cleaned === false && out.shutdown && out.shutdown.outcome === 'failed', `reject: ${js({ s: r.status, o: r.stdout.slice(0, 300), e: r.stderr.slice(0, 300) })}`);
-    check(f.shutdowns().length === 1 && f.shutdowns().at(-1).argv[2] === 'ptask-aa999002-x', `shutdowns: ${js(f.shutdowns())}`);
+    check(r.status === 1 && out.cleaned === false && out.shutdown && out.shutdown.outcome === 'skipped', `reject: ${js({ s: r.status, o: r.stdout.slice(0, 300), e: r.stderr.slice(0, 300) })}`);
+    check(f.shutdowns().length === 0, `shutdowns: ${js(f.shutdowns())}`);
     const z = f.task('aa999002');
     check(typeof z.rejected === 'string' && z.rejected !== '2026-01-01T03:00:00.000Z' && z.cleaned === '2026-01-01T03:05:00.000Z', `the record: ${js(z)}`);
     check(statSync(teamDir).isFile(), 'the unreadable root was touched');

@@ -74,7 +74,7 @@
 // whose shutdown was preserved takes the shutdown again (0 removed, 5 preserved, 1 failed). A lookup of the state
 // that cannot decide (permissions, I/O, a file in the place of the state root) is unknown: it never holds a stamp -
 // sweep reports the task as kept with reason team_state_unavailable instead of skipping it as already_cleaned, and
-// the rejection fast path does not run over an unknown (the shutdown attempt answers with its honest row). The same
+// the rejection fast path does not run over an unknown (the row answers honestly: skipped, or the outcome of a shutdown). The same
 // goes for the listing of the names under the state root (a suffixed name of this task next to the recorded one): a
 // failed listing is unknown, never an empty set - the recorded name alone then decides nothing (sweep keeps the task,
 // reject and kill shut nothing down by that name, a removal of the recorded name does not stamp). The
@@ -1423,7 +1423,7 @@ async function rejectCommand(rest) {
   // task wrote does not hold once the team appears (a launcher that died before it answered the cancellation included),
   // and a rejection whose shutdown was preserved left the team behind. A lookup that cannot decide (permissions, I/O,
   // a file in the place of the state root) is unknown: the fast path does not run either - the stamp does not hold in
-  // the row, and the shutdown below answers with its honest outcome (0 removed, 5 preserved, 1 failed).
+  // the row, and the row below answers honestly (skipped when the recorded name cannot be vouched for, else the outcome of the shutdown: 0 removed, 5 preserved, 1 failed).
   const stateGone = (await taskTeamStatePresent(z, id)) === false; // proven absence only; an unknown never ends the fast path
   if (!stateGone && z.cleaned) out.cleaned = false; // a stamp over a state that exists: the shutdown below runs
   if (z.rejected && stateGone) { console.log(JSON.stringify(out)); process.exit(EXIT.OK); } // the rejection is persisted and no team state of the task exists: nothing left to do
