@@ -852,7 +852,7 @@ describe('the trace of a call held for its directory', () => {
   it('names the private path, once, also when the command is long', async () => {
     const long = `wc -l ${'a'.repeat(300)}`;
     const run = await compact([bash('cd /home/u/vault'), bash('cat today.md'), bash(long)]);
-    expect(traceOf(run, 'cat today.md')).toBe('[compacted] Bash(cat today.md [private path /home/u/vault]) - result of 611 chars removed: withheld, the call names a private path or may run in one; to read a public file give its full path, or use a plain cd to a public directory first, as cd ./name or cd with an absolute path, since a bare name may be searched through CDPATH and a target with a variable, a substitution, a glob or a backslash is not read, so write the full literal path');
+    expect(traceOf(run, 'cat today.md')).toBe('[compacted] Bash(cat today.md [private path /home/u/vault]) - result of 611 chars removed: withheld, the call names a private path or may run in one; to read a public file give its full path, or use a plain cd to a public directory first, as cd ./name or cd with an absolute path, since a bare name may be searched through CDPATH and an expansion or a glob is not read, so write the literal path');
     expect(traceOf(run, 'wc -l')).toContain('a [private path /home/u/vault]) - result of');
     expect(traceOf(run, 'wc -l').indexOf(')') - '[compacted] Bash('.length).toBe(200);
     expect(traceOf(run, 'cd /home/u/vault')).toMatch(/^\[compacted\] Bash\(cd \/home\/u\/vault\) - result of 611 chars removed: withheld, .* \[dir [a-z0-9]+\]$/);
