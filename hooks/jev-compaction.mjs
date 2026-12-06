@@ -3233,6 +3233,7 @@ function bindVariables(vars, c, record, nameRef) {
     const binding = new RegExp(`(?<![\\w$])${name}(?:\\+?=|\\[${binds ? '|$' : ''})`);
     if (words.some((w) => binding.test(w))) drop(name);
   }
+  // The table is cleared at every command behind a reference, before the command reads it, so a value recorded here would never be read; it is not recorded.
   if (record && !nameRef) {
     const rest = words.slice(words[0] === 'export' ? 1 : 0);
     const sets = rest.map((w) => /^(\w+)=(.+)$/.exec(w));
