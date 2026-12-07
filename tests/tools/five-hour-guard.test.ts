@@ -4738,7 +4738,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
-  it('a program of another hook that the PATH of the guard does find is still looked up on the PATH of the session when the command and the settings give no PATH: a file that the guard knows does not tell which one runs, so the guard keeps the file when the name is that of a file the guard writes; a PATH of the command or of the settings settles it as before', () => {
+  it('a program of a command with no PATH of its own is looked up on the PATH of the guard process (a stated assumption, variant B): a file of the guard of its name in a directory of that PATH before the program is refused as a shadow, and where that PATH does not have the directory the command is not read to its end; a PATH of the command or of the settings settles it as before', () => {
     const f = fixture('foreign-session-path-shadow', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project-bin');   // first on the PATH of the session
     const usr = join(f.dir, 'usr-bin');   // on the PATH of the guard and after the first on the one of the session
@@ -4761,12 +4761,15 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(spawnSync('sh', ['-c', 'audit'], { encoding: 'utf8', env: guardOnly }).stdout, 'the guard finds the other one').toBe('guard\n');
     for (const command of ['audit', 'exec audit', 'command audit', 'env audit --flag', 'true; audit', "sh -c 'audit --flag'", 'FOO=1 audit', '[ -f x ] || audit']) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
-        for (const env of [guardOnly, sessionEnv]) {   // (a guard that has both directories, in either order, does not know the PATH of the session either)
-          const r = start(command, { [key]: audit }, {}, env);
-          expectUnread(r, key, `${command} as ${key}`);
-          expect(r.stderr).not.toMatch(/Traceback/);
-          expect(readText(audit), `${command} as ${key}: the program is intact`).toBe(text);
-        }
+        const unseen = start(command, { [key]: audit }, {}, guardOnly);   // the PATH of the guard has no directory of that file: the program is not known, so the command is not read to its end
+        expectUnread(unseen, key, `${command} as ${key} with the PATH of the guard`);
+        expect(readText(audit), `${command} as ${key}: the program is intact`).toBe(text);
+        // the PATH of the guard process has that directory first: variant B takes it for the PATH of the session, so the file of the guard there is refused as a shadow, which is the program of that name
+        const shadowed = start(command, { [key]: audit }, {}, sessionEnv);
+        expect(shadowed.status, `${command} as ${key} with the PATH of the session: ${shadowed.stdout}${shadowed.stderr}`).toBe(2);
+        expect(shadowed.stderr, `${command} as ${key}`).toMatch(/comes before the program itself/);
+        expect(shadowed.stderr).not.toMatch(/Traceback/);
+        expect(readText(audit), `${command} as ${key}: the program is intact`).toBe(text);
       }
     }
     // a PATH that the command or the settings give is the PATH of the hook: it settles which file is meant (the collision of an earlier test)
