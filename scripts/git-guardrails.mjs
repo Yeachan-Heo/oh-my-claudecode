@@ -635,7 +635,7 @@ function parsedSubcommands(source, tokens, heredocs = []) {
 // ways (ambiguous: an apostrophe is a quote or data there), or that cannot be ended within the scan limit, the budget or the text, is
 // refused the same way, and so is an unclosed $[, a backslash-newline that bash joins into an opener or into $', and a backslash-newline
 // in the text that bash joins into the end of $(( or (( (inside the expression or between its two closing parentheses). The splitter runs first and
-// keeps its own label for a git command it finds before that point. The /dev guard and the shell checks do not read the tokenizer's errors.
+// keeps its own label for a git command it finds before that point. The /dev guard and the shell checks refuse the same two errors (too-deep and ambiguous) with the same labels (dev-guard.mjs).
 const TOO_DEEP_LABEL = 'nest too deep to inspect';
 const AMBIGUOUS_LABEL = 'ambiguous arithmetic end to inspect';
 function parsedDestructiveLabel(command, seen = new Set()) {
