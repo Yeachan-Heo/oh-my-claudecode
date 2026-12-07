@@ -3954,14 +3954,14 @@ async function askJev($, cfg, state, questions, deadline, note) {
     for (const resolve of wake) resolve();
   };
   // The body is made before the request counts as sent: a failure before the fetch call leaves note.sent unset, so the caller gives its admission back.
-  const body = wellFormedBody({ model: cfg.model, state, questions });
+  const requestBody = wellFormedBody({ model: cfg.model, state, questions });
   gate.parallelOpen++;
   let response;
   try {
     const answer = $.http.fetch(cfg.endpoint, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}` },
-      body,
+      body: requestBody,
     });
     note.sent = true;
     note.release = release;
