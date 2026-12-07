@@ -439,7 +439,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const started = Date.now();
     expect(denied(respond(thread)), 'the command of the thread is refused').toBe(true);
     expect(Date.now() - started, 'the glob match of the built names is linear, not a regular expression with adjacent .* pairs').toBeLessThan(2000);
-    const yes = ['echo 1 > /sys/fs/cgroup/user.slice/cgroup.k?ll', 'echo 1 > /sys/fs/cgroup/cgroup.fr??ze', 'echo b > /proc/sysrq-trigg?r'];
+    const yes = ['echo 1 > /sys/fs/cgroup/user.slice/cgroup.k?ll', 'echo 1 > /sys/fs/cgroup/cgroup.fr??ze', 'echo b > /proc/sysrq-trigg?r', 'echo 1 > cgroup.f???ze', 'echo 1 > cgroup.fre?ze', 'echo 1 > /sys/fs/cgroup/x/cgroup.k??l', 'echo b > /proc/sysrq-tr??ger'];
     expect(refusedOf(yes), 'the cgroup control files and sysrq behind a glob are refused').toEqual([]);
     expect(why('echo 1 > /sys/fs/cgroup/user.slice/cgroup.k?ll')).toMatch(/built by a glob/);
   });

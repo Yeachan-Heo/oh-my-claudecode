@@ -231,7 +231,7 @@ const programExpansionScan = (text, nest) => {
 };
 // A word that a glob, a brace or an expansion builds from literal pieces (k?ll, print?nv, e[n]v, ki$(printf ll), tm{u..u}x, {printenv,}) is read as a pattern wherever it stands, also behind a
 // launcher the guard does not list: when it can spell a word of the two lists the command is refused. A word that is only an expansion or only wildcards is no pattern here. The word is matched
-// whole and in every part separated by `.`, `/` and `\` (each member and each suffix from a dot), like the literal rule reads the `kill` of `cgroup.kill` behind the dot; the price: `ls src/k*.ts`
+// whole and in every part separated by `.`, `/` and `\` (each member and each suffix from a separator), like the literal rule reads the `kill` of `cgroup.kill` behind the dot; the price: `ls src/k*.ts`
 // is refused like `ls s*`, because the member `k*` can spell `kill`.
 const BUILT_NAMES = [...new Set([...STOP_WORDS, ...ENV_WORDS, 'init'])];
 const BUILT_MAX_NAME = Math.max(...BUILT_NAMES.map((n) => n.length));
@@ -260,9 +260,9 @@ const builtWordDenial = (plain, nest = 0) => {
   for (const word of masked.split(/[\s;&|()<>{}]+/)) {
     if (!/[\uE000\uE001]/.test(word)) continue;
     if (!/[^\uE000\uE001./\\]/.test(word)) continue; // a word that is only wildcards and separators is no pattern
-    const pieces = [word, ...word.split(/[./\\]/)];
-    const dotted = word.split('.');
-    for (let k = 1; k < dotted.length; k++) pieces.push(dotted.slice(k).join('.')); // each suffix from a dot (cgroup.k?ll -> cgroup.k?ll, k?ll), like the literal rule reads the kill behind the dot
+    const members = word.split(/[./\\]/);
+    const pieces = [word, ...members];
+    for (let k = 1; k < members.length; k++) pieces.push(members.slice(k).join('.')); // each suffix from a separator (cgroup.k?ll -> cgroup.k?ll, k?ll; /sys/fs/cgroup/cgroup.fr??ze -> cgroup.fr??ze, fr??ze), like the literal rule reads the kill behind any separator
     for (const piece of pieces) {
       let literals = 0;
       for (const ch of piece) if (ch !== '\uE000' && ch !== '\uE001' && ch !== '.' && ch !== '/' && ch !== '\\') literals++;
