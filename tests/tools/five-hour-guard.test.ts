@@ -3135,6 +3135,52 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(missing.stderr).toMatch(/not read to its end/);
   });
 
+  it('a bare program name is looked up only in a PATH that is known where the command runs: after a cd that fails, follows && or a pipe, stands in a branch, in front of env, in a function, is popped, takes two operands or runs in sh -c, after a PATH before env -i, with ~ or with a relative entry where nothing moved, the file of the guard named ls is refused, also when a directory of the known PATH holds that file (ls is a program of the PATH of the guard in every system)', () => {
+    const f = fixture('foreign-program-known-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const hooks = join(f.dir, 'hooks');
+    const other = join(f.dir, 'other');
+    const missing = join(f.dir, 'nonexistent');
+    mkdirSync(join(hooks, 'bin'), { recursive: true });
+    mkdirSync(other);
+    const state = join(hooks, 'bin', 'ls');   // the file of the guard: ls in bin, below a directory that a cd names; it does not exist yet
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const start = (command: string, env: Record<string, string> = {}) => {
+      writeFileSync(f.settings, JSON.stringify({ env, hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    const refused = [
+      `cd ${missing}; PATH=bin ls`, `cd ${hooks}; PATH=bin ls`, `env -C ${hooks} PATH=bin ls`, `cd ${hooks} && cd ${missing}; PATH=bin ls`,
+      `true && cd ${hooks}; PATH=bin ls`, `cd ${hooks}; if true; then cd ${other}; fi; PATH=bin ls`, `env cd ${hooks}; PATH=bin ls`, `pushd -n ${hooks}; PATH=bin ls`,
+      `cd ${hooks} ${other}; PATH=bin ls`, `cd ${f.dir}; sh -c 'cd hooks; PATH=bin ls'`, `f() { cd ${hooks}; }; f; PATH=bin ls`, `cd ${hooks}; popd; PATH=bin ls`,
+      `PATH=/x env -i ls`, `CMD='python3 ls'; PATH=/usr/bin $CMD`, `PATH=~/bin ls`, `PATH=bin ls`,
+    ];
+    for (const command of refused) {
+      const r = start(command);
+      expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, command).toMatch(/not read to its end/);
+      expect(r.stderr, command).not.toMatch(/Traceback/);
+    }
+    // a known PATH whose directories do not hold the file of the guard, and a cd to a directory that is not the one of the file: the program is not the file
+    for (const command of [`cd ${other}; PATH=bin ls`, 'PATH=/nonexistent/safe ls']) {
+      const r = start(command);
+      expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
+    }
+    // a PATH of the settings with a NUL character names no directory that can be read: the command is refused, and the guard does not fail
+    const nul = start('ls', { PATH: `${hooks}/bin\u0000` });
+    expect(nul.status, `${nul.stdout}${nul.stderr}`).toBe(2);
+    expect(nul.stderr).toMatch(/not read to its end/);
+    expect(nul.stderr).not.toMatch(/Traceback/);
+    // the file exists now: the known PATH holds it, so it is the program that runs and the guard names it
+    writeFileSync(state, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    for (const command of [`cd ${hooks}; PATH=bin ls`, `cd ${hooks}; PATH=/usr/bin:bin ls`, `env -C ${hooks} PATH=bin ls`]) {
+      const r = start(command);
+      expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, command).toContain(`"state_file" (${state}) and "program of another hook" (${state}) are the same file`);
+    }
+    expect(readText(state), 'the program is intact').toBe('#!/bin/sh\nexit 0\n');
+  });
+
   it('a quoted word that starts with an operator character is a word and a file name (python3 \';audit\', \'&&audit\', \'|audit\', \'>audit\'); a real operator between two commands is no file of its own', () => {
     const f = fixture('foreign-operator-words', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
