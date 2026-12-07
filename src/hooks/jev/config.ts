@@ -112,7 +112,16 @@ export interface JevConfig {
   logContext: boolean;
 }
 
-export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig {
+/**
+ * The part of the configuration that the state of the points and of the breaker needs. It names no directory, so
+ * reading it starts no process; parseJevConfig adds the log directory, which asks git for the project root.
+ */
+export type JevCoreConfig = Pick<
+  JevConfig,
+  'apiKey' | 'masterOff' | 'points' | 'allPoints' | 'activatedPoints' | 'offPoints' | 'shadowPoints' | 'activateAll' | 'endpoint'
+>;
+
+export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfig {
   const raw = env.OMC_JEV?.trim();
   const masterOff = raw === 'off';
   const points = new Set<string>();
@@ -154,12 +163,6 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig 
       }
     }
   }
-  const pointExcerptChars: Record<string, number> = {};
-  for (const [key, value] of Object.entries(env)) {
-    const match = /^OMC_JEV_EXCERPT_CHARS_([A-Z0-9_]+)$/.exec(key);
-    const parsed = match ? positiveInt(value, 0) : 0;
-    if (match && parsed > 0) pointExcerptChars[match[1]] = parsed;
-  }
   return {
     apiKey: env.TYPESAFE_API_KEY || null,
     masterOff,
@@ -169,11 +172,24 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig 
     offPoints,
     shadowPoints,
     activateAll,
+    endpoint: env.OMC_JEV_ENDPOINT || JEV_DEFAULT_ENDPOINT,
+  };
+}
+
+/** The whole configuration of the hooks and of `omc jev status`; the log directory defaults to the project's state. */
+export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig {
+  const pointExcerptChars: Record<string, number> = {};
+  for (const [key, value] of Object.entries(env)) {
+    const match = /^OMC_JEV_EXCERPT_CHARS_([A-Z0-9_]+)$/.exec(key);
+    const parsed = match ? positiveInt(value, 0) : 0;
+    if (match && parsed > 0) pointExcerptChars[match[1]] = parsed;
+  }
+  return {
+    ...parseJevCore(env),
     timeoutMs: positiveInt(env.OMC_JEV_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, MAX_TIMER_DELAY_MS),
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS, DEFAULT_EXCERPT_CHARS),
     pointExcerptChars,
-    endpoint: env.OMC_JEV_ENDPOINT || JEV_DEFAULT_ENDPOINT,
     model: (env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL,
     logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(), 'state', 'jev'),
     logMaxBytes: positiveInt(env.OMC_JEV_LOG_MAX_MB, 0, MAX_LOG_MB) * BYTES_PER_MB,
@@ -232,7 +248,7 @@ export function isJevStateOmitIdsEnabled(env: NodeJS.ProcessEnv = process.env): 
 }
 
 /** Master gate: is Jev enabled at all, independent of per-point state? */
-export function isJevEnabled(config: JevConfig): boolean {
+export function isJevEnabled(config: Pick<JevCoreConfig, 'apiKey' | 'masterOff'>): boolean {
   return config.apiKey !== null && !config.masterOff;
 }
 
@@ -244,7 +260,7 @@ export function isJevEnabled(config: JevConfig): boolean {
  */
 export function pointState(
   point: string,
-  config: JevConfig,
+  config: JevCoreConfig,
   activated: ReadonlySet<string> = ACTIVATED_POINTS,
 ): 'off' | 'shadow' | 'active' {
   if (!isJevEnabled(config)) return 'off';
