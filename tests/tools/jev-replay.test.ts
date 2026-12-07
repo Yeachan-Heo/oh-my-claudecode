@@ -24,7 +24,12 @@ const SCORE_SET = {
   iteration_progress: {
     type: 'score',
     instructions: 'How much progress?',
-    criteria: { no_progress: 'No progress', substantial_progress: 'Substantial progress' },
+    criteria: {
+      no_progress: 'No progress',
+      minor_progress: 'Minor progress',
+      moderate_progress: 'Moderate progress',
+      substantial_progress: 'Substantial progress',
+    },
   },
 };
 
@@ -195,6 +200,11 @@ function replay(args: string[], keys: { a?: string; b?: string } = { a: KEY_A, b
 /** The options of a run over the log, the questions file and two endpoints. */
 function runArgs(log: string, endpointA: string, endpointB: string, extra: string[] = []): string[] {
   return ['--log', log, '--questions', questionsFile, '--endpoint-a', endpointA, '--endpoint-b', endpointB, ...extra];
+}
+
+/** The result column of a run's TSV output, one entry per replayed row; the header (the first line) is not counted. */
+function results(stdout: string): string[] {
+  return stdout.split('\n').slice(1, -1).map((line) => line.split('\t')[0]);
 }
 
 /** The states of the requests an endpoint received, as their n values. */
@@ -471,6 +481,57 @@ describe('jev_replay.mjs with two stub endpoints', () => {
     }
   });
 
+  it('leaves a choice that is not a string undetermined: no agreement, also when both endpoints give the same value', async () => {
+    // Row 1: the endpoints agree. Row 2: both give the number 2, which is no choice, so equal values are not agreement.
+    // Rows 3 and 4: one endpoint gives a number or null, the other a choice. An undetermined row has an empty result.
+    const choiceReply = (choice: unknown, model: string): Reply => ({
+      body: { answers: { tone: { type: 'choice', choice, confidence: 0.6 } }, model },
+    });
+    const A: unknown[] = ['', 'formal', 2, 2, 'casual'];
+    const B: unknown[] = ['', 'formal', 2, 'formal', null];
+    const a = await startStub((state) => choiceReply(A[(state as { n: number }).n], 'stub-a-1'));
+    const b = await startStub((state) => choiceReply(B[(state as { n: number }).n], 'stub-b-1'));
+    try {
+      const questions = scratch('tone-questions.json', JSON.stringify({
+        tone: { type: 'choice', instructions: 'Which tone?', criteria: { formal: 'formal tone', casual: 'casual tone' } },
+      }));
+      const log = logFile([1, 2, 3, 4].map((n) => row({ n }, { answers: { tone: { type: 'choice', choice: 'formal', confidence: 0.9 } } })));
+      const r = await replay(['--log', log, '--questions', questions, '--endpoint-a', a.url, '--endpoint-b', b.url]);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout.split('\n')[0]).toBe(HEADER);
+      expect(results(r.stdout)).toEqual(['1', '', '', '']);
+      expect(ns(b)).toEqual([1, 2, 3, 4]);
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
+  it('compares score answers through the CLI; a score outside the scale of its question is undetermined, never agreement', async () => {
+    // iteration_progress has four criteria, so its scale is 0 to 3: 0 and 3 are in it, -1 and 4 are not.
+    // Row 1 agrees, row 2 agrees at the top of the scale, row 3 disagrees. Rows 4 and 5 are outside on both endpoints,
+    // row 6 outside on B only, row 7 outside on A only.
+    const A: number[] = [0, 2, 3, 0, 4, -1, 1, 9];
+    const B: number[] = [0, 2, 3, 1, 4, -1, 9, 2];
+    const scoreReply = (score: number, model: string): Reply => ({
+      body: { answers: { iteration_progress: { type: 'score', score, confidence: 0.6 } }, model },
+    });
+    const a = await startStub((state) => scoreReply(A[(state as { n: number }).n], 'stub-a-1'));
+    const b = await startStub((state) => scoreReply(B[(state as { n: number }).n], 'stub-b-1'));
+    try {
+      const questions = scratch('score-scale-questions.json', JSON.stringify(SCORE_SET));
+      const log = logFile([1, 2, 3, 4, 5, 6, 7].map((n) => row({ n }, { answers: { iteration_progress: { type: 'score', score: 2, confidence: 0.9 } } })));
+      const r = await replay(['--log', log, '--questions', questions, '--endpoint-a', a.url, '--endpoint-b', b.url]);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout.split('\n')[0]).toBe(HEADER);
+      expect(results(r.stdout)).toEqual(['1', '1', '0', '', '', '', '']);
+      expect(ns(b)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
   it('replays only the rows of --point, and needs no key when no row is sent', async () => {
     const log = logFile([row({ n: 1 })]);
     const r = await replay(runArgs(log, 'https://reference.example/', 'https://candidate.example/', ['--point', 'compaction']), {});
@@ -536,7 +597,7 @@ describe('jev_replay.mjs with two stub endpoints', () => {
       expect(r.stdout).toBe([HEADER, '1\t0.700000\tloop-continuation\tstub-b-1', '0\t0.600000\tloop-continuation\tstub-b-1', '\t\tloop-continuation\t', ''].join('\n'));
       expect(ns(a)).toEqual([1, 2, 3]);
       expect(ns(b)).toEqual([1, 2, 3]);
-      expect(a.seen[0].body.questions).toEqual({ iteration_progress: { type: 'score', instructions: 'How much progress?', criteria: ['No progress', 'Substantial progress'] } });
+      expect(a.seen[0].body.questions).toEqual({ iteration_progress: { type: 'score', instructions: 'How much progress?', criteria: ['No progress', 'Minor progress', 'Moderate progress', 'Substantial progress'] } });
       expect(r.stderr).toContain('jev_replay: log rows 6, not JSON 0, bad point 0, other point 0, no answer 0, other question set 3, no state 0; replayed 3');
       expect(r.stderr).toContain('endpoint B: requests 3, answered 2, failed http-503 1');
     } finally {
