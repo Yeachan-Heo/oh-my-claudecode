@@ -415,11 +415,17 @@ describe('git-guardrails hook', () => {
     ["fish -c 'echo ok' -C 'git push -f'", 'git push'],
     ["fish -c 'echo ok' --init-command='git push -f'", 'git push'],
     ["fish -c 'echo ok' -c 'git push -f'", 'git push'],
+    // fish's long --command: the options after it go on as well, so a -C or --init-command after the script is read.
+    ["fish --command 'echo ok' -C 'git push -f'", 'git push'],
+    ["fish --command='echo ok' --init-command='git push -f'", 'git push'],
     // csh and tcsh: a -D whose value ends in c is still a -D, and the -c after it is read.
     ["tcsh -Dc -c 'git push -f'", 'git push'],
     // zsh and yash: -o takes the rest of its word, so the -c after -oerrexit is read.
     ["zsh -oerrexit -c 'git push -f'", 'git push'],
     ["yash -oerrexit -c 'git push -f'", 'git push'],
+    // ash reads -o in both forms (the -c after -oerrexit is read); bash +o takes pipefail as its value, and the -c after it is read.
+    ["ash -oerrexit -c 'git push -f'", 'git push'],
+    ["bash +o pipefail -c 'git push -f'", 'git push'],
     // bash and dash: -o and -O take the next word even when more letters follow in their word, and the letters after them are still read. ksh, mksh,
     // zsh, yash and ash may take either form, so both are read. The clusters -eo, -co and -cl are read the same way.
     ["bash -oc pipefail 'git push -f'", 'git push'],
@@ -436,7 +442,10 @@ describe('git-guardrails hook', () => {
     ["tcsh -DDEMO -c 'git reset --hard'", 'git reset --hard'],
     // sh -c'...' has the text in the rest of its word. dash rejects that form, so the refusal is conservative: no shell runs it as written.
     ["sh -c'git push -f'", 'git push'],
-    // Controls: these were refused before the value readings were changed, and they stay refused.
+    // Controls: each of these is refused on d6d092d48 as well, so it guards the readings against a regression, not a new refusal. They are: fish -o
+    // /tmp/log -c (the value of -o is skipped and the -c after it is read), bash -cl (the cluster holds a c), fish -lc (the same regex), fish -C 'echo ok'
+    // -c (the -c after the -C value), ksh -oX -c, tcsh -DFOO -c, csh -Dfoo -c, tcsh -DDEMO -c (the -c after a -D word), zsh -oerrexit -c and yash
+    // -oerrexit -c (the -c after an -o word). Their own lines are in the blocks above and below.
     ["fish -o /tmp/log -c 'git push -f'", 'git push'],
     ["bash -cl 'git push -f'", 'git push'],
     // eval, sh -c and bash -c: the literal text is read by the same parser, options of the shell included.
@@ -624,17 +633,26 @@ describe('git-guardrails hook', () => {
     "fish -iC 'echo ok'",
     "fish -C 'echo ok' -c 'ls'",
     "fish -D 1 -c 'echo ok'",
-    "fish --features 'git push -f'",
-    "bash --rcfile 'git push -f'",
+    // The value of --features and of --rcfile is -c, so the git form after it is a file name, not a command. Removing the value skip for these
+    // options turns each into a refusal, so these lines hold the skip in place.
+    "fish --features -c 'git push -f'",
+    "bash --rcfile -c 'git push -f'",
     "bash -C 'git push -f'",
     "fish -c 'echo ok' -C 'echo ok'",
+    "fish --command 'echo ok' -C 'echo ok'",
+    // Deliberate narrowing of the earlier reading, which read the word after -oc as the script: bash and dash reject -oc with an invalid
+    // option name, so the text after it does not run. Other shells are not pinned here (see PR-OPIS).
+    "bash -oc 'git push -f'",
+    "dash -oc 'git push -f'",
     "zsh -oerrexit -c 'ls'",
     "yash -oerrexit -c 'ls'",
+    "xargs zsh -oerrexit -c 'echo ok'",
     "bash -oc pipefail 'echo ok'",
     "ksh -oc pipefail 'echo ok'",
     "zsh -o pipefail -c 'ls'",
     "sh -o pipefail -c 'make'",
     "bash -lc 'ls'",
+    // tcsh -Dc: -D takes c as its value, so the word after it is a file name. The earlier reading read the -c as a script (narrowing, see PR-OPIS).
     "tcsh -Dc 'git push -f'",
     "bash -c 'echo \"$1\"'",
     "fish -c 'echo ok'",

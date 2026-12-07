@@ -56,6 +56,9 @@ const POSITIONAL = /\$(?:[0-9@*]|\{[0-9@*])/;
 // mksh, zsh, yash) are read both ways. scriptLong and initLong: the long options whose value is shell text; valueLong: the long options whose value is not text. --command is
 // read as the script in every shell, bash does not take it: the conservative reading. optionsAfterScript: the options go on after the script (fish
 // reads every -c and -C up to the first word that is not an option); the POSIX shells stop at the script. None of these lists is checked on a live shell.
+// Narrowing against the earlier reading (d6d092d48), which read the word after -oc as the script and skipped the -o values of csh, tcsh and fish: bash and
+// dash reject -oc with an invalid option name, so the text after it does not run (-co is the same reading, not probed); the other shells and the value
+// options are listed in PR-OPIS.
 const POSIX_SHELL_OPTIONS = {
   script: 'c', init: null, textRest: false, value: 'oO', valueRest: '', readings: [true], optionsAfterScript: false,
   scriptLong: ['--command'], initLong: [], valueLong: ['--rcfile', '--init-file'],
