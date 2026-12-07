@@ -3225,11 +3225,11 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       // the shapes of the second review: a boundary glued to a word (`)&&`, `|(`), a case under a group or an if, a quoted or decoded operator, a loop
       `(false)&& { true; cd ${other}; }; PATH=bin ls`, `(echo)|{ true; cd ${other}; }; PATH=bin ls`, `false || { true; cd ${other}; }; PATH=bin ls`,
       `{ case x in a) true; cd ${other}; esac; }; PATH=bin ls`, `if case x in a) true; cd ${other}; esac; then :; fi; PATH=bin ls`,
-      `echo $'\x3b' cd ${other}; PATH=bin ls`, `echo $'\073' cd ${other}; PATH=bin ls`, `echo $'\u003b' cd ${other}; PATH=bin ls`,
+      `echo $'\\x3b' cd ${other}; PATH=bin ls`, `echo $'\\073' cd ${other}; PATH=bin ls`, `echo $'\\u003b' cd ${other}; PATH=bin ls`,
       `false && cd ${other}; PATH=bin ls`, `cd ${other} -x; PATH=bin ls`, `cd -z ${other}; PATH=bin ls`, `cd ${other} ${missing}; PATH=bin ls`,
       `(cd ${other} && true); PATH=bin ls`, `{ cd ${other}; }; PATH=bin ls`, `true & cd ${other}; PATH=bin ls`, `true || cd ${other}; PATH=bin ls`,
       `echo ';'cd ${other}; PATH=bin ls`, `echo a\\;cd ${other}; PATH=bin ls`,
-      `echo $'\n' cd ${other}; PATH=bin ls`, `echo $'\x26\x26' cd ${other}; PATH=bin ls`, `echo \${X:-; cd ${other};}; PATH=bin ls`,
+      `echo $'\\n' cd ${other}; PATH=bin ls`, `echo $'\\x26\\x26' cd ${other}; PATH=bin ls`, `echo \${X:-; cd ${other};}; PATH=bin ls`,
       `test -d ${other} && cd ${other}; PATH=bin ls`, `cd ${missing} && cd ${other}; PATH=bin ls`,
       'echo \'`\' # x; cd ' + other + '\nPATH=bin ls',
       // the shapes of review fhg4: a quote or a parameter before the cd (also inside `${...}`), a marker or `$'` in a comment before it, a keyword or a
