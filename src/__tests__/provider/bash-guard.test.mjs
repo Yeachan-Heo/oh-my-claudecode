@@ -644,7 +644,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(Date.now() - started).toBeLessThan(2000);
   });
   it('(27-heredoc) the body of a here-document fed to a reader (cat, grep, wc, head, tail, file, stat, diff) is data: a body line that starts with an expansion passes; a << inside quotes, a body fed to another program and a delimiter that the scan does not read keep their refusal', () => {
-    expect(passedOf(['cat <<X\n$HOME/x\nX', 'cat > f <<EOF\n${A}\nEOF\necho ok', 'grep -c <<E\n$A\nE'])).toEqual([]);
+    expect(passedOf(['cat <<X\n$HOME/x\nX', 'cat > f <<EOF\n${A}\nEOF\necho ok', 'grep -v <<E\n$A\nE'])).toEqual([]);
     expect(refusedOf(['cat "a << x"\n$b 1\nx', 'eatmydata "$SHELL" <<E\n$b\nE', 'cat <<$X\n$b 1\n$X'])).toEqual([]);
   });
 });
