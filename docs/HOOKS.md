@@ -838,7 +838,7 @@ Example preset for Z.ai: `OMC_PANEL_QUOTA_WAIT_CODES=1308`, `OMC_PANEL_QUOTA_END
 ### Zero Egress by Default
 
 Jev is **zero egress** — nothing is sent anywhere without explicit configuration:
-- No `TYPESAFE_API_KEY` → Jev is disabled; all points run heuristic twins, unless `OMC_JEV_ENDPOINT` is a literal loopback address (see the paragraph below)
+- No `TYPESAFE_API_KEY` -> Jev is disabled; all points run heuristic twins, unless `OMC_JEV_ENDPOINT` is a literal loopback address (see the paragraph below)
 - No `OMC_JEV` configuration → no points are opted in; even with a key, zero requests are sent
 - Heuristic fallback → if Jev times out, is unavailable, or over budget, every point runs its heuristic twin and workflows never block on Jev
 
@@ -1651,7 +1651,7 @@ export OMC_JEV_MAX_REQUESTS=1000  # Cost control
 export OMC_JEV="off"  # Master switch
 ```
 
-Or simply omit `TYPESAFE_API_KEY` (with the default endpoint).
+Or simply omit `TYPESAFE_API_KEY` (with the default endpoint). With a literal loopback `OMC_JEV_ENDPOINT` (`127.0.0.1` or `[::1]`) the key is not needed at all.
 
 ### Debugging
 
