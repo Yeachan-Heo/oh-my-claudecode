@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { breakerSettings, minuteKey } from '../../../scripts/lib/jev-breaker.mjs';
-import { collectJevStatus, jevStatusCommand, renderJevStatus } from '../commands/jev-status.js';
+import { collectJevStatus, jevStatusCommand, renderJevStatus, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-test-SECRET-KEY-8f3a2c91';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
@@ -58,6 +58,19 @@ afterEach(() => {
 });
 
 describe('collectJevStatus', () => {
+  it('shows the registry status of each point and marks a retired one', () => {
+    const registry = {
+      intent: { status: 'retired', calibrationModel: 'not recorded' },
+      'model-routing': { status: 'experimental', calibrationModel: 'not recorded' },
+    } as unknown as JevRegistry;
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,model-routing' }), NOW, registry);
+    expect(status.points.find((point) => point.name === 'intent')).toMatchObject({ state: 'active', registryStatus: 'retired', calibrationModel: 'not recorded' });
+    const text = renderJevStatus(status);
+    expect(text).toMatch(/^  intent\s+active\s+retired$/m);
+    expect(text).toMatch(/^  model-routing\s+shadow\s+experimental$/m);
+    expect(text).toMatch(/^  slop-warning\s+off\s+not in the registry$/m);
+  });
+
   it('reports off with the reason when no key is set', () => {
     const status = collectJevStatus(envFor({ OMC_JEV: 'intent:active' }), NOW);
     expect(status).toMatchObject({ state: 'off', reason: 'TYPESAFE_API_KEY is not set', apiKey: 'missing' });
