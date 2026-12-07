@@ -302,6 +302,8 @@ describe('git-guardrails hook', () => {
     ['a=(x \\\n# (\n$(git push origin main))', 'git push'],
     ["cat <<EOF\ndon't\nEOF\na=(x \\\n# (\n$(git push origin main))", 'git push'],
     ["cat <<EOF\ndon't\nEOF\na=(x\\ #$(git push origin main))", 'git push'],
+    // A group that does not close still gives its substitutions: bash rejects this text, and the guard reads it rather than skip it.
+    ["cat <<EOF\ndon't\nEOF\na=(x $(git push origin main)", 'git push'],
     // A nest deeper than the tokenizer limit is refused: the guard cannot read its end. The label names the reason.
     [`cat <<EOF\ndon't\nEOF\necho ${'$('.repeat(65)}git push origin main${')'.repeat(65)}`, 'nest too deep to inspect'],
   ];
