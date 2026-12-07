@@ -434,6 +434,13 @@ def is_directory(text, assigned):
     return all(os.path.isabs(variant) and os.path.isdir(variant) for variant in parameter_variants(text, assigned))
 
 
+def path_known(path_values, path_unknown, settled):
+    """Whether the PATH that a command searches is known here: it has values, none of its entries is unknown (path_unknown), and every parameter
+    in them has a value at this place (`settled`). Only then is every bare word after the program a name it may have, and the program a file the
+    guard writes can shadow (session_dependent)."""
+    return bool(path_values) and not path_unknown and not any((m.group(1) or m.group(2) or m.group(5)) not in settled for value in path_values for m in PARAMETER.finditer(value))
+
+
 def session_dependent(piece, runs, program, directories, named, moved, settled, path_values, path_unknown, search):
     """Whether the piece may be a file the guard writes that only the process of the session that runs the hook can find: the guard has
     neither its working directory nor its PATH. A path that is relative (`./prog`, `sub/prog`) where the command does not move its working
@@ -1134,8 +1141,9 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     raise ScanIncomplete('quoted commands nested too deeply to scan')
                 here_names = {w.partition('=')[0] for w in words if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL)}   # the quoted command gets what is set for the whole command and what stands in front of it in its own simple command (`env A=x sh -c '...'`)
                 found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines) if t not in found]
-            names = set()   # the names that this word can have as the program: the program word (every name of it, see program_names); a word after a wrapper program that is a name of the program word
-            if prog is not None and index >= prog and not is_operator(word) and (index == prog or (wrapped and index not in redirected)):
+            names = set()   # the names that this word can have as the program: the program word (every name of it, see program_names); a word after it that may be a program too: on a known PATH every word with no directory part and no option (an operand of a wrapper, or any argument: a stated over-approximation), and on a PATH that is not known or none, the words after a wrapper of OPERAND_RUNNERS (`{env,x} audit`); a redirection and its file are no name
+            known = path_known(path_values, path_unknown, settled_at[k][index])
+            if prog is not None and index >= prog and not is_operator(word) and (index == prog or (index not in redirected and (wrapped or (known and not word.startswith('-') and os.sep not in word and not (os.altsep and os.altsep in word))))):
                 try:
                     names = set(program_names(word, assigned))
                 except ScanIncomplete as e:
