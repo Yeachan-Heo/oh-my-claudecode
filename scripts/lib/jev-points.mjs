@@ -21,9 +21,8 @@
  *
  * A question set is the object sent as `questions` of one resolver call, in
  * resolver-call order (`questionSets`). Points whose copies are identical
- * today share one literal between their variants; points with differing copies
- * (skill-trigger) or paths with extra sets (loop-continuation, compaction)
- * carry their own.
+ * share one literal between their variants; paths with extra sets
+ * (loop-continuation, compaction) carry their own.
  *
  * Statuses (`experimental | opt-in-evidenced | retired`) and the calibration
  * model version are recorded per point; the calibration model is "not
@@ -127,40 +126,11 @@ const LOOP_CONTINUATION_SCORE_QUESTIONS = {
   },
 };
 
-// The TypeScript variant derives its criteria from KEYWORD_PRIORITY (without
-// `team`), so this literal is locked to that derivation by the parity test.
-const SKILL_TRIGGER_TS_QUESTIONS = {
-  'skill-trigger': {
-    type: 'choice',
-    instructions: 'Which skill or mode should this user prompt trigger?',
-    criteria: {
-      cancel: 'The prompt explicitly invokes the cancel trigger.',
-      ralph: 'The prompt explicitly invokes the ralph trigger.',
-      autopilot: 'The prompt explicitly invokes the autopilot trigger.',
-      ralplan: 'The prompt explicitly invokes the ralplan trigger.',
-      tdd: 'The prompt explicitly invokes the tdd trigger.',
-      'code-review': 'The prompt explicitly invokes the code-review trigger.',
-      'security-review': 'The prompt explicitly invokes the security-review trigger.',
-      ultrathink: 'The prompt explicitly invokes the ultrathink trigger.',
-      deepsearch: 'The prompt explicitly invokes the deepsearch trigger.',
-      analyze: 'The prompt explicitly invokes the analyze trigger.',
-      'deep-interview': 'The prompt explicitly invokes the deep-interview trigger.',
-      ultragoal: 'The prompt explicitly invokes the ultragoal trigger.',
-      'ai-slop-cleaner': 'The prompt explicitly invokes the ai-slop-cleaner trigger.',
-      wiki: 'The prompt explicitly invokes the wiki trigger.',
-      codex: 'The prompt explicitly invokes the codex trigger.',
-      gemini: 'The prompt explicitly invokes the gemini trigger.',
-      cursor: 'The prompt explicitly invokes the cursor trigger.',
-      antigravity: 'The prompt explicitly invokes the antigravity trigger.',
-      none: 'No trigger fires; handle the prompt without a mode or skill.',
-    },
-  },
-};
-
-// The script literal differs: it has no gemini, cursor or antigravity, and
-// orders codex before ultragoal. The difference is a per-path variant until a
-// decision removes it; both variants must send exactly what they send today.
-const SKILL_TRIGGER_SCRIPT_QUESTIONS = {
+// One list for both paths. gemini, cursor and antigravity are not in it: the
+// script path has no detector and no action for them, so neither path asks Jev
+// about them. TypeScript detection and action for them are unchanged. codex
+// stays as the script list had it, although the script has no detector for it.
+const SKILL_TRIGGER_QUESTIONS = {
   'skill-trigger': {
     type: 'choice',
     instructions: 'Which skill or mode should this user prompt trigger?',
@@ -437,8 +407,8 @@ export const JEV_POINTS = {
     hook: 'keyword-detector',
     summary: 'Which skill or mode should this prompt trigger?',
     variants: {
-      ts: { questionSets: [SKILL_TRIGGER_TS_QUESTIONS] },
-      script: { questionSets: [SKILL_TRIGGER_SCRIPT_QUESTIONS] },
+      ts: { questionSets: [SKILL_TRIGGER_QUESTIONS] },
+      script: { questionSets: [SKILL_TRIGGER_QUESTIONS] },
     },
   },
   'model-routing': {
