@@ -327,10 +327,6 @@ describe('script copy parity (these assertions go away together with the copies)
 
 describe('compaction hooks module parity (these assertions go away together with the module copies)', () => {
   const compaction = extractDeclarations('hooks/jev-compaction.mjs', [
-    'DEFAULT_EXCERPT_CHARS',
-    'BREAKER_SECONDS',
-    'BREAKER_MAX_SECONDS',
-    'PASTE_QUESTIONS',
     'QUESTION_INSTRUCTIONS',
     'QUESTION_CRITERIA',
     'scoreQuestion',
@@ -366,10 +362,6 @@ describe('compaction hooks module parity (these assertions go away together with
     }).toEqual(scoreQuestion('r1', true));
   });
 
-  it('matches the pasted-text question', () => {
-    expect(compactionHook().pastes).toEqual(compaction.PASTE_QUESTIONS);
-  });
-
   it('matches the block-verdict question in the full and the shared shape', () => {
     const blocks = compactionHook().blocks;
     expect(blocks.question).toBe(compaction.BLOCK_QUESTION);
@@ -387,12 +379,6 @@ describe('compaction hooks module parity (these assertions go away together with
     }).toEqual(blockQuestion('b1'));
     expect(substitute(blocks.sharedInstructionsTemplate, 'b1')).toEqual((blockQuestion('b1', 'shared') as { instructions: string }).instructions);
     expect((blocks.levels as string[]).map((level) => level.split(':')[0])).toEqual(compaction.BLOCK_LEVEL_NAMES);
-  });
-
-  it('matches the excerpt default and the breaker constants of the module', () => {
-    expect(compaction.DEFAULT_EXCERPT_CHARS).toBe(POINT_DEFAULT_EXCERPT_CHARS.compaction);
-    expect(compaction.BREAKER_SECONDS).toEqual(BREAKER_SECONDS);
-    expect(compaction.BREAKER_MAX_SECONDS).toBe(BREAKER_MAX_SECONDS);
   });
 });
 

@@ -260,6 +260,7 @@
 
 import { maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
 import { RESIDUAL_SECRET, archiveMaskedLong, cleanForJevLong, maskResidualLines } from '../scripts/lib/jev-series-mask.mjs';
+import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS, PRIORITY_SHARE } from '../scripts/lib/jev-points.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -358,9 +359,6 @@ const USER_CHARS = 4000;
 // than the part that is used, so a secret that starts inside the used part is still seen whole.
 const MASK_SLACK_CHARS = 20000;
 const USER_MESSAGES = 3;
-// Mirror of POINT_DEFAULT_EXCERPT_CHARS.compaction in src/hooks/jev/config.ts: the longest string the
-// state holds (USER_CHARS), so the default bounds nothing the limits above do not already bound.
-export const DEFAULT_EXCERPT_CHARS = 4000;
 const MIN_TURNS_BETWEEN = 5;
 const WINDOW_REFRESH_TURNS = 20;
 const CONFIG_TTL_MS = 30000;
@@ -415,17 +413,8 @@ const BLOCK_TRACE_PREFIX = '[block moved at compaction: ';
 // The header of the files the traces of blocks name (once per compaction, the first row of the result): the traces carry the letter and the file name only.
 const TRACE_HEADER_PREFIX = '[compaction trace files: ';
 const BLOCK_LETTER = 'b';
-const PASTE_QUESTIONS = {
-  pasted: {
-    type: 'noul',
-    instructions:
-      'Is state.fragment.text entirely text that the user pasted from elsewhere (an answer of another AI, a document, a log, the output of a command), with no part of it written by the user themselves: no instruction to the assistant, decision, answer, opinion, comment, question, note, draft or message of their own?',
-    criteria: {
-      true: 'Everything in it is pasted material; nothing in it is the user\'s own writing.',
-      false: 'The user wrote at least a part of it (even one sentence or a comment between quotations), or it cannot be told.',
-    },
-  },
-};
+// The compaction questions of the judgment-point registry (scripts/lib/jev-points.mjs, hook variant): sent as they are.
+const COMPACTION_HOOK = JEV_POINTS.compaction.variants.hook;
 const DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 const JEV_MODEL = 'jev-latest';
 // Pause after a failed request, by status only (a response body is read only for the retry time of a
@@ -440,12 +429,8 @@ const NO_RESPONSE_TO_PAUSE = 3;
 const NO_RESPONSE_WINDOW_MS = 60_000;
 const FAILURES_TO_OPEN = 3;
 
-// Shared breaker and request limit: mirrors of the constants in scripts/lib/jev-breaker.mjs
-// (src/__tests__/jev-compaction-module.test.mjs locks the parity, with that library on the same files).
-// Seconds a breaker stays open when the response gives no usable Retry-After; a Retry-After above the
-// maximum is capped.
-const BREAKER_SECONDS = { transient: 60, account: 600, noResponse: 60 };
-const BREAKER_MAX_SECONDS = 1800;
+// Shared breaker and request limit: BREAKER_SECONDS and BREAKER_MAX_SECONDS come from the registry; the rest are mirrors of
+// scripts/lib/jev-breaker.mjs (src/__tests__/jev-compaction-module.test.mjs locks the parity, with that library on the same files).
 // A recorded no-response time further ahead of the clock than this is a corrupt line or a clock set back.
 const NO_RESPONSE_SKEW_MS = 5000;
 const SAME_OUTAGE_GAP_MS = 15 * 60_000;
@@ -461,8 +446,6 @@ const LOCK_POLL_MS = 5;
 const LOCK_CONFIRM_MS = 20;
 const LOCK_REFUSALS_TO_GIVE_UP = 3;
 const CLOCK_SLACK_MS = 60_000;
-// `compaction` is a medium-priority point: it may use this share of the minute's limit.
-const MEDIUM_SHARE = 0.85;
 const RETRY_BODY_MAX_CHARS = 2000;
 const APPEND_TRIES = 3;
 // One step of file work on the shared state may take this long before the request goes on without it.
@@ -928,7 +911,7 @@ export async function readConfig($) {
     shared: mode === 'off' ? undefined : await sharedSettings(env, endpoint, homeForState),
     spoolDir: stateDir ? `${stateDir}/compaction-spool` : undefined,
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
-    excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS_COMPACTION, DEFAULT_EXCERPT_CHARS),
+    excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS_COMPACTION, POINT_DEFAULT_EXCERPT_CHARS.compaction),
     atPercent: fraction(env.OMC_JEV_COMPACT_AT_PERCENT, undefined, 1, 99),
     target: fraction(env.OMC_JEV_COMPACT_TARGET, DEFAULT_TARGET, 0.1, 0.9),
     tokenAccounting: String(env.OMC_JEV_COMPACT_TOKEN_ACCOUNTING ?? '').trim() === '1',
@@ -1014,7 +997,7 @@ export function parseMaxRpm(raw) {
 
 /** Mirror of thresholdFor(limit, 'compaction'): a medium-priority point. */
 export function mediumThreshold(limit) {
-  return Math.max(1, Math.round(limit * MEDIUM_SHARE));
+  return Math.max(1, Math.round(limit * PRIORITY_SHARE.medium));
 }
 
 // {breaker, maxRpm, dir} for this endpoint and key, or undefined when neither OMC_JEV_BREAKER=1 nor
@@ -4294,7 +4277,7 @@ async function askPaste($, cfg, text, deadline) {
   const t0 = Date.now();
   if (t0 >= deadline) { session.requests--; return { held: true }; }
   const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
-  const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJev($, cfg, { fragment: { text, chars: text.length } }, PASTE_QUESTIONS), timeoutMs));
+  const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJev($, cfg, { fragment: { text, chars: text.length } }, COMPACTION_HOOK.pastes), timeoutMs));
   noteJevUsage(cfg, 'pastes', r);
   const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
   if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
