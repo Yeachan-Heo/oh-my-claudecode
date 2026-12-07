@@ -1,5 +1,5 @@
 // The Jev state files at a named pipe (FIFO): the breaker file, the per-minute request and no-response files, and the
-// .omc-workspace marker of the state root, and the shadow and agent-type log lines of the hook and of the resolver. A read or
+// .omc-workspace marker of the state root, the agent-type, plan-write-guard and fork-skip log lines of the hook, and the shadow log line of the resolver. A read or
 // an append that waits for the other end of the pipe never ends, so
 // each case runs in a child process with a timeout (the pattern of provider-slots.test.ts): the child is ended, and the
 // test fails with a reason instead of hanging the run. Each case with a pipe is paired with a control on a regular file.
@@ -203,13 +203,17 @@ describe('hook and resolver log lines at a named pipe', () => {
   const logLines = (name: string): Array<Record<string, unknown>> =>
     readFileSync(join(dir, name), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
 
-  /** The PreToolUse hook with a Task call on stdin, the agent-type deny mode on shadow: one agent-type line per call. */
-  function runHook(): { status: number | null; detail: string } {
+  const TASK_CALL = { tool_name: 'Task', tool_input: { subagent_type: 'general-purpose', prompt: 'a probe' } };
+  const FORK_CALL = { tool_name: 'Task', tool_input: { subagent_type: 'fork', prompt: 'Continue the work.' } };
+  const WRITE_CALL = { tool_name: 'Write', tool_input: { file_path: 'src/no-type.js' } };
+
+  /** The PreToolUse hook on stdin, with the agent-type deny mode on shadow and `env` added to its environment. By default a Task call with a general-purpose type: one agent-type line per call. */
+  function runHook(call: Record<string, unknown> = TASK_CALL, env: Record<string, string> = {}): { status: number | null; detail: string } {
     const run = spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
       encoding: 'utf8',
-      input: J({ tool_name: 'Task', tool_input: { subagent_type: 'general-purpose', prompt: 'a probe' }, cwd: dir }),
+      input: J({ ...call, cwd: dir }),
       cwd: dir,
-      env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV_LOG_DIR: dir, OMC_AGENT_TYPE_DENY_MODE: 'shadow' },
+      env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV_LOG_DIR: dir, OMC_AGENT_TYPE_DENY_MODE: 'shadow', ...env },
       timeout: CHILD_TIMEOUT_MS,
     });
     return { status: run.status, detail: run.error?.message ?? run.stderr };
@@ -243,6 +247,38 @@ describe('hook and resolver log lines at a named pipe', () => {
     expect(run.status, `the hook ends: ${run.detail}`).not.toBeNull();
     expect(logLines('agent-type.jsonl')).toEqual([
       expect.objectContaining({ point: 'agent-type', tool_name: 'Task', mode: 'shadow', decision: 'allow' }),
+    ]);
+  });
+
+  it.skipIf(process.platform === 'win32')('the hook ends with a pipe at its plan-write-guard log, and the pipe stays a pipe', () => {
+    const fifo = join(dir, 'plan-write-guard.jsonl');
+    execFileSync('mkfifo', [fifo]);
+    const run = runHook(WRITE_CALL, { OMC_PLANNER_WRITE_GUARD: '1' });
+    expect(run.status, `the hook ends (an append that waits for a reader never ends): ${run.detail}`).toBe(0);
+    expect(lstatSync(fifo).isFIFO(), 'the pipe is not replaced by a file').toBe(true);
+  });
+
+  it('the hook appends its plan-write-guard line to a regular log file (control)', () => {
+    const run = runHook(WRITE_CALL, { OMC_PLANNER_WRITE_GUARD: '1' });
+    expect(run.status, `the hook ends: ${run.detail}`).toBe(0);
+    expect(logLines('plan-write-guard.jsonl')).toEqual([
+      expect.objectContaining({ point: 'plan-write-guard', tool_name: 'Write', decision: 'allow', reason: 'no agent_type' }),
+    ]);
+  });
+
+  it.skipIf(process.platform === 'win32')('the hook ends with a pipe at its fork-skip line in shadow.jsonl, and the pipe stays a pipe', () => {
+    const fifo = join(dir, 'shadow.jsonl');
+    execFileSync('mkfifo', [fifo]);
+    const run = runHook(FORK_CALL, { OMC_JEV: 'model-routing:shadow' });
+    expect(run.status, `the hook ends (an append that waits for a reader never ends): ${run.detail}`).toBe(0);
+    expect(lstatSync(fifo).isFIFO(), 'the pipe is not replaced by a file').toBe(true);
+  });
+
+  it('the hook appends its fork-skip line to a regular shadow log file (control)', () => {
+    const run = runHook(FORK_CALL, { OMC_JEV: 'model-routing:shadow' });
+    expect(run.status, `the hook ends: ${run.detail}`).toBe(0);
+    expect(logLines('shadow.jsonl')).toEqual([
+      expect.objectContaining({ point: 'model-routing', subagent_type: 'fork', skipped: 'fork' }),
     ]);
   });
 
