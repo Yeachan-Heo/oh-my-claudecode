@@ -4,10 +4,10 @@
 // (its types are in shell-parse.d.mts). It only splits text into tokens and segments and decides nothing; the checks that
 // read the tokens are in shell-checks.mjs.
 //
-// Exports: tokenizeBash, wordText, wordValue, walkBashParts and walkParts (Bash), tokenizePowerShell (PowerShell).
+// Exports: tokenizeBash, wordText, wordValue, walkBashParts and walkParts (Bash), tokenizePowerShell (PowerShell), MAX_NESTING (the nesting limit of both tokenizers).
 // The shapes of the Bash tokens are documented in the comment that starts the Bash tokenizer below.
 
-const MAX_NESTING = 64; // deeper $( ${ " ` nesting stops the tokenizer (error too-deep) instead of overflowing the stack
+export const MAX_NESTING = 64; // deeper $( ${ " ` nesting stops the tokenizer (error too-deep) instead of overflowing the stack
 const ARITH_SCAN_MAX = 2000; // longest (( ... )) or $(( ... )) the tokenizer looks for
 const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together: a run of thousands of '(' stays cheap
 

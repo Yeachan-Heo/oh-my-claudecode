@@ -169,6 +169,9 @@ export function walkBashParts(tokens: Token[], fn: (part: Part, ancestors: Part[
 /** Calls fn for every part of the list and, depth first, for the parts and tokens inside each of them. */
 export function walkParts(parts: Part[], fn: (part: Part, ancestors: Part[]) => void, ancestors?: Part[]): void;
 
+/** The nesting limit of both tokenizers: deeper $( ${ " ` nesting stops the tokenizer with a too-deep error. */
+export const MAX_NESTING: number;
+
 /** A PowerShell segment: code, a quoted string or here-string, or a comment. */
 export interface PowerShellSegment extends Span {
   kind: 'code' | 'single' | 'double' | 'here-single' | 'here-double' | 'comment';
