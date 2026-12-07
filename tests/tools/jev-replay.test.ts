@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decisionOf, endpointProblem, isSameFile, parseArgs, wireQuestions } from '../../tools/diagnostics/jev_replay.mjs';
 
@@ -622,6 +622,27 @@ describe('jev_replay.mjs with two stub endpoints', () => {
     });
   }
 
+  it.skipIf(process.platform === 'win32')('refuses an --out that names the log through a symbolic link to its directory, before any request', async () => {
+    const a = await startStub(A_REPLY);
+    const b = await startStub(B_REPLY);
+    try {
+      const log = logFile([row({ n: 1 })]);
+      const before = readFileSync(log, 'utf8');
+      const linkDir = uniquePath('dir-link');
+      symlinkSync(dir, linkDir, 'dir');
+      const out = join(linkDir, basename(log));
+      const r = await replay(runArgs(log, a.url, b.url, ['--out', out]));
+      expect(r.status, r.stderr).toBe(2);
+      expect(r.stderr).toContain('--out must not be the --log or the --questions file');
+      expect(a.seen).toHaveLength(0);
+      expect(b.seen).toHaveLength(0);
+      expect(readFileSync(log, 'utf8')).toBe(before);
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
   it.skipIf(process.platform === 'win32')('writes --out through a symbolic link to a file of its own', async () => {
     const a = await startStub(A_REPLY);
     const b = await startStub(B_REPLY);
@@ -707,12 +728,19 @@ describe('jev_replay.mjs helpers', () => {
     expect(wire.c).toEqual({ type: 'choice', criteria: { a: 'x' } });
   });
 
-  it('takes two file identities as one file only when device and inode are equal and the inode is not 0', () => {
-    const id = (dev: number, ino: number) => ({ dev: BigInt(dev), ino: BigInt(ino) });
-    expect(isSameFile(id(1, 7), id(1, 7))).toBe(true);
-    expect(isSameFile(id(1, 7), id(2, 7))).toBe(false);
-    expect(isSameFile(id(1, 7), id(1, 8))).toBe(false);
-    expect(isSameFile(id(1, 0), id(1, 0))).toBe(false);
+  it('takes two paths as one file by real path, or by device and inode only when the file system reports inodes', () => {
+    const at = (real: string, dev: number, ino: number) => ({ real, stat: { dev: BigInt(dev), ino: BigInt(ino) } });
+    // The same real path is one file even when the file system reports inode 0 (the case of a path given twice, or through a link).
+    expect(isSameFile(at('/d/log', 1, 0), at('/d/log', 1, 0))).toBe(true);
+    expect(isSameFile(at('/d/log', 1, 7), at('/d/log', 1, 7))).toBe(true);
+    // Another real path with the same device and a non-zero inode is a hard link.
+    expect(isSameFile(at('/d/link', 1, 7), at('/d/log', 1, 7))).toBe(true);
+    // Another real path and inode 0: no identity is known, so the two are not one file.
+    expect(isSameFile(at('/d/link', 1, 0), at('/d/log', 1, 0))).toBe(false);
+    expect(isSameFile(at('/d/out', 1, 8), at('/d/log', 1, 7))).toBe(false);
+    expect(isSameFile(at('/d/out', 2, 7), at('/d/log', 1, 7))).toBe(false);
+    // An --out that does not exist yet has no stat: only its real path can match.
+    expect(isSameFile({ real: '/d/out', stat: null }, at('/d/log', 1, 7))).toBe(false);
   });
 
   it('accepts https endpoints and loopback http endpoints only', () => {

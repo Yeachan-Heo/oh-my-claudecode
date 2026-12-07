@@ -4,8 +4,8 @@
 // Standalone diagnostic run by hand. It reads only the two files it is given (the log and the questions file) and the keys
 // from the environment: no registry, no configuration, no other file. It does not change OMC behaviour and is not shipped in
 // the npm package (tools/ is not in the "files" list of package.json).
-// The --out file is only inspected (its device and inode) before any request and again just before the write: it must not be an
-// input file or a link to one.
+// The --out file is only inspected (its real path, and its device and inode where the file system reports them) before any request
+// and again just before the write: it must not be an input file or a link to one.
 //
 //   JEV_REPLAY_KEY_A=<key> JEV_REPLAY_KEY_B=<key> node tools/diagnostics/jev_replay.mjs
 //     --log <shadow.jsonl> --questions <questions.json> --endpoint-a <url> --endpoint-b <url>
@@ -46,7 +46,8 @@
 //     --endpoint-a https://reference.example/v1 --endpoint-b http://127.0.0.1:8080/v1 --out replay.tsv
 //   node tools/diagnostics/wilson_threshold.mjs --input replay.tsv --target 0.9
 
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const DEFAULT_MODEL = 'jev-latest';
@@ -319,34 +320,52 @@ function readInput(path) {
   }
 }
 
-/** The file identity of a path (device and inode, following links), or null when there is no such file. */
-function fileIdentity(path) {
+/**
+ * The identity of a path: { real, stat }. real is the real path (links followed); a name that does not exist yet is taken under the
+ * real path of its parent directory. stat is the bigint stat (device and inode), or null when the file does not exist. The whole
+ * result is null when neither the path nor its parent directory exists.
+ */
+function identityOf(path) {
+  let real;
   try {
-    return statSync(path, { bigint: true });
+    real = realpathSync.native(path);
   } catch {
-    return null;
+    try {
+      real = join(realpathSync.native(dirname(path)), basename(path));
+    } catch {
+      return null;
+    }
   }
+  let stat = null;
+  try {
+    stat = statSync(path, { bigint: true });
+  } catch {
+    stat = null;
+  }
+  return { real, stat };
 }
 
 /**
- * Whether two file identities (from statSync with bigint) are one file: the same device and inode. Inode 0 is a file system that
- * reports no inode number, so two files with it are not taken as one file.
+ * Whether two identities (from identityOf) are one file: the same real path, or the same device and inode. Inode 0 is a file system
+ * that reports no inode number: on such a file system only equal real paths count, and a hard link is not detected.
  */
 export function isSameFile(a, b) {
-  return a.dev === b.dev && a.ino !== 0n && a.ino === b.ino;
+  if (a.real === b.real) return true;
+  if (a.stat === null || b.stat === null) return false;
+  return a.stat.dev === b.stat.dev && a.stat.ino !== 0n && a.stat.ino === b.stat.ino;
 }
 
 /**
- * The problem when --out is the --log or the --questions file, or a symbolic or hard link to one (the same device and inode); null
- * otherwise, and when --out is not given. Run before any request and again just before the write.
+ * The problem when --out is the --log or the --questions file, or a symbolic or hard link to one; null otherwise, and when --out is
+ * not given. Run before any request and again just before the write.
  */
 function outAliasProblem(args) {
   if (args.out === null) return null;
-  const out = fileIdentity(args.out);
+  const out = identityOf(args.out);
   if (out === null) return null;
   for (const input of [args.log, args.questions]) {
-    const stat = fileIdentity(input);
-    if (stat !== null && isSameFile(stat, out)) {
+    const id = identityOf(input);
+    if (id !== null && isSameFile(id, out)) {
       return '--out must not be the --log or the --questions file, nor a symbolic or hard link to one';
     }
   }
