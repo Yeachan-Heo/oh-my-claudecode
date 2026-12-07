@@ -126,9 +126,9 @@ const LOOP_CONTINUATION_SCORE_QUESTIONS = {
   },
 };
 
-// One list for both paths (D16, PR-03b). gemini, cursor and antigravity are not
-// in it: the script path has no detector and no action for them, so neither path
-// asks Jev about them. TypeScript detection and action for them are unchanged.
+// One list for both paths. gemini, cursor and antigravity are not in it: the
+// script path has no detector and no action for them, so neither path asks Jev
+// about them. TypeScript detection and action for them are unchanged.
 const SKILL_TRIGGER_QUESTIONS = {
   'skill-trigger': {
     type: 'choice',

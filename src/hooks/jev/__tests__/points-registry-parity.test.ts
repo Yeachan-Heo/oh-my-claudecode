@@ -184,7 +184,7 @@ function tsQuestionSets(point: JudgmentPointName): unknown[] {
 
 const STATUSES = ['experimental', 'opt-in-evidenced', 'retired'];
 
-// Triggers that TypeScript detects and acts on but that neither path asks Jev about (PR-03b, D16):
+// Triggers that TypeScript detects and acts on but that neither path asks Jev about:
 // the script path has no detector and no action for them.
 const SKILL_TRIGGER_NOT_ASKED = ['gemini', 'cursor', 'antigravity'];
 
