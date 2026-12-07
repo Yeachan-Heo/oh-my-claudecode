@@ -3124,7 +3124,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
       [{ ...ON, TYPESAFE_API_KEY: KEY }, {}],
       // the endpoint in the process differs from the one in the settings: the process wins
       [{ ...ON, TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: LOOPBACK }, { OMC_JEV_ENDPOINT: GATEWAY }],
-      // a loopback endpoint in the process and the key only in the settings: the key is filled, and no key is sent to the loopback address
+      // a loopback endpoint in the process and the key only in the settings: the key is filled, and the doctor probe sends no key to the loopback address
       [{ ...ON, OMC_JEV_ENDPOINT: LOOPBACK }, { TYPESAFE_API_KEY: KEY }],
       // the key and the endpoint only in the settings
       [{ ...ON }, { TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: GATEWAY }],
