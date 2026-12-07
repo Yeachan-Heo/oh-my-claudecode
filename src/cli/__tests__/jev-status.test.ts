@@ -92,7 +92,7 @@ describe('the profile in the status', () => {
     expect(status.profile).toEqual({ name: 'evidenced', known: true });
     expect(status.points.find((point) => point.name === 'learner-extraction')).toMatchObject({ state: 'shadow' });
     expect(renderJevStatus(status)).toMatch(/^Profile: evidenced$/m);
-    expect(JSON.parse(JSON.stringify(status)).profile).toEqual({ name: 'evidenced', known: true });
+    expect(JSON.parse(shownJson(status, KEY)).profile).toEqual({ name: 'evidenced', known: true });
   });
 
   it('marks an unknown profile as ignored, and opts in no point', () => {
