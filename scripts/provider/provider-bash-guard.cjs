@@ -507,7 +507,7 @@ const GROUP_PATH_MESSAGE = 'a brace group with a slash in one of its alternative
 // inside out (an inner group is masked, then the outer one is read); a group with a slash in a relative word (cp {src/a.ts,src/b.ts} out/) passes.
 const groupPathDenial = (plain) => {
   for (const token of plain.split(/[\s;&|()<>`]+/)) {
-    if (!token.includes('{')) continue;
+    if (!token.includes('{') || !token.includes('/')) continue; // the refusal needs a slash inside a group, which lies in the token; a token without one is not unfolded (26i: 4000 nested groups)
     let text = token;
     for (;;) {
       const groups = [...text.matchAll(BRACE_GROUP)];
