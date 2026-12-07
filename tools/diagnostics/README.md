@@ -354,7 +354,7 @@ node tools/diagnostics/wilson_threshold.mjs --input replay.tsv --target 0.9
 | `--point <name>` | replay only the rows of this point |
 | `--concurrency <1-16>` | requests in flight at once, across both endpoints (default 1) |
 | `--timeout-ms <1-60000>` | timeout of one request (default 2000) |
-| `--out <file>` | write the TSV to this file instead of standard output; it must not be the log or the questions file, nor a symbolic or hard link to one (checked by device and inode, before any request and again before the write) |
+| `--out <file>` | write the TSV to this file instead of standard output; it must not be the log or the questions file, nor a symbolic or hard link to one (checked by device and inode, before any request and again before the write; a file system that reports inode 0 is not compared) |
 
 Keys are read only from `JEV_REPLAY_KEY_A` (endpoint A) and `JEV_REPLAY_KEY_B` (endpoint B), sent as bearer tokens. They are never read from
 an argument, never written to the output and never printed in a message. A key is needed only when a row has to be sent.
@@ -369,8 +369,9 @@ an input file that is missing, a directory, unreadable or not valid UTF-8, and a
   no state) and skipped. The model of a row is not needed: the models compared are the ones named by `--model-a` and `--model-b`.
 - The questions file: the shape the hooks write. The criteria of a `score` question are sent as the ordered list of their values.
   The log holds no question-set id, only the names of the answers. So a row is replayed only when its `answers` has an answer to the
-  first question of the file (the first key of the JSON object). A row of another question set is counted as `other question set` and
-  not sent: a `loop-continuation` log holds the Noul call (answer `task_complete`) and the Score call (answer `iteration_progress`)
+  first question of the file (the first name in the order of `Object.keys`: an array index, a whole number without leading zeros from
+  0 to 4294967294 such as `1`, comes first, in ascending order; the other names follow in file order). A row of another question set
+  is counted as `other question set` and not sent: a `loop-continuation` log holds the Noul call (answer `task_complete`) and the Score call (answer `iteration_progress`)
   of each state, and with the file of one set each state is replayed once. A row with no answer names counts the same way. Two points
   that share question names are not told apart by their answers: a log with more than one point needs `--point`, and without it the
   run warns on standard error. When no row is replayed and some row was skipped as another question set, the run says so on standard error.

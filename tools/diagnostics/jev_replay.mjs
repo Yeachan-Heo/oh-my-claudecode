@@ -12,10 +12,12 @@
 //     [--model-a <name>] [--model-b <name>] [--point <name>] [--concurrency 1-16] [--timeout-ms 1-60000] [--out <file.tsv>]
 //
 // Rows used: a log row that is a JSON object with a point (letters, digits, - and _), a logged answer (`answers` is an object:
-// a degraded row has none), an answer to the first question of --questions, and a `state`. Each such row is sent, with the same
-// questions, to both endpoints. The log holds no question-set id, only the answer names: a row of another question set (for
-// example the Score call of loop-continuation, next to the Noul call of the same state) does not answer that first question, so
-// it is counted as other question set and not replayed.
+// a degraded row has none), an answer to the first question of --questions, and a `state`. The first question is the first name in
+// the order of Object.keys: an array index (a whole number without leading zeros, 0 to 4294967294, such as "1") comes first, in
+// ascending order; the other names follow in file order. Each such row is sent, with the same questions, to both endpoints.
+// The log holds no question-set id, only the answer names: a row of another question set (for example the Score call of
+// loop-continuation, next to the Noul call of the same state) does not answer that first question, so it is counted as other
+// question set and not replayed.
 // The state is the one the log holds. The hook masks it before the log line is written, but that mask is not verified to cover
 // every secret; a secret written in prose is masked only with OMC_JEV_MASK_PROSE=1. Endpoint A is the reference, endpoint B is
 // the one under test. The state goes to exactly the two endpoints named: there is no default endpoint, and a redirect is not
@@ -327,6 +329,14 @@ function fileIdentity(path) {
 }
 
 /**
+ * Whether two file identities (from statSync with bigint) are one file: the same device and inode. Inode 0 is a file system that
+ * reports no inode number, so two files with it are not taken as one file.
+ */
+export function isSameFile(a, b) {
+  return a.dev === b.dev && a.ino !== 0n && a.ino === b.ino;
+}
+
+/**
  * The problem when --out is the --log or the --questions file, or a symbolic or hard link to one (the same device and inode); null
  * otherwise, and when --out is not given. Run before any request and again just before the write.
  */
@@ -336,7 +346,7 @@ function outAliasProblem(args) {
   if (out === null) return null;
   for (const input of [args.log, args.questions]) {
     const stat = fileIdentity(input);
-    if (stat !== null && stat.dev === out.dev && stat.ino === out.ino) {
+    if (stat !== null && isSameFile(stat, out)) {
       return '--out must not be the --log or the --questions file, nor a symbolic or hard link to one';
     }
   }

@@ -6,7 +6,7 @@ import { linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decisionOf, endpointProblem, parseArgs, wireQuestions } from '../../tools/diagnostics/jev_replay.mjs';
+import { decisionOf, endpointProblem, isSameFile, parseArgs, wireQuestions } from '../../tools/diagnostics/jev_replay.mjs';
 
 // Tests for tools/diagnostics/jev_replay.mjs. Two stub endpoints run on 127.0.0.1 in this process; the tool runs as a CLI in a
 // child process started with an async spawn (spawnSync would block the stubs). Synthetic log rows and a temp directory only.
@@ -569,7 +569,7 @@ describe('jev_replay.mjs with two stub endpoints', () => {
   ];
   for (const [kind, makeLink] of LINKS) {
     for (const which of ['log', 'questions'] as const) {
-      it(`refuses an --out that is a ${kind} to the ${which} file, before any request, and leaves that file unchanged`, async () => {
+      it.skipIf(kind === 'symbolic link' && process.platform === 'win32')(`refuses an --out that is a ${kind} to the ${which} file, before any request, and leaves that file unchanged`, async () => {
         const a = await startStub(A_REPLY);
         const b = await startStub(B_REPLY);
         try {
@@ -593,7 +593,36 @@ describe('jev_replay.mjs with two stub endpoints', () => {
     }
   }
 
-  it('writes --out through a symbolic link to a file of its own', async () => {
+  for (const [kind, makeLink] of LINKS) {
+    it.skipIf(kind === 'symbolic link' && process.platform === 'win32')(`refuses an --out that becomes a ${kind} to the log during the run, at the check before the write, and leaves the log unchanged`, async () => {
+      const log = logFile([row({ n: 1 })]);
+      const before = readFileSync(log, 'utf8');
+      const out = uniquePath('late-alias-out.tsv');
+      let linked = false;
+      // The first request to B makes the link. out does not exist at the first check, so only the check before the write can see it.
+      const a = await startStub(A_REPLY);
+      const b = await startStub((state) => {
+        if (!linked) {
+          linked = true;
+          makeLink(log, out);
+        }
+        return B_REPLY(state);
+      });
+      try {
+        const r = await replay(runArgs(log, a.url, b.url, ['--out', out]));
+        expect(r.status, r.stderr).toBe(2);
+        expect(r.stderr).toContain('--out must not be the --log or the --questions file');
+        expect(ns(a)).toEqual([1]);
+        expect(ns(b)).toEqual([1]);
+        expect(readFileSync(log, 'utf8')).toBe(before);
+      } finally {
+        await a.close();
+        await b.close();
+      }
+    });
+  }
+
+  it.skipIf(process.platform === 'win32')('writes --out through a symbolic link to a file of its own', async () => {
     const a = await startStub(A_REPLY);
     const b = await startStub(B_REPLY);
     try {
@@ -676,6 +705,14 @@ describe('jev_replay.mjs helpers', () => {
     });
     expect(wire.s).toEqual({ type: 'score', criteria: ['bad', 'good'] });
     expect(wire.c).toEqual({ type: 'choice', criteria: { a: 'x' } });
+  });
+
+  it('takes two file identities as one file only when device and inode are equal and the inode is not 0', () => {
+    const id = (dev: number, ino: number) => ({ dev: BigInt(dev), ino: BigInt(ino) });
+    expect(isSameFile(id(1, 7), id(1, 7))).toBe(true);
+    expect(isSameFile(id(1, 7), id(2, 7))).toBe(false);
+    expect(isSameFile(id(1, 7), id(1, 8))).toBe(false);
+    expect(isSameFile(id(1, 0), id(1, 0))).toBe(false);
   });
 
   it('accepts https endpoints and loopback http endpoints only', () => {
