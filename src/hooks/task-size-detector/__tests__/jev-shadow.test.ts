@@ -144,6 +144,7 @@ describe('task-size-detector shadow judgment point in active mode', () => {
     ['medium', 'medium'],
     ['large', 'large'],
     ['huge', 'medium'],
+    ['constructor', 'medium'],
   ])('maps the Jev choice %s to size %s', async (choice, size) => {
     process.env.TYPESAFE_API_KEY = 'test-key-123';
     process.env.OMC_JEV = 'task-size:active';

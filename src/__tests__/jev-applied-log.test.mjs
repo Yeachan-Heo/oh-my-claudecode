@@ -610,15 +610,17 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     expect(line).toMatchObject({ point: 'task-size', applied: { size: 'small', confidence: 0.95, suppressed: ['ralph'] } });
   }, 60_000);
 
-  it('task-size: an answer without a choice leaves the heuristic in place, as the shadow run gives it', async () => {
+  it('task-size: an answer without a choice drops nothing, as the shadow run gives it, even when a size prefix would win', async () => {
+    // A readable answer of medium would let the prefix drop ralph; an unreadable one must leave the heuristic in place.
     const prompt = 'quick: ralph fix the typo in the readme';
+    const env = { OMC_JEV_TASK_SIZE_PREFIX_WINS: '1' };
     stubAnswers = { 'task-size': { type: 'choice', confidence: 0.95 } };
     const active = makeContext();
-    const activeOutput = await runHook(active, 'keyword-detector.mjs', { cwd: active.cwd, session_id: 'session-1', prompt }, 'task-size');
+    const activeOutput = await runHook(active, 'keyword-detector.mjs', { cwd: active.cwd, session_id: 'session-1', prompt }, 'task-size', env);
     expect(readLog(active, 'applied.jsonl')).toEqual([]);
     stubAnswers = {};
     const shadow = makeContext();
-    const shadowOutput = await runHook(shadow, 'keyword-detector.mjs', { cwd: shadow.cwd, session_id: 'session-1', prompt }, 'task-size', { OMC_JEV: 'task-size' });
+    const shadowOutput = await runHook(shadow, 'keyword-detector.mjs', { cwd: shadow.cwd, session_id: 'session-1', prompt }, 'task-size', { ...env, OMC_JEV: 'task-size' });
     expect(activeOutput).toEqual(shadowOutput);
   }, 90_000);
 
