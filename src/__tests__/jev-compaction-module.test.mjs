@@ -2873,6 +2873,15 @@ describe('jev-compaction module: mirrors and mods API', () => {
     expect(QUESTION_CRITERIA).toEqual(Object.values(question.criteria));
     const sample = { a: 'x'.repeat(30), b: ['y'.repeat(5), 'z'.repeat(40), 7, null], c: { d: 'w'.repeat(12), e: true } };
     for (const max of [1, 10, 50]) expect(boundExcerpts(sample, max)).toEqual(tsBoundExcerpts(sample, max));
+    // State keys from data: a key such as __proto__ is an own key of both copies, with its bounded value.
+    const named = JSON.parse('{"__proto__":{"text":"abcdef"},"constructor":"ghijkl","toString":["mnopqr"],"hasOwnProperty":"stuvwx"}');
+    for (const max of [3, 50]) {
+      const ours = boundExcerpts(named, max);
+      const theirs = tsBoundExcerpts(named, max);
+      expect(Object.keys(ours)).toEqual(['__proto__', 'constructor', 'toString', 'hasOwnProperty']);
+      expect(Object.keys(theirs)).toEqual(['__proto__', 'constructor', 'toString', 'hasOwnProperty']);
+      expect(JSON.stringify(ours)).toBe(JSON.stringify(theirs));
+    }
   });
 
   it('masks common secrets', () => {
