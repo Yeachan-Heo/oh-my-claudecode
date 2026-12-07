@@ -1622,9 +1622,12 @@ describe('runtime v2 startup inbox dispatch', () => {
         if (promptMode) {
           const promptIndex = launchConfig?.launchArgs?.indexOf('-p') ?? -1;
           expect(promptIndex).toBe(expectedArgs.length);
-          expect(launchConfig?.launchArgs?.[promptIndex + 1]).toContain(
-            '$OMC_TEAM_STATE_ROOT/workers/worker-1/inbox.md',
-          );
+          const prompt = launchConfig?.launchArgs?.[promptIndex + 1] ?? '';
+          const inboxPath = absPath(cwd, TeamPaths.inbox('dispatch-team', 'worker-1'));
+          expect(prompt).toContain(`Open ${inboxPath}.`);
+          expect(prompt).not.toContain('$OMC_TEAM_STATE_ROOT');
+          expect(launchConfig?.envVars?.OMC_TEAM_STATE_ROOT).toBe(absPath(cwd, TeamPaths.root('dispatch-team')));
+          await expect(readFile(inboxPath, 'utf8')).resolves.toContain('Task ID: 1');
           expect(mocks.sendToWorker).not.toHaveBeenCalled();
           expect(mocks.deliverStartupInbox).not.toHaveBeenCalled();
         } else {
@@ -5308,12 +5311,14 @@ describe('runtime v2 startup inbox dispatch', () => {
       cwd,
     });
 
+    const inboxPath = absPath(cwd, TeamPaths.inbox('dispatch-team', 'worker-1'));
     expect(modelContractMocks.getPromptModeArgs).toHaveBeenCalledWith(
       'gemini',
-      expect.stringContaining('$OMC_TEAM_STATE_ROOT/workers/worker-1/inbox.md'),
+      expect.stringContaining(inboxPath),
     );
     const promptModeInstruction = modelContractMocks.getPromptModeArgs.mock.calls[0]?.[1];
-    expect(promptModeInstruction).toContain('Open $OMC_TEAM_STATE_ROOT/workers/worker-1/inbox.md');
+    expect(promptModeInstruction).toContain(`Open ${inboxPath}.`);
+    expect(promptModeInstruction).not.toContain('$OMC_TEAM_STATE_ROOT');
     expect(promptModeInstruction).not.toContain('claim-task');
     expect(promptModeInstruction).not.toContain('transition-task-status');
     expect(promptModeInstruction).not.toContain('blocked');
@@ -5324,7 +5329,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       expect.objectContaining({
         launchBinary: '/usr/bin/gemini',
         launchArgs: expect.arrayContaining([
-          expect.stringContaining('$OMC_TEAM_STATE_ROOT/workers/worker-1/inbox.md'),
+          expect.stringContaining(inboxPath),
         ]),
       }),
     );
@@ -5333,7 +5338,6 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(launchArgs.some((arg: string) => arg.includes('transition-task-status'))).toBe(false);
     expect(launchArgs.some((arg: string) => arg.includes('blocked'))).toBe(false);
     expect(launchArgs.some((arg: string) => arg.includes('Reviewer seed'))).toBe(false);
-    const inboxPath = absPath(cwd, TeamPaths.inbox('dispatch-team', 'worker-1'));
     const inbox = await readFile(inboxPath, 'utf-8');
     expect(inbox).toContain('team api claim-task');
     expect(inbox).toContain('Task ID: 1');
