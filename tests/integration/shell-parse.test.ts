@@ -161,6 +161,19 @@ describe('shell-parse.mjs', () => {
     expect(group('a=(x #$(git push)\n y)')).toMatchObject({ kind: 'group', closed: true });
     expect(exprs(group('a=(x #$(git push)\n y)').parts)).toEqual([]);
     expect(exprs(group('a+=(# $(git push))\n y)').parts)).toEqual([]);
+    // A '#' inside a parenthesis nested in the group is a character: the comment rule holds at the group's own level only, so the
+    // substitution after it is read, for each extglob operator and for a bare '(' too.
+    const nestedExt = group('a=(@( # $(git push origin main)\n x))');
+    expect(nestedExt).toMatchObject({ kind: 'group', closed: true });
+    expect(exprs(nestedExt.parts).map((p: Part) => p.kind)).toEqual(['cmdsub']);
+    expect(exprs(group('a=(?( # $(git push))\n x)').parts)).toMatchObject([{ kind: 'cmdsub' }]);
+    expect(exprs(group('a=(*( # $(git push))\n x)').parts)).toMatchObject([{ kind: 'cmdsub' }]);
+    expect(exprs(group('a=(+( # $(git push))\n x)').parts)).toMatchObject([{ kind: 'cmdsub' }]);
+    expect(exprs(group('a=(!( # $(git push))\n x)').parts)).toMatchObject([{ kind: 'cmdsub' }]);
+    expect(exprs(group('a=(( # $(git push))\n x)').parts)).toMatchObject([{ kind: 'cmdsub' }]);
+    // The nested parenthesis closes: the group's own level is back, so a '#' after it starts a comment again.
+    expect(group('a=(@(x) # $(git push origin main)\n y)')).toMatchObject({ kind: 'group', closed: true });
+    expect(exprs(group('a=(@(x) # $(git push origin main)\n y)').parts)).toEqual([]);
     // A '(' in a comment is not counted: the group closes where bash closes it, and the substitution after the comment is read.
     expect(group('a=(# (\n$(git push origin main))')).toMatchObject({ kind: 'group', closed: true });
     expect(exprs(group('a=(# (\n$(git push origin main))').parts).map((p: Part) => p.kind)).toEqual(['cmdsub']);

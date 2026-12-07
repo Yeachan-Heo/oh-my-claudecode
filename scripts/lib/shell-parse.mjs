@@ -30,7 +30,7 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together: a run o
 //                                                                  unescaping; their offsets are relative to that unescaped text, not to src)
 //          { kind: 'group', text, start, end, closed, parts }      extglob @(...) and array assignment a=(...); parts: the quotes, expansions and
 //                                                                  process substitutions inside the group, read in its one scan whether it is closed or not;
-//                                                                  in an array assignment the text of a comment (a '#' that starts a word) is not read
+//                                                                  in an array assignment the text of a comment (a '#' that starts a word, at the group's own level) is not read
 //   heredoc: { delimiter, quoted, strip, start, end, body, terminated, nested, redirStart, parts? } (body = text between the
 //          operator line and the closing line, start/end index it in src; parts: expansions of an unquoted body, offsets in src)
 //   errors: [{ kind: 'unterminated' | 'too-deep', what?, start }]
@@ -481,7 +481,8 @@ class BashLexer {
 
   // (...) glued to a word: extglob pattern or array assignment. One scan: the quotes, expansions and process substitutions inside are read as parts
   // while the bracket depth is counted, so each text is lexed once, whatever the nesting. In an array assignment (the '(' follows '=') a '#' that
-  // starts a word is a comment to the end of the line, as in bash, so its text gives no part. In an extglob group '#' is a character.
+  // starts a word is a comment to the end of the line, as in bash, so its text gives no part, but only at the group's own level: inside a
+  // parenthesis nested in the group (an extglob @( ) or a bare '(') '#' is a character.
   // A backslash-newline is removed before words are read, as in bash, so it does not change where a word starts. An unclosed group keeps the parts read before the end of the text.
   balancedGroup() {
     const s = this.s;
@@ -501,7 +502,7 @@ class BashLexer {
         const wordStart = startsWord;
         startsWord = c === ' ' || c === '\t' || c === '\n';
         if (c === ')' && depth === 0) break;
-        if (array && c === '#' && wordStart) {
+        if (array && depth === 0 && c === '#' && wordStart) {
           flush();
           const end = s.indexOf('\n', this.i);
           this.i = end < 0 || end > this.n ? this.n : end;

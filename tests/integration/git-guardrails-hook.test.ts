@@ -295,6 +295,18 @@ describe('git-guardrails hook', () => {
     ['a=(# c\n $(git push origin main))', 'git push'],
     ["cat <<EOF\ndon't\nEOF\na=(# c\n $(git push origin main))", 'git push'],
     ['echo @(# $(git push origin main))', 'git push'],
+    // A '#' inside a parenthesis nested in an array assignment is a character, as in an extglob group: the comment rule holds at
+    // the group's own level only, so the substitution after the '#' runs. The same holds for each extglob operator, plain or after a heredoc.
+    ['a=(@( # $(git push origin main)\n x))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(@( # $(git push origin main)\n x))", 'git push'],
+    ['a=(?( # $(git push origin main)\n x))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(?( # $(git push origin main)\n x))", 'git push'],
+    ['a=(*( # $(git push origin main)\n x))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(*( # $(git push origin main)\n x))", 'git push'],
+    ['a=(+( # $(git push origin main)\n x))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(+( # $(git push origin main)\n x))", 'git push'],
+    ['a=(!( # $(git push origin main)\n x))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(!( # $(git push origin main)\n x))", 'git push'],
     // A '(' in a comment of an array assignment is not counted, so the group closes where bash closes it and the substitution after the comment is read.
     ['a=(# (\n$(git push origin main))', 'git push'],
     ["cat <<EOF\ndon't\nEOF\na=(# (\n$(git push origin main))", 'git push'],
@@ -395,6 +407,9 @@ describe('git-guardrails hook', () => {
     // A ')' after the comment mark of an array assignment closes nothing: the comment runs to the end of the line, and the group ends on the next line.
     'a=(# ) $(git push origin main)\n)',
     "cat <<EOF\ndon't\nEOF\na=(# ) $(git push origin main)\n)",
+    // A '#' after the closing parenthesis of an extglob group in an array assignment is a comment again: the group's own level is back.
+    'a=(@(x) # $(git push origin main)\n y)',
+    "cat <<EOF\ndon't\nEOF\na=(@(x) # $(git push origin main)\n y)",
   ];
 
   it.each(allowed)('allows %s', async (command) => {
