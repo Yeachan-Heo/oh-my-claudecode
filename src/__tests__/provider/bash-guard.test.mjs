@@ -511,6 +511,12 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(refusedOf(["cat '$' /pro?/self/[e-e]*[o-o][n-n] 'x'", `cat $'"' /pro?/self/[e-e]*[o-o][n-n] $'"'`, 'X=z; cat ${X/z//pro?/self/[e-e]*[o-o][n-n]}', 'X=z; cat ${X/z/*}', 'X=z; cat ${X//z//[p-p]*}'])).toEqual([]);
     expect(passedOf(['X=z; echo "${X/z/*}"'])).toEqual([]);
   });
+  it('(27w) a process directory is refused whatever spells its name: a glob or a brace in proc or self (/pro?/self, /pro*/self, /pro[c]/self, /pro{c,x}/self, /{pro/,x}self, /{pro/{c,x},y}/self/status), an expansion in the process number (/proc/$PPID, /proc/${PPID}, /proc/$BASHPID) or in a segment (/$(echo proc)/self/status), the links /dev/fd and /dev/stdin followed by .. (/dev/fd/.., /dev/stdin/../self/status), and a brace group with a slash that moves the segments of its word ({/proc/self/status,x}, x{/proc/self,y}, /{x,pro/{1,2}}/status); the names of /proc that are no process (cpuinfo, meminfo) and the listing of /proc pass', () => {
+    expect(refusedOf(['find /pro?/self -maxdepth 1 -type f -exec cat {} +', 'cat /pro*/self/status', 'cat /pro[c]/self/status', 'cat /pro{c,x}/self/status', 'cat /{pro/,x}self/status', 'cat /{pro/{c,x},y}/self/status', 'cat /proc/$PPID/status', 'cat /proc/${PPID}/status', 'cat /proc/$BASHPID/status', 'find /proc/$PPID -type f -exec cat {} +', 'cat /$(echo proc)/self/status', 'find /dev/fd/.. -maxdepth 1 -type f -exec cat {} +', 'cat /dev/fd/../self/status', 'cat /dev/stdin/../self/status', 'cat {/proc/self/status,x}', 'cat x{/proc/self,y}', 'cat /{x,pro/{1,2}}/status'])).toEqual([]);
+    expect(passedOf(['cat /proc/cpuinfo', 'cat /proc/meminfo', 'ls /proc'])).toEqual([]);
+    expect(why('cat /pro?/self/status')).toMatch(/the process files of the own shell/);
+    expect(why('cat /{pro/,x}self/status')).toMatch(/a brace group with a slash/);
+  });
   it('(26i) the member rule is fast on long input: 16000 bracket signs with no closing bracket, 8000 brace openers with commas and no closing brace, 16000 brace openers with commas (echo and bash) and 4000 brace groups nested in one another, answer below 5 s', () => {
     const started = Date.now();
     expect(denied(respond(`echo ${'['.repeat(16000)}`))).toBe(false);

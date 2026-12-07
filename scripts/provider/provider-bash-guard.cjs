@@ -271,7 +271,9 @@ const builtGlobMatch = (pattern, name) => {
 };
 // The glob characters of a text, masked for the name rules and the member rule: a brace group is masked to a fixed point (a group inside a group is masked on the next pass),
 // a bracket expression (a ] first in it is a member character) and a single-character wildcard are \uE001, a star is \uE000.
-const BRACE_GROUP = /\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}/g;
+// A group is a brace with a comma (the first comma splits the body) or a range (..) in its body. The two alternatives are split at the first comma and at the range, so the match is linear
+// (a single regular expression with two runs of the body and a backtrack per split took quadratic time on a brace with thousands of commas and no closing brace).
+const BRACE_GROUP = /\{(?:[^{}\s,]*,[^{}\s]*|[^{}\s]*\.\.[^{}\s]*)\}/g;
 const CLASS_OR_QUESTION = /\[(?:[!^]?\][^\]\s]*|[^\]\s]+)\]|\?/g;
 const maskGlobs = (text) => {
   let braces = text;
@@ -279,8 +281,10 @@ const maskGlobs = (text) => {
   do { prev = braces; braces = braces.replace(BRACE_GROUP, '\uE000'); } while (braces !== prev);
   return braces.replace(CLASS_OR_QUESTION, '\uE001').replace(/\*/g, '\uE000');
 };
+// The expansions of a word: a substitution, a backtick pair, a parameter expansion and a simple variable; each can spell any text, so each is a star.
+const EXPANSION_SPAN = /\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|`[^`]*`|\$\{[^}]*\}|\$[A-Za-z_0-9@*#?!$-]+/g;
 const builtWordDenial = (plain, nest = 0) => {
-  const masked = maskGlobs(plain.replace(/\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|`[^`]*`|\$\{[^}]*\}|\$[A-Za-z_0-9@*#?!$-]+/g, '\uE000'));
+  const masked = maskGlobs(plain.replace(EXPANSION_SPAN, '\uE000'));
   for (const word of masked.split(/[\s;&|()<>{}]+/)) {
     if (!/[\uE000\uE001]/.test(word)) continue;
     const members = word.split(/[./\\]/);
@@ -307,7 +311,7 @@ const builtWordDenial = (plain, nest = 0) => {
 // expression is a member character), `cat /pro?/self/{{e,e}{n,n},x}` (braces to a fixed point), `dist/*`, `ls *`, `ls 1*`, `ls [a-z]*`, `flock /tmp/x /bin/{k,k}{i,i}`.
 // A member with a letter beside its wildcards (`*.md`, `src/k*.ts`, `x[0-9]*`) is not refused here: the name rules judge it, and they match a built word only against the names of the stop and environment lists.
 // The text is read by the quoting rules of the shell (readCommandText): a quoted glob character is a plain character only when no expansion outside quotes stands in its command, so
-// `git commit -m "fix * bug"` and `grep '^[0-9]+$' "$f"` pass, while `grep '^[0-9]+$' $f` and `p='/pro?/self/[e-e]*[o-o][n-n]'; cat $p` are refused (an unquoted value is globbed).
+// `git commit -m "fix * bug"` and `grep '^[0-9]+' "$f"` pass, while `grep '^[0-9]+$' $f` and `p='/pro?/self/[e-e]*[o-o][n-n]'; cat $p` are refused (an unquoted value is globbed).
 // The caller takes the quotes off in shell text (shellTextOf), where the quoted text is run by a shell (bash <<< '{k,k}{i,i}' is refused). A variable is removed before the members are read:
 // `$DIR/*.md` passes, `$DIR/*` is refused, and the word of ${X:-...} is read. The price is listed in docs.
 const WILDCARD_MEMBER_MESSAGE = 'a member of a word (between slashes, or the whole word) is built only by a glob or a brace (*, ?, [..] or {a,b}, in any mix, with no letter beside them; a digit is no letter), and such a member can spell any name, a protected path or a program that ends processes, so the guard cannot tell which file or program the word reaches; instead put a letter beside the wildcards (ls dist/*.js, ls *.md), name the directory literally (ls dist), or give the pattern to a program in quotes outside shell text (grep "^[0-9]+$" f)';
@@ -462,20 +466,50 @@ const wildcardMemberDenial = (text) => {
   return ctx.deep ? SCAN_DEPTH_MESSAGE : scopeDenial(scope, true);
 };
 // The process files of the own shell and of any other process (/proc/self, /proc/thread-self, /proc/<pid>) hold its environment, its command line and its files, and no name rule
-// cuts them to the files the guard allows. A word that leads there is refused as the kernel reads it: // and /./ are removed and .. goes up, so /proc//self, /proc/./self and
-// /proc/x/../self are refused too. A relative word is not judged (the directory of the shell is unknown); a glob that builds the name is read by the member rule.
-const PROC_PROCESS = /^(?:self|thread-self|\d+)$/;
-const PROC_MESSAGE = 'a word leads to the process files of the own shell or of another process (/proc/self, /proc/thread-self, /proc/<pid>, also written with .., // or /./), and those files hold the environment, the command line and the files of that process, which the guard cannot cut to the names it allows; instead ask the lead for the value you need';
+// cuts them to the files the guard allows. The path is read as the kernel reads it: // and /./ are removed and .. goes up, so /proc//self, /proc/./self and /proc/x/../self are refused too.
+// A segment that a glob, a brace or an expansion can spell counts as every name it can spell: a star for any text, a masked character for one character, so /pro?/self, /pro{c,x}/self and
+// /proc/$PPID are refused (the member rule passes a member with letters, and ENV_OTHER reads only a literal /proc/ before a glob). A word must start with a slash: a word that starts with an
+// expansion or a group is relative to a directory the guard does not know, and so is a relative word after cd. /dev/fd and /dev/stdin, /dev/stdout, /dev/stderr are links to /proc/self/fd, so a .. after
+// them climbs into the process directory (/dev/fd/.. is /proc/self). A brace group that holds a slash moves the segments of its word: groupPathDenial refuses it.
+const PROC_MESSAGE = 'a word leads to the process files of the own shell or of another process (/proc/self, /proc/thread-self, /proc/<pid>, also written with .., // or /./, or with a glob, a brace or an expansion that spells one of those names, and /dev/fd/.. or /dev/stdin/.. which lead to /proc/self), and those files hold the environment, the command line and the files of that process, which the guard cannot cut to the names it allows; instead ask the lead for the value you need';
+const LINK_DIRS = ['fd', 'stdin', 'stdout', 'stderr'];
+const spelledSegment = (segment) => maskGlobs(segment.replace(EXPANSION_SPAN, '\uE000'));
+// A member that can name a process directory: self, thread-self, or a pid (digits only; a masked character can be a digit).
+const mayBeProcessMember = (member) => builtGlobMatch(member, 'self') || builtGlobMatch(member, 'thread-self') || (member.length > 0 && [...member].every((ch) => ch === '\uE000' || ch === '\uE001' || /\d/.test(ch)));
 const procProcessDenial = (plain) => {
-  for (const piece of plain.split(/[\s;&|()<>{}`=:,]+/)) {
-    if (!piece.startsWith('/')) continue;
-    const segments = [];
-    for (const s of piece.split('/')) {
-      if (s === '' || s === '.') continue;
-      if (s === '..') segments.pop();
-      else segments.push(s);
+  const masked = maskGlobs(plain);
+  // the first text keeps the bodies of the substitutions as words; the second reads each substitution and expansion as a star, so /$(echo proc)/self/status is read whole
+  for (const text of [masked, masked.replace(EXPANSION_SPAN, '\uE000')]) {
+    for (const piece of text.split(/[\s;&|()<>`=:]+/)) {
+      if (!piece.startsWith('/')) continue;
+      const named = piece.split('/').filter((s) => s !== '' && s !== '.').map(spelledSegment);
+      if (builtGlobMatch(named[0] ?? '', 'dev') && LINK_DIRS.some((d) => builtGlobMatch(named[1] ?? '', d)) && named.slice(2).includes('..')) return PROC_MESSAGE;
+      const segments = [];
+      for (const s of named) {
+        if (s === '..') segments.pop();
+        else segments.push(s);
+      }
+      if (segments[1] !== undefined && builtGlobMatch(segments[0], 'proc') && mayBeProcessMember(segments[1])) return PROC_MESSAGE;
     }
-    if (segments[0] === 'proc' && segments[1] !== undefined && PROC_PROCESS.test(segments[1])) return PROC_MESSAGE;
+  }
+  return null;
+};
+const GROUP_PATH_MESSAGE = 'a brace group with a slash in one of its alternatives builds a path whose segments the guard cannot count (/{pro/,x}self, /{a/..,b}/proc/self), so the path may name a process directory (/proc/self, /proc/<pid>); instead write each path literally, without a brace group that holds a slash';
+// A brace group with a slash in an alternative moves the segments of a path, so the group is refused in a word that starts with a slash, or where an alternative starts with one. The groups are read
+// inside out (an inner group is masked, then the outer one is read); a group with a slash in a relative word (cp {src/a.ts,src/b.ts} out/) passes.
+const groupPathDenial = (plain) => {
+  for (const token of plain.split(/[\s;&|()<>`]+/)) {
+    if (!token.includes('{')) continue;
+    let text = token;
+    for (;;) {
+      const groups = [...text.matchAll(BRACE_GROUP)];
+      if (groups.length === 0) break;
+      for (const [group] of groups) {
+        const body = group.slice(1, -1);
+        if (body.includes('/') && (token.startsWith('/') || body.split(',').some((alt) => alt.startsWith('/')))) return GROUP_PATH_MESSAGE;
+      }
+      text = text.replace(BRACE_GROUP, '\uE000');
+    }
   }
   return null;
 };
@@ -849,7 +883,7 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (!channel) {
     const ansiC = ansiCEscapeDenial(joined); if (ansiC) return ansiC; // a $' with a numeric or control escape anywhere, or a $'...' span with an escape the decoder does not handle
     const stop = stopTextDenial(raw, plain, plainWin); if (stop) return stop;
-    const proc = procProcessDenial(plain); if (proc) return proc; // the process files of any process, also through .., // or /./
+    const proc = procProcessDenial(plain) || groupPathDenial(plain); if (proc) return proc; // the process files of any process, also through .., // or /./, a glob or an expansion that spells them, a link /dev/fd/.. and a brace group with a slash
     const wrapped = wrapperExpansionDenial(plain); if (wrapped) return wrapped; // a wrapper word plus an expansion anywhere: the wrapper may run a program built from pieces
     if (EXTGLOB.test(plain)) return EXTGLOB_MESSAGE;
     const built = builtWordDenial(plain) || builtWordDenial(plainWin); if (built) return built; // the second reading keeps the backslashes, so a Windows path can build a word from members (dir\k?ll)
