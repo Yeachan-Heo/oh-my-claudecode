@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { limitOutputLines } from '../../hud/render.js';
 import { render } from '../../hud/render.js';
 import { DEFAULT_ELEMENT_ORDER, DEFAULT_HUD_CONFIG, PRESET_CONFIGS, type HudRenderContext, type HudConfig } from '../../hud/types.js';
@@ -999,7 +999,17 @@ describe('Jev element', () => {
     expect(DEFAULT_ELEMENT_ORDER.main).toEqual([...beforeJevMain, 'jev']);
   });
 
-  const NOW = Date.now();
+  // Noon on a fixed local date: the breaker times below are literal, and only Date is faked.
+  const NOW = new Date(2026, 11, 7, 12, 0, 0).getTime();
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOW);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
   it('renders the same output while no judgment point runs', async () => {
     const before = await render(createJevContext(null), createJevConfig(false, beforeJevLayout));
@@ -1025,12 +1035,10 @@ describe('Jev element', () => {
       open: { until, reason: 'transient', since: NOW },
     };
     const output = await render(createJevContext(state), createJevConfig(true));
-    const clock = new Date(until);
-    const at = `${String(clock.getHours()).padStart(2, '0')}:${String(clock.getMinutes()).padStart(2, '0')}`;
 
     const mainLine = output.split('\n').find((line) => line.includes('[OMC'));
     expect(mainLine).toContain('jev:1 active 1 shadow');
-    expect(mainLine).toContain(`breaker open until ${at}`);
+    expect(mainLine).toContain('breaker open until 12:10');
   });
 
   it('renders nothing when no point runs, even with an open breaker', () => {
@@ -1072,13 +1080,25 @@ describe('Jev element', () => {
   });
 
   it('colors an open breaker yellow when only low-priority points wait, red otherwise', () => {
-    const clock = new Date(NOW + 600_000);
-    const at = `${String(clock.getHours()).padStart(2, '0')}:${String(clock.getMinutes()).padStart(2, '0')}`;
     const points: JevLiveState['points'] = [{ name: 'intent', state: 'active' }];
     const low = { until: NOW + 600_000, reason: 'transient', since: NOW, scope: 'low' as const };
     const all = { until: NOW + 600_000, reason: 'transient', since: NOW };
-    expect(renderJev({ points, breaker: undefined, open: low })).toBe(`jev:1 active 0 shadow ${yellow(`breaker open until ${at}`)}`);
-    expect(renderJev({ points, breaker: undefined, open: all })).toBe(`jev:1 active 0 shadow ${red(`breaker open until ${at}`)}`);
+    expect(renderJev({ points, breaker: undefined, open: low })).toBe(`jev:1 active 0 shadow ${yellow('breaker open until 12:10')}`);
+    expect(renderJev({ points, breaker: undefined, open: all })).toBe(`jev:1 active 0 shadow ${red('breaker open until 12:10')}`);
+  });
+
+  it('adds the local date only when the breaker runs past midnight', () => {
+    const points: JevLiveState['points'] = [{ name: 'intent', state: 'active' }];
+    const pastMidnight = { until: new Date(2026, 11, 8, 0, 5).getTime(), reason: 'transient', since: NOW };
+    expect(stripAnsi(renderJev({ points, breaker: undefined, open: pastMidnight }) ?? '')).toBe(
+      'jev:1 active 0 shadow breaker open until 00:05 on 2026-12-08',
+    );
+
+    const lateEvening = { until: new Date(2026, 11, 7, 23, 50).getTime(), reason: 'transient', since: NOW };
+    const at2340 = new Date(2026, 11, 7, 23, 40).getTime();
+    expect(stripAnsi(renderJev({ points, breaker: undefined, open: lateEvening }, at2340) ?? '')).toBe(
+      'jev:1 active 0 shadow breaker open until 23:50',
+    );
   });
 
   it('renders plain ASCII text once the color codes are removed', () => {
