@@ -638,8 +638,12 @@ class BashLexer {
   }
 
   // The parts of the text from this.i up to the closing character, which is consumed (closed: true). open is the character that
-  // nests (a '[' for $[...], null for ${...}). quoted: a single quote is data, as in double quotes, here-document bodies and $[...]; a
-  // $'...' is still read as ANSI-C there, as the CR check of shell-checks.mjs expects; a text that holds structure is ambiguous (ansiHoldsStructure).
+  // nests (a '[' for $[...], null for ${...}). quoted says how bash reads the quotes and the '<' or '>' of the text. false: an unquoted
+  // text, where a single quote opens a quote and a '<(' or '>(' is a process substitution that this lexer does not read there, so it is refused.
+  // true: the text of double quotes, of a here-document body, of $[...], $((...)) or (( )), which bash reads as double-quoted: a single
+  // quote is data and a '<' or '>' is text. A $'...' is read as ANSI-C in both (the CR check of shell-checks.mjs expects it); a text that
+  // holds structure there is ambiguous (ansiHoldsStructure). The probes that find the end of $[...] or of an arithmetic expression read
+  // it with quoted false and drop their errors (probe), so the parse itself keeps the quoted reading of those texts.
   // Unclosed: closed: false, and this.i is at the end of the text.
   matched(close, open, quoted) {
     const s = this.s;
