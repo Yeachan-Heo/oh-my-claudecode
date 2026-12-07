@@ -15,7 +15,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 
-import { boundExcerpts, classifyFailure, readConfig, wellFormedBody, DEFAULT_EXCERPT_CHARS, mediumThreshold, omitSecretLines, pairingOk, parseMaxRpm, pointMode, QUESTION_CRITERIA, QUESTION_INSTRUCTIONS, register, retryAfterFromBody, retryAfterMs, sharedFailureClass, tailRedacted, pasteMode, pasteTags, ownerMarkerTexts, ownerMarked, replyRuns, replyTrace, directReplyRows } from '../../hooks/jev-compaction.mjs';
+import { boundExcerpts, classifyFailure, readConfig, wellFormedBody, DEFAULT_EXCERPT_CHARS, mediumThreshold, omitSecretLines, pairingOk, parallelGateOf, parseMaxRpm, pointMode, QUESTION_CRITERIA, QUESTION_INSTRUCTIONS, register, retryAfterFromBody, retryAfterMs, sharedFailureClass, tailRedacted, pasteMode, pasteTags, ownerMarkerTexts, ownerMarked, replyRuns, replyTrace, directReplyRows } from '../../hooks/jev-compaction.mjs';
 import { breakerSettings, classifyFailure as sharedClassifyFailure, parseMaxRpm as sharedParseMaxRpm, readBreaker, recordFailure, reserveRequest, retryAfterFromBody as sharedRetryAfterFromBody, thresholdFor } from '../../scripts/lib/jev-breaker.mjs';
 import { sweepPastes } from '../../scripts/lib/jev-compaction-state.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
@@ -1996,6 +1996,7 @@ describe('jev-compaction module: endpoint failures', () => {
     expect(classifyFailure({ error: { status: 429 } }, now).pauseMs).toBe(60_000);
     expect(classifyFailure({ error: { status: 400 } }, now)).toEqual({ kind: 'http_400' });
     expect(classifyFailure({ timeout: true }, now)).toEqual({ kind: 'timeout', noResponse: true });
+    expect(classifyFailure({ queued: true })).toEqual({ kind: 'timeout' });
     expect(classifyFailure({ error: new Error('network down') }, now)).toEqual({ kind: 'no_response', noResponse: true });
     expect(retryAfterMs('soon', now)).toBeUndefined();
   });
@@ -5018,6 +5019,72 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
       expect(t.started).toBeGreaterThanOrEqual(2);
     } finally {
       vi.useRealTimers();
+    }
+  }, 20000);
+
+  it('with the limit 1 and a server that never answers the waiters whose deadline passes leave the queue: it holds no entry, and the request that went out keeps its slot', async () => {
+    const handlers = load();
+    const t = { started: 0 };
+    const messages = conversation(240, { chars: 600 });
+    const fake = fakeDollar({ env: LIMIT1, messages, clockAfter: 50, respond: async () => { t.started++; return new Promise(() => {}); } });
+    const start = Date.now();
+    await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+    const record = fake.records().find((r) => r.event === 'compact');
+    expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 6, requests_ok: 0 }); // one request went out, five expired in the queue
+    // The timers of the queue fire long before the faked deadline of their request: moving the clock past every deadline ends the waiters still in it.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(start + 70000);
+    await sleep(150);
+    vi.useRealTimers();
+    expect(t.started, 'no expired waiter starts a request of its own').toBe(1);
+    expect(parallelGateOf(), 'the suspended request holds its slot, the expired waiters hold nothing').toEqual({ open: 1, waiting: 0 });
+  }, 20000);
+
+  it('with the limit 1 three requests that expire in the queue arm neither the no-response pause nor the shared breaker', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'jev-compaction-queued-'));
+    const diskPrefix = tmp.replace(/\\/g, '/');
+    try {
+      const dir = `${diskPrefix}/queued-breaker`;
+      const env = { ...LIMIT1, OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir };
+      const settings = breakerSettings({ OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir }, 'https://api.typesafe.ai/v1/systemone', ACTIVE_ENV.TYPESAFE_API_KEY);
+      const handlers = load();
+      const t = { started: 0 };
+      let release;
+      const messages = conversation(160, { chars: 600 });
+      const fake = fakeDollar({
+        env, diskPrefix, messages, clockAfter: 50,
+        respond: async (body) => {
+          t.started++;
+          if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+          return okResponse({ answers: jevAnswers(body) });
+        },
+      });
+      const start = Date.now();
+      await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      const record = fake.records().find((r) => r.event === 'compact');
+      expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 4, requests_ok: 0 }); // one request went out, three expired in the queue
+      // The timers of the queue fire long before the faked deadline of their request: moving the clock past every deadline ends the waiters still in it.
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(start + 70000);
+      await sleep(150);
+      release();
+      await sleep(150);
+      vi.useRealTimers();
+      // The one request that really went out counts as without an answer; the three queue expirations write nothing.
+      const noresp = () => (existsSync(dir) ? readdirSync(dir).filter((n) => n.startsWith('noresp-')) : []);
+      let lines = [];
+      for (let waited = 0; waited < 2000 && !lines.length; waited += 20) {
+        await sleep(20);
+        lines = noresp().flatMap((n) => readFileSync(join(dir, n), 'utf8').split('\n').filter(Boolean));
+      }
+      expect(lines, 'only the request that went out is counted without an answer').toHaveLength(1);
+      expect(readBreaker(settings, Date.now()), 'the shared breaker stays closed').toBeUndefined();
+      // Without a pause and without the breaker the next compaction asks again and ends in jev.
+      await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages: conversation(30) }), summaryNext());
+      const compacts = fake.records().filter((r) => r.event === 'compact');
+      expect(compacts[compacts.length - 1], 'the next compaction runs the requests').toMatchObject({ result: 'jev' });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
     }
   }, 20000);
 
