@@ -18,13 +18,10 @@
     "splitDivergence": {
       "shellChecks": {
         "bash": 63,
-        "powershell": 6
+        "powershell": 5
       },
       "gitGuardrails": {
         "bash": 64
-      },
-      "providerBashGuard": {
-        "bash": 73
       },
       "permissionHandler": "not observable: the guard rejects multi-command texts before parsing, the corpus carries its decision only"
     }
@@ -100,27 +97,6 @@
             "wc",
             "-c"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "$r"
-          ],
-          [
-            "wc",
-            "-c"
-          ],
-          [
-            "echo",
-            "$r"
-          ],
-          [
-            "wc",
-            "-c"
-          ]
         ]
       }
     },
@@ -185,35 +161,6 @@
             "grep",
             "-c",
             "$\\r$",
-            "file"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo",
-            "m="
-          ],
-          [
-            "grep",
-            "-cE",
-            "^"
-          ],
-          [
-            "a"
-          ],
-          [
-            "b"
-          ],
-          [
-            "file"
-          ],
-          [
-            "c="
-          ],
-          [
-            "grep",
-            "-c",
-            "$r$",
             "file"
           ]
         ]
@@ -288,30 +235,6 @@
             "-c",
             "$\\r$"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo",
-            "c="
-          ],
-          [
-            "grep",
-            "-c",
-            "$r$",
-            "cr.txt"
-          ],
-          [
-            "h="
-          ],
-          [
-            "echo",
-            "x"
-          ],
-          [
-            "grep",
-            "-c",
-            "$r$"
-          ]
         ]
       }
     },
@@ -374,24 +297,6 @@
             "printf",
             "%s",
             "$\\015"
-          ],
-          [
-            "wc",
-            "-c"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "hi"
-          ],
-          [
-            "printf",
-            "%s",
-            "$015"
           ],
           [
             "wc",
@@ -464,24 +369,6 @@
             "wc",
             "-c"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "hi"
-          ],
-          [
-            "printf",
-            "%s",
-            "$x0d"
-          ],
-          [
-            "wc",
-            "-c"
-          ]
         ]
       }
     },
@@ -549,24 +436,6 @@
             "wc",
             "-c"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "hi"
-          ],
-          [
-            "printf",
-            "%s",
-            "$cM"
-          ],
-          [
-            "wc",
-            "-c"
-          ]
         ]
       }
     },
@@ -621,30 +490,6 @@
             "printf",
             "%s",
             "$\\r"
-          ],
-          [
-            "wc",
-            "-c"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "hi"
-          ],
-          [
-            "$"
-          ],
-          [
-            "Y:-"
-          ],
-          [
-            "printf",
-            "%s",
-            "$r"
           ],
           [
             "wc",
@@ -727,28 +572,6 @@
             "wc",
             "-c"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "x="
-          ],
-          [
-            "echo",
-            "hi"
-          ],
-          [
-            "printf",
-            "%s",
-            "$r"
-          ],
-          [
-            "wc",
-            "-c"
-          ],
-          [
-            "echo",
-            "$x"
-          ]
         ]
       }
     },
@@ -811,25 +634,6 @@
             "printf",
             "%s",
             "$\\r"
-          ],
-          [
-            "wc",
-            "-c"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo",
-            "$"
-          ],
-          [
-            "echo",
-            "hi"
-          ],
-          [
-            "printf",
-            "%s",
-            "$r"
           ],
           [
             "wc",
@@ -910,28 +714,6 @@
             "echo",
             "b"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "a"
-          ],
-          [
-            "printf",
-            "%s",
-            "$r"
-          ],
-          [
-            "wc",
-            "-c"
-          ],
-          [
-            "echo",
-            "b"
-          ]
         ]
       }
     },
@@ -999,24 +781,6 @@
             "wc",
             "-c"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "hi"
-          ],
-          [
-            "printf",
-            "%s",
-            "$r"
-          ],
-          [
-            "wc",
-            "-c"
-          ]
         ]
       }
     },
@@ -1076,24 +840,6 @@
             "echo",
             "a"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "l=ab"
-          ],
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "a"
-          ],
-          [
-            "$"
-          ],
-          [
-            "l%$r"
-          ]
         ]
       }
     },
@@ -1144,21 +890,6 @@
             "echo",
             "a"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "a"
-          ],
-          [
-            "$"
-          ],
-          [
-            "l/$r/"
-          ]
         ]
       }
     },
@@ -1205,21 +936,6 @@
           [
             "echo",
             "a"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "x="
-          ],
-          [
-            "echo",
-            "a"
-          ],
-          [
-            "$"
-          ],
-          [
-            "l%$r"
           ]
         ]
       }
@@ -1270,27 +986,6 @@
           [
             "echo",
             "a"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "a"
-          ],
-          [
-            "$"
-          ],
-          [
-            "l:+x"
-          ],
-          [
-            "$"
-          ],
-          [
-            "l%$r"
           ]
         ]
       }
@@ -1344,19 +1039,6 @@
           [
             "echo",
             "$\\r"
-          ],
-          [
-            "wc",
-            "-c"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "$r"
           ],
           [
             "wc",
@@ -1427,23 +1109,6 @@
             "echo",
             "hi"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "$r"
-          ],
-          [
-            "wc",
-            "-c"
-          ],
-          [
-            "echo",
-            "hi"
-          ]
         ]
       }
     },
@@ -1500,27 +1165,6 @@
           [
             "echo",
             " "
-          ],
-          [
-            "echo",
-            "$x"
-          ],
-          [
-            "wc",
-            "-c"
-          ],
-          [
-            "echo",
-            "$x"
-          ],
-          [
-            "wc",
-            "-c"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
           ],
           [
             "echo",
@@ -1611,27 +1255,6 @@
             "cut",
             "-f2"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "a$tb"
-          ],
-          [
-            "cut",
-            "-f1"
-          ],
-          [
-            "echo",
-            "a$tb"
-          ],
-          [
-            "cut",
-            "-f2"
-          ]
         ]
       }
     },
@@ -1702,27 +1325,6 @@
           [
             "echo",
             "$\\r"
-          ],
-          [
-            "wc",
-            "-c"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "$r"
-          ],
-          [
-            "wc",
-            "-c"
-          ],
-          [
-            "echo",
-            "$r"
           ],
           [
             "wc",
@@ -1803,27 +1405,6 @@
             "wc",
             "-c"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "$r"
-          ],
-          [
-            "wc",
-            "-c"
-          ],
-          [
-            "echo",
-            "$r"
-          ],
-          [
-            "wc",
-            "-c"
-          ]
         ]
       }
     },
@@ -1892,27 +1473,6 @@
           [
             "echo",
             "$\\r"
-          ],
-          [
-            "wc",
-            "-c"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "$r"
-          ],
-          [
-            "wc",
-            "-c"
-          ],
-          [
-            "echo",
-            "$r"
           ],
           [
             "wc",
@@ -2002,31 +1562,6 @@
             "wc",
             "-c"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "x="
-          ],
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "hi"
-          ],
-          [
-            "printf",
-            "%s",
-            "$r"
-          ],
-          [
-            "wc",
-            "-c"
-          ],
-          [
-            "echo",
-            "$x"
-          ]
         ]
       }
     },
@@ -2103,32 +1638,6 @@
             "-P",
             "\\r$"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo",
-            "c="
-          ],
-          [
-            "grep",
-            "-c",
-            "-P",
-            "r$",
-            "cr.txt"
-          ],
-          [
-            "h="
-          ],
-          [
-            "echo",
-            "x"
-          ],
-          [
-            "grep",
-            "-c",
-            "-P",
-            "r$"
-          ]
         ]
       }
     },
@@ -2184,23 +1693,6 @@
             "tr",
             "-cd",
             "\\r",
-            "<",
-            "cr.txt"
-          ],
-          [
-            "wc",
-            "-c"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo",
-            "c="
-          ],
-          [
-            "tr",
-            "-cd",
-            "r",
             "<",
             "cr.txt"
           ],
@@ -2290,33 +1782,6 @@
             "-c",
             "$CR"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "CR=$r"
-          ],
-          [
-            "echo",
-            "c="
-          ],
-          [
-            "grep",
-            "-c",
-            "$CR",
-            "cr.txt"
-          ],
-          [
-            "h="
-          ],
-          [
-            "echo",
-            "x"
-          ],
-          [
-            "grep",
-            "-c",
-            "$CR"
-          ]
         ]
       }
     },
@@ -2376,28 +1841,6 @@
           [
             "wc",
             "-c"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "cat",
-            "<<X"
-          ],
-          [
-            "echo",
-            "hi"
-          ],
-          [
-            "printf",
-            "%s",
-            "$r"
-          ],
-          [
-            "wc",
-            "-c"
-          ],
-          [
-            "X"
           ]
         ]
       }
@@ -2466,24 +1909,6 @@
             "wc",
             "-c"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "hi"
-          ],
-          [
-            "printf",
-            "%s",
-            "$r"
-          ],
-          [
-            "wc",
-            "-c"
-          ]
         ]
       }
     },
@@ -2544,24 +1969,6 @@
             "wc",
             "-c"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo",
-            "$"
-          ],
-          [
-            "HOME"
-          ],
-          [
-            "printf",
-            "%s",
-            "$r"
-          ],
-          [
-            "wc",
-            "-c"
-          ]
         ]
       }
     },
@@ -2612,19 +2019,6 @@
             "echo",
             "a"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo",
-            "$"
-          ],
-          [
-            "l%$r"
-          ],
-          [
-            "echo",
-            "a"
-          ]
         ]
       }
     },
@@ -2666,16 +2060,6 @@
           [
             "echo",
             "$l ${l%$'r'}"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo",
-            "$l",
-            "$"
-          ],
-          [
-            "l%$r"
           ]
         ]
       }
@@ -2729,21 +2113,6 @@
             "echo",
             "a"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo"
-          ],
-          [
-            "echo",
-            "a"
-          ],
-          [
-            "$"
-          ],
-          [
-            "l%$r"
-          ]
         ]
       }
     },
@@ -2788,19 +2157,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "n",
-            "=",
-            "1",
-            "<<",
-            "3"
-          ],
-          [
-            "echo",
-            "$n"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "n",
             "=",
@@ -2862,18 +2218,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "x=1"
-          ],
-          [
-            "x<<=1"
-          ],
-          [
-            "echo",
-            "$x"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "x=1"
           ],
@@ -2957,31 +2301,6 @@
           [
             "done"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "for"
-          ],
-          [
-            "i=1"
-          ],
-          [
-            "i<"
-          ],
-          [
-            "1<<3"
-          ],
-          [
-            "i<<=1"
-          ],
-          [
-            "do",
-            "echo",
-            "$i"
-          ],
-          [
-            "done"
-          ]
         ]
       }
     },
@@ -3020,12 +2339,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "echo",
-            "$[1<<2]"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "echo",
             "$[1<<2]"
@@ -3098,58 +2411,6 @@
             "E:DataShared drivesTenders - Acme\" 2>&1; ls -la E:DownloadsAcme 2>&1; which soffice libreoffice python python3 pandoc 2>&1; ls C:/Program",
             "Files/LibreOffice/program/soffice.exe 2>&1"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "cd",
-            "E:Downloads"
-          ],
-          [
-            "ls",
-            "-la",
-            "report",
-            "one.odt",
-            "report",
-            "two.odt",
-            "E:DataShared",
-            "drivesTenders",
-            "-",
-            "Acme",
-            "2>"
-          ],
-          [
-            "1"
-          ],
-          [
-            "ls",
-            "-la",
-            "E:DownloadsAcme",
-            "2>"
-          ],
-          [
-            "1"
-          ],
-          [
-            "which",
-            "soffice",
-            "libreoffice",
-            "python",
-            "python3",
-            "pandoc",
-            "2>"
-          ],
-          [
-            "1"
-          ],
-          [
-            "ls",
-            "C:/Program",
-            "Files/LibreOffice/program/soffice.exe",
-            "2>"
-          ],
-          [
-            "1"
-          ]
         ]
       }
     },
@@ -3209,71 +2470,6 @@
             "-NoProfile",
             "-Command",
             "Get-AppxPackage -Name '*Terminal*' | Select-Object Name,Version | Format-List; 'AppxCount=' + (Get-AppxPackage -Name '*Terminal*' | Measure-Object).Count; Test-Path \"$env:LOCALAPPDATAPackages\" 2>&1 | head -10; echo \"--- config\"; ls -d ~/.config/tool ~/.tool \"$APPDATA/tool\" \"$LOCALAPPDATA/tool\" 2>&1"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "date",
-            "+%H:%M:%S"
-          ],
-          [
-            "powershell.exe",
-            "-NoProfile",
-            "-Command",
-            "Get-AppxPackage",
-            "-Name",
-            "*Terminal*"
-          ],
-          [
-            "Select-Object",
-            "Name,Version"
-          ],
-          [
-            "Format-List"
-          ],
-          [
-            "AppxCount=",
-            "+"
-          ],
-          [
-            "Get-AppxPackage",
-            "-Name",
-            "*Terminal*"
-          ],
-          [
-            "Measure-Object"
-          ],
-          [
-            ".Count"
-          ],
-          [
-            "Test-Path",
-            "$env:LOCALAPPDATAPackages",
-            "2>"
-          ],
-          [
-            "1"
-          ],
-          [
-            "head",
-            "-10"
-          ],
-          [
-            "echo",
-            "---",
-            "config"
-          ],
-          [
-            "ls",
-            "-d",
-            "~/.config/tool",
-            "~/.tool",
-            "$APPDATA/tool",
-            "$LOCALAPPDATA/tool",
-            "2>"
-          ],
-          [
-            "1"
           ]
         ]
       }
@@ -3448,144 +2644,6 @@
             ">>",
             "plan.md"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "cd",
-            "/d/repo/work"
-          ],
-          [
-            "git",
-            "diff",
-            "--stat",
-            "87acf5a",
-            "feature/x",
-            "--",
-            "*.py",
-            "*.toml"
-          ],
-          [
-            "tail",
-            "-1"
-          ],
-          [
-            "git",
-            "merge",
-            "--no-ff",
-            "feature/x",
-            "-m",
-            "Merge",
-            "feature/x"
-          ],
-          [
-            "notes",
-            "in",
-            "NOTES.md"
-          ],
-          [
-            "into",
-            "the",
-            "hub"
-          ],
-          [
-            "Description:",
-            "merge",
-            "of",
-            "a",
-            "test",
-            "branch.",
-            "2>"
-          ],
-          [
-            "1"
-          ],
-          [
-            "tail",
-            "-1"
-          ],
-          [
-            "git",
-            "log",
-            "--oneline",
-            "-1"
-          ],
-          [
-            "cd",
-            "/d/repo/plans"
-          ],
-          [
-            "printf",
-            "%sn",
-            "-",
-            "2026-10-11:",
-            "step",
-            "one"
-          ],
-          [
-            "e5b0369"
-          ],
-          [
-            "**green**",
-            "for",
-            "the",
-            "plan",
-            "acceptance"
-          ],
-          [
-            "git",
-            "diff",
-            "--stat",
-            "--",
-            "*.py",
-            "*.toml"
-          ],
-          [
-            "is",
-            "empty"
-          ],
-          [
-            "the"
-          ],
-          [
-            "source/"
-          ],
-          [
-            "and"
-          ],
-          [
-            "derived/"
-          ],
-          [
-            "folders",
-            "exist"
-          ],
-          [
-            "a",
-            "row",
-            "in"
-          ],
-          [
-            "data/INDEX.tsv"
-          ],
-          [
-            ":",
-            "the",
-            "test",
-            "run"
-          ],
-          [
-            "2026-10-test-copy"
-          ],
-          [
-            "in"
-          ],
-          [
-            "E:Datareporun"
-          ],
-          [
-            ">>",
-            "plan.md"
-          ]
         ]
       }
     },
@@ -3740,71 +2798,6 @@
             "-n",
             "300,330p"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "cd",
-            "/d/repo/research"
-          ],
-          [
-            "ls",
-            "-la",
-            "ANALYSIS-2026-10-30.md",
-            "notes/*.md",
-            "2>"
-          ],
-          [
-            "1"
-          ],
-          [
-            "head",
-            "-5"
-          ],
-          [
-            "sed",
-            "-n",
-            "290,354p",
-            "ANALYSIS-2026-10-30.md"
-          ],
-          [
-            "grep",
-            "-n",
-            "CARD"
-          ],
-          [
-            "^[A-Z",
-            "]",
-            "*[A-Z]"
-          ],
-          [
-            "^",
-            "*>"
-          ],
-          [
-            "^"
-          ],
-          [
-            "cut",
-            "-c1-140"
-          ],
-          [
-            "head",
-            "-40"
-          ],
-          [
-            "cd",
-            "/d/repo2"
-          ],
-          [
-            "git",
-            "show",
-            "HEAD:pkg/stage.py"
-          ],
-          [
-            "sed",
-            "-n",
-            "300,330p"
-          ]
         ]
       }
     },
@@ -3881,38 +2874,6 @@
             "grep",
             "-E",
             "^[78]\\.|SECTION|AAA111|BBB222"
-          ],
-          [
-            "cut",
-            "-c1-300"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "C:/Windows/System32/OpenSSH/ssh.exe",
-            "-o",
-            "BatchMode=yes",
-            "host1",
-            "python3",
-            "-",
-            "abc123def456",
-            "x-1",
-            "<",
-            "C:/Users/user/AppData/Local/Temp/claude/scratch/dump_pattern.py"
-          ],
-          [
-            "grep",
-            "-E",
-            "^[78]."
-          ],
-          [
-            "SECTION"
-          ],
-          [
-            "AAA111"
-          ],
-          [
-            "BBB222"
           ],
           [
             "cut",
@@ -4105,141 +3066,6 @@
             "echo",
             "no"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "S=/c/Users/user/AppData/Local/Temp/claude/scratch/review-2"
-          ],
-          [
-            "python",
-            "-",
-            "$S/inject",
-            "<<PY"
-          ],
-          [
-            "import",
-            "sys"
-          ],
-          [
-            "d",
-            "=",
-            "sys.argv[1]"
-          ],
-          [
-            "#",
-            "the",
-            "line",
-            "as",
-            "it",
-            "stands",
-            "in",
-            "the",
-            "workflow",
-            "file,",
-            "with"
-          ],
-          [
-            "kept"
-          ],
-          [
-            "original",
-            "=",
-            "set",
-            "-uo",
-            "pipefail"
-          ],
-          [
-            "echo"
-          ],
-          [
-            "correlation_id"
-          ],
-          [
-            "__VALUE__"
-          ],
-          [
-            ">>",
-            "$GITHUB_STEP_SUMMARY"
-          ],
-          [
-            "payload",
-            "="
-          ],
-          [
-            "touch",
-            "+",
-            "d",
-            "+",
-            "/MARKER"
-          ],
-          [
-            "open"
-          ],
-          [
-            "d+/step2.sh,w,newline=n"
-          ],
-          [
-            ".write"
-          ],
-          [
-            "original.replace"
-          ],
-          [
-            "__VALUE__,",
-            "payload"
-          ],
-          [
-            "print"
-          ],
-          [
-            "open"
-          ],
-          [
-            "d+/step2.sh"
-          ],
-          [
-            ".read"
-          ],
-          [
-            "PY"
-          ],
-          [
-            "cd",
-            "$S/inject"
-          ],
-          [
-            "GITHUB_STEP_SUMMARY=$S/inject/summary2.md",
-            "bash",
-            "step2.sh"
-          ],
-          [
-            "echo",
-            "---",
-            "MARKER:"
-          ],
-          [
-            "ls",
-            "$S/inject/MARKER",
-            "2>/dev/null"
-          ],
-          [
-            "echo",
-            "YES",
-            "-",
-            "injection",
-            "works",
-            "with"
-          ],
-          [
-            "as",
-            "in",
-            "the",
-            "file"
-          ],
-          [
-            "echo",
-            "no"
-          ]
         ]
       }
     },
@@ -4287,25 +3113,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "cat",
-            ">",
-            "/tmp/omc-test-x.txt",
-            "<<EOF"
-          ],
-          [
-            "line"
-          ],
-          [
-            "EOF"
-          ],
-          [
-            "wc",
-            "-l",
-            "/tmp/omc-test-x.txt"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "cat",
             ">",
@@ -4417,65 +3224,6 @@
             "-l",
             "/tmp/omc-test-x.txt"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "cat",
-            ">",
-            "/tmp/omc-test-x.txt",
-            "<<EOF"
-          ],
-          [
-            "first",
-            "line",
-            "of",
-            "text",
-            "that",
-            "was",
-            "meant",
-            "to",
-            "reach",
-            "the",
-            "file",
-            "through",
-            "a",
-            "here-document,",
-            "but",
-            "the",
-            "author",
-            "forgot",
-            "the",
-            "closing",
-            "line"
-          ],
-          [
-            "second",
-            "line,",
-            "so",
-            "that",
-            "the",
-            "command",
-            "is",
-            "longer",
-            "than",
-            "two",
-            "hundred",
-            "characters",
-            "and",
-            "the",
-            "bash",
-            "-n",
-            "check",
-            "also",
-            "runs",
-            "on",
-            "Windows"
-          ],
-          [
-            "wc",
-            "-l",
-            "/tmp/omc-test-x.txt"
-          ]
         ]
       }
     },
@@ -4512,22 +3260,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "cat",
-            "<<EOF"
-          ],
-          [
-            "hi"
-          ],
-          [
-            "EOF"
-          ],
-          [
-            "echo",
-            "po"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "cat",
             "<<EOF"
@@ -4606,25 +3338,6 @@
           [
             "EOF"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "x="
-          ],
-          [
-            "cat",
-            "<<EOF"
-          ],
-          [
-            "hi"
-          ],
-          [
-            "EOF"
-          ],
-          [
-            "echo",
-            "[$x]"
-          ]
         ]
       }
     },
@@ -4669,22 +3382,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "cat",
-            "<<-EOF"
-          ],
-          [
-            "indented"
-          ],
-          [
-            "EOF"
-          ],
-          [
-            "echo",
-            "po"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "cat",
             "<<-EOF"
@@ -4751,22 +3448,6 @@
           ],
           [
             "hi"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "x="
-          ],
-          [
-            "cat",
-            "<<EOF"
-          ],
-          [
-            "hi"
-          ],
-          [
-            "echo",
-            "[$x]"
           ]
         ]
       }
@@ -4840,29 +3521,6 @@
           [
             "EOF"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "x="
-          ],
-          [
-            "echo",
-            "a"
-          ],
-          [
-            "cat",
-            "<<EOF"
-          ],
-          [
-            "hi"
-          ],
-          [
-            "EOF"
-          ],
-          [
-            "echo",
-            "[$x]"
-          ]
         ]
       }
     },
@@ -4921,22 +3579,6 @@
             "echo",
             "done"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "cat",
-            "<<$EOF"
-          ],
-          [
-            "hi"
-          ],
-          [
-            "$EOF"
-          ],
-          [
-            "echo",
-            "done"
-          ]
         ]
       }
     },
@@ -4981,22 +3623,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "cat",
-            "<<$X"
-          ],
-          [
-            "hi"
-          ],
-          [
-            "$X"
-          ],
-          [
-            "echo",
-            "done"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "cat",
             "<<$X"
@@ -5105,65 +3731,6 @@
             "-l",
             "/tmp/omc-test-x.txt"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "cat",
-            ">",
-            "/tmp/omc-test-x.txt",
-            "<<$EOF"
-          ],
-          [
-            "first",
-            "line",
-            "of",
-            "text",
-            "that",
-            "was",
-            "meant",
-            "to",
-            "reach",
-            "the",
-            "file",
-            "through",
-            "a",
-            "here-document,",
-            "but",
-            "the",
-            "author",
-            "forgot",
-            "the",
-            "closing",
-            "line"
-          ],
-          [
-            "second",
-            "line,",
-            "so",
-            "that",
-            "the",
-            "command",
-            "is",
-            "longer",
-            "than",
-            "two",
-            "hundred",
-            "characters",
-            "and",
-            "the",
-            "bash",
-            "-n",
-            "check",
-            "also",
-            "runs",
-            "on",
-            "Windows"
-          ],
-          [
-            "wc",
-            "-l",
-            "/tmp/omc-test-x.txt"
-          ]
         ]
       }
     },
@@ -5202,12 +3769,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "echo",
-            "unclosed"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "echo",
             "unclosed"
@@ -5253,58 +3814,6 @@
           [
             "echo",
             "this command is longer than two hundred characters so that the syntax check also runs on Windows, where it covers only longer commands (the p95 of bash -n exceeds 300 ms); the double quote is never closed until the end of the command"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo",
-            "this",
-            "command",
-            "is",
-            "longer",
-            "than",
-            "two",
-            "hundred",
-            "characters",
-            "so",
-            "that",
-            "the",
-            "syntax",
-            "check",
-            "also",
-            "runs",
-            "on",
-            "Windows,",
-            "where",
-            "it",
-            "covers",
-            "only",
-            "longer",
-            "commands"
-          ],
-          [
-            "the",
-            "p95",
-            "of",
-            "bash",
-            "-n",
-            "exceeds",
-            "300",
-            "ms"
-          ],
-          [
-            "the",
-            "double",
-            "quote",
-            "is",
-            "never",
-            "closed",
-            "until",
-            "the",
-            "end",
-            "of",
-            "the",
-            "command"
           ]
         ]
       }
@@ -5431,55 +3940,6 @@
             "date",
             "+%F %T"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "git",
-            "-C",
-            "E:/repo",
-            "status",
-            "--short"
-          ],
-          [
-            "head",
-            "-20"
-          ],
-          [
-            "echo",
-            "state:"
-          ],
-          [
-            "date",
-            "+%F",
-            "%T"
-          ],
-          [
-            "ls",
-            "-la",
-            "E:/repo/docs"
-          ],
-          [
-            "head",
-            "-5"
-          ],
-          [
-            "printf",
-            "%sn",
-            "end",
-            "of",
-            "the",
-            "check,",
-            "which",
-            "is",
-            "longer",
-            "than",
-            "two",
-            "hundred",
-            "characters",
-            "and",
-            "syntactically",
-            "valid"
-          ]
         ]
       }
     },
@@ -5525,13 +3985,6 @@
             "%s\\n",
             "C:\\\\Users\\\\x"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "printf",
-            "%sn",
-            "C:Usersx"
-          ]
         ]
       }
     },
@@ -5573,12 +4026,6 @@
           [
             "echo",
             "end\\"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo",
-            "end"
           ]
         ]
       }
@@ -5628,17 +4075,6 @@
             "foo\\|bar",
             "file"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "grep",
-            "-n",
-            "foo"
-          ],
-          [
-            "bar",
-            "file"
-          ]
         ]
       }
     },
@@ -5683,16 +4119,6 @@
             "python3",
             "-c",
             "print(\"a\\\\nb\")"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "python3",
-            "-c",
-            "print"
-          ],
-          [
-            "anb"
           ]
         ]
       }
@@ -5748,17 +4174,6 @@
             "echo",
             "a b"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "ls",
-            "C:/repo"
-          ],
-          [
-            "echo",
-            "a",
-            "b"
-          ]
         ]
       }
     },
@@ -5800,12 +4215,6 @@
           [
             "ls",
             "\\\\server\\share"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "ls",
-            "servershare"
           ]
         ]
       }
@@ -5854,53 +4263,6 @@
             "this command is longer than two hundred characters so that the bash -n syntax check also runs on Windows, where it covers only longer commands; at the end is a double backslash right before an apostrophe, which Git Bash halves:",
             "\\"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo",
-            "this",
-            "command",
-            "is",
-            "longer",
-            "than",
-            "two",
-            "hundred",
-            "characters",
-            "so",
-            "that",
-            "the",
-            "bash",
-            "-n",
-            "syntax",
-            "check",
-            "also",
-            "runs",
-            "on",
-            "Windows,",
-            "where",
-            "it",
-            "covers",
-            "only",
-            "longer",
-            "commands"
-          ],
-          [
-            "at",
-            "the",
-            "end",
-            "is",
-            "a",
-            "double",
-            "backslash",
-            "right",
-            "before",
-            "an",
-            "apostrophe,",
-            "which",
-            "Git",
-            "Bash",
-            "halves:"
-          ]
         ]
       }
     },
@@ -5943,56 +4305,6 @@
             "echo",
             "this command is longer than two hundred characters so that the bash -n syntax check also runs on Windows, where it covers only longer commands (the p95 exceeds 300 ms); next come three backslashes before a backtick: a \\` b"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo",
-            "this",
-            "command",
-            "is",
-            "longer",
-            "than",
-            "two",
-            "hundred",
-            "characters",
-            "so",
-            "that",
-            "the",
-            "bash",
-            "-n",
-            "syntax",
-            "check",
-            "also",
-            "runs",
-            "on",
-            "Windows,",
-            "where",
-            "it",
-            "covers",
-            "only",
-            "longer",
-            "commands"
-          ],
-          [
-            "the",
-            "p95",
-            "exceeds",
-            "300",
-            "ms"
-          ],
-          [
-            "next",
-            "come",
-            "three",
-            "backslashes",
-            "before",
-            "a",
-            "backtick:",
-            "a"
-          ],
-          [
-            "b"
-          ]
         ]
       }
     },
@@ -6022,8 +4334,7 @@
             "ls \\$HOME; echo \\$(date)"
           ]
         ],
-        "gitGuardrails": null,
-        "providerBashGuard": null
+        "gitGuardrails": null
       }
     },
     {
@@ -6052,8 +4363,7 @@
             "ls $HOME; echo $(date)"
           ]
         ],
-        "gitGuardrails": null,
-        "providerBashGuard": null
+        "gitGuardrails": null
       }
     },
     {
@@ -6081,8 +4391,7 @@
             "2>/dev/null"
           ]
         ],
-        "gitGuardrails": null,
-        "providerBashGuard": null
+        "gitGuardrails": null
       }
     },
     {
@@ -6111,8 +4420,7 @@
             "ls /missing 2>/dev/null"
           ]
         ],
-        "gitGuardrails": null,
-        "providerBashGuard": null
+        "gitGuardrails": null
       }
     },
     {
@@ -6149,8 +4457,7 @@
             "$x"
           ]
         ],
-        "gitGuardrails": null,
-        "providerBashGuard": null
+        "gitGuardrails": null
       }
     },
     {
@@ -6179,8 +4486,7 @@
             "\nls \\$HOME\n"
           ]
         ],
-        "gitGuardrails": null,
-        "providerBashGuard": null
+        "gitGuardrails": null
       }
     },
     {
@@ -6208,8 +4514,7 @@
             "2>$null"
           ]
         ],
-        "gitGuardrails": null,
-        "providerBashGuard": null
+        "gitGuardrails": null
       }
     },
     {
@@ -6236,8 +4541,7 @@
             "2>/dev/null"
           ]
         ],
-        "gitGuardrails": null,
-        "providerBashGuard": null
+        "gitGuardrails": null
       }
     },
     {
@@ -6264,8 +4568,7 @@
             "ok"
           ]
         ],
-        "gitGuardrails": null,
-        "providerBashGuard": null
+        "gitGuardrails": null
       }
     },
     {
@@ -6296,8 +4599,7 @@
             "/dev/null"
           ]
         ],
-        "gitGuardrails": null,
-        "providerBashGuard": null
+        "gitGuardrails": null
       }
     },
     {
@@ -6331,8 +4633,7 @@
             "2>/dev/null"
           ]
         ],
-        "gitGuardrails": null,
-        "providerBashGuard": null
+        "gitGuardrails": null
       }
     },
     {
@@ -6357,13 +4658,13 @@
       "splits": {
         "shellChecks": [
           [
+            "&",
             "C:\\Windows\\System32\\OpenSSH\\ssh.exe",
             "server",
             "ls \\$HOME"
           ]
         ],
-        "gitGuardrails": null,
-        "providerBashGuard": null
+        "gitGuardrails": null
       }
     },
     {
@@ -6390,8 +4691,7 @@
             "x>/dev/null"
           ]
         ],
-        "gitGuardrails": null,
-        "providerBashGuard": null
+        "gitGuardrails": null
       }
     },
     {
@@ -7011,541 +5311,6 @@
             "date",
             "+%F %T"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "FN="
-          ],
-          [
-            "cat",
-            "<<EOF"
-          ],
-          [
-            "$ErrorActionPreference=Continue"
-          ],
-          [
-            "[Console]::OutputEncoding=[Text.Encoding]::UTF8"
-          ],
-          [
-            "function",
-            "R"
-          ],
-          [
-            "$p,$since,$big"
-          ],
-          [
-            "$sw=[Diagnostics.Stopwatch]::StartNew"
-          ],
-          [
-            "$g="
-          ],
-          [
-            "Get-Item",
-            "-Path",
-            "$p",
-            "-Force"
-          ],
-          [
-            "?"
-          ],
-          [
-            "$_.PSIsContainer"
-          ],
-          [
-            "select",
-            "-first",
-            "1"
-          ],
-          [
-            ".FullName"
-          ],
-          [
-            "$root=?+$g"
-          ],
-          [
-            "$bytes=0L"
-          ],
-          [
-            "$files=0"
-          ],
-          [
-            "$dirs=0"
-          ],
-          [
-            "$rp=0"
-          ],
-          [
-            "$err=0"
-          ],
-          [
-            "$newest=[datetime]::MinValue"
-          ],
-          [
-            "$chg=New-Object",
-            "Collections.Generic.List[object]"
-          ],
-          [
-            "$bg=New-Object",
-            "Collections.Generic.List[object]"
-          ],
-          [
-            "$st=New-Object",
-            "Collections.Generic.Stack[string]"
-          ],
-          [
-            "$st.Push"
-          ],
-          [
-            "$root"
-          ],
-          [
-            "while"
-          ],
-          [
-            "$st.Count",
-            "-gt",
-            "0"
-          ],
-          [
-            "$c=$st.Pop"
-          ],
-          [
-            "try"
-          ],
-          [
-            "foreach"
-          ],
-          [
-            "$e",
-            "in"
-          ],
-          [
-            "New-Object",
-            "IO.DirectoryInfo"
-          ],
-          [
-            "$c"
-          ],
-          [
-            ".EnumerateFileSystemInfos"
-          ],
-          [
-            "if"
-          ],
-          [
-            "$e.Attributes",
-            "-band",
-            "0x400"
-          ],
-          [
-            "-ne",
-            "0"
-          ],
-          [
-            "$rp++"
-          ],
-          [
-            "continue"
-          ],
-          [
-            "if"
-          ],
-          [
-            "$e.Attributes",
-            "-band",
-            "0x10"
-          ],
-          [
-            "-ne",
-            "0"
-          ],
-          [
-            "$dirs++"
-          ],
-          [
-            "$st.Push"
-          ],
-          [
-            "$e.FullName"
-          ],
-          [
-            "else"
-          ],
-          [
-            "$files++"
-          ],
-          [
-            "$bytes+=$e.Length"
-          ],
-          [
-            "$t=$e.LastWriteTime"
-          ],
-          [
-            "if"
-          ],
-          [
-            "$t",
-            "-gt",
-            "$newest"
-          ],
-          [
-            "$newest=$t"
-          ],
-          [
-            "if"
-          ],
-          [
-            "$since",
-            "-and",
-            "$t",
-            "-ge",
-            "$since"
-          ],
-          [
-            "$chg.Add"
-          ],
-          [
-            "[pscustomobject]@"
-          ],
-          [
-            "T=$t"
-          ],
-          [
-            "P=$e.FullName.Substring"
-          ],
-          [
-            "$root.Length+1"
-          ],
-          [
-            "if"
-          ],
-          [
-            "$big",
-            "-and",
-            "$e.Length",
-            "-gt",
-            "$big"
-          ],
-          [
-            "$bg.Add"
-          ],
-          [
-            "[pscustomobject]@"
-          ],
-          [
-            "S=$e.Length"
-          ],
-          [
-            "P=$e.FullName.Substring"
-          ],
-          [
-            "$root.Length+1"
-          ],
-          [
-            "catch"
-          ],
-          [
-            "$err++"
-          ],
-          [
-            "Write-Host"
-          ],
-          [
-            "0"
-          ],
-          [
-            "bytes="
-          ],
-          [
-            "1"
-          ],
-          [
-            "GiB="
-          ],
-          [
-            "2:N2"
-          ],
-          [
-            "files="
-          ],
-          [
-            "3"
-          ],
-          [
-            "subdirs="
-          ],
-          [
-            "4"
-          ],
-          [
-            "newest="
-          ],
-          [
-            "5:yyyy-MM-dd",
-            "HH:mm"
-          ],
-          [
-            "reparse_skipped="
-          ],
-          [
-            "6"
-          ],
-          [
-            "errors="
-          ],
-          [
-            "7"
-          ],
-          [
-            "8:N0"
-          ],
-          [
-            "s"
-          ],
-          [
-            "measured_until="
-          ],
-          [
-            "9:HH:mm:ss"
-          ],
-          [
-            "-f",
-            "$g,$bytes,"
-          ],
-          [
-            "$bytes/1GB"
-          ],
-          [
-            ",$files,$dirs,$newest,$rp,$err,$sw.Elapsed.TotalSeconds,"
-          ],
-          [
-            "Get-Date"
-          ],
-          [
-            "if"
-          ],
-          [
-            "$since"
-          ],
-          [
-            "Write-Host"
-          ],
-          [
-            "changed_since_+$since.ToString"
-          ],
-          [
-            "yyyy-MM-dd"
-          ],
-          [
-            "+=+$chg.Count"
-          ],
-          [
-            "$chg"
-          ],
-          [
-            "sort",
-            "T",
-            "-desc"
-          ],
-          [
-            "select",
-            "-first",
-            "20"
-          ],
-          [
-            "%"
-          ],
-          [
-            "Write-Host"
-          ],
-          [
-            "+$_.T.ToString"
-          ],
-          [
-            "yyyy-MM-dd",
-            "HH:mm"
-          ],
-          [
-            "+",
-            "+$_.P"
-          ],
-          [
-            "if"
-          ],
-          [
-            "$big"
-          ],
-          [
-            "Write-Host"
-          ],
-          [
-            "above_50MiB=+$bg.Count+",
-            "above_100MiB=+@"
-          ],
-          [
-            "$bg"
-          ],
-          [
-            "?"
-          ],
-          [
-            "$_.S",
-            "-gt",
-            "104857600"
-          ],
-          [
-            ".Count"
-          ],
-          [
-            "$bg"
-          ],
-          [
-            "sort",
-            "S",
-            "-desc"
-          ],
-          [
-            "%"
-          ],
-          [
-            "Write-Host"
-          ],
-          [
-            "0:N1"
-          ],
-          [
-            "MiB"
-          ],
-          [
-            "1"
-          ],
-          [
-            "-f"
-          ],
-          [
-            "$_.S/1MB"
-          ],
-          [
-            ",$_.P"
-          ],
-          [
-            "EOF"
-          ],
-          [
-            "FN="
-          ],
-          [
-            "echo",
-            "$FN"
-          ],
-          [
-            "tr",
-            "n"
-          ],
-          [
-            "run"
-          ],
-          [
-            "printf",
-            "%sn",
-            "$FN",
-            "$1"
-          ],
-          [
-            "timeout",
-            "300",
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "-",
-            "2>"
-          ],
-          [
-            "1"
-          ],
-          [
-            "sed",
-            "s/^/[$2]",
-            "/"
-          ],
-          [
-            "echo",
-            "start:"
-          ],
-          [
-            "date",
-            "+%F",
-            "%T"
-          ],
-          [
-            "run",
-            "R",
-            "E:Data1"
-          ],
-          [
-            "R",
-            "E:Data2",
-            "kt*"
-          ],
-          [
-            "R",
-            "E:Data3",
-            "P1"
-          ],
-          [
-            "run",
-            "R",
-            "E:Data4"
-          ],
-          [
-            "R",
-            "E:Data5@temp",
-            "P2"
-          ],
-          [
-            "run",
-            "R",
-            "E:Data6"
-          ],
-          [
-            "[datetime]2026-10-30"
-          ],
-          [
-            "R",
-            "E:Data7"
-          ],
-          [
-            "$null",
-            "52428800",
-            "P3"
-          ],
-          [
-            "run",
-            "R",
-            "E:Downloads"
-          ],
-          [
-            "R",
-            "E:DownloadsMovies"
-          ],
-          [
-            "R",
-            "E:Backup",
-            "P4"
-          ],
-          [
-            "wait"
-          ],
-          [
-            "echo",
-            "end:"
-          ],
-          [
-            "date",
-            "+%F",
-            "%T"
-          ]
         ]
       }
     },
@@ -7667,62 +5432,6 @@
             "sed",
             "s/'/'\\\\''/g"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "k2=0"
-          ],
-          [
-            "com.example.ota"
-          ],
-          [
-            "1"
-          ],
-          [
-            "its",
-            "x"
-          ],
-          [
-            "echo",
-            "PWNED"
-          ],
-          [
-            "10297"
-          ],
-          [
-            "kq="
-          ],
-          [
-            "printf",
-            "%s",
-            "$k2"
-          ],
-          [
-            "sed",
-            "s///g"
-          ],
-          [
-            "echo",
-            "$kq"
-          ],
-          [
-            "sh",
-            "-c",
-            "printf",
-            "%sn",
-            "$kq"
-          ],
-          [
-            "echo",
-            "---"
-          ],
-          [
-            "sh",
-            "-c",
-            "printf",
-            "%sn",
-            "$k2"
-          ]
         ]
       }
     },
@@ -7816,51 +5525,6 @@
           [
             "sed",
             "s/'/'\\\\''/g"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "k2=0"
-          ],
-          [
-            "com.example.ota"
-          ],
-          [
-            "1"
-          ],
-          [
-            "its",
-            "x"
-          ],
-          [
-            "echo",
-            "PWNED"
-          ],
-          [
-            "10297"
-          ],
-          [
-            "kq="
-          ],
-          [
-            "printf",
-            "%s",
-            "$k2"
-          ],
-          [
-            "sed",
-            "s///g"
-          ],
-          [
-            "echo",
-            "$kq"
-          ],
-          [
-            "sh",
-            "-c",
-            "printf",
-            "%sn",
-            "$kq"
           ]
         ]
       }
@@ -7961,85 +5625,6 @@
             "sed",
             "s/'/'\\\\''/g"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "cat",
-            ">",
-            "/tmp/omc-test-t.sh",
-            "<<EOF"
-          ],
-          [
-            "k=0"
-          ],
-          [
-            "com.example.ota"
-          ],
-          [
-            "1"
-          ],
-          [
-            "its",
-            "x"
-          ],
-          [
-            "echo",
-            "PWNED"
-          ],
-          [
-            "10297"
-          ],
-          [
-            "kq="
-          ],
-          [
-            "printf",
-            "%s",
-            "$k"
-          ],
-          [
-            "sed",
-            "s///g"
-          ],
-          [
-            "echo",
-            "$kq"
-          ],
-          [
-            "sh",
-            "-c",
-            "printf",
-            "%sn",
-            "$kq"
-          ],
-          [
-            "echo",
-            "---",
-            "without",
-            "escapes:"
-          ],
-          [
-            "sh",
-            "-c",
-            "printf",
-            "%sn",
-            "$k",
-            "2>"
-          ],
-          [
-            "1"
-          ],
-          [
-            "head",
-            "-3"
-          ],
-          [
-            "EOF"
-          ],
-          [
-            "bash",
-            "/tmp/omc-test-t.sh"
-          ]
         ]
       }
     },
@@ -8108,95 +5693,6 @@
             "head",
             "-20"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "C:/Windows/System32/OpenSSH/ssh.exe",
-            "-F",
-            "C:/Users/user/.ssh/config",
-            "host1",
-            "for",
-            "u",
-            "in",
-            "/videojs/video.js/video.min.js",
-            "/videojs/video.js/dist/video.min.js"
-          ],
-          [
-            "do",
-            "code="
-          ],
-          [
-            "curl",
-            "-s",
-            "-o",
-            "/tmp/v.js",
-            "-w",
-            "%"
-          ],
-          [
-            "http_code"
-          ],
-          [
-            "http://127.0.0.1:3000$u"
-          ],
-          [
-            "echo",
-            "$u",
-            "->",
-            "$code"
-          ],
-          [
-            "wc",
-            "-c",
-            "</tmp/v.js"
-          ],
-          [
-            "done"
-          ],
-          [
-            "grep",
-            "-o",
-            "VERSION[x27]*[:=][x27]*7.[0-9.]*",
-            "/tmp/v.js"
-          ],
-          [
-            "head",
-            "-3"
-          ],
-          [
-            "grep",
-            "-o",
-            "video.js",
-            "[0-9.]*",
-            "/tmp/v.js"
-          ],
-          [
-            "head",
-            "-3"
-          ],
-          [
-            "grep",
-            "-o",
-            "http-streaming[^]"
-          ],
-          [
-            "0,30"
-          ],
-          [
-            "/tmp/v.js"
-          ],
-          [
-            "head",
-            "-3",
-            "2>"
-          ],
-          [
-            "1"
-          ],
-          [
-            "head",
-            "-20"
-          ]
         ]
       }
     },
@@ -8254,17 +5750,6 @@
             "-rl",
             "rm"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "echo",
-            "/dev/null"
-          ],
-          [
-            "xargs",
-            "-rl",
-            "rm"
-          ]
         ]
       }
     },
@@ -8303,12 +5788,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "rm",
-            "/dev/null"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "rm",
             "/dev/null"
@@ -8358,15 +5837,6 @@
             "-S",
             "-i rm /dev/null"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "env",
-            "-S",
-            "-i",
-            "rm",
-            "/dev/null"
-          ]
         ]
       }
     },
@@ -8411,15 +5881,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "env",
-            "-C",
-            "/dev",
-            "rm",
-            "null"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "env",
             "-C",
@@ -8487,23 +5948,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "cd",
-            "/dev"
-          ],
-          [
-            "cd",
-            "/tmp"
-          ],
-          [
-            "true"
-          ],
-          [
-            "rm",
-            "null"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "cd",
             "/dev"
@@ -8594,23 +6038,6 @@
             "rm",
             "null"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "cd",
-            "/dev"
-          ],
-          [
-            "false"
-          ],
-          [
-            "cd",
-            "/tmp"
-          ],
-          [
-            "rm",
-            "null"
-          ]
         ]
       }
     },
@@ -8671,23 +6098,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "cd",
-            "/dev"
-          ],
-          [
-            "cd",
-            "/tmp"
-          ],
-          [
-            "true"
-          ],
-          [
-            "rm",
-            "null"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "cd",
             "/dev"
@@ -8766,19 +6176,6 @@
             "rm",
             "null"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "cd",
-            "/dev"
-          ],
-          [
-            "cat"
-          ],
-          [
-            "rm",
-            "null"
-          ]
         ]
       }
     },
@@ -8827,17 +6224,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "tar",
-            "-O",
-            "-C",
-            "/",
-            "-xf",
-            "/tmp/a.tar",
-            "dev/null"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "tar",
             "-O",
@@ -8898,15 +6284,6 @@
             "rm",
             "/dev/null"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "time",
-            "-f",
-            "%e",
-            "rm",
-            "/dev/null"
-          ]
         ]
       }
     },
@@ -8949,12 +6326,6 @@
             "cd",
             "$PWD/clients"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "cd",
-            "$PWD/clients"
-          ]
         ]
       }
     },
@@ -8993,12 +6364,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "cd",
-            "$clients"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "cd",
             "$clients"
@@ -9069,20 +6434,6 @@
           [
             "pwd"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "set",
-            "-n",
-            "+n"
-          ],
-          [
-            "cd",
-            "/tmp"
-          ],
-          [
-            "pwd"
-          ]
         ]
       }
     },
@@ -9123,13 +6474,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "builtin",
-            "set",
-            "-n"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "builtin",
             "set",
@@ -9195,18 +6539,6 @@
             "cd",
             "/work/app"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "command",
-            "-v",
-            "set",
-            "-n"
-          ],
-          [
-            "cd",
-            "/work/app"
-          ]
         ]
       }
     },
@@ -9251,15 +6583,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "cd",
-            "/data"
-          ],
-          [
-            "f"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "cd",
             "/data"
@@ -9321,20 +6644,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "cd",
-            "$target"
-          ],
-          [
-            "cat",
-            "key.txt"
-          ],
-          [
-            "cd",
-            "/work/app"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "cd",
             "$target"
@@ -9440,29 +6749,6 @@
             "cat",
             "today.md"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "pushd",
-            "/tmp"
-          ],
-          [
-            "pushd",
-            "/work/app"
-          ],
-          [
-            "pushd",
-            "-n",
-            "+1"
-          ],
-          [
-            "cd",
-            "../data/clients"
-          ],
-          [
-            "cat",
-            "today.md"
-          ]
         ]
       }
     },
@@ -9505,14 +6791,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "D=/work/app"
-          ],
-          [
-            "X=/data/clients"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "D=/work/app"
           ],
@@ -9564,19 +6842,6 @@
             "-c",
             "unset pwd; printf \"%s\" \"$pwd/data/clients\""
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "bash",
-            "-c",
-            "unset",
-            "pwd"
-          ],
-          [
-            "printf",
-            "%s",
-            "$pwd/data/clients"
-          ]
         ]
       }
     },
@@ -9604,8 +6869,7 @@
             "/data/cl"
           ]
         ],
-        "gitGuardrails": null,
-        "providerBashGuard": null
+        "gitGuardrails": null
       }
     },
     {
@@ -9640,8 +6904,7 @@
             "key.txt"
           ]
         ],
-        "gitGuardrails": null,
-        "providerBashGuard": null
+        "gitGuardrails": null
       }
     },
     {
@@ -9695,19 +6958,6 @@
             "FOO",
             "kill",
             ""
-          ],
-          [
-            "pgrep",
-            "-f",
-            "node"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "env",
-            "-u",
-            "FOO",
-            "kill"
           ],
           [
             "pgrep",
@@ -9802,29 +7052,6 @@
             "-f",
             "node"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "pid=$!"
-          ],
-          [
-            "if",
-            "pid="
-          ],
-          [
-            "pgrep",
-            "-f",
-            "node"
-          ],
-          [
-            "then",
-            "kill",
-            "-9",
-            "$pid"
-          ],
-          [
-            "fi"
-          ]
         ]
       }
     },
@@ -9869,15 +7096,6 @@
           ]
         ],
         "gitGuardrails": [
-          [
-            "xargs",
-            "--arg-file",
-            "pids.txt",
-            "kill",
-            "-9"
-          ]
-        ],
-        "providerBashGuard": [
           [
             "xargs",
             "--arg-file",
@@ -9930,20 +7148,6 @@
             "-c",
             "watch echo find \";\" kill -9 -1"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "su",
-            "-c",
-            "watch",
-            "echo",
-            "find"
-          ],
-          [
-            "kill",
-            "-9",
-            "-1"
-          ]
         ]
       }
     },
@@ -9985,18 +7189,6 @@
           [
             "eval",
             "$env -u \"X Y\" kill -9 -1"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "eval",
-            "$env",
-            "-u",
-            "X",
-            "Y",
-            "kill",
-            "-9",
-            "-1"
           ]
         ]
       }
@@ -10055,17 +7247,6 @@
             "-9",
             "-1"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "timeout",
-            "--signal",
-            "KILL",
-            "5",
-            "kill",
-            "-9",
-            "-1"
-          ]
         ]
       }
     },
@@ -10113,17 +7294,6 @@
             "commit",
             "-m",
             "x; pid=-1"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "git",
-            "commit",
-            "-m",
-            "x"
-          ],
-          [
-            "pid=-1"
           ]
         ]
       }
@@ -10176,16 +7346,6 @@
             "/opt/hooks/%s",
             "audit"
           ]
-        ],
-        "providerBashGuard": [
-          [
-            "python3"
-          ],
-          [
-            "printf",
-            "/opt/hooks/%s",
-            "audit"
-          ]
         ]
       }
     },
@@ -10227,12 +7387,6 @@
           [
             "python3",
             "$/opt/hooks/a\\x75dit"
-          ]
-        ],
-        "providerBashGuard": [
-          [
-            "python3",
-            "$/opt/hooks/ax75dit"
           ]
         ]
       }

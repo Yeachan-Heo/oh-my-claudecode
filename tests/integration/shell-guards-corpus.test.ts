@@ -12,10 +12,11 @@
  *
  * Splits are observed without changing the sources: through the exports of shell-checks.mjs,
  * through source excerpts located by their declared name (never by a line number) for the private
- * parsers of scripts/git-guardrails.mjs and scripts/provider/provider-bash-guard.cjs, and through
- * the git-guardrails script run as a process for its decision. permission-handler rejects
- * multi-command texts before parsing, so its split is not observable and the corpus carries its
- * decision only.
+ * parsers of scripts/git-guardrails.mjs, and through the git-guardrails script run as a process
+ * for its decision. The splits of permission-handler and of the provider guard are not
+ * observable: permission-handler rejects multi-command texts before parsing, and the provider
+ * guard splits inside reason() after its commit-message preprocessing, which nothing exports;
+ * the corpus carries their decisions only.
  */
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync, execFileSync } from 'node:child_process';
@@ -37,7 +38,6 @@ const require = createRequire(import.meta.url);
 const guard: any = require(join(ROOT, 'scripts', 'provider', 'provider-bash-guard.cjs'));
 
 const guardrailSource = readFileSync(join(ROOT, 'scripts', 'git-guardrails.mjs'), 'utf8');
-const providerExprs = providerSplitExprs(readFileSync(join(ROOT, 'scripts', 'provider', 'provider-bash-guard.cjs'), 'utf8'));
 
 type RecordedCase = {
   id: string;
@@ -47,14 +47,13 @@ type RecordedCase = {
   expectedSubcommands: string[][];
   decisions: {
     shellChecks?: { win: 'allow' | 'deny'; linux: 'allow' | 'deny' };
-    permissionHandler?: { decision: 'allow' | 'none' };
+    permissionHandler?: { decision: 'allow' | 'deny' | 'none' };
     gitGuardrails?: { exit: number | null; label: string };
     providerBashGuard?: { decision: 'allow' | 'deny' };
   };
   splits: {
     shellChecks: string[][] | null;
     gitGuardrails: string[][] | null;
-    providerBashGuard: string[][] | null;
   };
 };
 
@@ -110,42 +109,6 @@ function guardrailSplit(source: string, command: string): string[][] {
   return context.result.shellCommands(command);
 }
 
-// A `/.../flags` literal that starts right after `needle` in the source, read by walking to the
-// first unescaped slash (the literals of provider-bash-guard.cjs hold no unescaped slash).
-function literalAfter(source: string, needle: string, from = 0): { literal: string; next: number } {
-  const at = source.indexOf(needle, from);
-  if (at < 0) throw new Error(`${needle} not found`);
-  const open = source.indexOf('/', at + needle.length);
-  if (open < 0) throw new Error(`no regex literal after ${needle}`);
-  let end = -1;
-  for (let i = open + 1; i < source.length; i++) {
-    if (source[i] === '\\') { i++; continue; }
-    if (source[i] === '/') { end = i; break; }
-  }
-  if (end < 0) throw new Error(`unterminated regex literal after ${needle}`);
-  let flags = '';
-  for (let i = end + 1; i < source.length && /[a-z]/.test(source[i]); i++) flags += source[i];
-  return { literal: source.slice(open, end + 1 + flags.length), next: end + 1 + flags.length };
-}
-
-// scripts/provider/provider-bash-guard.cjs: the quote-strip and the segment split of reason(),
-// extracted from the function body located by its name.
-function providerSplitExprs(source: string): { strip: RegExp; split: RegExp } {
-  const body = blockOf(source, 'function', 'reason');
-  const strip = literalAfter(body, '.replace(');
-  const split = literalAfter(body, '.split(', strip.next);
-  const compile = (literal: string) => new Function(`return ${literal};`)() as RegExp;
-  return { strip: compile(strip.literal), split: compile(split.literal) };
-}
-
-function providerSplit(exprs: { strip: RegExp; split: RegExp }, command: string): string[][] {
-  const text = String(command).replace(exprs.strip, '');
-  return text
-    .split(exprs.split)
-    .map((segment) => segment.trim().split(/\s+/).filter((word) => word.length > 0))
-    .filter((words) => words.length > 0);
-}
-
 // Subcommand view over the token list of shell-checks.mjs: op tokens are the boundaries,
 // redirections and comments carry no subcommand.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -163,15 +126,16 @@ function bashTokenSubcommands(tokens: any[]): string[][] {
   return subs;
 }
 
-// Subcommand view over the segment list of tokenizePowerShell: code segments split on the operator
-// characters, quoted spans join as single words, comments carry nothing.
+// Subcommand view over the segment list of tokenizePowerShell: code segments split on the
+// operator characters except &, the call operator, which stays a word of its subcommand (the
+// corpus convention), quoted spans join as single words, comments carry nothing.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function psSegmentSubcommands(segments: any[]): string[][] {
   const subs: string[][] = [];
   let current: string[] = [];
   for (const segment of segments) {
     if (segment.kind === 'code') {
-      const pieces: string[] = segment.text.split(/[;|&()\n]+/);
+      const pieces: string[] = segment.text.split(/[;|()\n]+/);
       pieces.forEach((piece, index) => {
         for (const word of piece.trim().split(/\s+/)) if (word) current.push(word);
         if (index < pieces.length - 1 && current.length) {
@@ -212,15 +176,14 @@ afterAll(() => {
   if (gitDir) rmSync(gitDir, { recursive: true, force: true });
 });
 
-function permDecision(command: string): 'allow' | 'none' {
+function permDecision(command: string): 'allow' | 'deny' | 'none' {
   const input = {
     tool_name: 'Bash',
     tool_input: { command },
     cwd: gitDir,
   } as unknown as PermissionRequestInput;
-  const out = processPermissionRequest(input);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return (out as any)?.hookSpecificOutput?.decision?.behavior === 'allow' ? 'allow' : 'none';
+  const behavior = processPermissionRequest(input).hookSpecificOutput?.decision?.behavior;
+  return behavior === 'allow' ? 'allow' : behavior === 'deny' ? 'deny' : 'none';
 }
 
 function gitGuardrailsDecision(command: string): { exit: number | null; label: string } {
@@ -240,40 +203,18 @@ function providerDecision(command: string): 'allow' | 'deny' {
 }
 
 // The split of every observable guard on this checkout; the nulls are the guards that cannot be
-// observed for the shell of the case (permission-handler is never observable and the corpus
-// carries its decision only).
+// observed for the shell of the case (permission-handler and the provider guard are never
+// observable and the corpus carries their decisions only).
 function observedSplits(c: RecordedCase): RecordedCase['splits'] {
   if (c.shell === 'powershell') {
     return {
       shellChecks: psSegmentSubcommands(lib.tokenizePowerShell(c.command)),
       gitGuardrails: null,
-      providerBashGuard: null,
     };
   }
   return {
     shellChecks: bashTokenSubcommands(lib.tokenizeBash(c.command).tokens),
     gitGuardrails: guardrailSplit(guardrailSource, c.command),
-    providerBashGuard: providerSplit(providerExprs, c.command),
-  };
-}
-
-function liveDecisions(c: RecordedCase): RecordedCase['decisions'] {
-  if (c.shell === 'powershell') {
-    return {
-      shellChecks: {
-        win: lib.checkPowerShellCommand(c.command, { platform: 'win32' }).decision,
-        linux: lib.checkPowerShellCommand(c.command, { platform: 'linux' }).decision,
-      },
-    };
-  }
-  return {
-    shellChecks: {
-      win: lib.checkBashCommand(c.command, { platform: 'win32', bashPath, timeoutMs: 15000, cwd: gitDir }).decision,
-      linux: lib.checkBashCommand(c.command, { platform: 'linux', bashPath, timeoutMs: 15000, cwd: gitDir }).decision,
-    },
-    permissionHandler: { decision: permDecision(c.command) },
-    gitGuardrails: gitGuardrailsDecision(c.command),
-    providerBashGuard: { decision: providerDecision(c.command) },
   };
 }
 
@@ -311,35 +252,60 @@ describe('shell guards corpus', () => {
       if (c.shell === 'bash') {
         expect(keys, c.id).toEqual(['gitGuardrails', 'permissionHandler', 'providerBashGuard', 'shellChecks']);
         expect(c.splits.gitGuardrails, c.id).not.toBeNull();
-        expect(c.splits.providerBashGuard, c.id).not.toBeNull();
       } else {
         expect(keys, c.id).toEqual(['shellChecks']);
         expect(c.splits.shellChecks, c.id).not.toBeNull();
       }
       expect(c.splits.gitGuardrails === null || c.shell === 'bash', c.id).toBe(true);
-      expect(c.splits.providerBashGuard === null || c.shell === 'bash', c.id).toBe(true);
       expect(Array.isArray(c.expectedSubcommands), c.id).toBe(true);
       expect(normalized(c.expectedSubcommands).length, c.id).toBeGreaterThan(0);
     }
     expect(String(corpus.meta.splitDivergence.permissionHandler)).toContain('not observable');
   });
 
-  describe.skipIf(!bashPath)('every case replays on this checkout', () => {
-    it.each(corpus.cases.map((c) => [c.id, c] as const))('%s: decisions and splits match the recording', (_id, c) => {
-      expect(liveDecisions(c), `${c.id} decisions`).toEqual(c.decisions);
-      expect(observedSplits(c), `${c.id} splits`).toEqual(c.splits);
+  // The guards that do not use bash: the powershell checks and, for the bash cases, the
+  // permission-handler and git-guardrails and provider-guard decisions and the git-guardrails
+  // split (its parser runs in a fresh vm context). A host without bash runs this describe too;
+  // only the shellChecks share of the bash cases needs bash (the bash describe below).
+  it.each(corpus.cases.map((c) => [c.id, c] as const))('%s: bash-independent decisions and splits match the recording', (_id, c) => {
+    if (c.shell === 'powershell') {
+      expect(
+        {
+          win: lib.checkPowerShellCommand(c.command, { platform: 'win32' }).decision,
+          linux: lib.checkPowerShellCommand(c.command, { platform: 'linux' }).decision,
+        },
+        `${c.id} shellChecks decision`,
+      ).toEqual(c.decisions.shellChecks);
+      expect(psSegmentSubcommands(lib.tokenizePowerShell(c.command)), `${c.id} shellChecks split`).toEqual(c.splits.shellChecks);
+      return;
+    }
+    expect(permDecision(c.command), `${c.id} permissionHandler decision`).toEqual(c.decisions.permissionHandler?.decision);
+    expect(gitGuardrailsDecision(c.command), `${c.id} gitGuardrails decision`).toEqual(c.decisions.gitGuardrails);
+    expect(providerDecision(c.command), `${c.id} providerBashGuard decision`).toEqual(c.decisions.providerBashGuard?.decision);
+    expect(guardrailSplit(guardrailSource, c.command), `${c.id} gitGuardrails split`).toEqual(c.splits.gitGuardrails);
+  });
+
+  describe.skipIf(!bashPath)('bash shellChecks replay', () => {
+    it.each(corpus.cases.filter((c) => c.shell === 'bash').map((c) => [c.id, c] as const))('%s: shellChecks decisions and splits match the recording', (_id, c) => {
+      expect(
+        {
+          win: lib.checkBashCommand(c.command, { platform: 'win32', bashPath, timeoutMs: 15000, cwd: gitDir }).decision,
+          linux: lib.checkBashCommand(c.command, { platform: 'linux', bashPath, timeoutMs: 15000, cwd: gitDir }).decision,
+        },
+        `${c.id} shellChecks decision`,
+      ).toEqual(c.decisions.shellChecks);
+      expect(bashTokenSubcommands(lib.tokenizeBash(c.command).tokens), `${c.id} shellChecks split`).toEqual(c.splits.shellChecks);
     });
 
     it('records the split divergence of every observable guard', () => {
       const counts: Record<string, Record<string, number>> = {
         shellChecks: { bash: 0, powershell: 0 },
         gitGuardrails: { bash: 0 },
-        providerBashGuard: { bash: 0 },
       };
       for (const c of corpus.cases) {
         const key = c.shell === 'powershell' ? 'powershell' : 'bash';
         const observed = observedSplits(c);
-        for (const name of ['shellChecks', 'gitGuardrails', 'providerBashGuard'] as const) {
+        for (const name of ['shellChecks', 'gitGuardrails'] as const) {
           if (observed[name] === null) continue;
           if (!sameSubcommands(observed[name], c.expectedSubcommands)) counts[name][key] += 1;
         }
