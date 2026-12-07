@@ -16,6 +16,7 @@ const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const BREAKER_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-breaker.mjs')).href;
 const STATE_ROOT_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'state-root.mjs')).href;
 const STATE_ROOT_CJS = join(REPO, 'scripts', 'lib', 'state-root.cjs');
+const TEMPLATE_STATE_ROOT_URL = pathToFileURL(join(REPO, 'templates', 'hooks', 'lib', 'state-root.mjs')).href;
 const PRE_TOOL_ENFORCER = join(REPO, 'scripts', 'pre-tool-enforcer.mjs');
 const RESOLVER_URL = pathToFileURL(join(REPO, 'src', 'hooks', 'jev', 'resolver.ts')).href;
 const POOL_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-pool.mjs')).href;
@@ -595,6 +596,28 @@ describe('state-root: the .omc-workspace marker at a named pipe', () => {
     expect(JSON.parse(run.stdout)).toBe(join(stateDir, idIdentity('alpha')));
   });
 
+  it.skipIf(process.platform === 'win32')('esm, hook template copy: the root is named by the path when the marker is a pipe, and the pipe is not read', () => {
+    execFileSync('mkfifo', [join(workspace, '.omc-workspace')]);
+    const run = runChild(
+      `const { resolveOmcStateRoot } = await import(${J(TEMPLATE_STATE_ROOT_URL)});\n` +
+        `process.stdout.write(JSON.stringify(await resolveOmcStateRoot(${J(workspace)})));`,
+      { OMC_STATE_DIR: stateDir },
+    );
+    expect(run.status, `the root is returned (a read that waits for a writer never ends): ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toBe(join(stateDir, pathIdentity(workspace)));
+  });
+
+  it('esm, hook template copy: a regular marker names the root by its identifier (control)', () => {
+    writeFileSync(join(workspace, '.omc-workspace'), J({ id: 'alpha' }), 'utf8');
+    const run = runChild(
+      `const { resolveOmcStateRoot } = await import(${J(TEMPLATE_STATE_ROOT_URL)});\n` +
+        `process.stdout.write(JSON.stringify(await resolveOmcStateRoot(${J(workspace)})));`,
+      { OMC_STATE_DIR: stateDir },
+    );
+    expect(run.status, `the root is returned: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toBe(join(stateDir, idIdentity('alpha')));
+  });
+
   it.skipIf(process.platform === 'win32')('cjs: the root is named by the path when the marker is a pipe, and the pipe is not read', () => {
     execFileSync('mkfifo', [join(workspace, '.omc-workspace')]);
     const run = runChild(
@@ -720,5 +743,56 @@ describe('hook and resolver log lines at a named pipe', () => {
     expect(run.status, `the judgment returns: ${run.detail}`).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({ mode: 'degraded' });
     expect(logLines('shadow.jsonl')).toEqual([expect.objectContaining({ point: 'model-routing', mode: 'degraded' })]);
+  });
+});
+
+describe('jev-shadow: the sweep throttle marker replaced by a pipe after its check', () => {
+  // The sweep runs when the marker is old. Its marker is checked twice before the update: the child replaces the marker with a pipe right
+  // after the second check, and the update opens it without waiting (O_NONBLOCK). The update then fails at once, the child ends, and the
+  // pipe stays a pipe. The judgment runs in active mode against a loopback endpoint without a key, so the resolver is refused at once and
+  // no request leaves the machine. A regular marker that is old is the control: the sweep updates it, as before.
+  const markerPath = (): string => join(dir, '.omc', 'state', '.jev-sweep-throttle');
+
+  const recordIn = (replaceAfterSecondCheck: boolean): string =>
+    `import fs from 'node:fs';\n` +
+    `import { syncBuiltinESMExports } from 'node:module';\n` +
+    `import { execFileSync } from 'node:child_process';\n` +
+    (replaceAfterSecondCheck
+      ? `const marker = ${J(markerPath())};\n` +
+        `const lstat = fs.lstatSync;\n` +
+        `let checks = 0;\n` +
+        `fs.lstatSync = function (p, ...rest) { const stats = lstat.call(this, p, ...rest); if (String(p) === marker && (checks += 1) === 2) { fs.unlinkSync(marker); execFileSync('mkfifo', [marker]); } return stats; };\n` +
+        `syncBuiltinESMExports();\n`
+      : '') +
+    `const shadow = await import(${J(SHADOW_URL)});\n` +
+    `shadow.recordJevShadow({ point: 'model-routing', state: { prompt: 'hi' }, questions: { route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } } }, heuristic: 'sonnet' });\n` +
+    `process.stdout.write(JSON.stringify({ done: true }));`;
+
+  // A function: `dir` is set by beforeEach, after this describe body has run.
+  const recordEnv = (): Record<string, string> => ({ HOME: dir, TMPDIR: dir, OMC_JEV: 'model-routing:active', OMC_JEV_ENDPOINT: 'http://127.0.0.1:1', OMC_JEV_LOG_DIR: dir });
+
+  const oldMarker = (): string => {
+    const marker = markerPath();
+    mkdirSync(join(dir, '.omc', 'state'), { recursive: true });
+    writeFileSync(marker, '', 'utf8');
+    const old = new Date(Date.now() - 2 * 3_600_000);
+    utimesSync(marker, old, old);
+    return marker;
+  };
+
+  it.skipIf(process.platform === 'win32')('a marker replaced by a pipe before its update is refused at once: the child ends, and the pipe stays a pipe', () => {
+    const marker = oldMarker();
+    const run = runChild(recordIn(true), recordEnv());
+    expect(run.status, `the judgment returns (an open that waits for a reader never ends): ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ done: true });
+    expect(lstatSync(marker).isFIFO(), 'the pipe is not replaced by a file').toBe(true);
+  });
+
+  it('an old regular marker is updated by the sweep, as before (control)', () => {
+    const marker = oldMarker();
+    const run = runChild(recordIn(false), recordEnv());
+    expect(run.status, `the judgment returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ done: true });
+    expect(Date.now() - lstatSync(marker).mtimeMs, 'the marker is touched now').toBeLessThan(10 * 60_000);
   });
 });
