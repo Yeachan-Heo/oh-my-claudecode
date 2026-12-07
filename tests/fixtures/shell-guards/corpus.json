@@ -7994,7 +7994,7 @@
     {
       "id": "TR01",
       "source": "repo-tests",
-      "origin": "src/hooks/permission-handler/__tests__/index.test.ts:26 (safeCases)",
+      "origin": "src/hooks/permission-handler/__tests__/index.test.ts:30 (safeCases)",
       "shell": "bash",
       "command": "git status",
       "expectedSubcommands": [
@@ -8037,7 +8037,7 @@
     {
       "id": "TR02",
       "source": "repo-tests",
-      "origin": "src/hooks/permission-handler/__tests__/index.test.ts:28 (safeCases)",
+      "origin": "src/hooks/permission-handler/__tests__/index.test.ts:32 (safeCases)",
       "shell": "bash",
       "command": "ls -la",
       "expectedSubcommands": [
@@ -8080,7 +8080,7 @@
     {
       "id": "TR03",
       "source": "repo-tests",
-      "origin": "src/hooks/permission-handler/__tests__/index.test.ts:35 (safeCases)",
+      "origin": "src/hooks/permission-handler/__tests__/index.test.ts:39 (safeCases)",
       "shell": "bash",
       "command": "gh pr view 2510",
       "expectedSubcommands": [
