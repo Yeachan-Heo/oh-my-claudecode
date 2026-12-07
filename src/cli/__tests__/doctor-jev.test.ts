@@ -157,24 +157,24 @@ describe('diagnoseJev', () => {
   });
 
   it('reads no served model from a body longer than 64 KiB, and says that is the reason', async () => {
-    const body = JSON.stringify({ pad: 'a'.repeat(70 * 1024), model: 'jev-late' });
+    const body = JSON.stringify({ pad: 'a'.repeat(70 * 1024), model: 'zz-body-marker' });
     const { fetchFn } = fakeFetch(() => new Response(body, { status: 200 }));
     const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn, calibrated('jev-2026-12-01'));
     expect(checkOf(checks, 'model')).toMatchObject({
       status: 'info',
       message: 'jev-latest accepted by the endpoint (the body is longer than 64 KiB, so no served model is read and the calibration is not compared)',
     });
-    expect(JSON.stringify(checks)).not.toContain('jev-late');
+    expect(JSON.stringify(checks)).not.toContain('zz-body-marker');
   });
 
   it('says the body is not JSON when a 2xx body is not JSON, and shows nothing from it', async () => {
-    const { fetchFn } = fakeFetch(() => new Response('<html>jev-late</html>', { status: 200 }));
+    const { fetchFn } = fakeFetch(() => new Response('<html>zz-body-marker</html>', { status: 200 }));
     const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn, calibrated('jev-2026-12-01'));
     expect(checkOf(checks, 'model')).toMatchObject({
       status: 'info',
       message: 'jev-latest accepted by the endpoint (the body is not JSON, so no served model is read and the calibration is not compared)',
     });
-    expect(JSON.stringify(checks)).not.toContain('jev-late');
+    expect(JSON.stringify(checks)).not.toContain('zz-body-marker');
   });
 
   it('does not compare a retired point of the real registry: no warning, and the message says so', async () => {
