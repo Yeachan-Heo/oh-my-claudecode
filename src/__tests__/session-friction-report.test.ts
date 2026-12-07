@@ -261,6 +261,31 @@ describe('session friction report', () => {
     expect(session?.signals.some((signal) => signal.code === 'context-high')).toBe(false);
   });
 
+  it('the latest usage decides: a later record above the window clears an earlier percent, a usage without input counts changes nothing (#5279)', async () => {
+    const currentProjectDir = join(claudeDir, 'projects', encodeProjectPath(repoRoot));
+    const row = (sid: string, minute: number, usage: Record<string, number>) => ({
+      sessionId: sid, cwd: repoRoot, type: 'assistant', timestamp: `2026-03-09T10:0${minute}:00.000Z`,
+      message: { role: 'assistant', content: 'response', usage },
+    });
+    writeJsonl(join(currentProjectDir, 'session-grows-past.jsonl'), [
+      row('session-grows-past', 0, { input_tokens: 190000 }),
+      row('session-grows-past', 1, { input_tokens: 400000 }),
+    ]);
+    writeJsonl(join(currentProjectDir, 'session-output-only.jsonl'), [
+      row('session-output-only', 0, { input_tokens: 20000 }),
+      row('session-output-only', 1, { output_tokens: 500 }),
+    ]);
+
+    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot });
+    const grows = report.sessions.find((s) => s.sessionId === 'session-grows-past');
+    expect(grows?.inputTokens).toBe(400000);
+    expect(grows?.estimatedContextPercent).toBeNull();
+    expect(grows?.signals.some((signal) => signal.code === 'context-critical')).toBe(false);
+    const outputOnly = report.sessions.find((s) => s.sessionId === 'session-output-only');
+    expect(outputOnly?.inputTokens).toBe(20000);
+    expect(outputOnly?.estimatedContextPercent).toBe(10);
+  });
+
   it('still uses top-level input_tokens and context_window when present', async () => {
     // The existing test 'reports local metadata without raw prompt or tool-result content' already verifies this
     // by checking estimatedContextPercent = 82 for top-level context_window=100_000, input_tokens=82_000

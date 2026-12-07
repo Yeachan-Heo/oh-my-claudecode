@@ -300,13 +300,10 @@ function updateContextEstimate(stats: MutableSessionStats, record: Record<string
       const usage = (message as Record<string, unknown>).usage;
       if (usage !== null && typeof usage === 'object' && usage !== undefined) {
         const usageRecord = usage as Record<string, unknown>;
-        const inputTokens = typeof usageRecord.input_tokens === 'number' ? usageRecord.input_tokens : 0;
-        const cacheReadTokens = typeof usageRecord.cache_read_input_tokens === 'number' ? usageRecord.cache_read_input_tokens : 0;
-        const cacheCreationTokens = typeof usageRecord.cache_creation_input_tokens === 'number' ? usageRecord.cache_creation_input_tokens : 0;
-        // Only set if we have valid non-negative numbers
-        if (inputTokens >= 0 && cacheReadTokens >= 0 && cacheCreationTokens >= 0) {
-          inputValue = inputTokens + cacheReadTokens + cacheCreationTokens;
-        }
+        const parts = [usageRecord.input_tokens, usageRecord.cache_read_input_tokens, usageRecord.cache_creation_input_tokens]
+          .filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0);
+        // A usage block without any input count (e.g. output_tokens only) says nothing about the context.
+        if (parts.length > 0) inputValue = parts.reduce((sum, value) => sum + value, 0);
       }
     }
   }
@@ -319,10 +316,9 @@ function updateContextEstimate(stats: MutableSessionStats, record: Record<string
   if (inputValue !== null && windowValue !== null) {
     stats.inputTokens = inputValue;
     stats.contextWindowTokens = windowValue;
-    // If tokens exceed the window, we don't have a reliable estimate; leave as null
-    if (inputValue <= windowValue) {
-      stats.estimatedContextPercent = Math.round((inputValue / windowValue) * 100);
-    }
+    // Above the assumed window the real window is unknown (a 1M session without the env flag): no estimate,
+    // and an earlier record's percent must not stand for the latest one.
+    stats.estimatedContextPercent = inputValue <= windowValue ? Math.round((inputValue / windowValue) * 100) : null;
   }
 }
 
