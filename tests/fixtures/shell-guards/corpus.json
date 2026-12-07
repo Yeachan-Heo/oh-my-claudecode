@@ -9365,7 +9365,7 @@
           "label": "git push"
         },
         "providerBashGuard": {
-          "decision": "allow"
+          "decision": "deny"
         }
       },
       "splits": {
