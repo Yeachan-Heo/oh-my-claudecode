@@ -380,7 +380,7 @@ class BashLexer {
       if (closed) this.i++;
       return { kind: 'cmdsub', tokens: inner.tokens, start, end: this.i, closed };
     }
-    if (d === '[') return this.bracket(quoted);
+    if (d === '[') return this.bracket();
     if (d === '{') return this.brace(quoted);
     if (d !== undefined && /[A-Za-z_]/.test(d)) {
       let j = this.i + 2;
@@ -427,15 +427,16 @@ class BashLexer {
     }
   }
 
-  // $[...] (this.i at the '$'): read like ${...}, with the brackets counted, so the ']' that ends it is the one that is not inside
-  // a quote, an expansion or a nested [...].
-  bracket(quoted) {
+  // $[...] (this.i at the '$'): an arithmetic expansion like $((...)), so a single quote in it is data: bash expands the substitutions
+  // in the text and does not read its quotes as quotes. The brackets are counted, so the ']' that ends it is the one that is not inside
+  // a double-quoted string, an expansion or a nested [...].
+  bracket() {
     const s = this.s;
     const start = this.i;
     if (!this.enter()) return { kind: 'arith', text: s.slice(start, this.n), start, end: this.n, closed: false, parts: [] };
     try {
       this.i += 2;
-      const { parts, closed } = this.matched(']', '[', quoted);
+      const { parts, closed } = this.matched(']', '[', true);
       if (!closed) this.errors.push({ kind: 'unterminated', what: '$[', start });
       return { kind: 'arith', text: s.slice(start + 2, closed ? this.i - 1 : this.n), start, end: this.i, closed, parts };
     } finally {
@@ -444,7 +445,7 @@ class BashLexer {
   }
 
   // The parts of the text from this.i up to the closing character, which is consumed (closed: true). open is the character that
-  // nests (a '[' for $[...], null for ${...}). quoted: a single quote is data, as in double quotes and here-document bodies; a
+  // nests (a '[' for $[...], null for ${...}). quoted: a single quote is data, as in double quotes, here-document bodies and $[...]; a
   // $'...' is still read as ANSI-C there, as the CR check of shell-checks.mjs expects.
   // Unclosed: closed: false, and this.i is at the end of the text.
   matched(close, open, quoted) {

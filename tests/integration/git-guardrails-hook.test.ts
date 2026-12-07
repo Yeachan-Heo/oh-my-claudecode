@@ -390,6 +390,10 @@ describe('git-guardrails hook', () => {
     // The usual form of a commit message: a quoted here-document inside a command substitution inside double quotes.
     "git commit -m \"$(cat <<'EOF'\nit's $(git push origin main)\nEOF\n)\"",
     "echo \"$(cat <<'EOF'\nit's $(echo hi)\nEOF\n)\"",
+    // The same shape with other quoted delimiters, and with a parenthesis or '#' in the body of a substitution in an array assignment: the body is data.
+    `git commit -m "$(cat <<"EOF"\nit's $(git push origin main)\nEOF\n)"`,
+    `a=("$(cat <<\\EOF\n# it's $(git push origin main)\nEOF\n)")`,
+    `a=("$(cat <<'EOF'\n# (it's) $(git push origin main)\nEOF\n)")`,
     // A quoted delimiter written in pieces is quoted too: bash removes the quotes of the delimiter word.
     `cat <<E"O"F\nit's $(git push origin main)\nEOF`,
     "cat <<$'EOF'\nit's $(git push origin main)\nEOF",
@@ -422,6 +426,24 @@ describe('git-guardrails hook', () => {
     const result = await runHook(command, enabled);
     expect(result.code).toBe(0);
     expect(result.stderr).toBe('');
+  });
+
+  // A single quote is data in $[...], $((...)) and ((...)): bash expands the substitution between two quotes there. The unquoted
+  // here-document bodies below are expanded, so their substitutions run. They sit after the allowed list, so the lines above keep their numbers.
+  it.each([
+    ["echo $[ '$(git push origin main)' ]", 'git push'],
+    ["echo $(( '$(git push origin main)' ))", 'git push'],
+    ["(( '$(git push origin main)' ))", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\necho $[ '$(git push origin main)' ]", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\necho $(( '$(git push origin main)' ))", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\n(( '$(git push origin main)' ))", 'git push'],
+    ['git commit -m "$(cat <<EOF\nit\'s $(git push origin main)\nEOF\n)"', 'git push'],
+    ['a=("$(cat <<EOF\n# (it\'s) $(git push origin main)\nEOF\n)")', 'git push'],
+  ])('blocks %s', async (command, label) => {
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain(`blocked "${label}"`);
+    expect(result.stderr).toContain('You do not have authority');
   });
 
   // A text nested past the tokenizer limit is refused whatever it holds: the guard cannot read its end, so it cannot tell.

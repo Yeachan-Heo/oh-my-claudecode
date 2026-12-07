@@ -134,6 +134,13 @@ describe('shell-parse.mjs', () => {
     expect(t.errors).toEqual([]);
   });
 
+  it("reads a substitution between two apostrophes in $[...], $((...)) and ((...)) as a part, since a quote is data there", () => {
+    const first = (src: string, index: number) => tokenizeBash(src).tokens[index].parts[0];
+    expect(withoutLit(first("echo $[ '$(git push origin main)' ]", 1))).toMatchObject({ kind: 'arith', closed: true, parts: [{ kind: 'cmdsub' }] });
+    expect(withoutLit(first("echo $(( '$(git push origin main)' ))", 1))).toMatchObject({ kind: 'arith', parts: [{ kind: 'cmdsub' }] });
+    expect(withoutLit(first("(( '$(git push origin main)' ))", 0))).toMatchObject({ kind: 'arith', parts: [{ kind: 'cmdsub' }] });
+  });
+
   it('takes a nest of substitutions past the tokenizer limit as too-deep', () => {
     const deep = tokenizeBash(`echo ${'$('.repeat(65)}x${')'.repeat(65)}`);
     expect(deep.errors.some((e: { kind: string }) => e.kind === 'too-deep')).toBe(true);

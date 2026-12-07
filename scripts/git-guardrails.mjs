@@ -156,6 +156,10 @@ function shellCommands(source) {
   let word = '';
   let wordStarted = false;
   let quote = null;
+  // Set when a $( or a backtick cannot be closed here. An apostrophe in a here-document body does that: bash reads the body as
+  // data, this scan does not, so the text after the point is read as text, and no more substitutions are taken from it. The
+  // second detector reads them, and it reads a quoted body as data.
+  let unclosed = false;
 
   const flushWord = () => {
     if (!wordStarted) return;
@@ -184,21 +188,23 @@ function shellCommands(source) {
         word += next;
         i += 1;
       } else if (char === '$' && next === '(') {
-        const end = commandSubstitutionEnd(source, i + 1);
+        const end = unclosed ? -1 : commandSubstitutionEnd(source, i + 1);
         if (end !== -1) {
           nestedSources.push(source.slice(i + 2, end));
           wordStarted = true;
           i = end;
         } else {
+          unclosed = true;
           word += char;
         }
       } else if (char === '`') {
-        const end = backtickEnd(source, i);
+        const end = unclosed ? -1 : backtickEnd(source, i);
         if (end !== -1) {
           nestedSources.push(source.slice(i + 1, end));
           wordStarted = true;
           i = end;
         } else {
+          unclosed = true;
           word += char;
         }
       } else if (char === '"') {
@@ -219,22 +225,24 @@ function shellCommands(source) {
       }
       i += 1;
     } else if (char === '$' && next === '(') {
-      const end = commandSubstitutionEnd(source, i + 1);
+      const end = unclosed ? -1 : commandSubstitutionEnd(source, i + 1);
       if (end !== -1) {
         nestedSources.push(source.slice(i + 2, end));
         wordStarted = true;
         i = end;
       } else {
+        unclosed = true;
         word += char;
         wordStarted = true;
       }
     } else if (char === '`') {
-      const end = backtickEnd(source, i);
+      const end = unclosed ? -1 : backtickEnd(source, i);
       if (end !== -1) {
         nestedSources.push(source.slice(i + 1, end));
         wordStarted = true;
         i = end;
       } else {
+        unclosed = true;
         word += char;
         wordStarted = true;
       }
@@ -542,7 +550,8 @@ function destructiveLabel(tokens) {
 // feeds the same destructiveLabel check. A command the splitter misses (a redirection glued to a word, a redirection
 // before the command word, an ANSI-C word, a substitution after an apostrophe in an unquoted here-document body, a
 // substitution in an arithmetic expansion or an array assignment) is still caught. The two verdicts only add up: a
-// command blocked today stays blocked.
+// command blocked today stays blocked, except a substitution after a $( or a backtick that the splitter cannot close: shellCommands
+// takes none from there, and the second detector decides them.
 function destructiveCommandLabel(command) {
   const commands = shellCommands(command);
   for (let index = 0; index < commands.length; index += 1) {
