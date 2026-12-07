@@ -13,7 +13,8 @@
       "cases-txt": 76,
       "local-quotes-file": 5,
       "review-threads": 31,
-      "total": 112
+      "destructive-git": 6,
+      "total": 118
     },
     "splitDivergence": {
       "shellChecks": {
@@ -7830,6 +7831,285 @@
           [
             "python3",
             "$/opt/hooks/a\\x75dit"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "DG01",
+      "source": "destructive-git",
+      "shell": "bash",
+      "command": "git push origin main",
+      "expectedSubcommands": [
+        [
+          "git",
+          "push",
+          "origin",
+          "main"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 2,
+          "label": "git push"
+        },
+        "providerBashGuard": {
+          "decision": "deny"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "git",
+            "push",
+            "origin",
+            "main"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "git",
+            "push",
+            "origin",
+            "main"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "DG02",
+      "source": "destructive-git",
+      "shell": "bash",
+      "command": "git reset --hard HEAD",
+      "expectedSubcommands": [
+        [
+          "git",
+          "reset",
+          "--hard",
+          "HEAD"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 2,
+          "label": "git reset --hard"
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "git",
+            "reset",
+            "--hard",
+            "HEAD"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "git",
+            "reset",
+            "--hard",
+            "HEAD"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "DG03",
+      "source": "destructive-git",
+      "shell": "bash",
+      "command": "git clean -fd",
+      "expectedSubcommands": [
+        [
+          "git",
+          "clean",
+          "-fd"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 2,
+          "label": "git clean -f"
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "git",
+            "clean",
+            "-fd"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "git",
+            "clean",
+            "-fd"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "DG04",
+      "source": "destructive-git",
+      "shell": "bash",
+      "command": "git branch -D feature/x",
+      "expectedSubcommands": [
+        [
+          "git",
+          "branch",
+          "-D",
+          "feature/x"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 2,
+          "label": "git branch -D"
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "git",
+            "branch",
+            "-D",
+            "feature/x"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "git",
+            "branch",
+            "-D",
+            "feature/x"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "DG05",
+      "source": "destructive-git",
+      "shell": "bash",
+      "command": "git checkout .",
+      "expectedSubcommands": [
+        [
+          "git",
+          "checkout",
+          "."
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 2,
+          "label": "git checkout . (working-tree discard)"
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "git",
+            "checkout",
+            "."
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "git",
+            "checkout",
+            "."
+          ]
+        ]
+      }
+    },
+    {
+      "id": "DG06",
+      "source": "destructive-git",
+      "shell": "bash",
+      "command": "git restore .",
+      "expectedSubcommands": [
+        [
+          "git",
+          "restore",
+          "."
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 2,
+          "label": "git restore . (working-tree discard)"
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "git",
+            "restore",
+            "."
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "git",
+            "restore",
+            "."
           ]
         ]
       }
