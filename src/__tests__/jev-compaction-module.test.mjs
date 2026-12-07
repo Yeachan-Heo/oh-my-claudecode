@@ -15,7 +15,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 
-import { boundExcerpts, classifyFailure, readConfig, wellFormedBody, mediumThreshold, omitSecretLines, pairingOk, parseMaxRpm, pointMode, QUESTION_CRITERIA, QUESTION_INSTRUCTIONS, register, retryAfterFromBody, retryAfterMs, sharedFailureClass, tailRedacted, pasteMode, pasteTags, ownerMarkerTexts, ownerMarked, replyRuns, replyTrace, directReplyRows } from '../../hooks/jev-compaction.mjs';
+import { boundExcerpts, classifyFailure, readConfig, wellFormedBody, mediumThreshold, omitSecretLines, pairingOk, parseMaxRpm, pointMode, register, retryAfterFromBody, retryAfterMs, sharedFailureClass, tailRedacted, pasteMode, pasteTags, ownerMarkerTexts, ownerMarked, replyRuns, replyTrace, directReplyRows } from '../../hooks/jev-compaction.mjs';
 import { breakerSettings, classifyFailure as sharedClassifyFailure, parseMaxRpm as sharedParseMaxRpm, readBreaker, recordFailure, reserveRequest, retryAfterFromBody as sharedRetryAfterFromBody, thresholdFor } from '../../scripts/lib/jev-breaker.mjs';
 import { sweepPastes } from '../../scripts/lib/jev-compaction-state.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
@@ -23,9 +23,11 @@ import { admitRequest } from '../../scripts/lib/jev-breaker.mjs';
 import { parseJevEnv, resolveExcerptChars, serializeQuestions } from '../../scripts/jev-resolve.mjs';
 import { boundExcerpts as tsBoundExcerpts, excerptCharsFor, parseJevConfig } from '../hooks/jev/config.ts';
 import { JUDGMENT_POINTS } from '../hooks/jev/points.ts';
-import { POINT_DEFAULT_EXCERPT_CHARS } from '../../scripts/lib/jev-points.mjs';
+import { JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS } from '../../scripts/lib/jev-points.mjs';
 
 const DEFAULT_EXCERPT_CHARS = POINT_DEFAULT_EXCERPT_CHARS.compaction;
+const QUESTION_INSTRUCTIONS = JEV_POINTS.compaction.variants.hook.main.instructions;
+const QUESTION_CRITERIA = JEV_POINTS.compaction.variants.hook.main.criteria;
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const STATE = '/home/u/.omc/state/jev';
 const SPOOL = `${STATE}/compaction-spool`;

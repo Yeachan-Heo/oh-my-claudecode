@@ -451,29 +451,17 @@ const APPEND_TRIES = 3;
 // One step of file work on the shared state may take this long before the request goes on without it.
 const SHARED_OP_MS = 3000;
 
-// Mirror of the `compaction` score question in src/hooks/jev/points.ts (criteria low to high).
-export const QUESTION_INSTRUCTIONS =
-  "How much will the tool result described under this question's name in state.results still be needed for further work on the user's task (state.task)? " +
-  'Judge whether further work will use it, not whether it was needed before.';
-export const QUESTION_CRITERIA = [
-  'Not needed: the work it served is finished, or the result is easy to reproduce (a file listing, repository status, a write confirmation, a result repeated later).',
-  'Probably not needed: background from which further work needs at most a conclusion already written in the conversation.',
-  'May be useful: details that further work may come back to.',
-  'Needed: data that further work relies on and that is nowhere else in the conversation (file contents before an edit, numbers for later calculations, findings, an error to fix).',
-];
 // The score question of one result. With OMC_JEV_COMPACT_QUESTION_NAME=1 the question text names the result's key in state.results (the keys
 // are not sent to the model otherwise), in the shape of the Typesafe documentation: instructions as {question, compare, focus}, criteria as
-// {what}. Off by default: the plain question above.
+// {what}. Off by default: the plain question of the registry.
 export function scoreQuestion(name, named) {
-  if (!named) return { type: 'score', instructions: QUESTION_INSTRUCTIONS, criteria: QUESTION_CRITERIA };
+  if (!named) return { type: 'score', instructions: COMPACTION_HOOK.main.instructions, criteria: COMPACTION_HOOK.main.criteria };
+  const { question, compare, focus } = COMPACTION_HOOK.mainNamedTemplate.instructions;
+  const withName = (text) => text.replaceAll('<NAME>', () => name);
   return {
     type: 'score',
-    instructions: {
-      question: `How much will the tool result \`results.${name}\` still be needed for further work on the user's task (\`task\`)?`,
-      compare: [`\`results.${name}\``, '`task`'],
-      focus: 'Judge whether further work will use it, not whether it was needed before.',
-    },
-    criteria: QUESTION_CRITERIA.map((what) => ({ what })),
+    instructions: { question: withName(question), compare: compare.map(withName), focus },
+    criteria: COMPACTION_HOOK.mainNamedTemplate.criteria.map((item) => ({ what: item.what })),
   };
 }
 
@@ -3986,7 +3974,8 @@ async function drainJevUsage(record, pending, scoring = true, withCosts = false)
 // Score 0-1 from an answer on the four levels (0-3), else undefined.
 function scoreOf(answer) {
   const s = answer && typeof answer === 'object' ? answer.score : undefined;
-  return typeof s === 'number' && Number.isFinite(s) && s >= 0 && s <= QUESTION_CRITERIA.length - 1 ? s / (QUESTION_CRITERIA.length - 1) : undefined;
+  const top = COMPACTION_HOOK.main.criteria.length - 1;
+  return typeof s === 'number' && Number.isFinite(s) && s >= 0 && s <= top ? s / top : undefined;
 }
 
 // Every record names the module this process loaded: module_rev is the sha256 of the module file (the digest sha256sum prints), read
@@ -5203,7 +5192,7 @@ function planBlocks(cfg, messages, trimmed, api, queued, keepFrom, sessionId, ag
 const sessionMap = (map, sessionId, make) => { if (!map.has(sessionId)) map.set(sessionId, make()); return map.get(sessionId); };
 // The settings a verdict depends on besides the text: the private paths a block may not name (a verdict made under other ones is none, and its block is checked again).
 const blockSettings = (cfg) => contentHash(JSON.stringify(cfg.privatePaths ?? []));
-const validVerdict = (v, key, settings) => Boolean(v) && typeof v === 'object' && v.key === key && v.question_version === BLOCK_QUESTION_VERSION && v.settings === settings && Number.isInteger(v.level) && v.level >= 0 && v.level < QUESTION_CRITERIA.length;
+const validVerdict = (v, key, settings) => Boolean(v) && typeof v === 'object' && v.key === key && v.question_version === BLOCK_QUESTION_VERSION && v.settings === settings && Number.isInteger(v.level) && v.level >= 0 && v.level < COMPACTION_HOOK.main.criteria.length;
 
 // One call of `work` for each of `list`, BLOCK_FILE_PARALLEL at a time.
 async function inParallel(list, work) {
@@ -5386,9 +5375,9 @@ async function askBlockVerdicts($, cfg, items, opts) {
       }
       for (const [q, en] of requests[k].map) {
         const s = scoreOf(r.value[q]);
-        const scaled = s === undefined ? NaN : s * (QUESTION_CRITERIA.length - 1);
+        const scaled = s === undefined ? NaN : s * (COMPACTION_HOOK.main.criteria.length - 1);
         const level = Math.round(scaled); // a fractional score rounds to the nearest level; the verdicts of the field made before the whole-number check existed show exactly these level bands
-        if (!(level >= 0 && level < QUESTION_CRITERIA.length)) continue; // no number, out of the scale, or a failed request still gives no verdict
+        if (!(level >= 0 && level < COMPACTION_HOOK.main.criteria.length)) continue; // no number, out of the scale, or a failed request still gives no verdict
         const row = levels.get(en.it) ?? { done: 0, z: en.z, max: -1, noul: 0 };
         row.done++;
         row.max = Math.max(row.max, level);

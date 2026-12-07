@@ -55,13 +55,14 @@ const REPO_ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..', '..', '
 /**
  * Read named `const`/`function` declarations out of a script's source and
  * evaluate them. Returns the declarations by name; list the names in
- * dependency order (a declaration may reference the earlier ones).
+ * dependency order (a declaration may reference the earlier ones). `globals`
+ * supplies the imported values a declaration reads.
  */
-export function extractDeclarations(relativePath: string, names: string[]): Record<string, unknown> {
+export function extractDeclarations(relativePath: string, names: string[], globals: Record<string, unknown> = {}): Record<string, unknown> {
   const source = readFileSync(join(REPO_ROOT, relativePath), 'utf8');
   const snippets = names.map((name) => declarationSource(source, relativePath, name));
-  const evaluate = new Function(`${snippets.join('\n')}\nreturn { ${names.join(', ')} };`);
-  return evaluate() as Record<string, unknown>;
+  const evaluate = new Function(...Object.keys(globals), `${snippets.join('\n')}\nreturn { ${names.join(', ')} };`);
+  return evaluate(...Object.values(globals)) as Record<string, unknown>;
 }
 
 /** The source of one `const NAME = ...` or `function NAME(...) {...}` declaration. */
@@ -327,8 +328,7 @@ describe('script copy parity (these assertions go away together with the copies)
 
 describe('compaction hooks module parity (these assertions go away together with the module copies)', () => {
   const compaction = extractDeclarations('hooks/jev-compaction.mjs', [
-    'QUESTION_INSTRUCTIONS',
-    'QUESTION_CRITERIA',
+    'COMPACTION_HOOK',
     'scoreQuestion',
     'BLOCK_HEAD_CHARS',
     'BLOCK_LEVELS',
@@ -337,18 +337,13 @@ describe('compaction hooks module parity (these assertions go away together with
     'BLOCK_RULES',
     'BLOCK_LEVEL_NAMES',
     'blockQuestion',
-  ]);
+  ], { JEV_POINTS });
   const scoreQuestion = compaction.scoreQuestion as (name: string, named: boolean) => unknown;
   const blockQuestion = compaction.blockQuestion as (name: string, mode?: string) => unknown;
   const substitute = (text: string, name: string) => text.replaceAll('<NAME>', name);
 
   it('matches the main score question in both the unnamed and the named shape', () => {
     const hook = compactionHook();
-    expect(hook.main).toEqual({
-      type: 'score',
-      instructions: compaction.QUESTION_INSTRUCTIONS,
-      criteria: compaction.QUESTION_CRITERIA,
-    });
     expect(hook.main).toEqual(scoreQuestion('r1', false));
     const template = hook.mainNamedTemplate;
     expect({
