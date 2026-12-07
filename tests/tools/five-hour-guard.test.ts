@@ -6946,6 +6946,26 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     expect(g.out).not.toMatch(/Traceback/);
   });
 
+  it('a command that runs audit{1,2} from a PATH directory refuses every file of the guard there that does not exist yet, the state audit1 and the pause audit2 alike, at the threshold', async () => {
+    const f = nearLimit('shadow-state-and-pause', 50);
+    const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the command that holds no file of the guard yet
+    const usr = join(f.dir, 'usr-bin');   // the next directory of that PATH
+    mkdirSync(shadow);
+    mkdirSync(usr);
+    writeConfig(f, { state_file: join(shadow, 'audit1'), pause_file: join(shadow, 'audit2') });
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [guardEntry(f)] } }), 'utf8');
+    const g = startGuard(f);
+    try {
+      await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
+      writeBeside(f, `PATH=${shadow}:${usr} audit{1,2}`);
+      setUsage(f, 98);
+      await waitFor(() => /tick failed[^\n]*comes before the program/.test(readText(f.log)), 20000, 'the refusal of the write');
+      expect(existsSync(join(shadow, 'audit2')), 'no pause file is written where the session would run it').toBe(false);
+      expect(existsSync(join(shadow, 'audit1')), 'and no state file').toBe(false);
+    } finally { await stopGuard(g); }
+    expect(g.out).not.toMatch(/Traceback/);
+  });
+
   it('a hook or status line whose command is not read to its end does not stop the guard: --dry-run exits 0, the guard pauses at the threshold, renews the pause, ends it and says which command it cannot read', () => {
     const forms: Array<[string, (f: Fixture) => void]> = [
       ...UNREAD.map((command): [string, (f: Fixture) => void] => [command, (f) => writeBeside(f, command)]),

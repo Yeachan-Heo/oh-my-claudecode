@@ -328,11 +328,14 @@ class ScanIncomplete(Exception):
 
 class ShadowedGuardFile(ScanIncomplete):
     """A file the guard writes that does not exist yet, in a directory of the PATH of a command that comes before the program of that name: the
-    session would run the guard's file once it is there (`path`: the file as the guard writes it)."""
+    session would run the guard's file once it is there (`path`: the file as the guard writes it). The command is not read to its end from there
+    on (UNSCANNED), and every file of the guard that does not exist yet in one of the PATH directories of the command is refused too (`search`,
+    as for UnknownProgram: absent_in)."""
 
-    def __init__(self, path):
-        super().__init__(path)
+    def __init__(self, path, search):
+        super().__init__(f'{path} is a file of the guard in a PATH directory before the program of its name')
         self.path = path
+        self.search = search
 
 
 class UnknownProgram(ScanIncomplete):
@@ -485,13 +488,13 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
             if pattern:   # no first file of a name is known for a pattern: a file of the guard that the pattern matches in this directory is refused
                 for _label, out in written_files():
                     if os.path.dirname(path_key(out)) == path_key(directory) and fnmatch.fnmatchcase(os.path.basename(path_key(out)), shell_pattern(key(path))):
-                        raise ShadowedGuardFile(out)
+                        raise ShadowedGuardFile(out, search)
                 continue
             candidate = os.path.join(directory, path)
             if os.path.lexists(candidate):
                 return False
             if key(path_key(candidate)) in written:
-                raise ShadowedGuardFile(candidate)
+                raise ShadowedGuardFile(candidate, search)
         except ShadowedGuardFile:
             raise
         except (OSError, ValueError):   # a NUL character in a directory that the settings or the command give: nothing is known of it
@@ -1202,7 +1205,7 @@ def registered_runtime_files():
                     words = command_programs(handler['command'], list(generated) + [t for t in logs if os.path.isabs(t)], values=env)   # the log is a file of its own below, so no other word of the entry may be it
                 except ShadowedGuardFile as e:
                     words = []
-                    found.append((SHADOWED, e.path))
+                    found += [(UNSCANNED, f'{e}: {handler["command"][:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([e.path, *absent_in(e.search)])]
                 except UnknownProgram as e:
                     words = []
                     found += [(UNSCANNED, f'{e}: {handler["command"][:60]}')] + [(SHADOWED, path) for path in absent_in(e.search)]
@@ -1221,7 +1224,7 @@ def registered_runtime_files():
             try:
                 found += [(OTHER_PROGRAM, t) for t in command_programs(command, values=env)]
             except ShadowedGuardFile as e:
-                found.append((SHADOWED, e.path))
+                found += [(UNSCANNED, f'{e}: {command[:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([e.path, *absent_in(e.search)])]
             except UnknownProgram as e:
                 found += [(UNSCANNED, f'{e}: {command[:60]}')] + [(SHADOWED, path) for path in absent_in(e.search)]
             except ScanIncomplete as e:
