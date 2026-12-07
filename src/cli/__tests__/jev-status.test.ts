@@ -397,19 +397,62 @@ describe('collectJevStatus and the rotated shadow logs', () => {
     expect(status.lastError).toEqual({ ts: '2026-12-07T06:10:00.000Z', point: 'intent', detail: 'http-429' });
   });
 
-  it('orders two archives of the same second by the process ID as a number: 10 is newer than 9', () => {
+  it('takes the newer rows of two archives of the same second, although the larger process ID holds the older ones', () => {
     writeLog(['{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow"}']);
     writeLog(
       [
-        '{"ts":"2026-12-07T08:00:00.000Z","point":"intent","mode":"shadow","model":"jev-pid-9"}',
-        '{"ts":"2026-12-07T08:05:00.000Z","point":"intent","mode":"degraded","error":{"status":429,"kind":"pid-9-error"}}',
+        '{"ts":"2026-12-07T08:00:00.000Z","point":"intent","mode":"shadow","model":"jev-pid-10-old"}',
+        '{"ts":"2026-12-07T08:00:30.000Z","point":"intent","mode":"degraded","error":{"status":500,"kind":"pid-10-old"}}',
+      ],
+      'shadow-20261207-080000-10.jsonl',
+    );
+    writeLog(
+      [
+        '{"ts":"2026-12-07T08:01:00.000Z","point":"intent","mode":"shadow","model":"jev-pid-9-new"}',
+        '{"ts":"2026-12-07T08:01:30.000Z","point":"intent","mode":"degraded","error":{"status":429,"kind":"pid-9-new"}}',
       ],
       'shadow-20261207-080000-9.jsonl',
     );
-    writeLog(['{"ts":"2026-12-07T08:01:00.000Z","point":"intent","mode":"shadow","model":"jev-pid-10"}'], 'shadow-20261207-080000-10.jsonl');
     const status = collectJevStatus(liveEnv(), NOW);
-    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T08:01:00.000Z', model: 'jev-pid-10' });
-    expect(status.lastError).toEqual({ ts: '2026-12-07T08:05:00.000Z', point: 'intent', detail: 'pid-9-error' });
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T08:01:00.000Z', model: 'jev-pid-9-new' });
+    expect(status.lastError).toEqual({ ts: '2026-12-07T08:01:30.000Z', point: 'intent', detail: 'pid-9-new' });
+  });
+
+  it('takes each field from the archive that holds its latest row, so the two fields of one second can come from different archives', () => {
+    writeLog(['{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow"}']);
+    writeLog(
+      [
+        '{"ts":"2026-12-07T08:10:00.000Z","point":"intent","mode":"shadow","model":"jev-pid-10-served"}',
+        '{"ts":"2026-12-07T08:00:00.000Z","point":"intent","mode":"degraded","error":{"status":500,"kind":"pid-10-error"}}',
+      ],
+      'shadow-20261207-080000-10.jsonl',
+    );
+    writeLog(
+      [
+        '{"ts":"2026-12-07T08:05:00.000Z","point":"intent","mode":"shadow","model":"jev-pid-9-served"}',
+        '{"ts":"2026-12-07T08:20:00.000Z","point":"intent","mode":"degraded","error":{"status":429,"kind":"pid-9-error"}}',
+      ],
+      'shadow-20261207-080000-9.jsonl',
+    );
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T08:10:00.000Z', model: 'jev-pid-10-served' });
+    expect(status.lastError).toEqual({ ts: '2026-12-07T08:20:00.000Z', point: 'intent', detail: 'pid-9-error' });
+  });
+
+  it('gives a row of an archive of the same second that has no time to the row with one, and shows it only when no row with a time is there', () => {
+    writeLog(['{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow"}']);
+    writeLog(
+      [
+        '{"point":"intent","mode":"shadow","model":"jev-no-time"}',
+        '{"point":"intent","mode":"degraded","error":{"status":500,"kind":"no-time-error"}}',
+      ],
+      'shadow-20261207-080000-10.jsonl',
+    );
+    writeLog(['{"ts":"2026-12-07T08:01:00.000Z","point":"intent","mode":"shadow","model":"jev-timed"}'], 'shadow-20261207-080000-9.jsonl');
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T08:01:00.000Z', model: 'jev-timed' });
+    // Only the archive without a time holds a degraded row, so that row is shown, with an empty time.
+    expect(status.lastError).toEqual({ ts: '', point: 'intent', detail: 'no-time-error' });
   });
 
   it('withholds a served model and an error detail from an archive when they hold part of the key', () => {

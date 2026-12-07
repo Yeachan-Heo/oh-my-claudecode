@@ -90,9 +90,10 @@ const STATE_RANK: Record<JevPointState, number> = { off: 0, shadow: 1, active: 2
 const LOG_TAIL_BYTES = 256 * 1024;
 /**
  * A rotated shadow log: rotateJevLog (src/hooks/jev/resolver.ts) names it shadow-<YYYYMMDD-HHmmss>-<pid>.jsonl, in UTC.
- * The groups are the stamp and the process ID.
+ * The group is the stamp. The process ID is not used to order the archives: two processes can rotate in the same second, and
+ * the larger ID is not the later archive.
  */
-const ROTATED_SHADOW_LOG = /^shadow-(\d{8}-\d{6})-(\d+)\.jsonl$/;
+const ROTATED_SHADOW_LOG = /^shadow-(\d{8}-\d{6})-\d+\.jsonl$/;
 
 type LogRow = Record<string, unknown>;
 
@@ -304,24 +305,28 @@ function isRegularFile(path: string): boolean {
 }
 
 /**
- * The shadow log and its rotated archives, newest first: the live file, then the regular-file archives by the stamp in their
- * names (never by modification time), and by the process ID as a number when two share a second. Other names are not read,
- * nor are links, FIFOs or directories. A directory that cannot be listed has no archives; the live file is still read.
+ * The shadow log in groups, newest first: the live file alone, then one group per stamp of the rotated archives, ordered by the
+ * stamp (never by modification time). A group holds the regular-file archives that share a stamp, in name order, so every
+ * system reads them in the same order. Other names are not read, nor are links, FIFOs or directories. A directory that cannot
+ * be listed has no archives; the live file is still read.
  */
-function shadowLogFiles(logDir: string): string[] {
-  const archives: { path: string; stamp: string; pid: number }[] = [];
+function shadowLogGroups(logDir: string): string[][] {
+  const byStamp = new Map<string, string[]>();
   try {
     for (const name of readdirSync(logDir)) {
       const match = ROTATED_SHADOW_LOG.exec(name);
       const path = join(logDir, name);
-      if (match && isRegularFile(path)) archives.push({ path, stamp: match[1], pid: Number(match[2]) });
+      if (!match || !isRegularFile(path)) continue;
+      const group = byStamp.get(match[1]) ?? [];
+      group.push(path);
+      byStamp.set(match[1], group);
     }
   } catch {
     // Missing or unlistable directory: nothing to add to the live file.
   }
-  // The stamp has a fixed width and is UTC, so comparing its text compares the time.
-  archives.sort((a, b) => (a.stamp === b.stamp ? b.pid - a.pid : a.stamp < b.stamp ? 1 : -1));
-  return [join(logDir, 'shadow.jsonl'), ...archives.map((archive) => archive.path)];
+  // The stamp has a fixed width and is UTC, so comparing its text compares the time, newest first.
+  const groups = [...byStamp].sort(([a], [b]) => (a < b ? 1 : a > b ? -1 : 0));
+  return [[join(logDir, 'shadow.jsonl')], ...groups.map(([, paths]) => paths.sort())];
 }
 
 /**
@@ -353,21 +358,52 @@ function readLogRows(path: string, maxBytes: number): { rows: LogRow[]; bytes: n
   }
 }
 
+/** The time of a row in milliseconds, from its `ts`, which every writer gives as ISO UTC. -Infinity when no readable time is there. */
+function rowTime(row: LogRow): number {
+  const time = typeof row.ts === 'string' ? Date.parse(row.ts) : Number.NaN;
+  return Number.isNaN(time) ? -Infinity : time;
+}
+
+/**
+ * The matching row with the latest time. A row without a readable time loses to a row with one. Among rows of equal time, or of
+ * no time, the later one in `rows` wins, as the last matching row of a file does.
+ */
+function latestRow(rows: LogRow[], matches: (row: LogRow) => boolean): LogRow | undefined {
+  let best: LogRow | undefined;
+  let bestTime = -Infinity;
+  for (const row of rows) {
+    if (!matches(row)) continue;
+    const time = rowTime(row);
+    if (best === undefined || time >= bestTime) {
+      best = row;
+      bestTime = time;
+    }
+  }
+  return best;
+}
+
 /**
  * The last row that names a model and the last degraded row, searched newest first through the shadow log and its rotated
- * archives. The bytes read from each file count against one LOG_TAIL_BYTES budget, so a row beyond it is not read. The one
- * byte read before a partial read, which only decides whether its first line is whole, does not count. The search stops when
- * both rows are found, when the budget is spent, or when the files are used up.
+ * archives, group by group (shadowLogGroups). Every file of a group is read before the group decides its fields: two archives
+ * of one stamp can each hold the latest row of a field, and the row with the latest time wins whichever file holds it. A group
+ * fills only the fields the newer groups lack. The bytes read from each file count against one LOG_TAIL_BYTES budget, so a row
+ * beyond it is not read. The one byte read before a partial read, which only decides whether its first line is whole, does not
+ * count. The search stops after a group once both rows are found, when the budget is spent, or when the files are used up.
  */
 function findLastRows(logDir: string): { served?: LogRow; failed?: LogRow } {
   const found: { served?: LogRow; failed?: LogRow } = {};
   let budget = LOG_TAIL_BYTES;
-  for (const path of shadowLogFiles(logDir)) {
+  for (const group of shadowLogGroups(logDir)) {
     if (budget <= 0 || (found.served && found.failed)) break;
-    const { rows, bytes } = readLogRows(path, budget);
-    budget -= bytes;
-    found.served ??= rows.findLast((row) => typeof row.model === 'string' && row.model !== '');
-    found.failed ??= rows.findLast((row) => row.mode === 'degraded');
+    const rows: LogRow[] = [];
+    for (const path of group) {
+      if (budget <= 0) break;
+      const read = readLogRows(path, budget);
+      budget -= read.bytes;
+      for (const row of read.rows) rows.push(row);
+    }
+    found.served ??= latestRow(rows, (row) => typeof row.model === 'string' && row.model !== '');
+    found.failed ??= latestRow(rows, (row) => row.mode === 'degraded');
   }
   return found;
 }
