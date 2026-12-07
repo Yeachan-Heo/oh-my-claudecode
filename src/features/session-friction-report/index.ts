@@ -1,6 +1,6 @@
 import { execFileSync } from 'child_process';
 import { createReadStream, existsSync, readdirSync, statSync } from 'fs';
-import { dirname, join, normalize, resolve } from 'path';
+import { basename, dirname, join, normalize, resolve } from 'path';
 import { createInterface } from 'readline';
 import { getOmcRoot, resolveToWorktreeRoot, validateSessionId, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
@@ -288,13 +288,14 @@ function getStats(map: Map<string, MutableSessionStats>, sessionId: string): Mut
   return stats;
 }
 
-function updateContextEstimate(stats: MutableSessionStats, record: Record<string, unknown>): void {
+function updateContextEstimate(stats: MutableSessionStats, record: Record<string, unknown>, sidechain: boolean): void {
   // Try top-level input_tokens and context_window first (legacy format)
   let inputValue = typeof record.input_tokens === 'number' ? record.input_tokens : null;
   let windowValue = typeof record.context_window === 'number' ? record.context_window : null;
 
-  // If top-level tokens not found, read from message.usage (Claude Code format)
-  if (inputValue === null) {
+  // If top-level tokens not found, read from message.usage (Claude Code format). A subagent record (isSidechain, from
+  // <session>/subagents/*.jsonl, merged here by its parent's sessionId) has a context window of its own: its usage is not the session's.
+  if (inputValue === null && !sidechain && record.isSidechain !== true) {
     const message = record.message;
     if (message !== null && typeof message === 'object' && message !== undefined) {
       const usage = (message as Record<string, unknown>).usage;
@@ -382,6 +383,7 @@ async function scanJsonlTarget(target: ScanTarget, sessions: Map<string, Mutable
   projectRoots?: string[];
 }): Promise<void> {
   const fileMtime = existsSync(target.filePath) ? statSync(target.filePath).mtimeMs : 0;
+  const sidechainFile = basename(dirname(target.filePath)) === 'subagents';
   const reader = createInterface({ input: createReadStream(target.filePath, { encoding: 'utf-8' }), crlfDelay: Infinity });
   const lastTimestamps = new Map<string, string>();
 
@@ -429,7 +431,7 @@ async function scanJsonlTarget(target: ScanTarget, sessions: Map<string, Mutable
       stats.toolCalls += countToolUse(content);
       stats.toolResults += countToolResult(content);
       if (isErrorResult(record)) stats.errorResults += 1;
-      updateContextEstimate(stats, record);
+      updateContextEstimate(stats, record, sidechainFile);
 
       if (target.sourceType === 'omc-session-replay') {
         stats.replayEvents += 1;

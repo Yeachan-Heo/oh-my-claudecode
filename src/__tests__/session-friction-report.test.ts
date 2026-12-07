@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { generateSessionFrictionReport } from '../features/session-friction-report/index.js';
@@ -284,6 +284,33 @@ describe('session friction report', () => {
     const outputOnly = report.sessions.find((s) => s.sessionId === 'session-output-only');
     expect(outputOnly?.inputTokens).toBe(20000);
     expect(outputOnly?.estimatedContextPercent).toBe(10);
+  });
+
+  it('a subagent record does not set the context of its parent session: subagents/*.jsonl and isSidechain records are skipped (#5279)', async () => {
+    const currentProjectDir = join(claudeDir, 'projects', encodeProjectPath(repoRoot));
+    const row = (sid: string, minute: number, inputTokens: number, extra: Record<string, unknown> = {}) => ({
+      sessionId: sid, cwd: repoRoot, type: 'assistant', timestamp: `2026-03-09T10:0${minute}:00.000Z`,
+      message: { role: 'assistant', content: 'response', usage: { input_tokens: inputTokens } }, ...extra,
+    });
+    // The targets are read newest file first, so the subagent files are made older than the parent's: read last, they would
+    // overwrite the parent's estimate.
+    const old = new Date('2026-01-01T00:00:00.000Z');
+    writeJsonl(join(currentProjectDir, 'session-with-subagent.jsonl'), [row('session-with-subagent', 0, 20000)]);
+    const subagentFile = join(currentProjectDir, 'session-with-subagent', 'subagents', 'agent-a1.jsonl');
+    writeJsonl(subagentFile, [row('session-with-subagent', 1, 190000)]);
+    utimesSync(subagentFile, old, old);
+    writeJsonl(join(currentProjectDir, 'session-sidechain.jsonl'), [row('session-sidechain', 0, 20000)]);
+    const sidechainFile = join(currentProjectDir, 'session-sidechain-agent.jsonl');
+    writeJsonl(sidechainFile, [row('session-sidechain', 1, 190000, { isSidechain: true })]);
+    utimesSync(sidechainFile, old, old);
+
+    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot });
+    for (const sid of ['session-with-subagent', 'session-sidechain']) {
+      const session = report.sessions.find((s) => s.sessionId === sid);
+      expect(session?.inputTokens, sid).toBe(20000);
+      expect(session?.estimatedContextPercent, sid).toBe(10);
+      expect(session?.signals.some((signal) => signal.code === 'context-critical'), sid).toBe(false);
+    }
   });
 
   it('still uses top-level input_tokens and context_window when present', async () => {
