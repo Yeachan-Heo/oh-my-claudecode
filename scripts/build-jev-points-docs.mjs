@@ -37,23 +37,60 @@ const DOC_PATH = join(REPO_ROOT, 'docs', 'HOOKS.md');
 const typeLabel = (type) =>
   type === 'noul' ? 'Noul' : type === 'score' ? 'Score' : type === 'choice' ? 'Choice' : type;
 
-/** "Noul + Score" from the question sets of the variant shown in the table. */
-function typesOf(variant) {
-  const sets = variant?.questionSets ?? [];
+/** The table's names for the registry's variant keys, in display order. */
+const PATH_LABELS = { ts: 'ts', script: 'node', hook: 'hook' };
+const PATH_ORDER = ['ts', 'script', 'hook'];
+
+/** The type labels of one question set, in set order. */
+function setTypes(set) {
   const labels = [];
-  for (const set of sets) {
-    for (const question of Object.values(set)) {
-      const label = typeLabel(question.type);
-      if (!labels.includes(label)) labels.push(label);
-    }
+  for (const question of Object.values(set)) {
+    const label = typeLabel(question.type);
+    if (!labels.includes(label)) labels.push(label);
   }
-  return labels.join(' + ') || '—';
+  return labels;
 }
 
-/** The variant whose questions the table describes: the TypeScript side, else the script side, else the hooks module. */
-function displayVariant(point) {
+/**
+ * "Noul + Score" for one sending path. The ts and script variants hold
+ * question sets; the hooks-host compaction module holds the main score
+ * question plus the optional paste question and the optional block verdicts
+ * (the blocks are rated by level, like a score question). The named main
+ * template is the same question in the named shape, not another type.
+ */
+function pathTypes(variant) {
+  if (variant?.questionSets) {
+    const labels = [];
+    for (const set of variant.questionSets) {
+      for (const label of setTypes(set)) {
+        if (!labels.includes(label)) labels.push(label);
+      }
+    }
+    return labels.join(' + ') || '—';
+  }
+  return ['Score', 'Noul paste', 'block score'].join(' + ');
+}
+
+/**
+ * The Type cell. One label ("Noul + Score") when every sending path of the
+ * point asks the same types; otherwise the types per path
+ * ("ts: Noul + Score; node: Noul"), so a reader of one path sees the whole
+ * contract. The hooks-host compaction path also says that its paste and
+ * block questions depend on their options.
+ */
+function typeCell(point) {
   const { variants } = JEV_POINTS[point];
-  return variants.ts ?? variants.script ?? variants.hook;
+  const cells = PATH_ORDER.filter((path) => variants[path]).map((path) => {
+    const types = pathTypes(variants[path]);
+    const shown =
+      path === 'hook'
+        ? `${types} (paste and block score depend on OMC_JEV_COMPACT_PASTES and OMC_JEV_COMPACT_BLOCKS)`
+        : types;
+    return { types, shown: `${PATH_LABELS[path]}: ${shown}` };
+  });
+  const distinct = new Set(cells.map((cell) => cell.types));
+  if (distinct.size === 1) return cells[0].types;
+  return cells.map((cell) => cell.shown).join('; ');
 }
 
 export function renderStatusBlock() {
@@ -65,7 +102,7 @@ export function renderStatusBlock() {
     const excerpt = POINT_DEFAULT_EXCERPT_CHARS[point] ?? DEFAULT_EXCERPT_CHARS;
     const priority = POINT_PRIORITY[point] ?? 'medium';
     rows.push(
-      `| ${name} | \`${entry.status}\` | ${entry.event} | ${entry.hook} | ${entry.summary} | ${typesOf(displayVariant(point))} | ${entry.blocking ? '**Yes**' : 'No'} | ${excerpt} | ${priority} | ${entry.calibrationModel} |`,
+      `| ${name} | \`${entry.status}\` | ${entry.event} | ${entry.hook} | ${entry.summary} | ${typeCell(point)} | ${entry.blocking ? '**Yes**' : 'No'} | ${excerpt} | ${priority} | ${entry.calibrationModel} |`,
     );
   }
   return [
