@@ -48,7 +48,8 @@ export function apiOf(messages) {
   return api;
 }
 
-export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messages = [], api, usage, failWrite, compactResult } = {}) {
+/** delayWrite(path, text): the milliseconds a write waits before it lands (0 for none), for the tests of a slow file. */
+export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messages = [], api, usage, failWrite, delayWrite, compactResult } = {}) {
   const files = new Map();
   const calls = { fetch: [], compact: 0, usage: 0 };
   const form = api ?? apiOf(messages);
@@ -59,7 +60,7 @@ export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messa
       read: async (p) => { if (!files.has(p)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); return files.get(p); },
       exists: async (p) => files.has(p),
       stat: async (p) => { if (!files.has(p)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); return { kind: 'file', size: files.get(p).length, mtimeMs: Date.now(), isLink: false }; },
-      write: async (p, text) => { if (failWrite?.(p)) throw new Error('EACCES'); files.set(p, text); },
+      write: async (p, text) => { if (failWrite?.(p)) throw new Error('EACCES'); const ms = delayWrite?.(p, text) ?? 0; if (ms) await new Promise((resolve) => setTimeout(resolve, ms)); files.set(p, text); },
       list: async () => [],
     },
     http: {

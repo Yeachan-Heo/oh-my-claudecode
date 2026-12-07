@@ -3,12 +3,15 @@
  * Tests of the exits of the request admission at the call sites in hooks/jev-compaction.mjs: a request
  * admitted under OMC_JEV_MAX_RPM that does not go out (its deadline has passed, its timeout is under 500 ms,
  * or a failure came before the fetch) gives its slot of the process cap and of the minute back, and a request
- * that goes out keeps it. The minute files are the in-memory files of the harness (`run.files`).
+ * that goes out keeps it, also one that got an HTTP 500 after it was sent. The minute files are the in-memory
+ * files of the harness (`run.files`).
  *
- * The exits are reached with an injected statement in a copy of the module (moduleCopy), which waits for the
- * time the exit needs or throws where the body of one kind of request is built. The count of the admissions a
- * statement holds back is kept in globalThis, as the exception tests of the usage switch do. The admission and
- * its give-back as such are tested in jev-compaction-rpm-release.test.mjs.
+ * The exits are reached with an injected statement in a copy of the module (moduleCopy). The statement waits
+ * until the clock has passed the point the exit needs, and reads the clock again after every timer: a timer may
+ * fire a little before the clock reads its time, so an exit must not depend on one timer alone. Or the statement
+ * throws where the body of one kind of request is built. The count of the admissions a statement holds back is
+ * kept in globalThis, as the exception tests of the usage switch do. The admission and its give-back as such are
+ * tested in jev-compaction-rpm-release.test.mjs.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -16,9 +19,13 @@ import { describe, expect, it } from 'vitest';
 import { ACTIVE_ENV, assistantRow, compactOnce, compactRecord, filler, frozen, hostUsage, moduleCopy, ownerRow, pastedTag, until, withRows } from './jev-compaction-tail-harness.mjs';
 
 const MAX_RPM = { OMC_JEV_MAX_RPM: '100' };
+// The shared breaker is on, so a request without a response would write its noresp- line: the check of that line means something then.
+const BREAKER = { OMC_JEV_BREAKER: '1' };
 const SECOND_ROUND = { ...ACTIVE_ENV, ...MAX_RPM, OMC_JEV_COMPACT_BLOCKS: 'active', OMC_JEV_COMPACT_TARGET_PERCENT: '55' };
 const high = hostUsage(190000);
 const RUN_MS = 60_000;
+// Source of a wait for an injected statement: the clock is read after every timer, so the wait ends only once the clock has passed `at`.
+const waitPast = (at) => `while (Date.now() <= ${at}) await new Promise((resolve) => setTimeout(resolve, 5));`;
 
 // Forty steps, each with a block of level 1, 2 or 3 in its text, and a request of the user before every eighth step: a compaction with blocks
 // and with a tie among the blocks of level 2 (the second round).
@@ -55,12 +62,12 @@ describe('the exits of the call sites of the request admission', () => {
 
   // A failure before the fetch: the body of the request is not built, so the request does not go out. The copy throws where the body is built,
   // for the requests of one kind (the state of the request names it). Every admission of that kind is given back, the error is recorded, and it
-  // is no failure of the endpoint.
+  // is no failure of the endpoint: the breaker is on, so a failure counted as one would write a noresp- line, and none is written.
   it.each([
-    ['scoring', 'results', { ...ACTIVE_ENV, ...MAX_RPM }, session],
-    ['pastes', 'fragment', { ...ACTIVE_ENV, ...MAX_RPM, OMC_JEV_COMPACT_PASTES: 'active' }, pastesConversation],
-    ['blocks', 'blocks', SECOND_ROUND, session],
-    ['second round', 'items', SECOND_ROUND, session],
+    ['scoring', 'results', { ...ACTIVE_ENV, ...MAX_RPM, ...BREAKER }, session],
+    ['pastes', 'fragment', { ...ACTIVE_ENV, ...MAX_RPM, OMC_JEV_COMPACT_PASTES: 'active', ...BREAKER }, pastesConversation],
+    ['blocks', 'blocks', { ...SECOND_ROUND, ...BREAKER }, session],
+    ['second round', 'items', { ...SECOND_ROUND, ...BREAKER }, session],
   ])('a failure before the fetch gives the admission back, with no endpoint failure (%s)', async (_kind, key, env, messages) => {
     globalThis.jevRpmBodyFailed = 0;
     const mod = await moduleCopy(
@@ -87,7 +94,7 @@ describe('the exits of the call sites of the request admission', () => {
     globalThis.jevRpmPastesAdmitted = 0;
     const mod = await moduleCopy(
       'if (admission.skip) return { held: true };',
-      '\n  globalThis.jevRpmPastesAdmitted = (globalThis.jevRpmPastesAdmitted ?? 0) + 1;\n  await new Promise((resolve) => setTimeout(resolve, Math.max(0, deadline - Date.now())));',
+      `\n  globalThis.jevRpmPastesAdmitted = (globalThis.jevRpmPastesAdmitted ?? 0) + 1;\n  ${waitPast('deadline + 20')}`,
     );
     const run = await compactOnce(pastesConversation(), { env: { ...ACTIVE_ENV, ...MAX_RPM, OMC_JEV_COMPACT_PASTES: 'active' }, mod, usage: high });
     const held = globalThis.jevRpmPastesAdmitted;
@@ -102,7 +109,7 @@ describe('the exits of the call sites of the request admission', () => {
     globalThis.jevRpmSeriesAdmitted = 0;
     const mod = await moduleCopy(
       'if (admission.skip) { held = admission.skip; break; }',
-      '\n    globalThis.jevRpmSeriesAdmitted = (globalThis.jevRpmSeriesAdmitted ?? 0) + 1;\n    await new Promise((resolve) => setTimeout(resolve, Math.max(0, deadline - Date.now())));',
+      `\n    globalThis.jevRpmSeriesAdmitted = (globalThis.jevRpmSeriesAdmitted ?? 0) + 1;\n    ${waitPast('deadline + 20')}`,
     );
     const run = await compactOnce(session(), { env: { ...ACTIVE_ENV, ...MAX_RPM }, mod, usage: high });
     const held = globalThis.jevRpmSeriesAdmitted;
@@ -118,7 +125,7 @@ describe('the exits of the call sites of the request admission', () => {
     globalThis.jevRpmBlocksAdmitted = 0;
     const mod = await moduleCopy(
       'const admission = await admitRequest($, cfg, opts.deadline);',
-      '\n        if (!admission.skip) { globalThis.jevRpmBlocksAdmitted = (globalThis.jevRpmBlocksAdmitted ?? 0) + 1; await new Promise((resolve) => setTimeout(resolve, Math.max(0, opts.deadline - Date.now() - 300))); }',
+      `\n        if (!admission.skip) { globalThis.jevRpmBlocksAdmitted = (globalThis.jevRpmBlocksAdmitted ?? 0) + 1; ${waitPast('opts.deadline - 300')} }`,
     );
     const run = await compactOnce(session(), { env: SECOND_ROUND, mod, usage: high });
     const held = globalThis.jevRpmBlocksAdmitted;
@@ -133,7 +140,7 @@ describe('the exits of the call sites of the request admission', () => {
     globalThis.jevRpmTiesAdmitted = 0;
     const mod = await moduleCopy(
       'const admission = await admitRequest($, cfg, ctx.deadline);',
-      '\n      if (!admission.skip) { globalThis.jevRpmTiesAdmitted = (globalThis.jevRpmTiesAdmitted ?? 0) + 1; await new Promise((resolve) => setTimeout(resolve, Math.max(0, ctx.deadline - Date.now() - 300))); }',
+      `\n      if (!admission.skip) { globalThis.jevRpmTiesAdmitted = (globalThis.jevRpmTiesAdmitted ?? 0) + 1; ${waitPast('ctx.deadline - 300')} }`,
     );
     const run = await compactOnce(session(), { env: SECOND_ROUND, mod, usage: high });
     const held = globalThis.jevRpmTiesAdmitted;
@@ -142,5 +149,33 @@ describe('the exits of the call sites of the request admission', () => {
     await until(() => releasesOf(run).length === held);
     expect(releasesOf(run)).toHaveLength(held);
     expect(grantsOf(run)).toHaveLength(run.calls.fetch.length + held);
+  }, RUN_MS);
+
+  it('a request that got an HTTP 500 after it was sent keeps its slot: no give-back, one grant per request sent', async () => {
+    const run = await compactOnce(session(), { env: { ...ACTIVE_ENV, ...MAX_RPM }, respond: () => ({ ok: false, status: 500, headers: {}, text: '' }), usage: high });
+    expect(run.calls.fetch.length).toBeGreaterThan(0);
+    expect(releasesOf(run)).toEqual([]);
+    expect(grantsOf(run)).toHaveLength(run.calls.fetch.length);
+    expect(compactRecord(run).failure).toBeDefined();
+    expect(compactRecord(run)).not.toHaveProperty('local_error');
+  }, RUN_MS);
+
+  it('a give-back does not hold its caller: a release line that lands after the shared step gave up returns the handler near the deadline', async () => {
+    globalThis.jevRpmPastesAdmitted = 0;
+    globalThis.jevRpmPastesDeadline = 0;
+    const mod = await moduleCopy(
+      'if (admission.skip) return { held: true };',
+      `\n  globalThis.jevRpmPastesAdmitted = (globalThis.jevRpmPastesAdmitted ?? 0) + 1;\n  globalThis.jevRpmPastesDeadline = deadline;\n  ${waitPast('deadline + 20')}`,
+    );
+    // The release line lands 4 s after its write starts, longer than the 3 s of the shared step: the step gives up on it, and no caller may wait for it.
+    const delayWrite = (path, text) => (/\/rpm-\d+$/.test(path) && /(^|\n)-[^\n]* 0\n$/.test(text) ? 4000 : 0);
+    const run = await compactOnce(pastesConversation(), { env: { ...ACTIVE_ENV, ...MAX_RPM, OMC_JEV_COMPACT_PASTES: 'active' }, mod, usage: high, delayWrite });
+    const returned = Date.now();
+    const held = globalThis.jevRpmPastesAdmitted;
+    expect(held).toBeGreaterThan(0);
+    expect(returned - globalThis.jevRpmPastesDeadline).toBeLessThan(1500);
+    await until(() => releasesOf(run).length === held, 8000);
+    expect(releasesOf(run)).toHaveLength(held);
+    expect(run.calls.fetch.filter((c) => c.body.state?.fragment)).toHaveLength(0);
   }, RUN_MS);
 });
