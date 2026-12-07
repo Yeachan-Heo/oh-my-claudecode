@@ -12,7 +12,7 @@
 'use strict';
 
 const { join, basename, dirname, resolve } = require('path');
-const { existsSync, readFileSync } = require('fs');
+const { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } = require('fs');
 const { createHash } = require('crypto');
 const { execFileSync } = require('child_process');
 const { homedir } = require('os');
@@ -30,9 +30,25 @@ function findWorkspaceRoot(directory) {
   }
 }
 
+// The text of a regular file, opened without waiting for a writer: a FIFO, a device or a directory is refused (ENOTREG) and
+// never read. A mirror of readRegularFile in regular-file.mjs, which this CJS module cannot import on every supported Node.
+function readRegularText(path) {
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  try {
+    if (!fstatSync(fd).isFile()) {
+      const error = new Error(`${path} is not a regular file`);
+      error.code = 'ENOTREG';
+      throw error;
+    }
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function workspaceIdentifier(workspaceRoot) {
   try {
-    const config = JSON.parse(readFileSync(join(workspaceRoot, '.omc-workspace'), 'utf8'));
+    const config = JSON.parse(readRegularText(join(workspaceRoot, '.omc-workspace')));
     if (typeof config.id === 'string' && config.id.trim()) {
       const safeId = config.id.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
       return `${safeId}-${createHash('sha256').update(safeId).digest('hex').slice(0, 16)}`;
