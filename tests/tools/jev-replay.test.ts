@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,10 +32,15 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+/** A path in the test temp directory under a unique name; no file is created. */
+function uniquePath(name: string): string {
+  fileCounter += 1;
+  return join(dir, `${fileCounter}-${name}`);
+}
+
 /** Writes a file into the test temp directory under a unique name and returns its path. */
 function scratch(name: string, content: string): string {
-  fileCounter += 1;
-  const file = join(dir, `${fileCounter}-${name}`);
+  const file = uniquePath(name);
   writeFileSync(file, content, 'utf8');
   return file;
 }
@@ -457,12 +462,88 @@ describe('jev_replay.mjs with two stub endpoints', () => {
     expect(r.stderr).not.toContain('hunter2');
   });
 
-  it('refuses an --out file that is the log file, and leaves the log unchanged', async () => {
-    const log = logFile([row({ n: 1 })]);
-    const before = readFileSync(log, 'utf8');
-    const r = await replay(runArgs(log, 'https://reference.example/', 'https://candidate.example/', ['--out', log]));
-    expect(r.status).toBe(2);
-    expect(readFileSync(log, 'utf8')).toBe(before);
+  it('refuses an --out that is the log file itself, before any request, and leaves the log unchanged', async () => {
+    const a = await startStub(A_REPLY);
+    const b = await startStub(B_REPLY);
+    try {
+      const log = logFile([row({ n: 1 })]);
+      const before = readFileSync(log, 'utf8');
+      const r = await replay(runArgs(log, a.url, b.url, ['--out', log]));
+      expect(r.status).toBe(2);
+      expect(r.stderr).toContain('--out must not be the --log or the --questions file');
+      expect(a.seen).toHaveLength(0);
+      expect(b.seen).toHaveLength(0);
+      expect(readFileSync(log, 'utf8')).toBe(before);
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
+  const LINKS: Array<[string, (existing: string, link: string) => void]> = [
+    ['symbolic link', symlinkSync],
+    ['hard link', linkSync],
+  ];
+  for (const [kind, makeLink] of LINKS) {
+    for (const which of ['log', 'questions'] as const) {
+      it(`refuses an --out that is a ${kind} to the ${which} file, before any request, and leaves that file unchanged`, async () => {
+        const a = await startStub(A_REPLY);
+        const b = await startStub(B_REPLY);
+        try {
+          const log = logFile([row({ n: 1 })]);
+          const questions = scratch('alias-questions.json', JSON.stringify(QUESTIONS));
+          const input = which === 'log' ? log : questions;
+          const before = readFileSync(input, 'utf8');
+          const out = uniquePath('alias-out.tsv');
+          makeLink(input, out);
+          const r = await replay(['--log', log, '--questions', questions, '--endpoint-a', a.url, '--endpoint-b', b.url, '--out', out]);
+          expect(r.status, r.stderr).toBe(2);
+          expect(r.stderr).toContain('--out must not be the --log or the --questions file');
+          expect(a.seen).toHaveLength(0);
+          expect(b.seen).toHaveLength(0);
+          expect(readFileSync(input, 'utf8')).toBe(before);
+        } finally {
+          await a.close();
+          await b.close();
+        }
+      });
+    }
+  }
+
+  it('writes --out through a symbolic link to a file of its own', async () => {
+    const a = await startStub(A_REPLY);
+    const b = await startStub(B_REPLY);
+    try {
+      const target = scratch('own-output.tsv', 'old\n');
+      const link = uniquePath('link-to-output.tsv');
+      symlinkSync(target, link);
+      const r = await replay(runArgs(logFile([row({ n: 1 })]), a.url, b.url, ['--out', link]));
+      expect(r.status, r.stderr).toBe(0);
+      expect(readFileSync(target, 'utf8')).toBe([HEADER, '1\t0.800000\tmodel-routing\tstub-b-1', ''].join('\n'));
+      expect(ns(a)).toEqual([1]);
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
+  it('sends a question named __proto__ and decides by its answer', async () => {
+    const questions = scratch('proto-questions.json', '{"__proto__": {"type": "noul", "criteria": {"yes": "the routing is right"}}, "constructor": {"type": "noul", "criteria": {"yes": "the tone is right"}}}');
+    const protoReply = (noul: number, confidence: number, model: string): Reply => ({
+      // The constructor answer comes first and says the opposite: a reply read by position instead of by name gives another decision and confidence.
+      body: { answers: JSON.parse(`{"constructor": {"type": "noul", "noul": ${noul >= 0.5 ? 0.1 : 0.9}, "confidence": 0.1}, "__proto__": {"type": "noul", "noul": ${noul}, "confidence": ${confidence}}}`), model },
+    });
+    const a = await startStub(() => protoReply(0.9, 0.9, 'stub-a-1'));
+    const b = await startStub((state) => ((state as { n: number }).n === 1 ? protoReply(0.8, 0.8, 'stub-b-1') : protoReply(0.2, 0.6, 'stub-b-1')));
+    try {
+      const r = await replay(['--log', logFile([row({ n: 1 }), row({ n: 2 })]), '--questions', questions, '--endpoint-a', a.url, '--endpoint-b', b.url]);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toBe([HEADER, '1\t0.800000\tmodel-routing\tstub-b-1', '0\t0.600000\tmodel-routing\tstub-b-1', ''].join('\n'));
+      expect(Object.keys(a.seen[0].body.questions as object)).toEqual(['__proto__', 'constructor']);
+    } finally {
+      await a.close();
+      await b.close();
+    }
   });
 
   it('refuses a questions file that is not a set of questions, and sends nothing', async () => {
@@ -488,6 +569,16 @@ describe('jev_replay.mjs helpers', () => {
     expect(decisionOf({ type: 'choice', choice: 'opus' })).toBe('choice:opus');
     expect(decisionOf({ type: 'score', score: 3 })).toBe('score:3');
     expect(decisionOf(null)).toBeNull();
+  });
+
+  it('keeps the keys __proto__ and constructor as own keys of the wire object', () => {
+    const questions = JSON.parse('{"__proto__": {"type": "score", "criteria": {"low": "bad", "high": "good"}}, "constructor": {"type": "choice", "criteria": {"a": "x"}}}');
+    const wire = wireQuestions(questions);
+    expect(Object.getPrototypeOf(wire)).toBe(Object.prototype);
+    expect(Object.keys(wire)).toEqual(['__proto__', 'constructor']);
+    expect(Object.getOwnPropertyDescriptor(wire, '__proto__')?.value).toEqual({ type: 'score', criteria: ['bad', 'good'] });
+    expect(Object.getOwnPropertyDescriptor(wire, 'constructor')?.value).toEqual({ type: 'choice', criteria: { a: 'x' } });
+    expect(Object.keys(JSON.parse(JSON.stringify(wire)))).toEqual(['__proto__', 'constructor']);
   });
 
   it('sends the criteria of a score question as the ordered list of their descriptions', () => {

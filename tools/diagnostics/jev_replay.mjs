@@ -4,6 +4,8 @@
 // Standalone diagnostic run by hand. It reads only the two files it is given (the log and the questions file) and the keys
 // from the environment: no registry, no configuration, no other file. It does not change OMC behaviour and is not shipped in
 // the npm package (tools/ is not in the "files" list of package.json).
+// The --out file is only inspected (its device and inode) before any request and again just before the write: it must not be an
+// input file or a link to one.
 //
 //   JEV_REPLAY_KEY_A=<key> JEV_REPLAY_KEY_B=<key> node tools/diagnostics/jev_replay.mjs
 //     --log <shadow.jsonl> --questions <questions.json> --endpoint-a <url> --endpoint-b <url>
@@ -39,8 +41,7 @@
 //     --endpoint-a https://reference.example/v1 --endpoint-b http://127.0.0.1:8080/v1 --out replay.tsv
 //   node tools/diagnostics/wilson_threshold.mjs --input replay.tsv --target 0.9
 
-import { readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 export const DEFAULT_MODEL = 'jev-latest';
@@ -90,11 +91,11 @@ export function decisionOf(answer) {
 
 /** The questions as the hooks send them: the criteria of a score question go out as the ordered list of their descriptions. */
 export function wireQuestions(questions) {
-  const wire = {};
-  for (const [name, question] of Object.entries(questions)) {
-    wire[name] = question.type === 'score' ? { ...question, criteria: Object.values(question.criteria) } : question;
-  }
-  return wire;
+  // fromEntries defines each key as an own property: a question named __proto__ stays a key (an assignment would set the prototype).
+  return Object.fromEntries(Object.entries(questions).map(([name, question]) => [
+    name,
+    question.type === 'score' ? { ...question, criteria: Object.values(question.criteria) } : question,
+  ]));
 }
 
 /** The questions file: a non-empty object of questions, each with a known type and a criteria object. Returns the problem, or null. */
@@ -165,9 +166,6 @@ export function validateArgs(args) {
   }
   if (!Number.isInteger(args.timeoutMs) || args.timeoutMs < 1 || args.timeoutMs > MAX_TIMEOUT_MS) {
     return `--timeout-ms: an integer from 1 to ${MAX_TIMEOUT_MS}`;
-  }
-  if (args.out !== null && (resolve(args.out) === resolve(args.log) || resolve(args.out) === resolve(args.questions))) {
-    return '--out must not be the --log or the --questions file';
   }
   return null;
 }
@@ -310,6 +308,32 @@ function readInput(path) {
   }
 }
 
+/** The file identity of a path (device and inode, following links), or null when there is no such file. */
+function fileIdentity(path) {
+  try {
+    return statSync(path, { bigint: true });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The problem when --out is the --log or the --questions file, or a symbolic or hard link to one (the same device and inode); null
+ * otherwise, and when --out is not given. Run before any request and again just before the write.
+ */
+function outAliasProblem(args) {
+  if (args.out === null) return null;
+  const out = fileIdentity(args.out);
+  if (out === null) return null;
+  for (const input of [args.log, args.questions]) {
+    const stat = fileIdentity(input);
+    if (stat !== null && stat.dev === out.dev && stat.ino === out.ino) {
+      return '--out must not be the --log or the --questions file, nor a symbolic or hard link to one';
+    }
+  }
+  return null;
+}
+
 function countsText(counts) {
   return [
     `rows ${counts.lines}`,
@@ -368,6 +392,8 @@ async function main() {
 
   const logFile = readInput(args.log);
   if (logFile.error !== undefined) return fail(logFile.error);
+  const aliasProblem = outAliasProblem(args);
+  if (aliasProblem !== null) return fail(aliasProblem);
   const { rows, counts } = selectRows(logFile.text, args.point);
 
   if (rows.length > 0) {
@@ -408,6 +434,8 @@ async function main() {
   });
   const text = `${lines.join('\n')}\n`;
   if (args.out !== null) {
+    const aliasAgain = outAliasProblem(args);
+    if (aliasAgain !== null) return fail(aliasAgain);
     try {
       writeFileSync(args.out, text, 'utf8');
     } catch (error) {

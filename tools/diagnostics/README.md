@@ -354,7 +354,7 @@ node tools/diagnostics/wilson_threshold.mjs --input replay.tsv --target 0.9
 | `--point <name>` | replay only the rows of this point |
 | `--concurrency <1-16>` | requests in flight at once, across both endpoints (default 1) |
 | `--timeout-ms <1-60000>` | timeout of one request (default 2000) |
-| `--out <file>` | write the TSV to this file instead of standard output; it must not be the log or the questions file |
+| `--out <file>` | write the TSV to this file instead of standard output; it must not be the log or the questions file, nor a symbolic or hard link to one (checked by device and inode, before any request and again before the write) |
 
 Keys are read only from `JEV_REPLAY_KEY_A` (endpoint A) and `JEV_REPLAY_KEY_B` (endpoint B), sent as bearer tokens. They are never read from
 an argument, never written to the output and never printed in a message. A key is needed only when a row has to be sent.
