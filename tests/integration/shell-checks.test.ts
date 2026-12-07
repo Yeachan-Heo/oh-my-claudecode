@@ -425,6 +425,16 @@ describe('shell checks: a text the tokenizer cannot read to its end is refused',
     expect(result.reason).toContain('ambiguous here-document delimiter to inspect');
   });
 
+  it('refuses a $( ) here-document whose closing line a backslash-newline joins, before bash -n can pass it', () => {
+    // bash joins 'EO\' and 'F)' into 'EOF)' and closes the $( ); this reader reads the raw 'F)' and the joined 'EOF)', so the readings differ.
+    const text = 'x=$(cat <<EOF\nEO\\\nF)\nrm -f /dev/null';
+    const result = lib.checkBashCommand(text, { platform: 'linux', syntax: true, env: {}, devNullProbe: () => 'healthy' });
+    // the /dev check runs before bash -n and denies, so bash -n is not run and the denial does not depend on what it would say
+    expect(result).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(result.syntax).toEqual({ ran: false, reason: 'not-needed' });
+    expect(result.reason).toContain('ambiguous here-document delimiter to inspect');
+  });
+
   it('allows the ordinary commands of the same shapes', () => {
     expect(check('echo $((1+2)); ls')).toMatchObject({ decision: 'allow', checks: [] });
     expect(check(`${arrayNest(63)} ; ls`).decision).toBe('allow');
