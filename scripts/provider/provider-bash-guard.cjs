@@ -524,11 +524,12 @@ const stageOptionDenial = (stage) => {
 const PIPE_DEVICE_PATH = /\/(?:dev|proc)\/(?!null(?![A-Za-z0-9_.\/=:,+@%^-]))/;
 // The word . (quoted or not) anywhere in the quote-stripped text: the dot command reads the file it is given, and the guard does not read that file.
 const PIPE_DOT_WORD = /(?:^|[\s|])\.(?=[\s|]|$)/;
-// A word that starts and ends with - (or is -) after awk, sed or jq: it names the standard input as the program file (-, --file=-, --fil=-, -f-, --from-file=-, -nf-).
-const STDIN_PROGRAM_WORD = /^-(?:.*-)?$/;
+// The word - alone after awk, sed or jq: it names the standard input as the program or the input. A - as the value of an option (-f-, -f -, --file=-, -nf-) is refused by the option rule
+// of stageOptionDenial, and a - inside a quoted program ('.a - .b') is part of that program, not a word of its own.
+const STDIN_PROGRAM_WORD = /^-$/;
 // awk and its variants (gawk, mawk, nawk, busybox awk, with a version): the awk-only options are read when one of them stands among the words of the program.
 const AWK_WORD = /(?<![A-Za-z0-9_.-])(?:g|m|n)?awk[-0-9.]*(?![A-Za-z0-9_-])/;
-const PIPE_STREAM_MESSAGE = 'a command with a pipe sign gives awk, sed or jq a program that it reads from the standard input (a word that starts and ends with -, such as -, --file=-, --fil=-, -f-, after one of them); the guard does not read the stream that the pipe feeds, so a program or data that comes through it passes unseen, and the position of the word or the quotes around it changes nothing; instead write the output of the first command to a file (ps aux > ps.txt) and run the second command with the file as its argument (grep node ps.txt, wc -c ps.txt), or give the program as a literal argument (echo x | awk "{print}")';
+const PIPE_STREAM_MESSAGE = 'a command with a pipe sign gives awk, sed or jq a program that it reads from the standard input (the word - alone after one of them, quoted or not); the guard does not read the stream that the pipe feeds, so a program or data that comes through it passes unseen, and the quotes around the word change nothing; instead write the output of the first command to a file (ps aux > ps.txt) and run the second command with the file as its argument (grep node ps.txt, wc -c ps.txt), or give the program as a literal argument (echo x | awk "{print}")';
 // The pipe sign: a | that is no part of a pair ||. A pair is blanked unless a backslash stands before it: \|| is an escaped | and then a pipe sign (printf x \|| sh), so the
 // pair stays in the text and the whitelist of pipeCharsDenial refuses the backslash. A command with a pipe sign passes that whitelist; pipeSignAt gives the position of the first sign.
 const blankPairs = (text) => text.replace(/(?<!\\)\|\|/g, '**'); // a pair || is no pipe; the blanks keep the positions of the text
@@ -559,6 +560,7 @@ const pipeCharsDenial = (raw) => {
 };
 // The position of the first pipe sign of a text (the pairs are blanked as in hasPipeSign).
 const pipeSignAt = (text) => blankPairs(text).indexOf('|');
+const blankOrPipeAt = (text, i) => (text[i] === '|' || /\s/.test(text[i]) ? 1 : 0); // the separators of the words of a stage: a blank or a pipe sign outside quotes
 const pipeDenial = (raw) => {
   if (!hasPipeSign(raw)) return null;
   const chars = pipeCharsDenial(raw);
@@ -573,7 +575,7 @@ const pipeDenial = (raw) => {
   // The position-free rules: a /dev/ or /proc/ path, and a word that starts and ends with - after awk, sed or jq, refuse the command wherever they stand,
   // the quotes around the word change nothing, since the words are read with the quotes taken off.
   if (PIPE_DEVICE_PATH.test(plain)) return PIPE_DEVICE_MESSAGE;
-  if (PROGRAM_TEXT_WORD.test(plain) && plain.split(/[\s|;&()<>`]+/).some((w) => STDIN_PROGRAM_WORD.test(w))) return PIPE_STREAM_MESSAGE;
+  if (PROGRAM_TEXT_WORD.test(plain) && splitOutsideQuotes(raw, blankOrPipeAt).some(({ piece }) => STDIN_PROGRAM_WORD.test(piece.replace(/["']/g, '')))) return PIPE_STREAM_MESSAGE;
   return null;
 };
 // Two or more expansions in one command are refused whole. The family: a program name, or the argument of a launcher (an unknown one, eatmydata too), comes from a

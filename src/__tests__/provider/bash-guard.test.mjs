@@ -563,6 +563,11 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(passedOf(["echo 'a\\||' | cat", 'ls || wc -l'])).toEqual([]);
     expect(why('cat /proc/cpuinfo | head')).toMatch(/names a device or process path/);
   });
+  it('(27p) the word - alone after awk, sed or jq after a pipe is refused: the standard input is the program or the input, quoted or not; a - as the value of an option is refused by the option rule (-f-, -f -, --file=-, -nf-); a - inside a quoted program, an option whose value is not a - (-F-, -d-, --) and the commands without awk, sed or jq pass', () => {
+    expect(refusedOf(['echo x | sed p -', 'echo x | awk "{print}" -', 'echo x | sed p "-"', "echo x | sed p '-'", 'echo x | sed -- -', 'echo x | jq length -', 'printf x | sed -f -', 'printf x | sed -f-', 'printf x | sed --file=-', 'printf x | jq --from-file=-', 'printf x | awk -nf- p'])).toEqual([]);
+    expect(passedOf(['git diff -- f | sed -n 1,5p', 'git diff -- f | sed -n 1p', 'git log -- src | awk "{print}"', 'cut -d- -f1 f | sed p', 'echo x | awk -F- "{print}" f | sort', 'echo x | sed -n p -- f', "echo x | jq '.a - .b'", "echo x | awk '{print 5 - 2}'", 'echo x | sed -n p -d- f', 'echo x | cat -'])).toEqual([]);
+    expect(why('echo x | sed p -')).toMatch(/gives awk, sed or jq a program that it reads from the standard input/);
+  });
   it('(26g) the answer is fast and fails closed on long input: thousands of words, deep quote nests and long chains', () => {
     const started = Date.now();
     const long = `${'echo a; '.repeat(1900)}ls`;
