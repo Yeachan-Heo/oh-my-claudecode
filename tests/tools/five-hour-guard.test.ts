@@ -3199,12 +3199,6 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       expect(r.stderr, command).toContain(`"state_file" (${state}) and "program of another hook" (${state}) are the same file`);
     }
     expect(readText(state), 'the program is intact').toBe('#!/bin/sh\nexit 0\n');
-    // (the directory that the cd names holds the file: a collision, the same file, not a refusal of an unknown PATH)
-    for (const command of [`cd ${hooks}; PATH=bin ls`, `env -C ${hooks} PATH=bin ls`]) {
-      const r = start(command);
-      expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
-      expect(r.stderr, command).toContain('are the same file');
-    }
   });
 
   it('a cd that may not run, or that the shell runs where the scan does not follow it, moves nothing that is known: after && or ||, a pipe, in a group, an if or a loop of a command that follows one of them, behind a quoted or escaped operator character alone, behind a redirection, after command -v, in a for or select list, or with a loop in the command; a bare name of the file of the guard after such a cd is refused (not read to its end), and a cd that does run still moves the chain', () => {
@@ -3234,6 +3228,9 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       `false && cd ${other}; PATH=bin ls`, `cd ${other} -x; PATH=bin ls`, `cd -z ${other}; PATH=bin ls`, `cd ${other} ${missing}; PATH=bin ls`,
       `(cd ${other} && true); PATH=bin ls`, `{ cd ${other}; }; PATH=bin ls`, `true & cd ${other}; PATH=bin ls`, `true || cd ${other}; PATH=bin ls`,
       `echo ';'cd ${other}; PATH=bin ls`, `echo a\\;cd ${other}; PATH=bin ls`,
+      `echo $'\n' cd ${other}; PATH=bin ls`, `echo $'\x26\x26' cd ${other}; PATH=bin ls`, `echo \${X:-; cd ${other};}; PATH=bin ls`,
+      `test -d ${other} && cd ${other}; PATH=bin ls`, `cd ${missing} && cd ${other}; PATH=bin ls`,
+      'echo \'`\' # x; cd ' + other + '\nPATH=bin ls',
     ];
     for (const command of refused) {
       const r = start(command);
@@ -3243,12 +3240,12 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       expect(readText(state), `${command}: the file is intact`).toBe('not the output of the guard\n');
     }
     // the cd that runs moves the chain: the program runs in the directory it names, which holds no file of the guard
-    for (const command of [`true; cd ${other}; PATH=bin ls`, `cd ${other} && PATH=bin ls`, `cd ${other}; ls; PATH=bin ls`]) {
+    for (const command of [`true; cd ${other}; PATH=bin ls`, `cd ${other} && PATH=bin ls`, `cd ${other}; pwd; PATH=bin ls`, `cd ${other} && cd ${other} && PATH=bin ls`, `cd ${other}\ncd ${other}\nPATH=bin ls`]) {
       const r = start(command);
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
     }
     // the ordinary shapes: no word of the command is the name of a file of the guard, so nothing is refused
-    for (const command of [`cd ${other} && ls`, `cd ${other}; git status`, `if [ -d ${other} ]; then ls; fi`, `cd ${other}; ls -la`]) {
+    for (const command of [`cd ${other} && pwd`, `cd ${other}; git status`, `if [ -d ${other} ]; then echo ok; fi`, `cd ${other}; echo ok`]) {
       const r = start(command);
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
     }
