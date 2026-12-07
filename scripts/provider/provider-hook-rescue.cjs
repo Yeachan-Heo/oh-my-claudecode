@@ -151,7 +151,7 @@ function logEvent(env, input, name, sig, counter, exitCode) {
 // The consultation command of the package, matching the advisor switches of the session (set by the lead, copied into the settings env block): with the
 // journal on the event parameter is required (--event test-failure --failure-no N), with the shaped input on the question needs the DECISION field.
 // The command the hook prescribes must pass the guard: the error line holds no marker of the two-expansion rule of provider-bash-guard.cjs and no pipe sign of its pipe rule,
-// and the template separates its fields with commas, so a name in the error text cannot follow a pipe sign.
+// and mask removes every pipe sign from the error text, so the prescribed command holds no pipe sign whatever names the error text has.
 function consultationCommand(advisor, sig, repeats, lineMasked, env) {
   const flags = env.OMC_PROVIDER_ADVISOR_JOURNAL === '1' ? ` --event test-failure --failure-no ${Math.max(1, Number(repeats) || 1)}` : '';
   const question = env.OMC_PROVIDER_ADVISOR_INPUT === '1'
