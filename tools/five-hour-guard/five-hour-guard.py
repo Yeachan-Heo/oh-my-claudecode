@@ -434,6 +434,26 @@ def is_directory(text, assigned):
     return all(os.path.isabs(variant) and os.path.isdir(variant) for variant in parameter_variants(text, assigned))
 
 
+def path_entries(text):
+    """The entries of a PATH written in the text of a command or of settings.json, split at ':' as the shell splits them on every system. On
+    Windows the shell (Git Bash) writes a drive as /c/...: that entry is read as C:/... here, the form Python reads. Any other entry is kept
+    as it is, and unreadable_entry refuses the ones that start with a slash."""
+    entries = text.split(':')
+    if os.name != 'nt':
+        return entries
+    out = []
+    for d in entries:
+        m = re.fullmatch(r'/([A-Za-z])(/.*)?', d)
+        out.append(f'{m.group(1).upper()}:{m.group(2) or "/"}' if m else d)
+    return out
+
+
+def unreadable_entry(entry):
+    """On Windows an entry that starts with a slash or a backslash (after path_entries) is no drive: `/usr/bin` names a directory of the MSYS
+    tree, and `\\x` one of the drive of the session, which the scan does not place. A PATH with such an entry is not known. Always False elsewhere."""
+    return os.name == 'nt' and entry[:1] in ('/', '\\')
+
+
 def path_known(path_values, path_unknown, settled):
     """Whether the PATH that a command searches is known here: it has values, none of its entries is unknown (path_unknown), and every parameter
     in them has a value at this place (`settled`). Only then is every bare word after the program a name it may have, and the program a file the
@@ -467,7 +487,10 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
     for m in PARAMETER.finditer(scan):
         name = m.group(1) or m.group(2) or m.group(5)
         if unknown(m):
-            if ':' in scan[:m.start()] and not any(':' in os.path.splitdrive(out)[1] for out in written):   # a literal separator before the parameter (`/dir:$X`, the value of a PATH word; the shell splits a PATH at ':' on every system, and the colon of a drive is no separator): a file of the guard has none, so this piece is no file of the guard whatever the parameter gives, and the program word after it is read on its own (`PATH=/dir:$X audit`, `PATH=/dir:$X` with the parameter last)
+            prefix = scan[:m.start()]
+            if os.name == 'nt':
+                prefix = re.sub(r'^[A-Za-z]:(?=[/\\])', '', prefix)   # the drive at the start of the piece is no separator (`C:/dir/$X/audit`); a colon after a separator still is one, the shell splits a PATH there
+            if ':' in prefix and not any(':' in os.path.splitdrive(out)[1] for out in written):   # a literal separator before the parameter (`/dir:$X`, the value of a PATH word; the shell splits a PATH at ':' on every system): a file of the guard has none, so this piece is no file of the guard whatever the parameter gives, and the program word after it is read on its own (`PATH=/dir:$X audit`, `PATH=/dir:$X` with the parameter last)
                 continue
             rest = os.path.expandvars(scan[m.end():])
             if not rest or any(out.endswith(key(rest)) for out in written):
@@ -995,7 +1018,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     clean = cd_text_words(command)   # the words and operators that stand in the text before the first character that CD_TEXT does not match: a cd whose operand is among them is read as it stands
     found = []
     assigned = {n: [own_value(n, x) for x in v] for n, v in (values or {}).items()}   # the NAME=value words of the whole command (and of the command it is quoted in)
-    given_path = [os.path.expanduser(os.path.expandvars(d)) for v in assigned.get('PATH', []) for variant in parameter_variants(v, assigned) for d in variant.split(os.pathsep)]   # the PATH that settings.json gives the hook processes: the guard does not have it, the shell of the hook looks a bare word up there
+    given_path = [os.path.expanduser(os.path.expandvars(d)) for v in assigned.get('PATH', []) for variant in parameter_variants(v, assigned) for d in path_entries(variant)]   # the PATH that settings.json gives the hook processes: the guard does not have it, the shell of the hook looks a bare word up there
     if any(mode in v for v in assigned.get('BASHOPTS', []) for mode in GLOB_MODES):   # the `env` of settings.json (and a BASHOPTS= word) gives the shell an option that changes what a pattern matches, whatever the text of the command says
         raise ScanIncomplete('BASHOPTS gives a shell option that changes what a glob pattern matches, which the scan does not model')
     settled = set(assigned)   # the names that have a value at the place that is looked at (settled_at below): the settings and the command it is quoted in, then what an assignment that stands alone (`A=x; cmd`) or after export, declare, typeset, readonly or local, and ${NAME:=word}, give from there on; an assignment in front of a command (`A=x cmd`, `env A=x cmd`) is that command's alone, but it stays a candidate for every word
@@ -1129,10 +1152,10 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         clear_at = max((i for i, w in enumerate(head) if CLEARS_ENV.fullmatch(w)), default=-1)   # env -i, env -u, exec -c: the environment and the PATH of the settings are cleared, and a PATH= word in front of that option is cleared with them
         head_path = [w[5:] for w in head[clear_at + 1:] if w.startswith('PATH=')]
         path_values = head_path if clear_at >= 0 else (assigned.get('PATH', []) if 'PATH' in settled_at[k][0] else []) + head_path   # the PATH of this simple command: the one that holds for the whole command, and its own PATH= words as written (a PATH= in front of another command is not its PATH; a `$PATH` in one is the PATH before the assignment, which the session has, so session_dependent reads it as a parameter that may have no value here)
-        raw_dirs = [d for v in path_values for variant in parameter_variants(v, assigned) for d in variant.split(':')]   # the entries of that PATH, filled in with the values of its parameters
+        raw_dirs = [d for v in path_values for variant in parameter_variants(v, assigned) for d in path_entries(variant)]   # the entries of that PATH, filled in with the values of its parameters
         default_path = 'command' in head and any(re.fullmatch(r'-[A-Za-z]*p[A-Za-z]*', w) for w in head)   # command -p searches the default PATH, not the one given
-        path_unknown = default_path or code_later or any(d.startswith('~') or '\0' in d or (not os.path.isabs(d) and not here) or '{' in d or '}' in d for d in raw_dirs)   # a relative entry is relative to the directory of the session unless a cd or -C named one (here); `~` is the HOME of the session; a brace in an entry is a list that the shell expands into entries the scan does not read here, so it is not known
-        path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [os.path.expanduser(os.path.expandvars(d)) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in piece[5:].split(':')] + [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] + given_path   # a PATH= word is filled in with the values of its parameters first, then split; raw_dirs: every entry of the PATH that holds for this simple command (a prefix, a standalone assignment, export, several assignments in turn, $PATH after a PATH given before it), so that a file of the guard in one of those directories is found or shadowed
+        path_unknown = default_path or code_later or any(d.startswith('~') or '\0' in d or (not os.path.isabs(d) and not here) or '{' in d or '}' in d for d in raw_dirs) or any(unreadable_entry(d) for d in raw_dirs + given_path)   # a relative entry is relative to the directory of the session unless a cd or -C named one (here); `~` is the HOME of the session; a brace in an entry is a list that the shell expands into entries the scan does not read here, so it is not known
+        path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [os.path.expanduser(os.path.expandvars(d)) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in path_entries(piece[5:])] + [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] + given_path   # a PATH= word is filled in with the values of its parameters first, then split; raw_dirs: every entry of the PATH that holds for this simple command (a prefix, a standalone assignment, export, several assignments in turn, $PATH after a PATH given before it), so that a file of the guard in one of those directories is found or shadowed
         directories = [''] + path_dirs + [c for d in path_dirs if d and not os.path.isabs(d) for n in named for c in entry_in(n, d)] + named   # a PATH=dir word adds its directories for every word of the simple command; a relative PATH entry is also looked up from each directory that the command names (`cd /dir; PATH=bin prog`)
         search_dirs = [c for d in [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])] if path_values else [os.path.abspath(d) for d in os.environ.get('PATH', os.defpath).split(os.pathsep)]   # the entries of the PATH of this simple command in the order the shell searches them (a relative one from each directory that the command names): a file of the guard is shadowed only in a directory before the program of its name; a command without a PATH of its own searches the PATH of this process (variant B, see session_dependent)
         wrapped = False   # whether the program word has a name that is a wrapper of OPERAND_RUNNERS (`{env,x} audit`, read as `env audit`): the words after it are then programs too, but not a redirection and its file (`{env,x} audit > out`)
@@ -1156,7 +1179,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     raise (UnknownProgram(str(e), search_dirs) if path_values else e)
                 if index == prog:
                     wrapped = any(name in OPERAND_RUNNERS for name in names)
-                    operand_path = [os.path.expanduser(os.path.expandvars(d)) for w in words[prog + 1:] if w.startswith('PATH=') for d in w[5:].split(':')]
+                    operand_path = [os.path.expanduser(os.path.expandvars(d)) for w in words[prog + 1:] if w.startswith('PATH=') for d in path_entries(w[5:])]
                     if wrapped and operand_path:   # `sudo env PATH=dir audit`, `timeout 5 env PATH=dir audit`: the operand is searched on a PATH that a word after the program gives, which this command does not show as its own (the operand is not read here); its directories are searched as for a name that cannot be read, and the command is not read to its end
                         raise UnknownProgram('command runs an operand of a wrapper on a PATH given after the wrapper (`sudo env PATH=dir prog`), which the scan does not read as the PATH of the command: a file of the guard may be that program in one of its directories', [c for d in operand_path for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])])
             for piece in word_pieces(word, assigned):
