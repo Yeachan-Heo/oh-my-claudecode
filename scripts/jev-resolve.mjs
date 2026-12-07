@@ -52,8 +52,9 @@ import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 
 import { privatePathMask, servedModelForLog } from "./lib/jev-private-paths.mjs";
-import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS } from "./lib/jev-points.mjs";
+import { JEV_PROFILE_NAMES, NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS, profilePoints } from "./lib/jev-points.mjs";
 import { resolveOmcStateRoot } from "./lib/state-root.mjs";
+import { isLoopbackJevEndpoint } from "./lib/jev-endpoint.mjs";
 
 const DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
 const DEFAULT_TIMEOUT_MS = 2000;
@@ -223,6 +224,28 @@ export function serializeQuestions(questions) {
  */
 export const NAMED_ONLY_POINTS = new Set(REGISTRY_NAMED_ONLY_POINTS);
 
+let profileWarned = false;
+
+/**
+ * The points OMC_JEV_PROFILE opts in, in shadow: [] when the variable is unset
+ * or empty. A name that is not a profile adds no points and is reported once per
+ * process, as parseJevCore in src/hooks/jev/config.ts reports it. The value is not
+ * printed: it may hold the API key.
+ */
+export function jevProfilePoints(env = process.env) {
+  const profile = String(env.OMC_JEV_PROFILE ?? "").trim();
+  if (profile === "") return [];
+  const points = profilePoints(profile);
+  if (points !== undefined) return points;
+  if (!profileWarned) {
+    profileWarned = true;
+    if (String(env.OMC_JEV_QUIET ?? "").trim() !== "1") {
+      console.error("[jev] OMC_JEV_PROFILE is not a known profile (" + JEV_PROFILE_NAMES.join(", ") + "): ignored");
+    }
+  }
+  return [];
+}
+
 /**
  * Mirror of parseJevConfig + pointState in src/hooks/jev/config.ts. Returns
  * the tri-state decision the TS resolver makes for one point:
@@ -238,11 +261,13 @@ export const NAMED_ONLY_POINTS = new Set(REGISTRY_NAMED_ONLY_POINTS);
  */
 export function parseJevEnv(point, env = process.env, permissionMode) {
   const raw = (env.OMC_JEV || "").trim();
-  if (!env.TYPESAFE_API_KEY || raw === "off") return "off";
+  if (!jevMayAsk(env) || raw === "off") return "off";
+  // The profile lists its points (shadow) before the OMC_JEV entries, which decide the points they name.
+  const profile = jevProfilePoints(env);
   let sawAll = false;
   let activateAll = false;
   let active = false;
-  let listed = false;
+  let listed = profile.includes(point);
   let off = false;
   let explicitShadow = false; // the last entry naming this point is `point:shadow`
   for (const entry of raw.split(",")) {
@@ -504,6 +529,14 @@ async function logDirFor(env) {
 /** The Jev endpoint every channel sends to. Mirror of `endpoint` in config.ts. */
 export function resolveJevEndpoint(env = process.env) {
   return env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT;
+}
+
+/**
+ * Whether a Jev request may be sent at all: a key, or a literal loopback endpoint, which needs none. Mirror of
+ * isJevEnabled in src/hooks/jev/config.ts (the master switch is read by parseJevEnv).
+ */
+export function jevMayAsk(env = process.env) {
+  return Boolean(env.TYPESAFE_API_KEY) || isLoopbackJevEndpoint(resolveJevEndpoint(env));
 }
 
 /** The model the requests ask for: OMC_JEV_MODEL trimmed, else the default alias. Mirror of `model` in config.ts. */
@@ -777,13 +810,16 @@ export async function resolveRequest(
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: "Bearer " + env.TYPESAFE_API_KEY,
+          // The key goes to a remote endpoint only: a literal loopback address takes none.
+          ...(env.TYPESAFE_API_KEY && !isLoopbackJevEndpoint(resolveJevEndpoint(env)) ? { Authorization: "Bearer " + env.TYPESAFE_API_KEY } : {}),
         },
         body: JSON.stringify({
           state: bound.state,
           questions: serializeQuestions(bound.questions),
           model: resolveJevModel(env),
         }),
+        // 'manual' hands back a 3xx reply, which is not ok: it fails the request and is never followed to another address.
+        redirect: "manual",
         signal: controller.signal,
       }),
       timeoutPromise,

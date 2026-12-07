@@ -60,29 +60,32 @@ export interface ProcsubPart extends Span {
   closed: boolean;
 }
 
-/** $((...)), $[...] and the expression of a (( ... )) command. */
+/** $((...)), $[...] and the expression of a (( ... )) command; parts holds the expansions in the expression. */
 export interface ArithPart extends Span {
   kind: 'arith';
   text: string;
   closed: boolean;
+  parts?: Part[];
 }
 
 /**
- * `...`. tokens are read from the text after the unescaping of backslash-backtick, backslash-backslash and
- * backslash-dollar, so their offsets are relative to that text, not to the source.
+ * `...`. tokens and heredocs are read from the text after the unescaping of backslash-backtick, backslash-backslash
+ * and backslash-dollar, so their offsets are relative to that text, not to the source.
  */
 export interface BacktickPart extends Span {
   kind: 'backtick';
   text: string;
   tokens: Token[];
+  heredocs: Heredoc[];
   closed: boolean;
 }
 
-/** An extglob pattern such as @(...) and an array assignment a=(...). */
+/** An extglob pattern such as @(...) and an array assignment a=(...); parts holds the quotes and expansions read in the group, closed or not. */
 export interface GroupPart extends Span {
   kind: 'group';
   text: string;
   closed: boolean;
+  parts: Part[];
 }
 
 export type Part =
@@ -143,7 +146,7 @@ export interface Heredoc extends Span {
 }
 
 export interface ParseError {
-  kind: 'unterminated' | 'too-deep';
+  kind: 'unterminated' | 'too-deep' | 'ambiguous';
   what?: string;
   start: number;
 }
@@ -162,6 +165,9 @@ export function wordText(word: WordToken): string;
 
 /** The text of a word after quote removal. Expansions give '' unless src, the text the word was cut from, is passed. */
 export function wordValue(word: WordToken, src?: string): string;
+
+/** The value of a $'...' text (the text between the quotes) with its escapes decoded, or null when an escape does not give one printable ASCII character. */
+export function ansiValue(text: string): string | null;
 
 /** Calls fn for every part of every word of the token list, and of the here-document targets, depth first. */
 export function walkBashParts(tokens: Token[], fn: (part: Part, ancestors: Part[]) => void, ancestors?: Part[]): void;

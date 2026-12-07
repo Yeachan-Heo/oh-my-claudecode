@@ -2,8 +2,10 @@
  * `omc doctor jev` - diagnose the Jev configuration: the API key, the endpoint and the model.
  *
  * The only Jev command that sends a request: one probe to the configured endpoint. The probe
- * is sent only when a key is set, Jev is not switched off and at least one point is enabled,
- * because a key alone sends nothing. It carries a fixed question and no user data. Its output
+ * is sent only when a key is set or the endpoint is a literal loopback address (which needs no
+ * key), Jev is not switched off and at least one point is enabled, because a key alone sends
+ * nothing. The key is sent only to a remote endpoint. The probe carries a fixed question and no
+ * user data. Its output
  * never shows the key, a part of it, or the body of a response. The name of the model that a 2xx
  * answer names is shown as the log shows it (servedModelForLog), or withheld when it holds the key
  * or is not a plain name; it is compared with the calibration version of the enabled points
@@ -16,6 +18,7 @@
 
 import { colors } from '../utils/formatting.js';
 import { parseJevConfig, type JevConfig } from '../../hooks/jev/config.js';
+import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { serializeQuestions } from '../../hooks/jev/client.js';
 import type { JevQuestions } from '../../hooks/jev/types.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
@@ -34,6 +37,8 @@ const PROBE_QUESTIONS: JevQuestions = {
   },
 };
 
+// Hosts that may be reached over plain http. Wider than the literal loopback addresses of the key rule
+// (isLoopbackJevEndpoint): localhost may use plain http here, yet it is sent the key like any other host.
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 /** The body of a 2xx response is read up to this many bytes; a longer body names no served model. */
 const MAX_BODY_BYTES = 64 * 1024;
@@ -81,8 +86,13 @@ function endpointProblem(endpoint: string, shown: string): string | undefined {
 }
 
 function keyCheck(config: JevConfig): JevCheck {
+  const loopback = isLoopbackJevEndpoint(config.endpoint);
   if (config.apiKey === null) {
+    if (loopback) return { id: 'key', status: 'ok', message: 'no key needed: the endpoint is a loopback address' };
     return { id: 'key', status: 'warn', message: 'TYPESAFE_API_KEY is not set (in the process environment or the env block of settings.json): no Jev request can be sent' };
+  }
+  if (loopback) {
+    return { id: 'key', status: 'ok', message: 'TYPESAFE_API_KEY is set but not sent: the endpoint is a loopback address' };
   }
   if (config.apiKey.trim() === '') {
     return { id: 'key', status: 'warn', message: 'TYPESAFE_API_KEY is set but blank' };
@@ -95,7 +105,7 @@ function pointsCheck(config: JevConfig, enabled: number, active: number): JevChe
     return { id: 'points', status: 'warn', message: 'OMC_JEV=off: every point is off' };
   }
   if (enabled === 0) {
-    return { id: 'points', status: 'warn', message: 'no point is enabled: set OMC_JEV (a key alone sends nothing)' };
+    return { id: 'points', status: 'warn', message: 'no point is enabled: set OMC_JEV or OMC_JEV_PROFILE (a key alone sends nothing)' };
   }
   return { id: 'points', status: 'ok', message: `${enabled} enabled (${active} active, ${enabled - active} shadow)` };
 }
@@ -150,7 +160,7 @@ function shownModelOf(raw: string, env: NodeJS.ProcessEnv, apiKey: string | null
 
 async function probeEndpoint(
   endpoint: string,
-  apiKey: string,
+  apiKey: string | null,
   model: string,
   timeoutMs: number,
   fetchFn: typeof fetch,
@@ -162,7 +172,8 @@ async function probeEndpoint(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
+        // A literal loopback address takes no key, so none is sent there.
+        ...(apiKey !== null && !isLoopbackJevEndpoint(endpoint) ? { Authorization: `Bearer ${apiKey}` } : {}),
       },
       body: JSON.stringify({ state: {}, questions: serializeQuestions(PROBE_QUESTIONS), model }),
       // A redirect is not followed: the key must not travel to another address.
@@ -180,7 +191,8 @@ async function probeEndpoint(
   }
 }
 
-function probeCheck(outcome: ProbeOutcome, timeoutMs: number): JevCheck {
+/** The probe's result. keySent says whether the request carried the key, so that the messages do not claim it did. */
+function probeCheck(outcome: ProbeOutcome, timeoutMs: number, keySent: boolean): JevCheck {
   if (outcome.kind === 'timeout') {
     return { id: 'probe', status: 'warn', message: `no response within ${timeoutMs} ms (OMC_JEV_TIMEOUT_MS)` };
   }
@@ -189,13 +201,27 @@ function probeCheck(outcome: ProbeOutcome, timeoutMs: number): JevCheck {
   }
   const { httpStatus } = outcome;
   if (httpStatus >= 200 && httpStatus < 300) {
-    return { id: 'probe', status: 'ok', message: `HTTP ${httpStatus}: endpoint reachable, key accepted` };
+    return {
+      id: 'probe',
+      status: 'ok',
+      message: keySent ? `HTTP ${httpStatus}: endpoint reachable, key accepted` : `HTTP ${httpStatus}: endpoint reachable (no key is sent to a loopback address)`,
+    };
   }
   if (httpStatus === 401 || httpStatus === 403) {
-    return { id: 'probe', status: 'warn', message: `HTTP ${httpStatus}: the key was rejected` };
+    return {
+      id: 'probe',
+      status: 'warn',
+      message: keySent ? `HTTP ${httpStatus}: the key was rejected` : `HTTP ${httpStatus}: the loopback endpoint refused the request (no key is sent to it)`,
+    };
   }
   if (httpStatus >= 300 && httpStatus < 400) {
-    return { id: 'probe', status: 'warn', message: `HTTP ${httpStatus}: redirect not followed, so the key was not sent to the new address` };
+    return {
+      id: 'probe',
+      status: 'warn',
+      message: keySent
+        ? `HTTP ${httpStatus}: redirect not followed, so the probe failed and the key was not sent to the new address`
+        : `HTTP ${httpStatus}: redirect not followed, so the probe failed`,
+    };
   }
   return { id: 'probe', status: 'warn', message: `HTTP ${httpStatus}: the endpoint answered with an error` };
 }
@@ -251,10 +277,12 @@ function modelCheck(model: string, outcome: ProbeOutcome, enabled: JevPointStatu
 
 /**
  * The checks of the Jev configuration. The probe runs only when every
- * condition holds: a key, Jev not switched off, one enabled point, and an
- * endpoint that may receive the key. Otherwise the probe and model checks are
- * skipped and say why. A settings file that is unreadable (settingsFile.state) leaves the configuration unknown: the
- * diagnosis throws with the file named, and makes no check.
+ * condition holds: a key or a literal loopback endpoint (which takes no key),
+ * Jev not switched off, one enabled point, and an endpoint that may receive
+ * the key when there is one. Otherwise the probe and model checks are skipped
+ * and say why. A settings file that is unreadable (settingsFile.state) leaves
+ * the configuration unknown: the diagnosis throws with the file named, and
+ * makes no check.
  */
 export async function diagnoseJev(
   env: NodeJS.ProcessEnv,
@@ -285,7 +313,8 @@ async function checksOf(config: JevConfig, env: NodeJS.ProcessEnv, fetchFn: type
       : { id: 'endpoint', status: 'warn', message: problem },
   ];
   const apiKey = config.apiKey;
-  const skip = apiKey === null
+  const loopback = isLoopbackJevEndpoint(config.endpoint);
+  const skip = apiKey === null && !loopback
     ? 'no key'
     : config.masterOff
       ? 'OMC_JEV=off'
@@ -294,13 +323,13 @@ async function checksOf(config: JevConfig, env: NodeJS.ProcessEnv, fetchFn: type
         : problem !== undefined
           ? 'endpoint is not safe for the key'
           : undefined;
-  if (apiKey === null || skip !== undefined) {
-    checks.push({ id: 'probe', status: 'skip', message: `not sent: ${skip ?? 'no key'}` });
+  if (skip !== undefined) {
+    checks.push({ id: 'probe', status: 'skip', message: `not sent: ${skip}` });
     checks.push({ id: 'model', status: 'skip', message: `${shownModel} not checked: no probe was sent` });
     return checks;
   }
   const outcome = await probeEndpoint(config.endpoint, apiKey, config.model, config.timeoutMs, fetchFn);
-  checks.push(probeCheck(outcome, config.timeoutMs));
+  checks.push(probeCheck(outcome, config.timeoutMs, apiKey !== null && !loopback));
   checks.push(modelCheck(shownModel, outcome, enabled, env, apiKey));
   return checks;
 }

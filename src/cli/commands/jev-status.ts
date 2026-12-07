@@ -14,6 +14,7 @@
 import { closeSync, fstatSync, lstatSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { grantedThisMinute } from '../../../scripts/lib/jev-breaker.mjs';
+import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { openRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';
@@ -68,6 +69,8 @@ export interface JevStatus {
   /** The directory of the Jev logs that this status reads (OMC_JEV_LOG_DIR, else state/jev under the OMC root). */
   logDir: string;
   points: JevPointStatus[];
+  /** The OMC_JEV_PROFILE value, and whether it names a known profile; null when the variable is unset. */
+  profile: { name: string; known: boolean } | null;
   breaker: {
     enabled: boolean;
     /** The open breaker and the time it closes (ISO, UTC). */
@@ -367,6 +370,7 @@ export function collectJevStatus(
     },
     logDir: config.logDir,
     points,
+    profile: config.profile === null ? null : { name: config.profile, known: config.profileKnown },
     breaker: {
       enabled: settings?.breaker === true,
       open: open ? { until: new Date(open.until).toISOString(), reason: open.reason } : null,
@@ -380,8 +384,8 @@ export function collectJevStatus(
 
 function offReason(config: JevConfig): string {
   if (config.masterOff) return 'OMC_JEV=off';
-  if (config.apiKey === null) return 'TYPESAFE_API_KEY is not set';
-  return 'no point is enabled (set OMC_JEV)';
+  if (config.apiKey === null && !isLoopbackJevEndpoint(config.endpoint)) return 'TYPESAFE_API_KEY is not set';
+  return 'no point is enabled (set OMC_JEV or OMC_JEV_PROFILE)';
 }
 
 /**
@@ -391,6 +395,12 @@ function offReason(config: JevConfig): string {
 function registryColumn(point: JevPointStatus): string {
   if (point.registryStatus === 'retired') return point.state === 'shadow' || point.state === 'active' ? 'retired, enabled' : 'retired';
   return point.registryStatus ?? 'not in the registry';
+}
+
+/** The profile as text: its name, marked when it names no known profile (then ignored), or none when the variable is unset. */
+function profileText(profile: JevStatus['profile']): string {
+  if (profile === null) return 'none';
+  return profile.known ? profile.name : `${profile.name} (unknown, ignored)`;
 }
 
 /** The status as text. `apiKey` is the key the status was read with; each line is checked against it as printed. */
@@ -405,6 +415,7 @@ export function renderJevStatus(status: JevStatus, apiKey: string | null = null)
     `Endpoint: ${status.endpoint}`,
     `Model: ${status.model.requested}${served ? `; last served: ${served.model} at ${served.ts}` : '; no served model in the log'}`,
     `Log directory: ${status.logDir}`,
+    `Profile: ${profileText(status.profile)}`,
     'Points (state, registry status):',
     ...status.points.map((point) => `  ${point.name.padEnd(width)}  ${point.state.padEnd(6)}  ${registryColumn(point)}`),
     status.breaker.enabled

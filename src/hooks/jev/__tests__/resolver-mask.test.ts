@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetJevResolverState, resolveJudgment } from '../resolver.js';
 import type { JevQuestions } from '../types.js';
 
-const ENV_KEYS = ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_LOG_DIR', 'OMC_JEV_ENDPOINT', 'OMC_JEV_QUIET', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING', 'OMC_JEV_LOG_CONTEXT', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_MASK_PROSE'] as const;
+const ENV_KEYS = ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_PROFILE', 'OMC_JEV_LOG_DIR', 'OMC_JEV_ENDPOINT', 'OMC_JEV_QUIET', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING', 'OMC_JEV_LOG_CONTEXT', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_MASK_PROSE'] as const;
 const QUESTIONS: JevQuestions = {
   route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } },
 };

@@ -30,6 +30,7 @@ const JEV_ENV_NAMES = [
   'OMC_JEV',
   'OMC_JEV_ENDPOINT',
   'OMC_JEV_MODEL',
+  'OMC_JEV_PROFILE',
   'OMC_JEV_BREAKER',
   'OMC_JEV_BREAKER_DIR',
   'OMC_JEV_BREAKER_TIMEOUT_LOW',
@@ -85,6 +86,42 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
+});
+
+describe('the profile in the status', () => {
+  it('shows a known profile, its points in shadow, and the profile in the JSON', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV_PROFILE: 'evidenced' }), NOW);
+    expect(status.profile).toEqual({ name: 'evidenced', known: true });
+    expect(status.points.find((point) => point.name === 'learner-extraction')).toMatchObject({ state: 'shadow' });
+    expect(renderJevStatus(status)).toMatch(/^Profile: evidenced$/m);
+    expect(JSON.parse(shownJson(status, KEY)).profile).toEqual({ name: 'evidenced', known: true });
+  });
+
+  it('marks an unknown profile as ignored, and opts in no point', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV_PROFILE: 'minimal' }), NOW);
+    expect(status.profile).toEqual({ name: 'minimal', known: false });
+    expect(status.state).toBe('off');
+    expect(renderJevStatus(status)).toMatch(/^Profile: minimal \(unknown, ignored\)$/m);
+  });
+
+  it.each([
+    ['equal to the key', KEY],
+    ['holding the key', `minimal-${KEY}`],
+  ])('withholds a profile %s, in the text and in the JSON', (_case, profile) => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV_PROFILE: profile }), NOW);
+    expect(status.profile).toEqual({ name: WITHHELD, known: false });
+    expect(renderJevStatus(status)).toMatch(/^Profile: \[withheld\] \(unknown, ignored\)$/m);
+    const text = renderJevStatus(status) + shownJson(status, KEY);
+    for (const fragment of [KEY, ...fragments(KEY, 8)]) {
+      expect(text).not.toContain(fragment);
+    }
+  });
+
+  it('says none when the variable is unset', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY }), NOW);
+    expect(status.profile).toBeNull();
+    expect(renderJevStatus(status)).toMatch(/^Profile: none$/m);
+  });
 });
 
 describe('collectJevStatus', () => {
@@ -160,6 +197,16 @@ describe('collectJevStatus', () => {
   it('reports off with the reason when no key is set', () => {
     const status = collectJevStatus(envFor({ OMC_JEV: 'intent:active' }), NOW);
     expect(status).toMatchObject({ state: 'off', reason: 'TYPESAFE_API_KEY is not set', apiKey: 'missing' });
+  });
+
+  it('a literal loopback endpoint is on with no key; without OMC_JEV its off reason is the points, not the key', () => {
+    const loopback = 'http://127.0.0.1:9/v1/systemone';
+    const on = collectJevStatus(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: loopback }), NOW);
+    expect(on.state).not.toBe('off');
+    expect(on.reason).toBeNull();
+    expect(on).toMatchObject({ apiKey: 'missing' });
+    const idle = collectJevStatus(envFor({ OMC_JEV_ENDPOINT: loopback }), NOW);
+    expect(idle).toMatchObject({ state: 'off', reason: 'no point is enabled (set OMC_JEV or OMC_JEV_PROFILE)', apiKey: 'missing' });
   });
 
   it('reports off with the reason when OMC_JEV=off, even with a key', () => {
