@@ -4,7 +4,7 @@
 // (its types are in shell-parse.d.mts). It only splits text into tokens and segments and decides nothing; the checks that
 // read the tokens are in shell-checks.mjs.
 //
-// Exports: tokenizeBash, wordText, wordValue, walkBashParts and walkParts (Bash), tokenizePowerShell (PowerShell), MAX_NESTING (the nesting limit of both tokenizers).
+// Exports: tokenizeBash, wordText, wordValue, ansiValue, walkBashParts and walkParts (Bash), tokenizePowerShell (PowerShell), MAX_NESTING (the nesting limit of both tokenizers).
 // The shapes of the Bash tokens are documented in the comment that starts the Bash tokenizer below.
 
 export const MAX_NESTING = 64; // deeper $( ${ " ` nesting stops the tokenizer (error too-deep) instead of overflowing the stack
@@ -673,10 +673,10 @@ export function wordValue(word, src) {
   }).join('');
 }
 
-// The value of a $'...' text (the text between the quotes) for a here-document delimiter: only the escapes that give one printable
-// ASCII character are read: \\ \' \" \?, \xHH and \NNN in octal. Any other escape, or a value outside 0x20-0x7e, gives null: bash may
-// read it as a control character, a NUL, a byte or a character of the locale, so the caller refuses the text.
-function ansiValue(text) {
+// The value of a $'...' text (the text between the quotes): only the escapes that give one printable ASCII character are read:
+// \\ \' \" \?, \xHH and \NNN in octal. Any other escape, or a value outside 0x20-0x7e, gives null: bash may read it as a control
+// character, a NUL, a byte or a character of the locale, so the caller refuses the text. The here-document delimiter and the git guard use it.
+export function ansiValue(text) {
   let unknown = false;
   const value = text.replace(/\\(?:x([0-9a-fA-F]{1,2})|([0-7]{1,3})|(.))/gs, (_, hex, oct, other) => {
     if (hex !== undefined) return String.fromCharCode(parseInt(hex, 16));

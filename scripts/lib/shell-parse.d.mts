@@ -166,6 +166,9 @@ export function wordText(word: WordToken): string;
 /** The text of a word after quote removal. Expansions give '' unless src, the text the word was cut from, is passed. */
 export function wordValue(word: WordToken, src?: string): string;
 
+/** The value of a $'...' text (the text between the quotes) with its escapes decoded, or null when an escape does not give one printable ASCII character. */
+export function ansiValue(text: string): string | null;
+
 /** Calls fn for every part of every word of the token list, and of the here-document targets, depth first. */
 export function walkBashParts(tokens: Token[], fn: (part: Part, ancestors: Part[]) => void, ancestors?: Part[]): void;
 
