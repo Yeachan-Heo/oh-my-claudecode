@@ -6,7 +6,7 @@
 
 import { createServer } from 'node:http';
 import { describe, expect, it } from 'vitest';
-import { ACTIVE_ENV, compactRecord, conversation, fakeDollar, load } from './jev-compaction-tail-harness.mjs';
+import { ACTIVE_ENV, compactOnce, compactRecord, conversation, fakeDollar, jev, load } from './jev-compaction-tail-harness.mjs';
 
 /** A loopback server that reads each request and answers `status`, with a Location header when `location` is given. */
 async function listen(status, location) {
@@ -58,10 +58,39 @@ describe('a redirect of the compaction request is a failed request, never follow
       expect(redirecting.hits.every((hit) => hit.authorization === undefined)).toBe(true);
       expect(elsewhere.hits).toHaveLength(0);
       expect(compactRecord(fake)).toMatchObject({ result: 'fallback', reason: 'jev_error', failure: `http_${status}` });
+      expect(compactRecord(fake)).not.toHaveProperty('pause_reason');
       expect(out).toEqual({ messages: [{ role: 'user', text: 'SUMMARY', toolUses: [] }] });
     } finally {
       await redirecting.close();
       await elsewhere.close();
     }
+  });
+});
+
+const REQUESTED = 'https://jev.test/v1/systemone';
+
+/** The answers of a host that followed a redirect itself or hid it: each one is a failed request, and its answer is not read. */
+const SHOWS_REDIRECT = {
+  'redirected: true': (body) => ({ ...jev(body), redirected: true }),
+  'a url other than the requested one': (body) => ({ ...jev(body), url: 'https://elsewhere.test/v1/systemone' }),
+  'an opaque redirect (status 0)': () => ({ ok: false, status: 0, type: 'opaqueredirect', headers: {}, text: '' }),
+};
+
+describe('an answer that shows a redirect is a failed request, and is not read', () => {
+  it.each(Object.keys(SHOWS_REDIRECT))('an answer with %s: the request fails as redirect, and the summary of the host is used', async (name) => {
+    const run = await compactOnce(conversation(30), { env: { ...ACTIVE_ENV, OMC_JEV_ENDPOINT: REQUESTED }, respond: SHOWS_REDIRECT[name] });
+    expect(run.calls.fetch.length).toBeGreaterThan(0);
+    expect(compactRecord(run)).toMatchObject({ result: 'fallback', reason: 'jev_error', failure: 'redirect' });
+    expect(compactRecord(run)).not.toHaveProperty('pause_reason');
+    expect(run.out).toEqual({ messages: [{ role: 'user', text: 'SUMMARY', toolUses: [] }] });
+  });
+
+  it.each([
+    ['no redirect field', (body) => jev(body)],
+    ['the requested url and redirected: false', (body) => ({ ...jev(body), url: REQUESTED, redirected: false })],
+  ])('control: an answer with %s is read', async (_name, respond) => {
+    const run = await compactOnce(conversation(30), { env: { ...ACTIVE_ENV, OMC_JEV_ENDPOINT: REQUESTED }, respond });
+    expect(compactRecord(run)).toMatchObject({ result: 'jev' });
+    expect(compactRecord(run)).not.toHaveProperty('failure');
   });
 });

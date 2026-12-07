@@ -713,6 +713,8 @@ export function classifyFailure(result, now = Date.now()) {
   // A request that never left the queue of the concurrency limit was skipped before it went out: a skip like a timeout for the caller, but no miss of the server (no pause, no no-response count).
   if (result.queued) return { kind: 'timeout' };
   if (result.error?.invalid) return { kind: 'invalid_response' };
+  // A redirect that the answer shows: a failed request with no status, so no pause and no count against the endpoint.
+  if (result.error?.redirect) return { kind: 'redirect' };
   const status = result.error && Number.isInteger(result.error.status) ? result.error.status : undefined;
   if (status === undefined) return { kind: 'no_response', noResponse: true };
   const header = retryAfterMs(result.error.retryAfter, now);
@@ -1349,7 +1351,7 @@ async function writeSharedFailure($, cfg, result) {
     const error = result.error;
     let failure;
     if (result.timeout) failure = { noResponse: true };
-    else if (error?.invalid) failure = undefined;
+    else if (error?.invalid || error?.redirect) failure = undefined;
     else if (error && Number.isInteger(error.status)) failure = { status: error.status, retryAfter: error.retryAfter, body: error.body };
     else failure = { noResponse: true };
     const now = Date.now();
@@ -3919,6 +3921,18 @@ function askJevQueued($, cfg, state, questions, deadline) {
   return pending;
 }
 
+// An answer that shows a redirect: the host followed a 3xx reply itself (`redirected`, or a url other than the one requested) or hid it
+// (an opaque redirect, a status 0). A 3xx status the host left unfollowed is not one: askJev fails it by its status, as any other reply that is not ok.
+function answerShowsRedirect(response, endpoint) {
+  if (response.status === 0 || response.type === 'opaqueredirect' || response.redirected === true) return true;
+  if (typeof response.url !== 'string' || response.url === '') return false;
+  try {
+    return new URL(response.url).href !== new URL(endpoint).href;
+  } catch {
+    return true;
+  }
+}
+
 async function askJev($, cfg, state, questions, deadline, note) {
   // OMC_JEV_COMPACT_MAX_PARALLEL: every request takes a slot of the process while it waits for its answer (until the response settles or its caller's
   // deadline passes), with or without the limit, so a limit set while a request is open counts that request. With the limit, a request over it waits for a free slot within the deadline its caller passed, which
@@ -3969,11 +3983,18 @@ async function askJev($, cfg, state, questions, deadline, note) {
       // The key goes to a remote endpoint only: a literal loopback address takes none.
       headers: { 'content-type': 'application/json', ...(cfg.key && !isLoopbackJevEndpoint(cfg.endpoint) ? { authorization: `Bearer ${cfg.key}` } : {}) },
       body: wellFormedBody({ model: cfg.model, state, questions }),
-      // 'manual': a 3xx reply is not ok, so the request fails and is never followed to another address.
+      // 'manual' asks the host not to follow a 3xx reply. The transport is the host's, so an answer that shows a redirect anyway is rejected below.
       redirect: 'manual',
     });
   } finally {
     release();
+  }
+  // Not read. When the host followed the redirect, the status and body are those of the address it went to; an opaque answer has none to read.
+  // Either way the failure carries no status, so the address the redirect names is never counted as the endpoint.
+  if (answerShowsRedirect(response, cfg.endpoint)) {
+    const redirect = new Error('the answer shows a redirect, which is not followed');
+    redirect.redirect = true;
+    throw redirect;
   }
   if (!response.ok) {
     const failure = new Error(`HTTP ${response.status}`);

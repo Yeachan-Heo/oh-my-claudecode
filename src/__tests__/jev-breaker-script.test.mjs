@@ -1018,6 +1018,20 @@ describe('a redirect of a Jev request is a failed request, never followed', () =
       expect(elsewhere.count()).toBe(0);
     });
   }
+
+  it('with OMC_JEV_BREAKER=1 a 307 is an http-307 row with no retry, opens no breaker, and the next request is still sent', async () => {
+    const elsewhere = await startStub(() => ({ status: 200 }));
+    const redirecting = await startStub(() => ({ status: 307, headers: { Location: elsewhere.endpoint } }));
+    const env = jevEnv({ TYPESAFE_API_KEY: undefined, OMC_JEV_BREAKER: '1', OMC_JEV_ENDPOINT: redirecting.endpoint });
+    await resolveRequest(request(), env);
+    const row = logRows(env).at(-1);
+    expect(row).toMatchObject({ mode: 'degraded', error: { status: 307, kind: 'http-307' } });
+    expect(row.error).not.toHaveProperty('retry_s');
+    expect(readBreaker(settingsFor(env))).toBeUndefined();
+    await resolveRequest(request(), env);
+    expect(redirecting.count()).toBe(2);
+    expect(elsewhere.count()).toBe(0);
+  });
 });
 
 describe('shared between processes', () => {
