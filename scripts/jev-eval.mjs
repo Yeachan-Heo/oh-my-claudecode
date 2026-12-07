@@ -24,6 +24,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { noulAsBoolean } from './lib/jev-answers.mjs';
 
 const MODES = ['shadow', 'active', 'degraded', 'off', 'cap', 'circuit-open'];
 // Calls held back by the request cap or an open breaker were never sent: they
@@ -68,12 +69,13 @@ function gitTopLevel(cwd) {
  * Comparable shapes: twin boolean <-> Jev noul.noul; twin string <-> Jev
  * choice.choice; twin number <-> Jev score.score. Answer types are the
  * lower-case wire literals the API returns. The API returns noul as the
- * probability of "yes" (0-1); 0.5 or more reads as yes, as in the hooks.
+ * probability of "yes" (0-1); 0.5 or more reads as yes, as in the hooks. A noul
+ * value outside 0-1 is unreadable, so the pair is null.
  */
 export function comparePair(heuristic, jev) {
   if (jev === null || typeof jev !== 'object') return null;
   if (jev.type === 'noul' && typeof heuristic === 'boolean') {
-    const yes = noulAsBoolean(jev.noul);
+    const yes = noulAsBoolean(jev);
     return yes === null ? null : heuristic === yes;
   }
   if (jev.type === 'choice' && typeof heuristic === 'string' && typeof jev.choice === 'string') {
@@ -82,13 +84,6 @@ export function comparePair(heuristic, jev) {
   if (jev.type === 'score' && typeof heuristic === 'number' && typeof jev.score === 'number') {
     return heuristic === jev.score;
   }
-  return null;
-}
-
-/** A Noul answer as a boolean: a boolean as-is, a finite probability >= 0.5 as yes, anything else null. */
-function noulAsBoolean(noul) {
-  if (typeof noul === 'boolean') return noul;
-  if (typeof noul === 'number' && Number.isFinite(noul)) return noul >= 0.5;
   return null;
 }
 

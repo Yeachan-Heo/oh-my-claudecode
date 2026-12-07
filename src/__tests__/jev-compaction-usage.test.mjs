@@ -286,7 +286,7 @@ describe('JEV_USAGE: the exception path (the entries of the requests still open)
   // The scoring entries are added in one step after every answer is collected; a throw at that point keeps all of them, in batch order.
   it('an exception after the answers are collected but before the entries are added keeps all of them, in batch order', async () => {
     const mod = await moduleCopy(
-      'record.jev_ms = results.map((r) => r.ms);',
+      'record.jev_ms = sent.map((r) => r.ms);',
       "  throw new Error('injected: the answers are in, the entries are not added');",
       true,
     );
