@@ -397,10 +397,10 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
   });
   it('(27a) a program word built by an expansion, a glob or a brace is refused with the way out; arguments with expansions pass; the worker channel is exempt', () => {
     const yes = ['$CMD -9 -1', '"$T" x', '${K} 1', '$(echo k)ill 1', '`echo k`ill 1', '$EDITOR file', '"$PYTHON" x.py', 'FOO=1 $T go', 'x=1; $T go', 'sudo $T go', 'echo hi | $T go', 'echo $($T go)', 'true && ${K[0]} 1', 'A=1\\ B $T go', "A='1 B' $T go", '>x $T go', '2> x $T go', 'bash -c "$T go"', 'bash -c "echo; $T go"', 'ssh host "$CMD"', 'find . -exec $T {} ;',
-      '/usr/bin/print?nv', '/usr/bin/e[n]v', '{a,b} x', '/bin/k?ll -9 -1', '/bin/k[i]ll 1', 'k*ll 1', 'ki$(printf ll) 1', 'tm{u..u}x ls', './*.sh', 'shopt -s extglob\n/bin/ki!(x)l -9 -1', 'echo k | xargs -I % /bin/%ill -9 -1', 'echo $(case a in a) /bin/k?ll -9 -1;; esac)', 'i686 /bin/k?ll 1', 'numactl -N0 /bin/k?ll 1', 'ls s*', 'ls e[n]v', 'echo $(case a in a) $T go;; esac)', 'i686 $T go', 'numactl -N0 $T go'];
+      '/usr/bin/print?nv', '/usr/bin/e[n]v', '{a,b} x', '/bin/k?ll -9 -1', '/bin/k[i]ll 1', 'k*ll 1', 'ki$(printf ll) 1', 'tm{u..u}x ls', './*.sh', 'shopt -s extglob\n/bin/ki!(x)l -9 -1', 'echo k | xargs -I % /bin/%ill -9 -1', 'echo $(case a in a) /bin/k?ll -9 -1;; esac)', 'i686 /bin/k?ll 1', 'numactl -N0 /bin/k?ll 1', 'ls s*', 'ls e[n]v', 'ls src/k*.ts', 'echo $(case a in a) $T go;; esac)', 'i686 $T go', 'numactl -N0 $T go'];
     expect(refusedOf(yes)).toEqual([]);
     expect(why('$CMD -9 -1')).toMatch(/write the program name literally/);
-    const no = ['echo $HOME', 'ls "$DIR"', 'x=$(date) ls', 'sudo -u root ls', 'git add -A', 'find . -exec ls {} ;', 'xargs -I{} cp {} dst', 'echo k | xargs -I % echo %ill', 'ls src/k*.ts', 'cat README*', 'rm -rf dist/*', 'if [ -n "$x" ]; then ls; fi', '[[ -f x ]] && ls', 'case $x in a) ls;; esac', `omc team api send-message --input '{"a":"$x"}' --json`];
+    const no = ['echo $HOME', 'ls "$DIR"', 'x=$(date) ls', 'sudo -u root ls', 'git add -A', 'find . -exec ls {} ;', 'xargs -I{} cp {} dst', 'echo k | xargs -I % echo %ill', 'cat README*', 'rm -rf dist/*', 'if [ -n "$x" ]; then ls; fi', '[[ -f x ]] && ls', 'case $x in a) ls;; esac', `omc team api send-message --input '{"a":"$x"}' --json`];
     expect(passedOf(no)).toEqual([]);
   });
   it('(27b) enable -f and the handler of unknown commands are refused', () => {
@@ -425,6 +425,15 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(refusedOf(['a=pri; b=ntenv; flock /dev/null "$a$b"', 'a=pri; b=ntenv; sudo -u root flock /dev/null "$a$b"', 'a=pri; b=ntenv; stdbuf -o L flock /dev/null "$a$b"'])).toEqual([]);
     expect(passedOf(['sudo ls', 'timeout 5 ls', 'flock /tmp/x ls'])).toEqual([]);
     expect(why('a=pri; b=ntenv; flock /dev/null "$a$b"')).toMatch(/write the program literally/);
+  });
+  it('(27f) the constructed-name match is linear and reads the members and the dot-suffixes of the word against the full lists: the 49-character command of the thread answers its denial below 2 s, and the compound kernel control files (cgroup.kill, cgroup.freeze, sysrq-trigger) are matched behind a glob', () => {
+    const thread = 'echo ************************z; /usr/bin/print?nv';
+    const started = Date.now();
+    expect(denied(respond(thread)), 'the command of the thread is refused').toBe(true);
+    expect(Date.now() - started, 'the glob match of the built names is linear, not a regular expression with adjacent .* pairs').toBeLessThan(2000);
+    const yes = ['echo 1 > /sys/fs/cgroup/user.slice/cgroup.k?ll', 'echo 1 > /sys/fs/cgroup/cgroup.fr??ze', 'echo b > /proc/sysrq-trigg?r'];
+    expect(refusedOf(yes), 'the cgroup control files and sysrq behind a glob are refused').toEqual([]);
+    expect(why('echo 1 > /sys/fs/cgroup/user.slice/cgroup.k?ll')).toMatch(/built by a glob/);
   });
   it('(26g) the answer is fast and fails closed on long input: thousands of words, deep quote nests and long chains', () => {
     const started = Date.now();

@@ -92,7 +92,7 @@ const isClaudeBinary = (t, config) => /^(~|\.\/|\.\.\/|\/)/.test(t) && (config.b
 // The names that end or stop processes, units, sessions or the machine: the signalling commands, the systemd and logind tools, the sysvinit and power commands,
 // the multiplexers whose verbs end shared sessions, and the kernel files that kill or freeze a cgroup or the machine. ONE list.
 const STOP_WORDS = ['kill', 'pkill', 'killall', 'killall5', 'skill', 'snice', 'sendsigs', 'killproc', 'slay', 'rkill', 'start-stop-daemon', 'systemctl', 'loginctl', 'machinectl',
-  'busctl', 'gdbus', 'dbus-send', 'qdbus', 'telinit', 'halt', 'poweroff', 'reboot', 'shutdown', 'fuser', 'screen', 'byobu', 'zellij', 'tmux', 'cgroup.freeze', 'sysrq', 'sysrq-trigger'];
+  'busctl', 'gdbus', 'dbus-send', 'qdbus', 'telinit', 'halt', 'poweroff', 'reboot', 'shutdown', 'fuser', 'screen', 'byobu', 'zellij', 'tmux', 'cgroup.freeze', 'cgroup.kill', 'sysrq', 'sysrq-trigger'];
 // The names that print or read the environment of the session: the shell builtins, and the PowerShell, .NET and cmd forms of the same work (the Env: drive in every spelling, $env:, gci/dir/ls env:, Get-Item Env:, Get-ChildItem env, Get-Variable, gv, dir variable:, the .NET GetEnvironmentVariable and GetEnvironmentVariables, set in cmd; %ANTHROPIC% is covered by the ANTHROPIC word of ENV_OTHER). The rule reads them in any letter case.
 const ENV_WORDS = ['env', 'printenv', 'export', 'declare', 'typeset', 'set', 'compgen', 'environ', 'getenvironmentvariables', 'getenvironmentvariable', 'get-variable', 'gv', 'variable:'];
 // A word is a hit when no letter, digit, underscore or dash stands next to it on either side; a kill word glued to a short option (su -c'kill 1', env -Skill) counts too. The stop words are read case-sensitively; the environment words take the flags argument and are read in any letter case.
@@ -230,19 +230,45 @@ const programExpansionScan = (text, nest) => {
   return null;
 };
 // A word that a glob, a brace or an expansion builds from literal pieces (k?ll, print?nv, e[n]v, ki$(printf ll), tm{u..u}x, {printenv,}) is read as a pattern wherever it stands, also behind a
-// launcher the guard does not list: when it can spell a word of the two lists the command is refused. A word that is only an expansion or only wildcards is no pattern here.
+// launcher the guard does not list: when it can spell a word of the two lists the command is refused. A word that is only an expansion or only wildcards is no pattern here. The word is matched
+// whole and in every part separated by `.`, `/` and `\` (each member and each suffix from a dot), like the literal rule reads the `kill` of `cgroup.kill` behind the dot; the price: `ls src/k*.ts`
+// is refused like `ls s*`, because the member `k*` can spell `kill`.
 const BUILT_NAMES = [...new Set([...STOP_WORDS, ...ENV_WORDS, 'init'])];
+const BUILT_MAX_NAME = Math.max(...BUILT_NAMES.map((n) => n.length));
 const BUILT_MESSAGE = (word) => `the word ${word} is built by a glob, a brace or an expansion and can spell a word that ends processes or prints the environment (kill, systemctl, tmux, printenv, env and the like), so the guard cannot tell which program runs and refuses it by text; instead write the name of the program literally, without globs, braces, variables or substitutions`;
+// The match: a greedy glob comparison with a return to the last star; `\uE000` is the star of the word (any run of characters, consecutive stars collapse into one first) and `\uE001` one character.
+// Linear time in pattern and name, no regular expression: the former reading turned every star into a `.*` of a regular expression, and adjacent `.*` pairs backtrack exponentially, so
+// `echo ************************z` outlasted the 10 s limit of the hook before it could answer. A pattern with more literal characters than the longest name cannot match and is skipped unread.
+const builtGlobMatch = (pattern, name) => {
+  let p = '';
+  let starRun = false;
+  for (const ch of pattern) { if (ch === '\uE000') { if (!starRun) p += ch; starRun = true; } else { p += ch; starRun = false; } }
+  let pi = 0, ni = 0, starPi = -1, starNi = 0;
+  while (ni < name.length) {
+    if (pi < p.length && p[pi] === '\uE000') { starPi = pi; starNi = ni; pi++; continue; }
+    if (pi < p.length && (p[pi] === '\uE001' || p[pi] === name[ni])) { pi++; ni++; continue; }
+    if (starPi < 0) return false;
+    starNi++; ni = starNi; pi = starPi + 1;
+  }
+  while (pi < p.length && p[pi] === '\uE000') pi++;
+  return pi === p.length;
+};
 const builtWordDenial = (plain, nest = 0) => {
   const masked = plain
     .replace(/\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|`[^`]*`|\$\{[^}]*\}|\$[A-Za-z_0-9@*#?!$-]+|\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}/g, '\uE000')
     .replace(/\[[^\]\s]+\]|\?/g, '\uE001').replace(/\*/g, '\uE000');
   for (const word of masked.split(/[\s;&|()<>{}]+/)) {
     if (!/[\uE000\uE001]/.test(word)) continue;
-    const name = word.slice(word.lastIndexOf('/') + 1);
-    if (!/[\uE000\uE001]/.test(name) || !/[^\uE000\uE001]/.test(name)) continue; // the directory part may be built; a name that is only wildcards is no pattern
-    const re = new RegExp(`^${[...name].map((ch) => (ch === '\uE000' ? '.*' : ch === '\uE001' ? '.' : ESCAPE_RE(ch))).join('')}$`);
-    if (BUILT_NAMES.some((n) => re.test(n))) return BUILT_MESSAGE(word.replace(/[\uE000\uE001]/g, '*'));
+    if (!/[^\uE000\uE001./\\]/.test(word)) continue; // a word that is only wildcards and separators is no pattern
+    const pieces = [word, ...word.split(/[./\\]/)];
+    const dotted = word.split('.');
+    for (let k = 1; k < dotted.length; k++) pieces.push(dotted.slice(k).join('.')); // each suffix from a dot (cgroup.k?ll -> cgroup.k?ll, k?ll), like the literal rule reads the kill behind the dot
+    for (const piece of pieces) {
+      let literals = 0;
+      for (const ch of piece) if (ch !== '\uE000' && ch !== '\uE001' && ch !== '.' && ch !== '/' && ch !== '\\') literals++;
+      if (literals === 0 || literals > BUILT_MAX_NAME) continue; // a piece that is only wildcards is no pattern; more literals than the longest name cannot match
+      if (BUILT_NAMES.some((n) => builtGlobMatch(piece, n))) return BUILT_MESSAGE(word.replace(/[\uE000\uE001]/g, '*'));
+    }
   }
   if (nest > 4) return null;
   for (const m of plain.matchAll(/\$\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)|`([^`]*)`/g)) { const inner = builtWordDenial(m[1] ?? m[2], nest + 1); if (inner) return inner; } // the words inside a substitution are read on their own too
@@ -367,7 +393,7 @@ function reason(command, config = guardConfig(), depth = 0) {
     const stop = stopTextDenial(raw, plain, plainWin); if (stop) return stop;
     const wrapped = wrapperExpansionDenial(plain); if (wrapped) return wrapped; // a wrapper word plus an expansion anywhere: the wrapper may run a program built from pieces
     if (EXTGLOB.test(plain)) return EXTGLOB_MESSAGE;
-    const built = builtWordDenial(plain); if (built) return built;
+    const built = builtWordDenial(plain) || builtWordDenial(plainWin); if (built) return built; // the second reading keeps the backslashes, so a Windows path can build a word from members (dir\k?ll)
     const x = xargsProgramDenial(plain); if (x) return x;
     // The text the program words are read from: the whitespace of a quoted span without shell separators and an escaped blank do not split a word (A='1 B' kill, A=1\ B kill).
     const words = decodeAnsiC(joined).replace(/"[^"]*"|'[^']*'/g, (q) => { const inner = q.slice(1, -1); return /[;&|`(){}<>\n]/.test(inner) ? inner : inner.replace(/\s/g, GLUE); }).replace(/\\[ \t]/g, GLUE).replace(/["'\\]/g, '');
