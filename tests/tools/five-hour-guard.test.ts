@@ -3235,7 +3235,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       // the shapes of review fhg4: a quote or a parameter before the cd (also inside `${...}`), a marker or `$'` in a comment before it, a keyword or a
       // builtin that may run the cd elsewhere, and `||` after a cd (a cd that is not known or does not run)
       // the marker in the middle of a command is a comment and no entry (has_marker wants it last), but strip_comments keeps it
-      `echo \${X:-'a'; cd ${other};}; PATH=bin ls`, 'echo x # five-hour-guard-entry; cd ' + other + '\nPATH=bin ls', `echo $'x' # ; cd ${other}\nPATH=bin ls`,
+      `echo \${X:-'a'; cd ${other};}; PATH=bin ls`, 'echo x # five-hour-guard-entry; cd ' + other + '\nPATH=bin ls', `echo $'x' # ; cd ${other}\nPATH=bin ls`, `echo <<<x # ; cd ${other}\nPATH=bin ls`,
       `cd "${other}"; PATH=bin ls`, `time true; cd ${other}; PATH=bin ls`, `! true; cd ${other}; PATH=bin ls`, `coproc true; cd ${other}; PATH=bin ls`,
       `enable -n cd; cd ${other}; PATH=bin ls`, `cd ${other} || exit; PATH=bin ls`, `cd ${other} && cd ${other} || true; PATH=bin ls`,
       `function f { cd ${other}; }; PATH=bin ls`,
