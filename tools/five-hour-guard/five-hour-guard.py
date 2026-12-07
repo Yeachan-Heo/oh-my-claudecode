@@ -375,6 +375,20 @@ def command_word(words):
     return None
 
 
+def redirect_words(words):
+    """The indices of the words that command_word skips as redirections: an operator with `<` or `>` (not a process substitution `<(`) with the file
+    after it, and a descriptor (FdWord) glued in front of such an operator. A word after a wrapper that is one of them is no program name."""
+    found = set()
+    for i, word in enumerate(words):
+        if i in found:
+            continue
+        if is_operator(word) and ('<' in word or '>' in word) and not word.endswith('('):
+            found.update((i, i + 1))
+        elif isinstance(word, FdWord) and i + 1 < len(words) and is_operator(words[i + 1]) and ('<' in words[i + 1] or '>' in words[i + 1]) and not words[i + 1].endswith('('):
+            found.add(i)
+    return found
+
+
 def unknown_run(words):
     """Whether the program that a simple command runs is a word the scan cannot read: it holds a parameter, a backquote, braces, a glob pattern,
     or a `[` that is more than the test command (`$CMD`, `{cd,dir}`). It may be cd, source or a function of the shell."""
@@ -1077,7 +1091,8 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [os.path.expanduser(os.path.expandvars(d)) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in piece[5:].split(os.pathsep)] + [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] + given_path   # a PATH= word is filled in with the values of its parameters first, then split; raw_dirs: every entry of the PATH that holds for this simple command (a prefix, a standalone assignment, export, several assignments in turn, $PATH after a PATH given before it), so that a file of the guard in one of those directories is found or shadowed
         directories = [''] + path_dirs + [c for d in path_dirs if d and not os.path.isabs(d) for n in named for c in entry_in(n, d)] + named   # a PATH=dir word adds its directories for every word of the simple command; a relative PATH entry is also looked up from each directory that the command names (`cd /dir; PATH=bin prog`)
         search_dirs = [c for d in [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])]   # the entries of the PATH of this simple command in the order the shell searches them (a relative one from each directory that the command names): a file of the guard is shadowed only in a directory before the program of its name
-        wrapped = False   # whether the program word has a name that is a wrapper of SHELL_WRAPPERS (`{env,x} audit`, read as `env audit`): the words after it are then programs too
+        wrapped = False   # whether the program word has a name that is a wrapper of OPERAND_RUNNERS (`{env,x} audit`, read as `env audit`): the words after it are then programs too, but not a redirection and its file (`{env,x} audit > out`)
+        redirected = redirect_words(words)
         for index, word in enumerate(words):
             if word in exclude:
                 exclude.remove(word)   # one occurrence of a word of the generated entry is that word of the entry, not a file it names besides
@@ -1088,7 +1103,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 here_names = {w.partition('=')[0] for w in words if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL)}   # the quoted command gets what is set for the whole command and what stands in front of it in its own simple command (`env A=x sh -c '...'`)
                 found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines) if t not in found]
             names = set()   # the names that this word can have as the program: the program word (every name of it, see program_names); a word after a wrapper program that is a name of the program word
-            if prog is not None and index >= prog and not is_operator(word) and (index == prog or wrapped):
+            if prog is not None and index >= prog and not is_operator(word) and (index == prog or (wrapped and index not in redirected)):
                 try:
                     names = set(program_names(word, assigned))
                 except ScanIncomplete as e:

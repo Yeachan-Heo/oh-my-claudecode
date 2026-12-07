@@ -6892,6 +6892,18 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     expect(readText(existing), 'the program is intact').toBe('# a program of another hook\n');
   });
 
+  it('a redirection after a wrapper is no program name: `PATH=dir {env,x} audit > out` does not refuse a file of the guard named out in that directory, the start goes on', () => {
+    const f = nearLimit('wrapper-redirect-target', 50);
+    const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the command that holds no file of the guard yet
+    mkdirSync(shadow);
+    writeBeside(f, `PATH=${shadow} {env,x} audit > out`);
+    writeConfig(f, { state_file: join(shadow, 'out') });
+    const r = runSync(GUARD, guardArgs(f, ['--once']));
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
+    expect(r.stderr, 'the target of the redirection is no program').not.toMatch(/comes before the program/);
+    expect(existsSync(join(shadow, 'out')), 'nothing is written by the start').toBe(false);
+  });
+
   it('a brace program of a PATH that the command gives is refused at the threshold too: with a file of the guard that does not exist yet in the first PATH directory, the guard writes no pause and no state there, and logs why', async () => {
     const f = nearLimit('shadow-brace-threshold', 50);
     const shadow = join(f.dir, 'shadow-bin');
