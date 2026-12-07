@@ -393,7 +393,7 @@ export function collectJevStatus(
   const { served, failed } = findLastRows(config.logDir);
   const status: JevStatus = {
     state,
-    reason: state === 'off' ? offReason(config) : null,
+    reason: state === 'off' ? offReason(config, env) : null,
     apiKey: config.apiKey === null ? 'missing' : 'set',
     endpoint: displayEndpoint(config.endpoint),
     model: {
@@ -414,9 +414,12 @@ export function collectJevStatus(
   return withholdKeyFragments(status, config.apiKey);
 }
 
-function offReason(config: JevConfig): string {
+/** The key the status and the doctor name when TYPESAFE_API_KEY is set to an empty value: the empty value stays, and it hides any key of the settings. */
+export const EMPTY_KEY_TEXT = 'TYPESAFE_API_KEY is set but empty: the empty value hides any key of the settings';
+
+function offReason(config: JevConfig, env: NodeJS.ProcessEnv): string {
   if (config.masterOff) return 'OMC_JEV=off';
-  if (config.apiKey === null && !isLoopbackJevEndpoint(config.endpoint)) return 'TYPESAFE_API_KEY is not set';
+  if (config.apiKey === null && !isLoopbackJevEndpoint(config.endpoint)) return env.TYPESAFE_API_KEY === '' ? EMPTY_KEY_TEXT : 'TYPESAFE_API_KEY is not set';
   return 'no point is enabled (set OMC_JEV or OMC_JEV_PROFILE)';
 }
 

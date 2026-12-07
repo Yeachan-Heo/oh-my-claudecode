@@ -52,9 +52,21 @@ function envFor(values: Record<string, string> = {}): NodeJS.ProcessEnv {
   return { OMC_JEV_LOG_DIR: join(dir, 'log'), OMC_JEV_BREAKER_DIR: join(dir, 'breaker'), ...values };
 }
 
+/**
+ * Removes the key from the process environment when the test does not give one. A blank key is not a missing one: it keeps the
+ * settings key out, so the variable is deleted, not set to ''. vi.stubEnv records the value first and vi.unstubAllEnvs puts it back.
+ */
+function unsetKey(): void {
+  vi.stubEnv('TYPESAFE_API_KEY', '');
+  delete process.env.TYPESAFE_API_KEY;
+}
+
 function stubJevEnv(values: Record<string, string> = {}): void {
   const env = envFor(values);
-  for (const name of JEV_ENV_NAMES) vi.stubEnv(name, env[name] ?? '');
+  for (const name of JEV_ENV_NAMES) {
+    if (name === 'TYPESAFE_API_KEY' && env[name] === undefined) unsetKey();
+    else vi.stubEnv(name, env[name] ?? '');
+  }
   // No settings file of the machine is read: the test directory has none.
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
 }
@@ -169,6 +181,15 @@ describe('collectJevStatus', () => {
   it('reports off with the reason when no key is set', () => {
     const status = collectJevStatus(envFor({ OMC_JEV: 'intent:active' }), NOW);
     expect(status).toMatchObject({ state: 'off', reason: 'TYPESAFE_API_KEY is not set', apiKey: 'missing' });
+  });
+
+  it('an empty key in the process environment is the off reason, and the status does not call it missing', () => {
+    const status = collectJevStatus(envFor({ OMC_JEV: 'intent:active', TYPESAFE_API_KEY: '' }), NOW);
+    expect(status).toMatchObject({
+      state: 'off',
+      reason: 'TYPESAFE_API_KEY is set but empty: the empty value hides any key of the settings',
+      apiKey: 'missing',
+    });
   });
 
   it('a literal loopback endpoint is on with no key; without OMC_JEV its off reason is the points, not the key', () => {
@@ -609,13 +630,20 @@ describe('the files the status reads: a named pipe is not waited for, and a link
 describe('jevEnvironment', () => {
   const settingsPath = () => join(dir, 'settings.json');
 
-  it('keeps a non-empty process value and takes the settings value for an unset or empty one', () => {
+  it('keeps a non-empty process value and takes the settings value for an unset or empty Jev variable', () => {
     writeFileSync(settingsPath(), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing', OMC_JEV_MAX_RPM: 60 } }));
-    const source = jevEnvironment({ OMC_JEV: 'intent', TYPESAFE_API_KEY: '' }, settingsPath());
+    const source = jevEnvironment({ OMC_JEV: 'intent', OMC_JEV_MAX_RPM: '' }, settingsPath());
     expect(source.env.OMC_JEV).toBe('intent');
     expect(source.env.TYPESAFE_API_KEY).toBe(KEY);
     expect(source.env.OMC_JEV_MAX_RPM).toBe('60');
     expect(source.settingsFile).toEqual({ path: settingsPath(), state: 'read' });
+  });
+
+  it('keeps an empty key empty, also when the settings hold one', () => {
+    writeFileSync(settingsPath(), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing' } }));
+    const source = jevEnvironment({ OMC_JEV: 'intent', TYPESAFE_API_KEY: '' }, settingsPath());
+    expect(source.env.TYPESAFE_API_KEY).toBe('');
+    expect(source.env.OMC_JEV).toBe('intent');
   });
 
   it('copies only the Jev variables of the env block', () => {

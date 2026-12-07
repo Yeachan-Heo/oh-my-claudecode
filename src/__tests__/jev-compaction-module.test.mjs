@@ -1,4 +1,4 @@
-/* global setTimeout, clearTimeout, performance */
+/* global setTimeout, clearTimeout, performance, URL */
 /**
  * Tests for hooks/jev-compaction.mjs, the Claude Code hooks module of the named-only Jev point
  * `compaction`.
@@ -25,6 +25,9 @@ import { boundExcerpts as tsBoundExcerpts, excerptCharsFor, parseJevConfig } fro
 import { JUDGMENT_POINTS } from '../hooks/jev/points.ts';
 import { apiOf, assistantRow, frozen, hostUsage, jevAnswers, ownerRow, para, pastedTag, until, withRows, conversation as tailConversation } from './jev-compaction-tail-harness.mjs';
 import { JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS } from '../../scripts/lib/jev-points.mjs';
+import { jevEnvironmentFromSettings } from '../hooks/jev/live-state.ts';
+import { collectJevStatus, displayEndpoint } from '../cli/commands/jev-status.ts';
+import { diagnoseJev } from '../cli/commands/doctor-jev.ts';
 
 const DEFAULT_EXCERPT_CHARS = POINT_DEFAULT_EXCERPT_CHARS.compaction;
 const QUESTION_INSTRUCTIONS = JEV_POINTS.compaction.variants.hook.main.instructions;
@@ -3038,6 +3041,118 @@ describe('jev-compaction module: settings fallback for the options of the stages
     expect(fromProcess.cfg.endpoint).toBe(LOOPBACK);
   });
 
+  it('a blank OMC_JEV in the process takes the activation from the settings', async () => {
+    const { cfg } = await configFor({ OMC_JEV: '', TYPESAFE_API_KEY: 'k', HOME: '/home/u' }, { OMC_JEV: 'compaction:active' });
+    expect(cfg.mode).toBe('active');
+  });
+
+  it('an endpoint only in the settings is the target of the requests, with the key and the activation in the process', async () => {
+    const REMOTE = 'https://gateway.example/v1/systemone';
+    const env = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', HOME: '/home/u' };
+    const settingsEnv = { OMC_JEV_ENDPOINT: REMOTE };
+    const { cfg } = await configFor(env, settingsEnv);
+    expect(cfg.endpoint).toBe(REMOTE);
+    const { calls } = await compactOnce(conversation(300, { chars: 400 }), { env, settingsEnv });
+    expect(calls.fetch.length).toBeGreaterThan(0);
+    for (const call of calls.fetch) {
+      expect(call.url).toBe(REMOTE);
+      expect(call.init.headers.authorization).toBe('Bearer test-key');
+    }
+  });
+
+  it('a blank endpoint in the process takes the endpoint from the settings, and a loopback one gets no key', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    const env = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k', OMC_JEV_ENDPOINT: '', HOME: '/home/u' };
+    const settingsEnv = { OMC_JEV_ENDPOINT: LOOPBACK };
+    const { cfg } = await configFor(env, settingsEnv);
+    expect(cfg.endpoint).toBe(LOOPBACK);
+    const { calls } = await compactOnce(conversation(300, { chars: 400 }), { env, settingsEnv });
+    expect(calls.fetch.length).toBeGreaterThan(0);
+    for (const call of calls.fetch) {
+      expect(call.url).toBe(LOOPBACK);
+      expect(call.init.headers).not.toHaveProperty('authorization');
+    }
+  });
+
+  it('a blank option takes the settings value also when the breaker variables stand in the process', async () => {
+    // The endpoint is in the process, so the first read is not due: only the second read can fill the blank options.
+    const breakerInProcess = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k', OMC_JEV_ENDPOINT: 'https://gateway.example/v1/systemone', HOME: '/home/u', OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '10' };
+    const model = await configFor({ ...breakerInProcess, OMC_JEV_MODEL: '' }, { OMC_JEV_MODEL: 'jev-2026.2' });
+    expect(model.cfg.model).toBe('jev-2026.2');
+    const blocks = await configFor({ ...breakerInProcess, OMC_JEV_COMPACT_BLOCKS: '' }, { OMC_JEV_COMPACT_BLOCKS: 'active' });
+    expect(blocks.cfg.blocks).toBe('active');
+  });
+
+  it('reads the settings once per config, also when the mode and an option both need them', async () => {
+    // The endpoint and the model are missing from the process: the mode needs the first round, the model the second one. One read serves both.
+    const on = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k', HOME: '/home/u' };
+    const settingsEnv = { OMC_JEV_ENDPOINT: 'https://gateway.example/v1/systemone', OMC_JEV_MODEL: 'jev-2026.2' };
+    const unset = await configFor(on, settingsEnv);
+    expect(unset.calls.settings).toBe(1);
+    expect(unset.cfg.endpoint).toBe('https://gateway.example/v1/systemone');
+    expect(unset.cfg.model).toBe('jev-2026.2');
+    const blank = await configFor({ ...on, OMC_JEV_ENDPOINT: '', OMC_JEV_MODEL: '' }, settingsEnv);
+    expect(blank.calls.settings).toBe(1);
+    expect(blank.cfg.endpoint).toBe('https://gateway.example/v1/systemone');
+    expect(blank.cfg.model).toBe('jev-2026.2');
+  });
+
+  it('a settings read that rejects is not repeated: the mode and the endpoint stand in the process, and nothing is filled from the settings', async () => {
+    const env = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k', OMC_JEV_ENDPOINT: '', HOME: '/home/u' };
+    const fake = fakeDollar({ env, settingsEnv: { OMC_JEV_ENDPOINT: 'https://gateway.example/v1/systemone', OMC_JEV_MODEL: 'jev-2026.2' } });
+    fake.$.settings.read = async () => { fake.calls.settings++; throw new Error('settings unreadable'); };
+    const cfg = await readConfig(fake.$);
+    expect(fake.calls.settings).toBe(1);
+    expect(cfg.mode).toBe('active');
+    expect(cfg.key).toBe('k');
+    expect(cfg.endpoint).toBe('https://api.typesafe.ai/v1/systemone');
+    expect(cfg.model).toBe('jev-latest');
+  });
+
+  it('the endpoint the status, the doctor and the hook show is the same for each settings and process combination', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    const GATEWAY = 'https://gateway.example/v1/systemone';
+    const KEY = 'parity-key-9f3a7c21';
+    const NOW = Date.parse('2026-12-07T09:00:00.000Z');
+    const ON = { OMC_JEV: 'compaction:active', HOME: '/home/u' };
+    const cases = [
+      [{ ...ON, TYPESAFE_API_KEY: KEY }, { OMC_JEV_ENDPOINT: GATEWAY }],
+      [{ ...ON, TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: '' }, { OMC_JEV_ENDPOINT: GATEWAY }],
+      [{ ...ON, TYPESAFE_API_KEY: KEY, OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '10' }, { OMC_JEV_ENDPOINT: GATEWAY }],
+      [{ ...ON, TYPESAFE_API_KEY: '' }, { OMC_JEV_ENDPOINT: LOOPBACK }],
+      [{ ...ON, TYPESAFE_API_KEY: '', OMC_JEV_ENDPOINT: '' }, { OMC_JEV_ENDPOINT: LOOPBACK, TYPESAFE_API_KEY: KEY }],
+      [{ ...ON, TYPESAFE_API_KEY: KEY }, {}],
+      // the endpoint in the process differs from the one in the settings: the process wins
+      [{ ...ON, TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: LOOPBACK }, { OMC_JEV_ENDPOINT: GATEWAY }],
+      // a loopback endpoint in the process and the key only in the settings: the key is filled, and the doctor probe sends no key to the loopback address
+      [{ ...ON, OMC_JEV_ENDPOINT: LOOPBACK }, { TYPESAFE_API_KEY: KEY }],
+      // the key and the endpoint only in the settings
+      [{ ...ON }, { TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: GATEWAY }],
+      // an empty value in the settings: an empty endpoint falls back to the default one
+      [{ ...ON, TYPESAFE_API_KEY: KEY }, { OMC_JEV_ENDPOINT: '' }],
+      // an empty key in the settings: the key stays missing, and the remote endpoint with no key sends nothing
+      [{ ...ON }, { TYPESAFE_API_KEY: '', OMC_JEV_ENDPOINT: GATEWAY }],
+    ];
+    for (const [processEnv, settingsEnv] of cases) {
+      const { cfg } = await configFor(processEnv, settingsEnv);
+      const tsEnv = jevEnvironmentFromSettings(processEnv, { env: settingsEnv });
+      const probes = [];
+      const checks = await diagnoseJev(tsEnv, async (url, init) => { probes.push({ url, init }); throw new Error('no network in the test'); });
+      const status = collectJevStatus(tsEnv, NOW);
+      expect(status.endpoint).toBe(displayEndpoint(cfg.endpoint));
+      expect(status.apiKey).toBe(cfg.key ? 'set' : 'missing');
+      expect(checks.find((check) => check.id === 'endpoint').message).toBe(displayEndpoint(cfg.endpoint));
+      const sent = checks.find((check) => check.id === 'probe').status !== 'skip';
+      expect(probes.map((probe) => probe.url)).toEqual(sent ? [cfg.endpoint] : []);
+      // The key goes to a remote endpoint only: a literal loopback address gets none, whichever side the key came from.
+      const loopback = ['127.0.0.1', '[::1]'].includes(new URL(cfg.endpoint).hostname);
+      for (const probe of probes) {
+        if (loopback) expect(JSON.stringify(probe.init.headers)).not.toContain(KEY);
+        else expect(probe.init.headers.Authorization).toBe(`Bearer ${KEY}`);
+      }
+    }
+  });
+
   it('a blank key is not filled from the settings: a key held only in the settings, with no endpoint, is off and sends nothing', async () => {
     const blank = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: '', HOME: '/home/u' };
     const settingsEnv = { TYPESAFE_API_KEY: 'k' };
@@ -3079,16 +3194,18 @@ describe('jev-compaction module: settings fallback for the options of the stages
     expect(field(both.cfg), 'from the environment').not.toEqual(expected);
   });
 
-  it('keeps the older options as they were: the extra read fills only the options of the stages', async () => {
+  it('an unset variable the process leaves out takes the settings value with the key and the activation in the process, the endpoint included', async () => {
     const { cfg } = await configFor(GATES, { OMC_JEV_COMPACT_TOAST: '1', OMC_JEV_COMPACT_AT_PERCENT: '10', OMC_JEV_ENDPOINT: 'https://example.test/x', OMC_JEV_COMPACT_PRIVATE_PATHS: '/secret', OMC_JEV_COMPACT_AGENT_TRIM: '1' });
-    expect(cfg).toMatchObject({ toast: false, atPercent: undefined, endpoint: expect.not.stringContaining('example.test'), privatePaths: [], agentTrim: true });
+    expect(cfg).toMatchObject({ toast: true, endpoint: 'https://example.test/x', privatePaths: ['/secret'], agentTrim: true });
+    expect(cfg.atPercent).toBeDefined();
   });
 
   it('reads the settings only while the point is on, and not at all when every option is in the process environment', async () => {
     const off = await configFor({ ...GATES, OMC_JEV: 'off' }, { OMC_JEV_COMPACT_AGENT_TRIM: '1' });
     expect(off.calls.settings).toBe(0);
     expect(off.cfg.agentTrim).toBe(false);
-    const every = Object.fromEntries(OPTIONS.map((o) => [o[0], '0']));
+    // Every variable readConfig reads is in the process environment (the options and the rest), so no settings read is due.
+    const every = Object.fromEntries([...OPTIONS.map((o) => o[0]), ...READ_BEFORE].filter((name) => !(name in GATES)).map((name) => [name, '0']));
     const full = await configFor({ ...GATES, ...every }, { OMC_JEV_COMPACT_AGENT_TRIM: '1' });
     expect(full.calls.settings).toBe(0);
     expect(full.cfg.agentTrim).toBe(false);

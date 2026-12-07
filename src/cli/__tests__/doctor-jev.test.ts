@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseJevConfig } from '../../hooks/jev/config.js';
 import { diagnoseJev, doctorJevCommand, type JevCheck } from '../commands/doctor-jev.js';
-import { jevEnvironment } from '../../hooks/jev/live-state.js';
+import { jevEnvironment, jevEnvironmentFromSettings } from '../../hooks/jev/live-state.js';
 import { holdsPartOfKey, withheldText, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-probe-SECRET-KEY-6d5c4b3a';
@@ -31,6 +31,15 @@ function fragments(secret: string, size: number): string[] {
 /** An environment that names no state directory of its own: the doctor reads no state files. */
 function envFor(values: Record<string, string> = {}): NodeJS.ProcessEnv {
   return { OMC_JEV_LOG_DIR: 'jev-log-unused', ...values };
+}
+
+/**
+ * Removes the key from the process environment for a test that has none. A blank key is not a missing one: it keeps the settings
+ * key out, so the variable is deleted, not set to ''. vi.stubEnv records the value first and vi.unstubAllEnvs puts it back.
+ */
+function unsetKey(): void {
+  vi.stubEnv('TYPESAFE_API_KEY', '');
+  delete process.env.TYPESAFE_API_KEY;
 }
 
 interface FetchCall {
@@ -373,6 +382,20 @@ describe('diagnoseJev', () => {
     expect(checkOf(checks, 'probe')).toMatchObject({ status: 'skip', message: 'not sent: no key' });
   });
 
+  it('an empty key in the process environment is reported as empty, also when the settings hold a key, and no key is sent', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const env = jevEnvironmentFromSettings(envFor({ ...enabled, TYPESAFE_API_KEY: '' }), { env: { TYPESAFE_API_KEY: KEY } });
+    // The merged environment keeps the blank key blank, so the settings key is not used (a mutant that fills it fails here).
+    expect(env.TYPESAFE_API_KEY).toBe('');
+    const checks = await diagnoseJev(env, fetchFn);
+    expect(calls).toHaveLength(0);
+    expect(checkOf(checks, 'key')).toMatchObject({
+      status: 'warn',
+      message: 'TYPESAFE_API_KEY is set but empty: the empty value hides any key of the settings, so no Jev request can be sent',
+    });
+    expect(JSON.stringify(checks)).not.toContain(KEY);
+  });
+
   it('a literal loopback endpoint needs no key: the probe goes out with no Authorization header and the key check does not warn', async () => {
     const { fetchFn, calls } = fakeFetch(status(200));
     const checks = await diagnoseJev(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' }), fetchFn);
@@ -646,7 +669,10 @@ describe('the settings file that cannot be read, in the doctor', () => {
     const settingsPath = join(configDir, 'settings.json');
     try {
       write(settingsPath);
-      for (const name of JEV_NAMES) vi.stubEnv(name, processValues[name] ?? '');
+      for (const name of JEV_NAMES) {
+        if (name === 'TYPESAFE_API_KEY' && processValues[name] === undefined) unsetKey();
+        else vi.stubEnv(name, processValues[name] ?? '');
+      }
       vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
       const stderr: string[] = [];
       const stdout: string[] = [];
@@ -928,7 +954,8 @@ describe('omc doctor jev (Commander)', () => {
 
   it('registers doctor jev and runs it with --json without any key, exiting 0 and sending nothing', async () => {
     process.env.OMC_CLI_SKIP_PARSE = '1';
-    for (const name of ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_PROFILE', 'OMC_JEV_ENDPOINT', 'OMC_JEV_LOG_DIR']) vi.stubEnv(name, '');
+    unsetKey();
+    for (const name of ['OMC_JEV', 'OMC_JEV_PROFILE', 'OMC_JEV_ENDPOINT', 'OMC_JEV_LOG_DIR']) vi.stubEnv(name, '');
     // A directory with no settings file: the command reads the env block of none.
     vi.stubEnv('CLAUDE_CONFIG_DIR', join(tmpdir(), 'jev-doctor-no-config-dir'));
     vi.resetModules();
