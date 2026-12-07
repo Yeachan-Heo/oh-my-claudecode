@@ -278,6 +278,22 @@ describe('jev-breaker library', () => {
     expect(minutes).toEqual(['rpm-' + minuteKey(start + 5 * 60_000), 'rpm-' + minuteKey(start + 11 * 60_000)]);
   });
 
+  it('folds a release line like the compaction module: a slot given back in the queue is free again', () => {
+    const settings = breakerSettings({ OMC_JEV_MAX_RPM: '1', OMC_JEV_BREAKER_DIR: caseDir }, ENDPOINT, 'k');
+    const now = Date.parse('2026-11-09T12:00:10Z');
+    mkdirSync(settings.dir, { recursive: true });
+    const minute = join(settings.dir, 'rpm-' + minuteKey(now));
+    // The grant of the only slot the minute has (threshold 1) holds the next request back.
+    writeFileSync(minute, 'queued 1\n');
+    expect(reserveRequest(settings, 'intent', now)).toEqual({ ok: false, priority: 'medium', count: 1, threshold: 1, limit: 1 });
+    // The compaction module's release line "-<token> 0" (releaseRpmSlot) takes that grant back for the breaker too.
+    writeFileSync(minute, 'queued 1\n-queued 0\n');
+    expect(reserveRequest(settings, 'intent', now)).toEqual({ ok: true, priority: 'medium', count: 1, threshold: 1, limit: 1 });
+    // A release naming a token the file never granted changes nothing.
+    writeFileSync(minute, '-ghost 0\nqueued 1\n-queued 0\n');
+    expect(reserveRequest(settings, 'intent', now)).toEqual({ ok: true, priority: 'medium', count: 1, threshold: 1, limit: 1 });
+  });
+
   it('opens on three requests without a response within a minute, not on two or on old ones', () => {
     const settings = breakerSettings({ OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: caseDir }, ENDPOINT, 'k');
     const now = Date.parse('2026-11-09T12:00:00Z');

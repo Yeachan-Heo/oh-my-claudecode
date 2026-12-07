@@ -17,7 +17,8 @@
  *                           only low-priority points, and since_all is the start
  *                           of the stretch in which every point waited
  *   rpm-<YYYYMMDDHHmm>      one line "<token> <threshold>" per reservation in
- *                           that UTC minute (see foldMinute)
+ *                           that UTC minute, "-<token> 0" per release (see
+ *                           foldMinute)
  *   noresp-<YYYYMMDDHHmm>   one line (epoch ms) per request that got no HTTP
  *                           response in that UTC minute
  *   noresp-imp-<YYYYMMDDHHmm>  with OMC_JEV_BREAKER_TIMEOUT_LOW=1, the same for
@@ -822,11 +823,13 @@ export function recordFailure(settings, failure, now = Date.now(), point) {
 
 /**
  * Fold a minute file: a line "<token> <threshold>" is granted when fewer than
- * <threshold> lines were granted before it. The verdict on a line depends only
- * on the lines before it, so every process reaches the same verdict however
- * the appends interleave, and a refused line takes no slot. With `token` the
- * fold stops at that line. Returns {granted, ok} (ok undefined when the token
- * is absent or not given).
+ * <threshold> lines were granted before it, and a line "-<token> 0" takes the
+ * grant of that token back (the release of a request that gave up in the
+ * queue; a token the file never granted changes nothing). The verdict on a
+ * line depends only on the lines before it, so every process reaches the same
+ * verdict however the appends interleave, and a refused line takes no slot.
+ * With `token` the fold stops at that line. Returns {granted, ok} (ok
+ * undefined when the token is absent or not given).
  */
 function foldMinute(path, token) {
   let text = "";
@@ -836,11 +839,13 @@ function foldMinute(path, token) {
     // Nothing reserved in this minute yet.
   }
   let granted = 0;
+  const grantedTokens = new Set();
   for (const line of text.split("\n")) {
     const [lineToken, thresholdText] = line.split(" ");
     if (!lineToken || thresholdText === undefined) continue;
+    if (lineToken[0] === "-" && grantedTokens.delete(lineToken.slice(1))) { granted -= 1; continue; }
     const ok = granted < Number(thresholdText);
-    if (ok) granted += 1;
+    if (ok) { granted += 1; grantedTokens.add(lineToken); }
     if (token !== undefined && lineToken === token) return { granted, ok };
   }
   return { granted, ok: undefined };
