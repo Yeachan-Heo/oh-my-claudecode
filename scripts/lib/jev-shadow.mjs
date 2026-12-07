@@ -35,6 +35,7 @@ import {
   rotateJevLog,
 } from "../jev-resolve.mjs";
 import { privatePathMask } from "./jev-private-paths.mjs";
+import { noulProbability } from "./jev-answers.mjs";
 
 const SWEEP_THROTTLE_MS = 60 * 60 * 1000; // 1 hour
 const ACTIVE_RESOLVER_TIMEOUT_BUFFER_MS = 500;
@@ -445,9 +446,7 @@ export function jevNoulOf(result, questionName) {
         : undefined
       : result.answer;
   if (answer?.type !== "noul") return undefined;
-  const noul = answer.noul;
-  if (typeof noul === "boolean") return noul ? 1 : 0;
-  return typeof noul === "number" && Number.isFinite(noul) && noul >= 0 && noul <= 1 ? noul : undefined;
+  return noulProbability(answer);
 }
 
 /**
@@ -602,6 +601,7 @@ export function recordJevShadow({ point, state, questions, heuristic, permission
             // This request opened the shared breaker.
             if (breakerSettings && parsed?.breaker) armOutageNotice(breakerSettings, parsed.breaker);
             resolverWroteRow = Boolean(parsed?.reason); // Resolver row has a reason field.
+            rememberJevModel(point, parsed);
             return parsed;
           } catch {
             // Parse error: fall back to heuristic (output cut by the kill: recorded below)
@@ -647,6 +647,11 @@ let hookLogDir;
 // request_id of the last request per point in this process, for applied.jsonl.
 const lastRequestIds = new Map();
 
+// The served model of this process's answered requests: by request_id where the ids travel
+// (OMC_JEV_LOG_CONTEXT=1), else the last answer per point, for the applied rows' jev_model.
+const modelsByRequestId = new Map();
+const lastModelByPoint = new Map();
+
 /**
  * OMC_JEV_APPLIED_LOG=1 (or `true`): a hook that acts on an active Jev answer
  * writes what the answer changed to applied.jsonl (see recordJevApplied).
@@ -683,6 +688,8 @@ export async function setJevHookContext(data) {
   hookLogContext = undefined;
   hookLogDir = undefined;
   lastRequestIds.clear();
+  modelsByRequestId.clear();
+  lastModelByPoint.clear();
   const logContext = isJevLogContextEnabled(process.env);
   const appliedLog = isJevAppliedLogEnabled(process.env);
   // Capture context if log context is needed, or for applied logging even when Jev is off
@@ -728,6 +735,28 @@ export function jevLastRequestId(point) {
 }
 
 /**
+ * The served model of this process's last answer for the point. Capture it
+ * with an answer the caller keeps for later, whose row is written only after
+ * further requests for the point replaced the point's last answer, and pass
+ * it to recordJevApplied as `servedModel`.
+ */
+export function jevLastModel(point) {
+  return lastModelByPoint.get(point);
+}
+
+/**
+ * Remember the served model of an answered request (the resolver result carries it without
+ * OMC_JEV_ROW_TELEMETRY), for the applied rows of this process: by request_id where the result
+ * echoes one, else as the point's last answer. A degraded result (no answer) remembers nothing.
+ */
+function rememberJevModel(point, parsed) {
+  if (parsed?.mode !== "active") return;
+  const model = typeof parsed.jevModel === "string" && parsed.jevModel !== "" ? parsed.jevModel : null;
+  if (typeof parsed.request_id === "string") modelsByRequestId.set(parsed.request_id, model);
+  lastModelByPoint.set(point, model);
+}
+
+/**
  * Record that this hook acted on an active Jev answer: one line in
  * applied.jsonl next to shadow.jsonl, {ts, point, ...ids, applied}, where
  * `applied` says what the answer changed, typically as {from, to}. Advisory
@@ -740,17 +769,30 @@ export function jevLastRequestId(point) {
  * that request's shadow.jsonl line; a caller that records after a later request
  * for the same point passes the earlier request's id (jevLastRequestId) as
  * `requestId`. Only with OMC_JEV_APPLIED_LOG=1; never throws.
- * `extra` holds top-level fields of the line (such as jev_model, given only
- * with OMC_JEV_ROW_TELEMETRY=1 by the caller). `fallbackLogDir` is the
+ * The line names the served model itself (`jev_model`): the model of the point's last answer in
+ * this process (by `requestId` where the ids travel), `null` when the response named none, and no
+ * field at all when no request of the point was answered here (a marker-only line). An explicit
+ * `servedModel` (a string or null from jevLastModel, captured with the answer the row applies)
+ * replaces the point's last answer: a caller that keeps the row for later, until further requests
+ * for the point have been answered, names the model of its own answer this way. `extra` holds
+ * further top-level fields of the line. `fallbackLogDir` is the
  * directory used when the hook has no Jev log directory (a line written
  * without a Jev request, such as a `use` marker's).
  */
-export function recordJevApplied(point, applied, requestId = lastRequestIds.get(point), extra = {}, fallbackLogDir = undefined) {
+export function recordJevApplied(point, applied, requestId = lastRequestIds.get(point), extra = {}, fallbackLogDir = undefined, servedModel = undefined) {
   if (!isJevAppliedLogEnabled(process.env)) return;
+  const byRequest = typeof requestId === "string" ? modelsByRequestId.get(requestId) : undefined;
+  const served =
+    servedModel !== undefined
+      ? servedModel
+      : byRequest !== undefined
+        ? byRequest
+        : lastModelByPoint.get(point);
   appendJevLogLine("applied.jsonl", {
     ts: new Date().toISOString(),
     point,
     ...(isJevLogContextEnabled(process.env) ? { ...hookLogContext, ...(requestId ? { request_id: requestId } : {}) } : {}),
+    ...(served !== undefined ? { jev_model: served } : {}),
     ...extra,
     applied,
   }, fallbackLogDir);

@@ -3,19 +3,21 @@
  *
  * The corpus (tests/fixtures/shell-guards/corpus.json) is the reference: every case is split by the parser and
  * the split is compared with the one recorded for it, and the number of cases whose split differs from the
- * expected subcommands is compared with the counts recorded in the corpus meta. The subcommand views below
- * repeat the ones of shell-guards-corpus.test.ts, which keeps its own copy, so this file reads the parser
- * directly.
+ * expected subcommands is compared with the counts recorded in the corpus meta. The subcommand views come from
+ * shell-views.ts, the views shell-guards-corpus.test.ts uses too, so both tests read the corpus the same way.
  */
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tokenizeBash, tokenizePowerShell, walkBashParts, wordValue } from '../../scripts/lib/shell-parse.mjs';
-import type { PowerShellSegment, Part, Token } from '../../scripts/lib/shell-parse.mjs';
+import type { Part, Token } from '../../scripts/lib/shell-parse.mjs';
+import { bashSubcommands, psSegmentSubcommands, sameSubcommands } from './shell-views.js';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const parserSource = readFileSync(join(ROOT, 'scripts', 'lib', 'shell-parse.mjs'), 'utf8');
+// The Bash view runs on the tokenizer and the word reader of the parser itself.
+const bashLexer = { tokenizeBash, wordValue };
 
 type CorpusCase = {
   id: string;
@@ -29,75 +31,8 @@ const corpus: { meta: { splitDivergence: { shellChecks: { bash: number; powershe
   readFileSync(join(ROOT, 'tests', 'fixtures', 'shell-guards', 'corpus.json'), 'utf8'),
 );
 
-// Subcommand view of a Bash token list: the operators are the boundaries, redirections and comments carry no
-// subcommand, a word is its value as written in the source, and the command and backtick substitutions inside a
-// word are recorded after the subcommand that holds them.
-function bashSubcommands(source: string, tokens: Token[]): string[][] {
-  const subs: string[][] = [];
-  let current: string[] = [];
-  let pending: string[][] = [];
-  const nested = (parts: Part[]): void => {
-    for (const p of parts) {
-      if ('tokens' in p) pending.push(...bashSubcommands(p.kind === 'backtick' ? p.text.replace(/\\([`\\$])/g, '$1') : source, p.tokens));
-      if ('parts' in p && p.parts) nested(p.parts);
-    }
-  };
-  for (const token of tokens) {
-    if (token.type === 'word') {
-      current.push(wordValue(token, source));
-      nested(token.parts);
-    } else if (token.type === 'op') {
-      if (current.length) subs.push(current);
-      subs.push(...pending);
-      current = [];
-      pending = [];
-    }
-  }
-  if (current.length) subs.push(current);
-  subs.push(...pending);
-  return subs;
-}
-
-// Subcommand view of the PowerShell segments: code is split at ; | ( ) and line breaks, a quoted string or a
-// here-string is one word of the subcommand it sits in (its quotes removed), and a comment carries nothing.
-function psSubcommands(segments: PowerShellSegment[]): string[][] {
-  const subs: string[][] = [];
-  let current: string[] = [];
-  for (const segment of segments) {
-    if (segment.kind === 'code') {
-      const pieces: string[] = segment.text.split(/[;|()\n]+/);
-      pieces.forEach((piece, index) => {
-        for (const word of piece.trim().split(/\s+/)) if (word) current.push(word);
-        if (index < pieces.length - 1 && current.length) {
-          subs.push(current);
-          current = [];
-        }
-      });
-    } else if (segment.kind === 'single' || segment.kind === 'double') {
-      current.push(segment.text.slice(1, -1));
-    } else if (segment.kind === 'here-single' || segment.kind === 'here-double') {
-      current.push(segment.text.slice(2, -2));
-    }
-  }
-  if (current.length) subs.push(current);
-  return subs;
-}
-
-// Comparison view: trimmed words, empty words and empty subcommands dropped.
-function normalized(subcommands: string[][] | null): string[][] {
-  return (subcommands ?? [])
-    .map((words) => words.map((word) => String(word).trim()).filter((word) => word.length > 0))
-    .filter((words) => words.length > 0);
-}
-
-function sameSubcommands(a: string[][] | null, b: string[][] | null): boolean {
-  return JSON.stringify(normalized(a)) === JSON.stringify(normalized(b));
-}
-
 function splitOf(c: CorpusCase): string[][] {
-  return c.shell === 'powershell'
-    ? psSubcommands(tokenizePowerShell(c.command))
-    : bashSubcommands(c.command, tokenizeBash(c.command).tokens);
+  return c.shell === 'powershell' ? psSegmentSubcommands(tokenizePowerShell(c.command)) : bashSubcommands(bashLexer, c.command);
 }
 
 describe('shell-parse.mjs', () => {
@@ -121,7 +56,7 @@ describe('shell-parse.mjs', () => {
   });
 
   it('splits Bash at the operators and keeps a quoted string in one word', () => {
-    const subs = (src: string) => bashSubcommands(src, tokenizeBash(src).tokens);
+    const subs = (src: string) => bashSubcommands(bashLexer, src);
     expect(subs('a | b |& c ; d && e || f & g')).toEqual([['a'], ['b'], ['c'], ['d'], ['e'], ['f'], ['g']]);
     expect(subs('echo "a;b" && ls')).toEqual([['echo', 'a;b'], ['ls']]);
     expect(subs('ls # a ; b')).toEqual([['ls']]);
@@ -129,7 +64,7 @@ describe('shell-parse.mjs', () => {
 
   it('records a command substitution as its own subcommand after the word that holds it', () => {
     const src = 'echo $(ls -l)';
-    expect(bashSubcommands(src, tokenizeBash(src).tokens)).toEqual([['echo', '$(ls -l)'], ['ls', '-l']]);
+    expect(bashSubcommands(bashLexer, src)).toEqual([['echo', '$(ls -l)'], ['ls', '-l']]);
   });
 
   it('walks the parts of a word depth first, the parts of a substitution included', () => {
@@ -206,6 +141,6 @@ describe('shell-parse.mjs', () => {
   });
 
   it('splits PowerShell at the separators outside its quotes', () => {
-    expect(psSubcommands(tokenizePowerShell("ssh h 'a;b'; ls"))).toEqual([['ssh', 'h', 'a;b'], ['ls']]);
+    expect(psSegmentSubcommands(tokenizePowerShell("ssh h 'a;b'; ls"))).toEqual([['ssh', 'h', 'a;b'], ['ls']]);
   });
 });

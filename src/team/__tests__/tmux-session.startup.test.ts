@@ -419,26 +419,32 @@ async function acceptedContext(provider: StartupPaneContext['provider']): Promis
   return { ownership: ownership(), attempt, provider };
 }
 
-async function markProviderExited(attempt: WorkerLaunchAttempt): Promise<void> {
+const providerProcessIdentity = {
+  pid: 999_999,
+  process_start_identity: process.platform === 'darwin' ? 'darwin:1:0' : `${process.platform}:1`,
+  process_group_id: 999_999,
+};
+
+async function markProviderStarted(attempt: WorkerLaunchAttempt): Promise<Record<string, unknown>> {
   const expected = JSON.parse(await readFile(attempt.expectedPath, 'utf8')) as Record<string, unknown>;
-  const processIdentity = {
-    pid: 999_999,
-    process_start_identity: process.platform === 'darwin' ? 'darwin:1:0' : `${process.platform}:1`,
-    process_group_id: 999_999,
-  };
   await writeFile(attempt.startedPath, JSON.stringify({
     ...expected,
     kind: 'worker_launch_provider_started',
-    ...processIdentity,
+    ...providerProcessIdentity,
     written_at: new Date().toISOString(),
   }));
+  return expected;
+}
+
+async function markProviderExited(attempt: WorkerLaunchAttempt): Promise<void> {
+  const expected = await markProviderStarted(attempt);
   await writeFile(`${attempt.startedPath}.terminal`, JSON.stringify({
     ...expected,
     kind: 'worker_launch_provider_terminal',
     outcome: 'exit',
     cleanup_verified: true,
     child_reaped: true,
-    ...processIdentity,
+    ...providerProcessIdentity,
     written_at: new Date().toISOString(),
   }));
 }
@@ -1800,6 +1806,55 @@ describe('worker pane startup safety', () => {
       expect(tmuxState.args.some(args => args[0] === 'send-keys')).toBe(false);
     },
   );
+
+  strictTmuxIt('probes a blank grok pane as busy while its provider process runs', async () => {
+    const context = await acceptedContext('grok');
+    await markProviderStarted(context.attempt);
+    tmuxState.captures = [''];
+
+    await expect(probeStartupPaneActivity(context)).resolves.toBe('busy');
+    expect(tmuxState.args.some(args => args[0] === 'send-keys')).toBe(false);
+  });
+
+  strictTmuxIt('keeps busy grace for a running grok provider while its pane is in copy mode', async () => {
+    const context = await acceptedContext('grok');
+    await markProviderStarted(context.attempt);
+    tmuxState.paneMode = '1\n';
+
+    await expect(probeStartupPaneActivity(context)).resolves.toBe('busy');
+    expect(tmuxState.args.some(args => args[0] === 'capture-pane')).toBe(false);
+    expect(tmuxState.args.some(args => args[0] === 'send-keys')).toBe(false);
+  });
+
+  strictTmuxIt('does not grant busy grace to a grok pane in copy mode without a running provider', async () => {
+    const context = await acceptedContext('grok');
+    tmuxState.paneMode = '1\n';
+
+    await expect(probeStartupPaneActivity(context)).resolves.toBe('unknown');
+  });
+
+  strictTmuxIt('reports a blank grok pane as dead once its provider process exited', async () => {
+    const context = await acceptedContext('grok');
+    await markProviderExited(context.attempt);
+    tmuxState.captures = [''];
+
+    await expect(probeStartupPaneActivity(context)).resolves.toBe('dead');
+  });
+
+  strictTmuxIt('does not probe a blank grok pane as busy without a running provider process', async () => {
+    const context = await acceptedContext('grok');
+    tmuxState.captures = [''];
+
+    await expect(probeStartupPaneActivity(context)).resolves.toBe('unknown');
+  });
+
+  strictTmuxIt('does not grant busy grace to a running grok provider held at a trust prompt', async () => {
+    const context = await acceptedContext('grok');
+    await markProviderStarted(context.attempt);
+    tmuxState.captures = ['Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No, quit\n'];
+
+    await expect(probeStartupPaneActivity(context)).resolves.toBe('idle');
+  });
 
   strictTmuxIt('does not retry Enter for unrelated pane text', async () => {
     const context = await acceptedContext('claude');

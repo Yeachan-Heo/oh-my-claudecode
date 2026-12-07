@@ -244,6 +244,12 @@ describe('a private path in the text of Jev and of the host', () => {
     expect(run.written).not.toContain('/data/clients');
   }, 20000);
 
+  it('is left out of the record of the usage without the switch of Jev too', async () => {
+    const run = await compact([bash('cat /data/clients/list.csv'), bash('cat notes.txt')], { env: {}, jev: { model: 'jev-latest (/data/clients/x)' } });
+    expect(run.record).toMatchObject({ result: 'jev', requests: 1, jev_usage: [{ model: '[line omitted: secret path]', input_tokens: null, output_tokens: null, cost_usd: null }] });
+    expect(run.written).not.toContain('/data/clients');
+  }, 20000);
+
   it.each([
     ['an error of the host', () => { throw new Error("EACCES: permission denied, open '/data/clients/state/x.json'"); }, 'host_error'],
     ['the text of a skip of the host', async () => ({ skip: 'compaction skipped: transcript at /data/clients/state/transcript.jsonl is locked' }), 'host_skipped'],

@@ -50,7 +50,9 @@ Per role (canonical names: `orchestrator`, `planner`, `analyst`, `architect`,
   the wizard offers model-only for that role
 - `reasoningEffort`: per-provider only — Claude `low|medium|high|xhigh|max`,
   Codex `low|medium|high|xhigh|max|ultra`, Antigravity
-  `low|medium|high|max`; Gemini, Grok, and Cursor accept no effort field.
+  `low|medium|high|max`, Grok `none|minimal|low|medium|high|xhigh|max`
+  (each Grok model accepts a subset; Grok rejects the rest when the worker
+  starts); Gemini and Cursor accept no effort field.
   Offer only the seated provider's set — an off-list value is rejected at
   config load by `validateTeamConfig`, before any team starts
 - unset roles keep their defaults; routing is resolved once at team start and

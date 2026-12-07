@@ -28,6 +28,7 @@ import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { processPermissionRequest } from '../../src/hooks/permission-handler/index.js';
 import type { PermissionRequestInput } from '../../src/hooks/permission-handler/index.js';
+import { bashSubcommands, normalized, psSegmentSubcommands, sameSubcommands } from './shell-views.js';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -41,7 +42,8 @@ const guardrailSource = readFileSync(join(ROOT, 'scripts', 'git-guardrails.mjs')
 
 type RecordedCase = {
   id: string;
-  source: 'cases-txt' | 'local-quotes-file' | 'review-threads' | 'destructive-git';
+  source: 'cases-txt' | 'local-quotes-file' | 'review-threads' | 'repo-tests' | 'heredoc-parts' | 'destructive-git';
+  origin?: string;
   shell: 'bash' | 'powershell';
   command: string;
   expectedSubcommands: string[][];
@@ -119,87 +121,27 @@ function guardrailSplit(source: string, command: string): string[][] {
   return context.result.shellCommands(command);
 }
 
-// Subcommand view over the token list of shell-checks.mjs: op tokens are the boundaries,
-// redirections and comments carry no subcommand. Word values keep the source text: wordValue
-// with the source spells every expansion as written. Command substitutions and backticks in
-// word parts carry nested token streams, recorded recursively after their subcommand, so a
-// change of the nested parsing alters the snapshot.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function bashTokenSubcommands(lib: any, source: string, tokens: any[]): string[][] {
-  const subs: string[][] = [];
-  let current: string[] = [];
-  let pending: string[][] = [];
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const nested = (parts: any[]): void => {
-    for (const p of parts) {
-      if (p.tokens) pending.push(...bashTokenSubcommands(lib, p.kind === 'backtick' ? p.text.replace(/\\([`\\$])/g, '$1') : source, p.tokens));
-      if (p.parts) nested(p.parts);
-    }
-  };
-  for (const token of tokens) {
-    if (token.type === 'word') {
-      current.push(lib.wordValue(token, source));
-      nested(token.parts);
-    } else if (token.type === 'op') {
-      if (current.length) subs.push(current);
-      subs.push(...pending);
-      current = [];
-      pending = [];
-    }
-  }
-  if (current.length) subs.push(current);
-  subs.push(...pending);
-  return subs;
-}
-
-// Subcommand view over the segment list of tokenizePowerShell: code segments split on the
-// operator characters except &, the call operator, which stays a word of its subcommand (the
-// corpus convention), quoted spans join as single words, comments carry nothing.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function psSegmentSubcommands(segments: any[]): string[][] {
-  const subs: string[][] = [];
-  let current: string[] = [];
-  for (const segment of segments) {
-    if (segment.kind === 'code') {
-      const pieces: string[] = segment.text.split(/[;|()\n]+/);
-      pieces.forEach((piece, index) => {
-        for (const word of piece.trim().split(/\s+/)) if (word) current.push(word);
-        if (index < pieces.length - 1 && current.length) {
-          subs.push(current);
-          current = [];
-        }
-      });
-    } else if (segment.kind === 'single' || segment.kind === 'double') {
-      current.push(segment.text.slice(1, -1));
-    } else if (segment.kind === 'here-single' || segment.kind === 'here-double') {
-      current.push(segment.text.slice(2, -2));
-    }
-  }
-  if (current.length) subs.push(current);
-  return subs;
-}
-
-// Comparison view: trimmed words, empty words and empty subcommands dropped.
-function normalized(subcommands: string[][] | null): string[][] {
-  return (subcommands ?? [])
-    .map((words) => words.map((word) => String(word).trim()).filter((word) => word.length > 0))
-    .filter((words) => words.length > 0);
-}
-
-function sameSubcommands(a: string[][] | null, b: string[][] | null): boolean {
-  return JSON.stringify(normalized(a)) === JSON.stringify(normalized(b));
-}
-
 let gitDir = '';
+let previousConfigDir: string | undefined;
 
 beforeAll(() => {
+  previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
   gitDir = mkdtempSync(join(tmpdir(), 'shell-guards-corpus-'));
   mkdirSync(join(gitDir, '.claude'), { recursive: true });
   execFileSync('git', ['init', '-q'], { cwd: gitDir, stdio: 'ignore' });
+  // processPermissionRequest reads the global Claude settings from CLAUDE_CONFIG_DIR (~/.claude when it is unset).
+  // A permissions.ask rule there turns an allow into none, so the replay reads an empty directory of its own.
+  const configDir = join(gitDir, 'claude-config');
+  mkdirSync(configDir);
+  process.env.CLAUDE_CONFIG_DIR = configDir;
 });
 
 afterAll(() => {
-  if (gitDir) rmSync(gitDir, { recursive: true, force: true });
+  if (gitDir) {
+    if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+    rmSync(gitDir, { recursive: true, force: true });
+  }
 });
 
 function permDecision(command: string): 'allow' | 'deny' | 'none' {
@@ -239,7 +181,7 @@ function observedSplits(c: RecordedCase): RecordedCase['splits'] {
     };
   }
   return {
-    shellChecks: bashTokenSubcommands(lib, c.command, lib.tokenizeBash(c.command).tokens),
+    shellChecks: bashSubcommands(lib, c.command),
     gitGuardrails: guardrailSplit(guardrailSource, c.command),
   };
 }
@@ -289,12 +231,22 @@ describe('shell guards corpus', () => {
       expect(normalized(c.expectedSubcommands).length, c.id).toBeGreaterThan(0);
     }
     expect(String(corpus.meta.splitDivergence.permissionHandler)).toContain('not observable');
+
+    // The origin of every repo-tests case names the file and line of the test it was taken from, and
+    // that line holds the command, so a moved test cannot leave a stale reference behind.
+    for (const c of corpus.cases.filter((x) => x.source === 'repo-tests')) {
+      const match = /^(\S+):(\d+)( \(.*\))?$/.exec(c.origin ?? '');
+      expect(match, `${c.id} origin`).not.toBeNull();
+      const line = readFileSync(join(ROOT, match![1]), 'utf8').split('\n')[Number(match![2]) - 1] ?? '';
+      expect(line, `${c.id} origin line`).toContain(`'${c.command}'`);
+    }
   });
 
-  // The guards that do not use bash: the powershell checks and, for the bash cases, the
-  // permission-handler and git-guardrails and provider-guard decisions and the git-guardrails
-  // split (its parser runs in a fresh vm context). A host without bash runs this describe too;
-  // only the shellChecks share of the bash cases needs bash (the bash describe below).
+  // The guards that do not need a bash executable: the powershell checks; for the bash cases the
+  // shellChecks split (pure tokenizer), the permission-handler, git-guardrails and provider-guard
+  // decisions and the git-guardrails split (its parser runs in a fresh vm context). A host without
+  // bash runs this test too; only the shellChecks decisions of the bash cases need bash (the
+  // replay below).
   it.each(corpus.cases.map((c) => [c.id, c] as const))('%s: bash-independent decisions and splits match the recording', (_id, c) => {
     if (c.shell === 'powershell') {
       expect(
@@ -311,10 +263,28 @@ describe('shell guards corpus', () => {
     expect(gitGuardrailsDecision(c.command), `${c.id} gitGuardrails decision`).toEqual(c.decisions.gitGuardrails);
     expect(providerDecision(c.command), `${c.id} providerBashGuard decision`).toEqual(c.decisions.providerBashGuard?.decision);
     expect(guardrailSplit(guardrailSource, c.command), `${c.id} gitGuardrails split`).toEqual(c.splits.gitGuardrails);
+    expect(bashSubcommands(lib, c.command), `${c.id} shellChecks split`).toEqual(c.splits.shellChecks);
+  });
+
+  it('records the split divergence of every observable guard', () => {
+    const counts: Record<string, Record<string, number>> = {
+      shellChecks: { bash: 0, powershell: 0 },
+      gitGuardrails: { bash: 0 },
+    };
+    for (const c of corpus.cases) {
+      const key = c.shell === 'powershell' ? 'powershell' : 'bash';
+      const observed = observedSplits(c);
+      for (const name of ['shellChecks', 'gitGuardrails'] as const) {
+        if (observed[name] === null) continue;
+        if (!sameSubcommands(observed[name], c.expectedSubcommands)) counts[name][key] += 1;
+      }
+    }
+    const { permissionHandler: _note, ...recorded } = corpus.meta.splitDivergence;
+    expect(counts).toEqual(recorded);
   });
 
   describe.skipIf(!bashPath)('bash shellChecks replay', () => {
-    it.each(corpus.cases.filter((c) => c.shell === 'bash').map((c) => [c.id, c] as const))('%s: shellChecks decisions and splits match the recording', (_id, c) => {
+    it.each(corpus.cases.filter((c) => c.shell === 'bash').map((c) => [c.id, c] as const))('%s: shellChecks decisions match the recording', (_id, c) => {
       expect(
         {
           win: lib.checkBashCommand(c.command, { platform: 'win32', bashPath, timeoutMs: 15000, cwd: gitDir }).decision,
@@ -322,24 +292,6 @@ describe('shell guards corpus', () => {
         },
         `${c.id} shellChecks decision`,
       ).toEqual(c.decisions.shellChecks);
-      expect(bashTokenSubcommands(lib, c.command, lib.tokenizeBash(c.command).tokens), `${c.id} shellChecks split`).toEqual(c.splits.shellChecks);
-    });
-
-    it('records the split divergence of every observable guard', () => {
-      const counts: Record<string, Record<string, number>> = {
-        shellChecks: { bash: 0, powershell: 0 },
-        gitGuardrails: { bash: 0 },
-      };
-      for (const c of corpus.cases) {
-        const key = c.shell === 'powershell' ? 'powershell' : 'bash';
-        const observed = observedSplits(c);
-        for (const name of ['shellChecks', 'gitGuardrails'] as const) {
-          if (observed[name] === null) continue;
-          if (!sameSubcommands(observed[name], c.expectedSubcommands)) counts[name][key] += 1;
-        }
-      }
-      const { permissionHandler: _note, ...recorded } = corpus.meta.splitDivergence;
-      expect(counts).toEqual(recorded);
     });
   });
 });

@@ -194,6 +194,6 @@ describe('hook scripts with OMC_JEV_LOG_CONTEXT=1', () => {
     const { hook, point, input } = CASES[0];
     await runHook(context, hook, input(context.cwd), point);
     const [line] = pointLines(context, point);
-    expect(Object.keys(line)).toEqual(['ts', 'point', 'mode', 'state', 'heuristic', 'jev', 'answers', 'durationMs']);
+    expect(Object.keys(line)).toEqual(['ts', 'point', 'mode', 'state', 'heuristic', 'jev', 'answers', 'durationMs', 'model']);
   }, 60_000);
 });

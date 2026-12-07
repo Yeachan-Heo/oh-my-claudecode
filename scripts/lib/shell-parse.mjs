@@ -4,10 +4,10 @@
 // (its types are in shell-parse.d.mts). It only splits text into tokens and segments and decides nothing; the checks that
 // read the tokens are in shell-checks.mjs.
 //
-// Exports: tokenizeBash, wordText, wordValue, walkBashParts and walkParts (Bash), tokenizePowerShell (PowerShell).
+// Exports: tokenizeBash, wordText, wordValue, walkBashParts and walkParts (Bash), tokenizePowerShell (PowerShell), MAX_NESTING (the nesting limit of both tokenizers).
 // The shapes of the Bash tokens are documented in the comment that starts the Bash tokenizer below.
 
-const MAX_NESTING = 64; // deeper $( ${ " ` nesting stops the tokenizer (error too-deep) instead of overflowing the stack
+export const MAX_NESTING = 64; // deeper $( ${ " ` nesting stops the tokenizer (error too-deep) instead of overflowing the stack
 const ARITH_SCAN_MAX = 2000; // longest (( ... )) or $(( ... )) the tokenizer looks for
 const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together: a run of thousands of '(' stays cheap
 
@@ -443,7 +443,8 @@ class BashLexer {
   }
 
   // The parts of the text from this.i up to the closing character, which is consumed (closed: true). open is the character that
-  // nests (a '[' for $[...], null for ${...}). quoted: a single quote is data, as in double quotes and here-document bodies.
+  // nests (a '[' for $[...], null for ${...}). quoted: a single quote is data, as in double quotes and here-document bodies; a
+  // $'...' is still read as ANSI-C there, as the CR check of shell-checks.mjs expects.
   // Unclosed: closed: false, and this.i is at the end of the text.
   matched(close, open, quoted) {
     const s = this.s;
@@ -463,7 +464,7 @@ class BashLexer {
       if (c === '"') { flush(); parts.push(this.double(false)); continue; }
       if (c === '`') { flush(); parts.push(this.backtick()); continue; }
       if (c === '$') {
-        if (!quoted && s[this.i + 1] === "'") { flush(); parts.push(this.ansi()); continue; }
+        if (s[this.i + 1] === "'") { flush(); parts.push(this.ansi()); continue; }
         const at = this.i;
         const p = this.dollar(quoted);
         if (p) { flush(at); parts.push(p); continue; }
@@ -524,7 +525,8 @@ class BashLexer {
       const closed = this.i < this.n && s[this.i] === ')';
       if (closed) this.i++;
       else this.errors.push({ kind: 'unterminated', what: '(', start });
-      const group = { kind: 'group', text: s.slice(start, this.i), start, end: this.i, closed, parts: closed ? parts : undefined };
+      const group = { kind: 'group', text: s.slice(start, this.i), start, end: this.i, closed };
+      if (closed) group.parts = parts;
       return group;
     } finally {
       this.leave();

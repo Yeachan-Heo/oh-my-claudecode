@@ -35,8 +35,8 @@ import { dirname, join } from 'node:path';
 import { DEV_FILE_TOOLS, checkBashDevPath, checkDevFileTool } from './dev-guard.mjs';
 import { tokenizeBash, tokenizePowerShell, walkBashParts, walkParts } from './shell-parse.mjs';
 
-// The tokenizers are defined in shell-parse.mjs. They stay exported from this module for dev-guard.mjs and the tests that import it.
-export { tokenizeBash, tokenizePowerShell, walkBashParts, wordText, wordValue } from './shell-parse.mjs';
+// The tokenizers, their walkers and MAX_NESTING are defined in shell-parse.mjs. They stay exported from this module for dev-guard.mjs and the tests that import it.
+export { MAX_NESTING, tokenizeBash, tokenizePowerShell, walkBashParts, walkParts, wordText, wordValue } from './shell-parse.mjs';
 
 export const SHELL_CHECKS_ENV = 'OMC_SHELL_CHECKS';
 export const LENGTH_DENY_AT = 7700; // effective length from which a Bash command is denied on Windows
