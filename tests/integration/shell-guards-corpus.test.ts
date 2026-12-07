@@ -329,6 +329,15 @@ describe('shell guards corpus', () => {
       expect(normalized(c.expectedSubcommands).length, c.id).toBeGreaterThan(0);
     }
     expect(String(corpus.meta.splitDivergence.permissionHandler)).toContain('not observable');
+
+    // The origin of every repo-tests case names the file and line of the test it was taken from, and
+    // that line holds the command, so a moved test cannot leave a stale reference behind.
+    for (const c of corpus.cases.filter((x) => x.source === 'repo-tests')) {
+      const match = /^(\S+):(\d+)( \(.*\))?$/.exec(c.origin ?? '');
+      expect(match, `${c.id} origin`).not.toBeNull();
+      const line = readFileSync(join(ROOT, match![1]), 'utf8').split('\n')[Number(match![2]) - 1] ?? '';
+      expect(line, `${c.id} origin line`).toContain(`'${c.command}'`);
+    }
   });
 
   // The guards that do not need a bash executable: the powershell checks; for the bash cases the
