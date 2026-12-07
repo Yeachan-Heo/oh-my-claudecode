@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { parseJevConfig } from '../../hooks/jev/config.js';
 import { diagnoseJev, doctorJevCommand, type JevCheck } from '../commands/doctor-jev.js';
 import { holdsPartOfKey, jevEnvironment, type JevRegistry } from '../commands/jev-status.js';
 
@@ -477,6 +478,30 @@ describe('the key check of the doctor, beyond the endpoint and the model', () =>
     expect(await doctorJevCommand({}, env, fakeFetch(status(200)).fetchFn)).toBe(0);
     const printed = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
     expect(printed).not.toContain('undefined');
+  });
+});
+
+describe('the settings env block the doctor reads', () => {
+  it('reads OMC_STATE_DIR from settings.json, so its configuration resolves the log directory the hooks use', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jev-doctor-state-'));
+    try {
+      const central = join(dir, 'central');
+      writeFileSync(join(dir, 'settings.json'), JSON.stringify({ env: { OMC_STATE_DIR: central, TYPESAFE_API_KEY: KEY, ...enabled } }));
+      const env = jevEnvironment({}, join(dir, 'settings.json')).env;
+      // What a hook resolves: Claude Code gives the hook the env block, so its process environment holds OMC_STATE_DIR.
+      vi.stubEnv('OMC_STATE_DIR', central);
+      vi.stubEnv('OMC_JEV_LOG_DIR', '');
+      const hookLogDir = parseJevConfig(process.env).logDir;
+      vi.unstubAllEnvs();
+
+      expect(parseJevConfig(env).logDir).toBe(hookLogDir);
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      const { fetchFn, calls } = fakeFetch(status(200));
+      expect(await doctorJevCommand({ json: true }, env, fetchFn)).toBe(0);
+      expect(calls).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

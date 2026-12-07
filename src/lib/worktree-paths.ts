@@ -1259,10 +1259,11 @@ export function getProjectIdentifier(worktreeRoot?: string): string {
  * survives worktree deletion.
  *
  * @param worktreeRoot - Optional worktree root
+ * @param env - The environment OMC_STATE_DIR is read from (default: the process environment)
  * @returns Absolute path to the omc root directory
  */
-export function getOmcRoot(worktreeRoot?: string): string {
-  const customDir = process.env.OMC_STATE_DIR;
+export function getOmcRoot(worktreeRoot?: string, env: NodeJS.ProcessEnv = process.env): string {
+  const customDir = env.OMC_STATE_DIR;
   if (customDir) {
     // Centralized state lives at $OMC_STATE_DIR/{projectId} — outside the
     // working tree — so the #3349 stray-`.omc`-in-submodule problem does not

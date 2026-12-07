@@ -175,17 +175,20 @@ export function holdsPartOfKey(text: string, apiKey: string | null): boolean {
   return false;
 }
 
-/** The Jev variables: TYPESAFE_API_KEY and every OMC_JEV* name. */
-function isJevName(name: string): boolean {
-  return name === 'TYPESAFE_API_KEY' || name.startsWith('OMC_JEV');
+/**
+ * The variables taken from the env block: TYPESAFE_API_KEY, every OMC_JEV* name, and OMC_STATE_DIR, the one variable
+ * outside the Jev names that places a Jev directory (the log directory is state/jev under the OMC root, getOmcRoot).
+ */
+function isSettingsEnvName(name: string): boolean {
+  return name === 'TYPESAFE_API_KEY' || name === 'OMC_STATE_DIR' || name.startsWith('OMC_JEV');
 }
 
 /**
- * The environment the Jev commands read: the process environment first, then the Jev variables of the env block
- * of the settings file (settings.json in the Claude Code configuration directory, the file the rest of the CLI
- * reads). A variable the process environment sets to a non-empty value keeps it; an unset or empty one takes the
- * settings value. Claude Code starts the hooks with the same env block, so both read the same values. Project
- * settings (.claude/settings.json) are not read.
+ * The environment the Jev commands read: the process environment first, then the variables of the env block of the
+ * settings file (settings.json in the Claude Code configuration directory, the file the rest of the CLI reads; see
+ * isSettingsEnvName). A variable the process environment sets to a non-empty value keeps it; an unset or empty one
+ * takes the settings value. Claude Code starts the hooks with the same env block, so the hooks resolve the same
+ * directories. Project settings (.claude/settings.json) are not read.
  */
 export function jevEnvironment(
   processEnv: NodeJS.ProcessEnv,
@@ -202,7 +205,7 @@ export function jevEnvironment(
   }
   const env: NodeJS.ProcessEnv = { ...processEnv };
   for (const [name, value] of Object.entries(block)) {
-    if (!isJevName(name) || (typeof value !== 'string' && typeof value !== 'number')) continue;
+    if (!isSettingsEnvName(name) || (typeof value !== 'string' && typeof value !== 'number')) continue;
     if (env[name] === undefined || env[name] === '') env[name] = String(value);
   }
   return { env, settingsFile: { path: settingsPath, state } };

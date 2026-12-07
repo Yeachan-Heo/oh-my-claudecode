@@ -175,7 +175,7 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig 
     pointExcerptChars,
     endpoint: env.OMC_JEV_ENDPOINT || JEV_DEFAULT_ENDPOINT,
     model: (env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL,
-    logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(), 'state', 'jev'),
+    logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(undefined, env), 'state', 'jev'),
     logMaxBytes: positiveInt(env.OMC_JEV_LOG_MAX_MB, 0, MAX_LOG_MB) * BYTES_PER_MB,
     logContext: isJevLogContextEnabled(env),
   };

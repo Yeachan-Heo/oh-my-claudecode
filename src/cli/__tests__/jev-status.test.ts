@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { breakerSettings, minuteKey } from '../../../scripts/lib/jev-breaker.mjs';
+import { parseJevConfig } from '../../hooks/jev/config.js';
 import { collectJevStatus, holdsPartOfKey, jevEnvironment, jevStatusCommand, renderJevStatus, withholdKeyFragments, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-test-SECRET-KEY-8f3a2c91';
@@ -12,6 +13,7 @@ const WITHHELD = '[withheld: it holds part of the key]';
 
 const JEV_ENV_NAMES = [
   'TYPESAFE_API_KEY',
+  'OMC_STATE_DIR',
   'OMC_JEV',
   'OMC_JEV_ENDPOINT',
   'OMC_JEV_MODEL',
@@ -229,6 +231,13 @@ describe('jevEnvironment', () => {
     expect(source.env.OMC_JEV_MODEL).toBeUndefined();
   });
 
+  it('takes OMC_STATE_DIR from the settings env block, and a non-empty process value wins over it', () => {
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: '/settings/state' } }));
+    expect(jevEnvironment({}, settingsPath()).env.OMC_STATE_DIR).toBe('/settings/state');
+    expect(jevEnvironment({ OMC_STATE_DIR: '' }, settingsPath()).env.OMC_STATE_DIR).toBe('/settings/state');
+    expect(jevEnvironment({ OMC_STATE_DIR: '/process/state' }, settingsPath()).env.OMC_STATE_DIR).toBe('/process/state');
+  });
+
   it('reads the Jev variables from the settings env block through the status command, when the process has none', async () => {
     mkdirSync(join(dir, 'claude'), { recursive: true });
     writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' } }));
@@ -253,6 +262,87 @@ describe('jevEnvironment', () => {
       env: { OMC_JEV: 'intent' },
       settingsFile: { path: settingsPath(), state: 'unreadable' },
     });
+  });
+});
+
+describe('the log directory when OMC_STATE_DIR is set only in settings.json', () => {
+  const settingsPath = () => join(dir, 'settings.json');
+
+  /** The log directory a hook resolves: Claude Code gives a hook the env block, so its process environment holds OMC_STATE_DIR. */
+  function hookLogDirFor(stateDir: string): string {
+    vi.stubEnv('OMC_STATE_DIR', stateDir);
+    try {
+      return parseJevConfig(process.env).logDir;
+    } finally {
+      vi.stubEnv('OMC_STATE_DIR', '');
+    }
+  }
+
+  function writeHookLog(logDir: string): void {
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      join(logDir, 'shadow.jsonl'),
+      [
+        JSON.stringify({ ts: '2026-12-07T09:00:00.000Z', point: 'intent', model: 'served-model-a' }),
+        JSON.stringify({ ts: '2026-12-07T09:30:00.000Z', point: 'intent', mode: 'degraded', error: { kind: 'timeout' } }),
+      ].join('\n') + '\n',
+    );
+  }
+
+  it('status reads the log under the state root that the hooks use, and shows its last model and last error', () => {
+    const central = join(dir, 'central');
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: central, TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    stubJevEnv({ OMC_JEV_LOG_DIR: '' });
+    const hookLogDir = hookLogDirFor(central);
+    writeHookLog(hookLogDir);
+
+    const status = collectJevStatus(jevEnvironment({}, settingsPath()).env, NOW);
+
+    expect(status.logDir).toBe(hookLogDir);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T09:00:00.000Z', model: 'served-model-a' });
+    expect(status.lastError).toEqual({ ts: '2026-12-07T09:30:00.000Z', point: 'intent', detail: 'timeout' });
+  });
+
+  it('the status command reads the same log directory from the settings file of CLAUDE_CONFIG_DIR', async () => {
+    const central = join(dir, 'central');
+    mkdirSync(join(dir, 'claude'), { recursive: true });
+    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_STATE_DIR: central, TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    stubJevEnv({ OMC_JEV_LOG_DIR: '' });
+    const hookLogDir = hookLogDirFor(central);
+    writeHookLog(hookLogDir);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    expect(await jevStatusCommand({ json: true })).toBe(0);
+
+    const printed = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as { logDir: string; lastError: unknown };
+    expect(printed.logDir).toBe(hookLogDir);
+    expect(printed.lastError).toEqual({ ts: '2026-12-07T09:30:00.000Z', point: 'intent', detail: 'timeout' });
+  });
+
+  it('keeps the OMC_STATE_DIR of the process environment over the one in settings.json', () => {
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: join(dir, 'settings-central'), TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    const processCentral = join(dir, 'process-central');
+
+    const status = collectJevStatus(jevEnvironment({ OMC_STATE_DIR: processCentral }, settingsPath()).env, NOW);
+
+    expect(status.logDir.startsWith(processCentral)).toBe(true);
+    expect(status.logDir).not.toContain('settings-central');
+  });
+
+  it('withholds a key fragment that the centralized state root from settings.json holds', () => {
+    const fragment = KEY.slice(-8);
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: join(dir, `state-${fragment}`), TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+
+    const status = collectJevStatus(jevEnvironment({}, settingsPath()).env, NOW);
+    const text = renderJevStatus(status, KEY);
+    const json = JSON.stringify(status);
+
+    expect(status.logDir).toBe(WITHHELD);
+    expect(text).toContain(`Log directory: ${WITHHELD}`);
+    for (const output of [text, json]) {
+      expect(output).not.toContain(fragment);
+      expect(holdsPartOfKey(output, KEY)).toBe(false);
+    }
   });
 });
 

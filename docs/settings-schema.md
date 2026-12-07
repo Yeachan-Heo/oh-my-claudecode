@@ -131,6 +131,7 @@ Jev reads the variables below from the process environment first. A variable tha
 | `OMC_JEV_BREAKER` | off | `1` turns on the circuit breaker shared by every process of the machine. After a 429 or 5xx response it holds requests back for 60 seconds, and after 401, 402 or 403 for 600 seconds, unless the response gives a usable `Retry-After` (capped at 1800 seconds). |
 | `OMC_JEV_MAX_RPM` | none (no limit) | Requests per UTC minute for the whole machine, by point priority. |
 | `OMC_JEV_BREAKER_DIR` | `~/.omc/state/jev/breaker` | Replaces the breaker's state directory; meant for tests. |
+| `OMC_STATE_DIR` | unset (`.omc/` in the project) | Centralized OMC state root, `$OMC_STATE_DIR/<project>/`. The Jev log directory lies under it, so the commands read it from the same block as the Jev variables. |
 | `OMC_JEV_LOG_DIR` | `state/jev` under the OMC root | Directory of the Jev logs, including `shadow.jsonl`. |
 | `OMC_JEV_LOG_MAX_MB` | unset (no rotation) | Size limit in MiB of each Jev log file; a larger file is renamed before the next append. |
 | `OMC_JEV_QUIET` | unset | `1` silences the stderr warnings about these variables. |
