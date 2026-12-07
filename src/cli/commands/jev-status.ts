@@ -219,16 +219,18 @@ export function keyCheckedWarning(env: NodeJS.ProcessEnv): (message: string) => 
 
 /**
  * Whether `text` holds part of the API key: a run of 8 of its characters, with white space and control characters removed
- * first, so a key split by them is still found. A key shorter than 8 characters is held only as a whole word. Such text
+ * first, so a key split by them is still found. A key shorter than 8 characters is held only as a whole word, in the text as it
+ * is or with white space removed. Such text
  * is never shown. A blank key holds nothing.
  */
 export function holdsPartOfKey(text: string, apiKey: string | null): boolean {
   const key = (apiKey ?? '').replace(/[\s\p{Cc}]+/gu, '');
   if (key === '') return false;
   if (key.length < 8) {
-    // A key shorter than 8 characters is held only as a whole word of the text, so a word that merely contains it is shown.
+    // A key shorter than 8 characters is held only as a whole word, in the text as it is or with white space removed: a key
+    // split by white space, such as 'ok model' printed as 'ok   model', is then held. A word that merely contains the key is shown.
     const word = new RegExp(`(?<![\\p{L}\\p{N}])${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'u');
-    return word.test(text);
+    return word.test(text) || word.test(text.replace(/[\s\p{Cc}]+/gu, ''));
   }
   const squeezed = text.replace(/[\s\p{Cc}]+/gu, '');
   const size = Math.min(8, key.length);

@@ -731,6 +731,43 @@ describe('the label, the heading and the mark that the key equals, in the doctor
   });
 });
 
+/** The lines `omc doctor jev` prints with `env`, colour codes removed: what the reader sees. The probe answers 200 with `body`. */
+async function seenLines(env: NodeJS.ProcessEnv, body: string | null = null): Promise<string[]> {
+  const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const { fetchFn } = fakeFetch(() => new Response(body, { status: 200 }));
+  expect(await doctorJevCommand({}, env, fetchFn)).toBe(0);
+  return logSpy.mock.calls
+    .map((call) => String(call[0]).replace(/\u001b\[[0-9;]*m/g, ''))
+    .join('\n')
+    .split('\n');
+}
+
+describe('the whole check line, its mark included, in the doctor text', () => {
+  it('withholds the skipped model line when the key is skipmodel, which the skip mark and the id model make up together', async () => {
+    const lines = await seenLines(envFor({ TYPESAFE_API_KEY: 'skipmodel' }));
+    expect(lines).toContain(WITHHELD);
+    for (const line of lines) expect(holdsPartOfKey(line, 'skipmodel')).toBe(false);
+  });
+
+  it.each(['okmodel', 'ok model'])('withholds the ok model line when the key is %s, which the ok mark and the id model make up together', async (key) => {
+    const lines = await seenLines(envFor({ ...enabled, TYPESAFE_API_KEY: key }), '{}');
+    expect(lines).toContain(WITHHELD);
+    for (const line of lines) expect(holdsPartOfKey(line, key)).toBe(false);
+  });
+
+  it('withholds the line when the key runs from the id into the start of the model value', async () => {
+    const lines = await seenLines(envFor({ TYPESAFE_API_KEY: 'model:gpt-5', OMC_JEV_MODEL: 'gpt-5-mini' }));
+    expect(lines).toContain(WITHHELD);
+    expect(lines.join('\n')).not.toContain('gpt-5');
+    for (const line of lines) expect(holdsPartOfKey(line, 'model:gpt-5')).toBe(false);
+  });
+
+  it('masks only the value of an ordinary key that the model holds: the label and the mark stay', async () => {
+    const lines = await seenLines(envFor({ ...enabled, TYPESAFE_API_KEY: KEY, OMC_JEV_MODEL: `jev-${KEY}` }), '{}');
+    expect(lines).toContain(`  ok   model: ${WITHHELD} accepted by the endpoint (it named no served model, so the calibration is not compared)`);
+  });
+});
+
 /** Words the output prints, each of them a value a key may equal: the output must not show such a key in any form. */
 const COLLIDING_KEYS = ['key', 'set', 'withheld', 'ok', 'unset', '***', '[withheld]'];
 

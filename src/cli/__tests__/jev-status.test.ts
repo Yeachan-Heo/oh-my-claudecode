@@ -1084,6 +1084,13 @@ describe('the key check of joined lines, numbers, short keys and the env block',
     expect(withholdKeyFragments({ path: '/x/abcdef' }, 'abc')).toEqual({ path: '/x/abcdef' });
   });
 
+  it('holds a key shorter than 8 characters that white space splits in the text, and still shows a word that only contains it', () => {
+    expect(holdsPartOfKey('  ok   model: x', 'ok model')).toBe(true);
+    expect(holdsPartOfKey('  ok   model: x', 'okmodel')).toBe(true);
+    expect(holdsPartOfKey('this is ok', 'ok')).toBe(true);
+    expect(holdsPartOfKey('ab cdef', 'abc')).toBe(false);
+  });
+
   it('keeps a state that a short key only contains in the status and in the text', () => {
     const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'act', OMC_JEV: 'intent:active' }), NOW);
     expect(status.state).toBe('active');
