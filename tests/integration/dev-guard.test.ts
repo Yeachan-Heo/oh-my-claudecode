@@ -216,6 +216,8 @@ const BLOCKED: string[] = [
   'unzip a.zip -x etc/x -P dev/null -d /', 'sudo unzip -o a.zip -P dev/null -d /',
   // --to-command runs for the members of an extraction to files, in every spelling of the extraction
   "tar --get -f a.tar --to-command='rm /dev/null'", "tar xf a.tar --to-command='rm /dev/null'", "tar --extract -f a.tar --to-command 'rm /dev/null'", "tar -xf a.tar rel/x --to-command='rm /dev/null'", "tar -xvf a.tar --to-c='rm /dev/null'",
+  // a substitution in an arithmetic expansion, in an array assignment or in the body of an unquoted here-document runs: the guard reads the expansions of those parts
+  'echo $(( $(rm /dev/null) + 1 ))', 'echo $[ $(rm /dev/null) ]', '(( $(rm /dev/null) ))', 'a=($(rm /dev/null))', 'cat <<EOF\n$(( $(rm /dev/null) ))\nEOF',
 ];
 
 // Commands the guard must let through. Text only, never executed.

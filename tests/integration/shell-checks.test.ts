@@ -294,6 +294,15 @@ describe('shell checks: helpers', () => {
     for (const text of no) expect(lib.ansiProducesCarriageReturn(text), text).toBe(false);
   });
 
+  it('reads the words of an array assignment inside a substitution for the carriage-return parser bug', () => {
+    // The array assignment is a group part and the detector walks its words, so the $'\r' in it is seen. The bash behaviour of this form is not measured here.
+    const command = 'echo "$(a) $(b a=($\'\\r\'))"';
+    const bug = lib.findCrParserBug(command);
+    expect(bug).not.toBeNull();
+    expect(command.slice(bug.start, bug.end)).toBe("$(b a=($'\\r'))");
+    expect(lib.findCrParserBug('echo "$(a) $(b a=(x))"')).toBeNull();
+  });
+
   it('masks secrets and keeps ordinary paths', () => {
     const masked = lib.maskSecrets('curl -H "Authorization: Bearer abcdefghijklmnop" https://u:pass123@example.com API_KEY=sk-1234567890abcdefgh token=zxcvbnm12 ghp_abcdefghijklmnopqrstuvwx 0123456789abcdef0123456789abcdef01 E:/repo/docs/PLAN.md');
     for (const secret of ['abcdefghijklmnop', 'pass123', 'sk-1234567890abcdefgh', 'zxcvbnm12', 'ghp_abcdefghijklmnopqrstuvwx', '0123456789abcdef0123456789abcdef01']) expect(masked).not.toContain(secret);
