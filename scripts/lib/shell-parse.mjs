@@ -52,6 +52,9 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together, the $[.
 // It also marks a backslash-newline between '<' or '>' and '(' inside an extglob or array group (what: '<('), where bash reads a process substitution.
 // It also marks a here-document delimiter with a backslash-newline (what: '<<'): bash joins it into the word, and whether the joined word
 // counts as quoted is not decided here.
+// It also marks a $'...' in double quotes, a here-document body or $[...] whose text holds a dollar, a back quote, a double quote, the
+// character that closes or opens the construct, or whose $' is unclosed (what: "$'"): bash may read its apostrophe as data there, and
+// then the end of the construct and the substitutions in the text differ from the ANSI-C reading that this lexer keeps.
 // ---------------------------------------------------------------------------------------------------------------------------
 
 const BASH_META = new Set([' ', '\t', '\n', ';', '&', '|', '<', '>', '(', ')']);
@@ -91,6 +94,14 @@ function closesWithParen(line, delimiter) {
   return delimiter !== '' && line.startsWith(delimiter) && /^[ \t]*\)/.test(line.slice(delimiter.length));
 }
 
+// True when the text of a $'...' read in double quotes, a here-document body or $[...] holds a character that the reading of its apostrophe
+// as data takes as structure: a dollar or a back quote (a substitution), a double quote, or the character that closes or opens the construct.
+// Without any of them, both readings give the same text and the same end.
+function ansiHoldsStructure(text, close, open) {
+  for (const c of text) if (c === '$' || c === '`' || c === '"' || c === close || c === open) return true;
+  return false;
+}
+
 class BashLexer {
   constructor(src, level = 0) {
     this.s = String(src ?? '');
@@ -103,6 +114,7 @@ class BashLexer {
     this.level = level; // any nesting, limited by MAX_NESTING
     this.arithBudget = ARITH_SCAN_TOTAL; // characters the (( ... )) scans and $[...] probes may still read in this text and in its backtick texts
     this.probing = false; // true while bracket() reads a $[...] with an apostrophe as a quote, to find its end
+    this.quotedAnsi = 0; // $'...' texts that hold structure in quoted text (matched): counted here, because a probe drops its errors
   }
 
   enter() {
@@ -470,7 +482,7 @@ class BashLexer {
     const d = s[this.i + 1];
     if (d === '(') {
       if (s[this.i + 2] === '(') {
-        const { end, quotedEnd, joined: joinedEnd } = this.arithmeticReadings(this.i + 3);
+        const { end, quotedEnd, joined: joinedEnd } = this.arithmeticReadings(this.i + 3, quoted);
         if (end === null || quotedEnd === null || end !== quotedEnd || joinedEnd) this.errors.push({ kind: 'ambiguous', what: '$((', start });
         if (end > 0) {
           this.i = end;
@@ -510,13 +522,16 @@ class BashLexer {
   // starts in the text read for the end (from to the character after the first ')', both included), so it is inside the expression or
   // between its two ')'. bash joins it before it reads the end and this lexer does not, so the caller refuses the text as ambiguous. The
   // ends themselves are not changed.
-  arithmeticReadings(from) {
+  arithmeticReadings(from, quoted = false) {
     const stop = Math.min(this.n, from + ARITH_SCAN_MAX, from + Math.max(0, this.arithBudget));
+    const structure = this.quotedAnsi;
     const data = this.arithEnd(from, stop, true);
     const quote = this.arithEnd(from, stop, false);
     this.arithBudget -= data.read + quote.read;
     const joined = this.joinedIn(from, from + Math.max(data.read, quote.read));
-    return { end: data.end, quotedEnd: quote.end, joined };
+    // In double quotes or a here-document body the data reading met a $'...' that holds structure (matched). Its probe dropped the error,
+    // so the count tells: the end is not given there, and the expression is ambiguous.
+    return { end: quoted && this.quotedAnsi !== structure ? null : data.end, quotedEnd: quote.end, joined };
   }
 
   // True when a backslash-newline starts at an index from..to of the text (both included).
@@ -621,7 +636,7 @@ class BashLexer {
 
   // The parts of the text from this.i up to the closing character, which is consumed (closed: true). open is the character that
   // nests (a '[' for $[...], null for ${...}). quoted: a single quote is data, as in double quotes, here-document bodies and $[...]; a
-  // $'...' is still read as ANSI-C there, as the CR check of shell-checks.mjs expects.
+  // $'...' is still read as ANSI-C there, as the CR check of shell-checks.mjs expects; a text that holds structure is ambiguous (ansiHoldsStructure).
   // Unclosed: closed: false, and this.i is at the end of the text.
   matched(close, open, quoted) {
     const s = this.s;
@@ -641,7 +656,19 @@ class BashLexer {
       if (c === '"') { flush(); parts.push(this.double(false)); continue; }
       if (c === '`') { flush(); parts.push(this.backtick()); continue; }
       if (c === '$') {
-        if (s[this.i + 1] === "'") { flush(); parts.push(this.ansi()); continue; }
+        if (s[this.i + 1] === "'") {
+          flush();
+          const ansi = this.ansi();
+          // Bash may read the apostrophe of this $'...' as data here (ansiHoldsStructure): the text then holds substitutions and the closing
+          // character ends the construct in its reading. The two readings agree only without that structure, so any other text is ambiguous,
+          // and so is an unclosed one, whose end is not known.
+          if (quoted && (!ansi.closed || ansiHoldsStructure(ansi.text, close, open))) {
+            this.quotedAnsi++;
+            this.errors.push({ kind: 'ambiguous', what: "$'", start: ansi.start });
+          }
+          parts.push(ansi);
+          continue;
+        }
         const at = this.i;
         const p = this.dollar(quoted);
         if (p) { flush(at); parts.push(p); continue; }
