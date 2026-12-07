@@ -2080,6 +2080,25 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
+  it.skipIf(!IS_WINDOWS)('on Windows the drive letter at the start of a program word is no PATH separator: a parameter after a path with a drive (C:/dir/$X/audit) is refused, as the same word without the drive is', () => {
+    const f = fixture('win-drive-param', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const dir = join(f.dir, 'hooks');
+    mkdirSync(dir);
+    const audit = join(dir, 'audit');
+    writeFileSync(audit, '# the program of another hook\n', 'utf8');
+    // the parameter FHG_UNSET has no value anywhere, so the file the word names is not known: the guard refuses the file of its own that matches
+    const withDrive = `${dir.replace(/\\/g, '/')}/$FHG_UNSET/audit`;
+    writeBeside(f, `cat ${withDrive}`);
+    writeConfig(f, { state_file: join(dir, 'audit') });
+    const r = runSync(GUARD, guardArgs(f, ['--once']));
+    // the word ends the path of the file with a name the session may give: the command is not read to its end, so the guard does not start
+    // (the same as a parameter in the middle of a path without a drive, as in the test of an unknown name above); before the fix the drive was
+    // taken for a separator, the word was read as ending at /audit, and the guard started
+    expect(r.status, `${withDrive}: ${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr, withDrive).toMatch(/is not read to its end/);
+    expect(readText(audit), 'the program is intact').toBe('# the program of another hook\n');
+  });
+
   it.skipIf(!IS_WINDOWS)('on Windows a PATH in the form Git Bash writes (/c/...) is read as the drive, and an entry of the MSYS tree (/usr/bin) makes the PATH unknown: a file of the guard named by a bare word is refused where the directory of the drive holds it before the program, and not read past where the PATH is unknown', () => {
     const f = fixture('win-msys-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     // the directory of the test in the form the shell writes it on Windows: /c/... (the drive letter is the one of the test directory)
