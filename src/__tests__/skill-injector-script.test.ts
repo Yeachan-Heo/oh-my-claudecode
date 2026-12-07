@@ -151,6 +151,8 @@ Write concise release notes.`);
 
     const first = runSkillInjector(env, payload);
     expect(first.hookSpecificOutput?.additionalContext).toContain('### Release Notes (project)');
+    expect(existsSync(join(projectDir, '.omc', 'state', 'sessions', sessionId, 'skill-sessions-fallback-state.json'))).toBe(true);
+    expect(existsSync(join(projectDir, '.omc', 'state', 'skill-sessions.json'))).toBe(false);
 
     const second = runSkillInjector(env, payload);
     expect(second.hookSpecificOutput?.additionalContext).toBeUndefined();
