@@ -375,8 +375,10 @@ function removeStaleTemp(dir, now) {
  * The lock as it is now: {missing}, {unknown} when it cannot even be stat'ed, else {free, text,
  * dev, ino, mtimeMs, size}. Free: released by the compaction module, or stale. A regular lock that cannot be read
  * is judged by its mtime (stat needs no right to read the file). A path that is not a regular file (a
- * pipe, a device, a directory) is no lock of this breaker: it is free at once, not judged by its mtime,
- * and removeLockIf moves it aside like a released lock, so the lock can be created.
+ * pipe, a device, a directory, a link to one of them) is no lock of this breaker: it is free at once, not judged by
+ * its mtime, and removeLockIf moves it aside like a released lock, so the lock can be created. The judgement comes
+ * from stat before any open: a device can refuse the open (ENXIO, a terminal device with no controlling terminal),
+ * and that refusal must not fall back to the mtime of the entry.
  */
 function judgeLock(lockPath, now) {
   let stat;
@@ -385,12 +387,13 @@ function judgeLock(lockPath, now) {
   } catch (error) {
     return error?.code === "ENOENT" ? { missing: true } : { unknown: true };
   }
+  if (!stat.isFile()) return { free: true, text: undefined, dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size };
   let text;
   try {
     text = readRegularFile(lockPath);
   } catch (error) {
     if (error?.code === "ENOENT") return { missing: true };
-    if (error?.code === "ENOTREG") return { free: true, text: undefined, dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size };
+    return { unknown: true };
   }
   let lock;
   try {

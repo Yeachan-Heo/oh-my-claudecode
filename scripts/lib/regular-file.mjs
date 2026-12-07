@@ -5,11 +5,13 @@
  * waits for the other end, so a blocking open would hang the command or the hook. Every open here is made without waiting
  * (O_NONBLOCK, where the platform defines it), and the descriptor is checked with fstat after the open: a symbolic link is
  * followed and its target decides. A file that is not regular is closed and the call throws with the code ENOTREG; a missing
- * file throws ENOENT, as the open does. A writer that finds no reader on a FIFO fails at once (ENXIO) and writes nothing.
+ * file throws ENOENT, as the open does. A writer that finds no reader on a FIFO fails at once (ENXIO) and writes nothing. A read whose
+ * open is refused (ENXIO, for a device with no terminal behind it) is ENOTREG too when the path, followed through links, names
+ * something that is not a regular file.
  * A directory is refused by the open itself for writing (EISDIR).
  */
 
-import { closeSync, constants, fstatSync, ftruncateSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, ftruncateSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
 
 /**
  * The open flags of a read: O_RDONLY, O_NONBLOCK and O_NOCTTY where the platform defines them (Windows does not define the first
@@ -33,13 +35,30 @@ function notRegular(path) {
 
 /** The descriptor of a regular file, opened for reading without waiting for a writer. The caller closes it. */
 export function openRegularFile(path) {
-  const fd = openSync(path, readFlags());
+  let fd;
+  try {
+    fd = openSync(path, readFlags());
+  } catch (error) {
+    // A device can refuse the open itself (ENXIO for a terminal device with no controlling terminal): what the path names decides.
+    if (error?.code !== "ENOENT" && namesOtherThanRegularFile(path)) throw notRegular(path);
+    throw error;
+  }
   try {
     if (!fstatSync(fd).isFile()) throw notRegular(path);
     return fd;
   } catch (error) {
     closeSync(fd);
     throw error;
+  }
+}
+
+// True when the path, followed through links, names an entry that is not a regular file. False for a regular file, a missing path, or
+// a path that cannot be stat'ed. stat does not open the entry, so it never waits for a writer.
+function namesOtherThanRegularFile(path) {
+  try {
+    return !statSync(path).isFile();
+  } catch {
+    return false;
   }
 }
 
