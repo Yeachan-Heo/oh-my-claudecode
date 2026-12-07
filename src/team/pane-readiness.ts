@@ -34,7 +34,10 @@ export interface ProviderPanePatterns {
   readonly trustKinds: readonly PaneTrustPromptKind[];
   /** Provider version whose recorded frames are in the pane-frame corpus. */
   readonly verifiedVersion: string | null;
+  readonly startupActivity: StartupActivitySignal | null;
 }
+
+export type StartupActivitySignal = 'busy_line' | 'live_process';
 
 const LEGACY_IDLE_PROMPT_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[›>❯]\s*/u;
 const CURSOR_IDLE_PROMPT_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[›>❯→]\s*/u;
@@ -74,6 +77,7 @@ const SHARED_PATTERNS = {
   ],
   trustKinds: ['directory', 'codex_hooks'],
   verifiedVersion: null,
+  startupActivity: null,
 } as const satisfies ProviderPanePatterns;
 
 export const PANE_PATTERNS: Readonly<Record<CliAgentType, ProviderPanePatterns>> = {
@@ -86,6 +90,7 @@ export const PANE_PATTERNS: Readonly<Record<CliAgentType, ProviderPanePatterns>>
     ...SHARED_PATTERNS,
     trustKinds: ['codex_directory', ...SHARED_PATTERNS.trustKinds],
     verifiedVersion: '0.167.0',
+    startupActivity: 'busy_line',
   },
   gemini: SHARED_PATTERNS,
   cursor: {
@@ -93,8 +98,10 @@ export const PANE_PATTERNS: Readonly<Record<CliAgentType, ProviderPanePatterns>>
     idlePromptLine: CURSOR_IDLE_PROMPT_LINE,
     busyLines: [/ctrl\+c\s+to\s+stop/i, ...SHARED_BUSY_LINES],
     trustKinds: ['cursor_workspace_trust', ...SHARED_PATTERNS.trustKinds],
+    startupActivity: 'busy_line',
   },
-  grok: SHARED_PATTERNS,
+  // `grok -p` 2.0.13 at xhigh drew a blank pane for its whole ~20s run.
+  grok: { ...SHARED_PATTERNS, startupActivity: 'live_process' },
   antigravity: SHARED_PATTERNS,
 };
 
@@ -464,6 +471,12 @@ export function paneHasStartupBanner(
   provider?: CliAgentType,
 ): boolean {
   return hasStartupBanner(paneLines(captured), patternsFor(provider));
+}
+
+export function startupActivitySignal(
+  provider?: CliAgentType,
+): StartupActivitySignal | null {
+  return patternsFor(provider).startupActivity;
 }
 
 export function paneHasActiveTask(

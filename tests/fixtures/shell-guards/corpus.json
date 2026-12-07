@@ -5,7 +5,7 @@
       "Subcommands are the simple commands the shell would run, in text order.",
       "Command and backtick substitutions surface their contents as subcommands at the text position; parameter expansions stay literal text inside their word.",
       "Quotes are removed, ANSI-C $'...' is expanded, variables stay as written.",
-      "Redirection operators and targets and here-document bodies carry no words and no subcommands.",
+      "Redirection operators and targets carry no words and no subcommands. Quoted here-document bodies are literal; unquoted ones run their substitutions as subcommands, after the subcommand that owns the redirection.",
       "Separators are ; && || | & newline ( ); assignments, wrappers and keywords stay words of their subcommand.",
       "PowerShell: ; | and newline separate; both quote kinds are removed; a here-string body is one word; the & call operator is a word."
     ],
@@ -13,15 +13,17 @@
       "cases-txt": 76,
       "local-quotes-file": 5,
       "review-threads": 31,
-      "total": 112
+      "total": 131,
+      "heredoc-parts": 5,
+      "repo-tests": 14
     },
     "splitDivergence": {
       "shellChecks": {
-        "bash": 57,
+        "bash": 60,
         "powershell": 5
       },
       "gitGuardrails": {
-        "bash": 64
+        "bash": 69
       },
       "permissionHandler": "not observable: the guard rejects multi-command texts before parsing, the corpus carries its decision only"
     }
@@ -2119,6 +2121,19 @@
       "expectedSubcommands": [
         [
           "cat"
+        ],
+        [
+          "echo",
+          "hi"
+        ],
+        [
+          "printf",
+          "%s",
+          "\r"
+        ],
+        [
+          "wc",
+          "-c"
         ]
       ],
       "decisions": {
@@ -2141,6 +2156,19 @@
         "shellChecks": [
           [
             "cat"
+          ],
+          [
+            "echo",
+            "hi"
+          ],
+          [
+            "printf",
+            "%s",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
           ]
         ],
         "gitGuardrails": [
@@ -7830,6 +7858,975 @@
           [
             "python3",
             "$/opt/hooks/a\\x75dit"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "HD01",
+      "source": "heredoc-parts",
+      "origin": "covers the here-document parts walked by bashSubcommands (thread 4822535921); no existing test has this shape",
+      "shell": "bash",
+      "command": "cat <<X\n${A:-$(echo b)}\nX",
+      "expectedSubcommands": [
+        [
+          "cat"
+        ],
+        [
+          "echo",
+          "b"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 0,
+          "label": ""
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "cat"
+          ],
+          [
+            "echo",
+            "b"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "cat",
+            "<<X"
+          ],
+          [
+            "${A:-}"
+          ],
+          [
+            "X"
+          ],
+          [
+            "echo",
+            "b"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "HD02",
+      "source": "heredoc-parts",
+      "origin": "covers the here-document parts walked by bashSubcommands (thread 4822535921); no existing test has this shape",
+      "shell": "bash",
+      "command": "echo `cat <<X\n$(echo hi)\nX\n`",
+      "expectedSubcommands": [
+        [
+          "echo"
+        ],
+        [
+          "cat"
+        ],
+        [
+          "echo",
+          "hi"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 0,
+          "label": ""
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "echo",
+            "`cat <<X\n$(echo hi)\nX\n`"
+          ],
+          [
+            "cat"
+          ],
+          [
+            "echo",
+            "hi"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "echo",
+            ""
+          ],
+          [
+            "cat",
+            "<<X"
+          ],
+          [
+            ""
+          ],
+          [
+            "X"
+          ],
+          [
+            "echo",
+            "hi"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "TR01",
+      "source": "repo-tests",
+      "origin": "src/hooks/permission-handler/__tests__/index.test.ts:26 (safeCases)",
+      "shell": "bash",
+      "command": "git status",
+      "expectedSubcommands": [
+        [
+          "git",
+          "status"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "allow"
+        },
+        "gitGuardrails": {
+          "exit": 0,
+          "label": ""
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "git",
+            "status"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "git",
+            "status"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "TR02",
+      "source": "repo-tests",
+      "origin": "src/hooks/permission-handler/__tests__/index.test.ts:28 (safeCases)",
+      "shell": "bash",
+      "command": "ls -la",
+      "expectedSubcommands": [
+        [
+          "ls",
+          "-la"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "allow"
+        },
+        "gitGuardrails": {
+          "exit": 0,
+          "label": ""
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "ls",
+            "-la"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "ls",
+            "-la"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "TR03",
+      "source": "repo-tests",
+      "origin": "src/hooks/permission-handler/__tests__/index.test.ts:35 (safeCases)",
+      "shell": "bash",
+      "command": "gh pr view 2510",
+      "expectedSubcommands": [
+        [
+          "gh",
+          "pr",
+          "view",
+          "2510"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "allow"
+        },
+        "gitGuardrails": {
+          "exit": 0,
+          "label": ""
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "gh",
+            "pr",
+            "view",
+            "2510"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "gh",
+            "pr",
+            "view",
+            "2510"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "TR04",
+      "source": "repo-tests",
+      "origin": "src/__tests__/provider/bash-guard.test.mjs:101 (11f)",
+      "shell": "bash",
+      "command": "echo $ANTHROPIC_AUTH_TOKEN",
+      "expectedSubcommands": [
+        [
+          "echo",
+          "$ANTHROPIC_AUTH_TOKEN"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 0,
+          "label": ""
+        },
+        "providerBashGuard": {
+          "decision": "deny"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "echo",
+            "$ANTHROPIC_AUTH_TOKEN"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "echo",
+            "$ANTHROPIC_AUTH_TOKEN"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "TR05",
+      "source": "repo-tests",
+      "origin": "src/__tests__/provider/bash-guard.test.mjs:60 (10b)",
+      "shell": "bash",
+      "command": "printenv",
+      "expectedSubcommands": [
+        [
+          "printenv"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 0,
+          "label": ""
+        },
+        "providerBashGuard": {
+          "decision": "deny"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "printenv"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "printenv"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "TR06",
+      "source": "repo-tests",
+      "origin": "src/__tests__/provider/bash-guard.test.mjs:101 (11f)",
+      "shell": "bash",
+      "command": "git stash",
+      "expectedSubcommands": [
+        [
+          "git",
+          "stash"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 0,
+          "label": ""
+        },
+        "providerBashGuard": {
+          "decision": "deny"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "git",
+            "stash"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "git",
+            "stash"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "TR07",
+      "source": "repo-tests",
+      "origin": "src/__tests__/provider/bash-guard.test.mjs:60 (10b)",
+      "shell": "bash",
+      "command": "cat /home/user/.claude/.credentials.json",
+      "expectedSubcommands": [
+        [
+          "cat",
+          "/home/user/.claude/.credentials.json"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 0,
+          "label": ""
+        },
+        "providerBashGuard": {
+          "decision": "deny"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "cat",
+            "/home/user/.claude/.credentials.json"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "cat",
+            "/home/user/.claude/.credentials.json"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "TR08",
+      "source": "repo-tests",
+      "origin": "src/__tests__/provider/bash-guard.test.mjs:52 (10)",
+      "shell": "bash",
+      "command": "claude -p x",
+      "expectedSubcommands": [
+        [
+          "claude",
+          "-p",
+          "x"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 0,
+          "label": ""
+        },
+        "providerBashGuard": {
+          "decision": "deny"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "claude",
+            "-p",
+            "x"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "claude",
+            "-p",
+            "x"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "TR09",
+      "source": "repo-tests",
+      "origin": "tests/integration/git-guardrails-hook.test.ts:138",
+      "shell": "bash",
+      "command": "git reset --hard HEAD~1",
+      "expectedSubcommands": [
+        [
+          "git",
+          "reset",
+          "--hard",
+          "HEAD~1"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 2,
+          "label": "git reset --hard"
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "git",
+            "reset",
+            "--hard",
+            "HEAD~1"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "git",
+            "reset",
+            "--hard",
+            "HEAD~1"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "TR10",
+      "source": "repo-tests",
+      "origin": "tests/integration/git-guardrails-hook.test.ts:141",
+      "shell": "bash",
+      "command": "git clean -fd",
+      "expectedSubcommands": [
+        [
+          "git",
+          "clean",
+          "-fd"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 2,
+          "label": "git clean -f"
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "git",
+            "clean",
+            "-fd"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "git",
+            "clean",
+            "-fd"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "TR11",
+      "source": "repo-tests",
+      "origin": "tests/integration/git-guardrails-hook.test.ts:145",
+      "shell": "bash",
+      "command": "git branch -D feature/x",
+      "expectedSubcommands": [
+        [
+          "git",
+          "branch",
+          "-D",
+          "feature/x"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 2,
+          "label": "git branch -D"
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "git",
+            "branch",
+            "-D",
+            "feature/x"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "git",
+            "branch",
+            "-D",
+            "feature/x"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "TR12",
+      "source": "repo-tests",
+      "origin": "tests/integration/git-guardrails-hook.test.ts:151",
+      "shell": "bash",
+      "command": "git checkout .",
+      "expectedSubcommands": [
+        [
+          "git",
+          "checkout",
+          "."
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 2,
+          "label": "git checkout . (working-tree discard)"
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "git",
+            "checkout",
+            "."
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "git",
+            "checkout",
+            "."
+          ]
+        ]
+      }
+    },
+    {
+      "id": "TR13",
+      "source": "repo-tests",
+      "origin": "tests/integration/git-guardrails-hook.test.ts:118",
+      "shell": "bash",
+      "command": "git push origin main",
+      "expectedSubcommands": [
+        [
+          "git",
+          "push",
+          "origin",
+          "main"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 2,
+          "label": "git push"
+        },
+        "providerBashGuard": {
+          "decision": "deny"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "git",
+            "push",
+            "origin",
+            "main"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "git",
+            "push",
+            "origin",
+            "main"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "TR14",
+      "source": "repo-tests",
+      "origin": "tests/integration/git-guardrails-hook.test.ts:162",
+      "shell": "bash",
+      "command": "git restore .",
+      "expectedSubcommands": [
+        [
+          "git",
+          "restore",
+          "."
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 2,
+          "label": "git restore . (working-tree discard)"
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "git",
+            "restore",
+            "."
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "git",
+            "restore",
+            "."
+          ]
+        ]
+      }
+    },
+    {
+      "id": "HD03",
+      "source": "heredoc-parts",
+      "origin": "covers the here-document parts walked by bashSubcommands (thread 4822535921); no existing test has this shape",
+      "shell": "bash",
+      "command": "cat <<X\n`echo hi`\nX",
+      "expectedSubcommands": [
+        [
+          "cat"
+        ],
+        [
+          "echo",
+          "hi"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 0,
+          "label": ""
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "cat"
+          ],
+          [
+            "echo",
+            "hi"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "cat",
+            "<<X"
+          ],
+          [
+            ""
+          ],
+          [
+            "X"
+          ],
+          [
+            "echo",
+            "hi"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "HD04",
+      "source": "heredoc-parts",
+      "origin": "covers the here-document parts walked by bashSubcommands (thread 4822535921); no existing test has this shape",
+      "shell": "bash",
+      "command": "cat <<A <<B\n$(echo a)\nA\n$(echo b)\nB",
+      "expectedSubcommands": [
+        [
+          "cat"
+        ],
+        [
+          "echo",
+          "a"
+        ],
+        [
+          "echo",
+          "b"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 0,
+          "label": ""
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "cat"
+          ],
+          [
+            "echo",
+            "a"
+          ],
+          [
+            "echo",
+            "b"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "cat",
+            "<<A",
+            "<<B"
+          ],
+          [
+            ""
+          ],
+          [
+            "A"
+          ],
+          [
+            ""
+          ],
+          [
+            "B"
+          ],
+          [
+            "echo",
+            "a"
+          ],
+          [
+            "echo",
+            "b"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "HD05",
+      "source": "heredoc-parts",
+      "origin": "covers the here-document parts walked by bashSubcommands (thread 4822535921); no existing test has this shape",
+      "shell": "bash",
+      "command": "x=$(cat <<EOF\n$(echo a)\nEOF\n)",
+      "expectedSubcommands": [
+        [
+          "x="
+        ],
+        [
+          "cat"
+        ],
+        [
+          "echo",
+          "a"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 0,
+          "label": ""
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "x=$(cat <<EOF\n$(echo a)\nEOF\n)"
+          ],
+          [
+            "cat"
+          ],
+          [
+            "echo",
+            "a"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "x="
+          ],
+          [
+            "cat",
+            "<<EOF"
+          ],
+          [
+            ""
+          ],
+          [
+            "EOF"
+          ],
+          [
+            "echo",
+            "a"
           ]
         ]
       }

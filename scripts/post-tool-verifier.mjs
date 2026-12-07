@@ -13,6 +13,7 @@ import { basename, join, dirname, resolve } from 'path';
 import { homedir, tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
@@ -20,6 +21,7 @@ import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
+import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -36,18 +38,7 @@ const DEFAULT_AGENT_OUTPUT_ANALYSIS_LIMIT = 12_000;
 const DEFAULT_AGENT_OUTPUT_SUMMARY_LIMIT = 360;
 const DEFAULT_PREEMPTIVE_COOLDOWN_MS = 60_000;
 
-const CONTEXT_PRUNING_QUESTIONS = {
-  staleness: {
-    type: 'score',
-    instructions: 'How stale is this context candidate?',
-    criteria: {
-      fresh: 'Fresh — keep',
-      recent: 'Recent',
-      aging: 'Aging',
-      stale: 'Stale — prune candidate',
-    },
-  },
-};
+const CONTEXT_PRUNING_QUESTIONS = JEV_POINTS['context-pruning'].variants.script.questionSets[0];
 
 const STALENESS_LABELS = Object.keys(CONTEXT_PRUNING_QUESTIONS.staleness.criteria);
 
@@ -60,12 +51,10 @@ const STALENESS_LABELS = Object.keys(CONTEXT_PRUNING_QUESTIONS.staleness.criteri
  */
 function stalenessLabelOf(answer) {
   if (answer?.type !== 'score') return undefined;
-  const choice = typeof answer.choice === 'string' ? answer.choice.toLowerCase() : undefined;
+  const choice = choiceOf(answer);
   if (choice !== undefined && STALENESS_LABELS.includes(choice)) return choice;
-  const { score } = answer;
-  if (typeof score !== 'number' || !Number.isFinite(score)) return undefined;
-  if (score < 0 || score > STALENESS_LABELS.length - 1) return undefined;
-  return STALENESS_LABELS[Math.round(score)];
+  const score = scoreOf(answer, 0, STALENESS_LABELS.length - 1);
+  return score === undefined ? undefined : STALENESS_LABELS[Math.round(score)];
 }
 
 function readPositiveIntegerEnv(name, fallback) {

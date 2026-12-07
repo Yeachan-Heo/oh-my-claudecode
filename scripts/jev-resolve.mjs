@@ -52,6 +52,7 @@ import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 
 import { privatePathMask } from "./lib/jev-private-paths.mjs";
+import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS } from "./lib/jev-points.mjs";
 import { resolveOmcStateRoot } from "./lib/state-root.mjs";
 
 const DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
@@ -90,17 +91,9 @@ export function pointExcerptChars(point, env = process.env) {
  * characters). task-size, skill-trigger and intent judge the user's prompt and
  * learner-extraction the assistant message; a 200-character cut keeps only
  * the opening of either. learner-extraction uses the same 2000 characters as
- * loop-continuation. Mirror of POINT_DEFAULT_EXCERPT_CHARS in config.ts.
+ * loop-continuation. Read from the judgment-point registry (lib/jev-points.mjs).
  */
-const POINT_DEFAULT_EXCERPT_CHARS = {
-  "model-routing": 12000,
-  "task-size": 4000,
-  "skill-trigger": 1000,
-  intent: 1000,
-  "learner-extraction": 2000,
-  "loop-continuation": 2000,
-  compaction: 4000,
-};
+const POINT_DEFAULT_EXCERPT_CHARS = REGISTRY_POINT_DEFAULT_EXCERPT_CHARS;
 
 /**
  * Excerpt limit for one point: its own variable, else the point's default
@@ -225,9 +218,9 @@ export function serializeQuestions(questions) {
  * bounded excerpts of the other points (`compaction`), or are asked outside the
  * hooks' own judgment path (`delegation` of a coordinator session,
  * `session-routing` of scripts/jev-session.mjs), so each needs its own opt-in.
- * Mirror of NAMED_ONLY_POINTS in src/hooks/jev/config.ts.
+ * Read from the judgment-point registry (lib/jev-points.mjs).
  */
-export const NAMED_ONLY_POINTS = new Set(["compaction", "delegation", "session-routing"]);
+export const NAMED_ONLY_POINTS = new Set(REGISTRY_NAMED_ONLY_POINTS);
 
 /**
  * Mirror of parseJevConfig + pointState in src/hooks/jev/config.ts. Returns
@@ -446,6 +439,16 @@ export function questionsVersion(questions) {
   return fnv(text) + fnv(text, 0x050c5d1f);
 }
 
+/**
+ * The response's model for the log: private paths hidden (as a cwd is), on one line, cut to the
+ * same 100 characters the compaction record cuts the model to. Null when the body names none.
+ */
+function servedModelForLog(model, env) {
+  if (typeof model !== "string" || model === "") return null;
+  const hidden = privatePathMask(env)?.(model) ?? model;
+  return hidden.replace(/\s+/g, " ").trim().slice(0, 100);
+}
+
 /** A string counts by its length, anything else by its JSON text; null and undefined count 0. */
 function stateCharsOf(value) {
   if (typeof value === "string") return value.length;
@@ -510,6 +513,11 @@ async function logDirFor(env) {
 /** The Jev endpoint every channel sends to. Mirror of `endpoint` in config.ts. */
 export function resolveJevEndpoint(env = process.env) {
   return env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT;
+}
+
+/** The model the requests ask for: OMC_JEV_MODEL trimmed, else the default alias. Mirror of `model` in config.ts. */
+export function resolveJevModel(env = process.env) {
+  return String(env.OMC_JEV_MODEL ?? "").trim() || JEV_MODEL;
 }
 
 /**
@@ -685,7 +693,7 @@ export async function resolveRequest(
       ...(logContext?.request_id ? { request_id: logContext.request_id } : {}),
       confidence: undefined,
       durationMs,
-      ...(rowTelemetry ? { jevModel: null } : {}),
+      jevModel: null,
     };
   }
   // Only the state carries user text. Question definitions are static text
@@ -764,8 +772,9 @@ export async function resolveRequest(
   let firstOnly = null;
   let confidence;
   let jevUsage = null; // OMC_JEV_ROW_TELEMETRY: sanitized usage of the response, null when absent
-  let jevModel = null; // OMC_JEV_ROW_TELEMETRY: the response's model when the body carries one, else null
+  let jevModel = null; // the response's model, private paths hidden, when the body carries one, else null
   let usageStatus = null; // OMC_JEV_ROW_TELEMETRY: reported | partial | unavailable, set when the answer came
+  let answeredBody = false; // a response arrived and validated: the row and the result name the served model
   let entryMode = mode;
   // What the breaker needs to classify a failure: the HTTP status and
   // Retry-After, or that no response arrived at all (timeout, network error).
@@ -782,7 +791,7 @@ export async function resolveRequest(
         body: JSON.stringify({
           state: bound.state,
           questions: serializeQuestions(bound.questions),
-          model: JEV_MODEL,
+          model: resolveJevModel(env),
         }),
         signal: controller.signal,
       }),
@@ -814,9 +823,12 @@ export async function resolveRequest(
     jevAnswers = body.answers;
     confidence = jevAnswer.confidence;
     if (firstQuestion !== undefined && Object.hasOwn(body.answers, firstQuestion)) firstOnly = body.answers[firstQuestion];
+    // The served model is read from every answer (the shadow line and the result name it without
+    // OMC_JEV_ROW_TELEMETRY); the usage fields stay behind the switch.
+    answeredBody = true;
+    jevModel = servedModelForLog(body.model, env);
     if (rowTelemetry) {
       jevUsage = sanitizeUsage(body.usage);
-      jevModel = typeof body.model === "string" && body.model !== "" ? body.model : null;
       usageStatus = usageStatusOf(body.usage);
     }
   } catch (error) {
@@ -849,11 +861,13 @@ export async function resolveRequest(
       answers: entryMode === "degraded" ? null : jevAnswers,
       confidence: logContext ? firstOnly?.confidence : confidence,
       durationMs,
-      // OMC_JEV_ROW_TELEMETRY: the answer's telemetry. A row without an answer carries the telemetry fields empty.
+      // A row with an answer names the served model (private paths hidden) without
+      // OMC_JEV_ROW_TELEMETRY; the usage fields stay behind the switch. A row without an answer
+      // carries the telemetry fields empty and gains no model field without the switch.
+      ...(answeredBody || rowTelemetry ? { model: jevModel } : {}),
       ...(rowTelemetry
         ? {
             usage: jevUsage,
-            model: jevModel,
             ...(entryMode === "degraded"
               ? JEV_ROW_NO_ANSWER
               : {
@@ -888,7 +902,7 @@ export async function resolveRequest(
     confidence,
     durationMs,
     ...(opened ? { breaker: opened } : {}),
-    ...(rowTelemetry ? { jevModel } : {}),
+    ...(answeredBody || rowTelemetry ? { jevModel } : {}),
   };
 }
 
