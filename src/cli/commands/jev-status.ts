@@ -423,6 +423,15 @@ function describeFailure(row: LogRow): string {
   return typeof row.reason === 'string' ? row.reason : 'no detail logged';
 }
 
+/**
+ * The served model name as the status shows it. The raw name is checked before servedModelForLog cuts it to 100 characters, so a
+ * key run that the cut would split is withheld too; the cleaned name is checked again by withholdKeyFragments.
+ */
+function servedModelShown(raw: string, env: NodeJS.ProcessEnv, apiKey: string | null): string {
+  if (holdsPartOfKey(raw, apiKey)) return withheldText(apiKey);
+  return servedModelForLog(raw, env) ?? '';
+}
+
 export function collectJevStatus(
   env: NodeJS.ProcessEnv = process.env,
   now: number = Date.now(),
@@ -443,7 +452,7 @@ export function collectJevStatus(
     endpoint: displayEndpoint(config.endpoint),
     model: {
       requested: config.model,
-      lastServed: served ? { ts: String(served.ts ?? ''), model: servedModelForLog(String(served.model), env) ?? '' } : null,
+      lastServed: served ? { ts: String(served.ts ?? ''), model: servedModelShown(String(served.model), env, config.apiKey) } : null,
     },
     logDir: config.logDir,
     points,

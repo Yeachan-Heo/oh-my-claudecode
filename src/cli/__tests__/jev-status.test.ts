@@ -118,6 +118,15 @@ describe('collectJevStatus', () => {
     expect(renderJevStatus(status)).not.toContain('\u001b');
   });
 
+  it('withholds a served model whose key run the 100-character cut would split: the raw name is checked before the cut', () => {
+    // 95 characters that hold no part of the key, then 12 characters of it: the cut keeps 5, which hold no run of 8 characters.
+    writeLog([`{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow","model":"${'m'.repeat(95)}${KEY.slice(0, 12)}"}`]);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T09:00:00.000Z', model: WITHHELD });
+    expect(renderJevStatus(status, KEY)).not.toContain(KEY.slice(0, 5));
+    expect(JSON.stringify(status)).not.toContain(KEY.slice(0, 5));
+  });
+
   it('withholds an endpoint or a requested model that holds part of the key, in the text and in the JSON', () => {
     const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: `https://jev.example.test/${KEY}`, OMC_JEV_MODEL: `jev-${KEY}` }), NOW);
     expect(status.endpoint).toBe(WITHHELD);
@@ -1181,6 +1190,26 @@ function stringsOf(value: unknown): string[] {
   if (value !== null && typeof value === 'object') return Object.values(value).flatMap(stringsOf);
   return [];
 }
+
+describe('a short key split by white space in the printed status', () => {
+  it('withholds the API key line and the log directory line that hold the key as two words, in the text and in the JSON', () => {
+    const key = 'API key';
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'intent:active', OMC_JEV_LOG_DIR: join(dir, 'API key', 'log') }), NOW);
+    const text = renderJevStatus(status, key);
+    const lines = text.split('\n');
+    expect(lines[1]).toBe(WITHHELD);
+    expect(lines).toContain(`Log directory: ${WITHHELD}`);
+    expect(holdsPartOfKey(text, key)).toBe(false);
+    expect(holdsPartOfKey(JSON.stringify(status), key)).toBe(false);
+  });
+
+  it('withholds the last served model when its name holds the key as two words, in the printed line', () => {
+    writeLog(['{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow","model":"jev   API  key-2026"}']);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'API key', OMC_JEV: 'intent' }), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T09:00:00.000Z', model: WITHHELD });
+    expect(renderJevStatus(status, 'API key')).toContain(`last served: ${WITHHELD} at 2026-12-07T09:00:00.000Z`);
+  });
+});
 
 describe('a key equal to a word the status prints', () => {
   const statusFor = (key: string) =>
