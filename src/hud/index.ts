@@ -22,6 +22,7 @@ import { parseTranscript } from "./transcript.js";
 import {
   readHudState,
   readHudConfig,
+  readHudConfigWithSettings,
   getRunningTasks,
   writeHudState,
   initializeHUDState,
@@ -348,7 +349,8 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
 
     // Read configuration (before transcript parsing so we can use staleTaskThresholdMinutes)
     // Clone to avoid mutating shared DEFAULT_HUD_CONFIG when applying runtime width detection
-    const config = { ...readHudConfig() };
+    const { config: loadedConfig, settings } = readHudConfigWithSettings();
+    const config = { ...loadedConfig };
 
     // Auto-detect terminal width if not explicitly configured (#1726)
     // Prefer live TTY columns (responds to resize) over static COLUMNS env var
@@ -527,7 +529,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
     const missionBoard = missionBoardEnabled
       ? await refreshMissionBoardState(cwd, config.missionBoard, currentSessionId ?? undefined)
       : null;
-    const jevState = config.elements.jev ? readJevStateForHud() : null;
+    const jevState = config.elements.jev ? readJevStateForHud(process.env, Date.now(), settings) : null;
     const contextPercent = getContextPercent(stdin);
     const payloadEstimate = estimatePayloadFromTranscriptPath(resolvedTranscriptPath);
 

@@ -151,6 +151,7 @@ describe('HUD watch mode initialization', () => {
     vi.doMock('../../hud/state.js', () => ({
       initializeHUDState,
       readHudConfig: vi.fn(() => config),
+      readHudConfigWithSettings: vi.fn(() => ({ config, settings: null })),
       readHudState: vi.fn(() => null),
       getRunningTasks: vi.fn(() => []),
       writeHudState: vi.fn(() => true),

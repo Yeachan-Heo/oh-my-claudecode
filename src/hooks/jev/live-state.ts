@@ -55,28 +55,37 @@ function isJevName(name: string): boolean {
 
 /**
  * The environment the Jev commands read: the process environment first, then the Jev variables of the env block
- * of the settings file (settings.json in the Claude Code configuration directory, the file the rest of the CLI
- * reads). A variable the process environment sets to a non-empty value keeps it; an unset or empty one takes the
- * settings value. Claude Code starts the hooks with the same env block, so both read the same values. Project
- * settings (.claude/settings.json) are not read.
+ * of the settings object. A variable the process environment sets to a non-empty value keeps it; an unset or empty
+ * one takes the settings value. Claude Code starts the hooks with the same env block, so both read the same values.
+ * The HUD passes the settings object it has already parsed, so the settings file is not read a second time.
  */
-export function jevEnvironment(
-  processEnv: NodeJS.ProcessEnv,
-  settingsPath: string = join(getClaudeConfigDir(), 'settings.json'),
-): { env: NodeJS.ProcessEnv; settingsFile: JevSettingsFile } {
+export function jevEnvironmentFromSettings(processEnv: NodeJS.ProcessEnv, settings: unknown): NodeJS.ProcessEnv {
   let block: Record<string, unknown> = {};
-  let state: JevSettingsFile['state'] = 'read';
-  try {
-    const settings: unknown = JSON.parse(readFileSync(settingsPath, 'utf8'));
-    const envBlock = settings !== null && typeof settings === 'object' ? (settings as { env?: unknown }).env : undefined;
-    if (envBlock !== null && typeof envBlock === 'object' && !Array.isArray(envBlock)) block = envBlock as Record<string, unknown>;
-  } catch (error) {
-    state = (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'not found' : 'unreadable';
-  }
+  const envBlock = settings !== null && typeof settings === 'object' ? (settings as { env?: unknown }).env : undefined;
+  if (envBlock !== null && typeof envBlock === 'object' && !Array.isArray(envBlock)) block = envBlock as Record<string, unknown>;
   const env: NodeJS.ProcessEnv = { ...processEnv };
   for (const [name, value] of Object.entries(block)) {
     if (!isJevName(name) || (typeof value !== 'string' && typeof value !== 'number')) continue;
     if (env[name] === undefined || env[name] === '') env[name] = String(value);
   }
-  return { env, settingsFile: { path: settingsPath, state } };
+  return env;
+}
+
+/**
+ * The environment the Jev commands read from the settings file (settings.json in the Claude Code configuration
+ * directory, the file the rest of the CLI reads), see jevEnvironmentFromSettings. Project settings
+ * (.claude/settings.json) are not read.
+ */
+export function jevEnvironment(
+  processEnv: NodeJS.ProcessEnv,
+  settingsPath: string = join(getClaudeConfigDir(), 'settings.json'),
+): { env: NodeJS.ProcessEnv; settingsFile: JevSettingsFile } {
+  let settings: unknown = null;
+  let state: JevSettingsFile['state'] = 'read';
+  try {
+    settings = JSON.parse(readFileSync(settingsPath, 'utf8'));
+  } catch (error) {
+    state = (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'not found' : 'unreadable';
+  }
+  return { env: jevEnvironmentFromSettings(processEnv, settings), settingsFile: { path: settingsPath, state } };
 }
