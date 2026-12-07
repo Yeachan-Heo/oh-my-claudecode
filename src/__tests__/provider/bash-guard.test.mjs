@@ -446,6 +446,15 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const no = ['echo $HOME', 'ls "$DIR"', 'x=$(date) ls', 'sudo -u root ls', 'git add -A', 'find . -exec ls {} ;', 'cat README*', 'rm -rf dist/*', 'if [ -n "$x" ]; then ls; fi', '[[ -f x ]] && ls', 'case $x in a) ls;; esac', `omc team api send-message --input '{"a":"$x"}' --json`];
     expect(passedOf(no)).toEqual([]);
   });
+  it('(27g) a word that only wildcards build is refused where a shell, a substitution or a here-document body runs it: single-character wildcards as long as a name of the lists (?? is gv, ??? is env, ???? is kill), and a word of wildcards (* or /???/[k-k][i-i][l-l][l-l]) in a command with a nested shell, eval or a dot (the body of > >(sh), a file that sh runs in the same command, eval); a star with a letter (ls *.md) and a plain star pass', () => {
+    expect(refusedOf([
+      "echo '/???/[k-k][i-i][l-l][l-l] -9 -1' > >(sh)", "printf '%s' '/???/[k-k][i-i][l-l][l-l] -9 -1' > f; sh f", "echo '/*/[k-k][i-i][l-l][l-l]' > >(sh)", "echo '* -9 -1' > >(sh)",
+      "printf '%s' '* -9 -1' > f; sh f", "eval '* -9 -1'", 'ls ????', 'ls ??? x', 'ls ??', 'ls /usr/???/x', 'cat <<EOF\n$(/???/[k-k][i-i][l-l][l-l] -9 -1)\nEOF'])).toEqual([]);
+    expect(passedOf(['ls *', 'ls *.md'])).toEqual([]);
+    expect(why('ls ????')).toMatch(/built by a glob/);
+    expect(why('cat <<EOF\n$(/???/[k-k][i-i][l-l][l-l] -9 -1)\nEOF')).toMatch(/built by a glob/);
+    expect(why("eval '* -9 -1'")).toMatch(/a nested shell or a builtin that runs shell text/);
+  });
   it('(27b) enable -f and the handler of unknown commands are refused', () => {
     expect(refusedOf(['enable -f ./x.so ls\nls', 'command_not_found_handle() { :; }'])).toEqual([]);
   });

@@ -242,11 +242,15 @@ const programExpansionScan = (text, nest) => {
   return null;
 };
 // A word that a glob, a brace or an expansion builds from literal pieces (k?ll, print?nv, e[n]v, ki$(printf ll), tm{u..u}x, {printenv,}) is read as a pattern wherever it stands, also behind a
-// launcher the guard does not list: when it can spell a word of the two lists the command is refused. A word that is only an expansion or only wildcards is no pattern here. The word is matched
+// launcher the guard does not list: when it can spell a word of the two lists the command is refused. A word that is only an expansion is no pattern here. A piece that is only wildcards
+// with a star is no pattern either (`ls *.md`); a piece of single-character wildcards only (`?`, `[k-k]`, one bracket per character) is refused when its length is the length of a name of
+// the lists (`????` spells kill, `???` env and set, `??` gv), and the price is those listings. The word is matched
 // whole and in every part separated by `.`, `/` and `\` (each member and each suffix from a separator), like the literal rule reads the `kill` of `cgroup.kill` behind the dot; the price: `ls src/k*.ts`
 // is refused like `ls s*`, because the member `k*` can spell `kill`.
 const BUILT_NAMES = [...new Set([...STOP_WORDS, ...ENV_WORDS, 'init'])];
 const BUILT_MAX_NAME = Math.max(...BUILT_NAMES.map((n) => n.length));
+const BUILT_LENGTHS = new Set(BUILT_NAMES.map((n) => n.length));
+const SINGLE_WILDCARD_PIECE = /^\uE001+$/; // a member of one wildcard per character (\uE001 is one character of the word, masked by builtWordDenial)
 const BUILT_MESSAGE = (word) => `the word ${word} is built by a glob, a brace or an expansion and can spell a word that ends processes or prints the environment (kill, systemctl, tmux, printenv, env and the like), so the guard cannot tell which program runs and refuses it by text; instead write the name of the program literally, without globs, braces, variables or substitutions`;
 // The match: a greedy glob comparison with a return to the last star; `\uE000` is the star of the word (any run of characters, consecutive stars collapse into one first) and `\uE001` one character.
 // Linear time in pattern and name, no regular expression: the former reading turned every star into a `.*` of a regular expression, and adjacent `.*` pairs backtrack exponentially, so
@@ -271,14 +275,17 @@ const builtWordDenial = (plain, nest = 0) => {
     .replace(/\[[^\]\s]+\]|\?/g, '\uE001').replace(/\*/g, '\uE000');
   for (const word of masked.split(/[\s;&|()<>{}]+/)) {
     if (!/[\uE000\uE001]/.test(word)) continue;
-    if (!/[^\uE000\uE001./\\]/.test(word)) continue; // a word that is only wildcards and separators is no pattern
     const members = word.split(/[./\\]/);
     const pieces = [word, ...members];
     for (let k = 1; k < members.length; k++) pieces.push(members.slice(k).join('.')); // each suffix from a separator (cgroup.k?ll -> cgroup.k?ll, k?ll; /sys/fs/cgroup/cgroup.fr??ze -> cgroup.fr??ze, fr??ze), like the literal rule reads the kill behind any separator
     for (const piece of pieces) {
       let literals = 0;
       for (const ch of piece) if (ch !== '\uE000' && ch !== '\uE001' && ch !== '.' && ch !== '/' && ch !== '\\') literals++;
-      if (literals === 0 || literals > BUILT_MAX_NAME) continue; // a piece that is only wildcards is no pattern; more literals than the longest name cannot match
+      if (literals === 0) { // a piece that is only wildcards is no pattern, unless it is one member of single-character wildcards of the length of a name (??? spells env)
+        if (SINGLE_WILDCARD_PIECE.test(piece) && BUILT_LENGTHS.has(piece.length)) return BUILT_MESSAGE(word.replace(/\uE000/g, '*').replace(/\uE001/g, '?'));
+        continue;
+      }
+      if (literals > BUILT_MAX_NAME) continue; // more literals than the longest name cannot match
       if (BUILT_NAMES.some((n) => builtGlobMatch(piece, n))) return BUILT_MESSAGE(word.replace(/[\uE000\uE001]/g, '*'));
     }
   }
@@ -413,7 +420,7 @@ const SHELL_NAMES = 'sh|bash|zsh|dash|ksh|ash|mksh|yash|rbash|fish|pwsh|powershe
 const NESTED_SHELL_WORD = new RegExp(`(?<![A-Za-z0-9_.-])(?:${SHELL_NAMES}|eval|ssh|trap|source)[-0-9.]*(?![A-Za-z0-9_-])`);
 // The option -c that hands a command body to a shell or to a launcher the guard does not list (eatmydata "$SHELL" -c "..."), in a cluster too; linear: a dash starts it only after a blank or a punctuation mark
 const NESTED_SHELL_OPTION = /(?<![\w-])-(?=[A-Za-z]*c)[A-Za-z]+(?![\w-])/;
-const NESTED_SPLICE_MESSAGE = "a nested shell or a builtin that runs shell text (sh, bash, zsh, dash, ksh, ash, mksh, yash, rbash, fish, pwsh, powershell, tcsh, csh, elvish, nu, xonsh, posh, oksh, lksh, eval, ssh, trap, source and . in the position of a command), the option -c (also in a cluster such as -lc), an interpreter (perl, node, python, ruby, php, lua, tclsh and the like, also with a version or a path), or a program text (awk, gawk, sed, gsed, jq and the like) stands in the command together with a dollar sign, a backtick or <(: the outer text builds the body that the inner one runs (bash -c \"k\\$'\\\\0'ill\" gives the inner shell k$'\\0'ill), and the guard reads only the outer text, so it cannot tell which program runs; instead write the body of the nested shell without $ (bash -c 'echo hi'), run the program directly (ls, not bash -c 'ls'), keep the variable out of the command, or give a question to provider-advisor on standard input (provider-advisor < question.md)";
+const NESTED_SPLICE_MESSAGE = "a nested shell or a builtin that runs shell text (sh, bash, zsh, dash, ksh, ash, mksh, yash, rbash, fish, pwsh, powershell, tcsh, csh, elvish, nu, xonsh, posh, oksh, lksh, eval, ssh, trap, source and . in the position of a command), the option -c (also in a cluster such as -lc), an interpreter (perl, node, python, ruby, php, lua, tclsh and the like, also with a version or a path), or a program text (awk, gawk, sed, gsed, jq and the like) stands in the command together with a dollar sign, a backtick, <( or >(: the outer text builds the body that the inner one runs (bash -c \"k\\$'\\\\0'ill\" gives the inner shell k$'\\0'ill), and the guard reads only the outer text, so it cannot tell which program runs; instead write the body of the nested shell without $ (bash -c 'echo hi'), run the program directly (ls, not bash -c 'ls'), keep the variable out of the command, or give a question to provider-advisor on standard input (provider-advisor < question.md)";
 // An interpreter runs the text it is given, and the text can come from any option (-e, -0777ne, -M, -m, -R, --import), from its input (<<, <<<) or from a file. The rule does not list
 // the options that carry the body: the name decides. An interpreter name (by its base name, behind a path or a launcher, with a version: python3.12, perl5.36) with a dollar sign,
 // a backtick or <( anywhere in the command is refused, whatever the options. A call without an expansion passes (perl -e 'print 1', python3 script.py), and so does a literal file name.
@@ -440,11 +447,18 @@ const DOT_OR_SOURCE_ANYWHERE = /(?:^|[\s;&|()`{])(?:\.|source)(?=\s|$)/;
 // A backslash before a line break is removed from joined, so a comment that ends in a backslash would run on into the next line in this reading. bash ends a comment at the
 // line break, so a dot or source on that line is a command: a comment with a backslash at a line end and a dot or source anywhere is refused.
 const CONTINUED_COMMENT_MESSAGE = 'a comment (#) in a command whose line ends with a backslash, with a dot or source in the same command: the guard joins the next line to the comment, but bash ends a comment at the line break, so the dot or source on the next line is a command of its own; instead drop the comment, or write the command on one line without the backslash';
+// A word that only wildcards build: `*`, `?` and `[..]` with the separators `.`, `/` and `\` between them and no letter or digit (`*`, `/???/[k-k][i-i][l-l][l-l]`, `[0-9.]*`); a word with
+// a letter (`*.md`) is no such word. A nested shell or a dot that runs text with such a word expands it into a program name that the guard cannot read.
+const WILDCARD_ONLY_WORD = /^(?:[*?./\\]|\[[^\]\s[]+\])+$/;
+const wildcardOnlyWord = (text) => text.split(/[\s;&|()<>{}`]+/).some((w) => /[*?[]/.test(w) && WILDCARD_ONLY_WORD.test(w));
+const NESTED_WILDCARD_MESSAGE = 'a nested shell or a builtin that runs shell text (sh, bash, zsh, dash, ksh, ssh, eval, trap, source or . in the position of a command) stands in the command together with a word that only wildcards build (*, ?, [..] with . or / between them, such as * or /???/[k-k][i-i][l-l][l-l]): the shell expands that word into a program name the guard cannot read, and wildcards can spell kill or printenv; instead write the program name literally, give the pattern a letter (ls *.md), or keep the pattern out of the shell text';
 const nestedShellDenial = (joined, plain, raw) => {
   if (raw.includes('#') && /\\\n/.test(raw) && DOT_OR_SOURCE_ANYWHERE.test(raw.replace(/["'\\]/g, ''))) return CONTINUED_COMMENT_MESSAGE;
   const body = NESTED_SHELL_WORD.test(plain) || NESTED_SHELL_OPTION.test(plain) || PROGRAM_TEXT_WORD.test(plain) || INTERPRETER_WORD.test(plain) || dotOrSourceCommand(decodeAnsiC(joined)) || dotOrSourceCommand(plain) || (commentOrHeredocQuote(joined) && DOT_OR_SOURCE_ANYWHERE.test(plain)); // . in the position of a command counts like source; behind a comment or heredoc with a quote, a dot or source anywhere counts
   if (!body) return null;
-  return joined.includes('$') || /`|<\(/.test(joined) ? NESTED_SPLICE_MESSAGE : null;
+  if (joined.includes('$') || /`|<\(|>\(/.test(joined)) return NESTED_SPLICE_MESSAGE; // a process substitution in either direction hands its text to the nested shell
+  const shellText = NESTED_SHELL_WORD.test(plain) || dotOrSourceCommand(decodeAnsiC(joined)) || dotOrSourceCommand(plain);
+  return shellText && wildcardOnlyWord(plain) ? NESTED_WILDCARD_MESSAGE : null;
 };
 // The pipe rule. A command whose text holds a pipe sign (a | that is no part of a pair ||, a pair with a backslash before it counts too; a | in quotes, the clobber >| and |& count too) passes only when its whole raw text is in
 // the whitelist of pipeCharsDenial: the characters A-Z a-z 0-9 _ . / = : , + @ % ^ -, blanks and tabs; the signs | and ||; a single-quoted string with no apostrophe inside; a
