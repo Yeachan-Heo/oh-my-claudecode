@@ -286,6 +286,24 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash('cat <<EOF\n$\\\n"x"\nEOF\n').errors).toContainEqual({ kind: 'ambiguous', what: '$"', start: 10 });
     // Inside an extglob group a backslash-newline between < and ( is refused: bash reads a process substitution there.
     expect(tokenizeBash('echo @(<\\\n(git push origin main))').errors).toContainEqual({ kind: 'ambiguous', what: '<(', start: 7 });
+    expect(tokenizeBash('echo @(>\\\n(git push origin main))').errors).toContainEqual({ kind: 'ambiguous', what: '<(', start: 7 });
+    // Two backslash-newlines between $ and ( or { are joined too: bash reads the same substitution or expansion as with one.
+    expect(tokenizeBash('echo "$\\\n\\\n(git push origin main)"').errors).toEqual([]);
+    expect(tokenizeBash('echo "$\\\n\\\n(git push origin main)"').tokens[1]).toMatchObject({
+      parts: [{ kind: 'double', parts: [{ kind: 'cmdsub', start: 6, end: 33, closed: true }] }],
+    });
+    expect(tokenizeBash('echo "$\\\n\\\n{x}"').errors).toEqual([]);
+    // A joined $( followed by a joined '(' is bash's $((: refused where the '$' is, as for the other joined openers.
+    expect(tokenizeBash('echo $(\\\n(x))').errors).toContainEqual({ kind: 'ambiguous', what: '$((', start: 5 });
+    expect(tokenizeBash('echo "${\\\nx}"').errors).toEqual([]);
+    // The joined '(' of an array assignment is a substitution in the group's parts; a backtick text in double quotes reads its joined $( too.
+    expect(exprs(tokenizeBash('echo a=($\\\n(git push origin main))').tokens[1].parts[1].parts)).toMatchObject([{ kind: 'cmdsub', start: 8, end: 33, closed: true }]);
+    expect(tokenizeBash('echo "`echo $\\\n(git push origin main)`"').errors).toEqual([]);
+    // Unquoted here-document body (the body starts at index 10): a joined $[ or $(( is refused where its $ is.
+    expect(tokenizeBash('cat <<EOF\n$\\\n[1]\nEOF\n').errors).toContainEqual({ kind: 'ambiguous', what: '$[', start: 10 });
+    expect(tokenizeBash('cat <<EOF\n$\\\n((1))\nEOF\n').errors).toContainEqual({ kind: 'ambiguous', what: '$((', start: 10 });
+    // A joined ${ with no closing brace in double quotes: the quote after x is read as a nested one, so the ${ is unterminated.
+    expect(tokenizeBash('echo "$\\\n{x" ; git push origin main').errors).toContainEqual({ kind: 'unterminated', what: '${', start: 6 });
   });
 
   it('ends $((...)) and (( )) at the end of the text as ambiguous, and reads a ) in backticks or a backslash-escaped ) the same in both readings', () => {
