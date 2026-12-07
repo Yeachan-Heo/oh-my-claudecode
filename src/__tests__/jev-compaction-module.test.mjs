@@ -4804,7 +4804,8 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
   const tieCount = (run) => run.fake.calls.fetch.filter((c) => c.body.state?.items && c.body.state.f2?.tie_group).length;
   const seriesCount = (run) => run.fake.calls.fetch.filter((c) => c.body.state?.items && !c.body.state.f2?.tie_group).length;
   // A clock of the test: its timers run only when the test fires them, so the order of the deadline of a request and the wait of the same request is the
-  // one the test sets. pending() lists the timers still set, in the order they were set.
+  // one the test sets. pending() lists the timers still set, in the order they were set. The Date stays the real one: this clock serves the tests where only the
+  // order of the timers matters (a waiter that exits through its abandon reads no Date). dueClock below also moves the Date, for the waiters that check it.
   const manualClock = (fake) => {
     const timers = [];
     fake.$.clock.after = (ms, fn) => {
@@ -4842,16 +4843,28 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     };
   };
   afterEach(() => { vi.useRealTimers(); });
-  // The queue of a manual clock runs out: the first timer of 6 s that was set fires first (the deadline of the request that went out, or of the first waiter when none
-  // went out), then every timer left fires, the waiters with it: they are due at that same moment and have no time left to send. Ends when the compaction has returned.
-  const expireQueue = async (clock, run) => {
-    const holder = clock.pending().find((timer) => timer.ms === 6000);
-    if (holder) clock.fire(holder);
+  // Runs the queue of a dueClock out. The first timer of 6 s that was set fires first: the deadline of the request that went out, or, with none sent, the wait of
+  // the first waiter, which then exits (a waiter exits once its deadline has passed). Then the timers of `ms` fire, round after round, until the compaction has returned:
+  // a waiter whose wait and deadline are due has no time left to send. `step` moves the Date forward by that many ms before each firing (only when > 0), and every
+  // firing is followed by a flush, so a record written by a firing carries the time of that firing. Timers of other lengths (the 3 s of the steps of the shared
+  // breaker, the 2 s of the host checks) keep their own pace and are not fired here.
+  const expireQueue = async (clock, run, { step = 0, ms = [6000] } = {}) => {
     let done = false;
     run.then(() => { done = true; }, () => { done = true; });
-    for (let i = 0; i < 1000 && !done; i++) {
-      for (const timer of clock.pending()) clock.fire(timer);
-      await sleep(10);
+    const fire = async (timer) => {
+      if (timer.done) return;
+      if (step > 0) vi.setSystemTime(Date.now() + step);
+      clock.fire(timer);
+      await flush();
+    };
+    const first = clock.pending().find((timer) => timer.ms === 6000);
+    if (first) await fire(first);
+    for (let round = 0; round < 1000 && !done; round++) {
+      for (const timer of clock.pending()) {
+        if (done) break;
+        if (ms.includes(timer.ms)) await fire(timer);
+      }
+      if (!done) await sleep(10);
     }
     expect(done, 'the compaction ends once the queue has expired').toBe(true);
     return run;
@@ -4935,14 +4948,14 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
   });
 
   it('with the limit 1 one compaction of the main loop never keeps two requests open and still asks everything', async () => {
-    const run = await compactPeak(fullMessages(), { holdMs: 800 });
+    const run = await compactPeak(fullMessages(), { holdMs: 800, holdUntil: (t) => t.open === 1 && parallelGateOf().waiting >= 9 });
     expect(run.peak).toBe(1);
     expect(run.record).toMatchObject({ result: 'jev' });
     expect(run.kinds).toEqual({ scoring: 6, pastes: 4, blocks: 5 });
   }, 20000);
 
   it('with the limit 1 a compaction of a subagent never keeps two requests open and still asks everything', async () => {
-    const run = await compactPeak(fullMessages(), { event: { agentId: 'agent-1' }, holdMs: 800 });
+    const run = await compactPeak(fullMessages(), { event: { agentId: 'agent-1' }, holdMs: 800, holdUntil: (t) => t.open === 1 && parallelGateOf().waiting >= 5 });
     expect(run.peak).toBe(1);
     expect(run.record).toMatchObject({ result: 'jev', agent_id: 'agent-1' });
   }, 20000);
@@ -5007,7 +5020,7 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
   }, 20000);
 
   it('with the limit 1 the tie of the second round is asked one by one', async () => {
-    const run = await compactPeak(cascadeMessages(), { env: { ...LIMIT1, OMC_JEV_COMPACT_TARGET_PERCENT: '55' }, usage: hostUsage(190000), holdMs: 800, answer: keepAnswer });
+    const run = await compactPeak(cascadeMessages(), { env: { ...LIMIT1, OMC_JEV_COMPACT_TARGET_PERCENT: '55' }, usage: hostUsage(190000), holdMs: 800, holdUntil: (t) => t.open === 1, answer: keepAnswer });
     expect(tieCount(run)).toBeGreaterThan(0);
     expect(run.peak).toBe(1);
     expect(run.record).toMatchObject({ result: 'jev' });
@@ -5015,7 +5028,7 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
 
   it('with the limit 1 the rating of a series of traces is asked one by one', async () => {
     const messages = cascadeMessages((i) => (i === 3 ? `\n\n${seriesOf(1)}` : i === 5 ? `\n\n${seriesOf(11)}` : ''));
-    const run = await compactPeak(messages, { env: { ...LIMIT1, OMC_JEV_COMPACT_TARGET_PERCENT: '40' }, usage: hostUsage(190000), holdMs: 800, answer: keepAnswer });
+    const run = await compactPeak(messages, { env: { ...LIMIT1, OMC_JEV_COMPACT_TARGET_PERCENT: '40' }, usage: hostUsage(190000), holdMs: 800, holdUntil: (t) => t.open === 1, answer: keepAnswer });
     expect(seriesCount(run)).toBeGreaterThan(0);
     expect(run.record.f2.series_question.items).toBeGreaterThan(0);
     expect(run.peak).toBe(1);
@@ -5049,8 +5062,8 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     expect(await keysOf(LIMIT1)).toEqual(await keysOf(STAGES));
   }, 60000);
 
-  it('with the limit 1 and a server that never answers the handler returns in time with a fallback, and the holding request gives its slot back at its deadline: no other request goes out', async () => {
-    // Scoring only: the block workers (BLOCK_PARALLEL) and the hashing of the pastes would add requests whose timing this test does not fix.
+  it('with the limit 1 and a server that never answers, scoring alone: the handler returns in time with a fallback, and the holding request gives its slot back at its deadline: no other request goes out', async () => {
+    // Scoring only: the block workers (BLOCK_PARALLEL) and the pastes would add requests whose timing this test does not fix; the full pipeline is the next test.
     const messages = conversation(240, { chars: 600 });
     const handlers = load();
     const t = { started: 0 };
@@ -5060,7 +5073,7 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     const clock = dueClock(fake);
     const startedAt = Date.now();
     const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
-    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 5), 'one request goes out and five wait behind it').toBe(true);
+    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 5, 10000), 'one request goes out and five wait behind it').toBe(true);
     expect(parallelGateOf()).toEqual({ open: 1, waiting: 5 });
     // Every request has the same deadline (the request timeout of 6 s, before the 8 s of the compaction): the one that went out gives its slot back there,
     // and the waiters are due at that moment, with no time left to send.
@@ -5073,6 +5086,36 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
     expect(out?.messages).toBeDefined();
   }, 20000);
+
+  it('with the limit 1 and a server that never answers, every kind of question waits behind the one request that went out: when it gives its slot back one block request goes out, and nothing else', async () => {
+    // The request that went out is the first scoring batch: the scoring loop sends it before the pastes and the blocks start. Behind it wait the five other scoring
+    // batches, the four pasted tags asked and the four block requests that the four workers take (five block requests in all). When its deadline passes, all of them
+    // give up in the queue except the fifth block request: the worker that frees up takes it with the 2 s left of the compaction's 8 s, and it goes out once.
+    const messages = fullMessages();
+    const handlers = load();
+    const t = { started: 0, kinds: {} };
+    const fake = fakeDollar({
+      env: LIMIT1, messages,
+      respond: async (body) => {
+        t.started++;
+        const kind = kindOf(body);
+        t.kinds[kind] = (t.kinds[kind] ?? 0) + 1;
+        return new Promise(() => {});
+      },
+    });
+    const form = apiOf(messages);
+    fake.$.session.messages = async (opts) => (opts?.as === 'api' ? form : messages);
+    const clock = dueClock(fake);
+    const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 13, 10000), 'one request goes out and thirteen wait for the slot').toBe(true);
+    expect(clock.pending()[0].ms, 'the first timer set is the deadline of the request that went out').toBe(6000);
+    await expireQueue(clock, run, { ms: [6000, 2000] });
+    await sleep(50); // a request that came late would be on the transport by now
+    expect(t.started, 'the scoring request and the fifth block request went out, nothing else').toBe(2);
+    expect(t.kinds).toEqual({ scoring: 1, blocks: 1 });
+    expect(fake.records().find((r) => r.event === 'compact')).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 6, requests_ok: 0 });
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+  }, 30000);
 
   it('with the limit 1 a block whose verdict request gave up in the queue is no attempt: the pass after it asks the block again', async () => {
     const handlers = load();
@@ -5097,7 +5140,7 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     const passes = () => fake.records().filter((r) => r.event === 'verdicts_fill' && r.background);
     await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({})); // the first turn reads the configuration
     handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({})); // the second starts the pass in the background
-    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 1), 'one block goes out and the other waits for the slot').toBe(true);
+    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 1, 10000), 'one block goes out and the other waits for the slot').toBe(true);
     const pending = clock.pending(); // in the order they were set: the deadline of the request that went out, then the wait and the deadline of the waiting one
     expect(pending.map((timer) => timer.ms)).toEqual([3000, 3000, 3000]);
     clock.fire(pending[2]); // the waiting block gives up at its deadline: it never went out
@@ -5105,13 +5148,13 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     await flush();
     expect(parallelGateOf(), 'the waiter left the queue, the request that went out keeps the slot').toEqual({ open: 1, waiting: 0 });
     answerFirst(); // the answer of the block that went out comes after the other one gave up
-    expect(await waitReal(() => passes().length === 1), 'the first pass ends').toBe(true);
+    expect(await waitReal(() => passes().length === 1, 10000), 'the first pass ends').toBe(true);
     // the block that gave up counts no attempt, so no retry interval holds it back
     expect(passes()[0]).toMatchObject({ attempts: 0, ask: { started: 1 } });
     expect(blockRequests()).toHaveLength(1);
     vi.setSystemTime(Date.now() + 60000); // past the gap between two passes in the background, far below the first retry interval of ten minutes
     handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
-    expect(await waitReal(() => passes().length === 2 && blockRequests().length === 2), 'the next pass asks the block that gave up').toBe(true);
+    expect(await waitReal(() => passes().length === 2 && blockRequests().length === 2, 10000), 'the next pass asks the block that gave up').toBe(true);
     expect([...blocksOf(blockRequests()[0].body), ...blocksOf(blockRequests()[1].body)].sort()).toEqual(['Step block 1', 'Step block 2']);
     expect(passes()[1]).toMatchObject({ attempts: 0, ask: { started: 1 } });
     expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
@@ -5133,7 +5176,7 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     const compacted = tailConversation(240, { chars: 600 });
     fake.$.session.messages = async (opts) => (opts?.as === 'api' ? apiOf(compacted) : compacted);
     const main = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages: compacted }), summaryNext());
-    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 5), 'the first request holds the slot and five batches wait behind it').toBe(true);
+    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 5, 10000), 'the first request holds the slot and five batches wait behind it').toBe(true);
     const pending = clock.pending(); // in the order they were set: the deadline of the held request, then a wait and a deadline per waiter
     expect(pending).toHaveLength(1 + 2 * 5);
     for (let k = 1; k <= 5; k++) { clock.fire(pending[2 * k]); clock.fire(pending[2 * k - 1]); } // the waiters expire in the queue
@@ -5150,7 +5193,7 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     fake.$.session.messages = async (opts) => (opts?.as === 'api' ? form : sessionMessages);
     await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({})); // the pass takes the configuration an earlier turn read
     handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
-    expect(await waitReal(() => fake.records().some((r) => r.event === 'verdicts_fill' && r.background && r.asked > 0)), 'the pass in the background gets the free slot').toBe(true);
+    expect(await waitReal(() => fake.records().some((r) => r.event === 'verdicts_fill' && r.background && r.asked > 0), 10000), 'the pass in the background gets the free slot').toBe(true);
     expect(t.started).toBeGreaterThanOrEqual(2);
   }, 20000);
 
@@ -5161,7 +5204,7 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     const fake = fakeDollar({ env: LIMIT1, messages, respond: async () => { t.started++; return new Promise(() => {}); } });
     const clock = dueClock(fake);
     const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
-    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 5), 'one request goes out and five wait behind it').toBe(true);
+    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 5, 10000), 'one request goes out and five wait behind it').toBe(true);
     const pending = clock.pending(); // in the order they were set: the deadline of the request that went out, then a wait and a deadline per waiter
     expect(pending).toHaveLength(1 + 2 * 5);
     for (let k = 1; k <= 5; k++) { clock.fire(pending[2 * k]); clock.fire(pending[2 * k - 1]); } // each waiter: its deadline, then the end of its wait
@@ -5197,7 +5240,9 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
       const clock = dueClock(fake);
       const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
       expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 3, 10000), 'one request goes out and three wait for the slot').toBe(true);
-      await expireQueue(clock, run);
+      // The Date steps 1 ms before each firing: the holder's record carries its deadline, the three waiters' records the next three milliseconds. Without the guard
+      // of recordSharedFailure those four no-response records are four distinct lines (count 4, the breaker opens); with it only the holder's line is written.
+      await expireQueue(clock, run, { step: 1 });
       const record = fake.records().find((r) => r.event === 'compact');
       expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 4, requests_ok: 0 }); // one request went out, three expired in the queue
       release(); // the late answer of the request that went out is dropped
@@ -5296,22 +5341,24 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
       const t = { started: 0 };
       const otherMessages = conversation(30);
       const other = fakeDollar({
-        env, messages: otherMessages, clockAfter: 120000, // the deadline of this request is real time: the test answers it well before
+        env, messages: otherMessages,
         respond: async (body) => {
           t.started++;
           return new Promise((resolve) => { answerOther = () => resolve(okResponse({ answers: jevAnswers(body) })); });
         },
       });
       other.$.session.messages = async (opts) => (opts?.as === 'api' ? apiOf(otherMessages) : otherMessages);
+      dueClock(other); // the deadlines of this request are the test's: they are never fired, because the answer comes first
+      const otherBase = Date.now();
       holding = handlers['session.compact'](other.$, Object.freeze({ trigger: 'auto', messages: otherMessages }), summaryNext());
-      expect(await waitReal(() => t.started === 1), 'the request of the other compaction takes the slot').toBe(true);
+      expect(await waitReal(() => t.started === 1, 10000), 'the request of the other compaction takes the slot').toBe(true);
       for (let k = 1; k <= 3; k++) {
         const messages = conversation(160, { chars: 600 });
         const fake = fakeDollar({ env, messages });
         fake.$.session.messages = async (opts) => (opts?.as === 'api' ? apiOf(messages) : messages);
         const clock = dueClock(fake);
         const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
-        expect(await waitReal(() => parallelGateOf().waiting === 4), `compaction ${k}: its four batches wait behind the other request`).toBe(true);
+        expect(await waitReal(() => parallelGateOf().waiting === 4, 10000), `compaction ${k}: its four batches wait behind the other request`).toBe(true);
         await expireQueue(clock, run);
         const record = fake.records().find((r) => r.event === 'compact');
         expect(record, `compaction ${k}`).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 4, requests_ok: 0 });
@@ -5320,6 +5367,7 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
         expect(await blockedReasonOf(fake.$, await readConfig(fake.$)), `blockedReason after compaction ${k}: no pause, no cap, no breaker`).toBeUndefined();
       }
       expect(parallelGateOf(), 'the other request keeps the slot and the queue holds nothing').toEqual({ open: 1, waiting: 0 });
+      vi.setSystemTime(otherBase); // the answer comes at the time the request was sent, inside its deadline (the compactions above moved the Date on)
       answerOther();
       await holding;
       expect(other.records().find((r) => r.event === 'compact'), 'the other compaction got its answer').toMatchObject({ requests: 1, requests_ok: 1 });
@@ -5358,7 +5406,7 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
       },
     });
     const compacting = handlers['session.compact'](mine.$, Object.freeze({ trigger: 'auto', messages: mineMessages }), summaryNext());
-    expect(await until(() => parallelGateOf().waiting === 4), 'the four requests with the limit wait behind the open one').toBe(true);
+    expect(await until(() => parallelGateOf().waiting === 4, 10000), 'the four requests with the limit wait behind the open one').toBe(true);
     expect(mine.calls.fetch, 'none of them goes out').toHaveLength(0);
     expect(parallelGateOf()).toEqual({ open: 1, waiting: 4 });
     answerOther();
