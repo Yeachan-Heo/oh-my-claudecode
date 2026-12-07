@@ -755,6 +755,12 @@ describe('the whole check line, its mark included, in the doctor text', () => {
     for (const line of lines) expect(holdsPartOfKey(line, key)).toBe(false);
   });
 
+  it('withholds the value of the model line when the key is a short key with a space that the model name holds, and keeps the label', async () => {
+    const lines = await seenLines(envFor({ ...enabled, TYPESAFE_API_KEY: 'API key', OMC_JEV_MODEL: 'API key' }), '{}');
+    expect(lines).toContain(`  ok   model: ${WITHHELD} accepted by the endpoint (it named no served model, so the calibration is not compared)`);
+    for (const line of lines) expect(holdsPartOfKey(line, 'API key')).toBe(false);
+  });
+
   it('withholds the line when the key runs from the id into the start of the model value', async () => {
     const lines = await seenLines(envFor({ TYPESAFE_API_KEY: 'model:gpt-5', OMC_JEV_MODEL: 'gpt-5-mini' }));
     expect(lines).toContain(WITHHELD);
