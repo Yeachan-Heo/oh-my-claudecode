@@ -8,7 +8,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseJevConfig } from '../../hooks/jev/config.js';
 import { diagnoseJev, doctorJevCommand, type JevCheck } from '../commands/doctor-jev.js';
-import { holdsPartOfKey, jevEnvironment, withheldText, type JevRegistry } from '../commands/jev-status.js';
+import { jevEnvironment } from '../../hooks/jev/live-state.js';
+import { holdsPartOfKey, withheldText, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-probe-SECRET-KEY-6d5c4b3a';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
