@@ -186,6 +186,27 @@ describe('jev-breaker: the breaker lock at a named pipe or a directory', () => {
     expect(lstatSync(join(dir, 'breaker.json')).isFile()).toBe(true);
   });
 
+  it.skipIf(process.platform === 'win32')('a link that leads nowhere at the lock path is no lock: the breaker opens at once, and the link is removed', () => {
+    // stat finds no target for this link, so the entry is judged by the link itself. The target is never created.
+    const target = join(dir, 'missing-target');
+    const run = runChild(
+      `const fs = await import('node:fs');\n` +
+        `const lib = await import(${J(BREAKER_URL)});\n` +
+        `const now = Date.now();\n` +
+        `const lock = ${J(join(dir, 'breaker.json.lock'))};\n` +
+        `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, timeoutLow: false, hookDeadline: now + 700, settleMs: 0 };\n` +
+        `fs.symlinkSync(${J(target)}, lock);\n` +
+        `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now, 'compaction') ?? null;\n` +
+        `process.stdout.write(JSON.stringify({ opened, lockLeft: fs.lstatSync(lock, { throwIfNoEntry: false }) !== undefined, targetExists: fs.existsSync(${J(target)}) }));`,
+    );
+    expect(run.status, `the call returns: ${run.detail}`).toBe(0);
+    const result = JSON.parse(run.stdout);
+    expect(result.opened, 'the breaker is written before the deadline').toMatchObject({ reason: 'timeout' });
+    expect(result.lockLeft, 'the link is moved aside and removed').toBe(false);
+    expect(result.targetExists, 'the target is not created').toBe(false);
+    expect(lstatSync(join(dir, 'breaker.json')).isFile()).toBe(true);
+  });
+
   it.skipIf(process.platform === 'win32')('a link at the lock path to a device that refuses the open (ENXIO) with a fresh time is no lock: the breaker opens at once', () => {
     // Reads of the lock are refused (ENXIO), as they are for a terminal device with no controlling terminal, until this process takes the lock; the exclusive create is never refused. The lock path is
     // a link to /dev/null, a character device: stat sees it, and it is not a lock, so the mtime does not hold the breaker back.
@@ -255,6 +276,14 @@ describe('jev-task-list: the list lock at a pipe, a directory or a link to a dev
     expect(run.status, `the call returns: ${run.detail}`).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({ ok: true, calls: 1, lockLeft: false });
     expect(lstatSync('/dev/null').isCharacterDevice(), 'the device is not touched').toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('a link that leads nowhere at the list lock is no list lock: it is moved aside and removed, and the list is written', () => {
+    const target = join(dir, 'missing-target');
+    const run = runChild(lockIn(`fs.symlinkSync(${J(target)}, lock);`));
+    expect(run.status, `the call returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ ok: true, calls: 1, lockLeft: false });
+    expect(existsSync(target), 'the target is not created').toBe(false);
   });
 
   it.skipIf(process.platform === 'win32')('a pipe at the list lock is no list lock: the list is written', () => {
