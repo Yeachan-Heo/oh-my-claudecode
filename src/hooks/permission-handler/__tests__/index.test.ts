@@ -207,7 +207,9 @@ describe('permission-handler', () => {
       'git\u00a0status',
       'gh pr view\u00a02510',
       'gh pr view\v2510',
-    ])('does not auto-approve a command with a Unicode space the shell keeps in a word (%j)', (cmd) => {
+      'ls \v',
+      'git status\f',
+    ])('does not auto-approve a command with a space the shell keeps in a word (%j)', (cmd) => {
       expect(isSafeCommand(cmd)).toBe(false);
     });
 
@@ -327,7 +329,7 @@ describe('permission-handler', () => {
       'cat src/sample.ts\u2028',
       '\u3000cat src/sample.ts',
       'cat src/sample.ts\r',
-    ])('does not trim a Unicode space or a carriage return from the edges of a command (%j)', (command) => {
+    ])('does not auto-approve a command with a space the shell keeps in a word at its edges (%j)', (command) => {
       expect(isSafeRepoInspectionCommand(command, testDir)).toBe(false);
     });
 
@@ -537,7 +539,7 @@ describe('permission-handler', () => {
         }
       });
 
-      it('should not auto-approve commands with a Unicode space or a carriage return at the edges', () => {
+      it('should not auto-approve commands with a space the shell keeps in a word or a carriage return at the edges', () => {
         fs.mkdirSync(path.join(testDir, 'src'), { recursive: true });
         fs.writeFileSync(path.join(testDir, 'src', 'safe.ts'), 'export const value = 1;\n');
         initializeGitRepo(testDir);
@@ -551,6 +553,7 @@ describe('permission-handler', () => {
           'cat src/safe.ts\u2028',
           '\u3000cat src/safe.ts',
           'cat src/safe.ts\r',
+          'ls \v',
         ];
         for (const command of commands) {
           const result = processPermissionRequest(createInput(command));

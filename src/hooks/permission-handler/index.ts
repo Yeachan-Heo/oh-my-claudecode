@@ -43,9 +43,9 @@ const SAFE_PATTERNS = [
 // and command substitution is already caught by $ detection
 const DANGEROUS_SHELL_CHARS = /[;&|`$()<>\n\r\t\0\\{}\[\]*?~!#]/;
 
-// Unicode whitespace (\s without the ASCII blanks). The shell keeps it inside a word, so a command that contains it is
-// never auto-allowed.
-const UNICODE_SPACE_CHARS = /[^\S \t\n\r\v\f]/;
+// Whitespace other than the bash blanks: Unicode spaces, vertical tab, form feed and carriage return. The shell keeps
+// such a character inside a word, so a command that contains one is never auto-allowed.
+const NON_BASH_SPACE_CHARS = /[^\S \t\n]/;
 
 const BASH_BLANKS = new Set([' ', '\t', '\n']);
 
@@ -192,7 +192,7 @@ function commandMatchesPermissionPattern(command: string, pattern: string): bool
   }
 
   const nextChar = command.charAt(normalizedPrefix.length);
-  return nextChar === '' || /[ \t\n:=(["']/.test(nextChar);
+  return nextChar === '' || /[\s:=(["']/.test(nextChar);
 }
 
 export function hasClaudePermissionAsk(
@@ -472,7 +472,7 @@ function isSafeRipgrepInspectionCommand(tokens: string[], cwd: string): boolean 
 
 export function isSafeRepoInspectionCommand(command: string, cwd: string): boolean {
   const trimmed = trimBashBlanks(command);
-  if (!trimmed || DANGEROUS_SHELL_CHARS.test(trimmed) || UNICODE_SPACE_CHARS.test(trimmed)) {
+  if (!trimmed || DANGEROUS_SHELL_CHARS.test(trimmed) || NON_BASH_SPACE_CHARS.test(trimmed)) {
     return false;
   }
 
@@ -498,9 +498,9 @@ export function isSafeAutoApprovedCommand(command: string, cwd: string): boolean
 export function isSafeCommand(command: string): boolean {
   const trimmed = trimBashBlanks(command);
 
-  // SECURITY: Reject ANY command with shell metacharacters or Unicode spaces
+  // SECURITY: Reject ANY command with shell metacharacters or whitespace the shell does not split on
   // These allow command chaining that bypasses safe pattern checks
-  if (DANGEROUS_SHELL_CHARS.test(trimmed) || UNICODE_SPACE_CHARS.test(trimmed)) {
+  if (DANGEROUS_SHELL_CHARS.test(trimmed) || NON_BASH_SPACE_CHARS.test(trimmed)) {
     return false;
   }
 
