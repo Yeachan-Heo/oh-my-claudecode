@@ -12,7 +12,7 @@
  * (scripts/lib/jev-points.mjs). Every check passes withholdKeyFragments before it is returned, so its id, status and message
  * are checked whatever the field. The JSON output prints the literal null when a property name holds part of the key (shownJson).
  * Every line of the text, the heading and the error line pass shownLine, so no line shows a
- * part of the key. A notice that the state
+ * part of the key. Each check line is checked whole as it is printed, its mark included. A notice that the state
  * directories both exist passes keyCheckedWarning before it is printed.
  */
 
@@ -332,23 +332,31 @@ async function checksOf(config: JevConfig, env: NodeJS.ProcessEnv, fetchFn: type
   return checks;
 }
 
-const MARK: Record<JevCheck['status'], string> = {
-  ok: colors.green('ok  '),
-  info: colors.cyan('info'),
-  warn: colors.yellow('warn'),
-  skip: 'skip',
+/**
+ * The mark of each status: its text, at a fixed width so that the ids line up, and the colour it is painted with. The paint is
+ * applied after the line is checked (renderChecks), since the escape codes of a colour are not text the key check reads.
+ */
+const MARK: Record<JevCheck['status'], { text: string; paint: (text: string) => string }> = {
+  ok: { text: 'ok  ', paint: colors.green },
+  info: { text: 'info', paint: colors.cyan },
+  warn: { text: 'warn', paint: colors.yellow },
+  skip: { text: 'skip', paint: (text) => text },
 };
 
 /**
  * The checks as text, from the checks that diagnoseJev returns: their status is already withheld, so a status that the key
- * equals is the placeholder, and it is printed as it is. Each line is checked as printed against the key, so the id and the
- * message are checked together. The heading is checked the same way.
+ * equals is the placeholder, and it is printed as it is. Each check line is checked whole as it is printed, the mark, the id,
+ * the colon and the message together, so a key that the mark and the id make up together is held too. The mark is painted only
+ * when the check keeps it as it was printed. The heading is checked the same way.
  */
 function renderChecks(checks: JevCheck[], apiKey: string | null): string {
   const lines = [colors.bold(shownLine('Jev configuration diagnosis', apiKey))];
   for (const check of checks) {
-    const mark = check.status in MARK ? MARK[check.status] : check.status;
-    lines.push(`  ${mark} ${shownLine(`${check.id}: ${check.message}`, apiKey)}`);
+    const known = Object.hasOwn(MARK, check.status);
+    const mark = known ? MARK[check.status].text : check.status;
+    const head = `  ${mark} `;
+    const shown = shownLine(`${head}${check.id}: ${check.message}`, apiKey);
+    lines.push(known && shown.startsWith(head) ? `  ${MARK[check.status].paint(mark)} ${shown.slice(head.length)}` : shown);
   }
   return lines.join('\n');
 }
