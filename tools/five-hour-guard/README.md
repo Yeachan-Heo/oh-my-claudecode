@@ -154,9 +154,9 @@ older than `--max-age` (`cache-stale`), has no `fiveHourPercent` (`cache-no-perc
   destroyed): where the system, the C library or the file system has none (macOS, Windows, some network file systems) they use
   a plain replace after one more look at the file, which is atomic for one file, and a program that comes in at that path in
   the microseconds between the look and the replace is replaced. The tests run the plain replace on Linux and macOS, by making the
-  exchange unavailable, and the exchange branch on Linux and macOS against a simulation of the call (three renames); the kernel
-  call itself is run by the tests on Linux only. The repetition of a replace that is refused with an access error is tested by
-  making the replace refuse. Windows is not tested.
+  exchange unavailable. The exchange branch runs against the kernel call (`renameat2` of the C library) on Linux, and against a
+  simulation of the call (three renames) on macOS, where the C library has no `renameat2`. The repetition of a replace that is
+  refused with an access error is tested by making the replace refuse. Windows is not tested.
 - The unit file is for Linux with systemd. It is an example, not a requirement: any way to keep a process running
   works.
 

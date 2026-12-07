@@ -14,10 +14,11 @@ import {
 afterAll(cleanup);
 
 const HOUR_MS = 3600e3;
-// The exchange of two paths in one step (renameat2 with RENAME_EXCHANGE, which the tool calls through ctypes) is simulated with three
-// renames in the drivers below, so the exchange branch of the tool runs on every system. Only the tests without a driver call the kernel;
-// macOS and Windows have no renameat2 (README: the plain replace is the branch they take).
+// The exchange of two paths in one step (renameat2 with RENAME_EXCHANGE, which the tool calls through ctypes) goes through kernel_call in the
+// drivers below: the C library's renameat2 on Linux, and three renames (exchange_sim) where the library has no renameat2, macOS and Windows
+// (README: the plain replace is the branch the tool takes where the exchange is missing).
 const EXCHANGE_SIM_DEF = [
+  'real_cdll = ctypes.CDLL',
   'def exchange_sim(a, b):',
   '    a, b = os.fsdecode(a), os.fsdecode(b)',
   '    if not (os.path.lexists(a) and os.path.lexists(b)):',
@@ -27,8 +28,13 @@ const EXCHANGE_SIM_DEF = [
   '    os.rename(b, a)',
   '    os.rename(tmp, b)',
   '    return 0',
+  'def kernel_call(*args):',
+  '    library = real_cdll(None)',
+  '    if sys.platform == "linux" or hasattr(library, "renameat2"):',
+  '        return library.renameat2(*args)',
+  '    return exchange_sim(args[1], args[3])',
 ];
-const EXCHANGE_SIM = ['import ctypes, os', ...EXCHANGE_SIM_DEF, 'class Kernel:', '    def renameat2(self, dirfd, a, dirfd2, b, flags):', '        return exchange_sim(a, b)', 'ctypes.CDLL = lambda *args, **kw: Kernel()'];
+const EXCHANGE_SIM = ['import ctypes, os, sys', ...EXCHANGE_SIM_DEF, 'class Kernel:', '    def renameat2(self, dirfd, a, dirfd2, b, flags):', '        return kernel_call(dirfd, a, dirfd2, b, flags)', 'ctypes.CDLL = lambda *args, **kw: Kernel()'];
 const MAX_RESET_AHEAD_MS = 5 * HOUR_MS + 900e3; // the guard believes no reset time further ahead than a window plus 15 minutes
 // A command of another hook that is not read to its end. A state or pause file that holds something else than the guard writes there
 // stops the start; a log file of that kind does not (the guard starts and appends nothing to it). The caller checks that the file is
@@ -5466,7 +5472,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       '        open(pause + ".a", "w").write("foreign file A\\n")', '        os.replace(pause + ".a", pause)',
       '    return found',
       ...EXCHANGE_SIM_DEF,
-      'class Library:', '    def renameat2(self, *args):', '        done = exchange_sim(args[1], args[3])', '        if os.fsdecode(args[3]) != pause:', '            return done', '        calls.append(1)',
+      'class Library:', '    def renameat2(self, *args):', '        done = kernel_call(*args)', '        if os.fsdecode(args[3]) != pause:', '            return done', '        calls.append(1)',
       '        if len(calls) == 1:', '            open(pause + ".b", "w").write("foreign file B\\n")', '            os.replace(pause + ".b", pause)',
       '        return done',
       'os.lstat, ctypes.CDLL = swap, lambda *args, **kw: Library()', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
@@ -5491,7 +5497,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       '        open(pause + ".a", "w").write("foreign file A\\n")', '        os.replace(pause + ".a", pause)',
       '    return found',
       ...EXCHANGE_SIM_DEF,
-      'class Library:', '    def renameat2(self, *args):', '        if os.fsdecode(args[3]) != pause:', '            return exchange_sim(args[1], args[3])', '        calls.append(1)', '        return exchange_sim(args[1], args[3]) if len(calls) == 1 else -1',
+      'class Library:', '    def renameat2(self, *args):', '        if os.fsdecode(args[3]) != pause:', '            return kernel_call(*args)', '        calls.append(1)', '        return kernel_call(*args) if len(calls) == 1 else -1',
       'os.lstat, ctypes.CDLL = swap, lambda *args, **kw: Library()', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const r = runPyCode(driver, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
     const kept = readdirSync(f.dir).filter((n) => n.endsWith('.tmp'));
