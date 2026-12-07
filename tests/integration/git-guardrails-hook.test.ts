@@ -602,6 +602,9 @@ describe('git-guardrails hook', () => {
     ["cat <<EOF\n${x:+$'$(git push origin main)'}\nEOF", 'ambiguous arithmetic end to inspect'],
     ["cat <<EOF\n${x:?$'$(git push origin main)'}\nEOF", 'ambiguous arithmetic end to inspect'],
     ["cat <<EOF\n${x%$'$(git push origin main)'}\nEOF", 'ambiguous arithmetic end to inspect'],
+    // A '}' inside the ANSI-C word ends the expansion when the apostrophe is data, not in the ANSI-C reading: the two readings differ, so the text is refused.
+    ['echo "${x:-$\'}\'}"', 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x:-$'}'}\nEOF", 'ambiguous arithmetic end to inspect'],
     // The plain apostrophe is data in an unquoted here-document body and in double quotes too: the substitution between the apostrophes runs,
     // and the second detector reads it as a substitution, so the label is the push's own.
     ["cat <<EOF\n${x:-'$(git push origin main)'}\nEOF", 'git push'],

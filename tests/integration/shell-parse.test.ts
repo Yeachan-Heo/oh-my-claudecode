@@ -263,6 +263,8 @@ describe('shell-parse.mjs', () => {
     // Without a substitution or a structure character the two readings agree: no error, and the ANSI-C part keeps its shape.
     expect(tokenizeBash("cat <<EOF\n${l%$'\\r'} ${x:-$'\\n'}\nEOF").errors).toEqual([]);
     expect(tokenizeBash('echo "${l%$\'\\r\'}"').errors).toEqual([]);
+    // A '}' in the ANSI-C word closes ${...} for the reading with the apostrophe as data, so the two readings differ there.
+    expect(tokenizeBash('echo "${x:-$\'}\'}"').errors).toContainEqual(expect.objectContaining({ kind: 'ambiguous', what: "$'" }));
     // Unquoted, the operand is a command's ANSI-C word, as before: no error.
     expect(tokenizeBash("echo ${x:-$'a$b'}").errors).toEqual([]);
     expect(tokenizeBash("echo $'a\\nb'").errors).toEqual([]);
