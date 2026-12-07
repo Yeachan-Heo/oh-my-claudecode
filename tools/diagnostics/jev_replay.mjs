@@ -1,0 +1,425 @@
+#!/usr/bin/env node
+// Replays the rows of a Jev shadow log against two endpoints and writes the comparison as TSV.
+//
+// Standalone diagnostic run by hand. It reads only the two files it is given (the log and the questions file) and the keys
+// from the environment: no registry, no configuration, no other file. It does not change OMC behaviour and is not shipped in
+// the npm package (tools/ is not in the "files" list of package.json).
+//
+//   JEV_REPLAY_KEY_A=<key> JEV_REPLAY_KEY_B=<key> node tools/diagnostics/jev_replay.mjs
+//     --log <shadow.jsonl> --questions <questions.json> --endpoint-a <url> --endpoint-b <url>
+//     [--model-a <name>] [--model-b <name>] [--point <name>] [--concurrency 1-16] [--timeout-ms 1-60000] [--out <file.tsv>]
+//
+// Rows used: a log row that is a JSON object with a point (letters, digits, - and _), a logged answer (`answers` is not null:
+// a degraded row has none), the `model` field and a `state`. Each such row is sent, with the same questions, to both endpoints.
+// The state is the one the hook logged: the hook masks it before the log line is written (secrets written in prose are masked
+// only with OMC_JEV_MASK_PROSE=1). Endpoint A is the reference, endpoint B is the one under test. The state goes to exactly
+// the two endpoints named: there is no default endpoint. An endpoint is https, or http on 127.0.0.1, localhost or [::1], and
+// its URL carries no user information.
+// Keys: JEV_REPLAY_KEY_A (endpoint A) and JEV_REPLAY_KEY_B (endpoint B), sent as bearer tokens. A key is read only from the
+// environment; it is never printed, never written to the output and never put in an error message.
+// The questions file is a JSON object of name -> { type: choice|score|noul, instructions?, criteria: {...} }, as the hooks write it.
+//
+// Output: TSV, UTF-8, a header and one line per replayed row, in log order. It is the input of wilson_threshold.mjs:
+//   result      1 when B gives the same decision as A for the first question, 0 when it gives another one; empty when one of
+//               the endpoints failed or an answer has no decision. A decision of a noul answer is yes or no (a probability at or
+//               above 0.5 is yes); otherwise it is the choice or the score.
+//   confidence  the confidence B gives for the first question, 0-1 with six decimals; empty when it gives none
+//   point       the point of the row
+//   jev_model   the model B names in its answer (letters, digits and . _ : / -, at most 128 characters); empty when none fits
+// The output holds only these numbers and identifiers: no state, no answer text, no error text.
+// Standard error: counts only (log rows read and skipped per reason, requests per endpoint, failures per kind, and requests
+// that took more than 2000 ms or timed out).
+// Exit codes: 0 run done (a failed request is counted, not an error); 2 argument or input error, including a key variable
+// that is not set while rows have to be sent; 1 internal error.
+//
+// Example: endpoint B is a local server, endpoint A the reference.
+//   JEV_REPLAY_KEY_A=... JEV_REPLAY_KEY_B=... node tools/diagnostics/jev_replay.mjs --log shadow.jsonl --questions questions.json
+//     --endpoint-a https://reference.example/v1 --endpoint-b http://127.0.0.1:8080/v1 --out replay.tsv
+//   node tools/diagnostics/wilson_threshold.mjs --input replay.tsv --target 0.9
+
+import { readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+export const DEFAULT_MODEL = "jev-latest";
+export const DEFAULT_CONCURRENCY = 1;
+export const DEFAULT_TIMEOUT_MS = 2000;
+export const SLOW_MS = 2000;
+export const NOUL_YES_THRESHOLD = 0.5;
+export const KEY_ENV = { a: "JEV_REPLAY_KEY_A", b: "JEV_REPLAY_KEY_B" };
+
+const MAX_CONCURRENCY = 16;
+const MAX_TIMEOUT_MS = 60000;
+const QUESTION_TYPES = new Set(["choice", "score", "noul"]);
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+const POINT_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const CODE_PATTERN = /^[A-Z0-9_]{1,40}$/;
+const HEADER = "result\tconfidence\tpoint\tjev_model";
+const VALUE_OPTIONS = {
+  "--log": "log",
+  "--questions": "questions",
+  "--endpoint-a": "endpointA",
+  "--endpoint-b": "endpointB",
+  "--model-a": "modelA",
+  "--model-b": "modelB",
+  "--point": "point",
+  "--out": "out",
+  "--concurrency": "concurrency",
+  "--timeout-ms": "timeoutMs",
+};
+
+const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const nonEmpty = (value) => typeof value === "string" && value.trim() !== "";
+const isModelName = (value) => nonEmpty(value) && value.length <= 128;
+
+/** The decision of an answer, comparable across endpoints: yes or no for a noul answer, else the choice or the score; null when none. */
+export function decisionOf(answer) {
+  if (!isPlainObject(answer)) return null;
+  if (typeof answer.noul === "boolean") return answer.noul ? "yes" : "no";
+  if (typeof answer.noul === "number" && Number.isFinite(answer.noul)) return answer.noul >= NOUL_YES_THRESHOLD ? "yes" : "no";
+  if (typeof answer.choice === "string") return `choice:${answer.choice}`;
+  if (typeof answer.score === "number" && Number.isFinite(answer.score)) return `score:${answer.score}`;
+  return null;
+}
+
+/** The questions as the hooks send them: the criteria of a score question go out as the ordered list of their descriptions. */
+export function wireQuestions(questions) {
+  const wire = {};
+  for (const [name, question] of Object.entries(questions)) {
+    wire[name] = question.type === "score" ? { ...question, criteria: Object.values(question.criteria) } : question;
+  }
+  return wire;
+}
+
+/** The questions file: a non-empty object of questions, each with a known type and a criteria object. Returns the problem, or null. */
+function questionsProblem(questions) {
+  if (!isPlainObject(questions) || Object.keys(questions).length === 0) return "must be a non-empty JSON object of questions";
+  for (const question of Object.values(questions)) {
+    if (!isPlainObject(question) || !QUESTION_TYPES.has(question.type) || !isPlainObject(question.criteria)) {
+      return "each question needs a type (choice, score or noul) and a criteria object";
+    }
+  }
+  return null;
+}
+
+/** An endpoint: https, or http on a loopback host; no user information in the URL. Returns the problem, or null. */
+export function endpointProblem(text) {
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return "not a URL";
+  }
+  if (url.username !== "" || url.password !== "") return "user information is not allowed in the URL; the key comes from the environment";
+  if (url.protocol === "https:") return null;
+  if (url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname)) return null;
+  return "use https (http is allowed only for 127.0.0.1, localhost or [::1])";
+}
+
+/** The arguments as an object, or null when an argument is unknown or an option has no value. */
+export function parseArgs(argv) {
+  const args = {
+    log: null,
+    questions: null,
+    endpointA: null,
+    endpointB: null,
+    modelA: DEFAULT_MODEL,
+    modelB: DEFAULT_MODEL,
+    point: null,
+    out: null,
+    concurrency: DEFAULT_CONCURRENCY,
+    timeoutMs: DEFAULT_TIMEOUT_MS,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const option = argv[i];
+    if (!Object.hasOwn(VALUE_OPTIONS, option) || i + 1 >= argv.length) return null;
+    i += 1;
+    const key = VALUE_OPTIONS[option];
+    args[key] = key === "concurrency" || key === "timeoutMs" ? Number(argv[i]) : argv[i];
+  }
+  return args;
+}
+
+/** The argument check (no file is read here): an error message, or null. */
+export function validateArgs(args) {
+  if (args === null) return "unknown argument, or an option without a value";
+  if (args.log === null) return "missing --log";
+  if (args.questions === null) return "missing --questions";
+  if (args.endpointA === null) return "missing --endpoint-a";
+  if (args.endpointB === null) return "missing --endpoint-b";
+  const problemA = endpointProblem(args.endpointA);
+  if (problemA !== null) return `--endpoint-a: ${problemA}`;
+  const problemB = endpointProblem(args.endpointB);
+  if (problemB !== null) return `--endpoint-b: ${problemB}`;
+  if (!isModelName(args.modelA)) return "--model-a: a name of 1 to 128 characters";
+  if (!isModelName(args.modelB)) return "--model-b: a name of 1 to 128 characters";
+  if (args.point !== null && !POINT_PATTERN.test(args.point)) return "--point: letters, digits, - and _ only (at most 64 characters)";
+  if (!Number.isInteger(args.concurrency) || args.concurrency < 1 || args.concurrency > MAX_CONCURRENCY) {
+    return `--concurrency: an integer from 1 to ${MAX_CONCURRENCY}`;
+  }
+  if (!Number.isInteger(args.timeoutMs) || args.timeoutMs < 1 || args.timeoutMs > MAX_TIMEOUT_MS) {
+    return `--timeout-ms: an integer from 1 to ${MAX_TIMEOUT_MS}`;
+  }
+  if (args.out !== null && (resolve(args.out) === resolve(args.log) || resolve(args.out) === resolve(args.questions))) {
+    return "--out must not be the --log or the --questions file";
+  }
+  return null;
+}
+
+/**
+ * The replayable rows of a log text, in log order, and the counts of the lines that are not used. A row is used when it is a
+ * JSON object with an allowed point (the --point filter when given), a logged answer, a model field and a state.
+ */
+export function selectRows(text, point = null) {
+  const counts = { lines: 0, badJson: 0, badPoint: 0, otherPoint: 0, noAnswer: 0, noModel: 0, noState: 0 };
+  const rows = [];
+  for (const line of text.split("\n")) {
+    if (line.trim() === "") continue;
+    counts.lines += 1;
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      counts.badJson += 1;
+      continue;
+    }
+    if (!isPlainObject(row) || typeof row.point !== "string" || !POINT_PATTERN.test(row.point)) {
+      counts.badPoint += 1;
+      continue;
+    }
+    if (point !== null && row.point !== point) {
+      counts.otherPoint += 1;
+      continue;
+    }
+    if (!isPlainObject(row.answers)) {
+      counts.noAnswer += 1;
+      continue;
+    }
+    if (!nonEmpty(row.model)) {
+      counts.noModel += 1;
+      continue;
+    }
+    if (row.state === undefined || row.state === null) {
+      counts.noState += 1;
+      continue;
+    }
+    rows.push({ point: row.point, state: row.state });
+  }
+  return { rows, counts };
+}
+
+/** The answers map of a reply, checked as the client checks it: a non-empty object of answers that each have a string type; else null. */
+function replyAnswers(body) {
+  if (!isPlainObject(body) || !isPlainObject(body.answers)) return null;
+  const entries = Object.entries(body.answers);
+  if (entries.length === 0 || entries.some(([, answer]) => !isPlainObject(answer) || typeof answer.type !== "string")) return null;
+  return body.answers;
+}
+
+/** The answer to the first question, read as the resolver reads it: by name, else the first answer in the reply. */
+function firstAnswer(answers, name) {
+  return Object.hasOwn(answers, name) ? answers[name] : Object.values(answers)[0];
+}
+
+/** The model a reply names, when it is an identifier that fits the output; else empty. */
+function modelText(model) {
+  return typeof model === "string" && MODEL_PATTERN.test(model) ? model : "";
+}
+
+/** The error kind of a failed fetch: the network error code when it is a plain upper-case code, else plain "network". */
+function networkKind(error) {
+  const code = error?.cause?.code ?? error?.code;
+  return typeof code === "string" && CODE_PATTERN.test(code) ? `network-${code}` : "network";
+}
+
+/**
+ * One request to one endpoint. Resolves with { ms, answer, model, failure }: failure is undefined when the reply is valid,
+ * else a kind: http-<status>, timeout, invalid, network or network-<code>. Never throws and never prints.
+ */
+async function ask({ url, key, model, state, questions, firstName, timeoutMs }) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const started = Date.now();
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const failed = (failure) => ({ ms: Date.now() - started, answer: null, model: "", failure });
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ state, questions, model }),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      return failed(`http-${response.status}`);
+    }
+    const body = await response.json();
+    const answers = replyAnswers(body);
+    if (answers === null) return failed("invalid");
+    return { ms: Date.now() - started, answer: firstAnswer(answers, firstName), model: modelText(body.model), failure: undefined };
+  } catch (error) {
+    if (timedOut) return failed("timeout");
+    return failed(error instanceof SyntaxError ? "invalid" : networkKind(error));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Runs fn over the items with at most `limit` calls in flight; the results keep the order of the items. fn must not throw. */
+export async function mapLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const lane = async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      results[index] = await fn(items[index]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
+  return results;
+}
+
+/** The output cells of one row from the replies of A and B: result, confidence of B, and the model B names. */
+export function outcomeOf(replyA, replyB) {
+  const decisionA = decisionOf(replyA.answer);
+  const decisionB = decisionOf(replyB.answer);
+  let result = "";
+  if (decisionA !== null && decisionB !== null) result = decisionA === decisionB ? "1" : "0";
+  return { result, confidence: confidenceText(replyB.answer?.confidence), model: replyB.model };
+}
+
+function confidenceText(value) {
+  return typeof value === "number" && value >= 0 && value <= 1 ? value.toFixed(6) : "";
+}
+
+/** The text of an input file, or the error: it names the file and the reason, never the content. */
+function readInput(path) {
+  try {
+    return { text: new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(path)) };
+  } catch (error) {
+    const reason = error?.code === "ERR_ENCODING_INVALID_ENCODED_DATA" ? "not valid UTF-8" : (error?.code ?? "cannot be read");
+    return { error: `unreadable input file ${path}: ${reason}` };
+  }
+}
+
+function countsText(counts) {
+  return [
+    `rows ${counts.lines}`,
+    `not JSON ${counts.badJson}`,
+    `bad point ${counts.badPoint}`,
+    `other point ${counts.otherPoint}`,
+    `no answer ${counts.noAnswer}`,
+    `no model ${counts.noModel}`,
+    `no state ${counts.noState}`,
+  ].join(", ");
+}
+
+function endpointSummary(label, replies) {
+  const failures = {};
+  let answered = 0;
+  let slow = 0;
+  for (const reply of replies) {
+    if (reply.failure === undefined) answered += 1;
+    else failures[reply.failure] = (failures[reply.failure] ?? 0) + 1;
+    if (reply.ms > SLOW_MS || reply.failure === "timeout") slow += 1;
+  }
+  const failed = Object.entries(failures).map(([kind, count]) => `${kind} ${count}`).join(", ") || "none";
+  return `jev_replay: endpoint ${label}: requests ${replies.length}, answered ${answered}, failed ${failed}, over ${SLOW_MS} ms or timed out ${slow}`;
+}
+
+function usage() {
+  console.error("usage: JEV_REPLAY_KEY_A=<key> JEV_REPLAY_KEY_B=<key> node tools/diagnostics/jev_replay.mjs --log <shadow.jsonl>"
+    + " --questions <file.json> --endpoint-a <url> --endpoint-b <url> [--model-a <name>] [--model-b <name>] [--point <name>]"
+    + " [--concurrency 1-16] [--timeout-ms 1-60000] [--out <file.tsv>]");
+  console.error("  an endpoint is https, or http on 127.0.0.1, localhost or [::1]; its URL carries no user information; keys come only from the environment");
+}
+
+function fail(message) {
+  console.error(`jev_replay: ${message}`);
+  process.exitCode = 2;
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const argsProblem = validateArgs(args);
+  if (argsProblem !== null) {
+    fail(argsProblem);
+    usage();
+    return;
+  }
+
+  const questionsFile = readInput(args.questions);
+  if (questionsFile.error !== undefined) return fail(questionsFile.error);
+  let questions;
+  try {
+    questions = JSON.parse(questionsFile.text);
+  } catch {
+    return fail(`${args.questions} is not valid JSON`);
+  }
+  const questionsIssue = questionsProblem(questions);
+  if (questionsIssue !== null) return fail(`${args.questions}: ${questionsIssue}`);
+
+  const logFile = readInput(args.log);
+  if (logFile.error !== undefined) return fail(logFile.error);
+  const { rows, counts } = selectRows(logFile.text, args.point);
+
+  if (rows.length > 0) {
+    for (const side of ["a", "b"]) {
+      if (!nonEmpty(process.env[KEY_ENV[side]])) return fail(`${KEY_ENV[side]} is not set`);
+    }
+  }
+
+  const sides = {
+    a: { url: args.endpointA, model: args.modelA, key: process.env[KEY_ENV.a] },
+    b: { url: args.endpointB, model: args.modelB, key: process.env[KEY_ENV.b] },
+  };
+  const firstName = Object.keys(questions)[0];
+  const wire = wireQuestions(questions);
+  const jobs = rows.flatMap((row) => [
+    { row, side: "a" },
+    { row, side: "b" },
+  ]);
+  const replies = await mapLimit(jobs, args.concurrency, (job) => ask({
+    ...sides[job.side],
+    state: job.row.state,
+    questions: wire,
+    firstName,
+    timeoutMs: args.timeoutMs,
+  }));
+  const repliesA = replies.filter((_, index) => index % 2 === 0);
+  const repliesB = replies.filter((_, index) => index % 2 === 1);
+
+  const lines = [HEADER];
+  rows.forEach((row, index) => {
+    const cells = outcomeOf(repliesA[index], repliesB[index]);
+    lines.push([cells.result, cells.confidence, row.point, cells.model].join("\t"));
+  });
+  const text = `${lines.join("\n")}\n`;
+  if (args.out !== null) {
+    try {
+      writeFileSync(args.out, text, "utf8");
+    } catch (error) {
+      return fail(`cannot write ${args.out}: ${error?.code ?? "error"}`);
+    }
+  } else {
+    process.stdout.write(text);
+  }
+
+  console.error(`jev_replay: log ${countsText(counts)}; replayed ${rows.length}`);
+  if (rows.length > 0) {
+    console.error(endpointSummary("A", repliesA));
+    console.error(endpointSummary("B", repliesB));
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    console.error(`jev_replay: internal error (${error?.name ?? "error"})`);
+    process.exitCode = 1;
+  });
+}
