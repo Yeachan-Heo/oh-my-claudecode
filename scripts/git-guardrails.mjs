@@ -631,14 +631,17 @@ function parsedSubcommands(source, tokens, heredocs = []) {
 // null the second time, as it did the first time: a label would have ended the call. Without this, nested bash -c
 // strings double the work at every level.
 // A text nested deeper than the tokenizer goes (too-deep) is not read to its end, so this guard cannot tell whether a git command
-// sits in the part it did not read. It refuses such a text; the label names the reason. The splitter runs first and keeps its own
+// sits in the part it did not read. It refuses such a text; the label names the reason. An arithmetic end that bash may read two
+// ways (ambiguous: an apostrophe is a quote or data there) is refused the same way. The splitter runs first and keeps its own
 // label for a git command it finds before that point. The /dev guard and the shell checks do not read the tokenizer's errors.
 const TOO_DEEP_LABEL = 'nest too deep to inspect';
+const AMBIGUOUS_LABEL = 'ambiguous arithmetic end to inspect';
 function parsedDestructiveLabel(command, seen = new Set()) {
   if (seen.has(command)) return null;
   seen.add(command);
   const parsed = tokenizeBash(command);
   if (parsed.errors.some((e) => e.kind === 'too-deep')) return TOO_DEEP_LABEL;
+  if (parsed.errors.some((e) => e.kind === 'ambiguous')) return AMBIGUOUS_LABEL;
   for (const words of parsedSubcommands(command, parsed.tokens, parsed.heredocs)) {
     const label = destructiveLabel(words);
     if (label) return label;

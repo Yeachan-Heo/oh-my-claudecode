@@ -33,14 +33,37 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together: a run o
 //                                                                  in an array assignment the text of a comment (a '#' that starts a word, at the group's own level) is not read
 //   heredoc: { delimiter, quoted, strip, start, end, body, terminated, nested, redirStart, parts? } (body = text between the
 //          operator line and the closing line, start/end index it in src; parts: expansions of an unquoted body, offsets in src)
-//   errors: [{ kind: 'unterminated' | 'too-deep', what?, start }]
+//   errors: [{ kind: 'unterminated' | 'too-deep' | 'ambiguous', what?, start }]
 // The tokenizer never throws on bad input: unterminated constructs end at the end of the text with closed: false.
+// 'ambiguous' marks an arithmetic end that bash may read two ways: the end of $[...], $((...)) or (( )) differs when an apostrophe is
+// a quote and when it is data, or a $[...] has no end in one of the two readings. The parse keeps the reading with the apostrophe as data.
 // ---------------------------------------------------------------------------------------------------------------------------
 
 const BASH_META = new Set([' ', '\t', '\n', ';', '&', '|', '<', '>', '(', ')']);
 const BASH_OPS = ['&&', '||', ';;&', ';;', ';&', '|&', '|', '&', ';', '(', ')'];
 const BASH_REDIRS = ['<<<', '<<-', '<<', '&>>', '&>', '>>', '>|', '>&', '<&', '<>', '<', '>'];
 const RESERVED_BEFORE_COMMAND = new Set(['then', 'do', 'else', 'elif', '{', '!', 'time', 'if', 'while', 'until']);
+
+// End index (after '))') of the arithmetic expression that starts at from and is scanned up to stop, or -1 when the (( are two
+// subshells or the expression is not closed before stop. quote: an apostrophe starts a quote that runs to the next apostrophe;
+// otherwise it is data.
+function arithmeticEndIn(s, from, stop, quote) {
+  let depth = 0;
+  for (let j = from; j < stop; j++) {
+    const c = s[j];
+    if (quote && c === "'") {
+      const close = s.indexOf("'", j + 1);
+      if (close < 0 || close >= stop) return -1;
+      j = close;
+    } else if (c === '(') {
+      depth++;
+    } else if (c === ')') {
+      if (depth === 0) return s[j + 1] === ')' ? j + 2 : -1;
+      depth--;
+    }
+  }
+  return -1;
+}
 
 class BashLexer {
   constructor(src, level = 0) {
@@ -53,6 +76,7 @@ class BashLexer {
     this.depth = 0; // inside $( ) or <( ): here-document bodies may end at "EOF)"
     this.level = level; // any nesting, limited by MAX_NESTING
     this.arithBudget = ARITH_SCAN_TOTAL; // characters the (( ... )) scans may still read in this text
+    this.probing = false; // true while bracket() reads a $[...] with an apostrophe as a quote, to find its end
   }
 
   enter() {
@@ -103,7 +127,8 @@ class BashLexer {
       const prev = tokens.length ? tokens[tokens.length - 1] : null;
       const atCommand = !prev || prev.type === 'op' || (prev.type === 'word' && RESERVED_BEFORE_COMMAND.has(wordText(prev)));
       if (c === '(' && s[this.i + 1] === '(' && (atCommand || (prev?.type === 'word' && wordText(prev) === 'for'))) {
-        const end = this.arithmeticEnd(this.i + 2);
+        const { end, quotedEnd } = this.arithmeticReadings(this.i + 2);
+        if (end !== quotedEnd) this.errors.push({ kind: 'ambiguous', what: '((', start: this.i });
         if (end > 0) {
           const from = this.i;
           this.i = end;
@@ -341,7 +366,8 @@ class BashLexer {
     }
     const sub = new BashLexer(text, this.level + 1);
     const { tokens } = sub.list(false);
-    for (const e of sub.errors) if (e.kind === 'too-deep') this.errors.push({ kind: 'too-deep', start: this.i });
+    // The errors that decide a guard reach the parent: too-deep and ambiguous. Without ambiguous, a $[...] inside backticks could hide a command.
+    for (const e of sub.errors) if (e.kind === 'too-deep' || e.kind === 'ambiguous') this.errors.push({ kind: e.kind, what: e.what, start: this.i });
     return { tokens, heredocs: sub.heredocs };
   }
 
@@ -368,7 +394,8 @@ class BashLexer {
     const d = s[this.i + 1];
     if (d === '(') {
       if (s[this.i + 2] === '(') {
-        const end = this.arithmeticEnd(this.i + 3);
+        const { end, quotedEnd } = this.arithmeticReadings(this.i + 3);
+        if (end !== quotedEnd) this.errors.push({ kind: 'ambiguous', what: '$((', start });
         if (end > 0) {
           this.i = end;
           return { kind: 'arith', text: s.slice(start + 3, end - 2), start, end, closed: true, parts: this.arithParts(start + 3, end - 2) };
@@ -395,21 +422,13 @@ class BashLexer {
     return null;
   }
 
-  // End index (after '))') of an arithmetic expression whose text starts at from, or -1 when the (( are two subshells. The scan
-  // stops after ARITH_SCAN_MAX characters (no real expression is that long), so a run of thousands of '(' stays linear.
-  arithmeticEnd(from) {
-    let depth = 0;
+  // The end of an arithmetic expression that starts at from, read twice: with an apostrophe as data (end, the reading the parse keeps)
+  // and as a quote (quotedEnd). Both are -1 when the (( are two subshells. The scan stops after ARITH_SCAN_MAX characters (no real
+  // expression is that long), so a run of thousands of '(' stays linear.
+  arithmeticReadings(from) {
     const stop = Math.min(this.n, from + ARITH_SCAN_MAX, from + this.arithBudget);
     this.arithBudget -= Math.max(0, stop - from);
-    for (let j = from; j < stop; j++) {
-      const c = this.s[j];
-      if (c === '(') depth++;
-      else if (c === ')') {
-        if (depth === 0) return this.s[j + 1] === ')' ? j + 2 : -1;
-        depth--;
-      }
-    }
-    return -1;
+    return { end: arithmeticEndIn(this.s, from, stop, false), quotedEnd: arithmeticEndIn(this.s, from, stop, true) };
   }
 
   // ${...} (this.i at the '$'). quoted: the text is in double quotes or in a here-document body, where a single quote is data.
@@ -429,18 +448,47 @@ class BashLexer {
 
   // $[...] (this.i at the '$'): an arithmetic expansion like $((...)), so a single quote in it is data: bash expands the substitutions
   // in the text and does not read its quotes as quotes. The brackets are counted, so the ']' that ends it is the one that is not inside
-  // a double-quoted string, an expansion or a nested [...].
+  // a double-quoted string, an expansion or a nested [...]. Bash may read an apostrophe as a quote while it looks for that ']', so the end
+  // is found a second time with the apostrophe as a quote. When the two ends differ, or one reading finds no end, the expression is
+  // ambiguous: the parse keeps the reading with the apostrophe as data and records an 'ambiguous' error.
   bracket() {
     const s = this.s;
     const start = this.i;
     if (!this.enter()) return { kind: 'arith', text: s.slice(start, this.n), start, end: this.n, closed: false, parts: [] };
     try {
       this.i += 2;
+      const from = this.i;
+      // The probe runs first and leaves the parse state as it found it, so the data reading below starts from the same state.
+      // A $[...] read inside an outer probe (this.probing) is not probed again: the outer check covers its text.
+      const quoted = this.probing ? null : this.bracketQuotedEnd(from);
       const { parts, closed } = this.matched(']', '[', true);
+      const end = this.i;
+      if (quoted && (!closed || !quoted.closed || quoted.end !== end)) this.errors.push({ kind: 'ambiguous', what: '$[', start });
       if (!closed) this.errors.push({ kind: 'unterminated', what: '$[', start });
       return { kind: 'arith', text: s.slice(start + 2, closed ? this.i - 1 : this.n), start, end: this.i, closed, parts };
     } finally {
       this.leave();
+    }
+  }
+
+  // The end of the $[...] text that starts at from when an apostrophe is a quote: matched() with quoted = false. Its position and its
+  // errors are restored afterwards, so the probe leaves no trace. Only bracket() calls it, and only outside a probe: the probing flag
+  // makes a nested $[...] read with the apostrophe as data alone, so the work of one probe stays linear in the depth.
+  bracketQuotedEnd(from) {
+    // The probe can open here-documents inside a $(...) it reads: its pending queue is a copy, and the here-documents it reads are dropped.
+    const saved = { i: this.i, pending: this.pending, heredocs: this.heredocs.length, errors: this.errors.length };
+    this.i = from;
+    this.pending = this.pending.slice();
+    this.probing = true;
+    try {
+      const { closed } = this.matched(']', '[', false);
+      return { end: this.i, closed };
+    } finally {
+      this.i = saved.i;
+      this.pending = saved.pending;
+      this.heredocs.length = saved.heredocs;
+      this.errors.length = saved.errors;
+      this.probing = false;
     }
   }
 

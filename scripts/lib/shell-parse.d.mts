@@ -146,7 +146,7 @@ export interface Heredoc extends Span {
 }
 
 export interface ParseError {
-  kind: 'unterminated' | 'too-deep';
+  kind: 'unterminated' | 'too-deep' | 'ambiguous';
   what?: string;
   start: number;
 }
