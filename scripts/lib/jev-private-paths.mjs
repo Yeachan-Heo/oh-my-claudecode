@@ -75,3 +75,14 @@ export function privatePathMask(env) {
   };
   return (text) => text.split(PRIVATE_PATH_MARKER).map(hide).join(PRIVATE_PATH_MARKER);
 }
+
+/**
+ * The name of the model a response names, as the log shows it and as `omc doctor jev` shows it: private paths
+ * hidden (privatePathMask), control characters and runs of white space made one space, cut to 100 characters.
+ * Null when the value is not a non-empty string.
+ */
+export function servedModelForLog(model, env) {
+  if (typeof model !== 'string' || model === '') return null;
+  const hidden = privatePathMask(env)?.(model) ?? model;
+  return hidden.replace(/[\s\p{Cc}]+/gu, ' ').trim().slice(0, 100);
+}

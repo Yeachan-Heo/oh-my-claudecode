@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterAll, describe, expect, it } from 'vitest';
 import { JEV_MODEL, JevClientError, noulAnswerIsYes, queryJev } from '../client.js';
 import type { JevQuestions } from '../types.js';
 
@@ -78,6 +80,7 @@ describe('queryJev', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe('https://stub.example/v1/systemone');
     expect(calls[0].init?.method).toBe('POST');
+    expect(calls[0].init?.redirect).toBe('manual');
     const headers = calls[0].init?.headers as Record<string, string>;
     expect(headers.Authorization).toBe('Bearer test-key');
     expect(headers['Content-Type']).toBe('application/json');
@@ -147,6 +150,44 @@ describe('queryJev', () => {
     await expect(
       queryJev({}, QUESTIONS, { endpoint: 'https://stub.example', apiKey: 'k', timeoutMs: 250, fetchFn }),
     ).rejects.toThrow(JevClientError);
+  });
+});
+
+describe('queryJev and a redirect', () => {
+  const servers: Server[] = [];
+
+  afterAll(async () => {
+    for (const server of servers) {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  /** A loopback server that reads each request and answers `status`, with a Location header when `location` is given; `hits` counts its requests. */
+  async function listen(status: number, location?: string): Promise<{ url: string; hits: () => number }> {
+    let hits = 0;
+    const server = createServer((req, res) => {
+      hits += 1;
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(status, location === undefined ? {} : { location });
+        res.end();
+      });
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    return { url: `http://127.0.0.1:${port}/v1/systemone`, hits: () => hits };
+  }
+
+  it.each([307, 308])('a %i reply fails the request and is not followed: the address it names gets no request', async (status) => {
+    const elsewhere = await listen(200);
+    const redirecting = await listen(status, elsewhere.url);
+    await expect(
+      queryJev({ q: 'x' }, QUESTIONS, { endpoint: redirecting.url, apiKey: 'test-key', timeoutMs: 2000 }),
+    ).rejects.toMatchObject({ name: 'JevClientError', status });
+    expect(redirecting.hits()).toBe(1);
+    expect(elsewhere.hits()).toBe(0);
   });
 });
 

@@ -51,9 +51,10 @@ import { basename, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 
-import { privatePathMask } from "./lib/jev-private-paths.mjs";
+import { privatePathMask, servedModelForLog } from "./lib/jev-private-paths.mjs";
 import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS } from "./lib/jev-points.mjs";
 import { resolveOmcStateRoot } from "./lib/state-root.mjs";
+import { isLoopbackJevEndpoint } from "./lib/jev-endpoint.mjs";
 
 const DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
 const DEFAULT_TIMEOUT_MS = 2000;
@@ -144,38 +145,39 @@ export function rotateJevLog(path, maxBytes, now = new Date()) {
 }
 
 /**
- * The files of one Jev log, newest first: the live file <name>.jsonl and its
- * rotated archives <name>-<YYYYMMDD-HHmmss>-<pid>.jsonl (see rotateJevLog),
- * ordered by their stamp, newest archive first. Only files that exist; a directory that
- * is missing gives an empty list, any other failure to look at the files (no permission,
- * a path through a regular file) is thrown, so a failed read is not taken for an empty log. With
- * sinceMs, an archive whose rotation time is older than that is left out (every
- * row of an archive is older than its rotation time). The stamp holds whole
- * seconds, cut down from the rotation time, while sinceMs and the row times of
- * the log are milliseconds: an archive is left out only when even the end of its
- * stamp second is before sinceMs, so a row written in the same second as the
- * rotation is not lost. A reader that looks for the last row of a kind goes
- * through the list in order; rotation never deletes, so the archives are the
+ * The files of one Jev log in groups, newest group first: the live file <name>.jsonl alone, then one group per stamp of its
+ * rotated archives <name>-<YYYYMMDD-HHmmss>-<pid>.jsonl (see rotateJevLog). Only files that exist; a directory that is missing
+ * gives no groups, any other failure to look at the files (no permission, a path through a regular file) is thrown, so a failed
+ * read is not taken for an empty log. With sinceMs, an archive is left out only when even the end of its stamp second is before
+ * sinceMs: the stamp holds whole seconds, cut down from the rotation time, while sinceMs and the row times are milliseconds, so a
+ * row written in the same second as the rotation is not lost. The archives of one stamp are one group, and the name gives no order
+ * between them: the process ID is not a time. A reader that needs the last row of a kind reads every row of the group and takes the
+ * one with the latest time (the launcher journal lookup in jev-handoff.mjs does so). Rotation never deletes, so the archives are the
  * history of the log.
  */
-export function jevLogFiles(dir, name, sinceMs = 0) {
-  const files = [];
+export function jevLogGroups(dir, name, sinceMs = 0) {
+  const groups = [];
   const live = join(dir, `${name}.jsonl`);
-  try { statSync(live); files.push(live); } catch (error) { if (error?.code !== "ENOENT") throw error; }
+  try { statSync(live); groups.push([live]); } catch (error) { if (error?.code !== "ENOENT") throw error; }
   let names = [];
-  try { names = readdirSync(dir); } catch (error) { if (error?.code === "ENOENT") return files; throw error; }
+  try { names = readdirSync(dir); } catch (error) { if (error?.code === "ENOENT") return groups; throw error; }
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const pattern = new RegExp(`^${escaped}-(\\d{4})(\\d{2})(\\d{2})-(\\d{2})(\\d{2})(\\d{2})-\\d+\\.jsonl$`);
-  const archives = [];
+  const byStamp = new Map();
   for (const entry of names) {
     const m = pattern.exec(entry);
     if (!m) continue;
     const stamp = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
     if (!(stamp + 1000 > sinceMs)) continue; // the rotation fell in [stamp, stamp + 1000 ms)
-    archives.push({ stamp, path: join(dir, entry) });
+    byStamp.set(stamp, [...(byStamp.get(stamp) ?? []), join(dir, entry)]);
   }
-  archives.sort((a, b) => b.stamp - a.stamp || (a.path < b.path ? 1 : -1));
-  return [...files, ...archives.map((archive) => archive.path)];
+  for (const stamp of [...byStamp.keys()].sort((a, b) => b - a)) groups.push(byStamp.get(stamp).sort());
+  return groups;
+}
+
+/** The files of one Jev log, newest group first, each group flattened in the order jevLogGroups gives it. */
+export function jevLogFiles(dir, name, sinceMs = 0) {
+  return jevLogGroups(dir, name, sinceMs).flat();
 }
 
 /**
@@ -237,7 +239,7 @@ export const NAMED_ONLY_POINTS = new Set(REGISTRY_NAMED_ONLY_POINTS);
  */
 export function parseJevEnv(point, env = process.env, permissionMode) {
   const raw = (env.OMC_JEV || "").trim();
-  if (!env.TYPESAFE_API_KEY || raw === "off") return "off";
+  if (!jevMayAsk(env) || raw === "off") return "off";
   let sawAll = false;
   let activateAll = false;
   let active = false;
@@ -439,16 +441,6 @@ export function questionsVersion(questions) {
   return fnv(text) + fnv(text, 0x050c5d1f);
 }
 
-/**
- * The response's model for the log: private paths hidden (as a cwd is), on one line, cut to the
- * same 100 characters the compaction record cuts the model to. Null when the body names none.
- */
-function servedModelForLog(model, env) {
-  if (typeof model !== "string" || model === "") return null;
-  const hidden = privatePathMask(env)?.(model) ?? model;
-  return hidden.replace(/\s+/g, " ").trim().slice(0, 100);
-}
-
 /** A string counts by its length, anything else by its JSON text; null and undefined count 0. */
 function stateCharsOf(value) {
   if (typeof value === "string") return value.length;
@@ -513,6 +505,14 @@ async function logDirFor(env) {
 /** The Jev endpoint every channel sends to. Mirror of `endpoint` in config.ts. */
 export function resolveJevEndpoint(env = process.env) {
   return env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT;
+}
+
+/**
+ * Whether a Jev request may be sent at all: a key, or a literal loopback endpoint, which needs none. Mirror of
+ * isJevEnabled in src/hooks/jev/config.ts (the master switch is read by parseJevEnv).
+ */
+export function jevMayAsk(env = process.env) {
+  return Boolean(env.TYPESAFE_API_KEY) || isLoopbackJevEndpoint(resolveJevEndpoint(env));
 }
 
 /** The model the requests ask for: OMC_JEV_MODEL trimmed, else the default alias. Mirror of `model` in config.ts. */
@@ -786,13 +786,16 @@ export async function resolveRequest(
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: "Bearer " + env.TYPESAFE_API_KEY,
+          // The key goes to a remote endpoint only: a literal loopback address takes none.
+          ...(env.TYPESAFE_API_KEY && !isLoopbackJevEndpoint(resolveJevEndpoint(env)) ? { Authorization: "Bearer " + env.TYPESAFE_API_KEY } : {}),
         },
         body: JSON.stringify({
           state: bound.state,
           questions: serializeQuestions(bound.questions),
           model: resolveJevModel(env),
         }),
+        // 'manual' hands back a 3xx reply, which is not ok: it fails the request and is never followed to another address.
+        redirect: "manual",
         signal: controller.signal,
       }),
       timeoutPromise,

@@ -19,7 +19,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, renameSync, statSync } from 'node:fs';
 import { appendFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { privatePathMask } from '../../../scripts/lib/jev-private-paths.mjs';
+import { privatePathMask, servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import type * as JevBreaker from '../../../scripts/lib/jev-breaker.mjs';
 import type * as JevStateMask from '../../../scripts/lib/jev-state-mask.mjs';
 import { JevClientError, queryJev } from './client.js';
@@ -402,7 +402,7 @@ export async function resolveJudgment<T>(resolveJudgmentArgs: ResolveJudgmentArg
     try {
       return { ok: true as const, response: await queryJev(boundedState, args.questions, {
         endpoint: config.endpoint,
-        apiKey: config.apiKey as string,
+        apiKey: config.apiKey,
         timeoutMs: config.timeoutMs,
         model: config.model,
         fetchFn: args.fetchFn,
@@ -498,15 +498,6 @@ export async function resolveJudgment<T>(resolveJudgmentArgs: ResolveJudgmentArg
   return { answer: heuristic, source: 'twin', mode: 'shadow' };
 }
 
-/**
- * The response's model for the shadow line: private paths hidden (as a cwd is), on one line, cut to the
- * same 100 characters the compaction record cuts the model to. Undefined when the body names none.
- */
-function servedModelForLog(model: unknown): string | null {
-  if (typeof model !== 'string' || model === '') return null;
-  const hidden = privatePathMask(process.env)?.(model) ?? model;
-  return hidden.replace(/\s+/g, ' ').trim().slice(0, 100);
-}
 /** Build one shadow-log comparison line. */
 function buildLogEntry(
   point: string,
@@ -541,7 +532,7 @@ function buildLogEntry(
     answers: response ? response.answers : null,
     confidence: jev?.confidence,
     durationMs: Date.now() - startedAt,
-    ...(response ? { model: servedModelForLog(response.model) } : {}),
+    ...(response ? { model: servedModelForLog(response.model, process.env) } : {}),
     ...extra,
     ...(safeUsage ? { usage: safeUsage } : {}),
   };

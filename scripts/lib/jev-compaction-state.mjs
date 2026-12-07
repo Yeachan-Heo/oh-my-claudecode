@@ -3,7 +3,8 @@
  * Classic-hook side of the Jev compaction module (hooks/jev-compaction.mjs, point `compaction`).
  *
  * Everything here runs only when OMC_JEV names the point `compaction` (named-only: `all` does not
- * enable it) and TYPESAFE_API_KEY is set, like the module itself. Every function is fail-open: an
+ * enable it) and a key is set or the endpoint is a literal loopback address, like the module itself.
+ * Every function is fail-open: an
  * error never changes what a hook outputs otherwise.
  *
  * 1. Work-state registry. PostToolUse (post-tool-verifier.mjs) and PostToolUseFailure

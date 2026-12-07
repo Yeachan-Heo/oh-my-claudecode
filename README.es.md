@@ -486,7 +486,7 @@ Usa el HUD para la observabilidad en vivo y los artefactos de sesión/replay act
 **Jev** aporta toma de decisiones calibrada a la orquestación de OMC. Actívalo con variables de entorno:
 
 ```bash
-export TYPESAFE_API_KEY="sk-..."              # Clave de API de Jev (obligatoria)
+export TYPESAFE_API_KEY="sk-..."              # Clave de API de Jev (obligatoria salvo que OMC_JEV_ENDPOINT sea 127.0.0.1 o [::1])
 export OMC_JEV="all:active"                    # Todos los puntos de juicio activos
 export OMC_JEV_TIMEOUT_MS="2000"               # Timeout por llamada (por defecto: 2000ms)
 ```
