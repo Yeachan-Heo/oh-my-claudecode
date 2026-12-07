@@ -1,6 +1,6 @@
 # Negative results
 
-Every entry below was tried on a real setup, measured, and dropped. Each pull request was opened and closed on purpose so the measurement stays searchable; none of them is merged. The judgment points and their current statuses are in the [judgment points registry](../HOOKS.md#judgment-points-registry); the labelled measurements behind `slop-warning`, `intent` and `learner-extraction` have their own [evidence reports](../evidence/slop-warning.md).
+Every entry below was tried on a real setup, measured, and dropped. Each pull request was opened and closed on purpose so the measurement stays searchable; none of them is merged. The judgment points and their current statuses are in the [judgment points registry](../../HOOKS.md#judgment-points-registry); the labelled measurements behind `slop-warning`, `intent` and `learner-extraction` have their own [evidence reports](../evidence/slop-warning.md).
 
 Model version: the shadow log carried the serving model only under row telemetry, so a row says `not recorded` where the branch does not name a model, and `not applicable` where the rule sent nothing to Jev. Nothing is guessed from dates.
 
