@@ -9,10 +9,11 @@
  * directories both exist passes keyCheckedWarning before it is printed.
  */
 
-import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { breakerSettings, grantedThisMinute, readBreaker } from '../../../scripts/lib/jev-breaker.mjs';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
+import { openRegularFile, readRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { ACTIVATED_POINTS, NAMED_ONLY_POINTS, parseJevConfig, pointState, type JevConfig } from '../../hooks/jev/config.js';
 import { JUDGMENT_POINTS } from '../../hooks/jev/points.js';
@@ -226,7 +227,7 @@ export function jevEnvironment(
   let block: Record<string, unknown> = {};
   let state: JevSettingsFile['state'] = 'read';
   try {
-    const settings: unknown = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    const settings: unknown = JSON.parse(readRegularFile(settingsPath));
     if (!isJsonObject(settings)) {
       state = 'unreadable';
     } else if (settings.env !== undefined) {
@@ -285,21 +286,26 @@ function shadowLogFiles(logDir: string): string[] {
 }
 
 /**
- * The rows of the last `maxBytes` of a JSONL file, oldest first, and the bytes read. A missing or unreadable file has no rows
- * and reads nothing.
+ * The rows of the last `maxBytes` of a JSONL file, oldest first, and the bytes read. A row that the read cuts at its start is
+ * dropped; a row that begins at the first byte read is kept. A missing or unreadable file has no rows and reads nothing.
  */
 function readLogRows(path: string, maxBytes: number): { rows: LogRow[]; bytes: number } {
   let fd: number | undefined;
   try {
-    fd = openSync(path, 'r');
+    fd = openRegularFile(path);
     const size = fstatSync(fd).size;
     const length = Math.min(size, maxBytes);
     const start = size - length;
     const buffer = Buffer.alloc(length);
     readSync(fd, buffer, 0, length, start);
     const lines = buffer.toString('utf8').split('\n');
-    // The first line of a partial read may begin inside a row.
-    if (start > 0) lines.shift();
+    if (start > 0) {
+      // The first line of a partial read is whole only when the byte before the read is a newline. That byte is read from the
+      // same descriptor and is not counted in `bytes`: `bytes` counts the rows read, and this one byte only decides the line.
+      const before = Buffer.alloc(1);
+      readSync(fd, before, 0, 1, start - 1);
+      if (before[0] !== 0x0a) lines.shift();
+    }
     return { rows: lines.map(parseRow).filter((row): row is LogRow => row !== undefined), bytes: length };
   } catch {
     return { rows: [], bytes: 0 };
@@ -310,7 +316,8 @@ function readLogRows(path: string, maxBytes: number): { rows: LogRow[]; bytes: n
 
 /**
  * The last row that names a model and the last degraded row, searched newest first through the shadow log and its rotated
- * archives. Every file read counts against one LOG_TAIL_BYTES budget, so a row beyond it is not read. The search stops when
+ * archives. The bytes read from each file count against one LOG_TAIL_BYTES budget, so a row beyond it is not read. The one
+ * byte read before a partial read, which only decides whether its first line is whole, does not count. The search stops when
  * both rows are found, when the budget is spent, or when the files are used up.
  */
 function findLastRows(logDir: string): { served?: LogRow; failed?: LogRow } {

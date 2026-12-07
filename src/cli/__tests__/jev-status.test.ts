@@ -1,6 +1,8 @@
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { breakerSettings, minuteKey } from '../../../scripts/lib/jev-breaker.mjs';
 import { parseJevConfig } from '../../hooks/jev/config.js';
@@ -11,6 +13,11 @@ const KEY = 'tsk-test-SECRET-KEY-8f3a2c91';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
 const NOW = Date.UTC(2026, 11, 7, 10, 0, 0);
 const WITHHELD = '[withheld: it holds part of the key]';
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
+const STATUS_URL = pathToFileURL(join(REPO_ROOT, 'src', 'cli', 'commands', 'jev-status.ts')).href;
+// A child that waits on a named pipe (the old code) is ended by this timeout, so its test fails instead of hanging the run.
+const CHILD_TIMEOUT_MS = 30000;
 
 const JEV_ENV_NAMES = [
   'TYPESAFE_API_KEY',
@@ -52,6 +59,18 @@ function stubJevEnv(values: Record<string, string> = {}): void {
 function writeLog(lines: string[], file = 'shadow.jsonl'): void {
   mkdirSync(join(dir, 'log'), { recursive: true });
   writeFileSync(join(dir, 'log', file), lines.join('\n') + '\n');
+}
+
+/** Writes `rows` as the file as they are: each row carries its own newline, so a test sets the byte offsets of the read. */
+function writeRawLog(rows: string[], file = 'shadow.jsonl'): void {
+  mkdirSync(join(dir, 'log'), { recursive: true });
+  writeFileSync(join(dir, 'log', file), rows.join(''));
+}
+
+/** A JSON row of exactly `size` bytes with its newline: `fields`, then a `pad` string that makes up the length. */
+function sizedRow(fields: Record<string, unknown>, size: number): string {
+  const bare = JSON.stringify({ ...fields, pad: '' });
+  return `${JSON.stringify({ ...fields, pad: 'x'.repeat(size - 1 - bare.length) })}\n`;
 }
 
 beforeEach(() => {
@@ -300,6 +319,41 @@ describe('collectJevStatus and the rotated shadow logs', () => {
     expect(status.model.lastServed).toBeNull();
   });
 
+  /** A row of 1 KiB, with the model when one is given. */
+  const modelRow = (model: string | undefined, ts = '2026-12-07T09:44:00.000Z') =>
+    sizedRow({ ts, point: 'intent', mode: 'shadow', ...(model === undefined ? {} : { model }) }, 1024);
+  /** 300 rows of 1 KiB, the model in row `modelAt` only. The 256 KiB budget starts a read of such a file at row 44. */
+  const rowsWithModelAt = (modelAt: number) =>
+    Array.from({ length: 300 }, (_, index) => (index === modelAt ? modelRow('jev-2026-12-01') : modelRow(undefined)));
+
+  it('keeps the first row of a live-log read that starts right after a newline: the model in that row is the last served one', () => {
+    // The byte before the read is the newline that ends row 43, so row 44 is whole. It is the only row with a model.
+    writeRawLog(rowsWithModelAt(44));
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T09:44:00.000Z', model: 'jev-2026-12-01' });
+  });
+
+  it('drops the row that a live-log read cuts in its middle: the model in it is not shown', () => {
+    // Row 44 is 400 bytes of junk, 200 spaces, then the JSON object with the model. The 500 bytes after row 299 move the start
+    // 500 bytes into row 44, into its spaces. From the start the rest of the row is valid JSON with the model, since JSON
+    // allows spaces around a value. Only the byte before the start, a space and not a newline, drops the row.
+    const junk = `${'x'.repeat(400)}${' '.repeat(200)}`;
+    const served = JSON.stringify({ ts: '2026-12-07T09:44:00.000Z', point: 'intent', mode: 'shadow', model: 'jev-2026-12-01' });
+    const cutRow = `${junk}${served}${' '.repeat(1023 - junk.length - served.length)}\n`;
+    const rows = Array.from({ length: 300 }, (_, index) => (index === 44 ? cutRow : modelRow(undefined)));
+    writeRawLog([...rows, `${'x'.repeat(499)}\n`]);
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toBeNull();
+  });
+
+  it('keeps the first row of an archive read that starts right after a newline, as the live log does', () => {
+    // The live log is one row, so the archive gets the rest of the budget: 261120 bytes, which start at row 45 of 300 KiB.
+    writeRawLog([modelRow(undefined)]);
+    writeRawLog(rowsWithModelAt(45), 'shadow-20261207-080000-2222.jsonl');
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T09:44:00.000Z', model: 'jev-2026-12-01' });
+  });
+
   it('reads only the shadow log and its rotated archives: no other log, no temporary file and no name with a prefix', () => {
     writeLog(['{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow"}']);
     writeLog(
@@ -382,6 +436,91 @@ describe('collectJevStatus and the rotated shadow logs', () => {
     const text = renderJevStatus(status, KEY);
     expect(text).not.toContain('8f3a2c91');
     expect(JSON.stringify(status)).not.toContain('8f3a2c91');
+  });
+});
+
+/** A named pipe at `path`, made with mkfifo. The tests that call it skip on win32. */
+function makeFifo(path: string): void {
+  execFileSync('mkfifo', [path]);
+}
+
+/** The environment of a child process: the process environment without the Jev names, then `values`. */
+function childEnv(values: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const name of JEV_ENV_NAMES) delete env[name];
+  return { ...env, ...values };
+}
+
+/**
+ * Runs `script` as an ES module in a child Node process, with the TypeScript loader. The timeout ends a child that waits on a
+ * named pipe, so its status is null and the test fails instead of hanging the run.
+ */
+function runChild(script: string, env: NodeJS.ProcessEnv): { status: number | null; stdout: string; detail: string } {
+  const result = spawnSync(process.execPath, ['--import', TSX_LOADER, '--input-type=module', '--eval', script], {
+    encoding: 'utf8',
+    env,
+    timeout: CHILD_TIMEOUT_MS,
+  });
+  return { status: result.status, stdout: result.stdout, detail: result.error?.message ?? result.stderr };
+}
+
+/** The status that collectJevStatus returns at NOW for `env`, read by a child process. */
+function statusInChild(env: NodeJS.ProcessEnv): ReturnType<typeof collectJevStatus> {
+  const run = runChild(
+    `const { collectJevStatus } = await import(${JSON.stringify(STATUS_URL)});\nconsole.log(JSON.stringify(collectJevStatus(process.env, ${NOW})));`,
+    env,
+  );
+  expect(run.status, `the status returns (a read that waits for a named pipe never ends): ${run.detail}`).toBe(0);
+  return JSON.parse(run.stdout);
+}
+
+describe('the files the status reads: a named pipe is not waited for, and a link to a regular file is read', () => {
+  const liveEnv = () => envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' });
+
+  it.skipIf(process.platform === 'win32')('a named pipe named shadow.jsonl is not waited for: the live log has no rows and an archive is still read', () => {
+    mkdirSync(join(dir, 'log'), { recursive: true });
+    makeFifo(join(dir, 'log', 'shadow.jsonl'));
+    writeLog(
+      [
+        '{"ts":"2026-12-07T06:00:00.000Z","point":"intent","mode":"shadow","model":"jev-2026-11-01"}',
+        '{"ts":"2026-12-07T06:10:00.000Z","point":"intent","mode":"degraded","error":{"status":429,"kind":"http-429"}}',
+      ],
+      'shadow-20261207-080000-2222.jsonl',
+    );
+    const status = statusInChild(childEnv(liveEnv()));
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T06:00:00.000Z', model: 'jev-2026-11-01' });
+    expect(status.lastError).toEqual({ ts: '2026-12-07T06:10:00.000Z', point: 'intent', detail: 'http-429' });
+  });
+
+  it.skipIf(process.platform === 'win32')('a named pipe named settings.json is not waited for: the settings file is unreadable and the status returns', () => {
+    mkdirSync(join(dir, 'claude'), { recursive: true });
+    makeFifo(join(dir, 'claude', 'settings.json'));
+    const run = runChild(
+      `const { jevStatusCommand } = await import(${JSON.stringify(STATUS_URL)});\nprocess.exitCode = await jevStatusCommand({ json: true });`,
+      childEnv(envFor({ CLAUDE_CONFIG_DIR: join(dir, 'claude') })),
+    );
+    expect(run.status, `the status returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toMatchObject({ apiKey: 'missing', settingsFile: { path: join(dir, 'claude', 'settings.json'), state: 'unreadable' } });
+  });
+
+  it.skipIf(process.platform === 'win32')('a named pipe as breaker.json or as the minute file of the limit is not waited for: the breaker is closed and no request is counted', () => {
+    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '60' });
+    const settings = breakerSettings(env, ENDPOINT, KEY);
+    expect(settings).toBeDefined();
+    mkdirSync(settings!.dir, { recursive: true });
+    makeFifo(join(settings!.dir, 'breaker.json'));
+    makeFifo(join(settings!.dir, `rpm-${minuteKey(NOW)}`));
+    const status = statusInChild(childEnv(env));
+    expect(status.breaker).toEqual({ enabled: true, open: null });
+    expect(status.requestsThisMinute).toEqual({ count: 0, limit: 60 });
+  });
+
+  it('a link named shadow.jsonl to a regular file is still read: the target decides', () => {
+    mkdirSync(join(dir, 'log'), { recursive: true });
+    writeFileSync(join(dir, 'elsewhere.jsonl'), '{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow","model":"jev-linked"}\n');
+    symlinkSync(join(dir, 'elsewhere.jsonl'), join(dir, 'log', 'shadow.jsonl'));
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T09:00:00.000Z', model: 'jev-linked' });
   });
 });
 
