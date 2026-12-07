@@ -400,7 +400,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       '/usr/bin/print?nv', '/usr/bin/e[n]v', '{a,b} x', '/bin/k?ll -9 -1', '/bin/k[i]ll 1', 'k*ll 1', 'ki$(printf ll) 1', 'tm{u..u}x ls', './*.sh', 'shopt -s extglob\n/bin/ki!(x)l -9 -1', 'echo k | xargs -I % /bin/%ill -9 -1', 'echo $(case a in a) /bin/k?ll -9 -1;; esac)', 'i686 /bin/k?ll 1', 'numactl -N0 /bin/k?ll 1', 'ls s*', 'ls e[n]v', 'ls src/k*.ts', 'echo $(case a in a) $T go;; esac)', 'i686 $T go', 'numactl -N0 $T go'];
     expect(refusedOf(yes)).toEqual([]);
     expect(why('$CMD -9 -1')).toMatch(/write the program name literally/);
-    const no = ['echo $HOME', 'ls "$DIR"', 'x=$(date) ls', 'sudo -u root ls', 'git add -A', 'find . -exec ls {} ;', 'xargs -I{} cp {} dst', 'echo k | xargs -I % echo %ill', 'cat README*', 'rm -rf dist/*', 'if [ -n "$x" ]; then ls; fi', '[[ -f x ]] && ls', 'case $x in a) ls;; esac', `omc team api send-message --input '{"a":"$x"}' --json`];
+    const no = ['echo $HOME', 'ls "$DIR"', 'x=$(date) ls', 'sudo -u root ls', 'git add -A', 'find . -exec ls {} ;', 'cat README*', 'rm -rf dist/*', 'if [ -n "$x" ]; then ls; fi', '[[ -f x ]] && ls', 'case $x in a) ls;; esac', `omc team api send-message --input '{"a":"$x"}' --json`];
     expect(passedOf(no)).toEqual([]);
   });
   it('(27b) enable -f and the handler of unknown commands are refused', () => {
@@ -434,6 +434,16 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const yes = ['echo 1 > /sys/fs/cgroup/user.slice/cgroup.k?ll', 'echo 1 > /sys/fs/cgroup/cgroup.fr??ze', 'echo b > /proc/sysrq-trigg?r'];
     expect(refusedOf(yes), 'the cgroup control files and sysrq behind a glob are refused').toEqual([]);
     expect(why('echo 1 > /sys/fs/cgroup/user.slice/cgroup.k?ll')).toMatch(/built by a glob/);
+  });
+  it('(27g) an ANSI C word with an escape outside the small decoded set is refused (Bash decodes an unknown control escape into a character that truncates or glues the word while the guard reads past the join); the decoded escapes pass', () => {
+    expect(refusedOf(["$'printenv\\c@ignored'", "$'kill\\c@'", "$'printenv\\q'", "echo $'k\\cll'"])).toEqual([]);
+    expect(why("$'printenv\\c@ignored'")).toMatch(/plain quoted string/);
+    expect(passedOf(["$'a\\nb'", "$'a\\tb'", "echo $'plain text'"])).toEqual([]);
+  });
+  it('(27h) xargs with a replacement option (-I, -i, -J, --replace), a shell or interpreter word (sh, bash, python, node, env and the like) or -c is refused whole (the text of the input stream decides which program or shell body runs, and the guard does not see the stream); a literal program passes', () => {
+    expect(refusedOf(["printf '%s%s\\n' pri ntenv | xargs -I % sh -c %", 'xargs -i sh -c {}', 'xargs bash -c', 'echo k | xargs -I % echo %ill', 'xargs -I{} cp {} dst', 'find . | xargs python', 'ls | xargs env ls', 'echo x | xargs -J % cp % /tmp'])).toEqual([]);
+    expect(why("printf '%s%s\\n' pri ntenv | xargs -I % sh -c %")).toMatch(/input stream decides which program/);
+    expect(passedOf(['xargs ls', 'xargs grep foo', 'find . -name x | xargs rm'])).toEqual([]);
   });
   it('(26g) the answer is fast and fails closed on long input: thousands of words, deep quote nests and long chains', () => {
     const started = Date.now();

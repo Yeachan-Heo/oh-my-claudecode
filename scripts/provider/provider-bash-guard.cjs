@@ -27,7 +27,7 @@
 // `omc team api`, kill [-SIGNAL] N with literal numbers above 1, one plain read-only tmux call, and literal environment assignments that print nothing (export NAME=value,
 // set -e, env NAME=value command; the exact lower-case spelling only, so SET -e or EXPORT FOO=1 hits the rule and has no exception), alone or chained with && or ; with a command that holds none of the words. A program word built by an expansion, a glob or a brace is refused too.
 // A word that a glob, a brace or an expansion can spell from pieces and that matches one of the two lists (k?ll, print?nv, {printenv,}) is refused wherever it stands (builtWordDenial).
-// Three refuse-on-doubt rules: a command over MAX_COMMAND_CHARS (16384) characters is refused before the text scan (a long word can push the scan past the 10 s limit of the hook), the quiet exception env NAME=value command needs a real command (a first word without = and without a leading -), and a wrapper word (flock, sudo, stdbuf, xargs and the like) together with an expansion ($, a backtick, <(, >() anywhere refuses the whole command (the wrapper may run a program built from pieces).
+// Three refuse-on-doubt rules: a command over MAX_COMMAND_CHARS (16384) characters is refused before the text scan (a long word can push the scan past the 10 s limit of the hook), the quiet exception env NAME=value command needs a real command (a first word without = and without a leading -), and a wrapper word (flock, sudo, stdbuf, xargs and the like) together with an expansion ($, a backtick, <(, >() anywhere refuses the whole command (the wrapper may run a program built from pieces). Two more refuse-on-doubt rules: an ANSI C word ($'...') with an escape outside the small decoded set is refused (an unknown control escape such as \cX truncates or glues the word when Bash runs it, and the decoder would read past the join), and xargs together with a replacement option (-I, -i, --replace), a shell or interpreter word or -c refuses the whole command (the input stream, which the guard does not see, decides which program or shell body runs).
 // Only the search for `claude` at the start of a statement reads the text without the message of git commit/tag; every other rule reads the whole text.
 const { basename, dirname, isAbsolute, join, normalize, resolve } = require('node:path');
 const { homedir } = require('node:os');
@@ -276,23 +276,10 @@ const builtWordDenial = (plain, nest = 0) => {
 };
 const EXTGLOB = /extglob|[\w/.][+@!?*]\(/;
 const EXTGLOB_MESSAGE = 'an extended glob group (+( @( !( ?( *( ) or extglob builds the name of a program from a pattern, so the guard cannot tell which program runs; instead write the name of the program literally';
-const XARGS_PROGRAM_MESSAGE = 'xargs builds the name of the program it runs from its replacement string, so the input decides which program runs and the guard cannot tell which; instead write the program literally and let the replacement stand only in its arguments (xargs -I % ls -l %)';
-const xargsProgramDenial = (visible) => {
-  for (const segment of visible.split(/[;|&\n]/)) {
-    const w = segment.trim().split(/\s+/);
-    const x = w.findIndex((a) => base(a) === 'xargs');
-    if (x < 0) continue;
-    for (let i = x + 1; i < w.length; i++) {
-      const m = /^(?:-[Ii]|-J|--replace=?)(.*)$/.exec(w[i]);
-      if (!m) continue;
-      const bare = w[i] === '-I' || w[i] === '-J';
-      const replacement = bare ? w[i + 1] : (m[1] || '{}');
-      const program = w.slice(i + (bare ? 2 : 1)).find((a) => !a.startsWith('-'));
-      if (replacement && program && program.includes(replacement)) return XARGS_PROGRAM_MESSAGE;
-    }
-  }
-  return null;
-};
+const XARGS_MESSAGE = 'xargs stands in the command together with a replacement option (-I, -i, --replace), a shell or interpreter word (sh, bash, zsh, dash, ksh, fish, pwsh, powershell, cmd, eval, python, python3, node, perl, ruby, env) or the option -c, and then the text xargs reads from its input stream decides which program or shell body runs, a stream the guard does not see (printf with pri ntenv piped into xargs -I % sh -c % runs printenv); instead give xargs one literal program and no shell (xargs ls, xargs grep foo), or ask the lead';
+const XARGS_WORD = /(?<![A-Za-z0-9_-])xargs(?![A-Za-z0-9_-])/;
+const XARGS_TRIGGER = /(?<![\w-])(?:-[IiJ]|--replace)(?:=[^\s]*)?|(?<![\w-])-c(?![\w-])|(?<![A-Za-z0-9_-])(?:sh|bash|zsh|dash|ksh|fish|pwsh|powershell|cmd|eval|python3|python|node|perl|ruby|env)(?![A-Za-z0-9_-])/;
+const xargsDenial = (visible) => (XARGS_WORD.test(visible) && XARGS_TRIGGER.test(visible) ? XARGS_MESSAGE : null);
 
 // ANSI C quoting ($'...') decodes the escapes before the shell sees them, so a command name can hide there ($'\x6b\x69\x6c\x6c' is kill): the span is decoded in the text the word rule reads.
 const ANSI_C_SPAN = /\$'((?:[^'\\]|\\.)*)'/g;
@@ -367,6 +354,17 @@ const tmuxRuleDenial = (command) => {
 };
 
 const decodeAnsiC = (text) => text.replace(ANSI_C_SPAN, (_, span) => decodeAnsiCBody(span));
+// An escape of ANSI C quoting that the decoder does not handle is refused on doubt: Bash decodes an unknown control escape (\cX and the like, \c@ is NUL) into a control
+// character that truncates or glues the word when the command runs ($'printenv\c@ignored' execs printenv), while the decoder keeps the two letters and the word rule reads
+// past the join (printenvc@ignored). Every $'...' span with an escape outside the small decoded set (\n \t \r \\ \' \" \a \b \e \E \f \v, \0nn, \xHH, \uHHHH, \UHHHHHHHH) is refused; the plain quoted spelling of the same text passes.
+const ANSI_C_DECODED_ESCAPE = /\\(?:x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|[ntrabefvE'\\"])/g;
+const ANSI_C_ESCAPE_MESSAGE = "the ANSI C word $'...' holds an escape outside the small set the guard decodes (\\n \\t \\r \\\\ \\' \\\" \\a \\b \\e \\E \\f \\v and the numeric \\0nn, \\xHH, \\uHHHH, \\UHHHHHHHH forms), and Bash decodes an unknown control escape (\\cX and the like) into a control character that truncates or glues the word when it runs ($'printenv\\c@ignored' runs printenv) while the guard reads past the join; instead write the text as a plain quoted string ('...')";
+const ansiCEscapeDenial = (text) => {
+  for (const span of text.matchAll(ANSI_C_SPAN)) {
+    if (span[1].replace(ANSI_C_DECODED_ESCAPE, '').includes('\\')) return ANSI_C_ESCAPE_MESSAGE;
+  }
+  return null;
+};
 
 // A command longer than MAX_COMMAND_CHARS is refused before any text scan: the word rules read every position of the text, and a long word (echo followed by
 // 60000 letters and kill -9 -1) can push the scan past the 10 s limit of the hook, so the denial would arrive too late and the command would run. The way out
@@ -390,11 +388,12 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (TOKEN_REFERENCE.test(plain)) return 'a reference to $ANTHROPIC_AUTH_TOKEN (the session token does not go into commands or the transcript)';
   if (STOP_PROXY.test(plain)) return 'stopping the provider proxy with kill/pkill; the lead or the user stops the proxy';
   if (!channel) {
+    const ansiC = ansiCEscapeDenial(joined); if (ansiC) return ansiC; // a $'...' span with an escape the decoder does not handle
     const stop = stopTextDenial(raw, plain, plainWin); if (stop) return stop;
     const wrapped = wrapperExpansionDenial(plain); if (wrapped) return wrapped; // a wrapper word plus an expansion anywhere: the wrapper may run a program built from pieces
     if (EXTGLOB.test(plain)) return EXTGLOB_MESSAGE;
     const built = builtWordDenial(plain) || builtWordDenial(plainWin); if (built) return built; // the second reading keeps the backslashes, so a Windows path can build a word from members (dir\k?ll)
-    const x = xargsProgramDenial(plain); if (x) return x;
+    const x = xargsDenial(plain); if (x) return x;
     // The text the program words are read from: the whitespace of a quoted span without shell separators and an escaped blank do not split a word (A='1 B' kill, A=1\ B kill).
     const words = decodeAnsiC(joined).replace(/"[^"]*"|'[^']*'/g, (q) => { const inner = q.slice(1, -1); return /[;&|`(){}<>\n]/.test(inner) ? inner : inner.replace(/\s/g, GLUE); }).replace(/\\[ \t]/g, GLUE).replace(/["'\\]/g, '');
     const program = programExpansionDenial(words); if (program) return program;
