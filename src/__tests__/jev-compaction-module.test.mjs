@@ -3110,15 +3110,27 @@ describe('jev-compaction module: settings fallback for the options of the stages
       [{ ...ON, TYPESAFE_API_KEY: '' }, { OMC_JEV_ENDPOINT: LOOPBACK }],
       [{ ...ON, TYPESAFE_API_KEY: '', OMC_JEV_ENDPOINT: '' }, { OMC_JEV_ENDPOINT: LOOPBACK, TYPESAFE_API_KEY: KEY }],
       [{ ...ON, TYPESAFE_API_KEY: KEY }, {}],
+      // the endpoint in the process differs from the one in the settings: the process wins
+      [{ ...ON, TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: LOOPBACK }, { OMC_JEV_ENDPOINT: GATEWAY }],
+      // a loopback endpoint in the process and the key only in the settings: the key is filled, and no key is sent to the loopback address
+      [{ ...ON, OMC_JEV_ENDPOINT: LOOPBACK }, { TYPESAFE_API_KEY: KEY }],
+      // the key and the endpoint only in the settings
+      [{ ...ON }, { TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: GATEWAY }],
+      // an empty value in the settings: an empty endpoint falls back to the default one
+      [{ ...ON, TYPESAFE_API_KEY: KEY }, { OMC_JEV_ENDPOINT: '' }],
+      // an empty key in the settings: the key stays missing, and the remote endpoint with no key sends nothing
+      [{ ...ON }, { TYPESAFE_API_KEY: '', OMC_JEV_ENDPOINT: GATEWAY }],
     ];
     for (const [processEnv, settingsEnv] of cases) {
       const { cfg } = await configFor(processEnv, settingsEnv);
       const tsEnv = jevEnvironmentFromSettings(processEnv, { env: settingsEnv }).env;
       const probes = [];
       const checks = await diagnoseJev(tsEnv, async (url) => { probes.push(url); throw new Error('no network in the test'); });
-      expect(collectJevStatus(tsEnv, NOW).endpoint).toBe(displayEndpoint(cfg.endpoint));
+      const status = collectJevStatus(tsEnv, NOW);
+      expect(status.endpoint).toBe(displayEndpoint(cfg.endpoint));
+      expect(status.apiKey).toBe(cfg.key ? 'set' : 'missing');
       expect(checks.find((check) => check.id === 'endpoint').message).toBe(displayEndpoint(cfg.endpoint));
-      expect(probes).toEqual([cfg.endpoint]);
+      expect(probes).toEqual(checks.find((check) => check.id === 'probe').status === 'skip' ? [] : [cfg.endpoint]);
     }
   });
 
