@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { limitOutputLines } from '../../hud/render.js';
 import { render } from '../../hud/render.js';
-import { DEFAULT_HUD_CONFIG, PRESET_CONFIGS, type HudRenderContext, type HudConfig } from '../../hud/types.js';
+import { DEFAULT_ELEMENT_ORDER, DEFAULT_HUD_CONFIG, PRESET_CONFIGS, type HudRenderContext, type HudConfig } from '../../hud/types.js';
+import { renderJev } from '../../hud/elements/jev.js';
+import type { JevLiveState } from '../../hooks/jev/live-state.js';
 import { stringWidth } from '../../utils/string-width.js';
 
 // Force non-local so the OMC banner omits the "L" local-build suffix under test.
@@ -939,5 +941,94 @@ describe('HUD model display', () => {
 
     expect(output).toBe('\u001b[1m[OMC#4.14.0]\u001b[0m');
     expect(output).not.toContain('Unknown');
+  });
+});
+
+describe('Jev element', () => {
+  const createJevContext = (jevState: JevLiveState | null): HudRenderContext => ({
+    contextPercent: 50,
+    modelName: 'claude-sonnet-4-5',
+    ralph: null,
+    ultrawork: null,
+    prd: null,
+    autopilot: null,
+    activeAgents: [],
+    todos: [],
+    backgroundTasks: [],
+    cwd: '/home/user/project',
+    lastSkill: null,
+    rateLimitsResult: null,
+    customBuckets: null,
+    pendingPermission: null,
+    thinkingState: null,
+    sessionHealth: { durationMinutes: 10, messageCount: 5, health: 'healthy' },
+    omcVersion: '4.5.4',
+    updateAvailable: null,
+    toolCallCount: 5,
+    agentCallCount: 1,
+    skillCallCount: 0,
+    promptTime: null,
+    apiKeySource: null,
+    profileName: null,
+    sessionSummary: null,
+    jevState,
+  });
+
+  const createJevConfig = (jev: boolean, layout?: HudConfig['layout']): HudConfig => ({
+    ...DEFAULT_HUD_CONFIG,
+    elements: { ...DEFAULT_HUD_CONFIG.elements, omcLabel: true, rateLimits: false, ralph: false, jev },
+    layout,
+  });
+
+  // The main line as it was before the Jev element existed: the same order without 'jev'.
+  const beforeJevLayout: HudConfig['layout'] = {
+    line1: DEFAULT_ELEMENT_ORDER.line1,
+    main: DEFAULT_ELEMENT_ORDER.main.filter((name) => name !== 'jev'),
+    detail: DEFAULT_ELEMENT_ORDER.detail,
+  };
+
+  const NOW = Date.now();
+
+  it('renders the same output while no judgment point runs', async () => {
+    const before = await render(createJevContext(null), createJevConfig(false, beforeJevLayout));
+    expect(await render(createJevContext(null), createJevConfig(true))).toBe(before);
+
+    const allOff: JevLiveState = {
+      points: [{ name: 'intent', state: 'off' }],
+      breaker: undefined,
+      open: undefined,
+    };
+    expect(await render(createJevContext(allOff), createJevConfig(true))).toBe(before);
+  });
+
+  it('shows the point counts and an open breaker in the main line', async () => {
+    const until = NOW + 600_000;
+    const state: JevLiveState = {
+      points: [
+        { name: 'intent', state: 'active' },
+        { name: 'model-routing', state: 'shadow' },
+        { name: 'slop-warning', state: 'off' },
+      ],
+      breaker: undefined,
+      open: { until, reason: 'transient', since: NOW },
+    };
+    const output = await render(createJevContext(state), createJevConfig(true));
+    const clock = new Date(until);
+    const at = `${String(clock.getHours()).padStart(2, '0')}:${String(clock.getMinutes()).padStart(2, '0')}`;
+
+    const mainLine = output.split('\n').find((line) => line.includes('[OMC'));
+    expect(mainLine).toContain('jev:1 active 1 shadow');
+    expect(mainLine).toContain(`breaker open until ${at}`);
+  });
+
+  it('renders nothing when no point runs, even with an open breaker', () => {
+    expect(renderJev(null)).toBeNull();
+    expect(
+      renderJev({
+        points: [{ name: 'intent', state: 'off' }],
+        breaker: undefined,
+        open: { until: NOW + 1000, reason: 'transient', since: NOW },
+      }),
+    ).toBeNull();
   });
 });

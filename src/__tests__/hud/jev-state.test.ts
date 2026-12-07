@@ -1,0 +1,119 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { breakerSettings } from '../../../scripts/lib/jev-breaker.mjs';
+import { JEV_POINT_NAMES } from '../../../scripts/lib/jev-points.mjs';
+import { collectJevStatus, jevPointNames } from '../../cli/commands/jev-status.js';
+import { parseJevConfig, parseJevCore } from '../../hooks/jev/config.js';
+import { readJevLiveState } from '../../hooks/jev/live-state.js';
+import { readJevStateForHud } from '../../hud/omc-state.js';
+
+// The Jev state is read without asking git for the project root: any call fails the test.
+vi.mock('../../lib/worktree-paths.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/worktree-paths.js')>();
+  return {
+    ...actual,
+    getOmcRoot: () => {
+      throw new Error('getOmcRoot must not run while the Jev state is read');
+    },
+  };
+});
+
+const KEY = 'tsk-test-SECRET-KEY-8f3a2c91';
+const ENDPOINT = 'https://jev.example.test/v1/systemone';
+const NOW = Date.UTC(2026, 11, 7, 10, 0, 0);
+
+let dir: string;
+
+/** The environment of a test: the log and breaker directories live in the test directory. */
+function envFor(values: Record<string, string> = {}): NodeJS.ProcessEnv {
+  return { OMC_JEV_LOG_DIR: join(dir, 'log'), OMC_JEV_BREAKER_DIR: join(dir, 'breaker'), ...values };
+}
+
+const BREAKER_ENV = { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_BREAKER: '1' };
+
+/** Writes the breaker file of the test endpoint and key, where the breaker of the hooks and of the HUD look for it. */
+function writeBreakerFile(content: string): void {
+  const settings = breakerSettings(envFor(BREAKER_ENV), ENDPOINT, KEY);
+  if (!settings) throw new Error('the breaker is not configured');
+  mkdirSync(settings.dir, { recursive: true });
+  writeFileSync(join(settings.dir, 'breaker.json'), content);
+}
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'jev-hud-state-'));
+  vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe('readJevStateForHud', () => {
+  it('is null while no judgment point runs: no key, or OMC_JEV=off', () => {
+    expect(readJevStateForHud(envFor({ OMC_JEV: 'intent' }), NOW)).toBeNull();
+    expect(readJevStateForHud(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'off' }), NOW)).toBeNull();
+  });
+
+  it('reports the state of each point and never the key', () => {
+    const state = readJevStateForHud(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,model-routing' }), NOW);
+    expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('active');
+    expect(state?.points.find((point) => point.name === 'model-routing')?.state).toBe('shadow');
+    expect(JSON.stringify(state)).not.toContain(KEY);
+  });
+
+  it('reads the Jev variables of the settings env block when the process environment has none', () => {
+    mkdirSync(join(dir, 'claude'), { recursive: true });
+    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    const state = readJevStateForHud(envFor({}), NOW);
+    expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('active');
+  });
+
+  it('reports an open breaker with the time it holds until', () => {
+    const until = NOW + 600_000;
+    writeBreakerFile(JSON.stringify({ until, reason: 'transient', since: NOW - 60_000 }));
+    const state = readJevStateForHud(envFor(BREAKER_ENV), NOW);
+    expect(state?.open?.until).toBe(until);
+    expect(state?.open?.scope).toBeUndefined();
+  });
+
+  it('reads a corrupt breaker file as a closed breaker and keeps the point states', () => {
+    writeBreakerFile('{not json');
+    const env = envFor(BREAKER_ENV);
+    expect(() => readJevStateForHud(env, NOW)).not.toThrow();
+    const state = readJevStateForHud(env, NOW);
+    expect(state?.open).toBeUndefined();
+    expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('active');
+  });
+
+  it('reads a corrupt settings file without throwing', () => {
+    mkdirSync(join(dir, 'claude'), { recursive: true });
+    writeFileSync(join(dir, 'claude', 'settings.json'), '{"env": ');
+    expect(() => readJevStateForHud(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW)).not.toThrow();
+    expect(readJevStateForHud(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW)).not.toBeNull();
+  });
+
+  it('reads the state without the log directory, so no git process runs', () => {
+    // Without OMC_JEV_LOG_DIR the configuration would ask git for the project root; the HUD must not.
+    const env: NodeJS.ProcessEnv = { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_BREAKER_DIR: join(dir, 'breaker') };
+    expect(parseJevCore(env).apiKey).toBe(KEY);
+    expect(readJevStateForHud(env, NOW)).not.toBeNull();
+  });
+});
+
+describe('shared Jev state', () => {
+  it('names the same points as omc jev status', () => {
+    expect([...jevPointNames()].sort()).toEqual([...JEV_POINT_NAMES].sort());
+  });
+
+  it('gives the HUD the same point states as omc jev status', () => {
+    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,model-routing,delegation' });
+    const status = collectJevStatus(env, NOW);
+    const live = readJevLiveState(env, parseJevConfig(env), JEV_POINT_NAMES, NOW);
+    expect(Object.fromEntries(live.points.map((point) => [point.name, point.state]))).toEqual(
+      Object.fromEntries(status.points.map((point) => [point.name, point.state])),
+    );
+  });
+});
