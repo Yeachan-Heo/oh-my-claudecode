@@ -553,28 +553,39 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
             rest = os.path.expandvars(scan[m.end():])
             if not rest or any(out.endswith(key(rest)) for out in written):
                 return True
+            if any(c in rest for c in '*?['):   # a pattern after the parameter (`$DIR/audit?`): the file of the guard ends with a name that the pattern matches
+                if any(fnmatch.fnmatchcase(out, '*' + key(shell_pattern(rest))) for out in written):
+                    return True
     if '$' in path:
         return False
     if os.sep in path or (os.altsep and os.altsep in path):
         if program and any(c in path for c in '*?['):   # a program path that is a pattern (`/tmp/hooks/audit?`): the shell runs the first file it matches, and a file of the guard that does not exist yet and matches it may sort first (the scan reads only the files that exist)
-            # The pattern is split at its first glob character: the directory part before it is resolved as the link-free path the guard
-            # writes (macOS /tmp is /private/tmp), the rest is the pattern. The shell's escapes are read on the text first; the case rules of the
-            # platform (normcase, which turns a separator into a backslash on Windows) come after that, so a backslash is no escape of the path there.
-            cut = min((path.index(c) for c in '*?[' if c in path), default=len(path))
-            head_text, sep, tail_text = path[:cut].rpartition(os.sep)
-            head_dir = path_key(os.path.expanduser(head_text) or os.sep) + os.sep if os.path.isabs(path) and head_text else None
-            pattern = shell_pattern(os.path.normpath(os.path.expanduser(path)))
-            pattern_key = key(pattern)
+            # The pattern is split after its last separator before its first glob character: the directory part is resolved as the link-free
+            # path the guard writes (macOS /tmp is /private/tmp), and the rest is a pattern that a file of the guard matches on that path or on
+            # its lexical form. The shell's escapes are read on the text first (shell_pattern); the case rules of the platform (normcase, which
+            # turns a separator into a backslash on Windows) come after that, so a backslash is no escape of the path there.
+            cut = min(path.index(c) for c in '*?[' if c in path)
+            split = max(path.rfind(s, 0, cut) for s in (os.sep, os.altsep) if s)
+            head_text, tail = (path[:split], path[split + 1:]) if split >= 0 else ('', path)
+            tail_pattern = shell_pattern(tail)
+            if os.path.isabs(path):
+                heads = [os.path.expanduser(head_text) or os.sep]
+            elif named and moved:
+                heads = [os.path.join(d, os.path.expanduser(head_text)) for d in named]   # a relative pattern after a cd that is known: the directory that the cd names, one for each
+            else:
+                heads = []   # a relative pattern after a cd that is not known: the file's name, or the text it ends with
+            patterns = [key(os.path.join(path_key(h), tail_pattern)) for h in heads]
+            lexical = [key(os.path.normpath(os.path.join(h, tail_pattern))) for h in heads]
+            name = key(os.path.basename(tail_pattern))
             matched = []
             for _label, out in written_files():
                 if not out or os.path.lexists(out):
                     continue
-                out_norm = os.path.normpath(out)
-                hits = fnmatch.fnmatchcase(key(out_norm), pattern_key) or fnmatch.fnmatchcase(key(path_key(out)), pattern_key)
-                if not hits and not os.path.isabs(path):
-                    last = pattern.rsplit(os.sep, 1)[-1]   # a relative pattern after a cd that is not known: the file's name, or the text it ends with
-                    hits = fnmatch.fnmatchcase(key(os.path.basename(out_norm)), key(last))
-                if hits and (head_dir is None or key(path_key(out)).startswith(key(head_dir))):
+                if heads:
+                    hits = any(fnmatch.fnmatchcase(key(path_key(out)), p) or fnmatch.fnmatchcase(key(os.path.normpath(out)), l) for p, l in zip(patterns, lexical))
+                else:
+                    hits = fnmatch.fnmatchcase(key(os.path.basename(out)), name)
+                if hits:
                     matched.append(out)
             if matched:
                 raise UnknownProgram('command runs a program path that is a pattern, and a file of the guard that does not exist yet may be the file that the pattern matches first', [], matched)
@@ -1237,7 +1248,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         default_path = bool(default_at)   # command -p searches the default PATH, not the one given
         default_prog = prog is not None and prog - 1 in default_at   # the program word itself follows `command -p` (`command -p audit`): it is looked up in the default path only; a program behind another wrapper (`command -p env audit`) is looked up on the PATH of the command, which env uses
         clears_any = any(clears_environment(w) or unsets_path(words, i) for i, w in enumerate(words))   # an option of env that clears the environment or the PATH anywhere in the command, also behind a wrapper that the scan does not take for the program (`timeout 5 env -i audit`): the default path is searched too
-        unsettled = any(unsettled_entry(d, here, settled_at[k][index]) for d in raw_dirs)   # an entry of the PATH that the scan cannot fill in: this is what a file of the guard may name through (named_by_path), not the default path of `command -p`
+        unsettled = any(unsettled_entry(d, here, settled_at[k][prog if prog is not None else 0]) for d in raw_dirs)   # an entry of the PATH that the scan cannot fill in: this is what a file of the guard may name through (named_by_path), not the default path of `command -p`
         path_unknown = default_path or code_later or unsettled   # a relative entry is relative to the directory of the session unless a cd or -C named one (here); `~` is the HOME of the session; a brace in an entry is a list that the shell expands into entries the scan does not read here, so it is not known
         path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [os.path.expanduser(os.path.expandvars(d)) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in piece[5:].split(os.pathsep)] + [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] + given_path   # a PATH= word is filled in with the values of its parameters first, then split; raw_dirs: every entry of the PATH that holds for this simple command (a prefix, a standalone assignment, export, several assignments in turn, $PATH after a PATH given before it), so that a file of the guard in one of those directories is found or shadowed
         directories = [''] + path_dirs + [c for d in path_dirs if d and not os.path.isabs(d) for n in named for c in entry_in(n, d)] + named   # a PATH=dir word adds its directories for every word of the simple command; a relative PATH entry is also looked up from each directory that the command names (`cd /dir; PATH=bin prog`)
