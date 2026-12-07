@@ -61,6 +61,18 @@ function writeLog(lines: string[], file = 'shadow.jsonl'): void {
   writeFileSync(join(dir, 'log', file), lines.join('\n') + '\n');
 }
 
+/** Writes `rows` as the file as they are: each row carries its own newline, so a test sets the byte offsets of the read. */
+function writeRawLog(rows: string[], file = 'shadow.jsonl'): void {
+  mkdirSync(join(dir, 'log'), { recursive: true });
+  writeFileSync(join(dir, 'log', file), rows.join(''));
+}
+
+/** A JSON row of exactly `size` bytes with its newline: `fields`, then a `pad` string that makes up the length. */
+function sizedRow(fields: Record<string, unknown>, size: number): string {
+  const bare = JSON.stringify({ ...fields, pad: '' });
+  return `${JSON.stringify({ ...fields, pad: 'x'.repeat(size - 1 - bare.length) })}\n`;
+}
+
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'jev-status-'));
 });
@@ -295,6 +307,35 @@ describe('collectJevStatus and the rotated shadow logs', () => {
     const status = collectJevStatus(liveEnv(), NOW);
     expect(status.lastError).toEqual({ ts: '2026-12-07T08:05:00.000Z', point: 'intent', detail: 'http-429' });
     expect(status.model.lastServed).toBeNull();
+  });
+
+  /** A row of 1 KiB, with the model when one is given. */
+  const modelRow = (model: string | undefined, ts = '2026-12-07T09:44:00.000Z') =>
+    sizedRow({ ts, point: 'intent', mode: 'shadow', ...(model === undefined ? {} : { model }) }, 1024);
+  /** 300 rows of 1 KiB, the model in row `modelAt` only. The 256 KiB budget starts a read of such a file at row 44. */
+  const rowsWithModelAt = (modelAt: number) =>
+    Array.from({ length: 300 }, (_, index) => (index === modelAt ? modelRow('jev-2026-12-01') : modelRow(undefined)));
+
+  it('keeps the first row of a live-log read that starts right after a newline: the model in that row is the last served one', () => {
+    // The byte before the read is the newline that ends row 43, so row 44 is whole. It is the only row with a model.
+    writeRawLog(rowsWithModelAt(44));
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T09:44:00.000Z', model: 'jev-2026-12-01' });
+  });
+
+  it('drops the row that a live-log read cuts in its middle: the model in it is not shown', () => {
+    // 500 bytes more after row 299 move the start 500 bytes into row 44, and the byte before the start is inside that row.
+    writeRawLog([...rowsWithModelAt(44), `${'x'.repeat(499)}\n`]);
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toBeNull();
+  });
+
+  it('keeps the first row of an archive read that starts right after a newline, as the live log does', () => {
+    // The live log is one row, so the archive gets the rest of the budget: 261120 bytes, which start at row 45 of 300 KiB.
+    writeRawLog([modelRow(undefined)]);
+    writeRawLog(rowsWithModelAt(45), 'shadow-20261207-080000-2222.jsonl');
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T09:44:00.000Z', model: 'jev-2026-12-01' });
   });
 
   it('reads only the shadow log and its rotated archives: no other log, no temporary file and no name with a prefix', () => {

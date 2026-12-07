@@ -285,8 +285,8 @@ function shadowLogFiles(logDir: string): string[] {
 }
 
 /**
- * The rows of the last `maxBytes` of a JSONL file, oldest first, and the bytes read. A missing or unreadable file has no rows
- * and reads nothing.
+ * The rows of the last `maxBytes` of a JSONL file, oldest first, and the bytes read. A row that the read cuts at its start is
+ * dropped; a row that begins at the first byte read is kept. A missing or unreadable file has no rows and reads nothing.
  */
 function readLogRows(path: string, maxBytes: number): { rows: LogRow[]; bytes: number } {
   let fd: number | undefined;
@@ -298,8 +298,13 @@ function readLogRows(path: string, maxBytes: number): { rows: LogRow[]; bytes: n
     const buffer = Buffer.alloc(length);
     readSync(fd, buffer, 0, length, start);
     const lines = buffer.toString('utf8').split('\n');
-    // The first line of a partial read may begin inside a row.
-    if (start > 0) lines.shift();
+    if (start > 0) {
+      // The first line of a partial read is whole only when the byte before the read is a newline. That byte is read from the
+      // same descriptor and is not counted in `bytes`: `bytes` counts the rows read, and this one byte only decides the line.
+      const before = Buffer.alloc(1);
+      readSync(fd, before, 0, 1, start - 1);
+      if (before[0] !== 0x0a) lines.shift();
+    }
     return { rows: lines.map(parseRow).filter((row): row is LogRow => row !== undefined), bytes: length };
   } catch {
     return { rows: [], bytes: 0 };
