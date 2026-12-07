@@ -5284,7 +5284,7 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
       expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
     } finally {
       answerOther?.();
-      await holding;
+      await holding?.catch(() => {});
       vi.useRealTimers();
     }
   }, 20000);
