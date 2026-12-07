@@ -110,6 +110,18 @@ describe.skipIf(process.platform === 'win32')('provider hook rescue', () => {
     expect(readLog().map((row) => row.event), 'log').toEqual(['failure', 'hint', 'denial']);
   });
 
+  it('(4b) the consultation command the denial prescribes holds no expansion marker ($, a backtick, <(, >(, a backslash, < or >): the two-expansion rule of the guard would refuse it, and the consultation that resets the counter would never run', () => {
+    clean();
+    const cmd = 'node --test tests/x.mjs';
+    const failing = 'Exit code 1\n$b `x` <(y) C:\\dir\\ $c 2 tests failed';
+    answer(post(cmd, failing, 's4b'));
+    answer(post(cmd, failing, 's4b'));
+    const r = answer(pre(cmd, 's4b'));
+    const consult = /provider-advisor "RESCUE:[^\n]*/.exec(r?.hookSpecificOutput?.permissionDecisionReason ?? '');
+    expect(consult, 'the denial prescribes the consultation').not.toBe(null);
+    expect(/[$`\\<>]/.test(consult[0]), `a marker in: ${consult[0]}`).toBe(false);
+  });
+
   it('(5) measure (2), scenario 2: after a consultation the counter is 0; the next run is let through', () => {
     clean();
     const cmd = 'node --test tests/x.mjs';

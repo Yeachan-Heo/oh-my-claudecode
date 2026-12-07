@@ -147,9 +147,10 @@ function logEvent(env, input, name, sig, counter, exitCode) {
   } catch { /* a missing log does not stop the session */ }
 }
 
-// ---- rescue package (text of the hint and of the denial; the error line passes through mask, no secrets and no quotes) ----
+// ---- rescue package (text of the hint and of the denial; the error line passes through mask, no secrets, no quotes and no shell markers: $, a backtick, a backslash, < and >) ----
 // The consultation command of the package, matching the advisor switches of the session (set by the lead, copied into the settings env block): with the
 // journal on the event parameter is required (--event test-failure --failure-no N), with the shaped input on the question needs the DECISION field.
+// The command the hook prescribes must pass the guard: the error line holds no marker of the two-expansion rule of provider-bash-guard.cjs.
 function consultationCommand(advisor, sig, repeats, lineMasked, env) {
   const flags = env.OMC_PROVIDER_ADVISOR_JOURNAL === '1' ? ` --event test-failure --failure-no ${Math.max(1, Number(repeats) || 1)}` : '';
   const question = env.OMC_PROVIDER_ADVISOR_INPUT === '1'
@@ -159,7 +160,7 @@ function consultationCommand(advisor, sig, repeats, lineMasked, env) {
 }
 
 function rescuePackage(sig, repeats, line, state, p, advisor, env = process.env) {
-  const lineMasked = mask(String(line ?? '')).replace(/["\n]/g, ' ').slice(0, 200) || 'no error text';
+  const lineMasked = mask(String(line ?? '')).replace(/["\n$`\\<>]/g, ' ').slice(0, 200) || 'no error text';
   const modelNote = modelOk(env) ? '' : '\nNOTE: OMC_PROVIDER_ADVISOR_MODEL has a disallowed value; the consultation will end with exit code 2. Do not loop: only the lead can fix the parameter.';
   return `RESCUE: the check run (test/build/typecheck/lint) has failed ${repeats} times without progress (signature ${sig}); the run was blocked before it started.
 Last error (redacted): ${lineMasked}

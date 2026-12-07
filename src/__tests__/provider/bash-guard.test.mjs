@@ -345,7 +345,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(why(`omc team api send-message --input "$(kill 1)"`)).toMatch(/omc team api/);
   });
   it('(26b) commands without the words pass: neighbours of the refused forms, arguments with expansions, a quiet literal environment assignment alone or chained with && or ;', () => {
-    const no = ['git commit -m "fix"', 'git commit -m "update the docs"', 'git status', 'git log --oneline', 'ls', 'ls -la src', 'npm test', 'npm run build', 'echo hi', 'echo $HOME', 'ls "$DIR"', 'ls *.ts', 'cat README.md', 'grep -rn foo src/', 'rm -rf dist/*', 'echo $(date)', 'x=$(date) ls', 'sudo -u root ls', 'for f in $x; do ls $f; done', 'cd "$D" && ls', 'sleep 1 &', 'node server.js', 'python3 script.py',
+    const no = ['git commit -m "fix"', 'git commit -m "update the docs"', 'git status', 'git log --oneline', 'ls', 'ls -la src', 'npm test', 'npm run build', 'echo hi', 'echo $HOME', 'ls "$DIR"', 'ls *.ts', 'cat README.md', 'grep -rn foo src/', 'rm -rf dist/*', 'echo $(date)', 'x=$(date) ls', 'sudo -u root ls', 'cd "$D" && ls', 'sleep 1 &', 'node server.js', 'python3 script.py',
       'export FOO=bar', 'export FOO=bar BAZ=1', 'declare -r X=1', 'typeset -i N=3', 'set -e', 'set -eu', 'set -euo pipefail', 'set -o pipefail', 'env FOO=1 ls', 'env FOO=1 BAR=2 npm test', 'set -e && npm test', 'export FOO=bar; ls', 'set -eu; export A=1 && ls -l', 'FOO=1 ls', 'git init', 'npm init', 'git remote -v'];
     expect(passedOf(no)).toEqual([]);
   });
@@ -448,7 +448,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(why("$'printenv\\c@ignored'")).toMatch(/plain quoted string/);
     expect(passedOf(["$'a\\nb'", "$'a\\tb'", "echo $'plain text'"])).toEqual([]);
   });
-  it('(27g2) a numeric escape in an ANSI C word is refused whatever its value (Bash drops the NUL of a zero escape while it joins the word, so a declare or a kill spelled with it runs); a nested shell word or the option -c with a dollar sign, a backtick or <( is refused whatever the quotes and the printf escapes around it; a NUL byte in the command text is refused in every command; the named escapes and plain text pass', () => {
+  it('(27g2) a numeric escape in an ANSI C word is refused whatever its value (Bash drops the NUL of a zero escape while it joins the word, so a declare or a kill spelled with it runs); a nested shell word or the option -c with a dollar sign, a backtick or <( is refused whatever the quotes and the printf escapes around it; a NUL byte in the command text is refused in every command; the named escapes and plain text pass; two or more expansions in one command are refused whole (the family of eatmydata "$SHELL" "$o" "$b"), while a single expansion and the worker channel pass', () => {
     expect(refusedOf(["dec$'\\0'lare", "k$'\\0'ill -9 -1", "k$'\\x00'ill", "k$'\\u0000'ill", "k$'\\U00000000'ill", "echo $'\\x41'", "echo $'\\101'", 'dec\u0000lare', 'k\u0000ill -9 -1'])).toEqual([]);
     expect(refusedOf(['bash -c "k\\$\'\\\\0\'ill -9 -1"', "bash -c 'k$'\\''\\0'\\''ill -9 -1'", "echo $'a' $'\\0'", 'echo "$\'\\0\'"', "echo $'\\c@'", "echo $'\\\\0'", "echo $'\\\\x41'"])).toEqual([]);
     expect(refusedOf(["a=\\\\; b=0; bash -c \"echo; eatmydata \\$'$a$b'kill 1\"", 'a=\\\\; ssh host "echo; eatmydata \\$\'${a}0\'kill 1"', 'v=$(printf %q "*"); bash -c \'echo; eatmydata $\'"\'${v:0:1}0\'"\'kill 1\'', 'bash -c "echo; eatmydata $(xxd -r -p <<< 24275c30276b696c6c)"', "a=\\\\; b=0; bash -c \"ls -\\$'$a$b'1\"", "bash -c ls\\ -\\$\\'\\\\''0\\'1", "bash -c 'echo \\$HOME; ls'"])).toEqual([]);
@@ -464,6 +464,15 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(why("k$'\\0'ill -9 -1")).toMatch(/plain quoted string/);
     expect(why('k\u0000ill -9 -1')).toMatch(/NUL byte/);
     expect(passedOf(["echo $'a\\nb'", "grep -E '^a$' f.txt", "sed 's/a/\\1/' f", "echo \"$x\" 'a\\n'", 'echo plain', "bash -c 'echo hi'", 'echo $HOME', 'ls --color "$d"', 'git -C "$d" status', 'tar -xzf a.tgz -C "$d"', "sh -lc 'echo hi'", 'grep -c x f', 'ssh host ls'])).toEqual([]);
+    // Two or more expansions in one command (the last rule of reason()): a program name or a launcher argument from a parameter expansion with another expansion in the same command.
+    // The rule reads the whole text, so a second statement counts too; a here-document line and a backslash-newline before < or > count as the text they become.
+    expect(refusedOf(['eatmydata "$SHELL" "$o" "$b"', 'eatmydata "${SHELL#;}" -{c,c} "${b#;}"', 'eatmydata $(:;echo $SHELL;:) -{c,c} $(:;echo "$b";:)', 'eatmydata "$SHELL;" "$b"', 'provider-advisor x $(eatmydata "$SHELL" -{c,c} "$b")', 'v="$SHELL:$o:$b"; eatmydata $v', 'printf -v b "\\x6b\\x69\\x6c\\x6c -9 -1"; eatmydata $b; ls "$x"', 'eatmydata "$SHELL" <<E\n$b\nE', 'eatmydata "$SHELL" <<< "$b"', 'eatmydata "$SHELL"$o -{c,c} "$b"', 'eatmydata ${SHELL} -{c,c} "${b}"', 'eatmydata "$SHELL" -c <\\\n(printf x)'])).toEqual([]);
+    expect(why('eatmydata "$SHELL" "$o" "$b"')).toMatch(/two or more expansions/);
+    expect(refusedOf(['cp "$a" "$b"', 'git commit -m "fix $X and $Y"', 'sed -e "s/$a/$b/" f', 'for f in $x; do ls $f; done', 'echo "$a$b"', 'echo `date` `id`', 'ls "$a" && ls "$a/x"'])).toEqual([]);
+    expect(why('cp "$a" "$b"')).toMatch(/split the command so that each command holds one expansion/);
+    // The worker channel is exempt from this rule (the exact whole-command form, its JSON in single quotes); a single expansion passes. Known open, not refused by this rule
+    // (one expansion, named in docs): printf -v b "\\x6b\\x69\\x6c\\x6c -9 -1"; eatmydata $b, eatmydata $(printf ...), eatmydata $(cat file), printf ... | sh.
+    expect(passedOf(['omc team api send-message --input \'{"a":"$x and $y"}\' --json', 'cp "$a" x'])).toEqual([]);
   });
   it('(27h) xargs with a replacement option (-I, -i, -J, --replace), a shell or interpreter word (sh, bash, python, node, env and the like) or -c is refused whole (the text of the input stream decides which program or shell body runs, and the guard does not see the stream); a literal program passes', () => {
     expect(refusedOf(["printf '%s%s\\n' pri ntenv | xargs -I % sh -c %", 'xargs -i sh -c {}', 'xargs bash -c', 'echo k | xargs -I % echo %ill', 'xargs -I{} cp {} dst', 'find . | xargs python', 'ls | xargs env ls', 'echo x | xargs -J % cp % /tmp'])).toEqual([]);

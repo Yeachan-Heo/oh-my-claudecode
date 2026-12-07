@@ -29,6 +29,8 @@
 // A word that a glob, a brace or an expansion can spell from pieces and that matches one of the two lists (k?ll, print?nv, {printenv,}) is refused wherever it stands (builtWordDenial).
 // Three refuse-on-doubt rules: a command over MAX_COMMAND_CHARS (16384) characters is refused before the text scan (a long word can push the scan past the 10 s limit of the hook), the quiet exception env NAME=value command needs a real command (a first word without = and without a leading -), and a wrapper word (flock, sudo, stdbuf, xargs and the like) together with an expansion ($, a backtick, <(, >() anywhere refuses the whole command (the wrapper may run a program built from pieces). Three more refuse-on-doubt rules: a command with $' and a numeric escape (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH; Bash drops the NUL of \0 while it joins the word) or \cX anywhere in its text, or an ANSI C word with an escape outside the named set, is refused (an unknown control escape such as \cX truncates or glues the word when Bash runs it, and the decoder would read past the join), and so is a NUL byte in the command text (a shell may drop it); a nested shell word (sh, bash, eval, ssh and the like) or the option -c with a $, a backtick or <(, refuses the whole command (the outer shell builds the body of the inner one); and xargs together with a replacement option (-I, -i, --replace), a shell or interpreter word or -c refuses the whole command (the input stream, which the guard does not see, decides which program or shell body runs). A fourth of the family: find with -exec, -execdir, -ok or -okdir together with a shell or interpreter word, the option -c or an expansion ($, a backtick, <(, >() refuses the whole command (the body behind the option, which the guard does not see, is what runs).
 // Only the search for `claude` at the start of a statement reads the text without the message of git commit/tag; every other rule reads the whole text.
+// The last rule refuses a command with two or more expansions ($, a backtick, <(, >() anywhere in its text, the family where a program name or a launcher argument comes from
+// a parameter expansion and another expansion sits in the same command (eatmydata "$SHELL" "$o" "$b"); a single expansion is not refused by it.
 const { basename, dirname, isAbsolute, join, normalize, resolve } = require('node:path');
 const { homedir } = require('node:os');
 const { realpathSync } = require('node:fs');
@@ -388,6 +390,13 @@ const nestedShellDenial = (joined, plain) => {
   if (!NESTED_SHELL_WORD.test(plain) && !NESTED_SHELL_OPTION.test(plain)) return null;
   return joined.includes('$') || /`|<\(/.test(joined) ? NESTED_SPLICE_MESSAGE : null;
 };
+// Two or more expansions in one command are refused whole. The family: a program name, or the argument of a launcher (an unknown one, eatmydata too), comes from a
+// parameter expansion and the same command holds another expansion (eatmydata "$SHELL" "$o" "$b" runs a shell whose program and body the variables hold). Every $,
+// backtick, <( and >( counts, also in single quotes and in a message: the price of the rule is listed in docs. The count reads the text with a backslash before a
+// newline removed (<\<newline>(cmd) is a process substitution). It is the last rule and reads the top-level command only: the bodies of substitutions are part of its text.
+// A single expansion is not counted here; its residual shapes are named in docs.
+const EXPANSION_MARK = /\$|`|[<>]\(/g;
+const TWO_EXPANSIONS_MESSAGE = 'the command holds two or more expansions ($, a backtick, <( or >( ; a word such as "$a$b" counts twice), and the guard cannot tell which of them builds a program name or the argument of a launcher that the other one completes (eatmydata "$SHELL" "$o" "$b" runs a shell with the body the variables hold); instead split the command so that each command holds one expansion in its arguments, or write the arguments literally';
 // Returns the reason of a denial (text) or null.
 function reason(command, config = guardConfig(), depth = 0) {
   const raw = String(command);
@@ -460,6 +469,7 @@ function reason(command, config = guardConfig(), depth = 0) {
     if (SHELLS.has(name)) { const k = t.findIndex((x) => /^-[a-z]*c[a-z]*$/.test(x)); if (k >= 0 && t[k + 1]) { const w = reason(t.slice(k + 1).join(' '), config, depth + 1); if (w) return w; } }
     for (const x of args) if (!READERS.has(name) && isClaudeBinary(x, config)) return 'starting claude and its wrappers (a binary path in the command)'; // arguments of a file reader are not checked for a binary
   }
+  if (depth === 0 && !channel && (joined.match(EXPANSION_MARK) ?? []).length >= 2) return TWO_EXPANSIONS_MESSAGE; // the last rule: the messages of the rules above keep their priority
   return null;
 }
 
