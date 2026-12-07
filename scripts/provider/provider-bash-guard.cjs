@@ -216,6 +216,42 @@ const PROGRAM_SKIPPED = new Set([...WRAPPERS, ...SHELLS, 'jobs', 'trap', 'runuse
 const LAUNCHERS = new Set(['ssh', 'slogin', 'mosh', 'autossh', 'sshpass', 'rsh', 'docker', 'podman', 'kubectl', 'lxc', 'incus', 'nsenter', 'systemd-run', 'systemd-inhibit', 'busybox', 'parallel', 'chroot', 'setpriv', 'sg', 'setarch', 'linux32', 'linux64', 'x86_64', 'i386', 'ssh-agent', 'at', 'i486', 'i586', 'i686', 'athlon', 'uname26', 'numactl', 'prlimit', 'runcon', 'pkexec', 'fakeroot', 'eatmydata', 'bwrap', 'firejail', 'nsjail', 'faketime', 'unbuffer', 'torsocks', 'proxychains', 'cpulimit', 'dtach', 'rush']); // programs that run the command line behind their own words
 const BUILT_WORD = /[\uE002$`*?[{]/;
 const isBuilt = (w) => BUILT_WORD.test(w) && !['[', '[[', '{', '{}'].includes(w);
+// The body of a here-document that a reader takes as data (cat, grep, wc, head, tail, file, stat, diff) is no command: its lines are emptied before the program words are read,
+// so a body line that starts with an expansion ($HOME/x, ${A}) is no program word. The scan is exact for one plain here-document on a line (a delimiter word, quoted or not,
+// that ends the line or is followed by a blank, a separator or a redirect). A text with a hash sign, a backslash, a $' span, an unbalanced quote, a second << on a line or any
+// other delimiter is returned unchanged, so the program rule keeps every refusal it has there. The other rules read the whole text, the body included.
+const HEREDOC_READERS = new Set(['cat', 'grep', 'wc', 'head', 'tail', 'file', 'stat', 'diff']);
+const HEREDOC_DELIMITER = /^(-?)\s*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)"|([A-Za-z_]\w*))(?=[\s;&|()<>`]|$)/;
+const readerHeredocBodies = (text) => {
+  if (/[#\\]|\$'/.test(text)) return text;
+  const out = [];
+  let body = null; // { delimiter, dash, reader } of the here-document whose body is read now
+  for (const line of text.split('\n')) {
+    if (body) {
+      const closes = (body.dash ? line.replace(/^\t+/, '') : line) === body.delimiter;
+      out.push(closes || !body.reader ? line : '');
+      if (closes) body = null;
+      continue;
+    }
+    const operators = [];
+    let quote = '';
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (quote) { if (ch === quote) quote = ''; }
+      else if (ch === "'" || ch === '"') quote = ch;
+      else if (ch === '<' && line[i + 1] === '<' && line[i + 2] !== '<' && line[i - 1] !== '<') { operators.push(i); i++; }
+    }
+    if (quote || operators.length > 1) return text;
+    if (operators.length === 1) {
+      const found = HEREDOC_DELIMITER.exec(line.slice(operators[0] + 2));
+      if (!found) return text;
+      const segment = line.slice(0, operators[0]).split(/[;&|()`]/).pop().trim().split(/\s+/)[0];
+      body = { delimiter: found[2] ?? found[3] ?? found[4], dash: found[1] === '-', reader: HEREDOC_READERS.has(segment) };
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+};
 const programExpansionDenial = (text, nest = 0) => programExpansionScan(text, nest) || (nest === 0 ? programExpansionScan(text.replace(/\$\(|[`()]/g, ';'), 5) : null); // the second reading cuts at every substitution bracket, so a case pattern inside a substitution cannot hide the word behind it
 const programExpansionScan = (text, nest) => {
   const subs = [];
@@ -655,7 +691,7 @@ function reason(command, config = guardConfig(), depth = 0) {
     const nested = nestedShellDenial(joined, plain, raw); if (nested) return nested; // a nested shell word or the option -c with a $, a backtick or <(: the body it runs is built outside the view of the guard
     const pipe = pipeDenial(raw); if (pipe) return pipe; // a command with a pipe sign passes the whitelist of pipeCharsDenial and holds no name, dot or device path that the pipe feeds: the program that the pipe feeds is not read
     // The text the program words are read from: the whitespace of a quoted span without shell separators and an escaped blank do not split a word (A='1 B' kill, A=1\ B kill).
-    const words = decodeAnsiC(joined).replace(/"[^"]*"|'[^']*'/g, (q) => { const inner = q.slice(1, -1); return /[;&|`(){}<>\n]/.test(inner) ? inner : inner.replace(/\s/g, GLUE); }).replace(/\\[ \t]/g, GLUE).replace(/["'\\]/g, '');
+    const words = decodeAnsiC(readerHeredocBodies(joined)).replace(/"[^"]*"|'[^']*'/g, (q) => { const inner = q.slice(1, -1); return /[;&|`(){}<>\n]/.test(inner) ? inner : inner.replace(/\s/g, GLUE); }).replace(/\\[ \t]/g, GLUE).replace(/["'\\]/g, '');
     const program = programExpansionDenial(words); if (program) return program;
     if (/(?<![\w.-])enable\s+(?:[^;&|\n]*\s)?-[A-Za-z]*f|command_not_found_handle/.test(plain)) return 'enable -f loads a builtin from a library and command_not_found_handle runs code for every unknown command; the guard cannot read that code, so it refuses it; instead call the program by its path';
   }
