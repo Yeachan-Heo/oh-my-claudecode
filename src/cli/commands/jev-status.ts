@@ -10,6 +10,7 @@
 import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { breakerSettings, grantedThisMinute, readBreaker } from '../../../scripts/lib/jev-breaker.mjs';
+import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { ACTIVATED_POINTS, NAMED_ONLY_POINTS, parseJevConfig, pointState, type JevConfig } from '../../hooks/jev/config.js';
 import { JUDGMENT_POINTS } from '../../hooks/jev/points.js';
@@ -242,7 +243,7 @@ function logModelOf(raw: string, env: NodeJS.ProcessEnv, apiKey: string | null):
 
 function offReason(config: JevConfig): string {
   if (config.masterOff) return 'OMC_JEV=off';
-  if (config.apiKey === null) return 'TYPESAFE_API_KEY is not set';
+  if (config.apiKey === null && !isLoopbackJevEndpoint(config.endpoint)) return 'TYPESAFE_API_KEY is not set';
   return 'no point is enabled (set OMC_JEV)';
 }
 

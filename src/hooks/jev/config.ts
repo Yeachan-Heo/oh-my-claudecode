@@ -1,7 +1,9 @@
 /**
  * Jev config: env contract per issue-3669 "Implementation Decisions".
  *
- * - TYPESAFE_API_KEY: authenticates Jev calls (necessary but not sufficient)
+ * - TYPESAFE_API_KEY: authenticates Jev calls (necessary but not sufficient).
+ *   Not needed, and never sent, when OMC_JEV_ENDPOINT is a literal loopback
+ *   address (127.0.0.1 or [::1]); `localhost` counts as a remote address
  * - OMC_JEV=off: master switch, disables every point even with a key
  * - OMC_JEV=<point[,point...]>: explicit per-point opt-in; only these points
  *   run. Unset = no points enabled — a key alone sends nothing anywhere
@@ -24,7 +26,7 @@
  *   ignore OMC_JEV_EXCERPT_CHARS; set the point's own variable to change them.
  * - OMC_JEV_ENDPOINT: address of the Jev API (default JEV_DEFAULT_ENDPOINT);
  *   base URL overlay for stub servers and tests. TYPESAFE_API_KEY is sent as
- *   a bearer token.
+ *   a bearer token, except to a literal loopback address (no key is sent there).
  * - OMC_JEV_MODEL: model named in the request body, default the `jev-latest`
  *   alias. Surrounding whitespace is trimmed; absent or empty asks for the
  *   default. Pin a version instead of the alias when a threshold is tuned to
@@ -59,6 +61,7 @@ import { join } from 'node:path';
 
 import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS } from '../../../scripts/lib/jev-points.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { JEV_MODEL } from './client.js';
 
 export const JEV_DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
@@ -231,9 +234,12 @@ export function isJevStateOmitIdsEnabled(env: NodeJS.ProcessEnv = process.env): 
   return ['1', 'true'].includes(String(env.OMC_JEV_STATE_OMIT_IDS ?? '').trim().toLowerCase());
 }
 
-/** Master gate: is Jev enabled at all, independent of per-point state? */
+/**
+ * Master gate: is Jev enabled at all, independent of per-point state? A key
+ * enables it, and so does a literal loopback endpoint, which needs no key.
+ */
 export function isJevEnabled(config: JevConfig): boolean {
-  return config.apiKey !== null && !config.masterOff;
+  return (config.apiKey !== null || isLoopbackJevEndpoint(config.endpoint)) && !config.masterOff;
 }
 
 /**
