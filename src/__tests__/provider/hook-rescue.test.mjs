@@ -111,16 +111,16 @@ describe.skipIf(process.platform === 'win32')('provider hook rescue', () => {
     expect(readLog().map((row) => row.event), 'log').toEqual(['failure', 'hint', 'denial']);
   });
 
-  it('(4b) the consultation command the denial prescribes holds no expansion marker ($, a backtick, <(, >(, a backslash, < or >): the two-expansion rule of the guard would refuse it, and the consultation that resets the counter would never run', () => {
+  it('(4b) the consultation command the denial prescribes holds no expansion marker ($, a backtick, <(, >(, a backslash, < or >) and no pipe sign: the two-expansion rule and the pipe rule of the guard would refuse it, and the consultation that resets the counter would never run', () => {
     clean();
     const cmd = 'node --test tests/x.mjs';
-    const failing = 'Exit code 1\n$b `x` <(y) >(z) C:\\dir\\ $c 2 tests failed';
+    const failing = 'Exit code 1\n$b `x` <(y) >(z) | python3 x C:\\dir\\ $c 2 tests failed';
     answer(post(cmd, failing, 's4b'));
     answer(post(cmd, failing, 's4b'));
     const r = answer(pre(cmd, 's4b'));
     const consult = /provider-advisor "RESCUE:[^\n]*/.exec(r?.hookSpecificOutput?.permissionDecisionReason ?? '');
     expect(consult, 'the denial prescribes the consultation').not.toBe(null);
-    expect(/[$`\\<>]/.test(consult[0]), `a marker in: ${consult[0]}`).toBe(false);
+    expect(/[$`\\<>|]/.test(consult[0]), `a marker in: ${consult[0]}`).toBe(false);
     expect(guard.reason(consult[0], guard.guardConfig({ OMC_PROVIDER_GUARD: js({ allowedCommands: ['provider-advisor'] }) })), `the guard refuses the consultation: ${consult[0]}`).toBe(null);
   });
 

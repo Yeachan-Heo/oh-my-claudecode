@@ -7,8 +7,9 @@
 // by path and through `node` or a shell (`node provider-launch.cjs`); (2) printing the environment (`env`, `printenv`,
 // `export -p`, /proc/*/environ); (3) reading credential files (.credentials.json, copies of the --settings file, the profile and key files named in the configuration).
 // It works only when the process env has OMC_PROVIDER set (the marker from the --settings copy); in other processes it does nothing. The parsing is a
-// heuristic: it does not see commands hidden in scripts, interpreters with an expansion (python -c, node -e), variables, or a body that a shell reads from a pipe after
-// a prefix or a redirect, so it is not a security boundary (the pipe rule refuses the plain forms of a shell or an interpreter after a pipe).
+// heuristic: it does not see commands hidden in scripts, interpreters with an expansion (python -c, node -e), variables, or a program that reads its commands from a pipe
+// when no shell or interpreter name follows the pipe sign (ssh host, su, make -f -, a literal sed e or awk program), so it is not a security boundary (the pipe rule
+// refuses every command with a pipe sign and such a name after it).
 // Reason: a `claude` process with the provider address in its env but without the provider credentials sends the user's login token to that address;
 // the env from --settings is inherited by child processes.
 // Allowed commands (the guard configuration): the advisor command of the worker. The exception applies only to the bare name (no slash; a shim in
@@ -29,7 +30,8 @@
 // set -e, env NAME=value command; the exact lower-case spelling only, so SET -e or EXPORT FOO=1 hits the rule and has no exception), alone or chained with && or ; with a command that holds none of the words. A program word built by an expansion, a glob or a brace is refused too.
 // A word that a glob, a brace or an expansion can spell from pieces and that matches one of the two lists (k?ll, print?nv, {printenv,}) is refused wherever it stands (builtWordDenial).
 // Three refuse-on-doubt rules: a command over MAX_COMMAND_CHARS (16384) characters is refused before the text scan (a long word can push the scan past the 10 s limit of the hook), the quiet exception env NAME=value command needs a real command (a first word without = and without a leading -), and a wrapper word (flock, sudo, stdbuf, xargs and the like) together with an expansion ($, a backtick, <(, >() anywhere refuses the whole command (the wrapper may run a program built from pieces). Three more refuse-on-doubt rules: a command with $' and a numeric escape (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH; Bash drops the NUL of \0 while it joins the word) or \cX anywhere in its text, or an ANSI C word with an escape outside the named set, is refused (an unknown control escape such as \cX truncates or glues the word when Bash runs it, and the decoder would read past the join), and so is a NUL byte in the command text (a shell may drop it); a nested shell word (sh, bash, eval, ssh and the like), the option -c, an interpreter by its name (perl, node, python, ruby and the like), whatever its options, or awk, sed and jq with their program text, with a $, a backtick or <(, refuses the whole command (the outer text builds the body that runs); and xargs together with a replacement option (-I, -i, --replace), a shell or interpreter word or -c refuses the whole command (the input stream, which the guard does not see, decides which program or shell body runs). A fourth of the family: find with -exec, -execdir, -ok or -okdir together with a shell or interpreter word, the option -c or an expansion ($, a backtick, <(, >() refuses the whole command (the body behind the option, which the guard does not see, is what runs).
-// A shell or an interpreter that is the first program after a pipe is refused unless a script file follows it (printf '%s' ls | sh, curl x | python3 -), also behind a wrapper or a launcher; awk, sed and jq after a pipe are refused when they read the program from a file or from the pipe.
+// A pipe sign with the name of a shell or an interpreter anywhere after it is refused whole (printf '%s' ls | sh, cat x | python3 script.py, ps aux | grep node: no exception for
+// arguments, script files or redirects); awk, sed and jq after a pipe are refused when they read their program from a file (-f, --file, --from-file; -E, -W and --exec for awk).
 // Only the search for `claude` at the start of a statement reads the text without the message of git commit/tag; every other rule reads the whole text.
 // The last rule refuses a command with two or more expansions ($, <(, >(, and a pair of backticks counts once) anywhere in its text, the family where a program name or a launcher argument comes from
 // a parameter expansion and another expansion sits in the same command (eatmydata "$SHELL" "$o" "$b"); a single expansion is not refused by it.
@@ -401,87 +403,32 @@ const nestedShellDenial = (joined, plain) => {
   if (!body) return null;
   return joined.includes('$') || /`|<\(/.test(joined) ? NESTED_SPLICE_MESSAGE : null;
 };
-// A shell or an interpreter that is the first program after a pipe reads its program from the pipe, which the guard does not read, so the stage is refused unless it has
-// a script file: the operand right after a shell or a script interpreter (python3 script.py, sh run.sh), which runs that file and ends; the operand of another program (sqlite3 x.db, ed x.txt) is no script, since that program reads its commands from the pipe too; or a stdin
-// redirect from a file (sh < x.sh), which replaces the pipe. Refused: printf '%s' ls | sh, curl x | python3 -, echo x | perl -pe ..., echo x | sh -s, echo x | sh 2>&1. A wrapper
-// or a launcher in front of it does not change that: the first program behind its options and positional words reads the pipe (timeout 5 perl, sudo -u root sh; so sudo grep node
-// is refused too). A builtin that runs shell text is refused only with a stdin path (. /dev/stdin). A loop or a conditional that starts a stage is refused when a shell, an interpreter
-// or a builtin name follows it in the command. awk, sed and jq pass after a pipe with a literal program and are refused when they read the program from a file or from the pipe
-// (-f, --file, --from-file, /dev/stdin). A pipe sign in quotes, in || or in >| is no pipe.
-const PIPE_PROGRAM = new RegExp(`^(?:${SHELL_NAMES}|${INTERPRETER_NAMES})[-0-9.]*(?:\\.exe)?$`);
-const PIPE_BUILTIN = new Set(['eval', 'source', '.']);
-const PIPE_TEXT_PROGRAM = /^(?:g?awk|mawk|nawk|sed|gsed|jq|gojq)[-0-9.]*(?:\.exe)?$/;
-const PIPE_SCRIPT_WORD = /^(?:-[A-Za-z]*f|--file|--from-file)|\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0/;
-const PIPE_STDIN = /\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0/;
-const PIPE_SCRIPT_RUNNER = new RegExp(`^(?:${SHELL_NAMES}|python|pypy|pythonw|perl|ruby|node|nodejs|bun|php|lua|luajit|tclsh|Rscript|julia|runghc|tsx|ts-node|jruby|micropython|raku)[-0-9.]*(?:[.]exe)?$`);
-const PIPE_COMPOUND = new Set(['if', 'while', 'until', 'for', 'case', 'select', 'function']);
-const PIPE_REDIRECT_OPERATOR = /^\d*(?:&>>?|>>?\||>>?|<<<?|<>|<&|>&|<)$/;
-const PIPE_REDIRECT_ATTACHED = /^\d*(?:&>>?|>>?\||>>?|<<<?|<>|<&|>&|<)./;
-const PIPE_STAGE = /(?<![|>])\|(?!\|)&?([^;&|)\n]*)/g;
-const PIPE_PROGRAM_MESSAGE = 'a shell or an interpreter that is the first program after a pipe, with no script file after it (sh, bash, python, node, perl, sqlite3, dc and the like), reads its program from the pipe, which the guard does not read, so the stage is refused (printf x | sh, cat x | python3 -, echo x | perl -pe ...); a builtin that runs shell text is refused only with a stdin path (. /dev/stdin); instead pass the input as a file (python3 script.py < x), or write the output of the first command to a file and run the second one in a command of its own';
-const PIPE_TEXT_MESSAGE = 'a program text (awk, sed, jq) reads its program from a file or from the pipe (-f, --file, --from-file, /dev/stdin) after a pipe, and the guard does not read that text; instead give the program as a literal argument (echo x | awk "{print}"), or pass the input as a file (awk -f prog.awk < x)';
-// The word that runs a stage: prefix assignments, reserved words and redirections (with their target) are skipped. compound is set when a loop or a conditional starts the stage.
-const pipeStage = (words) => {
-  let compound = false;
-  let k = 0;
-  while (k < words.length) {
-    const w = words[k];
-    if (PIPE_COMPOUND.has(w)) { compound = true; k++; continue; }
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || SHELL_WORDS.has(w)) { k++; continue; }
-    if (PIPE_REDIRECT_OPERATOR.test(w)) { k += 2; continue; }
-    if (PIPE_REDIRECT_ATTACHED.test(w)) { k++; continue; }
-    return { at: k, compound };
-  }
-  return { at: -1, compound };
-};
-// The operand after the program word, the redirections and their targets skipped (sh 2>&1 x.sh gives x.sh; sh >/dev/null gives none).
-const pipeOperand = (words, at) => {
-  let k = at + 1;
-  while (k < words.length) {
-    if (PIPE_REDIRECT_OPERATOR.test(words[k])) { k += 2; continue; }
-    if (PIPE_REDIRECT_ATTACHED.test(words[k])) { k++; continue; }
-    return words[k];
-  }
-  return undefined;
-};
-// A stdin redirect from a file (sh < x.sh, sh <x.sh) replaces the pipe as the input; one from a path that reads the pipe (/dev/stdin) does not.
-const pipeStdinFile = (words) => words.some((w, i) => {
-  const target = w === '<' ? words[i + 1] : /^<[^<&>]/.test(w) ? w.slice(1) : undefined;
-  return target !== undefined && !target.startsWith('&') && !PIPE_STDIN.test(target);
-});
-// The first operand of a shell or a script interpreter is the script it runs, and then it ends. The operand of another program is no script (it reads its commands from the pipe too).
-const pipeScriptFile = (words, at) => {
-  const operand = pipeOperand(words, at);
-  return (PIPE_SCRIPT_RUNNER.test(base(words[at])) && operand !== undefined && !operand.startsWith('-') && !PIPE_STDIN.test(operand)) || pipeStdinFile(words);
-};
-const pipeProgramDenial = (joined) => {
-  // A backtick ends a command as ; does, a bracket of a group or a substitution is a blank, a line break after | is the next word, and $' or $" quote their word.
-  const text = joined.replace(/`/g, ';').replace(/\(/g, ' ').replace(/\|\s*\n\s*/g, '| ').replace(/\$(?=['"])/g, '');
-  const unquoted = text.replace(/\\[|&;()]/g, 'Q').replace(/"([^"]*)"|'([^']*)'/g, (_q, a, b) => {
-    const inner = a ?? b;
-    return /^[^\s|;&()<>\n]*$/.test(inner) ? inner : 'Q';
-  });
-  for (const match of unquoted.matchAll(PIPE_STAGE)) {
-    const words = match[1].split(/\s+/).filter(Boolean).map((w) => w.replace(/\\/g, ''));
-    const { at, compound } = pipeStage(words);
-    if (compound) {
-      const rest = unquoted.slice(match.index + match[0].length).split(/[\s;&|()]+/).map((w) => w.replace(/\\/g, ''));
-      if (rest.some((w) => PIPE_PROGRAM.test(base(w)) || PIPE_BUILTIN.has(base(w)) || PIPE_STDIN.test(w))) return PIPE_PROGRAM_MESSAGE;
-      continue;
-    }
-    if (at < 0) continue;
-    // eatmydata runs its command line too; the pipe rule names it here, since LAUNCHERS would change the reason of the expansion rules for its arguments.
-    const name = base(words[at]);
-    const wrapped = WRAPPERS.has(name) || LAUNCHERS.has(name) || name === 'eatmydata';
-    // A wrapper or a launcher: the program that reads the pipe is the first program word behind its options and positional words (timeout 5 perl, sudo -u root sh; so sudo grep node counts).
-    const runner = wrapped ? words.findIndex((w, i) => i > at && (PIPE_PROGRAM.test(base(w)) || PIPE_TEXT_PROGRAM.test(base(w)))) : at;
-    if (runner >= 0) {
-      const prog = base(words[runner]);
-      if (PIPE_TEXT_PROGRAM.test(prog)) {
-        if (words.some((w) => PIPE_SCRIPT_WORD.test(w))) return PIPE_TEXT_MESSAGE;
-      } else if (PIPE_PROGRAM.test(prog) && !pipeScriptFile(words, runner)) return PIPE_PROGRAM_MESSAGE;
-    }
-    if (words.some((w) => PIPE_STDIN.test(w)) && words.some((w) => PIPE_BUILTIN.has(base(w)))) return PIPE_PROGRAM_MESSAGE;
+// The pipe rule is a text rule. The text holds a pipe sign (|, |&, also in quotes, after a redirect or in a message; a pair || is no pipe) and anywhere after the first such
+// sign the name of a shell or an interpreter (the lists of the name rule, with a version or a path) or a builtin that runs shell text with a stdin path (. /dev/stdin):
+// the command is refused whole, with no exception for arguments, script files or redirects. The guard does not read the program that a pipe feeds, so no such program passes.
+// awk, sed and jq are not in the name list: after a pipe they are refused when an option reads their program from a file or from the pipe (-f with a cluster that ends or holds f, --file, --from-file; -E, -W and --exec for awk).
+const PIPE_NAME = new RegExp(`(?<![A-Za-z0-9_.-])(?:${SHELL_NAMES}|${INTERPRETER_NAMES})[-0-9.]*(?![A-Za-z0-9_-])`);
+const PIPE_BUILTIN_STDIN = /(?<![\w.-])(?:source|\.)\s+\S*(?:stdin|fd\/0)/;
+const PIPE_TEXT_FILE_OPTION = /^(?:-[A-Za-z]*f|--file|--from-file)/;
+const PIPE_AWK_WORD = /(?<![A-Za-z0-9_.-])(?:g?awk|mawk|nawk)[-0-9.]*(?![A-Za-z0-9_-])/;
+const PIPE_AWK_EXEC_OPTION = /^(?:-[EW]|--exec)/;
+const PIPE_NAME_MESSAGE = 'a command whose text holds a pipe sign (|, |&, also inside quotes; || is no pipe) and, after it, the name of a shell or an interpreter (sh, bash, python3, node, perl, sqlite3 and the like, with a version or a path) or a builtin that runs shell text with a stdin path (. /dev/stdin), is refused whole: the guard does not read the program that the pipe feeds, so printf x | sh, curl x | python3 -, cat x | python3 script.py, ps aux | grep node and echo x | tee log.txt && python3 a.py are refused alike; instead write the output of the first command to a file (ps aux > ps.txt) and run the second command alone (grep node ps.txt), or give a script its input as a redirect (python3 script.py < x.txt)';
+const PIPE_TEXT_MESSAGE = 'awk, sed or jq reads its program from a file or from the pipe after a pipe (-f, --file, --from-file, and -E, -W or --exec for awk), and the guard does not read that file; instead give the program as a literal argument (echo x | awk "{print}"), or write the program with the Write tool and run it in a command of its own (awk -f prog.awk < x)';
+// The pipe rule reads the raw text (a sign in quotes, after a redirect or in a message counts too): the first pipe sign, and the text after it with the quotes and the
+// backslashes taken off, the way the name rule reads each word. An ANSI C span is read as its decoded text.
+const pipeDenial = (joined) => {
+  // A pair || is no pipe: it is blanked to two stars, so the first single sign of a run such as |||| is found at its true place.
+  const text = decodeAnsiC(joined).replace(/\|\|/g, '**');
+  const at = text.indexOf('|');
+  if (at < 0) return null;
+  const tail = text.slice(at).replace(/["'\\]/g, '');
+  if (PIPE_NAME.test(tail) || PIPE_BUILTIN_STDIN.test(tail)) return PIPE_NAME_MESSAGE;
+  // The options read from the program word on: a file option or, for awk, an option that reads the program from a file or from the pipe.
+  const program = PROGRAM_TEXT_WORD.exec(tail);
+  if (program) {
+    const rest = tail.slice(program.index);
+    const words = rest.split(/\s+/);
+    if (words.some((w) => PIPE_TEXT_FILE_OPTION.test(w)) || (PIPE_AWK_WORD.test(rest) && words.some((w) => PIPE_AWK_EXEC_OPTION.test(w)))) return PIPE_TEXT_MESSAGE;
   }
   return null;
 };
@@ -519,7 +466,7 @@ function reason(command, config = guardConfig(), depth = 0) {
     const x = xargsDenial(plain); if (x) return x;
     const f = findExecDenial(plain); if (f) return f; // find -exec with a shell word, -c or an expansion: the body behind the option is unread
     const nested = nestedShellDenial(joined, plain); if (nested) return nested; // a nested shell word or the option -c with a $, a backtick or <(: the body it runs is built outside the view of the guard
-    const pipe = pipeProgramDenial(joined); if (pipe) return pipe; // a shell or an interpreter after a pipe with no script file reads its program from the pipe
+    const pipe = pipeDenial(joined); if (pipe) return pipe; // a pipe sign with a shell, interpreter or builtin name after it: the program that the pipe feeds is not read
     // The text the program words are read from: the whitespace of a quoted span without shell separators and an escaped blank do not split a word (A='1 B' kill, A=1\ B kill).
     const words = decodeAnsiC(joined).replace(/"[^"]*"|'[^']*'/g, (q) => { const inner = q.slice(1, -1); return /[;&|`(){}<>\n]/.test(inner) ? inner : inner.replace(/\s/g, GLUE); }).replace(/\\[ \t]/g, GLUE).replace(/["'\\]/g, '');
     const program = programExpansionDenial(words); if (program) return program;
