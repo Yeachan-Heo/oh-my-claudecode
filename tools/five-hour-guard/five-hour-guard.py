@@ -545,8 +545,8 @@ ANSI_C_NUMBER = re.compile(r'\\(?:x([0-9a-fA-F]{1,2})|([0-7]{1,3})|u([0-9a-fA-F]
 
 def decode_ansi_c(command):
     """The command with each Bash quote `$'...'` replaced by its text, decoded as Bash does and quoted as plain text (`$'/dir/a\\x75dit'` is
-    `/dir/audit`), and the `$` of `$"..."` dropped (the same word in the C locale), outside single and double quotes and not after a backslash. The
-    escapes are `\\a \\b \\e \\E \\f \\n \\r \\t \\v`, a backslash, `'`, `"`, `?`, `\\nnn` (octal, up to three digits), `\\xHH`, `\\uHHHH` and `\\UHHHHHHHH`;
+    `/dir/audit`; a number is quoted too, `$'\\x32'` is `'2'`, a word and no descriptor), and the `$` of `$"..."` dropped (the same word in the C
+    locale), outside single and double quotes and not after a backslash. The escapes are `\\a \\b \\e \\E \\f \\n \\r \\t \\v`, a backslash, `'`, `"`, `?`, `\\nnn` (octal, up to three digits), `\\xHH`, `\\uHHHH` and `\\UHHHHHHHH`;
     any other sequence stays with its backslash, and a decoded NUL ends the text, as in Bash. `\\cX` (a control character) is not decoded: ScanIncomplete.
     A quote that is not closed stays as written."""
     if "$'" not in command and '$"' not in command:
@@ -600,7 +600,8 @@ def decode_ansi_c(command):
             if not ended:
                 out.append(command[i:])
                 break
-            out.append(shlex.quote(raw.split(b'\0')[0].decode('utf-8', 'surrogateescape')))
+            value = raw.split(b'\0')[0].decode('utf-8', 'surrogateescape')
+            out.append(f"'{value}'" if re.fullmatch(r'[0-9]+', value) else shlex.quote(value))   # digits are quoted too: a number that a quote gives is a word, never the descriptor of a redirection
             i = k
         else:
             out.append(c)
@@ -645,14 +646,13 @@ def command_tokens(command, quoted=False):
     command = join_continuations(command)
     tokens = None
     for text in dict.fromkeys([decode_ansi_c(command), command]):   # the command with its `$'...'` decoded first, then as written: a shell that has no such quote (dash) reads `$` and the text
-        as_written = text == command   # (a descriptor is read in the command as written only: a decoded `$'2'` is a word for the shell)
         if not quoted:   # the text of a quoted word is not told apart from data (`echo "a #b file"`), so no comment is removed from it
             text = ENTRY.strip_comments(text)
         try:
             lex = shell_lexer(text)
             found = []
             for token in lex:
-                if as_written and is_descriptor(text, token, lex.instream.tell()):
+                if is_descriptor(text, token, lex.instream.tell()):   # (in the decoded text too: a number that a quote gives is quoted there, so it is no descriptor)
                     token = FdWord(token)   # (tell() is the end of the token: the lexer reads nothing past the character that ends it)
                 found.append(token)
                 if len(found) > MAX_COMMAND_WORDS:
@@ -666,8 +666,7 @@ def command_tokens(command, quoted=False):
         if tokens is None:
             tokens = found
         else:
-            known = {(t, type(t)) for t in tokens}   # (a descriptor and a plain word with the same digits are two words: both are read)
-            tokens = tokens + [t for t in found if (t, type(t)) not in known]
+            tokens = tokens + [t for t in found if t not in tokens]
     return tokens
 
 
