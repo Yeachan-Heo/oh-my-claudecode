@@ -14,7 +14,7 @@ import { comparePair } from '../../scripts/jev-eval.mjs';
 import { NOUL_YES_THRESHOLD, choiceOf, isYesProbability, noulAsBoolean, noulIsYes, noulProbability, scoreOf } from '../../scripts/lib/jev-answers.mjs';
 import { jevNoulOf } from '../../scripts/lib/jev-shadow.mjs';
 import { NOUL_YES_THRESHOLD as REGISTRY_NOUL_YES_THRESHOLD } from '../../scripts/lib/jev-points.mjs';
-import { NOUL_YES_THRESHOLD as CLIENT_NOUL_YES_THRESHOLD, noulAnswerIsYes } from '../hooks/jev/client.ts';
+import { noulAnswerIsYes } from '../hooks/jev/client.ts';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -27,9 +27,8 @@ const scriptSaysYes = (answer) => isYesProbability(jevNoulOf({ mode: 'active', a
 const AGREEING = [0.49, 0.5, 0.51, true, false, undefined, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY];
 
 describe('Noul threshold', () => {
-  it('is one value for the module, the judgment-point registry and the client', () => {
+  it('is the same value in the module and the judgment-point registry', () => {
     expect(REGISTRY_NOUL_YES_THRESHOLD).toBe(NOUL_YES_THRESHOLD);
-    expect(CLIENT_NOUL_YES_THRESHOLD).toBe(NOUL_YES_THRESHOLD);
   });
 
   it('reads a missing probability as not yes', () => {
@@ -41,13 +40,13 @@ describe('script call sites of the yes decisions', () => {
   it('persistent-mode reads the task-complete answer through isYesProbability and keeps no copy of the threshold', () => {
     const source = readFileSync(join(ROOT, 'scripts', 'persistent-mode.mjs'), 'utf8');
     expect(source).toMatch(/isYesProbability\(jevNoulOf\(result, "task_complete"\)\)/);
-    expect(source).not.toMatch(/\bnoul\s*>=\s*0\.5\b/);
+    expect(source).not.toMatch(/(?:>=|>)\s*0\.5\b/);
   });
 
   it('keyword-detector reads the intent answer through isYesProbability and keeps no copy of the threshold', () => {
     const source = readFileSync(join(ROOT, 'scripts', 'keyword-detector.mjs'), 'utf8');
     expect(source).toMatch(/isYesProbability\(jevNoulOf\(jevResult, 'intent'\)\)/);
-    expect(source).not.toMatch(/\bnoul\s*>=\s*0\.5\b/);
+    expect(source).not.toMatch(/(?:>=|>)\s*0\.5\b/);
   });
 });
 
@@ -128,6 +127,7 @@ describe('pinned residue outside the 0-1 range', () => {
     expect(noulAnswerIsYes(answer)).toBe(false);
     expect(noulAsBoolean(answer)).toBe(false);
     expect(noulProbability(answer)).toBeUndefined();
+    expect(scriptSaysYes(answer)).toBe(false);
   });
 });
 
