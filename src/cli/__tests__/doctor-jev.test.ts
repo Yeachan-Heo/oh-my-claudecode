@@ -621,6 +621,17 @@ describe('the settings file that cannot be read, in the doctor', () => {
     expect(run.stderr.join('\n')).not.toContain(KEY.slice(-8));
   });
 
+  it('exits 1 with the same read error for a literal loopback endpoint with no key, and sends no probe', async () => {
+    const run = await runAsCli((path) => writeFileSync(path, '{broken'), { OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' });
+
+    expect(run.exitCode).toBe(1);
+    expect(run.stderr).toEqual([
+      `[OMC] Failed to load Jev configuration: settings file ${run.settingsPath} cannot be read, or is not a JSON object whose env block, if any, is an object`,
+    ]);
+    expect(run.stdout).toEqual([]);
+    expect(run.probes).toBe(0);
+  });
+
   it('does not fail on a settings file that does not exist: exit 0, and the key is reported missing', async () => {
     const run = await runAsCli(() => {});
 
