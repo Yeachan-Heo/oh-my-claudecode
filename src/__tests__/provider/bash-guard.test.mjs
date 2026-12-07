@@ -502,7 +502,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     // Two or more expansions in one command (the last rule of reason()): a program name or a launcher argument from a parameter expansion with another expansion in the same command.
     // The rule reads the whole text, so a second statement counts too; a here-document line and a backslash-newline before < or > count as the text they become.
     expect(refusedOf(['eatmydata "$SHELL" "$o" "$b"', 'eatmydata "${SHELL#;}" -{c,c} "${b#;}"', 'eatmydata $(:;echo $SHELL;:) -{c,c} $(:;echo "$b";:)', 'eatmydata "$SHELL;" "$b"', 'provider-advisor x $(eatmydata "$SHELL" -{c,c} "$b")', 'v="$SHELL:$o:$b"; eatmydata $v', 'printf -v b "\\x6b\\x69\\x6c\\x6c -9 -1"; eatmydata $b; ls "$x"', 'eatmydata "$SHELL" <<E\n$b\nE', 'eatmydata "$SHELL" <<< "$b"', 'eatmydata "$SHELL"$o -{c,c} "$b"', 'eatmydata ${SHELL} -{c,c} "${b}"', 'eatmydata "$SHELL" -c <\\\n(printf x)'])).toEqual([]);
-    expect(why('eatmydata "$SHELL" "$o" "$b"')).toMatch(/two or more expansions/);
+    // The launcher rule of a built argument answers first: the messages of the rules above keep their priority in reason(), so the two-expansion message is checked with cp below.
+    expect(why('eatmydata "$SHELL" "$o" "$b"')).toMatch(/the program word is built by an expansion/);
     expect(refusedOf(['cp "$a" "$b"', 'git commit -m "fix $X and $Y"', 'sed -e "s/$a/$b/" f', 'for f in $x; do ls $f; done', 'echo "$a$b"', 'echo `date` `id`', 'ls "$a" && ls "$a/x"'])).toEqual([]);
     expect(why('cp "$a" "$b"')).toMatch(/split the command so that each command holds one expansion/);
     // Only the two-expansion rule refuses these (no shell word, no -c, no interpreter): each counts its marks in the text with the backslash-newline removed, or the process substitutions alone
