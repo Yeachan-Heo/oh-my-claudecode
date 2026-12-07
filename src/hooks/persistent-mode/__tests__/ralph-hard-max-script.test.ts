@@ -9,6 +9,7 @@ import { spawnSync } from 'child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { provisionStandaloneStateLockBridge } from '../../../installer/index.js';
 
 const REPO_ROOT = join(__dirname, '../../../..');
 const SCRIPT_HOOK_PATH = join(REPO_ROOT, 'scripts', 'persistent-mode.mjs');
@@ -18,8 +19,9 @@ let workRoot: string;
 let templateHookPath: string;
 
 // Stage the template the way the standalone installer does: template hook and
-// lib, with config-dir, regular-file and state-lock taken from scripts/lib
-// (state-lock imports regular-file, which sits next to it in scripts/lib).
+// lib, config-dir from scripts/lib, and the state-lock bridge that the installer
+// provisions in place of the template's state-lock.mjs. The bridge imports the
+// package's scripts/lib/state-lock.mjs, which imports regular-file.mjs beside it.
 function stageInstalledTemplateHook(root: string): string {
   const hooksDir = join(root, 'installed-hooks');
   const libDir = join(hooksDir, 'lib');
@@ -28,9 +30,8 @@ function stageInstalledTemplateHook(root: string): string {
   for (const file of readdirSync(join(REPO_ROOT, 'templates', 'hooks', 'lib'))) {
     copyFileSync(join(REPO_ROOT, 'templates', 'hooks', 'lib', file), join(libDir, file));
   }
-  for (const file of ['config-dir.mjs', 'regular-file.mjs', 'state-lock.mjs']) {
-    copyFileSync(join(REPO_ROOT, 'scripts', 'lib', file), join(libDir, file));
-  }
+  copyFileSync(join(REPO_ROOT, 'scripts', 'lib', 'config-dir.mjs'), join(libDir, 'config-dir.mjs'));
+  provisionStandaloneStateLockBridge(REPO_ROOT, join(libDir, 'state-lock.mjs'));
   return join(hooksDir, 'persistent-mode.mjs');
 }
 
