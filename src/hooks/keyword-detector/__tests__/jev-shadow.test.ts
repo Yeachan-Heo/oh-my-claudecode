@@ -167,7 +167,7 @@ describe('keyword-detector shadow judgment points', () => {
     const trigger = stubFetch({ choice: 'none' });
 
     const result = await recordSkillTriggerShadow('/team fix the regression', trigger.fetchFn);
-    expect(result.answer[0]).toBe('team');
+    expect(result.answer?.[0]).toBe('team');
 
     const lines = await waitForLogLines(1);
     const entry = JSON.parse(lines[0]!) as Record<string, unknown>;
@@ -190,5 +190,35 @@ describe('keyword-detector intent point in active mode', () => {
 
     expect(result).toEqual({ answer: expected, source: 'jev', mode: 'active' });
     expect(intent.calls).toHaveLength(1);
+  });
+});
+
+describe('keyword-detector skill-trigger point in active mode', () => {
+  // PROMPT's twin is ['ralph']; Jev's choice must decide the list, not the twin.
+  it.each([
+    ['autopilot', ['autopilot']],
+    ['none', []],
+    ['', []],
+  ])('maps the Jev choice %j to %j', async (choice, keywords) => {
+    process.env.TYPESAFE_API_KEY = 'test-key-123';
+    process.env.OMC_JEV = 'skill-trigger:active';
+    const trigger = stubFetch({ choice, confidence: 0.9 });
+
+    const result = await recordSkillTriggerShadow(PROMPT, trigger.fetchFn);
+
+    expect(result).toEqual({ answer: keywords, source: 'jev', mode: 'active' });
+  });
+
+  it.each([
+    ['a number', 42 as unknown as string],
+    ['missing', undefined],
+  ])('rejects an answer whose choice is %s: the answer is undefined, so the caller keeps its keywords', async (_label, choice) => {
+    process.env.TYPESAFE_API_KEY = 'test-key-123';
+    process.env.OMC_JEV = 'skill-trigger:active';
+    const trigger = stubFetch(choice === undefined ? { confidence: 0.9 } : { choice, confidence: 0.9 });
+
+    const result = await recordSkillTriggerShadow(PROMPT, trigger.fetchFn);
+
+    expect(result).toEqual({ answer: undefined, source: 'jev', mode: 'active' });
   });
 });

@@ -19,24 +19,27 @@ import {
 } from './index.js';
 import { noulAnswerIsYes, recordJudgment } from '../jev/index.js';
 import type { JevAnswer, ResolveResult } from '../jev/index.js';
+import { choiceOf } from '../../../scripts/lib/jev-answers.mjs';
 
 /**
  * Point "skill-trigger" (ticket 04): the keyword list decides in shadow/off
  * mode; Jev's Choice over the triggerable skills/modes is recorded per
- * prompt. In active mode, Jev's answer is mapped to a keyword list.
+ * prompt. In active mode, Jev's answer is mapped to a keyword list; an answer
+ * without a readable choice maps to undefined, and the caller keeps its list.
  */
 export function recordSkillTriggerShadow(
   prompt: string,
   fetchFn?: typeof fetch,
-): Promise<ResolveResult<KeywordType[]>> {
-  return recordJudgment<KeywordType[]>('skill-trigger', {
+): Promise<ResolveResult<KeywordType[] | undefined>> {
+  return recordJudgment<KeywordType[] | undefined>('skill-trigger', {
     state: { prompt, source: 'user-prompt-submit' },
     twin: () => getAllKeywords(prompt),
-    mapHeuristic: (keywords, questionSet) => keywords.length > 0 ? keywords[0] : 'none',
+    mapHeuristic: (keywords, questionSet) => keywords?.length ? keywords[0] : 'none',
     mapAnswer: (answer: JevAnswer) => {
       // Jev Choice answer has { type: 'choice', choice: <keyword> | 'none' }
-      const choice = (answer.choice as string | undefined)?.toLowerCase();
-      if (choice === 'none' || !choice) return [];
+      const choice = choiceOf(answer);
+      if (choice === undefined) return undefined;
+      if (choice === 'none' || choice === '') return [];
       // Return the chosen keyword as a single-element array
       return [choice as KeywordType];
     },
