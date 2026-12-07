@@ -209,11 +209,14 @@ describe('jev-breaker: the breaker lock at a named pipe or a directory', () => {
 
   it.skipIf(process.platform === 'win32')('a link at the lock path to a device that refuses the open (ENXIO) with a fresh time is no lock: the breaker opens at once', () => {
     // Reads of the lock are refused (ENXIO), as they are for a terminal device with no controlling terminal, until this process takes the lock; the exclusive create is never refused. The lock path is
-    // a link to /dev/null, a character device: stat sees it, and it is not a lock, so the mtime does not hold the breaker back.
+    // a link to /dev/null, a character device: stat sees it, and it is not a lock, so its mtime does not hold the breaker back. The mtime
+    // seen through the patched statSync is now: a judgement by the mtime would hold the breaker back and fail the test.
     const run = runChild(
       `import fs from 'node:fs';\n` +
         `import { syncBuiltinESMExports } from 'node:module';\n` +
         `const open = fs.openSync;\n` +
+        `const stat = fs.statSync;\n` +
+        `fs.statSync = function (p, ...rest) { const s = stat.call(this, p, ...rest); return String(p).endsWith('breaker.json.lock') ? new Proxy(s, { get: (t, k) => (k === 'mtimeMs' ? Date.now() : Reflect.get(t, k)) }) : s; };\n` +
         `let refuse = true; fs.openSync = function (p, ...rest) { if (String(p).endsWith('breaker.json.lock')) { if (rest[0] === 'wx') { const fd = open.call(this, p, ...rest); refuse = false; return fd; } if (refuse) throw Object.assign(new Error('ENXIO: no such device or address'), { code: 'ENXIO' }); } return open.call(this, p, ...rest); };\n` +
         `syncBuiltinESMExports();\n` +
         `const lib = await import(${J(BREAKER_URL)});\n` +
@@ -244,6 +247,39 @@ describe('jev-breaker: the breaker lock at a named pipe or a directory', () => {
     expect(run.status, `the call returns: ${run.detail}`).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({ opened: null, token: 'other' });
     expect(existsSync(join(dir, 'breaker.json')), 'no breaker is written over a held lock').toBe(false);
+  });
+});
+
+describe('jev-breaker: an unreadable regular lock is judged by its mtime', () => {
+  // Reads of the lock are refused (EACCES), as for a lock another user owns; the exclusive create is never refused. A regular lock that
+  // cannot be read is judged by its mtime: an old one is removed and the breaker opens, a fresh one holds the breaker back.
+  const unreadableLockIn = (ageMs: number): string =>
+    `import fs from 'node:fs';\n` +
+    `import { syncBuiltinESMExports } from 'node:module';\n` +
+    `const open = fs.openSync;\n` +
+    `let refuse = true;\n` +
+    `fs.openSync = function (p, ...rest) { if (String(p).endsWith('breaker.json.lock')) { if (rest[0] === 'wx') { const fd = open.call(this, p, ...rest); refuse = false; return fd; } if (refuse) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }); } return open.call(this, p, ...rest); };\n` +
+    `syncBuiltinESMExports();\n` +
+    `const lib = await import(${J(BREAKER_URL)});\n` +
+    `const now = Date.now();\n` +
+    `const lock = ${J(join(dir, 'breaker.json.lock'))};\n` +
+    `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, timeoutLow: false, hookDeadline: now + 700, settleMs: 0 };\n` +
+    `fs.writeFileSync(lock, 'not a token', 'utf8');\n` +
+    `const at = new Date(now - ${ageMs});\n` +
+    `fs.utimesSync(lock, at, at);\n` +
+    `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now, 'compaction') ?? null;\n` +
+    `process.stdout.write(JSON.stringify({ opened: opened?.reason ?? null, lockLeft: fs.lstatSync(lock, { throwIfNoEntry: false }) !== undefined, breakerWritten: fs.existsSync(${J(join(dir, 'breaker.json'))}) }));`;
+
+  it.skipIf(process.platform === 'win32')('an unreadable regular lock (EACCES) that is stale is removed, and the breaker opens', () => {
+    const run = runChild(unreadableLockIn(3_600_000));
+    expect(run.status, `the call returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ opened: 'timeout', lockLeft: false, breakerWritten: true });
+  });
+
+  it.skipIf(process.platform === 'win32')('an unreadable regular lock (EACCES) that is fresh holds the breaker back until the deadline (control)', () => {
+    const run = runChild(unreadableLockIn(0));
+    expect(run.status, `the call returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ opened: null, lockLeft: true, breakerWritten: false });
   });
 });
 
@@ -347,17 +383,20 @@ describe('jev-pool: the reservation files at a named pipe or a directory', () =>
   // A device or a link to one can refuse the open itself (ENXIO, a terminal device with no controlling terminal in a process that has none).
   // The open is made to refuse here, through a patched openSync, for a path that is a link to a character device, so the test does not
   // depend on the terminal of the runner. The refusal must not fall back to the mtime: a fresh entry is not a reservation in flight.
-  const refusingOpen = (path: string): string =>
+  // The age of the entry is set through a patched statSync: fresh is now, old is more than a day ago, so each case fails on the mtime fallback it guards against.
+  const refusingOpen = (path: string, age: 'fresh' | 'old'): string =>
     `import fs from 'node:fs';\nimport { syncBuiltinESMExports } from 'node:module';\n` +
     `const open = fs.openSync;\n` +
     `fs.openSync = function (p, ...rest) { if (String(p).includes('refuse-')) throw Object.assign(new Error('ENXIO: no such device or address'), { code: 'ENXIO' }); return open.call(this, p, ...rest); };\n` +
+    `const stat = fs.statSync;\n` +
+    `fs.statSync = function (p, ...rest) { const s = stat.call(this, p, ...rest); return String(p).includes('refuse-') ? new Proxy(s, { get: (t, k) => (k === 'mtimeMs' ? ${age === 'fresh' ? 'Date.now()' : 'Date.now() - 25 * 3_600_000'} : Reflect.get(t, k)) }) : s; };\n` +
     `syncBuiltinESMExports();\n` +
     `fs.symlinkSync('/dev/null', ${J(path)});\n`;
 
   it.skipIf(process.platform === 'win32')('a link to a device that refuses the open (ENXIO) at a fresh time is no launch in flight: the launcher is granted, and the link stays', () => {
     mkdirSync(join(dir, 'pool-sessions'));
     const folder = join(dir, 'pool-sessions', 'refuse-1.json');
-    const setup = refusingOpen(folder);
+    const setup = refusingOpen(folder, 'fresh');
     const run = runChild(setup + reserveSessionIn(dir, Date.now()));
     expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({ ok: true, inFlight: 0, reserved: true });
@@ -367,20 +406,11 @@ describe('jev-pool: the reservation files at a named pipe or a directory', () =>
   it.skipIf(process.platform === 'win32')('a link to a device that refuses the open (ENXIO) in pool-agents is neither counted nor removed', () => {
     mkdirSync(join(dir, 'pool-agents'));
     const folder = join(dir, 'pool-agents', 'refuse-1.json');
-    const setup = refusingOpen(folder);
+    const setup = refusingOpen(folder, 'old');
     const run = runChild(setup + reserveAgentIn(dir, Date.now()));
     expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({ ok: true, occupied: 0, reserved: true });
     expect(lstatSync(folder).isSymbolicLink(), 'the link is not removed by the refusal').toBe(true);
-  });
-
-  it.skipIf(process.platform === 'win32')('a corrupt regular file at a fresh time still counts as a reservation in flight (control for the mtime fallback)', () => {
-    mkdirSync(join(dir, 'pool-sessions'));
-    const file = join(dir, 'pool-sessions', 'corrupt-1.json');
-    writeFileSync(file, 'not json', 'utf8');
-    const run = runChild(reserveSessionIn(dir, Date.now()));
-    expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
-    expect(JSON.parse(run.stdout)).toEqual({ ok: true, inFlight: 1, reserved: true });
   });
 
   it.skipIf(process.platform === 'win32')('a directory named with .json in pool-sessions is no launch in flight: the launcher is granted, and the directory stays', () => {

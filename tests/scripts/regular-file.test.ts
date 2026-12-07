@@ -37,6 +37,27 @@ function codeOf(read: () => unknown): string | undefined {
 /** The open descriptors of this process, counted from /proc/self/fd (Linux only). */
 const openDescriptors = (): number => readdirSync('/proc/self/fd').length;
 
+/**
+ * The code that openRegularFile throws for `target` when its open is refused with `code` (a patched openSync, in a child process so the
+ * patch stays out of this run), or 'opened' when it returns. The refusal happens in place of the system call, so nothing can wait.
+ */
+function codeWhenOpenRefused(target: string, code: string): string {
+  const script = [
+    `import fs from 'node:fs';`,
+    `import { syncBuiltinESMExports } from 'node:module';`,
+    `const open = fs.openSync;`,
+    `fs.openSync = function (p, ...rest) { if (String(p) === ${JSON.stringify(target)}) throw Object.assign(new Error(${JSON.stringify(code)}), { code: ${JSON.stringify(code)} }); return open.call(this, p, ...rest); };`,
+    `syncBuiltinESMExports();`,
+    `const { openRegularFile } = await import(${JSON.stringify(MODULE_URL)});`,
+    `let result;`,
+    `try { openRegularFile(${JSON.stringify(target)}); result = 'opened'; } catch (error) { result = error.code; }`,
+    `process.stdout.write(result);`,
+  ].join('\n');
+  const run = spawnSync(process.execPath, ['--input-type=module', '--eval', script], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
+  if (run.status !== 0) throw new Error(`the child failed: ${run.error?.message ?? run.stderr}`);
+  return run.stdout;
+}
+
 describe('regular-file: only a regular file is read', () => {
   it('reads the text of a regular file', () => {
     const file = join(dir, 'settings.json');
@@ -88,6 +109,23 @@ describe('regular-file: only a regular file is read', () => {
     expect(result.refusals).toEqual(['ENOTREG']);
     expect(result.readCode).toBe('ENOTREG');
     expect(result.after).toBe(result.before);
+  });
+  it.skipIf(process.platform === 'win32')('a link to a device whose open is refused (ENXIO) is refused as not regular (ENOTREG)', () => {
+    const link = join(dir, 'device-link');
+    symlinkSync('/dev/null', link);
+    expect(codeWhenOpenRefused(link, 'ENXIO')).toBe('ENOTREG');
+  });
+
+  it.skipIf(process.platform === 'win32')('a regular file whose open is refused (EACCES) keeps its code: EACCES, not ENOTREG', () => {
+    const file = join(dir, 'locked.json');
+    writeFileSync(file, '{}');
+    expect(codeWhenOpenRefused(file, 'EACCES')).toBe('EACCES');
+  });
+
+  it.skipIf(process.platform === 'win32')('a link that leads nowhere is refused with ENOENT, as the open does', () => {
+    const link = join(dir, 'dangling');
+    symlinkSync(join(dir, 'missing'), link);
+    expect(codeOf(() => openRegularFile(link))).toBe('ENOENT');
   });
 });
 
