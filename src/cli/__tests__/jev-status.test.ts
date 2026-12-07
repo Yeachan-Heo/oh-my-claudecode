@@ -346,6 +346,66 @@ describe('the log directory when OMC_STATE_DIR is set only in settings.json', ()
   });
 });
 
+describe('the notice that the legacy and the centralized state directory both exist', () => {
+  /** The last 8 characters of KEY: a fragment of exactly the length the check holds. */
+  const FRAGMENT = KEY.slice(-8);
+
+  /**
+   * A project outside git with a legacy .omc directory, and a centralized root that holds the directory getOmcRoot
+   * uses for a project outside git (`non-git`). The process runs in the project, so getOmcRoot finds both directories.
+   */
+  function bothDirsIn(central: string): void {
+    mkdirSync(join(dir, 'project', '.omc'), { recursive: true });
+    mkdirSync(join(central, 'non-git'), { recursive: true });
+    vi.spyOn(process, 'cwd').mockReturnValue(join(dir, 'project'));
+  }
+
+  /** Every console.warn and console.error call of the test, one string per call. */
+  function captureStderr(): string[] {
+    const stderr: string[] = [];
+    const record = (...args: unknown[]) => {
+      stderr.push(args.map(String).join(' '));
+    };
+    vi.spyOn(console, 'warn').mockImplementation(record);
+    vi.spyOn(console, 'error').mockImplementation(record);
+    return stderr;
+  }
+
+  it('withholds the notice when the centralized path holds a fragment of the key, in stderr and in the output', async () => {
+    const central = join(dir, `state-${FRAGMENT}`);
+    bothDirsIn(central);
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active', OMC_STATE_DIR: central, OMC_JEV_LOG_DIR: '' });
+    const stderr = captureStderr();
+    const stdout: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      stdout.push(args.map(String).join(' '));
+    });
+
+    expect(await jevStatusCommand({})).toBe(0);
+
+    expect(stderr).toEqual([WITHHELD]);
+    expect(stdout.join('\n')).toContain(`Log directory: ${WITHHELD}`);
+    const output = [...stderr, ...stdout].join('\n');
+    expect(output).not.toContain(FRAGMENT);
+    expect(holdsPartOfKey(output, KEY)).toBe(false);
+  });
+
+  it('prints the notice unchanged when neither path holds a fragment of the key', async () => {
+    const central = join(dir, 'state-plain');
+    bothDirsIn(central);
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active', OMC_STATE_DIR: central, OMC_JEV_LOG_DIR: '' });
+    const stderr = captureStderr();
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    expect(await jevStatusCommand({})).toBe(0);
+
+    expect(stderr).toHaveLength(1);
+    expect(stderr[0]).toContain(`legacy state dir (${join(dir, 'project', '.omc')})`);
+    expect(stderr[0]).toContain(`centralized state dir (${join(central, 'non-git')})`);
+    expect(stderr[0]).not.toContain(WITHHELD);
+  });
+});
+
 describe('jevStatusCommand', () => {
   it('status --json with Jev off returns state off with exit code 0 and makes no transport call', async () => {
     stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'off', OMC_JEV_LOG_DIR: join(dir, 'log'), OMC_JEV_BREAKER_DIR: join(dir, 'breaker') });

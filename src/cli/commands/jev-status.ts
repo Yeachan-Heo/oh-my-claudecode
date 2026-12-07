@@ -5,7 +5,8 @@
  * the judgment-point registry (scripts/lib/jev-points.mjs), the breaker and request-count files of
  * scripts/lib/jev-breaker.mjs and the last rows of shadow.jsonl. It sends no request and never prints the API
  * key, only whether one is set. Every value it returns passes withholdKeyFragments, and every line of its text passes
- * shownLine, so a path or a log value that holds part of the key is not shown either.
+ * shownLine, so a path or a log value that holds part of the key is not shown either. A notice that the state
+ * directories both exist passes keyCheckedWarning before it is printed.
  */
 
 import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
@@ -155,6 +156,16 @@ export function shownLine(line: string, apiKey: string | null): string {
 }
 
 /**
+ * The sink of the notices the Jev commands print (getOmcRoot: the legacy and the centralized state directory both exist).
+ * Each notice is checked against the API key of the environment as printed, so a path that holds part of the key is
+ * withheld. The key is the one parseJevConfig reads from the same environment.
+ */
+export function keyCheckedWarning(env: NodeJS.ProcessEnv): (message: string) => void {
+  const apiKey = env.TYPESAFE_API_KEY || null;
+  return (message) => console.warn(shownLine(message, apiKey));
+}
+
+/**
  * Whether `text` holds part of the API key: a run of 8 of its characters, with white space and control characters removed
  * first, so a key split by them is still found. A key shorter than 8 characters is held only as a whole word. Such text
  * is never shown. A blank key holds nothing.
@@ -255,7 +266,7 @@ export function collectJevStatus(
   registry: JevRegistry = JEV_POINTS,
   settingsFile: JevSettingsFile | null = null,
 ): JevStatus {
-  const config = parseJevConfig(env);
+  const config = parseJevConfig(env, keyCheckedWarning(env));
   const points = jevPointStates(config, registry);
   const state = points.reduce<JevPointState>((top, point) => (STATE_RANK[point.state] > STATE_RANK[top] ? point.state : top), 'off');
   const settings = breakerSettings(env, config.endpoint, config.apiKey);

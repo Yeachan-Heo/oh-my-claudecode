@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -499,6 +499,38 @@ describe('the settings env block the doctor reads', () => {
       const { fetchFn, calls } = fakeFetch(status(200));
       expect(await doctorJevCommand({ json: true }, env, fetchFn)).toBe(0);
       expect(calls).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the notice that the legacy and the centralized state directory both exist, in the doctor', () => {
+  it('withholds the notice when the centralized path holds a fragment of the key, in stderr and in the output', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jev-doctor-notice-'));
+    try {
+      const central = join(dir, `state-${KEY.slice(-8)}`);
+      // A project outside git with a legacy .omc directory; getOmcRoot finds the centralized directory of such a project under `non-git`.
+      mkdirSync(join(dir, 'project', '.omc'), { recursive: true });
+      mkdirSync(join(central, 'non-git'), { recursive: true });
+      vi.spyOn(process, 'cwd').mockReturnValue(join(dir, 'project'));
+      const stderr: string[] = [];
+      const stdout: string[] = [];
+      const recordInto = (sink: string[]) => (...args: unknown[]) => {
+        sink.push(args.map(String).join(' '));
+      };
+      vi.spyOn(console, 'warn').mockImplementation(recordInto(stderr));
+      vi.spyOn(console, 'error').mockImplementation(recordInto(stderr));
+      vi.spyOn(console, 'log').mockImplementation(recordInto(stdout));
+      const { fetchFn } = fakeFetch(status(200));
+      const env = { TYPESAFE_API_KEY: KEY, ...enabled, OMC_STATE_DIR: central, OMC_JEV_LOG_DIR: '' };
+
+      expect(await doctorJevCommand({}, env, fetchFn)).toBe(0);
+
+      expect(stderr).toEqual([WITHHELD]);
+      const output = [...stderr, ...stdout].join('\n');
+      expect(output).not.toContain(KEY.slice(-8));
+      expect(holdsPartOfKey(output, KEY)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

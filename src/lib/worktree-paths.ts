@@ -1260,9 +1260,15 @@ export function getProjectIdentifier(worktreeRoot?: string): string {
  *
  * @param worktreeRoot - Optional worktree root
  * @param env - The environment OMC_STATE_DIR is read from (default: the process environment)
+ * @param warn - Receives the notice that the legacy and the centralized state directory both exist (default: console.warn).
+ *   The Jev commands pass a sink that checks the notice against the API key before it is printed.
  * @returns Absolute path to the omc root directory
  */
-export function getOmcRoot(worktreeRoot?: string, env: NodeJS.ProcessEnv = process.env): string {
+export function getOmcRoot(
+  worktreeRoot?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  warn: (message: string) => void = console.warn,
+): string {
   const customDir = env.OMC_STATE_DIR;
   if (customDir) {
     // Centralized state lives at $OMC_STATE_DIR/{projectId} — outside the
@@ -1282,7 +1288,7 @@ export function getOmcRoot(worktreeRoot?: string, env: NodeJS.ProcessEnv = proce
     const warningKey = `${legacyPath}:${centralizedPath}`;
     if (!dualDirWarnings.has(warningKey) && existsSync(legacyPath) && existsSync(centralizedPath)) {
       dualDirWarnings.add(warningKey);
-      console.warn(
+      warn(
         `[omc] Both legacy state dir (${legacyPath}) and centralized state dir (${centralizedPath}) exist. ` +
         `Using centralized dir. Consider migrating data from the legacy dir and removing it.`
       );
@@ -1315,7 +1321,7 @@ export function getOmcRoot(worktreeRoot?: string, env: NodeJS.ProcessEnv = proce
         const warningKeyW = `${legacyPathW}:${centralizedPathW}`;
         if (!dualDirWarnings.has(warningKeyW) && existsSync(legacyPathW) && existsSync(centralizedPathW)) {
           dualDirWarnings.add(warningKeyW);
-          console.warn(
+          warn(
             `[omc] Both legacy state dir (${legacyPathW}) and centralized state dir (${centralizedPathW}) exist. ` +
               `Using legacy dir (OMC_STATE_DIR not set in this process). Set OMC_STATE_DIR via settings.json env to use centralized dir consistently.`
           );
@@ -1341,7 +1347,7 @@ export function getOmcRoot(worktreeRoot?: string, env: NodeJS.ProcessEnv = proce
       const warningKey = `${legacyPath}:${centralizedPath}`;
       if (!dualDirWarnings.has(warningKey) && existsSync(legacyPath) && existsSync(centralizedPath)) {
         dualDirWarnings.add(warningKey);
-        console.warn(
+        warn(
           `[omc] Both legacy state dir (${legacyPath}) and centralized state dir (${centralizedPath}) exist. ` +
             `Using legacy dir (OMC_STATE_DIR not set in this process). Set OMC_STATE_DIR via settings.json env to use centralized dir consistently.`
         );

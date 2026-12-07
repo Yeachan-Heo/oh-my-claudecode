@@ -8,7 +8,8 @@
  * answer names is shown as the log shows it (servedModelForLog), or withheld when it holds the key
  * or is not a plain name; it is compared with the calibration version of the enabled points
  * (scripts/lib/jev-points.mjs). Every check passes withholdKeyFragments before it is returned, and every line of the
- * text passes shownLine, so no check shows a part of the key, whatever field it came from.
+ * text passes shownLine, so no check shows a part of the key, whatever field it came from. A notice that the state
+ * directories both exist passes keyCheckedWarning before it is printed.
  */
 
 import { colors } from '../utils/formatting.js';
@@ -16,7 +17,7 @@ import { parseJevConfig, type JevConfig } from '../../hooks/jev/config.js';
 import { serializeQuestions } from '../../hooks/jev/client.js';
 import type { JevQuestions } from '../../hooks/jev/types.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
-import { displayEndpoint, jevEnvironment, jevPointStates, NOT_RECORDED, shownLine, shownUnlessKey, holdsPartOfKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
+import { displayEndpoint, jevEnvironment, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownLine, shownUnlessKey, holdsPartOfKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
 
 const PROBE_QUESTIONS: JevQuestions = {
   probe: {
@@ -248,7 +249,7 @@ function modelCheck(model: string, outcome: ProbeOutcome, enabled: JevPointStatu
  * skipped and say why.
  */
 export async function diagnoseJev(env: NodeJS.ProcessEnv, fetchFn: typeof fetch, registry?: JevRegistry): Promise<JevCheck[]> {
-  const config = parseJevConfig(env);
+  const config = parseJevConfig(env, keyCheckedWarning(env));
   return withholdKeyFragments(await checksOf(config, env, fetchFn, registry), config.apiKey);
 }
 
