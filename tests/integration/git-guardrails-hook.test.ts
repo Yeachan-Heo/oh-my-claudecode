@@ -565,6 +565,13 @@ describe('git-guardrails hook', () => {
     ["(( '$(git push origin main)' )\\\n)", 'ambiguous arithmetic end to inspect'],
     // Over-block, no push here: a backslash-newline inside an expression is refused by the same rule (bash runs nothing in this text).
     ['echo $((1+\\\n2))', 'ambiguous arithmetic end to inspect'],
+    // A backslash-newline between $ and ( or { is joined by bash into a substitution or an expansion, and the command in it runs. The splitter does
+    // not read a substitution inside double quotes, so the tokenizer reads the joined one (the example of the review thread).
+    ['echo "$\\\n(git push origin main)"', 'git push'],
+    ['echo "$\\\n{x:-$(git push origin main)}"', 'git push'],
+    ['cat <<EOF\n$\\\n(git push origin main)\nEOF', 'git push'],
+    // A backslash-newline between $ and a double quote is joined into $" by bash, so the quote after it does not close the string: refused where it is found.
+    ['echo "x$\\\n"y"; git push origin main', 'ambiguous arithmetic end to inspect'],
   ])('blocks %s', async (command, label) => {
     const result = await runHook(command, enabled);
     expect(result.code).toBe(2);

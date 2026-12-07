@@ -61,6 +61,8 @@ const BLOCKED: string[] = [
   // subshells, groups, substitutions, control flow
   '(rm /dev/null)', '{ rm /dev/null; }', 'echo $(rm /dev/null)', 'echo `rm /dev/null`', 'echo "$(rm /dev/null)"', 'x=$(rm -f /dev/null)',
   'if true; then rm /dev/null; fi', 'for i in 1; do rm /dev/null; done', 'cat <(rm /dev/null)', 'echo ${x:-$(rm /dev/null)}',
+  // a backslash-newline between $ and ( or { is joined by bash into a substitution or an expansion, so the write in it runs
+  'echo "$\\\n(rm /dev/null)"', 'echo $\\\n(rm /dev/null)', 'echo "$\\\n{x:-$(rm /dev/null)}"', 'cat <<EOF\n$\\\n(rm /dev/null)\nEOF',
   // bash -c, sh -c, eval, here-documents and here-strings to a shell, ssh
   "bash -c 'rm /dev/null'", 'sh -c "rm -f /dev/null"', "bash -lc 'rm /dev/null'", 'bash -c "echo hi; sed -i x /dev/null"',
   "sh -c 'echo a && rm /dev/null'", "eval 'rm /dev/null'", "bash <<'EOF'\nrm /dev/null\nEOF", "bash <<< 'rm /dev/null'",
@@ -222,6 +224,8 @@ const BLOCKED: string[] = [
 
 // Commands the guard must let through. Text only, never executed.
 const ALLOWED: string[] = [
+  // a joined $( ) that redirects to an allowed sink stays allowed
+  'echo "$\\\n(echo x > /dev/null)"',
   // redirects to the allowed sinks
   'echo x > /dev/null', 'echo x >> /dev/null', 'cmd 2> /dev/null', 'cmd 2>/dev/null', 'cmd &> /dev/null', 'cmd >| /dev/null',
   'cmd 3>/dev/null', 'cmd > /dev/stdout', 'cmd 2>/dev/stderr', 'cmd > /dev/tty', 'cmd > /dev/fd/3', 'cmd 2>&1', 'cmd >&2',
@@ -1192,6 +1196,15 @@ describe('/dev guard: a text the tokenizer cannot read to its end is refused', (
   it('refuses a nest past the limit whatever comes after it', () => {
     expect(check(`${arrayNest(65)} ; ls`).reason).toContain('nest too deep to inspect');
     expect(check(`${arrayNest(65)} ; rm -f /dev/null`).decision).toBe('deny');
+  });
+
+  it('refuses a backslash-newline between $ and a quote before a /dev write, as ambiguous', () => {
+    expect(check('echo "x$\\\n"y"; rm -f /dev/null').reason).toContain('ambiguous arithmetic end to inspect');
+    expect(check("echo $\\\n'x'; rm -f /dev/null").reason).toContain('ambiguous arithmetic end to inspect');
+  });
+
+  it('names the path of a /dev write that a backslash-newline joins into a substitution', () => {
+    expect(check('echo "$\\\n(echo x > /dev/sda)"').reason).toMatch(/\/dev\/sda/);
   });
 
   it('refuses an ambiguous arithmetic end before a /dev write', () => {
