@@ -216,10 +216,13 @@ Run `omc jev status --json` first: it reads the state of the points, the breaker
 
 Report what the commands print and nothing more:
 - A check with status `warn` is a WARN with its message. A rejected key (HTTP 401 or 403) is a WARN; never repeat the key.
+- A check with status `info` is INFO with its message (a calibration version the registry does not record, or a body that is not read).
 - A check with status `skip` is INFO with the reason it was not sent.
 - Every check `ok` is OK.
 
-Never print the key, a part of it, or the body of an endpoint response, and never write the key into a file. Jev has no automatic fix: changing `OMC_JEV`, the key or the endpoint is the user's decision. State the change; do not make it.
+The variables are read from the process environment first, then from the `env` block of the settings file of the configuration directory; project settings are not read. Say so when a key is reported missing.
+
+Never print the key, a part of it, or the body of an endpoint response, and never write the key into a file. The served model name that `omc doctor jev` shows is the only part of an endpoint response it prints; it is shown only when the command shows it as a plain name. Jev has no automatic fix: changing `OMC_JEV`, the key or the endpoint is the user's decision. State the change; do not make it.
 
 ---
 
