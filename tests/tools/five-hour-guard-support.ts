@@ -5,8 +5,12 @@
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncOptions, type SpawnSyncReturns } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join as nodeJoin } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+/** join with forward slashes on every system: the paths go into shell commands (Git Bash reads a backslash as an escape) and into Python
+ * source (which takes forward slashes on Windows too). On the other systems it is the same join. */
+export const join = (...parts: string[]): string => nodeJoin(...parts).replace(/\\/g, '/');
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const TOOLS = process.env.FIVE_HOUR_GUARD_TOOLS_DIR || join(REPO, 'tools', 'five-hour-guard');
@@ -43,7 +47,8 @@ export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(r
 export const now = () => Date.now() / 1000;
 
 /** Poll until `fn` returns something truthy. The budget is generous: a busy machine slows the scripts, and the tests check behaviour, not speed. */
-export async function waitFor<T>(fn: () => T, ms = 20000, what = 'condition'): Promise<NonNullable<T>> {
+export const WAIT_MS = IS_WINDOWS ? 60000 : 20000;   // a Windows runner starts the scripts more slowly (the guard, the hook, python -I)
+export async function waitFor<T>(fn: () => T, ms = WAIT_MS, what = 'condition'): Promise<NonNullable<T>> {
   const end = Date.now() + ms;
   for (;;) {
     const v = fn();

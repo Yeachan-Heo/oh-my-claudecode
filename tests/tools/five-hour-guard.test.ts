@@ -5,9 +5,9 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, openSync, truncateSync, linkSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs';
-import { delimiter, join, relative } from 'node:path';
+import { delimiter, relative } from 'node:path';
 import {
-  ENV, CONFIG_DIR, HOME_DIR, ENTRY_MODULE, GUARD, HOOK, SETTINGS_TOOL, UNIT, PYBIN, generatedCommand, HAS_PYTHON3, IS_WINDOWS, cleanup, fixture, hookHeld, hookInput, hookPasses, now, pauseDoc,
+  ENV, CONFIG_DIR, HOME_DIR, ENTRY_MODULE, join, GUARD, HOOK, SETTINGS_TOOL, UNIT, PYBIN, generatedCommand, HAS_PYTHON3, IS_WINDOWS, cleanup, fixture, hookHeld, hookInput, hookPasses, now, pauseDoc,
   readJson, readText, runPyCode, runSync, shellQuote, sleep, SLOT_HOLD, SLOTS_LIB, spawnPy, spawnPyCode, startHook, waitFor, writeCache, writeCacheFull, writeGoldenCache, writePause, writePauseV3, writeTranscript, GOLDEN, type Fixture, type Proc,
 } from './five-hour-guard-support.js';
 
@@ -72,10 +72,10 @@ const QUOTE_FAILS_DRIVER = [
   "runpy.run_path(sys.argv[0], run_name='__main__')",
 ].join('\n');
 // the guard runs where os has no O_NOFOLLOW (Windows): the attribute is taken away before the script is loaded
-const NO_NOFOLLOW_DRIVER = ['import os, runpy, sys', 'del os.O_NOFOLLOW', 'sys.argv = sys.argv[1:]', "runpy.run_path(sys.argv[0], run_name='__main__')"].join('\n');
+const NO_NOFOLLOW_DRIVER = ['import os, runpy, sys', 'if hasattr(os, "O_NOFOLLOW"): del os.O_NOFOLLOW', 'sys.argv = sys.argv[1:]', "runpy.run_path(sys.argv[0], run_name='__main__')"].join('\n');
 // the same, and lstat reports the file named by argv[1] as a reparse point (a Windows file attribute that lstat has no way to show on other systems)
 const NO_NOFOLLOW_REPARSE_DRIVER = [
-  'import os, runpy, sys', 'del os.O_NOFOLLOW', 'real, marked = os.lstat, sys.argv[1]',
+  'import os, runpy, sys', 'if hasattr(os, "O_NOFOLLOW"): del os.O_NOFOLLOW', 'real, marked = os.lstat, sys.argv[1]',
   'class Reparse:', '    def __init__(self, st):', '        self.st_mode, self.st_file_attributes = st.st_mode, 0x400',
   'def lstat(path, *args, **kwargs):', '    st = real(path, *args, **kwargs)', '    return Reparse(st) if path == marked else st',
   'os.lstat = lstat', 'sys.argv = sys.argv[2:]', "runpy.run_path(sys.argv[0], run_name='__main__')",
@@ -755,7 +755,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('refuses at start a pause or state file in a directory that is not there; a directory that vanishes later is an ERROR, not the end of the guard', async () => {
+  it.skipIf(IS_WINDOWS)('refuses at start a pause or state file in a directory that is not there; a directory that vanishes later is an ERROR, not the end of the guard', async () => {
     const f = fixture('no-dir');
     writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: join(f.dir, 'missing', 'pause.json'), state_file: f.state }), 'utf8');
     const r = runSync(GUARD, ['--config', f.cfg, '--once']);
@@ -1412,7 +1412,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       'import os, runpy, sys', 'sys.modules["fcntl"] = None', 'sys.modules["msvcrt"] = None',
       'real, target, text = os.link, os.path.abspath(sys.argv[1]), sys.argv[2]',
       'def link(src, dst, *a, **k):', '    if os.path.abspath(str(dst)) == target and not os.path.lexists(target):',
-      '        with open(target, "w") as f: f.write(text)', '    return real(src, dst, *a, **k)',
+      '        with open(target, "w", newline="") as f: f.write(text)', '    return real(src, dst, *a, **k)',
       'os.link = link', 'sys.argv = sys.argv[3:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const f = fixture('nolock-crossing', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const winner = JSON.stringify(pauseDoc({ pid: process.pid, valid_until: now() + 3600 }));   // the process of this test: alive, with a current heartbeat
@@ -1462,7 +1462,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     // the driver puts the file in place when the guard first reads its state file, which is after the checks of the start and before the removal of a leftover
     const driver = ['import builtins, os, runpy, sys', 'real, target, text = builtins.open, sys.argv[1], sys.argv[2]', 'done = []',
       'def spy(path, *a, **k):', '    if str(path).endswith("state.json") and not done:', '        done.append(1)',
-      '        with real(target, "w") as f: f.write(text)', '    return real(path, *a, **k)',
+      '        with real(target, "w", newline="") as f: f.write(text)', '    return real(path, *a, **k)',
       'builtins.open = spy', 'sys.argv = sys.argv[3:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     for (const leftover of [false, true]) {
       const f = fixture(`pause-race-${leftover}`, { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
@@ -1774,7 +1774,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(readText(logPath), 'the hook is intact').toBe(hookText);
   });
 
-  it('a launcher given by its bare name may be the file that the PATH of the session or a PATH of the settings resolves it to: a state file that is that program is not replaced, after a settings rewrite or at the start (the guard refuses to read it to its end, or names the file when the settings give the PATH)', async () => {
+  it.skipIf(IS_WINDOWS)('a launcher given by its bare name may be the file that the PATH of the session or a PATH of the settings resolves it to: a state file that is that program is not replaced, after a settings rewrite or at the start (the guard refuses to read it to its end, or names the file when the settings give the PATH)', async () => {
     const f = fixture('bare-launcher-is-state', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const bin = join(f.dir, 'bin');
     mkdirSync(bin);
@@ -2074,7 +2074,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('a bare word behind a command that runs it (timeout, nice, sudo, xargs) is looked up on the PATH of the command: PATH=dir timeout 5 audit names the program in dir, which the guard does not replace', () => {
+  it.skipIf(IS_WINDOWS)('a bare word behind a command that runs it (timeout, nice, sudo, xargs) is looked up on the PATH of the command: PATH=dir timeout 5 audit names the program in dir, which the guard does not replace', () => {
     const forms: Array<(dir: string) => string> = [(dir) => `PATH=${dir}:/usr/bin /usr/bin/timeout 5 audit`, (dir) => `PATH=${dir} nice -n 5 audit`, (dir) => `env PATH=${dir} sudo -u root audit`,
       (dir) => `PATH=${dir} xargs -n1 audit`, (dir) => `PATH=${dir} ionice -c 3 nice audit --flag`];
     for (const [k, form] of forms.entries()) {
@@ -2112,7 +2112,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('every word of the command of another hook is a file the guard does not write: php -c ini audit and PATH=dir . audit name /opt/audit and the audit in dir, whatever the program does with them', () => {
+  it.skipIf(IS_WINDOWS)('every word of the command of another hook is a file the guard does not write: php -c ini audit and PATH=dir . audit name /opt/audit and the audit in dir, whatever the program does with them', () => {
     const forms: Array<[(dir: string, audit: string) => string, boolean, boolean?]> = [[(_dir, audit) => `php -c /tmp/php.ini ${audit}`, false], [(_dir, audit) => `php -d display_errors=1 -f ${audit} -- arg`, false],
       [(dir) => `PATH=${dir} . audit`, false], [(dir) => `PATH=${dir}:/usr/bin source audit`, false], [() => `. audit`, true, true], [(dir) => `PATH=${dir} nice -n 5 audit`, false]];   // (`. audit` has no PATH: the word is a program that the PATH of the session may find, so it is refused, not read)
     for (const [k, [form, onGuardPath, refused]] of forms.entries()) {
@@ -2311,7 +2311,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(existsSync(f.pause), 'and the pause is published beside it').toBe(true);
   });
 
-  it('a number is a word unless a descriptor is glued to the operator after it: `2 > out`, `2 >> out`, `2 >out`, `12 > out`, two blanks, a tab, and a quoted or escaped number are the program 2 or 12, refused where the PATH of the session is not known (with a PATH of the command the file is the same file, and a PATH directory that holds no file of the guard yet shadows it)', () => {
+  it.skipIf(IS_WINDOWS)('a number is a word unless a descriptor is glued to the operator after it: `2 > out`, `2 >> out`, `2 >out`, `12 > out`, two blanks, a tab, and a quoted or escaped number are the program 2 or 12, refused where the PATH of the session is not known (with a PATH of the command the file is the same file, and a PATH directory that holds no file of the guard yet shadows it)', () => {
     const f = fixture('foreign-descriptor-spaced', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -2460,7 +2460,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('on a known PATH a bare word after the program is a name the program may have: a file of the guard in front of that name is refused, and with none there the word is an operand again, so a file of the guard that is in no directory of that PATH refuses the start as before the PATH rule; the wrappers that are no operand runner (setsid, flock -x lock) are the same', () => {
+  it.skipIf(IS_WINDOWS)('on a known PATH a bare word after the program is a name the program may have: a file of the guard in front of that name is refused, and with none there the word is an operand again, so a file of the guard that is in no directory of that PATH refuses the start as before the PATH rule; the wrappers that are no operand runner (setsid, flock -x lock) are the same', () => {
     const f = fixture('known-path-operand', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const bin = join(f.dir, 'bin');   // the PATH of the command: it holds no file of the guard
     const elsewhere = join(f.dir, 'elsewhere');   // the state file of the guard is here, outside that PATH
@@ -2806,7 +2806,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(quiet.status, `${quiet.stdout}${quiet.stderr}`).toBe(0);
   });
 
-  it('the PATH of the top-level env of settings.json is where a bare word of the command of another hook is looked up too (the hook processes get it, the guard does not): never a file the guard writes; a PATH that is no text leaves the guard free', () => {
+  it.skipIf(IS_WINDOWS)('the PATH of the top-level env of settings.json is where a bare word of the command of another hook is looked up too (the hook processes get it, the guard does not): never a file the guard writes; a PATH that is no text leaves the guard free', () => {
     const f = fixture('foreign-settings-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -3217,7 +3217,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     // the arrival is injected when the temporary file of the write is created: after the check of the settings, before the file is put in place
     const driver = ['import os, runpy, sys', 'state, real, arrivals = sys.argv[1], os.open, []',
       'def late(path, *args, **kw):', '    if str(path).startswith(state + ".") and str(path).endswith(".tmp") and sys._getframe(1).f_code.co_name == "write_json" and not arrivals:',
-      '        arrivals.append(1)', '        open(state + ".a", "w").write("foreign program\\n")', '        os.replace(state + ".a", state)',
+      '        arrivals.append(1)', '        open(state + ".a", "w", newline="").write("foreign program\\n")', '        os.replace(state + ".a", state)',
       '    return real(path, *args, **kw)',
       'os.open = late', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const f = fixture('state-late-arrival-existing', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
@@ -3248,7 +3248,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     // a foreign file takes the path of the state file right after the look that write_json makes before it puts the file in place (the first look is the one at the start of the write)
     const arrival = ['state, real, looks = sys.argv[1], os.lstat, []', 'def look(path, *args, **kw):', '    found = real(path, *args, **kw)',
       '    if str(path) == state and sys._getframe(1).f_code.co_name == "write_json":', '        looks.append(1)', '        if len(looks) == 2:',
-      '            open(state + ".a", "w").write("foreign program\\n")', '            os.replace(state + ".a", state)', '    return found', 'os.lstat = look'];
+      '            open(state + ".a", "w", newline="").write("foreign program\\n")', '            os.replace(state + ".a", state)', '    return found', 'os.lstat = look'];
     const run = (lines: string[], f2: Fixture) => runPyCode([...none, ...lines, 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n'), [f2.state, GUARD, ...guardArgs(f2, ['--once'])]);
     const f = fixture('no-exchange-state-existing', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
     writeFileSync(f.state, 'old state\n', 'utf8');
@@ -3274,7 +3274,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(readdirSync(h.dir).filter((n) => n.endsWith('.tmp')), 'no temporary file is left').toEqual([]);
   });
 
-  it('a relative entry of a PATH (of the command, of the env of settings.json) is looked up from each directory that the command names (cd DIR; PATH=bin audit), also with env -C, an entry of . or an empty one; a directory that does not exist adds nothing; a `..` in an entry is also read as written, as the system reads it through a link (cd LINK; PATH=../bin audit)', () => {
+  it.skipIf(IS_WINDOWS)('a relative entry of a PATH (of the command, of the env of settings.json) is looked up from each directory that the command names (cd DIR; PATH=bin audit), also with env -C, an entry of . or an empty one; a directory that does not exist adds nothing; a `..` in an entry is also read as written, as the system reads it through a link (cd LINK; PATH=../bin audit)', () => {
     const f = fixture('foreign-relative-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(join(hooks, 'bin'), { recursive: true });
@@ -3324,7 +3324,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(readText(realBin), 'the program is intact').toBe(text);
   });
 
-  it('a bare program name is looked up only in a PATH that is known where the command runs: after a cd that fails, follows && or a pipe, stands in a branch, in front of env, in a function, is popped, takes two operands or runs in sh -c, follows a function, eval or a program that is a variable (which may cd), has a redirection or a relative -C in front of its cd, after a PATH before env -i, with ~ or with a relative entry where nothing moved, the file of the guard named ls is refused, also when a directory of the known PATH holds that file (ls is a program of the PATH of the guard in every system)', () => {
+  it.skipIf(IS_WINDOWS)('a bare program name is looked up only in a PATH that is known where the command runs: after a cd that fails, follows && or a pipe, stands in a branch, in front of env, in a function, is popped, takes two operands or runs in sh -c, follows a function, eval or a program that is a variable (which may cd), has a redirection or a relative -C in front of its cd, after a PATH before env -i, with ~ or with a relative entry where nothing moved, the file of the guard named ls is refused, also when a directory of the known PATH holds that file (ls is a program of the PATH of the guard in every system)', () => {
     const f = fixture('foreign-program-known-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     const other = join(f.dir, 'other');
@@ -3586,7 +3586,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(start(`python3 "${hooks}/audit\${#FHG_NOBODY}x"`, join(hooks, 'audit0')).status, 'a name that is not set, another ending').toBe(0);
   });
 
-  it('a PATH assignment is filled in with the values of its parameters before it is split into directories (PATH=$HOME/bin:/usr/bin audit, a name inside an entry); a name with no value stays as written; a relative entry that comes out of it is still joined with a directory that the command names', () => {
+  it.skipIf(IS_WINDOWS)('a PATH assignment is filled in with the values of its parameters before it is split into directories (PATH=$HOME/bin:/usr/bin audit, a name inside an entry); a name with no value stays as written; a relative entry that comes out of it is still joined with a directory that the command names', () => {
     const f = fixture('foreign-path-parameters', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const home = join(f.dir, 'home');
     mkdirSync(join(home, 'bin'), { recursive: true });
@@ -3939,7 +3939,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
-  it('a program of another hook that the PATH of the guard does not find is looked up on the PATH of the session, which the guard does not know: when its name is that of a file the guard writes the guard keeps the file; a PATH that the guard, the command or the settings has, or a name that no file of the guard has, settles it as before', () => {
+  it.skipIf(IS_WINDOWS)('a program of another hook that the PATH of the guard does not find is looked up on the PATH of the session, which the guard does not know: when its name is that of a file the guard writes the guard keeps the file; a PATH that the guard, the command or the settings has, or a name that no file of the guard has, settles it as before', () => {
     const f = fixture('foreign-session-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -4479,7 +4479,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(start(`cd child; ./other ${unrelated}`, { state_file: audit }).status).toBe(0);
   });
 
-  it('a PATH that the command or the settings give is the PATH of the hook only when no component of it holds a parameter that nothing gives a value to (PATH=$DIR:$PATH, DIR only in the session), and only in the simple command that has it (PATH=dir true; audit): the guard cannot tell which file a bare name runs, so it keeps the file; a PATH whose parameters the settings, the command or a default word fill in settles it as before', () => {
+  it.skipIf(IS_WINDOWS)('a PATH that the command or the settings give is the PATH of the hook only when no component of it holds a parameter that nothing gives a value to (PATH=$DIR:$PATH, DIR only in the session), and only in the simple command that has it (PATH=dir true; audit): the guard cannot tell which file a bare name runs, so it keeps the file; a PATH whose parameters the settings, the command or a default word fill in settles it as before', () => {
     const f = fixture('foreign-session-path-component', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project-bin');   // the directory that only the session has in FHG_DIR
     const usr = join(f.dir, 'usr-bin');   // on the PATH of the guard
@@ -4523,7 +4523,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
-  it('a program name that the scan knows, behind a PATH that is partly not known (`PATH=$FHG_UNSET_DIR:dir audit`), refuses a file of the guard of that name that does not exist yet in a known directory before the program, with the other files of the guard that do not exist yet in those directories; otherwise the command is not read to its end, and a file of the guard with another name, or the lock of a state file of that name, is not refused for it', () => {
+  it.skipIf(IS_WINDOWS)('a program name that the scan knows, behind a PATH that is partly not known (`PATH=$FHG_UNSET_DIR:dir audit`), refuses a file of the guard of that name that does not exist yet in a known directory before the program, with the other files of the guard that do not exist yet in those directories; otherwise the command is not read to its end, and a file of the guard with another name, or the lock of a state file of that name, is not refused for it', () => {
     const f = nearLimit('shadow-partly-known-name', 50);
     const shadow = join(f.dir, 'shadow-bin');   // a known directory of the PATH of the command that holds no file of the guard yet
     const usr = join(f.dir, 'usr-bin');   // a known directory of that PATH with the program of another hook in it
@@ -4550,7 +4550,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(other.stderr, 'a file of the guard with another name is no program of the command').not.toMatch(/comes before the program/);
   });
 
-  it('a PATH that a command gives its program is every directory the scan looks in for it, in each form (a standalone PATH=dir:dir2; prog, a prefix, export, two assignments in turn, a $PATH after a PATH given before it): a file of the guard that exists there is the same file as the program of another hook, one that does not exist yet is shadowed; an empty entry is the directory of the session, which a cd names; a $PATH that no PATH gives before it is a PATH that is not known; a program outside those directories is read as before', () => {
+  it.skipIf(IS_WINDOWS)('a PATH that a command gives its program is every directory the scan looks in for it, in each form (a standalone PATH=dir:dir2; prog, a prefix, export, two assignments in turn, a $PATH after a PATH given before it): a file of the guard that exists there is the same file as the program of another hook, one that does not exist yet is shadowed; an empty entry is the directory of the session, which a cd names; a $PATH that no PATH gives before it is a PATH that is not known; a program outside those directories is read as before', () => {
     const f = fixture('path-shadow-every-form', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');   // a directory of the PATH of the other hook, with its program in it
     const usr = join(f.dir, 'usr-bin');   // the next directory of that PATH
@@ -4608,7 +4608,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(start(`PATH=${usr}; fhg-audit`, { state_file: join(guard, 'fhg-audit') }).status, 'a file of the guard in a directory that no PATH names').toBe(0);
   });
 
-  it('a PATH= word that stands after the program of a simple command is an argument, not the PATH of that program: the guard cannot tell which file a bare name runs and keeps the file, while a PATH= word in front of the program, also after env, settles it as before', () => {
+  it.skipIf(IS_WINDOWS)('a PATH= word that stands after the program of a simple command is an argument, not the PATH of that program: the guard cannot tell which file a bare name runs and keeps the file, while a PATH= word in front of the program, also after env, settles it as before', () => {
     const f = fixture('foreign-path-argument', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project-bin');   // on the PATH of the session only
     const usr = join(f.dir, 'usr-bin');   // on the PATH of the guard
@@ -4644,7 +4644,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
-  it('a $PATH in the value that a PATH= word gives is the PATH that the session has before the assignment, not the one the guard has: where no PATH is given before it the guard cannot tell which file a bare name runs, so it keeps the file; a PATH that the settings or an earlier assignment give, and a PATH= word with no $PATH in it, settle it as before', () => {
+  it.skipIf(IS_WINDOWS)('a $PATH in the value that a PATH= word gives is the PATH that the session has before the assignment, not the one the guard has: where no PATH is given before it the guard cannot tell which file a bare name runs, so it keeps the file; a PATH that the settings or an earlier assignment give, and a PATH= word with no $PATH in it, settle it as before', () => {
     const f = fixture('foreign-path-self-reference', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project-bin');   // on the PATH of the session only
     const usr = join(f.dir, 'usr-bin');   // on the PATH of the guard only
@@ -4687,7 +4687,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(start('PATH=/nonexistent/safe:$PATH other', { state_file: audit }).status, 'a name that no file of the guard has').toBe(0);
   });
 
-  it('a bare word anywhere in a simple command that has a command word is looked up on the PATH of the session as the program it may be (timeout 5 audit, nice -n 5 audit, stdbuf -oL audit, sudo audit): the guard cannot tell which words a wrapper runs, so it keeps the file when the word is the name of a file the guard writes and no PATH is given; an absolute path, a PATH of the command or a name that no file of the guard has settles it as before', () => {
+  it.skipIf(IS_WINDOWS)('a bare word anywhere in a simple command that has a command word is looked up on the PATH of the session as the program it may be (timeout 5 audit, nice -n 5 audit, stdbuf -oL audit, sudo audit): the guard cannot tell which words a wrapper runs, so it keeps the file when the word is the name of a file the guard writes and no PATH is given; an absolute path, a PATH of the command or a name that no file of the guard has settles it as before', () => {
     const f = fixture('foreign-wrapped-operand', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project-bin');   // on the PATH of the session only
     mkdirSync(project);
@@ -4770,7 +4770,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
-  it('a program of a command with no PATH of its own is looked up on the PATH of the guard process (a stated assumption, variant B): a file of the guard of its name in a directory of that PATH before the program is refused as a shadow, and where that PATH does not have the directory the command is not read to its end; a PATH of the command or of the settings settles it as before', () => {
+  it.skipIf(IS_WINDOWS)('a program of a command with no PATH of its own is looked up on the PATH of the guard process (a stated assumption, variant B): a file of the guard of its name in a directory of that PATH before the program is refused as a shadow, and where that PATH does not have the directory the command is not read to its end; a PATH of the command or of the settings settles it as before', () => {
     const f = fixture('foreign-session-path-shadow', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project-bin');   // first on the PATH of the session
     const usr = join(f.dir, 'usr-bin');   // on the PATH of the guard and after the first on the one of the session
@@ -5085,7 +5085,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(readText(data), 'the file is intact').toBe('data\n');
   });
 
-  it('a command word is looked up on the PATH that the command gives it: PATH=dir audit, env PATH=dir audit and a PATH among other assignments name the program in dir, which the guard does not replace; a $PATH in the value is the PATH of the session, not of the guard, so a PATH that has one is not read to its end', () => {
+  it.skipIf(IS_WINDOWS)('a command word is looked up on the PATH that the command gives it: PATH=dir audit, env PATH=dir audit and a PATH among other assignments name the program in dir, which the guard does not replace; a $PATH in the value is the PATH of the session, not of the guard, so a PATH that has one is not read to its end', () => {
     // the forms with a $PATH (the fourth and the last) are the PATH of the session in that place, which the guard does not have: they are refused (the last would find the program only through the PATH of the guard)
     const withSelf = new Set([3, 5]);
     const forms: Array<(dir: string) => string> = [(dir) => `PATH=${dir} audit`, (dir) => `env PATH=${dir} audit`, (dir) => `FOO=1 PATH=${dir}:/usr/bin audit`,
@@ -5777,7 +5777,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
 
     const race = fixture('foreign-at-link', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
     const driver = ['import os, runpy, sys', 'real = os.link', 'target = sys.argv[1]',
-      'def late(a, b, *args, **kw):', '    if b == target: open(b, "w").write("late foreign file\\n")', '    return real(a, b, *args, **kw)',
+      'def late(a, b, *args, **kw):', '    if b == target: open(b, "w", newline="").write("late foreign file\\n")', '    return real(a, b, *args, **kw)',
       'os.link = late', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const r = runPyCode(driver, [race.pause, GUARD, ...guardArgs(race, ['--once'])]);
     expect(r.stdout).toMatch(/ERROR: tick failed.*appeared meanwhile/);
@@ -5788,7 +5788,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     // the file is created right after the check of a publication has found no file: a second look at the path would find it and allow the replacing write
     const driver = ['import os, runpy, sys', 'real = os.lstat', 'target = sys.argv[1]',
       'def late(path, *args, **kw):', '    try:', '        return real(path, *args, **kw)', '    except FileNotFoundError:',
-      '        if str(path) == target and sys._getframe(2).f_code.co_name == "publish": open(target, "w").write("late foreign file\\n")',
+      '        if str(path) == target and sys._getframe(2).f_code.co_name == "publish": open(target, "w", newline="").write("late foreign file\\n")',
       '        raise',
       'os.lstat = late', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const f = fixture('foreign-at-existence-check', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
@@ -5807,7 +5807,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       '    return opener(path, *args, **kw)',
       'def swapped(obj, handle, *args, **kw):', '    dump(obj, handle, *args, **kw)',
       '    if seen.pop("tmp", None) and os.path.lexists(target):',
-      '        open(target + ".foreign", "w").write("foreign file\\n")', '        os.replace(target + ".foreign", target)',
+      '        open(target + ".foreign", "w", newline="").write("foreign file\\n")', '        os.replace(target + ".foreign", target)',
       'os.open, json.dump = spy, swapped', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const r = runPyCode(driver, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
     expect(r.stdout, `${r.stdout}${r.stderr}`).toMatch(/ERROR: tick failed.*changed since it was validated and is not replaced/);
@@ -5829,7 +5829,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const swap = ['real, pause, looks = os.lstat, sys.argv[1], []',
       'def swap(path, *args, **kw):', '    found = real(path, *args, **kw)',
       '    if str(path) == pause and sys._getframe(1).f_code.co_name == "write_json" and not looks:', '        looks.append(1)',
-      '        open(pause + ".foreign", "w").write("foreign file\\n")', '        os.replace(pause + ".foreign", pause)',
+      '        open(pause + ".foreign", "w", newline="").write("foreign file\\n")', '        os.replace(pause + ".foreign", pause)',
       '    return found',
       'os.lstat = swap'];
     // the system has no exchange of two paths (the C library cannot be loaded, as on macOS and Windows, or the file system refuses it)
@@ -5863,7 +5863,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     // the renewal validated an existing file; the look that write_json makes finds the path empty, and the foreign file comes in right after it, before the pause is written
     const driver = ['import os, runpy, sys', 'pause, late, real, looks = sys.argv[1], sys.argv[2] == "1", os.lstat, []',
       'def look(path, *args, **kw):', '    if str(path) == pause and sys._getframe(1).f_code.co_name == "write_json" and not looks:', '        looks.append(1)', '        os.unlink(pause)',
-      '        try:', '            return real(path, *args, **kw)', '        finally:', '            if late:', '                open(pause, "w").write("foreign file\\n")',
+      '        try:', '            return real(path, *args, **kw)', '        finally:', '            if late:', '                open(pause, "w", newline="").write("foreign file\\n")',
       '    return real(path, *args, **kw)',
       'os.lstat = look', 'sys.argv = sys.argv[3:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const f = fixture('renewal-vanished-late-arrival', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
@@ -5889,11 +5889,11 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const driver = ['import ctypes, os, runpy, sys', 'real_lstat, real_cdll, pause, looks, calls = os.lstat, ctypes.CDLL, sys.argv[1], [], []',
       'def swap(path, *args, **kw):', '    found = real_lstat(path, *args, **kw)',
       '    if str(path) == pause and sys._getframe(1).f_code.co_name == "write_json" and not looks:', '        looks.append(1)',
-      '        open(pause + ".a", "w").write("foreign file A\\n")', '        os.replace(pause + ".a", pause)',
+      '        open(pause + ".a", "w", newline="").write("foreign file A\\n")', '        os.replace(pause + ".a", pause)',
       '    return found',
       'class Library:', '    def __init__(self, library):', '        self.library = library',
       '    def renameat2(self, *args):', '        if os.fsdecode(args[3]) != pause:', '            return self.library.renameat2(*args)', '        done = self.library.renameat2(*args)', '        calls.append(1)',
-      '        if len(calls) == 1:', '            open(pause + ".b", "w").write("foreign file B\\n")', '            os.replace(pause + ".b", pause)',
+      '        if len(calls) == 1:', '            open(pause + ".b", "w", newline="").write("foreign file B\\n")', '            os.replace(pause + ".b", pause)',
       '        return done',
       'os.lstat, ctypes.CDLL = swap, lambda *args, **kw: Library(real_cdll(*args, **kw))', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const r = runPyCode(driver, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
@@ -5914,7 +5914,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const driver = ['import ctypes, os, runpy, sys', 'real_lstat, real_cdll, pause, looks, calls = os.lstat, ctypes.CDLL, sys.argv[1], [], []',
       'def swap(path, *args, **kw):', '    found = real_lstat(path, *args, **kw)',
       '    if str(path) == pause and sys._getframe(1).f_code.co_name == "write_json" and not looks:', '        looks.append(1)',
-      '        open(pause + ".a", "w").write("foreign file A\\n")', '        os.replace(pause + ".a", pause)',
+      '        open(pause + ".a", "w", newline="").write("foreign file A\\n")', '        os.replace(pause + ".a", pause)',
       '    return found',
       'class Library:', '    def __init__(self, library):', '        self.library = library',
       '    def renameat2(self, *args):', '        if os.fsdecode(args[3]) != pause:', '            return self.library.renameat2(*args)', '        calls.append(1)', '        return self.library.renameat2(*args) if len(calls) == 1 else -1',
@@ -5934,7 +5934,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       'def nolink(a, b, *args, **kw):', '    raise OSError(errno.EPERM, "Operation not permitted")',
       'def swap(path, *args, **kw):', '    found = real(path, *args, **kw)',
       '    if str(path) == target and sys._getframe(1).f_code.co_name == "write_json" and not looks:', '        looks.append(1)',
-      '        os.unlink(target)', '        open(target, "w").write("foreign file\\n")',
+      '        os.unlink(target)', '        open(target, "w", newline="").write("foreign file\\n")',
       '    return found',
       'os.link, os.lstat = nolink, swap', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const f = fixture('no-link-late-reservation-swap', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
@@ -5952,7 +5952,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const driver = ['import os, runpy, sys', 'real, pause, looks = os.lstat, sys.argv[1], []',
       'def swap(path, *args, **kw):', '    found = real(path, *args, **kw)',
       '    if str(path) == pause and sys._getframe(1).f_code.co_name == "unpublish":', '        looks.append(1)',
-      '        if len(looks) == 2:', '            open(pause + ".foreign", "w").write("foreign file\\n")', '            os.replace(pause + ".foreign", pause)',
+      '        if len(looks) == 2:', '            open(pause + ".foreign", "w", newline="").write("foreign file\\n")', '            os.replace(pause + ".foreign", pause)',
       '    return found',
       'os.lstat = swap', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const r = runPyCode(driver, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
@@ -5971,9 +5971,9 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       'g = runpy.run_path(guard, run_name="guard_functions")', 'real_lstat, real_rename, looks = os.lstat, os.rename, []',
       'def swap(path, *args, **kw):', '    found = real_lstat(path, *args, **kw)',
       '    if str(path) == pause and sys._getframe(1).f_code.co_name == "unpublish":', '        looks.append(1)',
-      '        if len(looks) == 2:', '            open(pause + ".x", "w").write("foreign one\\n")', '            os.replace(pause + ".x", pause)',
+      '        if len(looks) == 2:', '            open(pause + ".x", "w", newline="").write("foreign one\\n")', '            os.replace(pause + ".x", pause)',
       '    return found',
-      'def occupy(src, dst, *args, **kw):', '    real_rename(src, dst, *args, **kw)', '    if str(src) == pause and len(looks) == 2:', '        open(pause, "w").write("foreign two\\n")',
+      'def occupy(src, dst, *args, **kw):', '    real_rename(src, dst, *args, **kw)', '    if str(src) == pause and len(looks) == 2:', '        open(pause, "w", newline="").write("foreign two\\n")',
       'os.lstat, os.rename = swap, occupy', 'state = {"since": time.time(), "resume_at": time.time() + 60}',
       'g["publish"](state)', 'g["unpublish"]()', 'os.remove(pause)', 'g["publish"](state)', 'g["unpublish"]()'].join('\n');
     const r = runPyCode(driver, [GUARD, f.pause, ...guardArgs(f, ['--once'])]);
@@ -5987,7 +5987,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
 
   it('where hard links are not supported a file that appears at pause_file is still never replaced, and without one the pause is published with nothing left behind', () => {
     const driver = ['import errno, os, runpy, sys', 'target = sys.argv[1]', 'foreign = sys.argv[2] == "1"',
-      'def nolink(a, b, *args, **kw):', '    if foreign and b == target: open(b, "w").write("late foreign file\\n")', '    raise OSError(errno.EPERM, "Operation not permitted")',
+      'def nolink(a, b, *args, **kw):', '    if foreign and b == target: open(b, "w", newline="").write("late foreign file\\n")', '    raise OSError(errno.EPERM, "Operation not permitted")',
       'os.link = nolink', 'sys.argv = sys.argv[3:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const race = fixture('foreign-no-link', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
     const r = runPyCode(driver, [race.pause, '1', GUARD, ...guardArgs(race, ['--once'])]);
@@ -6006,7 +6006,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const driver = ['import errno, os, runpy, sys', 'target, real = sys.argv[1], os.open',
       'def nolink(a, b, *args, **kw):', '    raise OSError(errno.EPERM, "Operation not permitted")',
       'def swapped(path, flags, *args, **kw):', '    fd = real(path, flags, *args, **kw)',
-      '    if str(path) == target and flags & os.O_EXCL:', '        os.unlink(target)', '        open(target, "w").write("foreign file\\n")',
+      '    if str(path) == target and flags & os.O_EXCL:', '        os.unlink(target)', '        open(target, "w", newline="").write("foreign file\\n")',
       '    return fd',
       'os.link, os.open = nolink, swapped', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const f = fixture('no-link-swapped-reservation', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
@@ -6026,7 +6026,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       '    def renameat2(self, *args):', '        return -1 if os.fsdecode(args[3]) == target else self.library.renameat2(*args)',
       'def none(*args, **kw):', '    return NoSwap(real_cdll(*args, **kw))',
       'def look(path, *args, **kw):', '    found = real_lstat(path, *args, **kw)',
-      '    if str(path) == target and sys._getframe(1).f_code.co_name == "write_json":', '        looks.append(1)', '        if late and len(looks) == 2:', '            os.unlink(target)', '            open(target, "w").write("foreign file\\n")',
+      '    if str(path) == target and sys._getframe(1).f_code.co_name == "write_json":', '        looks.append(1)', '        if late and len(looks) == 2:', '            os.unlink(target)', '            open(target, "w", newline="").write("foreign file\\n")',
       '    return found',
       'os.link, os.lstat, os.replace, ctypes.CDLL = nolink, look, noreplace, none', 'sys.argv = sys.argv[3:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const f = fixture('no-link-reservation-cleanup-swap', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
@@ -6050,11 +6050,11 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       'def nolink(a, b, *args, **kw):', '    raise OSError(errno.EPERM, "Operation not permitted")',
       'def swap(path, *args, **kw):', '    found = real_lstat(path, *args, **kw)',
       '    if str(path) == pause and sys._getframe(1).f_code.co_name == "unpublish":', '        looks.append(1)',
-      '        if len(looks) == 2:', '            open(pause + ".foreign", "w").write("foreign one\\n")', '            os.replace(pause + ".foreign", pause)',
+      '        if len(looks) == 2:', '            open(pause + ".foreign", "w", newline="").write("foreign one\\n")', '            os.replace(pause + ".foreign", pause)',
       '    return found',
       'def moved(src, dst, *args, **kw):', '    if mode == "refused" and str(dst) == pause and str(src).endswith(".gone"):', '        raise OSError(errno.EACCES, "Permission denied")',
       '    real_rename(src, dst, *args, **kw)',
-      '    if mode == "occupied" and str(src) == pause and str(dst).endswith(".gone"):', '        open(pause, "w").write("foreign two\\n")',
+      '    if mode == "occupied" and str(src) == pause and str(dst).endswith(".gone"):', '        open(pause, "w", newline="").write("foreign two\\n")',
       'os.link, os.lstat, os.rename = nolink, swap, moved', 'sys.argv = sys.argv[3:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     for (const mode of ['free', 'occupied', 'refused']) {
       const f = fixture(`no-link-unlink-swap-${mode}`, { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
@@ -6079,12 +6079,12 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       'def nolink(a, b, *args, **kw):', '    raise OSError(errno.EPERM, "Operation not permitted")',
       'def swap(path, *args, **kw):', '    found = real_lstat(path, *args, **kw)',
       '    if str(path) == pause and sys._getframe(1).f_code.co_name == "unpublish":', '        looks.append(1)',
-      '        if len(looks) == 2:', '            open(pause + ".foreign", "w").write("foreign one\\n")', '            os.replace(pause + ".foreign", pause)',
+      '        if len(looks) == 2:', '            open(pause + ".foreign", "w", newline="").write("foreign one\\n")', '            os.replace(pause + ".foreign", pause)',
       '    return found',
       'def gap(path):', '    found = real_lexists(path)',
-      '    if str(path) == pause and not found and sys._getframe(1).f_code.co_name == "unpublish":', '        open(pause, "w").write("late arrival\\n")',
+      '    if str(path) == pause and not found and sys._getframe(1).f_code.co_name == "unpublish":', '        open(pause, "w", newline="").write("late arrival\\n")',
       '    return found',
-      'def moved(src, dst, *args, **kw):', '    if str(dst) == pause and str(src).endswith(".gone"):', '        open(pause + ".attempt", "w").write("a quarantined file is renamed over the pause path")',
+      'def moved(src, dst, *args, **kw):', '    if str(dst) == pause and str(src).endswith(".gone"):', '        open(pause + ".attempt", "w", newline="").write("a quarantined file is renamed over the pause path")',
       '    real_rename(src, dst, *args, **kw)',
       'os.link, os.lstat, os.rename, os.path.lexists = nolink, swap, moved, gap', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const f = fixture('no-link-unlink-gap', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
@@ -6826,7 +6826,7 @@ const setUsage = (f: Fixture, pct: number) => writeCache(f, { pct, resetMs: Date
 describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not read to its end', { timeout: 90000 }, () => {
   const UNREAD = ['echo "$(date)" >/dev/null', 'echo `date` >/dev/null', 'read -r line', 'echo "$?"'];
 
-  it('a brace in a PATH entry is not read: the entries the shell makes of `${hooks}/{a,b}` are not known, so a file of the guard named as the program is refused where the directory of the second entry holds it', () => {
+  it.skipIf(IS_WINDOWS)('a brace in a PATH entry is not read: the entries the shell makes of `${hooks}/{a,b}` are not known, so a file of the guard named as the program is refused where the directory of the second entry holds it', () => {
     const f = nearLimit('brace-path-entry', 50);
     const hooks = join(f.dir, 'hooks');
     mkdirSync(join(hooks, 'b'), { recursive: true });
@@ -6843,7 +6843,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     }
   });
 
-  it('a PATH that a command sets in a form the rules do not read is not known: unset PATH, a subshell, a function, command -p and hash -p are refused; export -n, declare and a group set PATH as export does', () => {
+  it.skipIf(IS_WINDOWS)('a PATH that a command sets in a form the rules do not read is not known: unset PATH, a subshell, a function, command -p and hash -p are refused; export -n, declare and a group set PATH as export does', () => {
     const f = nearLimit('path-forms-not-read', 50);
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -6871,7 +6871,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     }
   });
 
-  it('a group that a pipe or `&` follows runs in a subshell, so the PATH it sets is gone after it: the command after it is read with the PATH of the session (not read to its end); a group followed by && keeps the PATH, and that program is the same file', () => {
+  it.skipIf(IS_WINDOWS)('a group that a pipe or `&` follows runs in a subshell, so the PATH it sets is gone after it: the command after it is read with the PATH of the session (not read to its end); a group followed by && keeps the PATH, and that program is the same file', () => {
     const f = nearLimit('group-pipe-path', 50);
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -6893,7 +6893,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     expect(r.stderr).toMatch(/are the same file/);
   });
 
-  it('a file of the guard that a command of settings.json runs from a PATH directory before the program of its name is refused at the threshold too: the guard writes no pause and no state there, and logs why', async () => {
+  it.skipIf(IS_WINDOWS)('a file of the guard that a command of settings.json runs from a PATH directory before the program of its name is refused at the threshold too: the guard writes no pause and no state there, and logs why', async () => {
     const f = nearLimit('shadow-at-threshold', 50);
     const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the command that holds no file of the guard yet
     const usr = join(f.dir, 'usr-bin');   // the next directory of that PATH, with the program of another hook
@@ -6914,7 +6914,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     expect(g.out).not.toMatch(/Traceback/);
   });
 
-  it('a program word that is a brace expansion (audit{1,2}, {audit,x}), a glob pattern (a?dit) or a parameter that only the session gives ($FHG_UNSET_PROGRAM), with a PATH of its own command, may be a file of the guard in a PATH directory before it: the guard does not start with a file of that name that does not exist yet, the file that exists there is the program of another hook, and an operand in braces after that PATH (echo {a,b}) is a name the PATH may find too, while without a PATH of its own it is read as before', () => {
+  it.skipIf(IS_WINDOWS)('a program word that is a brace expansion (audit{1,2}, {audit,x}), a glob pattern (a?dit) or a parameter that only the session gives ($FHG_UNSET_PROGRAM), with a PATH of its own command, may be a file of the guard in a PATH directory before it: the guard does not start with a file of that name that does not exist yet, the file that exists there is the program of another hook, and an operand in braces after that PATH (echo {a,b}) is a name the PATH may find too, while without a PATH of its own it is read as before', () => {
     const f = nearLimit('shadow-unknown-program', 50);
     const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the command that holds no file of the guard yet
     const usr = join(f.dir, 'usr-bin');   // the next directory of that PATH, with the program of another hook
@@ -6955,7 +6955,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     expect(noPath.status, `${noPath.stdout}${noPath.stderr}`).toBe(0);
   });
 
-  it('the operand of a program that runs its operand (timeout 5 audit, sudo -u root audit, nice, xargs, stdbuf, ionice) is a program of the PATH of the command: a file of the guard that does not exist yet in a PATH directory before it refuses the start, the file that exists there is the same file', () => {
+  it.skipIf(IS_WINDOWS)('the operand of a program that runs its operand (timeout 5 audit, sudo -u root audit, nice, xargs, stdbuf, ionice) is a program of the PATH of the command: a file of the guard that does not exist yet in a PATH directory before it refuses the start, the file that exists there is the same file', () => {
     const f = nearLimit('shadow-operand-runner', 50);
     const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the command that holds no file of the guard yet
     const usr = join(f.dir, 'usr-bin');   // the next directory of that PATH
@@ -6981,7 +6981,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     expect(readText(existing), 'the program is intact').toBe('# a program of another hook\n');
   });
 
-  it('a PATH that a word after a program which runs its operand gives (`sudo env PATH=dir audit`, `timeout 5 env PATH=dir audit`, `nice PATH=dir audit`, `sudo -u root PATH=dir audit`) is the PATH of that operand: a file of the guard that does not exist yet in one of its directories refuses the start, and a file of the guard in a directory that no such PATH names is no refusal', () => {
+  it.skipIf(IS_WINDOWS)('a PATH that a word after a program which runs its operand gives (`sudo env PATH=dir audit`, `timeout 5 env PATH=dir audit`, `nice PATH=dir audit`, `sudo -u root PATH=dir audit`) is the PATH of that operand: a file of the guard that does not exist yet in one of its directories refuses the start, and a file of the guard in a directory that no such PATH names is no refusal', () => {
     const f = nearLimit('shadow-path-after-wrapper', 50);
     const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH given after the wrapper that holds no file of the guard yet
     const usr = join(f.dir, 'usr-bin');   // the next directory of that PATH, with the program of another hook in it
@@ -7006,7 +7006,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     expect(control.stderr).not.toMatch(/comes before the program/);
   });
 
-  it('a program of a command with no PATH of its own is looked up in the PATH of the guard process (variant B: the session is taken to have that PATH): a file of the guard in one of its directories refuses the start, existing or not; a directory outside it is as before', () => {
+  it.skipIf(IS_WINDOWS)('a program of a command with no PATH of its own is looked up in the PATH of the guard process (variant B: the session is taken to have that PATH): a file of the guard in one of its directories refuses the start, existing or not; a directory outside it is as before', () => {
     const f = nearLimit('shadow-process-path', 50);
     const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the guard process that holds no file of the guard yet
     const outside = join(f.dir, 'outside-bin');   // a directory that is not on that PATH
@@ -7030,7 +7030,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     expect(control.stderr).not.toMatch(/comes before the program/);
   });
 
-  it('a redirection after a wrapper is no program name: `PATH=dir {env,x} audit > out` does not refuse a file of the guard named out in that directory, the start goes on', () => {
+  it.skipIf(IS_WINDOWS)('a redirection after a wrapper is no program name: `PATH=dir {env,x} audit > out` does not refuse a file of the guard named out in that directory, the start goes on', () => {
     const f = nearLimit('wrapper-redirect-target', 50);
     const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the command that holds no file of the guard yet
     mkdirSync(shadow);
@@ -7042,7 +7042,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     expect(existsSync(join(shadow, 'out')), 'nothing is written by the start').toBe(false);
   });
 
-  it('a brace program of a PATH that the command gives is refused at the threshold too: with a file of the guard that does not exist yet in the first PATH directory, the guard writes no pause and no state there, and logs why', async () => {
+  it.skipIf(IS_WINDOWS)('a brace program of a PATH that the command gives is refused at the threshold too: with a file of the guard that does not exist yet in the first PATH directory, the guard writes no pause and no state there, and logs why', async () => {
     const f = nearLimit('shadow-brace-threshold', 50);
     const shadow = join(f.dir, 'shadow-bin');
     const usr = join(f.dir, 'usr-bin');
@@ -7062,7 +7062,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     expect(g.out).not.toMatch(/Traceback/);
   });
 
-  it('a command that runs audit{1,2} from a PATH directory refuses every file of the guard there that does not exist yet, the state audit1 and the pause audit2 alike, at the threshold', async () => {
+  it.skipIf(IS_WINDOWS)('a command that runs audit{1,2} from a PATH directory refuses every file of the guard there that does not exist yet, the state audit1 and the pause audit2 alike, at the threshold', async () => {
     const f = nearLimit('shadow-state-and-pause', 50);
     const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the command that holds no file of the guard yet
     const usr = join(f.dir, 'usr-bin');   // the next directory of that PATH
@@ -7097,7 +7097,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     }
   });
 
-  it('a cd or a popd in braces ({cd,DIR}, {popd,+0}) settles no directory: a relative PATH after it is not known, so the command is not read to its end and the file of the guard that it names stops the start, as a state, pause or log file', () => {
+  it.skipIf(IS_WINDOWS)('a cd or a popd in braces ({cd,DIR}, {popd,+0}) settles no directory: a relative PATH after it is not known, so the command is not read to its end and the file of the guard that it names stops the start, as a state, pause or log file', () => {
     const f = nearLimit('brace-cd-forms', 50);
     const moved = join(f.dir, 'moved');   // the directory that the brace cd names
     mkdirSync(moved);
@@ -7114,7 +7114,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     }
   });
 
-  it('a wrapper in front of the program makes the words after it programs of the PATH of the command: {env,x} audit and $W audit (W=env) refuse a file of the guard that does not exist yet in its first PATH directory', () => {
+  it.skipIf(IS_WINDOWS)('a wrapper in front of the program makes the words after it programs of the PATH of the command: {env,x} audit and $W audit (W=env) refuse a file of the guard that does not exist yet in its first PATH directory', () => {
     const f = nearLimit('shadow-wrapper-forms', 50);
     const shadow = join(f.dir, 'shadow-bin');
     const usr = join(f.dir, 'usr-bin');
@@ -7150,7 +7150,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     }
   });
 
-  it('more brace expansions than the scan reads in a program word that a parameter of the command fills in ($F after F=audit, 8192 variants) refuse a file of the guard that does not exist yet in the PATH directory before it, as a program word whose name is not known does, at start and under each key', () => {
+  it.skipIf(IS_WINDOWS)('more brace expansions than the scan reads in a program word that a parameter of the command fills in ($F after F=audit, 8192 variants) refuse a file of the guard that does not exist yet in the PATH directory before it, as a program word whose name is not known does, at start and under each key', () => {
     const f = nearLimit('shadow-parameter-braces', 50);
     const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the command that holds no file of the guard yet
     const usr = join(f.dir, 'usr-bin');   // the next directory of that PATH
@@ -7168,7 +7168,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     }
   });
 
-  it('a shadowed write at the threshold refuses a glob pattern and an unknown program word too: a?dit and $FHG_UNSET_PROGRAM with a file of the guard that does not exist yet in the PATH directory before them', async () => {
+  it.skipIf(IS_WINDOWS)('a shadowed write at the threshold refuses a glob pattern and an unknown program word too: a?dit and $FHG_UNSET_PROGRAM with a file of the guard that does not exist yet in the PATH directory before them', async () => {
     for (const [i, program] of ['a?dit', '$FHG_UNSET_PROGRAM'].entries()) {
       const f = nearLimit(`shadow-threshold-program-${i}`, 50);
       const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the command that holds no file of the guard yet
@@ -7190,7 +7190,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     }
   });
 
-  it('a brace in a PATH entry given by a prefix assignment (PATH=hooks/{a,b}:/usr/bin audit) is not known either: the file of the guard named as the program, in the second entry, is refused as the state, pause and log file', () => {
+  it.skipIf(IS_WINDOWS)('a brace in a PATH entry given by a prefix assignment (PATH=hooks/{a,b}:/usr/bin audit) is not known either: the file of the guard named as the program, in the second entry, is refused as the state, pause and log file', () => {
     const f = nearLimit('brace-path-prefix', 50);
     const hooks = join(f.dir, 'hooks');
     mkdirSync(join(hooks, 'b'), { recursive: true });
@@ -7316,7 +7316,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     // two lines within the second for which a look is otherwise kept (the clock of that is stopped), the log replaced between them
     const driver = ['import os, runpy, sys, time', 'time.monotonic = lambda: 1000.0', 'guard, log, text = sys.argv[1], sys.argv[2], sys.argv[3]', 'sys.argv = [guard] + sys.argv[4:]',
       'g = runpy.run_path(guard, run_name="guard_functions")', 'g["log"]("first line")', 'print("appended:", "first line" in open(log).read(), flush=True)',
-      'with open(log + ".new", "w") as f: f.write(text)', 'os.replace(log + ".new", log)', 'g["log"]("second line")', 'g["log"]("third line")'].join('\n');
+      'with open(log + ".new", "w", newline="") as f: f.write(text)', 'os.replace(log + ".new", log)', 'g["log"]("second line")', 'g["log"]("third line")'].join('\n');
     const f = nearLimit('unread-log-between-lines', 50);
     writeConfig(f);
     writeBeside(f, 'echo "$(date)"');

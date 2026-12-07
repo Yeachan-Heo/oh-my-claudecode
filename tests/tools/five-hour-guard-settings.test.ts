@@ -4,10 +4,10 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, rmSync, readFileSync, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  ENV, CONFIG_DIR, ENTRY_MODULE, GUARD as GUARD_SCRIPT, HAS_PYTHON3, HOOK, IS_WINDOWS, PYBIN, SETTINGS_TOOL, TMP, cleanup, fixture, readJson, readText, runCommand, runPyCode, runSync, sleep,
+  ENV, CONFIG_DIR, ENTRY_MODULE, GUARD as GUARD_SCRIPT, HAS_PYTHON3, HOOK, IS_WINDOWS, PYBIN, join, SETTINGS_TOOL, TMP, cleanup, fixture, readJson, readText, runCommand, runPyCode, runSync, sleep,
   writePause, type Fixture,
 } from './five-hour-guard-support.js';
 
