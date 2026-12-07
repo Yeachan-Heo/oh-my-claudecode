@@ -1,16 +1,19 @@
 /**
- * `omc jev status` — the state of the Jev judgment points on this machine.
+ * `omc jev status` - the state of the Jev judgment points on this machine.
  *
- * Reads the Jev environment, the judgment-point registry (scripts/lib/jev-points.mjs),
- * the breaker and request-count files of scripts/lib/jev-breaker.mjs and the last rows
- * of shadow.jsonl. It sends no request and never prints the API key, only whether one is set.
+ * Reads the Jev environment (jevEnvironment: the process environment, then the env block of settings.json),
+ * the judgment-point registry (scripts/lib/jev-points.mjs), the breaker and request-count files of
+ * scripts/lib/jev-breaker.mjs and the last rows of shadow.jsonl. It sends no request and never prints the API
+ * key, only whether one is set.
  */
 
-import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { breakerSettings, grantedThisMinute, readBreaker } from '../../../scripts/lib/jev-breaker.mjs';
+import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { ACTIVATED_POINTS, NAMED_ONLY_POINTS, parseJevConfig, pointState, type JevConfig } from '../../hooks/jev/config.js';
 import { JUDGMENT_POINTS } from '../../hooks/jev/points.js';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { JEV_POINTS } from '../../../scripts/lib/jev-points.mjs';
 import type { JevPointStatus as RegistryStatus } from '../../../scripts/lib/jev-points.mjs';
 
@@ -21,6 +24,12 @@ export type JevRegistry = Readonly<Partial<Record<string, { status: RegistryStat
 
 /** The calibration version the registry records when it has none. */
 export const NOT_RECORDED = 'not recorded';
+
+/** The settings file the Jev variables of its env block were read from, and what was found there. */
+export interface JevSettingsFile {
+  path: string;
+  state: 'read' | 'not found' | 'unreadable';
+}
 
 export interface JevPointStatus {
   name: string;
@@ -44,6 +53,8 @@ export interface JevStatus {
     /** The last row of the shadow log that names the model which answered. */
     lastServed: { ts: string; model: string } | null;
   };
+  /** The directory of the Jev logs that this status reads (OMC_JEV_LOG_DIR, else state/jev under the OMC root). */
+  logDir: string;
   points: JevPointStatus[];
   breaker: {
     enabled: boolean;
@@ -54,6 +65,8 @@ export interface JevStatus {
   requestsThisMinute: { count: number; limit: number } | null;
   /** The last row of the shadow log that is a degraded call (Jev failed and the twin decided). */
   lastError: { ts: string; point: string; detail: string } | null;
+  /** The settings file the env block was read from; null when the environment was given without one. */
+  settingsFile: JevSettingsFile | null;
 }
 
 const STATE_RANK: Record<JevPointState, number> = { off: 0, shadow: 1, active: 2 };
@@ -91,6 +104,55 @@ export function displayEndpoint(endpoint: string): string {
   } catch {
     return 'not a valid URL';
   }
+}
+
+/**
+ * Whether `text` holds part of the API key: a run of 8 of its characters (the whole key when it is shorter), with white
+ * space and control characters removed first, so a key split by them is still found. Such text is never shown. A blank
+ * key holds nothing.
+ */
+export function holdsPartOfKey(text: string, apiKey: string | null): boolean {
+  const key = (apiKey ?? '').replace(/[\s\p{Cc}]+/gu, '');
+  if (key === '') return false;
+  const squeezed = text.replace(/[\s\p{Cc}]+/gu, '');
+  const size = Math.min(8, key.length);
+  for (let start = 0; start + size <= key.length; start += 1) {
+    if (squeezed.includes(key.slice(start, start + size))) return true;
+  }
+  return false;
+}
+
+/** The Jev variables: TYPESAFE_API_KEY and every OMC_JEV* name. */
+function isJevName(name: string): boolean {
+  return name === 'TYPESAFE_API_KEY' || name.startsWith('OMC_JEV');
+}
+
+/**
+ * The environment the Jev commands read: the process environment first, then the Jev variables of the env block
+ * of the settings file (settings.json in the Claude Code configuration directory, the file the rest of the CLI
+ * reads). A variable the process environment sets to a non-empty value keeps it; an unset or empty one takes the
+ * settings value. Claude Code starts the hooks with the same env block, so both read the same values. Project
+ * settings (.claude/settings.json) are not read.
+ */
+export function jevEnvironment(
+  processEnv: NodeJS.ProcessEnv,
+  settingsPath: string = join(getClaudeConfigDir(), 'settings.json'),
+): { env: NodeJS.ProcessEnv; settingsFile: JevSettingsFile } {
+  let block: Record<string, unknown> = {};
+  let state: JevSettingsFile['state'] = 'read';
+  try {
+    const settings: unknown = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    const envBlock = settings !== null && typeof settings === 'object' ? (settings as { env?: unknown }).env : undefined;
+    if (envBlock !== null && typeof envBlock === 'object' && !Array.isArray(envBlock)) block = envBlock as Record<string, unknown>;
+  } catch (error) {
+    state = (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'not found' : 'unreadable';
+  }
+  const env: NodeJS.ProcessEnv = { ...processEnv };
+  for (const [name, value] of Object.entries(block)) {
+    if (!isJevName(name) || (typeof value !== 'string' && typeof value !== 'number')) continue;
+    if (env[name] === undefined || env[name] === '') env[name] = String(value);
+  }
+  return { env, settingsFile: { path: settingsPath, state } };
 }
 
 function parseRow(line: string): LogRow | undefined {
@@ -131,7 +193,12 @@ function describeFailure(row: LogRow): string {
   return typeof row.reason === 'string' ? row.reason : 'no detail logged';
 }
 
-export function collectJevStatus(env: NodeJS.ProcessEnv = process.env, now: number = Date.now(), registry: JevRegistry = JEV_POINTS): JevStatus {
+export function collectJevStatus(
+  env: NodeJS.ProcessEnv = process.env,
+  now: number = Date.now(),
+  registry: JevRegistry = JEV_POINTS,
+  settingsFile: JevSettingsFile | null = null,
+): JevStatus {
   const config = parseJevConfig(env);
   const points = jevPointStates(config, registry);
   const state = points.reduce<JevPointState>((top, point) => (STATE_RANK[point.state] > STATE_RANK[top] ? point.state : top), 'off');
@@ -148,8 +215,9 @@ export function collectJevStatus(env: NodeJS.ProcessEnv = process.env, now: numb
     endpoint: displayEndpoint(config.endpoint),
     model: {
       requested: config.model,
-      lastServed: served ? { ts: String(served.ts ?? ''), model: String(served.model) } : null,
+      lastServed: served ? { ts: String(served.ts ?? ''), model: logModelOf(String(served.model), env, config.apiKey) } : null,
     },
+    logDir: config.logDir,
     points,
     breaker: {
       enabled: settings?.breaker === true,
@@ -157,7 +225,14 @@ export function collectJevStatus(env: NodeJS.ProcessEnv = process.env, now: numb
     },
     requestsThisMinute: settings && limit !== undefined ? { count: grantedThisMinute(settings, now), limit } : null,
     lastError: failed ? { ts: String(failed.ts ?? ''), point: String(failed.point ?? ''), detail: describeFailure(failed) } : null,
+    settingsFile,
   };
+}
+
+/** The model of a log row as the status shows it: cleaned as the log cleans it, or withheld when it holds part of the key. */
+function logModelOf(raw: string, env: NodeJS.ProcessEnv, apiKey: string | null): string {
+  if (holdsPartOfKey(raw, apiKey)) return '[not shown: it holds part of the key]';
+  return servedModelForLog(raw, env) ?? '';
 }
 
 function offReason(config: JevConfig): string {
@@ -166,16 +241,24 @@ function offReason(config: JevConfig): string {
   return 'no point is enabled (set OMC_JEV)';
 }
 
+/** The registry column of a point. A retired point that runs is named so: the registry no longer judges it. */
+function registryColumn(point: JevPointStatus): string {
+  if (point.registryStatus === 'retired') return point.state === 'off' ? 'retired' : 'retired, enabled';
+  return point.registryStatus ?? 'not in the registry';
+}
+
 export function renderJevStatus(status: JevStatus): string {
   const width = Math.max(...status.points.map((point) => point.name.length));
   const served = status.model.lastServed;
   const lines = [
     `Jev: ${status.state}${status.reason ? ` (${status.reason})` : ''}`,
+    ...(status.settingsFile ? [`Settings file: ${status.settingsFile.path} (${status.settingsFile.state})`] : []),
     `API key: ${status.apiKey === 'set' ? 'set (value not shown)' : 'missing'}`,
     `Endpoint: ${status.endpoint}`,
     `Model: ${status.model.requested}${served ? `; last served: ${served.model} at ${served.ts}` : '; no served model in the log'}`,
+    `Log directory: ${status.logDir}`,
     'Points (state, registry status):',
-    ...status.points.map((point) => `  ${point.name.padEnd(width)}  ${point.state.padEnd(6)}  ${point.registryStatus ?? 'not in the registry'}`),
+    ...status.points.map((point) => `  ${point.name.padEnd(width)}  ${point.state.padEnd(6)}  ${registryColumn(point)}`),
     status.breaker.enabled
       ? `Breaker: ${status.breaker.open ? `open until ${status.breaker.open.until} (${status.breaker.open.reason})` : 'closed'}`
       : 'Breaker: off (OMC_JEV_BREAKER is not 1)',
@@ -192,7 +275,8 @@ export function renderJevStatus(status: JevStatus): string {
 /** `omc jev status`: prints the state; exit code 1 only when the state cannot be read at all. */
 export async function jevStatusCommand(options: { json?: boolean }): Promise<number> {
   try {
-    const status = collectJevStatus(process.env, Date.now());
+    const source = jevEnvironment(process.env);
+    const status = collectJevStatus(source.env, Date.now(), JEV_POINTS, source.settingsFile);
     console.log(options.json ? JSON.stringify(status, null, 2) : renderJevStatus(status));
     return 0;
   } catch (err) {

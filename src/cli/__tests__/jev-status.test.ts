@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { breakerSettings, minuteKey } from '../../../scripts/lib/jev-breaker.mjs';
-import { collectJevStatus, jevStatusCommand, renderJevStatus, type JevRegistry } from '../commands/jev-status.js';
+import { collectJevStatus, jevEnvironment, jevStatusCommand, renderJevStatus, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-test-SECRET-KEY-8f3a2c91';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
@@ -40,6 +40,8 @@ function envFor(values: Record<string, string> = {}): NodeJS.ProcessEnv {
 function stubJevEnv(values: Record<string, string> = {}): void {
   const env = envFor(values);
   for (const name of JEV_ENV_NAMES) vi.stubEnv(name, env[name] ?? '');
+  // No settings file of the machine is read: the test directory has none.
+  vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
 }
 
 function writeLog(lines: string[]): void {
@@ -66,9 +68,29 @@ describe('collectJevStatus', () => {
     const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,model-routing' }), NOW, registry);
     expect(status.points.find((point) => point.name === 'intent')).toMatchObject({ state: 'active', registryStatus: 'retired', calibrationModel: 'not recorded' });
     const text = renderJevStatus(status);
-    expect(text).toMatch(/^  intent\s+active\s+retired$/m);
+    expect(text).toMatch(/^  intent\s+active\s+retired, enabled$/m);
     expect(text).toMatch(/^  model-routing\s+shadow\s+experimental$/m);
     expect(text).toMatch(/^  slop-warning\s+off\s+not in the registry$/m);
+  });
+
+  it('names a retired point that is off as retired, and a retired point that runs as retired, enabled (registry of the code)', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW);
+    expect(status.points.find((point) => point.name === 'intent')).toMatchObject({ state: 'shadow', registryStatus: 'retired' });
+    expect(renderJevStatus(status)).toMatch(/^  intent\s+shadow\s+retired, enabled$/m);
+    expect(renderJevStatus(collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing' }), NOW))).toMatch(/^  intent\s+off\s+retired$/m);
+  });
+
+  it('shows the log directory it reads, in text and JSON', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW);
+    expect(status.logDir).toBe(join(dir, 'log'));
+    expect(renderJevStatus(status)).toContain(`Log directory: ${join(dir, 'log')}`);
+  });
+
+  it('shows the last served model cleaned as the log cleans it: no control characters', () => {
+    writeLog(['{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow","model":"jev-2026\\u001b[31m-11-01\\r\\nnext"}']);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW);
+    expect(status.model.lastServed?.model).toBe('jev-2026 [31m-11-01 next');
+    expect(renderJevStatus(status)).not.toContain('\u001b');
   });
 
   it('reports off with the reason when no key is set', () => {
@@ -173,6 +195,39 @@ describe('collectJevStatus', () => {
     const text = renderJevStatus(status);
     expect(text).toContain('no served model in the log');
     expect(text).toContain('Last error: none in the log');
+  });
+});
+
+describe('jevEnvironment', () => {
+  const settingsPath = () => join(dir, 'settings.json');
+
+  it('keeps a non-empty process value and takes the settings value for an unset or empty one', () => {
+    writeFileSync(settingsPath(), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing', OMC_JEV_MAX_RPM: 60 } }));
+    const source = jevEnvironment({ OMC_JEV: 'intent', TYPESAFE_API_KEY: '' }, settingsPath());
+    expect(source.env.OMC_JEV).toBe('intent');
+    expect(source.env.TYPESAFE_API_KEY).toBe(KEY);
+    expect(source.env.OMC_JEV_MAX_RPM).toBe('60');
+    expect(source.settingsFile).toEqual({ path: settingsPath(), state: 'read' });
+  });
+
+  it('copies only the Jev variables of the env block', () => {
+    writeFileSync(settingsPath(), JSON.stringify({ env: { PATH_HINT: 'x', OMC_JEV: 'intent', OMC_JEV_MODEL: true } }));
+    const source = jevEnvironment({}, settingsPath());
+    expect(source.env.PATH_HINT).toBeUndefined();
+    expect(source.env.OMC_JEV).toBe('intent');
+    expect(source.env.OMC_JEV_MODEL).toBeUndefined();
+  });
+
+  it('reports a missing settings file as not found, and a broken one as unreadable, with the process environment alone', () => {
+    expect(jevEnvironment({ OMC_JEV: 'intent' }, settingsPath())).toEqual({
+      env: { OMC_JEV: 'intent' },
+      settingsFile: { path: settingsPath(), state: 'not found' },
+    });
+    writeFileSync(settingsPath(), '{broken');
+    expect(jevEnvironment({ OMC_JEV: 'intent' }, settingsPath())).toEqual({
+      env: { OMC_JEV: 'intent' },
+      settingsFile: { path: settingsPath(), state: 'unreadable' },
+    });
   });
 });
 

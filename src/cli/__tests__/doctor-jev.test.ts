@@ -1,3 +1,5 @@
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { diagnoseJev, doctorJevCommand, type JevCheck } from '../commands/doctor-jev.js';
 import type { JevRegistry } from '../commands/jev-status.js';
@@ -131,7 +133,7 @@ describe('diagnoseJev', () => {
     const { fetchFn } = fakeFetch(() => new Response(JSON.stringify({ model: 'jev-2026-12-01' }), { status: 200 }));
     const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn, calibrated('not recorded'));
     expect(checkOf(checks, 'model')).toMatchObject({
-      status: 'warn',
+      status: 'info',
       message: 'calibration version unknown (not recorded in the registry) for intent; served jev-2026-12-01',
     });
   });
@@ -154,12 +156,95 @@ describe('diagnoseJev', () => {
     });
   });
 
-  it('does not see a model named past the body bound', async () => {
+  it('reads no served model from a body longer than 64 KiB, and says that is the reason', async () => {
     const body = JSON.stringify({ pad: 'a'.repeat(70 * 1024), model: 'jev-late' });
     const { fetchFn } = fakeFetch(() => new Response(body, { status: 200 }));
     const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn, calibrated('jev-2026-12-01'));
-    expect(checkOf(checks, 'model').message).toContain('it named no served model');
+    expect(checkOf(checks, 'model')).toMatchObject({
+      status: 'info',
+      message: 'jev-latest accepted by the endpoint (the body is longer than 64 KiB, so no served model is read and the calibration is not compared)',
+    });
     expect(JSON.stringify(checks)).not.toContain('jev-late');
+  });
+
+  it('says the body is not JSON when a 2xx body is not JSON, and shows nothing from it', async () => {
+    const { fetchFn } = fakeFetch(() => new Response('<html>jev-late</html>', { status: 200 }));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn, calibrated('jev-2026-12-01'));
+    expect(checkOf(checks, 'model')).toMatchObject({
+      status: 'info',
+      message: 'jev-latest accepted by the endpoint (the body is not JSON, so no served model is read and the calibration is not compared)',
+    });
+    expect(JSON.stringify(checks)).not.toContain('jev-late');
+  });
+
+  it('does not compare a retired point of the real registry: no warning, and the message says so', async () => {
+    const { fetchFn } = fakeFetch(() => new Response(JSON.stringify({ model: 'jev-2026-12-01' }), { status: 200 }));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn);
+    expect(checkOf(checks, 'model')).toMatchObject({
+      status: 'ok',
+      message: 'jev-2026-12-01 served; no enabled point is compared (retired points are skipped)',
+    });
+  });
+
+  it('reports a differing calibration version as a warning alone, without the unknown-version note', async () => {
+    const { fetchFn } = fakeFetch(() => new Response(JSON.stringify({ model: 'jev-2026-11-01' }), { status: 200 }));
+    const registry = {
+      intent: { status: 'experimental', calibrationModel: 'jev-2026-12-01' },
+      'model-routing': { status: 'experimental', calibrationModel: 'not recorded' },
+    } as unknown as JevRegistry;
+    const checks = await diagnoseJev(envFor({ OMC_JEV: 'intent,model-routing', OMC_JEV_ENDPOINT: ENDPOINT, TYPESAFE_API_KEY: KEY }), fetchFn, registry);
+    expect(checkOf(checks, 'model')).toMatchObject({
+      status: 'warn',
+      message: 'served jev-2026-11-01 differs from the calibration version jev-2026-12-01 of intent',
+    });
+  });
+
+  it('shows a served model name cleaned of control characters and white space', async () => {
+    const { fetchFn } = fakeFetch(() => new Response('{"model":"jev-2026-12-01\\r\\n"}', { status: 200 }));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn, calibrated('jev-2026-12-01'));
+    expect(checkOf(checks, 'model')).toMatchObject({
+      status: 'ok',
+      message: 'jev-2026-12-01 served; it is the calibration version of every enabled point',
+    });
+  });
+
+  it('withholds a served model name with an escape sequence, and shows none of its characters', async () => {
+    const { fetchFn } = fakeFetch(() => new Response('{"model":"jev-2026-12-01\\u001b[31m"}', { status: 200 }));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn, calibrated('jev-2026-12-01'));
+    expect(checkOf(checks, 'model')).toMatchObject({
+      status: 'warn',
+      message: 'served model name not shown: it has characters other than letters, digits and . _ : / @ + -; not compared',
+    });
+    expect(checkOf(checks, 'model').message).not.toContain('\u001b');
+  });
+
+  it('withholds a served model name longer than 100 characters', async () => {
+    const { fetchFn } = fakeFetch(() => new Response(JSON.stringify({ model: 'a'.repeat(101) }), { status: 200 }));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn);
+    expect(checkOf(checks, 'model')).toMatchObject({
+      status: 'warn',
+      message: 'served model name not shown: it is longer than 100 characters; not compared',
+    });
+  });
+
+  it('withholds a served model name that holds the key, and prints no part of it', async () => {
+    const { fetchFn } = fakeFetch(() => new Response(JSON.stringify({ model: `jev-${KEY}` }), { status: 200 }));
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await doctorJevCommand({}, envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn)).toBe(0);
+    const printed = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(printed).toContain('served model name not shown: it holds part of the key; not compared');
+    for (const fragment of [KEY, ...fragments(KEY, 8)]) {
+      expect(printed).not.toContain(fragment);
+    }
+  });
+
+  it('withholds a served model name that holds a run of 8 characters of the key', async () => {
+    const { fetchFn } = fakeFetch(() => new Response(JSON.stringify({ model: `jev-${KEY.slice(4, 14)}` }), { status: 200 }));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn);
+    expect(checkOf(checks, 'model')).toMatchObject({
+      status: 'warn',
+      message: 'served model name not shown: it holds part of the key; not compared',
+    });
   });
 
   it('never prints the body, even when the endpoint echoes the key in it', async () => {
@@ -176,7 +261,10 @@ describe('diagnoseJev', () => {
     const { fetchFn, calls } = fakeFetch(status(200));
     const checks = await diagnoseJev(envFor({ ...enabled }), fetchFn);
     expect(calls).toHaveLength(0);
-    expect(checkOf(checks, 'key')).toMatchObject({ status: 'warn', message: 'TYPESAFE_API_KEY is not set: no Jev request can be sent' });
+    expect(checkOf(checks, 'key')).toMatchObject({
+      status: 'warn',
+      message: 'TYPESAFE_API_KEY is not set (in the process environment or the env block of settings.json): no Jev request can be sent',
+    });
     expect(checkOf(checks, 'probe')).toMatchObject({ status: 'skip', message: 'not sent: no key' });
   });
 
@@ -253,6 +341,8 @@ describe('omc doctor jev (Commander)', () => {
   it('registers doctor jev and runs it with --json without any key, exiting 0 and sending nothing', async () => {
     process.env.OMC_CLI_SKIP_PARSE = '1';
     for (const name of ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_ENDPOINT', 'OMC_JEV_LOG_DIR']) vi.stubEnv(name, '');
+    // A directory with no settings file: the command reads the env block of none.
+    vi.stubEnv('CLAUDE_CONFIG_DIR', join(tmpdir(), 'jev-doctor-no-config-dir'));
     vi.resetModules();
     const { buildProgram } = await import('../index.js');
     const program = buildProgram();

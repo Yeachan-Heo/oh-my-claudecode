@@ -1,18 +1,21 @@
 /**
- * `omc doctor jev` — diagnose the Jev configuration: the API key, the endpoint and the model.
+ * `omc doctor jev` - diagnose the Jev configuration: the API key, the endpoint and the model.
  *
  * The only Jev command that sends a request: one probe to the configured endpoint. The probe
  * is sent only when a key is set, Jev is not switched off and at least one point is enabled,
  * because a key alone sends nothing. It carries a fixed question and no user data. Its output
- * never shows the key, a part of it, or the body of a response. The model that a 2xx answer names
- * is compared with the calibration version of the enabled points (scripts/lib/jev-points.mjs).
+ * never shows the key, a part of it, or the body of a response. The name of the model that a 2xx
+ * answer names is shown as the log shows it (servedModelForLog), or withheld when it holds the key
+ * or is not a plain name; it is compared with the calibration version of the enabled points
+ * (scripts/lib/jev-points.mjs).
  */
 
 import { colors } from '../utils/formatting.js';
 import { parseJevConfig, type JevConfig } from '../../hooks/jev/config.js';
 import { serializeQuestions } from '../../hooks/jev/client.js';
 import type { JevQuestions } from '../../hooks/jev/types.js';
-import { displayEndpoint, jevPointStates, NOT_RECORDED, type JevPointStatus, type JevRegistry } from './jev-status.js';
+import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
+import { displayEndpoint, holdsPartOfKey, jevEnvironment, jevPointStates, NOT_RECORDED, type JevPointStatus, type JevRegistry } from './jev-status.js';
 
 const PROBE_QUESTIONS: JevQuestions = {
   probe: {
@@ -26,20 +29,33 @@ const PROBE_QUESTIONS: JevQuestions = {
 };
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
-/** The body of a 2xx response is read up to this many bytes; a model named further in is not seen. */
+/** The body of a 2xx response is read up to this many bytes; a longer body names no served model. */
 const MAX_BODY_BYTES = 64 * 1024;
+/** A served model name longer than this is withheld, not cut: the skill puts the output into the agent's context. */
 const MAX_MODEL_CHARS = 100;
+/** The characters a Jev model name uses. A name with others is withheld. */
+const MODEL_NAME = /^[A-Za-z0-9._:/@+-]+$/;
 
 export type JevCheckId = 'key' | 'points' | 'endpoint' | 'probe' | 'model';
 
 export interface JevCheck {
   id: JevCheckId;
-  status: 'ok' | 'warn' | 'skip';
+  /** info: a fact that needs no action (an unrecorded calibration version); warn: a problem; skip: the probe was not sent. */
+  status: 'ok' | 'info' | 'warn' | 'skip';
   message: string;
 }
 
+/** What the body of a 2xx answer says: the model it names, no model, or no reading of the body, and why. */
+type ServedBody =
+  | { kind: 'named'; model: string }
+  | { kind: 'unnamed' }
+  | { kind: 'unreadable'; reason: 'is not JSON' | 'is longer than 64 KiB' | 'could not be read' };
+
+/** A served model name as it may be shown: cleaned, or withheld with the reason. */
+type ShownModel = { kind: 'shown'; model: string } | { kind: 'withheld'; reason: string };
+
 type ProbeOutcome =
-  | { kind: 'response'; httpStatus: number; servedModel: string | null }
+  | { kind: 'response'; httpStatus: number; served: ServedBody | null }
   | { kind: 'timeout' }
   | { kind: 'network'; code: string };
 
@@ -57,7 +73,7 @@ function endpointProblem(endpoint: string): string | undefined {
 
 function keyCheck(config: JevConfig): JevCheck {
   if (config.apiKey === null) {
-    return { id: 'key', status: 'warn', message: 'TYPESAFE_API_KEY is not set: no Jev request can be sent' };
+    return { id: 'key', status: 'warn', message: 'TYPESAFE_API_KEY is not set (in the process environment or the env block of settings.json): no Jev request can be sent' };
   }
   if (config.apiKey.trim() === '') {
     return { id: 'key', status: 'warn', message: 'TYPESAFE_API_KEY is set but blank' };
@@ -81,32 +97,45 @@ function networkErrorCode(error: unknown): string {
   return typeof code === 'string' && /^[A-Z0-9_]+$/.test(code) ? code : 'network error';
 }
 
-/** The model the endpoint names in the body of a 2xx response, or null when the body names none or is not JSON. */
-async function servedModelOf(response: Response): Promise<string | null> {
+/** What the body of a 2xx response says about the model. The body is read up to MAX_BODY_BYTES and never printed. */
+async function servedBodyOf(response: Response): Promise<ServedBody> {
   const reader = response.body?.getReader();
-  if (!reader) return null;
+  if (!reader) return { kind: 'unreadable', reason: 'is not JSON' };
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
-    while (total < MAX_BODY_BYTES) {
-      const result = await reader.read();
-      if (result.done) break;
-      chunks.push(result.value);
+    let result = await reader.read();
+    while (!result.done) {
       total += result.value.byteLength;
+      if (total > MAX_BODY_BYTES) return { kind: 'unreadable', reason: 'is longer than 64 KiB' };
+      chunks.push(result.value);
+      result = await reader.read();
     }
   } catch {
-    return null;
+    return { kind: 'unreadable', reason: 'could not be read' };
   } finally {
     await reader.cancel().catch(() => undefined);
   }
   let body: unknown;
   try {
-    body = JSON.parse(Buffer.concat(chunks).subarray(0, MAX_BODY_BYTES).toString('utf8'));
+    body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } catch {
-    return null;
+    return { kind: 'unreadable', reason: 'is not JSON' };
   }
   const model = body !== null && typeof body === 'object' ? (body as { model?: unknown }).model : undefined;
-  return typeof model === 'string' && model.trim() !== '' ? model.trim().slice(0, MAX_MODEL_CHARS) : null;
+  return typeof model === 'string' && model.trim() !== '' ? { kind: 'named', model } : { kind: 'unnamed' };
+}
+
+/**
+ * The served model name as it may be shown: cleaned as the log cleans it (servedModelForLog), or withheld when it is
+ * longer than MAX_MODEL_CHARS, holds part of the key, or is not a plain name once cleaned.
+ */
+function shownModelOf(raw: string, env: NodeJS.ProcessEnv, apiKey: string | null): ShownModel {
+  if (raw.length > MAX_MODEL_CHARS) return { kind: 'withheld', reason: `it is longer than ${MAX_MODEL_CHARS} characters` };
+  if (holdsPartOfKey(raw, apiKey)) return { kind: 'withheld', reason: 'it holds part of the key' };
+  const clean = servedModelForLog(raw, env) ?? '';
+  if (!MODEL_NAME.test(clean)) return { kind: 'withheld', reason: 'it has characters other than letters, digits and . _ : / @ + -' };
+  return { kind: 'shown', model: clean };
 }
 
 async function probeEndpoint(
@@ -130,10 +159,10 @@ async function probeEndpoint(
       redirect: 'manual',
       signal: controller.signal,
     });
-    // The model is read from a 2xx body only; any other body is dropped unread. Neither is ever printed.
-    const servedModel = response.ok ? await servedModelOf(response) : null;
+    // The body is read for the model name of a 2xx answer only; any other body is dropped unread. The body is never printed.
+    const served = response.ok ? await servedBodyOf(response) : null;
     if (!response.ok) await response.body?.cancel().catch(() => undefined);
-    return { kind: 'response', httpStatus: response.status, servedModel };
+    return { kind: 'response', httpStatus: response.status, served };
   } catch (error) {
     return controller.signal.aborted ? { kind: 'timeout' } : { kind: 'network', code: networkErrorCode(error) };
   } finally {
@@ -162,29 +191,49 @@ function probeCheck(outcome: ProbeOutcome, timeoutMs: number): JevCheck {
 }
 
 /**
- * The problems of the served model against the calibration version of each enabled point: one message
- * per calibration version, naming the points that were calibrated on it.
+ * The served model against the calibration version of each enabled point. A point whose version is not recorded
+ * is information (one message for all of them). A recorded version that differs is a warning, one message per
+ * version. A retired point is not compared: the registry no longer judges its thresholds, and the status shows it
+ * as "retired, enabled".
  */
-function calibrationProblems(served: string, enabled: JevPointStatus[]): string[] {
-  const byCalibration = new Map<string, string[]>();
+function calibrationProblems(served: string, enabled: JevPointStatus[]): { warn: string[]; info: string[] } {
+  const unrecorded: string[] = [];
+  const differing = new Map<string, string[]>();
   for (const point of enabled) {
-    if (point.calibrationModel === served) continue;
-    byCalibration.set(point.calibrationModel, [...(byCalibration.get(point.calibrationModel) ?? []), point.name]);
+    if (point.registryStatus === 'retired') continue;
+    if (point.calibrationModel === NOT_RECORDED) {
+      unrecorded.push(point.name);
+    } else if (point.calibrationModel !== served) {
+      differing.set(point.calibrationModel, [...(differing.get(point.calibrationModel) ?? []), point.name]);
+    }
   }
-  return [...byCalibration].map(([calibration, names]) => calibration === NOT_RECORDED
-    ? `calibration version unknown (not recorded in the registry) for ${names.join(', ')}; served ${served}`
-    : `served ${served} differs from the calibration version ${calibration} of ${names.join(', ')}`);
+  return {
+    warn: [...differing].map(([calibration, names]) => `served ${served} differs from the calibration version ${calibration} of ${names.join(', ')}`),
+    info: unrecorded.length > 0 ? [`calibration version unknown (not recorded in the registry) for ${unrecorded.join(', ')}; served ${served}`] : [],
+  };
 }
 
-function modelCheck(model: string, outcome: ProbeOutcome, enabled: JevPointStatus[]): JevCheck {
-  if (outcome.kind === 'response' && outcome.httpStatus >= 200 && outcome.httpStatus < 300) {
-    if (outcome.servedModel === null) {
+function modelCheck(model: string, outcome: ProbeOutcome, enabled: JevPointStatus[], env: NodeJS.ProcessEnv, apiKey: string | null): JevCheck {
+  if (outcome.kind === 'response' && outcome.httpStatus >= 200 && outcome.httpStatus < 300 && outcome.served) {
+    const served = outcome.served;
+    if (served.kind === 'unnamed') {
       return { id: 'model', status: 'ok', message: `${model} accepted by the endpoint (it named no served model, so the calibration is not compared)` };
     }
-    const problems = calibrationProblems(outcome.servedModel, enabled);
-    return problems.length === 0
-      ? { id: 'model', status: 'ok', message: `${outcome.servedModel} served; it is the calibration version of every enabled point` }
-      : { id: 'model', status: 'warn', message: problems.join('; ') };
+    if (served.kind === 'unreadable') {
+      return { id: 'model', status: 'info', message: `${model} accepted by the endpoint (the body ${served.reason}, so no served model is read and the calibration is not compared)` };
+    }
+    const shown = shownModelOf(served.model, env, apiKey);
+    if (shown.kind === 'withheld') {
+      return { id: 'model', status: 'warn', message: `served model name not shown: ${shown.reason}; not compared` };
+    }
+    const { warn, info } = calibrationProblems(shown.model, enabled);
+    if (warn.length > 0) return { id: 'model', status: 'warn', message: warn.join('; ') };
+    if (info.length > 0) return { id: 'model', status: 'info', message: info.join('; ') };
+    if (enabled.every((point) => point.registryStatus === 'retired')) {
+      return { id: 'model', status: 'ok', message: `${shown.model} served; no enabled point is compared (retired points are skipped)` };
+    }
+    const retiredNote = enabled.some((point) => point.registryStatus === 'retired') ? ' (retired points are not compared)' : '';
+    return { id: 'model', status: 'ok', message: `${shown.model} served; it is the calibration version of every enabled point${retiredNote}` };
   }
   const reason = outcome.kind === 'response' ? `HTTP ${outcome.httpStatus}` : outcome.kind === 'timeout' ? 'no response' : outcome.code;
   return { id: 'model', status: 'warn', message: `${model} not confirmed: ${reason}` };
@@ -226,15 +275,21 @@ export async function diagnoseJev(env: NodeJS.ProcessEnv, fetchFn: typeof fetch,
   }
   const outcome = await probeEndpoint(config.endpoint, apiKey, config.model, config.timeoutMs, fetchFn);
   checks.push(probeCheck(outcome, config.timeoutMs));
-  checks.push(modelCheck(config.model, outcome, enabled));
+  checks.push(modelCheck(config.model, outcome, enabled, env, apiKey));
   return checks;
 }
+
+const MARK: Record<JevCheck['status'], string> = {
+  ok: colors.green('ok  '),
+  info: colors.cyan('info'),
+  warn: colors.yellow('warn'),
+  skip: 'skip',
+};
 
 function renderChecks(checks: JevCheck[]): string {
   const lines = [colors.bold('Jev configuration diagnosis')];
   for (const check of checks) {
-    const mark = check.status === 'ok' ? colors.green('✓') : check.status === 'warn' ? colors.yellow('⚠') : '-';
-    lines.push(`  ${mark} ${check.id}: ${check.message}`);
+    lines.push(`  ${MARK[check.status]} ${check.id}: ${check.message}`);
   }
   return lines.join('\n');
 }
@@ -242,10 +297,11 @@ function renderChecks(checks: JevCheck[]): string {
 /**
  * `omc doctor jev`. A problem found is a warning, as in `doctor team-routing`:
  * the exit code is 0, and 1 only when the configuration cannot be read.
+ * The variables are the process environment, then the env block of settings.json (see jevEnvironment).
  */
 export async function doctorJevCommand(
   options: { json?: boolean },
-  env: NodeJS.ProcessEnv = process.env,
+  env: NodeJS.ProcessEnv = jevEnvironment(process.env).env,
   fetchFn: typeof fetch = fetch,
 ): Promise<number> {
   let checks: JevCheck[];
