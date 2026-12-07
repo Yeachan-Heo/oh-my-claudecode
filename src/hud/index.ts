@@ -30,6 +30,7 @@ import {
   readRalphStateForHud,
   readPrdStateForHud,
   readAutopilotStateForHud,
+  readJevStateForHud,
 } from "./omc-state.js";
 import { getUsage, getSubscriptionInfo } from "./usage-api.js";
 import { executeCustomProvider } from "./custom-rate-provider.js";
@@ -526,6 +527,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
     const missionBoard = missionBoardEnabled
       ? await refreshMissionBoardState(cwd, config.missionBoard, currentSessionId ?? undefined)
       : null;
+    const jevState = config.elements.jev ? readJevStateForHud() : null;
     const contextPercent = getContextPercent(stdin);
     const payloadEstimate = estimatePayloadFromTranscriptPath(resolvedTranscriptPath);
 
@@ -586,6 +588,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
         : null,
       sessionSummary,
       lastToolName: transcriptData.lastToolName,
+      jevState,
       payloadEstimate,
     };
 
