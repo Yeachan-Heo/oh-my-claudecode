@@ -273,7 +273,7 @@ async function checksOf(config: JevConfig, env: NodeJS.ProcessEnv, fetchFn: type
   const points = jevPointStates(config, registry);
   const enabled = points.filter((point) => point.state !== 'off');
   const active = enabled.filter((point) => point.state === 'active');
-  const shownEndpoint = shownUnlessKey(displayEndpoint(config.endpoint), config.apiKey);
+  const shownEndpoint = shownUnlessKey(displayEndpoint(config.endpoint, config.apiKey), config.apiKey);
   const shownModel = shownUnlessKey(config.model, config.apiKey);
   const problem = endpointProblem(config.endpoint, shownEndpoint);
   const checks: JevCheck[] = [

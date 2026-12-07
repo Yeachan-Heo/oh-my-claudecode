@@ -141,6 +141,21 @@ describe('collectJevStatus', () => {
     }
   });
 
+  // The first two cases hold the key as written: the raw check finds them, the rewrite would not (it encodes a space as %20). The
+  // third holds the key only once the rewrite lowercases the host, so the check of the rewritten text (withholdKeyFragments) finds it.
+  it.each([
+    ['a key with a space that the rewritten URL would encode as %20', 'API key', 'https://jev.example.test/API key'],
+    ['a key of 8 characters or more split by spaces', 'tsk test key 12', 'https://jev.example.test/tsk test key 12'],
+    ['a key that only the rewritten URL holds, because it lowercases the host', 'tsk-abcdefgh', 'https://JEV.TSK-ABCDEFGH.test/v1'],
+  ])('withholds the endpoint when %s, in the text and in the JSON', (_case, key, endpoint) => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: endpoint }), NOW);
+    expect(status.endpoint).toBe(WITHHELD);
+    expect(renderJevStatus(status, key)).toContain(`Endpoint: ${WITHHELD}`);
+    expect(holdsPartOfKey(renderJevStatus(status, key), key)).toBe(false);
+    expect(shownJson(status, key)).toContain(`"endpoint": "${WITHHELD}"`);
+    expect(shownJson(status, key)).not.toContain('%20');
+  });
+
   it('reports off with the reason when no key is set', () => {
     const status = collectJevStatus(envFor({ OMC_JEV: 'intent:active' }), NOW);
     expect(status).toMatchObject({ state: 'off', reason: 'TYPESAFE_API_KEY is not set', apiKey: 'missing' });

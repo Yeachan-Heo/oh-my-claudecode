@@ -762,6 +762,24 @@ describe('the whole check line, its mark included, in the doctor text', () => {
     for (const line of lines) expect(holdsPartOfKey(line, 'API key')).toBe(false);
   });
 
+  it('withholds the endpoint check line when the endpoint holds a short key with a space, which the rewritten URL would encode', async () => {
+    const env = envFor({ ...enabled, TYPESAFE_API_KEY: 'API key', OMC_JEV_ENDPOINT: 'https://jev.example.test/API key' });
+    const lines = await seenLines(env, '{}');
+    expect(lines).toContain(`  ok   endpoint: ${WITHHELD}`);
+    expect(lines.join('\n')).not.toContain('%20');
+    for (const line of lines) expect(holdsPartOfKey(line, 'API key')).toBe(false);
+  });
+
+  it('withholds the endpoint in the JSON when the endpoint holds a key of 8 characters or more split by spaces', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const env = envFor({ ...enabled, TYPESAFE_API_KEY: 'tsk test key 12', OMC_JEV_ENDPOINT: 'https://jev.example.test/tsk test key 12' });
+    expect(await doctorJevCommand({ json: true }, env, fakeFetch(status(200)).fetchFn)).toBe(0);
+    const printed = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(printed).toContain(`"message": "${WITHHELD}"`);
+    expect(printed).not.toContain('%20');
+    expect(holdsPartOfKey(printed, 'tsk test key 12')).toBe(false);
+  });
+
   it('withholds the line when the key runs from the id into the start of the model value', async () => {
     const lines = await seenLines(envFor({ TYPESAFE_API_KEY: 'model:gpt-5', OMC_JEV_MODEL: 'gpt-5-mini' }));
     expect(lines).toContain(WITHHELD);

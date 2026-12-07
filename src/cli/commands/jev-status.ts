@@ -116,8 +116,13 @@ export function jevPointStates(config: JevConfig, registry: JevRegistry = JEV_PO
   });
 }
 
-/** The endpoint for display: the URL without user information, query or fragment. */
-export function displayEndpoint(endpoint: string): string {
+/**
+ * The endpoint for display: the URL without user information, query or fragment, or the withheld placeholder when the endpoint as
+ * written holds part of the API key. The raw text is checked before the URL is rewritten: the rewrite encodes a space as %20, so a
+ * key written with a space would not be found after it. The rewritten text is checked again by the callers (withholdKeyFragments).
+ */
+export function displayEndpoint(endpoint: string, apiKey: string | null): string {
+  if (holdsPartOfKey(endpoint, apiKey)) return withheldText(apiKey);
   try {
     const url = new URL(endpoint);
     url.username = '';
@@ -402,7 +407,7 @@ export function collectJevStatus(
     state,
     reason: state === 'off' ? offReason(config) : null,
     apiKey: config.apiKey === null ? 'missing' : 'set',
-    endpoint: displayEndpoint(config.endpoint),
+    endpoint: displayEndpoint(config.endpoint, config.apiKey),
     model: {
       requested: config.model,
       // servedModelForLog checks the name against the key before it cuts it, so a row that the log path did not write is checked too.
