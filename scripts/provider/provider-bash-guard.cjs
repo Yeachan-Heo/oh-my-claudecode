@@ -23,7 +23,7 @@
 // The stop rule and the environment rule are text rules without any reading of shell syntax. When the text of a command holds, anywhere (also in quotes,
 // a here-document, a commit message, after a redirect or a path), a word that ends or stops processes, units, sessions or the machine (STOP_WORDS: kill, pkill,
 // killall, systemctl, loginctl, tmux, cgroup.kill, cgroup.freeze, sysrq and the like) or a word that prints the environment (env, printenv, export, declare, typeset,
-// set, compgen, environ, ANTHROPIC, ${!, /proc glob, ps with an option word holding the letter e), the command is refused. The environment words are read in any letter case (ENV, Env:, gci env:, Get-Item Env:, Get-ChildItem env, Get-Variable, gv, dir variable:, GetEnvironmentVariable, GetEnvironmentVariables, %ANTHROPIC, SET), so the PowerShell, .NET and cmd forms are refused by the same rule as the shell words. The Windows and PowerShell killers (taskkill, Stop-Process, wmic process, net stop and the like) are refused by the same rule in any letter case, with an .exe suffix and behind a full path. The exceptions are whole-command patterns only: the worker channel
+// set, compgen, environ, ANTHROPIC, ${!, /proc glob, ps with an option word holding the letter e), the command is refused. The environment words are read in any letter case (ENV, Env:, gci env:, Get-Item Env:, Get-ChildItem env, Get-Variable, gv, dir variable:, GetEnvironmentVariable, GetEnvironmentVariables, %ANTHROPIC, SET), so the PowerShell, .NET and cmd forms are refused by the same rule as the shell words. The Windows and PowerShell killers (taskkill, Stop-Process, wmic process, net stop and the like) are refused by the same rule in any letter case, with an .exe suffix and behind a full path. The service, process and container manager family (service, invoke-rc.d, rc-service, rc-update, initctl, update-rc.d, sv, s6-svc, s6-rc, runsv, supervisorctl, launchctl, pm2, forever, the /etc/init.d/ and /etc/rc.d/ script paths) takes the same rule in any letter case, with an .exe suffix and behind a full path, and a container or machine tool (docker, podman, nerdctl, ctr, crictl, kubectl, lxc, incus, virsh, vagrant, multipass, docker-compose, systemd-run) with a stopping verb (stop, kill, restart, rm, down, delete, destroy, shutdown, reboot, pause, scale, prune, terminate, halt, poweroff, suspend) counts as a pair of words anywhere in the text. The exceptions are whole-command patterns only: the worker channel
 // `omc team api`, kill [-SIGNAL] N with literal numbers above 1, one plain read-only tmux call, and literal environment assignments that print nothing (export NAME=value,
 // set -e, env NAME=value command; the exact lower-case spelling only, so SET -e or EXPORT FOO=1 hits the rule and has no exception), alone or chained with && or ; with a command that holds none of the words. A program word built by an expansion, a glob or a brace is refused too.
 // A word that a glob, a brace or an expansion can spell from pieces and that matches one of the two lists (k?ll, print?nv, {printenv,}) is refused wherever it stands (builtWordDenial).
@@ -120,6 +120,23 @@ const windowsHit = (text) => {
   for (const [a, b] of WINDOWS_PAIRS) if (WINDOWS_PAIR_WORD.get(a).test(text) && WINDOWS_PAIR_WORD.get(b).test(text)) return `${a} ${b}`;
   return null;
 };
+// The stop words of the service, process and container manager family (the case of the thread: sudo service foo stop): SysV and Debian (service, invoke-rc.d, update-rc.d, the /etc/init.d/ script path), OpenRC (rc-service, rc-update), Upstart (initctl), runit (sv, runsv), s6 (s6-svc, s6-rc), supervisor (supervisorctl), launchd (launchctl) and pm2, forever. The names are read in any letter case, with an .exe suffix and behind a full path (/usr/sbin/service), like the Windows names; the script paths /etc/init.d/ and /etc/rc.d/ are read as a plain substring, since the name of the script follows the slash. A container or machine tool (docker, podman, nerdctl, ctr, crictl, kubectl, lxc, incus, virsh, vagrant, multipass, docker-compose, systemd-run) together with a stopping verb (stop, kill, restart, rm, down, delete, destroy, shutdown, reboot, pause, scale, prune, terminate, halt, poweroff, suspend) anywhere in the text is refused by the pair rule, like the Windows pairs (docker rm, docker compose down, kubectl delete pod and the like).
+const SERVICE_STOP_WORDS = ['service', 'invoke-rc.d', 'rc-service', 'rc-update', 'initctl', 'update-rc.d', 'sv', 's6-svc', 's6-rc', 'runsv', 'supervisorctl', 'launchctl', 'pm2', 'forever', 'lxc-stop', 'lxc-destroy'];
+const SERVICE_STOP_PATHS = /\/etc\/(?:init|rc)\.d\//i;
+const SERVICE_STOP_TOOLS = ['docker', 'podman', 'nerdctl', 'ctr', 'crictl', 'kubectl', 'lxc', 'incus', 'virsh', 'vagrant', 'multipass', 'docker-compose', 'systemd-run'];
+const SERVICE_STOP_VERBS = ['stop', 'kill', 'restart', 'rm', 'down', 'delete', 'destroy', 'shutdown', 'reboot', 'pause', 'scale', 'prune', 'terminate', 'halt', 'poweroff', 'suspend'];
+const SERVICE_STOP_PAIRS = SERVICE_STOP_TOOLS.flatMap((tool) => SERVICE_STOP_VERBS.map((verb) => [tool, verb]));
+const SERVICE_STOP_ANY = new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\\s)-[A-Za-z]{1,8}))(?:${SERVICE_STOP_WORDS.map(ESCAPE_RE).join('|')})(?:\\.exe)?(?![A-Za-z0-9_-])`, 'i');
+const SERVICE_STOP_PAIR_ANY = new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\\s)-[A-Za-z]{1,8}))(?:${[...new Set(SERVICE_STOP_PAIRS.flat())].map(ESCAPE_RE).join('|')})(?:\\.exe)?(?![A-Za-z0-9_-])`, 'i');
+const SERVICE_STOP_PAIR_WORD = new Map([...new Set(SERVICE_STOP_PAIRS.flat())].map((word) => [word, windowsWord(word)]));
+const SERVICE_STOP_MESSAGE = (word) => `the command spells ${word}, a service, process or container manager word that stops services, units, containers or machines (service, supervisorctl, launchctl, pm2, docker stop and the like), and the guard refuses such a word by text wherever it stands (also in quotes, a message, a path or after a redirect) without reading the command; instead use the one allowed form kill [-SIGNAL] <pid> with a literal number greater than 1 (kill 4242), search with the Read, Grep and Glob tools, choose another word in a commit message, or ask the lead to do it on the host`;
+const serviceStopHit = (text, winText = text) => {
+  const single = SERVICE_STOP_ANY.exec(text) || SERVICE_STOP_PATHS.exec(text) || (winText === text ? null : SERVICE_STOP_ANY.exec(winText) || SERVICE_STOP_PATHS.exec(winText));
+  if (single) return SERVICE_STOP_MESSAGE(single[0]);
+  if (!SERVICE_STOP_PAIR_ANY.test(text) && (winText === text || !SERVICE_STOP_PAIR_ANY.test(winText))) return null;
+  const pair = (t) => { const tool = SERVICE_STOP_TOOLS.find((w) => SERVICE_STOP_PAIR_WORD.get(w).test(t)); const verb = SERVICE_STOP_VERBS.find((w) => SERVICE_STOP_PAIR_WORD.get(w).test(t)); return tool && verb ? `${tool} ${verb}` : null; };
+  return pair(text) || (winText === text ? null : pair(winText));
+};
 // The exceptions are patterns on the WHOLE command, never on a part of it.
 const NUMBER_ABOVE_ONE = '(?:[2-9]|[1-9][0-9]+)';
 const KILL_PID_CALL = new RegExp(`^kill(?: -(?:[A-Z][A-Z0-9]*|[0-9]+|s [A-Za-z0-9]+|n [0-9]+))? ${NUMBER_ABOVE_ONE}(?: ${NUMBER_ABOVE_ONE})*$`);
@@ -146,6 +163,8 @@ const psEnvironmentHit = (text) => {
 const stopHit = (text, winText = text) => {
   const stop = STOP_WORD.exec(text);
   if (stop) return STOP_MESSAGE(stop[0]);
+  const service = serviceStopHit(text, winText);
+  if (service) return SERVICE_STOP_MESSAGE(service);
   const windows = windowsHit(text) || (winText === text ? null : windowsHit(winText));
   if (windows) return WINDOWS_STOP_MESSAGE(windows);
   const initCall = INIT_CALL.exec(text);

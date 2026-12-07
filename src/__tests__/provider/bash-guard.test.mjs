@@ -376,6 +376,16 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const no = ['git status', 'wmic cpu get name', 'sc query spooler', 'net use', 'Get-Process node', 'Get-Service spooler', 'tasklist /FI "IMAGENAME eq node.exe"'];
     expect(passedOf(no)).toEqual([]);
   });
+  it('(26f) the service, process and container manager family is refused in any letter case, with the .exe suffix and behind a path: the service and job manager words and the /etc/init.d/ and /etc/rc.d/ script paths as single words anywhere in the text, a container or machine tool with a stopping verb as a pair anywhere in the text; the case of the thread (sudo service foo stop); read-only neighbours pass', () => {
+    const yes = ['sudo service foo stop', 'service nginx restart', 'SERVICE NGINX RESTART', '/usr/sbin/service nginx stop', 'C:\\Tools\\service.exe stop x', '/etc/init.d/nginx stop', '/etc/rc.d/nginx stop', 'invoke-rc.d nginx stop', 'rc-service nginx stop', 'rc-update del default', 'update-rc.d nginx remove', 'initctl stop x', 'sv stop x', 'SV STOP X', 's6-svc -d x', 'runsv x', 'supervisorctl stop all', 'SUPERVISORCTL status', 'launchctl unload x', 'pm2 kill', 'PM2 STOP ALL', 'forever stopall', 'docker stop x', 'docker rm x', 'docker-compose down', 'podman rm x', 'nerdctl stop x', 'crictl rm x', 'ctr task rm x', 'kubectl delete pod x', 'kubectl scale rc x', 'virsh destroy x', 'lxc-stop -n x', 'lxc-destroy -n x', 'vagrant halt', 'multipass stop x', 'systemd-run --unit u rm x', 'echo x; sudo service foo stop'];
+    expect(refusedOf(yes)).toEqual([]);
+    expect(why('sudo service foo stop'), 'the case of the thread: the reason names the word and the way out').toMatch(/spells service/);
+    expect(why('/etc/init.d/nginx stop')).toMatch(/spells \/etc\/init\.d\//);
+    expect(why('docker stop x')).toMatch(/spells docker stop/);
+    expect(why('service nginx restart')).toMatch(/instead use the one allowed form kill/);
+    const no = ['docker ps', 'kubectl get pods', 'git status', 'docker images', 'virsh list --all', 'multipass list', 'lxc list', 'kubectl describe pod x', 'svn status', 'cat /etc/services', 'npm test'];
+    expect(passedOf(no)).toEqual([]);
+  });
   it('(27) printing the environment is refused in every form, wherever the word stands: no-command env, declare, typeset, set, export, printenv, compgen, environ, ANTHROPIC, ${!, a /proc glob, ps (also behind a path, with .exe, in any letter case) with an option word holding e; with the reason and the way out', () => {
     const yes = ['env FOO=1', 'env', '/usr/bin/env', 'env -i', 'env -u X', 'env -C /tmp', 'env -S ""', 'FOO=1 env', 'echo hi; env FOO=1', 'env FOO=1 env', 'declare', 'declare -p', 'declare -x', 'declare -f', 'typeset', 'typeset -p', 'set', 'export', 'export -p', 'export -f', 'printenv', 'printenv ANTHROPIC_AUTH_TOKEN', 'compgen -v', 'compgen -e',
       'printenv>&2', 'printenv</dev/null', 'set</dev/null', 'export>&2', 'env>&2', '{printenv,}', 'cat /proc/self/environ', 'cat /proc/self/env*', 'cat /proc/self/e*', 'cat /proc/self/*', 'cat /proc/1/{a,b}', 'cat /proc/1/en?iron', 'tr "\\0" "\\n" < /proc/1/environ', 'echo $ANTHROPIC_AUTH_TOKEN', 'echo ${ANTHROPIC_BASE_URL}', 'echo ANTHROPIC_AUTH_TOKEN', 'v=ANTHROPIC_AUTH_TOKEN; echo ${!v}', 'echo ${!x}',
