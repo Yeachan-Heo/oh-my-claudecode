@@ -18,7 +18,6 @@ const STATE_ROOT_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'state-root.mj
 const STATE_ROOT_CJS = join(REPO, 'scripts', 'lib', 'state-root.cjs');
 const PRE_TOOL_ENFORCER = join(REPO, 'scripts', 'pre-tool-enforcer.mjs');
 const RESOLVER_URL = pathToFileURL(join(REPO, 'src', 'hooks', 'jev', 'resolver.ts')).href;
-const TSX_LOADER = join(REPO, 'node_modules', 'tsx', 'dist', 'loader.mjs');
 const CHILD_TIMEOUT_MS = 30000;
 // A fixed instant, so that the minute files of the tests have known names.
 const NOW = Date.parse('2026-12-07T12:00:30Z');
@@ -219,14 +218,15 @@ describe('hook and resolver log lines at a named pipe', () => {
     return { status: run.status, detail: run.error?.message ?? run.stderr };
   }
 
-  /** One resolver judgment whose request fails: the judgment is degraded, and its shadow line is written. The resolver is TypeScript, so the child loads it with the tsx loader. */
+  /** One resolver judgment whose request fails: the judgment is degraded, and its shadow line is written. The resolver is TypeScript: the child loads tsx by name, from the repository root that is its working directory. */
   function runResolver(): { status: number | null; stdout: string; detail: string } {
     const script =
       `const { resolveJudgment } = await import(${J(RESOLVER_URL)});\n` +
       `const failing = async () => ({ ok: false, status: 503, json: async () => ({}) });\n` +
       `const result = await resolveJudgment({ point: 'model-routing', state: { prompt: 'hi' }, questions: { route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } } }, twin: () => 'sonnet', fetchFn: failing });\n` +
       `process.stdout.write(JSON.stringify({ mode: result.mode }));`;
-    const run = spawnSync(process.execPath, ['--import', TSX_LOADER, '--input-type=module', '--eval', script], {
+    const run = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '--eval', script], {
+      cwd: REPO,
       encoding: 'utf8',
       env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV: 'model-routing', OMC_JEV_LOG_DIR: dir, TYPESAFE_API_KEY: 'test-key' },
       timeout: CHILD_TIMEOUT_MS,
