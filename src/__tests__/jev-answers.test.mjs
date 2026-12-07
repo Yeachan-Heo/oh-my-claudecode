@@ -3,8 +3,9 @@
  * callers on the script side (jev-shadow, jev-eval, persistent-mode,
  * keyword-detector) and in the TypeScript client. A probability below, at and
  * above the threshold, a boolean, a missing value and a non-finite value read
- * the same way on both sides. Values outside the 0-1 range the API returns
- * differ by the callers' own rules; the test pins that difference.
+ * the same way on both sides. A value outside the 0-1 range is unreadable on
+ * every path: null in the eval shape, no in the client, and no probability on
+ * the script side, where the caller keeps its heuristic. The test pins those.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -66,6 +67,22 @@ describe('Noul probability below, at and above the threshold', () => {
   });
 });
 
+describe('Noul probability at the bounds of 0-1', () => {
+  it.each([
+    [0, false],
+    [1, true],
+  ])('reads the bound %s as readable on every path, yes is %s', (noul, yes) => {
+    const answer = noulAnswer(noul);
+    expect(noulProbability(answer)).toBe(noul);
+    expect(noulAsBoolean(answer)).toBe(yes);
+    expect(noulAnswerIsYes(answer)).toBe(yes);
+    expect(noulIsYes(answer)).toBe(yes);
+    expect(scriptSaysYes(answer)).toBe(yes);
+    expect(comparePair(true, answer)).toBe(yes);
+    expect(comparePair(false, answer)).toBe(!yes);
+  });
+});
+
 describe('Noul boolean', () => {
   it.each([
     [true, true],
@@ -79,7 +96,7 @@ describe('Noul boolean', () => {
   });
 });
 
-describe('Noul value missing or not finite', () => {
+describe('Noul value missing, not finite or outside 0-1', () => {
   it('reads a missing value as no, and as null in the eval shape', () => {
     expect(noulAnswerIsYes({ type: 'noul' })).toBe(false);
     expect(scriptSaysYes({ type: 'noul' })).toBe(false);
@@ -87,12 +104,17 @@ describe('Noul value missing or not finite', () => {
     expect(comparePair(true, { type: 'noul' })).toBeNull();
   });
 
-  it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])('reads %s as no on both sides, and as null in the eval shape', (noul) => {
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -0.01, 1.01, 1.5, 2, -0.2])('reads %s as no in the client and as null in the eval shape, with no probability on the script side', (noul) => {
     const answer = noulAnswer(noul);
     expect(noulAnswerIsYes(answer)).toBe(false);
-    expect(scriptSaysYes(answer)).toBe(false);
+    expect(noulIsYes(answer)).toBe(false);
     expect(noulAsBoolean(answer)).toBeNull();
+    expect(noulProbability(answer)).toBeUndefined();
+    expect(jevNoulOf({ mode: 'active', answer }, 'question')).toBeUndefined();
+    // The script helper maps an absent probability to no; the real caller keeps its heuristic.
+    expect(scriptSaysYes(answer)).toBe(false);
     expect(comparePair(true, answer)).toBeNull();
+    expect(comparePair(false, answer)).toBeNull();
   });
 
   it('reads a missing answer as no', () => {
@@ -108,26 +130,6 @@ describe('Noul script side and TypeScript client agree', () => {
       const answer = noulAnswer(noul);
       expect(noulAnswerIsYes(answer), String(noul)).toBe(scriptSaysYes(answer));
     }
-  });
-});
-
-describe('pinned residue outside the 0-1 range', () => {
-  it('reads 1.5 and 2 as yes in the client and the eval shape, while the script side keeps its heuristic', () => {
-    for (const noul of [1.5, 2]) {
-      const answer = noulAnswer(noul);
-      expect(noulAnswerIsYes(answer), String(noul)).toBe(true);
-      expect(noulAsBoolean(answer), String(noul)).toBe(true);
-      expect(noulProbability(answer), String(noul)).toBeUndefined();
-      expect(scriptSaysYes(answer), String(noul)).toBe(false);
-    }
-  });
-
-  it('reads -0.2 as no in the client and the eval shape, while the script side keeps its heuristic', () => {
-    const answer = noulAnswer(-0.2);
-    expect(noulAnswerIsYes(answer)).toBe(false);
-    expect(noulAsBoolean(answer)).toBe(false);
-    expect(noulProbability(answer)).toBeUndefined();
-    expect(scriptSaysYes(answer)).toBe(false);
   });
 });
 

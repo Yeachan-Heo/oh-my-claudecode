@@ -20,10 +20,10 @@ export const NOUL_YES_THRESHOLD: number;
 /** The probability of "yes" in a Noul answer (0-1), a boolean as 1 or 0; undefined otherwise. */
 export function noulProbability(answer: JevAnswerInput): number | undefined;
 
-/** A Noul answer as yes or no; null when the value is missing or not finite. */
+/** A Noul answer as yes or no; null when the value is unreadable (missing, not finite, or outside 0-1). */
 export function noulAsBoolean(answer: JevAnswerInput): boolean | null;
 
-/** A Noul answer as yes; a missing or non-finite value reads as no. */
+/** A Noul answer as yes; an unreadable value (missing, not finite, or outside 0-1) reads as no. */
 export function noulIsYes(answer: JevAnswerInput): boolean;
 
 /** Yes for a probability from noulProbability; undefined is not yes. */

@@ -1027,7 +1027,7 @@ Each line is a JSON record with:
 - `mode`: `"shadow"`, `"active"`, or `"degraded"`; with the opt-in shared breaker or request limit also `"circuit-open"` or `"cap"` for a call they held back (no request was sent), with `reason` and either `until` (the breaker) or `priority` and `rpm` (the limit)
 - `error`, `rpm`: on `"degraded"` lines of a failed request under the shared breaker or limit, the status and kind of the failure and the minute's request count (see [Shared breaker and request limit](#shared-breaker-and-request-limit))
 - `heuristic`: the heuristic twin's result
-- `jev`: Jev's first answer, or `null` when the request degrades (with `OMC_JEV_LOG_CONTEXT`, also `null` when Jev did not answer the first question). In a Noul answer, `noul` is the probability of "yes" from 0 to 1; the hook scripts and `scripts/jev-eval.mjs` read 0.5 or more as yes.
+- `jev`: Jev's first answer, or `null` when the request degrades (with `OMC_JEV_LOG_CONTEXT`, also `null` when Jev did not answer the first question). In a Noul answer, `noul` is the probability of "yes" from 0 to 1; the hook scripts and `scripts/jev-eval.mjs` read 0.5 or more as yes. A value outside 0 to 1 is unreadable: `scripts/jev-eval.mjs` compares nothing (null), the hook scripts keep their heuristic, and the TypeScript client reads it as no.
 - `answers`: every Jev answer by question name, or `null` when the request degrades. Points that ask more than one question in one request, such as `model-routing`, are read from this map: the API does not guarantee the order of its answers.
 - `confidence`: Jev's confidence when provided
 - `durationMs`: elapsed request time

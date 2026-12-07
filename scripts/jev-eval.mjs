@@ -67,7 +67,8 @@ function gitTopLevel(cwd) {
  * Comparable shapes: twin boolean <-> Jev noul.noul; twin string <-> Jev
  * choice.choice; twin number <-> Jev score.score. Answer types are the
  * lower-case wire literals the API returns. The API returns noul as the
- * probability of "yes" (0-1); 0.5 or more reads as yes, as in the hooks.
+ * probability of "yes" (0-1); 0.5 or more reads as yes, as in the hooks. A noul
+ * value outside 0-1 is unreadable, so the pair is null.
  */
 export function comparePair(heuristic, jev) {
   if (jev === null || typeof jev !== 'object') return null;

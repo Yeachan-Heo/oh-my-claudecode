@@ -21,17 +21,16 @@ export function noulProbability(answer) {
 }
 
 /**
- * A Noul answer as yes or no: a boolean as it is, a finite number at or above
- * NOUL_YES_THRESHOLD as yes. Null when the value is missing or not finite.
+ * A Noul answer as yes or no: a probability from noulProbability at or above
+ * NOUL_YES_THRESHOLD as yes, below it as no. Null when the value is unreadable
+ * (missing, not finite, or outside 0-1), so the caller cannot compare it.
  */
 export function noulAsBoolean(answer) {
-  const noul = answer?.noul;
-  if (typeof noul === 'boolean') return noul;
-  if (typeof noul === 'number' && Number.isFinite(noul)) return noul >= NOUL_YES_THRESHOLD;
-  return null;
+  const probability = noulProbability(answer);
+  return probability === undefined ? null : probability >= NOUL_YES_THRESHOLD;
 }
 
-/** A Noul answer as yes: a missing or non-finite value reads as no. */
+/** A Noul answer as yes: an unreadable value (missing, not finite, or outside 0-1) reads as no. */
 export function noulIsYes(answer) {
   return noulAsBoolean(answer) === true;
 }

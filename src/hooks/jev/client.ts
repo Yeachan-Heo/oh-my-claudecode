@@ -195,8 +195,8 @@ export function validateJevResponse(body: unknown): JevResponse {
 /**
  * Read a Noul answer as yes/no. The API returns `noul` as the probability of
  * "yes" (0-1), not as a boolean, so `noul === true` never matches a real
- * answer. A boolean is still accepted; a missing or non-finite value reads as
- * "no". The rule lives in scripts/lib/jev-answers.mjs.
+ * answer. A boolean is still accepted; a missing, non-finite or out-of-range
+ * (outside 0-1) value reads as "no". The rule lives in scripts/lib/jev-answers.mjs.
  */
 export function noulAnswerIsYes(answer: JevAnswer | undefined): boolean {
   return noulIsYes(answer);
