@@ -1364,7 +1364,7 @@ When neither variable is set, nothing is read or written and the behavior is the
 
 ### Judgment Points Registry
 
-Every registered judgment point with its status, lifecycle hook, decision, and blocking behavior. The table is built from `scripts/lib/jev-points.mjs` by `npm run jev-points:build`; do not edit it by hand (`npm run jev-points:check` fails on a hand-edited table):
+Every registered judgment point with its status, lifecycle hook, decision, and blocking behavior. Where the sending paths ask different question types, the Type column lists the types per path (`ts` the TypeScript hook side, `node` the plain-Node scripts, `hook` the hooks-host compaction module). The table is built from `scripts/lib/jev-points.mjs` by `npm run jev-points:build`; do not edit it by hand (`npm run jev-points:check` fails on a hand-edited table):
 
 <!-- jev-points:begin -->
 `compaction`, `delegation`, `session-routing` are named-only: `all` and `all:active` never enable them, so each needs its own entry in `OMC_JEV`.
@@ -1372,7 +1372,7 @@ Every registered judgment point with its status, lifecycle hook, decision, and b
 | Point | Status | Event | Hook | Decision | Type | Blocking | Excerpt default | Priority | Calibration model |
 |---|---|---|---|---|---|---|---|---|---|
 | `intent` | `retired` | UserPromptSubmit | keyword-detector | Is this prompt an Intent-intake request? | Noul | No | 1000 | medium | not recorded |
-| `loop-continuation` | `experimental` | Stop | persistent-mode | Is the task complete, and how much progress did the iteration make? | Noul + Score | **Yes** | 2000 | high | not recorded |
+| `loop-continuation` | `experimental` | Stop | persistent-mode | Is the task complete, and how much progress did the iteration make? | ts: Noul + Score; node: Noul | **Yes** | 2000 | high | not recorded |
 | `skill-trigger` | `experimental` | UserPromptSubmit | keyword-detector | Which skill or mode should this prompt trigger? | Choice | No | 1000 | medium | not recorded |
 | `model-routing` | `experimental` | PreToolUse | delegation-enforcer | Which is the cheapest model that does the work well, and how much reasoning effort does it need? | Choice + Score | No | 12000 | high | not recorded |
 | `context-pruning` | `experimental` | PostToolUse | post-tool-verifier | How stale is this context candidate? | Score | No | 200 | low | not recorded |
@@ -1381,7 +1381,7 @@ Every registered judgment point with its status, lifecycle hook, decision, and b
 | `learner-extraction` | `opt-in-evidenced` | Stop | learner | Does this assistant message contain an extractable memory-worthy moment? | Noul | No | 2000 | low | not recorded |
 | `slop-warning` | `experimental` | PreToolUse | delegation-enforcer | Does this tool input contain fallback/workaround language worth an advisory warning? | Noul | No | 200 | low | not recorded |
 | `simplifier-trigger` | `experimental` | Stop | code-simplifier | Is this change simplification-worthy? | Noul | No | 200 | low | not recorded |
-| `compaction`* | `experimental` | session.compact | jev-compaction module | How much will each tool result still be needed (plus: is a pasted tag the user's own writing, and is each block still needed word for word)? | Score | **Yes** | 4000 | medium | not recorded |
+| `compaction`* | `experimental` | session.compact | jev-compaction module | How much will each tool result still be needed (plus: is a pasted tag the user's own writing, and is each block still needed word for word)? | ts: Score; hook: Score + Noul paste + block score (paste and block score depend on OMC_JEV_COMPACT_PASTES and OMC_JEV_COMPACT_BLOCKS) | **Yes** | 4000 | medium | not recorded |
 | `delegation`* | `experimental` | PreToolUse | delegation-enforcer (coordinator sessions) | Should this task go to an agent in this session or to a separate background session? | Choice | No | 200 | medium | not recorded |
 | `session-routing`* | `experimental` | session start | jev-session launcher | Which model and effort should a launched background session run with? | Choice + Score | No | 200 | medium | not recorded |
 
