@@ -429,6 +429,8 @@ describe('git-guardrails hook', () => {
     'echo $[x+1]',
     '(cd x && ls)',
     '( (ls) )',
+    // A ')' inside a backtick text of an expression is text in both readings: the expression ends at the last '))' and nothing is ambiguous.
+    "echo $(( `echo ')'` ))",
     // An apostrophe inside a substitution in double quotes is text of the substitution: both readings end at the same '))'.
     "echo $(( $(echo \"it's\" | wc -c) ))",
   ];
@@ -486,11 +488,40 @@ describe('git-guardrails hook', () => {
     ['(( "a))b \'$(git push origin main)\' c" ))', 'git push'],
     // A backslash-newline inside the opener: bash joins it into $[ and reads an expression, this lexer does not, so the text is refused where it is found.
     ["echo $\\\n[ 1 + 2 ]", 'ambiguous arithmetic end to inspect'],
+    // An expression or a command that reaches the end of the text before its end has no end in either reading, so it is refused.
+    ['echo $((1+2)', 'ambiguous arithmetic end to inspect'],
+    ['((x', 'ambiguous arithmetic end to inspect'],
+    // A backslash-newline between $ and an apostrophe: bash joins them and reads an ANSI-C word, so the substitution after it runs.
+    ["echo $\x5c\n'\x5c'\x5c'' $(git push origin main) \x5c'", 'ambiguous arithmetic end to inspect'],
+    // The same with a backslash-newline inside the openers of $(( and ((, as for $[ above.
+    ['echo $\x5c\n(( 1 ))', 'ambiguous arithmetic end to inspect'],
+    ['(\x5c\n( 1 ))', 'ambiguous arithmetic end to inspect'],
+    // A ')' inside a backtick text of an expression, and a backslash-escaped ')', are read the same in both readings: the substitution after them runs.
+    ["echo $(( `echo ')'` $(git push origin main) ))", 'git push'],
+    ["echo $(( a\x5c)) $(git push origin main) ))", 'git push'],
   ])('blocks %s', async (command, label) => {
     const result = await runHook(command, enabled);
     expect(result.code).toBe(2);
     expect(result.stderr).toContain(`blocked "${label}"`);
     expect(result.stderr).toContain('You do not have authority');
+  });
+
+  // The (( ... )) and $((...)) scans of one command share one budget: the expression that runs past it is refused, not read as two subshells.
+  it('refuses a command whose (( ... )) scans run past the budget of the text', async () => {
+    const expression = `$((${' '.repeat(1990)}1)) `;
+    const result = await runHook(`echo ${expression.repeat(60)}`, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "ambiguous arithmetic end to inspect"');
+  });
+
+  // Nested backticks with (( ) and $[ openers: the texts share the budget of the command, so the nest is read in linear time and refused as ambiguous.
+  it('refuses nested backticks with (( and $[ openers as ambiguous', async () => {
+    const escape = (s: string) => s.replace(/[\x5c`]/g, '\x5c$&');
+    let text = 'echo done';
+    for (let level = 0; level < 6; level++) text = '(( $[ '.repeat(8) + '`' + escape(text) + '`';
+    const result = await runHook(text, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "ambiguous arithmetic end to inspect"');
   });
 
   // A text nested past the tokenizer limit is refused whatever it holds: the guard cannot read its end, so it cannot tell.
