@@ -435,7 +435,8 @@ def is_directory(text, assigned):
 
 
 def path_entries(text):
-    """The entries of a PATH written in the text of a command or of settings.json, split at ':' as the shell splits them on every system. On
+    """The entries of a PATH written in the text of a command or of settings.json (in the form settings_path gives it), split at ':' as the shell
+    splits them on every system. On
     Windows the shell (Git Bash) writes a drive as /c/...: that entry is read as C:/... here, the form Python reads. Any other entry is kept
     as it is, and unreadable_entry refuses the ones that start with a slash."""
     entries = text.split(':')
@@ -448,10 +449,27 @@ def path_entries(text):
     return out
 
 
+def settings_path(text):
+    """The PATH that settings.json gives, in the form path_entries reads. On Windows its entries are split at os.pathsep (';', the form the system
+    writes), and each drive entry is written as /c/... as the shell writes it in the text of a command. Elsewhere it is unchanged."""
+    if os.name != 'nt':
+        return text
+    entries = []
+    for d in text.split(os.pathsep):
+        m = re.fullmatch(r'([A-Za-z]):(.*)', d, re.DOTALL)
+        if m:
+            entries.append('/' + m.group(1).lower() + m.group(2).replace('\\', '/'))
+        else:
+            entries.append(d)
+    return ':'.join(entries)
+
+
 def unreadable_entry(entry):
     """On Windows an entry that starts with a slash or a backslash (after path_entries) is no drive: `/usr/bin` names a directory of the MSYS
-    tree, and `\\x` one of the drive of the session, which the scan does not place. A PATH with such an entry is not known. Always False elsewhere."""
-    return os.name == 'nt' and entry[:1] in ('/', '\\')
+    tree, and `\\x` one of the drive of the session, which the scan does not place. A PATH with such an entry is not known, and so is one with a colon after its drive (`C:/a:/b`, a list that was split at ';'). Always False elsewhere."""
+    if os.name != 'nt':
+        return False
+    return entry[:1] in ('/', '\\') or ':' in (entry[2:] if re.match(r'[A-Za-z]:', entry) else entry)
 
 
 def path_known(path_values, path_unknown, settled):
@@ -459,6 +477,9 @@ def path_known(path_values, path_unknown, settled):
     in them has a value at this place (`settled`). Only then is every bare word after the program a name it may have, and the program a file the
     guard writes can shadow (session_dependent)."""
     return bool(path_values) and not path_unknown and not any((m.group(1) or m.group(2) or m.group(5)) not in settled for value in path_values for m in PARAMETER.finditer(value))
+
+
+WINDOWS_DRIVE = re.compile(r'(?:^|(?<=:))(?:[\\/]{2}[?.][\\/])?[A-Za-z]:(?=[/\\$]|$)')   # a drive at the start of a piece or of a PATH entry (after a colon), with the extended-length and device prefixes; the colon of a drive is followed by a separator, a parameter or the end
 
 
 def session_dependent(piece, runs, program, directories, named, moved, settled, path_values, path_unknown, search, operand):
@@ -488,15 +509,23 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
         name = m.group(1) or m.group(2) or m.group(5)
         if unknown(m):
             prefix = scan[:m.start()]
+            rest = os.path.expandvars(scan[m.end():])
             if os.name == 'nt':
-                prefix = re.sub(r'^[A-Za-z]:(?=[/\\])', '', prefix)   # the drive at the start of the piece is no separator (`C:/dir/$X/audit`); a colon after a separator still is one, the shell splits a PATH there
+                if rest.startswith(':') or re.search(r'\$(?:\w+|\{[^{}]*\}):', prefix):
+                    return True   # a colon right after a parameter may be the colon of a drive that the parameter gives (`$X:/dir/audit`, `$DRV:$X/audit`): on Windows it cannot be told from a separator, so the piece is refused
+                if re.search(r'(?:^|:)[A-Za-z]:[^/\\$]', prefix):
+                    return True   # a colon after a letter that is no drive (`a:b$X`) cannot be told from a separator on Windows either: refused, as the rule for an undecidable colon
+                prefix = WINDOWS_DRIVE.sub('', prefix)   # a drive at the start of the piece or of a PATH entry is no separator, whatever follows it (`C:$X/audit`); a colon that is left after it still is one, the shell splits a PATH there
             if ':' in prefix and not any(':' in os.path.splitdrive(out)[1] for out in written):   # a literal separator before the parameter (`/dir:$X`, the value of a PATH word; the shell splits a PATH at ':' on every system): a file of the guard has none, so this piece is no file of the guard whatever the parameter gives, and the program word after it is read on its own (`PATH=/dir:$X audit`, `PATH=/dir:$X` with the parameter last)
                 continue
-            rest = os.path.expandvars(scan[m.end():])
             if not rest or any(out.endswith(key(rest)) for out in written):
                 return True
     if '$' in path:
         return False
+    if os.name == 'nt':
+        relative = re.fullmatch(r'(?:[\\/]{2}[?.][\\/])?[A-Za-z]:([^/\\]+)', path)   # `C:audit`: a name relative to the working directory of drive C, which only the session has
+        if relative and any(out.endswith(os.sep + key(relative.group(1))) for out in written):
+            return True
     if os.sep in path or (os.altsep and os.altsep in path):
         if os.path.isabs(path) or (named and moved):
             return False
@@ -1253,7 +1282,7 @@ def registered_runtime_files():
             data = load_json(f)
         entries = command_hooks(data.get('hooks', {}).get('PreToolUse', []))
         env = data.get('env')   # the top-level env of settings.json reaches the hook processes, not this one: its values are values of the parameters of the commands
-        env = {k: [v] for k, v in env.items() if isinstance(k, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k) and isinstance(v, str)} if isinstance(env, dict) else {}
+        env = {k: [settings_path(v) if k == 'PATH' else v] for k, v in env.items() if isinstance(k, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k) and isinstance(v, str)} if isinstance(env, dict) else {}
         SCANNED[0] = True   # the document was read and has the shape of a settings file: what the scan below finds is what it holds
         generated = [t for t in command_tokens(ENTRY.entry_command(PAUSE_FILE, BUNDLED_HOOK, sys.executable, hook_log_setting())) if not is_operator(t)]
         if entries:
