@@ -6990,6 +6990,72 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     expect(g.out).not.toMatch(/Traceback/);
   });
 
+  it('a builtin that sets a variable it is given by name leaves the command unread, however its name is written: {read,x} A, re?d A, pr?ntf -v A x, and $R A with R=read', () => {
+    const f = nearLimit('sets-by-name-forms', 50);
+    const other = join(f.dir, 'other-state.json');
+    const text = '{"not": "the state of the guard"}\n';
+    writeFileSync(other, text, 'utf8');
+    for (const command of ['{read,x} A', 're?d A', 'pr?ntf -v A x', 'R=read; $R A']) {
+      writeBeside(f, command);
+      for (const key of ['state_file', 'pause_file', 'log_file']) {
+        writeConfig(f, { [key]: other });
+        expectUnread(runSync(GUARD, guardArgs(f, ['--once'])), key, `${command} as ${key}`);
+        expect(readText(other), `${command} as ${key}: the file is intact`).toBe(text);
+      }
+    }
+  });
+
+  it('a wrapper in front of the program makes the words after it programs of the PATH of the command: {env,x} audit and $W audit (W=env) refuse a file of the guard that does not exist yet in its first PATH directory', () => {
+    const f = nearLimit('shadow-wrapper-forms', 50);
+    const shadow = join(f.dir, 'shadow-bin');
+    const usr = join(f.dir, 'usr-bin');
+    mkdirSync(shadow);
+    mkdirSync(usr);
+    for (const command of [`PATH=${shadow}:${usr} {env,x} audit`, `W=env; PATH=${shadow}:${usr} $W audit`]) {
+      writeBeside(f, command);
+      writeConfig(f, { state_file: join(shadow, 'audit') });
+      const r = runSync(GUARD, guardArgs(f, ['--once']));
+      expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, command).toMatch(/comes before the program/);
+      expect(existsSync(join(shadow, 'audit')), `${command}: nothing is written at start`).toBe(false);
+    }
+  });
+
+  it('a program word that is a brace expansion or a glob pattern refuses a file of the guard that does not exist yet as the state, pause and log file alike; more brace expansions than the scan reads refuse every file of the guard there', () => {
+    const f = nearLimit('shadow-keys-and-limit', 50);
+    const shadow = join(f.dir, 'shadow-bin');
+    const usr = join(f.dir, 'usr-bin');
+    mkdirSync(shadow);
+    mkdirSync(usr);
+    const many = '{a,b}'.repeat(13);   // 8192 variants: more than the scan reads (MAX_COMMAND_PROGRAMS)
+    const cases: Array<[string, string]> = [[`PATH=${shadow}:${usr} audit{1,2}`, 'audit1'], [`PATH=${shadow}:${usr} a?dit`, 'audit'], [`PATH=${shadow}:${usr} audit${many}`, 'audit']];
+    for (const [command, name] of cases) {
+      for (const key of ['state_file', 'pause_file', 'log_file']) {
+        writeBeside(f, command);
+        writeConfig(f, { [key]: join(shadow, name) });
+        const r = runSync(GUARD, guardArgs(f, ['--once']));
+        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
+        expect(r.stderr, `${command} as ${key}`).toMatch(/comes before the program/);
+        expect(r.stderr, `${command} as ${key}`).not.toMatch(/Traceback/);
+      }
+    }
+  });
+
+  it('a brace in a PATH entry given by a prefix assignment (PATH=hooks/{a,b}:/usr/bin audit) is not known either: the file of the guard named as the program, in the second entry, is refused as the state, pause and log file', () => {
+    const f = nearLimit('brace-path-prefix', 50);
+    const hooks = join(f.dir, 'hooks');
+    mkdirSync(join(hooks, 'b'), { recursive: true });
+    const text = '# a hook of another tool\n';
+    const file = join(hooks, 'b', 'audit');
+    writeFileSync(file, text, 'utf8');
+    writeBeside(f, `PATH=${hooks}/{a,b}:/usr/bin audit`);
+    for (const key of ['state_file', 'pause_file', 'log_file']) {
+      writeConfig(f, { [key]: file });
+      expectUnread(runSync(GUARD, guardArgs(f, ['--once'])), key, `prefix brace as ${key}`);
+      expect(readText(file), `prefix brace as ${key}: the file is intact`).toBe(text);
+    }
+  });
+
   it('a hook or status line whose command is not read to its end does not stop the guard: --dry-run exits 0, the guard pauses at the threshold, renews the pause, ends it and says which command it cannot read', () => {
     const forms: Array<[string, (f: Fixture) => void]> = [
       ...UNREAD.map((command): [string, (f: Fixture) => void] => [command, (f) => writeBeside(f, command)]),
