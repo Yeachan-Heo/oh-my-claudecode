@@ -246,6 +246,42 @@ describe('git-guardrails hook', () => {
     ["git $'pu\\tsh' origin main", 'ambiguous ANSI-C word to inspect'],
     ["git reset $'--hard\\0x'", 'ambiguous ANSI-C word to inspect'],
     ["bash -c $'git\\tpush'", 'ambiguous ANSI-C word to inspect'],
+    // Wrappers read through the shared table (scripts/lib/shell-wrappers.mjs): each is skipped with its options, its operands and its
+    // value-taking options, so the git form behind it is refused with the label of that form.
+    ['timeout 5 git push --force', 'git push'],
+    ['timeout -s KILL 5 git push --force', 'git push'],
+    ['nice -n 5 git reset --hard HEAD', 'git reset --hard'],
+    ['stdbuf -o0 git push -f', 'git push'],
+    ['setsid git clean -fdx', 'git clean -f'],
+    ['ionice -c 3 git clean -fd', 'git clean -f'],
+    ['chrt -f 10 git push -f', 'git push'],
+    ['taskset 0x1 git reset --hard', 'git reset --hard'],
+    ['flock -w 3 /tmp/lock git push -f', 'git push'],
+    ['flock /tmp/lock -c "git push -f"', 'git push'],
+    ['doas -u root git push -f', 'git push'],
+    ['command git reset --hard', 'git reset --hard'],
+    ['builtin git push -f', 'git push'],
+    ['exec git reset --hard', 'git reset --hard'],
+    ['nohup git push -f', 'git push'],
+    ['busybox git push -f', 'git push'],
+    ['env -S "git push -f"', 'git push'],
+    ['watch -n 1 git push -f', 'git push'],
+    // xargs: the words of its input are arguments of the command, so a destructive form under xargs is refused whatever its words.
+    ['xargs git branch -D', 'git branch -D'],
+    ['xargs -n1 git clean -fd', 'git clean -f'],
+    ['xargs -I{} git reset --hard {}', 'git reset --hard'],
+    ['xargs git reset', 'git reset --hard'],
+    // eval, sh -c and bash -c: the literal text is read by the same parser, options of the shell included.
+    ["eval 'git push --force'", 'git push'],
+    ['eval "git reset --hard"', 'git reset --hard'],
+    ['sh -c "git push -f"', 'git push'],
+    ["bash -c 'git reset --hard'", 'git reset --hard'],
+    ['bash -o pipefail -c "git push -f"', 'git push'],
+    ['bash -lc "git clean -fd"', 'git clean -f'],
+    // A function body is read as a command when the definition is read: the body is checked, not only a call of it.
+    ['function f { git push -f; }; f', 'git push'],
+    ['f() { git reset --hard; }; f', 'git reset --hard'],
+    ['function f() { git clean -fd; }; f', 'git clean -f'],
     // Blocked today and kept blocked: no allow may replace a block. Some of these blocks come from the splitter's
     // over-splitting (ANSI-C and double-quote escapes, ${...}, a no-break space, a carriage return), which bash does not
     // run as git. Keeping them is deliberate, and removing any of them is a decision for the owner.
@@ -380,6 +416,15 @@ describe('git-guardrails hook', () => {
   });
 
   const allowed = [
+    // The contrasts of the wrappers above: the wrapper is skipped and the command behind it is not destructive, or it is not git.
+    'timeout 5 git status',
+    'nice git log',
+    'stdbuf -o0 git status',
+    'xargs echo',
+    'xargs echo git push',
+    "eval 'echo ok'",
+    'command -v git',
+    'function f { echo ok; }; f',
     'git status',
     'git add -A && git commit -m "fix: safe work"',
     'echo git push',
