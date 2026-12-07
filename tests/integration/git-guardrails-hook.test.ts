@@ -493,8 +493,8 @@ describe('git-guardrails hook', () => {
     "echo $(( `echo ')'` ))",
     // An apostrophe inside a substitution in double quotes is text of the substitution: both readings end at the same '))'.
     "echo $(( $(echo \"it's\" | wc -c) ))",
-    // The same text in double quotes, in a here-document body and in an arithmetic expansion is text, which bash does not run; the ordinary
-    // expansions of ${...} and $[...] pass as well.
+    // The same text in double quotes, in a here-document body and in an arithmetic expansion starts no substitution, so bash runs none of it;
+    // the ordinary expansions of ${...} and $[...] pass as well.
     'echo "${x:-<(git push origin main)}"',
     'echo "${x:-<(sort a)}"',
     "cat <<EOF\ndon't ${x:-<(git push origin main)}\nEOF",
@@ -510,7 +510,7 @@ describe('git-guardrails hook', () => {
     "echo $(( $'()' ))",
     "cat <<'EOF'\n${x:-$'$(git push origin main)'}\nEOF",
     "cat <<\"EOF\"\n${x:-$'$(git push origin main)'}\nEOF",
-    // Outside a here-document and quotes, an ANSI-C word is an argument as before, and a parameter default with no quote is plain text.
+    // Outside a here-document and quotes, an ANSI-C word is an argument as before.
     "echo $'a\\nb'",
   ];
 

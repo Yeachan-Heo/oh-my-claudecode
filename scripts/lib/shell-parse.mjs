@@ -51,8 +51,8 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together, the $[.
 // here-document or a process substitution there).
 // It also marks a backslash-newline between '<' or '>' and '(' inside an extglob or array group (what: '<('), where bash reads a process substitution.
 // It also marks a '<(' or '>(' in an unquoted ${...}, with or without a backslash-newline between '<' or '>' and '(' (what: '<('): bash reads a process
-// substitution in the word of a parameter expansion, and this lexer does not read one there. Inside double quotes, in a here-document body and in
-// $[...], $((...)) or (( )), the '<' and '>' are text: bash treats an arithmetic expression as double-quoted, so no substitution is marked there.
+// substitution in the word of a parameter expansion, and this lexer does not read one there. Inside double quotes and in a here-document body the '<'
+// and '>' are text. In $[...], $((...)) or (( )) they start no substitution either: bash treats an arithmetic expression as double-quoted, and there '<' is an operator.
 // It also marks a here-document delimiter with a backslash-newline (what: '<<'): bash joins it into the word, and whether the joined word
 // counts as quoted is not decided here.
 // It also marks a $'...' inside ${...}, $((...)) or $[...] that sits in double quotes or in an unquoted here-document body (a $[...] anywhere) and whose text holds a dollar, a back quote, a double quote, the
@@ -641,7 +641,7 @@ class BashLexer {
   // nests (a '[' for $[...], null for ${...}). quoted says how bash reads the quotes and the '<' or '>' of the text. false: an unquoted
   // text, where a single quote opens a quote and a '<(' or '>(' is a process substitution that this lexer does not read there, so it is refused.
   // true: the text of double quotes, of a here-document body, of $[...], $((...)) or (( )), which bash reads as double-quoted: a single
-  // quote is data and a '<' or '>' is text. A $'...' is read as ANSI-C in both (the CR check of shell-checks.mjs expects it); a text that
+  // quote is data, and a '<' or '>' starts no substitution (in $[...] and in the arithmetic expansions it is an operator). A $'...' is read as ANSI-C in both (the CR check of shell-checks.mjs expects it); a text that
   // holds structure there is ambiguous (ansiHoldsStructure). The probes that find the end of $[...] or of an arithmetic expression read
   // it with quoted false and drop their errors (probe), so the parse itself keeps the quoted reading of those texts.
   // Unclosed: closed: false, and this.i is at the end of the text.

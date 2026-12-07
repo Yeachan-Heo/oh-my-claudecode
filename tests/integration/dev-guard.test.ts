@@ -226,7 +226,7 @@ const BLOCKED: string[] = [
 
 // Commands the guard must let through. Text only, never executed.
 const ALLOWED: string[] = [
-  // a process substitution in double quotes or in an arithmetic expansion is text, and no write runs
+  // a '<(' in double quotes or in an arithmetic expansion starts no substitution, and no write runs
   'echo "${x:-<(rm /dev/null)}"', 'echo $[1<(2)]', 'echo $(( ${x:-<(2)} ))', 'echo "${x:-<(sort a)}"', 'echo $[ ${x:-<(2)} ]',
   // a joined $( ) that redirects to an allowed sink stays allowed
   'echo "$\\\n(echo x > /dev/null)"',
