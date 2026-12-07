@@ -144,7 +144,7 @@ describe('jev-breaker: the breaker file at a named pipe', () => {
   });
 });
 
-describe('jev-breaker: the breaker lock at a named pipe', () => {
+describe('jev-breaker: the breaker lock at a named pipe or a directory', () => {
   // The hook deadline ends the wait 760 ms after the call. A pipe judged by its mtime would still be a held lock then: it is
   // stale only 1 s after it was made, which is why the pipe is created in the child right before the call. The control's lock
   // is stamped 300 ms ahead of the clock, so it stays fresh at the deadline even on a slow runner.
@@ -167,6 +167,24 @@ describe('jev-breaker: the breaker lock at a named pipe', () => {
     expect(lstatSync(join(dir, 'breaker.json')).isFile()).toBe(true);
   });
 
+  it.skipIf(process.platform === 'win32')('a directory at the lock path is no lock either: it is set aside, the breaker opens at once, and the lock path is free afterwards', () => {
+    const run = runChild(
+      `const fs = await import('node:fs');\n` +
+        `const lib = await import(${J(BREAKER_URL)});\n` +
+        `const now = Date.now();\n` +
+        `const lock = ${J(join(dir, 'breaker.json.lock'))};\n` +
+        `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, timeoutLow: false, hookDeadline: now + 700, settleMs: 0 };\n` +
+        `fs.mkdirSync(lock);\n` +
+        `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now, 'compaction') ?? null;\n` +
+        `process.stdout.write(JSON.stringify({ opened, lockLeft: fs.existsSync(lock) }));`,
+    );
+    expect(run.status, `the call returns: ${run.detail}`).toBe(0);
+    const result = JSON.parse(run.stdout);
+    expect(result.opened, 'the breaker is written before the deadline').toMatchObject({ reason: 'timeout' });
+    expect(result.lockLeft, 'the directory is moved aside and the lock is released').toBe(false);
+    expect(lstatSync(join(dir, 'breaker.json')).isFile()).toBe(true);
+  });
+
   it.skipIf(process.platform === 'win32')('a regular lock that is fresh holds the breaker back until the deadline (control)', () => {
     const run = runChild(
       `const fs = await import('node:fs');\n` +
@@ -184,7 +202,7 @@ describe('jev-breaker: the breaker lock at a named pipe', () => {
   });
 });
 
-describe('jev-pool: the reservation files at a named pipe', () => {
+describe('jev-pool: the reservation files at a named pipe or a directory', () => {
   // The reservation check of the session launcher and of the agent pool, run in a child process like the cases above.
   const reserveSessionIn = (folder: string, now: number): string =>
     `const pool = await import(${J(POOL_URL)});\n` +
@@ -209,11 +227,21 @@ describe('jev-pool: the reservation files at a named pipe', () => {
     expect(JSON.parse(run.stdout)).toEqual({ ok: false, inFlight: 1, reserved: false });
   });
 
+  it.skipIf(process.platform === 'win32')('a directory named with .json in pool-sessions is no launch in flight: the launcher is granted, and the directory stays', () => {
+    mkdirSync(join(dir, 'pool-sessions'));
+    const folder = join(dir, 'pool-sessions', 'stray.json');
+    mkdirSync(folder);
+    const run = runChild(reserveSessionIn(dir, Date.now()));
+    expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ ok: true, inFlight: 0, reserved: true });
+    expect(lstatSync(folder).isDirectory(), 'the directory is not removed').toBe(true);
+  });
+
   // One agent slot in total: the reservation is granted only when the entries in the folder take no slot.
   const reserveAgentIn = (folder: string, now: number): string =>
     `const pool = await import(${J(POOL_URL)});\n` +
     `const r = pool.reserveAgent({ dir: ${J(folder)}, sessionId: 'probe', toolUseId: 'tool', subagentType: 'general-purpose', now: ${now}, env: { OMC_JEV_POOL_MAX_AGENTS: '1' } });\n` +
-    `process.stdout.write(JSON.stringify({ ok: r.ok, occupied: r.occupied }));`;
+    `process.stdout.write(JSON.stringify({ ok: r.ok, occupied: r.occupied, reserved: typeof r.file === 'string' }));`;
 
   it.skipIf(process.platform === 'win32')('a pipe in pool-agents is neither counted nor removed, even when it is older than the alive TTL', () => {
     mkdirSync(join(dir, 'pool-agents'));
@@ -223,7 +251,7 @@ describe('jev-pool: the reservation files at a named pipe', () => {
     utimesSync(fifo, old, old);
     const run = runChild(reserveAgentIn(dir, Date.now()));
     expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
-    expect(JSON.parse(run.stdout)).toEqual({ ok: true, occupied: 0 });
+    expect(JSON.parse(run.stdout)).toEqual({ ok: true, occupied: 0, reserved: true });
     expect(lstatSync(fifo).isFIFO(), 'the pipe is not removed by the sweep').toBe(true);
   });
 
@@ -235,12 +263,22 @@ describe('jev-pool: the reservation files at a named pipe', () => {
     utimesSync(file, old, old);
     const run = runChild(reserveAgentIn(dir, Date.now()));
     expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
-    expect(JSON.parse(run.stdout)).toEqual({ ok: true, occupied: 0 });
+    expect(JSON.parse(run.stdout)).toEqual({ ok: true, occupied: 0, reserved: true });
     expect(existsSync(file), 'the stale corrupt file is swept').toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('a directory named with .json in pool-agents is neither counted nor removed', () => {
+    mkdirSync(join(dir, 'pool-agents'));
+    const folder = join(dir, 'pool-agents', 'stray.json');
+    mkdirSync(folder);
+    const run = runChild(reserveAgentIn(dir, Date.now()));
+    expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ ok: true, occupied: 0, reserved: true });
+    expect(lstatSync(folder).isDirectory(), 'the directory is not removed').toBe(true);
   });
 });
 
-describe('jev-delivery: the daily check lock at a named pipe or a directory', () => {
+describe('jev-delivery: the daily check lock at a named pipe, a directory or a link', () => {
   // The claim of the daily check runs in a child process, with a fake worker that is counted. `setup` prepares the lock path
   // (`lock` in the script) before the claim. The lock is read back afterwards: a claimed lock is a new regular file.
   const dailyCheckIn = (setup: string): string => {
@@ -255,30 +293,51 @@ describe('jev-delivery: the daily check lock at a named pipe or a directory', ()
       `const deliveryDir = ${J(join(configDir, '.omc', 'jev-delivery'))};\n` +
       `fs.mkdirSync(deliveryDir, { recursive: true });\n` +
       `const lock = g.dailyStatePath(configDir, logDir, 'daily.lock');\n` +
+      `const keep = ${J(join(dir, 'keep.txt'))};\n` +
       `${setup}\n` +
       `let spawns = 0;\n` +
       `g.startDailyCheck(deliveryDir, configDir, logDir, {}, Date.now(), () => { spawns += 1; return { on() {}, unref() {} }; });\n` +
       `const isFile = fs.lstatSync(lock).isFile();\n` +
-      `process.stdout.write(JSON.stringify({ spawns, isFile, text: isFile ? fs.readFileSync(lock, 'utf8') : null }));`
+      `const asides = fs.readdirSync(deliveryDir).filter((name) => name.endsWith('.aside')).length;\n` +
+      `const kept = fs.existsSync(keep) ? fs.readFileSync(keep, 'utf8') : null;\n` +
+      `process.stdout.write(JSON.stringify({ spawns, isFile, text: isFile ? fs.readFileSync(lock, 'utf8') : null, asides, kept }));`
     );
   };
 
   it.skipIf(process.platform === 'win32')('a pipe at the lock is no check in progress: the check starts and the pipe is replaced by the claimed lock', () => {
     const run = runChild(dailyCheckIn(`cp.execFileSync('mkfifo', [lock]);`));
     expect(run.status, `the claim returns (a create or a read that waits for a pipe never ends): ${run.detail}`).toBe(0);
-    expect(JSON.parse(run.stdout)).toEqual({ spawns: 1, isFile: true, text: '' });
+    expect(JSON.parse(run.stdout)).toEqual({ spawns: 1, isFile: true, text: '', asides: 0, kept: null });
   });
 
   it.skipIf(process.platform === 'win32')('a directory at the lock is no check in progress: an empty one is removed and the check starts', () => {
     const run = runChild(dailyCheckIn(`fs.mkdirSync(lock);`));
     expect(run.status, `the claim returns: ${run.detail}`).toBe(0);
-    expect(JSON.parse(run.stdout)).toEqual({ spawns: 1, isFile: true, text: '' });
+    expect(JSON.parse(run.stdout)).toEqual({ spawns: 1, isFile: true, text: '', asides: 0, kept: null });
   });
 
   it('a fresh regular lock holds the daily check back (control)', () => {
     const run = runChild(dailyCheckIn(`fs.writeFileSync(lock, 'held', 'utf8');`));
     expect(run.status, `the claim returns: ${run.detail}`).toBe(0);
-    expect(JSON.parse(run.stdout)).toEqual({ spawns: 0, isFile: true, text: 'held' });
+    expect(JSON.parse(run.stdout)).toEqual({ spawns: 0, isFile: true, text: 'held', asides: 0, kept: null });
+  });
+
+  it.skipIf(process.platform === 'win32')('a directory with content at the lock is set aside, not removed: the check starts, and the content stays aside', () => {
+    const run = runChild(dailyCheckIn(`fs.mkdirSync(lock); fs.writeFileSync(lock + '/inner.txt', 'x', 'utf8');`));
+    expect(run.status, `the claim returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ spawns: 1, isFile: true, text: '', asides: 1, kept: null });
+  });
+
+  it.skipIf(process.platform === 'win32')('a link at the lock is no check in progress: the link is removed, its target is not touched, and the check starts', () => {
+    const run = runChild(dailyCheckIn(`fs.writeFileSync(keep, 'keep', 'utf8'); fs.symlinkSync(keep, lock);`));
+    expect(run.status, `the claim returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ spawns: 1, isFile: true, text: '', asides: 0, kept: 'keep' });
+  });
+
+  it('a stale regular lock is reclaimed and the check starts (control for the reclaim path)', () => {
+    const run = runChild(dailyCheckIn(`fs.writeFileSync(lock, 'old', 'utf8'); const old = new Date(Date.now() - 2 * 3_600_000); fs.utimesSync(lock, old, old);`));
+    expect(run.status, `the claim returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ spawns: 1, isFile: true, text: '', asides: 0, kept: null });
   });
 });
 
