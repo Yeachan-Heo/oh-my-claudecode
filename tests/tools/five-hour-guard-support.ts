@@ -20,6 +20,8 @@ export const SLOTS_LIB = join(REPO, 'scripts', 'provider', 'lib', 'slots.cjs'); 
 
 const probe = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' });
 export const HAS_PYTHON3 = probe.status === 0;
+// POSIX file modes, signals and links have no counterpart on Windows: the tests of those are skipped there (tools/five-hour-guard/README.md, Requirements and platforms)
+export const IS_WINDOWS = process.platform === 'win32';
 if (!HAS_PYTHON3) console.warn('five-hour guard tests are skipped: python3 is not available');
 /** Absolute path of the python3 that runs the scripts (the settings tool writes it into the hook command). */
 export const PYBIN = HAS_PYTHON3 ? probe.stdout.trim() : 'python3';

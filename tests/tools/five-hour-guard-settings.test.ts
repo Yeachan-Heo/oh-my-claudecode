@@ -7,7 +7,7 @@ import { chmodSync, copyFileSync, existsSync, rmSync, readFileSync, linkSync, ls
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  ENV, CONFIG_DIR, ENTRY_MODULE, GUARD as GUARD_SCRIPT, HAS_PYTHON3, HOOK, PYBIN, SETTINGS_TOOL, TMP, cleanup, fixture, readJson, readText, runCommand, runPyCode, runSync, sleep,
+  ENV, CONFIG_DIR, ENTRY_MODULE, GUARD as GUARD_SCRIPT, HAS_PYTHON3, HOOK, IS_WINDOWS, PYBIN, SETTINGS_TOOL, TMP, cleanup, fixture, readJson, readText, runCommand, runPyCode, runSync, sleep,
   writePause, type Fixture,
 } from './five-hour-guard-support.js';
 
@@ -82,7 +82,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     `[ -f ${quote(f.pause)} ] && [ -f ${quote(HOOK)} ] && [ -r ${quote(HOOK)} ] && [ -x ${quote(python)} ] || exit 0; exec ${quote(python)} -I ${quote(HOOK)} --pause-file ${quote(f.pause)} --log ${quote(f.hookLog)} # five-hour-guard-entry`;
   const write = (f: Fixture, doc: unknown) => writeFileSync(f.settings, JSON.stringify(doc, null, 2) + '\n', 'utf8');
 
-  it('check, add, add again, remove: backup, atomic replace, rest of the file unchanged', () => {
+  it.skipIf(IS_WINDOWS)('check, add, add again, remove: backup, atomic replace, rest of the file unchanged', () => {
     const f = fixture('settings-basic');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
@@ -140,7 +140,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect({ ...readJson(f.settings), hooks: null }).toEqual({ ...base(), hooks: null });
   });
 
-  it('the written command lets the call through when the hook script cannot be read: Python would exit 2, the status that blocks the tool call', () => {
+  it.skipIf(IS_WINDOWS)('the written command lets the call through when the hook script cannot be read: Python would exit 2, the status that blocks the tool call', () => {
     const f = fixture('settings-hook-unreadable');
     write(f, base());
     const hook = join(f.dir, 'five-hour-guard-hook.py');
@@ -183,7 +183,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(readText(f.hookLog)).toMatch(/hold-end other000 Bash waited=\d+s/);
   });
 
-  it('the interpreter defaults to the path the tool was started with, not to a fixed one', () => {
+  it.skipIf(IS_WINDOWS)('the interpreter defaults to the path the tool was started with, not to a fixed one', () => {
     const f = fixture('settings-python');
     write(f, base());
     const link = join(f.dir, 'python-link'); // another name for the same interpreter: only "the one that runs the tool" gives this path
@@ -210,7 +210,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(readJson(shared.settings).hooks.PreToolUse, 'the foreign hook of the shared group stays').toEqual([{ matcher: 'Bash', hooks: [{ type: 'command', command: '/x/foreign-audit.py' }] }]);
   });
 
-  it('a settings.json that is a symbolic link is written through: the file it points to gets the entry, the link stays a link', () => {
+  it.skipIf(IS_WINDOWS)('a settings.json that is a symbolic link is written through: the file it points to gets the entry, the link stays a link', () => {
     const f = fixture('settings-symlink');
     const real = join(f.dir, 'dotfiles');
     mkdirSync(real);
@@ -263,7 +263,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(backups(a.f), 'no backup of a file that was not replaced').toHaveLength(0);
   });
 
-  it('a mode that another program changes while the tool works is kept: the snapshot holds the mode, so the file is read again instead of replaced with the old mode', () => {
+  it.skipIf(IS_WINDOWS)('a mode that another program changes while the tool works is kept: the snapshot holds the mode, so the file is read again instead of replaced with the old mode', () => {
     const f = fixture('settings-race-chmod');
     write(f, base());
     chmodSync(f.settings, 0o644);
@@ -291,7 +291,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(readdirSync(f.dir).some((n) => n.endsWith('.tmp')), 'no temporary file left').toBe(false);
   });
 
-  it('the temporary file and the backup are created readable by the owner only and get the mode of the original before any content is written', () => {
+  it.skipIf(IS_WINDOWS)('the temporary file and the backup are created readable by the owner only and get the mode of the original before any content is written', () => {
     for (const umask of ['0', '77']) {
       const f = fixture(`settings-modes-${umask}`);
       write(f, base());
@@ -310,7 +310,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     }
   });
 
-  it('a missing settings.json: add creates it with mode 0600, remove has nothing to do, check says it is not installed', () => {
+  it.skipIf(IS_WINDOWS)('a missing settings.json: add creates it with mode 0600, remove has nothing to do, check says it is not installed', () => {
     const f = fixture('settings-missing');
     const check = tool(f, 'check');
     expect(check.status).toBe(1);
@@ -394,7 +394,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(readme, 'the holder of the provider pool on Windows').toContain('"pause_command": ["C:\\\\Program Files\\\\nodejs\\\\node.exe", "C:\\\\opt\\\\oh-my-claudecode\\\\scripts\\\\provider\\\\provider-slot-hold.cjs"]');
   });
 
-  it('add refuses an interpreter that cannot run the hook: not executable, or one that fails on the hook (so a successful add can hold calls)', () => {
+  it.skipIf(IS_WINDOWS)('add refuses an interpreter that cannot run the hook: not executable, or one that fails on the hook (so a successful add can hold calls)', () => {
     const f = fixture('settings-interpreter');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
