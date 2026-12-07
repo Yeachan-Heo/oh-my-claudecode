@@ -8654,7 +8654,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
