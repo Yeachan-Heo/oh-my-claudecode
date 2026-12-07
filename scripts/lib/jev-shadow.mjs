@@ -338,12 +338,15 @@ function removeExpiredSweepLocks(markerPath, now = Date.now()) {
   }
 }
 
-function hasActivePreviousSweepLock(markerPath, now = Date.now()) {
+// A pipe, a device, a directory or a link at the path is no sweep lock: Jev creates its locks with O_EXCL and O_NOFOLLOW,
+// so none of those is one of them, and it does not hold the sweep back.
+export function hasActivePreviousSweepLock(markerPath, now = Date.now()) {
   if (!markerPath) return true;
   const currentBucket = Math.floor(now / SWEEP_THROTTLE_MS);
   const previousPath = `${markerPath}.lock-${currentBucket - 1}`;
   try {
     const stats = lstatSync(previousPath);
+    if (!stats.isFile()) return false;
     if (!isOwnedMarkerFile(stats)) return true;
     const pid = Number(readRegularFile(previousPath));
     if (!Number.isSafeInteger(pid) || pid <= 0) {
@@ -356,7 +359,8 @@ function hasActivePreviousSweepLock(markerPath, now = Date.now()) {
       return error?.code !== "ESRCH";
     }
   } catch (error) {
-    return error?.code !== "ENOENT";
+    // A regular file that became a pipe between the lstat and the read is no lock either (ENOTREG).
+    return error?.code !== "ENOENT" && error?.code !== "ENOTREG";
   }
 }
 
