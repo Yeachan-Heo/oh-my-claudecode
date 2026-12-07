@@ -48,6 +48,17 @@ const PARALLEL = '\u0002parallel';
 const SHELL_NAMES = new Set(['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'mksh', 'rbash', 'yash', 'fish', 'csh', 'tcsh']);
 // A positional parameter ($0, $1, $@, $*, ${1}, ${@}...): its value is a word after the shell text, or the input of xargs.
 const POSITIONAL = /\$(?:[0-9@*]|\{[0-9@*])/;
+// The options of a shell that take their value as the next word (bash -o NAME, bash --rcfile FILE); fish also takes -C CMD and --init-command CMD.
+const SHELL_VALUE_OPTIONS = ['-o', '-O', '+o', '+O', '--rcfile', '--init-file'];
+const FISH_VALUE_OPTIONS = [...SHELL_VALUE_OPTIONS, '-C', '--init-command'];
+// The options of GNU parallel that take their value as the next word, from its manual; not checked on a live parallel. A long option written with =
+// and a short option with its value in the same word take no next word. A value option that is not listed hides the word after it from the command
+// position; the scan of the words before the input still reads a git word there.
+const PARALLEL_VALUE_OPTIONS = new Set([
+  '-a', '--arg-file', '-B', '--basefile', '--block', '--colsep', '--delay', '-d', '--delimiter', '--env', '-E', '--halt', '--header', '-I', '-j', '--jobs',
+  '--joblog', '-L', '--load', '--memfree', '--memsuspend', '-n', '-N', '--nice', '--recend', '--recstart', '--results', '--retries', '--rpl', '-S',
+  '--slf', '--sshlogin', '--sshloginfile', '--sshdelay', '--ssh', '--tagstring', '--timeout', '--tmpdir', '--workdir', '--wd',
+]);
 
 const GUARDED_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
 
@@ -321,9 +332,14 @@ function wrapperText(name, tokens, i, option) {
 }
 
 // The replace string of xargs for the option word a: -I STR (the rest of the word, or the next word: next), -i[STR] and --replace[=STR] (STR is {} when
-// none is given). Read as dev-guard.mjs reads them. Undefined when a is not one of them.
+// none is given). An unambiguous prefix of --replace (--rep=@) is that option too, as getopt_long reads it. Undefined when a is not one of them.
 function replaceOption(spec, a, next) {
-  if (a.startsWith('--')) return a === '--replace' ? '{}' : a.startsWith('--replace=') ? a.slice('--replace='.length) : undefined;
+  if (a.startsWith('--')) {
+    const eq = a.indexOf('=');
+    const name = eq === -1 ? a : a.slice(0, eq);
+    if (name.length < 3 || !'--replace'.startsWith(name)) return undefined;
+    return eq === -1 ? '{}' : a.slice(eq + 1);
+  }
   for (let k = 1; k < a.length; k += 1) {
     if (a[k] === 'I') return k < a.length - 1 ? a.slice(k + 1) : (next ?? '');
     if (a[k] === 'i') return k < a.length - 1 ? a.slice(k + 1) : '{}';
@@ -386,8 +402,9 @@ function skipWrapper(tokens, at, name, spec) {
   return { index: i + (spec.skip ?? 0), replace };
 }
 
-// fed: the command is fed an input of its own (parallel), so its words are read as under xargs.
-function commandStart(tokens, fed = false) {
+// fed: the command is fed an input of its own (parallel), so its words are read as under xargs. inputReplace: the replace string of that input (-I of
+// parallel), when there is one; the default {} is always a replace string.
+function commandStart(tokens, fed = false, inputReplace) {
   let index = 0;
   while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index] ?? '')) index += 1;
   while (
@@ -401,7 +418,7 @@ function commandStart(tokens, fed = false) {
   let xargs = fed;
   let wrapped = false; // a wrapper ran before the command: under xargs its operands can be the input, so the command it runs is not known
   let text; // the shell text the wrappers run, when they run one
-  let replace; // the replace string of xargs (-I, -i, --replace), when one is given
+  let replace = inputReplace; // the replace string of xargs (-I, -i, --replace), or of the input of parallel, when one is given
   while (index < tokens.length) {
     if (tokens[index].includes(UNDECODED)) return { executable: UNDECODED, index };
     // Under xargs the words of the input are arguments of the command, and a replace string can be its command word: what runs is unknown.
@@ -476,8 +493,8 @@ const GIT_GLOBAL_VALUE_OPTIONS = new Set([
   '--shallow-file',
 ]);
 
-function gitInvocation(tokens, fed = false) {
-  const command = commandStart(tokens, fed);
+function gitInvocation(tokens, fed = false, inputReplace) {
+  const command = commandStart(tokens, fed, inputReplace);
   if (!command) return null;
   if (command.executable === UNDECODED) return { label: UNDECODED_LABEL };
   if (command.label) return { label: command.label };
@@ -512,33 +529,44 @@ function scanLabel(tokens, from) {
     const word = tokens[j];
     if (word.includes(UNDECODED)) return UNDECODED_LABEL;
     const name = word.split(/[\\/]/).pop().toLowerCase();
+    // su, runuser and sg take the command text as --command=TEXT or -cTEXT (one word once the quotes are removed): that text is a shell text.
+    const attached = /^--command=/.test(word) ? word.slice('--command='.length) : /^-c./.test(word) ? word.slice(2) : null;
     const label =
       (name === 'git' || name === 'git.exe' ? destructiveLabel(tokens.slice(j)) : null) ??
       (SHELL_NAMES.has(name) ? shellLabel(tokens.slice(j)) : null) ??
-      parsedDestructiveLabel(word);
+      parsedDestructiveLabel(word) ??
+      (attached === null ? null : textLabel(attached));
     if (label) return label;
   }
   return null;
 }
 
-// parallel runs its command with the input appended, as xargs does: the input comes after the first :::, or from the standard input. The command
-// is the first word after the options and the numbers of the words before the first :::, and it is read as the command of xargs. A word of the
-// command that holds the replace string (-I STR, or {}) is the input itself, so it is refused.
+// parallel runs its command with the input appended, as xargs does, and the input is the command when no command comes before it (the words before
+// :::, ::::, or -a). The words before the input are scanned like those of a scanned wrapper, so a git form behind an option with a value is read. The
+// command is the first word that is not an option, not the value of a listed option and not a number; it is read as the command of xargs. The -I STR of
+// parallel is its replace string: a command word or a subcommand that holds it is the input itself, so it is refused. A word after the command is an
+// argument, and a replace string there does not make the command unknown.
 function parallelLabel(tokens, from) {
-  const end = tokens.indexOf(':::', from);
-  const command = tokens.slice(from, end === -1 ? tokens.length : end);
-  let replace = '{}';
-  for (let j = 0; j < command.length; j += 1) {
-    if (command[j] === '-I') replace = command[j + 1] ?? '';
-    else if (command[j].startsWith('-I')) replace = command[j].slice(2);
+  let end = from;
+  while (end < tokens.length && !tokens[end].startsWith(':::')) end += 1;
+  const words = tokens.slice(from, end);
+  if (words.some((word) => word.includes(UNDECODED))) return UNDECODED_LABEL;
+  const scanned = scanLabel(words, 0);
+  if (scanned) return scanned;
+  let first = 0;
+  while (first < words.length && (words[first].startsWith('-') || /^\d+$/.test(words[first]))) {
+    first += words[first].startsWith('-') && PARALLEL_VALUE_OPTIONS.has(words[first]) ? 2 : 1; // the value of the option is the next word
   }
-  if (command.some((word) => word.includes(UNDECODED))) return UNDECODED_LABEL;
-  if (command.some((word) => word.includes(replace))) return XARGS_LABEL;
-  const first = command.findIndex((word) => !word.startsWith('-') && !/^\d+$/.test(word));
-  if (first === -1) return null;
-  const label = destructiveLabel(command.slice(first), true);
+  if (first >= words.length) return INPUT_LABEL; // no command: the input is the command
+  let replace = '{}'; // parallel replaces {} by the input, also inside the script of a shell; -I STR replaces that string instead
+  for (let j = 0; j < first; j += 1) {
+    if (words[j] === '-I') replace = words[j + 1] ?? '';
+    else if (words[j].startsWith('-I')) replace = words[j].slice(2);
+  }
+  const command = words.slice(first);
+  const label = destructiveLabel(command, true, replace);
   if (label) return label;
-  const text = shellCommand(command.slice(first), true);
+  const text = shellCommand(command, true, replace);
   return text === null ? null : textLabel(text);
 }
 
@@ -554,22 +582,21 @@ function shellLabel(tokens) {
   return text === null ? null : textLabel(text);
 }
 
-// The script of a shell's -c, the word after the option at index. It is INPUT_TEXT when the input decides it: under xargs, a script that uses
-// the positional parameters or the replace string, or a script that is missing (the input is the script); otherwise, a script that uses the
-// positional parameters while words follow it (their values are those words). What runs is not known then, so it is refused.
-function shellScript(command, tokens, index) {
-  const script = tokens[index + 1];
+// The script of a shell's -c (the word after the option), or the text of its --command=TEXT: INPUT_TEXT when the input decides it. Under xargs, a
+// script that uses the positional parameters or the replace string, or a script that is missing (the input is the script); otherwise, a script that
+// uses the positional parameters while words follow it (followed: their values are those words). What runs is not known then, so it is refused.
+function shellScript(command, script, followed) {
   if (script === undefined) return command.xargs ? INPUT_TEXT : null;
   const fromInput = command.xargs
     ? POSITIONAL.test(script) || (command.replace !== undefined && script.includes(command.replace))
-    : POSITIONAL.test(script) && index + 2 < tokens.length;
+    : POSITIONAL.test(script) && followed;
   return fromInput ? INPUT_TEXT : script;
 }
 
 // The shell text a command runs: the text of its wrappers (eval, env -S, a text option, watch) and the text of a shell's -c, joined with a
-// newline; null when it runs no text. fed: the command is fed an input of its own (parallel), read as under xargs.
-function shellCommand(tokens, fed = false) {
-  const command = commandStart(tokens, fed);
+// newline; null when it runs no text. fed: the command is fed an input of its own (parallel), read as under xargs; inputReplace: its replace string.
+function shellCommand(tokens, fed = false, inputReplace) {
+  const command = commandStart(tokens, fed, inputReplace);
   if (!command) return null;
   const texts = command.text === undefined ? [] : [command.text];
   if (SHELL_NAMES.has(command.executable)) {
@@ -582,13 +609,19 @@ function shellCommand(tokens, fed = false) {
         break;
       }
       if (option === '--') continue;
-      if (['-o', '-O', '+o', '+O', '--rcfile', '--init-file'].includes(option)) {
-        index += 1; // the option takes its value as the next word: bash -o pipefail -c TEXT, bash --rcfile FILE -c TEXT
+      if ((command.executable === 'fish' ? FISH_VALUE_OPTIONS : SHELL_VALUE_OPTIONS).includes(option)) {
+        index += 1; // the option takes its value as the next word: bash -o pipefail -c TEXT, bash --rcfile FILE -c TEXT, fish -C FILE -c TEXT
         continue;
       }
-      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(option)) {
+      // --command=TEXT is fish's long form of -c: the text is in the same word, and the words after it are its positional parameters.
+      if (option.startsWith('--command=')) {
         scripted = true;
-        const script = shellScript(command, tokens, index);
+        texts.push(shellScript(command, option.slice('--command='.length), index + 1 < tokens.length));
+        break;
+      }
+      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(option) || option === '--command') {
+        scripted = true;
+        const script = shellScript(command, tokens[index + 1], index + 2 < tokens.length);
         if (script !== null) texts.push(script);
         break;
       }
@@ -631,8 +664,8 @@ function containsForceFlag(options, valueOptions = []) {
 // The subcommands whose flags and pathspecs decide the verdict: an undecoded argument of one of them may be such a flag or pathspec.
 const DESTRUCTIVE_SUBCOMMANDS = new Set(['reset', 'clean', 'branch', 'checkout', 'restore']);
 
-function destructiveLabel(tokens, fed = false) {
-  const invocation = gitInvocation(tokens, fed);
+function destructiveLabel(tokens, fed = false, inputReplace) {
+  const invocation = gitInvocation(tokens, fed, inputReplace);
   if (!invocation) return null;
   if (invocation.label) return invocation.label;
 
