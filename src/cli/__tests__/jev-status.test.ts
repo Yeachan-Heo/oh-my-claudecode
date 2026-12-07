@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { breakerSettings, minuteKey } from '../../../scripts/lib/jev-breaker.mjs';
-import { collectJevStatus, jevEnvironment, jevStatusCommand, renderJevStatus, type JevRegistry } from '../commands/jev-status.js';
+import { jevEnvironment } from '../../hooks/jev/live-state.js';
+import { collectJevStatus, jevStatusCommand, renderJevStatus, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-test-SECRET-KEY-8f3a2c91';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';

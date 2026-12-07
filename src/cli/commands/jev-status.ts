@@ -7,29 +7,28 @@
  * key, only whether one is set.
  */
 
-import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
-import { breakerSettings, grantedThisMinute, readBreaker } from '../../../scripts/lib/jev-breaker.mjs';
+import { grantedThisMinute } from '../../../scripts/lib/jev-breaker.mjs';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
-import { ACTIVATED_POINTS, NAMED_ONLY_POINTS, parseJevConfig, pointState, type JevConfig } from '../../hooks/jev/config.js';
+import { NAMED_ONLY_POINTS, parseJevConfig, type JevConfig, type JevCoreConfig } from '../../hooks/jev/config.js';
+import {
+  jevEnvironment,
+  readJevLiveState,
+  readPointStates,
+  type JevPointLiveState,
+  type JevPointState,
+  type JevSettingsFile,
+} from '../../hooks/jev/live-state.js';
 import { JUDGMENT_POINTS } from '../../hooks/jev/points.js';
-import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { JEV_POINTS } from '../../../scripts/lib/jev-points.mjs';
 import type { JevPointStatus as RegistryStatus } from '../../../scripts/lib/jev-points.mjs';
-
-export type JevPointState = 'off' | 'shadow' | 'active';
 
 /** The fields of the judgment-point registry this command reads; `JEV_POINTS` has them. */
 export type JevRegistry = Readonly<Partial<Record<string, { status: RegistryStatus; calibrationModel: string }>>>;
 
 /** The calibration version the registry records when it has none. */
 export const NOT_RECORDED = 'not recorded';
-
-/** The settings file the Jev variables of its env block were read from, and what was found there. */
-export interface JevSettingsFile {
-  path: string;
-  state: 'read' | 'not found' | 'unreadable';
-}
 
 export interface JevPointStatus {
   name: string;
@@ -80,12 +79,16 @@ export function jevPointNames(): string[] {
   return [...declared, ...[...NAMED_ONLY_POINTS].filter((name) => !declared.includes(name))];
 }
 
-export function jevPointStates(config: JevConfig, registry: JevRegistry = JEV_POINTS): JevPointStatus[] {
-  return jevPointNames().map((name) => {
-    const entry = registry[name];
+export function jevPointStates(config: JevCoreConfig, registry: JevRegistry = JEV_POINTS): JevPointStatus[] {
+  return jevPointStatuses(readPointStates(config, jevPointNames()), registry);
+}
+
+function jevPointStatuses(points: JevPointLiveState[], registry: JevRegistry): JevPointStatus[] {
+  return points.map((point) => {
+    const entry = registry[point.name];
     return {
-      name,
-      state: pointState(name, config, ACTIVATED_POINTS),
+      name: point.name,
+      state: point.state,
       registryStatus: entry?.status ?? null,
       calibrationModel: entry?.calibrationModel ?? NOT_RECORDED,
     };
@@ -125,39 +128,6 @@ export function holdsPartOfKey(text: string, apiKey: string | null): boolean {
     if (squeezed.includes(key.slice(start, start + size))) return true;
   }
   return false;
-}
-
-/** The Jev variables: TYPESAFE_API_KEY and every OMC_JEV* name. */
-function isJevName(name: string): boolean {
-  return name === 'TYPESAFE_API_KEY' || name.startsWith('OMC_JEV');
-}
-
-/**
- * The environment the Jev commands read: the process environment first, then the Jev variables of the env block
- * of the settings file (settings.json in the Claude Code configuration directory, the file the rest of the CLI
- * reads). A variable the process environment sets to a non-empty value keeps it; an unset or empty one takes the
- * settings value. Claude Code starts the hooks with the same env block, so both read the same values. Project
- * settings (.claude/settings.json) are not read.
- */
-export function jevEnvironment(
-  processEnv: NodeJS.ProcessEnv,
-  settingsPath: string = join(getClaudeConfigDir(), 'settings.json'),
-): { env: NodeJS.ProcessEnv; settingsFile: JevSettingsFile } {
-  let block: Record<string, unknown> = {};
-  let state: JevSettingsFile['state'] = 'read';
-  try {
-    const settings: unknown = JSON.parse(readFileSync(settingsPath, 'utf8'));
-    const envBlock = settings !== null && typeof settings === 'object' ? (settings as { env?: unknown }).env : undefined;
-    if (envBlock !== null && typeof envBlock === 'object' && !Array.isArray(envBlock)) block = envBlock as Record<string, unknown>;
-  } catch (error) {
-    state = (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'not found' : 'unreadable';
-  }
-  const env: NodeJS.ProcessEnv = { ...processEnv };
-  for (const [name, value] of Object.entries(block)) {
-    if (!isJevName(name) || (typeof value !== 'string' && typeof value !== 'number')) continue;
-    if (env[name] === undefined || env[name] === '') env[name] = String(value);
-  }
-  return { env, settingsFile: { path: settingsPath, state } };
 }
 
 function parseRow(line: string): LogRow | undefined {
@@ -205,10 +175,11 @@ export function collectJevStatus(
   settingsFile: JevSettingsFile | null = null,
 ): JevStatus {
   const config = parseJevConfig(env);
-  const points = jevPointStates(config, registry);
+  const live = readJevLiveState(env, config, jevPointNames(), now);
+  const points = jevPointStatuses(live.points, registry);
   const state = points.reduce<JevPointState>((top, point) => (STATE_RANK[point.state] > STATE_RANK[top] ? point.state : top), 'off');
-  const settings = breakerSettings(env, config.endpoint, config.apiKey);
-  const open = readBreaker(settings, now);
+  const settings = live.breaker;
+  const open = live.open;
   const limit = settings?.maxRpm;
   const rows = readLogRows(join(config.logDir, 'shadow.jsonl'));
   const served = rows.findLast((row) => typeof row.model === 'string' && row.model !== '');

@@ -15,7 +15,8 @@ import { parseJevConfig, type JevConfig } from '../../hooks/jev/config.js';
 import { serializeQuestions } from '../../hooks/jev/client.js';
 import type { JevQuestions } from '../../hooks/jev/types.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
-import { displayEndpoint, jevEnvironment, jevPointStates, NOT_RECORDED, shownUnlessKey, holdsPartOfKey, type JevPointStatus, type JevRegistry } from './jev-status.js';
+import { jevEnvironment } from '../../hooks/jev/live-state.js';
+import { displayEndpoint, jevPointStates, NOT_RECORDED, shownUnlessKey, holdsPartOfKey, type JevPointStatus, type JevRegistry } from './jev-status.js';
 
 const PROBE_QUESTIONS: JevQuestions = {
   probe: {
