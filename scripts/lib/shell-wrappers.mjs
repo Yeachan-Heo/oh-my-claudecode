@@ -11,23 +11,36 @@ export const DEV_WRAPPERS = {
   xargs: { val: ['-n', '-I', '-L', '-P', '-d', '-E', '-s', '-a', '--max-args', '--max-procs', '--delimiter', '--max-chars', '--arg-file', '--process-slot-var'], opt: 'lei' }, // opt: -l, -e and -i (and their long forms) take an attached value only, so the rest of a cluster after them is that value
 };
 
-// The wrappers the git guard reads: DEV_WRAPPERS plus the names of the provider guard's list (provider-bash-guard.cjs) that DEV_WRAPPERS
-// does not hold. A text option (env -S, the -c of flock, script and su) gives the shell text the wrapper runs; watch runs the words after its
-// options as a shell text. Every other wrapper is skipped with its options; the options that take a value take it as the table says.
+// A long option of a wrapper written as a prefix takes its value in the next word too (measured: env --unse, nice --a, timeout --s, stdbuf --o and xargs --process
+// do); a prefix that two options share makes the tool stop with an error, so it does not matter how it is read.
+export const wrapperTakesValue = (val, a) => val.includes(a) || (a.startsWith('--') && a.length > 2 && !a.includes('=') && val.some((v) => v.startsWith(a)));
+
+// The wrappers the git guard reads: DEV_WRAPPERS, and the entries below. The flags of an entry, read by git-guardrails.mjs:
+//   text: the options whose value is a shell text (env -S, the -c of flock and script);
+//   joined: the words after the options are a shell text (watch);
+//   shell: the options that make the words after the options a shell text, joined as sudo joins them (sudo -s, -i, --login, --shell);
+//   input: the command is fed the input of xargs: its command is the first word after the options, and the options are read as xargs' (xargs, gxargs);
+//   replace: the options that name the replace string of the input: -I STR, -i[STR] and --replace[=STR] (xargs, gxargs);
+//   parallel: the command is the first word that is not an option or a number, before the first :::, and it is fed the input (parallel);
+//   scan: the options are not read. Every word after the wrapper is read where it stands (scanLabel in git-guardrails.mjs): a git word starts a git
+//         command, a shell word starts its text, and a word that holds shell syntax is read as the text it holds. The wrappers whose options take a
+//         value (strace, unshare, su) and the wrappers whose operands name a command (find -exec, sg, runuser) are scanned, not read by a table.
+// A wrapper that is in neither table is read by its own name: a git command behind its options is not seen (known limit, see docs/HOOKS.md).
+const SCAN = { scan: true, val: [] };
 export const GIT_WRAPPERS = {
   ...DEV_WRAPPERS,
+  xargs: { ...DEV_WRAPPERS.xargs, input: true, replace: true },
+  gxargs: { ...DEV_WRAPPERS.xargs, input: true, replace: true },
+  gtimeout: DEV_WRAPPERS.timeout,
+  gnice: DEV_WRAPPERS.nice,
   env: { ...DEV_WRAPPERS.env, text: ['-S', '--split-string'] },
+  sudo: { ...DEV_WRAPPERS.sudo, shell: ['-s', '-i', '--login', '--shell'] },
   chrt: { val: ['-T', '--sched-runtime', '-P', '--sched-period', '-D', '--sched-deadline'], skip: 1 },
   taskset: { val: [], skip: 1 },
   flock: { val: ['-E', '--conflict-exit-code', '-w', '--timeout'], skip: 1, text: ['-c', '--command'] },
   script: { val: ['-E', '--echo', '-I', '--log-in', '-O', '--log-out', '-B', '--log-io', '-T', '--log-timing'], opt: 't', skip: 1, text: ['-c', '--command'] },
-  su: { val: ['-g', '--group', '-G', '--supp-group', '-s', '--shell', '-w', '--whitelist-environment'], skip: 1, text: ['-c', '--command'] },
   watch: { val: ['-n', '--interval'], joined: true },
-  strace: { val: ['-a', '-b', '-e', '-E', '-I', '-o', '-O', '-p', '-P', '-s', '-S', '-u', '-X'] },
-  ltrace: { val: ['-a', '-A', '-e', '-l', '-n', '-o', '-p', '-s', '-u', '-w'] },
-  unshare: { val: ['-R', '--root', '-w', '--wd', '-S', '--setuid', '-G', '--setgid', '--propagation', '--map-user', '--map-group'] },
+  parallel: { val: [], parallel: true },
+  find: SCAN, su: SCAN, strace: SCAN, ltrace: SCAN, unshare: SCAN, chroot: SCAN, nsenter: SCAN, runuser: SCAN, pkexec: SCAN, 'systemd-run': SCAN,
+  firejail: SCAN, bwrap: SCAN, setpriv: SCAN, prlimit: SCAN, numactl: SCAN, fakeroot: SCAN, unbuffer: SCAN, caffeinate: SCAN, arch: SCAN, sg: SCAN,
 };
-
-// A long option of a wrapper written as a prefix takes its value in the next word too (measured: env --unse, nice --a, timeout --s, stdbuf --o and xargs --process
-// do); a prefix that two options share makes the tool stop with an error, so it does not matter how it is read.
-export const wrapperTakesValue = (val, a) => val.includes(a) || (a.startsWith('--') && a.length > 2 && !a.includes('=') && val.some((v) => v.startsWith(a)));
