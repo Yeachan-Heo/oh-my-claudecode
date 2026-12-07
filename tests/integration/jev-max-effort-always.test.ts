@@ -243,7 +243,7 @@ describe("pre-tool-enforcer.mjs: OMC_JEV_MAX_EFFORT_ALWAYS caps every explicit T
     it.each([
       ["the point is off", { OMC_JEV: undefined }],
       ["OMC_JEV=off", { OMC_JEV: "off" }],
-      ["there is no TYPESAFE_API_KEY", { TYPESAFE_API_KEY: undefined }],
+      ["there is no TYPESAFE_API_KEY and the endpoint is remote", { TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: "https://jev.example.test/v1/systemone" }],
     ])("leaves an explicit effort above the cap as it was when %s", async (_label, extraEnv) => {
       const input = agentInput({ effort: "max" });
       expect(await routedInput(input, extraEnv)).toEqual(input.tool_input);
@@ -288,7 +288,7 @@ describe("pre-tool-enforcer.mjs: OMC_JEV_MAX_EFFORT_ALWAYS caps every explicit T
     it.each([
       ["the point is off", { OMC_JEV: undefined }],
       ["OMC_JEV=off", { OMC_JEV: "off" }],
-      ["there is no TYPESAFE_API_KEY", { TYPESAFE_API_KEY: undefined }],
+      ["there is no TYPESAFE_API_KEY and the endpoint is remote", { TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: "https://jev.example.test/v1/systemone" }],
     ])("caps an explicit effort when %s, and changes nothing else", async (_label, extraEnv) => {
       const input = agentInput({ effort: "max" });
       expect(await routedInput(input, { ...ALWAYS, ...extraEnv })).toEqual({ ...input.tool_input, effort: "high" });
