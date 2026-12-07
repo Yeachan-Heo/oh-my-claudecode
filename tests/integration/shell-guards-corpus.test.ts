@@ -191,15 +191,26 @@ function sameSubcommands(a: string[][] | null, b: string[][] | null): boolean {
 }
 
 let gitDir = '';
+let previousConfigDir: string | undefined;
 
 beforeAll(() => {
+  previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
   gitDir = mkdtempSync(join(tmpdir(), 'shell-guards-corpus-'));
   mkdirSync(join(gitDir, '.claude'), { recursive: true });
   execFileSync('git', ['init', '-q'], { cwd: gitDir, stdio: 'ignore' });
+  // processPermissionRequest reads the global Claude settings from CLAUDE_CONFIG_DIR (~/.claude when it is unset).
+  // A permissions.ask rule there turns an allow into none, so the replay reads an empty directory of its own.
+  const configDir = join(gitDir, 'claude-config');
+  mkdirSync(configDir);
+  process.env.CLAUDE_CONFIG_DIR = configDir;
 });
 
 afterAll(() => {
-  if (gitDir) rmSync(gitDir, { recursive: true, force: true });
+  if (gitDir) {
+    if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+    rmSync(gitDir, { recursive: true, force: true });
+  }
 });
 
 function permDecision(command: string): 'allow' | 'deny' | 'none' {
