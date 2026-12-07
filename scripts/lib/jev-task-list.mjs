@@ -163,7 +163,7 @@ function breakNonRegularLock(lockPath) {
   if (!judged || judged.isFile()) return;
   removeLockIf(lockPath, (moved) => {
     const now = statExact(moved);
-    return Boolean(now) && sameFile(now, judged);
+    return Boolean(now) && !now.isFile() && sameFile(now, judged);
   });
 }
 
