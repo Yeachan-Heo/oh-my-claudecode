@@ -361,7 +361,12 @@ describe('git-guardrails hook', () => {
     "cat <<$'EOF'\nit's $(git push origin main)\nEOF",
     // The apostrophe in ${...} of a quoted body is data too: nothing is expanded there.
     "cat <<'EOF'\n${x:-it's $(git push origin main)}\nEOF",
-    "cat <<\"EOF\"\n${x:-'$(git push origin main)'}\nEOF",
+    "cat <<"EOF"\n${x:-'$(git push origin main)'}\nEOF",
+    // A process substitution in an array assignment is read as a command: only a destructive one is blocked there. The
+    // apostrophe keeps the splitter in quote mode, as in the blocks above, so the second detector decides these.
+    'a=(<(ls))',
+    "cat <<EOF\ndon't\nEOF\na=(x<(git status))",
+    "cat <<EOF\ndon't\nEOF\na=(x<(git push --dry-run))",
   ];
 
   it.each(allowed)('allows %s', async (command) => {

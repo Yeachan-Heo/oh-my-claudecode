@@ -19,6 +19,10 @@ const parserSource = readFileSync(join(ROOT, 'scripts', 'lib', 'shell-parse.mjs'
 // The Bash view runs on the tokenizer and the word reader of the parser itself.
 const bashLexer = { tokenizeBash, wordValue };
 
+// The assertions on parts name the expressions, so the literal text between them (spaces, names, '=') is not compared.
+const exprs = (parts: Part[] = []): Part[] => parts.filter((p) => p.kind !== 'lit');
+const withoutLit = (node: Part) => ({ ...node, parts: exprs(node.parts) });
+
 type CorpusCase = {
   id: string;
   shell: 'bash' | 'powershell';
@@ -88,10 +92,10 @@ describe('shell-parse.mjs', () => {
 
   it('reads the expansions of an arithmetic expansion, a group and a backtick text into their parts', () => {
     const word = (src: string) => tokenizeBash(src).tokens[1].parts[0];
-    expect(word('echo $((1 + $(a)))')).toMatchObject({ kind: 'arith', parts: [{ kind: 'cmdsub' }] });
-    expect(word('echo $[$(a)]')).toMatchObject({ kind: 'arith', parts: [{ kind: 'cmdsub' }] });
-    expect(tokenizeBash('(( $(a) ))').tokens[0].parts[0]).toMatchObject({ kind: 'arith', parts: [{ kind: 'cmdsub' }] });
-    expect(tokenizeBash('x=($(a))').tokens[0].parts[1]).toMatchObject({ kind: 'group', closed: true, parts: [{ kind: 'cmdsub' }] });
+    expect(withoutLit(word('echo $((1 + $(a)))'))).toMatchObject({ kind: 'arith', parts: [{ kind: 'cmdsub' }] });
+    expect(withoutLit(word('echo $[$(a)]'))).toMatchObject({ kind: 'arith', parts: [{ kind: 'cmdsub' }] });
+    expect(withoutLit(tokenizeBash('(( $(a) ))').tokens[0].parts[0])).toMatchObject({ kind: 'arith', parts: [{ kind: 'cmdsub' }] });
+    expect(withoutLit(tokenizeBash('x=($(a))').tokens[0].parts[1])).toMatchObject({ kind: 'group', closed: true, parts: [{ kind: 'cmdsub' }] });
     const back = tokenizeBash('echo `cat <<EOF\nhi\nEOF\n`').tokens[1].parts[0];
     expect(back).toMatchObject({ kind: 'backtick' });
     expect(back.heredocs).toHaveLength(1);
@@ -99,7 +103,7 @@ describe('shell-parse.mjs', () => {
 
   it('keeps the quotes of an array assignment inside its group once, and an unclosed group has no parts', () => {
     const group = tokenizeBash("x=(\"a\" 'b' $(c))").tokens[0].parts[1];
-    expect(group.parts.map((p: Part) => p.kind)).toEqual(['double', 'single', 'cmdsub']);
+    expect(exprs(group.parts).map((p: Part) => p.kind)).toEqual(['double', 'single', 'cmdsub']);
     expect(tokenizeBash('x=(a').tokens[0].parts[1]).not.toHaveProperty('parts');
   });
 
@@ -107,9 +111,17 @@ describe('shell-parse.mjs', () => {
     const inBody = tokenizeBash("cat <<EOF\n${x:-it's $(git push)}\nEOF").heredocs[0].parts;
     expect(inBody.some((p: Part) => p.kind === 'param')).toBe(true);
     const param = inBody.find((p: Part) => p.kind === 'param');
-    expect(param.parts.map((p: Part) => p.kind)).toContain('cmdsub');
+    expect(exprs(param.parts).map((p: Part) => p.kind)).toContain('cmdsub');
     const bare = tokenizeBash("echo ${x:-'$(git push)'}").tokens[1].parts[0];
-    expect(bare.parts.map((p: Part) => p.kind)).toEqual(['lit', 'single']);
+    expect(exprs(bare.parts).map((p: Part) => p.kind)).toEqual(['single']);
+  });
+
+  it("reads $'...' inside ${...} as ANSI-C, in double quotes and in a here-document body", () => {
+    const quoted = tokenizeBash('echo "${l%$\'\\r\'}"').tokens[1].parts[0];
+    expect(quoted).toMatchObject({ kind: 'double' });
+    expect(withoutLit(exprs(quoted.parts)[0])).toMatchObject({ kind: 'param', parts: [{ kind: 'ansi', text: '\\r', closed: true }] });
+    const body = tokenizeBash("cat <<EOF\n${l%$'\\r'}\nEOF").heredocs[0].parts;
+    expect(withoutLit(exprs(body)[0])).toMatchObject({ kind: 'param', parts: [{ kind: 'ansi', text: '\\r', closed: true }] });
   });
 
   it('ends $[...] at the bracket that is not inside a quote or a substitution', () => {
@@ -128,16 +140,15 @@ describe('shell-parse.mjs', () => {
   it('reads a process substitution inside an array assignment or an extglob group as a part of the group', () => {
     const group = tokenizeBash('x=(<(git push origin main))').tokens[0].parts[1];
     expect(group).toMatchObject({ kind: 'group', closed: true });
-    expect(group.parts).toMatchObject([{ kind: 'procsub', op: '<(', closed: true }]);
-    expect(group.parts[0].tokens.filter((t: Token) => t.type === 'word')).toHaveLength(4);
+    expect(exprs(group.parts)).toMatchObject([{ kind: 'procsub', op: '<(', closed: true }]);
+    expect(exprs(group.parts)[0].tokens.filter((t: Token) => t.type === 'word')).toHaveLength(4);
     const ext = tokenizeBash('echo @(>(git push))').tokens[1].parts[1];
-    expect(ext).toMatchObject({ kind: 'group', closed: true, parts: [{ kind: 'procsub', op: '>(' }] });
+    expect(withoutLit(ext)).toMatchObject({ kind: 'group', closed: true, parts: [{ kind: 'procsub', op: '>(' }] });
     // A '<(' glued to a word inside a group is a substitution too: the group reads it wherever it stands, as the top level does.
     const glued = tokenizeBash('x=(a<(b))').tokens[0].parts[1];
-    expect(glued.parts.map((p: Part) => p.kind)).toEqual(['lit', 'procsub']);
-    expect(glued.parts[1]).toMatchObject({ kind: 'procsub', op: '<(', closed: true });
+    expect(exprs(glued.parts)).toMatchObject([{ kind: 'procsub', op: '<(', closed: true }]);
     const assigned = tokenizeBash('x=(k=<(b))').tokens[0].parts[1];
-    expect(assigned.parts.map((p: Part) => p.kind)).toEqual(['lit', 'procsub']);
+    expect(exprs(assigned.parts)).toMatchObject([{ kind: 'procsub', op: '<(', closed: true }]);
   });
 
   it('splits PowerShell at the separators outside its quotes', () => {
