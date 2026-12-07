@@ -226,7 +226,7 @@ export function commitAgent(dir, sessionId, now = Date.now(), start = {}) {
       record.state = 'alive';
       if (typeof start.agentId === 'string' && start.agentId) record.agent_id = start.agentId.slice(0, 200);
       const tmp = `${entry.path}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-      writeFileSync(tmp, JSON.stringify(record) + '\n', { encoding: 'utf8', flag: 'wx' });
+      writeFileSync(tmp, JSON.stringify(record) + '\n', 'utf8');
       renameSync(tmp, entry.path); // one atomic replace: a reader that does not take the lock sees pending or alive, both count
       committed = true;
     }, start.lockBudgetMs);

@@ -638,7 +638,7 @@ function recordOpening(settings, now, state, seconds) {
     const dir = openingsDirOf(settings);
     mkdirSync(dir, { recursive: true });
     const name = now + "-" + Math.random().toString(36).slice(2, 10) + ".json";
-    writeFileSync(join(dir, name), JSON.stringify({ ts: now, reason: state.reason, scope: state.scope === "low" ? state.scope : "all", seconds: Math.round(Math.min(seconds, BREAKER_MAX_SECONDS)), until: state.until, since: state.since }), { encoding: "utf8", flag: "wx" });
+    writeFileSync(join(dir, name), JSON.stringify({ ts: now, reason: state.reason, scope: state.scope === "low" ? state.scope : "all", seconds: Math.round(Math.min(seconds, BREAKER_MAX_SECONDS)), until: state.until, since: state.since }), "utf8");
     for (const old of readdirSync(dir)) {
       const at = Number(String(old).split("-")[0]);
       if (Number.isFinite(at) && now - at > OPENINGS_KEEP_MS) rmSync(join(dir, old), { force: true });
