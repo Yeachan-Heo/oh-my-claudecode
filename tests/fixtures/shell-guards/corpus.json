@@ -5,7 +5,7 @@
       "Subcommands are the simple commands the shell would run, in text order.",
       "Command and backtick substitutions surface their contents as subcommands at the text position; parameter expansions stay literal text inside their word.",
       "Quotes are removed, ANSI-C $'...' is expanded, variables stay as written.",
-      "Redirection operators and targets and here-document bodies carry no words and no subcommands.",
+      "Redirection operators and targets carry no words and no subcommands. Quoted here-document bodies are literal; unquoted ones run their substitutions as subcommands, after the subcommand that owns the redirection.",
       "Separators are ; && || | & newline ( ); assignments, wrappers and keywords stay words of their subcommand.",
       "PowerShell: ; | and newline separate; both quote kinds are removed; a here-string body is one word; the & call operator is a word."
     ],
@@ -13,15 +13,16 @@
       "cases-txt": 76,
       "local-quotes-file": 5,
       "review-threads": 31,
-      "total": 112
+      "total": 114,
+      "heredoc-parts": 2
     },
     "splitDivergence": {
       "shellChecks": {
-        "bash": 57,
+        "bash": 59,
         "powershell": 5
       },
       "gitGuardrails": {
-        "bash": 64
+        "bash": 66
       },
       "permissionHandler": "not observable: the guard rejects multi-command texts before parsing, the corpus carries its decision only"
     }
@@ -2119,6 +2120,19 @@
       "expectedSubcommands": [
         [
           "cat"
+        ],
+        [
+          "echo",
+          "hi"
+        ],
+        [
+          "printf",
+          "%s",
+          "\r"
+        ],
+        [
+          "wc",
+          "-c"
         ]
       ],
       "decisions": {
@@ -2141,6 +2155,19 @@
         "shellChecks": [
           [
             "cat"
+          ],
+          [
+            "echo",
+            "hi"
+          ],
+          [
+            "printf",
+            "%s",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
           ]
         ],
         "gitGuardrails": [
@@ -7830,6 +7857,135 @@
           [
             "python3",
             "$/opt/hooks/a\\x75dit"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "HD01",
+      "source": "heredoc-parts",
+      "origin": "covers the here-document parts walked by bashSubcommands (thread 4822535921); no existing test has this shape",
+      "shell": "bash",
+      "command": "cat <<X\n${A:-$(echo b)}\nX",
+      "expectedSubcommands": [
+        [
+          "cat"
+        ],
+        [
+          "echo",
+          "b"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 0,
+          "label": ""
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "cat"
+          ],
+          [
+            "echo",
+            "b"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "cat",
+            "<<X"
+          ],
+          [
+            "${A:-}"
+          ],
+          [
+            "X"
+          ],
+          [
+            "echo",
+            "b"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "HD02",
+      "source": "heredoc-parts",
+      "origin": "covers the here-document parts walked by bashSubcommands (thread 4822535921); no existing test has this shape",
+      "shell": "bash",
+      "command": "echo `cat <<X\n$(echo hi)\nX\n`",
+      "expectedSubcommands": [
+        [
+          "echo"
+        ],
+        [
+          "cat"
+        ],
+        [
+          "echo",
+          "hi"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 0,
+          "label": ""
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "echo",
+            "`cat <<X\n$(echo hi)\nX\n`"
+          ],
+          [
+            "cat"
+          ],
+          [
+            "echo",
+            "hi"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "echo",
+            ""
+          ],
+          [
+            "cat",
+            "<<X"
+          ],
+          [
+            ""
+          ],
+          [
+            "X"
+          ],
+          [
+            "echo",
+            "hi"
           ]
         ]
       }

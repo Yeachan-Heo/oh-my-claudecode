@@ -41,7 +41,8 @@ const guardrailSource = readFileSync(join(ROOT, 'scripts', 'git-guardrails.mjs')
 
 type RecordedCase = {
   id: string;
-  source: 'cases-txt' | 'local-quotes-file' | 'review-threads';
+  source: 'cases-txt' | 'local-quotes-file' | 'review-threads' | 'repo-tests' | 'heredoc-parts';
+  origin?: string;
   shell: 'bash' | 'powershell';
   command: string;
   expectedSubcommands: string[][];
@@ -119,20 +120,44 @@ function guardrailSplit(source: string, command: string): string[][] {
   return context.result.shellCommands(command);
 }
 
-// Subcommand view over the token list of shell-checks.mjs: op tokens are the boundaries,
+// Subcommand view over the lexer result of shell-checks.mjs: op tokens are the boundaries,
 // redirections and comments carry no subcommand. Word values keep the source text: wordValue
-// with the source spells every expansion as written. Command substitutions and backticks in
-// word parts carry nested token streams, recorded recursively after their subcommand, so a
-// change of the nested parsing alters the snapshot.
+// with the source spells every expansion as written. Command substitutions and backticks in word
+// parts, and the parts of an unquoted here-document body (heredocs[].parts, matched to their
+// redirection by redirStart), carry nested token streams. Their subcommands are recorded after the
+// subcommand that owns the word or the redirection, in the order the parts appear, so a change of
+// the nested parsing alters the snapshot.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function bashTokenSubcommands(lib: any, source: string, tokens: any[]): string[][] {
+function bashSubcommands(lib: any, source: string): string[][] {
+  const result = lib.tokenizeBash(source);
+  return subcommandsOf(lib, source, result.tokens, heredocsByStart(result.heredocs));
+}
+
+// The here-document of each redirection start. A start can repeat (the nested lexers of $(...) share
+// the list with their parent), so the first entry of a start wins, as in dev-guard.mjs.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function heredocsByStart(heredocs: any[]): Map<number, any> {
+  const byStart = new Map<number, any>();
+  for (const doc of heredocs) if (!byStart.has(doc.redirStart)) byStart.set(doc.redirStart, doc);
+  return byStart;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function subcommandsOf(lib: any, source: string, tokens: any[], heredocs: Map<number, any>): string[][] {
   const subs: string[][] = [];
   let current: string[] = [];
   let pending: string[][] = [];
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const nested = (parts: any[]): void => {
     for (const p of parts) {
-      if (p.tokens) pending.push(...bashTokenSubcommands(lib, p.kind === 'backtick' ? p.text.replace(/\\([`\\$])/g, '$1') : source, p.tokens));
+      if (p.kind === 'backtick') {
+        // The token list of a backtick is lexed without its here-documents, so they come from a
+        // separate tokenization of the same (unescaped) text.
+        const text = p.text.replace(/\\([`\\$])/g, '$1');
+        pending.push(...subcommandsOf(lib, text, p.tokens, heredocsByStart(lib.tokenizeBash(text).heredocs)));
+      } else if (p.tokens) {
+        pending.push(...subcommandsOf(lib, source, p.tokens, heredocs));
+      }
       if (p.parts) nested(p.parts);
     }
   };
@@ -140,6 +165,10 @@ function bashTokenSubcommands(lib: any, source: string, tokens: any[]): string[]
     if (token.type === 'word') {
       current.push(lib.wordValue(token, source));
       nested(token.parts);
+    } else if (token.type === 'redir') {
+      // A quoted here-document has no parts: its body is literal text.
+      const doc = heredocs.get(token.start);
+      if (doc?.parts) nested(doc.parts);
     } else if (token.type === 'op') {
       if (current.length) subs.push(current);
       subs.push(...pending);
@@ -250,7 +279,7 @@ function observedSplits(c: RecordedCase): RecordedCase['splits'] {
     };
   }
   return {
-    shellChecks: bashTokenSubcommands(lib, c.command, lib.tokenizeBash(c.command).tokens),
+    shellChecks: bashSubcommands(lib, c.command),
     gitGuardrails: guardrailSplit(guardrailSource, c.command),
   };
 }
@@ -323,7 +352,7 @@ describe('shell guards corpus', () => {
     expect(gitGuardrailsDecision(c.command), `${c.id} gitGuardrails decision`).toEqual(c.decisions.gitGuardrails);
     expect(providerDecision(c.command), `${c.id} providerBashGuard decision`).toEqual(c.decisions.providerBashGuard?.decision);
     expect(guardrailSplit(guardrailSource, c.command), `${c.id} gitGuardrails split`).toEqual(c.splits.gitGuardrails);
-    expect(bashTokenSubcommands(lib, c.command, lib.tokenizeBash(c.command).tokens), `${c.id} shellChecks split`).toEqual(c.splits.shellChecks);
+    expect(bashSubcommands(lib, c.command), `${c.id} shellChecks split`).toEqual(c.splits.shellChecks);
   });
 
   it('records the split divergence of every observable guard', () => {
