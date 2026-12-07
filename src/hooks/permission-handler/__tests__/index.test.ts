@@ -13,6 +13,9 @@ import {
 } from '../index.js';
 import type { PermissionRequestInput } from '../index.js';
 
+// Whitespace other than space, tab and newline: bash keeps it inside a word.
+const NON_BASH_WHITESPACE = ['\u00a0', '\ufeff', '\u2028', '\u2029', '\u3000', '\v', '\f', '\r'];
+
 function initializeGitRepo(directory: string): void {
   execFileSync('git', ['init', '--quiet'], {
     cwd: directory,
@@ -217,9 +220,27 @@ describe('permission-handler', () => {
       expect(isSafeCommand('git status\r')).toBe(false);
     });
 
-    it('keeps ordinary spaces around a safe command', () => {
+    it('keeps the bash blanks around a safe command', () => {
       expect(isSafeCommand('git status ')).toBe(true);
       expect(isSafeCommand('gh pr view 2510 ')).toBe(true);
+      expect(isSafeCommand('\tgit status\n')).toBe(true);
+      expect(isSafeCommand('git status\n')).toBe(true);
+      expect(isSafeCommand('git status\t')).toBe(true);
+    });
+
+    it('does not auto-approve a safe command with other whitespace at the start, the end or between words', () => {
+      for (const ws of NON_BASH_WHITESPACE) {
+        for (const command of [
+          `${ws}git status`,
+          `git status${ws}`,
+          `git${ws}status`,
+          `${ws}gh pr view 2510`,
+          `gh pr view 2510${ws}`,
+          `gh pr${ws}view 2510`,
+        ]) {
+          expect(isSafeCommand(command), JSON.stringify(command)).toBe(false);
+        }
+      }
     });
   });
 
@@ -333,8 +354,17 @@ describe('permission-handler', () => {
       expect(isSafeRepoInspectionCommand(command, testDir)).toBe(false);
     });
 
-    it('keeps ordinary spaces around a repo inspection command', () => {
+    it('keeps the bash blanks around a repo inspection command', () => {
       expect(isSafeRepoInspectionCommand('  cat src/sample.ts  ', testDir)).toBe(true);
+      expect(isSafeRepoInspectionCommand('\tcat src/sample.ts\n', testDir)).toBe(true);
+    });
+
+    it('does not auto-approve a repo inspection command with other whitespace at the start, the end or between words', () => {
+      for (const ws of NON_BASH_WHITESPACE) {
+        for (const command of [`${ws}cat src/sample.ts`, `cat src/sample.ts${ws}`, `cat${ws}src/sample.ts`]) {
+          expect(isSafeRepoInspectionCommand(command, testDir), JSON.stringify(command)).toBe(false);
+        }
+      }
     });
   });
   describe('isActiveModeRunning', () => {
@@ -647,6 +677,69 @@ describe('permission-handler', () => {
         const result = processPermissionRequest(createInput('npm test'));
         expect(result.continue).toBe(true);
         expect(result.hookSpecificOutput?.decision?.behavior).not.toBe('allow');
+      });
+    });
+
+    describe('permission rules with Unicode whitespace', () => {
+      it('keeps an ask rule for a command with a Unicode space or vertical tab after the prefix', () => {
+        fs.mkdirSync(path.join(testDir, '.claude'), { recursive: true });
+        fs.writeFileSync(
+          path.join(testDir, '.claude', 'settings.json'),
+          JSON.stringify({ permissions: { ask: ['Bash(ls*)'] } }, null, 2),
+        );
+
+        for (const command of ['ls\u00a0-la', 'ls\v']) {
+          expect(getBackgroundBashPermissionFallback(testDir, command), JSON.stringify(command)).toEqual({
+            shouldFallback: true,
+            missingTools: ['Bash'],
+          });
+          expect(processPermissionRequest(createInput(command)).hookSpecificOutput, JSON.stringify(command)).toBeUndefined();
+        }
+      });
+
+      it('does not approve git status with a trailing Unicode space under an ask rule for git status', () => {
+        fs.mkdirSync(path.join(testDir, '.claude'), { recursive: true });
+        fs.writeFileSync(
+          path.join(testDir, '.claude', 'settings.json'),
+          JSON.stringify({ permissions: { ask: ['Bash(git status)'] } }, null, 2),
+        );
+
+        const command = 'git status\u00a0';
+        expect(getBackgroundBashPermissionFallback(testDir, command)).toEqual({
+          shouldFallback: true,
+          missingTools: ['Bash'],
+        });
+        expect(processPermissionRequest(createInput(command)).hookSpecificOutput).toBeUndefined();
+      });
+
+      it('lets an ask rule block an allow rule for a command with a Unicode space', () => {
+        fs.mkdirSync(path.join(testDir, '.claude'), { recursive: true });
+        fs.writeFileSync(
+          path.join(testDir, '.claude', 'settings.json'),
+          JSON.stringify({ permissions: { allow: ['Bash(ls -la\u00a0)'], ask: ['Bash(ls*)'] } }, null, 2),
+        );
+
+        expect(getBackgroundBashPermissionFallback(testDir, 'ls -la\u00a0')).toEqual({
+          shouldFallback: true,
+          missingTools: ['Bash'],
+        });
+      });
+
+      it('applies an allow rule only to the exact command text, including a trailing Unicode space', () => {
+        fs.mkdirSync(path.join(testDir, '.claude'), { recursive: true });
+        const settingsPath = path.join(testDir, '.claude', 'settings.json');
+
+        fs.writeFileSync(settingsPath, JSON.stringify({ permissions: { allow: ['Bash(npm test\u00a0)'] } }, null, 2));
+        expect(getBackgroundBashPermissionFallback(testDir, 'npm test\u00a0')).toEqual({
+          shouldFallback: false,
+          missingTools: [],
+        });
+
+        fs.writeFileSync(settingsPath, JSON.stringify({ permissions: { allow: ['Bash(npm test)'] } }, null, 2));
+        expect(getBackgroundBashPermissionFallback(testDir, 'npm test\u00a0')).toEqual({
+          shouldFallback: true,
+          missingTools: ['Bash'],
+        });
       });
     });
 
