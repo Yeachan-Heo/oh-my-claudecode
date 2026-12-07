@@ -3407,6 +3407,25 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(start('link/../bin/other').status, 'a name that no file of the guard has is quiet').toBe(0);
   });
 
+  it('a bare word after the program on a PATH that is only partly known (`PATH=bin:DIR true ls` and `PATH=DIR:bin true ls`, with a relative entry where nothing moved) is an operand, not a name the program has on a known PATH: the file of the guard named ls in DIR is refused as a word the session may find (the operand reason of the scan, not the program reason of a known PATH)', () => {
+    const f = fixture('partly-unknown-path-operand', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const other = join(f.dir, 'other');
+    mkdirSync(other);
+    const state = join(other, 'ls');   // the file of the guard, in the absolute entry of the PATH: foreign text, so a refusal stops the start
+    const foreign = 'not the output of the guard\n';
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const start = (command: string) => {
+      writeFileSync(state, foreign, 'utf8');
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    for (const command of [`PATH=bin:${other} true ls`, `PATH=${other}:bin true ls`]) {
+      expectUnread(start(command), 'state_file', command, /command runs a file that only the session of the hook can find/);
+      expect(readText(state), `${command}: the file of the guard is intact`).toBe(foreign);
+    }
+  });
+
   it('a cd that may not run, or that the shell runs where the scan does not follow it, moves nothing that is known: after && or ||, a pipe, in a group, an if or a loop of a command that follows one of them, behind a quoted or escaped operator character alone, behind a redirection, after command -v, in a for or select list, or with a loop in the command, and a cd whose text is not plain (a quote, `$` or `#` before it or in its operand, as in `cd "D"`) moves nothing that is known; a bare name of the file of the guard after such a cd is refused (not read to its end), and a cd that does run still moves the chain', () => {
     const f = fixture('foreign-cd-may-not-run', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
