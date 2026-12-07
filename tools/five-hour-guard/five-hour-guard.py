@@ -1446,7 +1446,7 @@ def log_is_program():
         unread = any(label == UNSCANNED for label, _ in LAST_SCAN[0])
         LOG_LOOK[:] = [None if unread and not blocked else now, blocked]
         if blocked:
-            print(f'{ts()} the log file {LOG} is a program that a command in {SETTINGS or default_settings()} runs: nothing is appended to it (change "log_file", or run five-hour-guard-settings.py add again for a hook entry of this guard; while a command there is not read to its end, a log file that holds other text than the lines of this guard counts as such a program)', flush=True)
+            print(f'{ts()} the log file {LOG} is a program that a command in {SETTINGS or default_settings()} runs: nothing is appended to it (change "log_file", or run five-hour-guard-settings.py add again for a hook entry of this guard; while a command there is not read to its end, a log file that holds other text than the lines of this guard counts as such a program; a file of the guard that a PATH directory of a command comes before the program of its name in, existing or not, is one that the command would run)', flush=True)
     return LOG_LOOK[1]
 
 
