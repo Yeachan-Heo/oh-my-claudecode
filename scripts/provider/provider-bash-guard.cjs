@@ -373,6 +373,14 @@ const readShell = (text, i, close, dq, scope, ctx, depth, slashWord = null) => {
     }
     if (c === '$' && i + 1 < text.length) {
       const n = text[i + 1];
+      if (n === '(' && text[i + 2] === '(') { // $((...)) is arithmetic: the text is no pathname (its * is a product, not a glob), but a substitution inside it still runs and is read
+        if (!dq) scope.expansion = true;
+        const arithmetic = newScope();
+        i = readShell(text, i + 3, ')', false, arithmetic, ctx, depth + 1);
+        if (text[i] === ')') i++; // the second closing parenthesis of the pair
+        scope.bodies.push(...arithmetic.bodies);
+        continue;
+      }
       if (n === '(') {
         if (!dq) scope.expansion = true;
         const body = newScope();
@@ -509,6 +517,20 @@ const groupPathDenial = (plain) => {
         if (body.includes('/') && (token.startsWith('/') || body.split(',').some((alt) => alt.startsWith('/')))) return GROUP_PATH_MESSAGE;
       }
       text = text.replace(BRACE_GROUP, '\uE000');
+    }
+  }
+  return null;
+};
+// The credential file names that a glob can spell (the names of GENERAL_CREDENTIAL_PATTERN): a member with a glob that matches one of them is refused like the name, with the same glob
+// match as the name lists (cat ~/.claude/.cr*.json reads .credentials.json). The shell does not let a star match the dot that starts a hidden name, so *.json does not spell .claude.json;
+// a masked character may be a bracket with a dot, so it may start the name. A brace group that spells the dot of a name is not read here (residue in docs).
+const CREDENTIAL_FILE_NAMES = ['.credentials.json', '.claude.json'];
+const CREDENTIAL_GLOB_MESSAGE = 'a glob builds the name of a credential file (.credentials.json, .claude.json) in a member of a path (~/.claude/.cr*.json, ~/.c*.json), and the glob can read the login of the host, so the guard refuses it; instead name the file literally, or ask the lead for the value you need';
+const credentialGlobDenial = (plain) => {
+  for (const word of maskGlobs(plain).split(/[\s;&|()<>{}`=]+/)) {
+    if (!/[\uE000\uE001]/.test(word)) continue;
+    for (const member of word.split(/[/\\]/)) {
+      if (CREDENTIAL_FILE_NAMES.some((name) => (!name.startsWith('.') || member.startsWith('.') || member.startsWith('\uE001')) && builtGlobMatch(member, name))) return CREDENTIAL_GLOB_MESSAGE;
     }
   }
   return null;
@@ -672,8 +694,9 @@ const CONTINUED_COMMENT_MESSAGE = 'a comment (#) in a command whose line ends wi
 const WILDCARD_ONLY_WORD = /^(?:[*?./\\]|\[[^\]\s[]+\])+$/;
 const wildcardOnlyWord = (text) => text.split(/[\s;&|()<>{}`]+/).some((w) => /[*?[]/.test(w) && WILDCARD_ONLY_WORD.test(w));
 const NESTED_WILDCARD_MESSAGE = 'a nested shell or a builtin that runs shell text (sh, bash, zsh, dash, ksh, ssh, eval, trap, source or . in the position of a command) stands in the command together with a word that only wildcards build (*, ?, [..] with . or / between them, such as * or /???/[k-k][i-i][l-l][l-l]): the shell expands that word into a program name the guard cannot read, and wildcards can spell kill or printenv; instead write the program name literally, give the pattern a letter (ls *.md), or keep the pattern out of the shell text';
-// The shell text of a command: a nested shell word, or a dot or source in the position of a command. The quotes of such a command are read as shell text (bash <<< '...' runs the text).
-const shellTextOf = (joined, plain) => NESTED_SHELL_WORD.test(plain) || dotOrSourceCommand(decodeAnsiC(joined)) || dotOrSourceCommand(plain);
+// The shell text of a command: a nested shell word, the option -c (its argument is a body that a shell runs: flock x -c 'rm dist/*', script -qc, su -c, runuser -c), or a dot or source in the
+// position of a command. The quotes of such a command are read as shell text (bash <<< '...' runs the text, and so does the argument of -c).
+const shellTextOf = (joined, plain) => NESTED_SHELL_WORD.test(plain) || NESTED_SHELL_OPTION.test(plain) || dotOrSourceCommand(decodeAnsiC(joined)) || dotOrSourceCommand(plain);
 const nestedShellDenial = (joined, plain, raw) => {
   if (raw.includes('#') && /\\\n/.test(raw) && DOT_OR_SOURCE_ANYWHERE.test(raw.replace(/["'\\]/g, ''))) return CONTINUED_COMMENT_MESSAGE;
   const body = NESTED_SHELL_WORD.test(plain) || NESTED_SHELL_OPTION.test(plain) || PROGRAM_TEXT_WORD.test(plain) || INTERPRETER_WORD.test(plain) || dotOrSourceCommand(decodeAnsiC(joined)) || dotOrSourceCommand(plain) || (commentOrHeredocQuote(joined) && DOT_OR_SOURCE_ANYWHERE.test(plain)); // . in the position of a command counts like source; behind a comment or heredoc with a quote, a dot or source anywhere counts
@@ -877,6 +900,7 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (config.credentials.some((re) => re.test(plain))) return 'reading credential files and the environment of a process (the login of the host, copies of the session settings, provider key and profile files, /proc/*/environ); instead ask the lead for the value you need';
   // Globs (* ? [) in a word with .cred: `cat /home/u/.claude/.cred*` reads credentials although the patterns above need the full name; denial fail-closed.
   if (/[*?[]/.test(plain) && /(^|[^A-Za-z0-9_])\.cred/.test(plain)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
+  if (credentialGlobDenial(plain)) return CREDENTIAL_GLOB_MESSAGE; // a glob whose member can spell a credential file name (.cr*.json spells .credentials.json)
   if (TEST_VARIABLES.test(plain)) return 'test variables of the provider tools (OMC_PROVIDER_ADVISOR_*, OMC_PROVIDER_CLAUDE_BIN, OMC_PROVIDER_BASE_URL, OMC_PROVIDER_API_KEY_FILE, OMC_PROVIDER_QUOTA_URL) are set only by the lead, not by the worker';
   if (TOKEN_REFERENCE.test(plain)) return 'a reference to $ANTHROPIC_AUTH_TOKEN (the session token does not go into commands or the transcript)';
   if (STOP_PROXY.test(plain)) return 'stopping the provider proxy with kill/pkill; the lead or the user stops the proxy';

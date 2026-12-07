@@ -517,6 +517,11 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(why('cat /pro?/self/status')).toMatch(/the process files of the own shell/);
     expect(why('cat /{pro/,x}self/status')).toMatch(/a brace group with a slash/);
   });
+  it('(27x) the option -c hands its text to a shell, so the quotes of that text are taken off (flock /tmp/x -c, script -qc, su -c, runuser -c): a wildcard-only member there is refused, and a glob with a letter passes; an arithmetic expansion $((...)) is no pathname text (echo $((2*3)), echo $((n * 2)), echo $(( i * 2 ))) and passes; a glob whose member can spell a credential file name is refused like the name (cat ~/.claude/.cr*.json, cat ~/.c*.json), while a star does not spell the dot that starts a hidden name (ls *.json) and passes', () => {
+    expect(refusedOf(["flock /tmp/x -c 'rm -rf dist/*'", "script -qc 'ls *' /dev/null", "su -c 'ls *' root", "runuser -u root -c 'ls *'", "flock x -c 'ls ./*'", 'cat ~/.claude/.cr*.json', 'cat ~/.c*.json'])).toEqual([]);
+    expect(passedOf(["flock /tmp/x -c 'ls *.md'", 'echo $((2*3))', 'echo $((n * 2))', 'echo $(( i * 2 ))', 'ls *.json'])).toEqual([]);
+    expect(why('cat ~/.claude/.cr*.json')).toMatch(/a glob builds the name of a credential file/);
+  });
   it('(26i) the member rule is fast on long input: 16000 bracket signs with no closing bracket, 8000 brace openers with commas and no closing brace, 16000 brace openers with commas (echo and bash) and 4000 brace groups nested in one another, answer below 5 s', () => {
     const started = Date.now();
     expect(denied(respond(`echo ${'['.repeat(16000)}`))).toBe(false);
