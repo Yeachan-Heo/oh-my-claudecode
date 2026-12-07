@@ -17,8 +17,8 @@ const LOOPBACK = [
   'http://0x7f.1/', // and this IPv4 spelling as 127.0.0.1
   'http://127.1/',
   'HTTP://127.0.0.1:9/v1/systemone', // the parser lower-cases the scheme
-  'http://127.0.0.1./v1', // a trailing dot leaves the IPv4 address as it is
-  'http://u@127.0.0.1/v1', // the host is 127.0.0.1; fetch refuses a URL with credentials, so nothing is sent
+  'http://127.0.0.1./v1', // the IPv4 parser drops a trailing dot
+  'http://u@127.0.0.1/v1', // the host is 127.0.0.1; what precedes the at sign is not part of it
   ' http://127.0.0.1:9/v1 ', // the parser strips leading and trailing spaces
 ];
 

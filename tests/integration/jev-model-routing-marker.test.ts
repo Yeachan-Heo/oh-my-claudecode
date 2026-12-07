@@ -343,7 +343,7 @@ describe("pre-tool-enforcer.mjs: model-routing use marker", () => {
       expect(row.override).toBe("both");
     }, 15000);
 
-    it("works without TYPESAFE_API_KEY", async () => {
+    it("works without TYPESAFE_API_KEY on localhost, and sends nothing", async () => {
       const routed = await routedInput(agentInput(`use opus\n${TASK}`), { TYPESAFE_API_KEY: "", OMC_JEV_ENDPOINT: localhostEndpoint() });
       expect(routed.model).toBe("opus");
       expect(requests).toHaveLength(0);
