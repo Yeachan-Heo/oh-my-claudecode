@@ -216,6 +216,12 @@ describe('git-guardrails hook', () => {
     ['git clean <(true) -fd', 'git clean -f'],
     ['{ git push; }', 'git push'],
     ['time { git push; }', 'git push'],
+    // A function whose body is a brace group, called: bash runs git push. The two rows below are blocked as well, though
+    // bash does not run git there (a definition alone; a command word `{`), and they stay pinned as blocks.
+    ['f() { git push; }; f', 'git push'],
+    ['f() { git push; }', 'git push'],
+    ['command { git push; }', 'git push'],
+    ['A=1 { git push; }', 'git push'],
     ['{fd}>x git push', 'git push'],
     ['git {fd}>x push', 'git push'],
     // Blocked today and kept blocked: no allow may replace a block. Some of these blocks come from the splitter's
