@@ -364,6 +364,47 @@ describe('jev_replay.mjs with two stub endpoints', () => {
     }
   });
 
+  it('warns on stderr when the log has more than one point and --point is not given', async () => {
+    const a = await startStub(A_REPLY);
+    const b = await startStub(B_REPLY);
+    try {
+      const log = logFile([row({ n: 1 }), row({ n: 2 }, { point: 'compaction' })]);
+      const r = await replay(runArgs(log, a.url, b.url));
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr).toContain('the log has 2 points');
+      expect(r.stdout).toBe([HEADER, '1\t0.800000\tmodel-routing\tstub-b-1', '0\t0.600000\tcompaction\tstub-b-1', ''].join('\n'));
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
+  it('compares choice answers by name through the CLI: agreement and disagreement', async () => {
+    // A names two answers and the first question is 'tone': the reply must be read by that name, not as the first answer.
+    const a = await startStub(() => ({
+      body: { answers: { other: { type: 'choice', choice: 'zzz' }, tone: { type: 'choice', choice: 'formal', confidence: 0.9 } }, model: 'stub-a-1' },
+    }));
+    const b = await startStub((state) => {
+      const n = (state as { n: number }).n;
+      const choice = n === 1 ? 'formal' : 'casual';
+      return { body: { answers: { tone: { type: 'choice', choice, confidence: n === 1 ? 0.7 : 0.6 } }, model: 'stub-b-1' } };
+    });
+    try {
+      const questions = scratch('choice-questions.json', JSON.stringify({
+        tone: { type: 'choice', instructions: 'Which tone?', criteria: { formal: 'formal tone', casual: 'casual tone' } },
+      }));
+      const r = await replay(['--log', logFile([row({ n: 1 }), row({ n: 2 })]), '--questions', questions, '--endpoint-a', a.url, '--endpoint-b', b.url]);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toBe([HEADER, '1\t0.700000\tmodel-routing\tstub-b-1', '0\t0.600000\tmodel-routing\tstub-b-1', ''].join('\n'));
+      expect(a.seen[0].body.questions).toEqual({
+        tone: { type: 'choice', instructions: 'Which tone?', criteria: { formal: 'formal tone', casual: 'casual tone' } },
+      });
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
   it('replays only the rows of --point, and needs no key when no row is sent', async () => {
     const log = logFile([row({ n: 1 })]);
     const r = await replay(runArgs(log, 'https://reference.example/', 'https://candidate.example/', ['--point', 'compaction']), {});
@@ -382,6 +423,7 @@ describe('jev_replay.mjs with two stub endpoints', () => {
       expect(ns(a)).toEqual([1]);
       expect(r.stdout.trim().split('\n')).toHaveLength(2);
       expect(r.stderr).toContain('other point 1');
+      expect(r.stderr).not.toContain('the log has');
     } finally {
       await a.close();
       await b.close();

@@ -376,6 +376,11 @@ async function main() {
     }
   }
 
+  const points = new Set(rows.map((row) => row.point));
+  if (args.point === null && points.size > 1) {
+    console.error(`jev_replay: the log has ${points.size} points and the same questions are sent for every row; use --point to replay one point`);
+  }
+
   const sides = {
     a: { url: args.endpointA, model: args.modelA, key: process.env[KEY_ENV.a] },
     b: { url: args.endpointB, model: args.modelB, key: process.env[KEY_ENV.b] },

@@ -368,6 +368,8 @@ an input file that is missing, a directory, unreadable or not valid UTF-8, and a
   a degraded row has none) and a `state`. Other lines are counted by reason (not JSON, bad point, other point, no answer, no state)
   and skipped. The model of a row is not needed: the models compared are the ones named by `--model-a` and `--model-b`.
 - The questions file: the shape the hooks write. The criteria of a `score` question are sent as the ordered list of their values.
+  One questions file is sent for every replayed row, whatever its point. A log with more than one point needs `--point`, or the
+  questions of one point are compared with the rows of another; without `--point` the run warns on standard error.
 
 ## Output
 
@@ -375,6 +377,9 @@ an input file that is missing, a directory, unreadable or not valid UTF-8, and a
   `wilson_threshold.mjs`; the other columns are not written.
 - A decision is `yes` or `no` for a `noul` answer (a probability of yes at or above 0.5 is `yes`), otherwise the choice or the score.
   A `noul` answer with no boolean or numeric `noul` has no decision: the hook reads it as no, the replay leaves the row undetermined (empty `result`).
+- A row whose request to either endpoint failed (HTTP error, timeout, invalid reply or network error) has an empty `result`. The
+  `wilson_threshold.mjs` reads an empty `result` as undetermined, outside its denominator. The failures are counted only on standard
+  error, so read them before judging the agreement: an endpoint that often fails looks as agreeing as one that never does.
 - `confidence` is the confidence B gives for the first question (0-1, six decimals); empty when B gives none.
 - `jev_model` is the model B names in its answer when it fits (letters, digits and `. _ : / -`, at most 128 characters); otherwise empty.
 - The output holds only these identifiers and numbers. Standard error carries counts: rows read and skipped per reason, requests per
