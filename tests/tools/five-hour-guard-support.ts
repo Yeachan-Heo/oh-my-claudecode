@@ -11,6 +11,9 @@ import { fileURLToPath } from 'node:url';
 /** join with forward slashes on every system: the paths go into shell commands (Git Bash reads a backslash as an escape) and into Python
  * source (which takes forward slashes on Windows too). On the other systems it is the same join. */
 export const join = (...parts: string[]): string => nodeJoin(...parts).replace(/\\/g, '/');
+/** The path as the guard itself writes it on this system (os.path.join in the script: backslashes on Windows). A hook entry that `add` writes
+ * carries that form, so a fixture that builds one must give the same form, or the two spellings of the one hook file are taken for two files. */
+export const native = (path: string): string => (process.platform === 'win32' ? path.replace(/\//g, '\\') : path);
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const TOOLS = process.env.FIVE_HOUR_GUARD_TOOLS_DIR || join(REPO, 'tools', 'five-hour-guard');
@@ -252,5 +255,7 @@ export const shellQuote = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s
 /** The hook entry command as `add` writes it, built here from the inputs (not by the code under test). */
 export function generatedCommand(pause: string, hook: string, python: string, hookLog?: string): string {
   const q = shellQuote;
-  return `[ -f ${q(pause)} ] && [ -f ${q(hook)} ] && [ -r ${q(hook)} ] && [ -x ${q(python)} ] || exit 0; exec ${q(python)} -I ${q(hook)} --pause-file ${q(pause)}` + (hookLog ? ` --log ${q(hookLog)}` : '') + ' # five-hour-guard-entry';
+  // the hook and the interpreter are written as `add` writes them: the guard's own paths (the bundled hook, sys.executable), in the native form
+  const h = native(hook), p = native(python);
+  return `[ -f ${q(pause)} ] && [ -f ${q(h)} ] && [ -r ${q(h)} ] && [ -x ${q(p)} ] || exit 0; exec ${q(p)} -I ${q(h)} --pause-file ${q(pause)}` + (hookLog ? ` --log ${q(hookLog)}` : '') + ' # five-hour-guard-entry';
 }

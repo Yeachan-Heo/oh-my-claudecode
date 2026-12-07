@@ -8,7 +8,7 @@ import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSyn
 import { delimiter, relative } from 'node:path';
 import {
   ENV, CONFIG_DIR, HOME_DIR, ENTRY_MODULE, join, GUARD, HOOK, SETTINGS_TOOL, UNIT, PYBIN, generatedCommand, HAS_PYTHON3, IS_WINDOWS, cleanup, fixture, hookHeld, hookInput, hookPasses, now, pauseDoc,
-  readJson, readText, runPyCode, runSync, shellQuote, sleep, SLOT_HOLD, SLOTS_LIB, spawnPy, spawnPyCode, startHook, waitFor, writeCache, writeCacheFull, writeGoldenCache, writePause, writePauseV3, writeTranscript, GOLDEN, type Fixture, type Proc,
+  readJson, readText, runPyCode, runSync, native as nativePath, shellQuote, sleep, SLOT_HOLD, SLOTS_LIB, spawnPy, spawnPyCode, startHook, waitFor, writeCache, writeCacheFull, writeGoldenCache, writePause, writePauseV3, writeTranscript, GOLDEN, type Fixture, type Proc,
 } from './five-hour-guard-support.js';
 
 afterAll(cleanup);
@@ -2139,6 +2139,23 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       expect(r.status, `${shown}: ${r.stdout}${r.stderr}`).toBe(0);
       expect(`${r.stdout}${r.stderr}`, shown).not.toMatch(/not read to its end/);
     }
+  });
+
+  it.skipIf(!IS_WINDOWS)('on Windows a hook entry that a person wrote with forward slashes (D:/a/...) names the bundled hook in another spelling: it is a word of the entry that is not the generated one, so the guard refuses the start as a collision with the hook script, and a generated entry with the native spelling is no collision', () => {
+    const f = fixture('win-entry-spelling', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const hookSlash = HOOK;   // the test's join: forward slashes
+    const hookNative = nativePath(HOOK);
+    expect(hookNative, 'the spelling of the bundled hook differs from the test path').not.toBe(hookSlash);
+    // the generated entry (native spelling, as add writes it): the start is clean
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, hookNative, PYBIN), timeout: 21600 }] }] } }), 'utf8');
+    writeConfig(f, {});
+    const clean = runSync(GUARD, guardArgs(f, ['--once']));
+    expect(clean.stderr, 'the generated entry is no collision').not.toMatch(/are the same file/);
+    // a hand-written entry with the same hook in forward slashes: a spelling the guard does not place among its own words, so it is refused like a file of another hook
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: `[ -f ${shellQuote(f.pause)} ] && exec ${PYBIN} -I ${hookSlash} --pause-file ${shellQuote(f.pause)} # five-hour-guard-entry`, timeout: 21600 }] }] } }), 'utf8');
+    const odd = runSync(GUARD, guardArgs(f, ['--once']));
+    expect(odd.status, `${odd.stdout}${odd.stderr}`).toBe(2);
+    expect(odd.stderr, 'the spelling with forward slashes is the collision').toMatch(/are the same file/);
   });
 
   it.skipIf(!IS_WINDOWS)('on Windows a drive entry with no separator in the PATH of settings.json (C:bin) is the working directory of that drive, which only the session knows: the PATH is unknown, so a file of the guard named by a bare word after a cd is not read past', () => {
@@ -6358,7 +6375,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     } finally { await stopGuard(g); }
   });
 
-  it('lock files that were removed and created again under a running guard are locked again by it, and a guard that finds another one on the new files stops without publishing or removing a pause', async () => {
+  it.skipIf(IS_WINDOWS)('lock files that were removed and created again under a running guard are locked again by it, and a guard that finds another one on the new files stops without publishing or removing a pause (Windows: a lock file that a running guard holds cannot be removed, see the README)', async () => {
     const f = fixture('lock-files-replaced', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
     const locks = [`${f.state}.lock`, `${f.pause}.lock`];
@@ -6390,7 +6407,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
-  it('a guard that gets SIGTERM before it has looked at its lock files again leaves the pause and the state of the guard that holds the new files alone', async () => {
+  it.skipIf(IS_WINDOWS)('a guard that gets SIGTERM before it has looked at its lock files again leaves the pause and the state of the guard that holds the new files alone (Windows: SIGSTOP is not a signal there, see the README)', async () => {
     const f = fixture('lock-files-replaced-signal', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
     const locks = [`${f.state}.lock`, `${f.pause}.lock`];
@@ -6420,7 +6437,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
-  it('a guard that gets SIGTERM while one of its lock files cannot be looked at still looks at the others: the pause of the guard that holds a new lock is kept, and without another guard the pause is taken down as before', async () => {
+  it.skipIf(IS_WINDOWS)('a guard that gets SIGTERM while one of its lock files cannot be looked at still looks at the others: the pause of the guard that holds a new lock is kept, and without another guard the pause is taken down as before (Windows: SIGSTOP is not a signal there, see the README)', async () => {
     const f = fixture('lock-directory-gone-signal', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const config = (cfg: string, state: string) => writeFileSync(cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
     const stateDir = join(f.dir, 'state-of-a');
@@ -7683,7 +7700,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard pause_command', { timeout: 90000 
     } finally { await stopGuard(g); }
   });
 
-  it('pause_command ends with a guard that is stopped, and with one that is killed, and does not keep the locks of the guard', async () => {
+  it.skipIf(IS_WINDOWS)('pause_command ends with a guard that is stopped, and with one that is killed, and does not keep the locks of the guard (Windows: SIGKILL is not a signal of a process there, see the README)', async () => {
     for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
       const f = nearLimit(`pause-command-${signal}`);
       const p = pauseProgram(f, signal === 'SIGKILL' ? 'linger' : 'wait');
@@ -7737,7 +7754,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard pause_command', { timeout: 90000 
     expect(again(), 'the limit holds across pauses, as for any warning').toBe(1);
   });
 
-  it('a pause_command that goes on after the end of its input is terminated, and one that ignores that is killed', async () => {
+  it.skipIf(IS_WINDOWS)('a pause_command that goes on after the end of its input is terminated, and one that ignores that is killed (Windows: a status of -9 is SIGKILL, which the system does not send, see the README)', async () => {
     for (const [mode, line] of [['outlive', /pause_command ended \(status 0\)/], ['deaf', /pause_command ended \(status -9\)/]] as const) {
       const f = nearLimit(`pause-command-${mode}`);
       const p = pauseProgram(f, mode);

@@ -7,7 +7,7 @@ import { chmodSync, copyFileSync, existsSync, rmSync, readFileSync, linkSync, ls
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  ENV, CONFIG_DIR, ENTRY_MODULE, GUARD as GUARD_SCRIPT, HAS_PYTHON3, HOOK, IS_WINDOWS, PYBIN, join, SETTINGS_TOOL, TMP, cleanup, fixture, readJson, readText, runCommand, runPyCode, runSync, sleep,
+  ENV, CONFIG_DIR, ENTRY_MODULE, GUARD as GUARD_SCRIPT, HAS_PYTHON3, HOOK, IS_WINDOWS, PYBIN, join, native, SETTINGS_TOOL, TMP, cleanup, fixture, readJson, readText, runCommand, runPyCode, runSync, sleep,
   writePause, type Fixture,
 } from './five-hour-guard-support.js';
 
@@ -75,11 +75,14 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     model: 'opus',
     note: 'café über 日本語', // non-ASCII text must come back as it was, not as \uXXXX escapes
   });
+  // the hook and the interpreter are given as a user gives them on this system (native on Windows): add writes the path it is given
   const tool = (f: Fixture, action: string, extra: string[] = []) =>
-    runSync(SETTINGS_TOOL, [action, '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN, ...extra]);
+    runSync(SETTINGS_TOOL, [action, '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', native(HOOK), '--python', native(PYBIN), ...extra]);
   const backups = (f: Fixture) => readdirSync(f.dir).filter((n) => n.startsWith('settings.json.before-five-hour-guard-'));
-  const entryCommand = (f: Fixture, python = PYBIN) =>
-    `[ -f ${quote(f.pause)} ] && [ -f ${quote(HOOK)} ] && [ -r ${quote(HOOK)} ] && [ -x ${quote(python)} ] || exit 0; exec ${quote(python)} -I ${quote(HOOK)} --pause-file ${quote(f.pause)} --log ${quote(f.hookLog)} # five-hour-guard-entry`;
+  const entryCommand = (f: Fixture, python = PYBIN) => {
+    const hook = native(HOOK), py = native(python);
+    return `[ -f ${quote(f.pause)} ] && [ -f ${quote(hook)} ] && [ -r ${quote(hook)} ] && [ -x ${quote(py)} ] || exit 0; exec ${quote(py)} -I ${quote(hook)} --pause-file ${quote(f.pause)} --log ${quote(f.hookLog)} # five-hour-guard-entry`;
+  };
   const write = (f: Fixture, doc: unknown) => writeFileSync(f.settings, JSON.stringify(doc, null, 2) + '\n', 'utf8');
 
   it('check, add, add again, remove: backup, atomic replace, rest of the file unchanged', () => {
@@ -339,11 +342,11 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const env = { ...ENV, HOME: home, USERPROFILE: home };
     const viaTilde = runSync(SETTINGS_TOOL, ['check'], { env: { ...env, CLAUDE_CONFIG_DIR: '  ~/cfg  ' } });
     expect(viaTilde.status, viaTilde.stderr).toBe(1);
-    expect(viaTilde.stdout).toContain(join(home, 'cfg', 'settings.json'));
+    expect(viaTilde.stdout).toContain(native(join(home, 'cfg', 'settings.json')));   // the tool prints the path as the system writes it
     const viaBackslash = runSync(SETTINGS_TOOL, ['check'], { env: { ...env, CLAUDE_CONFIG_DIR: '~\\cfg' } });
-    expect(viaBackslash.stdout, 'the ~\\ form is expanded like OMC does').toContain(join(home, 'cfg', 'settings.json'));
+    expect(viaBackslash.stdout, 'the ~\\ form is expanded like OMC does').toContain(native(join(home, 'cfg', 'settings.json')));
     const blank = runSync(SETTINGS_TOOL, ['check'], { env: { ...env, CLAUDE_CONFIG_DIR: '   ' } });
-    expect(blank.stdout, 'a blank value counts as unset').toContain(join(home, '.claude', 'settings.json'));
+    expect(blank.stdout, 'a blank value counts as unset').toContain(native(join(home, '.claude', 'settings.json')));
   });
 
   it('the registration block of the README installs and checks, it does not remove (copying it whole must leave the hook registered)', () => {
@@ -358,7 +361,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const f = fixture('settings-renamed-hook');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
-    const renamed = join(f.dir, 'hold.py');
+    const renamed = native(join(f.dir, 'hold.py'));
     copyFileSync(HOOK, renamed);
     const r = tool(f, 'add', ['--hook', renamed]);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
@@ -964,7 +967,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     mkdirSync(bin);
     writeFileSync(join(bin, 'sh'), `#!/bin/sh\nprintf '%s\\n' "$2" >> ${quote(seen)}\nexec /bin/sh "$@"\n`, 'utf8');
     chmodSync(join(bin, 'sh'), 0o755);
-    const r = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN], { env: { ...ENV, PATH: `${bin}:${process.env.PATH}` } });
+    const r = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', native(HOOK), '--python', native(PYBIN)], { env: { ...ENV, PATH: `${bin}:${process.env.PATH}` } });
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
     const lines = readText(seen).trim().split('\n');
     expect(lines, 'the probe went through the shell once').toHaveLength(1);
@@ -1060,14 +1063,14 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
 
     writeFileSync(join(CONFIG_DIR, 'settings.json'), JSON.stringify(base(), null, 2) + '\n', 'utf8');
     const viaEnv = runSync(SETTINGS_TOOL, ['check']);
-    expect(viaEnv.stdout).toContain(join(CONFIG_DIR, 'settings.json'));
+    expect(viaEnv.stdout).toContain(native(join(CONFIG_DIR, 'settings.json')));
     const home = join(f.dir, 'home');
     mkdirSync(join(home, '.claude'), { recursive: true });
     writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify(base(), null, 2) + '\n', 'utf8');
     const noConfigDir: NodeJS.ProcessEnv = { ...ENV, HOME: home, USERPROFILE: home };
     delete noConfigDir.CLAUDE_CONFIG_DIR;
     const viaHome = runSync(SETTINGS_TOOL, ['check'], { env: noConfigDir });
-    expect(viaHome.stdout).toContain(join(home, '.claude', 'settings.json'));
+    expect(viaHome.stdout).toContain(native(join(home, '.claude', 'settings.json')));
 
     const broken = join(f.dir, 'broken.json');
     writeFileSync(broken, '{ nope', 'utf8');

@@ -157,7 +157,7 @@ older than `--max-age` (`cache-stale`), has no `fiveHourPercent` (`cache-no-perc
 
 Windows has no POSIX file mode bits, no SIGTERM to another process, no symbolic-link flag at the open and no `fcntl`, and its shell
 has no execute bit. Each test that is skipped there is skipped whole, except where only one assertion needs a mode; the reason is
-in the test's skip line or in the comment above it. The groups, with counts from the source (`it.skipIf(IS_WINDOWS)`; the 41 tests of the guard file are split into groups by their titles and line numbers, and their total is counted):
+in the test's skip line or in the comment above it. The groups, with counts from the source (`it.skipIf(IS_WINDOWS)`: 46 tests in the guard file and 5 in the settings file; the guard file's 46 are split into the groups below by their titles, and the split adds up to 46):
 
 - **POSIX file modes and links** (`five-hour-guard-settings.test.ts`, 5 tests): the hook that cannot be read (`chmod 000`), the
   interpreter that is a symbolic link, the settings file that is a symbolic link, a settings file whose mode another program changes,
@@ -167,19 +167,24 @@ in the test's skip line or in the comment above it. The groups, with counts from
   first test is not skipped: on Windows it is refused by its suffix before it runs, and its assertion says so (`r0`, `r2`).
 - **Signals and links in the guard** (`five-hour-guard.test.ts`, 2 tests): SIGTERM removes the pause file, and a log that is a symbolic
   link is never written through.
+- **Signals in the guard and in the pause command** (`five-hour-guard.test.ts`, 3 tests): a guard that is stopped with SIGSTOP before it
+  looks at its lock files again, a pause command that is ended with SIGKILL, and a pause command that ends with a status of -9. Node has
+  no SIGSTOP on Windows, and the system does not send SIGKILL to a process there.
 - **A directory that vanishes while the guard runs** (1 test): Windows does not remove a directory that another process has open, and
   the guard holds the lock file of the pause directory. The start refusal of a missing directory runs on Windows (its test is not skipped);
   a failed temporary write under `--once` is a test of its own and runs everywhere.
-- **Locks** (4 tests): the test whose driver removes `fcntl` to exercise `msvcrt.locking` (the driver imports `fcntl` itself), and the
-  three tests where no lock is available (`pid_alive` is not probed on Windows, so they test nothing there). On Windows the msvcrt lock is
-  always in use. The `pid: 1e20` case without a lock inside the stale-pause test is skipped in its own block (`if (!IS_WINDOWS)`).
-- **PATH written in the text of a command** (34 tests in `five-hour-guard.test.ts`, the largest group, among them the test of a launcher given by its bare name): their fixtures put a
+- **Locks** (5 tests): the test whose driver removes `fcntl` to exercise `msvcrt.locking` (the driver imports `fcntl` itself), the
+  three tests where no lock is available (`pid_alive` is not probed on Windows, so they test nothing there), and the test in which a
+  lock file is removed while a running guard holds it open, or in which a guard that is stopped with SIGTERM cannot look at one of its
+  lock files (Windows does not remove an open file). On Windows the msvcrt lock is always in use. The `pid: 1e20` case without a lock
+  inside the stale-pause test is skipped in its own block (`if (!IS_WINDOWS)`).
+- **PATH written in the text of a command** (35 tests in `five-hour-guard.test.ts`, the largest group, among them the test of a launcher given by its bare name): their fixtures put a
   PATH with a directory of the test in front of a program, and the directories of that PATH also name `/usr/bin` and other POSIX
   directories with no meaning on Windows. They are not rewritten for Windows yet: this is a known gap of the test fixtures, not a
   behavior of the tool. The Windows tests for the drive letter and the MSYS form (`it.skipIf(!IS_WINDOWS)`) cover part of the PATH
   rules there; they have no result from a run yet.
-- **Not classified:** the other tests of the guard file were not classified one by one (their number was not counted). They run on
-  Windows, and their results are read from the first run of the job.
+- **Not skipped:** the other tests of the guard file run on Windows. Their results from the first run of the job are read as failures
+  to fix or to skip with a reason, and this list is updated with the next run.
 
 On Windows the execute bit is not a rule: an interpreter or a `pause_command` program is accepted when its file has the suffix
 `.exe` or `.com`, the programs that the system starts, and refused otherwise (`is not executable`). A drive letter at the start of a
