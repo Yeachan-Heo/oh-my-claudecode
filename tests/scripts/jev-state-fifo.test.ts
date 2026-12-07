@@ -1,4 +1,4 @@
-// The Jev state files at a named pipe (FIFO): the breaker file and its lock, the reservation files of the agent and session pool, the per-minute request and no-response files, and the
+// The Jev state files at a named pipe (FIFO): the breaker file and its lock, the reservation files of the agent and session pool, the daily check lock and the sweep lock of the previous hour, the per-minute request and no-response files, and the
 // .omc-workspace marker of the state root, the agent-type, plan-write-guard and fork-skip log lines of the hook, and the shadow log line of the resolver. A read or
 // an append that waits for the other end of the pipe never ends, so
 // each case runs in a child process with a timeout (the pattern of provider-slots.test.ts): the child is ended, and the
@@ -19,6 +19,8 @@ const STATE_ROOT_CJS = join(REPO, 'scripts', 'lib', 'state-root.cjs');
 const PRE_TOOL_ENFORCER = join(REPO, 'scripts', 'pre-tool-enforcer.mjs');
 const RESOLVER_URL = pathToFileURL(join(REPO, 'src', 'hooks', 'jev', 'resolver.ts')).href;
 const POOL_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-pool.mjs')).href;
+const DELIVERY_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-delivery-guard.mjs')).href;
+const SHADOW_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-shadow.mjs')).href;
 const CHILD_TIMEOUT_MS = 30000;
 // A fixed instant, so that the minute files of the tests have known names.
 const NOW = Date.parse('2026-12-07T12:00:30Z');
@@ -235,6 +237,77 @@ describe('jev-pool: the reservation files at a named pipe', () => {
     expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({ ok: true, occupied: 0 });
     expect(existsSync(file), 'the stale corrupt file is swept').toBe(false);
+  });
+});
+
+describe('jev-delivery: the daily check lock at a named pipe or a directory', () => {
+  // The claim of the daily check runs in a child process, with a fake worker that is counted. `setup` prepares the lock path
+  // (`lock` in the script) before the claim. The lock is read back afterwards: a claimed lock is a new regular file.
+  const dailyCheckIn = (setup: string): string => {
+    const configDir = join(dir, 'config');
+    const logDir = join(dir, 'log');
+    return (
+      `const fs = await import('node:fs');\n` +
+      `const cp = await import('node:child_process');\n` +
+      `const g = await import(${J(DELIVERY_URL)});\n` +
+      `const configDir = ${J(configDir)};\n` +
+      `const logDir = ${J(logDir)};\n` +
+      `const deliveryDir = ${J(join(configDir, '.omc', 'jev-delivery'))};\n` +
+      `fs.mkdirSync(deliveryDir, { recursive: true });\n` +
+      `const lock = g.dailyStatePath(configDir, logDir, 'daily.lock');\n` +
+      `${setup}\n` +
+      `let spawns = 0;\n` +
+      `g.startDailyCheck(deliveryDir, configDir, logDir, {}, Date.now(), () => { spawns += 1; return { on() {}, unref() {} }; });\n` +
+      `const isFile = fs.lstatSync(lock).isFile();\n` +
+      `process.stdout.write(JSON.stringify({ spawns, isFile, text: isFile ? fs.readFileSync(lock, 'utf8') : null }));`
+    );
+  };
+
+  it.skipIf(process.platform === 'win32')('a pipe at the lock is no check in progress: the check starts and the pipe is replaced by the claimed lock', () => {
+    const run = runChild(dailyCheckIn(`cp.execFileSync('mkfifo', [lock]);`));
+    expect(run.status, `the claim returns (a create or a read that waits for a pipe never ends): ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ spawns: 1, isFile: true, text: '' });
+  });
+
+  it.skipIf(process.platform === 'win32')('a directory at the lock is no check in progress: an empty one is removed and the check starts', () => {
+    const run = runChild(dailyCheckIn(`fs.mkdirSync(lock);`));
+    expect(run.status, `the claim returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ spawns: 1, isFile: true, text: '' });
+  });
+
+  it('a fresh regular lock holds the daily check back (control)', () => {
+    const run = runChild(dailyCheckIn(`fs.writeFileSync(lock, 'held', 'utf8');`));
+    expect(run.status, `the claim returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ spawns: 0, isFile: true, text: 'held' });
+  });
+});
+
+describe('jev-shadow: the sweep lock of the previous hour at a named pipe', () => {
+  const previousLockOf = (marker: string): string => `${marker}.lock-${Math.floor(NOW / 3_600_000) - 1}`;
+
+  it.skipIf(process.platform === 'win32')('a pipe there is no sweep lock: the sweep is not held back, and the pipe stays a pipe', () => {
+    const marker = join(dir, 'sweep-marker');
+    const fifo = previousLockOf(marker);
+    execFileSync('mkfifo', [fifo]);
+    const run = runChild(
+      `const shadow = await import(${J(SHADOW_URL)});\n` +
+        `process.stdout.write(JSON.stringify({ held: shadow.hasActivePreviousSweepLock(${J(marker)}, ${NOW}) }));`,
+    );
+    expect(run.status, `the check returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ held: false });
+    expect(lstatSync(fifo).isFIFO(), 'the pipe is not replaced by a file').toBe(true);
+  });
+
+  it('a regular sweep lock of a live process holds the sweep back (control)', () => {
+    const marker = join(dir, 'sweep-marker');
+    const run = runChild(
+      `const fs = await import('node:fs');\n` +
+        `const shadow = await import(${J(SHADOW_URL)});\n` +
+        `fs.writeFileSync(${J(previousLockOf(marker))}, String(process.pid));\n` +
+        `process.stdout.write(JSON.stringify({ held: shadow.hasActivePreviousSweepLock(${J(marker)}, ${NOW}) }));`,
+    );
+    expect(run.status, `the check returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ held: true });
   });
 });
 
