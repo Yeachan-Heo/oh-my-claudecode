@@ -33,6 +33,15 @@ function envFor(values: Record<string, string> = {}): NodeJS.ProcessEnv {
   return { OMC_JEV_LOG_DIR: 'jev-log-unused', ...values };
 }
 
+/**
+ * Removes the key from the process environment for a test that has none. A blank key is not a missing one: it keeps the settings
+ * key out, so the variable is deleted, not set to ''. vi.stubEnv records the value first and vi.unstubAllEnvs puts it back.
+ */
+function unsetKey(): void {
+  vi.stubEnv('TYPESAFE_API_KEY', '');
+  delete process.env.TYPESAFE_API_KEY;
+}
+
 interface FetchCall {
   url: string;
   init: RequestInit;
@@ -653,7 +662,10 @@ describe('the settings file that cannot be read, in the doctor', () => {
     const settingsPath = join(configDir, 'settings.json');
     try {
       write(settingsPath);
-      for (const name of JEV_NAMES) vi.stubEnv(name, processValues[name] ?? '');
+      for (const name of JEV_NAMES) {
+        if (name === 'TYPESAFE_API_KEY' && processValues[name] === undefined) unsetKey();
+        else vi.stubEnv(name, processValues[name] ?? '');
+      }
       vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
       const stderr: string[] = [];
       const stdout: string[] = [];
@@ -743,12 +755,12 @@ describe('the settings file that cannot be read, in the doctor', () => {
     expect(run.probes).toBe(0);
   });
 
-  it('does not fail on a settings file that does not exist: exit 0, and the key the harness leaves empty is reported as empty', async () => {
+  it('does not fail on a settings file that does not exist: exit 0, and the key is reported missing', async () => {
     const run = await runAsCli(() => {});
 
     expect(run.exitCode).toBe(0);
     expect(run.stderr).toEqual([]);
-    expect(run.stdout.join('\n')).toContain('TYPESAFE_API_KEY is set but empty: the empty value hides any key of the settings');
+    expect(run.stdout.join('\n')).toContain('TYPESAFE_API_KEY is not set');
   });
 });
 
@@ -935,7 +947,8 @@ describe('omc doctor jev (Commander)', () => {
 
   it('registers doctor jev and runs it with --json without any key, exiting 0 and sending nothing', async () => {
     process.env.OMC_CLI_SKIP_PARSE = '1';
-    for (const name of ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_ENDPOINT', 'OMC_JEV_LOG_DIR']) vi.stubEnv(name, '');
+    unsetKey();
+    for (const name of ['OMC_JEV', 'OMC_JEV_ENDPOINT', 'OMC_JEV_LOG_DIR']) vi.stubEnv(name, '');
     // A directory with no settings file: the command reads the env block of none.
     vi.stubEnv('CLAUDE_CONFIG_DIR', join(tmpdir(), 'jev-doctor-no-config-dir'));
     vi.resetModules();

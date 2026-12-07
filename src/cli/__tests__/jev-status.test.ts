@@ -51,9 +51,21 @@ function envFor(values: Record<string, string> = {}): NodeJS.ProcessEnv {
   return { OMC_JEV_LOG_DIR: join(dir, 'log'), OMC_JEV_BREAKER_DIR: join(dir, 'breaker'), ...values };
 }
 
+/**
+ * Removes the key from the process environment when the test does not give one. A blank key is not a missing one: it keeps the
+ * settings key out, so the variable is deleted, not set to ''. vi.stubEnv records the value first and vi.unstubAllEnvs puts it back.
+ */
+function unsetKey(): void {
+  vi.stubEnv('TYPESAFE_API_KEY', '');
+  delete process.env.TYPESAFE_API_KEY;
+}
+
 function stubJevEnv(values: Record<string, string> = {}): void {
   const env = envFor(values);
-  for (const name of JEV_ENV_NAMES) vi.stubEnv(name, env[name] ?? '');
+  for (const name of JEV_ENV_NAMES) {
+    if (name === 'TYPESAFE_API_KEY' && env[name] === undefined) unsetKey();
+    else vi.stubEnv(name, env[name] ?? '');
+  }
   // No settings file of the machine is read: the test directory has none.
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
 }
