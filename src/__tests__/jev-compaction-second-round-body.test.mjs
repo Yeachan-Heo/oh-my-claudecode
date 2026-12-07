@@ -3,13 +3,19 @@
  * The request of the second round that asks Jev about a tie group (hooks/jev-compaction.mjs, askTie): its keys, its header, its items and its questions, as the module
  * builds them. The block rules and the levels come from the judgment-point registry; the fields of an item come in the order blockFields sets them.
  * Nothing this request sends varies between runs (no time, id or temporary path), so no field is normalized before the checks.
- * The calls of Jev are a fake `$.http.fetch`; no network.
+ * The calls of Jev are a fake `$.http.fetch`; no network. The request is also compared with the golden skeleton in fixtures/jev-compaction-second-round-body.golden.json.
  */
 
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 import { register } from '../../hooks/jev-compaction.mjs';
 import { JEV_POINTS } from '../../scripts/lib/jev-points.mjs';
+
+// The one file this test reads: the golden skeleton of the request (see skeletonItem below).
+const GOLDEN = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'jev-compaction-second-round-body.golden.json'), 'utf8'));
 
 const BLOCK_WORDING = JEV_POINTS.compaction.variants.hook.blocks;
 const ACTIVE_ENV = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', HOME: '/home/u' };
@@ -114,6 +120,20 @@ const said = (i) => `Step ${i} note (${['ZERO', 'ONE', 'TWO', 'THREE'][i % 4]}) 
 const ask = (i) => (i % 8 === 0 ? `Owner request ${i} (TWO) ${fill(`ask${i}`, 900)}` : undefined);
 const CASCADE = (percent) => ({ ...BLOCKS, OMC_JEV_COMPACT_TARGET_PERCENT: String(percent) });
 
+// --- the golden skeleton of the request ------------------------------------------------------------------------------------------------------------------
+// The golden file holds what the module writes from its own code and tables: the keys and their order, the model, the rules, the levels, the text of the question,
+// the kind and author of each kind of block, has_file, part and from_task_giver. A value that the conversation and the cascade decide is a type there: the goal and
+// the remaining need (f2), the text of each owner's message in `task` (their count is kept: USER_MESSAGES is 3), a row, a length, the ages and flags of an item,
+// the input, the result and the size of a tool result, the counts of a series. The tools of a series are an object keyed by tool name, written '<object>'. An item's
+// `error` (only a failed result has it) is left out: it is data, not shape. The names of the items and of the questions are t1, t2, ... in the order of the group: a
+// question is compared with the golden under '<tN>', and an item with the golden shape of its kind (its `kind`).
+const TYPE_OF = (value) => (typeof value === 'number' ? '<number>' : typeof value === 'boolean' ? '<boolean>' : typeof value === 'string' ? '<string>' : value);
+const KEPT_ITEM_KEYS = new Set(['kind', 'author', 'has_file', 'part', 'from_task_giver']);
+const skeletonF2 = (f2) => Object.fromEntries(Object.entries(f2).map(([key, value]) => [key, key === 'tie_group' ? value : TYPE_OF(value)]));
+const skeletonSeries = (f2) => Object.fromEntries(Object.entries(f2).map(([key, value]) => [key, key === 'kind' ? value : key === 'tools' ? '<object>' : TYPE_OF(value)]));
+const skeletonItem = (item) => Object.fromEntries(Object.entries(item).filter(([key]) => key !== 'error').map(([key, value]) => [key, key === 'series' ? skeletonSeries(value) : KEPT_ITEM_KEYS.has(key) ? value : TYPE_OF(value)]));
+const skeletonQuestion = (name, question) => ({ type: question.type, instructions: question.instructions.replace(`\`items.${name}\``, '`items.<tN>`'), criteria: question.criteria });
+
 describe('second round: the request about a tie group', () => {
   it('asks Jev once about the group, with the block rules and the levels of the registry and one question per item', async () => {
     const run = await compactRun(CASCADE(55), session(40, { said, asks: ask }));
@@ -157,5 +177,37 @@ describe('second round: the request about a tie group', () => {
         expect(item.text).toBe(ask(Number(/^Owner request (\d+)/.exec(item.text)[1])));
       }
     }
+  });
+
+  it('matches the golden skeleton: the keys and their order, the model, the header, the rules, the levels, the question, and the shape of every item and question', async () => {
+    const run = await compactRun(CASCADE(55), session(40, { said, asks: ask }));
+    expect(run.ties.length).toBeGreaterThan(0);
+    const body = run.ties[0];
+    expect(Object.keys(body)).toEqual(Object.keys(GOLDEN));
+    expect(body.model).toBe(GOLDEN.model);
+    expect(Object.keys(body.state)).toEqual(Object.keys(GOLDEN.state));
+    expect(body.state.task.map(() => '<string>')).toEqual(GOLDEN.state.task);
+    expect(Object.keys(body.state.f2)).toEqual(Object.keys(GOLDEN.state.f2));
+    expect(skeletonF2(body.state.f2)).toEqual(GOLDEN.state.f2);
+    expect(body.state.block_rules).toBe(GOLDEN.state.block_rules);
+    for (const [name, question] of Object.entries(body.questions)) {
+      expect(name).toMatch(/^t\d+$/);
+      const shape = skeletonQuestion(name, question);
+      expect(Object.keys(shape)).toEqual(Object.keys(GOLDEN.questions['<tN>']));
+      expect(shape).toEqual(GOLDEN.questions['<tN>']);
+    }
+    for (const item of Object.values(body.state.items)) {
+      const golden = GOLDEN.state.items[item.kind];
+      expect(golden, `no golden shape for the kind ${item.kind}`).toBeDefined();
+      const shape = skeletonItem(item);
+      expect(Object.keys(shape)).toEqual(Object.keys(golden));
+      expect(shape).toEqual(golden);
+    }
+    // The goal is the rule's target of this window: 0.85 of the usual target (the share of the window, at most 0.75 of the threshold), with no ceiling set.
+    // The cascade's remaining need is not computed here: it is checked only as a whole number.
+    const usual = Math.min(Math.floor((200000 * 55) / 100), Math.floor(0.75 * 167000));
+    expect(body.state.f2.goal_tokens).toBe(Math.floor(0.85 * usual));
+    expect(body.state.f2.goal_tokens).toBe(run.record.f2.goal_tokens);
+    expect(Number.isInteger(body.state.f2.to_remove_tokens)).toBe(true);
   });
 });
