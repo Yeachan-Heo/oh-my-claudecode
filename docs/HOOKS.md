@@ -849,7 +849,7 @@ A literal loopback endpoint (`127.0.0.1` or `[::1]`, over http or https) is the 
 Enable Jev with two environment variables:
 
 ```bash
-# 1. Authenticate to TypeSafe (required, but not sufficient on its own)
+# 1. Authenticate to TypeSafe (required unless OMC_JEV_ENDPOINT is 127.0.0.1 or [::1]; not sufficient on its own)
 export TYPESAFE_API_KEY="your-api-key"
 
 # 2. Explicitly opt in to judgment points
