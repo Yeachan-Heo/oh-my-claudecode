@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { getOmcRoot, probeGitTopLevel } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { tokenizeBash, wordValue } from '../../../scripts/lib/shell-parse.mjs';
 
 export interface PermissionRequestInput {
   session_id: string;
@@ -248,46 +249,28 @@ export function getBackgroundBashPermissionFallback(
     : { shouldFallback: true, missingTools: ['Bash'] };
 }
 
+// Words of a command as the shell splits them (scripts/lib/shell-parse.mjs, shared with the other shell guards).
+// Returns null for anything that is not a plain run of words: an unclosed quote, an operator or a redirection,
+// an empty word (its path check would reject it, and the guard must not read it as a missing argument), or a word
+// with whitespace other than the space (the shell keeps it inside the word, and this guard does not check such names).
 function tokenizeShellCommand(command: string): string[] | null {
-  const tokens: string[] = [];
-  let current = '';
-  let quote: '"' | "'" | null = null;
-
-  for (const char of command.trim()) {
-    if (quote) {
-      if (char === quote) {
-        quote = null;
-      } else {
-        current += char;
-      }
-      continue;
-    }
-
-    if (char === '"' || char === "'") {
-      quote = char;
-      continue;
-    }
-
-    if (/\s/.test(char)) {
-      if (current) {
-        tokens.push(current);
-        current = '';
-      }
-      continue;
-    }
-
-    current += char;
-  }
-
-  if (quote) {
+  const parsed = tokenizeBash(command);
+  if (parsed.errors.length > 0 || parsed.tokens.length === 0) {
     return null;
   }
 
-  if (current) {
-    tokens.push(current);
+  const words: string[] = [];
+  for (const token of parsed.tokens) {
+    if (token.type !== 'word') {
+      return null;
+    }
+    const word = wordValue(token, command);
+    if (word === '' || /[^\S ]/.test(word)) {
+      return null;
+    }
+    words.push(word);
   }
-
-  return tokens.length > 0 ? tokens : null;
+  return words;
 }
 
 const SENSITIVE_REPO_BASENAMES = new Set([
