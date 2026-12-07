@@ -341,6 +341,8 @@ describe('git-guardrails hook', () => {
     ['xargs bash -o pipefail', 'command from input to inspect'],
     ['xargs -- sh', 'command from input to inspect'],
     ['xargs env bash', 'command from input to inspect'],
+    ['xargs zsh', 'command from input to inspect'],
+    ['xargs fish -x', 'command from input to inspect'],
     ['parallel sh ::: x', 'command from input to inspect'],
     // eval, sh -c and bash -c: the literal text is read by the same parser, options of the shell included.
     ["eval 'git push --force'", 'git push'],
