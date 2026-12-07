@@ -1215,6 +1215,13 @@ describe('/dev guard: a text the tokenizer cannot read to its end is refused', (
     expect(check('x=$(cat <<EOF\nab\\\nEOF)\nrm -f /dev/null').reason).toContain('ambiguous here-document delimiter to inspect');
   });
 
+  it('refuses the review HIGH text, whose apostrophe hides the push from the splitter, as an ambiguous here-document', () => {
+    // 'ab\' and 'EOF)' close the body on the raw line only. The push after the apostrophe is refused with the delimiter label, not read.
+    const high = check("x=$(cat <<EOF\nab\\\nEOF)\ndon't\n$(git push origin main)\nEOF\n)");
+    expect(high).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(high.reason).toContain('ambiguous here-document delimiter to inspect');
+  });
+
   it('refuses a nested shell text that the tokenizer cannot read to its end', () => {
     // the single-quoted text holds the expression with a backslash-newline: the nested text is ambiguous, and bash joins it and runs the substitution
     expect(check("bash -c 'echo $(( \"$(rm /dev/null)\" )\\\n)'").reason).toContain('ambiguous arithmetic end to inspect');

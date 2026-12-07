@@ -299,6 +299,9 @@ describe('git-guardrails hook', () => {
     ["x=$(cat <<EOF\nEO\\\nF)\necho done", 'ambiguous here-document delimiter to inspect'],
     // 'ab\' and 'EOF)' close the body on the raw line only: bash joins them into 'abEOF)' and reads on, so the text is refused.
     ["x=$(cat <<EOF\nab\\\nEOF)\necho done", 'ambiguous here-document delimiter to inspect'],
+    // The text of the review's HIGH: 'ab\' and 'EOF)' close the body on the raw line only, and the apostrophe blinds the splitter, so the
+    // delimiter refusal is the only one that blocks the push in the body.
+    ["x=$(cat <<EOF\nab\\\nEOF)\ndon't\n$(git push origin main)\nEOF\n)", 'ambiguous here-document delimiter to inspect'],
     // A delimiter with a backslash-newline is refused after <<-, in quotes, in $( ), in a backtick text and in the body of another here-document.
     ["cat <<-EO\\\nF\necho done", 'ambiguous here-document delimiter to inspect'],
     ["cat <<'EO\\\nF'\necho done", 'ambiguous here-document delimiter to inspect'],

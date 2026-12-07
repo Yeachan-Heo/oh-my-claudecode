@@ -126,6 +126,16 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash('cat <<EOF\nx $(cat <<EO\\\nF)\nEOF\n').errors).toContainEqual(expect.objectContaining({ kind: 'ambiguous', what: '<<' }));
   });
 
+  it('reads an ordinary here-document closed by EOF) inside $( ) without an error, with or without a tab before the closing line', () => {
+    // The closing line 'EOF)' ends the body, and the ')' after the delimiter closes the $( ): nothing is ambiguous.
+    expect(tokenizeBash('x=$(cat <<EOF\nhi\nEOF)\n').errors).toEqual([]);
+    expect(tokenizeBash('x=$(cat <<EOF\nhi\nEOF)\n').heredocs[0]).toMatchObject({ terminated: true, body: 'hi\n' });
+    expect(tokenizeBash('x=$(cat <<EOF\nEOF)\n').errors).toEqual([]);
+    expect(tokenizeBash('x=$(cat <<EOF\nEOF)\n').heredocs[0]).toMatchObject({ terminated: true, body: '' });
+    expect(tokenizeBash('x=$(cat <<-EOF\n\thi\n\tEOF)\n').errors).toEqual([]);
+    expect(tokenizeBash('x=$(cat <<-EOF\n\thi\n\tEOF)\n').heredocs[0]).toMatchObject({ terminated: true, body: '\thi\n' });
+  });
+
   it('reports an unterminated quote and ends the word at the end of the text', () => {
     expect(tokenizeBash('echo "x').errors).toEqual([{ kind: 'unterminated', what: '"', start: 5 }]);
   });
