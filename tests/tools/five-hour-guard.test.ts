@@ -6829,6 +6829,63 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     expect(g.out).not.toMatch(/Traceback/);
   });
 
+  it('a program word that is a brace expansion (audit{1,2}, {audit,x}), a glob pattern (a?dit) or a parameter that only the session gives ($FHG_UNSET_PROGRAM), with a PATH of its own command, may be a file of the guard in a PATH directory before it: the guard does not start with a file of that name that does not exist yet, the file that exists there is the program of another hook, and an operand in braces (echo {a,b}) is read as before', () => {
+    const f = nearLimit('shadow-unknown-program', 50);
+    const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the command that holds no file of the guard yet
+    const usr = join(f.dir, 'usr-bin');   // the next directory of that PATH, with the program of another hook
+    mkdirSync(shadow);
+    mkdirSync(usr);
+    writeFileSync(join(usr, 'audit2'), '# the program of another hook\n', 'utf8');
+    const start = (command: string, state: string) => {
+      writeBeside(f, command);
+      writeConfig(f, { state_file: state });
+      return runSync(GUARD, guardArgs(f, ['--once']));
+    };
+    const refused: Array<[string, string]> = [
+      [`PATH=${shadow}:${usr} audit{1,2}`, join(shadow, 'audit1')],
+      [`PATH=${shadow}:${usr} audit{1,2}`, join(shadow, 'audit2')],
+      [`PATH=${shadow}:${usr} {audit,x}`, join(shadow, 'audit')],
+      [`PATH=${shadow}:${usr} a?dit`, join(shadow, 'audit')],
+      [`PATH=${shadow}:${usr} $FHG_UNSET_PROGRAM`, join(shadow, 'audit')],
+    ];
+    for (const [command, state] of refused) {
+      const r = start(command, state);
+      expect(r.status, `${command} as ${state}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, `${command} as ${state}`).toMatch(/comes before the program/);
+      expect(existsSync(state), `${command} as ${state}: nothing is written at start`).toBe(false);
+    }
+    // the file that exists in that directory is the program of another hook: the state file is the same file
+    const existing = join(shadow, 'audit1');
+    writeFileSync(existing, '# a program of another hook\n', 'utf8');
+    const same = start(`PATH=${shadow}:${usr} audit{1,2}`, existing);
+    expect(same.status, `${same.stdout}${same.stderr}`).toBe(2);
+    expect(same.stderr).toContain(`"state_file" (${existing}) and "program of another hook" (${existing}) are the same file`);
+    expect(readText(existing), 'the program is intact').toBe('# a program of another hook\n');
+    // a brace in an operand is no program: a and b are the operands of echo, which no PATH looks up
+    const operand = start(`PATH=${shadow}:${usr} echo {a,b}`, join(shadow, 'a'));
+    expect(operand.status, `${operand.stdout}${operand.stderr}`).toBe(0);
+  });
+
+  it('a brace program of a PATH that the command gives is refused at the threshold too: with a file of the guard that does not exist yet in the first PATH directory, the guard writes no pause and no state there, and logs why', async () => {
+    const f = nearLimit('shadow-brace-threshold', 50);
+    const shadow = join(f.dir, 'shadow-bin');
+    const usr = join(f.dir, 'usr-bin');
+    mkdirSync(shadow);
+    mkdirSync(usr);
+    writeConfig(f, { state_file: join(shadow, 'audit1') });
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [guardEntry(f)] } }), 'utf8');
+    const g = startGuard(f);
+    try {
+      await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
+      writeBeside(f, `PATH=${shadow}:${usr} audit{1,2}`);
+      setUsage(f, 98);
+      await waitFor(() => /tick failed[^\n]*comes before the program/.test(readText(f.log)), 20000, 'the refusal of the write');
+      expect(existsSync(f.pause), 'no pause is written').toBe(false);
+      expect(existsSync(join(shadow, 'audit1')), 'and no state file is written where the session would run it').toBe(false);
+    } finally { await stopGuard(g); }
+    expect(g.out).not.toMatch(/Traceback/);
+  });
+
   it('a hook or status line whose command is not read to its end does not stop the guard: --dry-run exits 0, the guard pauses at the threshold, renews the pause, ends it and says which command it cannot read', () => {
     const forms: Array<[string, (f: Fixture) => void]> = [
       ...UNREAD.map((command): [string, (f: Fixture) => void] => [command, (f) => writeBeside(f, command)]),

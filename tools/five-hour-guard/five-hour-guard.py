@@ -334,6 +334,17 @@ class ShadowedGuardFile(ScanIncomplete):
         self.path = path
 
 
+class UnknownProgram(ScanIncomplete):
+    """A program word whose name is not known here, while the command gives a PATH (`search`): its names cannot be computed (program_names: too
+    many brace expansions), or only the session of the hook gives them (`PATH=dir $CMD`, a parameter nothing here gives a value to). The program
+    may then be a file of the guard in any directory of that PATH, so the files of the guard that do not exist yet there are refused (SHADOWED,
+    absent_in), and the rest of the command is not read to its end (UNSCANNED)."""
+
+    def __init__(self, message, search):
+        super().__init__(message)
+        self.search = search
+
+
 class FdWord(str):
     """A word that the shell reads as the descriptor of the redirection after it: digits glued to its operator and unquoted (`2>&1`, `12>out`).
     Digits with a blank before the operator, or quoted or escaped, are a word (see is_descriptor); a word that is a FdWord is equal to the same text."""
@@ -373,17 +384,22 @@ def unknown_run(words):
 NAME_SETTERS = frozenset({'read', 'mapfile', 'readarray', 'getopts', 'let'})   # builtins that set the variable they are given by name, from input, from the options of the command or from an arithmetic expression (`let A=1+1`)
 
 
-def sets_by_name(words, run):
+def sets_by_name(words, run, assigned):
     """Whether the simple command runs a builtin that assigns to a variable it is given by name, so that what the variable holds afterwards is known only to
     the shell that ran it: `read`, `mapfile`, `readarray`, `getopts`, `let`, `printf -v NAME` and `declare`, `typeset`, `local` with the option `-n` (a name
-    reference, through which another variable is assigned). `words[run]` is the word that the command runs."""
+    reference, through which another variable is assigned). `words[run]` is the word that the command runs, and each of its names counts (program_names): a word whose names cannot be computed is
+    left to the scan of the program word."""
+    try:
+        names = program_names(words[run], assigned)
+    except ScanIncomplete:
+        return False
     options = []
     for word in words[run + 1:]:
         if not word.startswith('-') or word in ('-', '--'):
             break
         options.append(word)
-    return words[run] in NAME_SETTERS or (words[run] == 'printf' and any(o.startswith('-v') for o in options)) or (
-        words[run] in ('declare', 'typeset', 'local') and any(re.fullmatch(r'-[A-Za-z]*n[A-Za-z]*', o) for o in options))
+    return names_one_of(names, NAME_SETTERS) or (names_one_of(names, {'printf'}) and any(o.startswith('-v') for o in options)) or (
+        names_one_of(names, {'declare', 'typeset', 'local'}) and any(re.fullmatch(r'-[A-Za-z]*n[A-Za-z]*', o) for o in options))
 
 
 def has_unsettled(text, settled):
@@ -441,7 +457,8 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
         while parts and parts[0] == '..':
             parts.pop(0)
         return bool(parts) and parts != ['.'] and any(out.endswith(os.sep + key(os.sep.join(parts))) for out in written)
-    if not (runs and any(os.path.basename(out) == key(path) for out in written)):
+    pattern = program and any(c in path for c in '*?[')   # a program that is a pattern runs the file of any name that the pattern matches
+    if not (runs and any(os.path.basename(out) == key(path) or (pattern and fnmatch.fnmatchcase(os.path.basename(out), shell_pattern(key(path)))) for out in written)):
         return False
     if not path_values or path_unknown or any((m.group(1) or m.group(2) or m.group(5)) not in settled for value in path_values for m in PARAMETER.finditer(value)):
         return True   # the PATH that the session searches is not known here: none is given, an entry is relative where nothing moved, it is `~`, or it has a parameter that nothing gives a value to
@@ -450,6 +467,11 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
 
     for directory in search:   # the directories that the command searches for the program, in order: a file the guard writes there that does not exist yet is refused where it comes before the program of that name (the first file of that name that exists is the program: word_files finds it, and a collision is reported)
         try:
+            if pattern:   # no first file of a name is known for a pattern: a file of the guard that the pattern matches in this directory is refused
+                for _label, out in written_files():
+                    if os.path.dirname(path_key(out)) == path_key(directory) and fnmatch.fnmatchcase(os.path.basename(path_key(out)), shell_pattern(key(path))):
+                        raise ShadowedGuardFile(out)
+                continue
             candidate = os.path.join(directory, path)
             if os.path.lexists(candidate):
                 return False
@@ -862,6 +884,26 @@ def word_pieces(word, assigned):
     return list(dict.fromkeys(pieces))
 
 
+def program_names(word, assigned):
+    """The names that a word can have as the program of its simple command: the word, each value that its parameters can have (parameter_variants)
+    and the first word of such a value (an unquoted expansion splits it at its blanks, so that word is the program), and the brace expansion of
+    each of them (brace_variants). Each name is kept as it stands as well: whether a shell expands the braces is not decided here (zsh, sh and
+    Bash in quotes do not). A name with `*`, `?` or `[` stays a pattern (session_dependent matches it). ScanIncomplete when a name cannot be
+    computed (the program word then becomes an UnknownProgram where it is read)."""
+    names = [word]
+    if '$' in word:
+        for value in parameter_variants(word, assigned):
+            names += [value, *value.split()[:1]]
+    return list(dict.fromkeys(name for text in names for name in [text, *brace_variants(text)]))
+
+
+def names_one_of(names, words):
+    """Whether one of the names is one of `words`, or a pattern that a shell expands to one of them (`re?d` is the builtin read where a file
+    named `read` matches it, so a pattern counts for every word it matches)."""
+    return any(name in words or (any(c in name for c in '*?[') and any(fnmatch.fnmatchcase(w, shell_pattern(name)) for w in words))
+               for name in names)
+
+
 def entry_in(directory, entry):
     """The spellings of a relative PATH entry under a directory that the command names: the entry joined to it and normalised (`./` and `//` cut,
     the same file for the system), and, where the joined path holds a `..`, also as written. The system goes up from the directory that a link leads
@@ -911,9 +953,6 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         raise ScanIncomplete('BASHOPTS gives a shell option that changes what a glob pattern matches, which the scan does not model')
     settled = set(assigned)   # the names that have a value at the place that is looked at (settled_at below): the settings and the command it is quoted in, then what an assignment that stands alone (`A=x; cmd`) or after export, declare, typeset, readonly or local, and ${NAME:=word}, give from there on; an assignment in front of a command (`A=x cmd`, `env A=x cmd`) is that command's alone, but it stays a candidate for every word
     for words in simple:
-        run = command_word(words)
-        if run is not None and sets_by_name(words, run):
-            raise ScanIncomplete('command runs a builtin that assigns to a variable it is given by name (printf -v, read, mapfile, readarray, getopts, let, declare -n), so what the variable holds cannot be known without running it')
         for word in words:
             name, equals, value = word.partition('=')
             if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
@@ -925,6 +964,10 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 if m.group(3) in (':=', '='):   # ${NAME:=word} and ${NAME=word} assign NAME for the words that follow: the word is a value of NAME in the whole command, as an assignment is
                     if own_value(m.group(2), m.group(4)) not in assigned.setdefault(m.group(2), []):
                         assigned[m.group(2)].append(own_value(m.group(2), m.group(4)))
+    for words in simple:   # after the assignments of the whole command: the names that a builtin is given by name are the names it may have (a brace, a parameter or a pattern in the word included)
+        run = command_word(words)
+        if run is not None and sets_by_name(words, run, assigned):
+            raise ScanIncomplete('command runs a builtin that assigns to a variable it is given by name (printf -v, read, mapfile, readarray, getopts, let, declare -n), so what the variable holds cannot be known without running it')
     settled_at = []   # for each simple command, for each word and once more after the last: the names that have a value for the whole command at that place, in the order of the words (the settings, an assignment that stands alone or after export, declare, typeset, readonly or local, and ${NAME:=word} count from the word after theirs on, but only in a simple command that stands first or after `;` or a new line, that no pipe or `&` follows and that no `then`, `else`, `elif`, `do` or `case` has come before in the command, `unset NAME` takes the name away from the next command on): `"$A"; A=/x` runs the A of the session, `A=/x; "$A"` does not, and neither does `false && A=/x; "$A"` or `if false; then A=/x; fi; "$A"`. The operators around the simple command and those five words are read, no other word of control flow and no reachability: from the first of them on nothing settles a name (the branch or the body may not run, and the command does not tell where it ends), so an assignment after the `fi` or `done` that closes it counts as not made too
     branch = False   # set at the first `then`, `else`, `elif`, `do` or `case` that starts a simple command, and for the rest of the command: it does not tell where the branch ends
     for k, words in enumerate(simple):
@@ -1033,6 +1076,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [os.path.expanduser(os.path.expandvars(d)) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in piece[5:].split(os.pathsep)] + [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] + given_path   # a PATH= word is filled in with the values of its parameters first, then split; raw_dirs: every entry of the PATH that holds for this simple command (a prefix, a standalone assignment, export, several assignments in turn, $PATH after a PATH given before it), so that a file of the guard in one of those directories is found or shadowed
         directories = [''] + path_dirs + [c for d in path_dirs if d and not os.path.isabs(d) for n in named for c in entry_in(n, d)] + named   # a PATH=dir word adds its directories for every word of the simple command; a relative PATH entry is also looked up from each directory that the command names (`cd /dir; PATH=bin prog`)
         search_dirs = [c for d in [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])]   # the entries of the PATH of this simple command in the order the shell searches them (a relative one from each directory that the command names): a file of the guard is shadowed only in a directory before the program of its name
+        wrapped = False   # whether the program word has a name that is a wrapper of SHELL_WRAPPERS (`{env,x} audit`, read as `env audit`): the words after it are then programs too
         for index, word in enumerate(words):
             if word in exclude:
                 exclude.remove(word)   # one occurrence of a word of the generated entry is that word of the entry, not a file it names besides
@@ -1042,10 +1086,19 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     raise ScanIncomplete('quoted commands nested too deeply to scan')
                 here_names = {w.partition('=')[0] for w in words if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL)}   # the quoted command gets what is set for the whole command and what stands in front of it in its own simple command (`env A=x sh -c '...'`)
                 found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines) if t not in found]
-            program_pieces = {word, *parameter_variants(word, assigned)} if '$' in word else {word}   # the program is the word or one of its values: a piece split at blanks or in braces is an operand
+            names = set()   # the names that this word can have as the program: the program word (every name of it, see program_names); a word after a wrapper program that is a name of the program word
+            if prog is not None and index >= prog and not is_operator(word) and (index == prog or wrapped):
+                try:
+                    names = set(program_names(word, assigned))
+                except ScanIncomplete as e:
+                    raise (UnknownProgram(str(e), search_dirs) if path_values else e)
+                if index == prog:
+                    wrapped = any(name in SHELL_WRAPPERS for name in names)
             for piece in word_pieces(word, assigned):
-                program = index == prog and not is_operator(word) and piece in program_pieces
-                if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog), program, directories, named, here, settled_at[k][index], path_values, path_unknown, search_dirs):
+                program = piece in names
+                if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, settled_at[k][index], path_values, path_unknown, search_dirs):
+                    if program and path_values:   # the program is a name that only the session gives (`PATH=dir $CMD`): a file of the guard that is absent in a directory of that PATH may be it
+                        raise UnknownProgram('command runs a program whose name only the session of the hook can give, and it may be a file the guard writes in a directory of its PATH', search_dirs)
                     raise ScanIncomplete('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)')
                 for path in word_files(piece, directories, named):
                     if path not in found:
@@ -1126,6 +1179,9 @@ def registered_runtime_files():
                 except ShadowedGuardFile as e:
                     words = []
                     found.append((SHADOWED, e.path))
+                except UnknownProgram as e:
+                    words = []
+                    found += [(UNSCANNED, f'{e}: {handler["command"][:60]}')] + [(SHADOWED, path) for path in absent_in(e.search)]
                 except ScanIncomplete as e:
                     words = []
                     found.append((UNSCANNED, f'{e}: {handler["command"][:60]}'))
@@ -1142,6 +1198,8 @@ def registered_runtime_files():
                 found += [(OTHER_PROGRAM, t) for t in command_programs(command, values=env)]
             except ShadowedGuardFile as e:
                 found.append((SHADOWED, e.path))
+            except UnknownProgram as e:
+                found += [(UNSCANNED, f'{e}: {command[:60]}')] + [(SHADOWED, path) for path in absent_in(e.search)]
             except ScanIncomplete as e:
                 found.append((UNSCANNED, f'{e}: {command[:60]}'))
             except Exception:
@@ -1166,6 +1224,18 @@ def written_files():
     """[(label, path)]: the files the guard writes (a write replaces whatever else is there)."""
     return [(label, path) for label, path in (('pause_file', PAUSE_FILE), ('state_file', STATE), ('log_file', LOG), ('lock of the pause file', PAUSE_FILE + '.lock'),
                                                ('lock of the state file', STATE + '.lock' if STATE else '')) if path]
+
+
+def absent_in(directories):
+    """[path]: the files that the guard writes and that do not exist yet, in one of the PATH directories of a command whose program is not
+    known (UnknownProgram): the program may be a name of any of them, so none of those files is written."""
+    keys = set()
+    for directory in directories:
+        try:
+            keys.add(path_key(directory))
+        except (OSError, ValueError):   # (a NUL character: no file is in that directory)
+            pass
+    return [path for _label, path in written_files() if not os.path.lexists(path) and path_key(os.path.dirname(path)) in keys]
 
 
 def program_collisions():
