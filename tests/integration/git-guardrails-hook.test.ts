@@ -200,6 +200,22 @@ describe('git-guardrails hook', () => {
     ['git >x push', 'git push'],
     ['bash >out -c "git push"', 'git push'],
     ["git $'push' origin main", 'git push'],
+    // Allowed before the second detector, blocked now, one entry per class. The splitter cuts at & and | inside a
+    // redirection, takes $"..." and $'...' inside a word for a literal $, ends a quote at \' inside $'...', does not
+    // read a here-document body or an escaped backtick, cuts at the parentheses of a process substitution, and takes a
+    // brace group or a descriptor variable for a command word.
+    ['git reset 2>&1 --hard', 'git reset --hard'],
+    ['git reset >|x --hard', 'git reset --hard'],
+    ['git $"push" origin main', 'git push'],
+    ["git pu$'sh' origin main", 'git push'],
+    ["echo $'\\''; git push", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\ngit push origin main", 'git push'],
+    ['echo `echo \\`git push\\``', 'git push'],
+    ['git clean <(true) -fd', 'git clean -f'],
+    ['{ git push; }', 'git push'],
+    ['time { git push; }', 'git push'],
+    ['{fd}>x git push', 'git push'],
+    ['git {fd}>x push', 'git push'],
     // Blocked today and kept blocked: no allow may replace a block. Some of these blocks come from the splitter's
     // over-splitting (ANSI-C and double-quote escapes, ${...}, a no-break space, a carriage return), which bash does not
     // run as git. Keeping them is deliberate, and removing any of them is a decision for the owner.
@@ -263,12 +279,30 @@ describe('git-guardrails hook', () => {
     "git commit -m 'git push later'",
     "echo $'git push'",
     'ls -la',
+    // Incomplete input: an open double quote and an open ANSI-C word. Neither detector may throw.
+    'git status "',
+    "git $'x",
+    // Regressions of the second detector: a descriptor redirection on a command that is not git, and a dry run in a group.
+    'echo {fd}>x git push',
+    '{ git push --dry-run; }',
   ];
 
   it.each(allowed)('allows %s', async (command) => {
     const result = await runHook(command, enabled);
     expect(result.code).toBe(0);
     expect(result.stderr).toBe('');
+  });
+
+  it('allows a substitution nest deeper than the tokenizer limit when it holds no git command', async () => {
+    const result = await runHook(`echo ${'$('.repeat(70)}true${')'.repeat(70)}`, enabled);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe('');
+  });
+
+  it('blocks git push in a substitution nest deeper than the tokenizer limit', async () => {
+    const result = await runHook(`echo ${'$('.repeat(70)}git push${')'.repeat(70)}`, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git push"');
   });
 
   it('registers the guard script as the Bash PreToolUse hook with a five-second timeout', () => {

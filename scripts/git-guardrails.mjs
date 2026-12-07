@@ -277,6 +277,12 @@ function commandStart(tokens) {
     if (executable === 'git' || executable === 'git.exe')
       return { executable: 'git', index };
 
+    // A brace group runs its commands, so its first word is the command: `{ git push; }`, `time { git push; }`.
+    if (executable === '{') {
+      index += 1;
+      continue;
+    }
+
     if (executable === 'command') {
       index += 1;
       if (tokens[index] === '-p' || tokens[index] === '--') index += 1;
@@ -548,6 +554,15 @@ function destructiveCommandLabel(command) {
   return parsedDestructiveLabel(command);
 }
 
+// A plain {name} word (no quotes, no escapes): bash reads it as a descriptor variable when a redirection follows it.
+function isDescriptorName(token) {
+  return (
+    token.parts.length === 1 &&
+    token.parts[0].kind === 'lit' &&
+    /^\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(token.parts[0].text)
+  );
+}
+
 // Subcommands in the convention of the shared parser: operators split the list, a word is its value with quotes
 // removed, and the substitutions inside a word are listed after the subcommand that holds them. The word after a
 // redirection is the target of that redirection, not an argument of the command. A substitution inside it still runs,
@@ -566,9 +581,16 @@ function parsedSubcommands(source, tokens) {
       if (part.parts) nested(part.parts);
     }
   };
-  for (const token of tokens) {
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
     if (token.type === 'word') {
-      if (!target) current.push(wordValue(token, source));
+      // {name}>file has no command word: the redirection that follows it starts at the end of the word.
+      const next = tokens[index + 1];
+      const descriptor =
+        next?.type === 'redir' &&
+        next.start === token.end &&
+        isDescriptorName(token);
+      if (!target && !descriptor) current.push(wordValue(token, source));
       target = false;
       nested(token.parts);
     } else if (token.type === 'redir') {
