@@ -688,6 +688,7 @@ class BashLexer {
       if (c === '"') { flush(); parts.push(this.double(false)); continue; }
       if (c === '`') { flush(); parts.push(this.backtick()); continue; }
       // A '<' or '>' that a backslash-newline splits from its '(' is a process substitution for bash; this lexer does not join it, so it is refused.
+      // The git guard labels every ambiguous error but '<<' with the arithmetic label, so this refusal carries it too, though it is not an arithmetic end.
       if ((c === '<' || c === '>') && s[this.i + 1] !== '(' && s[skipJoins(s, this.i + 1)] === '(') this.errors.push({ kind: 'ambiguous', what: '<(', start: this.i });
       // A process substitution is read wherever it stands in the group, as at the top level: bash runs it, so its commands are read.
       if ((c === '<' || c === '>') && s[this.i + 1] === '(') {
