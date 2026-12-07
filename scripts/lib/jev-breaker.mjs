@@ -43,7 +43,7 @@
  * error never blocks a request and never throws. The files are read and appended
  * through regular-file.mjs: a FIFO, a device or a directory at one of these paths
  * is never waited for; it is read as unreadable or missing and gets no line.
- * breaker.json is replaced by a rename, which replaces such an entry.
+ * A breaker.json that is not a regular file is unreadable (as a directory was before), so an opener leaves it in place.
  *
  * Failures are classified by HTTP status and by whether a response arrived at
  * all, never by the response body, so any System One compatible endpoint
