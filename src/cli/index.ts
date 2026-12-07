@@ -46,6 +46,7 @@ import {
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
+import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -1326,6 +1327,24 @@ Examples:
   .action(async (options, command) => {
     applyPluginDirOption(options.pluginDir);
     const exitCode = await doctorConflictsCommand({ ...options, json: command.optsWithGlobals().json });
+    process.exit(exitCode);
+  });
+
+// Jev judgment points: the state of this machine, read from files only (no request is sent).
+const jevCmd = program
+  .command('jev')
+  .description('Jev judgment points: state of this machine');
+
+jevCmd
+  .command('status')
+  .description('Show the state of the Jev points, breaker, request count and last log row (reads files only)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc jev status                              Show the Jev state of this machine
+  $ omc jev status --json                       Output the state as JSON`)
+  .action(async (_options, command) => {
+    const exitCode = await jevStatusCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
   });
 
