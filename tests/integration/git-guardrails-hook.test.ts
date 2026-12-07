@@ -429,6 +429,8 @@ describe('git-guardrails hook', () => {
     'echo $[x+1]',
     '(cd x && ls)',
     '( (ls) )',
+    // An apostrophe inside a substitution in double quotes is text of the substitution: both readings end at the same '))'.
+    "echo $(( $(echo \"it's\" | wc -c) ))",
   ];
 
   it.each(allowed)('allows %s', async (command) => {
