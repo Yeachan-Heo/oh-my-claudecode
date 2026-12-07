@@ -311,6 +311,7 @@ SHELL_KEYWORDS = frozenset({'if', 'then', 'else', 'elif', 'fi', 'while', 'until'
 BRANCH_WORDS = frozenset({'then', 'else', 'elif', 'do', 'case', 'for', 'select'})   # the words that start a branch, a case, a loop body, or the list of a `for` or `select` (its body may run zero times): what stands after them in the command may not run, so no assignment and no `cd` from there on settles anything
 SHELL_GROUPING = frozenset({'esac', 'function', 'time', 'coproc'})   # words that group or time a command, or define one: a simple command with one of them may run its cd in a way the scan does not follow (`case` and `!` are in BRANCH_WORDS and SHELL_KEYWORDS)
 SHELL_WRAPPERS = frozenset({'exec', 'command', 'env', 'time', 'nohup'})   # words that run the word after them (and its options)
+OPERAND_RUNNERS = SHELL_WRAPPERS | {'timeout', 'sudo', 'nice', 'xargs', 'stdbuf', 'ionice'}   # programs whose operand is the program they run (`timeout 5 audit`, `sudo -u root audit`): every word after one is a program name too, as after a SHELL_WRAPPERS word; command_word reads them as the program word only
 CHDIR_WORDS = frozenset({'-C', '--directory', '--chdir'})   # options of a wrapper that change the working directory of the command it runs (`--directory=DIR` and `--chdir=DIR` too); `cd` and `pushd` change that of the shell: together the only constructs that tell where a relative path is run from
 
 
@@ -1093,7 +1094,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 except ScanIncomplete as e:
                     raise (UnknownProgram(str(e), search_dirs) if path_values else e)
                 if index == prog:
-                    wrapped = any(name in SHELL_WRAPPERS for name in names)
+                    wrapped = any(name in OPERAND_RUNNERS for name in names)
             for piece in word_pieces(word, assigned):
                 program = piece in names
                 if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, settled_at[k][index], path_values, path_unknown, search_dirs):

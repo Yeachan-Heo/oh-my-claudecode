@@ -6866,6 +6866,32 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     expect(operand.status, `${operand.stdout}${operand.stderr}`).toBe(0);
   });
 
+  it('the operand of a program that runs its operand (timeout 5 audit, sudo -u root audit, nice, xargs, stdbuf, ionice) is a program of the PATH of the command: a file of the guard that does not exist yet in a PATH directory before it refuses the start, the file that exists there is the same file', () => {
+    const f = nearLimit('shadow-operand-runner', 50);
+    const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the command that holds no file of the guard yet
+    const usr = join(f.dir, 'usr-bin');   // the next directory of that PATH
+    mkdirSync(shadow);
+    mkdirSync(usr);
+    writeFileSync(join(usr, 'audit'), '# the program of another hook\n', 'utf8');
+    const start = (command: string, state: string) => {
+      writeBeside(f, command);
+      writeConfig(f, { state_file: state });
+      return runSync(GUARD, guardArgs(f, ['--once']));
+    };
+    for (const command of [`PATH=${shadow}:${usr} timeout 5 audit`, `PATH=${shadow}:${usr} sudo -u root audit`, `PATH=${shadow}:${usr} nice audit`, `PATH=${shadow}:${usr} xargs audit`, `PATH=${shadow}:${usr} stdbuf -o0 audit`, `PATH=${shadow}:${usr} ionice -c3 audit`]) {
+      const r = start(command, join(shadow, 'audit'));
+      expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, command).toMatch(/comes before the program/);
+      expect(existsSync(join(shadow, 'audit')), `${command}: nothing is written at start`).toBe(false);
+    }
+    const existing = join(shadow, 'audit');
+    writeFileSync(existing, '# a program of another hook\n', 'utf8');
+    const same = start(`PATH=${shadow}:${usr} timeout 5 audit`, existing);
+    expect(same.status, `${same.stdout}${same.stderr}`).toBe(2);
+    expect(same.stderr).toContain(`"state_file" (${existing}) and "program of another hook" (${existing}) are the same file`);
+    expect(readText(existing), 'the program is intact').toBe('# a program of another hook\n');
+  });
+
   it('a brace program of a PATH that the command gives is refused at the threshold too: with a file of the guard that does not exist yet in the first PATH directory, the guard writes no pause and no state there, and logs why', async () => {
     const f = nearLimit('shadow-brace-threshold', 50);
     const shadow = join(f.dir, 'shadow-bin');
