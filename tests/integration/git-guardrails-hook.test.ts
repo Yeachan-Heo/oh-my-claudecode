@@ -216,8 +216,9 @@ describe('git-guardrails hook', () => {
     ['git clean <(true) -fd', 'git clean -f'],
     ['{ git push; }', 'git push'],
     ['time { git push; }', 'git push'],
-    // A function whose body is a brace group, called: bash runs git push. The two rows below are blocked as well, though
-    // bash does not run git there (a definition alone; a command word `{`), and they stay pinned as blocks.
+    // A function whose body is a brace group, called: bash runs git push. The three rows below are blocked as well,
+    // though bash does not run git there (a definition alone; `{` as an argument of command; `{` as a command word after
+    // an assignment), and they stay pinned as blocks.
     ['f() { git push; }; f', 'git push'],
     ['f() { git push; }', 'git push'],
     ['command { git push; }', 'git push'],
