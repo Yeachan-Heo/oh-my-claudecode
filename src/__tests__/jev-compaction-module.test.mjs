@@ -3075,7 +3075,8 @@ describe('jev-compaction module: settings fallback for the options of the stages
   });
 
   it('a blank option takes the settings value also when the breaker variables stand in the process', async () => {
-    const breakerInProcess = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k', HOME: '/home/u', OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '10' };
+    // The endpoint is in the process, so the first read is not due: only the second read can fill the blank options.
+    const breakerInProcess = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k', OMC_JEV_ENDPOINT: 'https://gateway.example/v1/systemone', HOME: '/home/u', OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '10' };
     const model = await configFor({ ...breakerInProcess, OMC_JEV_MODEL: '' }, { OMC_JEV_MODEL: 'jev-2026.2' });
     expect(model.cfg.model).toBe('jev-2026.2');
     const blocks = await configFor({ ...breakerInProcess, OMC_JEV_COMPACT_BLOCKS: '' }, { OMC_JEV_COMPACT_BLOCKS: 'active' });
