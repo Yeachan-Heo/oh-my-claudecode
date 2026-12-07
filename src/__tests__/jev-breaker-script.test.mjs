@@ -719,6 +719,21 @@ describe('resolveRequest with the shared breaker and limit', () => {
     expect(new Date(rows[1].until).getTime()).toBe(first.breaker.until);
   });
 
+  it('a loopback endpoint without a key: the breaker opens in the state directory of the empty key, and the request carries no key', async () => {
+    const env = jevEnv({ TYPESAFE_API_KEY: undefined, OMC_JEV_BREAKER: '1' });
+    const settings = breakerSettings(env, ENDPOINT, undefined);
+    const { fetchFn, calls } = countingFetch(() => errorResponse(429, { 'Retry-After': '120' }));
+    const first = await resolveRequest(request(), env, fetchFn);
+    expect(first).toMatchObject({ mode: 'degraded', breaker: { reason: 'http-429' } });
+    expect(calls[0].init.headers).toEqual({ 'Content-Type': 'application/json' });
+    expect(readBreaker(settings)).toMatchObject({ reason: 'http-429' });
+    expect(readBreaker(breakerSettings(env, ENDPOINT, 'test-key'))).toBeUndefined();
+    const held = await resolveRequest(request(), env, fetchFn);
+    expect(held).toMatchObject({ mode: 'circuit-open' });
+    expect(calls).toHaveLength(1);
+    expect(logRows(env).map((row) => row.mode)).toEqual(['degraded', 'circuit-open']);
+  });
+
   it('a 429 without a usable Retry-After takes the retry time from its body; the header wins; other statuses and an off breaker read no body', async () => {
     const withBody = (status, text, headers = {}) => {
       const response = errorResponse(status, headers);

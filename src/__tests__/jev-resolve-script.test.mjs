@@ -521,6 +521,17 @@ describe('literal loopback endpoint: the key rule (no key needed, none sent)', (
     expect(parseJevEnv('model-routing', { ...noKey, OMC_JEV_ENDPOINT: LOOPBACK, OMC_JEV: 'off' })).toBe('off');
   });
 
+  it('jevModeFor and isJevShadowOptedIn, the entry points of the hooks, follow the same rule without a key', () => {
+    const noKey = { OMC_JEV: 'model-routing', OMC_JEV_LOG_DIR: tmp };
+    expect(jevModeFor('model-routing', { ...noKey, OMC_JEV_ENDPOINT: LOOPBACK })).toBe('shadow');
+    expect(isJevShadowOptedIn('model-routing', { ...noKey, OMC_JEV_ENDPOINT: LOOPBACK })).toBe(true);
+    expect(jevModeFor('model-routing', { ...noKey, OMC_JEV_ENDPOINT: 'http://[::1]:9/v1' })).toBe('shadow');
+    expect(jevModeFor('model-routing', { ...noKey, OMC_JEV_ENDPOINT: 'http://localhost:9/v1' })).toBe('off');
+    expect(isJevShadowOptedIn('model-routing', { ...noKey, OMC_JEV_ENDPOINT: 'http://localhost:9/v1' })).toBe(false);
+    expect(jevModeFor('model-routing', noKey)).toBe('off');
+    expect(isJevShadowOptedIn('model-routing', noKey)).toBe(false);
+  });
+
   it('parseJevEnv agrees with pointState for every combination of key and endpoint', () => {
     for (const endpoint of [LOOPBACK, 'http://[::1]:9/v1', 'http://localhost:9/v1', undefined]) {
       for (const key of [undefined, 'test-key']) {
