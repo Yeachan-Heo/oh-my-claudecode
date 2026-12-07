@@ -419,7 +419,7 @@ const nestedShellDenial = (joined, plain, raw) => {
   if (!body) return null;
   return joined.includes('$') || /`|<\(/.test(joined) ? NESTED_SPLICE_MESSAGE : null;
 };
-// The pipe rule. A command whose text holds a pipe sign (a | that is no part of ||; a | in quotes, the clobber >| and |& count too) passes only when its whole raw text is in
+// The pipe rule. A command whose text holds a pipe sign (a | that is no part of a pair ||, a pair with a backslash before it counts too; a | in quotes, the clobber >| and |& count too) passes only when its whole raw text is in
 // the whitelist of pipeCharsDenial: the characters A-Z a-z 0-9 _ . / = : , + @ % ^ -, blanks and tabs; the signs | and ||; a single-quoted string with no apostrophe inside; a
 // double-quoted string with no dollar sign, backtick, backslash, ! or double quote inside; and the redirects 2>&1, >/dev/null, 2>/dev/null, > file, >> file and 2> file, the file a
 // word of the same characters. Anything else refuses the command, so a passing text has no expansion, comment, heredoc, glob, group, background, separator or line break outside
@@ -529,8 +529,10 @@ const STDIN_PROGRAM_WORD = /^-(?:.*-)?$/;
 // awk and its variants (gawk, mawk, nawk, busybox awk, with a version): the awk-only options are read when one of them stands among the words of the program.
 const AWK_WORD = /(?<![A-Za-z0-9_.-])(?:g|m|n)?awk[-0-9.]*(?![A-Za-z0-9_-])/;
 const PIPE_STREAM_MESSAGE = 'a command with a pipe sign gives awk, sed or jq a program that it reads from the standard input (a word that starts and ends with -, such as -, --file=-, --fil=-, -f-, after one of them); the guard does not read the stream that the pipe feeds, so a program or data that comes through it passes unseen, and the position of the word or the quotes around it changes nothing; instead write the output of the first command to a file (ps aux > ps.txt) and run the second command with the file as its argument (grep node ps.txt, wc -c ps.txt), or give the program as a literal argument (echo x | awk "{print}")';
-// The pipe sign: a | that is no part of ||. A command with one passes the whitelist of pipeCharsDenial; pipeSignAt gives the position of the first sign (a pair || is blanked).
-const hasPipeSign = (raw) => raw.replace(/\|\|/g, '').includes('|');
+// The pipe sign: a | that is no part of a pair ||. A pair is blanked unless a backslash stands before it: \|| is an escaped | and then a pipe sign (printf x \|| sh), so the
+// pair stays in the text and the whitelist of pipeCharsDenial refuses the backslash. A command with a pipe sign passes that whitelist; pipeSignAt gives the position of the first sign.
+const blankPairs = (text) => text.replace(/(?<!\\)\|\|/g, '**'); // a pair || is no pipe; the blanks keep the positions of the text
+const hasPipeSign = (raw) => blankPairs(raw).includes('|');
 // The tokens of a raw text: a single-quoted or double-quoted span, a run of unquoted characters, blanks and a pipe sign. A lone quote matches no token and is caught by the length check.
 const PIPE_TOKEN = /'[^']*'|"[^"]*"|[^ \t'"|]+|[ \t]+|\|/g;
 const PIPE_WORD = /^[A-Za-z0-9_.\/=:,+@%^-]+$/; // an unquoted run of the whitelist; a redirect file is one too
@@ -555,8 +557,8 @@ const pipeCharsDenial = (raw) => {
   }
   return null;
 };
-// The position of the first pipe sign of a text: a pair || is no pipe, so it is blanked before the search.
-const pipeSignAt = (text) => text.replace(/\|\|/g, '**').indexOf('|');
+// The position of the first pipe sign of a text (the pairs are blanked as in hasPipeSign).
+const pipeSignAt = (text) => blankPairs(text).indexOf('|');
 const pipeDenial = (raw) => {
   if (!hasPipeSign(raw)) return null;
   const chars = pipeCharsDenial(raw);

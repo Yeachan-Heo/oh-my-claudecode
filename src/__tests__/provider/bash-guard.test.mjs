@@ -553,12 +553,14 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
   it('(27o) the whitelist of the pipe rule: a command with a pipe sign passes only the characters and forms it lists (the letters, digits, _ . / = : , + @ % ^ -, blanks, | and ||, single-quoted strings with no apostrophe, double-quoted strings with no dollar sign, backtick, backslash, ! or quote, the redirects 2>&1, >/dev/null, 2>/dev/null, > file, >> file and 2> file); everyday pipes pass; a dollar sign, a backtick, a backslash, #, ;, &, parentheses, braces, a glob, ~, !, < and > (apart from the redirects), a clobber >| or |&, a line break, a /dev/ or /proc/ path (but not /dev/null), a dot word and a name stay refused; a comment with a backslash line end and a dot is refused too', () => {
     expect(passedOf(['ls | wc -l', 'git log --oneline | head -5', 'grep -rn foo src | head', 'cat a.txt | sort | uniq -c', 'npm test 2>&1 | tail -20', 'echo "a b" | tr a-z A-Z', 'ls | wc -l >/dev/null', 'ls 2>&1 | wc -l', 'ls 2> err.txt | wc -l', 'ls >> log.txt | wc -l', 'ls > out.txt | wc -l', 'ls | wc -l 2>/dev/null', 'ls | cat /dev/null'])).toEqual([]);
     expect(refusedOf([
-      'echo $HOME | cat', 'ls *.txt | wc', 'find . | wc -l', 'find . -name x | xargs rm', 'cat /dev/stdin | wc', 'ls | xargs -I{} echo {}', 'printf x \\>| sh', 'ls | A+=1 . /dev//stdin', 'printf x | sed --fil=-', 'ls >| f',
+      'echo $HOME | cat', 'ls *.txt | wc', 'find . | wc -l', 'find . -name x | xargs rm', 'cat /dev/stdin | wc', 'ls | xargs -I{} echo {}', 'printf x \\>| sh', 'printf x \\|| sh', 'ls \\|| cat', 'echo a \\\\|| b', 'printf x \\\\|| sh', 'ls | A+=1 . /dev//stdin', 'printf x | sed --fil=-', 'ls >| f',
       'echo x |& cat', 'echo x | cat /proc/cpuinfo', 'echo x | cat /dev/tty', 'echo x | awk "{print}" &> /dev/null', 'ls | cat /dev/fd/3', 'echo x | cat # note', 'ls | cat; ls', 'ls && ls | wc', 'echo "hi!" | cat', 'echo "$x" | cat', 'echo x | cat ~/f', 'echo x | cat "a\\b"', 'ls >f | wc', 'ls | wc -l 1>&2', 'ls | wc -l >/dev/stderr', 'ps aux | grep node',
       'echo a # c\\\n. f'])).toEqual([]);
     expect(passedOf(['echo a # c\\\nls'])).toEqual([]);
     expect(why('find . | wc -l')).toMatch(/a command whose text holds a pipe sign/);
     expect(why('echo x |& cat')).toMatch(/a command whose text holds a pipe sign/);
+    expect(why('printf x \\|| sh'), 'a backslash before a pair: the pair is a pipe sign with an escaped sign before it').toMatch(/a command whose text holds a pipe sign/);
+    expect(passedOf(["echo 'a\\||' | cat", 'ls || wc -l'])).toEqual([]);
     expect(why('cat /proc/cpuinfo | head')).toMatch(/names a device or process path/);
   });
   it('(26g) the answer is fast and fails closed on long input: thousands of words, deep quote nests and long chains', () => {
