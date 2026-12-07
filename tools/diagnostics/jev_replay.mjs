@@ -31,7 +31,7 @@
 // Output: TSV, UTF-8, a header and one line per replayed row, in log order. It is the input of wilson_threshold.mjs:
 //   result      1 when B gives the same decision as A for the first question, 0 when it gives another one; empty when one of
 //               the endpoints failed or an answer has no decision. A decision of a noul answer is yes or no (a probability at or
-//               above 0.5 is yes); otherwise it is the choice or the score.
+//               above 0.5 is yes); otherwise it is the choice (a string) or the score (0 to the last criterion of the question).
 //   confidence  the confidence B gives for the first question, 0-1 with six decimals; empty when it gives none
 //   point       the point of the row
 //   jev_model   the model B names in its answer (letters, digits and . _ : / -, at most 128 characters); empty when none fits
@@ -86,13 +86,17 @@ const isModelName = (value) => nonEmpty(value) && value.length <= 128;
 /**
  * The decision of an answer, comparable across endpoints: yes or no for a noul answer, else the choice or the score; null when
  * none. A noul answer with no boolean or finite number has no decision here; the hook reads it as no, the replay leaves it out.
+ * A choice that is not a string, and a score outside [0, scoreMax] (the scale of its question: its criteria count minus one), have
+ * no decision either, so the row is left undetermined and two equal unreadable answers are not agreement.
  */
-export function decisionOf(answer) {
+export function decisionOf(answer, scoreMax) {
   if (!isPlainObject(answer)) return null;
   if (typeof answer.noul === 'boolean') return answer.noul ? 'yes' : 'no';
   if (typeof answer.noul === 'number' && Number.isFinite(answer.noul)) return answer.noul >= NOUL_YES_THRESHOLD ? 'yes' : 'no';
   if (typeof answer.choice === 'string') return `choice:${answer.choice}`;
-  if (typeof answer.score === 'number' && Number.isFinite(answer.score)) return `score:${answer.score}`;
+  if (typeof answer.score === 'number' && Number.isFinite(answer.score) && answer.score >= 0 && answer.score <= scoreMax) {
+    return `score:${answer.score}`;
+  }
   return null;
 }
 
@@ -309,9 +313,9 @@ export async function mapLimit(items, limit, fn) {
 }
 
 /** The output cells of one row from the replies of A and B: result, confidence of B, and the model B names. */
-export function outcomeOf(replyA, replyB) {
-  const decisionA = decisionOf(replyA.answer);
-  const decisionB = decisionOf(replyB.answer);
+export function outcomeOf(replyA, replyB, scoreMax) {
+  const decisionA = decisionOf(replyA.answer, scoreMax);
+  const decisionB = decisionOf(replyB.answer, scoreMax);
   let result = '';
   if (decisionA !== null && decisionB !== null) result = decisionA === decisionB ? '1' : '0';
   return { result, confidence: confidenceText(replyB.answer?.confidence), model: replyB.model };
@@ -466,6 +470,8 @@ async function main() {
   }
 
   const firstName = Object.keys(questions)[0];
+  // The scale of a score question runs from 0 to its last criterion, so it is the number of its criteria minus one.
+  const scoreMax = Object.keys(Object.values(questions)[0].criteria).length - 1;
   const wire = wireQuestions(questions);
   const jobs = rows.flatMap((row) => [
     { row, side: 'a' },
@@ -483,7 +489,7 @@ async function main() {
 
   const lines = [HEADER];
   rows.forEach((row, index) => {
-    const cells = outcomeOf(repliesA[index], repliesB[index]);
+    const cells = outcomeOf(repliesA[index], repliesB[index], scoreMax);
     lines.push([cells.result, cells.confidence, row.point, cells.model].join('\t'));
   });
   const text = `${lines.join('\n')}\n`;

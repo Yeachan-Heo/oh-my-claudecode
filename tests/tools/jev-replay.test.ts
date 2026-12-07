@@ -820,8 +820,19 @@ describe('jev_replay.mjs helpers', () => {
     expect(decisionOf({ type: 'noul', noul: true })).toBe('yes');
     expect(decisionOf({ type: 'noul' })).toBeNull();
     expect(decisionOf({ type: 'choice', choice: 'opus' })).toBe('choice:opus');
-    expect(decisionOf({ type: 'score', score: 3 })).toBe('score:3');
+    expect(decisionOf({ type: 'score', score: 3 }, 3)).toBe('score:3');
     expect(decisionOf(null)).toBeNull();
+  });
+
+  it('gives no decision to a choice that is not a string and to a score outside the scale [0, scoreMax]', () => {
+    expect(decisionOf({ type: 'choice', choice: 2 })).toBeNull();
+    expect(decisionOf({ type: 'choice', choice: null })).toBeNull();
+    expect(decisionOf({ type: 'score', score: 0 }, 3)).toBe('score:0');
+    expect(decisionOf({ type: 'score', score: 3 }, 3)).toBe('score:3');
+    expect(decisionOf({ type: 'score', score: 4 }, 3)).toBeNull();
+    expect(decisionOf({ type: 'score', score: -1 }, 3)).toBeNull();
+    expect(decisionOf({ type: 'score', score: Number.NaN }, 3)).toBeNull();
+    expect(decisionOf({ type: 'score', score: '2' }, 3)).toBeNull();
   });
 
   it('keeps the keys __proto__ and constructor as own keys of the wire object', () => {
