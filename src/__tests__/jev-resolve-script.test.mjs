@@ -279,13 +279,14 @@ describe('wire shape parity with the TS client (#4091)', () => {
   });
 
   it('keeps question names from data as plain keys: __proto__, constructor, toString and hasOwnProperty are entries of their own', () => {
-    const questions = JSON.parse('{"__proto__":{"type":"score","criteria":{"low":"Low","high":"High"}},"constructor":{"type":"noul","criteria":{"true":"yes"}}}');
+    const questions = JSON.parse('{"__proto__":{"type":"score","criteria":{"low":"Low","high":"High"}},"constructor":{"type":"noul","criteria":{"true":"yes"}},"toString":{"type":"noul","criteria":{"true":"on"}},"hasOwnProperty":{"type":"noul","criteria":{"false":"off"}}}');
     const wire = serializeQuestions(questions);
-    expect(Object.hasOwn(wire, '__proto__')).toBe(true);
-    expect(Object.hasOwn(wire, 'constructor')).toBe(true);
+    for (const name of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) expect(Object.hasOwn(wire, name), name).toBe(true);
     expect(wire['__proto__'].criteria).toEqual(['Low', 'High']);
     expect(wire.constructor.criteria).toEqual({ true: 'yes' });
-    expect(Object.keys(JSON.parse(JSON.stringify(wire))).sort()).toEqual(['__proto__', 'constructor']);
+    expect(wire.toString.criteria).toEqual({ true: 'on' });
+    expect(wire.hasOwnProperty.criteria).toEqual({ false: 'off' });
+    expect(Object.keys(JSON.parse(JSON.stringify(wire))).sort()).toEqual(['__proto__', 'constructor', 'hasOwnProperty', 'toString'].sort());
     expect(Object.prototype).not.toHaveProperty('type');
   });
 
