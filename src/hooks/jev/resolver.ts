@@ -163,7 +163,7 @@ interface ShadowLogEntry extends JevLogContext {
   durationMs: number;
   /** Jev-reported token usage; absent on degraded lines. */
   usage?: JevUsage;
-  /** The model that answered, private paths hidden (null when the response names none); absent on lines without an answer. */
+  /** The model that answered: withheld when it holds part of the API key, else private paths hidden and cut (null when the response names none); absent on lines without an answer. */
   model?: string | null;
 }
 
