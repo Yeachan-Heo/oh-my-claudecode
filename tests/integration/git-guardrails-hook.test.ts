@@ -444,7 +444,7 @@ describe('git-guardrails hook', () => {
   });
 
   // A single quote is data in $[...], $((...)) and ((...)): bash expands the substitution between two quotes there. The unquoted
-  // here-document bodies below are expanded, so their substitutions run. They sit after the allowed list, so the lines above keep their numbers.
+  // here-document bodies below are expanded, so their substitutions run.
   it.each([
     ["echo $[ '$(git push origin main)' ]", 'git push'],
     ["echo $(( '$(git push origin main)' ))", 'git push'],
