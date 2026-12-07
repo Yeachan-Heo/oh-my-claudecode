@@ -807,6 +807,10 @@ function freshState() {
 let session = freshState();
 // The gate of OMC_JEV_COMPACT_MAX_PARALLEL, for the tests of the limit: how many requests of the module hold a slot on the transport right now, and how many wait for one.
 export const parallelGateOf = () => ({ open: session.parallelOpen, waiting: session.parallelWake.length });
+// The count of compactions that failed in a row (three of them stop the module for the session), for the tests of the queue.
+export const failedInRowOf = () => session.failedInRow;
+// The reason the next compaction is held back (undefined when none), for the tests of the queue.
+export const blockedReasonOf = ($, cfg) => blockedReason($, cfg, Date.now(), undefined);
 
 // The keys of readConfig's environment table that it read before the options of the token, agent, notification, paste and reply stages: the activation,
 // the breaker, the endpoint, the model, the state directory, the request limits, the own threshold, the private paths and the home directory.
@@ -6120,7 +6124,7 @@ async function askTie($, cfg, group, ctx) {
       noteJevUsage(cfg, 'second_round', r);
       const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
       if (Date.now() < ctx.deadline) await withDeadline($, recording, ctx.deadline - Date.now());
-      if (!r.value) { failures.push(classifyFailure(r)); continue; }
+      if (!r.value) { if (!r.queued) failures.push(classifyFailure(r)); continue; }
       for (const { n } of req.items) { const s = scoreOf(r.value[n.name]); if (s !== undefined) n.x.score = s; }
     }
   };
@@ -7675,14 +7679,16 @@ async function decide($, e, cfg, record, started, pending) {
       if (s === undefined) c.score = UNRATED_SCORE;
       else { c.score = s; c.answered = true; answered++; }
     }
-    if (!r.value) failures.push(classifyFailure(r));
+    // A request that gave up in the queue never went out: it is no failure of the endpoint, and its questions stay out of the share below.
+    if (!r.value && !r.queued) failures.push(classifyFailure(r));
   }
   record.requests_ok = results.filter((r) => r.value).length;
   record.answered = answered;
   if (failures.length) {
     record.failure = failures.map((f) => f.kind).join(',');
     noteFailures(failures, Date.now());
-    if (!asked.length || answered / asked.length < PARTIAL_OK) {
+    const sentAsked = asked.length - results.reduce((n, r) => (r.queued ? n + r.batch.length : n), 0);
+    if (answered / sentAsked < PARTIAL_OK) {
       // Only a compaction that ends in the summary because of a refused batch is remembered; one that went on with the other batches is not.
       if (results.some((r) => !r.value && BATCH_REFUSED_STATUSES.includes(r.error?.status))) {
         session.batchRefusedUntil.set(refusedKey(record.session_id, e.agentId), Date.now() + BATCH_REFUSED_MS);
@@ -7694,6 +7700,8 @@ async function decide($, e, cfg, record, started, pending) {
       return { fallback: failures.every((f) => f.kind === 'timeout') ? 'timeout' : 'jev_error' };
     }
   }
+  // Every batch gave up in the queue: nothing went out, so the counter neither grows nor resets.
+  if (results.length && results.every((r) => r.queued)) return { fallback: 'timeout' };
   session.failedInRow = 0;
   if (held?.mode === 'deadline') return { fallback: 'timeout' };
 
