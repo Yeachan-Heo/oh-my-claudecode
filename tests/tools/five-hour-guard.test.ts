@@ -7058,6 +7058,24 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     }
   });
 
+  it('more brace expansions than the scan reads in a program word that a parameter of the command fills in ($F after F=audit, 8192 variants) refuse a file of the guard that does not exist yet in the PATH directory before it, as a program word whose name is not known does, at start and under each key', () => {
+    const f = nearLimit('shadow-parameter-braces', 50);
+    const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the command that holds no file of the guard yet
+    const usr = join(f.dir, 'usr-bin');   // the next directory of that PATH
+    mkdirSync(shadow);
+    mkdirSync(usr);
+    const many = '{a,b}'.repeat(13);   // 8192 variants of $F{a,b}...: more than the scan reads
+    for (const key of ['state_file', 'pause_file', 'log_file']) {
+      writeBeside(f, `F=audit; PATH=${shadow}:${usr} $F${many}`);
+      writeConfig(f, { [key]: join(shadow, 'audit') });
+      const r = runSync(GUARD, guardArgs(f, ['--once']));
+      expect(r.status, `${key}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, key).toMatch(/comes before the program/);
+      expect(r.stderr, key).not.toMatch(/Traceback/);
+      expect(existsSync(join(shadow, 'audit')), `${key}: nothing is written at start`).toBe(false);
+    }
+  });
+
   it('a shadowed write at the threshold refuses a glob pattern and an unknown program word too: a?dit and $FHG_UNSET_PROGRAM with a file of the guard that does not exist yet in the PATH directory before them', async () => {
     for (const [i, program] of ['a?dit', '$FHG_UNSET_PROGRAM'].entries()) {
       const f = nearLimit(`shadow-threshold-program-${i}`, 50);

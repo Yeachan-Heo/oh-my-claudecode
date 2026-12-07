@@ -1092,7 +1092,11 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     named = list(inherited)   # the directories that a word of the command names (cd DIR, env -C DIR, --directory DIR) and of the command it is quoted in: the shell may run a later word from there
     for words in simple:
         for word in words:
-            for piece in word_pieces(word, assigned):
+            try:
+                pieces = word_pieces(word, assigned)
+            except ScanIncomplete:
+                continue   # more brace expansions than the scan reads: the word names no directory here; the program loop below reads it as its program (UnknownProgram, its name cannot be computed) or as an argument (ScanIncomplete)
+            for piece in pieces:
                 directory = os.path.expanduser(os.path.expandvars(piece))
                 if directory and len(directory) <= MAX_PATH_CHARS and '\0' not in directory and os.path.isdir(directory):
                     for spelled in dict.fromkeys([directory, os.path.normpath(directory)]):   # (as written, and with its `..` cut lexically: bash does that for a cd, the system does not)
