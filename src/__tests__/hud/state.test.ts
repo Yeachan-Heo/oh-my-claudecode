@@ -7,6 +7,7 @@ vi.mock("node:fs", () => ({
   existsSync: vi.fn(),
   readFileSync: vi.fn(),
   mkdirSync: vi.fn(),
+  constants: { O_RDONLY: 0 },
 }));
 
 vi.mock("../../lib/atomic-write.js", () => ({
