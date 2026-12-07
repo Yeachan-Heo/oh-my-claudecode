@@ -10,7 +10,8 @@
  * answer names is shown as the log shows it (servedModelForLog), or withheld when it holds the key
  * or is not a plain name; it is compared with the calibration version of the enabled points
  * (scripts/lib/jev-points.mjs). Every check passes withholdKeyFragments before it is returned, and every line of the
- * text passes shownLine, so no check shows a part of the key, whatever field it came from. A notice that the state
+ * text, the heading and the error line pass shownLine, and each status mark is checked on its own, so no check shows a part
+ * of the key, whatever field it came from. A notice that the state
  * directories both exist passes keyCheckedWarning before it is printed.
  */
 
@@ -20,7 +21,7 @@ import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { serializeQuestions } from '../../hooks/jev/client.js';
 import type { JevQuestions } from '../../hooks/jev/types.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
-import { displayEndpoint, jevEnvironment, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownLine, shownUnlessKey, holdsPartOfKey, withholdKeyFragments, type JevPointStatus, type JevRegistry, type JevSettingsFile } from './jev-status.js';
+import { displayEndpoint, jevEnvironment, jevPointStates, keyCheckedWarning, NOT_RECORDED, WITHHELD_TEXT, shownLine, shownUnlessKey, holdsPartOfKey, withholdKeyFragments, type JevPointStatus, type JevRegistry, type JevSettingsFile } from './jev-status.js';
 
 const PROBE_QUESTIONS: JevQuestions = {
   probe: {
@@ -334,11 +335,15 @@ const MARK: Record<JevCheck['status'], string> = {
   skip: 'skip',
 };
 
-/** The checks as text. Each line is checked as printed against the key, so the id and the message are checked together. */
+/**
+ * The checks as text. Each line is checked as printed against the key, so the id and the message are checked together.
+ * The heading is checked the same way, and a status mark that the key equals is withheld, since the mark is printed too.
+ */
 function renderChecks(checks: JevCheck[], apiKey: string | null): string {
-  const lines = [colors.bold('Jev configuration diagnosis')];
+  const lines = [colors.bold(shownLine('Jev configuration diagnosis', apiKey))];
   for (const check of checks) {
-    lines.push(`  ${MARK[check.status]} ${shownLine(`${check.id}: ${check.message}`, apiKey)}`);
+    const mark = holdsPartOfKey(check.status, apiKey) ? WITHHELD_TEXT : MARK[check.status];
+    lines.push(`  ${mark} ${shownLine(`${check.id}: ${check.message}`, apiKey)}`);
   }
   return lines.join('\n');
 }
@@ -363,7 +368,7 @@ export async function doctorJevCommand(
     checks = await diagnoseJev(source.env, fetchFn, undefined, source.settingsFile);
   } catch (err) {
     const detail = withholdKeyFragments(err instanceof Error ? err.message : String(err), apiKey);
-    console.error(`[OMC] Failed to load Jev configuration: ${detail}`);
+    console.error(shownLine(`[OMC] Failed to load Jev configuration: ${detail}`, apiKey));
     return 1;
   }
   console.log(options.json ? JSON.stringify({ checks }, null, 2) : renderChecks(checks, apiKey));
