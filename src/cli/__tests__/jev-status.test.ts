@@ -299,10 +299,18 @@ describe('the log directory when OMC_DISABLE_MULTIREPO is set only in settings.j
     vi.spyOn(process, 'cwd').mockReturnValue(join(dir, 'ws', 'project'));
   }
 
-  /** The log directory a hook resolves: Claude Code gives the hook the env block, so its process environment holds these variables. */
+  /**
+   * The log directory a hook resolves: Claude Code gives the hook the env block, so its process environment holds these
+   * variables. They are cleared again before the caller reads the status, which then sees only the settings file.
+   */
   function hookLogDirWith(values: Record<string, string>): string {
-    for (const name of ['OMC_STATE_DIR', 'OMC_DISABLE_MULTIREPO']) vi.stubEnv(name, values[name] ?? '');
-    return parseJevConfig(process.env).logDir;
+    const names = ['OMC_STATE_DIR', 'OMC_DISABLE_MULTIREPO'];
+    for (const name of names) vi.stubEnv(name, values[name] ?? '');
+    try {
+      return parseJevConfig(process.env).logDir;
+    } finally {
+      for (const name of names) vi.stubEnv(name, '');
+    }
   }
 
   it('the status reads the directory of the hook when the flag comes only from settings.json', () => {
@@ -471,6 +479,18 @@ describe('the notice that the legacy and the centralized state directory both ex
     const output = [...stderr, ...stdout].join('\n');
     expect(output).not.toContain(FRAGMENT);
     expect(holdsPartOfKey(output, KEY)).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('withholds the whole notice when a fragment of the key comes before a colon in the path', async () => {
+    const central = join(dir, `state-${FRAGMENT}: x`);
+    bothDirsIn(central);
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active', OMC_STATE_DIR: central, OMC_JEV_LOG_DIR: '' });
+    const stderr = captureStderr();
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    expect(await jevStatusCommand({})).toBe(0);
+
+    expect(stderr).toEqual([WITHHELD]);
   });
 
   it('prints the notice unchanged when neither path holds a fragment of the key', async () => {

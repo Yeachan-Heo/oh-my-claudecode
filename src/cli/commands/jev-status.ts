@@ -161,12 +161,12 @@ export function shownLine(line: string, apiKey: string | null): string {
 
 /**
  * The sink of the notices the Jev commands print (getOmcRoot: the legacy and the centralized state directory both exist).
- * Each notice is checked against the API key of the environment as printed, so a path that holds part of the key is
- * withheld. The key is the one parseJevConfig reads from the same environment.
+ * Each notice is checked as a whole against the API key of the environment, so a notice that holds part of the key is
+ * printed as the withheld placeholder. The key is the one parseJevConfig reads from the same environment.
  */
 export function keyCheckedWarning(env: NodeJS.ProcessEnv): (message: string) => void {
   const apiKey = env.TYPESAFE_API_KEY || null;
-  return (message) => console.warn(shownLine(message, apiKey));
+  return (message) => console.warn(shownUnlessKey(message, apiKey));
 }
 
 /**
@@ -208,8 +208,8 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
  * The environment the Jev commands read: the process environment first, then the variables of the env block of the
  * settings file (settings.json in the Claude Code configuration directory, the file the rest of the CLI reads; see
  * isSettingsEnvName). A variable the process environment sets to a non-empty value keeps it; an unset or empty one
- * takes the settings value. Claude Code starts the hooks with the same env block, so the hooks resolve the same
- * directories. Project settings (.claude/settings.json) are not read. A settings file that is not a JSON object, or
+ * takes the settings value. The Jev commands pass this merged environment to parseJevConfig, which the TypeScript hooks
+ * call with the process environment. Project settings (.claude/settings.json) are not read. A settings file that is not a JSON object, or
  * whose env block is present and not an object, is unreadable: none of its variables are read, and its state says so.
  */
 export function jevEnvironment(
