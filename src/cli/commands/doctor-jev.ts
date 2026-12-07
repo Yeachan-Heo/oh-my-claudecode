@@ -7,8 +7,8 @@
  * never shows the key, a part of it, or the body of a response. The name of the model that a 2xx
  * answer names is shown as the log shows it (servedModelForLog), or withheld when it holds the key
  * or is not a plain name; it is compared with the calibration version of the enabled points
- * (scripts/lib/jev-points.mjs). Every check passes withholdKeyFragments before it is returned, so no check
- * shows a part of the key, whatever field it came from.
+ * (scripts/lib/jev-points.mjs). Every check passes withholdKeyFragments before it is returned, and every line of the
+ * text passes shownLine, so no check shows a part of the key, whatever field it came from.
  */
 
 import { colors } from '../utils/formatting.js';
@@ -16,7 +16,7 @@ import { parseJevConfig, type JevConfig } from '../../hooks/jev/config.js';
 import { serializeQuestions } from '../../hooks/jev/client.js';
 import type { JevQuestions } from '../../hooks/jev/types.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
-import { displayEndpoint, jevEnvironment, jevPointStates, NOT_RECORDED, shownUnlessKey, holdsPartOfKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
+import { displayEndpoint, jevEnvironment, jevPointStates, NOT_RECORDED, shownLine, shownUnlessKey, holdsPartOfKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
 
 const PROBE_QUESTIONS: JevQuestions = {
   probe: {
@@ -295,10 +295,11 @@ const MARK: Record<JevCheck['status'], string> = {
   skip: 'skip',
 };
 
-function renderChecks(checks: JevCheck[]): string {
+/** The checks as text. Each line is checked as printed against the key, so the id and the message are checked together. */
+function renderChecks(checks: JevCheck[], apiKey: string | null): string {
   const lines = [colors.bold('Jev configuration diagnosis')];
   for (const check of checks) {
-    lines.push(`  ${MARK[check.status]} ${check.id}: ${check.message}`);
+    lines.push(`  ${MARK[check.status]} ${shownLine(`${check.id}: ${check.message}`, apiKey)}`);
   }
   return lines.join('\n');
 }
@@ -321,6 +322,6 @@ export async function doctorJevCommand(
     console.error(`[OMC] Failed to load Jev configuration: ${detail}`);
     return 1;
   }
-  console.log(options.json ? JSON.stringify({ checks }, null, 2) : renderChecks(checks));
+  console.log(options.json ? JSON.stringify({ checks }, null, 2) : renderChecks(checks, env.TYPESAFE_API_KEY || null));
   return 0;
 }

@@ -4,8 +4,8 @@
  * Reads the Jev environment (jevEnvironment: the process environment, then the env block of settings.json),
  * the judgment-point registry (scripts/lib/jev-points.mjs), the breaker and request-count files of
  * scripts/lib/jev-breaker.mjs and the last rows of shadow.jsonl. It sends no request and never prints the API
- * key, only whether one is set. Every string it returns passes withholdKeyFragments, so a path or a log value that
- * holds part of the key is not shown either.
+ * key, only whether one is set. Every value it returns passes withholdKeyFragments, and every line of its text passes
+ * shownLine, so a path or a log value that holds part of the key is not shown either.
  */
 
 import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
@@ -63,7 +63,7 @@ export interface JevStatus {
     open: { until: string; reason: string } | null;
   };
   /** Requests the limit granted in the current UTC minute (the fold of its file); null without OMC_JEV_MAX_RPM. */
-  requestsThisMinute: { count: number; limit: number } | null;
+  requestsThisMinute: { count: number | string; limit: number | string } | null;
   /** The last row of the shadow log that is a degraded call (Jev failed and the twin decided). */
   lastError: { ts: string; point: string; detail: string } | null;
   /** The settings file the env block was read from; null when the environment was given without one. */
@@ -110,16 +110,23 @@ export function displayEndpoint(endpoint: string): string {
 /** What a string that holds part of the API key shows in place of its text. */
 const WITHHELD_TEXT = '[withheld: it holds part of the key]';
 
+/**
+ * The fields whose values the code sets from a closed list (a state, a status, a name, an id, the key's presence). They
+ * are not checked: a key equal to one of those words must not turn `state: 'active'` into a placeholder or make
+ * `API key: missing` read as a fact it is not.
+ */
+const FIXED_FIELDS = new Set(['apiKey', 'state', 'status', 'registryStatus', 'name', 'id']);
+
 /** The text as it may be shown: the text itself, or a placeholder when it holds part of the API key. */
 export function shownUnlessKey(text: string, apiKey: string | null): string {
   return holdsPartOfKey(text, apiKey) ? WITHHELD_TEXT : text;
 }
 
 /**
- * The check of every string the Jev commands return or print: at any depth of `value`, a string that holds part of the
- * API key becomes the placeholder. Numbers, booleans and null pass unchanged, and `value` is not changed. Property names
- * are fixed by the code and are not checked. A key shorter than 8 characters is held whole, so a fixed word that holds
- * it is replaced as well; the result stays valid JSON.
+ * The check of the values the Jev commands return or print: at any depth of `value`, a string or a number that holds part
+ * of the API key becomes the placeholder (a number as its digits). Booleans and null pass unchanged, and `value` is not
+ * changed. Property names and the fixed fields (FIXED_FIELDS) are not checked. A text that is composed from several
+ * fields is checked where it is printed (renderJevStatus, renderChecks).
  */
 export function withholdKeyFragments<T>(value: T, apiKey: string | null): T {
   return withheld(value, apiKey) as T;
@@ -127,21 +134,39 @@ export function withholdKeyFragments<T>(value: T, apiKey: string | null): T {
 
 function withheld(value: unknown, apiKey: string | null): unknown {
   if (typeof value === 'string') return shownUnlessKey(value, apiKey);
+  if (typeof value === 'number') return holdsPartOfKey(String(value), apiKey) ? WITHHELD_TEXT : value;
   if (Array.isArray(value)) return value.map((item) => withheld(item, apiKey));
   if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, withheld(item, apiKey)]));
+    return Object.fromEntries(
+      Object.entries(value).map(([name, item]) => [name, FIXED_FIELDS.has(name) ? item : withheld(item, apiKey)]),
+    );
   }
   return value;
 }
 
 /**
- * Whether `text` holds part of the API key: a run of 8 of its characters (the whole key when it is shorter), with white
- * space and control characters removed first, so a key split by them is still found. Such text is never shown. A blank
- * key holds nothing.
+ * One line of the text output, checked as printed: when it holds part of the API key, the text after its first ': ' is
+ * replaced (the label stays), so a value that several fields make up when they are joined is not shown either.
+ */
+export function shownLine(line: string, apiKey: string | null): string {
+  if (!holdsPartOfKey(line, apiKey)) return line;
+  const cut = line.indexOf(': ');
+  return cut === -1 ? WITHHELD_TEXT : `${line.slice(0, cut + 2)}${WITHHELD_TEXT}`;
+}
+
+/**
+ * Whether `text` holds part of the API key: a run of 8 of its characters, with white space and control characters removed
+ * first, so a key split by them is still found. A key shorter than 8 characters is held only as a whole word. Such text
+ * is never shown. A blank key holds nothing.
  */
 export function holdsPartOfKey(text: string, apiKey: string | null): boolean {
   const key = (apiKey ?? '').replace(/[\s\p{Cc}]+/gu, '');
   if (key === '') return false;
+  if (key.length < 8) {
+    // A key shorter than 8 characters is held only as a whole word of the text, so a word that merely contains it is shown.
+    const word = new RegExp(`(?<![\\p{L}\\p{N}])${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'u');
+    return word.test(text);
+  }
   const squeezed = text.replace(/[\s\p{Cc}]+/gu, '');
   const size = Math.min(8, key.length);
   for (let start = 0; start + size <= key.length; start += 1) {
@@ -270,7 +295,8 @@ function registryColumn(point: JevPointStatus): string {
   return point.registryStatus ?? 'not in the registry';
 }
 
-export function renderJevStatus(status: JevStatus): string {
+/** The status as text. `apiKey` is the key the status was read with; each line is checked against it as printed. */
+export function renderJevStatus(status: JevStatus, apiKey: string | null = null): string {
   const width = Math.max(...status.points.map((point) => point.name.length));
   const served = status.model.lastServed;
   const lines = [
@@ -292,7 +318,7 @@ export function renderJevStatus(status: JevStatus): string {
       ? `Last error: ${status.lastError.ts} ${status.lastError.point} ${status.lastError.detail}`
       : 'Last error: none in the log',
   ];
-  return lines.join('\n');
+  return lines.map((line) => shownLine(line, apiKey)).join('\n');
 }
 
 /** `omc jev status`: prints the state; exit code 1 only when the state cannot be read at all. */
@@ -302,7 +328,7 @@ export async function jevStatusCommand(options: { json?: boolean }): Promise<num
     const source = jevEnvironment(process.env);
     apiKey = source.env.TYPESAFE_API_KEY || null;
     const status = collectJevStatus(source.env, Date.now(), JEV_POINTS, source.settingsFile);
-    console.log(options.json ? JSON.stringify(status, null, 2) : renderJevStatus(status));
+    console.log(options.json ? JSON.stringify(status, null, 2) : renderJevStatus(status, apiKey));
     return 0;
   } catch (err) {
     const detail = withholdKeyFragments(err instanceof Error ? err.message : String(err), apiKey);

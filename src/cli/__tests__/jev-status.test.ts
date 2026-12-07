@@ -399,6 +399,107 @@ describe('the key check of what the status returns and prints', () => {
   });
 });
 
+describe('the key check of joined lines, numbers, short keys and the env block', () => {
+  it('withholds the error line of the status when the key is only in the env block of settings.json', async () => {
+    const fragment = KEY.slice(-8);
+    mkdirSync(join(dir, 'claude'), { recursive: true });
+    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    stubJevEnv({});
+    vi.spyOn(console, 'log').mockImplementation(() => {
+      throw new Error(`cannot print ${fragment}`);
+    });
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+
+    expect(await jevStatusCommand({})).toBe(1);
+    expect(errors).toEqual([`[OMC] Failed to read Jev status: ${WITHHELD}`]);
+  });
+
+  it('withholds a fragment in the log directory when the key is only in the env block, in the text and in the JSON', async () => {
+    const fragment = KEY.slice(-8);
+    mkdirSync(join(dir, 'claude'), { recursive: true });
+    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    stubJevEnv({ OMC_JEV_LOG_DIR: join(dir, `log-${fragment}`) });
+    const printed: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(' '));
+    });
+
+    expect(await jevStatusCommand({})).toBe(0);
+    expect(await jevStatusCommand({ json: true })).toBe(0);
+
+    const [text = '', json = ''] = printed;
+    expect(text).toContain(`Log directory: ${WITHHELD}`);
+    expect(JSON.parse(json)).toMatchObject({ logDir: WITHHELD });
+    for (const output of [text, json]) {
+      expect(output).not.toContain(fragment);
+      expect(holdsPartOfKey(output, KEY)).toBe(false);
+    }
+  });
+
+  it('withholds the last error line when its fields make up a fragment only when they are joined', () => {
+    const key = 'tsk-6d5c4b3a-end';
+    writeLog(['{"ts":"2026-12-07T09:01:00.000Z","point":"6d5c","mode":"degraded","reason":"4b3a"}']);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'intent' }), NOW);
+    expect(status.lastError).toEqual({ ts: '2026-12-07T09:01:00.000Z', point: '6d5c', detail: '4b3a' });
+
+    const text = renderJevStatus(status, key);
+    expect(text).toContain('Last error: [withheld: it holds part of the key]');
+    expect(holdsPartOfKey(text, key)).toBe(false);
+    expect(holdsPartOfKey(JSON.stringify(status), key)).toBe(false);
+  });
+
+  it('withholds the requests line when its count and limit make up a fragment only when they are joined', () => {
+    const key = 'tsk-7of12345-rest';
+    const env = envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_MAX_RPM: '12345' });
+    const settings = breakerSettings(env, ENDPOINT, key);
+    expect(settings).toBeDefined();
+    mkdirSync(settings!.dir, { recursive: true });
+    writeFileSync(join(settings!.dir, `rpm-${minuteKey(NOW)}`), Array.from({ length: 7 }, (_, i) => `r${i} 12345`).join('\n') + '\n');
+
+    const status = collectJevStatus(env, NOW);
+    expect(status.requestsThisMinute).toEqual({ count: 7, limit: 12345 });
+    const text = renderJevStatus(status, key);
+    expect(text).toContain('Requests this UTC minute: [withheld: it holds part of the key]');
+    expect(holdsPartOfKey(text, key)).toBe(false);
+  });
+
+  it('withholds a limit whose digits make up a fragment of the key, in the JSON and in the text', () => {
+    const key = 'tsk-99887766';
+    const env = envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_MAX_RPM: '99887766' });
+    const status = collectJevStatus(env, NOW);
+    expect(status.requestsThisMinute).toEqual({ count: 0, limit: WITHHELD });
+
+    const text = renderJevStatus(status, key);
+    expect(text).toContain('Requests this UTC minute: 0 of [withheld: it holds part of the key]');
+    for (const output of [text, JSON.stringify(status)]) {
+      expect(output).not.toContain('99887766');
+      expect(holdsPartOfKey(output, key)).toBe(false);
+    }
+  });
+
+  it('holds a key shorter than 8 characters only as a whole word, so a word that contains it is shown', () => {
+    expect(holdsPartOfKey('/x/abc/y', 'abc')).toBe(true);
+    expect(holdsPartOfKey('/x/abcdef/y', 'abc')).toBe(false);
+    expect(withholdKeyFragments({ path: '/x/abcdef' }, 'abc')).toEqual({ path: '/x/abcdef' });
+  });
+
+  it('keeps a state that a short key only contains in the status and in the text', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'act', OMC_JEV: 'intent:active' }), NOW);
+    expect(status.state).toBe('active');
+    expect(renderJevStatus(status, 'act')).toContain('Jev: active');
+  });
+
+  it('does not read the key as missing when a short key equals the word set', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'set', OMC_JEV: 'intent:active' }), NOW);
+    expect(status.apiKey).toBe('set');
+    expect(JSON.stringify(status)).toContain('"apiKey":"set"');
+    expect(renderJevStatus(status, 'set')).not.toContain('API key: missing');
+  });
+});
+
 describe('omc jev status (Commander)', () => {
   const originalSkipParse = process.env.OMC_CLI_SKIP_PARSE;
 

@@ -1,8 +1,9 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { diagnoseJev, doctorJevCommand, type JevCheck } from '../commands/doctor-jev.js';
-import { holdsPartOfKey, type JevRegistry } from '../commands/jev-status.js';
+import { holdsPartOfKey, jevEnvironment, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-probe-SECRET-KEY-6d5c4b3a';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
@@ -424,6 +425,58 @@ describe('the key check of what the doctor prints', () => {
     // The error text holds the fragment, so the whole text is withheld; the line keeps its prefix.
     expect(errors).toEqual([`[OMC] Failed to load Jev configuration: ${WITHHELD}`]);
     expect(errors[0]).not.toContain(FRAGMENT);
+  });
+});
+
+describe('the key check of the doctor, beyond the endpoint and the model', () => {
+  /** The last 8 characters of KEY: a fragment of exactly the length the check holds. */
+  const FRAGMENT = KEY.slice(-8);
+
+  it('withholds a fragment in the calibration version of the registry, in the check and in the JSON', async () => {
+    const { fetchFn } = fakeFetch(() => new Response(JSON.stringify({ model: 'jev-2026-11-01' }), { status: 200 }));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn, calibrated(`jev-${FRAGMENT}`));
+    expect(checkOf(checks, 'model')).toMatchObject({ status: 'warn', message: WITHHELD });
+    const text = JSON.stringify(checks);
+    expect(text).not.toContain(FRAGMENT);
+    expect(holdsPartOfKey(text, KEY)).toBe(false);
+  });
+
+  it('withholds a fragment in the error line when the key is only in the env block of settings.json', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jev-doctor-block-'));
+    try {
+      writeFileSync(join(dir, 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, ...enabled } }));
+      // The variables the command reads by default, with the Jev read failing on the one variable that holds the endpoint.
+      const source = jevEnvironment({}, join(dir, 'settings.json')).env;
+      const env = new Proxy(source, {
+        get(target, name) {
+          if (name === 'OMC_JEV') throw new Error(`cannot read ${FRAGMENT}`);
+          return Reflect.get(target, name);
+        },
+      });
+      const errors: string[] = [];
+      vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+        errors.push(args.map(String).join(' '));
+      });
+      const { fetchFn, calls } = fakeFetch(status(200));
+
+      expect(await doctorJevCommand({}, env, fetchFn)).toBe(1);
+
+      expect(calls).toHaveLength(0);
+      expect(errors).toEqual([`[OMC] Failed to load Jev configuration: ${WITHHELD}`]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the status of every check a word and prints no undefined when the key is a short word', async () => {
+    const env = envFor({ ...enabled, TYPESAFE_API_KEY: 'ok' });
+    const checks = await diagnoseJev(env, fakeFetch(status(200)).fetchFn);
+    for (const check of checks) expect(['ok', 'info', 'warn', 'skip']).toContain(check.status);
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await doctorJevCommand({}, env, fakeFetch(status(200)).fetchFn)).toBe(0);
+    const printed = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(printed).not.toContain('undefined');
   });
 });
 
