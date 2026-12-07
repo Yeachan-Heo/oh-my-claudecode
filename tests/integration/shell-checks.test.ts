@@ -417,6 +417,12 @@ describe('shell checks: a text the tokenizer cannot read to its end is refused',
     expect(result.reason).toContain('ambiguous arithmetic end to inspect');
   });
 
+  it('refuses an ANSI-C word with structure in a quoted operand, so the /dev/null removal after it is not missed', () => {
+    const result = check('echo "${x:-$\'a$b\'}"; rm -f /dev/null');
+    expect(result).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(result.reason).toContain('ambiguous arithmetic end to inspect');
+  });
+
   it('refuses a here-document whose backslash-newline joins the body into the closing line, so the /dev/null removal after it is not missed', () => {
     // 'EO\' and 'F' join into EOF for bash, so bash and this reader end the body on different lines: the text is ambiguous.
     const result = check('cat <<EOF\nEO\\\nF\nhi\nEOF\nrm -f /dev/null');
