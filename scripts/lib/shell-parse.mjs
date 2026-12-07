@@ -9,7 +9,8 @@
 
 export const MAX_NESTING = 64; // deeper $( ${ " ` nesting stops the tokenizer (error too-deep) instead of overflowing the stack
 const ARITH_SCAN_MAX = 2000; // longest (( ... )) or $(( ... )) the tokenizer reads to its end; a longer one is ambiguous
-const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together: a run of thousands of '(' stays cheap
+const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together, the $[...] probes and the backtick texts in it included: a run of
+// thousands of '(' or of nested backticks stays cheap
 
 // ---------------------------------------------------------------------------------------------------------------------------
 // Bash tokenizer.
@@ -64,7 +65,7 @@ class BashLexer {
     this.pending = [];
     this.depth = 0; // inside $( ) or <( ): here-document bodies may end at "EOF)"
     this.level = level; // any nesting, limited by MAX_NESTING
-    this.arithBudget = ARITH_SCAN_TOTAL; // characters the (( ... )) scans may still read in this text
+    this.arithBudget = ARITH_SCAN_TOTAL; // characters the (( ... )) scans and $[...] probes may still read in this text and in its backtick texts
     this.probing = false; // true while bracket() reads a $[...] with an apostrophe as a quote, to find its end
   }
 
@@ -357,8 +358,12 @@ class BashLexer {
       this.errors.push({ kind: 'too-deep', start: this.i });
       return { tokens: [], heredocs: [] };
     }
+    // The backtick text shares the budget of this text: a probe that reads it pays for the scans inside it, so nested backticks cannot
+    // multiply the work. One counter for the whole text, as for the (( ... )) scans.
     const sub = new BashLexer(text, this.level + 1);
+    sub.arithBudget = this.arithBudget;
     const { tokens } = sub.list(false);
+    this.arithBudget = sub.arithBudget;
     // The errors that decide a guard reach the parent: too-deep and ambiguous. Without ambiguous, a $[...] inside backticks could hide a command.
     for (const e of sub.errors) if (e.kind === 'too-deep' || e.kind === 'ambiguous') this.errors.push({ kind: e.kind, what: e.what, start: this.i });
     return { tokens, heredocs: sub.heredocs };
@@ -425,8 +430,8 @@ class BashLexer {
 
   // The two ends of the arithmetic expression that starts at from, read twice: with an apostrophe as data (end, the reading the
   // parse keeps) and as a quote (quotedEnd). Each is the index after '))', -1 when the (( are two subshells, or null when the text
-  // ends first: at the scan limit, at the budget or at the end of the text. The reads charge the characters they scan to the budget,
-  // so a run of thousands of '(' stays linear.
+  // ends first: at the scan limit, at the budget or at the end of the text. The reads charge the characters they scan to the budget (the
+  // backtick texts a read holds are charged by their own scans), so a run of thousands of '(' stays linear.
   arithmeticReadings(from) {
     const stop = Math.min(this.n, from + ARITH_SCAN_MAX, from + Math.max(0, this.arithBudget));
     const data = this.arithEnd(from, stop, true);
@@ -512,11 +517,15 @@ class BashLexer {
 
   // The end of the $[...] text that starts at from when an apostrophe is a quote: matched() with quoted = false. Its position and its
   // errors are restored afterwards, so the probe leaves no trace. Only bracket() calls it, and only outside a probe: the probing flag
-  // makes a nested $[...] read with the apostrophe as data alone, so the work of one probe stays linear in the depth.
+  // makes a nested $[...] read with the apostrophe as data alone, so the work of one probe stays linear in the depth. The probe is bounded
+  // by the budget of the text and charged to it, as the (( ... )) scans are: a $[...] with no end within the budget is ambiguous (bracket()
+  // refuses it), so nests of $[...] and backtick texts cannot multiply the work.
   bracketQuotedEnd(from) {
     this.probing = true;
     try {
-      const { closed, end } = this.probe(from, this.n, ']', '[', false, false);
+      const stop = Math.min(this.n, from + Math.max(0, this.arithBudget));
+      const { closed, end } = this.probe(from, stop, ']', '[', false, false);
+      this.arithBudget -= Math.max(0, end - from);
       return { end, closed };
     } finally {
       this.probing = false;
