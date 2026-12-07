@@ -124,7 +124,7 @@ export function outcomeOf(run) {
 export function conversation(n, { chars = 3000, last = 'Good, now sum up the results.' } = {}) {
   const m = [{ role: 'user', text: 'Task: review the notes and count the lines.', toolUses: [] }];
   for (let i = 1; i <= n; i++) {
-    m.push({ role: 'assistant', text: `Step ${i}.`, toolUses: [{ tool_use_id: `t${i}`, tool: 'Bash', input: { command: `cat notes-${i}.txt` } }] });
+    m.push({ role: 'assistant', text: `Step ${i}.`, toolUses: [{ tool_use_id: `t${i}`, tool: 'Read', input: { file_path: `/work/notes-${i}.txt` } }] });
     m.push({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: `t${i}`, text: `RESULT-${i} ${'x'.repeat(chars)}`, isError: false }] });
   }
   m.push({ role: 'user', text: last, toolUses: [] });
