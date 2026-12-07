@@ -464,8 +464,8 @@ async function* linesOf(path) {
 // Active model-routing decisions of the window that carry a tool_use_id field:
 // tool_use_id -> the model Jev chose. Rotated files (shadow-<stamp>-<pid>.jsonl) are read too.
 // With `withEffort` (OMC_JEV_GUARD_EFFORT) the value is {model, effort}, the effort being the level of the
-// the answer's effort score (rounded half to even, capped by OMC_JEV_MAX_EFFORT); a decision whose score is not
-// in 0-4 has effort undefined and is compared on the model only.
+// answer's effort score (rounded half to even, capped by OMC_JEV_MAX_EFFORT); a number outside 0-4 leaves the effort
+// undefined and the decision is compared on the model only, while a score that is not a number leaves the decision out.
 async function readDecisions(logDir, since, until, { withEffort = false, env = process.env } = {}) {
   const decisions = new Map();
   if (!logDir) return decisions;
@@ -479,7 +479,8 @@ async function readDecisions(logDir, since, until, { withEffort = false, env = p
       if (row.point !== 'model-routing' || row.mode !== 'active' || typeof row.tool_use_id !== 'string' || choice === undefined) continue;
       if (!(at > since && at <= until)) continue;
       if (!withEffort) { decisions.set(row.tool_use_id, choice); continue; }
-      const score = scoreOf(row?.answers?.effort, 0, 4);
+      if (typeof row?.answers?.effort?.score !== 'number') continue;
+      const score = scoreOf(row.answers.effort, 0, 4);
       decisions.set(row.tool_use_id, { model: choice, effort: score === undefined ? undefined : levelFromScore(score, env.OMC_JEV_MAX_EFFORT ?? 'max') });
     }
   }
