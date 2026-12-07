@@ -3150,15 +3150,15 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       return runSync(GUARD, ['--config', f.cfg, '--once']);
     };
     const refused = [
-      `cd ${missing}; PATH=bin ls`, `cd ${hooks}; PATH=bin ls`, `env -C ${hooks} PATH=bin ls`, `cd ${hooks} && cd ${missing}; PATH=bin ls`,
-      `true && cd ${hooks}; PATH=bin ls`, `cd ${hooks}; if true; then cd ${other}; fi; PATH=bin ls`, `env cd ${hooks}; PATH=bin ls`, `pushd -n ${hooks}; PATH=bin ls`,
-      `cd ${hooks} ${other}; PATH=bin ls`, `cd ${f.dir}; sh -c 'cd hooks; PATH=bin ls'`, `f() { cd ${hooks}; }; f; PATH=bin ls`, `cd ${hooks}; popd; PATH=bin ls`,
+      `cd ${missing}; PATH=bin ls`, `cd ${hooks}; PATH=bin ls`, `env -C ${hooks} PATH=bin ls`, `cd ${other} && cd ${missing}; PATH=bin ls`,
+      `true && cd ${other}; PATH=bin ls`, `cd ${other}; if true; then cd ${missing}; fi; PATH=bin ls`, `env cd ${other}; PATH=bin ls`, `pushd -n ${other}; PATH=bin ls`,
+      `cd ${other} ${missing}; PATH=bin ls`, `cd ${f.dir}; sh -c 'cd other; PATH=bin ls'`, `f() { cd ${other}; }; f; PATH=bin ls`, `cd ${other}; popd; PATH=bin ls`,
       `PATH=/x env -i ls`, `CMD='python3 ls'; PATH=/usr/bin $CMD`, `PATH=~/bin ls`, `PATH=bin ls`,
-      `f() { cd ${hooks}; }; cd ${f.dir}; f; PATH=bin ls`, `f ( ) { cd ${hooks}; }; cd ${f.dir}; f; PATH=bin ls`, `f()
-{ cd ${hooks}; }
+      `f() { cd ${other}; }; cd ${f.dir}; f; PATH=bin ls`, `f ( ) { cd ${other}; }; cd ${f.dir}; f; PATH=bin ls`, `f()
+{ cd ${other}; }
 cd ${f.dir}; f; PATH=bin ls`,
-      `eval 'f() { cd ${hooks}; }'; cd ${f.dir}; f; PATH=bin ls`, `cd ${f.dir}; env -C hooks PATH=bin ls`, `cd ${f.dir}; env --chdir=hooks sh -c 'PATH=bin ls'`,
-      `cd ${f.dir}; >/dev/null cd ${hooks}; PATH=bin ls`, `C=cd; cd ${f.dir}; $C ${hooks}; PATH=bin ls`, `PATH=/usr/bin; eval 'export PATH=bin'; ls`,
+      `eval 'f() { cd ${other}; }'; cd ${f.dir}; f; PATH=bin ls`, `cd ${f.dir}; env -C other PATH=bin ls`, `cd ${f.dir}; env --chdir=other sh -c 'PATH=bin ls'`,
+      `cd ${f.dir}; >/dev/null cd ${other}; PATH=bin ls`, `C=cd; cd ${f.dir}; $C ${other}; PATH=bin ls`, `PATH=/usr/bin; eval 'export PATH=bin'; ls`,
       `PATH=/usr/bin; builtin eval 'export PATH=bin'; ls`, `E=eval; PATH=/usr/bin; $E 'export PATH=bin'; ls`, `PATH=/usr/bin; for PATH in bin; do ls; done`,
       `cat <<EOF
 cd ${other}
@@ -3199,6 +3199,41 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       expect(r.stderr, command).toContain(`"state_file" (${state}) and "program of another hook" (${state}) are the same file`);
     }
     expect(readText(state), 'the program is intact').toBe('#!/bin/sh\nexit 0\n');
+  });
+
+  it('a cd that may not run, or that the shell runs where the scan does not follow it, moves nothing that is known: after && or ||, a pipe, in a group, an if or a loop of a command that follows one of them, behind a quoted or escaped operator character alone, behind a redirection, after command -v, in a for or select list, or with a loop in the command; a bare name of the file of the guard after such a cd is refused (not read to its end), and a cd that does run still moves the chain', () => {
+    const f = fixture('foreign-cd-may-not-run', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const hooks = join(f.dir, 'hooks');
+    const other = join(f.dir, 'other');   // no file of the guard in it: a cd to it that counts shows as a clean run (status 0) on the previous commit
+    mkdirSync(join(hooks, 'bin'), { recursive: true });
+    mkdirSync(other);
+    const state = join(hooks, 'bin', 'ls');   // the file of the guard, named like the program: it holds foreign text, so a refusal stops the start
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const start = (command: string) => {
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    writeFileSync(state, 'not the output of the guard\n', 'utf8');
+    const refused = [
+      `false && { true; cd ${other}; }; PATH=bin ls`, `echo | { true; cd ${other}; }; PATH=bin ls`, `true && if true; cd ${other}; then :; fi; PATH=bin ls`,
+      `echo | while true; cd ${other}; do break; done; PATH=bin ls`, `cd ${other}; while false; do PATH=bin ls; cd ..; done`,
+      `PATH=/usr/bin; while true; do ls; eval 'export PATH=bin'; done`, `echo ';' cd ${other}; PATH=bin ls`, `echo \\; cd ${other}; PATH=bin ls`,
+      `for i in; { cd ${other}; }; PATH=bin ls`, `command -v cd ${other}; PATH=bin ls`, `true; </nonexistent cd ${other}; PATH=bin ls`,
+      `true; >/dev/null cd ${other}; PATH=bin ls`,
+    ];
+    for (const command of refused) {
+      const r = start(command);
+      expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, command).toMatch(/not read to its end/);
+      expect(r.stderr, command).not.toMatch(/Traceback/);
+      expect(readText(state), `${command}: the file is intact`).toBe('not the output of the guard\n');
+    }
+    // the cd that runs moves the chain: the program runs in the directory it names, which holds no file of the guard
+    for (const command of [`true; cd ${other}; PATH=bin ls`, `cd ${other} && PATH=bin ls`]) {
+      const r = start(command);
+      expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
+    }
   });
 
   it('a quoted word that starts with an operator character is a word and a file name (python3 \';audit\', \'&&audit\', \'|audit\', \'>audit\'); a real operator between two commands is no file of its own', () => {
