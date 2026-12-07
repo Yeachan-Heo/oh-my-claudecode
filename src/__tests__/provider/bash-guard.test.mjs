@@ -406,13 +406,32 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const no = ['export FOO=bar', 'export FOO=bar BAZ=1', 'declare -r X=1', 'typeset -i N=3', 'set -e', 'set -eu', 'set -euo pipefail', 'set -o pipefail', 'env FOO=1 ls', 'env FOO=1 BAR=2 npm test', 'set -e && npm test', 'export FOO=bar; ls', 'set -eu; export A=1 && ls -l', 'FOO=1 ls'];
     expect(passedOf(no)).toEqual([]);
   });
-  it('(26g) the answer is fast and fails closed on long input: tens of thousands of words, deep quote nests and long chains', () => {
+  it('(27d) env with assignment operands only is refused: the quiet exception needs a real command whose first word holds no = and starts with no dash; env A=1 cmd passes', () => {
+    expect(refusedOf(['env FOO=1 BAR=2', 'env FOO=1 BAR=2 BAZ=3', 'env A=1 B='])).toEqual([]);
+    expect(passedOf(['env FOO=1 BAR=2 ls'])).toEqual([]);
+    expect(why('env FOO=1 BAR=2')).toMatch(/instead name the one value you need literally/);
+  });
+  it('(27e) a wrapper word with an expansion anywhere is refused in full (the wrapper may run a program built from pieces); literal wrappers pass', () => {
+    expect(refusedOf(['a=pri; b=ntenv; flock /dev/null "$a$b"', 'a=pri; b=ntenv; sudo -u root flock /dev/null "$a$b"', 'a=pri; b=ntenv; stdbuf -o L flock /dev/null "$a$b"'])).toEqual([]);
+    expect(passedOf(['sudo ls', 'timeout 5 ls', 'flock /tmp/x ls'])).toEqual([]);
+    expect(why('a=pri; b=ntenv; flock /dev/null "$a$b"')).toMatch(/write the program literally/);
+  });
+  it('(26g) the answer is fast and fails closed on long input: thousands of words, deep quote nests and long chains', () => {
     const started = Date.now();
-    const long = `${'echo a; '.repeat(20000)}ls`;
+    const long = `${'echo a; '.repeat(1900)}ls`;
     expect(denied(respond(`${long} $x`))).toBe(false);
     expect(denied(respond(`${long}; kill 4242`))).toBe(true);
     expect(denied(respond(long))).toBe(false);
-    expect(denied(respond(`bash -c '${"bash -c \\'echo hi\\'; ".repeat(2000)}kill -9 -1'`))).toBe(true);
+    expect(denied(respond(`bash -c '${"bash -c \\'echo hi\\'; ".repeat(700)}kill -9 -1'`))).toBe(true);
     expect(Date.now() - started).toBeLessThan(5000);
+  });
+  it('(26h) a command longer than 16384 characters is refused with the way out before the text scan, and the scan of a long word stays fast: the echo word of the thread (60000 letters and kill) is denied at once, 16000 letters without a kill word answer below 2 s', () => {
+    const thread = `echo ${'a'.repeat(60000)}; kill -9 -1`;
+    const plain = `echo ${'a'.repeat(16000)}`;
+    const started = Date.now();
+    expect(denied(respond(thread))).toBe(true);
+    expect(why(thread)).toMatch(/16384/);
+    expect(denied(respond(plain))).toBe(false);
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 });

@@ -27,6 +27,7 @@
 // `omc team api`, kill [-SIGNAL] N with literal numbers above 1, one plain read-only tmux call, and literal environment assignments that print nothing (export NAME=value,
 // set -e, env NAME=value command; the exact lower-case spelling only, so SET -e or EXPORT FOO=1 hits the rule and has no exception), alone or chained with && or ; with a command that holds none of the words. A program word built by an expansion, a glob or a brace is refused too.
 // A word that a glob, a brace or an expansion can spell from pieces and that matches one of the two lists (k?ll, print?nv, {printenv,}) is refused wherever it stands (builtWordDenial).
+// Three refuse-on-doubt rules: a command over MAX_COMMAND_CHARS (16384) characters is refused before the text scan (a long word can push the scan past the 10 s limit of the hook), the quiet exception env NAME=value command needs a real command (a first word without = and without a leading -), and a wrapper word (flock, sudo, stdbuf, xargs and the like) together with an expansion ($, a backtick, <(, >() anywhere refuses the whole command (the wrapper may run a program built from pieces).
 // Only the search for `claude` at the start of a statement reads the text without the message of git commit/tag; every other rule reads the whole text.
 const { basename, dirname, isAbsolute, join, normalize, resolve } = require('node:path');
 const { homedir } = require('node:os');
@@ -95,7 +96,7 @@ const STOP_WORDS = ['kill', 'pkill', 'killall', 'killall5', 'skill', 'snice', 's
 // The names that print or read the environment of the session: the shell builtins, and the PowerShell, .NET and cmd forms of the same work (the Env: drive in every spelling, $env:, gci/dir/ls env:, Get-Item Env:, Get-ChildItem env, Get-Variable, gv, dir variable:, the .NET GetEnvironmentVariable and GetEnvironmentVariables, set in cmd; %ANTHROPIC% is covered by the ANTHROPIC word of ENV_OTHER). The rule reads them in any letter case.
 const ENV_WORDS = ['env', 'printenv', 'export', 'declare', 'typeset', 'set', 'compgen', 'environ', 'getenvironmentvariables', 'getenvironmentvariable', 'get-variable', 'gv', 'variable:'];
 // A word is a hit when no letter, digit, underscore or dash stands next to it on either side; a kill word glued to a short option (su -c'kill 1', env -Skill) counts too. The stop words are read case-sensitively; the environment words take the flags argument and are read in any letter case.
-const wordRegex = (words, flags = '') => new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\\s)-[A-Za-z]+))(?:${words.map(ESCAPE_RE).join('|')})(?![A-Za-z0-9_-])`, flags);
+const wordRegex = (words, flags = '') => new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\\s)-[A-Za-z]{1,8}))(?:${words.map(ESCAPE_RE).join('|')})(?![A-Za-z0-9_-])`, flags);
 const STOP_WORD = wordRegex(STOP_WORDS);
 const ENV_WORD = wordRegex(ENV_WORDS, 'i');
 const INIT_CALL = /(?:^|[\s;&|(])init\s+[0-6sSqQ](?=\s|$|[;&|)])/; // init 0 and init 6 stop the machine; the word init alone is too common (git init)
@@ -107,9 +108,9 @@ const ENV_MESSAGE = 'the command holds a word that prints or names the environme
 // object count as a pair of words anywhere in the text (wmic with process, Invoke-CimMethod or Invoke-WmiMethod with Terminate, sc or net with stop).
 const WINDOWS_STOP_WORDS = ['taskkill', 'tskill', 'pskill', 'spps', 'stop-process', 'stop-service', 'restart-service', 'logoff', 'rundll32', 'shutdown'];
 const WINDOWS_PAIRS = [['wmic', 'process'], ['invoke-cimmethod', 'terminate'], ['invoke-wmimethod', 'terminate'], ['sc', 'stop'], ['net', 'stop']];
-const windowsWord = (word) => new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\\s)-[A-Za-z]+))${ESCAPE_RE(word)}(?:\\.exe)?(?![A-Za-z0-9_-])`, 'i');
-const WINDOWS_SINGLE = new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\\s)-[A-Za-z]+))(?:${WINDOWS_STOP_WORDS.map(ESCAPE_RE).join('|')})(?:\\.exe)?(?![A-Za-z0-9_-])`, 'i');
-const WINDOWS_PAIR_ANY = new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\\s)-[A-Za-z]+))(?:${[...new Set(WINDOWS_PAIRS.flat())].map(ESCAPE_RE).join('|')})(?:\\.exe)?(?![A-Za-z0-9_-])`, 'i');
+const windowsWord = (word) => new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\\s)-[A-Za-z]{1,8}))${ESCAPE_RE(word)}(?:\\.exe)?(?![A-Za-z0-9_-])`, 'i');
+const WINDOWS_SINGLE = new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\\s)-[A-Za-z]{1,8}))(?:${WINDOWS_STOP_WORDS.map(ESCAPE_RE).join('|')})(?:\\.exe)?(?![A-Za-z0-9_-])`, 'i');
+const WINDOWS_PAIR_ANY = new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\\s)-[A-Za-z]{1,8}))(?:${[...new Set(WINDOWS_PAIRS.flat())].map(ESCAPE_RE).join('|')})(?:\\.exe)?(?![A-Za-z0-9_-])`, 'i');
 const WINDOWS_PAIR_WORD = new Map([...new Set(WINDOWS_PAIRS.flat())].map((word) => [word, windowsWord(word)]));
 const WINDOWS_STOP_MESSAGE = (word) => `the command spells ${word}, a Windows or PowerShell command that ends processes, services or sessions (taskkill, Stop-Process, wmic process, net stop and the like), and the guard refuses such a word by text wherever it stands (also in quotes, a message, a path or after a redirect) without reading the command; instead use the one allowed form kill [-SIGNAL] <pid> with a literal number greater than 1 (kill 4242), search with the Read, Grep and Glob tools, choose another word in a commit message, or ask the lead to do it on the host`;
 const windowsHit = (text) => {
@@ -125,7 +126,7 @@ const KILL_PID_CALL = new RegExp(`^kill(?: -(?:[A-Z][A-Z0-9]*|[0-9]+|s [A-Za-z0-
 const LITERAL_VALUE = '[A-Za-z0-9_./:@%+,=-]*';
 const ASSIGNMENT_LIST = `[A-Za-z_][A-Za-z0-9_]*=${LITERAL_VALUE}(?: [A-Za-z_][A-Za-z0-9_]*=${LITERAL_VALUE})*`;
 const QUIET_ENV_STATEMENTS = [new RegExp(`^export ${ASSIGNMENT_LIST}$`), new RegExp(`^(?:declare|typeset)(?: -[riaAlug]+)* ${ASSIGNMENT_LIST}$`), /^set(?: [-+][euxvCfao]+(?: (?:pipefail|errexit|nounset|xtrace))?)+$/];
-const ENV_COMMAND = new RegExp(`^env ${ASSIGNMENT_LIST} ([A-Za-z0-9_./:=+,@% -]+)$`);
+const ENV_COMMAND = new RegExp(`^env ${ASSIGNMENT_LIST} ([A-Za-z0-9_./][A-Za-z0-9_./-]*(?: [A-Za-z0-9_./:=+,@% -]*)?)$`); // the exception needs a real command: the first word holds no = and starts with no -, so the last assignment (env FOO=1 BAR=2) is no command
 const stopHit = (text, winText = text) => {
   const stop = STOP_WORD.exec(text);
   if (stop) return STOP_MESSAGE(stop[0]);
@@ -135,7 +136,7 @@ const stopHit = (text, winText = text) => {
   if (initCall) return STOP_MESSAGE('init');
   return ENV_WORD.test(text) || ENV_OTHER.some((re) => re.test(text)) ? ENV_MESSAGE : null;
 };
-// One statement of a chain: a literal environment assignment that prints nothing is no hit; `env NAME=value command` is judged by the command behind it.
+// One statement of a chain: a literal environment assignment that prints nothing is no hit; `env NAME=value command` is judged by the command behind it, and a real command it must be: the first word holds no = and does not start with -.
 const quietEnvStatement = (statement) => {
   if (/ANTHROPIC/i.test(statement)) return false;
   if (QUIET_ENV_STATEMENTS.some((re) => re.test(statement))) return true;
@@ -153,6 +154,14 @@ const stopTextDenial = (raw, plain, plainWin = plain) => {
   }
   return TEAM_API_PREFIX.test(whole) ? TEAM_API_INPUT_MESSAGE : hit;
 };
+// A wrapper word (flock, sudo, doas, stdbuf, nice, timeout, xargs, env and the like) together with an expansion anywhere ($, a backtick, <( or >() refuses the
+// whole command: the wrapper may run the program assembled from pieces (a=pri; b=ntenv; flock /dev/null "$a$b" runs printenv) and the operands of every wrapper
+// are not walked (flock FILE COMMAND, sudo -u root, stdbuf -o L). A literal wrapper call (sudo ls, timeout 5 ls, flock /tmp/x ls) passes.
+const WRAPPER_TEXT_WORDS = ['flock', 'sudo', 'doas', 'stdbuf', 'nice', 'ionice', 'nohup', 'timeout', 'chrt', 'taskset', 'setsid', 'unshare', 'nsenter', 'chroot', 'runuser', 'su', 'env', 'command', 'builtin', 'exec', 'time', 'xargs', 'parallel', 'watch', 'script', 'busybox', 'toybox'];
+const WRAPPER_TEXT_WORD = new RegExp(`(?<![A-Za-z0-9_-])(?:${WRAPPER_TEXT_WORDS.map(ESCAPE_RE).join('|')})(?![A-Za-z0-9_-])`);
+const WRAPPER_EXPANSION_MARK = /[$`]|<\(|>\(/;
+const WRAPPER_EXPANSION_MESSAGE = 'a wrapper (flock, sudo, doas, stdbuf, nice, timeout, xargs, env, command, exec, watch and the like) stands in the command together with an expansion ($, a backtick, <(, >(), and the wrapper may run a program assembled from pieces ($a$b can spell printenv), so the guard cannot tell which program runs and refuses the whole command; instead write the program literally, without variables or substitutions (flock /tmp/x ls)';
+const wrapperExpansionDenial = (plain) => (WRAPPER_TEXT_WORD.test(plain) && WRAPPER_EXPANSION_MARK.test(plain) ? WRAPPER_EXPANSION_MESSAGE : null);
 // A program word (after assignments, redirects, wrappers, shells and launchers) built, wholly or in part, by an expansion, a glob or a brace is refused: a variable set outside the
 // command can hold kill, and a glob or brace can spell kill or printenv. Words that are only arguments (echo $HOME, ls "$DIR", ls *.ts) are not touched.
 const PROGRAM_MESSAGE = 'the program word is built by an expansion, a glob or a brace ($VAR, ${VAR}, $(...), a backtick, * ? [ {), and a variable or a pattern can spell kill, printenv or another program that ends processes or prints the environment, so the guard cannot tell what runs; instead write the program name literally (ls, kill 4242) and put the variable or the glob in its arguments';
@@ -298,10 +307,16 @@ const tmuxRuleDenial = (command) => {
 
 const decodeAnsiC = (text) => text.replace(ANSI_C_SPAN, (_, span) => decodeAnsiCBody(span));
 
+// A command longer than MAX_COMMAND_CHARS is refused before any text scan: the word rules read every position of the text, and a long word (echo followed by
+// 60000 letters and kill -9 -1) can push the scan past the 10 s limit of the hook, so the denial would arrive too late and the command would run. The way out
+// is the Write tool: save the script in a file and run it with a short command.
+const MAX_COMMAND_CHARS = 16384;
+const COMMAND_TOO_LONG_MESSAGE = 'the command is longer than 16384 characters, and the guard reads every command as text before it answers, so a command this long can outlast the 10 s limit of the hook and run unchecked; instead save the script in a file with the Write tool and run it with a short command (bash script.sh)';
 // Returns the reason of a denial (text) or null.
 function reason(command, config = guardConfig(), depth = 0) {
-  if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed
   const raw = String(command);
+  if (raw.length > MAX_COMMAND_CHARS) return COMMAND_TOO_LONG_MESSAGE; // the length rule first: a long command must not outlast the 10 s limit of the hook
+  if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed
   const channel = depth === 0 && (TEAM_API_CHANNEL.test(raw.trim()) || plainTmuxCall(raw)); // the worker channel and one plain read-only tmux call are exempt from the text rules
   if (depth === 0 && !channel) { const t = tmuxRuleDenial(raw); if (t) return t; }
   const joined = raw.replace(/\\\n/g, ''); // a backslash before a newline is removed with the newline (kill \<newline>-9 -1 runs kill -9 -1)
@@ -315,6 +330,7 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (STOP_PROXY.test(plain)) return 'stopping the provider proxy with kill/pkill; the lead or the user stops the proxy';
   if (!channel) {
     const stop = stopTextDenial(raw, plain, plainWin); if (stop) return stop;
+    const wrapped = wrapperExpansionDenial(plain); if (wrapped) return wrapped; // a wrapper word plus an expansion anywhere: the wrapper may run a program built from pieces
     if (EXTGLOB.test(plain)) return EXTGLOB_MESSAGE;
     const built = builtWordDenial(plain); if (built) return built;
     const x = xargsProgramDenial(plain); if (x) return x;
