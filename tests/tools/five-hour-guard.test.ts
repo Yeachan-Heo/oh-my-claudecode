@@ -5108,6 +5108,26 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
+  it('exec -c clears the PATH of the command: `PATH=dir exec -c audit` and `PATH=dir; exec -c audit` look the program up on a PATH that the scan does not know, so a file of the guard named audit is refused (not read to its end); `PATH=dir exec audit`, which keeps the PATH, finds the program in dir and is no refusal', () => {
+    const f = fixture('exec-c-clears-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const bin = join(f.dir, 'hooks');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'audit'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });   // the program of another hook, in the PATH of the command
+    const state = join(f.dir, 'audit');   // the file of the guard, outside that PATH: it holds foreign text, so a refusal stops the start
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const start = (command: string) => {
+      writeFileSync(state, 'not the output of the guard\n', 'utf8');
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    for (const command of [`PATH=${bin} exec -c audit`, `PATH=${bin}; exec -c audit`]) {
+      expectUnread(start(command), 'state_file', command, /command runs a file that only the session of the hook can find/);
+      expect(readText(state), `${command}: the file of the guard is intact`).toBe('not the output of the guard\n');
+    }
+    expect(start(`PATH=${bin} exec audit`).status, 'exec without -c keeps the PATH: the program is the one in dir').toBe(0);
+  });
+
   it('a wrapper written with a path (/usr/bin/env, /usr/bin/nohup, /usr/bin/time) is a wrapper all the same: the script behind it is a program of the command, and so is the wrapper itself', () => {
     // [the wrapper that the command starts with, the command]
     const forms: Array<[string, (wrapper: string, audit: string) => string]> = [['env', (w, a) => `${w}/env python3 ${a}`], ['env', (w, a) => `${w}/env -i FOO=1 python3 ${a}`],
