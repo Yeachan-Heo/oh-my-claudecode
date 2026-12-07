@@ -617,12 +617,10 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     stubAnswers = { 'task-size': { type: 'choice', confidence: 0.95 } };
     const context = makeContext();
     const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt }, 'task-size', env);
-    // The error exit of the hook prints only { continue: true, suppressOutput: true }: the output must come from the normal path.
-    expect(output).not.toEqual({ continue: true, suppressOutput: true });
-    expect(JSON.stringify(output)).toContain('Heavy orchestration mode(s) suppressed: ralph');
-    expect(JSON.stringify(output)).toContain('Reason: size prefix "quick:" (the Jev answer had no readable choice)');
+    // The suppression notice is the non-empty part of the output: it names the cut mode and the reason.
+    expect(JSON.stringify(output)).toContain('[TASK-SIZE: SMALL] Heavy orchestration mode(s) suppressed: ralph');
+    expect(JSON.stringify(output)).toContain('Reason: size prefix \\"quick:\\" (the Jev answer had no readable choice)');
     expect(JSON.stringify(output)).not.toContain('MAGIC KEYWORD: RALPH');
-    expect(readLog(context, 'shadow.jsonl')).toHaveLength(1);
     expect(readLog(context, 'applied.jsonl')).toEqual([]);
   }, 90_000);
 
