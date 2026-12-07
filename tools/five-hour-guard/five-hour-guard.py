@@ -443,7 +443,7 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
     directory part that stands in a simple command that runs something (`runs`: any bare word, as a wrapper such as `timeout 5 audit` or `sudo audit` runs the operand that follows its own, and which operands a wrapper takes is not read here; an operator is no word) and that is the name of a file the guard writes: the shell looks it up on the PATH of
     the session, which the guard does not know, so a file that the guard finds on its own PATH does not tell which one runs; only a PATH that a
     `PATH=` word of the simple command itself, an assignment that stands alone or the settings give (`path_values`) is the PATH of the hook, and then
-    the word is a candidate in each directory of that PATH (`search`, in the order the shell searches them): a file the guard writes there that does not exist yet is refused where that directory comes before the program of that name, and an existing one is a collision (`directories`); a PATH that is not known here makes the word refused (`path_unknown`: a relative entry where nothing moved, a `~` entry, `command -p`, a `PATH=` word that `env -i` clears, and a parameter that nothing gives a value to, as `PATH=$DIR:$PATH` with `DIR` only in the session). A parameter that nothing here gives a value (the command and the settings assign none; what the guard has in its own environment is a
+    the word is a candidate in each directory of that PATH (`search`, in the order the shell searches them): a file the guard writes there that does not exist yet is refused where that directory comes before the program of that name, and an existing one is a collision (`directories`); a PATH that is not known here makes the word refused (`path_unknown`: a relative entry where nothing moved, a `~` entry, `command -p`, a `PATH=` word that `env -i` clears, and a parameter that nothing gives a value to, as `PATH=$DIR:$PATH` with `DIR` only in the session). A program word of a command with no PATH of its own is looked up in the PATH of this process (`search` is that PATH then, variant B): a file of the guard that a directory of it holds, existing or not, is refused as one before the program, and none is leaves the command unread as before. A parameter that nothing here gives a value (the command and the settings assign none; what the guard has in its own environment is a
     candidate, not the value of the hook, whose session may have none or another one, `HOME` and `~` too) is the session's too, and so is one that only a
     scoped assignment gives (`settled`: the names that settings.json or an assignment of its own, `A=x; cmd`, `export A=x` or `${A:=x}`, give for the whole command; `A=x cmd` and
     `env A=x cmd` give A to `cmd` alone, and `unset A` takes it away): it is refused when what follows it in the word is empty or ends the path of a file the
@@ -478,28 +478,39 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
     pattern = program and any(c in path for c in '*?[')   # a program that is a pattern runs the file of any name that the pattern matches
     if not (runs and any(os.path.basename(out) == key(path) or (pattern and fnmatch.fnmatchcase(os.path.basename(out), shell_pattern(key(path)))) for out in written)):
         return False
+
+    def guard_file_in(directory):
+        """The file of the guard that the program `path` (a pattern: each file it matches) is in `directory`, as the guard writes it, or None. The
+        file need not exist yet: a file of that name that exists there is word_files' business (a collision)."""
+        if pattern:
+            return next((out for _label, out in written_files() if os.path.dirname(path_key(out)) == path_key(directory) and fnmatch.fnmatchcase(os.path.basename(path_key(out)), shell_pattern(key(path)))), None)
+        candidate = os.path.join(directory, path)
+        return candidate if key(path_key(candidate)) in written else None
+
+    def shadowed(directories, existing_ends):
+        """Raise ShadowedGuardFile for the first of `directories` where a file of the guard is the program. With `existing_ends`, a file of the
+        program's name that exists in a directory is the program that runs: the search ends there, and nothing is shadowed (False)."""
+        for directory in directories:
+            try:
+                if existing_ends and not pattern and os.path.lexists(os.path.join(directory, path)):
+                    return False
+                hit = guard_file_in(directory)
+            except (OSError, ValueError):   # a NUL character in a directory that the settings or the command give: nothing is known of it
+                return True
+            if hit:
+                raise ShadowedGuardFile(hit, search)
+        return False
+
+    if not path_values and program and not path_unknown:   # variant B: a command without a PATH of its own is run with the PATH of this process, which the guard takes for the session's (a stated assumption, see the README): a file of the guard in one of its directories is refused, as one before the program; none is, and the command stays unread as before
+        shadowed(search, False)
+        return True
     if not path_values or path_unknown or any((m.group(1) or m.group(2) or m.group(5)) not in settled for value in path_values for m in PARAMETER.finditer(value)):
         return True   # the PATH that the session searches is not known here: none is given, an entry is relative where nothing moved, it is `~`, or it has a parameter that nothing gives a value to
     if not program:   # an operand: a file of the working directory of the session or of a directory that the command names, or a program that a wrapper runs
         return not any(key(path_key(c)) in written for c in word_files(path, directories, named))
 
-    for directory in search:   # the directories that the command searches for the program, in order: a file the guard writes there that does not exist yet is refused where it comes before the program of that name (the first file of that name that exists is the program: word_files finds it, and a collision is reported)
-        try:
-            if pattern:   # no first file of a name is known for a pattern: a file of the guard that the pattern matches in this directory is refused
-                for _label, out in written_files():
-                    if os.path.dirname(path_key(out)) == path_key(directory) and fnmatch.fnmatchcase(os.path.basename(path_key(out)), shell_pattern(key(path))):
-                        raise ShadowedGuardFile(out, search)
-                continue
-            candidate = os.path.join(directory, path)
-            if os.path.lexists(candidate):
-                return False
-            if key(path_key(candidate)) in written:
-                raise ShadowedGuardFile(candidate, search)
-        except ShadowedGuardFile:
-            raise
-        except (OSError, ValueError):   # a NUL character in a directory that the settings or the command give: nothing is known of it
-            return True
-    return False
+    # the directories that the command searches for the program, in order: a file the guard writes there that does not exist yet is refused where it comes before the program of that name (the first file of that name that exists is the program: word_files finds it, and a collision is reported)
+    return shadowed(search, True)
 
 
 def word_files(word, directories, named=()):
@@ -1101,7 +1112,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         path_unknown = default_path or code_later or any(d.startswith('~') or '\0' in d or (not os.path.isabs(d) and not here) or '{' in d or '}' in d for d in raw_dirs)   # a relative entry is relative to the directory of the session unless a cd or -C named one (here); `~` is the HOME of the session; a brace in an entry is a list that the shell expands into entries the scan does not read here, so it is not known
         path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [os.path.expanduser(os.path.expandvars(d)) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in piece[5:].split(os.pathsep)] + [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] + given_path   # a PATH= word is filled in with the values of its parameters first, then split; raw_dirs: every entry of the PATH that holds for this simple command (a prefix, a standalone assignment, export, several assignments in turn, $PATH after a PATH given before it), so that a file of the guard in one of those directories is found or shadowed
         directories = [''] + path_dirs + [c for d in path_dirs if d and not os.path.isabs(d) for n in named for c in entry_in(n, d)] + named   # a PATH=dir word adds its directories for every word of the simple command; a relative PATH entry is also looked up from each directory that the command names (`cd /dir; PATH=bin prog`)
-        search_dirs = [c for d in [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])]   # the entries of the PATH of this simple command in the order the shell searches them (a relative one from each directory that the command names): a file of the guard is shadowed only in a directory before the program of its name
+        search_dirs = [c for d in [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])] if path_values else [os.path.abspath(d) for d in os.environ.get('PATH', os.defpath).split(os.pathsep)]   # the entries of the PATH of this simple command in the order the shell searches them (a relative one from each directory that the command names): a file of the guard is shadowed only in a directory before the program of its name; a command without a PATH of its own searches the PATH of this process (variant B, see session_dependent)
         wrapped = False   # whether the program word has a name that is a wrapper of OPERAND_RUNNERS (`{env,x} audit`, read as `env audit`): the words after it are then programs too, but not a redirection and its file (`{env,x} audit > out`)
         redirected = redirect_words(words)
         for index, word in enumerate(words):

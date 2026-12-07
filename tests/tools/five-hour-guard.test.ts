@@ -5,7 +5,7 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, openSync, truncateSync, linkSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { delimiter, join, relative } from 'node:path';
 import {
   ENV, CONFIG_DIR, HOME_DIR, ENTRY_MODULE, GUARD, HOOK, SETTINGS_TOOL, UNIT, PYBIN, generatedCommand, HAS_PYTHON3, cleanup, fixture, hookHeld, hookInput, hookPasses, now, pauseDoc,
   readJson, readText, runPyCode, runSync, shellQuote, sleep, SLOT_HOLD, SLOTS_LIB, spawnPy, spawnPyCode, startHook, waitFor, writeCache, writeCacheFull, writeGoldenCache, writePause, writePauseV3, writeTranscript, GOLDEN, type Fixture, type Proc,
@@ -6912,6 +6912,30 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     expect(same.status, `${same.stdout}${same.stderr}`).toBe(2);
     expect(same.stderr).toContain(`"state_file" (${existing}) and "program of another hook" (${existing}) are the same file`);
     expect(readText(existing), 'the program is intact').toBe('# a program of another hook\n');
+  });
+
+  it('a program of a command with no PATH of its own is looked up in the PATH of the guard process (variant B: the session is taken to have that PATH): a file of the guard in one of its directories refuses the start, existing or not; a directory outside it is as before', () => {
+    const f = nearLimit('shadow-process-path', 50);
+    const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the guard process that holds no file of the guard yet
+    const outside = join(f.dir, 'outside-bin');   // a directory that is not on that PATH
+    mkdirSync(shadow);
+    mkdirSync(outside);
+    const env = { ...ENV, PATH: [shadow, ENV.PATH ?? ''].join(delimiter) };
+    writeBeside(f, 'audit');
+    writeConfig(f, { state_file: join(shadow, 'audit') });
+    const refused = runSync(GUARD, guardArgs(f, ['--once']), { env });
+    expect(refused.status, `${refused.stdout}${refused.stderr}`).toBe(2);
+    expect(refused.stderr).toMatch(/comes before the program/);
+    expect(existsSync(join(shadow, 'audit')), 'nothing is written at start').toBe(false);
+    const existing = join(shadow, 'audit');
+    writeFileSync(existing, '# a program of another hook\n', 'utf8');
+    const same = runSync(GUARD, guardArgs(f, ['--once']), { env });
+    expect(same.status, `${same.stdout}${same.stderr}`).toBe(2);
+    expect(readText(existing), 'the file is intact').toBe('# a program of another hook\n');
+    writeConfig(f, { state_file: join(outside, 'audit') });
+    const control = runSync(GUARD, guardArgs(f, ['--once']), { env });
+    expect(control.status, `${control.stdout}${control.stderr}`).toBe(0);
+    expect(control.stderr).not.toMatch(/comes before the program/);
   });
 
   it('a redirection after a wrapper is no program name: `PATH=dir {env,x} audit > out` does not refuse a file of the guard named out in that directory, the start goes on', () => {
