@@ -441,7 +441,7 @@ def path_known(path_values, path_unknown, settled):
     return bool(path_values) and not path_unknown and not any((m.group(1) or m.group(2) or m.group(5)) not in settled for value in path_values for m in PARAMETER.finditer(value))
 
 
-def session_dependent(piece, runs, program, directories, named, moved, settled, path_values, path_unknown, search):
+def session_dependent(piece, runs, program, directories, named, moved, settled, path_values, path_unknown, search, operand):
     """Whether the piece may be a file the guard writes that only the process of the session that runs the hook can find: the guard has
     neither its working directory nor its PATH. A path that is relative (`./prog`, `sub/prog`) where the command does not move its working
     directory (`moved`: no `-C`, `--directory` or `--chdir` option in front of the word that its own simple command runs (an option of a wrapper, `env -C DIR prog`;
@@ -519,8 +519,13 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
             shadowed(search, True)
             raise ScanIncomplete('command runs a program from a PATH that is not known here, and a file of the guard of its name may be the program in one of its directories')
         return True   # the PATH that the session searches is not known here: none is given, an entry is relative where nothing moved, it is `~`, or it has a parameter that nothing gives a value to
-    if not program:   # an operand: a file of the working directory of the session or of a directory that the command names, or a program that a wrapper runs
+    def operand_rule():
         return not any(key(path_key(c)) in written for c in word_files(path, directories, named))
+
+    if not program:   # an operand: a file of the working directory of the session or of a directory that the command names, or a program that a wrapper runs
+        return operand_rule()
+    if operand:   # a bare word after the program on a known PATH is a name the program may have: a file of the guard in front of that name is refused (shadowed); with none there, the word is an operand again, and the operand rule decides (the session may run it from its working directory)
+        return shadowed(search, True) or operand_rule()
 
     # the directories that the command searches for the program, in order: a file the guard writes there that does not exist yet is refused where it comes before the program of that name (the first file of that name that exists is the program: word_files finds it, and a collision is reported)
     return shadowed(search, True)
@@ -1143,6 +1148,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines) if t not in found]
             names = set()   # the names that this word can have as the program: the program word (every name of it, see program_names); a word after it that may be a program too: on a known PATH every word with no directory part and no option (an operand of a wrapper, or any argument: a stated over-approximation), and on a PATH that is not known or none, the words after a wrapper of OPERAND_RUNNERS (`{env,x} audit`); a redirection and its file are no name
             known = path_known(path_values, path_unknown, settled_at[k][index])
+            operand = prog is not None and index > prog and not wrapped   # a word after the program that is no operand of a wrapper: on a known PATH it may be a name the program has (session_dependent)
             if prog is not None and index >= prog and not is_operator(word) and (index == prog or (index not in redirected and (wrapped or (known and not word.startswith('-') and os.sep not in word and not (os.altsep and os.altsep in word))))):
                 try:
                     names = set(program_names(word, assigned))
@@ -1155,7 +1161,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                         raise UnknownProgram('command runs an operand of a wrapper on a PATH given after the wrapper (`sudo env PATH=dir prog`), which the scan does not read as the PATH of the command: a file of the guard may be that program in one of its directories', [c for d in operand_path for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])])
             for piece in word_pieces(word, assigned):
                 program = piece in names
-                if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, settled_at[k][index], path_values, path_unknown, search_dirs):
+                if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, settled_at[k][index], path_values, path_unknown, search_dirs, operand):
                     if program and path_values and has_unsettled(piece, settled_at[k][index]):   # the program is a name that only the session gives (`PATH=dir $CMD`): a file of the guard that is absent in a directory of that PATH may be it (a known name with a PATH that is not known is refused in session_dependent, as a ScanIncomplete)
                         raise UnknownProgram('command runs a program whose name only the session of the hook can give, and it may be a file the guard writes in a directory of its PATH', search_dirs)
                     raise ScanIncomplete('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)')
