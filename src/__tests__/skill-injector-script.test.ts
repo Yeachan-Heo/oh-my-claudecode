@@ -127,6 +127,19 @@ Write concise release notes.`);
     expect(output.hookSpecificOutput?.additionalContext).toContain('### Release Notes (project)');
   });
 
+  it.each(['__proto__', 'constructor', 'toString', 'hasOwnProperty'])('keeps the injected skills of session %s as plain keys: the second run of the session does not inject them again', (sessionId) => {
+    const projectDir = makeTempDir('skill-injector-plain-');
+    writeLearnedSkill(projectDir);
+    const payload = { cwd: projectDir, session_id: sessionId, prompt: 'Please prepare release notes.' };
+
+    const first = runSkillInjector({}, payload);
+    expect(first.hookSpecificOutput?.additionalContext).toContain('### Release Notes (project)');
+
+    const second = runSkillInjector({}, payload);
+    expect(second.hookSpecificOutput?.additionalContext).toBeUndefined();
+    expect(Object.prototype).not.toHaveProperty('injectedPaths');
+  });
+
   it('injects a BOM-prefixed learned skill through the standalone fallback Worker path', () => {
     const projectDir = makeTempDir('skill-injector-worker-project-');
     const pluginRoot = makeTempDir('skill-injector-worker-plugin-');
