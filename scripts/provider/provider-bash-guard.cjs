@@ -27,7 +27,7 @@
 // `omc team api`, kill [-SIGNAL] N with literal numbers above 1, one plain read-only tmux call, and literal environment assignments that print nothing (export NAME=value,
 // set -e, env NAME=value command; the exact lower-case spelling only, so SET -e or EXPORT FOO=1 hits the rule and has no exception), alone or chained with && or ; with a command that holds none of the words. A program word built by an expansion, a glob or a brace is refused too.
 // A word that a glob, a brace or an expansion can spell from pieces and that matches one of the two lists (k?ll, print?nv, {printenv,}) is refused wherever it stands (builtWordDenial).
-// Three refuse-on-doubt rules: a command over MAX_COMMAND_CHARS (16384) characters is refused before the text scan (a long word can push the scan past the 10 s limit of the hook), the quiet exception env NAME=value command needs a real command (a first word without = and without a leading -), and a wrapper word (flock, sudo, stdbuf, xargs and the like) together with an expansion ($, a backtick, <(, >() anywhere refuses the whole command (the wrapper may run a program built from pieces). Two more refuse-on-doubt rules: an ANSI C word ($'...') with an escape outside the small decoded set is refused (an unknown control escape such as \cX truncates or glues the word when Bash runs it, and the decoder would read past the join), and xargs together with a replacement option (-I, -i, --replace), a shell or interpreter word or -c refuses the whole command (the input stream, which the guard does not see, decides which program or shell body runs). A third of the family: find with -exec, -execdir, -ok or -okdir together with a shell or interpreter word, the option -c or an expansion ($, a backtick, <(, >() refuses the whole command (the body behind the option, which the guard does not see, is what runs).
+// Three refuse-on-doubt rules: a command over MAX_COMMAND_CHARS (16384) characters is refused before the text scan (a long word can push the scan past the 10 s limit of the hook), the quiet exception env NAME=value command needs a real command (a first word without = and without a leading -), and a wrapper word (flock, sudo, stdbuf, xargs and the like) together with an expansion ($, a backtick, <(, >() anywhere refuses the whole command (the wrapper may run a program built from pieces). Two more refuse-on-doubt rules: an ANSI C word ($'...') with a numeric escape (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH; Bash drops the NUL of \0 while it joins the word) or with an escape outside the small decoded set is refused (an unknown control escape such as \cX truncates or glues the word when Bash runs it, and the decoder would read past the join), and so is a NUL byte in the command text (a shell may drop it), and xargs together with a replacement option (-I, -i, --replace), a shell or interpreter word or -c refuses the whole command (the input stream, which the guard does not see, decides which program or shell body runs). A third of the family: find with -exec, -execdir, -ok or -okdir together with a shell or interpreter word, the option -c or an expansion ($, a backtick, <(, >() refuses the whole command (the body behind the option, which the guard does not see, is what runs).
 // Only the search for `claude` at the start of a statement reads the text without the message of git commit/tag; every other rule reads the whole text.
 const { basename, dirname, isAbsolute, join, normalize, resolve } = require('node:path');
 const { homedir } = require('node:os');
@@ -289,16 +289,10 @@ const FIND_EXEC_MESSAGE = 'find stands in the command together with -exec, -exec
 const findExecDenial = (visible) => (FIND_WORD.test(visible) && FIND_EXEC_OPTION.test(visible) && (FIND_TRIGGER.test(visible) || WRAPPER_EXPANSION_MARK.test(visible)) ? FIND_EXEC_MESSAGE : null);
 
 // ANSI C quoting ($'...') decodes the escapes before the shell sees them, so a command name can hide there ($'\x6b\x69\x6c\x6c' is kill): the span is decoded in the text the word rule reads.
-const ANSI_C_SPAN = /\$'((?:[^'\\]|\\.)*)'/g;
-const ANSI_C_ESCAPE = /\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|[^0-7xuU])/g;
-const ANSI_C_REPLACEMENT = '\uFFFD';
+const ANSI_C_SPAN = /\$'((?:[^'\\]|\\[\s\S])*)'/g; // every escape is read, also a backslash before a line terminator, so a span always runs to its closing quote
+const ANSI_C_ESCAPE = /\\([\s\S])/g;
+// Only the named escapes are decoded. A numeric escape (\0, \101, \x41, \u0041, \U00000041) stays as written: ansiCEscapeDenial refuses such a span, so the decoder never produces a NUL.
 const decodeAnsiCBody = (body) => body.replace(ANSI_C_ESCAPE, (_, e) => { // the characters the process receives for the body of one $'...' span
-  if (e[0] === 'x' || e[0] === 'u' || e[0] === 'U') {
-    const code = parseInt(e.slice(1), 16);
-    if (!Number.isFinite(code) || code >= 0x80000000) return '';
-    return code <= 0x10ffff ? String.fromCodePoint(code) : ANSI_C_REPLACEMENT;
-  }
-  if (/^[0-7]+$/.test(e)) return String.fromCharCode(parseInt(e, 8));
   const named = { n: '\n', t: '\t', r: '\r', e: '\x1b', a: '\x07', b: '\b', f: '\f', v: '\v' };
   return e in named ? named[e] : `\\${e}`;
 });
@@ -363,9 +357,9 @@ const tmuxRuleDenial = (command) => {
 const decodeAnsiC = (text) => text.replace(ANSI_C_SPAN, (_, span) => decodeAnsiCBody(span));
 // An escape of ANSI C quoting that the decoder does not handle is refused on doubt: Bash decodes an unknown control escape (\cX and the like, \c@ is NUL) into a control
 // character that truncates or glues the word when the command runs ($'printenv\c@ignored' execs printenv), while the decoder keeps the two letters and the word rule reads
-// past the join (printenvc@ignored). Every $'...' span with an escape outside the small decoded set (\n \t \r \\ \' \" \a \b \e \E \f \v, \0nn, \xHH, \uHHHH, \UHHHHHHHH) is refused; the plain quoted spelling of the same text passes.
-const ANSI_C_DECODED_ESCAPE = /\\(?:x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|[ntrabefvE'\\"])/g;
-const ANSI_C_ESCAPE_MESSAGE = "the ANSI C word $'...' holds an escape outside the small set the guard decodes (\\n \\t \\r \\\\ \\' \\\" \\a \\b \\e \\E \\f \\v and the numeric \\0nn, \\xHH, \\uHHHH, \\UHHHHHHHH forms), and Bash decodes an unknown control escape (\\cX and the like) into a control character that truncates or glues the word when it runs ($'printenv\\c@ignored' runs printenv) while the guard reads past the join; instead write the text as a plain quoted string ('...')";
+// past the join (printenvc@ignored). Every $'...' span with an escape outside the small decoded set (\n \t \r \\ \' \" \a \b \e \E \f \v) is refused, and so is every numeric escape (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH) without computing its value; the plain quoted spelling of the same text passes.
+const ANSI_C_DECODED_ESCAPE = /\\[ntrabefvE'\\"]/g;
+const ANSI_C_ESCAPE_MESSAGE = "the ANSI C word $'...' holds an escape the guard does not decode: a numeric escape (\\0 to \\777, \\xHH, \\uHHHH, \\UHHHHHHHH) or an escape outside the small set (\\n \\t \\r \\\\ \\' \\\" \\a \\b \\e \\E \\f \\v). Bash drops the NUL of a \\0 escape while it joins the word (dec$'\\0'lare runs declare) and turns an unknown control escape (\\cX) into a control character that truncates or glues the word ($'printenv\\c@ignored' runs printenv), so the word the guard reads is not the word that runs; instead write the text as a plain quoted string ('...')";
 const ansiCEscapeDenial = (text) => {
   for (const span of text.matchAll(ANSI_C_SPAN)) {
     if (span[1].replace(ANSI_C_DECODED_ESCAPE, '').includes('\\')) return ANSI_C_ESCAPE_MESSAGE;
@@ -378,10 +372,13 @@ const ansiCEscapeDenial = (text) => {
 // is the Write tool: save the script in a file and run it with a short command.
 const MAX_COMMAND_CHARS = 16384;
 const COMMAND_TOO_LONG_MESSAGE = 'the command is longer than 16384 characters, and the guard reads every command as text before it answers, so a command this long can outlast the 10 s limit of the hook and run unchecked; instead save the script in a file with the Write tool and run it with a short command (bash script.sh)';
+// A NUL byte in the command text (a JSON \u0000 in the input) is refused: the shell drops a NUL from the text it reads, so the word that runs differs from the word the guard reads.
+const NUL_MESSAGE = 'the command holds a NUL byte, which a shell drops from the text it reads (a NUL between dec and lare runs declare), so the word that runs is not the word the guard reads; instead remove the byte and write the text as a plain quoted string';
 // Returns the reason of a denial (text) or null.
 function reason(command, config = guardConfig(), depth = 0) {
   const raw = String(command);
   if (raw.length > MAX_COMMAND_CHARS) return COMMAND_TOO_LONG_MESSAGE; // the length rule first: a long command must not outlast the 10 s limit of the hook
+  if (raw.includes('\u0000')) return NUL_MESSAGE; // before the channel exemption too: a NUL byte is refused in every command
   if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed
   const channel = depth === 0 && (TEAM_API_CHANNEL.test(raw.trim()) || plainTmuxCall(raw)); // the worker channel and one plain read-only tmux call are exempt from the text rules
   if (depth === 0 && !channel) { const t = tmuxRuleDenial(raw); if (t) return t; }
