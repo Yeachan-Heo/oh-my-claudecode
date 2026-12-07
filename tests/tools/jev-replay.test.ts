@@ -358,6 +358,22 @@ describe('jev_replay.mjs with two stub endpoints', () => {
     expect(r.stderr).toContain('other point 1');
   });
 
+  it('with --point, sends and writes only the rows of that point', async () => {
+    const a = await startStub(A_REPLY);
+    const b = await startStub(B_REPLY);
+    try {
+      const log = logFile([row({ n: 1 }), row({ n: 2 }, { point: 'compaction' })]);
+      const r = await replay(runArgs(log, a.url, b.url, ['--point', 'model-routing']));
+      expect(r.status, r.stderr).toBe(0);
+      expect(ns(a)).toEqual([1]);
+      expect(r.stdout.trim().split('\n')).toHaveLength(2);
+      expect(r.stderr).toContain('other point 1');
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
   it('stops before any request when a key variable is not set', async () => {
     const a = await startStub(A_REPLY);
     try {
