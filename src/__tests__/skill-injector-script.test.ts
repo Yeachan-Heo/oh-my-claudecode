@@ -143,6 +143,7 @@ Write concise release notes.`);
     expect(output.hookSpecificOutput?.additionalContext).toContain('### Release Notes (project)');
   });
 
+  // On the previous code only the __proto__ case fails here; the constructor, toString and hasOwnProperty cases pass there and guard against a regression.
   it.each(['__proto__', 'constructor', 'toString', 'hasOwnProperty'])('keeps the injected skills of session %s as plain keys: the second run of the session does not inject them again (fallback path)', (sessionId) => {
     const projectDir = makeTempDir('skill-injector-plain-');
     writeLearnedSkill(projectDir);
