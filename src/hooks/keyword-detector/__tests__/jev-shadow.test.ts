@@ -10,6 +10,7 @@ import type { JevAnswer, JevResponse } from '../../jev/index.js';
 const ENV_KEYS = [
   'TYPESAFE_API_KEY',
   'OMC_JEV',
+  'OMC_JEV_PROFILE',
   'OMC_JEV_TIMEOUT_MS',
   'OMC_JEV_MAX_REQUESTS',
   'OMC_JEV_EXCERPT_CHARS',

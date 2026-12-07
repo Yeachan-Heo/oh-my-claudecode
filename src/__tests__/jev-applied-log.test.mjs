@@ -83,6 +83,7 @@ function hookEnv(context, point, overrides = {}) {
     OMC_STATE_DIR: '',
     TYPESAFE_API_KEY: 'test-key',
     OMC_JEV: point + ':active',
+    OMC_JEV_PROFILE: undefined,
     OMC_JEV_LOG_DIR: context.logDir,
     OMC_JEV_ENDPOINT: endpoint,
     OMC_JEV_TIMEOUT_MS: '10000',
@@ -148,6 +149,77 @@ describe('isJevAppliedLogEnabled', () => {
   ])('%j -> %s', (env, expected) => {
     expect(isJevAppliedLogEnabled(env)).toBe(expected);
   });
+});
+
+describe('OMC_JEV_PROFILE and the Jev log directory of the applied lines', () => {
+  const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+
+  /** The environment of one hook process: no log directory set, the state directory under the test root. */
+  function profileEnv(context, overrides) {
+    const env = {
+      ...process.env,
+      HOME: context.home,
+      USERPROFILE: context.home,
+      CLAUDE_CONFIG_DIR: join(context.home, '.claude'),
+      CLAUDE_PLUGIN_ROOT: '',
+      OMC_STATE_DIR: join(context.root, 'state'),
+      OMC_JEV_LOG_DIR: undefined,
+      OMC_JEV: '',
+      OMC_JEV_PROFILE: undefined,
+      OMC_JEV_ENDPOINT: undefined,
+      TYPESAFE_API_KEY: 'test-key',
+      OMC_JEV_APPLIED_LOG: '1',
+      ...overrides,
+    };
+    for (const [key, value] of Object.entries(env)) if (value === undefined) delete env[key];
+    return env;
+  }
+
+  /** One applied line, written as a hook writes it: setJevHookContext, then recordJevApplied with the fallback directory. */
+  function writeApplied(context, env) {
+    const script = `
+      import { recordJevApplied, setJevHookContext } from ${JSON.stringify(JEV_SHADOW_URL)};
+      await setJevHookContext({ session_id: 'session-9', cwd: '/work' });
+      recordJevApplied('context-pruning', { action: { from: 'warn', to: 'none' } }, undefined, {}, ${JSON.stringify(join(context.root, 'fallback'))});
+    `;
+    execFileSync(NODE, ['--input-type=module', '-e', script], { cwd: context.cwd, env, timeout: 30_000, stdio: 'pipe' });
+  }
+
+  function stateAppliedFiles(context) {
+    const stateDir = join(context.root, 'state');
+    if (!existsSync(stateDir)) return [];
+    return readdirSync(stateDir, { recursive: true }).map(String).filter((file) => file.endsWith('applied.jsonl'));
+  }
+
+  const fallbackHasLine = (context) => existsSync(join(context.root, 'fallback', 'applied.jsonl'));
+
+  it.each(['evidenced', 'all-shadow'])('the known profile %s with the key opens the state directory of the log', (profile) => {
+    const context = makeContext();
+    writeApplied(context, profileEnv(context, { OMC_JEV_PROFILE: profile }));
+    expect(stateAppliedFiles(context)).toHaveLength(1);
+    expect(fallbackHasLine(context)).toBe(false);
+  }, 30_000);
+
+  it('a literal loopback endpoint with no key and a known profile opens the state directory of the log', () => {
+    const context = makeContext();
+    writeApplied(context, profileEnv(context, { TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: LOOPBACK, OMC_JEV_PROFILE: 'evidenced' }));
+    expect(stateAppliedFiles(context)).toHaveLength(1);
+    expect(fallbackHasLine(context)).toBe(false);
+  }, 30_000);
+
+  it.each([
+    ['an unknown profile with an empty OMC_JEV', { OMC_JEV_PROFILE: 'minimal' }],
+    ['a known profile without the key', { OMC_JEV_PROFILE: 'evidenced', TYPESAFE_API_KEY: undefined }],
+    ['an empty OMC_JEV and no profile', {}],
+    ['OMC_JEV=off with a known profile', { OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'off' }],
+    ['an empty OMC_JEV and no profile, with a literal loopback endpoint and no key', { TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: LOOPBACK }],
+    ['OMC_JEV=off with a known profile, with a literal loopback endpoint and no key', { TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: LOOPBACK, OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'off' }],
+  ])('%s opens no Jev log directory: the line goes to the fallback', (_case, overrides) => {
+    const context = makeContext();
+    writeApplied(context, profileEnv(context, overrides));
+    expect(stateAppliedFiles(context)).toEqual([]);
+    expect(fallbackHasLine(context)).toBe(true);
+  }, 30_000);
 });
 
 describe('recordJevApplied', () => {

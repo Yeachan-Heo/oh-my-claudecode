@@ -104,7 +104,7 @@ function pointsCheck(config: JevConfig, enabled: number, active: number): JevChe
     return { id: 'points', status: 'warn', message: 'OMC_JEV=off: every point is off' };
   }
   if (enabled === 0) {
-    return { id: 'points', status: 'warn', message: 'no point is enabled: set OMC_JEV (a key alone sends nothing)' };
+    return { id: 'points', status: 'warn', message: 'no point is enabled: set OMC_JEV or OMC_JEV_PROFILE (a key alone sends nothing)' };
   }
   return { id: 'points', status: 'ok', message: `${enabled} enabled (${active} active, ${enabled - active} shadow)` };
 }

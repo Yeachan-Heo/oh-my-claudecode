@@ -3,7 +3,8 @@
  * Jev judgment points: questions per sending path, per-point status, excerpt
  * limits, request priorities and the machine-level request thresholds.
  *
- * This file is DATA ONLY: it must never import anything (locked by
+ * This file is data plus the pure rule that derives a profile's points from
+ * it (profilePoints). It must never import anything (locked by
  * src/hooks/jev/__tests__/points-registry-parity.test.ts). Senders keep their
  * own copies until they import this module; until then every copy is locked to
  * the registry by the same test, so importing it cannot change what any path
@@ -540,3 +541,26 @@ export const JEV_POINTS = {
 
 /** Every registered point name, in registry order. */
 export const JEV_POINT_NAMES = Object.keys(JEV_POINTS);
+
+/**
+ * The OMC_JEV_PROFILE names. A profile opts a set of points in, in shadow
+ * only: no profile enables active, a named-only point or a retired point.
+ */
+export const JEV_PROFILE_NAMES = ['evidenced', 'all-shadow'];
+
+/**
+ * The points a profile opts in, in registry order; undefined for a name that is
+ * not a profile. The sets come from the point statuses, so a point joins or
+ * leaves a profile by its status alone:
+ * - evidenced: the points whose status is opt-in-evidenced;
+ * - all-shadow: every point except the named-only ones and the retired ones.
+ */
+export function profilePoints(profile) {
+  if (profile === 'evidenced') {
+    return JEV_POINT_NAMES.filter((name) => JEV_POINTS[name].status === 'opt-in-evidenced');
+  }
+  if (profile === 'all-shadow') {
+    return JEV_POINT_NAMES.filter((name) => !NAMED_ONLY_POINTS.includes(name) && JEV_POINTS[name].status !== 'retired');
+  }
+  return undefined;
+}

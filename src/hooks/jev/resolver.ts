@@ -20,10 +20,11 @@ import { existsSync, renameSync, statSync } from 'node:fs';
 import { appendFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { privatePathMask, servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
+import { JEV_PROFILE_NAMES } from '../../../scripts/lib/jev-points.mjs';
 import type * as JevBreaker from '../../../scripts/lib/jev-breaker.mjs';
 import type * as JevStateMask from '../../../scripts/lib/jev-state-mask.mjs';
 import { JevClientError, queryJev } from './client.js';
-import { ACTIVATED_POINTS, boundExcerpts, excerptCharsFor, parseJevConfig, pointState } from './config.js';
+import { ACTIVATED_POINTS, boundExcerpts, excerptCharsFor, isJevEnabled, parseJevConfig, pointState } from './config.js';
 import type { JevConfig } from './config.js';
 import type { JevAnswer, JevLogContext, JevQuestions, JevResponse, JevUsage, ResolveMode, ResolveResult } from './types.js';
 
@@ -73,6 +74,8 @@ interface ResolverRuntime {
   /** env-activated points already warned about (warn once per point per process). */
   envWarned: Set<string>;
   maskWarned: boolean;
+  /** the unknown OMC_JEV_PROFILE value was reported (once per process). */
+  profileWarned: boolean;
 }
 
 const runtime: ResolverRuntime = {
@@ -81,6 +84,7 @@ const runtime: ResolverRuntime = {
   openCircuits: new Set(),
   envWarned: new Set<string>(),
   maskWarned: false,
+  profileWarned: false,
 };
 
 /** Reset in-process resolver state (request cap, circuit breaker, warnings). Test hook. */
@@ -90,6 +94,7 @@ export function resetJevResolverState(): void {
   runtime.openCircuits.clear();
   runtime.envWarned.clear();
   runtime.maskWarned = false;
+  runtime.profileWarned = false;
 }
 
 export interface ResolveJudgmentArgs<T> {
@@ -297,6 +302,18 @@ export async function resolveJudgment<T>(resolveJudgmentArgs: ResolveJudgmentArg
   const config = parseJevConfig();
   let mode: ResolveMode = pointState(args.point, config);
   if (args.mode && mode !== 'off') mode = args.mode;
+
+  // One stderr line when OMC_JEV_PROFILE names no known profile (the value is then ignored). The value is never printed: it may hold the API key. Once per process, as the env-activation line.
+  if (
+    (process.env.OMC_JEV_QUIET ?? '').trim() !== '1' &&
+    config.profile !== null &&
+    !config.profileKnown &&
+    isJevEnabled(config) &&
+    !runtime.profileWarned
+  ) {
+    runtime.profileWarned = true;
+    console.error('[jev] OMC_JEV_PROFILE is not a known profile (' + JEV_PROFILE_NAMES.join(', ') + '): ignored');
+  }
 
   // One stderr line when env activation makes Jev decide (warn once per
   // point per process; code-activated and caller-forced stay silent).
