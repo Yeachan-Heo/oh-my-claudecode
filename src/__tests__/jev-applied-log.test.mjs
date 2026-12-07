@@ -576,6 +576,14 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     expect(line).toMatchObject({ point: 'skill-trigger', applied: { keywords: { from: ['ralph'], to: [] }, choice: 'none' } });
   }, 60_000);
 
+  it('skill-trigger: a choice that is not a string leaves the keywords the detector found', async () => {
+    stubAnswers = { 'skill-trigger': { type: 'choice', choice: 42 } };
+    const context = makeContext();
+    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: '/oh-my-claudecode:ralph fix the regression' }, 'skill-trigger');
+    expect(JSON.stringify(output)).toContain('[MAGIC KEYWORD: RALPH]');
+    expect(readLog(context, 'applied.jsonl')).toEqual([]);
+  }, 60_000);
+
   it('skill-trigger: no line when the follow-up routing of a ralplan session ends the hook without the keywords', async () => {
     stubAnswers = { 'skill-trigger': { type: 'choice', choice: 'none' } };
     const input = (context) => ({ cwd: context.cwd, session_id: 'session-1', prompt: '/ralph' });
@@ -601,6 +609,55 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     const [line] = readLog(context, 'applied.jsonl');
     expect(line).toMatchObject({ point: 'task-size', applied: { size: 'small', confidence: 0.95, suppressed: ['ralph'] } });
   }, 60_000);
+
+  it('task-size: an active answer without a readable choice keeps the classifier, and a winning size prefix still drops ralph', async () => {
+    // The classifier decides the size; the prefix drops ralph as it does for any active answer, and it writes no applied line.
+    const prompt = 'quick: ralph fix the typo in the readme';
+    const env = { OMC_JEV_TASK_SIZE_PREFIX_WINS: '1', OMC_JEV_TASK_SIZE_NOTICE: '1' };
+    stubAnswers = { 'task-size': { type: 'choice', confidence: 0.95 } };
+    const context = makeContext();
+    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt }, 'task-size', env);
+    // The suppression notice is the non-empty part of the output: it names the cut mode and the reason.
+    expect(JSON.stringify(output)).toContain('[TASK-SIZE: SMALL] Heavy orchestration mode(s) suppressed: ralph');
+    expect(JSON.stringify(output)).toContain('Reason: size prefix \\"quick:\\" (the Jev answer had no readable choice)');
+    expect(JSON.stringify(output)).not.toContain('MAGIC KEYWORD: RALPH');
+    expect(readLog(context, 'applied.jsonl')).toEqual([]);
+  }, 90_000);
+
+  it('task-size: an active answer without a readable choice leaves the size to the classifier, which drops ralph for a small prompt with no prefix', async () => {
+    // "typo" is a small signal, so the classifier rates the prompt small; the TypeScript bridge drops ralph for it too.
+    const prompt = 'ralph fix a typo';
+    const env = { OMC_JEV_TASK_SIZE_NOTICE: '1' };
+    const unreadable = [{ type: 'choice', confidence: 0.95 }, { type: 'choice', choice: false, confidence: 0.95 }, { type: 'choice', choice: null, confidence: 0.95 }, { type: 'choice', choice: 0, confidence: 0.95 }, { type: 'choice', choice: {}, confidence: 0.95 }, { type: 'choice', choice: 42, confidence: 0.95 }];
+    for (const answer of unreadable) {
+      stubAnswers = { 'task-size': answer };
+      const context = makeContext();
+      const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt }, 'task-size', env);
+      expect(JSON.stringify(output)).toContain('[TASK-SIZE: SMALL] Heavy orchestration mode(s) suppressed: ralph');
+      expect(JSON.stringify(output)).toContain('Reason: the Jev answer had no readable choice; heuristic:');
+      expect(JSON.stringify(output)).not.toContain('MAGIC KEYWORD: RALPH');
+      expect(readLog(context, 'applied.jsonl')).toEqual([]);
+    }
+  }, 90_000);
+
+  it('task-size: a readable large answer keeps ralph for the same small prompt', async () => {
+    stubAnswers = { 'task-size': { type: 'choice', choice: 'large', confidence: 0.95 } };
+    const context = makeContext();
+    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: 'ralph fix a typo' }, 'task-size', { OMC_JEV_TASK_SIZE_NOTICE: '1' });
+    expect(JSON.stringify(output)).not.toContain('suppressed: ralph');
+    expect(JSON.stringify(output)).toContain('[MAGIC KEYWORD: RALPH]');
+  }, 90_000);
+
+  it('task-size: a prompt the classifier rates medium keeps ralph when the active answer has no readable choice', async () => {
+    // 73 words (over the 50-word small limit) and no size signals: the classifier rates it medium, so nothing is cut.
+    const prompt = 'Please use ralph to read the notes the team wrote about the spring release, then list every open question that still needs an answer from the people who own each part of the plan, with the name of the person who was asked and the date the question was raised in the meeting, so the next review starts from a complete list instead of memory and nobody has to search old emails again.';
+    stubAnswers = { 'task-size': { type: 'choice', confidence: 0.95 } };
+    const context = makeContext();
+    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt }, 'task-size', { OMC_JEV_TASK_SIZE_NOTICE: '1' });
+    expect(JSON.stringify(output)).toContain('[MAGIC KEYWORD: RALPH]');
+    expect(JSON.stringify(output)).not.toContain('suppressed: ralph');
+    expect(readLog(context, 'applied.jsonl')).toEqual([]);
+  }, 90_000);
 
   it('task-size: no line for heavy modes that a winning size prefix dropped (OMC_JEV_TASK_SIZE_PREFIX_WINS)', async () => {
     const prompt = 'quick: ralph fix the typo in the readme';

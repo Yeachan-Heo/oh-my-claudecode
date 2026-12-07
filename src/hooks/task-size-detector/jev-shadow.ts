@@ -21,29 +21,28 @@
 import { classifyTaskSize, type TaskSizeResult } from './index.js';
 import { recordJudgment } from '../jev/index.js';
 import type { JevAnswer, ResolveResult } from '../jev/index.js';
+import { choiceOf } from '../../../scripts/lib/jev-answers.mjs';
 
 /**
  * Point "task-size" (ticket 09): the detector's word-count/regex
  * classification decides in shadow/off mode; Jev's Choice is recorded per prompt.
- * In active mode, Jev's answer is mapped to the TaskSizeResult type.
+ * In active mode, Jev's answer is mapped to the TaskSizeResult type. An answer
+ * without a readable choice maps to undefined: the caller uses the detector's
+ * classification with its own word limits.
  */
 export function recordTaskSizeShadow(
   prompt: string,
   fetchFn?: typeof fetch,
-): Promise<ResolveResult<TaskSizeResult>> {
-  return recordJudgment<TaskSizeResult>('task-size', {
+): Promise<ResolveResult<TaskSizeResult | undefined>> {
+  return recordJudgment<TaskSizeResult | undefined>('task-size', {
     state: { prompt, source: 'user-prompt-submit' },
     twin: () => classifyTaskSize(prompt),
-    mapHeuristic: (result, questionSet) => result.size,
+    mapHeuristic: (result, questionSet) => result?.size,
     mapAnswer: (answer: JevAnswer) => {
-      // Jev answer is a Choice over { small, medium, large }
-      const choice = (answer.choice as string | undefined)?.toLowerCase();
-      const sizeMap: Record<string, 'small' | 'medium' | 'large'> = {
-        small: 'small',
-        medium: 'medium',
-        large: 'large',
-      };
-      const size = choice && choice in sizeMap ? sizeMap[choice] : 'medium';
+      // Jev answer is a Choice over { small, medium, large }; any other text is medium
+      const choice = choiceOf(answer);
+      if (choice === undefined) return undefined;
+      const size: TaskSizeResult['size'] = choice === 'small' || choice === 'large' ? choice : 'medium';
       return {
         size,
         reason: `Jev active-mode classification: ${choice}`,
