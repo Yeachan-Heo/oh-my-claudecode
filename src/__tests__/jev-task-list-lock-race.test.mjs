@@ -43,8 +43,9 @@ let counter = 0;
 //                       holds the lock of the live list and has not moved or judged anything yet
 //   before-moved-adopt  before the moved list file (<root>/.<session>.<hex>.sweeping/<key>.json) is read for the adoption of its base: the merge holds
 //                       the lock of the live list, has found the live list there already and has not adopted or parked the snapshot yet
-//   before-moved-event-check  before the first read of the token of a ".lock" file (the check that the lock is still the process's own): the merge of a moved
-//                       tree holds the lock of the live list and has read the live record, and has not judged or moved any event yet
+//   before-moved-event-check  before the first open for reading of a ".lock" file (the check that the lock is still the process's own takes its token from the
+//                       file it opens: a hold after the open would keep the file the check has already chosen): the merge of a moved tree holds the lock of the
+//                       live list and has read the live record, and has not judged or moved any event yet
 // The process writes PAUSE_MARK and waits until PAUSE_GO exists (with several kinds both names get the suffix ".<kind>").
 const PRELOAD = `
 import fs from 'node:fs';
@@ -144,8 +145,8 @@ if (kinds.includes('before-moved-adopt')) {
   fs.readFileSync = (p, ...rest) => { const path = pathOfRead(p); if (typeof path === 'string' && /\\.sweeping\\/[^/]+\\.json$/.test(path)) hold('before-moved-adopt'); return read(p, ...rest); };
 }
 if (kinds.includes('before-moved-event-check')) {
-  const read = fs.readFileSync;
-  fs.readFileSync = (p, ...rest) => { if (isLock(pathOfRead(p))) hold('before-moved-event-check'); return read(p, ...rest); };
+  const open = fs.openSync;
+  fs.openSync = (p, flags, ...rest) => { if (isLock(p) && isReadOpen(flags)) hold('before-moved-event-check'); return open(p, flags, ...rest); };
 }
 if (kinds.includes('sweep-observed')) {
   const stat = fs.statSync;
