@@ -251,7 +251,7 @@ describe('jev_replay.mjs with two stub endpoints', () => {
       const r = await replay(runArgs(logFile([row({ n: 1 })]), a.url, b.url));
       expect(r.status, r.stderr).toBe(0);
       expect(elsewhere.seen).toHaveLength(0);
-      expect(r.stderr).toMatch(/endpoint B: requests 1, answered 0, failed network/);
+      expect(r.stderr).toMatch(/endpoint B: requests 1, answered 0, failed http-307 1/);
       expect(r.stdout).toBe([HEADER, '\t\tmodel-routing\t', ''].join('\n'));
     } finally {
       await a.close();
@@ -460,7 +460,7 @@ describe('jev_replay.mjs helpers', () => {
   it('accepts https endpoints and loopback http endpoints only', () => {
     expect(endpointProblem('https://example.com/v1')).toBeNull();
     expect(endpointProblem('http://127.0.0.1:8080/')).toBeNull();
-    expect(endpointProblem('http://localhost/')).toBeNull();
+    expect(endpointProblem('http://localhost/')).not.toBeNull();
     expect(endpointProblem('http://[::1]:9/')).toBeNull();
     expect(endpointProblem('http://example.com/')).not.toBeNull();
     expect(endpointProblem('ftp://127.0.0.1/')).not.toBeNull();

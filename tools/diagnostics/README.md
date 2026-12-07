@@ -332,7 +332,8 @@ endpoint failed. It is a standalone diagnostic run by hand. It does not change O
 
 **Every replayed row sends its state to both endpoints, as the log holds it.** The hook masks the state before it writes the log line,
 but that mask is not verified to cover every secret, and a secret written in prose is masked only with `OMC_JEV_MASK_PROSE=1`. Name only
-endpoints that may receive that state. There is no default endpoint, and a redirect is not followed.
+endpoints that may receive that state. There is no default endpoint. A redirect is not followed: the 3xx reply counts as a failed request
+(`http-<status>`), so give an endpoint URL in its final form (for example with the trailing slash the server redirects to).
 
 ## Requirements and usage
 
@@ -348,7 +349,7 @@ node tools/diagnostics/wilson_threshold.mjs --input replay.tsv --target 0.9
 |---|---|
 | `--log <file>` | the shadow log, one JSON object per line; only rows with a point, a logged answer and a `state` are replayed |
 | `--questions <file>` | a JSON object of questions (`type` `choice`, `score` or `noul`, and `criteria`), sent as the hooks send them |
-| `--endpoint-a <url>`, `--endpoint-b <url>` | the reference and the endpoint under test: https, or http on `127.0.0.1`, `localhost` or `[::1]`; no user information in the URL |
+| `--endpoint-a <url>`, `--endpoint-b <url>` | the reference and the endpoint under test: https, or http on `127.0.0.1` or `[::1]`; no user information in the URL |
 | `--model-a <name>`, `--model-b <name>` | the model named in each request (default `jev-latest`) |
 | `--point <name>` | replay only the rows of this point |
 | `--concurrency <1-16>` | requests in flight at once, across both endpoints (default 1) |

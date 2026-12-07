@@ -14,7 +14,8 @@
 // The state is the one the log holds. The hook masks it before the log line is written, but that mask is not verified to cover
 // every secret; a secret written in prose is masked only with OMC_JEV_MASK_PROSE=1. Endpoint A is the reference, endpoint B is
 // the one under test. The state goes to exactly the two endpoints named: there is no default endpoint, and a redirect is not
-// followed. An endpoint is https, or http on 127.0.0.1, localhost or [::1], and its URL carries no user information.
+// followed (the 3xx reply counts as a failed request, http-<status>). An endpoint is https, or http on 127.0.0.1 or [::1],
+// and its URL carries no user information.
 // Keys: JEV_REPLAY_KEY_A (endpoint A) and JEV_REPLAY_KEY_B (endpoint B), sent as bearer tokens. A key is read only from the
 // environment; it is never printed, never written to the output and never put in an error message.
 // The questions file is a JSON object of name -> { type: choice|score|noul, instructions?, criteria: {...} }, as the hooks write it.
@@ -52,7 +53,7 @@ export const KEY_ENV = { a: 'JEV_REPLAY_KEY_A', b: 'JEV_REPLAY_KEY_B' };
 const MAX_CONCURRENCY = 16;
 const MAX_TIMEOUT_MS = 60000;
 const QUESTION_TYPES = new Set(['choice', 'score', 'noul']);
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]']);
 const POINT_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const CODE_PATTERN = /^[A-Z0-9_]{1,40}$/;
@@ -107,7 +108,7 @@ function questionsProblem(questions) {
   return null;
 }
 
-/** An endpoint: https, or http on a loopback host; no user information in the URL. Returns the problem, or null. */
+/** An endpoint: https, or http on a loopback address; no user information in the URL. Returns the problem, or null. */
 export function endpointProblem(text) {
   let url;
   try {
@@ -118,7 +119,7 @@ export function endpointProblem(text) {
   if (url.username !== '' || url.password !== '') return 'user information is not allowed in the URL; the key comes from the environment';
   if (url.protocol === 'https:') return null;
   if (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname)) return null;
-  return 'use https (http is allowed only for 127.0.0.1, localhost or [::1])';
+  return 'use https (http is allowed only for 127.0.0.1 or [::1])';
 }
 
 /** The arguments as an object, or null when an argument is unknown or an option has no value. */
@@ -251,7 +252,8 @@ async function ask({ url, key, model, state, questions, firstName, timeoutMs }) 
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
       body: JSON.stringify({ state, questions, model }),
-      redirect: 'error',
+      // 'manual' hands back the 3xx reply itself, which is not ok: the redirect is counted as http-<status> and never followed.
+      redirect: 'manual',
       signal: controller.signal,
     });
     if (!response.ok) {
@@ -336,7 +338,7 @@ function usage() {
   console.error('usage: JEV_REPLAY_KEY_A=<key> JEV_REPLAY_KEY_B=<key> node tools/diagnostics/jev_replay.mjs --log <shadow.jsonl>'
     + ' --questions <file.json> --endpoint-a <url> --endpoint-b <url> [--model-a <name>] [--model-b <name>] [--point <name>]'
     + ' [--concurrency 1-16] [--timeout-ms 1-60000] [--out <file.tsv>]');
-  console.error('  an endpoint is https, or http on 127.0.0.1, localhost or [::1]; its URL carries no user information; keys come only from the environment');
+  console.error('  an endpoint is https, or http on 127.0.0.1 or [::1]; its URL carries no user information; keys come only from the environment');
 }
 
 function fail(message) {
