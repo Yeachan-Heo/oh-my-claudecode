@@ -330,11 +330,6 @@ describe('compaction hooks module parity (these assertions go away together with
   const compaction = extractDeclarations('hooks/jev-compaction.mjs', [
     'COMPACTION_HOOK',
     'scoreQuestion',
-    'BLOCK_HEAD_CHARS',
-    'BLOCK_LEVELS',
-    'BLOCK_QUESTION',
-    'BLOCK_FOCUS',
-    'BLOCK_RULES',
     'BLOCK_LEVEL_NAMES',
     'blockQuestion',
   ], { JEV_POINTS });
@@ -359,10 +354,6 @@ describe('compaction hooks module parity (these assertions go away together with
 
   it('matches the block-verdict question in the full and the shared shape', () => {
     const blocks = compactionHook().blocks;
-    expect(blocks.question).toBe(compaction.BLOCK_QUESTION);
-    expect(blocks.focus).toBe(compaction.BLOCK_FOCUS);
-    expect(blocks.levels).toEqual(compaction.BLOCK_LEVELS);
-    expect(blocks.rules).toBe(compaction.BLOCK_RULES);
     expect({
       type: 'score',
       instructions: {

@@ -5003,15 +5003,6 @@ const BLOCK_BACKGROUND_MS = 30000; // and it ends by then (no deadline of the tu
 const BLOCK_BACKGROUND_REQUEST_MS = 3000;
 const BLOCK_AUTHOR = { w: 'owner', a: 'assistant', g: 'agent', t: 'task_giver' };
 const BLOCK_KIND = { w: 'owner_message', a: 'assistant_reply', g: 'agent_report', t: 'task_giver_message' };
-const BLOCK_LEVELS = [
-  'Not needed: it concerns a finished task or none; only a trace with the file stays (the length, no start of the text).',
-  `Probably not needed: it concerns a finished, abandoned or no task; the start (${BLOCK_HEAD_CHARS} characters), the length and the file stay.`,
-  'May be useful: work on an open task may come back to its details; the block stays word for word.',
-  'Needed word for word: without its literal text an open task cannot be finished; the block stays word for word.',
-];
-const BLOCK_QUESTION = "Is the block still needed word for word for further work on the owner's tasks? What the owner asked for and decided in their messages is the direction of the agent's work. There is no task list in the state: open tasks are inferred from the owner's messages (`task` holds only the latest of them, earlier ones are among the blocks). `budget` is a signal of the size of the conversation against its limit, not an order to lower levels.";
-const BLOCK_FOCUS = 'Judge the effect on further work if only a trace and a file were left of the block. The rules of judging are in `block_rules`.';
-const BLOCK_RULES = `The fields of a block (author, pasted, length, age_turns, current_turn, in_tail, has_file, repeated, first_message, owner_style, row) are signals for your judgement, not rules; the author too: in the session of an agent the messages of the task giver (author task_giver) are the command of that session. Judge whether further work on the owner's tasks will use the literal text of the block, not whether it was needed before. The full text of the block stays in a file and in the transcript, so a mistake is cheap. The levels describe the effect: 3 the task cannot be finished without the literal text of the block, 2 work on the task may come back to its details, 1 the block concerns a finished, abandoned or no task and the start (${BLOCK_HEAD_CHARS} characters), the length and the file stay, 0 it concerns a finished task or none and only a trace with the file stays.`;
 // The version of the question: a verdict made under another wording is none (readBlockVerdicts), its block is asked again.
 function fnv(text, seed = 0x811c9dc5) {
   let h = seed;
@@ -5019,7 +5010,7 @@ function fnv(text, seed = 0x811c9dc5) {
   return h.toString(16).padStart(8, '0');
 }
 const contentHash = (text) => fnv(text) + fnv(text, 0x050c5d1f);
-const BLOCK_QUESTION_VERSION = contentHash([BLOCK_QUESTION, BLOCK_FOCUS, BLOCK_LEVELS.join('\n'), BLOCK_RULES].join('\0')).slice(0, 8);
+const BLOCK_QUESTION_VERSION = contentHash([COMPACTION_HOOK.blocks.question, COMPACTION_HOOK.blocks.focus, COMPACTION_HOOK.blocks.levels.join('\n'), COMPACTION_HOOK.blocks.rules].join('\0')).slice(0, 8);
 
 const BLOCK_FENCE = /^ {0,3}(```|~~~)/;
 // A line that starts a trace of this module or of the compaction (a removed call, pasted text, a moved reply or block, an agent message).
@@ -5253,17 +5244,17 @@ function chunksOf(text, size) {
 const jsonBytes = (text) => (text ? utf8Bytes(JSON.stringify(text)) : 0);
 // The question about one block, in the shape the documentation of the endpoint gives: the block and the task by their paths in backticks (`full`, the default). With
 // `shared` the wording and the levels stand once in the state of a request (`block_assessment`) and the question of a block names the block and the short names of the levels.
-const BLOCK_LEVEL_NAMES = BLOCK_LEVELS.map((what) => what.split(':')[0]);
+const BLOCK_LEVEL_NAMES = COMPACTION_HOOK.blocks.levels.map((what) => what.split(':')[0]);
 const sharedWording = (text) => text.replace(/\bthe block\b/, 'the block named in the question');
 function blockQuestion(name, mode = 'full') {
-  if (mode === 'shared') return { type: 'score', instructions: `Rate the block \`blocks.${name}\` by the question and the levels in \`block_assessment\`.`, criteria: BLOCK_LEVEL_NAMES };
+  if (mode === 'shared') return { type: 'score', instructions: COMPACTION_HOOK.blocks.sharedInstructionsTemplate.replace('<NAME>', name), criteria: BLOCK_LEVEL_NAMES };
   return {
     type: 'score',
-    instructions: { question: BLOCK_QUESTION.replace('the block', `the block \`blocks.${name}\``), compare: [`\`blocks.${name}\``, '`task`'], focus: BLOCK_FOCUS },
-    criteria: BLOCK_LEVELS.map((what) => ({ what })),
+    instructions: { question: COMPACTION_HOOK.blocks.question.replace('the block', `the block \`blocks.${name}\``), compare: [`\`blocks.${name}\``, '`task`'], focus: COMPACTION_HOOK.blocks.focus },
+    criteria: COMPACTION_HOOK.blocks.levels.map((what) => ({ what })),
   };
 }
-const sharedAssessment = () => ({ block_assessment: { question: sharedWording(BLOCK_QUESTION), levels: BLOCK_LEVELS } });
+const sharedAssessment = () => ({ block_assessment: { question: sharedWording(COMPACTION_HOOK.blocks.question), levels: COMPACTION_HOOK.blocks.levels } });
 // The fields of one block (or one part of it) in the request.
 function blockFields(it, part) {
   const key = it.giver ? 't' : it.author;
@@ -5285,7 +5276,7 @@ function blockHeader(user, windowBytes, extra) {
 // [{state, questions, map: Map question -> {it, nr, z}}]
 function packBlockRequests(items, header, windowBytes, mode = 'full') {
   const shared = mode === 'shared';
-  const budget = Math.max(BLOCK_PART_MIN * 2, windowBytes - utf8Bytes(JSON.stringify(header)) - jsonBytes(BLOCK_RULES) - (shared ? utf8Bytes(JSON.stringify(sharedAssessment())) : 0) - 40);
+  const budget = Math.max(BLOCK_PART_MIN * 2, windowBytes - utf8Bytes(JSON.stringify(header)) - jsonBytes(COMPACTION_HOOK.blocks.rules) - (shared ? utf8Bytes(JSON.stringify(sharedAssessment())) : 0) - 40);
   const fixed = (it) => utf8Bytes(JSON.stringify(blockFields(it, { text: '', nr: 1, z: 2 }))) + utf8Bytes(JSON.stringify(blockQuestion('b999', mode))) + BLOCK_ITEM_OVERHEAD;
   const entries = [];
   for (const it of items) {
@@ -5314,7 +5305,7 @@ function packBlockRequests(items, header, windowBytes, mode = 'full') {
       blocks[q] = blockFields(en.it, en);
       questions[q] = blockQuestion(q, mode);
     });
-    return { state: { ...header, blocks, block_rules: BLOCK_RULES, ...(shared ? sharedAssessment() : {}) }, questions, map };
+    return { state: { ...header, blocks, block_rules: COMPACTION_HOOK.blocks.rules, ...(shared ? sharedAssessment() : {}) }, questions, map };
   });
 }
 
@@ -5968,7 +5959,7 @@ async function askTie($, cfg, group, ctx) {
       : { ...blockFields(x.item, { text: x.item.body, nr: 1, z: 1 }) });
   const windowBytes = windowBytesOf(cfg);
   const header = blockHeader(ctx.user, windowBytes, { f2: { goal_tokens: Math.round(ctx.goal), to_remove_tokens: Math.round(ctx.restNeed), ...(ctx.rateOnly ? {} : { tie_group: true }) } });
-  const budget = Math.max(BLOCK_PART_MIN * 2, windowBytes - utf8Bytes(JSON.stringify(header)) - jsonBytes(BLOCK_RULES) - 40);
+  const budget = Math.max(BLOCK_PART_MIN * 2, windowBytes - utf8Bytes(JSON.stringify(header)) - jsonBytes(COMPACTION_HOOK.blocks.rules) - 40);
   const requests = [];
   let cur;
   for (const n of named) {
@@ -5999,9 +5990,9 @@ async function askTie($, cfg, group, ctx) {
       const questions = {};
       for (const { n, fields } of req.items) {
         items[n.name] = fields;
-        questions[n.name] = { type: 'score', instructions: `${F2_QUESTION} The item is \`items.${n.name}\`.`, criteria: BLOCK_LEVELS.map((what) => ({ what })) };
+        questions[n.name] = { type: 'score', instructions: `${F2_QUESTION} The item is \`items.${n.name}\`.`, criteria: COMPACTION_HOOK.blocks.levels.map((what) => ({ what })) };
       }
-      const r = await trackJevUsage(cfg, 'second_round', withDeadline($, askJev($, cfg, { ...header, items, block_rules: BLOCK_RULES }, questions), timeoutMs));
+      const r = await trackJevUsage(cfg, 'second_round', withDeadline($, askJev($, cfg, { ...header, items, block_rules: COMPACTION_HOOK.blocks.rules }, questions), timeoutMs));
       noteJevUsage(cfg, 'second_round', r);
       const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
       if (Date.now() < ctx.deadline) await withDeadline($, recording, ctx.deadline - Date.now());
