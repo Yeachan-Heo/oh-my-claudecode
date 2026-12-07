@@ -122,7 +122,7 @@ describe('series of traces: what is a series', () => {
     expect(run.stats.tools).toEqual({ Read: 1 });
   });
 
-  it('counts calls by tool name as plain keys: __proto__, constructor, toString and hasOwnProperty are tools of their own, in the statistics and in what Jev is told', async () => {
+  it('counts calls by tool name as plain keys: __proto__, constructor, toString and hasOwnProperty are tools of their own, in the statistics and in the item sent to the model', async () => {
     const protoBefore = Object.getOwnPropertyNames(Object.prototype).sort();
     const cfg = await configOf({ OMC_JEV_COMPACT_BLOCKS: 'active' });
     // call(n) is a Read trace; the tool name is replaced in each line.
