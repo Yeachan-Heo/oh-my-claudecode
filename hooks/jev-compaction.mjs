@@ -6244,7 +6244,8 @@ export function seriesRuns(text, protect = false, archive = false) {
     if (cur && !text.slice(cur.end, sp.start).trim()) { cur.end = sp.end; cur.spans.push(sp); } else { cur = { start: sp.start, end: sp.end, spans: [sp] }; runs.push(cur); }
   }
   return runs.filter((r) => r.spans.length >= SERIES_MIN).map((r) => {
-    const stats = { traces: 0, calls: 0, replies: 0, others: 0, tools: {}, errors: 0, file: false };
+    // Tool names are read from the text of the trace: the count map has no prototype (a tool named constructor is a tool of its own)
+    const stats = { traces: 0, calls: 0, replies: 0, others: 0, tools: Object.create(null), errors: 0, file: false };
     for (const sp of r.spans) {
       const line = text.slice(sp.start, sp.end);
       const note = SERIES_NOTE_RE.exec(line);
@@ -6294,7 +6295,7 @@ const STAT_NAME_HIDDEN = 'masked_tool';
 const MCP_NAME = /^mcp__(.*?)__(.*)$/s;
 function statTools(tools) {
   const plain = (text) => [text, `[compacted] ${text}(`].every((s) => maskSecrets(s) === s && cleanForJevLong(s) === s);
-  const out = {};
+  const out = Object.create(null);
   for (const [name, count] of Object.entries(tools)) {
     const key = name.length <= STAT_NAME_MAX && (MCP_NAME.exec(name)?.slice(1) ?? [name]).every(plain) ? name : STAT_NAME_HIDDEN;
     out[key] = (out[key] || 0) + count;
