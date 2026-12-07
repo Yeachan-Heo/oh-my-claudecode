@@ -125,6 +125,11 @@ const ENTRIES: Entry[] = [
   { tool: 'decision_outcome_join.py', runner: 'python', option: '--prices', args: (file) => ['--journal', sharedJournalDir, '--transcripts', sharedProjects, '--prices', file], valid: '{"sonnet":[1,1,1,1,1]}', invalid: withBadByte('{"sonnet":[1,1,1,1,1],"note":"a', 'b"}') },
   { tool: '../maintenance/worktree_report.mjs', runner: 'node', option: '--repos-file', args: (file) => ['--repos-file', file], valid: '# no repositories\n', invalid: withBadByte('# a', 'b\n') },
   {
+    tool: 'jev_replay.mjs', runner: 'node', option: '--log',
+    args: (file, base) => ['--log', file, '--questions', join(base, 'questions.json'), '--endpoint-a', 'https://reference.example/', '--endpoint-b', 'https://candidate.example/'],
+    valid: '{"point":"model-routing","mode":"degraded","state":"[state not sent]","answers":null}\n', invalid: withBadByte('{"point":"model-routing","state":"a', 'b"}\n'),
+  },
+  {
     tool: 'hook_latency_p95.mjs', runner: 'node', option: '--hooks-json', args: (file, base) => ['--dir', base, '--shell-checks-dir', base, '--hooks-json', file],
     valid: '{"hooks":{}}\n', invalid: withBadByte('{"hooks":{},"note":"a', 'b"}\n'),
   },
@@ -150,6 +155,7 @@ beforeAll(() => {
   mkdirSync(sharedJournalDir);
   sharedJournal = join(base, 'compact.jsonl');
   writeFileSync(sharedJournal, JOURNAL);
+  writeFileSync(join(base, 'questions.json'), '{"route":{"type":"noul","criteria":{"yes":"yes"}}}\n');
 });
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 
