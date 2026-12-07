@@ -50,6 +50,9 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together, the $[.
 // It also marks a redirection operator that a backslash-newline splits (what: '<<'), as in '<' newline '<' or '<' newline '(' (bash reads a
 // here-document or a process substitution there).
 // It also marks a backslash-newline between '<' or '>' and '(' inside an extglob or array group (what: '<('), where bash reads a process substitution.
+// It also marks a '<(' or '>(' in an unquoted ${...}, with or without a backslash-newline between '<' or '>' and '(' (what: '<('): bash reads a process
+// substitution in the word of a parameter expansion, and this lexer does not read one there. Inside double quotes, in a here-document body and in
+// $[...], $((...)) or (( )), the '<' and '>' are text: bash treats an arithmetic expression as double-quoted, so no substitution is marked there.
 // It also marks a here-document delimiter with a backslash-newline (what: '<<'): bash joins it into the word, and whether the joined word
 // counts as quoted is not decided here.
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -646,6 +649,9 @@ class BashLexer {
         const p = this.dollar(quoted);
         if (p) { flush(at); parts.push(p); continue; }
       }
+      // An unquoted ${...} may hold a process substitution that bash runs and this lexer does not read: the '<(' or '>(' is refused as
+      // ambiguous, as a joined one is. Here close is '}' only for ${...}; $[...] and the arithmetic probes pass ']' or ')', and a quoted text is text.
+      if ((c === '<' || c === '>') && close === '}' && !quoted && s[skipJoins(s, this.i + 1)] === '(') this.errors.push({ kind: 'ambiguous', what: '<(', start: this.i });
       if (c === open) depth++;
       else if (c === close) depth--;
       if (!lit) lit = { kind: 'lit', start: this.i };
