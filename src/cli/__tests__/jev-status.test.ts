@@ -3,11 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { breakerSettings, minuteKey } from '../../../scripts/lib/jev-breaker.mjs';
-import { collectJevStatus, jevEnvironment, jevStatusCommand, renderJevStatus, type JevRegistry } from '../commands/jev-status.js';
+import { collectJevStatus, holdsPartOfKey, jevEnvironment, jevStatusCommand, renderJevStatus, withholdKeyFragments, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-test-SECRET-KEY-8f3a2c91';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
 const NOW = Date.UTC(2026, 11, 7, 10, 0, 0);
+const WITHHELD = '[withheld: it holds part of the key]';
 
 const JEV_ENV_NAMES = [
   'TYPESAFE_API_KEY',
@@ -284,6 +285,117 @@ describe('jevStatusCommand', () => {
     for (const fragment of [KEY, ...fragments(KEY, 8)]) {
       expect(text).not.toContain(fragment);
     }
+  });
+});
+
+describe('the key check of what the status returns and prints', () => {
+  /** The last 8 characters of KEY: a fragment of exactly the length the check holds. */
+  const FRAGMENT = KEY.slice(-8);
+
+  it('withholds a fragment that the log directory and the settings file path hold, in the text and in the JSON', async () => {
+    const settingsDir = join(dir, `claude-${FRAGMENT}`);
+    mkdirSync(settingsDir, { recursive: true });
+    writeFileSync(join(settingsDir, 'settings.json'), JSON.stringify({ env: {} }));
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active', OMC_JEV_LOG_DIR: join(dir, `log-${FRAGMENT}`) });
+    vi.stubEnv('CLAUDE_CONFIG_DIR', settingsDir);
+    const printed: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(' '));
+    });
+
+    expect(await jevStatusCommand({})).toBe(0);
+    expect(await jevStatusCommand({ json: true })).toBe(0);
+
+    const [text = '', json = ''] = printed;
+    expect(text).toContain(`Log directory: ${WITHHELD}`);
+    expect(text).toContain(`Settings file: ${WITHHELD} (read)`);
+    expect(JSON.parse(json)).toMatchObject({ logDir: WITHHELD, settingsFile: { path: WITHHELD, state: 'read' } });
+    for (const output of [text, json]) {
+      expect(output).not.toContain(FRAGMENT);
+      expect(output).not.toContain(KEY);
+      expect(holdsPartOfKey(output, KEY)).toBe(false);
+    }
+  });
+
+  it('prints a path that holds no 8 characters of the key unchanged, in the text and in the JSON', async () => {
+    mkdirSync(join(dir, 'claude'), { recursive: true });
+    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: {} }));
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' });
+    const printed: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(' '));
+    });
+
+    expect(await jevStatusCommand({})).toBe(0);
+    expect(await jevStatusCommand({ json: true })).toBe(0);
+
+    const [text = '', json = ''] = printed;
+    expect(text).toContain(`Log directory: ${join(dir, 'log')}`);
+    expect(text).toContain(`Settings file: ${join(dir, 'claude', 'settings.json')} (read)`);
+    expect(JSON.parse(json)).toMatchObject({
+      logDir: join(dir, 'log'),
+      settingsFile: { path: join(dir, 'claude', 'settings.json'), state: 'read' },
+    });
+  });
+
+  it('withholds a fragment split by a space, and shows a run of 7 characters, which the check does not hold', () => {
+    const split = `${FRAGMENT.slice(0, 3)} ${FRAGMENT.slice(3)}`;
+    const seven = KEY.slice(0, 7);
+    expect(collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_LOG_DIR: join(dir, split) }), NOW).logDir).toBe(WITHHELD);
+    expect(collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_LOG_DIR: join(dir, seven) }), NOW).logDir).toBe(join(dir, seven));
+  });
+
+  it('withholds a fragment that a log row, the breaker file and the registry hold, in the text and in the JSON', () => {
+    writeLog([
+      `{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow","model":"jev-${FRAGMENT}"}`,
+      `{"ts":"2026-12-07T09:01:00.000Z","point":"intent","mode":"degraded","reason":"http-${FRAGMENT}"}`,
+    ]);
+    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_BREAKER: '1' });
+    const settings = breakerSettings(env, ENDPOINT, KEY);
+    expect(settings).toBeDefined();
+    mkdirSync(settings!.dir, { recursive: true });
+    writeFileSync(join(settings!.dir, 'breaker.json'), JSON.stringify({ until: NOW + 5 * 60_000, reason: `http-${FRAGMENT}`, since: NOW }));
+    const registry = { intent: { status: 'experimental', calibrationModel: `jev-${FRAGMENT}` } } as unknown as JevRegistry;
+
+    const status = collectJevStatus(env, NOW, registry);
+
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T09:00:00.000Z', model: WITHHELD });
+    expect(status.lastError).toEqual({ ts: '2026-12-07T09:01:00.000Z', point: 'intent', detail: WITHHELD });
+    expect(status.breaker.open).toEqual({ until: new Date(NOW + 5 * 60_000).toISOString(), reason: WITHHELD });
+    expect(status.points.find((point) => point.name === 'intent')?.calibrationModel).toBe(WITHHELD);
+    const text = renderJevStatus(status);
+    expect(text).not.toContain(FRAGMENT);
+    expect(JSON.stringify(status)).not.toContain(FRAGMENT);
+    expect(holdsPartOfKey(text + JSON.stringify(status), KEY)).toBe(false);
+  });
+
+  it('withholds a fragment in the error line it prints', async () => {
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' });
+    vi.spyOn(console, 'log').mockImplementation(() => {
+      throw new Error(`cannot print ${FRAGMENT}`);
+    });
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+
+    expect(await jevStatusCommand({})).toBe(1);
+    // The error text holds the fragment, so the whole text is withheld; the line keeps its prefix.
+    expect(errors).toEqual([`[OMC] Failed to read Jev status: ${WITHHELD}`]);
+    expect(errors[0]).not.toContain(FRAGMENT);
+  });
+
+  it('replaces each string that holds part of the key, at any depth, and leaves the other values as they are', () => {
+    const value = { a: `x-${KEY}`, b: [1, true, null, 'plain'], c: { d: `jev-${FRAGMENT}`, e: null, n: 0 } };
+    const before = structuredClone(value);
+    expect(withholdKeyFragments(value, KEY)).toEqual({ a: WITHHELD, b: [1, true, null, 'plain'], c: { d: WITHHELD, e: null, n: 0 } });
+    expect(value).toEqual(before);
+  });
+
+  it('holds a key shorter than 8 characters whole, and the result stays valid JSON', () => {
+    const shown = withholdKeyFragments({ path: '/x/abc/y', count: 2 }, 'abc');
+    expect(shown).toEqual({ path: WITHHELD, count: 2 });
+    expect(JSON.parse(JSON.stringify(shown))).toEqual(shown);
   });
 });
 

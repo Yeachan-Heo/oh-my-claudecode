@@ -4,7 +4,8 @@
  * Reads the Jev environment (jevEnvironment: the process environment, then the env block of settings.json),
  * the judgment-point registry (scripts/lib/jev-points.mjs), the breaker and request-count files of
  * scripts/lib/jev-breaker.mjs and the last rows of shadow.jsonl. It sends no request and never prints the API
- * key, only whether one is set.
+ * key, only whether one is set. Every string it returns passes withholdKeyFragments, so a path or a log value that
+ * holds part of the key is not shown either.
  */
 
 import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
@@ -106,9 +107,31 @@ export function displayEndpoint(endpoint: string): string {
   }
 }
 
+/** What a string that holds part of the API key shows in place of its text. */
+const WITHHELD_TEXT = '[withheld: it holds part of the key]';
+
 /** The text as it may be shown: the text itself, or a placeholder when it holds part of the API key. */
 export function shownUnlessKey(text: string, apiKey: string | null): string {
-  return holdsPartOfKey(text, apiKey) ? '[withheld: it holds part of the key]' : text;
+  return holdsPartOfKey(text, apiKey) ? WITHHELD_TEXT : text;
+}
+
+/**
+ * The check of every string the Jev commands return or print: at any depth of `value`, a string that holds part of the
+ * API key becomes the placeholder. Numbers, booleans and null pass unchanged, and `value` is not changed. Property names
+ * are fixed by the code and are not checked. A key shorter than 8 characters is held whole, so a fixed word that holds
+ * it is replaced as well; the result stays valid JSON.
+ */
+export function withholdKeyFragments<T>(value: T, apiKey: string | null): T {
+  return withheld(value, apiKey) as T;
+}
+
+function withheld(value: unknown, apiKey: string | null): unknown {
+  if (typeof value === 'string') return shownUnlessKey(value, apiKey);
+  if (Array.isArray(value)) return value.map((item) => withheld(item, apiKey));
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, withheld(item, apiKey)]));
+  }
+  return value;
 }
 
 /**
@@ -213,14 +236,14 @@ export function collectJevStatus(
   const rows = readLogRows(join(config.logDir, 'shadow.jsonl'));
   const served = rows.findLast((row) => typeof row.model === 'string' && row.model !== '');
   const failed = rows.findLast((row) => row.mode === 'degraded');
-  return {
+  const status: JevStatus = {
     state,
     reason: state === 'off' ? offReason(config) : null,
     apiKey: config.apiKey === null ? 'missing' : 'set',
-    endpoint: shownUnlessKey(displayEndpoint(config.endpoint), config.apiKey),
+    endpoint: displayEndpoint(config.endpoint),
     model: {
-      requested: shownUnlessKey(config.model, config.apiKey),
-      lastServed: served ? { ts: String(served.ts ?? ''), model: logModelOf(String(served.model), env, config.apiKey) } : null,
+      requested: config.model,
+      lastServed: served ? { ts: String(served.ts ?? ''), model: servedModelForLog(String(served.model), env) ?? '' } : null,
     },
     logDir: config.logDir,
     points,
@@ -232,12 +255,7 @@ export function collectJevStatus(
     lastError: failed ? { ts: String(failed.ts ?? ''), point: String(failed.point ?? ''), detail: describeFailure(failed) } : null,
     settingsFile,
   };
-}
-
-/** The model of a log row as the status shows it: cleaned as the log cleans it, or withheld when it holds part of the key. */
-function logModelOf(raw: string, env: NodeJS.ProcessEnv, apiKey: string | null): string {
-  if (holdsPartOfKey(raw, apiKey)) return '[not shown: it holds part of the key]';
-  return servedModelForLog(raw, env) ?? '';
+  return withholdKeyFragments(status, config.apiKey);
 }
 
 function offReason(config: JevConfig): string {
@@ -279,13 +297,16 @@ export function renderJevStatus(status: JevStatus): string {
 
 /** `omc jev status`: prints the state; exit code 1 only when the state cannot be read at all. */
 export async function jevStatusCommand(options: { json?: boolean }): Promise<number> {
+  let apiKey = process.env.TYPESAFE_API_KEY || null;
   try {
     const source = jevEnvironment(process.env);
+    apiKey = source.env.TYPESAFE_API_KEY || null;
     const status = collectJevStatus(source.env, Date.now(), JEV_POINTS, source.settingsFile);
     console.log(options.json ? JSON.stringify(status, null, 2) : renderJevStatus(status));
     return 0;
   } catch (err) {
-    console.error(`[OMC] Failed to read Jev status: ${err instanceof Error ? err.message : String(err)}`);
+    const detail = withholdKeyFragments(err instanceof Error ? err.message : String(err), apiKey);
+    console.error(`[OMC] Failed to read Jev status: ${detail}`);
     return 1;
   }
 }

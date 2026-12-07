@@ -7,7 +7,8 @@
  * never shows the key, a part of it, or the body of a response. The name of the model that a 2xx
  * answer names is shown as the log shows it (servedModelForLog), or withheld when it holds the key
  * or is not a plain name; it is compared with the calibration version of the enabled points
- * (scripts/lib/jev-points.mjs).
+ * (scripts/lib/jev-points.mjs). Every check passes withholdKeyFragments before it is returned, so no check
+ * shows a part of the key, whatever field it came from.
  */
 
 import { colors } from '../utils/formatting.js';
@@ -15,7 +16,7 @@ import { parseJevConfig, type JevConfig } from '../../hooks/jev/config.js';
 import { serializeQuestions } from '../../hooks/jev/client.js';
 import type { JevQuestions } from '../../hooks/jev/types.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
-import { displayEndpoint, jevEnvironment, jevPointStates, NOT_RECORDED, shownUnlessKey, holdsPartOfKey, type JevPointStatus, type JevRegistry } from './jev-status.js';
+import { displayEndpoint, jevEnvironment, jevPointStates, NOT_RECORDED, shownUnlessKey, holdsPartOfKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
 
 const PROBE_QUESTIONS: JevQuestions = {
   probe: {
@@ -248,6 +249,11 @@ function modelCheck(model: string, outcome: ProbeOutcome, enabled: JevPointStatu
  */
 export async function diagnoseJev(env: NodeJS.ProcessEnv, fetchFn: typeof fetch, registry?: JevRegistry): Promise<JevCheck[]> {
   const config = parseJevConfig(env);
+  return withholdKeyFragments(await checksOf(config, env, fetchFn, registry), config.apiKey);
+}
+
+/** The checks as they are composed from the configuration and the probe; diagnoseJev checks their text before it returns them. */
+async function checksOf(config: JevConfig, env: NodeJS.ProcessEnv, fetchFn: typeof fetch, registry?: JevRegistry): Promise<JevCheck[]> {
   const points = jevPointStates(config, registry);
   const enabled = points.filter((point) => point.state !== 'off');
   const active = enabled.filter((point) => point.state === 'active');
@@ -311,7 +317,8 @@ export async function doctorJevCommand(
   try {
     checks = await diagnoseJev(env, fetchFn);
   } catch (err) {
-    console.error(`[OMC] Failed to load Jev configuration: ${err instanceof Error ? err.message : String(err)}`);
+    const detail = withholdKeyFragments(err instanceof Error ? err.message : String(err), env.TYPESAFE_API_KEY || null);
+    console.error(`[OMC] Failed to load Jev configuration: ${detail}`);
     return 1;
   }
   console.log(options.json ? JSON.stringify({ checks }, null, 2) : renderChecks(checks));
