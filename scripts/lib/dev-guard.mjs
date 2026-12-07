@@ -873,11 +873,13 @@ export function findDevPathChange(tokenized) {
 }
 
 // The label of a text the tokenizer cannot read to its end, the labels of the git guard: a nest past MAX_NESTING, or an arithmetic end that bash
-// may read two ways or cannot end. Such a text is refused whole: the part the tokenizer did not read may hold a write under /dev.
+// may read two ways or cannot end, or a here-document delimiter whose ANSI-C escapes do not decode (what: '<<'). Such a text is refused
+// whole: the part the tokenizer did not read may hold a write under /dev.
 function unreadLabel(parsed) {
   const e = parsed.errors.find((x) => x.kind === 'too-deep' || x.kind === 'ambiguous');
   if (!e) return null;
-  return e.kind === 'too-deep' ? 'nest too deep to inspect' : 'ambiguous arithmetic end to inspect';
+  if (e.kind === 'too-deep') return 'nest too deep to inspect';
+  return e.what === '<<' ? 'ambiguous here-document delimiter to inspect' : 'ambiguous arithmetic end to inspect';
 }
 
 function unreadReason(label) {

@@ -25,7 +25,7 @@
 import { existsSync, readFileSync } from 'fs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { tokenizeBash, wordValue } from './lib/shell-parse.mjs';
+import { tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
 
 const LABELS = {
   push: 'git push',
@@ -635,15 +635,37 @@ function parsedSubcommands(source, tokens, heredocs = []) {
 // ways (ambiguous: an apostrophe is a quote or data there), or that cannot be ended within the scan limit, the budget or the text, is
 // refused the same way, and so is an unclosed $[, a backslash-newline that bash joins into an opener or into $', and a backslash-newline
 // in the text that bash joins into the end of $(( or (( (inside the expression or between its two closing parentheses). The splitter runs first and
-// keeps its own label for a git command it finds before that point. The /dev guard and the shell checks refuse the same two errors (too-deep and ambiguous) with the same labels (dev-guard.mjs).
+// keeps its own label for a git command it finds before that point. A here-document delimiter that does not decode (an ANSI-C escape this
+// lexer does not read) is refused the same way, and so is a here-document with no closing line: the rest of its text is its body, and a
+// command after a closing line this guard cannot find would be hidden there. The /dev guard refuses the same errors with the same labels
+// (dev-guard.mjs); the unclosed here-document is denied by the shell checks instead (check heredoc).
 const TOO_DEEP_LABEL = 'nest too deep to inspect';
 const AMBIGUOUS_LABEL = 'ambiguous arithmetic end to inspect';
+const DELIMITER_LABEL = 'ambiguous here-document delimiter to inspect';
+const UNTERMINATED_LABEL = 'unterminated here-document to inspect';
+
+// True when a here-document at any depth has no closing line: among the top-level ones, the ones in a backtick text, and the ones in the
+// body of another here-document.
+function hasUnterminatedHeredoc(parsed) {
+  const open = (h) => !h.terminated;
+  if (parsed.heredocs.some(open)) return true;
+  let found = false;
+  const inBacktick = (part) => {
+    if (part.kind === 'backtick' && part.heredocs.some(open)) found = true;
+  };
+  walkBashParts(parsed.tokens, inBacktick);
+  for (const h of parsed.heredocs) if (h.parts) walkParts(h.parts, inBacktick);
+  return found;
+}
+
 function parsedDestructiveLabel(command, seen = new Set()) {
   if (seen.has(command)) return null;
   seen.add(command);
   const parsed = tokenizeBash(command);
   if (parsed.errors.some((e) => e.kind === 'too-deep')) return TOO_DEEP_LABEL;
-  if (parsed.errors.some((e) => e.kind === 'ambiguous')) return AMBIGUOUS_LABEL;
+  const ambiguous = parsed.errors.find((e) => e.kind === 'ambiguous');
+  if (ambiguous) return ambiguous.what === '<<' ? DELIMITER_LABEL : AMBIGUOUS_LABEL;
+  if (hasUnterminatedHeredoc(parsed)) return UNTERMINATED_LABEL;
   for (const words of parsedSubcommands(command, parsed.tokens, parsed.heredocs)) {
     const label = destructiveLabel(words);
     if (label) return label;

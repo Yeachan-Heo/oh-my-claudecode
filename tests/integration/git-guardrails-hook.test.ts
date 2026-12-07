@@ -272,6 +272,12 @@ describe('git-guardrails hook', () => {
     // The apostrophe is data inside ${...} and $[...] in a here-document body and in a double-quoted string.
     ["cat <<EOF\n${x:-it's $(git push origin main)}\nEOF", 'git push'],
     ["cat <<EOF\n${x:-'$(git push origin main)'}\nEOF", 'git push'],
+    // An ANSI-C delimiter is read as bash reads it: E\x4fF is EOF, so the command after the closing line runs. The apostrophe in the body
+    // keeps the splitter in quote mode, so only the second detector reads that command.
+    ["cat <<$'E\\x4fF'\nit's $(echo hi)\nEOF\ngit push origin main", 'git push'],
+    // A delimiter with an escape that does not decode is refused, and so is a quoted body with no closing line: the rest of its text is unknown.
+    ["cat <<$'E\\q'\nhi\nE\\q\ngit status", 'ambiguous here-document delimiter to inspect'],
+    ["cat <<'EOF'\nit's $(git push origin main)", 'unterminated here-document to inspect'],
     // The apostrophe is in a here-document body, so the splitter is blind after it: only the second detector finds these.
     ["cat <<EOF\ndon't\nEOF\necho \"${x:-it's $(git push origin main)}\"", 'git push'],
     ["cat <<EOF\ndon't $[ \"]\" $(git push origin main) ]\nEOF", 'git push'],
@@ -397,6 +403,9 @@ describe('git-guardrails hook', () => {
     // A quoted delimiter written in pieces is quoted too: bash removes the quotes of the delimiter word.
     `cat <<E"O"F\nit's $(git push origin main)\nEOF`,
     "cat <<$'EOF'\nit's $(git push origin main)\nEOF",
+    // The same with an ANSI-C escape in the delimiter: E\x4fF is EOF. The body is data, and a command after the closing line is read as a command.
+    "cat <<$'E\\x4fF'\nit's $(git push origin main)\nEOF",
+    "cat <<$'E\\x4fF'\nit's $(echo hi)\nEOF\necho ok",
     // The apostrophe in ${...} of a quoted body is data too: nothing is expanded there.
     "cat <<'EOF'\n${x:-it's $(git push origin main)}\nEOF",
     "cat <<\"EOF\"\n${x:-'$(git push origin main)'}\nEOF",
