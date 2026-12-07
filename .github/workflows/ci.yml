@@ -285,7 +285,7 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
           brew install bash
-          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bash)/bin" >> "$GITHUB_PATH"
 
       - name: Show the shells and the locale
         run: |

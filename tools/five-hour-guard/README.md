@@ -148,13 +148,13 @@ older than `--max-age` (`cache-stale`), has no `fiveHourPercent` (`cache-no-perc
 - The hook entry is a shell command line (`[ -f ... ] && ... || exit 0; exec python3 ...`). Claude Code runs it with
   `sh -c` on Linux and macOS and with Git Bash on Windows, and with PowerShell when Git Bash is not installed (its hooks
   documentation, read on 2026-11-21). The entry needs a POSIX `sh`; how it behaves under PowerShell was not checked.
-- Tested on Linux and macOS (the tool tests run in CI on both; Windows is not tested). The guard and the hook send no signals
+- Tested on Linux and macOS (the tool tests run in CI on both, on macOS with Bash 5 from Homebrew; Windows is not tested). The guard and the hook send no signals
   to other processes. The renewal of the pause file and the replacing of the state file use an exchange of two paths in one
   step (Linux `renameat2` with `RENAME_EXCHANGE`, so that the path is never empty and a file that came in late is never
   destroyed): where the system, the C library or the file system has none (macOS, Windows, some network file systems) they use
   a plain replace after one more look at the file, which is atomic for one file, and a program that comes in at that path in
-  the microseconds between the look and the replace is replaced. The tests run the plain replace on every system, by making the
-  exchange unavailable, and the exchange branch on every system against a simulation of the call (three renames); the kernel
+  the microseconds between the look and the replace is replaced. The tests run the plain replace on Linux and macOS, by making the
+  exchange unavailable, and the exchange branch on Linux and macOS against a simulation of the call (three renames); the kernel
   call itself is run by the tests on Linux only. The repetition of a replace that is refused with an access error is tested by
   making the replace refuse. Windows is not tested.
 - The unit file is for Linux with systemd. It is an example, not a requirement: any way to keep a process running

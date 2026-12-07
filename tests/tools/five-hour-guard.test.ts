@@ -4831,7 +4831,9 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const mac = runPyCode(platform('darwin'), [GUARD, '--config', f.cfg, '--once']);
     expect(mac.status, `${mac.stdout}${mac.stderr}`).toBe(2);
     expect(mac.stderr, 'the rules of macOS lower the paths').toMatch(/are the same file/);
-    expect(runPyCode(platform('linux'), [GUARD, '--config', f.cfg, '--once']).status, 'with case-sensitive rules they are two files').toBe(0);
+    // --dry-run: with the lock of each name taken, a case-insensitive volume has one lock file for both names and the second lock is refused;
+    // the start check that this part is about runs before the locks, so the result still shows that the rules see two files
+    expect(runPyCode(platform('linux'), [GUARD, '--config', f.cfg, '--once', '--dry-run']).status, 'with case-sensitive rules they are two files').toBe(0);
   });
 
   it('the program that launches the hook is a protected file too, also without a shell check: a state file or log that is it is refused and the program kept', () => {
