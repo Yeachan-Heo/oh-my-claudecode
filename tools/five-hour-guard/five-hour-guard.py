@@ -505,6 +505,9 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
         shadowed(search, False)
         return True
     if not path_values or path_unknown or any((m.group(1) or m.group(2) or m.group(5)) not in settled for value in path_values for m in PARAMETER.finditer(value)):
+        if program and path_values:   # the name of the program is known and only its PATH is not (`PATH=$X:/opt/hooks audit`, a brace or `~` in an entry): a file of the guard of that name that does not exist yet in a known directory before the program is refused as with a known PATH; the other files of the guard are not refused for it, and the command is not read to its end
+            shadowed(search, True)
+            raise ScanIncomplete('command runs a program from a PATH that is not known here, and a file of the guard of its name may be the program in one of its directories')
         return True   # the PATH that the session searches is not known here: none is given, an entry is relative where nothing moved, it is `~`, or it has a parameter that nothing gives a value to
     if not program:   # an operand: a file of the working directory of the session or of a directory that the command names, or a program that a wrapper runs
         return not any(key(path_key(c)) in written for c in word_files(path, directories, named))
@@ -1139,7 +1142,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             for piece in word_pieces(word, assigned):
                 program = piece in names
                 if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, settled_at[k][index], path_values, path_unknown, search_dirs):
-                    if program and path_values:   # the program is a name that only the session gives (`PATH=dir $CMD`): a file of the guard that is absent in a directory of that PATH may be it
+                    if program and path_values and has_unsettled(piece, settled_at[k][index]):   # the program is a name that only the session gives (`PATH=dir $CMD`): a file of the guard that is absent in a directory of that PATH may be it (a known name with a PATH that is not known is refused in session_dependent, as a ScanIncomplete)
                         raise UnknownProgram('command runs a program whose name only the session of the hook can give, and it may be a file the guard writes in a directory of its PATH', search_dirs)
                     raise ScanIncomplete('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)')
                 for path in word_files(piece, directories, named):

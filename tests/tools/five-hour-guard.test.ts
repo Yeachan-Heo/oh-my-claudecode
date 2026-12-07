@@ -4491,6 +4491,33 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
+  it('a program name that the scan knows, behind a PATH that is partly not known (`PATH=$FHG_UNSET_DIR:dir audit`), refuses only a file of the guard of that name that does not exist yet in a known directory before the program; otherwise the command is not read to its end, and a file of the guard with another name, or the lock of a state file of that name, is not refused for it', () => {
+    const f = nearLimit('shadow-partly-known-name', 50);
+    const shadow = join(f.dir, 'shadow-bin');   // a known directory of the PATH of the command that holds no file of the guard yet
+    const usr = join(f.dir, 'usr-bin');   // a known directory of that PATH with the program of another hook in it
+    mkdirSync(shadow);
+    mkdirSync(usr);
+    const text = '# the program of another hook\n';
+    writeFileSync(join(usr, 'audit'), text, 'utf8');
+    const start = (command: string, key: string, path: string) => {
+      writeBeside(f, command);
+      writeConfig(f, { [key]: path });
+      return runSync(GUARD, guardArgs(f, ['--once']));
+    };
+    const refused = start(`PATH=${shadow}:$FHG_UNSET_DIR audit`, 'state_file', join(shadow, 'audit'));
+    expect(refused.status, `${refused.stdout}${refused.stderr}`).toBe(2);
+    expect(refused.stderr, 'a file of the guard named audit before the part that is not known').toMatch(/comes before the program/);
+    expect(existsSync(join(shadow, 'audit')), 'nothing is written at start').toBe(false);
+    const unread = start(`PATH=$FHG_UNSET_DIR:${usr} audit`, 'state_file', join(usr, 'audit'));
+    expect(unread.status, `${unread.stdout}${unread.stderr}`).toBe(2);
+    expect(unread.stderr, 'the program of another hook is not read to its end').toMatch(/not read to its end/);
+    expect(unread.stderr, 'the lock of that state file is not refused for the program').not.toMatch(/comes before the program/);
+    expect(readText(join(usr, 'audit')), 'the program is intact').toBe(text);
+    const other = start(`PATH=$FHG_UNSET_DIR:${shadow} audit`, 'state_file', join(shadow, 'other'));
+    expect(other.status, `${other.stdout}${other.stderr}`).toBe(0);
+    expect(other.stderr, 'a file of the guard with another name is no program of the command').not.toMatch(/comes before the program/);
+  });
+
   it('a PATH that a command gives its program is every directory the scan looks in for it, in each form (a standalone PATH=dir:dir2; prog, a prefix, export, two assignments in turn, a $PATH after a PATH given before it): a file of the guard that exists there is the same file as the program of another hook, one that does not exist yet is shadowed; an empty entry is the directory of the session, which a cd names; a $PATH that no PATH gives before it is a PATH that is not known; a program outside those directories is read as before', () => {
     const f = fixture('path-shadow-every-form', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');   // a directory of the PATH of the other hook, with its program in it
