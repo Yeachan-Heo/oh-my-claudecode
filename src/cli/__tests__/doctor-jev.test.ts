@@ -303,6 +303,30 @@ describe('diagnoseJev', () => {
     expect(checkOf(checks, 'probe')).toMatchObject({ status: 'skip', message: 'not sent: no key' });
   });
 
+  it('a literal loopback endpoint needs no key: the probe goes out with no Authorization header and the key check does not warn', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const checks = await diagnoseJev(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' }), fetchFn);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].init.headers).toEqual({ 'Content-Type': 'application/json' });
+    expect(checkOf(checks, 'key')).toMatchObject({ status: 'ok' });
+    expect(checkOf(checks, 'probe')).toMatchObject({ status: 'ok' });
+    expect(checkOf(checks, 'probe').message).not.toContain('key accepted');
+  });
+
+  it('a loopback endpoint with a key still gets no key in the probe', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    await diagnoseJev(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://[::1]:9/v1/systemone', TYPESAFE_API_KEY: KEY }), fetchFn);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].init.headers).toEqual({ 'Content-Type': 'application/json' });
+  });
+
+  it('localhost without a key is not probed: only the literal loopback addresses need no key', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const checks = await diagnoseJev(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://localhost:9/v1/systemone' }), fetchFn);
+    expect(calls).toHaveLength(0);
+    expect(checkOf(checks, 'probe')).toMatchObject({ status: 'skip', message: 'not sent: no key' });
+  });
+
   it('flags a blank key and still lets the endpoint answer for it', async () => {
     const { fetchFn, calls } = fakeFetch(status(401));
     const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: '   ' }), fetchFn);

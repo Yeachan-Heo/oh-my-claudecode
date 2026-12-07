@@ -2857,6 +2857,40 @@ describe('jev-compaction module: mirrors and mods API', () => {
     expect(pointMode('compaction:off,compaction:active', 'k')).toBe('active');
   });
 
+  it('pointMode with an endpoint matches parseJevEnv: a literal loopback endpoint enables the point without a key', () => {
+    for (const endpoint of ['http://127.0.0.1:9/v1', 'http://[::1]:9/v1', 'http://localhost:9/v1', undefined]) {
+      for (const value of ['compaction:active', 'compaction', 'all:active', 'compaction:off', 'off']) {
+        for (const key of [undefined, 'k']) {
+          const env = { OMC_JEV: value, TYPESAFE_API_KEY: key, OMC_JEV_ENDPOINT: endpoint };
+          expect(pointMode(value, key, endpoint), `${endpoint} / ${value} / ${key}`).toBe(parseJevEnv('compaction', env));
+        }
+      }
+    }
+    expect(pointMode('compaction:active', undefined, 'http://127.0.0.1:9/v1')).toBe('active');
+    expect(pointMode('compaction:active', undefined, 'http://localhost:9/v1')).toBe('off');
+    expect(pointMode('compaction:active', undefined)).toBe('off');
+  });
+
+  it('sends no Authorization header to a literal loopback endpoint, with or without a key; localhost with a key gets it', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    for (const env of [
+      { OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: LOOPBACK, HOME: '/home/u' },
+      { OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: LOOPBACK, TYPESAFE_API_KEY: 'test-key', HOME: '/home/u' },
+    ]) {
+      const { calls } = await compactOnce(conversation(300, { chars: 400 }), { env });
+      expect(calls.fetch.length).toBeGreaterThan(0);
+      for (const call of calls.fetch) {
+        expect(call.url).toBe(LOOPBACK);
+        expect(call.init.headers).not.toHaveProperty('authorization');
+      }
+    }
+    const local = await compactOnce(conversation(300, { chars: 400 }), { env: { OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: 'http://localhost:9/v1/systemone', TYPESAFE_API_KEY: 'test-key', HOME: '/home/u' } });
+    expect(local.calls.fetch.length).toBeGreaterThan(0);
+    expect(local.calls.fetch[0].init.headers.authorization).toBe('Bearer test-key');
+    const noKeyLocal = await compactOnce(conversation(30), { env: { OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: 'http://localhost:9/v1/systemone', HOME: '/home/u' } });
+    expect(noKeyLocal.calls.fetch).toHaveLength(0);
+  }, 60000);
+
   it('the question is the registry\'s compaction question; boundExcerpts matches config.ts', () => {
     const [question] = Object.values(JUDGMENT_POINTS.compaction.questions[0]);
     expect(question.type).toBe('score');
@@ -2946,6 +2980,20 @@ describe('jev-compaction module: settings fallback for the options of the stages
   // The keys readConfig read before those options (the other keys of its environment table).
   const READ_BEFORE = ['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME'];
   const configFor = (env, settingsEnv) => { const fake = fakeDollar({ env, settingsEnv }); return readConfig(fake.$).then((cfg) => ({ cfg, calls: fake.calls })); };
+
+  it('the shared breaker of a literal loopback endpoint with no key is the directory breakerSettings gives for that endpoint, and differs from the keyed one', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    const breaker = { OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: '/home/u/jev-breaker-test' };
+    const { cfg } = await configFor({ OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: LOOPBACK, HOME: '/home/u', ...breaker });
+    expect(cfg.mode).toBe('active');
+    expect(cfg.key).toBeUndefined();
+    expect(cfg.shared).toMatchObject({ breaker: true });
+    expect(cfg.shared.dir).toBe(breakerSettings(breaker, LOOPBACK, undefined).dir);
+    expect(cfg.shared.dir).toBe(breakerSettings(breaker, LOOPBACK, '').dir);
+    const keyed = await configFor({ OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: LOOPBACK, TYPESAFE_API_KEY: 'test-key', HOME: '/home/u', ...breaker });
+    expect(keyed.cfg.shared.dir).not.toBe(cfg.shared.dir);
+    expect(keyed.cfg.shared.dir).toBe(breakerSettings(breaker, LOOPBACK, 'test-key').dir);
+  });
 
   it('blockTraces (the lines of moved blocks read as traces by the long replies, the direct replies, the estimate and the words of the user) is on only for the blocks switch active with the point active', async () => {
     const point = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key' };

@@ -508,6 +508,52 @@ describe('resolveRequest', () => {
   });
 });
 
+describe('literal loopback endpoint: the key rule (no key needed, none sent)', () => {
+  const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+  const answered = () => ({ ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } } }) });
+
+  it('parseJevEnv: a loopback endpoint enables a point without a key; localhost and the default endpoint do not', () => {
+    const noKey = { OMC_JEV: 'model-routing', OMC_JEV_LOG_DIR: tmp };
+    expect(parseJevEnv('model-routing', { ...noKey, OMC_JEV_ENDPOINT: LOOPBACK })).toBe('shadow');
+    expect(parseJevEnv('model-routing', { ...noKey, OMC_JEV_ENDPOINT: 'http://[::1]:9/v1' })).toBe('shadow');
+    expect(parseJevEnv('model-routing', { ...noKey, OMC_JEV_ENDPOINT: 'http://localhost:9/v1' })).toBe('off');
+    expect(parseJevEnv('model-routing', noKey)).toBe('off');
+    expect(parseJevEnv('model-routing', { ...noKey, OMC_JEV_ENDPOINT: LOOPBACK, OMC_JEV: 'off' })).toBe('off');
+  });
+
+  it('parseJevEnv agrees with pointState for every combination of key and endpoint', () => {
+    for (const endpoint of [LOOPBACK, 'http://[::1]:9/v1', 'http://localhost:9/v1', undefined]) {
+      for (const key of [undefined, 'test-key']) {
+        const env = { OMC_JEV: 'model-routing:active', OMC_JEV_LOG_DIR: tmp, TYPESAFE_API_KEY: key, OMC_JEV_ENDPOINT: endpoint };
+        expect(parseJevEnv('model-routing', env), `${endpoint} / ${key}`).toBe(pointState('model-routing', parseJevConfig(env)));
+      }
+    }
+  });
+
+  it('resolveRequest: a loopback endpoint gets no Authorization header, with or without a key', async () => {
+    for (const key of [undefined, 'test-key']) {
+      const seen = [];
+      const fetchFn = async (url, init) => { seen.push({ url, headers: init.headers }); return answered(); };
+      const result = await resolveRequest({ point: 'model-routing', state: {}, questions: QUESTIONS, heuristic: 'sonnet' }, baseEnv({ TYPESAFE_API_KEY: key, OMC_JEV_ENDPOINT: LOOPBACK }), fetchFn);
+      expect(result.mode).toBe('shadow');
+      expect(seen).toHaveLength(1);
+      expect(seen[0].url).toBe(LOOPBACK);
+      expect(seen[0].headers).not.toHaveProperty('Authorization');
+    }
+  });
+
+  it('resolveRequest: localhost sends the key with a key and nothing without one', async () => {
+    const seen = [];
+    const fetchFn = async (url, init) => { seen.push({ url, headers: init.headers }); return answered(); };
+    await resolveRequest({ point: 'model-routing', state: {}, questions: QUESTIONS, heuristic: 'sonnet' }, baseEnv({ OMC_JEV_ENDPOINT: 'http://localhost:9/v1' }), fetchFn);
+    expect(seen[0].headers.Authorization).toBe('Bearer test-key');
+    let fetched = false;
+    const result = await resolveRequest({ point: 'model-routing', state: {}, questions: QUESTIONS, heuristic: 'sonnet' }, baseEnv({ TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: 'http://localhost:9/v1' }), async () => { fetched = true; return answered(); });
+    expect(result.mode).toBe('off');
+    expect(fetched).toBe(false);
+  });
+});
+
 describe('state mask', () => {
   const okFetch = (bodies) => async (_url, init) => {
     bodies.push(String(init.body));
