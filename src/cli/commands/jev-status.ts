@@ -5,7 +5,8 @@
  * the judgment-point registry (scripts/lib/jev-points.mjs), the breaker and request-count files of
  * scripts/lib/jev-breaker.mjs and the last rows of shadow.jsonl and of its rotated archives. It sends no request and never prints the API
  * key, only whether one is set. Every value it returns passes withholdKeyFragments, and every line of its text passes
- * shownLine, so a path or a log value that holds part of the key is not shown either. A notice that the state
+ * shownLine, and so is the error line as a whole, so a path, a log value or a label that holds part of the key is not
+ * shown either. A notice that the state
  * directories both exist passes keyCheckedWarning before it is printed.
  */
 
@@ -120,7 +121,7 @@ export function displayEndpoint(endpoint: string): string {
 }
 
 /** What a string that holds part of the API key shows in place of its text. */
-const WITHHELD_TEXT = '[withheld: it holds part of the key]';
+export const WITHHELD_TEXT = '[withheld: it holds part of the key]';
 
 /**
  * The fields whose values the code sets from a closed list (a state, a status, a name, an id, the key's presence). They
@@ -158,12 +159,19 @@ function withheld(value: unknown, apiKey: string | null): unknown {
 
 /**
  * One line of the text output, checked as printed: when it holds part of the API key, the text after its first ': ' is
- * replaced (the label stays), so a value that several fields make up when they are joined is not shown either.
+ * replaced and the label stays, so a value that several fields make up when they are joined is not shown either. The label
+ * stays only when it holds no part of the key itself (a key equal to a label word, such as API in `API key: `, is held by
+ * the label), and the text after it holds part of the key on its own: a key run that starts in the label and ends in the
+ * text would leave its first characters in view. Otherwise the whole line is withheld.
  */
 export function shownLine(line: string, apiKey: string | null): string {
   if (!holdsPartOfKey(line, apiKey)) return line;
   const cut = line.indexOf(': ');
-  return cut === -1 ? WITHHELD_TEXT : `${line.slice(0, cut + 2)}${WITHHELD_TEXT}`;
+  if (cut === -1) return WITHHELD_TEXT;
+  const label = line.slice(0, cut + 2);
+  const text = line.slice(cut + 2);
+  if (holdsPartOfKey(label, apiKey) || !holdsPartOfKey(text, apiKey)) return WITHHELD_TEXT;
+  return `${label}${WITHHELD_TEXT}`;
 }
 
 /**
@@ -424,7 +432,7 @@ export async function jevStatusCommand(options: { json?: boolean }): Promise<num
     return 0;
   } catch (err) {
     const detail = withholdKeyFragments(err instanceof Error ? err.message : String(err), apiKey);
-    console.error(`[OMC] Failed to read Jev status: ${detail}`);
+    console.error(shownLine(`[OMC] Failed to read Jev status: ${detail}`, apiKey));
     return 1;
   }
 }
