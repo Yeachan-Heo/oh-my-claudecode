@@ -482,7 +482,7 @@ class BashLexer {
   // (...) glued to a word: extglob pattern or array assignment. One scan: the quotes, expansions and process substitutions inside are read as parts
   // while the bracket depth is counted, so each text is lexed once, whatever the nesting. In an array assignment (the '(' follows '=') a '#' that
   // starts a word is a comment to the end of the line, as in bash, so its text gives no part, but only at the group's own level: inside a
-  // parenthesis nested in the group (an extglob @( ) or a bare '(') '#' is a character.
+  // parenthesis nested in the group (an extglob @( ) or a bare '(') '#' is a character. In an extglob group itself '#' is a character.
   // A backslash-newline is removed before words are read, as in bash, so it does not change where a word starts. An unclosed group keeps the parts read before the end of the text.
   balancedGroup() {
     const s = this.s;

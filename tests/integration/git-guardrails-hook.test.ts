@@ -299,6 +299,9 @@ describe('git-guardrails hook', () => {
     // the group's own level only, so the substitution after the '#' runs. The same holds for each extglob operator, plain or after a heredoc.
     ['a=(@( # $(git push origin main)\n x))', 'git push'],
     ["cat <<EOF\ndon't\nEOF\na=(@( # $(git push origin main)\n x))", 'git push'],
+    // Two levels: after the inner group closes, the '#' is still inside the outer extglob group, so it is a character.
+    ['a=(@(@(x) # $(git push origin main)\n y))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(@(@(x) # $(git push origin main)\n y))", 'git push'],
     ['a=(?( # $(git push origin main)\n x))', 'git push'],
     ["cat <<EOF\ndon't\nEOF\na=(?( # $(git push origin main)\n x))", 'git push'],
     ['a=(*( # $(git push origin main)\n x))', 'git push'],
@@ -410,6 +413,9 @@ describe('git-guardrails hook', () => {
     // A '#' after the closing parenthesis of an extglob group in an array assignment is a comment again: the group's own level is back.
     'a=(@(x) # $(git push origin main)\n y)',
     "cat <<EOF\ndon't\nEOF\na=(@(x) # $(git push origin main)\n y)",
+    // Both nested groups closed: the '#' is at the level of the array again, so it starts a comment.
+    'a=(@(@(x)) # $(git push origin main)\n y)',
+    "cat <<EOF\ndon't\nEOF\na=(@(@(x)) # $(git push origin main)\n y)",
   ];
 
   it.each(allowed)('allows %s', async (command) => {
