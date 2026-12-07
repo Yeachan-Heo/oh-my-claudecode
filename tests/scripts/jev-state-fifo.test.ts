@@ -1,4 +1,4 @@
-// The Jev state files at a named pipe (FIFO): the breaker file, the per-minute request and no-response files, and the
+// The Jev state files at a named pipe (FIFO): the breaker file and its lock, the reservation files of the agent and session pool, the per-minute request and no-response files, and the
 // .omc-workspace marker of the state root, the agent-type, plan-write-guard and fork-skip log lines of the hook, and the shadow log line of the resolver. A read or
 // an append that waits for the other end of the pipe never ends, so
 // each case runs in a child process with a timeout (the pattern of provider-slots.test.ts): the child is ended, and the
@@ -6,7 +6,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -18,6 +18,7 @@ const STATE_ROOT_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'state-root.mj
 const STATE_ROOT_CJS = join(REPO, 'scripts', 'lib', 'state-root.cjs');
 const PRE_TOOL_ENFORCER = join(REPO, 'scripts', 'pre-tool-enforcer.mjs');
 const RESOLVER_URL = pathToFileURL(join(REPO, 'src', 'hooks', 'jev', 'resolver.ts')).href;
+const POOL_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-pool.mjs')).href;
 const CHILD_TIMEOUT_MS = 30000;
 // A fixed instant, so that the minute files of the tests have known names.
 const NOW = Date.parse('2026-12-07T12:00:30Z');
@@ -138,6 +139,88 @@ describe('jev-breaker: the breaker file at a named pipe', () => {
   it('a regular breaker file that is open is read as before (control)', () => {
     writeFileSync(join(dir, 'breaker.json'), J({ until: NOW + 60_000, reason: 'timeout', since: NOW - 1000 }), 'utf8');
     expect(readBreaker({ breaker: true, dir }, NOW)).toMatchObject({ until: NOW + 60_000, reason: 'timeout' });
+  });
+});
+
+describe('jev-breaker: the breaker lock at a named pipe', () => {
+  // The hook deadline ends the wait 760 ms after the call. A pipe judged by its mtime would still be a held lock then: it is
+  // stale only 1 s after it was made, which is why the pipe is created in the child right before the call. The control's lock
+  // is stamped 300 ms ahead of the clock, so it stays fresh at the deadline even on a slow runner.
+  it.skipIf(process.platform === 'win32')('a pipe at the lock path is no lock: the breaker opens at once, and no pipe is left at the lock path', () => {
+    const run = runChild(
+      `const fs = await import('node:fs');\n` +
+        `const cp = await import('node:child_process');\n` +
+        `const lib = await import(${J(BREAKER_URL)});\n` +
+        `const now = Date.now();\n` +
+        `const lock = ${J(join(dir, 'breaker.json.lock'))};\n` +
+        `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, timeoutLow: false, hookDeadline: now + 700, settleMs: 0 };\n` +
+        `cp.execFileSync('mkfifo', [lock]);\n` +
+        `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now, 'compaction') ?? null;\n` +
+        `process.stdout.write(JSON.stringify({ opened, lockLeft: fs.existsSync(lock) }));`,
+    );
+    expect(run.status, `the call returns: ${run.detail}`).toBe(0);
+    const result = JSON.parse(run.stdout);
+    expect(result.opened, 'the breaker is written before the deadline').toMatchObject({ reason: 'timeout' });
+    expect(result.lockLeft, 'the pipe is moved aside and the lock is released').toBe(false);
+    expect(lstatSync(join(dir, 'breaker.json')).isFile()).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('a regular lock that is fresh holds the breaker back until the deadline (control)', () => {
+    const run = runChild(
+      `const fs = await import('node:fs');\n` +
+        `const lib = await import(${J(BREAKER_URL)});\n` +
+        `const now = Date.now();\n` +
+        `const lock = ${J(join(dir, 'breaker.json.lock'))};\n` +
+        `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, timeoutLow: false, hookDeadline: now + 700, settleMs: 0 };\n` +
+        `fs.writeFileSync(lock, JSON.stringify({ token: 'other', ts: now + 300 }), 'utf8');\n` +
+        `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now, 'compaction') ?? null;\n` +
+        `process.stdout.write(JSON.stringify({ opened, token: JSON.parse(fs.readFileSync(lock, 'utf8')).token }));`,
+    );
+    expect(run.status, `the call returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ opened: null, token: 'other' });
+    expect(existsSync(join(dir, 'breaker.json')), 'no breaker is written over a held lock').toBe(false);
+  });
+});
+
+describe('jev-pool: the reservation files at a named pipe', () => {
+  // The reservation check of the session launcher and of the agent pool, run in a child process like the cases above.
+  const reserveSessionIn = (folder: string, now: number): string =>
+    `const pool = await import(${J(POOL_URL)});\n` +
+    `const r = pool.reserveSession({ dir: ${J(folder)}, counted: 0, limit: 1, sessionId: 'probe', now: ${now}, env: {} });\n` +
+    `process.stdout.write(JSON.stringify({ ok: r.ok, inFlight: r.inFlight, reserved: typeof r.file === 'string' }));`;
+
+  it.skipIf(process.platform === 'win32')('a pipe in pool-sessions is no launch in flight: the launcher is granted, and the pipe stays a pipe', () => {
+    mkdirSync(join(dir, 'pool-sessions'));
+    const fifo = join(dir, 'pool-sessions', 'stray.json');
+    execFileSync('mkfifo', [fifo]);
+    const run = runChild(reserveSessionIn(dir, Date.now()));
+    expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ ok: true, inFlight: 0, reserved: true });
+    expect(lstatSync(fifo).isFIFO(), 'the pipe is not replaced by a file').toBe(true);
+  });
+
+  it('a corrupt regular file in pool-sessions counts by its mtime while it is young (control)', () => {
+    mkdirSync(join(dir, 'pool-sessions'));
+    writeFileSync(join(dir, 'pool-sessions', 'stray.json'), 'not json', 'utf8');
+    const run = runChild(reserveSessionIn(dir, Date.now()));
+    expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ ok: false, inFlight: 1, reserved: false });
+  });
+
+  it.skipIf(process.platform === 'win32')('a pipe in pool-agents is neither counted nor removed, even when it is older than the alive TTL', () => {
+    mkdirSync(join(dir, 'pool-agents'));
+    const fifo = join(dir, 'pool-agents', 'stray.json');
+    execFileSync('mkfifo', [fifo]);
+    const old = new Date(Date.now() - 25 * 3_600_000);
+    utimesSync(fifo, old, old);
+    const run = runChild(
+      `const pool = await import(${J(POOL_URL)});\n` +
+        `const r = pool.reserveAgent({ dir: ${J(dir)}, sessionId: 'probe', toolUseId: 'tool', subagentType: 'general-purpose', now: ${Date.now()}, env: { OMC_JEV_POOL_MAX_AGENTS: '1' } });\n` +
+        `process.stdout.write(JSON.stringify({ ok: r.ok, occupied: r.occupied }));`,
+    );
+    expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ ok: true, occupied: 0 });
+    expect(lstatSync(fifo).isFIFO(), 'the pipe is not removed by the sweep').toBe(true);
   });
 });
 
