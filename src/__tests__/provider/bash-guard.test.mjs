@@ -448,11 +448,19 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(why("$'printenv\\c@ignored'")).toMatch(/plain quoted string/);
     expect(passedOf(["$'a\\nb'", "$'a\\tb'", "echo $'plain text'"])).toEqual([]);
   });
-  it('(27g2) a numeric escape in an ANSI C word is refused whatever its value (Bash drops the NUL of a zero escape while it joins the word, so a declare or a kill spelled with it runs); a NUL byte in the command text is refused; the decoded escapes and plain text pass', () => {
+  it('(27g2) a numeric escape in an ANSI C word is refused whatever its value (Bash drops the NUL of a zero escape while it joins the word, so a declare or a kill spelled with it runs); a splice of such a word and a nested shell with a splice or a substitution are refused whatever the quote pairing; a NUL byte in the command text is refused in every command; the named escapes and plain text pass', () => {
     expect(refusedOf(["dec$'\\0'lare", "k$'\\0'ill -9 -1", "k$'\\x00'ill", "k$'\\u0000'ill", "k$'\\U00000000'ill", "echo $'\\x41'", "echo $'\\101'", 'dec\u0000lare', 'k\u0000ill -9 -1'])).toEqual([]);
+    expect(refusedOf(['bash -c "k\\$\'\\\\0\'ill -9 -1"', "bash -c 'k$'\\''\\0'\\''ill -9 -1'", "echo $'a' $'\\0'", 'echo "$\'\\0\'"', "echo $'\\c@'", "echo $'\\\\0'", "echo $'\\\\x41'"])).toEqual([]);
+    expect(refusedOf(["a=\\\\; b=0; bash -c \"echo; eatmydata \\$'$a$b'kill 1\"", 'a=\\\\; ssh host "echo; eatmydata \\$\'${a}0\'kill 1"', 'v=$(printf %q "*"); bash -c \'echo; eatmydata $\'"\'${v:0:1}0\'"\'kill 1\'', 'bash -c "echo; eatmydata $(xxd -r -p <<< 24275c30276b696c6c)"', "a=\\\\; b=0; bash -c \"ls -\\$'$a$b'1\"", "bash -c ls\\ -\\$\\'\\\\''0\\'1", "bash -c 'echo \\$HOME; ls'"])).toEqual([]);
+    expect(refusedOf(['bash -c "echo; eatmydata `printf x`"', 'bash <(printf ls)', "source <(printf 'x')", 'x=\\\\; trap "eatmydata \\$\'$x\'kill 1" EXIT', "trap 'x' EXIT; echo $(date)"])).toEqual([]);
+    expect(refusedOf(['omc team api claim-task --input \'{"team_name":"t\u0000"}\'', 'tmux list-sessions\u0000'])).toEqual([]);
+    expect(why("bash -c \"k\\$'\\\\0'ill -9 -1\"")).toMatch(/plain quoted string/);
+    expect(why("bash -c 'k$'\\''\\0'\\''ill -9 -1'")).toMatch(/plain quoted string/);
+    expect(why("bash -c 'echo \\$HOME; ls'")).toMatch(/nested shell/);
+    expect(why('omc team api claim-task --input \'{"team_name":"t\u0000"}\'')).toMatch(/NUL byte/);
     expect(why("k$'\\0'ill -9 -1")).toMatch(/plain quoted string/);
     expect(why('k\u0000ill -9 -1')).toMatch(/NUL byte/);
-    expect(passedOf(["echo $'a\\nb'", "echo $'\\\\x41'", 'echo plain'])).toEqual([]);
+    expect(passedOf(["echo $'a\\nb'", "bash -c 'echo $HOME; ls'", "grep -E '^a$' f.txt", "sed 's/a/\\1/' f", "echo \"$x\" 'a\\n'", 'echo plain', "bash -c 'echo hi'"])).toEqual([]);
   });
   it('(27h) xargs with a replacement option (-I, -i, -J, --replace), a shell or interpreter word (sh, bash, python, node, env and the like) or -c is refused whole (the text of the input stream decides which program or shell body runs, and the guard does not see the stream); a literal program passes', () => {
     expect(refusedOf(["printf '%s%s\\n' pri ntenv | xargs -I % sh -c %", 'xargs -i sh -c {}', 'xargs bash -c', 'echo k | xargs -I % echo %ill', 'xargs -I{} cp {} dst', 'find . | xargs python', 'ls | xargs env ls', 'echo x | xargs -J % cp % /tmp'])).toEqual([]);

@@ -27,7 +27,7 @@
 // `omc team api`, kill [-SIGNAL] N with literal numbers above 1, one plain read-only tmux call, and literal environment assignments that print nothing (export NAME=value,
 // set -e, env NAME=value command; the exact lower-case spelling only, so SET -e or EXPORT FOO=1 hits the rule and has no exception), alone or chained with && or ; with a command that holds none of the words. A program word built by an expansion, a glob or a brace is refused too.
 // A word that a glob, a brace or an expansion can spell from pieces and that matches one of the two lists (k?ll, print?nv, {printenv,}) is refused wherever it stands (builtWordDenial).
-// Three refuse-on-doubt rules: a command over MAX_COMMAND_CHARS (16384) characters is refused before the text scan (a long word can push the scan past the 10 s limit of the hook), the quiet exception env NAME=value command needs a real command (a first word without = and without a leading -), and a wrapper word (flock, sudo, stdbuf, xargs and the like) together with an expansion ($, a backtick, <(, >() anywhere refuses the whole command (the wrapper may run a program built from pieces). Two more refuse-on-doubt rules: an ANSI C word ($'...') with a numeric escape (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH; Bash drops the NUL of \0 while it joins the word) or with an escape outside the small decoded set is refused (an unknown control escape such as \cX truncates or glues the word when Bash runs it, and the decoder would read past the join), and so is a NUL byte in the command text (a shell may drop it), and xargs together with a replacement option (-I, -i, --replace), a shell or interpreter word or -c refuses the whole command (the input stream, which the guard does not see, decides which program or shell body runs). A third of the family: find with -exec, -execdir, -ok or -okdir together with a shell or interpreter word, the option -c or an expansion ($, a backtick, <(, >() refuses the whole command (the body behind the option, which the guard does not see, is what runs).
+// Three refuse-on-doubt rules: a command over MAX_COMMAND_CHARS (16384) characters is refused before the text scan (a long word can push the scan past the 10 s limit of the hook), the quiet exception env NAME=value command needs a real command (a first word without = and without a leading -), and a wrapper word (flock, sudo, stdbuf, xargs and the like) together with an expansion ($, a backtick, <(, >() anywhere refuses the whole command (the wrapper may run a program built from pieces). Three more refuse-on-doubt rules: a command with $' and a numeric escape (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH; Bash drops the NUL of \0 while it joins the word) or \cX anywhere in its text, or an ANSI C word with an escape outside the named set, is refused (an unknown control escape such as \cX truncates or glues the word when Bash runs it, and the decoder would read past the join), and so is a NUL byte in the command text (a shell may drop it); a nested shell word (sh, bash, eval, ssh and the like) with a $, a single quote and a backslash, or with a substitution, refuses the whole command (the outer shell builds the body of the inner one); and xargs together with a replacement option (-I, -i, --replace), a shell or interpreter word or -c refuses the whole command (the input stream, which the guard does not see, decides which program or shell body runs). A fourth of the family: find with -exec, -execdir, -ok or -okdir together with a shell or interpreter word, the option -c or an expansion ($, a backtick, <(, >() refuses the whole command (the body behind the option, which the guard does not see, is what runs).
 // Only the search for `claude` at the start of a statement reads the text without the message of git commit/tag; every other rule reads the whole text.
 const { basename, dirname, isAbsolute, join, normalize, resolve } = require('node:path');
 const { homedir } = require('node:os');
@@ -291,7 +291,7 @@ const findExecDenial = (visible) => (FIND_WORD.test(visible) && FIND_EXEC_OPTION
 // ANSI C quoting ($'...') decodes the escapes before the shell sees them, so a command name can hide there ($'\x6b\x69\x6c\x6c' is kill): the span is decoded in the text the word rule reads.
 const ANSI_C_SPAN = /\$'((?:[^'\\]|\\[\s\S])*)'/g; // every escape is read, also a backslash before a line terminator, so a span always runs to its closing quote
 const ANSI_C_ESCAPE = /\\([\s\S])/g;
-// Only the named escapes are decoded. A numeric escape (\0, \101, \x41, \u0041, \U00000041) stays as written: ansiCEscapeDenial refuses such a span, so the decoder never produces a NUL.
+// Only the named escapes are decoded. A numeric escape (\0, \101, \x41, \u0041, \U00000041) stays as written: ansiCEscapeDenial refuses such a command, so the decoder never produces a NUL.
 const decodeAnsiCBody = (body) => body.replace(ANSI_C_ESCAPE, (_, e) => { // the characters the process receives for the body of one $'...' span
   const named = { n: '\n', t: '\t', r: '\r', e: '\x1b', a: '\x07', b: '\b', f: '\f', v: '\v' };
   return e in named ? named[e] : `\\${e}`;
@@ -357,10 +357,12 @@ const tmuxRuleDenial = (command) => {
 const decodeAnsiC = (text) => text.replace(ANSI_C_SPAN, (_, span) => decodeAnsiCBody(span));
 // An escape of ANSI C quoting that the decoder does not handle is refused on doubt: Bash decodes an unknown control escape (\cX and the like, \c@ is NUL) into a control
 // character that truncates or glues the word when the command runs ($'printenv\c@ignored' execs printenv), while the decoder keeps the two letters and the word rule reads
-// past the join (printenvc@ignored). Every $'...' span with an escape outside the small decoded set (\n \t \r \\ \' \" \a \b \e \E \f \v) is refused, and so is every numeric escape (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH) without computing its value; the plain quoted spelling of the same text passes.
+// past the join (printenvc@ignored). Every $'...' span with an escape outside the named set (\n \t \r \\ \' \" \a \b \e \E \f \v) is refused, and so is every numeric escape (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH) without computing its value; the plain quoted spelling of the same text passes.
 const ANSI_C_DECODED_ESCAPE = /\\[ntrabefvE'\\"]/g;
-const ANSI_C_ESCAPE_MESSAGE = "the ANSI C word $'...' holds an escape the guard does not decode: a numeric escape (\\0 to \\777, \\xHH, \\uHHHH, \\UHHHHHHHH) or an escape outside the small set (\\n \\t \\r \\\\ \\' \\\" \\a \\b \\e \\E \\f \\v). Bash drops the NUL of a \\0 escape while it joins the word (dec$'\\0'lare runs declare) and turns an unknown control escape (\\cX) into a control character that truncates or glues the word ($'printenv\\c@ignored' runs printenv), so the word the guard reads is not the word that runs; instead write the text as a plain quoted string ('...')";
+const ANSI_C_ESCAPE_MESSAGE = "the command holds $' and an escape the guard does not read: a numeric escape (\\0 to \\777, \\xHH, \\uHHHH, \\UHHHHHHHH) or \\cX anywhere in the command, or an escape outside the named set (\\n \\t \\r \\\\ \\' \\\" \\a \\b \\e \\E \\f \\v). Bash drops the NUL of a \\0 escape while it joins the word (dec$'\\0'lare runs declare) and turns an unknown control escape (\\cX) into a control character that truncates or glues the word ($'printenv\\c@ignored' runs printenv), so the word the guard reads is not the word that runs; instead write the text as a plain quoted string ('...')";
 const ansiCEscapeDenial = (text) => {
+  // the pairing of ANSI_C_SPAN is not trusted: a quote spliced as '\'' or a backslash doubled in double quotes moves an escape out of the span that the regex pairs
+  if (/\$'/.test(text) && /\\[0-7xXuUc]/.test(text)) return ANSI_C_ESCAPE_MESSAGE; // a $' anywhere and an escape anywhere in the command
   for (const span of text.matchAll(ANSI_C_SPAN)) {
     if (span[1].replace(ANSI_C_DECODED_ESCAPE, '').includes('\\')) return ANSI_C_ESCAPE_MESSAGE;
   }
@@ -374,6 +376,16 @@ const MAX_COMMAND_CHARS = 16384;
 const COMMAND_TOO_LONG_MESSAGE = 'the command is longer than 16384 characters, and the guard reads every command as text before it answers, so a command this long can outlast the 10 s limit of the hook and run unchecked; instead save the script in a file with the Write tool and run it with a short command (bash script.sh)';
 // A NUL byte in the command text (a JSON \u0000 in the input) is refused: the shell drops a NUL from the text it reads, so the word that runs differs from the word the guard reads.
 const NUL_MESSAGE = 'the command holds a NUL byte, which a shell drops from the text it reads (a NUL between dec and lare runs declare), so the word that runs is not the word the guard reads; instead remove the byte and write the text as a plain quoted string';
+// A nested shell (or a builtin such as trap or source that runs shell text) runs a body that the outer command builds: the outer shell turns $, quotes and backslashes into the
+// inner text (bash -c "k\$'\\0'ill" gives the inner shell k$'\0'ill), and a substitution builds any text. The guard reads only the outer text, so a nested shell word with
+// a splice (a $, a single quote and a backslash in the command) or with a substitution ($(, a backtick, <() is refused whole; a literal body (bash -c 'echo hi') passes.
+const NESTED_SHELL_WORD = /(?<![A-Za-z0-9_.-])(?:sh|bash|zsh|dash|ksh|ash|mksh|yash|rbash|eval|ssh|trap|source)(?![A-Za-z0-9_-])/;
+const NESTED_SPLICE_MESSAGE = "a nested shell or a builtin that runs shell text (sh, bash, zsh, dash, ksh, ash, mksh, yash, rbash, eval, ssh, trap, source) stands in the command together with a dollar sign, a single quote and a backslash, or with a substitution ($(, a backtick, <()): the outer shell builds the body that the inner one runs (bash -c \"k\\$'\\\\0'ill\" gives the inner shell k$'\\0'ill), and the guard reads only the outer text, so it cannot tell which program runs; instead write the body of the nested shell as one plain quoted string without $ or backslashes, or run the program directly";
+const nestedShellDenial = (joined, plain) => {
+  if (!NESTED_SHELL_WORD.test(plain)) return null;
+  const splice = joined.includes('$') && joined.includes("'") && joined.includes('\\');
+  return splice || /\$\(|`|<\(/.test(joined) ? NESTED_SPLICE_MESSAGE : null;
+};
 // Returns the reason of a denial (text) or null.
 function reason(command, config = guardConfig(), depth = 0) {
   const raw = String(command);
@@ -392,13 +404,14 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (TOKEN_REFERENCE.test(plain)) return 'a reference to $ANTHROPIC_AUTH_TOKEN (the session token does not go into commands or the transcript)';
   if (STOP_PROXY.test(plain)) return 'stopping the provider proxy with kill/pkill; the lead or the user stops the proxy';
   if (!channel) {
-    const ansiC = ansiCEscapeDenial(joined); if (ansiC) return ansiC; // a $'...' span with an escape the decoder does not handle
+    const ansiC = ansiCEscapeDenial(joined); if (ansiC) return ansiC; // a $' with a numeric or control escape anywhere, or a $'...' span with an escape the decoder does not handle
     const stop = stopTextDenial(raw, plain, plainWin); if (stop) return stop;
     const wrapped = wrapperExpansionDenial(plain); if (wrapped) return wrapped; // a wrapper word plus an expansion anywhere: the wrapper may run a program built from pieces
     if (EXTGLOB.test(plain)) return EXTGLOB_MESSAGE;
     const built = builtWordDenial(plain) || builtWordDenial(plainWin); if (built) return built; // the second reading keeps the backslashes, so a Windows path can build a word from members (dir\k?ll)
     const x = xargsDenial(plain); if (x) return x;
     const f = findExecDenial(plain); if (f) return f; // find -exec with a shell word, -c or an expansion: the body behind the option is unread
+    const nested = nestedShellDenial(joined, plain); if (nested) return nested; // a nested shell or launcher word with a splice or a substitution: the body it runs is built outside the view of the guard
     // The text the program words are read from: the whitespace of a quoted span without shell separators and an escaped blank do not split a word (A='1 B' kill, A=1\ B kill).
     const words = decodeAnsiC(joined).replace(/"[^"]*"|'[^']*'/g, (q) => { const inner = q.slice(1, -1); return /[;&|`(){}<>\n]/.test(inner) ? inner : inner.replace(/\s/g, GLUE); }).replace(/\\[ \t]/g, GLUE).replace(/["'\\]/g, '');
     const program = programExpansionDenial(words); if (program) return program;
