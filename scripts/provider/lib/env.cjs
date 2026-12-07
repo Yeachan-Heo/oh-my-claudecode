@@ -4,7 +4,7 @@
 // away from processes that must use the default provider, and the allow-list that
 // builds a worker's environment from scratch.
 
-const { isAbsolute } = require('node:path');
+const { isAbsolute, join } = require('node:path');
 const { ADVISOR_EVENTS } = require('./vocab.cjs');
 
 const CREDENTIAL_ENV = Object.freeze(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN']);
@@ -183,6 +183,14 @@ function executorEnv(env, { explicit = {}, session = false, profile } = {}) {
   return { ...result, ...explicit };
 }
 
+// The config directory the host loads user settings, transcripts and the user instruction file from, for a process that runs with
+// `env`: CLAUDE_CONFIG_DIR, otherwise .claude under home. This is the one rule for it: the wrapper judges the environment it builds
+// for the child with it (not its own), so the pre-read of the user rules and the child see the same directory, whichever way the
+// variable reached the child (the session allow-list, an envPassthrough name of the profile, or not at all: the default directory).
+function configDirOf(env, home) {
+  return env.CLAUDE_CONFIG_DIR || join(home, '.claude');
+}
+
 // True when ANTHROPIC_BASE_URL points outside Anthropic. An unparsable URL counts as foreign.
 function isForeignProvider(env) {
   const base = env.ANTHROPIC_BASE_URL;
@@ -208,5 +216,6 @@ module.exports = {
   stripProviderEnv,
   stripOverrides,
   executorEnv,
+  configDirOf,
   isForeignProvider,
 };
