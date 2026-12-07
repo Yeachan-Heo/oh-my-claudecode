@@ -4,7 +4,10 @@
  * by a transport over the real fetch of Node, so the second address can be checked for requests on the wire.
  */
 
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { ACTIVE_ENV, compactOnce, compactRecord, conversation, fakeDollar, jev, load } from './jev-compaction-tail-harness.mjs';
 
@@ -92,5 +95,31 @@ describe('an answer that shows a redirect is a failed request, and is not read',
     const run = await compactOnce(conversation(30), { env: { ...ACTIVE_ENV, OMC_JEV_ENDPOINT: REQUESTED }, respond });
     expect(compactRecord(run)).toMatchObject({ result: 'jev' });
     expect(compactRecord(run)).not.toHaveProperty('failure');
+  });
+});
+
+// The shared breaker is on, with its directory in a temporary one. A request without a response writes a noresp- line there, and an opened
+// breaker writes breaker.json (and its lock): the checks of those files mean something under this setup. The files are the in-memory files of the harness.
+async function sharedBreakerRun(respond) {
+  const dir = mkdtempSync(join(tmpdir(), 'jev-redirect-breaker-'));
+  try {
+    return await compactOnce(conversation(30), { env: { ...ACTIVE_ENV, OMC_JEV_ENDPOINT: REQUESTED, OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir }, respond });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe('an answer that shows a redirect writes no line of the shared breaker', () => {
+  it.each(Object.keys(SHOWS_REDIRECT))('with the breaker on, an answer with %s writes no noresp- line and opens no breaker', async (name) => {
+    const run = await sharedBreakerRun(SHOWS_REDIRECT[name]);
+    expect(run.calls.fetch.length).toBeGreaterThan(0);
+    expect(compactRecord(run)).toMatchObject({ result: 'fallback', reason: 'jev_error', failure: 'redirect' });
+    expect([...run.files.keys()].filter((path) => /noresp-|breaker\.json/.test(path))).toEqual([]);
+  });
+
+  it('control: the same setup writes a noresp- line for an answer that never came, so the check above can see one', async () => {
+    const run = await sharedBreakerRun(() => { throw new Error('no answer'); });
+    expect(run.calls.fetch.length).toBeGreaterThan(0);
+    expect([...run.files.keys()].filter((path) => /noresp-/.test(path))).not.toHaveLength(0);
   });
 });
