@@ -981,12 +981,23 @@ describe('Jev element', () => {
     layout,
   });
 
-  // The main line as it was before the Jev element existed: the same order without 'jev'.
+  // The main line as it was before the Jev element existed, written out rather than derived from the current defaults.
+  // The next test pins the current list to this one plus 'jev', so any other change to the defaults fails there.
+  const beforeJevMain = [
+    'omcLabel', 'model', 'effort', 'claudeLabel', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
+    'promptTime', 'session', 'tokens', 'ralph', 'autopilot', 'prd',
+    'skills', 'lastSkill', 'contextBar', 'agents', 'background',
+    'callCounts', 'lastTool', 'sessionSummary',
+  ];
   const beforeJevLayout: HudConfig['layout'] = {
     line1: DEFAULT_ELEMENT_ORDER.line1,
-    main: DEFAULT_ELEMENT_ORDER.main.filter((name) => name !== 'jev'),
+    main: beforeJevMain,
     detail: DEFAULT_ELEMENT_ORDER.detail,
   };
+
+  it('adds only jev, as the last element of the default main line', () => {
+    expect(DEFAULT_ELEMENT_ORDER.main).toEqual([...beforeJevMain, 'jev']);
+  });
 
   const NOW = Date.now();
 
