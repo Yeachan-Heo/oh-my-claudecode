@@ -134,6 +134,12 @@ describe('account probe', () => {
     appendRows(join(answered.logs, `shadow-${stamp(NOW - 10 * MIN)}-4243.jsonl`), [success(NOW - 15 * MIN)]);
     appendRows(join(answered.logs, 'shadow.jsonl'), [skipped(NOW - 5 * MIN)]);
     expect(run(answered).code).toBe(0);
+    // two archives of one second are both read: the answer in the one with the smaller process ID clears the 402 in the larger one
+    const sameSecond = fixture();
+    appendRows(join(sameSecond.logs, `shadow-${stamp(NOW - 10 * MIN)}-10.jsonl`), [error402(NOW - 30 * MIN)]);
+    appendRows(join(sameSecond.logs, `shadow-${stamp(NOW - 10 * MIN)}-9.jsonl`), [success(NOW - 15 * MIN)]);
+    appendRows(join(sameSecond.logs, 'shadow.jsonl'), [skipped(NOW - 5 * MIN)]);
+    expect(run(sameSecond).code).toBe(0);
     // a compact.jsonl archive carries the answer too
     const compact = fixture();
     appendRows(join(compact.logs, 'shadow.jsonl'), [error402(NOW - 30 * MIN)]);
