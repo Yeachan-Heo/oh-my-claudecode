@@ -1,4 +1,4 @@
-/* global setTimeout, clearTimeout, performance */
+/* global setTimeout, clearTimeout, performance, URL */
 /**
  * Tests for hooks/jev-compaction.mjs, the Claude Code hooks module of the named-only Jev point
  * `compaction`.
