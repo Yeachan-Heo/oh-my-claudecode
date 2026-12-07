@@ -1176,3 +1176,37 @@ describe('/dev guard: spellings of round 6', () => {
     expect(check(command, cwd).decision).toBe(expected);
   });
 });
+
+// A text the tokenizer cannot read to its end is refused whole, with the labels of the git guard, and so is a nested shell text that the tokenizer
+// cannot read to its end. No case runs bash; the state of /dev/null is a stub.
+describe('/dev guard: a text the tokenizer cannot read to its end is refused', () => {
+  const check = (command: string) => shell.checkBashCommand(command, { platform: 'linux', syntax: false, env: {}, devNullProbe: probeOf('healthy') });
+  const arrayNest = (levels: number) => `a=(${'$('.repeat(levels)}x${')'.repeat(levels)})`;
+
+  it('reads 64 nested substitutions in an array assignment, so the rm after them is refused as a /dev write', () => {
+    const result = check(`${arrayNest(64)} ; rm -f /dev/null`);
+    expect(result).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(result.reason).not.toContain('nest too deep to inspect');
+  });
+
+  it('refuses a nest past the limit whatever comes after it', () => {
+    expect(check(`${arrayNest(65)} ; ls`).reason).toContain('nest too deep to inspect');
+    expect(check(`${arrayNest(65)} ; rm -f /dev/null`).decision).toBe('deny');
+  });
+
+  it('refuses an ambiguous arithmetic end before a /dev write', () => {
+    expect(check('echo $((1+\\\n2)); rm -f /dev/null').reason).toContain('ambiguous arithmetic end to inspect');
+  });
+
+  it('refuses a nested shell text that the tokenizer cannot read to its end', () => {
+    // the single-quoted text holds the expression with a backslash-newline: the nested text is ambiguous, and bash joins it and runs the substitution
+    expect(check("bash -c 'echo $(( \"$(rm /dev/null)\" )\\\n)'").reason).toContain('ambiguous arithmetic end to inspect');
+    expect(check("eval 'echo $(( \"$(rm /dev/null)\" )\\\n)'").reason).toContain('ambiguous arithmetic end to inspect');
+  });
+
+  it('allows the ordinary commands of the same shapes', () => {
+    expect(check('echo $((1+2)); ls').decision).toBe('allow');
+    expect(check(`${arrayNest(63)} ; ls`).decision).toBe('allow');
+    expect(check("bash -c 'echo hi'").decision).toBe('allow');
+  });
+});

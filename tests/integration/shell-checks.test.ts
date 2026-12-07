@@ -391,3 +391,34 @@ describe.skipIf(!bashPath)('shell checks: bash -n handling', () => {
     expect(lib.checkBashCommand(short, { platform: 'linux', bashPath, timeoutMs: 15000 }).decision).toBe('deny');
   });
 });
+
+// A text the tokenizer cannot read to its end (a nest past the limit, or an ambiguous arithmetic end) is refused by the /dev guard that the shell
+// checks run, so a /dev/null removal after it is not missed. No case runs bash; the state of /dev/null is a stub.
+describe('shell checks: a text the tokenizer cannot read to its end is refused', () => {
+  const check = (command: string) => lib.checkBashCommand(command, { platform: 'linux', syntax: false, env: {}, devNullProbe: () => 'healthy' });
+  const arrayNest = (levels: number) => `a=(${'$('.repeat(levels)}x${')'.repeat(levels)})`;
+
+  it('reads 64 nested substitutions in an array assignment, so the /dev/null removal after them is denied', () => {
+    expect(lib.tokenizeBash(arrayNest(64)).errors).toEqual([]);
+    const result = check(`${arrayNest(64)} ; rm -f /dev/null`);
+    expect(result).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(result.reason).not.toContain('nest too deep to inspect');
+  });
+
+  it('refuses a nest past the limit whatever comes after it', () => {
+    expect(lib.tokenizeBash(arrayNest(65)).errors.some((e: { kind: string }) => e.kind === 'too-deep')).toBe(true);
+    expect(check(`${arrayNest(65)} ; rm -f /dev/null`).reason).toContain('nest too deep to inspect');
+    expect(check(`${arrayNest(65)} ; ls`).decision).toBe('deny');
+  });
+
+  it('refuses an ambiguous arithmetic end, so the /dev/null removal after it is not missed', () => {
+    const result = check('echo $((1+\\\n2)); rm -f /dev/null');
+    expect(result).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(result.reason).toContain('ambiguous arithmetic end to inspect');
+  });
+
+  it('allows the ordinary commands of the same shapes', () => {
+    expect(check('echo $((1+2)); ls')).toMatchObject({ decision: 'allow', checks: [] });
+    expect(check(`${arrayNest(63)} ; ls`).decision).toBe('allow');
+  });
+});

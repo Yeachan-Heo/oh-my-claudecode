@@ -554,6 +554,18 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toContain('blocked "nest too deep to inspect"');
   });
 
+  // The array group takes no nesting level: 64 substitutions in it are read, so the push after them is found; 65 pass the tokenizer limit and are refused.
+  it('blocks a git push after 64 nested substitutions in an array assignment', async () => {
+    const result = await runHook(`a=(${'$('.repeat(64)}x${')'.repeat(64)}); git push origin main`, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git push"');
+  });
+
+  it('blocks a git push after 65 nested substitutions in an array assignment, past the tokenizer limit', async () => {
+    const result = await runHook(`a=(${'$('.repeat(65)}x${')'.repeat(65)}); git push origin main`, enabled);
+    expect(result.code).toBe(2);
+  });
+
   it('registers the guard script as the Bash PreToolUse hook with a five-second timeout', () => {
     const manifest = JSON.parse(
       readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8'),
