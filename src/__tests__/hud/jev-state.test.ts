@@ -58,6 +58,21 @@ describe('readJevStateForHud', () => {
     expect(readJevStateForHud(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'off' }), NOW)).toBeNull();
   });
 
+  it('runs a judgment point for a literal loopback endpoint with no key', () => {
+    const state = readJevStateForHud(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' }), NOW);
+    expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('active');
+  });
+
+  it('runs a judgment point for a loopback endpoint held only in the settings object the HUD passes', () => {
+    const passed = { env: { OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' } };
+    const state = readJevStateForHud(envFor({}), NOW, passed);
+    expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('active');
+  });
+
+  it('runs no judgment point for localhost with no key: only a literal loopback address takes none', () => {
+    expect(readJevStateForHud(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://localhost:9/v1/systemone' }), NOW)).toBeNull();
+  });
+
   it('reports the state of each point and never the key', () => {
     const state = readJevStateForHud(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,model-routing' }), NOW);
     expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('active');

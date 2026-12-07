@@ -6,8 +6,9 @@
  * computation is the heuristic twin and always decides; Jev's Choice over
  * small/medium/large is only recorded for later comparison. resolveJudgment
  * never rejects on the Jev path, so callers fire this without awaiting it —
- * prompt submission latency is unchanged. With TYPESAFE_API_KEY unset the
- * resolver short-circuits to the twin with zero HTTP calls.
+ * prompt submission latency is unchanged. With TYPESAFE_API_KEY unset (and no
+ * literal loopback endpoint) the resolver short-circuits to the twin with zero
+ * HTTP calls.
  *
  * The point declaration (questions, blocking flag) lives in the jev registry
  * (hooks/jev/points.ts); this module keeps the twin and the call-specific

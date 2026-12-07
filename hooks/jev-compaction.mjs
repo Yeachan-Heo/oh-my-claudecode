@@ -3,7 +3,8 @@
  * Jev compaction: a Claude Code hooks module ("mod") for the judgment point `compaction`.
  *
  * Opt-in by name only. `all` and `all:active` never enable this point: it runs only when OMC_JEV
- * names it (`compaction` for shadow, `compaction:active` for active) and TYPESAFE_API_KEY is set.
+ * names it (`compaction` for shadow, `compaction:active` for active) and a key is set (TYPESAFE_API_KEY)
+ * or OMC_JEV_ENDPOINT is a literal loopback address, which needs no key.
  * Without that every handler passes the event on unchanged and the module reads nothing but its
  * configuration: no request, no file, no output (mirror of NAMED_ONLY_POINTS in
  * scripts/jev-resolve.mjs and src/hooks/jev/config.ts).
@@ -637,10 +638,24 @@ const JOIN_DIR = /\.(?:ssh|aws)|(?:^|\/)\.config(?:\/|$)/i;
 const JOIN_ROOT = /[/~$%]|:$|^\.{0,2}$/;
 const JOIN_GH_DIR = /\.config\/gh\/?$/i;
 
-/** Mirror of parseJevEnv(POINT) in scripts/jev-resolve.mjs for a named-only point. */
-export function pointMode(raw, key) {
+/**
+ * Mirror of isLoopbackJevEndpoint in scripts/lib/jev-endpoint.mjs: a literal loopback address (127.0.0.1 or [::1]) over
+ * http or https. Such an endpoint needs no key and never gets one. `localhost` is a remote address.
+ */
+export function isLoopbackJevEndpoint(endpoint) {
+  let url;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  return (url.protocol === 'http:' || url.protocol === 'https:') && (url.hostname === '127.0.0.1' || url.hostname === '[::1]');
+}
+
+/** Mirror of parseJevEnv(POINT) in scripts/jev-resolve.mjs for a named-only point: a key or a loopback endpoint enables it. */
+export function pointMode(raw, key, endpoint) {
   const value = String(raw ?? '').trim();
-  if (!key || value === 'off') return 'off';
+  if ((!key && !isLoopbackJevEndpoint(endpoint)) || value === 'off') return 'off';
   let listed = false;
   let active = false;
   let off = false;
@@ -699,6 +714,8 @@ export function classifyFailure(result, now = Date.now()) {
   // A request that never left the queue of the concurrency limit was skipped before it went out: a skip like a timeout for the caller, but no miss of the server (no pause, no no-response count).
   if (result.queued) return { kind: 'timeout' };
   if (result.error?.invalid) return { kind: 'invalid_response' };
+  // A redirect that the answer shows: a failed request with no status, so no pause and no count against the endpoint.
+  if (result.error?.redirect) return { kind: 'redirect' };
   const status = result.error && Number.isInteger(result.error.status) ? result.error.status : undefined;
   if (status === undefined) return { kind: 'no_response', noResponse: true };
   const header = retryAfterMs(result.error.retryAfter, now);
@@ -855,9 +872,10 @@ export async function readConfig($) {
     USERPROFILE: await $.env.get('USERPROFILE'),
     HOME: await $.env.get('HOME'),
   };
-  // Read settings to fill activation values (OMC_JEV, TYPESAFE_API_KEY) and shared settings
+  // Read settings to fill activation values (OMC_JEV, TYPESAFE_API_KEY, OMC_JEV_ENDPOINT) and shared settings
   // (OMC_JEV_BREAKER, OMC_JEV_MAX_RPM), but only if they're needed. With a deadline to prevent stalls.
-  if (env.OMC_JEV === undefined || env.TYPESAFE_API_KEY === undefined) {
+  // With a blank key a point is on only for a literal loopback endpoint (pointMode), so the endpoint decides whether it is read.
+  if (env.OMC_JEV === undefined || env.TYPESAFE_API_KEY === undefined || (!env.TYPESAFE_API_KEY && env.OMC_JEV_ENDPOINT === undefined)) {
     try {
       const result = await withDeadline($, $.settings.read({ key: 'env' }), CONFIG_TTL_MS);
       const fromSettings = result && typeof result === 'object' ? (result.value || result) : result;
@@ -867,7 +885,7 @@ export async function readConfig($) {
     } catch { /* no settings: the process environment stands */ }
   }
   // Short-circuit: if mode is 'off' after filling from settings, don't read breaker/rpm settings.
-  const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY);
+  const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY, env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT);
   // The options of the stages (every key above but the ones in BASE_ENV_KEYS) are read from the settings too, also when the activation and breaker
   // values all stand in the process environment. Then only they are filled, so a key read before them behaves as it did.
   const breakerGap = env.OMC_JEV_BREAKER === undefined || env.OMC_JEV_MAX_RPM === undefined;
@@ -1008,17 +1026,18 @@ export function mediumThreshold(limit) {
 
 // {breaker, maxRpm, dir} for this endpoint and key, or undefined when neither OMC_JEV_BREAKER=1 nor
 // OMC_JEV_MAX_RPM is set. dir is <base>/<scope>, the scope the first 16 hex digits of the SHA-256 of
-// the endpoint, a newline and the key; the key itself is never written.
+// the endpoint, a newline and the key (empty when there is none, as for a loopback endpoint: the same
+// scope as breakerSettings in jev-breaker.mjs); the key itself is never written.
 async function sharedSettings(env, endpoint, home) {
   const breaker = String(env.OMC_JEV_BREAKER ?? '').trim() === '1';
   const maxRpm = parseMaxRpm(env.OMC_JEV_MAX_RPM);
-  if (!env.TYPESAFE_API_KEY || (!breaker && maxRpm === undefined)) return undefined;
+  if (!breaker && maxRpm === undefined) return undefined;
   // Asked for but not usable (no home directory, no crypto): nothing is shared and the record says so.
   const unavailable = { unavailable: true, breaker: false, maxRpm: undefined, dir: undefined };
   const base = env.OMC_JEV_BREAKER_DIR ? slash(env.OMC_JEV_BREAKER_DIR) : home ? `${slash(home)}/.omc/state/jev/breaker` : undefined;
   if (!base) return unavailable;
   try {
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${endpoint}\n${env.TYPESAFE_API_KEY}`));
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${endpoint}\n${env.TYPESAFE_API_KEY ?? ''}`));
     const scope = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('').slice(0, 16);
     return { breaker, maxRpm, dir: `${base}/${scope}` };
   } catch {
@@ -1337,7 +1356,7 @@ async function writeSharedFailure($, cfg, result) {
     const error = result.error;
     let failure;
     if (result.timeout) failure = { noResponse: true };
-    else if (error?.invalid) failure = undefined;
+    else if (error?.invalid || error?.redirect) failure = undefined;
     else if (error && Number.isInteger(error.status)) failure = { status: error.status, retryAfter: error.retryAfter, body: error.body };
     else failure = { noResponse: true };
     const now = Date.now();
@@ -3921,6 +3940,18 @@ function askJevQueued($, cfg, state, questions, deadline) {
   return pending;
 }
 
+// An answer that shows a redirect: the host followed a 3xx reply itself (`redirected`, or a url other than the one requested) or hid it
+// (an opaque redirect, a status 0). A 3xx status the host left unfollowed is not one: askJev fails it by its status, as any other reply that is not ok.
+function answerShowsRedirect(response, endpoint) {
+  if (response.status === 0 || response.type === 'opaqueredirect' || response.redirected === true) return true;
+  if (typeof response.url !== 'string' || response.url === '') return false;
+  try {
+    return new URL(response.url).href !== new URL(endpoint).href;
+  } catch {
+    return true;
+  }
+}
+
 async function askJev($, cfg, state, questions, deadline, note) {
   // OMC_JEV_COMPACT_MAX_PARALLEL: every request takes a slot of the process while it waits for its answer (until the response settles or its caller's
   // deadline passes), with or without the limit, so a limit set while a request is open counts that request. With the limit, a request over it waits for a free slot within the deadline its caller passed, which
@@ -3968,14 +3999,24 @@ async function askJev($, cfg, state, questions, deadline, note) {
   try {
     const answer = $.http.fetch(cfg.endpoint, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}` },
+      // The key goes to a remote endpoint only: a literal loopback address takes none.
+      headers: { 'content-type': 'application/json', ...(cfg.key && !isLoopbackJevEndpoint(cfg.endpoint) ? { authorization: `Bearer ${cfg.key}` } : {}) },
       body: requestBody,
+      // 'manual' asks the host not to follow a 3xx reply. The transport is the host's, so an answer that shows a redirect anyway is rejected below.
+      redirect: 'manual',
     });
     note.sent = true;
     note.release = release;
     response = await answer;
   } finally {
     release();
+  }
+  // Not read. When the host followed the redirect, the status and body are those of the address it went to; an opaque answer has none to read.
+  // Either way the failure carries no status, so the address the redirect names is never counted as the endpoint.
+  if (answerShowsRedirect(response, cfg.endpoint)) {
+    const redirect = new Error('the answer shows a redirect, which is not followed');
+    redirect.redirect = true;
+    throw redirect;
   }
   if (!response.ok) {
     const failure = new Error(`HTTP ${response.status}`);
@@ -5842,7 +5883,8 @@ async function fillBlockVerdicts($, cfg, messages, ctx) {
   const used = {}; // the usage of the requests of this pass (OMC_JEV_COMPACT_JEV_USAGE)
   let pending; // the requests whose entries are not in the record yet
   try {
-    if (cfg.mode !== 'active' || cfg.blocks === 'off' || cfg.verdicts === 'off' || !cfg.key || !cfg.pasteDir || !Array.isArray(messages)) return { skipped: 'off' };
+    // No key and no literal loopback endpoint: no request leaves (the same rule as pointMode).
+    if (cfg.mode !== 'active' || (!cfg.key && !isLoopbackJevEndpoint(cfg.endpoint)) || cfg.blocks === 'off' || cfg.verdicts === 'off' || !cfg.pasteDir || !Array.isArray(messages)) return { skipped: 'off' };
     const sessionId = await sessionIdOf($);
     if (!sessionId) return { skipped: 'no_session' };
     const read = await withDeadline($, Promise.resolve().then(() => $.session.messages({ as: 'api' })), HOST_MS);

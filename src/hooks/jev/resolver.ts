@@ -402,7 +402,7 @@ export async function resolveJudgment<T>(resolveJudgmentArgs: ResolveJudgmentArg
     try {
       return { ok: true as const, response: await queryJev(boundedState, args.questions, {
         endpoint: config.endpoint,
-        apiKey: config.apiKey as string,
+        apiKey: config.apiKey,
         timeoutMs: config.timeoutMs,
         model: config.model,
         fetchFn: args.fetchFn,
