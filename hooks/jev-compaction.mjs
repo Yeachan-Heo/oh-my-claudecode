@@ -56,8 +56,8 @@
  * What goes to the endpoint: the /compact instructions and the last USER_MESSAGES user messages
  * (together USER_CHARS characters), and for each scored result its tool, its input (STATE_INPUT_CHARS)
  * and the result's first STATE_HEAD_CHARS and last STATE_TAIL_CHARS characters, all after secret
- * masking, with every string bounded by OMC_JEV_EXCERPT_CHARS_COMPACTION (default
- * DEFAULT_EXCERPT_CHARS). Results of calls on secret paths (and on OMC_JEV_COMPACT_PRIVATE_PATHS, which a call also reaches through
+ * masking, with every string bounded by OMC_JEV_EXCERPT_CHARS_COMPACTION (default: the point default of the
+ * registry, POINT_DEFAULT_EXCERPT_CHARS.compaction). Results of calls on secret paths (and on OMC_JEV_COMPACT_PRIVATE_PATHS, which a call also reaches through
  * the directory it runs in or a relative path: see privateByDirectory; with one configured the result of every shell call is held, see heldShell) and results without text are never sent; neither is the result of an agent, message or task call
  * whose prose names such a path (it is kept as if unanswered), nor what TaskOutput or BashOutput returns
  * (the output of a call started in the background; it is kept the same way), nor a Read or `tail` of the
@@ -254,12 +254,14 @@
  * A hooks module reaches files, the network and the environment only through `$`, may import only
  * plain files of its plugin, and its hooks must be functions declared at the top of the file (the host
  * checks this when it loads the module; `claude plugin validate` runs the same check). The masking is
- * shared (scripts/lib/jev-mask.mjs); the HTTP client, the OMC_JEV parse, boundExcerpts and the
- * question are mirrors, and src/__tests__/jev-compaction-module.test.mjs locks their parity.
+ * shared (scripts/lib/jev-mask.mjs); the questions, the excerpt default and the breaker and priority limits are read from the
+ * judgment-point registry (scripts/lib/jev-points.mjs). The HTTP client, the OMC_JEV parse and boundExcerpts are mirrors, and
+ * src/__tests__/jev-compaction-module.test.mjs locks their parity.
  */
 
 import { maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
 import { RESIDUAL_SECRET, archiveMaskedLong, cleanForJevLong, maskResidualLines } from '../scripts/lib/jev-series-mask.mjs';
+import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS, PRIORITY_SHARE } from '../scripts/lib/jev-points.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -358,9 +360,6 @@ const USER_CHARS = 4000;
 // than the part that is used, so a secret that starts inside the used part is still seen whole.
 const MASK_SLACK_CHARS = 20000;
 const USER_MESSAGES = 3;
-// Mirror of POINT_DEFAULT_EXCERPT_CHARS.compaction in src/hooks/jev/config.ts: the longest string the
-// state holds (USER_CHARS), so the default bounds nothing the limits above do not already bound.
-export const DEFAULT_EXCERPT_CHARS = 4000;
 const MIN_TURNS_BETWEEN = 5;
 const WINDOW_REFRESH_TURNS = 20;
 const CONFIG_TTL_MS = 30000;
@@ -415,17 +414,8 @@ const BLOCK_TRACE_PREFIX = '[block moved at compaction: ';
 // The header of the files the traces of blocks name (once per compaction, the first row of the result): the traces carry the letter and the file name only.
 const TRACE_HEADER_PREFIX = '[compaction trace files: ';
 const BLOCK_LETTER = 'b';
-const PASTE_QUESTIONS = {
-  pasted: {
-    type: 'noul',
-    instructions:
-      'Is state.fragment.text entirely text that the user pasted from elsewhere (an answer of another AI, a document, a log, the output of a command), with no part of it written by the user themselves: no instruction to the assistant, decision, answer, opinion, comment, question, note, draft or message of their own?',
-    criteria: {
-      true: 'Everything in it is pasted material; nothing in it is the user\'s own writing.',
-      false: 'The user wrote at least a part of it (even one sentence or a comment between quotations), or it cannot be told.',
-    },
-  },
-};
+// The compaction questions of the judgment-point registry (scripts/lib/jev-points.mjs, hook variant): sent as they are.
+const COMPACTION_HOOK = JEV_POINTS.compaction.variants.hook;
 const DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 const JEV_MODEL = 'jev-latest';
 // Pause after a failed request, by status only (a response body is read only for the retry time of a
@@ -440,12 +430,8 @@ const NO_RESPONSE_TO_PAUSE = 3;
 const NO_RESPONSE_WINDOW_MS = 60_000;
 const FAILURES_TO_OPEN = 3;
 
-// Shared breaker and request limit: mirrors of the constants in scripts/lib/jev-breaker.mjs
-// (src/__tests__/jev-compaction-module.test.mjs locks the parity, with that library on the same files).
-// Seconds a breaker stays open when the response gives no usable Retry-After; a Retry-After above the
-// maximum is capped.
-const BREAKER_SECONDS = { transient: 60, account: 600, noResponse: 60 };
-const BREAKER_MAX_SECONDS = 1800;
+// Shared breaker and request limit: BREAKER_SECONDS and BREAKER_MAX_SECONDS come from the registry; the constants below are the
+// breaker's own, mirrors of scripts/lib/jev-breaker.mjs (src/__tests__/jev-compaction-module.test.mjs locks the parity, with that library on the same files).
 // A recorded no-response time further ahead of the clock than this is a corrupt line or a clock set back.
 const NO_RESPONSE_SKEW_MS = 5000;
 const SAME_OUTAGE_GAP_MS = 15 * 60_000;
@@ -461,36 +447,22 @@ const LOCK_POLL_MS = 5;
 const LOCK_CONFIRM_MS = 20;
 const LOCK_REFUSALS_TO_GIVE_UP = 3;
 const CLOCK_SLACK_MS = 60_000;
-// `compaction` is a medium-priority point: it may use this share of the minute's limit.
-const MEDIUM_SHARE = 0.85;
 const RETRY_BODY_MAX_CHARS = 2000;
 const APPEND_TRIES = 3;
 // One step of file work on the shared state may take this long before the request goes on without it.
 const SHARED_OP_MS = 3000;
 
-// Mirror of the `compaction` score question in src/hooks/jev/points.ts (criteria low to high).
-export const QUESTION_INSTRUCTIONS =
-  "How much will the tool result described under this question's name in state.results still be needed for further work on the user's task (state.task)? " +
-  'Judge whether further work will use it, not whether it was needed before.';
-export const QUESTION_CRITERIA = [
-  'Not needed: the work it served is finished, or the result is easy to reproduce (a file listing, repository status, a write confirmation, a result repeated later).',
-  'Probably not needed: background from which further work needs at most a conclusion already written in the conversation.',
-  'May be useful: details that further work may come back to.',
-  'Needed: data that further work relies on and that is nowhere else in the conversation (file contents before an edit, numbers for later calculations, findings, an error to fix).',
-];
 // The score question of one result. With OMC_JEV_COMPACT_QUESTION_NAME=1 the question text names the result's key in state.results (the keys
 // are not sent to the model otherwise), in the shape of the Typesafe documentation: instructions as {question, compare, focus}, criteria as
-// {what}. Off by default: the plain question above.
+// {what}. Off by default: the plain question of the registry.
 export function scoreQuestion(name, named) {
-  if (!named) return { type: 'score', instructions: QUESTION_INSTRUCTIONS, criteria: QUESTION_CRITERIA };
+  if (!named) return { type: 'score', instructions: COMPACTION_HOOK.main.instructions, criteria: COMPACTION_HOOK.main.criteria };
+  const { question, compare, focus } = COMPACTION_HOOK.mainNamedTemplate.instructions;
+  const withName = (text) => text.replaceAll('<NAME>', () => name);
   return {
     type: 'score',
-    instructions: {
-      question: `How much will the tool result \`results.${name}\` still be needed for further work on the user's task (\`task\`)?`,
-      compare: [`\`results.${name}\``, '`task`'],
-      focus: 'Judge whether further work will use it, not whether it was needed before.',
-    },
-    criteria: QUESTION_CRITERIA.map((what) => ({ what })),
+    instructions: { question: withName(question), compare: compare.map(withName), focus },
+    criteria: COMPACTION_HOOK.mainNamedTemplate.criteria.map((item) => ({ what: item.what })),
   };
 }
 
@@ -941,7 +913,7 @@ export async function readConfig($) {
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
     maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
-    excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS_COMPACTION, DEFAULT_EXCERPT_CHARS),
+    excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS_COMPACTION, POINT_DEFAULT_EXCERPT_CHARS.compaction),
     atPercent: fraction(env.OMC_JEV_COMPACT_AT_PERCENT, undefined, 1, 99),
     target: fraction(env.OMC_JEV_COMPACT_TARGET, DEFAULT_TARGET, 0.1, 0.9),
     tokenAccounting: String(env.OMC_JEV_COMPACT_TOKEN_ACCOUNTING ?? '').trim() === '1',
@@ -1025,9 +997,9 @@ export function parseMaxRpm(raw) {
   return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
-/** Mirror of thresholdFor(limit, 'compaction'): a medium-priority point. */
+/** Mirror of thresholdFor(limit, 'compaction'): a medium-priority point, with the share of PRIORITY_SHARE.medium. */
 export function mediumThreshold(limit) {
-  return Math.max(1, Math.round(limit * MEDIUM_SHARE));
+  return Math.max(1, Math.round(limit * PRIORITY_SHARE.medium));
 }
 
 // {breaker, maxRpm, dir} for this endpoint and key, or undefined when neither OMC_JEV_BREAKER=1 nor
@@ -4112,7 +4084,7 @@ async function drainJevUsage(record, pending, scoring = true, withCosts = false)
 // Score 0-1 from an answer on the four levels (0-3), else undefined.
 function scoreOf(answer) {
   const s = answer && typeof answer === 'object' ? answer.score : undefined;
-  return typeof s === 'number' && Number.isFinite(s) && s >= 0 && s <= QUESTION_CRITERIA.length - 1 ? s / (QUESTION_CRITERIA.length - 1) : undefined;
+  return typeof s === 'number' && Number.isFinite(s) && s >= 0 && s <= COMPACTION_HOOK.main.criteria.length - 1 ? s / (COMPACTION_HOOK.main.criteria.length - 1) : undefined;
 }
 
 // Every record names the module this process loaded: module_rev is the sha256 of the module file (the digest sha256sum prints), read
@@ -4403,7 +4375,7 @@ async function askPaste($, cfg, text, deadline) {
   const t0 = Date.now();
   if (t0 >= deadline) { session.requests--; return { held: true }; }
   const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
-  const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJevQueued($, cfg, { fragment: { text, chars: text.length } }, PASTE_QUESTIONS, Math.min(deadline, t0 + timeoutMs)), timeoutMs));
+  const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJevQueued($, cfg, { fragment: { text, chars: text.length } }, COMPACTION_HOOK.pastes, Math.min(deadline, t0 + timeoutMs)), timeoutMs));
   if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
   noteJevUsage(cfg, 'pastes', r);
   const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
@@ -5140,15 +5112,6 @@ const BLOCK_BACKGROUND_MS = 30000; // and it ends by then (no deadline of the tu
 const BLOCK_BACKGROUND_REQUEST_MS = 3000;
 const BLOCK_AUTHOR = { w: 'owner', a: 'assistant', g: 'agent', t: 'task_giver' };
 const BLOCK_KIND = { w: 'owner_message', a: 'assistant_reply', g: 'agent_report', t: 'task_giver_message' };
-const BLOCK_LEVELS = [
-  'Not needed: it concerns a finished task or none; only a trace with the file stays (the length, no start of the text).',
-  `Probably not needed: it concerns a finished, abandoned or no task; the start (${BLOCK_HEAD_CHARS} characters), the length and the file stay.`,
-  'May be useful: work on an open task may come back to its details; the block stays word for word.',
-  'Needed word for word: without its literal text an open task cannot be finished; the block stays word for word.',
-];
-const BLOCK_QUESTION = "Is the block still needed word for word for further work on the owner's tasks? What the owner asked for and decided in their messages is the direction of the agent's work. There is no task list in the state: open tasks are inferred from the owner's messages (`task` holds only the latest of them, earlier ones are among the blocks). `budget` is a signal of the size of the conversation against its limit, not an order to lower levels.";
-const BLOCK_FOCUS = 'Judge the effect on further work if only a trace and a file were left of the block. The rules of judging are in `block_rules`.';
-const BLOCK_RULES = `The fields of a block (author, pasted, length, age_turns, current_turn, in_tail, has_file, repeated, first_message, owner_style, row) are signals for your judgement, not rules; the author too: in the session of an agent the messages of the task giver (author task_giver) are the command of that session. Judge whether further work on the owner's tasks will use the literal text of the block, not whether it was needed before. The full text of the block stays in a file and in the transcript, so a mistake is cheap. The levels describe the effect: 3 the task cannot be finished without the literal text of the block, 2 work on the task may come back to its details, 1 the block concerns a finished, abandoned or no task and the start (${BLOCK_HEAD_CHARS} characters), the length and the file stay, 0 it concerns a finished task or none and only a trace with the file stays.`;
 // The version of the question: a verdict made under another wording is none (readBlockVerdicts), its block is asked again.
 function fnv(text, seed = 0x811c9dc5) {
   let h = seed;
@@ -5156,7 +5119,7 @@ function fnv(text, seed = 0x811c9dc5) {
   return h.toString(16).padStart(8, '0');
 }
 const contentHash = (text) => fnv(text) + fnv(text, 0x050c5d1f);
-const BLOCK_QUESTION_VERSION = contentHash([BLOCK_QUESTION, BLOCK_FOCUS, BLOCK_LEVELS.join('\n'), BLOCK_RULES].join('\0')).slice(0, 8);
+const BLOCK_QUESTION_VERSION = contentHash([COMPACTION_HOOK.blocks.question, COMPACTION_HOOK.blocks.focus, COMPACTION_HOOK.blocks.levels.join('\n'), COMPACTION_HOOK.blocks.rules].join('\0')).slice(0, 8);
 
 const BLOCK_FENCE = /^ {0,3}(```|~~~)/;
 // A line that starts a trace of this module or of the compaction (a removed call, pasted text, a moved reply or block, an agent message).
@@ -5330,7 +5293,7 @@ function planBlocks(cfg, messages, trimmed, api, queued, keepFrom, sessionId, ag
 const sessionMap = (map, sessionId, make) => { if (!map.has(sessionId)) map.set(sessionId, make()); return map.get(sessionId); };
 // The settings a verdict depends on besides the text: the private paths a block may not name (a verdict made under other ones is none, and its block is checked again).
 const blockSettings = (cfg) => contentHash(JSON.stringify(cfg.privatePaths ?? []));
-const validVerdict = (v, key, settings) => Boolean(v) && typeof v === 'object' && v.key === key && v.question_version === BLOCK_QUESTION_VERSION && v.settings === settings && Number.isInteger(v.level) && v.level >= 0 && v.level < QUESTION_CRITERIA.length;
+const validVerdict = (v, key, settings) => Boolean(v) && typeof v === 'object' && v.key === key && v.question_version === BLOCK_QUESTION_VERSION && v.settings === settings && Number.isInteger(v.level) && v.level >= 0 && v.level < COMPACTION_HOOK.main.criteria.length;
 
 // One call of `work` for each of `list`, BLOCK_FILE_PARALLEL at a time.
 async function inParallel(list, work) {
@@ -5390,17 +5353,17 @@ function chunksOf(text, size) {
 const jsonBytes = (text) => (text ? utf8Bytes(JSON.stringify(text)) : 0);
 // The question about one block, in the shape the documentation of the endpoint gives: the block and the task by their paths in backticks (`full`, the default). With
 // `shared` the wording and the levels stand once in the state of a request (`block_assessment`) and the question of a block names the block and the short names of the levels.
-const BLOCK_LEVEL_NAMES = BLOCK_LEVELS.map((what) => what.split(':')[0]);
+const BLOCK_LEVEL_NAMES = COMPACTION_HOOK.blocks.levels.map((what) => what.split(':')[0]);
 const sharedWording = (text) => text.replace(/\bthe block\b/, 'the block named in the question');
 function blockQuestion(name, mode = 'full') {
-  if (mode === 'shared') return { type: 'score', instructions: `Rate the block \`blocks.${name}\` by the question and the levels in \`block_assessment\`.`, criteria: BLOCK_LEVEL_NAMES };
+  if (mode === 'shared') return { type: 'score', instructions: COMPACTION_HOOK.blocks.sharedInstructionsTemplate.replaceAll('<NAME>', () => name), criteria: BLOCK_LEVEL_NAMES };
   return {
     type: 'score',
-    instructions: { question: BLOCK_QUESTION.replace('the block', `the block \`blocks.${name}\``), compare: [`\`blocks.${name}\``, '`task`'], focus: BLOCK_FOCUS },
-    criteria: BLOCK_LEVELS.map((what) => ({ what })),
+    instructions: { question: COMPACTION_HOOK.blocks.question.replace('the block', `the block \`blocks.${name}\``), compare: [`\`blocks.${name}\``, '`task`'], focus: COMPACTION_HOOK.blocks.focus },
+    criteria: COMPACTION_HOOK.blocks.levels.map((what) => ({ what })),
   };
 }
-const sharedAssessment = () => ({ block_assessment: { question: sharedWording(BLOCK_QUESTION), levels: BLOCK_LEVELS } });
+const sharedAssessment = () => ({ block_assessment: { question: sharedWording(COMPACTION_HOOK.blocks.question), levels: COMPACTION_HOOK.blocks.levels } });
 // The fields of one block (or one part of it) in the request.
 function blockFields(it, part) {
   const key = it.giver ? 't' : it.author;
@@ -5422,7 +5385,7 @@ function blockHeader(user, windowBytes, extra) {
 // [{state, questions, map: Map question -> {it, nr, z}}]
 function packBlockRequests(items, header, windowBytes, mode = 'full') {
   const shared = mode === 'shared';
-  const budget = Math.max(BLOCK_PART_MIN * 2, windowBytes - utf8Bytes(JSON.stringify(header)) - jsonBytes(BLOCK_RULES) - (shared ? utf8Bytes(JSON.stringify(sharedAssessment())) : 0) - 40);
+  const budget = Math.max(BLOCK_PART_MIN * 2, windowBytes - utf8Bytes(JSON.stringify(header)) - jsonBytes(COMPACTION_HOOK.blocks.rules) - (shared ? utf8Bytes(JSON.stringify(sharedAssessment())) : 0) - 40);
   const fixed = (it) => utf8Bytes(JSON.stringify(blockFields(it, { text: '', nr: 1, z: 2 }))) + utf8Bytes(JSON.stringify(blockQuestion('b999', mode))) + BLOCK_ITEM_OVERHEAD;
   const entries = [];
   for (const it of items) {
@@ -5451,7 +5414,7 @@ function packBlockRequests(items, header, windowBytes, mode = 'full') {
       blocks[q] = blockFields(en.it, en);
       questions[q] = blockQuestion(q, mode);
     });
-    return { state: { ...header, blocks, block_rules: BLOCK_RULES, ...(shared ? sharedAssessment() : {}) }, questions, map };
+    return { state: { ...header, blocks, block_rules: COMPACTION_HOOK.blocks.rules, ...(shared ? sharedAssessment() : {}) }, questions, map };
   });
 }
 
@@ -5515,9 +5478,9 @@ async function askBlockVerdicts($, cfg, items, opts) {
       }
       for (const [q, en] of requests[k].map) {
         const s = scoreOf(r.value[q]);
-        const scaled = s === undefined ? NaN : s * (QUESTION_CRITERIA.length - 1);
+        const scaled = s === undefined ? NaN : s * (COMPACTION_HOOK.main.criteria.length - 1);
         const level = Math.round(scaled); // a fractional score rounds to the nearest level; the verdicts of the field made before the whole-number check existed show exactly these level bands
-        if (!(level >= 0 && level < QUESTION_CRITERIA.length)) continue; // no number, out of the scale, or a failed request still gives no verdict
+        if (!(level >= 0 && level < COMPACTION_HOOK.main.criteria.length)) continue; // no number, out of the scale, or a failed request still gives no verdict
         const row = levels.get(en.it) ?? { done: 0, z: en.z, max: -1, noul: 0 };
         row.done++;
         row.max = Math.max(row.max, level);
@@ -6107,7 +6070,7 @@ async function askTie($, cfg, group, ctx) {
       : { ...blockFields(x.item, { text: x.item.body, nr: 1, z: 1 }) });
   const windowBytes = windowBytesOf(cfg);
   const header = blockHeader(ctx.user, windowBytes, { f2: { goal_tokens: Math.round(ctx.goal), to_remove_tokens: Math.round(ctx.restNeed), ...(ctx.rateOnly ? {} : { tie_group: true }) } });
-  const budget = Math.max(BLOCK_PART_MIN * 2, windowBytes - utf8Bytes(JSON.stringify(header)) - jsonBytes(BLOCK_RULES) - 40);
+  const budget = Math.max(BLOCK_PART_MIN * 2, windowBytes - utf8Bytes(JSON.stringify(header)) - jsonBytes(COMPACTION_HOOK.blocks.rules) - 40);
   const requests = [];
   let cur;
   for (const n of named) {
@@ -6138,9 +6101,9 @@ async function askTie($, cfg, group, ctx) {
       const questions = {};
       for (const { n, fields } of req.items) {
         items[n.name] = fields;
-        questions[n.name] = { type: 'score', instructions: `${F2_QUESTION} The item is \`items.${n.name}\`.`, criteria: BLOCK_LEVELS.map((what) => ({ what })) };
+        questions[n.name] = { type: 'score', instructions: `${F2_QUESTION} The item is \`items.${n.name}\`.`, criteria: COMPACTION_HOOK.blocks.levels.map((what) => ({ what })) };
       }
-      const r = await trackJevUsage(cfg, 'second_round', withDeadline($, askJevQueued($, cfg, { ...header, items, block_rules: BLOCK_RULES }, questions, Math.min(ctx.deadline, t0 + timeoutMs)), timeoutMs));
+      const r = await trackJevUsage(cfg, 'second_round', withDeadline($, askJevQueued($, cfg, { ...header, items, block_rules: COMPACTION_HOOK.blocks.rules }, questions, Math.min(ctx.deadline, t0 + timeoutMs)), timeoutMs));
       if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
       noteJevUsage(cfg, 'second_round', r);
       const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });

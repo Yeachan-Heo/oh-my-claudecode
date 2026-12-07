@@ -57,6 +57,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { POINT_PRIORITY as REGISTRY_POINT_PRIORITY } from "./jev-points.mjs";
 
 /** Seconds a breaker stays open when the response gives no usable Retry-After. */
 export const BREAKER_SECONDS = {
@@ -114,24 +115,11 @@ const LOCK_KILL_MARGIN_MS = 40;
 /**
  * Priority of each judgment point under OMC_JEV_MAX_RPM. Gate and routing
  * decisions are high, prompt classification medium, advisory detectors low.
- * A point missing here is medium. Mirror of the point registry
- * (src/hooks/jev/points.ts); the test suite checks that every registered
- * point has an entry.
+ * A point missing here is medium; the test suite checks that every registered
+ * point has an entry. Read from the judgment-point registry
+ * (scripts/lib/jev-points.mjs).
  */
-export const POINT_PRIORITY = {
-  "model-routing": "high",
-  "loop-continuation": "high",
-  "ralph-verdict": "high",
-  intent: "medium",
-  "skill-trigger": "medium",
-  "task-size": "medium",
-  "slop-warning": "low",
-  "learner-extraction": "low",
-  "simplifier-trigger": "low",
-  "context-pruning": "low",
-  // Resolved by hooks/jev-compaction.mjs, which mirrors this file's rules (a hooks module cannot import Node).
-  compaction: "medium",
-};
+export const POINT_PRIORITY = REGISTRY_POINT_PRIORITY;
 /**
  * Share of the minute's limit a priority may use: low points stop at 60 % and
  * medium at 85 %, so the last 40 % of the minute stays for medium and high
