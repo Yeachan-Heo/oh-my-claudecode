@@ -37,8 +37,9 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together: a run o
 // The tokenizer never throws on bad input: unterminated constructs end at the end of the text with closed: false.
 // 'ambiguous' marks an arithmetic expression that bash may read two ways or cannot end: the end of $[...], $((...)) or (( )) differs
 // when an apostrophe is a quote and when it is data, or one reading finds no end (for $((...)) and (( )): the scan reaches
-// ARITH_SCAN_MAX characters, the budget or the end of the text first). It also marks a backslash-newline inside $[, $(( or ((, which
-// bash joins before it reads the opener and this lexer does not. The parse keeps the reading with the apostrophe as data.
+// ARITH_SCAN_MAX characters, the budget or the end of the text first). It also marks a backslash-newline inside $[, $(( or ((, or
+// between $ and ', which bash joins before it reads the opener (or the ANSI-C word) and this lexer does not. The parse keeps the reading
+// with the apostrophe as data.
 // ---------------------------------------------------------------------------------------------------------------------------
 
 const BASH_META = new Set([' ', '\t', '\n', ';', '&', '|', '<', '>', '(', ')']);
@@ -383,12 +384,14 @@ class BashLexer {
   dollar(quoted = false) {
     const s = this.s;
     const start = this.i;
-    // bash joins a backslash-newline inside $[ or $(( before it reads the opener; this lexer does not, so the text is refused here.
+    // bash joins a backslash-newline inside $[, $(( or $' before it reads the opener (a $'...' is ANSI-C there); this lexer does not, so the
+    // text is refused here. Inside double quotes and here-document bodies $' is not ANSI-C; the refusal there is a cost, not a missed push.
     const one = skipJoins(s, start + 1);
     const two = skipJoins(s, one + 1);
     const joinedBracket = s[one] === '[' && one > start + 1;
     const joinedArith = s[one] === '(' && s[two] === '(' && (one > start + 1 || two > one + 1);
-    if (joinedBracket || joinedArith) this.errors.push({ kind: 'ambiguous', what: joinedBracket ? '$[' : '$((', start });
+    const joinedAnsi = s[one] === "'" && one > start + 1;
+    if (joinedBracket || joinedArith || joinedAnsi) this.errors.push({ kind: 'ambiguous', what: joinedBracket ? '$[' : joinedArith ? '$((' : "$'", start });
     const d = s[this.i + 1];
     if (d === '(') {
       if (s[this.i + 2] === '(') {
