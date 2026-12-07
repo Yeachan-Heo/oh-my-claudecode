@@ -216,13 +216,23 @@ describe('git-guardrails hook', () => {
     ['git clean <(true) -fd', 'git clean -f'],
     ['{ git push; }', 'git push'],
     ['time { git push; }', 'git push'],
-    // A function whose body is a brace group, called: bash runs git push. The three rows below are blocked as well,
+    // A function whose body is a brace group, called: bash runs git push. The last three rows are blocked as well,
     // though bash does not run git there (a definition alone; `{` as an argument of command; `{` as a command word after
     // an assignment), and they stay pinned as blocks.
     ['f() { git push; }; f', 'git push'],
     ['f() { git push; }', 'git push'],
     ['command { git push; }', 'git push'],
     ['A=1 { git push; }', 'git push'],
+    // A brace group as the command of shell -c text and of an if body: bash runs git push. A quoted `{` and a brace
+    // group under a wrapper (sudo, env, exec, nohup) name a command that fails, so git does not run; they are pinned
+    // as blocks.
+    ["bash -c '{ git push; }'", 'git push'],
+    ['if x; then { git push; }; fi', 'git push'],
+    ['"{" git push', 'git push'],
+    ['sudo { git push; }', 'git push'],
+    ['env { git push; }', 'git push'],
+    ['exec { git push; }', 'git push'],
+    ['nohup { git push; }', 'git push'],
     ['{fd}>x git push', 'git push'],
     ['git {fd}>x push', 'git push'],
     // Blocked today and kept blocked: no allow may replace a block. Some of these blocks come from the splitter's
