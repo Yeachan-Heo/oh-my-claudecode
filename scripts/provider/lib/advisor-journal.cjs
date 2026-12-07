@@ -305,8 +305,9 @@ function status({ path, windowHours = 5, now = Date.now() }) {
   const inWindow = [];
   for (const p of pairs.values()) { const t = consultationTime(p); if (Number.isFinite(t) && t >= boundary && t <= now) inWindow.push(p); }
   for (const w of endsWithoutId) { const t = Date.parse(w.ts); if (Number.isFinite(t) && t >= boundary && t <= now) inWindow.push({ end: w }); }
-  const stat = { consultations_total: inWindow.length, delivered: 0, refusals: 0, errors: 0, advice_unavailable: 0, other: 0, orphaned: 0, duplicate_ends: duplicateEnds, broken_rows: broken, cost_usd_total: 0, tokens_in_total: 0, tokens_out_total: 0, statuses: {}, events: {} };
-  const bump = (map, k) => { map[k] = (map[k] || 0) + 1; };
+  const stat = { consultations_total: inWindow.length, delivered: 0, refusals: 0, errors: 0, advice_unavailable: 0, other: 0, orphaned: 0, duplicate_ends: duplicateEnds, broken_rows: broken, cost_usd_total: 0, tokens_in_total: 0, tokens_out_total: 0, statuses: Object.create(null), events: Object.create(null) };
+  // statuses and events are values read from the journal: their keys have no prototype, so a value such as __proto__ or constructor is plain data
+  const bump = (map, k) => { map[k] = (Object.hasOwn(map, k) ? map[k] : 0) + 1; };
   for (const p of inWindow) {
     const k = p.end;
     if (!k) continue; // orphaned starts are counted below over the whole file
