@@ -6,8 +6,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { breakerSettings, minuteKey } from '../../../scripts/lib/jev-breaker.mjs';
 import { parseJevConfig } from '../../hooks/jev/config.js';
+import { jevEnvironment } from '../../hooks/jev/live-state.js';
 import { WORKSPACE_MARKER } from '../../lib/worktree-paths.js';
-import { collectJevStatus, holdsPartOfKey, jevEnvironment, jevStatusCommand, renderJevStatus, shownJson, shownLine, withheldText, withholdKeyFragments, type JevRegistry } from '../commands/jev-status.js';
+import { collectJevStatus, holdsPartOfKey, jevStatusCommand, renderJevStatus, shownJson, shownLine, withheldText, withholdKeyFragments, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-test-SECRET-KEY-8f3a2c91';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
@@ -131,6 +132,16 @@ describe('collectJevStatus', () => {
   it('reports off with the reason when no key is set', () => {
     const status = collectJevStatus(envFor({ OMC_JEV: 'intent:active' }), NOW);
     expect(status).toMatchObject({ state: 'off', reason: 'TYPESAFE_API_KEY is not set', apiKey: 'missing' });
+  });
+
+  it('a literal loopback endpoint is on with no key; without OMC_JEV its off reason is the points, not the key', () => {
+    const loopback = 'http://127.0.0.1:9/v1/systemone';
+    const on = collectJevStatus(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: loopback }), NOW);
+    expect(on.state).not.toBe('off');
+    expect(on.reason).toBeNull();
+    expect(on).toMatchObject({ apiKey: 'missing' });
+    const idle = collectJevStatus(envFor({ OMC_JEV_ENDPOINT: loopback }), NOW);
+    expect(idle).toMatchObject({ state: 'off', reason: 'no point is enabled (set OMC_JEV)', apiKey: 'missing' });
   });
 
   it('reports off with the reason when OMC_JEV=off, even with a key', () => {

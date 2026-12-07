@@ -487,7 +487,7 @@ Use the HUD for live observability and the current session/replay artifacts for 
 **Jev** brings calibrated decision-making to OMC's orchestration. Enable it with environment variables:
 
 ```bash
-export TYPESAFE_API_KEY="sk-..."              # Jev API key (required)
+export TYPESAFE_API_KEY="sk-..."              # Jev API key (required unless OMC_JEV_ENDPOINT is 127.0.0.1 or [::1])
 export OMC_JEV="all:active"                    # All judgment points active
 export OMC_JEV_TIMEOUT_MS="2000"               # Per-call timeout (default: 2000ms)
 ```

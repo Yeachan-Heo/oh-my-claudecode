@@ -1,12 +1,15 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createServer, type Server } from 'node:http';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
+import type { AddressInfo } from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseJevConfig } from '../../hooks/jev/config.js';
 import { diagnoseJev, doctorJevCommand, type JevCheck } from '../commands/doctor-jev.js';
-import { holdsPartOfKey, jevEnvironment, withheldText, type JevRegistry } from '../commands/jev-status.js';
+import { jevEnvironment } from '../../hooks/jev/live-state.js';
+import { holdsPartOfKey, withheldText, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-probe-SECRET-KEY-6d5c4b3a';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
@@ -47,6 +50,23 @@ function fakeFetch(respond: (init: RequestInit) => Promise<Response> | Response)
 
 function status(response: number): () => Response {
   return () => new Response(null, { status: response });
+}
+
+/** A loopback server that reads each request and answers `status`, with a Location header when `location` is given; `hits` counts its requests. */
+async function listenLoopback(servers: Server[], status: number, location?: string): Promise<{ url: string; hits: () => number }> {
+  let hits = 0;
+  const server = createServer((req, res) => {
+    hits += 1;
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(status, location === undefined ? {} : { location });
+      res.end();
+    });
+  });
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  return { url: `http://127.0.0.1:${port}/v1/systemone`, hits: () => hits };
 }
 
 /** The environment of a child process: the process environment without the Jev variables, then `values`. */
@@ -134,7 +154,24 @@ describe('diagnoseJev', () => {
     const { fetchFn, calls } = fakeFetch(status(302));
     const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn);
     expect(calls[0].init.redirect).toBe('manual');
-    expect(checkOf(checks, 'probe').message).toBe('HTTP 302: redirect not followed, so the key was not sent to the new address');
+    expect(checkOf(checks, 'probe').message).toBe('HTTP 302: redirect not followed, so the probe failed and the key was not sent to the new address');
+  });
+
+  it.each([307, 308])('a %i from a loopback endpoint fails the probe, and the address it names gets no request', async (code) => {
+    const servers: Server[] = [];
+    try {
+      const elsewhere = await listenLoopback(servers, 200);
+      const redirecting = await listenLoopback(servers, code, elsewhere.url);
+      const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: redirecting.url }), fetch);
+      expect(checkOf(checks, 'probe')).toMatchObject({ status: 'warn', message: `HTTP ${code}: redirect not followed, so the probe failed` });
+      expect(redirecting.hits()).toBe(1);
+      expect(elsewhere.hits()).toBe(0);
+    } finally {
+      for (const server of servers) {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
   });
 
   it('reports a network failure by its error code, never by the message', async () => {
@@ -333,6 +370,30 @@ describe('diagnoseJev', () => {
       status: 'warn',
       message: 'TYPESAFE_API_KEY is not set (in the process environment or the env block of settings.json): no Jev request can be sent',
     });
+    expect(checkOf(checks, 'probe')).toMatchObject({ status: 'skip', message: 'not sent: no key' });
+  });
+
+  it('a literal loopback endpoint needs no key: the probe goes out with no Authorization header and the key check does not warn', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const checks = await diagnoseJev(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' }), fetchFn);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].init.headers).toEqual({ 'Content-Type': 'application/json' });
+    expect(checkOf(checks, 'key')).toMatchObject({ status: 'ok' });
+    expect(checkOf(checks, 'probe')).toMatchObject({ status: 'ok' });
+    expect(checkOf(checks, 'probe').message).not.toContain('key accepted');
+  });
+
+  it('a loopback endpoint with a key still gets no key in the probe', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    await diagnoseJev(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://[::1]:9/v1/systemone', TYPESAFE_API_KEY: KEY }), fetchFn);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].init.headers).toEqual({ 'Content-Type': 'application/json' });
+  });
+
+  it('localhost without a key is not probed: only the literal loopback addresses need no key', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const checks = await diagnoseJev(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://localhost:9/v1/systemone' }), fetchFn);
+    expect(calls).toHaveLength(0);
     expect(checkOf(checks, 'probe')).toMatchObject({ status: 'skip', message: 'not sent: no key' });
   });
 
@@ -655,6 +716,17 @@ describe('the settings file that cannot be read, in the doctor', () => {
     ]);
     expect(run.probes).toBe(0);
     expect(run.stderr.join('\n')).not.toContain(KEY.slice(-8));
+  });
+
+  it('exits 1 with the same read error for a literal loopback endpoint with no key, and sends no probe', async () => {
+    const run = await runAsCli((path) => writeFileSync(path, '{broken'), { OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' });
+
+    expect(run.exitCode).toBe(1);
+    expect(run.stderr).toEqual([
+      `[OMC] Failed to load Jev configuration: settings file ${run.settingsPath} cannot be read, or is not a JSON object whose env block, if any, is an object`,
+    ]);
+    expect(run.stdout).toEqual([]);
+    expect(run.probes).toBe(0);
   });
 
   it('does not fail on a settings file that does not exist: exit 0, and the key is reported missing', async () => {

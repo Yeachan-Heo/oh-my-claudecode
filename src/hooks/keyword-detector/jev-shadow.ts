@@ -9,8 +9,8 @@
  * and always decides; Jev's answer is only recorded for later comparison.
  * resolveJudgment never rejects on the Jev path, so callers fire these
  * without awaiting them — prompt submission latency is unchanged. With
- * TYPESAFE_API_KEY unset the resolver short-circuits to the twin with zero
- * HTTP calls.
+ * TYPESAFE_API_KEY unset (and no literal loopback endpoint) the resolver
+ * short-circuits to the twin with zero HTTP calls.
  */
 
 import {
