@@ -624,6 +624,29 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     expect(readLog(context, 'applied.jsonl')).toEqual([]);
   }, 90_000);
 
+  it('task-size: an active answer without a readable choice leaves the size to the classifier, which drops ralph for a small prompt with no prefix', async () => {
+    // "typo" is a small signal, so the classifier rates the prompt small; the TypeScript bridge drops ralph for it too.
+    const prompt = 'ralph fix a typo';
+    const env = { OMC_JEV_TASK_SIZE_NOTICE: '1' };
+    for (const answer of [{ type: 'choice', confidence: 0.95 }, { type: 'choice', choice: 42, confidence: 0.95 }]) {
+      stubAnswers = { 'task-size': answer };
+      const context = makeContext();
+      const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt }, 'task-size', env);
+      expect(JSON.stringify(output)).toContain('[TASK-SIZE: SMALL] Heavy orchestration mode(s) suppressed: ralph');
+      expect(JSON.stringify(output)).toContain('Reason: the Jev answer had no readable choice; heuristic:');
+      expect(JSON.stringify(output)).not.toContain('MAGIC KEYWORD: RALPH');
+      expect(readLog(context, 'applied.jsonl')).toEqual([]);
+    }
+  }, 90_000);
+
+  it('task-size: a readable large answer keeps ralph for the same small prompt', async () => {
+    stubAnswers = { 'task-size': { type: 'choice', choice: 'large', confidence: 0.95 } };
+    const context = makeContext();
+    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: 'ralph fix a typo' }, 'task-size', { OMC_JEV_TASK_SIZE_NOTICE: '1' });
+    expect(JSON.stringify(output)).not.toContain('suppressed: ralph');
+    expect(JSON.stringify(output)).toContain('[MAGIC KEYWORD: RALPH]');
+  }, 90_000);
+
   it('task-size: no line for heavy modes that a winning size prefix dropped (OMC_JEV_TASK_SIZE_PREFIX_WINS)', async () => {
     const prompt = 'quick: ralph fix the typo in the readme';
     const env = { OMC_JEV_TASK_SIZE_PREFIX_WINS: '1', OMC_JEV_TASK_SIZE_NOTICE: '1' };

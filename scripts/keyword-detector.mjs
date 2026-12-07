@@ -2479,9 +2479,11 @@ async function main() {
     for (const name of slashAnywhereKeywords) slashInvokedByAnyRule.add(name);
 
     // Filter heavy keywords if task-size is 'small' (issue #4805)
-    // Only suppress when enabled, confidence >= 0.9, and the heuristic says
-    // small or the prompt has an explicit size prefix (with
-    // OMC_JEV_TASK_SIZE_PREFIX_WINS=1 a classifier prefix alone is enough).
+    // Only suppress when enabled, and either a readable Jev choice of small with
+    // confidence >= 0.9 and the heuristic saying small or the prompt having an explicit
+    // size prefix (with OMC_JEV_TASK_SIZE_PREFIX_WINS=1 a classifier prefix alone is
+    // enough), or an active answer without a readable choice and the classifier saying
+    // small: the classifier decides then, as the TypeScript bridge does.
     // - NEVER suppress slash-invoked modes (with OMC_JEV_TASK_SIZE_SLASH_ANYWHERE=1
     //   a slash command anywhere in the prompt counts)
     // With OMC_JEV_TASK_SIZE_NOTICE=1 the outcome is reported in additionalContext:
@@ -2499,18 +2501,17 @@ async function main() {
     // whatever size Jev answers.
     const classifierSizePrefix = isTaskSizePrefixWinsEnabled() && heuristicTaskSize?.hasEscapeHatch === true;
     const taskSizeSlashAnywhere = isTaskSizeSlashAnywhereEnabled();
+    // The classifier (the heuristic twin) decides when the active answer has no readable choice.
+    const heuristicSaysSmall = Boolean(sizeTwin && (sizeTwin.size === 'small' || sizeTwin.size === 'quick'));
     if (
       taskSizeDetectionConfig.enabled &&
       taskSizeDetectionConfig.suppressHeavyModesForSmallTasks &&
       ((jevTaskSizeResult &&
-        jevTaskSizeResult.size === 'small' &&
-        jevTaskSizeResult.confidence >= 0.9) ||
-        (classifierSizePrefix && jevAnswerActive))
+        ((jevTaskSizeResult.size === 'small' && jevTaskSizeResult.confidence >= 0.9) || classifierSizePrefix)) ||
+        (!jevTaskSizeResult && jevAnswerActive && heuristicSaysSmall))
     ) {
       // Check if prompt has a size prefix like "quick:"
       const hasSizePrefix = /^\s*(?:quick|small|tiny|minimal|fast|speed|urgent):/i.test(cleanPrompt);
-      // Check if heuristic classifyTaskSize also says small
-      const heuristicSaysSmall = sizeTwin && (sizeTwin.size === 'small' || sizeTwin.size === 'quick');
       
       // Only suppress if BOTH conditions are true: confidence >= 0.9 AND (heuristic small OR size prefix)
       // (a classifier prefix under OMC_JEV_TASK_SIZE_PREFIX_WINS makes the heuristic say small)
@@ -2535,9 +2536,9 @@ async function main() {
         const prefixWon = classifierSizePrefix &&
           !(jevTaskSizeResult?.size === 'small' && jevTaskSizeResult.confidence >= 0.9);
         // A size prefix that won over another answer (OMC_JEV_TASK_SIZE_PREFIX_WINS) dropped the
-        // modes, not Jev's small answer: no applied line.
+        // modes, not Jev's small answer: no applied line. Without a readable choice Jev decided nothing: no applied line either.
         const suppressedForSize = keywordsBeforeSize.filter((name) => !resolved.some((match) => match.name === name));
-        if (suppressedForSize.length > 0 && !prefixWon) {
+        if (suppressedForSize.length > 0 && !prefixWon && jevTaskSizeResult) {
           recordJevApplied('task-size', { size: jevTaskSizeResult.size, confidence: jevTaskSizeResult.confidence, suppressed: suppressedForSize });
         }
         const prefixDetail = jevTaskSizeResult
@@ -2545,9 +2546,11 @@ async function main() {
           : 'the Jev answer had no readable choice';
         suppressionReason = prefixWon
           ? `size prefix "${heuristicTaskSize.escapePrefixUsed}" (${prefixDetail})`
-          : heuristicSaysSmall
-            ? `Jev active-mode classification: small (confidence ${jevSizeConfidence}); heuristic: ${sizeTwin.reason}`
-            : `Jev active-mode classification: small (confidence ${jevSizeConfidence}); size prefix in the prompt`;
+          : !jevTaskSizeResult
+            ? `the Jev answer had no readable choice; heuristic: ${sizeTwin.reason}`
+            : heuristicSaysSmall
+              ? `Jev active-mode classification: small (confidence ${jevSizeConfidence}); heuristic: ${sizeTwin.reason}`
+              : `Jev active-mode classification: small (confidence ${jevSizeConfidence}); size prefix in the prompt`;
       } else if (taskSizeNotice) {
         const heuristicSize = sizeTwin?.size ?? 'unknown';
         keptHeavy.push(...heavyInResolved().map((name) => `${name} (the heuristic rates the task ${heuristicSize} and the prompt has no size prefix)`));
