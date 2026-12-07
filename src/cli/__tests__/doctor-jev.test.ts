@@ -6,11 +6,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseJevConfig } from '../../hooks/jev/config.js';
 import { diagnoseJev, doctorJevCommand, type JevCheck } from '../commands/doctor-jev.js';
-import { holdsPartOfKey, jevEnvironment, type JevRegistry } from '../commands/jev-status.js';
+import { holdsPartOfKey, jevEnvironment, withheldText, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-probe-SECRET-KEY-6d5c4b3a';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
-const WITHHELD = '[withheld: it holds part of the key]';
+// The placeholder of every key these tests use: none of those keys holds it.
+const WITHHELD = '[withheld]';
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
 const DOCTOR_URL = pathToFileURL(join(REPO_ROOT, 'src', 'cli', 'commands', 'doctor-jev.ts')).href;
@@ -276,7 +277,7 @@ describe('diagnoseJev', () => {
     expect(JSON.parse(String(calls[0].init.body)).model).toBe(`jev-${KEY}`);
     expect(checkOf(checks, 'model')).toMatchObject({
       status: 'info',
-      message: '[withheld: it holds part of the key] accepted by the endpoint (the body is empty, so no served model is read and the calibration is not compared)',
+      message: `${WITHHELD} accepted by the endpoint (the body is empty, so no served model is read and the calibration is not compared)`,
     });
     const text = JSON.stringify(checks);
     for (const fragment of [KEY, ...fragments(KEY, 8)]) {
@@ -289,7 +290,7 @@ describe('diagnoseJev', () => {
     const checks = await diagnoseJev(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: `https://jev.example.test/${KEY}/v1`, TYPESAFE_API_KEY: KEY }), fetchFn);
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe(`https://jev.example.test/${KEY}/v1`);
-    expect(checkOf(checks, 'endpoint')).toMatchObject({ status: 'ok', message: '[withheld: it holds part of the key]' });
+    expect(checkOf(checks, 'endpoint')).toMatchObject({ status: 'ok', message: WITHHELD });
     const text = JSON.stringify(checks);
     for (const fragment of [KEY, ...fragments(KEY, 8)]) {
       expect(text).not.toContain(fragment);
@@ -498,14 +499,13 @@ describe('the key check of the doctor, beyond the endpoint and the model', () =>
     }
   });
 
-  it('keeps the status of every check a word and prints no undefined when the key is a short word', async () => {
+  it('withholds every status that the key equals, and prints no undefined when the key is a short word', async () => {
     const env = envFor({ ...enabled, TYPESAFE_API_KEY: 'ok' });
     const checks = await diagnoseJev(env, fakeFetch(status(200)).fetchFn);
-    for (const check of checks) expect(['ok', 'info', 'warn', 'skip']).toContain(check.status);
+    for (const check of checks) expect(['info', 'warn', 'skip', WITHHELD]).toContain(check.status);
+    expect(checkOf(checks, 'key').status).toBe(WITHHELD);
 
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-    expect(await doctorJevCommand({}, env, fakeFetch(status(200)).fetchFn)).toBe(0);
-    const printed = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    const printed = await printedFor('ok', false);
     expect(printed).not.toContain('undefined');
   });
 });
@@ -728,6 +728,66 @@ describe('the label, the heading and the mark that the key equals, in the doctor
 
     expect(calls).toHaveLength(0);
     expect(errors).toEqual([WITHHELD]);
+  });
+});
+
+/** Words the output prints, each of them a value a key may equal: the output must not show such a key in any form. */
+const COLLIDING_KEYS = ['key', 'set', 'withheld', 'ok', 'unset', '***', '[withheld]'];
+
+/** The shape of a JSON value: its property names at every depth, each other value replaced by the word leaf. */
+function shapeOf(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(shapeOf);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, shapeOf(item)]));
+  }
+  return 'leaf';
+}
+
+/** Every string value of a JSON value, at any depth. */
+function stringsOf(value: unknown): string[] {
+  if (typeof value === 'string') return [value];
+  if (Array.isArray(value)) return value.flatMap(stringsOf);
+  if (value !== null && typeof value === 'object') return Object.values(value).flatMap(stringsOf);
+  return [];
+}
+
+/** What `omc doctor jev` prints with the enabled Jev variables and the key `key`: the text, or the JSON when `json` is set. */
+async function printedFor(key: string, json: boolean): Promise<string> {
+  const printed: string[] = [];
+  vi.spyOn(console, 'log').mockImplementation((line: unknown) => {
+    printed.push(String(line));
+  });
+  expect(await doctorJevCommand({ json }, envFor({ ...enabled, TYPESAFE_API_KEY: key }), fakeFetch(status(200)).fetchFn)).toBe(0);
+  return printed.join('\n');
+}
+
+describe('a key equal to a word the doctor prints', () => {
+  it.each([
+    ['key', '[withheld]'],
+    ['set', '[withheld]'],
+    ['ok', '[withheld]'],
+    ['unset', '[withheld]'],
+    ['withheld', '***'],
+    ['[withheld]', '***'],
+    ['***', '[withheld]'],
+    [KEY, '[withheld]'],
+  ])('the placeholder for the key %s is %s', (key, placeholder) => {
+    expect(withheldText(key)).toBe(placeholder);
+  });
+
+  it.each(COLLIDING_KEYS)('withholds the key %s in the text and in the JSON, and keeps the shape of the checks', async (key) => {
+    const text = await printedFor(key, false);
+    const json = await printedFor(key, true);
+    for (const line of text.split('\n')) expect(holdsPartOfKey(line, key)).toBe(false);
+    for (const value of stringsOf(JSON.parse(json))) expect(holdsPartOfKey(value, key)).toBe(false);
+    expect(holdsPartOfKey(withheldText(key), key)).toBe(false);
+    expect(shapeOf(JSON.parse(json))).toEqual(shapeOf(JSON.parse(await printedFor('unrelated-key-0987', true))));
+  });
+
+  it('withholds the message of the key check, which holds the word set, in the JSON and in the text', async () => {
+    const json = JSON.parse(await printedFor('set', true)) as { checks: JevCheck[] };
+    expect(json.checks.find((check) => check.id === 'key')).toMatchObject({ status: 'ok', message: WITHHELD });
+    expect(await printedFor('set', false)).toContain(`key: ${WITHHELD}`);
   });
 });
 

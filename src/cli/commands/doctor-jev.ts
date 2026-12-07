@@ -7,9 +7,9 @@
  * never shows the key, a part of it, or the body of a response. The name of the model that a 2xx
  * answer names is shown as the log shows it (servedModelForLog), or withheld when it holds the key
  * or is not a plain name; it is compared with the calibration version of the enabled points
- * (scripts/lib/jev-points.mjs). Every check passes withholdKeyFragments before it is returned, and every line of the
- * text, the heading and the error line pass shownLine, and each status mark is checked on its own, so no check shows a part
- * of the key, whatever field it came from. A notice that the state
+ * (scripts/lib/jev-points.mjs). Every check passes withholdKeyFragments before it is returned, so its id, status and message
+ * are checked whatever the field. Every line of the text, the heading and the error line pass shownLine, so no line shows a
+ * part of the key. A notice that the state
  * directories both exist passes keyCheckedWarning before it is printed.
  */
 
@@ -18,7 +18,7 @@ import { parseJevConfig, type JevConfig } from '../../hooks/jev/config.js';
 import { serializeQuestions } from '../../hooks/jev/client.js';
 import type { JevQuestions } from '../../hooks/jev/types.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
-import { displayEndpoint, jevEnvironment, jevPointStates, keyCheckedWarning, NOT_RECORDED, WITHHELD_TEXT, shownLine, shownUnlessKey, holdsPartOfKey, withholdKeyFragments, type JevPointStatus, type JevRegistry, type JevSettingsFile } from './jev-status.js';
+import { displayEndpoint, jevEnvironment, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownLine, shownUnlessKey, holdsPartOfKey, withholdKeyFragments, type JevPointStatus, type JevRegistry, type JevSettingsFile } from './jev-status.js';
 
 const PROBE_QUESTIONS: JevQuestions = {
   probe: {
@@ -307,13 +307,14 @@ const MARK: Record<JevCheck['status'], string> = {
 };
 
 /**
- * The checks as text. Each line is checked as printed against the key, so the id and the message are checked together.
- * The heading is checked the same way, and a status mark that the key equals is withheld, since the mark is printed too.
+ * The checks as text, from the checks that diagnoseJev returns: their status is already withheld, so a status that the key
+ * equals is the placeholder, and it is printed as it is. Each line is checked as printed against the key, so the id and the
+ * message are checked together. The heading is checked the same way.
  */
 function renderChecks(checks: JevCheck[], apiKey: string | null): string {
   const lines = [colors.bold(shownLine('Jev configuration diagnosis', apiKey))];
   for (const check of checks) {
-    const mark = holdsPartOfKey(check.status, apiKey) ? WITHHELD_TEXT : MARK[check.status];
+    const mark = check.status in MARK ? MARK[check.status] : check.status;
     lines.push(`  ${mark} ${shownLine(`${check.id}: ${check.message}`, apiKey)}`);
   }
   return lines.join('\n');

@@ -120,25 +120,30 @@ export function displayEndpoint(endpoint: string): string {
   }
 }
 
-/** What a string that holds part of the API key shows in place of its text. */
-export const WITHHELD_TEXT = '[withheld: it holds part of the key]';
+/**
+ * The placeholder candidates, in order of preference. A text that holds part of the API key is replaced by the first candidate
+ * that holds no part of that key (withheldText). The candidates use different characters.
+ */
+const WITHHELD_CANDIDATES = ['[withheld]', '***', '###', '~~~'];
 
 /**
- * The fields whose values the code sets from a closed list (a state, a status, a name, an id, the key's presence). They
- * are not checked: a key equal to one of those words must not turn `state: 'active'` into a placeholder or make
- * `API key: missing` read as a fact it is not.
+ * What a text that holds part of the API key shows in place of it: the first candidate that holds no part of the key, or the
+ * empty text when none does.
  */
-const FIXED_FIELDS = new Set(['apiKey', 'state', 'status', 'registryStatus', 'name', 'id']);
+export function withheldText(apiKey: string | null): string {
+  return WITHHELD_CANDIDATES.find((candidate) => !holdsPartOfKey(candidate, apiKey)) ?? '';
+}
 
-/** The text as it may be shown: the text itself, or a placeholder when it holds part of the API key. */
+/** The text as it may be shown: the text itself, or the placeholder when it holds part of the API key. */
 export function shownUnlessKey(text: string, apiKey: string | null): string {
-  return holdsPartOfKey(text, apiKey) ? WITHHELD_TEXT : text;
+  return holdsPartOfKey(text, apiKey) ? withheldText(apiKey) : text;
 }
 
 /**
  * The check of the values the Jev commands return or print: at any depth of `value`, a string or a number that holds part
- * of the API key becomes the placeholder (a number as its digits). Booleans and null pass unchanged, and `value` is not
- * changed. Property names and the fixed fields (FIXED_FIELDS) are not checked. A text that is composed from several
+ * of the API key becomes the placeholder (a number as its digits). Every value is checked, the fixed ones too: a state, a
+ * status, a name, an id and the key's presence. Booleans and null pass unchanged, and `value` is not changed. Property
+ * names are not checked, so the shape of the object does not depend on the key. A text that is composed from several
  * fields is checked where it is printed (renderJevStatus, renderChecks).
  */
 export function withholdKeyFragments<T>(value: T, apiKey: string | null): T {
@@ -147,31 +152,32 @@ export function withholdKeyFragments<T>(value: T, apiKey: string | null): T {
 
 function withheld(value: unknown, apiKey: string | null): unknown {
   if (typeof value === 'string') return shownUnlessKey(value, apiKey);
-  if (typeof value === 'number') return holdsPartOfKey(String(value), apiKey) ? WITHHELD_TEXT : value;
+  if (typeof value === 'number') return holdsPartOfKey(String(value), apiKey) ? withheldText(apiKey) : value;
   if (Array.isArray(value)) return value.map((item) => withheld(item, apiKey));
   if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.entries(value).map(([name, item]) => [name, FIXED_FIELDS.has(name) ? item : withheld(item, apiKey)]),
-    );
+    return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, withheld(item, apiKey)]));
   }
   return value;
 }
 
 /**
  * One line of the text output, checked as printed: when it holds part of the API key, the text after its first ': ' is
- * replaced and the label stays, so a value that several fields make up when they are joined is not shown either. The label
- * stays only when it holds no part of the key itself (a key equal to a label word, such as API in `API key: `, is held by
- * the label), and the text after it holds part of the key on its own: a key run that starts in the label and ends in the
- * text would leave its first characters in view. Otherwise the whole line is withheld.
+ * replaced by the placeholder and the label stays, so a value that several fields make up when they are joined is not shown
+ * either. The label stays only when it holds no part of the key itself (a key equal to a label word, such as API in
+ * `API key: `, is held by the label), and the text after it holds part of the key on its own: a key run that starts in the
+ * label and ends in the text would leave its first characters in view. The line that results is checked once more, since the
+ * label and the placeholder can make a run of the key between them. Otherwise the whole line is withheld.
  */
 export function shownLine(line: string, apiKey: string | null): string {
   if (!holdsPartOfKey(line, apiKey)) return line;
+  const placeholder = withheldText(apiKey);
   const cut = line.indexOf(': ');
-  if (cut === -1) return WITHHELD_TEXT;
+  if (cut === -1) return placeholder;
   const label = line.slice(0, cut + 2);
   const text = line.slice(cut + 2);
-  if (holdsPartOfKey(label, apiKey) || !holdsPartOfKey(text, apiKey)) return WITHHELD_TEXT;
-  return `${label}${WITHHELD_TEXT}`;
+  if (holdsPartOfKey(label, apiKey) || !holdsPartOfKey(text, apiKey)) return placeholder;
+  const shown = `${label}${placeholder}`;
+  return holdsPartOfKey(shown, apiKey) ? placeholder : shown;
 }
 
 /**
@@ -389,9 +395,12 @@ function offReason(config: JevConfig): string {
   return 'no point is enabled (set OMC_JEV)';
 }
 
-/** The registry column of a point. A retired point that runs is named so: the registry no longer judges it. */
+/**
+ * The registry column of a point. A retired point that runs is named so: the registry no longer judges it. A state that is
+ * withheld (it equals the key) is not read as running.
+ */
 function registryColumn(point: JevPointStatus): string {
-  if (point.registryStatus === 'retired') return point.state === 'off' ? 'retired' : 'retired, enabled';
+  if (point.registryStatus === 'retired') return point.state === 'shadow' || point.state === 'active' ? 'retired, enabled' : 'retired';
   return point.registryStatus ?? 'not in the registry';
 }
 
@@ -402,7 +411,8 @@ export function renderJevStatus(status: JevStatus, apiKey: string | null = null)
   const lines = [
     `Jev: ${status.state}${status.reason ? ` (${status.reason})` : ''}`,
     ...(status.settingsFile ? [`Settings file: ${status.settingsFile.path} (${status.settingsFile.state})`] : []),
-    `API key: ${status.apiKey === 'set' ? 'set (value not shown)' : 'missing'}`,
+    // apiKey is 'missing' only when no key is set; a placeholder there stands for a key that is set (its value equals the word set).
+    `API key: ${status.apiKey === 'missing' ? 'missing' : 'set (value not shown)'}`,
     `Endpoint: ${status.endpoint}`,
     `Model: ${status.model.requested}${served ? `; last served: ${served.model} at ${served.ts}` : '; no served model in the log'}`,
     `Log directory: ${status.logDir}`,
