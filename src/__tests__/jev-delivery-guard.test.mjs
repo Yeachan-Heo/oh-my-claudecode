@@ -431,13 +431,20 @@ describe('(c) the daily figures', () => {
     expect((await computeDelivery({ logDir, configDir, now: NOW + 48 * HOUR, env: {} })).decisions).toBe(0);
   });
 
-  it('with the effort check a decision needs a model choice that is a string and an effort score in 0-4', async () => {
+  it('with the effort check a decision needs a model choice that is a string; an effort score outside 0-4 leaves only the model to compare', async () => {
     const logDir = join(root, 'jev-log-effort-range');
     mkdirSync(logDir, { recursive: true });
     const row = (id, choice, score) => JSON.stringify({ ts: new Date(NOW - 3 * HOUR).toISOString(), point: 'model-routing', mode: 'active', tool_use_id: id, answers: { 'model-tier': { type: 'choice', choice }, effort: { type: 'score', score } } });
     writeFileSync(join(logDir, 'shadow.jsonl'), [row('ok', 'opus', 2), row('high', 'opus', 7), row('text', 'opus', 'x'), row('model', 42, 2)].join('\n') + '\n');
+    const subagents = join(configDir, 'projects', 'proj', 'sess', 'subagents');
+    mkdirSync(subagents, { recursive: true });
+    const meta = (id, effort) => JSON.stringify({ toolUseId: id, model: 'opus', effort, agentType: 'executor' });
+    writeFileSync(join(subagents, 'agent-ok.meta.json'), meta('ok', 'high')); // score 2 is level high
+    writeFileSync(join(subagents, 'agent-high.meta.json'), meta('high', 'low')); // score 7: effort not compared
+    writeFileSync(join(subagents, 'agent-text.meta.json'), meta('text', 'medium')); // score 'x': effort not compared
+    writeFileSync(join(subagents, 'agent-model.meta.json'), meta('model', 'high')); // model 42: no decision
     const result = await computeDelivery({ logDir, configDir, now: NOW, env: { OMC_JEV_GUARD_EFFORT: '1' } });
-    expect(result.decisions).toBe(1);
+    expect(result).toMatchObject({ decisions: 3, withAgent: 3, delivered: 3 });
   });
 
   it('matches the model by word, not by substring', async () => {

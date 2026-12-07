@@ -464,8 +464,8 @@ async function* linesOf(path) {
 // Active model-routing decisions of the window that carry a tool_use_id field:
 // tool_use_id -> the model Jev chose. Rotated files (shadow-<stamp>-<pid>.jsonl) are read too.
 // With `withEffort` (OMC_JEV_GUARD_EFFORT) the value is {model, effort}, the effort being the level of the
-// answer's effort score (rounded half to even, capped by OMC_JEV_MAX_EFFORT); a decision without a score in
-// 0-4 is left out then.
+// the answer's effort score (rounded half to even, capped by OMC_JEV_MAX_EFFORT); a decision whose score is not
+// in 0-4 has effort undefined and is compared on the model only.
 async function readDecisions(logDir, since, until, { withEffort = false, env = process.env } = {}) {
   const decisions = new Map();
   if (!logDir) return decisions;
@@ -480,8 +480,7 @@ async function readDecisions(logDir, since, until, { withEffort = false, env = p
       if (!(at > since && at <= until)) continue;
       if (!withEffort) { decisions.set(row.tool_use_id, choice); continue; }
       const score = scoreOf(row?.answers?.effort, 0, 4);
-      if (score === undefined) continue;
-      decisions.set(row.tool_use_id, { model: choice, effort: levelFromScore(score, env.OMC_JEV_MAX_EFFORT ?? 'max') });
+      decisions.set(row.tool_use_id, { model: choice, effort: score === undefined ? undefined : levelFromScore(score, env.OMC_JEV_MAX_EFFORT ?? 'max') });
     }
   }
   return decisions;
@@ -689,7 +688,7 @@ export async function computeDelivery({ logDir, configDir = getClaudeConfigDir()
         continue;
       }
       result.withAgent++;
-      if (modelMatches(meta.model, wantedModel, env) && (!withEffort || meta.effort === wanted.effort)) result.delivered++;
+      if (modelMatches(meta.model, wantedModel, env) && (!withEffort || wanted.effort === undefined || meta.effort === wanted.effort)) result.delivered++;
     }
   } else {
     const models = readAgentModels(projectsDir, since - SETTLE_MS - 3600 * 1000);
