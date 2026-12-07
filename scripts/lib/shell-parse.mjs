@@ -46,8 +46,7 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together, the $[.
 // It also marks an unquoted here-document whose body has a backslash-newline that bash joins into a line the reader compares with the
 // delimiter, where bash and this lexer end the body on different lines (what: '<<').
 // It also marks a redirection operator that a backslash-newline splits (what: '<<'), as in '<' newline '<' or '<' newline '(' (bash reads a
-// here-document or a process substitution there), and a backslash-newline between '<<' and its delimiter (bash joins the delimiter, which
-// this lexer may read as an empty word).
+// here-document or a process substitution there).
 // It also marks a here-document delimiter with a backslash-newline (what: '<<'): bash joins it into the word, and whether the joined word
 // counts as quoted is not decided here.
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -207,8 +206,6 @@ class BashLexer {
     const token = { type: 'redir', value: op, fd, start, end: this.i };
     if (op === '<<' || op === '<<-') {
       while (this.s[this.i] === ' ' || this.s[this.i] === '\t') this.i++;
-      // bash joins a backslash-newline between the operator and its delimiter too; this lexer does not, and after blanks it reads an empty word.
-      if (skipJoins(this.s, this.i) > this.i) this.errors.push({ kind: 'ambiguous', what: '<<', start });
       if (this.i < this.n && !BASH_META.has(this.s[this.i])) {
         const word = this.word();
         token.target = word;

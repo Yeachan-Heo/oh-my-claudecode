@@ -137,8 +137,8 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash('echo x >\\\n|/dev/sda\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 7 });
     // A join that leaves the operator as it is ('<' then a word) is no split.
     expect(tokenizeBash('cat <\\\nfile\n').errors).toEqual([]);
-    // A backslash-newline between '<<' and its delimiter: bash joins the delimiter, this lexer reads an empty word after the blank.
-    expect(tokenizeBash('cat <<\\\n EOF\nhi\nEOF\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 4 });
+    // A backslash-newline between '<<' and its delimiter starts the delimiter word, which holds it: the delimiter rule marks it at the word.
+    expect(tokenizeBash('cat <<\\\n EOF\nhi\nEOF\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 6 });
   });
 
   it('reads an ordinary here-document closed by EOF) inside $( ) without an error, with or without a tab before the closing line', () => {
