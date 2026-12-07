@@ -7,12 +7,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { breakerSettings, minuteKey } from '../../../scripts/lib/jev-breaker.mjs';
 import { parseJevConfig } from '../../hooks/jev/config.js';
 import { WORKSPACE_MARKER } from '../../lib/worktree-paths.js';
-import { collectJevStatus, holdsPartOfKey, jevEnvironment, jevStatusCommand, renderJevStatus, shownLine, withholdKeyFragments, type JevRegistry } from '../commands/jev-status.js';
+import { collectJevStatus, holdsPartOfKey, jevEnvironment, jevStatusCommand, renderJevStatus, shownJson, shownLine, withheldText, withholdKeyFragments, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-test-SECRET-KEY-8f3a2c91';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
 const NOW = Date.UTC(2026, 11, 7, 10, 0, 0);
-const WITHHELD = '[withheld: it holds part of the key]';
+// The placeholder of every key these tests use: none of those keys holds it.
+const WITHHELD = '[withheld]';
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
 const STATUS_URL = pathToFileURL(join(REPO_ROOT, 'src', 'cli', 'commands', 'jev-status.ts')).href;
@@ -119,8 +120,8 @@ describe('collectJevStatus', () => {
 
   it('withholds an endpoint or a requested model that holds part of the key, in the text and in the JSON', () => {
     const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: `https://jev.example.test/${KEY}`, OMC_JEV_MODEL: `jev-${KEY}` }), NOW);
-    expect(status.endpoint).toBe('[withheld: it holds part of the key]');
-    expect(status.model.requested).toBe('[withheld: it holds part of the key]');
+    expect(status.endpoint).toBe(WITHHELD);
+    expect(status.model.requested).toBe(WITHHELD);
     const text = renderJevStatus(status) + JSON.stringify(status);
     for (const fragment of [KEY, ...fragments(KEY, 8)]) {
       expect(text).not.toContain(fragment);
@@ -1010,7 +1011,7 @@ describe('the key check of joined lines, numbers, short keys and the env block',
     expect(status.lastError).toEqual({ ts: '2026-12-07T09:01:00.000Z', point: '6d5c', detail: '4b3a' });
 
     const text = renderJevStatus(status, key);
-    expect(text).toContain('Last error: [withheld: it holds part of the key]');
+    expect(text).toContain(`Last error: ${WITHHELD}`);
     expect(holdsPartOfKey(text, key)).toBe(false);
     expect(holdsPartOfKey(JSON.stringify(status), key)).toBe(false);
   });
@@ -1026,7 +1027,7 @@ describe('the key check of joined lines, numbers, short keys and the env block',
     const status = collectJevStatus(env, NOW);
     expect(status.requestsThisMinute).toEqual({ count: 7, limit: 12345 });
     const text = renderJevStatus(status, key);
-    expect(text).toContain('Requests this UTC minute: [withheld: it holds part of the key]');
+    expect(text).toContain(`Requests this UTC minute: ${WITHHELD}`);
     expect(holdsPartOfKey(text, key)).toBe(false);
   });
 
@@ -1037,7 +1038,7 @@ describe('the key check of joined lines, numbers, short keys and the env block',
     expect(status.requestsThisMinute).toEqual({ count: 0, limit: WITHHELD });
 
     const text = renderJevStatus(status, key);
-    expect(text).toContain('Requests this UTC minute: 0 of [withheld: it holds part of the key]');
+    expect(text).toContain(`Requests this UTC minute: 0 of ${WITHHELD}`);
     for (const output of [text, JSON.stringify(status)]) {
       expect(output).not.toContain('99887766');
       expect(holdsPartOfKey(output, key)).toBe(false);
@@ -1058,8 +1059,9 @@ describe('the key check of joined lines, numbers, short keys and the env block',
 
   it('does not read the key as missing when a short key equals the word set', () => {
     const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'set', OMC_JEV: 'intent:active' }), NOW);
-    expect(status.apiKey).toBe('set');
-    expect(JSON.stringify(status)).toContain('"apiKey":"set"');
+    expect(status.apiKey).toBe(WITHHELD);
+    expect(JSON.stringify(status)).toContain(`"apiKey":"${WITHHELD}"`);
+    expect(renderJevStatus(status, 'set')).toContain(`API key: ${WITHHELD}`);
     expect(renderJevStatus(status, 'set')).not.toContain('API key: missing');
   });
 });
@@ -1108,6 +1110,105 @@ describe('the label of a status line that the key equals or holds', () => {
 
     expect(await jevStatusCommand({})).toBe(1);
     expect(errors).toEqual([WITHHELD]);
+  });
+});
+
+/** Words the output prints, each of them a value a key may equal: the output must not show such a key in any form. */
+const COLLIDING_KEYS = ['key', 'set', 'withheld', 'ok', 'unset', '***', '[withheld]'];
+
+/** The shape of a JSON value: its property names at every depth, each other value replaced by the word leaf. */
+function shapeOf(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(shapeOf);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, shapeOf(item)]));
+  }
+  return 'leaf';
+}
+
+/** Every string value of a JSON value, at any depth. */
+function stringsOf(value: unknown): string[] {
+  if (typeof value === 'string') return [value];
+  if (Array.isArray(value)) return value.flatMap(stringsOf);
+  if (value !== null && typeof value === 'object') return Object.values(value).flatMap(stringsOf);
+  return [];
+}
+
+describe('a key equal to a word the status prints', () => {
+  const statusFor = (key: string) =>
+    collectJevStatus(
+      envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '60' }),
+      NOW,
+    );
+
+  it.each([
+    ['key', '[withheld]'],
+    ['set', '[withheld]'],
+    ['ok', '[withheld]'],
+    ['unset', '[withheld]'],
+    ['withheld', '***'],
+    ['[withheld]', '***'],
+    ['***', '[withheld]'],
+    [KEY, '[withheld]'],
+  ])('the placeholder for the key %s is %s', (key, placeholder) => {
+    expect(withheldText(key)).toBe(placeholder);
+  });
+
+  it.each(COLLIDING_KEYS)('withholds the key %s in the text and in the JSON, and keeps the shape of the object', (key) => {
+    const json = JSON.parse(JSON.stringify(statusFor(key)));
+    for (const line of renderJevStatus(statusFor(key), key).split('\n')) expect(holdsPartOfKey(line, key)).toBe(false);
+    for (const value of stringsOf(json)) expect(holdsPartOfKey(value, key)).toBe(false);
+    expect(holdsPartOfKey(withheldText(key), key)).toBe(false);
+    expect(shapeOf(json)).toEqual(shapeOf(JSON.parse(JSON.stringify(statusFor('unrelated-key-0987')))));
+  });
+
+  it('checks the printed line again: a label and a placeholder can make a run of the key between them', () => {
+    expect(shownLine('Log directory: /var/ctory:[wxyz/x', 'ctory:[wxyz')).toBe(WITHHELD);
+  });
+
+  it('does not read a withheld state as running: a retired point whose state equals the key shows no enabled claim', () => {
+    const registry = { intent: { status: 'retired', calibrationModel: 'not recorded' } } as unknown as JevRegistry;
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'off', OMC_JEV: 'model-routing' }), NOW, registry);
+    expect(status.points.find((point) => point.name === 'intent')).toMatchObject({ state: WITHHELD, registryStatus: 'retired' });
+    const text = renderJevStatus(status, 'off');
+    expect(text).toMatch(/^  intent\s+\[withheld\]\s+retired$/m);
+    expect(text).not.toContain('retired, enabled');
+  });
+});
+
+describe('a key equal to a JSON property name of the status', () => {
+  it.each(['points', 'endpoint', 'lastServed'])('prints the literal null with exit code 0 and no message when the key is the property name %s', async (key) => {
+    stubJevEnv({ TYPESAFE_API_KEY: key, OMC_JEV: 'intent:active' });
+    const printed: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(' '));
+    });
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+
+    expect(await jevStatusCommand({ json: true })).toBe(0);
+
+    expect(printed).toEqual(['null']);
+    expect(errors).toEqual([]);
+  });
+
+  it('prints the object as before when the key equals no property name', async () => {
+    stubJevEnv({ TYPESAFE_API_KEY: 'unrelated-key-0987', OMC_JEV: 'intent:active' });
+    const printed: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(' '));
+    });
+
+    expect(await jevStatusCommand({ json: true })).toBe(0);
+
+    expect(JSON.parse(printed.join('\n'))).toMatchObject({ state: 'active', apiKey: 'set' });
+  });
+
+  it('finds a property name at any depth, in objects and in arrays, and prints the object when no name holds the key', () => {
+    expect(shownJson({ model: { lastServed: null } }, 'lastServed')).toBe('null');
+    expect(shownJson({ items: [{ endpoint: 'x' }] }, 'endpoint')).toBe('null');
+    expect(shownJson({ items: [{ endpoint: 'x' }] }, 'unrelated-key-0987')).toBe(JSON.stringify({ items: [{ endpoint: 'x' }] }, null, 2));
   });
 });
 
