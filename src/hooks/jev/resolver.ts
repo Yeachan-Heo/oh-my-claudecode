@@ -303,7 +303,7 @@ export async function resolveJudgment<T>(resolveJudgmentArgs: ResolveJudgmentArg
   let mode: ResolveMode = pointState(args.point, config);
   if (args.mode && mode !== 'off') mode = args.mode;
 
-  // One stderr line when OMC_JEV_PROFILE names no known profile (the value is then ignored). Once per process, as the env-activation line.
+  // One stderr line when OMC_JEV_PROFILE names no known profile (the value is then ignored). The value is never printed: it may hold the API key. Once per process, as the env-activation line.
   if (
     (process.env.OMC_JEV_QUIET ?? '').trim() !== '1' &&
     config.profile !== null &&
@@ -312,7 +312,7 @@ export async function resolveJudgment<T>(resolveJudgmentArgs: ResolveJudgmentArg
     !runtime.profileWarned
   ) {
     runtime.profileWarned = true;
-    console.error('[jev] OMC_JEV_PROFILE "' + config.profile + '" is not a known profile (' + JEV_PROFILE_NAMES.join(', ') + '): ignored');
+    console.error('[jev] OMC_JEV_PROFILE is not a known profile (' + JEV_PROFILE_NAMES.join(', ') + '): ignored');
   }
 
   // One stderr line when env activation makes Jev decide (warn once per

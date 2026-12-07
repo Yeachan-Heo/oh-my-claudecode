@@ -343,11 +343,13 @@ describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every 
     expect(POINTS.map((point) => parseJevEnv(point, profileEnv('minimal', undefined)))).toEqual(POINTS.map(() => 'off'));
   });
 
+  // Prints the state of three points: the profile is read on the first of them.
+  const UNKNOWN_PROFILE_CODE = `import(${JSON.stringify(pathToFileURL(SCRIPT).href)}).then((m) => {\n` +
+    "  for (const point of ['intent', 'task-size', 'model-routing']) console.log(m.parseJevEnv(point, process.env));\n" +
+    '});';
+
   it('reports an unknown profile once per process, and not under OMC_JEV_QUIET=1', () => {
-    const code = `import(${JSON.stringify(pathToFileURL(SCRIPT).href)}).then((m) => {\n` +
-      "  for (const point of ['intent', 'task-size', 'model-routing']) console.log(m.parseJevEnv(point, process.env));\n" +
-      '});';
-    const run = (quiet) => spawnSync(NODE, ['-e', code], {
+    const run = (quiet) => spawnSync(NODE, ['-e', UNKNOWN_PROFILE_CODE], {
       env: { ...process.env, TYPESAFE_API_KEY: 'test-key', OMC_JEV: '', OMC_JEV_PROFILE: 'minimal', OMC_JEV_QUIET: quiet },
       encoding: 'utf8',
     });
@@ -355,6 +357,18 @@ describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every 
     expect(loud.stdout.trim().split('\n')).toEqual(['off', 'off', 'off']);
     expect(loud.stderr.split('\n').filter((line) => line.includes('OMC_JEV_PROFILE'))).toHaveLength(1);
     expect(run('1').stderr).not.toContain('OMC_JEV_PROFILE');
+  });
+
+  it.each([
+    ['equal to the key', 'test-key'],
+    ['holding the key', 'minimal-test-key'],
+  ])('prints no part of the value on stderr when the profile is %s', (_case, profile) => {
+    const run = spawnSync(NODE, ['-e', UNKNOWN_PROFILE_CODE], {
+      env: { ...process.env, TYPESAFE_API_KEY: 'test-key', OMC_JEV: '', OMC_JEV_PROFILE: profile, OMC_JEV_QUIET: '' },
+      encoding: 'utf8',
+    });
+    expect(run.stderr.split('\n').filter((line) => line.includes('OMC_JEV_PROFILE'))).toEqual(['[jev] OMC_JEV_PROFILE is not a known profile (evidenced, all-shadow): ignored']);
+    expect(run.stdout + run.stderr).not.toContain('test-key');
   });
 });
 

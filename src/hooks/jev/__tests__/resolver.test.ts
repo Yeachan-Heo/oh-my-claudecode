@@ -89,7 +89,18 @@ describe('OMC_JEV_PROFILE with a value that names no known profile', () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     expect((await judge()).mode).toBe('off');
     expect((await judge()).mode).toBe('off');
-    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE "minimal" is not a known profile (evidenced, all-shadow): ignored']]);
+    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE is not a known profile (evidenced, all-shadow): ignored']]);
+  });
+
+  it.each([
+    ['equal to the key', 'test-key'],
+    ['holding the key', 'minimal-test-key'],
+  ])('prints no part of the value when the profile is %s', async (_case, profile) => {
+    process.env.OMC_JEV_PROFILE = profile;
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await judge();
+    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE is not a known profile (evidenced, all-shadow): ignored']]);
+    expect(spy.mock.calls.map((call) => String(call[0])).join('\n')).not.toContain('test-key');
   });
 
   it.each([

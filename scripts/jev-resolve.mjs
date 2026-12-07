@@ -229,7 +229,8 @@ let profileWarned = false;
 /**
  * The points OMC_JEV_PROFILE opts in, in shadow: [] when the variable is unset
  * or empty. A name that is not a profile adds no points and is reported once per
- * process, as parseJevCore in src/hooks/jev/config.ts reports it.
+ * process, as parseJevCore in src/hooks/jev/config.ts reports it. The value is not
+ * printed: it may hold the API key.
  */
 export function jevProfilePoints(env = process.env) {
   const profile = String(env.OMC_JEV_PROFILE ?? "").trim();
@@ -239,7 +240,7 @@ export function jevProfilePoints(env = process.env) {
   if (!profileWarned) {
     profileWarned = true;
     if (String(env.OMC_JEV_QUIET ?? "").trim() !== "1") {
-      console.error("[jev] OMC_JEV_PROFILE \"" + profile + "\" is not a known profile (" + JEV_PROFILE_NAMES.join(", ") + "): ignored");
+      console.error("[jev] OMC_JEV_PROFILE is not a known profile (" + JEV_PROFILE_NAMES.join(", ") + "): ignored");
     }
   }
   return [];
