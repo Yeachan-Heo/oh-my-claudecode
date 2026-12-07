@@ -22,6 +22,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { parseJevEnv, pointExcerptChars, readRequestFile, resolveExcerptChars, resolveJevTimeoutMs, resolveRequest, serializeQuestions, validateJevResponse } from '../../scripts/jev-resolve.mjs';
 import { isJevShadowOptedIn, jevModeFor } from '../../scripts/lib/jev-shadow.mjs';
 import { excerptCharsFor, parseJevConfig, pointState } from '../hooks/jev/config.ts';
+import { JEV_POINT_NAMES } from '../../scripts/lib/jev-points.mjs';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const NODE = process.execPath;
@@ -271,10 +272,8 @@ describe('parseJevEnv plan mode (OMC_JEV_PLAN_MODE)', () => {
 });
 
 describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every point', () => {
-  const POINTS = [
-    'intent', 'loop-continuation', 'skill-trigger', 'model-routing', 'context-pruning', 'ralph-verdict', 'task-size',
-    'learner-extraction', 'slop-warning', 'simplifier-trigger', 'compaction', 'delegation', 'session-routing',
-  ];
+  // Every registered point: a point a later change adds joins the matrix without an edit here.
+  const POINTS = JEV_POINT_NAMES;
   const ALL_SHADOW = ['loop-continuation', 'skill-trigger', 'model-routing', 'context-pruning', 'ralph-verdict', 'task-size', 'learner-extraction', 'slop-warning', 'simplifier-trigger'];
   const PROFILES = [undefined, '', 'evidenced', 'all-shadow', 'minimal', 'off'];
   const OMC_JEV_VALUES = [
