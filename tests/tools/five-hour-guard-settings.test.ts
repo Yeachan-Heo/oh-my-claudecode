@@ -408,15 +408,17 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const ignores = join(f.dir, 'python-ignores-args');
     writeFileSync(ignores, '#!/bin/sh\nexit 0\n', { mode: 0o755 });  // executable and successful, but it never runs Python
     chmodSync(ignores, 0o755);
+    // on Windows a file without an executable suffix is no program: it is refused before it is run, with its own reason (can_run comes first)
+    const noRun = IS_WINDOWS ? /interpreter .* is not executable/ : /interpreter .* cannot run the hook/;
     const r0 = tool(f, 'add', ['--python', ignores]);
     expect(r0.status, `${r0.stdout}${r0.stderr}`).toBe(2);
-    expect(r0.stderr).toMatch(/interpreter .* cannot run the hook/);
+    expect(r0.stderr).toMatch(noRun);
     const r1 = tool(f, 'add', ['--python', noExec]);
     expect(r1.status, `${r1.stdout}${r1.stderr}`).toBe(2);
     expect(r1.stderr).toMatch(/interpreter .* is not executable/);
     const r2 = tool(f, 'add', ['--python', broken]);
     expect(r2.status, `${r2.stdout}${r2.stderr}`).toBe(2);
-    expect(r2.stderr).toMatch(/interpreter .* cannot run the hook/);
+    expect(r2.stderr).toMatch(noRun);
     expect(readText(f.settings), 'nothing written').toBe(original);
     expect(backups(f), 'no backup either').toHaveLength(0);
   });
@@ -431,10 +433,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/interpreter .* is not executable/);
     expect(readText(f.settings), 'nothing written').toBe(original);
-    // a copy of the real interpreter with the suffix: the add goes through (the command is written with it)
-    const withExe = join(f.dir, 'python-ok.exe');
-    copyFileSync(PYBIN, withExe);
-    const ok = tool(f, 'add', ['--python', withExe]);
+    // the interpreter of the tool is a .exe on Windows: the add goes through with it, the suffix is checked on that same path
+    const ok = tool(f, 'add');
     expect(ok.status, `${ok.stdout}${ok.stderr}`).toBe(0);
   });
 

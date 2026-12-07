@@ -148,19 +148,53 @@ older than `--max-age` (`cache-stale`), has no `fiveHourPercent` (`cache-no-perc
 - The hook entry is a shell command line (`[ -f ... ] && ... || exit 0; exec python3 ...`). Claude Code runs it with
   `sh -c` on Linux and macOS and with Git Bash on Windows, and with PowerShell when Git Bash is not installed (its hooks
   documentation, read on 2026-11-21). The entry needs a POSIX `sh`; how it behaves under PowerShell was not checked.
-- Tested on Linux. On Windows the job `.github/workflows/five-hour-guard-windows.yml` runs the tests (it is informational, not a required check, and no green run is claimed for it until one has been seen). Windows has no POSIX file mode bits, no SIGTERM to another process and no symbolic-link flag at the open, so these tests are skipped there: the file modes of the settings file and of the backup (only the mode assertion is skipped, the rest of the test runs), chmod 000 of the hook, the interpreter that is a symbolic link, SIGTERM, a log that is a symbolic link, and the directory that vanishes while the guard runs (Windows does not remove a directory that another process has open).
-
-Further tests skipped on Windows, and why: the tests whose driver removes `fcntl` to exercise the lock of `msvcrt.locking` (the driver imports `fcntl` itself, which Windows does not have), and the tests where no lock is available (the process probe `pid_alive` is not made on Windows, so they test nothing there); the lock of the msvcrt branch is in use on Windows all the time.
-
-On Windows the execute bit is not a rule: an interpreter or a `pause_command` program is accepted when its file has the suffix `.exe` or `.com`, the programs that the system starts, and refused otherwise (`is not executable`). The tests of a PATH written in the command text (`PATH=dir prog`) are skipped there: their fixtures put a PATH with a directory of the test in front of a program, and their directory paths also name `/usr/bin` and other POSIX directories that have no meaning on Windows, so they are not rewritten for Windows yet (a known gap of the test fixtures, not a behavior of the tool). A PATH in the form that Git Bash writes (`/c/Users/...`) is read as the drive `C:` (on Windows the guard turns `/c/...` into `C:/...`). Any other entry that starts with a slash, which names a directory of the MSYS tree, makes the PATH unknown: the guard then refuses a bare name it cannot place, as it does for a relative entry that it cannot place. So on Windows a name of a file of the guard that a command runs from a PATH is refused, not read past. The guard and the hook send no signals to other processes. The renewal of the pause file and the replacing
-  of the state file use an exchange of two paths in one step (Linux `renameat2` with `RENAME_EXCHANGE`, so that the path is
-  never empty and a file that came in late is never destroyed): where the system, the C library or the file system has none
-  (macOS, Windows, some network file systems) they use a plain replace after one more look at the file, which is atomic for
-  one file, and a program that comes in at that path in the microseconds between the look and the replace is replaced. Only
-  the plain replace was tested, on Linux, by making the exchange unavailable, together with the repetition of a replace that is refused
-  with an access error, by making the replace refuse. On Windows the plain replace is the path taken (the exchange is not available there); the result of the Windows job for it has not been seen yet; macOS is not tested.
+- Tested on Linux. On Windows the job `.github/workflows/five-hour-guard-windows.yml` runs the tests. It is informational: it is not a required check, and it ends as success even when a test fails (`continue-on-error`), so its result is read from the log of the run, not from its check mark. No green run is claimed for it until one has been seen.
+- The renewal of the pause file and the replacing of the state file use an exchange of two paths in one step (Linux `renameat2` with `RENAME_EXCHANGE`, so that the path is never empty and a file that came in late is never destroyed). Where the system, the C library or the file system has none (macOS, Windows, some network file systems) they use a plain replace after one more look at the file, which is atomic for one file, and a program that comes in at that path in the microseconds between the look and the replace is replaced. Only the plain replace was tested, on Linux, by making the exchange unavailable and by making the replace refuse with an access error. On Windows the plain replace is the path taken (the exchange is not available there); the result of the Windows job for it has not been seen yet; macOS is not tested.
 - The unit file is for Linux with systemd. It is an example, not a requirement: any way to keep a process running
   works.
+
+### Tests skipped on Windows
+
+Windows has no POSIX file mode bits, no SIGTERM to another process, no symbolic-link flag at the open and no `fcntl`, and its shell
+has no execute bit. Each test that is skipped there is skipped whole, except where only one assertion needs a mode; the reason is
+in the test's skip line or in the comment above it. The groups, with counts from the source (`it.skipIf(IS_WINDOWS)`):
+
+- **POSIX file modes and links** (`five-hour-guard-settings.test.ts`, 5 tests): the hook that cannot be read (`chmod 000`), the
+  interpreter that is a symbolic link, the settings file that is a symbolic link, a settings file whose mode another program changes,
+  and the temporary file and backup created with the mode of the original under two umasks. Where a test has a mode assertion next to
+  other checks, only that assertion is skipped on Windows (`if (!IS_WINDOWS)`): the mode of the settings file after `add` in the test
+  that runs check, add, add again and remove, and after `add` in the test of a missing settings file. The interpreter check of that
+  first test is not skipped: on Windows it is refused by its suffix before it runs, and its assertion says so (`r0`, `r2`).
+- **Signals and links in the guard** (`five-hour-guard.test.ts`, 3 tests): SIGTERM removes the pause file, a log that is a symbolic
+  link is never written through, and a launcher given by its bare name is not replaced.
+- **A directory that vanishes while the guard runs** (1 test): Windows does not remove a directory that another process has open, and
+  the guard holds the lock file of the pause directory. The start refusal of a missing directory runs on Windows (its test is not skipped);
+  a failed temporary write under `--once` is a test of its own and runs everywhere.
+- **Locks** (4 tests): the test whose driver removes `fcntl` to exercise `msvcrt.locking` (the driver imports `fcntl` itself), and the
+  three tests where no lock is available (`pid_alive` is not probed on Windows, so they test nothing there). On Windows the msvcrt lock is
+  always in use. The `pid: 1e20` case without a lock inside the stale-pause test is skipped in its own block (`if (!IS_WINDOWS)`).
+- **PATH written in the text of a command** (33 tests in `five-hour-guard.test.ts`, the largest group): their fixtures put a
+  PATH with a directory of the test in front of a program, and the directories of that PATH also name `/usr/bin` and other POSIX
+  directories with no meaning on Windows. They are not rewritten for Windows yet: this is a known gap of the test fixtures, not a
+  behavior of the tool. The Windows tests for the drive letter and the MSYS form (`it.skipIf(!IS_WINDOWS)`) cover part of the PATH
+  rules there; they have not been run.
+- **Not classified:** the other tests of the guard file were not classified one by one (their number was not counted). They run on
+  Windows, and their results are read from the first run of the job.
+
+On Windows the execute bit is not a rule: an interpreter or a `pause_command` program is accepted when its file has the suffix
+`.exe` or `.com`, the programs that the system starts, and refused otherwise (`is not executable`). A drive letter at the start of a
+word, or of a PATH entry after a colon, is no separator there (`C:/dir`, `C:$X/audit`, `\\?\C:\dir`); a parameter written right after
+a drive, a colon right after a parameter, and a name relative to the working directory of a drive (`C:audit`) are refused as a file of the
+guard whenever the name may be one, because on Windows the colon cannot be told from a separator there.
+
+A PATH that settings.json gives (its `env`) is split at `;`, the form the system writes it in, and each drive entry is read as the
+drive, so `C:\Windows;C:\bin` gives two directories. A PATH in the text of a command is split at `:`, as the shell splits it on every
+system. The form that Git Bash writes for a drive (`/c/Users/...`) is read as the drive `C:`. An entry of a PATH on Windows that
+starts with a slash (a directory of the MSYS tree, such as `/usr/bin`) or a backslash, or that has a colon after its drive, makes the
+PATH unknown: the guard then refuses a bare name it cannot place, and a name of a file of the guard that a command runs from such a
+PATH is refused, not read past.
+
+The guard and the hook send no signals to other processes.
 
 ## Install
 

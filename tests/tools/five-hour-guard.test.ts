@@ -768,6 +768,15 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(rs.stderr).toMatch(/of state_file does not exist or is not writable/);
   });
 
+  it('a temporary file of a write that cannot be created is a failed tick: status 1 under --once, on every system', () => {
+    const blocked = fixture('pause-blocked', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
+    // the temporary file of a write cannot be created (a full disk): the write fails, and a single check says so by its status
+    const once = runPyCode(['import os, runpy, sys', 'real = os.open', 'def full(path, *a, **k):', '    if str(path).endswith(".tmp"): raise OSError(28, "No space left on device")', '    return real(path, *a, **k)', 'os.open = full',
+      'sys.argv = sys.argv[1:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n'), [GUARD, ...guardArgs(blocked, ['--once'])]);
+    expect(once.status, 'a failed tick under --once is status 1').toBe(1);
+    expect(once.stdout).toMatch(/ERROR: tick failed/);
+  });
+
   // Windows does not remove a directory whose file another process has open: the guard holds the lock file of the pause directory, so the
   // directory cannot be taken away while it runs (the case is skipped there; the start refusal above runs on every system)
   it.skipIf(IS_WINDOWS)('a directory that vanishes later is an ERROR, not the end of the guard', async () => {
@@ -775,13 +784,6 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const pauseDir = join(v.dir, 'pause-dir');
     mkdirSync(pauseDir);
     writeFileSync(v.cfg, JSON.stringify({ usage_cache: v.cache, pause_file: join(pauseDir, 'pause.json'), state_file: v.state, log_file: v.log }), 'utf8');
-    const blocked = fixture('pause-blocked', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
-    // the temporary file of a write cannot be created (a full disk): the write fails, and a single check says so by its status
-    const once = runPyCode(['import os, runpy, sys', 'real = os.open', 'def full(path, *a, **k):', '    if str(path).endswith(".tmp"): raise OSError(28, "No space left on device")', '    return real(path, *a, **k)', 'os.open = full',
-      'sys.argv = sys.argv[1:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n'), [GUARD, ...guardArgs(blocked, ['--once'])]);
-    expect(once.status, 'a failed tick under --once is status 1').toBe(1);
-    expect(once.stdout).toMatch(/ERROR: tick failed/);
-
     const g = startGuard(v);
     try {
       await waitFor(() => /guard start/.test(readText(v.log)), 20000, 'start line');
@@ -2080,23 +2082,26 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it.skipIf(!IS_WINDOWS)('on Windows the drive letter at the start of a program word is no PATH separator: a parameter after a path with a drive (C:/dir/$X/audit) is refused, as the same word without the drive is', () => {
+  it.skipIf(!IS_WINDOWS)('on Windows a drive letter is no PATH separator: a parameter right after a drive (C:$X/audit, C:/dir/$X/audit, the extended-length and device prefixes) and a name relative to the working directory of a drive (C:audit) are refused as a file of the guard, and the command is not read to its end', () => {
     const f = fixture('win-drive-param', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const dir = join(f.dir, 'hooks');
     mkdirSync(dir);
     const audit = join(dir, 'audit');
     writeFileSync(audit, '# the program of another hook\n', 'utf8');
+    const native = dir.replace(/\//g, '\\');   // the directory with the separators Windows writes (join of the support file gives forward slashes)
+    expect(native, 'the test directory has a drive letter').toMatch(/^[A-Za-z]:\\/);
+    const drive = native.slice(0, 2);   // the drive as written, C:
     // the parameter FHG_UNSET has no value anywhere, so the file the word names is not known: the guard refuses the file of its own that matches
-    const withDrive = `${dir.replace(/\\/g, '/')}/$FHG_UNSET/audit`;
-    writeBeside(f, `cat ${withDrive}`);
-    writeConfig(f, { state_file: join(dir, 'audit') });
-    const r = runSync(GUARD, guardArgs(f, ['--once']));
-    // the word ends the path of the file with a name the session may give: the command is not read to its end, so the guard does not start
-    // (the same as a parameter in the middle of a path without a drive, as in the test of an unknown name above); before the fix the drive was
-    // taken for a separator, the word was read as ending at /audit, and the guard started
-    expect(r.status, `${withDrive}: ${r.stdout}${r.stderr}`).toBe(2);
-    expect(r.stderr, withDrive).toMatch(/is not read to its end/);
-    expect(readText(audit), 'the program is intact').toBe('# the program of another hook\n');
+    const forms = [`${dir}/$FHG_UNSET/audit`, `${drive}$FHG_UNSET/audit`, `\\\\?\\${native}\\$FHG_UNSET\\audit`, `\\\\.\\${native}\\$FHG_UNSET\\audit`, `${drive}audit`];
+    for (const form of forms) {
+      writeBeside(f, `cat ${form}`);
+      writeConfig(f, { state_file: audit });
+      const r = runSync(GUARD, guardArgs(f, ['--once']));
+      // before the fix the drive was taken for a separator and the word was read as ending at /audit (or as a name of the PATH), and the guard started
+      expect(r.status, `${form}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, form).toMatch(/is not read to its end/);
+      expect(readText(audit), `${form}: the program is intact`).toBe('# the program of another hook\n');
+    }
   });
 
   it.skipIf(!IS_WINDOWS)('on Windows a PATH in the form Git Bash writes (/c/...) is read as the drive, and an entry of the MSYS tree (/usr/bin) makes the PATH unknown: a file of the guard named by a bare word is refused where the directory of the drive holds it before the program, and not read past where the PATH is unknown', () => {
@@ -2117,10 +2122,30 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const r = start(`PATH=${msys}/shadow-bin:/usr/bin audit`, join(shadow, 'audit'));
     expect(r.status, `${msys}: ${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/comes before the program/);
-    // an entry of the MSYS tree that is no drive makes the PATH unknown: the command is not read to its end
-    const unknown = start(`PATH=/usr/bin:${msys}/shadow-bin audit`, join(shadow, 'audit'));
+    // an entry of the MSYS tree that is no drive makes the PATH unknown: the command is not read to its end. The second directory holds the file of
+    // the guard as the program of another hook, so the search ends there and nothing is shadowed: only the unknown entry refuses the command
+    const existing = join(f.dir, 'shadow-bin-2');
+    mkdirSync(existing);
+    writeFileSync(join(existing, 'audit'), '# a program of another hook\n', 'utf8');
+    const unknown = start(`PATH=/usr/bin:${msys}/shadow-bin-2 audit`, join(existing, 'audit'));
     expect(unknown.status, `${unknown.stdout}${unknown.stderr}`).toBe(2);
     expect(unknown.stderr).toMatch(/not read to its end/);
+    expect(readText(join(existing, 'audit')), 'the program is intact').toBe('# a program of another hook\n');
+  });
+
+  it.skipIf(!IS_WINDOWS)('on Windows the PATH that settings.json gives is split at ";", the form the system writes it in: the state file in its first directory is the program of a bare word, and it comes before the program', () => {
+    const f = fixture('win-settings-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const shadow = join(f.dir, 'shadow-bin');
+    const usr = join(f.dir, 'usr-bin');
+    mkdirSync(shadow);
+    mkdirSync(usr);
+    const native = (d: string) => d.replace(/\//g, '\\');
+    writeFileSync(f.settings, JSON.stringify({ env: { PATH: `${native(shadow)};${native(usr)}` }, hooks: { PreToolUse: [guardEntry(f), { matcher: 'Bash', hooks: [{ type: 'command', command: 'audit' }] }] } }), 'utf8');
+    writeConfig(f, { state_file: join(shadow, 'audit') });
+    const r = runSync(GUARD, guardArgs(f, ['--once']));
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr, 'the state file in the first directory of the settings PATH comes before the program').toMatch(/comes before the program/);
+    expect(r.stderr).not.toMatch(/not read to its end/);
   });
 
   it.skipIf(IS_WINDOWS)('a bare word behind a command that runs it (timeout, nice, sudo, xargs) is looked up on the PATH of the command: PATH=dir timeout 5 audit names the program in dir, which the guard does not replace', () => {

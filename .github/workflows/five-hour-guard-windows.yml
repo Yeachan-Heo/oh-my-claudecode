@@ -45,8 +45,8 @@ jobs:
   test-five-hour-guard:
     name: Five-hour guard tool tests (Windows, informational)
     runs-on: windows-2022
-    # informational: the job is not a required check until its tests are green on a run of the branch; the failures it reports are known and
-    # listed in the README of the tool and in the pull request description
+    # informational: the job is not a required check. continue-on-error makes it end as success even when a test fails, so the result is read
+    # from the log of the run; the failures not yet classified are listed in the pull request description
     continue-on-error: true
     timeout-minutes: 30
     steps:
