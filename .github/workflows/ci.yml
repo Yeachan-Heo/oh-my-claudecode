@@ -296,7 +296,6 @@ jobs:
           command -v bash
           bash --version
           bash -c '[ "${BASH_VERSINFO[0]}" -ge 5 ]'
-          locale -a | grep -x 'en_US.UTF-8'
           locale
           [ "$(printf '%s' $'\u00e9' | od -An -tx1 | tr -d ' ')" = c3a9 ]
 

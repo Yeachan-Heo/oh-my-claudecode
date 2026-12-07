@@ -15,7 +15,7 @@ afterAll(cleanup);
 
 const HOUR_MS = 3600e3;
 // The exchange of two paths in one step (renameat2 with RENAME_EXCHANGE, which the tool calls through ctypes) goes through kernel_call in the
-// drivers below: the C library's renameat2 on Linux, and three renames (exchange_sim) where the library has no renameat2, macOS and Windows
+// drivers below: the C library's renameat2 on Linux, and three renames (exchange_sim) where the library has no renameat2 (macOS)
 // (README: the plain replace is the branch the tool takes where the exchange is missing).
 const EXCHANGE_SIM_DEF = [
   'real_cdll = ctypes.CDLL',
