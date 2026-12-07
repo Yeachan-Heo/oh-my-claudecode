@@ -5449,24 +5449,46 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(readText(join(hooks, 'audit2')), 'the program is intact').toBe('#!/bin/sh\nexit 0\n');
     const other = start(join(f.dir, 'state.json'));
     expect(other.status, `${other.stdout}${other.stderr}`).toBe(0);
+    // the other forms of a pattern: a class (`audit[12]`, matching audit1 and not audit3) and a relative pattern after a cd that is not known
+    const classed = (state: string) => {
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command: `${hooks}/audit[12]` }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    const inClass = classed(join(hooks, 'audit1'));
+    expect(inClass.status, `audit1 is in the class: ${inClass.stdout}${inClass.stderr}`).toBe(2);
+    expect(inClass.stderr).toMatch(/may name/);
+    const outOfClass = classed(join(hooks, 'audit3'));
+    expect(outOfClass.status, `audit3 is out of the class: ${outOfClass.stdout}${outOfClass.stderr}`).toBe(0);
+    const relative = (state: string) => {
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command: `cd ${f.dir}/missing; ./audit?` }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    const rel = relative(join(hooks, 'audit1'));
+    expect(rel.status, `${rel.stdout}${rel.stderr}`).toBe(2);
+    expect(rel.stderr, 'a relative pattern after a cd that is not known may name audit1 in any directory').toMatch(/may name|not read to its end/);
+    expect(existsSync(join(hooks, 'audit1')), 'audit1 is not written').toBe(false);
   });
 
-  it('an operand of a wrapper on a PATH with an entry only the session knows (`sudo env PATH=$FHG_SESSION_DIR:/usr/bin audit`): the file of the guard named audit that does not exist yet is refused (status 2, "may name"); a file named otherwise is no refusal (status 0)', () => {
+  it('an operand of a wrapper on a PATH with an entry only the session knows (`sudo env PATH=$FHG_SESSION_DIR:/usr/bin audit`, and `env PATH=$FHG_SESSION_DIR:/usr/bin sudo -u root audit`): the file of the guard named audit that does not exist yet is refused (status 2, "may name"); a file named otherwise is no refusal (status 0)', () => {
     const f = fixture('wrapper-operand-unknown-entry', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
     const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
-    const start = (state: string) => {
-      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command: 'env PATH=$FHG_SESSION_DIR:/usr/bin sudo -u root audit' }] }] } }), 'utf8');
-      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
-      return runSync(GUARD, ['--config', f.cfg, '--once'], { env: { ...ENV, FHG_SESSION_DIR: '' } });
-    };
-    const refused = start(join(hooks, 'audit'));
-    expect(refused.status, `${refused.stdout}${refused.stderr}`).toBe(2);
-    expect(refused.stderr, 'the operand audit may run from the entry').toMatch(/may name|not read to its end/);
-    expect(existsSync(join(hooks, 'audit')), 'no file of the guard is written').toBe(false);
-    const other = start(join(hooks, 'other'));
-    expect(other.status, `${other.stdout}${other.stderr}`).toBe(0);
+    for (const form of ['sudo env PATH=$FHG_SESSION_DIR:/usr/bin audit', 'env PATH=$FHG_SESSION_DIR:/usr/bin sudo -u root audit']) {
+      const start = (state: string) => {
+        writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command: form }] }] } }), 'utf8');
+        writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
+        return runSync(GUARD, ['--config', f.cfg, '--once'], { env: { ...ENV, FHG_SESSION_DIR: '' } });
+      };
+      const refused = start(join(hooks, 'audit'));
+      expect(refused.status, `${form}: ${refused.stdout}${refused.stderr}`).toBe(2);
+      expect(refused.stderr, `${form}: the operand audit may run from the entry`).toMatch(/may name|not read to its end/);
+      expect(existsSync(join(hooks, 'audit')), `${form}: no file of the guard is written`).toBe(false);
+      const other = start(join(hooks, 'other'));
+      expect(other.status, `${form}: ${other.stdout}${other.stderr}`).toBe(0);
+    }
   });
 
   it('a default path that the system does not give (confstr returns None, raises ValueError, or is missing on the platform) still makes an unread command an entry: `$(echo audit)` is not read to its end (status 2, no traceback), and the PATH of the process is searched in its place', () => {
