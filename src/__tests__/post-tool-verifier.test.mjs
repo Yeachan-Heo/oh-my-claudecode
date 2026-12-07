@@ -147,6 +147,51 @@ function writeRalplanStateFixture(tempDir, sessionId, overrides = {}) {
   );
 }
 
+describe('session statistics keyed by payload ids (plain keys)', () => {
+  const IDS = ['__proto__', 'constructor', 'toString', 'hasOwnProperty'];
+  // Runs one hook process per tool name, so the later calls read the statistics the earlier ones wrote.
+  const recordCalls = (tempDir, sessionId, tools) => {
+    const configDir = join(tempDir, '.claude');
+    mkdirSync(configDir, { recursive: true });
+    const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir };
+    for (const toolName of tools) {
+      runPostToolVerifier(
+        { session_id: sessionId, cwd: tempDir, tool_name: toolName, tool_input: { file_path: join(tempDir, 'README.md') }, tool_response: 'ok' },
+        env,
+      );
+    }
+    return JSON.parse(readFileSync(join(configDir, '.session-stats.json'), 'utf8'));
+  };
+
+  it.each(IDS)('counts the calls of session %s and of its tools, read back from the file', (sessionId) => {
+    withTempDir((tempDir) => {
+      const saved = recordCalls(tempDir, sessionId, ['Read', '__proto__', 'Read', 'constructor']);
+      expect(Object.keys(saved.sessions)).toEqual([sessionId]);
+      expect(Object.getPrototypeOf(saved.sessions)).toBe(Object.prototype);
+      const session = saved.sessions[sessionId];
+      expect(session.total_calls).toBe(4);
+      expect(session.last_tool).toBe('constructor');
+      expect(Object.keys(session.tool_counts).sort()).toEqual(['Read', '__proto__', 'constructor'].sort());
+      expect(session.tool_counts.Read).toBe(2);
+      expect(session.tool_counts['__proto__']).toBe(1);
+      expect(session.tool_counts.constructor).toBe(1);
+      expect(Object.prototype).not.toHaveProperty('Read');
+      expect(Object.prototype).not.toHaveProperty('total_calls');
+    });
+  });
+
+  it.each(IDS)('counts a first call named __proto__ in a new session %s', (sessionId) => {
+    withTempDir((tempDir) => {
+      const saved = recordCalls(tempDir, sessionId, ['__proto__', 'Read']);
+      const session = saved.sessions[sessionId];
+      expect(session.total_calls).toBe(2);
+      expect(session.tool_counts['__proto__']).toBe(1);
+      expect(session.tool_counts.Read).toBe(1);
+      expect(Object.prototype).not.toHaveProperty('Read');
+    });
+  });
+});
+
 describe('session statistics retention', () => {
   it('keeps the current session while pruning accumulated historical sessions', () => {
     withTempDir((tempDir) => {

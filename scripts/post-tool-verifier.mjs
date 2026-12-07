@@ -221,16 +221,27 @@ if (!HOOK_DISABLED) {
   } catch {}
 }
 
+// Maps keyed by ids from the hook payload (session ids, tool names) have no prototype, and an entry is read as an own key only:
+// an id such as __proto__, constructor or toString is an entry of its own, and a write never changes Object.prototype.
+function plainMap(value) {
+  return Object.assign(Object.create(null), value && typeof value === 'object' && !Array.isArray(value) ? value : {});
+}
+
 // Load session statistics
 function loadStats() {
   try {
     if (existsSync(STATE_FILE)) {
-      return JSON.parse(readFileSync(STATE_FILE, 'utf-8'));
+      const stats = JSON.parse(readFileSync(STATE_FILE, 'utf-8'));
+      const sessions = plainMap(stats.sessions);
+      for (const id of Object.keys(sessions)) {
+        sessions[id] = { ...sessions[id], tool_counts: plainMap(sessions[id]?.tool_counts) };
+      }
+      return { ...stats, sessions };
     }
   } catch (e) {
     debugLog('Failed to load stats:', e.message);
   }
-  return { sessions: {} };
+  return { sessions: Object.create(null) };
 }
 
 // Save session statistics
@@ -249,9 +260,9 @@ function saveStats(stats) {
 function updateStats(toolName, sessionId) {
   const stats = loadStats();
 
-  if (!stats.sessions[sessionId]) {
+  if (!Object.hasOwn(stats.sessions, sessionId)) {
     stats.sessions[sessionId] = {
-      tool_counts: {},
+      tool_counts: Object.create(null),
       last_tool: '',
       total_calls: 0,
       started_at: Math.floor(Date.now() / 1000)
@@ -259,7 +270,7 @@ function updateStats(toolName, sessionId) {
   }
 
   const session = stats.sessions[sessionId];
-  session.tool_counts[toolName] = (session.tool_counts[toolName] || 0) + 1;
+  session.tool_counts[toolName] = (Object.hasOwn(session.tool_counts, toolName) ? session.tool_counts[toolName] : 0) + 1;
   session.last_tool = toolName;
   session.total_calls = (session.total_calls || 0) + 1;
   session.updated_at = Math.floor(Date.now() / 1000);
