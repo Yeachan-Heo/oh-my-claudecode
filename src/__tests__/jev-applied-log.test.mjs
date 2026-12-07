@@ -610,18 +610,20 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     expect(line).toMatchObject({ point: 'task-size', applied: { size: 'small', confidence: 0.95, suppressed: ['ralph'] } });
   }, 60_000);
 
-  it('task-size: an answer without a choice drops nothing, as the shadow run gives it, even when a size prefix would win', async () => {
-    // A readable answer of medium would let the prefix drop ralph; an unreadable one must leave the heuristic in place.
+  it('task-size: an active answer without a readable choice keeps the classifier, and a winning size prefix still drops ralph', async () => {
+    // The classifier decides the size; the prefix drops ralph as it does for any active answer, and it writes no applied line.
     const prompt = 'quick: ralph fix the typo in the readme';
-    const env = { OMC_JEV_TASK_SIZE_PREFIX_WINS: '1' };
+    const env = { OMC_JEV_TASK_SIZE_PREFIX_WINS: '1', OMC_JEV_TASK_SIZE_NOTICE: '1' };
     stubAnswers = { 'task-size': { type: 'choice', confidence: 0.95 } };
-    const active = makeContext();
-    const activeOutput = await runHook(active, 'keyword-detector.mjs', { cwd: active.cwd, session_id: 'session-1', prompt }, 'task-size', env);
-    expect(readLog(active, 'applied.jsonl')).toEqual([]);
-    stubAnswers = {};
-    const shadow = makeContext();
-    const shadowOutput = await runHook(shadow, 'keyword-detector.mjs', { cwd: shadow.cwd, session_id: 'session-1', prompt }, 'task-size', { ...env, OMC_JEV: 'task-size' });
-    expect(activeOutput).toEqual(shadowOutput);
+    const context = makeContext();
+    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt }, 'task-size', env);
+    // The error exit of the hook prints only { continue: true, suppressOutput: true }: the output must come from the normal path.
+    expect(output).not.toEqual({ continue: true, suppressOutput: true });
+    expect(JSON.stringify(output)).toContain('Heavy orchestration mode(s) suppressed: ralph');
+    expect(JSON.stringify(output)).toContain('Reason: size prefix "quick:" (the Jev answer had no readable choice)');
+    expect(JSON.stringify(output)).not.toContain('MAGIC KEYWORD: RALPH');
+    expect(readLog(context, 'shadow.jsonl')).toHaveLength(1);
+    expect(readLog(context, 'applied.jsonl')).toEqual([]);
   }, 90_000);
 
   it('task-size: no line for heavy modes that a winning size prefix dropped (OMC_JEV_TASK_SIZE_PREFIX_WINS)', async () => {

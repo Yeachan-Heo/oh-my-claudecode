@@ -2424,6 +2424,8 @@ async function main() {
     if (/^\s*\/(?:oh-my-claudecode:)?team(?:\s|$|:)/i.test(cleanPrompt)) slashInvokedByAnyRule.add('team');
 
     let jevTaskSizeResult = null;
+    // An active answer counts for the size prefix and the slash command rules even without a readable choice.
+    let jevAnswerActive = false;
     let heuristicTaskSize = null;
     let gateTaskSize = null;
     if (isJevShadowOptedIn('task-size', process.env, permissionMode)) {
@@ -2447,16 +2449,20 @@ async function main() {
           permissionMode,
         });
         // In active mode, consume the Jev answer to suppress heavy keywords for small tasks.
-        // An answer without a readable choice leaves the heuristic in place.
-        const jevChoice = jevResult?.mode === 'active' ? choiceOf(jevResult.answer) : undefined;
-        if (jevChoice !== undefined) {
-          jevTaskSizeResult = {
-            size: jevChoice === 'small' ? 'small' : jevChoice === 'large' ? 'large' : 'medium',
-            reason: `Jev active-mode classification: ${jevChoice}`,
-            wordCount: 0,
-            hasEscapeHatch: false,
-            confidence: jevResult.answer.confidence,
-          };
+        // An answer without a readable choice leaves the size to the classifier; the size prefix
+        // and the slash command rules still apply to the active answer.
+        if (jevResult && jevResult.mode === 'active' && jevResult.answer) {
+          jevAnswerActive = true;
+          const jevChoice = choiceOf(jevResult.answer);
+          if (jevChoice !== undefined) {
+            jevTaskSizeResult = {
+              size: jevChoice === 'small' ? 'small' : jevChoice === 'large' ? 'large' : 'medium',
+              reason: `Jev active-mode classification: ${jevChoice}`,
+              wordCount: 0,
+              hasEscapeHatch: false,
+              confidence: jevResult.answer.confidence,
+            };
+          }
         }
       } catch {
         // The compiled twin is optional for script-only installs; never affect prompt handling.
@@ -2467,7 +2473,7 @@ async function main() {
     // anywhere counts as the user's confirmation only when an active task-size
     // decision applies. In shadow mode or with Jev off, a mid-prompt slash
     // command keeps the awaiting-confirmation window, as without the variable.
-    const slashAnywhereKeywords = jevTaskSizeResult && isTaskSizeSlashAnywhereEnabled()
+    const slashAnywhereKeywords = jevAnswerActive && isTaskSizeSlashAnywhereEnabled()
       ? heavyModeSlashInvocations(cleanPrompt)
       : new Set();
     for (const name of slashAnywhereKeywords) slashInvokedByAnyRule.add(name);
@@ -2496,10 +2502,10 @@ async function main() {
     if (
       taskSizeDetectionConfig.enabled &&
       taskSizeDetectionConfig.suppressHeavyModesForSmallTasks &&
-      jevTaskSizeResult &&
-      ((jevTaskSizeResult.size === 'small' &&
+      ((jevTaskSizeResult &&
+        jevTaskSizeResult.size === 'small' &&
         jevTaskSizeResult.confidence >= 0.9) ||
-        classifierSizePrefix)
+        (classifierSizePrefix && jevAnswerActive))
     ) {
       // Check if prompt has a size prefix like "quick:"
       const hasSizePrefix = /^\s*(?:quick|small|tiny|minimal|fast|speed|urgent):/i.test(cleanPrompt);
@@ -2527,15 +2533,18 @@ async function main() {
           return false;
         });
         const prefixWon = classifierSizePrefix &&
-          !(jevTaskSizeResult.size === 'small' && jevTaskSizeResult.confidence >= 0.9);
+          !(jevTaskSizeResult?.size === 'small' && jevTaskSizeResult.confidence >= 0.9);
         // A size prefix that won over another answer (OMC_JEV_TASK_SIZE_PREFIX_WINS) dropped the
         // modes, not Jev's small answer: no applied line.
         const suppressedForSize = keywordsBeforeSize.filter((name) => !resolved.some((match) => match.name === name));
         if (suppressedForSize.length > 0 && !prefixWon) {
           recordJevApplied('task-size', { size: jevTaskSizeResult.size, confidence: jevTaskSizeResult.confidence, suppressed: suppressedForSize });
         }
+        const prefixDetail = jevTaskSizeResult
+          ? `Jev active-mode classification: ${jevTaskSizeResult.size}, confidence ${jevSizeConfidence ?? 'not given'}`
+          : 'the Jev answer had no readable choice';
         suppressionReason = prefixWon
-          ? `size prefix "${heuristicTaskSize.escapePrefixUsed}" (Jev active-mode classification: ${jevTaskSizeResult.size}, confidence ${jevSizeConfidence ?? 'not given'})`
+          ? `size prefix "${heuristicTaskSize.escapePrefixUsed}" (${prefixDetail})`
           : heuristicSaysSmall
             ? `Jev active-mode classification: small (confidence ${jevSizeConfidence}); heuristic: ${sizeTwin.reason}`
             : `Jev active-mode classification: small (confidence ${jevSizeConfidence}); size prefix in the prompt`;
