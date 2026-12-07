@@ -521,6 +521,9 @@ A line the guard keeps when it loads the state is one the pause it names backs: 
   session from the tail of the transcript: a transcript the session has not written (or has written somewhere the hook
   cannot read) is held by no bucket pause.
 - The unit file is Linux only. The scripts' tests run on Linux and macOS (CI); Windows is not tested.
+- A bare program name that a command runs with a relative PATH it sets after a `cd` into a directory that does not exist is decided by the
+  directories of the guard, not by those of the command. When that name is also a system program (such as `audit` on macOS), the guard can
+  let such a command through (fail-open). This is a known limit of the tool, not fixed here.
 
 ## False alarms
 
