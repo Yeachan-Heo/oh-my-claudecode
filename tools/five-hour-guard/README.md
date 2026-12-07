@@ -158,7 +158,7 @@ On Windows the execute bit is not a rule: an interpreter or a `pause_command` pr
   (macOS, Windows, some network file systems) they use a plain replace after one more look at the file, which is atomic for
   one file, and a program that comes in at that path in the microseconds between the look and the replace is replaced. Only
   the plain replace was tested, on Linux, by making the exchange unavailable, together with the repetition of a replace that is refused
-  with an access error, by making the replace refuse. Windows takes the plain replace path, which its job runs; that run has not been seen; macOS is not tested.
+  with an access error, by making the replace refuse. On Windows the plain replace is the path taken (the exchange is not available there); the result of the Windows job for it has not been seen yet; macOS is not tested.
 - The unit file is for Linux with systemd. It is an example, not a requirement: any way to keep a process running
   works.
 
