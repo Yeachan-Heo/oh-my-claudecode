@@ -6865,7 +6865,7 @@ export async function startTeamV2(
             ? generatePromptModeStartupPrompt(
                 sanitized,
                 workerName,
-                workerInstructionStateRoot(leaderCwd, sanitized),
+                teamStateRoot(leaderCwd, sanitized),
                 outputContract,
               )
             : undefined;
