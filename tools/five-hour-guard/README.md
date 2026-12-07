@@ -177,7 +177,7 @@ in the test's skip line or in the comment above it. The groups, with counts from
   PATH with a directory of the test in front of a program, and the directories of that PATH also name `/usr/bin` and other POSIX
   directories with no meaning on Windows. They are not rewritten for Windows yet: this is a known gap of the test fixtures, not a
   behavior of the tool. The Windows tests for the drive letter and the MSYS form (`it.skipIf(!IS_WINDOWS)`) cover part of the PATH
-  rules there; they have not been run.
+  rules there; they have no result from a run yet.
 - **Not classified:** the other tests of the guard file were not classified one by one (their number was not counted). They run on
   Windows, and their results are read from the first run of the job.
 
