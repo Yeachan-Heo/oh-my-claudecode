@@ -1,0 +1,211 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { diagnoseJev, doctorJevCommand, type JevCheck } from '../commands/doctor-jev.js';
+
+const KEY = 'tsk-probe-SECRET-KEY-6d5c4b3a';
+const ENDPOINT = 'https://jev.example.test/v1/systemone';
+
+/** Every substring of `secret` that is `size` characters long. */
+function fragments(secret: string, size: number): string[] {
+  const out: string[] = [];
+  for (let i = 0; i + size <= secret.length; i += 1) out.push(secret.slice(i, i + size));
+  return out;
+}
+
+/** An environment that names no state directory of its own: the doctor reads no state files. */
+function envFor(values: Record<string, string> = {}): NodeJS.ProcessEnv {
+  return { OMC_JEV_LOG_DIR: 'jev-log-unused', ...values };
+}
+
+interface FetchCall {
+  url: string;
+  init: RequestInit;
+}
+
+/** A stand-in transport that records each call and answers with `respond`. */
+function fakeFetch(respond: (init: RequestInit) => Promise<Response> | Response): { fetchFn: typeof fetch; calls: FetchCall[] } {
+  const calls: FetchCall[] = [];
+  const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), init: init ?? {} });
+    return respond(init ?? {});
+  }) as unknown as typeof fetch;
+  return { fetchFn, calls };
+}
+
+function status(response: number): () => Response {
+  return () => new Response(null, { status: response });
+}
+
+function checkOf(checks: JevCheck[], id: JevCheck['id']): JevCheck {
+  const check = checks.find((item) => item.id === id);
+  if (!check) throw new Error(`no ${id} check`);
+  return check;
+}
+
+const enabled = { OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: ENDPOINT };
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('diagnoseJev', () => {
+  it('sends one probe with the key in the header, the configured model and no redirect, and shows neither the key nor a fragment', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    const exitCode = await doctorJevCommand({}, envFor({ ...enabled, TYPESAFE_API_KEY: KEY, OMC_JEV_MODEL: 'jev-2026-12-01' }), fetchFn);
+
+    expect(exitCode).toBe(0);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(ENDPOINT);
+    expect(calls[0].init.method).toBe('POST');
+    expect(calls[0].init.redirect).toBe('manual');
+    expect(calls[0].init.headers).toEqual({ 'Content-Type': 'application/json', Authorization: `Bearer ${KEY}` });
+    const body = JSON.parse(String(calls[0].init.body)) as { state: unknown; model: string; questions: Record<string, { type: string }> };
+    expect(body).toMatchObject({ state: {}, model: 'jev-2026-12-01' });
+    expect(body.questions.probe?.type).toBe('noul');
+
+    const printed = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(printed).toContain('HTTP 200: endpoint reachable, key accepted');
+    expect(printed).toContain('jev-2026-12-01 accepted by the endpoint');
+    for (const fragment of [KEY, ...fragments(KEY, 8)]) {
+      expect(printed).not.toContain(fragment);
+    }
+  });
+
+  it('diagnoses an error from the endpoint and keeps exit code 0, as doctor team-routing does for warnings', async () => {
+    const { fetchFn, calls } = fakeFetch(status(500));
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const env = envFor({ ...enabled, TYPESAFE_API_KEY: KEY });
+
+    expect(await doctorJevCommand({}, env, fetchFn)).toBe(0);
+    expect(calls).toHaveLength(1);
+    const checks = await diagnoseJev(env, fetchFn);
+    expect(checkOf(checks, 'probe')).toMatchObject({ status: 'warn', message: 'HTTP 500: the endpoint answered with an error' });
+    expect(checkOf(checks, 'model')).toMatchObject({ status: 'warn', message: 'jev-latest not confirmed: HTTP 500' });
+  });
+
+  it('reports a rejected key', async () => {
+    const { fetchFn } = fakeFetch(status(401));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn);
+    expect(checkOf(checks, 'probe')).toMatchObject({ status: 'warn', message: 'HTTP 401: the key was rejected' });
+  });
+
+  it('reports a redirect without following it, so the key is not sent to the new address', async () => {
+    const { fetchFn, calls } = fakeFetch(status(302));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn);
+    expect(calls[0].init.redirect).toBe('manual');
+    expect(checkOf(checks, 'probe').message).toBe('HTTP 302: redirect not followed, so the key was not sent to the new address');
+  });
+
+  it('reports a network failure by its error code, never by the message', async () => {
+    const { fetchFn } = fakeFetch(() => Promise.reject(Object.assign(new TypeError('fetch failed at https://jev.example.test'), { cause: { code: 'ECONNREFUSED' } })));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn);
+    expect(checkOf(checks, 'probe')).toMatchObject({ status: 'warn', message: 'no response: ECONNREFUSED' });
+    expect(JSON.stringify(checks)).not.toContain('fetch failed');
+  });
+
+  it('reports a timeout with the configured limit', async () => {
+    const { fetchFn } = fakeFetch((init) => new Promise<Response>((_resolve, reject) => {
+      init.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+    }));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY, OMC_JEV_TIMEOUT_MS: '20' }), fetchFn);
+    expect(checkOf(checks, 'probe')).toMatchObject({ status: 'warn', message: 'no response within 20 ms (OMC_JEV_TIMEOUT_MS)' });
+  });
+
+  it('sends nothing without a key and says so', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const checks = await diagnoseJev(envFor({ ...enabled }), fetchFn);
+    expect(calls).toHaveLength(0);
+    expect(checkOf(checks, 'key')).toMatchObject({ status: 'warn', message: 'TYPESAFE_API_KEY is not set: no Jev request can be sent' });
+    expect(checkOf(checks, 'probe')).toMatchObject({ status: 'skip', message: 'not sent: no key' });
+  });
+
+  it('flags a blank key and still lets the endpoint answer for it', async () => {
+    const { fetchFn, calls } = fakeFetch(status(401));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: '   ' }), fetchFn);
+    expect(checkOf(checks, 'key')).toMatchObject({ status: 'warn', message: 'TYPESAFE_API_KEY is set but blank' });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('sends nothing when OMC_JEV=off, even with a key', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const checks = await diagnoseJev(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'off', OMC_JEV_ENDPOINT: ENDPOINT }), fetchFn);
+    expect(calls).toHaveLength(0);
+    expect(checkOf(checks, 'points')).toMatchObject({ status: 'warn', message: 'OMC_JEV=off: every point is off' });
+    expect(checkOf(checks, 'probe')).toMatchObject({ status: 'skip', message: 'not sent: OMC_JEV=off' });
+  });
+
+  it('sends nothing when no point is enabled, since a key alone sends nothing', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const checks = await diagnoseJev(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: ENDPOINT }), fetchFn);
+    expect(calls).toHaveLength(0);
+    expect(checkOf(checks, 'points')).toMatchObject({ status: 'warn', message: 'no point is enabled: set OMC_JEV (a key alone sends nothing)' });
+    expect(checkOf(checks, 'probe')).toMatchObject({ status: 'skip', message: 'not sent: no point is enabled' });
+  });
+
+  it('does not send the key over plain http to a remote host', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: 'http://jev.example.test/v1/systemone' }), fetchFn);
+    expect(calls).toHaveLength(0);
+    expect(checkOf(checks, 'endpoint').status).toBe('warn');
+    expect(checkOf(checks, 'endpoint').message).toContain('must use https');
+    expect(checkOf(checks, 'probe')).toMatchObject({ status: 'skip', message: 'not sent: endpoint is not safe for the key' });
+  });
+
+  it('probes plain http to a loopback host', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1' }), fetchFn);
+    expect(calls).toHaveLength(1);
+    expect(checkOf(checks, 'endpoint').status).toBe('ok');
+  });
+
+  it('reports an endpoint that is not a URL and does not probe it', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: 'not a url' }), fetchFn);
+    expect(calls).toHaveLength(0);
+    expect(checkOf(checks, 'endpoint')).toMatchObject({ status: 'warn', message: 'not a valid URL' });
+  });
+});
+
+describe('doctorJevCommand', () => {
+  it('prints the checks as JSON with --json and exits 0 without a key', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    const exitCode = await doctorJevCommand({ json: true }, envFor({ ...enabled }), fetchFn);
+
+    expect(exitCode).toBe(0);
+    expect(calls).toHaveLength(0);
+    const printed = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as { checks: JevCheck[] };
+    expect(printed.checks.map((check) => check.id)).toEqual(['key', 'points', 'endpoint', 'probe', 'model']);
+  });
+});
+
+describe('omc doctor jev (Commander)', () => {
+  const originalSkipParse = process.env.OMC_CLI_SKIP_PARSE;
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    if (originalSkipParse === undefined) delete process.env.OMC_CLI_SKIP_PARSE;
+    else process.env.OMC_CLI_SKIP_PARSE = originalSkipParse;
+  });
+
+  it('registers doctor jev and runs it with --json without any key, exiting 0 and sending nothing', async () => {
+    process.env.OMC_CLI_SKIP_PARSE = '1';
+    for (const name of ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_ENDPOINT', 'OMC_JEV_LOG_DIR']) vi.stubEnv(name, '');
+    vi.resetModules();
+    const { buildProgram } = await import('../index.js');
+    const program = buildProgram();
+    const doctorCmd = program.commands.find((command) => command.name() === 'doctor');
+    expect(doctorCmd?.commands.map((command) => command.name())).toContain('jev');
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => {}) as () => never);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await program.parseAsync(['node', 'omc', 'doctor', 'jev', '--json']);
+
+    expect(exitSpy).toHaveBeenCalledWith(0);
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+    expect(JSON.parse(String(logSpy.mock.calls[0]?.[0]))).toMatchObject({ checks: expect.any(Array) });
+  });
+});
