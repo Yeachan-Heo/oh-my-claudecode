@@ -1222,6 +1222,12 @@ describe('/dev guard: a text the tokenizer cannot read to its end is refused', (
     expect(high.reason).toContain('ambiguous here-document delimiter to inspect');
   });
 
+  it('refuses a redirection operator that a backslash-newline splits, and a join before a here-document delimiter', () => {
+    // '>' and '|' are the clobber '>|' for bash, which writes /dev/sda: the lexer reads two operators, so the text is refused whole.
+    expect(check('echo x >\\\n|/dev/sda\n')).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(check('cat <<\\\n EOF\nhi\nEOF\nrm -f /dev/null').decision).toBe('deny');
+  });
+
   it('refuses a nested shell text that the tokenizer cannot read to its end', () => {
     // the single-quoted text holds the expression with a backslash-newline: the nested text is ambiguous, and bash joins it and runs the substitution
     expect(check("bash -c 'echo $(( \"$(rm /dev/null)\" )\\\n)'").reason).toContain('ambiguous arithmetic end to inspect');

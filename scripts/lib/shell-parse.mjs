@@ -45,6 +45,9 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together, the $[.
 // ansiValue does not decode (what: '<<'): bash may read another word there, so the body cannot be found; the delimiter then holds the raw text of the word.
 // It also marks an unquoted here-document whose body has a backslash-newline that bash joins into a line the reader compares with the
 // delimiter, where bash and this lexer end the body on different lines (what: '<<').
+// It also marks a redirection operator that a backslash-newline splits (what: '<<'), as in '<' newline '<' or '<' newline '(' (bash reads a
+// here-document or a process substitution there), and a backslash-newline between '<<' and its delimiter (bash joins the delimiter, which
+// this lexer may read as an empty word).
 // It also marks a here-document delimiter with a backslash-newline (what: '<<'): bash joins it into the word, and whether the joined word
 // counts as quoted is not decided here.
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -59,6 +62,18 @@ const RESERVED_BEFORE_COMMAND = new Set(['then', 'do', 'else', 'elif', '{', '!',
 function skipJoins(s, j) {
   while (s[j] === '\\' && s[j + 1] === '\n') j += 2;
   return j;
+}
+
+// The text at j, up to n characters, with the backslash-newlines before end removed: what bash reads there once it has joined the lines.
+function joinedText(s, j, end, n) {
+  let text = '';
+  let k = j;
+  while (text.length < n) {
+    k = skipJoins(s, k);
+    if (k >= end) break;
+    text += s[k++];
+  }
+  return text;
 }
 
 // True when the text ends in an odd number of backslashes: the newline after it is joined to the next line, as bash joins it in an unquoted
@@ -183,10 +198,17 @@ class BashLexer {
   }
 
   redirection(op, fd, start = this.i) {
+    // bash removes the backslash-newlines of an operator before it reads the operator: a backslash-newline that splits '<' or '>' from the
+    // rest of the operator it reads (<\<nl><, <<\<nl>-, >\<nl>|) or from a '(' (a process substitution) gives bash another operator than op.
+    // This lexer does not join them, so the text is ambiguous (what: '<<', as the here-document refusals are).
+    const head = joinedText(this.s, this.i, this.n, 3);
+    if (BASH_REDIRS.find((r) => head.startsWith(r)) !== op || (head[1] === '(' && this.s[this.i + 1] !== '(')) this.errors.push({ kind: 'ambiguous', what: '<<', start });
     this.i += op.length;
     const token = { type: 'redir', value: op, fd, start, end: this.i };
     if (op === '<<' || op === '<<-') {
       while (this.s[this.i] === ' ' || this.s[this.i] === '\t') this.i++;
+      // bash joins a backslash-newline between the operator and its delimiter too; this lexer does not, and after blanks it reads an empty word.
+      if (skipJoins(this.s, this.i) > this.i) this.errors.push({ kind: 'ambiguous', what: '<<', start });
       if (this.i < this.n && !BASH_META.has(this.s[this.i])) {
         const word = this.word();
         token.target = word;

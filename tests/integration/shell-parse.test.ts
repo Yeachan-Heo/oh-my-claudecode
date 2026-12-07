@@ -126,6 +126,21 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash('cat <<EOF\nx $(cat <<EO\\\nF)\nEOF\n').errors).toContainEqual(expect.objectContaining({ kind: 'ambiguous', what: '<<' }));
   });
 
+  it('marks a redirection operator that a backslash-newline splits ambiguous, since bash reads the joined operator', () => {
+    // '<' and '<' with a backslash-newline between them are '<<' for bash, a here-document this lexer does not read.
+    expect(tokenizeBash('cat <\\\n<EOF\nhi\nEOF\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 4 });
+    expect(tokenizeBash('cat <\\\n<<EOF\nhi\nEOF\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 4 });
+    // '<<' and '-' are '<<-' for bash; '<' and '(' are a process substitution.
+    expect(tokenizeBash('cat <<\\\n-EOF\nhi\nEOF\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 4 });
+    expect(tokenizeBash('cat <\\\n(echo a)\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 4 });
+    // '>' and '|' are the clobber '>|' for bash.
+    expect(tokenizeBash('echo x >\\\n|/dev/sda\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 7 });
+    // A join that leaves the operator as it is ('<' then a word) is no split.
+    expect(tokenizeBash('cat <\\\nfile\n').errors).toEqual([]);
+    // A backslash-newline between '<<' and its delimiter: bash joins the delimiter, this lexer reads an empty word after the blank.
+    expect(tokenizeBash('cat <<\\\n EOF\nhi\nEOF\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 4 });
+  });
+
   it('reads an ordinary here-document closed by EOF) inside $( ) without an error, with or without a tab before the closing line', () => {
     // The closing line 'EOF)' ends the body, and the ')' after the delimiter closes the $( ): nothing is ambiguous.
     expect(tokenizeBash('x=$(cat <<EOF\nhi\nEOF)\n').errors).toEqual([]);
