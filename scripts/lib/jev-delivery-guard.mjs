@@ -37,7 +37,7 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync } from 'node:fs';
+import { closeSync, createReadStream, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { homedir, setPriority } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -304,21 +304,29 @@ function deliveryPart(result) {
 }
 
 // Takes the slot of the daily check: a lock file created exclusively; a lock older than 30 minutes is a dead check.
+// An entry at the lock path that is not a regular file (a pipe, a device, a directory, a link: Jev never creates one of
+// them as its lock) is no check in progress: it is removed at once, so the claim is not held back by it.
 // Serializes stale-lock reclamation to prevent two sessions from both reclaiming and starting workers.
 function claimDailyCheck(dir, logDir, now) {
   const lock = dailyFile(dir, logDir, 'daily.lock');
   for (let attempt = 0; attempt < 2; attempt++) {
     try { closeSync(openSync(lock, 'wx')); return lock; } catch { /* exists or no directory */ }
     try {
-      const stat = statSync(lock);
-      if (now - stat.mtimeMs > LOCK_STALE_MS) {
+      // lstat, not stat: the exclusive create above never follows a link, so a link at the path is not a lock.
+      const stat = lstatSync(lock);
+      if (!stat.isFile() || now - stat.mtimeMs > LOCK_STALE_MS) {
         // Stale lock: serialize reclamation by creating a replacement lock first, then deleting the old one.
         // This ensures only one session claims the slot after a stale lock is reclaimed.
         const tmpLock = `${lock}.${process.pid}.tmp`;
         try {
           closeSync(openSync(tmpLock, 'wx')); // Claim a temp lock
-          unlinkSync(lock); // Delete the stale lock
-          try { renameSync(tmpLock, lock); return lock; } catch { unlinkSync(tmpLock); } // Atomic swap or fail
+          try {
+            removeLockEntry(lock); // Delete the stale lock, or the entry that is not a file
+            renameSync(tmpLock, lock); // Atomic swap
+            return lock;
+          } catch {
+            unlinkSync(tmpLock); // The reclamation failed: the temp lock does not stay behind
+          }
         } catch { /* temp lock failed, another session is reclaiming */ }
       } else {
         return null; // Fresh lock exists
@@ -326,6 +334,17 @@ function claimDailyCheck(dir, logDir, now) {
     } catch { mkdirSync(dir, { recursive: true }); }
   }
   return null;
+}
+
+// Removes a lock path: a file, a link, a pipe or a device is unlinked, an empty directory is removed. A directory that is not
+// empty stays, so the claim fails on it.
+function removeLockEntry(path) {
+  try {
+    unlinkSync(path);
+  } catch (error) {
+    if (error?.code !== 'EISDIR' && error?.code !== 'EPERM') throw error;
+    rmdirSync(path);
+  }
 }
 
 export function startDailyCheck(dir, configDir, logDir, env, now, spawnWorker = spawn) {
