@@ -4,6 +4,7 @@ import * as path from 'path';
 import { execFileSync } from 'child_process';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import {
+  getBackgroundBashPermissionFallback,
   getBackgroundTaskPermissionFallback,
   isSafeCommand,
   isSafeRepoInspectionCommand,
@@ -195,6 +196,29 @@ describe('permission-handler', () => {
       expect(isSafeCommand('  git status  ')).toBe(true);
       expect(isSafeCommand('  git status; rm -rf /  ')).toBe(false);
     });
+
+    it.each([
+      'git status\u00a0',
+      '\u00a0git status',
+      'git status\ufeff',
+      '\ufeffgit status',
+      'git status\u2028',
+      '\u3000git status',
+      'git\u00a0status',
+      'gh pr view\u00a02510',
+      'gh pr view\v2510',
+    ])('does not auto-approve a command with a Unicode space the shell keeps in a word (%j)', (cmd) => {
+      expect(isSafeCommand(cmd)).toBe(false);
+    });
+
+    it('does not trim a carriage return from the end of a command', () => {
+      expect(isSafeCommand('git status\r')).toBe(false);
+    });
+
+    it('keeps ordinary spaces around a safe command', () => {
+      expect(isSafeCommand('git status ')).toBe(true);
+      expect(isSafeCommand('gh pr view 2510 ')).toBe(true);
+    });
   });
 
   describe('repo-scoped inspection commands', () => {
@@ -293,6 +317,22 @@ describe('permission-handler', () => {
       fs.writeFileSync(path.join(testDir, 'src', `a${ws}b.ts`), 'export const a = 4;\n');
 
       expect(isSafeRepoInspectionCommand(`cat "src/a${ws}b.ts"`, testDir)).toBe(false);
+    });
+
+    it.each([
+      'cat src/sample.ts\u00a0',
+      '\u00a0cat src/sample.ts',
+      'cat src/sample.ts\ufeff',
+      '\ufeffcat src/sample.ts',
+      'cat src/sample.ts\u2028',
+      '\u3000cat src/sample.ts',
+      'cat src/sample.ts\r',
+    ])('does not trim a Unicode space or a carriage return from the edges of a command (%j)', (command) => {
+      expect(isSafeRepoInspectionCommand(command, testDir)).toBe(false);
+    });
+
+    it('keeps ordinary spaces around a repo inspection command', () => {
+      expect(isSafeRepoInspectionCommand('  cat src/sample.ts  ', testDir)).toBe(true);
     });
   });
   describe('isActiveModeRunning', () => {
@@ -495,6 +535,51 @@ describe('permission-handler', () => {
           expect(result.continue).toBe(true);
           expect(result.hookSpecificOutput?.decision?.behavior, command).not.toBe('allow');
         }
+      });
+
+      it('should not auto-approve commands with a Unicode space or a carriage return at the edges', () => {
+        fs.mkdirSync(path.join(testDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, 'src', 'safe.ts'), 'export const value = 1;\n');
+        initializeGitRepo(testDir);
+
+        const commands = [
+          'git status\u00a0',
+          '\u00a0git status',
+          'cat src/safe.ts\u00a0',
+          'cat src/safe.ts\ufeff',
+          '\ufeffcat src/safe.ts',
+          'cat src/safe.ts\u2028',
+          '\u3000cat src/safe.ts',
+          'cat src/safe.ts\r',
+        ];
+        for (const command of commands) {
+          const result = processPermissionRequest(createInput(command));
+          expect(result.continue).toBe(true);
+          expect(result.hookSpecificOutput?.decision?.behavior, command).not.toBe('allow');
+        }
+
+        const control = processPermissionRequest(createInput('cat src/safe.ts '));
+        expect(control.hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
+      });
+
+      it('should not let an allow rule cover the same command with a trailing Unicode space', () => {
+        fs.mkdirSync(path.join(testDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, 'src', 'safe.ts'), 'export const value = 1;\n');
+        initializeGitRepo(testDir);
+        fs.mkdirSync(path.join(testDir, '.claude'), { recursive: true });
+        fs.writeFileSync(
+          path.join(testDir, '.claude', 'settings.json'),
+          JSON.stringify({ permissions: { allow: ['Bash(cat src/safe.ts)'] } }, null, 2),
+        );
+
+        expect(getBackgroundBashPermissionFallback(testDir, 'cat src/safe.ts')).toEqual({
+          shouldFallback: false,
+          missingTools: [],
+        });
+        expect(getBackgroundBashPermissionFallback(testDir, 'cat src/safe.ts\u00a0')).toEqual({
+          shouldFallback: true,
+          missingTools: ['Bash'],
+        });
       });
 
       it('should not auto-approve private-key files while allowing public keys and ordinary files', () => {
