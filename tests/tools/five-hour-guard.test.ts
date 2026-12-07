@@ -755,7 +755,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it.skipIf(IS_WINDOWS)('refuses at start a pause or state file in a directory that is not there; a directory that vanishes later is an ERROR, not the end of the guard', async () => {
+  it('refuses at start a pause or state file in a directory that is not there', () => {
     const f = fixture('no-dir');
     writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: join(f.dir, 'missing', 'pause.json'), state_file: f.state }), 'utf8');
     const r = runSync(GUARD, ['--config', f.cfg, '--once']);
@@ -766,7 +766,11 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const rs = runSync(GUARD, ['--config', f.cfg, '--once']);
     expect(rs.status).toBe(2);
     expect(rs.stderr).toMatch(/of state_file does not exist or is not writable/);
+  });
 
+  // Windows does not remove a directory whose file another process has open: the guard holds the lock file of the pause directory, so the
+  // directory cannot be taken away while it runs (the case is skipped there; the start refusal above runs on every system)
+  it.skipIf(IS_WINDOWS)('a directory that vanishes later is an ERROR, not the end of the guard', async () => {
     const v = fixture('dir-vanishes', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const pauseDir = join(v.dir, 'pause-dir');
     mkdirSync(pauseDir);
@@ -2072,6 +2076,30 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       expect(readText(env), `${command}: the wrapper is intact`).toBe('#!/bin/sh\nexec "$@"\n');
       expect(existsSync(f.pause), `${command}: no pause was published`).toBe(false);
     }
+  });
+
+  it.skipIf(!IS_WINDOWS)('on Windows a PATH in the form Git Bash writes (/c/...) is read as the drive, and an entry of the MSYS tree (/usr/bin) makes the PATH unknown: a file of the guard named by a bare word is refused where the directory of the drive holds it before the program, and not read past where the PATH is unknown', () => {
+    const f = fixture('win-msys-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    // the directory of the test in the form the shell writes it on Windows: /c/... (the drive letter is the one of the test directory)
+    const drive = f.dir.replace(/\\/g, '/');
+    const m = drive.match(/^([A-Za-z]):(\/.*)$/);
+    expect(m, 'the test directory has a drive letter').not.toBeNull();
+    const msys = `/${m![1].toLowerCase()}${m![2]}`;
+    const shadow = join(f.dir, 'shadow-bin');
+    mkdirSync(shadow);
+    const start = (command: string, state: string) => {
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [guardEntry(f), { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, guardArgs(f, ['--once']));
+    };
+    // the program is audit in the directory the PATH names by its MSYS form; the guard file is audit there, not yet written: refused before the program
+    const r = start(`PATH=${msys}/shadow-bin:/usr/bin audit`, join(shadow, 'audit'));
+    expect(r.status, `${msys}: ${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr).toMatch(/comes before the program/);
+    // an entry of the MSYS tree that is no drive makes the PATH unknown: the command is not read to its end
+    const unknown = start(`PATH=/usr/bin:${msys}/shadow-bin audit`, join(shadow, 'audit'));
+    expect(unknown.status, `${unknown.stdout}${unknown.stderr}`).toBe(2);
+    expect(unknown.stderr).toMatch(/not read to its end/);
   });
 
   it.skipIf(IS_WINDOWS)('a bare word behind a command that runs it (timeout, nice, sudo, xargs) is looked up on the PATH of the command: PATH=dir timeout 5 audit names the program in dir, which the guard does not replace', () => {

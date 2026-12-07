@@ -82,7 +82,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     `[ -f ${quote(f.pause)} ] && [ -f ${quote(HOOK)} ] && [ -r ${quote(HOOK)} ] && [ -x ${quote(python)} ] || exit 0; exec ${quote(python)} -I ${quote(HOOK)} --pause-file ${quote(f.pause)} --log ${quote(f.hookLog)} # five-hour-guard-entry`;
   const write = (f: Fixture, doc: unknown) => writeFileSync(f.settings, JSON.stringify(doc, null, 2) + '\n', 'utf8');
 
-  it.skipIf(IS_WINDOWS)('check, add, add again, remove: backup, atomic replace, rest of the file unchanged', () => {
+  it('check, add, add again, remove: backup, atomic replace, rest of the file unchanged', () => {
     const f = fixture('settings-basic');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
@@ -96,7 +96,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(backups(f)).toHaveLength(1);
     expect(readText(join(f.dir, backups(f)[0])), 'the backup is the original file').toBe(original);
     expect(readText(hardLink), 'atomic write: the old inode keeps the old content').toBe(original);
-    expect(statSync(f.settings).mode & 0o777, 'file mode kept').toBe(0o600);
+    if (!IS_WINDOWS) expect(statSync(f.settings).mode & 0o777, 'file mode kept').toBe(0o600);   // Windows has no mode bits to keep
     expect(readdirSync(f.dir).some((n) => n.endsWith('.tmp')), 'no temporary file left').toBe(false);
     const expected = base();
     expected.hooks.PreToolUse.push({ matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600 }] } as never);
@@ -310,7 +310,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     }
   });
 
-  it.skipIf(IS_WINDOWS)('a missing settings.json: add creates it with mode 0600, remove has nothing to do, check says it is not installed', () => {
+  it('a missing settings.json: add creates it with mode 0600, remove has nothing to do, check says it is not installed', () => {
     const f = fixture('settings-missing');
     const check = tool(f, 'check');
     expect(check.status).toBe(1);
@@ -323,7 +323,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(add.status, add.stderr).toBe(0);
     expect(add.stdout).toMatch(/the file did not exist, it was created/);
     expect(readJson(f.settings)).toEqual({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600 }] }] } });
-    expect(statSync(f.settings).mode & 0o777).toBe(0o600);
+    if (!IS_WINDOWS) expect(statSync(f.settings).mode & 0o777).toBe(0o600);   // Windows has no mode bits to set
     expect(backups(f), 'nothing to back up').toHaveLength(0);
     const nodir = tool({ ...f, settings: join(f.dir, 'no-such-dir', 'settings.json') }, 'add');
     expect(nodir.status, 'the directory has to exist').toBe(2);
@@ -394,13 +394,14 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(readme, 'the holder of the provider pool on Windows').toContain('"pause_command": ["C:\\\\Program Files\\\\nodejs\\\\node.exe", "C:\\\\opt\\\\oh-my-claudecode\\\\scripts\\\\provider\\\\provider-slot-hold.cjs"]');
   });
 
-  it.skipIf(IS_WINDOWS)('add refuses an interpreter that cannot run the hook: not executable, or one that fails on the hook (so a successful add can hold calls)', () => {
+  it('add refuses an interpreter that cannot run the hook: not executable, or one that fails on the hook (so a successful add can hold calls)', () => {
     const f = fixture('settings-interpreter');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
-    const noExec = join(f.dir, 'python-no-exec');
+    // not executable: a file without the execute bit on a system that has one, and on Windows a file without an executable suffix
+    const noExec = join(f.dir, IS_WINDOWS ? 'python-no-exec.txt' : 'python-no-exec');
     writeFileSync(noExec, '#!/bin/sh\nexit 0\n', { mode: 0o644 });
-    chmodSync(noExec, 0o644);
+    if (!IS_WINDOWS) chmodSync(noExec, 0o644);
     const broken = join(f.dir, 'python-broken');
     writeFileSync(broken, '#!/bin/sh\necho "boom: this is not python" >&2\nexit 1\n', { mode: 0o755 });
     chmodSync(broken, 0o755);
@@ -418,6 +419,23 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(r2.stderr).toMatch(/interpreter .* cannot run the hook/);
     expect(readText(f.settings), 'nothing written').toBe(original);
     expect(backups(f), 'no backup either').toHaveLength(0);
+  });
+
+  it.skipIf(!IS_WINDOWS)('on Windows an interpreter is a program only by its .exe or .com suffix: a file without one is refused, one with .exe is accepted', () => {
+    const f = fixture('settings-interpreter-win');
+    const original = JSON.stringify(base(), null, 2) + '\n';
+    writeFileSync(f.settings, original, 'utf8');
+    const noSuffix = join(f.dir, 'python-no-suffix');
+    writeFileSync(noSuffix, 'x', 'utf8');
+    const r = tool(f, 'add', ['--python', noSuffix]);
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr).toMatch(/interpreter .* is not executable/);
+    expect(readText(f.settings), 'nothing written').toBe(original);
+    // a copy of the real interpreter with the suffix: the add goes through (the command is written with it)
+    const withExe = join(f.dir, 'python-ok.exe');
+    copyFileSync(PYBIN, withExe);
+    const ok = tool(f, 'add', ['--python', withExe]);
+    expect(ok.status, `${ok.stdout}${ok.stderr}`).toBe(0);
   });
 
   it('add refuses a pause file, hook log, hook or interpreter that is the same file as another of them or as settings.json', () => {
