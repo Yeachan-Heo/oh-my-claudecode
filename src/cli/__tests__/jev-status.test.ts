@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -288,6 +288,90 @@ describe('collectJevStatus and the rotated shadow logs', () => {
     const status = collectJevStatus(liveEnv(), NOW);
     expect(status.lastError).toEqual({ ts: '2026-12-07T08:05:00.000Z', point: 'intent', detail: 'http-429' });
     expect(status.model.lastServed).toBeNull();
+  });
+
+  it('reads only the shadow log and its rotated archives: no other log, no temporary file and no name with a prefix', () => {
+    writeLog(['{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow"}']);
+    writeLog(
+      [
+        '{"ts":"2026-12-07T06:00:00.000Z","point":"intent","mode":"shadow","model":"jev-2026-11-01"}',
+        '{"ts":"2026-12-07T06:10:00.000Z","point":"intent","mode":"degraded","error":{"status":429,"kind":"http-429"}}',
+      ],
+      'shadow-20261207-080000-2222.jsonl',
+    );
+    // Newer rows under names that are not rotated shadow logs: none of them may be read.
+    writeLog(
+      ['{"ts":"2026-12-07T09:50:00.000Z","point":"intent","mode":"degraded","model":"foreign-compaction","error":{"status":500,"kind":"foreign-kind"}}'],
+      'compaction-20261207-100000-1.jsonl',
+    );
+    writeLog(['{"ts":"2026-12-07T09:51:00.000Z","point":"intent","mode":"shadow","model":"foreign-tmp"}'], 'shadow-20261207-100000-1.jsonl.tmp');
+    writeLog(['{"ts":"2026-12-07T09:52:00.000Z","point":"intent","mode":"shadow","model":"foreign-prefix"}'], 'old-shadow-20261207-100000-1.jsonl');
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T06:00:00.000Z', model: 'jev-2026-11-01' });
+    expect(status.lastError).toEqual({ ts: '2026-12-07T06:10:00.000Z', point: 'intent', detail: 'http-429' });
+  });
+
+  it('does not read an archive that is a directory: the status goes on with the archives it can read', () => {
+    writeLog(['{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow"}']);
+    writeLog(['{"ts":"2026-12-07T06:00:00.000Z","point":"intent","mode":"shadow","model":"jev-2026-11-01"}'], 'shadow-20261207-080000-2222.jsonl');
+    mkdirSync(join(dir, 'log', 'shadow-20261207-090000-4242.jsonl'));
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T06:00:00.000Z', model: 'jev-2026-11-01' });
+    expect(status.lastError).toBeNull();
+  });
+
+  it('does not follow a link under an archive name: a newer row behind it is not read, only the regular archive', () => {
+    writeLog(['{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow"}']);
+    writeLog(
+      [
+        '{"ts":"2026-12-07T06:00:00.000Z","point":"intent","mode":"shadow","model":"jev-2026-11-01"}',
+        '{"ts":"2026-12-07T06:10:00.000Z","point":"intent","mode":"degraded","error":{"status":429,"kind":"http-429"}}',
+      ],
+      'shadow-20261207-080000-2222.jsonl',
+    );
+    writeFileSync(
+      join(dir, 'outside.jsonl'),
+      [
+        '{"ts":"2026-12-07T09:40:00.000Z","point":"intent","mode":"degraded","error":{"status":500,"kind":"linked-error"}}',
+        '{"ts":"2026-12-07T09:45:00.000Z","point":"intent","mode":"shadow","model":"jev-linked"}',
+      ].join('\n') + '\n',
+    );
+    symlinkSync(join(dir, 'outside.jsonl'), join(dir, 'log', 'shadow-20261207-090000-4242.jsonl'));
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T06:00:00.000Z', model: 'jev-2026-11-01' });
+    expect(status.lastError).toEqual({ ts: '2026-12-07T06:10:00.000Z', point: 'intent', detail: 'http-429' });
+  });
+
+  it('orders two archives of the same second by the process ID as a number: 10 is newer than 9', () => {
+    writeLog(['{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow"}']);
+    writeLog(
+      [
+        '{"ts":"2026-12-07T08:00:00.000Z","point":"intent","mode":"shadow","model":"jev-pid-9"}',
+        '{"ts":"2026-12-07T08:05:00.000Z","point":"intent","mode":"degraded","error":{"status":429,"kind":"pid-9-error"}}',
+      ],
+      'shadow-20261207-080000-9.jsonl',
+    );
+    writeLog(['{"ts":"2026-12-07T08:01:00.000Z","point":"intent","mode":"shadow","model":"jev-pid-10"}'], 'shadow-20261207-080000-10.jsonl');
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T08:01:00.000Z', model: 'jev-pid-10' });
+    expect(status.lastError).toEqual({ ts: '2026-12-07T08:05:00.000Z', point: 'intent', detail: 'pid-9-error' });
+  });
+
+  it('withholds a served model and an error detail from an archive when they hold part of the key', () => {
+    writeLog(['{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow"}']);
+    writeLog(
+      [
+        '{"ts":"2026-12-07T06:00:00.000Z","point":"intent","mode":"shadow","model":"jev-8f3a2c91"}',
+        '{"ts":"2026-12-07T06:10:00.000Z","point":"intent","mode":"degraded","error":{"status":500,"kind":"kind-8f3a2c91"}}',
+      ],
+      'shadow-20261207-080000-2222.jsonl',
+    );
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T06:00:00.000Z', model: WITHHELD });
+    expect(status.lastError).toEqual({ ts: '2026-12-07T06:10:00.000Z', point: 'intent', detail: WITHHELD });
+    const text = renderJevStatus(status, KEY);
+    expect(text).not.toContain('8f3a2c91');
+    expect(JSON.stringify(status)).not.toContain('8f3a2c91');
   });
 });
 

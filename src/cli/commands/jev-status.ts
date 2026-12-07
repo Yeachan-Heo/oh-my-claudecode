@@ -9,7 +9,7 @@
  * directories both exist passes keyCheckedWarning before it is printed.
  */
 
-import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { breakerSettings, grantedThisMinute, readBreaker } from '../../../scripts/lib/jev-breaker.mjs';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
@@ -78,8 +78,11 @@ export interface JevStatus {
 const STATE_RANK: Record<JevPointState, number> = { off: 0, shadow: 1, active: 2 };
 /** The bytes read for the last rows of the shadow log and its rotated archives, all the files counted together. */
 const LOG_TAIL_BYTES = 256 * 1024;
-/** A rotated shadow log: rotateJevLog (src/hooks/jev/resolver.ts) names it shadow-<YYYYMMDD-HHmmss>-<pid>.jsonl, in UTC. */
-const ROTATED_SHADOW_LOG = /^shadow-\d{8}-\d{6}-\d+\.jsonl$/;
+/**
+ * A rotated shadow log: rotateJevLog (src/hooks/jev/resolver.ts) names it shadow-<YYYYMMDD-HHmmss>-<pid>.jsonl, in UTC.
+ * The groups are the stamp and the process ID.
+ */
+const ROTATED_SHADOW_LOG = /^shadow-(\d{8}-\d{6})-(\d+)\.jsonl$/;
 
 type LogRow = Record<string, unknown>;
 
@@ -250,18 +253,34 @@ function parseRow(line: string): LogRow | undefined {
   }
 }
 
+/** A regular file, by lstat: a symbolic link, a FIFO or a directory is not one. A path that cannot be stat'ed is not one either. */
+function isRegularFile(path: string): boolean {
+  try {
+    return lstatSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
- * The shadow log and its rotated archives, newest first: the live file, then the archives by the stamp in their names (never
- * by modification time). A directory that cannot be listed has no archives; the live file is still read.
+ * The shadow log and its rotated archives, newest first: the live file, then the regular-file archives by the stamp in their
+ * names (never by modification time), and by the process ID as a number when two share a second. Other names are not read,
+ * nor are links, FIFOs or directories. A directory that cannot be listed has no archives; the live file is still read.
  */
 function shadowLogFiles(logDir: string): string[] {
-  let archives: string[] = [];
+  const archives: { path: string; stamp: string; pid: number }[] = [];
   try {
-    archives = readdirSync(logDir).filter((name) => ROTATED_SHADOW_LOG.test(name)).sort().reverse();
+    for (const name of readdirSync(logDir)) {
+      const match = ROTATED_SHADOW_LOG.exec(name);
+      const path = join(logDir, name);
+      if (match && isRegularFile(path)) archives.push({ path, stamp: match[1], pid: Number(match[2]) });
+    }
   } catch {
     // Missing or unlistable directory: nothing to add to the live file.
   }
-  return [join(logDir, 'shadow.jsonl'), ...archives.map((name) => join(logDir, name))];
+  // The stamp has a fixed width and is UTC, so comparing its text compares the time.
+  archives.sort((a, b) => (a.stamp === b.stamp ? b.pid - a.pid : a.stamp < b.stamp ? 1 : -1));
+  return [join(logDir, 'shadow.jsonl'), ...archives.map((archive) => archive.path)];
 }
 
 /**
