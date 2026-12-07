@@ -17,9 +17,10 @@
 
 import { randomUUID } from 'node:crypto';
 import { existsSync, renameSync, statSync } from 'node:fs';
-import { appendFile, mkdir } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { privatePathMask, servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
+import { appendRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import type * as JevBreaker from '../../../scripts/lib/jev-breaker.mjs';
 import type * as JevStateMask from '../../../scripts/lib/jev-state-mask.mjs';
 import { JevClientError, queryJev } from './client.js';
@@ -242,13 +243,16 @@ export function rotateJevLog(path: string, maxBytes: number, now: Date = new Dat
   }
 }
 
-/** Best-effort JSONL append under the shadow-log dir, rotated per OMC_JEV_LOG_MAX_MB. Never throws. */
+/**
+ * Best-effort JSONL append under the shadow-log dir, rotated per OMC_JEV_LOG_MAX_MB. A FIFO, a device or a directory at the
+ * path is refused by appendRegularFile, never waited for. Never throws.
+ */
 async function writeShadowLog(entry: ShadowLogEntry, config: Pick<JevConfig, 'logDir' | 'logMaxBytes'>): Promise<void> {
   try {
     await mkdir(config.logDir, { recursive: true });
     const path = join(config.logDir, 'shadow.jsonl');
     rotateJevLog(path, config.logMaxBytes);
-    await appendFile(path, JSON.stringify(entry) + '\n', 'utf8');
+    appendRegularFile(path, JSON.stringify(entry) + '\n');
   } catch {
     // Best-effort logging: a logging failure must never affect the judgment.
   }
