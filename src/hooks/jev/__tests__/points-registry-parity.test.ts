@@ -185,7 +185,7 @@ function tsQuestionSets(point: JudgmentPointName): unknown[] {
 const STATUSES = ['experimental', 'opt-in-evidenced', 'retired'];
 
 // Triggers that TypeScript detects and acts on but that neither path asks Jev about:
-// the script path has no detector and no action for them.
+// the script path has no detector and no action for them (codex stays in the list as it was before).
 const SKILL_TRIGGER_NOT_ASKED = ['gemini', 'cursor', 'antigravity'];
 
 describe('registry shape', () => {
@@ -243,7 +243,13 @@ describe('TypeScript runtime parity', () => {
   it('sends the same skill-trigger question from the TypeScript path and the script path, in the same order', () => {
     const scriptSet = extractDeclarations('scripts/keyword-detector.mjs', ['SKILL_TRIGGER_QUESTIONS']).SKILL_TRIGGER_QUESTIONS as JevQuestions;
     const tsSet = tsQuestionSets('skill-trigger')[0] as JevQuestions;
-    expect(Object.keys(tsSet['skill-trigger'].criteria)).toEqual(Object.keys(scriptSet['skill-trigger'].criteria));
+    // The order goes on the wire and into questions_version, and toEqual ignores key order, so the order is pinned here.
+    const order = [
+      'cancel', 'ralph', 'autopilot', 'ralplan', 'tdd', 'code-review', 'security-review', 'ultrathink',
+      'deepsearch', 'analyze', 'deep-interview', 'codex', 'ultragoal', 'ai-slop-cleaner', 'wiki', 'none',
+    ];
+    expect(Object.keys(tsSet['skill-trigger'].criteria)).toEqual(order);
+    expect(Object.keys(scriptSet['skill-trigger'].criteria)).toEqual(order);
     expect(tsSet).toEqual(scriptSet);
   });
 

@@ -128,7 +128,8 @@ const LOOP_CONTINUATION_SCORE_QUESTIONS = {
 
 // One list for both paths. gemini, cursor and antigravity are not in it: the
 // script path has no detector and no action for them, so neither path asks Jev
-// about them. TypeScript detection and action for them are unchanged.
+// about them. TypeScript detection and action for them are unchanged. codex
+// stays as the script list had it, although the script has no detector for it.
 const SKILL_TRIGGER_QUESTIONS = {
   'skill-trigger': {
     type: 'choice',
