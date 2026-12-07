@@ -258,6 +258,36 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash("echo $'\x5c'\x5c''").errors).toEqual([]);
   });
 
+  it('reads a backslash-newline between $ and ( or { as the substitution or expansion bash joins, and refuses the other joined openers', () => {
+    // bash joins '$' '\' newline '(' into '$(' and the same with '{' into '${', so the text holds a command substitution or a parameter expansion.
+    expect(tokenizeBash('echo "$\\\n(git push origin main)"').errors).toEqual([]);
+    expect(tokenizeBash('echo "$\\\n(git push origin main)"').tokens[1]).toMatchObject({
+      parts: [{ kind: 'double', parts: [{ kind: 'cmdsub', start: 6, end: 31, closed: true }] }],
+    });
+    expect(tokenizeBash('echo $\\\n(git push origin main)').errors).toEqual([]);
+    expect(tokenizeBash('echo $\\\n(git push origin main)').tokens[1]).toMatchObject({
+      parts: [{ kind: 'cmdsub', start: 5, end: 30, closed: true }],
+    });
+    expect(tokenizeBash('echo "$\\\n{x:-$(git push origin main)}"').errors).toEqual([]);
+    expect(tokenizeBash('echo "$\\\n{x}"').tokens[1]).toMatchObject({
+      parts: [{ kind: 'double', parts: [{ kind: 'param', text: '$\\\n{x}' }] }],
+    });
+    // A backslash-newline between $ and a double quote is joined into $" for bash: the quote after it is not a closing quote, so the text is refused.
+    expect(tokenizeBash('echo "a$\\\n"b"').errors).toContainEqual({ kind: 'ambiguous', what: '$"', start: 7 });
+    expect(tokenizeBash('echo $\\\n"x"').errors).toContainEqual({ kind: 'ambiguous', what: '$"', start: 5 });
+    // A backslash-newline after a $ that opens nothing is not a join of an operator, in double quotes, in single quotes or after an escaped $.
+    expect(tokenizeBash('echo $\\\nx').errors).toEqual([]);
+    expect(tokenizeBash('echo "\\$\\\n(x)"').errors).toEqual([]);
+    expect(tokenizeBash("echo '$\\\n(x)'").errors).toEqual([]);
+    // The same in backticks, in $( ) and in an unquoted here-document body.
+    expect(tokenizeBash('echo `echo $\\\n(git push origin main)`').errors).toEqual([]);
+    expect(tokenizeBash('echo $(echo "$\\\n(git push origin main)")').errors).toEqual([]);
+    expect(tokenizeBash('cat <<EOF\n$\\\n(git push origin main)\nEOF\n').errors).toEqual([]);
+    expect(tokenizeBash('cat <<EOF\n$\\\n"x"\nEOF\n').errors).toContainEqual({ kind: 'ambiguous', what: '$"', start: 10 });
+    // Inside an extglob group a backslash-newline between < and ( is refused: bash reads a process substitution there.
+    expect(tokenizeBash('echo @(<\\\n(git push origin main))').errors).toContainEqual({ kind: 'ambiguous', what: '<(', start: 7 });
+  });
+
   it('ends $((...)) and (( )) at the end of the text as ambiguous, and reads a ) in backticks or a backslash-escaped ) the same in both readings', () => {
     expect(tokenizeBash('echo $((1+2)').errors).toContainEqual({ kind: 'ambiguous', what: '$((', start: 5 });
     expect(tokenizeBash('((x').errors).toContainEqual({ kind: 'ambiguous', what: '((', start: 0 });
