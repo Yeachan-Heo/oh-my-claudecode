@@ -5,8 +5,9 @@
  * minute is admitted at the limit of one.
  *
  * The admission is driven through admissionForTests, against the minute file on the real disk in a
- * directory of the test. The limit counts UTC minutes: a test does not start where the minute would
- * change during it.
+ * directory of the test. These tests are the helpers of the call-site tests in
+ * jev-compaction-rpm-paths.test.mjs: the exits of the call sites are covered there. The limit counts UTC
+ * minutes: a test does not start where the minute would change during it.
  */
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -88,7 +89,7 @@ async function calmMinute() {
 
 const later = (ms = 5000) => Date.now() + ms;
 
-describe('give-back of an admission at the limit of one request a minute', () => {
+describe('admission and give-back at the limit of one request a minute', () => {
   it('a request that is given back frees its slot: the next request of the minute is admitted', async () => {
     await calmMinute();
     const dir = freshScope();
@@ -97,11 +98,13 @@ describe('give-back of an admission at the limit of one request a minute', () =>
     const first = await admissionForTests.admit($, cfg, later());
     expect(first.skip).toBeUndefined();
     await admissionForTests.giveBack($, cfg, first);
+    await admissionForTests.settled();
     const [grant, release] = minuteLines(dir);
     expect(grant).toMatch(/^\S+ 1$/);
     expect(release).toBe(`-${grant.split(' ')[0]} 0`);
     // Giving back twice writes nothing more: the admission is given back once.
     await admissionForTests.giveBack($, cfg, first);
+    await admissionForTests.settled();
     expect(minuteLines(dir)).toHaveLength(2);
     const second = await admissionForTests.admit($, cfg, later());
     expect(second.skip).toBeUndefined();
@@ -126,12 +129,16 @@ describe('give-back of an admission at the limit of one request a minute', () =>
     const dir = freshScope();
     const cfg = config(dir);
     const deadline = later(1000);
-    // The line of the grant lands after the deadline: the shared step gives up at the deadline, and the give-back still has the token.
+    // The line of the grant lands 300 ms after the deadline. The shared step gives up at the deadline. A timer that fires a
+    // millisecond before the clock reads the deadline returns the admission instead, and its caller gives it back: either way
+    // the grant is followed by its give-back, and the give-back waits in the shared queue behind the late write.
     const hold = host(async (path) => {
-      if (MINUTE_FILE.test(path)) await new Promise((resolve) => setTimeout(resolve, Math.max(0, deadline + 50 - Date.now())));
+      if (MINUTE_FILE.test(path)) await new Promise((resolve) => setTimeout(resolve, Math.max(0, deadline + 300 - Date.now())));
     });
     const admission = await admissionForTests.admit(hold.$, cfg, deadline);
-    expect(admission.skip).toEqual({ mode: 'deadline' });
+    expect(admission.skip === undefined || admission.skip.mode === 'deadline').toBe(true);
+    if (admission.skip === undefined) await admissionForTests.giveBack(hold.$, cfg, admission);
+    await admissionForTests.settled();
     await Promise.all(hold.writes);
     const [grant, release] = minuteLines(dir);
     expect(grant).toMatch(/^\S+ 1$/);
@@ -140,5 +147,5 @@ describe('give-back of an admission at the limit of one request a minute', () =>
     const nextAdmission = await admissionForTests.admit(next.$, cfg, later());
     await Promise.all(next.writes);
     expect(nextAdmission.skip).toBeUndefined();
-  });
+  }, 15_000);
 });

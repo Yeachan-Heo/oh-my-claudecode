@@ -784,7 +784,8 @@ export const failedInRowOf = () => session.failedInRow;
 // The reason the next compaction is held back (undefined when none), for the tests of the queue.
 export const blockedReasonOf = ($, cfg) => blockedReason($, cfg, Date.now(), undefined);
 // The admission of one request and its give-back (the only path that returns the process cap and the slot of the minute), for the tests of the request limit.
-export const admissionForTests = { admit: admitRequest, giveBack: releaseAdmission };
+// settled resolves once the file work queued so far (a give-back runs in that queue without a wait of its caller) is done.
+export const admissionForTests = { admit: admitRequest, giveBack: releaseAdmission, settled: () => session.sharedQueue };
 
 // The keys of readConfig's environment table that it read before the options of the token, agent, notification, paste and reply stages: the activation,
 // the breaker, the endpoint, the model, the state directory, the request limits, the own threshold, the private paths and the home directory.
