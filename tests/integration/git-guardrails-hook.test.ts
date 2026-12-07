@@ -390,6 +390,19 @@ describe('git-guardrails hook', () => {
     ["fish --command 'git push'", 'git push'],
     ["fish --command='git push'", 'git push'],
     ['fish -C init.fish -c "git push"', 'git push'],
+    // fish runs its -C text before the script, in the next word, in the same word, or after =. Its value options (-d, -o, -p, -f) take a value that is
+    // not text, so the word after them is not the command: the git form behind -C or -c is read.
+    ["fish -C 'git push -f'", 'git push'],
+    ["fish -C'git push -f'", 'git push'],
+    ["fish --init-command='git push -f'", 'git push'],
+    ["fish --init-command 'git push -f'", 'git push'],
+    ["fish -d 1 -c 'git push -f'", 'git push'],
+    ["fish -o /tmp/log -c 'git push -f'", 'git push'],
+    // POSIX shells: a value option inside a cluster, the script letter followed by a value letter or a flag, and -c with the text in the same word.
+    ["bash -eo pipefail -c 'git push -f'", 'git push'],
+    ["bash -co pipefail 'git push -f'", 'git push'],
+    ["bash -cl 'git push -f'", 'git push'],
+    ["sh -c'git push -f'", 'git push'],
     // eval, sh -c and bash -c: the literal text is read by the same parser, options of the shell included.
     ["eval 'git push --force'", 'git push'],
     ['eval "git reset --hard"', 'git reset --hard'],
@@ -566,6 +579,12 @@ describe('git-guardrails hook', () => {
     'xargs --replace echo {}',
     "su root --command='echo ok'",
     "fish --command 'echo ok'",
+    // The contrasts of the fish and POSIX forms above: the text is read and it is not git.
+    "fish -C 'echo ok'",
+    "fish --init-command='echo ok'",
+    "fish -C'echo ok'",
+    "fish -d 1 -c 'echo ok'",
+    "bash -cl 'echo ok'",
     "bash -c 'echo \"$1\"'",
     "fish -c 'echo ok'",
     "eval 'echo ok'",
