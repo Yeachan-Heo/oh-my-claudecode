@@ -573,6 +573,11 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(passedOf(['echo x | awk --posix "{print}"', 'echo x | awk --quiet "{print}"', 'echo x | awk --lint "{print}"', 'echo x | awk -L "{print}"', 'echo x | sed --posix p', 'echo x | sed --quiet p', 'echo x | sed --expression=p', 'echo x | sed --exp p', 'echo x | sed --in-place p', 'echo x | sed --line-length=5 p', 'echo x | jq --raw-output length', 'echo x | jq --slurp length', 'echo x | jq --arg a 1 length', 'echo x | jq --indent 2 length', 'echo x | jq -n length'])).toEqual([]);
     expect(why('echo x | awk --fil=x "{print}"')).toMatch(/reads its program, or a file that an option names/);
   });
+  it('(27r) the edges of the whitelist of the pipe rule: an unclosed quote, a line break, a carriage return or a non-ASCII character in a command with a pipe sign refuse it; a tab is a blank; a redirect glued to a quote (>/dev/null\'x\') and a path below /dev/null (/dev/null/x) name a device; the comment with a backslash line end and a source word is refused like the dot word', () => {
+    expect(refusedOf(["echo 'x | cat", 'echo "a\nb" | cat', "echo 'a\rb' | cat", 'echo \u00e9 | cat', "ls | cat >/dev/null'x'", 'ls | cat /dev/null/x', 'echo a # c\\\nsource f'])).toEqual([]);
+    expect(passedOf(['ls\t|\twc', 'echo a # c\\\nls'])).toEqual([]);
+    expect(why("ls | cat >/dev/null'x'")).toMatch(/names a device or process path/);
+  });
   it('(26g) the answer is fast and fails closed on long input: thousands of words, deep quote nests and long chains', () => {
     const started = Date.now();
     const long = `${'echo a; '.repeat(1900)}ls`;
