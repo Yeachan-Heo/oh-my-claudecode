@@ -104,6 +104,13 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash('cat <<EOF\nEO\\\nF\nhi\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 4 });
     // 'ab\' and the closing line: bash joins them into abEOF and reads on, this lexer closes at the raw line.
     expect(tokenizeBash('cat <<EOF\nab\\\nEOF\necho done\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 4 });
+    // A delimiter with a backslash-newline is ambiguous, whatever its body holds: bash joins it, and the quoting it gets is not decided here.
+    expect(tokenizeBash("cat <<EO\\\nF\ndon't\n$(git push origin main)\nEOF\n").errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 6 });
+    // Inside $( ) 'EO\' and 'F)' join into 'EOF)' for bash; this lexer does not join there, so the body has no closing line.
+    expect(tokenizeBash('x=$(cat <<EOF\nEO\\\nF)\necho done\n').heredocs[0]).toMatchObject({ terminated: false });
+    // 'ab\' and 'EOF)' do not join into the closing line for this lexer: the raw 'EOF)' closes the body and 'echo done' is a command.
+    expect(tokenizeBash('x=$(cat <<EOF\nab\\\nEOF)\necho done\n').heredocs[0]).toMatchObject({ terminated: true, body: 'ab\\\n' });
+    expect(tokenizeBash('x=$(cat <<EOF\nab\\\nEOF)\necho done\n').errors).toEqual([]);
   });
 
   it('reports an unterminated quote and ends the word at the end of the text', () => {

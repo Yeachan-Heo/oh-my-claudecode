@@ -45,6 +45,8 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together, the $[.
 // ansiValue does not decode (what: '<<'): bash may read another word there, so the body cannot be found; the delimiter then holds the raw text of the word.
 // It also marks an unquoted here-document whose body has a backslash-newline that bash joins into a line the reader compares with the
 // delimiter, where bash and this lexer end the body on different lines (what: '<<').
+// It also marks a here-document delimiter with a backslash-newline (what: '<<'): bash joins it into the word, and whether the joined word
+// counts as quoted is not decided here.
 // ---------------------------------------------------------------------------------------------------------------------------
 
 const BASH_META = new Set([' ', '\t', '\n', ';', '&', '|', '<', '>', '(', ')']);
@@ -184,9 +186,11 @@ class BashLexer {
         const word = this.word();
         token.target = word;
         token.end = word.end;
-        // A delimiter whose $'...' escapes do not decode is refused: bash may read another word, so the body cannot be found.
+        // A delimiter whose $'...' escapes do not decode is refused: bash may read another word, so the body cannot be found. So is a
+        // delimiter with a backslash-newline: bash joins it into the word, and whether the joined word counts as quoted (so whether the
+        // body is expanded) is not decided here.
         const delimiter = heredocDelimiter(word, this.s);
-        if (delimiter === null) this.errors.push({ kind: 'ambiguous', what: '<<', start: word.start });
+        if (delimiter === null || /\\\n/.test(this.s.slice(word.start, word.end))) this.errors.push({ kind: 'ambiguous', what: '<<', start: word.start });
         this.pending.push({ delimiter: delimiter ?? wordValue(word, this.s), quoted: word.parts.some((p) => p.kind === 'single' || p.kind === 'ansi' || p.kind === 'double') || /\\/.test(this.s.slice(word.start, word.end)), strip: op === '<<-', redirStart: start });
       }
     }

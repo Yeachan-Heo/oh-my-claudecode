@@ -659,7 +659,7 @@ function parsedSubcommands(source, tokens, heredocs = []) {
 // refused the same way, and so is an unclosed $[, a backslash-newline that bash joins into an opener or into $', and a backslash-newline
 // in the text that bash joins into the end of $(( or (( (inside the expression or between its two closing parentheses). The splitter runs first and
 // keeps its own label for a git command it finds before that point. A here-document delimiter that does not decode (an ANSI-C escape this
-// lexer does not read) is refused the same way, and so is an unquoted here-document whose backslash-newline bash joins into a closing line
+// lexer does not read), or that has a backslash-newline bash joins into it, is refused the same way, and so is an unquoted here-document whose backslash-newline bash joins into a closing line
 // (the two readings end the body on different lines), and a here-document with no closing line: the rest of its text is its body, and a
 // command after a closing line this guard cannot find would be hidden there. The /dev guard refuses the same errors with the same labels
 // (dev-guard.mjs); the unclosed here-document is denied by the shell checks instead (check heredoc).

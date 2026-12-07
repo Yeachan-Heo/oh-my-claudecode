@@ -292,6 +292,11 @@ describe('git-guardrails hook', () => {
     // An unquoted body whose backslash-newline bash joins into the closing line: the body ends on another line for bash, so the text is refused.
     ["cat <<EOF\nEO\\\nF\necho done", 'ambiguous here-document delimiter to inspect'],
     ["cat <<EOF\nab\\\nEOF\necho done", 'ambiguous here-document delimiter to inspect'],
+    // A delimiter with a backslash-newline is ambiguous: bash joins it into the word, and the quoting it gets is not decided here. The body
+    // holds an apostrophe, which blinds the splitter, so the delimiter refusal is what blocks the substitution in it.
+    ["cat <<EO\\\nF\ndon't\n$(git push origin main)\nEOF", 'ambiguous here-document delimiter to inspect'],
+    // Inside $( ) 'EO\' and 'F)' join into 'EOF)' for bash, which this guard does not join: the here-document has no closing line.
+    ["x=$(cat <<EOF\nEO\\\nF)\necho done", 'unterminated here-document to inspect'],
     // A here-document with no closing line is refused at any depth: in a backtick text, and in the body of another here-document.
     ["echo `cat <<'EOF'\nhi\n`", 'unterminated here-document to inspect'],
     ["cat <<EOF\n$(cat <<'X'\nhi\n)\nEOF", 'unterminated here-document to inspect'],
@@ -369,6 +374,8 @@ describe('git-guardrails hook', () => {
     'git status\necho "push is ready"',
     'git push --dry-run origin main',
     'cat <<EOF\na\\\nb\nEOF\necho done',
+    // 'ab\' and 'EOF)' close the body for this guard, which reads the raw closing line: the text after it is a command, and it passes.
+    'x=$(cat <<EOF\nab\\\nEOF)\necho done',
     'git push -n origin main',
     'git pushd',
     'git reset --soft HEAD~1',
