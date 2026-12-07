@@ -39,9 +39,10 @@ function findWorkspaceRoot(directory) {
 }
 
 // The text of a regular file, opened without waiting for a writer: a FIFO, a device or a directory is refused (ENOTREG) and
-// never read. A mirror of readRegularFile in scripts/lib/regular-file.mjs; this template ships without that module.
+// never read. A mirror of readRegularFile in scripts/lib/regular-file.mjs. The template copies ship without that module, so
+// this function is kept byte for byte in both copies of the file (tests/lint/hook-lib-parity.test.ts checks that).
 function readRegularText(path) {
-  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0));
   try {
     if (!fstatSync(fd).isFile()) {
       const error = new Error(`${path} is not a regular file`);
