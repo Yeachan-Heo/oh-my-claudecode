@@ -330,8 +330,9 @@ and writes the comparison as a TSV that `wilson_threshold.mjs` reads. Endpoint A
 `result` is `1` when B gives the same decision as A for the first question, `0` when it gives another one, and empty when either
 endpoint failed. It is a standalone diagnostic run by hand. It does not change OMC behaviour and is not shipped in the npm package.
 
-**Every replayed row sends its state to both endpoints.** The state in the log is the one the hook wrote after masking it; secrets
-written in prose are masked only with `OMC_JEV_MASK_PROSE=1`. Name only endpoints that may receive that state. There is no default endpoint.
+**Every replayed row sends its state to both endpoints, as the log holds it.** The hook masks the state before it writes the log line,
+but that mask is not verified to cover every secret, and a secret written in prose is masked only with `OMC_JEV_MASK_PROSE=1`. Name only
+endpoints that may receive that state. There is no default endpoint, and a redirect is not followed.
 
 ## Requirements and usage
 
@@ -372,10 +373,12 @@ an input file that is missing, a directory, unreadable or not valid UTF-8, and a
 - A TSV with the header `result`, `confidence`, `point`, `jev_model` and one line per replayed row, in log order. It is the input of
   `wilson_threshold.mjs`; the other columns are not written.
 - A decision is `yes` or `no` for a `noul` answer (a probability of yes at or above 0.5 is `yes`), otherwise the choice or the score.
+  A `noul` answer with no boolean or numeric `noul` has no decision: the hook reads it as no, the replay leaves the row undetermined (empty `result`).
 - `confidence` is the confidence B gives for the first question (0-1, six decimals); empty when B gives none.
 - `jev_model` is the model B names in its answer when it fits (letters, digits and `. _ : / -`, at most 128 characters); otherwise empty.
-- The output holds only these identifiers and numbers. Standard error carries counts only: rows read and skipped per reason, requests per
-  endpoint, failures per kind, and requests that took more than 2000 ms or timed out.
+- The output holds only these identifiers and numbers. Standard error carries counts: rows read and skipped per reason, requests per
+  endpoint, failures per kind, and requests that took more than 2000 ms or timed out. A failure also names the option or the input file
+  and the reason. Neither carries the state, an answer, a reply body or a key.
 
 # Jev outcome labels
 
