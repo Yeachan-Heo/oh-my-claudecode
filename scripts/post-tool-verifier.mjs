@@ -223,8 +223,12 @@ if (!HOOK_DISABLED) {
 
 // Maps keyed by ids from the hook payload (session ids, tool names) have no prototype, and an entry is read as an own key only:
 // an id such as __proto__, constructor or toString is an entry of its own, and a write never changes Object.prototype.
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 function plainMap(value) {
-  return Object.assign(Object.create(null), value && typeof value === 'object' && !Array.isArray(value) ? value : {});
+  return Object.assign(Object.create(null), isRecord(value) ? value : {});
 }
 
 // Load session statistics
@@ -233,8 +237,9 @@ function loadStats() {
     if (existsSync(STATE_FILE)) {
       const stats = JSON.parse(readFileSync(STATE_FILE, 'utf-8'));
       const sessions = plainMap(stats.sessions);
+      // An entry that is not an object stays as it is: updateStats starts that session afresh, as it did before.
       for (const id of Object.keys(sessions)) {
-        sessions[id] = { ...sessions[id], tool_counts: plainMap(sessions[id]?.tool_counts) };
+        if (isRecord(sessions[id])) sessions[id] = { ...sessions[id], tool_counts: plainMap(sessions[id].tool_counts) };
       }
       return { ...stats, sessions };
     }
@@ -260,7 +265,7 @@ function saveStats(stats) {
 function updateStats(toolName, sessionId) {
   const stats = loadStats();
 
-  if (!Object.hasOwn(stats.sessions, sessionId)) {
+  if (!Object.hasOwn(stats.sessions, sessionId) || !isRecord(stats.sessions[sessionId])) {
     stats.sessions[sessionId] = {
       tool_counts: Object.create(null),
       last_tool: '',
@@ -280,7 +285,7 @@ function updateStats(toolName, sessionId) {
     sessionEntries
       .filter(([id]) => id !== sessionId)
       .sort(([, left], [, right]) =>
-        (right.updated_at || right.started_at || 0) - (left.updated_at || left.started_at || 0)
+        (right?.updated_at || right?.started_at || 0) - (left?.updated_at || left?.started_at || 0)
       )
       .slice(MAX_SESSION_STATS - 1)
       .forEach(([id]) => delete stats.sessions[id]);

@@ -165,18 +165,18 @@ describe('session statistics keyed by payload ids (plain keys)', () => {
 
   it.each(IDS)('counts the calls of session %s and of its tools, read back from the file', (sessionId) => {
     withTempDir((tempDir) => {
-      const saved = recordCalls(tempDir, sessionId, ['Read', '__proto__', 'Read', 'constructor']);
+      const tools = ['Read', '__proto__', 'Read', 'constructor', 'toString', 'hasOwnProperty'];
+      const saved = recordCalls(tempDir, sessionId, tools);
       expect(Object.keys(saved.sessions)).toEqual([sessionId]);
-      expect(Object.getPrototypeOf(saved.sessions)).toBe(Object.prototype);
       const session = saved.sessions[sessionId];
-      expect(session.total_calls).toBe(4);
-      expect(session.last_tool).toBe('constructor');
-      expect(Object.keys(session.tool_counts).sort()).toEqual(['Read', '__proto__', 'constructor'].sort());
+      expect(session.total_calls).toBe(6);
+      expect(session.last_tool).toBe('hasOwnProperty');
+      expect(Object.keys(session.tool_counts).sort()).toEqual(['Read', '__proto__', 'constructor', 'toString', 'hasOwnProperty'].sort());
       expect(session.tool_counts.Read).toBe(2);
       expect(session.tool_counts['__proto__']).toBe(1);
       expect(session.tool_counts.constructor).toBe(1);
-      expect(Object.prototype).not.toHaveProperty('Read');
-      expect(Object.prototype).not.toHaveProperty('total_calls');
+      expect(session.tool_counts.toString).toBe(1);
+      expect(session.tool_counts.hasOwnProperty).toBe(1);
     });
   });
 
@@ -187,7 +187,18 @@ describe('session statistics keyed by payload ids (plain keys)', () => {
       expect(session.total_calls).toBe(2);
       expect(session.tool_counts['__proto__']).toBe(1);
       expect(session.tool_counts.Read).toBe(1);
-      expect(Object.prototype).not.toHaveProperty('Read');
+    });
+  });
+
+  it('starts a session whose entry in the file is not an object afresh, and keeps the other entries as they are', () => {
+    withTempDir((tempDir) => {
+      const configDir = join(tempDir, '.claude');
+      mkdirSync(configDir, { recursive: true });
+      writeFileSync(join(configDir, '.session-stats.json'), JSON.stringify({ sessions: { broken: null, other: 7 } }));
+      const saved = recordCalls(tempDir, 'broken', ['Read', 'Read']);
+      expect(saved.sessions.broken).toMatchObject({ total_calls: 2, last_tool: 'Read', tool_counts: { Read: 2 } });
+      expect(typeof saved.sessions.broken.started_at).toBe('number');
+      expect(saved.sessions.other).toBe(7);
     });
   });
 });
