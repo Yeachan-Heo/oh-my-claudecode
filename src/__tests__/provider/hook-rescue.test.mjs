@@ -11,6 +11,7 @@ import { makeTmp, writeProfile } from './_helpers.mjs';
 const require = createRequire(import.meta.url);
 const SCRIPT = join(process.cwd(), 'scripts', 'provider', 'provider-hook-rescue.cjs');
 const R = require('../../../scripts/provider/provider-hook-rescue.cjs');
+const guard = require('../../../scripts/provider/provider-bash-guard.cjs');
 const rescue = require('../../../scripts/provider/lib/hook-rescue.cjs');
 const js = JSON.stringify;
 
@@ -113,13 +114,14 @@ describe.skipIf(process.platform === 'win32')('provider hook rescue', () => {
   it('(4b) the consultation command the denial prescribes holds no expansion marker ($, a backtick, <(, >(, a backslash, < or >): the two-expansion rule of the guard would refuse it, and the consultation that resets the counter would never run', () => {
     clean();
     const cmd = 'node --test tests/x.mjs';
-    const failing = 'Exit code 1\n$b `x` <(y) C:\\dir\\ $c 2 tests failed';
+    const failing = 'Exit code 1\n$b `x` <(y) >(z) C:\\dir\\ $c 2 tests failed';
     answer(post(cmd, failing, 's4b'));
     answer(post(cmd, failing, 's4b'));
     const r = answer(pre(cmd, 's4b'));
     const consult = /provider-advisor "RESCUE:[^\n]*/.exec(r?.hookSpecificOutput?.permissionDecisionReason ?? '');
     expect(consult, 'the denial prescribes the consultation').not.toBe(null);
     expect(/[$`\\<>]/.test(consult[0]), `a marker in: ${consult[0]}`).toBe(false);
+    expect(guard.reason(consult[0], guard.guardConfig({ OMC_PROVIDER_GUARD: js({ allowedCommands: ['provider-advisor'] }) })), `the guard refuses the consultation: ${consult[0]}`).toBe(null);
   });
 
   it('(5) measure (2), scenario 2: after a consultation the counter is 0; the next run is let through', () => {

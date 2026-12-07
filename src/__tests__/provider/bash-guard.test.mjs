@@ -470,9 +470,17 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(why('eatmydata "$SHELL" "$o" "$b"')).toMatch(/two or more expansions/);
     expect(refusedOf(['cp "$a" "$b"', 'git commit -m "fix $X and $Y"', 'sed -e "s/$a/$b/" f', 'for f in $x; do ls $f; done', 'echo "$a$b"', 'echo `date` `id`', 'ls "$a" && ls "$a/x"'])).toEqual([]);
     expect(why('cp "$a" "$b"')).toMatch(/split the command so that each command holds one expansion/);
+    // Only the two-expansion rule refuses these (no shell word, no -c, no interpreter): each counts its marks in the text with the backslash-newline removed, or the process substitutions alone
+    expect(refusedOf(['eatmydata "$SHELL" <\\\n(printf x)', 'cat <(a) <(b)', 'tee >(a) >(b)', 'echo >(a) "$x"'])).toEqual([]);
     // The worker channel is exempt from this rule (the exact whole-command form, its JSON in single quotes); a single expansion passes. Known open, not refused by this rule
     // (one expansion, named in docs): printf -v b "\\x6b\\x69\\x6c\\x6c -9 -1"; eatmydata $b, eatmydata $(printf ...), eatmydata $(cat file), printf ... | sh.
     expect(passedOf(['omc team api send-message --input \'{"a":"$x and $y"}\' --json', 'cp "$a" x'])).toEqual([]);
+  });
+  it('(27g3) an interpreter that takes its body from an option or its input (perl -e, node -p, php -r, python3 <<<), or awk, sed and jq with their program text, is refused with a dollar sign, a backtick or <(; the interpreter alone, a script file it runs and a single pair of backticks pass', () => {
+    expect(refusedOf(['printf -v b "\\x6b\\x69\\x6c\\x6c 9,-1"; perl -e "$b"', 'b=ls; perl -e "$b"', 'node -e "$b"', 'node -p "$b"', 'node --eval "$b"', 'ruby -e "$b"', 'php -r "$b"', 'lua -e "$b"', 'perl -E "$b"', 'python3 <<< "$b"', 'tcsh <<< "$b"', 'awk "$b"', 'awk "$b" f', 'sed "$b" f', 'jq "$b" f', "perl -e 'print $x'", "awk '{print $1}' f"])).toEqual([]);
+    expect(why('printf -v b "\\x6b\\x69\\x6c\\x6c 9,-1"; perl -e "$b"')).toMatch(/an interpreter that takes its body from an option or its input/);
+    expect(why('awk "$b"')).toMatch(/a program text \(awk, sed, jq\)/);
+    expect(passedOf(["perl -e 'print 1'", 'node -e "console.log(1)"', "php -r 'echo 1;'", "ruby -e 'puts 1'", 'python3 script.py', 'python3 "$f"', 'node tests/x.mjs', 'sed -n 1p f', 'jq . f', 'echo `date`'])).toEqual([]);
   });
   it('(27h) xargs with a replacement option (-I, -i, -J, --replace), a shell or interpreter word (sh, bash, python, node, env and the like) or -c is refused whole (the text of the input stream decides which program or shell body runs, and the guard does not see the stream); a literal program passes', () => {
     expect(refusedOf(["printf '%s%s\\n' pri ntenv | xargs -I % sh -c %", 'xargs -i sh -c {}', 'xargs bash -c', 'echo k | xargs -I % echo %ill', 'xargs -I{} cp {} dst', 'find . | xargs python', 'ls | xargs env ls', 'echo x | xargs -J % cp % /tmp'])).toEqual([]);
