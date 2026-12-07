@@ -795,7 +795,7 @@ function freshState() {
     // Following the private paths (privateByDirectory), by loop (an agent id, undefined for the main loop): the calls the last compaction held, and whether a shell call stood in it.
     dirCalls: new Map(), shellSeen: new Set(),
     sharedQueue: Promise.resolve(), compacting: 0, pausedUntil: 0, pauseReason: null, failedInRow: 0, noResponseAt: [], requests: 0,
-    // Requests of the module on the transport right now, for OMC_JEV_COMPACT_MAX_PARALLEL: one slot per request, taken before the call and returned when the response promise settles or its caller's deadline passes, whichever comes first, with or without the limit (so a limit set later counts the open ones); a request over the limit waits for a slot within the deadline its caller passes (the request's own timeout capped by the deadline of the pass).
+    // Requests of the module waiting for an answer right now, for OMC_JEV_COMPACT_MAX_PARALLEL: one slot per request, taken before the call and returned when the response promise settles or its caller's deadline passes, whichever comes first, with or without the limit (so a limit set later counts the open ones); a request over the limit waits for a slot within the deadline its caller passes (the request's own timeout capped by the deadline of the pass).
     parallelOpen: 0, parallelWake: [],
     turnCount: 0, lastAttempt: -Infinity, hostCannot: false, compactWindow: undefined, windowTurn: -Infinity,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
@@ -939,7 +939,7 @@ export async function readConfig($) {
     shared: mode === 'off' ? undefined : await sharedSettings(env, endpoint, homeForState),
     spoolDir: stateDir ? `${stateDir}/compaction-spool` : undefined,
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
-    // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module on the transport at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
+    // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
     maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
     excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS_COMPACTION, DEFAULT_EXCERPT_CHARS),
     atPercent: fraction(env.OMC_JEV_COMPACT_AT_PERCENT, undefined, 1, 99),
@@ -3888,7 +3888,8 @@ export function pairingOk(original, built) {
 // hook's own time (only $.clock.sleep would be), and $.http.fetch time does not count either. A promise marked
 // as queued (askJevQueued) that has no slot when this timer fires is answered as {queued: true}, not as a timeout
 // of the server, and is abandoned: it never sends later. A request already sent and still open when this timer fires is abandoned too: it gives its
-// slot back (askJev), and an answer that comes later is dropped.
+// slot back (askJev), and an answer that comes later is dropped. Without a timer ($.clock.after throws) nothing abandons the request: its slot returns
+// only when the response settles.
 function withDeadline($, promise, ms) {
   return new Promise((resolve) => {
     let settled = false;
@@ -3917,11 +3918,11 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
 const wellFormed = (text) => (typeof text.toWellFormed === 'function' ? text.toWellFormed() : text.replace(LONE_SURROGATE, '\uFFFD'));
 export const wellFormedBody = (value) => JSON.stringify(value, (_key, v) => (typeof v === 'string' ? wellFormed(v) : v));
 
-// askJev with the queue marker of withDeadline: a request that has no slot when its caller's timer fires never went out, so it is answered as
-// {queued: true}, not as a timeout of the server, and abandon() keeps it from sending later. A request that was already sent gives its slot back there.
 // A waiter that had to wait sends only with QUEUE_MIN_SEND_MS of its deadline left: a slot that frees at the deadline of another request wakes the
 // queue at once, and a request sent with a few milliseconds left would time out and count against the server.
 const QUEUE_MIN_SEND_MS = 500;
+// askJev with the queue marker of withDeadline: a request that has no slot when its caller's timer fires never went out, so it is answered as
+// {queued: true}, not as a timeout of the server, and abandon() keeps it from sending later. A request that was already sent gives its slot back there.
 function askJevQueued($, cfg, state, questions, deadline) {
   const note = { sent: false, abandoned: false };
   const pending = askJev($, cfg, state, questions, deadline, note);
@@ -3931,8 +3932,8 @@ function askJevQueued($, cfg, state, questions, deadline) {
 }
 
 async function askJev($, cfg, state, questions, deadline, note) {
-  // OMC_JEV_COMPACT_MAX_PARALLEL: every request takes a slot of the process while it is on the transport, with or without the limit, so a limit set
-  // while a request is open counts that request. With the limit, a request over it waits for a free slot within the deadline its caller passed, which
+  // OMC_JEV_COMPACT_MAX_PARALLEL: every request takes a slot of the process while it waits for its answer (until the response settles or its caller's
+  // deadline passes), with or without the limit, so a limit set while a request is open counts that request. With the limit, a request over it waits for a free slot within the deadline its caller passed, which
   // is the request's own timeout capped by the deadline of the pass. A waiter whose caller already gave up (note.abandoned, set when withDeadline
   // answered it) or whose deadline passed sends nothing and never takes a slot: it is answered as queued by its caller. The waiter takes its own timer
   // out of the queue with the deadline (only the release of a slot drains the queue otherwise, so behind a request that never settles a waiter would
