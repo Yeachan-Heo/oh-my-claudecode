@@ -548,6 +548,13 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
     if '$' in path:
         return False
     if os.sep in path or (os.altsep and os.altsep in path):
+        if program and any(c in path for c in '*?['):   # a program path that is a pattern (`/tmp/hooks/audit?`): the shell runs the first file it matches, and a file of the guard that does not exist yet and matches it may sort first (the scan reads only the files that exist)
+            pattern = shell_pattern(key(os.path.expanduser(path)))   # the pattern as written (the guard's own parameters are not expanded here)
+            absolute = os.path.isabs(path)
+            last = pattern.rsplit(os.sep, 1)[-1]   # a relative pattern (after a cd that is not known) is matched on the file's name and its directory part as the text the pattern ends with
+            matched = [out for _label, out in written_files() if out and not os.path.lexists(out) and (fnmatch.fnmatchcase(key(path_key(out)), pattern) if absolute else fnmatch.fnmatchcase(key(path_key(out)), '*' + os.sep + last) or fnmatch.fnmatchcase(key(os.path.basename(out)), last))]
+            if matched:
+                raise UnknownProgram('command runs a program path that is a pattern, and a file of the guard that does not exist yet may be the file that the pattern matches first', [], matched)
         if os.path.isabs(path) or (named and moved):
             return False
         segments = path.split(os.sep)
@@ -588,9 +595,9 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
         shadowed(search, False)
         return True
     if not path_values or path_unknown or any((m.group(1) or m.group(2) or m.group(5)) not in settled for value in path_values for m in PARAMETER.finditer(value)):
-        if program and path_values:   # the name of the program is known and only its PATH is not (`PATH=$X:/opt/hooks audit`, a brace or `~` in an entry): a file of the guard of that name that does not exist yet in a known directory before the program is refused as with a known PATH; the other files of the guard are not refused for it, and the command is not read to its end
+        if program and path_values:   # the name of the program is known and only its PATH is not (`PATH=$X:/opt/hooks audit`, a brace or `~` in an entry): a file of the guard of that name that does not exist yet in a known directory before the program is refused as with a known PATH; an entry that the scan does not know (`$X`, set only by the session) may be the directory of a file of that name too, so that file is refused as a name the command may give (named_by_path); the other files of the guard are not refused for it, and the command is not read to its end
             shadowed(search, True)
-            raise UnknownProgram('command runs a program from a PATH that is not known here, and a file of the guard of its name may be the program in one of its directories', search)
+            raise UnknownProgram('command runs a program from a PATH that is not known here, and a file of the guard of its name may be the program in one of its directories', search, named_by_path(path))
         return True   # the PATH that the session searches is not known here: none is given, an entry is relative where nothing moved, it is `~`, or it has a parameter that nothing gives a value to
     def operand_rule():
         return not any(key(path_key(c)) in written for c in word_files(path, directories, named))
@@ -1241,7 +1248,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     wrapped = any(name in OPERAND_RUNNERS for name in names)
                     operand_path = [os.path.expanduser(os.path.expandvars(d)) for w in words[prog + 1:] if w.startswith('PATH=') for d in w[5:].split(os.pathsep)]
                     if wrapped and operand_path:   # `sudo env PATH=dir audit`, `timeout 5 env PATH=dir audit`: the operand is searched on a PATH that a word after the program gives, which this command does not show as its own (the operand is not read here); its directories are searched as for a name that cannot be read, and the command is not read to its end
-                        raise UnknownProgram('command runs an operand of a wrapper on a PATH given after the wrapper (`sudo env PATH=dir prog`), which the scan does not read as the PATH of the command: a file of the guard may be that program in one of its directories', [c for d in operand_path for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])])
+                        raise UnknownProgram('command runs an operand of a wrapper on a PATH given after the wrapper (`sudo env PATH=dir prog`), which the scan does not read as the PATH of the command: a file of the guard may be that program in one of its directories', [c for d in operand_path for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])], [path for w in words[prog + 1:] if not w.startswith('PATH=') and not is_operator(w) for path in named_by_path(w)])
             for piece in word_pieces(word, assigned):
                 program = piece in names
                 if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, settled_at[k][index], path_values, path_unknown, search_dirs, operand):
