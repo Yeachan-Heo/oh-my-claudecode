@@ -538,7 +538,7 @@ describe('the notice that the legacy and the centralized state directory both ex
 });
 
 describe('the settings file that cannot be read, in the doctor', () => {
-  const JEV_NAMES = ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_ENDPOINT', 'OMC_STATE_DIR', 'OMC_JEV_LOG_DIR'];
+  const JEV_NAMES = ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_ENDPOINT', 'OMC_STATE_DIR', 'OMC_DISABLE_MULTIREPO', 'OMC_JEV_LOG_DIR'];
 
   /**
    * Runs the doctor as the CLI does, with no env argument: the Jev variables come from the process environment (the given

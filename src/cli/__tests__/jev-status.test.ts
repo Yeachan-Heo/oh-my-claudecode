@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { breakerSettings, minuteKey } from '../../../scripts/lib/jev-breaker.mjs';
 import { parseJevConfig } from '../../hooks/jev/config.js';
+import { WORKSPACE_MARKER } from '../../lib/worktree-paths.js';
 import { collectJevStatus, holdsPartOfKey, jevEnvironment, jevStatusCommand, renderJevStatus, withholdKeyFragments, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-test-SECRET-KEY-8f3a2c91';
@@ -14,6 +15,7 @@ const WITHHELD = '[withheld: it holds part of the key]';
 const JEV_ENV_NAMES = [
   'TYPESAFE_API_KEY',
   'OMC_STATE_DIR',
+  'OMC_DISABLE_MULTIREPO',
   'OMC_JEV',
   'OMC_JEV_ENDPOINT',
   'OMC_JEV_MODEL',
@@ -284,6 +286,49 @@ describe('jevEnvironment', () => {
       env: { OMC_JEV: 'intent' },
       settingsFile: { path: settingsPath(), state: 'unreadable' },
     });
+  });
+});
+
+describe('the log directory when OMC_DISABLE_MULTIREPO is set only in settings.json', () => {
+  const settingsPath = () => join(dir, 'settings.json');
+
+  /** A multi-repo workspace named ws-one: a marker in the parent of the project, and the process runs in the project. */
+  function workspaceWithProject(): void {
+    mkdirSync(join(dir, 'ws', 'project'), { recursive: true });
+    writeFileSync(join(dir, 'ws', WORKSPACE_MARKER), JSON.stringify({ id: 'ws-one' }));
+    vi.spyOn(process, 'cwd').mockReturnValue(join(dir, 'ws', 'project'));
+  }
+
+  /** The log directory a hook resolves: Claude Code gives the hook the env block, so its process environment holds these variables. */
+  function hookLogDirWith(values: Record<string, string>): string {
+    for (const name of ['OMC_STATE_DIR', 'OMC_DISABLE_MULTIREPO']) vi.stubEnv(name, values[name] ?? '');
+    return parseJevConfig(process.env).logDir;
+  }
+
+  it('the status reads the directory of the hook when the flag comes only from settings.json', () => {
+    const central = join(dir, 'central');
+    workspaceWithProject();
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: central, OMC_DISABLE_MULTIREPO: '1' } }));
+    stubJevEnv({ OMC_JEV_LOG_DIR: '' });
+    const hookLogDir = hookLogDirWith({ OMC_STATE_DIR: central, OMC_DISABLE_MULTIREPO: '1' });
+
+    const status = collectJevStatus(jevEnvironment({}, settingsPath()).env, NOW);
+
+    expect(hookLogDir).toBe(join(central, 'non-git', 'state', 'jev'));
+    expect(status.logDir).toBe(hookLogDir);
+  });
+
+  it('keeps the workspace directory of the hook when the flag is set in neither place', () => {
+    const central = join(dir, 'central');
+    workspaceWithProject();
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: central } }));
+    stubJevEnv({ OMC_JEV_LOG_DIR: '' });
+    const hookLogDir = hookLogDirWith({ OMC_STATE_DIR: central });
+
+    const status = collectJevStatus(jevEnvironment({}, settingsPath()).env, NOW);
+
+    expect(hookLogDir.startsWith(join(central, 'ws-one-'))).toBe(true);
+    expect(status.logDir).toBe(hookLogDir);
   });
 });
 

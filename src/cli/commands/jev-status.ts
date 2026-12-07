@@ -191,11 +191,12 @@ export function holdsPartOfKey(text: string, apiKey: string | null): boolean {
 }
 
 /**
- * The variables taken from the env block: TYPESAFE_API_KEY, every OMC_JEV* name, and OMC_STATE_DIR, the one variable
- * outside the Jev names that places a Jev directory (the log directory is state/jev under the OMC root, getOmcRoot).
+ * The variables taken from the env block: TYPESAFE_API_KEY, every OMC_JEV* name, and the two variables outside the Jev
+ * names that place the OMC root of a Jev directory: OMC_STATE_DIR (the centralized root) and OMC_DISABLE_MULTIREPO (the
+ * switch that turns off the workspace marker the root is taken from). The log directory is state/jev under that root (getOmcRoot).
  */
 function isSettingsEnvName(name: string): boolean {
-  return name === 'TYPESAFE_API_KEY' || name === 'OMC_STATE_DIR' || name.startsWith('OMC_JEV');
+  return name === 'TYPESAFE_API_KEY' || name === 'OMC_STATE_DIR' || name === 'OMC_DISABLE_MULTIREPO' || name.startsWith('OMC_JEV');
 }
 
 /** A JSON object: not null and not an array. The settings file and its env block must both have this shape. */
