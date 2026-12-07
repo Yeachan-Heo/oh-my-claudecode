@@ -202,7 +202,8 @@ export function resolveJevTimeoutMs(env = process.env, bufferMs = 0) {
  * list; `choice`/`noul` take the named map unchanged (#4091).
  */
 export function serializeQuestions(questions) {
-  const out = {};
+  // Question names are keys from data: no prototype, so a name such as __proto__ is an entry of its own.
+  const out = Object.create(null);
   for (const [name, question] of Object.entries(questions ?? {})) {
     out[name] =
       question?.type === "score" &&
@@ -299,7 +300,8 @@ export function boundExcerpts(value, max) {
   if (Array.isArray(value))
     return value.map((item) => boundExcerpts(item, max));
   if (value !== null && typeof value === "object") {
-    const out = {};
+    // State keys are data (tool input, results): no prototype, so a key such as __proto__ stays an entry and sets no prototype.
+    const out = Object.create(null);
     for (const [key, val] of Object.entries(value))
       out[key] = boundExcerpts(val, max);
     return out;
