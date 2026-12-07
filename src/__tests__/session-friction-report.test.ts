@@ -313,6 +313,44 @@ describe('session friction report', () => {
     }
   });
 
+  it('an advisor-assisted usage is read from its last message iteration, not from the summed top-level fields (#5279)', async () => {
+    const currentProjectDir = join(claudeDir, 'projects', encodeProjectPath(repoRoot));
+    // The advisor trap of tests/tools/compaction-window-drops.test.ts: the top-level fields sum two message iterations (449,500).
+    writeJsonl(join(currentProjectDir, 'session-advisor.jsonl'), [{
+      sessionId: 'session-advisor', cwd: repoRoot, type: 'assistant', timestamp: '2026-03-09T10:00:00.000Z',
+      message: {
+        role: 'assistant', content: 'response',
+        usage: {
+          input_tokens: 290000, cache_read_input_tokens: 153500, cache_creation_input_tokens: 6000,
+          iterations: [
+            { type: 'message', input_tokens: 140000, cache_read_input_tokens: 148000, cache_creation_input_tokens: 5000 },
+            { type: 'advisor_message', input_tokens: 137000 },
+            { type: 'message', input_tokens: 150000, cache_read_input_tokens: 5500, cache_creation_input_tokens: 1000 },
+          ],
+        },
+      },
+    }]);
+
+    // Only a `message` iteration describes the window: a trailing advisor iteration is not read.
+    writeJsonl(join(currentProjectDir, 'session-advisor-last.jsonl'), [{
+      sessionId: 'session-advisor-last', cwd: repoRoot, type: 'assistant', timestamp: '2026-03-09T10:00:00.000Z',
+      message: {
+        role: 'assistant', content: 'response',
+        usage: {
+          input_tokens: 157000,
+          iterations: [{ type: 'message', input_tokens: 20000 }, { type: 'advisor_message', input_tokens: 137000 }],
+        },
+      },
+    }]);
+
+    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot });
+    expect(report.sessions.find((s) => s.sessionId === 'session-advisor-last')?.inputTokens).toBe(20000);
+    const session = report.sessions.find((s) => s.sessionId === 'session-advisor');
+    expect(session?.inputTokens).toBe(156500);
+    expect(session?.estimatedContextPercent).toBe(78);
+    expect(session?.signals.some((signal) => signal.code === 'context-high')).toBe(true);
+  });
+
   it('still uses top-level input_tokens and context_window when present', async () => {
     // The existing test 'reports local metadata without raw prompt or tool-result content' already verifies this
     // by checking estimatedContextPercent = 82 for top-level context_window=100_000, input_tokens=82_000

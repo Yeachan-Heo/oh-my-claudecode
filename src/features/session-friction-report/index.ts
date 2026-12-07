@@ -300,7 +300,13 @@ function updateContextEstimate(stats: MutableSessionStats, record: Record<string
     if (message !== null && typeof message === 'object' && message !== undefined) {
       const usage = (message as Record<string, unknown>).usage;
       if (usage !== null && typeof usage === 'object' && usage !== undefined) {
-        const usageRecord = usage as Record<string, unknown>;
+        // With an advisor call the top-level fields are the sum of several model iterations, so the window is that of the last
+        // `message` iteration (as tools/diagnostics/compaction_window_drops.py reads it); otherwise the top-level fields.
+        const iterations = (usage as Record<string, unknown>).iterations;
+        const lastMessage = Array.isArray(iterations)
+          ? iterations.filter((item): item is Record<string, unknown> => item !== null && typeof item === 'object' && (item as Record<string, unknown>).type === 'message').at(-1)
+          : undefined;
+        const usageRecord = lastMessage ?? (usage as Record<string, unknown>);
         const parts = [usageRecord.input_tokens, usageRecord.cache_read_input_tokens, usageRecord.cache_creation_input_tokens]
           .filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0);
         // A usage block without any input count (e.g. output_tokens only) says nothing about the context.
