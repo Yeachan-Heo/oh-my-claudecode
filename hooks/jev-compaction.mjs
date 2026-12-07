@@ -695,6 +695,8 @@ export function retryAfterMs(value, now = Date.now()) {
 /** A failed request: {kind, pauseMs?, noResponse?}. Status codes only; bodies are never read. */
 export function classifyFailure(result, now = Date.now()) {
   if (result.timeout) return { kind: 'timeout', noResponse: true };
+  // A request that never left the queue of the concurrency limit was skipped before it went out: a skip like a timeout for the caller, but no miss of the server (no pause, no no-response count).
+  if (result.queued) return { kind: 'timeout' };
   if (result.error?.invalid) return { kind: 'invalid_response' };
   const status = result.error && Number.isInteger(result.error.status) ? result.error.status : undefined;
   if (status === undefined) return { kind: 'no_response', noResponse: true };
@@ -765,6 +767,8 @@ function freshState() {
     // Following the private paths (privateByDirectory), by loop (an agent id, undefined for the main loop): the calls the last compaction held, and whether a shell call stood in it.
     dirCalls: new Map(), shellSeen: new Set(),
     sharedQueue: Promise.resolve(), compacting: 0, pausedUntil: 0, pauseReason: null, failedInRow: 0, noResponseAt: [], requests: 0,
+    // Requests of the module waiting for an answer right now, for OMC_JEV_COMPACT_MAX_PARALLEL: one slot per request, taken before the call and returned when the response promise settles or its caller's deadline passes, whichever comes first, with or without the limit (so a limit set later counts the open ones); a request over the limit waits for a slot within the deadline its caller passes (the request's own timeout capped by the deadline of the pass).
+    parallelOpen: 0, parallelWake: [],
     turnCount: 0, lastAttempt: -Infinity, hostCannot: false, compactWindow: undefined, windowTurn: -Infinity,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
@@ -773,6 +777,12 @@ function freshState() {
   };
 }
 let session = freshState();
+// The gate of OMC_JEV_COMPACT_MAX_PARALLEL, for the tests of the limit: how many requests of the module hold a slot right now (sent, not settled and not past the deadline of their caller), and how many wait for one.
+export const parallelGateOf = () => ({ open: session.parallelOpen, waiting: session.parallelWake.length });
+// The count of compactions that failed in a row (three of them stop the module for the session), for the tests of the queue.
+export const failedInRowOf = () => session.failedInRow;
+// The reason the next compaction is held back (undefined when none), for the tests of the queue.
+export const blockedReasonOf = ($, cfg) => blockedReason($, cfg, Date.now(), undefined);
 
 // The keys of readConfig's environment table that it read before the options of the token, agent, notification, paste and reply stages: the activation,
 // the breaker, the endpoint, the model, the state directory, the request limits, the own threshold, the private paths and the home directory.
@@ -822,6 +832,7 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_VERDICTS: await $.env.get('OMC_JEV_COMPACT_VERDICTS'),
     OMC_JEV_COMPACT_BLOCK_QUESTIONS: await $.env.get('OMC_JEV_COMPACT_BLOCK_QUESTIONS'),
     OMC_JEV_COMPACT_WINDOW_CHARS: await $.env.get('OMC_JEV_COMPACT_WINDOW_CHARS'),
+    OMC_JEV_COMPACT_MAX_PARALLEL: await $.env.get('OMC_JEV_COMPACT_MAX_PARALLEL'),
     OMC_JEV_COMPACT_FULL_INPUT: await $.env.get('OMC_JEV_COMPACT_FULL_INPUT'),
     OMC_JEV_COMPACT_OWNER_LAST: await $.env.get('OMC_JEV_COMPACT_OWNER_LAST'),
     OMC_JEV_COMPACT_ARCHIVE: await $.env.get('OMC_JEV_COMPACT_ARCHIVE'),
@@ -900,6 +911,8 @@ export async function readConfig($) {
     shared: mode === 'off' ? undefined : await sharedSettings(env, endpoint, homeForState),
     spoolDir: stateDir ? `${stateDir}/compaction-spool` : undefined,
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
+    // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
+    maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
     excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS_COMPACTION, POINT_DEFAULT_EXCERPT_CHARS.compaction),
     atPercent: fraction(env.OMC_JEV_COMPACT_AT_PERCENT, undefined, 1, 99),
     target: fraction(env.OMC_JEV_COMPACT_TARGET, DEFAULT_TARGET, 0.1, 0.9),
@@ -1308,9 +1321,9 @@ async function recordSharedFailureClass($, shared, failure, now) {
 }
 
 // A request that ended without a value (withDeadline's {timeout} or {error}), recorded with the shared
-// breaker, as one step of file work after the other.
+// breaker, as one step of file work after the other; a {queued} request never went out and says nothing about the endpoint.
 function recordSharedFailure($, cfg, result) {
-  if (!cfg.shared?.breaker || result.value) return Promise.resolve();
+  if (!cfg.shared?.breaker || result.value || result.queued) return Promise.resolve();
   return sharedStep($, () => writeSharedFailure($, cfg, result), undefined);
 }
 async function writeSharedFailure($, cfg, result) {
@@ -1329,15 +1342,18 @@ async function writeSharedFailure($, cfg, result) {
 }
 
 // Folds a minute file: a line "<token> <threshold>" is granted when fewer than <threshold> lines were
-// granted before it. With `token` the fold stops at that line. Returns {granted, ok} (ok undefined
-// when the token is absent or not given).
+// granted before it, and a line "-<token> 0" takes the grant of that token back (the release of a
+// request that gave up in the queue; a token the file never granted changes nothing). With `token` the
+// fold stops at that line. Returns {granted, ok} (ok undefined when the token is absent or not given).
 function foldMinute(text, token) {
   let granted = 0;
+  const grantedTokens = new Set();
   for (const line of String(text ?? '').split('\n')) {
     const [lineToken, thresholdText] = line.split(' ');
     if (!lineToken || thresholdText === undefined) continue;
+    if (lineToken[0] === '-' && grantedTokens.delete(lineToken.slice(1))) { granted -= 1; continue; }
     const ok = granted < Number(thresholdText);
-    if (ok) granted += 1;
+    if (ok) { granted += 1; grantedTokens.add(lineToken); }
     if (token !== undefined && lineToken === token) return { granted, ok };
   }
   return { granted, ok: undefined };
@@ -1362,17 +1378,28 @@ async function reserveRequest($, shared, now, deadline) {
     if (before.granted >= threshold) return { ok: false, count: before.granted, threshold, limit };
     const token = randomId();
     const { granted, ok } = foldMinute(await appendLine($, path, `${token} ${threshold}`), token);
-    if (ok === undefined) return { ok: true };
-    return { ok, count: granted, threshold, limit };
+    if (ok === undefined) return { ok: true, token };
+    return { ok, count: granted, threshold, limit, token };
   } catch {
     return { ok: true };
   }
 }
 
+// Gives a slot of the minute back that a request which gave up in the queue had reserved: the line
+// names the token whose grant the fold takes back, in the same per-minute file reserveRequest writes.
+// The minute may have rolled over since, and a line naming a token the file never granted is a no-op.
+// Never rejects.
+async function releaseRpmSlot($, shared, token) {
+  if (!shared?.maxRpm || !token) return;
+  await sharedStep($, () => appendLine($, `${shared.dir}/rpm-${minuteKey(Date.now())}`, `-${token} 0`), undefined);
+}
+
 // Admission of one request, right before the HTTP call: reserve the process cap atomically before
-// awaiting shared state, and release it if the breaker or shared limit refuses the request.
-// Returns {skip: {mode: 'circuit-open', breaker}} or {skip: {mode: 'cap', count, threshold, limit}}
-// when the request must not go out, {} otherwise.
+// awaiting shared state, and release it if the breaker or shared limit refuses the request. A request
+// that later gives up in the queue of the concurrency limit never goes out and gives both back
+// (releaseAdmission). Returns {skip: {mode: 'circuit-open', breaker}} or
+// {skip: {mode: 'cap', count, threshold, limit}} when the request must not go out, {} or {token} (the
+// slot of the minute, for the give-back) otherwise.
 async function admitRequest($, cfg, deadline) {
   if (Date.now() >= deadline) return { skip: { mode: 'deadline' } };
   if (cfg.maxRequests && session.requests >= cfg.maxRequests) return { skip: { mode: 'process-cap' } };
@@ -1394,7 +1421,17 @@ async function admitNow($, shared, deadline) {
   const slot = await reserveRequest($, shared, now, deadline);
   if (slot.expired) return { skip: { mode: 'deadline' } };
   if (!slot.ok) return { skip: { mode: 'cap', count: slot.count, threshold: slot.threshold, limit: slot.limit } };
-  return {};
+  return slot.token ? { token: slot.token } : {};
+}
+
+// Takes back what admission of a request took when it gave up in the queue of the concurrency limit and
+// never went out: the place of the process cap and, when shared RPM is on, the slot of the minute. Runs
+// once per admission.
+async function releaseAdmission($, cfg, admission) {
+  if (!admission || admission.released) return;
+  admission.released = true;
+  session.requests--;
+  await releaseRpmSlot($, cfg.shared, admission.token);
 }
 
 // Check if RPM capacity is available without reserving it (non-reserving peek).
@@ -3819,14 +3856,25 @@ export function pairingOk(original, built) {
   return subset(b.orphanResults, a.orphanResults) && subset(b.openCalls, a.openCalls) && subset(adjacencyBreaks(built), adjacencyBreaks(original));
 }
 
-// Resolves {value}, {timeout: true} or {error}; never rejects. $.clock.after is a timer, not the
-// hook's own time (only $.clock.sleep would be), and $.http.fetch time does not count either.
+// Resolves {value}, {timeout: true}, {queued: true} or {error}; never rejects. $.clock.after is a timer, not the
+// hook's own time (only $.clock.sleep would be), and $.http.fetch time does not count either. A promise marked
+// as queued (askJevQueued) that has no slot when this timer fires is answered as {queued: true}, not as a timeout
+// of the server, and is abandoned: it never sends later. A request already sent and still open when this timer fires is abandoned too: it gives its
+// slot back (askJev), and an answer that comes later is dropped. Without a timer ($.clock.after throws) nothing abandons the request: its slot returns
+// only when the response settles.
 function withDeadline($, promise, ms) {
   return new Promise((resolve) => {
     let settled = false;
     let timer;
     try {
-      timer = $.clock.after(ms, () => { if (!settled) { settled = true; resolve({ timeout: true }); } });
+      timer = $.clock.after(ms, () => {
+        if (!settled) {
+          settled = true;
+          const queued = promise?.queued === true;
+          promise?.abandon?.();
+          resolve(queued ? { queued: true } : { timeout: true });
+        }
+      });
     } catch { /* no timer: the request alone decides */ }
     promise.then(
       (value) => { if (!settled) { settled = true; try { timer?.cancel(); } catch { /* gone */ } resolve({ value }); } },
@@ -3842,12 +3890,72 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
 const wellFormed = (text) => (typeof text.toWellFormed === 'function' ? text.toWellFormed() : text.replace(LONE_SURROGATE, '\uFFFD'));
 export const wellFormedBody = (value) => JSON.stringify(value, (_key, v) => (typeof v === 'string' ? wellFormed(v) : v));
 
-async function askJev($, cfg, state, questions) {
-  const response = await $.http.fetch(cfg.endpoint, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}` },
-    body: wellFormedBody({ model: cfg.model, state, questions }),
-  });
+// A waiter that had to wait sends only with QUEUE_MIN_SEND_MS of its deadline left: a slot that frees at the deadline of another request wakes the
+// queue at once, and a request sent with a few milliseconds left would time out and count against the server.
+const QUEUE_MIN_SEND_MS = 500;
+// askJev with the queue marker of withDeadline: a request that has no slot when its caller's timer fires never went out, so it is answered as
+// {queued: true}, not as a timeout of the server, and abandon() keeps it from sending later. A request that was already sent gives its slot back there.
+function askJevQueued($, cfg, state, questions, deadline) {
+  const note = { sent: false, abandoned: false };
+  const pending = askJev($, cfg, state, questions, deadline, note);
+  Object.defineProperty(pending, 'queued', { get: () => !note.sent });
+  Object.defineProperty(pending, 'abandon', { value: () => { note.abandoned = true; note.release?.(); } });
+  return pending;
+}
+
+async function askJev($, cfg, state, questions, deadline, note) {
+  // OMC_JEV_COMPACT_MAX_PARALLEL: every request takes a slot of the process while it waits for its answer (until the response settles or its caller's
+  // deadline passes), with or without the limit, so a limit set while a request is open counts that request. With the limit, a request over it waits for a free slot within the deadline its caller passed, which
+  // is the request's own timeout capped by the deadline of the pass. A waiter whose caller already gave up (note.abandoned, set when withDeadline
+  // answered it) or whose deadline passed sends nothing and never takes a slot: it is answered as queued by its caller. The waiter takes its own timer
+  // out of the queue with the deadline (only the release of a slot drains the queue otherwise, so behind a request that never settles a waiter would
+  // hold its frame and its request for good). The slot returns once: when the response promise settles, or when the caller's deadline passes (abandon),
+  // whichever comes first. A server that never answers gives its slot back at its own deadline, so it does not block the later requests of this process
+  // for good; the connection itself is not cancelled (the module passes the host no abort signal), so a late answer is dropped and the host may keep the connection.
+  // The gate is read once: a request that was open when register() started a new session returns its slot to the session it took it from.
+  const gate = session;
+  if (cfg.maxParallel) {
+    let waited = false;
+    while (gate.parallelOpen >= cfg.maxParallel) {
+      if (note.abandoned || Date.now() >= deadline) return new Promise(() => {});
+      waited = true;
+      await new Promise((done) => {
+        let timer;
+        const resolve = () => { try { timer?.cancel(); } catch { /* gone */ } done(); };
+        try {
+          timer = $.clock.after(deadline - Date.now(), () => {
+            const at = gate.parallelWake.indexOf(resolve);
+            if (at >= 0) gate.parallelWake.splice(at, 1);
+            resolve();
+          });
+        } catch { /* no timer: the wake of the queue alone decides */ }
+        gate.parallelWake.push(resolve);
+      });
+    }
+    if (note.abandoned || Date.now() >= deadline - (waited ? QUEUE_MIN_SEND_MS : 0)) return new Promise(() => {});
+  }
+  let held = true;
+  const release = () => {
+    if (!held) return;
+    held = false;
+    gate.parallelOpen--;
+    const wake = gate.parallelWake;
+    gate.parallelWake = [];
+    for (const resolve of wake) resolve();
+  };
+  gate.parallelOpen++;
+  note.sent = true;
+  note.release = release;
+  let response;
+  try {
+    response = await $.http.fetch(cfg.endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}` },
+      body: wellFormedBody({ model: cfg.model, state, questions }),
+    });
+  } finally {
+    release();
+  }
   if (!response.ok) {
     const failure = new Error(`HTTP ${response.status}`);
     failure.status = response.status;
@@ -3900,10 +4008,11 @@ function jevUsageOf(answers) {
   return { model: meta?.model ?? null, input_tokens: meta?.usage?.input_tokens ?? null, output_tokens: meta?.usage?.output_tokens ?? null, cost_usd: null };
 }
 // The requests other than the scoring of results (the question about a pasted tag, the questions about blocks, the tie of the second round) add their entry, with its
-// `purpose`, to the record being written (cfg.usageRecord). A request that failed counts too.
+// `purpose`, to the record being written (cfg.usageRecord). A request that failed counts too; one that gave up in the queue never went out and counts no entry.
 function noteJevUsage(cfg, purpose, r) {
   const record = cfg.usageRecord;
   if (!record) return;
+  if (r.queued) { releaseJevUsage(cfg, r); return; } // its slot leaves the tracker, so no drain adds an entry either
   (record.jev_usage ??= []).push({ ...jevUsageOf(r.value), purpose });
   if (cfg.jevUsage) {
     if (costBasisOf(jevMetaOf(r.value)?.raw) === 'reported') record.cost_basis = 'reported';
@@ -3954,8 +4063,8 @@ async function drainJevUsage(record, pending, scoring = true, withCosts = false)
   if (!open.length) return;
   await Promise.all(open.map((s) => s.promise.catch(() => undefined)));
   const still = open.filter((s) => pending.slots.has(s));
-  const sent = still.filter((s) => s.purpose === undefined);
-  const others = still.filter((s) => s.purpose !== undefined).sort((a, b) => a.order - b.order);
+  const sent = still.filter((s) => s.purpose === undefined && !s.value?.queued); // a queued-out request never went out: no time and no entry
+  const others = still.filter((s) => s.purpose !== undefined && !s.value?.queued).sort((a, b) => a.order - b.order);
   if (sent.length) {
     // The scoring entries first, parallel to jev_ms, in batch order (the order in which the batches went out).
     record.jev_ms = sent.map((s) => (s.value?.ms ?? null));
@@ -4266,11 +4375,12 @@ async function askPaste($, cfg, text, deadline) {
   const t0 = Date.now();
   if (t0 >= deadline) { session.requests--; return { held: true }; }
   const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
-  const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJev($, cfg, { fragment: { text, chars: text.length } }, COMPACTION_HOOK.pastes), timeoutMs));
+  const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJevQueued($, cfg, { fragment: { text, chars: text.length } }, COMPACTION_HOOK.pastes, Math.min(deadline, t0 + timeoutMs)), timeoutMs));
+  if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
   noteJevUsage(cfg, 'pastes', r);
   const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
   if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
-  if (!r.value) { noteFailures([classifyFailure(r)], Date.now()); return {}; }
+  if (!r.value) { if (!r.queued) noteFailures([classifyFailure(r)], Date.now()); return {}; }
   const noul = r.value.pasted?.noul;
   return { p: typeof noul === 'boolean' ? Number(noul) : typeof noul === 'number' && noul >= 0 && noul <= 1 ? noul : undefined };
 }
@@ -5338,7 +5448,8 @@ async function askBlockVerdicts($, cfg, items, opts) {
         const t0 = Date.now();
         const timeoutMs = Math.min(opts.requestMs, opts.deadline - t0);
         if (timeoutMs < 500) { session.requests--; results[k] = { skipped: true }; continue; }
-        const r = await trackJevUsage(cfg, 'blocks', withDeadline($, askJev($, cfg, requests[k].state, requests[k].questions), timeoutMs));
+        const r = await trackJevUsage(cfg, 'blocks', withDeadline($, askJevQueued($, cfg, requests[k].state, requests[k].questions, Math.min(opts.deadline, t0 + timeoutMs)), timeoutMs));
+        if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
         noteJevUsage(cfg, 'blocks', r);
         // Shared failure bookkeeping may finish later, but cannot extend the deadline.
         const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
@@ -5356,6 +5467,7 @@ async function askBlockVerdicts($, cfg, items, opts) {
     const redo = new Set();
     results.forEach((r, k) => {
       if (!r || r.skipped) return;
+      if (r.queued) return; // the request gave up in the queue and never went out: no attempt and no failure
       if (r.held) { stats.held++; return; }
       for (const en of requests[k].map.values()) started.add(en.it);
       stats.started++;
@@ -5400,7 +5512,7 @@ async function askBlockVerdicts($, cfg, items, opts) {
     for (const v of files) cache.set(v.key, v);
     stats.written = await writeBlockVerdicts($, cfg, opts.sessionId, files, opts.writeDeadline ?? opts.deadline);
   }
-  const sent = [...started].map((it) => it.key); // the blocks whose requests really went out: a held, skipped, cancelled or out-of-time one is not here
+  const sent = [...started].map((it) => it.key); // the blocks whose requests really went out: a held, skipped, cancelled, queued-out or out-of-time one is not here
   return { verdicts, stats, sent };
 }
 
@@ -5545,7 +5657,7 @@ export function withheldWithCopies(messages, cfg, marks, deadline) {
 // withholds (ctx.withheld: a function that gives their texts when a block is there to check; such a block loses a verdict made earlier, so no question and no file gets its words).
 // ctx: user (userTask), deadline, requestMs, minAge (only blocks that lived this many turns), low, cancel, writeDeadline, extra (fields of the header). Returns the counts; never rejects.
 // A block whose request really went out and got no verdict counts an attempt and waits blockRetryMs (four times the last interval per failed attempt, at most blockRetryMaxMs) before
-// it is asked about again; a request held back, skipped, cancelled or out of time is no attempt, and an answered block loses its counter.
+// it is asked about again; a request held back, skipped, cancelled, queued out or out of time is no attempt, and an answered block loses its counter.
 async function ensureBlockVerdicts($, cfg, plan, ctx) {
   const sessionId = plan.sessionId;
   const stats = { items: plan.items.length, aged: 0, eligible: 0, known: 0, secret: 0, unchecked: 0, too_long: 0, too_short: 0, deferred: 0, attempts: 0 };
@@ -5591,7 +5703,7 @@ async function ensureBlockVerdicts($, cfg, plan, ctx) {
     });
     for (const [key, v] of run.verdicts) { plan.verdicts.set(key, v); askState.delete(key); } // an answered block loses its counter
     let counted = 0;
-    for (const key of run.sent) { // only requests that really went out count as attempts; a held, skipped, cancelled or out-of-time one does not
+    for (const key of run.sent) { // only requests that really went out count as attempts; a held, skipped, cancelled, queued-out or out-of-time one does not
       if (run.verdicts.has(key)) continue;
       const st = askState.get(key) ?? { attempts: 0 };
       st.attempts += 1;
@@ -5991,11 +6103,12 @@ async function askTie($, cfg, group, ctx) {
         items[n.name] = fields;
         questions[n.name] = { type: 'score', instructions: `${F2_QUESTION} The item is \`items.${n.name}\`.`, criteria: COMPACTION_HOOK.blocks.levels.map((what) => ({ what })) };
       }
-      const r = await trackJevUsage(cfg, 'second_round', withDeadline($, askJev($, cfg, { ...header, items, block_rules: COMPACTION_HOOK.blocks.rules }, questions), timeoutMs));
+      const r = await trackJevUsage(cfg, 'second_round', withDeadline($, askJevQueued($, cfg, { ...header, items, block_rules: COMPACTION_HOOK.blocks.rules }, questions, Math.min(ctx.deadline, t0 + timeoutMs)), timeoutMs));
+      if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
       noteJevUsage(cfg, 'second_round', r);
       const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
       if (Date.now() < ctx.deadline) await withDeadline($, recording, ctx.deadline - Date.now());
-      if (!r.value) { failures.push(classifyFailure(r)); continue; }
+      if (!r.value) { if (!r.queued) failures.push(classifyFailure(r)); continue; }
       for (const { n } of req.items) { const s = scoreOf(r.value[n.name]); if (s !== undefined) n.x.score = s; }
     }
   };
@@ -7495,7 +7608,8 @@ async function decide($, e, cfg, record, started, pending) {
     if (t0 >= deadline) { session.requests--; held = { mode: 'deadline' }; break; }
     const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
     runs.push(trackJevUsage(cfg, undefined,
-      withDeadline($, askJev($, cfg, state, questions), timeoutMs).then(async (r) => {
+      withDeadline($, askJevQueued($, cfg, state, questions, Math.min(deadline, t0 + timeoutMs)), timeoutMs).then(async (r) => {
+        if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
         // Shared failure bookkeeping may finish later, but cannot extend this decision's budget.
         const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
         if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
@@ -7532,12 +7646,13 @@ async function decide($, e, cfg, record, started, pending) {
       : readBlockVerdicts($, cfg, record.session_id, blockPlan.items.map((it) => it.key), deadline).then((known0) => { for (const [key, v] of known0) blockPlan.verdicts.set(key, v); return { known: known0.size }; }, () => ({ error: 1 }));
   }
   const [results, , blockAsked] = await Promise.all([Promise.all(runs), pasted?.asks, blocksAsk]);
-  record.jev_ms = results.map((r) => r.ms);
+  const sent = results.filter((r) => !r.queued); // a request that gave up in the queue never went out: no time and no entry
+  record.jev_ms = sent.map((r) => r.ms);
   // The scoring entries first, parallel to jev_ms, then those of the other requests in the order in which they ended.
-  record.jev_usage = [...results.map((r) => jevUsageOf(r.value)), ...(record.jev_usage ?? [])];
+  record.jev_usage = [...sent.map((r) => jevUsageOf(r.value)), ...(record.jev_usage ?? [])];
   releaseScoringUsage(cfg); // their entries are in the record now
   if (cfg.jevUsage) {
-    record.cost_basis = results.some((r) => costBasisOf(jevMetaOf(r.value)?.raw) === 'reported') ? 'reported' : (record.cost_basis ?? 'unknown');
+    record.cost_basis = sent.some((r) => costBasisOf(jevMetaOf(r.value)?.raw) === 'reported') ? 'reported' : (record.cost_basis ?? 'unknown');
   }
   let answered = 0;
   const failures = [];
@@ -7548,14 +7663,16 @@ async function decide($, e, cfg, record, started, pending) {
       if (s === undefined) c.score = UNRATED_SCORE;
       else { c.score = s; c.answered = true; answered++; }
     }
-    if (!r.value) failures.push(classifyFailure(r));
+    // A request that gave up in the queue never went out: it is no failure of the endpoint, and its questions stay out of the share below.
+    if (!r.value && !r.queued) failures.push(classifyFailure(r));
   }
   record.requests_ok = results.filter((r) => r.value).length;
   record.answered = answered;
   if (failures.length) {
     record.failure = failures.map((f) => f.kind).join(',');
     noteFailures(failures, Date.now());
-    if (!asked.length || answered / asked.length < PARTIAL_OK) {
+    const sentAsked = asked.length - results.reduce((n, r) => (r.queued ? n + r.batch.length : n), 0);
+    if (answered / sentAsked < PARTIAL_OK) {
       // Only a compaction that ends in the summary because of a refused batch is remembered; one that went on with the other batches is not.
       if (results.some((r) => !r.value && BATCH_REFUSED_STATUSES.includes(r.error?.status))) {
         session.batchRefusedUntil.set(refusedKey(record.session_id, e.agentId), Date.now() + BATCH_REFUSED_MS);
@@ -7567,6 +7684,8 @@ async function decide($, e, cfg, record, started, pending) {
       return { fallback: failures.every((f) => f.kind === 'timeout') ? 'timeout' : 'jev_error' };
     }
   }
+  // Every batch gave up in the queue: nothing went out, so the counter neither grows nor resets.
+  if (results.length && results.every((r) => r.queued)) return { fallback: 'timeout' };
   session.failedInRow = 0;
   if (held?.mode === 'deadline') return { fallback: 'timeout' };
 

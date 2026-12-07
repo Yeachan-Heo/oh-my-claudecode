@@ -13,9 +13,9 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 
-import { boundExcerpts, classifyFailure, readConfig, wellFormedBody, mediumThreshold, omitSecretLines, pairingOk, parseMaxRpm, pointMode, register, retryAfterFromBody, retryAfterMs, sharedFailureClass, tailRedacted, pasteMode, pasteTags, ownerMarkerTexts, ownerMarked, replyRuns, replyTrace, directReplyRows } from '../../hooks/jev-compaction.mjs';
+import { boundExcerpts, classifyFailure, readConfig, wellFormedBody, mediumThreshold, omitSecretLines, pairingOk, parallelGateOf, failedInRowOf, blockedReasonOf, parseMaxRpm, pointMode, register, retryAfterFromBody, retryAfterMs, sharedFailureClass, tailRedacted, pasteMode, pasteTags, ownerMarkerTexts, ownerMarked, replyRuns, replyTrace, directReplyRows } from '../../hooks/jev-compaction.mjs';
 import { breakerSettings, classifyFailure as sharedClassifyFailure, parseMaxRpm as sharedParseMaxRpm, readBreaker, recordFailure, reserveRequest, retryAfterFromBody as sharedRetryAfterFromBody, thresholdFor } from '../../scripts/lib/jev-breaker.mjs';
 import { sweepPastes } from '../../scripts/lib/jev-compaction-state.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
@@ -23,6 +23,7 @@ import { admitRequest } from '../../scripts/lib/jev-breaker.mjs';
 import { parseJevEnv, resolveExcerptChars, serializeQuestions } from '../../scripts/jev-resolve.mjs';
 import { boundExcerpts as tsBoundExcerpts, excerptCharsFor, parseJevConfig } from '../hooks/jev/config.ts';
 import { JUDGMENT_POINTS } from '../hooks/jev/points.ts';
+import { apiOf, assistantRow, frozen, hostUsage, jevAnswers, ownerRow, para, pastedTag, until, withRows, conversation as tailConversation } from './jev-compaction-tail-harness.mjs';
 import { JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS } from '../../scripts/lib/jev-points.mjs';
 
 const DEFAULT_EXCERPT_CHARS = POINT_DEFAULT_EXCERPT_CHARS.compaction;
@@ -93,7 +94,10 @@ function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okRespo
       },
     },
     clock: {
-      after: (ms, fn) => { const t = setTimeout(fn, clockAfter !== undefined && ms >= 5000 ? clockAfter : ms); return { cancel: () => clearTimeout(t) }; },
+      after: (ms, fn) => {
+        const t = setTimeout(fn, clockAfter !== undefined && ms >= 5000 ? clockAfter : ms);
+        return { cancel: () => clearTimeout(t) };
+      },
       sleep: async () => { throw new Error('the module must not use $.clock.sleep'); },
     },
     session: {
@@ -2014,6 +2018,7 @@ describe('jev-compaction module: endpoint failures', () => {
     expect(classifyFailure({ error: { status: 429 } }, now).pauseMs).toBe(60_000);
     expect(classifyFailure({ error: { status: 400 } }, now)).toEqual({ kind: 'http_400' });
     expect(classifyFailure({ timeout: true }, now)).toEqual({ kind: 'timeout', noResponse: true });
+    expect(classifyFailure({ queued: true })).toEqual({ kind: 'timeout' });
     expect(classifyFailure({ error: new Error('network down') }, now)).toEqual({ kind: 'no_response', noResponse: true });
     expect(retryAfterMs('soon', now)).toBeUndefined();
   });
@@ -2933,6 +2938,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_VERDICTS', 'off', (c) => c.verdicts, 'off', 'active'],
     ['OMC_JEV_COMPACT_BLOCK_QUESTIONS', 'shared', (c) => c.blockQuestions, 'shared', 'full'],
     ['OMC_JEV_COMPACT_WINDOW_CHARS', '9000', (c) => c.windowChars, 9000, undefined],
+    ['OMC_JEV_COMPACT_MAX_PARALLEL', '2', (c) => c.maxParallel, 2, 0],
     ['OMC_JEV_COMPACT_BLOCK_RETRY_MS', '123000', (c) => c.blockRetryMs, 123000, 600000],
     ['OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS', '999000', (c) => c.blockRetryMaxMs, 999000, 21600000],
     ['OMC_JEV_COMPACT_FULL_INPUT', 'active', (c) => c.fullInput, true, false],
@@ -4773,5 +4779,759 @@ describe('jev-compaction module: pasted text (OMC_JEV_COMPACT_PASTES)', () => {
         }
       });
     });
+  });
+});
+describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPACT_MAX_PARALLEL)', () => {
+  // The limit keeps the transport of a slow endpoint free of a burst: at most N requests of the module wait
+  // for an answer at once in one process, and a request over the limit waits for a slot within its own
+  // timeout capped by the deadline of its caller (never held back for good: with answers at once everything is asked and the compaction ends
+  // in jev). The scenarios here are the places a request starts: the scoring of the results, the questions
+  // about the pasted tags, the verdicts of the blocks (in the decision, before the module's own request and
+  // in the background), the tie of the second round and the rating of a series, for one compaction of the
+  // main loop, one of a subagent, and several at once in one process.
+  const STAGES = { ...ACTIVE_ENV, OMC_JEV_COMPACT_PASTES: 'active', OMC_JEV_COMPACT_BLOCKS: 'active' };
+  const LIMIT1 = { ...STAGES, OMC_JEV_COMPACT_MAX_PARALLEL: '1' };
+  const kindOf = (body) => (body.questions?.pasted ? 'pastes' : body.state?.items ? 'items' : body.state?.blocks ? 'blocks' : 'scoring');
+  // The granted lines of a minute file of RPM, as the module's own fold counts them: "<token> <threshold>" grants until the threshold, "-<token> 0" takes a grant back.
+  const grantedOf = (text) => {
+    let granted = 0;
+    const taken = new Set();
+    for (const line of String(text ?? '').split('\n')) {
+      const [token, threshold] = line.split(' ');
+      if (!token || threshold === undefined) continue;
+      if (token[0] === '-' && taken.delete(token.slice(1))) { granted -= 1; continue; }
+      if (granted < Number(threshold)) { granted += 1; taken.add(token); }
+    }
+    return granted;
+  };
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const tieCount = (run) => run.fake.calls.fetch.filter((c) => c.body.state?.items && c.body.state.f2?.tie_group).length;
+  const seriesCount = (run) => run.fake.calls.fetch.filter((c) => c.body.state?.items && !c.body.state.f2?.tie_group).length;
+  // A clock of the test: its timers run only when the test fires them, so the order of the deadline of a request and the wait of the same request is the
+  // one the test sets. pending() lists the timers still set, in the order they were set. The Date stays the real one: this clock serves the tests where only the
+  // order of the timers matters (a waiter that exits through its abandon reads no Date). dueClock below also moves the Date, for the waiters that check it.
+  const manualClock = (fake) => {
+    const timers = [];
+    fake.$.clock.after = (ms, fn) => {
+      const timer = { ms, fn, done: false };
+      timers.push(timer);
+      return { cancel: () => { timer.done = true; } };
+    };
+    return {
+      pending: () => timers.filter((timer) => !timer.done),
+      fire: (timer) => { if (!timer.done) { timer.done = true; timer.fn(); } },
+    };
+  };
+
+  // The clock of the tests whose order is the order of the deadlines: a timer of 1 s or more (a request, a wait for a slot) is due at the time it was set plus
+  // its ms and runs only when the test fires it; firing it moves the Date to its due time (never back), as the host's clock does. The short pauses of the state
+  // files run on the real clock. The Date is faked for the test; afterEach gives the real one back.
+  // The base is a minute's start plus 30 s, so the requests of one test stay in one minute of RPM. waitReal polls on the real clock: a faked Date never ends
+  // the polls of the harness' until.
+  const realNow = Date.now;
+  const waitReal = async (cond, ms = 3000) => { const stop = realNow() + ms; while (!cond() && realNow() < stop) await sleep(10); return cond(); };
+  const flush = () => sleep(5); // the chains of promises of the module settle before the next firing
+  const dueClock = (fake) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Math.floor(realNow() / 60000) * 60000 + 30000);
+    const timers = [];
+    fake.$.clock.after = (ms, fn) => {
+      if (ms < 1000) { const t = setTimeout(fn, ms); return { cancel: () => clearTimeout(t) }; }
+      const timer = { ms, due: Date.now() + ms, fn, done: false };
+      timers.push(timer);
+      return { cancel: () => { timer.done = true; } };
+    };
+    return {
+      pending: () => timers.filter((timer) => !timer.done),
+      fire: (timer) => { if (timer.done) return; timer.done = true; if (timer.due > Date.now()) vi.setSystemTime(timer.due); timer.fn(); },
+    };
+  };
+  afterEach(() => { vi.useRealTimers(); });
+  // Runs the queue of a dueClock out. The first timer of 6 s that was set fires first: the deadline of the request that went out, or, with none sent, the wait of
+  // the first waiter, which then exits (a waiter exits once its deadline has passed). Then the timers of `ms` fire, round after round, until the compaction has returned:
+  // a waiter whose wait and deadline are due has no time left to send. `step` moves the Date forward by that many ms before each firing (only when > 0), and every
+  // firing is followed by a flush, so a record written by a firing carries the time of that firing. `ms` lists the lengths that fire: the 6 s of the requests by
+  // default, and in the full-pipeline test also the 2 s of the request that a block worker starts once a slot frees. The other lengths keep their own pace: the 3 s
+  // of the shared-breaker steps, and the 2 s host checks, which settle in microtasks and cancel their timers, so none of them is pending when a round runs (a test
+  // that lists 2 s fires such a timer if one is still pending).
+  const expireQueue = async (clock, run, { step = 0, ms = [6000] } = {}) => {
+    let done = false;
+    run.then(() => { done = true; }, () => { done = true; });
+    const fire = async (timer) => {
+      if (timer.done) return;
+      if (step > 0) vi.setSystemTime(Date.now() + step);
+      clock.fire(timer);
+      await flush();
+    };
+    const first = clock.pending().find((timer) => timer.ms === 6000);
+    if (first) await fire(first);
+    for (let round = 0; round < 1000 && !done; round++) {
+      for (const timer of clock.pending()) {
+        if (done) break;
+        if (ms.includes(timer.ms)) await fire(timer);
+      }
+      if (!done) await sleep(10);
+    }
+    expect(done, 'the compaction ends once the queue has expired').toBe(true);
+    return run;
+  };
+
+  // The conversation of the peak measurement: 240 results of 600 characters (six requests of scoring),
+  // 8 blocks of 15000 characters (four requests of verdicts) and 6 pasted tags, of which the 4 largest
+  // are asked (PASTE_MAX_ASKS); the blocks and the tags stand old, outside the tail.
+  const fullMessages = () => {
+    const base = tailConversation(240, { chars: 600 });
+    const rows = [];
+    for (let i = 1; i <= 8; i++) rows.push({ role: 'assistant', text: `Step block ${i} LV2 ${para('blockfill', 15000)}` });
+    for (let k = 1; k <= 6; k++) rows.push(ownerRow(`Report from the owner, keep the numbers in it: ${pastedTag('p'.repeat(2000 + k * 100), k)}`));
+    return frozen([base[0], ...rows, ...base.slice(1)]);
+  };
+
+  // A conversation for the token cascade: results of one score and blocks whose level repeats, so the
+  // choice at the target ends in a tie and the tie goes to Jev (the second round), and — with series of
+  // traces in the text of two steps — the series are rated first (the rating with rateOnly).
+  const cascadeMessages = (extra = () => '') => {
+    const rows = [ownerRow('Task: look at the notes and report.')];
+    for (let i = 1; i <= 40; i++) {
+      if (i % 8 === 0) rows.push(ownerRow(`Request ${i} (LV2) ${para('ask', 900)}`), { role: 'assistant', text: `Answer to the message ${i}.` });
+      rows.push({ role: 'assistant', text: `Step ${i} note (${['', 'LV1', 'LV2', 'LV3'][i % 4]}) ${para('detail', 900)}${extra(i)}`, toolUses: [{ tool_use_id: `t${i}`, tool: 'Bash', input: { command: `cat notes-${i}.txt` } }] });
+      rows.push({ role: 'user', text: '', toolResults: [{ tool_use_id: `t${i}`, text: `RESULT-${i} ${'x'.repeat(5000)}`, isError: false }] });
+    }
+    rows.push(ownerRow('Good, now sum up the results.'), { role: 'assistant', text: 'Summary: done.' });
+    return frozen(rows);
+  };
+  const callTrace = (n) => `[compacted] Read(file-${n}.txt) - result of ${1000 + n} chars removed`;
+  const seriesOf = (from) => [callTrace(from), callTrace(from + 1), callTrace(from + 2), callTrace(from + 3)].join('\n');
+  // The answers that keep everything (the fixture of the measured second round): every result and every
+  // block keeps the highest score, so the prediction stays above the target and the queue of the second
+  // round fills with equal scores, whose edge goes to Jev as a tie.
+  const keepAnswer = (body) => {
+    const each = (answer) => Object.fromEntries(Object.keys(body.questions).map((name) => [name, answer(name)]));
+    if (body.questions.pasted) return { pasted: { type: 'noul', noul: 0.95 } };
+    if (body.state.items) return each(() => ({ type: 'score', score: 0.5, confidence: 0.9 }));
+    return each(() => ({ type: 'score', score: 3, confidence: 0.9 }));
+  };
+
+  // Blocks that lived a turn, for the pass of the verdicts (in the background it asks only about those).
+  const bgMessages = () => withRows([ownerRow([para('pi', 700, 'LV1'), para('tau', 700, 'LV3'), para('rho', 700)].join('\n\n'))], 30, { chars: 4000 });
+
+  /**
+   * Drives the module on a fake host whose transport counts the requests open at once (peak) and of what
+   * kind. `holdMs` > 0 keeps every answer of the first wave back (the peak then does not depend on the
+   * speed of the answers) until `release()` of the drive; after it every new answer comes at once.
+   */
+  async function peakRun({ env, messages, usage, event = {}, holdMs = 0, answer }, drive) {
+    const handlers = load();
+    const t = { open: 0, peak: 0, started: 0, kinds: {} };
+    const gates = [];
+    let holding = holdMs > 0;
+    const fake = fakeDollar({
+      env, ...(usage ? { usage } : {}), messages,
+      respond: async (body) => {
+        const k = kindOf(body);
+        t.started++;
+        t.kinds[k] = (t.kinds[k] ?? 0) + 1;
+        t.open++;
+        if (t.open > t.peak) t.peak = t.open;
+        const reply = okResponse({ answers: answer ? answer(body) : jevAnswers(body) });
+        if (holding) await new Promise((resolve) => gates.push(resolve));
+        t.open--;
+        return reply;
+      },
+    });
+    const form = apiOf(messages);
+    fake.$.session.messages = async (opts) => (opts?.as === 'api' ? form : messages);
+    const release = () => { holding = false; for (const g of gates.splice(0)) g(); };
+    await drive({ handlers, fake, t, release, event, messages });
+    return { ...t, fake, records: fake.records(), record: fake.records().find((r) => r.event === 'compact') };
+  }
+
+  /** One compaction; with `holdMs` the first wave is held back that long, then released. */
+  const compactPeak = (messages, { env = LIMIT1, event, holdMs = 0, holdUntil, usage, answer } = {}) => peakRun({ env, messages, event, holdMs, usage, answer }, async ({ handlers, fake, t, release }) => {
+    const done = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages, ...event }), summaryNext());
+    if (holdUntil) { expect(await until(() => holdUntil(t), 10000), 'the first wave is on the transport').toBe(true); release(); } else if (holdMs) { await sleep(holdMs); release(); }
+    await done;
+  });
+
+  it('with the limit 1 one compaction of the main loop never keeps two requests open and still asks everything', async () => {
+    const run = await compactPeak(fullMessages(), { holdMs: 800, holdUntil: (t) => t.open === 1 && parallelGateOf().waiting >= 13 });
+    expect(run.peak).toBe(1);
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.kinds).toEqual({ scoring: 6, pastes: 4, blocks: 5 });
+  }, 20000);
+
+  it('with the limit 1 a compaction of a subagent never keeps two requests open and still asks everything', async () => {
+    const run = await compactPeak(fullMessages(), { event: { agentId: 'agent-1' }, holdMs: 800, holdUntil: (t) => t.open === 1 && parallelGateOf().waiting >= 9 });
+    expect(run.peak).toBe(1);
+    expect(run.record).toMatchObject({ result: 'jev', agent_id: 'agent-1' });
+  }, 20000);
+
+  it('with the limit 1 the pass of the verdicts in the background asks one by one', async () => {
+    const messages = bgMessages();
+    const run = await peakRun({ env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_BLOCKS: 'active', OMC_JEV_COMPACT_JEV_USAGE: '1' }, messages }, async ({ handlers, fake }) => {
+      const turn = () => handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+      await turn();
+      await turn();
+      await until(() => fake.records().some((r) => r.event === 'verdicts_fill' && r.asked > 0));
+    });
+    const fill = run.records.find((r) => r.event === 'verdicts_fill');
+    expect(fill.asked).toBeGreaterThan(0);
+    expect(run.kinds.blocks).toBeGreaterThan(0);
+    expect(run.peak).toBe(1);
+  }, 20000);
+
+  it('with the limit 1 the verdicts before the own request of the module ask one by one', async () => {
+    const run = await peakRun({ env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_BLOCKS: 'active', OMC_JEV_COMPACT_AT_PERCENT: '50' }, messages: bgMessages(), usage: hostUsage(150000) }, async ({ handlers, fake }) => {
+      await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+    });
+    const fill = run.records.find((r) => r.event === 'verdicts_fill');
+    expect(fill.asked).toBeGreaterThan(0);
+    expect(run.kinds.blocks).toBeGreaterThan(0);
+    expect(run.peak).toBe(1);
+  }, 20000);
+
+  it('with the limit 1 two compactions in one process never keep two requests open', async () => {
+    const messages = fullMessages();
+    const run = await peakRun({ env: LIMIT1, messages, holdMs: 1000 }, async ({ handlers, fake, release }) => {
+      const main = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      const sub = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages, agentId: 'agent-1' }), summaryNext());
+      await sleep(800);
+      release();
+      await Promise.all([main, sub]);
+    });
+    expect(run.peak).toBe(1);
+    const compacts = run.records.filter((r) => r.event === 'compact');
+    expect(compacts).toHaveLength(2);
+    for (const r of compacts) expect(r.result).toBe('jev');
+  }, 20000);
+
+  it('with the limit 1 the pass in the background beside two compactions never keeps two requests open', async () => {
+    const messages = bgMessages();
+    const run = await peakRun({ env: LIMIT1, messages, holdMs: 1000 }, async ({ handlers, fake, release }) => {
+      const turn = () => handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+      await turn();
+      await turn();
+      await sleep(150); // the pass in the background has started its wave and holds the answers
+      const main = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      const sub = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages, agentId: 'agent-1' }), summaryNext());
+      await sleep(800);
+      release();
+      await Promise.all([main, sub]);
+      await until(() => fake.records().some((r) => r.event === 'verdicts_fill' && r.asked > 0));
+    });
+    expect(run.peak).toBe(1);
+    const compacts = run.records.filter((r) => r.event === 'compact');
+    expect(compacts).toHaveLength(2);
+    for (const r of compacts) expect(r.result).toBe('jev');
+  }, 20000);
+
+  it('with the limit 1 the tie of the second round is asked one by one', async () => {
+    const run = await compactPeak(cascadeMessages(), { env: { ...LIMIT1, OMC_JEV_COMPACT_TARGET_PERCENT: '55' }, usage: hostUsage(190000), holdMs: 800, holdUntil: (t) => t.open === 1, answer: keepAnswer });
+    expect(tieCount(run)).toBeGreaterThan(0);
+    expect(run.peak).toBe(1);
+    expect(run.record).toMatchObject({ result: 'jev' });
+  }, 20000);
+
+  it('with the limit 1 the rating of a series of traces is asked one by one', async () => {
+    const messages = cascadeMessages((i) => (i === 3 ? `\n\n${seriesOf(1)}` : i === 5 ? `\n\n${seriesOf(11)}` : ''));
+    const run = await compactPeak(messages, { env: { ...LIMIT1, OMC_JEV_COMPACT_TARGET_PERCENT: '40' }, usage: hostUsage(190000), holdMs: 800, holdUntil: (t) => t.open === 1, answer: keepAnswer });
+    expect(seriesCount(run)).toBeGreaterThan(0);
+    expect(run.record.f2.series_question.items).toBeGreaterThan(0);
+    expect(run.peak).toBe(1);
+    expect(run.record).toMatchObject({ result: 'jev' });
+  }, 20000);
+
+  it('without the variable the peaks stay as measured: 14 in one compaction and 24 in two', async () => {
+    const messages = fullMessages();
+    const one = await compactPeak(messages, { env: STAGES, holdMs: 800, holdUntil: (t) => t.open === 14 });
+    expect(one.peak).toBe(14);
+    expect(one.record).toMatchObject({ result: 'jev' });
+    const two = await peakRun({ env: STAGES, messages, holdMs: 1000 }, async ({ handlers, fake, t, release }) => {
+      const main = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      const sub = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages, agentId: 'agent-1' }), summaryNext());
+      expect(await until(() => t.open === 24, 10000), 'both first waves are on the transport').toBe(true);
+      release();
+      await Promise.all([main, sub]);
+    });
+    expect(two.peak).toBe(24);
+  }, 30000);
+
+  it('with the limit 1 and answers at once every question is asked and the compaction ends in jev', async () => {
+    const run = await compactPeak(fullMessages());
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.kinds).toEqual({ scoring: 6, pastes: 4, blocks: 5 });
+    expect(run.peak).toBe(1);
+  }, 30000);
+
+  it('the record of the compaction keeps the same keys with the limit 1 and without the variable', async () => {
+    const keysOf = async (env) => Object.keys((await compactPeak(fullMessages(), { env })).record).sort();
+    expect(await keysOf(LIMIT1)).toEqual(await keysOf(STAGES));
+  }, 60000);
+
+  it('with the limit 1 and a server that never answers, scoring alone: the handler returns in time with a fallback, and the holding request gives its slot back at its deadline: no other request goes out', async () => {
+    // Scoring only: the block workers (BLOCK_PARALLEL) and the pastes would add requests whose timing this test does not fix; the full pipeline is the next test.
+    const messages = conversation(240, { chars: 600 });
+    const handlers = load();
+    const t = { started: 0 };
+    const fake = fakeDollar({ env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_MAX_PARALLEL: '1' }, messages, respond: async () => { t.started++; return new Promise(() => {}); } });
+    const form = apiOf(messages);
+    fake.$.session.messages = async (opts) => (opts?.as === 'api' ? form : messages);
+    const clock = dueClock(fake);
+    const startedAt = Date.now();
+    const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 5, 10000), 'one request goes out and five wait behind it').toBe(true);
+    expect(parallelGateOf()).toEqual({ open: 1, waiting: 5 });
+    // Every request has the same deadline (the request timeout of 6 s, before the 8 s of the compaction): the one that went out gives its slot back there,
+    // and the waiters are due at that moment, with no time left to send.
+    expect(clock.pending()[0].ms, 'the first timer set is the deadline of the request that went out').toBe(6000);
+    const out = await expireQueue(clock, run);
+    expect(Date.now() - startedAt, 'the compaction returns at the deadline of the request that went out').toBe(6000);
+    const record = fake.records().find((r) => r.event === 'compact');
+    expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 6, requests_ok: 0 });
+    expect(t.started, 'no queued request goes out when the slot comes back').toBe(1);
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+    expect(out?.messages).toBeDefined();
+  }, 20000);
+
+  it('with the limit 1 and a server that never answers, every kind of question waits behind the one request that went out: when it gives its slot back one block request goes out, and nothing else', async () => {
+    // The request that went out is the first scoring batch: the scoring loop sends it before the pastes and the blocks start. Behind it wait the five other scoring
+    // batches, the four pasted tags asked and the four block requests that the four workers take (five block requests in all). When its deadline passes, all of them
+    // give up in the queue except the fifth block request: the worker that frees up takes it with the 2 s left of the compaction's 8 s, and it goes out once.
+    const messages = fullMessages();
+    const handlers = load();
+    const t = { started: 0, kinds: {} };
+    const fake = fakeDollar({
+      env: LIMIT1, messages,
+      respond: async (body) => {
+        t.started++;
+        const kind = kindOf(body);
+        t.kinds[kind] = (t.kinds[kind] ?? 0) + 1;
+        return new Promise(() => {});
+      },
+    });
+    const form = apiOf(messages);
+    fake.$.session.messages = async (opts) => (opts?.as === 'api' ? form : messages);
+    const clock = dueClock(fake);
+    const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 13, 10000), 'one request goes out and thirteen wait for the slot').toBe(true);
+    expect(clock.pending()[0].ms, 'the first timer set is the deadline of the request that went out').toBe(6000);
+    await expireQueue(clock, run, { ms: [6000, 2000] });
+    await sleep(50); // a request that came late would be on the transport by now
+    expect(t.started, 'the scoring request and the fifth block request went out, nothing else').toBe(2);
+    expect(t.kinds).toEqual({ scoring: 1, blocks: 1 });
+    expect(fake.records().find((r) => r.event === 'compact')).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 6, requests_ok: 0 });
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+  }, 30000);
+
+  it('with the limit 1 a block whose verdict request gave up in the queue is no attempt: the pass after it asks the block again', async () => {
+    const handlers = load();
+    const t = { started: 0 };
+    let answerFirst;
+    // Two blocks of 25000 characters: a request holds one of them (the window is 40000 bytes), so the pass sends two requests and the second waits for the slot.
+    const messages = withRows([assistantRow(para('alpha', 25000, 'Step block 1 LV2')), assistantRow(para('beta', 25000, 'Step block 2 LV1'))], 30, { chars: 600 });
+    const fake = fakeDollar({
+      env: { ...LIMIT1, OMC_JEV_COMPACT_JEV_USAGE: '1', OMC_JEV_MAX_REQUESTS: '2' }, // the pass in the background leaves its record only with the usage switch; the process cap of two shows a request that gave up in the queue still holding its place
+      messages,
+      respond: async (body) => {
+        t.started++;
+        if (t.started === 1) return new Promise((resolve) => { answerFirst = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+        return okResponse({ answers: jevAnswers(body) });
+      },
+    });
+    const form = apiOf(messages);
+    fake.$.session.messages = async (opts) => (opts?.as === 'api' ? form : messages);
+    const clock = dueClock(fake);
+    const blockRequests = () => fake.calls.fetch.filter((c) => kindOf(c.body) === 'blocks');
+    const blocksOf = (body) => Object.values(body.state.blocks).map((b) => b.text.slice(0, 12));
+    const passes = () => fake.records().filter((r) => r.event === 'verdicts_fill' && r.background);
+    await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({})); // the first turn reads the configuration
+    handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({})); // the second starts the pass in the background
+    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 1, 10000), 'one block goes out and the other waits for the slot').toBe(true);
+    const pending = clock.pending(); // in the order they were set: the deadline of the request that went out, then the wait and the deadline of the waiting one
+    expect(pending.map((timer) => timer.ms)).toEqual([3000, 3000, 3000]);
+    clock.fire(pending[2]); // the waiting block gives up at its deadline: it never went out
+    clock.fire(pending[1]);
+    await flush();
+    expect(parallelGateOf(), 'the waiter left the queue, the request that went out keeps the slot').toEqual({ open: 1, waiting: 0 });
+    answerFirst(); // the answer of the block that went out comes after the other one gave up
+    expect(await waitReal(() => passes().length === 1, 10000), 'the first pass ends').toBe(true);
+    // the block that gave up counts no attempt, so no retry interval holds it back
+    expect(passes()[0]).toMatchObject({ attempts: 0, ask: { started: 1 } });
+    expect(blockRequests()).toHaveLength(1);
+    vi.setSystemTime(Date.now() + 60000); // past the gap between two passes in the background, far below the first retry interval of ten minutes
+    handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+    expect(await waitReal(() => passes().length === 2 && blockRequests().length === 2, 10000), 'the next pass asks the block that gave up').toBe(true);
+    expect([...blocksOf(blockRequests()[0].body), ...blocksOf(blockRequests()[1].body)].sort()).toEqual(['Step block 1', 'Step block 2']);
+    expect(passes()[1]).toMatchObject({ attempts: 0, ask: { started: 1 } });
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+  }, 20000);
+
+  it('with the limit 1 a request timed out in the queue starts nothing when its slot would come, and the next request still gets it', async () => {
+    const handlers = load();
+    const t = { started: 0 };
+    let release;
+    const fake = fakeDollar({
+      env: { ...LIMIT1, OMC_JEV_COMPACT_JEV_USAGE: '1' }, messages: bgMessages(), // the pass in the background leaves its record only with the usage switch
+      respond: async (body) => {
+        t.started++;
+        if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+        return okResponse({ answers: jevAnswers(body) });
+      },
+    });
+    const clock = dueClock(fake);
+    const compacted = tailConversation(240, { chars: 600 });
+    fake.$.session.messages = async (opts) => (opts?.as === 'api' ? apiOf(compacted) : compacted);
+    const main = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages: compacted }), summaryNext());
+    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 5, 10000), 'the first request holds the slot and five batches wait behind it').toBe(true);
+    const pending = clock.pending(); // in the order they were set: the deadline of the held request, then a wait and a deadline per waiter
+    expect(pending).toHaveLength(1 + 2 * 5);
+    for (let k = 1; k <= 5; k++) { clock.fire(pending[2 * k]); clock.fire(pending[2 * k - 1]); } // the waiters expire in the queue
+    await flush();
+    expect(parallelGateOf(), 'the expired waiters leave the queue and the held request keeps its slot').toEqual({ open: 1, waiting: 0 });
+    clock.fire(pending[0]); // the held request gives up at its deadline: its slot comes back, and nobody is waiting for it
+    await main;
+    release(); // the late answer gives nothing back
+    await flush();
+    expect(t.started, 'a request whose own timeout passed in the queue starts no fetch when the slot frees').toBe(1);
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+    const sessionMessages = bgMessages(); // the pass in the background reads the blocks of this conversation
+    const form = apiOf(sessionMessages);
+    fake.$.session.messages = async (opts) => (opts?.as === 'api' ? form : sessionMessages);
+    await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({})); // the pass takes the configuration an earlier turn read
+    handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+    expect(await waitReal(() => fake.records().some((r) => r.event === 'verdicts_fill' && r.background && r.asked > 0), 10000), 'the pass in the background gets the free slot').toBe(true);
+    expect(t.started).toBeGreaterThanOrEqual(2);
+  }, 20000);
+
+  it('with the limit 1 and a server that never answers the waiters whose deadline passes leave the queue: it holds no entry, and the request that went out gives its slot back at its deadline', async () => {
+    const handlers = load();
+    const t = { started: 0 };
+    const messages = conversation(240, { chars: 600 });
+    const fake = fakeDollar({ env: LIMIT1, messages, respond: async () => { t.started++; return new Promise(() => {}); } });
+    const clock = dueClock(fake);
+    const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 5, 10000), 'one request goes out and five wait behind it').toBe(true);
+    const pending = clock.pending(); // in the order they were set: the deadline of the request that went out, then a wait and a deadline per waiter
+    expect(pending).toHaveLength(1 + 2 * 5);
+    for (let k = 1; k <= 5; k++) { clock.fire(pending[2 * k]); clock.fire(pending[2 * k - 1]); } // each waiter: its deadline, then the end of its wait
+    await flush();
+    expect(parallelGateOf(), 'the expired waiters hold nothing, the request that went out keeps its slot').toEqual({ open: 1, waiting: 0 });
+    clock.fire(pending[0]); // the request that went out gives up at its deadline and gives its slot back
+    await run;
+    const record = fake.records().find((r) => r.event === 'compact');
+    expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 6, requests_ok: 0 }); // one request went out, five expired in the queue
+    expect(t.started, 'no expired waiter starts a request of its own').toBe(1);
+    expect(parallelGateOf(), 'the suspended request gave its slot back at its deadline, the expired waiters hold nothing').toEqual({ open: 0, waiting: 0 });
+  }, 20000);
+
+  it('with the limit 1 three requests that expire in the queue arm neither the no-response pause nor the shared breaker', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'jev-compaction-queued-'));
+    const diskPrefix = tmp.replace(/\\/g, '/');
+    try {
+      const dir = `${diskPrefix}/queued-breaker`;
+      const env = { ...LIMIT1, OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir };
+      const settings = breakerSettings({ OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir }, 'https://api.typesafe.ai/v1/systemone', ACTIVE_ENV.TYPESAFE_API_KEY);
+      const handlers = load();
+      const t = { started: 0 };
+      let release;
+      const messages = conversation(160, { chars: 600 });
+      const fake = fakeDollar({
+        env, diskPrefix, messages,
+        respond: async (body) => {
+          t.started++;
+          if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+          return okResponse({ answers: jevAnswers(body) });
+        },
+      });
+      const clock = dueClock(fake);
+      const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 3, 10000), 'one request goes out and three wait for the slot').toBe(true);
+      // The Date steps 1 ms before each firing: the holder's record carries its deadline, the three waiters' records the next three milliseconds. Without the guard
+      // of recordSharedFailure those records are distinct lines whenever their times differ: four lines when each record is written before the next step (count 4,
+      // the breaker opens); at least two otherwise, which the first assertion still catches. With the guard only the holder's line is written.
+      await expireQueue(clock, run, { step: 1 });
+      const record = fake.records().find((r) => r.event === 'compact');
+      expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 4, requests_ok: 0 }); // one request went out, three expired in the queue
+      release(); // the late answer of the request that went out is dropped
+      await flush();
+      // The one request that really went out counts as without an answer; the three queue expirations write nothing.
+      const noresp = () => (existsSync(settings.dir) ? readdirSync(settings.dir).filter((n) => n.startsWith('noresp-')) : []);
+      let lines = [];
+      for (let waited = 0; waited < 2000 && !lines.length; waited += 20) {
+        await sleep(20);
+        lines = noresp().flatMap((n) => readFileSync(join(settings.dir, n), 'utf8').split('\n').filter(Boolean));
+      }
+      expect(lines, 'only the request that went out is counted without an answer').toHaveLength(1);
+      expect(readBreaker(settings, Date.now()), 'the shared breaker stays closed').toBeUndefined();
+      // Without a pause and without the breaker the next compaction asks again and ends in jev.
+      await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages: conversation(30) }), summaryNext());
+      const compacts = fake.records().filter((r) => r.event === 'compact');
+      expect(compacts[compacts.length - 1], 'the next compaction runs the requests').toMatchObject({ result: 'jev' });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    }
+  }, 20000);
+
+  it('with the limit 1 three requests that expire in the queue give their admission back: the cap and the minute of RPM hold the place of the sent request only', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'jev-compaction-queued-limits-'));
+    const diskPrefix = tmp.replace(/\\/g, '/');
+    try {
+      const dir = `${diskPrefix}/queued-limits`;
+      const env = { ...LIMIT1, OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir, OMC_JEV_MAX_REQUESTS: '4', OMC_JEV_MAX_RPM: '5' };
+      const settings = breakerSettings({ OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir }, 'https://api.typesafe.ai/v1/systemone', ACTIVE_ENV.TYPESAFE_API_KEY);
+      const handlers = load();
+      const t = { started: 0 };
+      let release;
+      const messages = conversation(160, { chars: 600 });
+      const fake = fakeDollar({
+        env, diskPrefix, messages,
+        respond: async (body) => {
+          t.started++;
+          if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+          return okResponse({ answers: jevAnswers(body) });
+        },
+      });
+      const clock = dueClock(fake);
+      const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 3, 10000), 'one request goes out and three wait for the slot').toBe(true);
+      await expireQueue(clock, run);
+      const record = fake.records().find((r) => r.event === 'compact');
+      expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 4, requests_ok: 0 }); // one request went out, three expired in the queue
+      release(); // the late answer of the request that went out is dropped
+      await flush();
+      // The three queue expirations took their reservations back: the minute of RPM holds the grant of the sent request only.
+      const granted = () => (existsSync(settings.dir) ? readdirSync(settings.dir).filter((n) => n.startsWith('rpm-'))
+        .map((n) => readFileSync(join(settings.dir, n), 'utf8')).reduce((sum, text) => sum + grantedOf(text), 0) : 0);
+      expect(granted(), 'the minute of RPM holds the slot of the sent request only').toBe(1);
+      // The cap of 4 held the four admissions and, with the releases in, still has room for the next compaction.
+      await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages: conversation(30) }), summaryNext());
+      const compacts = fake.records().filter((r) => r.event === 'compact');
+      expect(compacts[compacts.length - 1], 'the next compaction runs under the cap and the minute as they stand after the releases').toMatchObject({ result: 'jev' });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    }
+  }, 20000);
+
+  it('with the limit 1 and the usage switch three requests that expire in the queue leave no entry of usage', async () => {
+    const handlers = load();
+    const t = { started: 0 };
+    const messages = conversation(160, { chars: 600 });
+    const fake = fakeDollar({
+      env: { ...LIMIT1, OMC_JEV_COMPACT_JEV_USAGE: '1' }, messages,
+      respond: async (body) => {
+        t.started++;
+        if (t.started === 1) return new Promise(() => {});
+        return okResponse({ answers: jevAnswers(body) });
+      },
+    });
+    const clock = dueClock(fake);
+    const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 3, 10000), 'one request goes out and three wait for the slot').toBe(true);
+    await expireQueue(clock, run);
+    const record = fake.records().find((r) => r.event === 'compact');
+    expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 4, requests_ok: 0 }); // one request went out, three expired in the queue
+    // One entry per request sent: the request that went out keeps its entry (no data of it, the answer never arrived), the queued-out ones keep none.
+    expect(record.jev_usage, 'the queued-out requests leave no entry of usage').toHaveLength(1);
+    expect(record.jev_usage[0].purpose, 'the entry is one of the scoring, without a purpose').toBeUndefined();
+    expect(record.jev_ms, 'the times stay parallel to the entries').toHaveLength(1);
+  }, 20000);
+
+  it('three compactions whose batches expire in the queue behind a request of another that is answered leave failedInRow and the blocked reason as they were', async () => {
+    // The request of the other compaction holds the one slot until the test answers it. Each of the three compactions sends its four batches behind it, and the
+    // test fires their timers: they expire in the queue while the other request still holds the slot. Nothing goes out, and an expiry in the queue is no failure
+    // and no pause.
+    const env = { ...ACTIVE_ENV, OMC_JEV_COMPACT_MAX_PARALLEL: '1' };
+    let answerOther;
+    let holding;
+    try {
+      const handlers = load();
+      const t = { started: 0 };
+      const otherMessages = conversation(30);
+      const other = fakeDollar({
+        env, messages: otherMessages,
+        respond: async (body) => {
+          t.started++;
+          return new Promise((resolve) => { answerOther = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+        },
+      });
+      other.$.session.messages = async (opts) => (opts?.as === 'api' ? apiOf(otherMessages) : otherMessages);
+      dueClock(other); // the deadlines of this request are the test's: they are never fired, because the answer comes first
+      const otherBase = Date.now();
+      holding = handlers['session.compact'](other.$, Object.freeze({ trigger: 'auto', messages: otherMessages }), summaryNext());
+      expect(await waitReal(() => t.started === 1, 10000), 'the request of the other compaction takes the slot').toBe(true);
+      for (let k = 1; k <= 3; k++) {
+        const messages = conversation(160, { chars: 600 });
+        const fake = fakeDollar({ env, messages });
+        fake.$.session.messages = async (opts) => (opts?.as === 'api' ? apiOf(messages) : messages);
+        const clock = dueClock(fake);
+        const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+        expect(await waitReal(() => parallelGateOf().waiting === 4, 10000), `compaction ${k}: its four batches wait behind the other request`).toBe(true);
+        await expireQueue(clock, run);
+        const record = fake.records().find((r) => r.event === 'compact');
+        expect(record, `compaction ${k}`).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 4, requests_ok: 0 });
+        expect(fake.calls.fetch, `compaction ${k} sends no request`).toHaveLength(0);
+        expect(failedInRowOf(), `failedInRow after compaction ${k}`).toBe(0);
+        expect(await blockedReasonOf(fake.$, await readConfig(fake.$)), `blockedReason after compaction ${k}: no pause, no cap, no breaker`).toBeUndefined();
+      }
+      expect(parallelGateOf(), 'the other request keeps the slot and the queue holds nothing').toEqual({ open: 1, waiting: 0 });
+      vi.setSystemTime(otherBase); // the answer comes at the time the request was sent, inside its deadline (the compactions above moved the Date on)
+      answerOther();
+      await holding;
+      expect(other.records().find((r) => r.event === 'compact'), 'the other compaction got its answer').toMatchObject({ requests: 1, requests_ok: 1 });
+      expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+    } finally {
+      answerOther?.();
+      await holding?.catch(() => {});
+      vi.useRealTimers();
+    }
+  }, 20000);
+
+  it('a request sent with no limit holds a slot: a limit set while it is open makes the requests after it wait for it', async () => {
+    const handlers = load();
+    const t = { inFlight: 0, maxInFlight: 0 };
+    const onTransport = () => { t.inFlight++; t.maxInFlight = Math.max(t.maxInFlight, t.inFlight); };
+    let answerOther;
+    const otherMessages = conversation(30);
+    const other = fakeDollar({
+      env: ACTIVE_ENV, messages: otherMessages,
+      respond: (body) => new Promise((resolve) => {
+        onTransport();
+        answerOther = () => { t.inFlight--; resolve(okResponse({ answers: jevAnswers(body) })); };
+      }),
+    });
+    other.$.session.messages = async (opts) => (opts?.as === 'api' ? apiOf(otherMessages) : otherMessages);
+    const holding = handlers['session.compact'](other.$, Object.freeze({ trigger: 'auto', messages: otherMessages }), summaryNext());
+    expect(await until(() => t.inFlight === 1), 'the request of the compaction without a limit is on the transport').toBe(true);
+    const mineMessages = conversation(160, { chars: 600 });
+    const mine = fakeDollar({
+      env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_MAX_PARALLEL: '1' }, messages: mineMessages,
+      respond: async (body) => {
+        onTransport();
+        await sleep(20);
+        t.inFlight--;
+        return okResponse({ answers: jevAnswers(body) });
+      },
+    });
+    const compacting = handlers['session.compact'](mine.$, Object.freeze({ trigger: 'auto', messages: mineMessages }), summaryNext());
+    expect(await until(() => parallelGateOf().waiting === 4, 10000), 'the four requests with the limit wait behind the open one').toBe(true);
+    expect(mine.calls.fetch, 'none of them goes out').toHaveLength(0);
+    expect(parallelGateOf()).toEqual({ open: 1, waiting: 4 });
+    answerOther();
+    await holding;
+    await compacting;
+    expect(t.maxInFlight, 'never two requests on the transport at once').toBe(1);
+    expect(mine.records().find((r) => r.event === 'compact'), 'the compaction with the limit goes on once the slot is free').toMatchObject({ requests: 4, requests_ok: 4 });
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+  }, 20000);
+
+  it('a request sent with no limit that never answers gives its slot back once, at its deadline: a limit set later sends its request at once, and the late answer gives nothing back', async () => {
+    const handlers = load();
+    const t = { oldSent: 0, newSent: 0 };
+    let settleOld;
+    let answerNew;
+    const oldMessages = conversation(30);
+    const old = fakeDollar({
+      env: ACTIVE_ENV, messages: oldMessages,
+      respond: (body) => { t.oldSent++; return new Promise((resolve) => { settleOld = () => resolve(okResponse({ answers: jevAnswers(body) })); }); },
+    });
+    old.$.session.messages = async (opts) => (opts?.as === 'api' ? apiOf(oldMessages) : oldMessages);
+    const clock = manualClock(old);
+    const first = handlers['session.compact'](old.$, Object.freeze({ trigger: 'auto', messages: oldMessages }), summaryNext());
+    expect(await until(() => t.oldSent === 1), 'the request without a limit is on the transport').toBe(true);
+    expect(parallelGateOf()).toEqual({ open: 1, waiting: 0 });
+    const deadlines = clock.pending().filter((timer) => timer.ms === 6000);
+    expect(deadlines, 'the deadline of the request is the one timer of 6 s').toHaveLength(1);
+    clock.fire(deadlines[0]); // the caller gives up, the request never answered
+    await first;
+    expect(old.records().find((r) => r.event === 'compact'), 'the caller got its timeout').toMatchObject({ result: 'fallback', reason: 'timeout' });
+    expect(parallelGateOf(), 'the slot is back at the deadline while the request stays open').toEqual({ open: 0, waiting: 0 });
+    const nextMessages = conversation(30);
+    const next = fakeDollar({
+      env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_MAX_PARALLEL: '1' }, messages: nextMessages,
+      respond: (body) => { t.newSent++; return new Promise((resolve) => { answerNew = () => resolve(okResponse({ answers: jevAnswers(body) })); }); },
+    });
+    next.$.session.messages = async (opts) => (opts?.as === 'api' ? apiOf(nextMessages) : nextMessages);
+    const second = handlers['session.compact'](next.$, Object.freeze({ trigger: 'auto', messages: nextMessages }), summaryNext());
+    expect(await until(() => t.newSent === 1), 'the request with the limit goes out at once, it does not end queued').toBe(true);
+    expect(parallelGateOf()).toEqual({ open: 1, waiting: 0 });
+    settleOld(); // the late answer of the request that gave up: it returns no slot again
+    await sleep(30);
+    expect(parallelGateOf(), 'the late answer does not give back the slot of the request in flight').toEqual({ open: 1, waiting: 0 });
+    answerNew();
+    await second;
+    expect(next.records().find((r) => r.event === 'compact'), 'the second compaction got its answer').toMatchObject({ requests: 1, requests_ok: 1 });
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+  }, 20000);
+
+  it('a request whose caller gives up while it waits in the queue is answered as queued, never goes out, and does not count as a failure', async () => {
+    const handlers = load();
+    const t = { scoring: 0 };
+    let release;
+    const messages = conversation(80, { chars: 600 });
+    const fake = fakeDollar({
+      env: LIMIT1, messages,
+      respond: (body) => {
+        if (!body.state.results) return okResponse({ answers: jevAnswers(body) });
+        t.scoring++;
+        return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+      },
+    });
+    const clock = manualClock(fake);
+    const compacting = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+    expect(await until(() => t.scoring === 1 && parallelGateOf().waiting === 1), 'the first batch holds the slot and the second waits').toBe(true);
+    // The timers in the order they were set: the deadline of the first batch, the wait of the second and the deadline of the second.
+    const pending = clock.pending();
+    expect(pending, 'three timers are set').toHaveLength(3);
+    clock.fire(pending[2]); // the caller of the second batch gives up while it still waits
+    release(); // a slot frees after that: the second batch must not take it
+    await compacting;
+    expect(t.scoring, 'the second batch never goes out').toBe(1);
+    const record = fake.records().find((r) => r.event === 'compact');
+    expect(record, 'the first batch answered, the second one is queued').toMatchObject({ requests: 2, requests_ok: 1 });
+    expect(record.failure, 'the queued batch is no failure of the server').toBeUndefined();
+    expect(record.jev_ms, 'only the batch that went out has a time').toHaveLength(1);
+    expect(failedInRowOf()).toBe(0);
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+  }, 20000);
+
+  it('with the limit 1 a pass whose batches are answered and one that gave up in the queue fails nothing: failedInRow stays 0 and no fallback is chosen', async () => {
+    const handlers = load();
+    const t = { scoring: 0 };
+    const releases = [];
+    const messages = conversation(120, { chars: 600 });
+    const fake = fakeDollar({
+      env: LIMIT1, messages,
+      respond: (body) => {
+        if (!body.state.results) return okResponse({ answers: jevAnswers(body) });
+        t.scoring++;
+        return new Promise((resolve) => { releases.push(() => resolve(okResponse({ answers: jevAnswers(body) }))); });
+      },
+    });
+    const clock = manualClock(fake);
+    const compacting = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+    expect(await until(() => t.scoring === 1 && parallelGateOf().waiting === 2), 'the first batch holds the slot, the second and the third wait').toBe(true);
+    // The timers in the order they were set: the deadline and the wait of each of the three batches, the deadline of the first with no wait.
+    const pending = clock.pending();
+    expect(pending, 'five timers are set').toHaveLength(5);
+    clock.fire(pending[4]); // the caller of the third batch gives up in the queue
+    releases[0](); // the first batch is answered and the second takes the slot
+    expect(await until(() => t.scoring === 2), 'the second batch goes out').toBe(true);
+    releases[1]();
+    await compacting;
+    expect(t.scoring, 'the third batch never goes out').toBe(2);
+    const record = fake.records().find((r) => r.event === 'compact');
+    expect(record, 'two batches answered, one queued').toMatchObject({ requests: 3, requests_ok: 2, answered: 80 });
+    expect(record.failure, 'the queued batch is no failure of the server').toBeUndefined();
+    expect(record.reason, 'no fallback').toBeUndefined();
+    expect(failedInRowOf()).toBe(0);
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+  }, 20000);
+
+  it('readConfig: only a positive whole number is a limit; 0, an empty or a wrong value and no variable mean no limit', async () => {
+    const of = async (value) => (await readConfig(fakeDollar({ env: { ...ACTIVE_ENV, ...(value === undefined ? {} : { OMC_JEV_COMPACT_MAX_PARALLEL: value }) } }).$)).maxParallel;
+    expect(await of(undefined)).toBe(0);
+    for (const value of ['0', '', '(', '2.5', '1x', '-1', ' 2 ']) expect(await of(value), value).toBe(0);
+    expect(await of('1')).toBe(1);
+    expect(await of('12')).toBe(12);
   });
 });
