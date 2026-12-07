@@ -315,7 +315,7 @@ OPERAND_RUNNERS = SHELL_WRAPPERS | {'timeout', 'sudo', 'nice', 'xargs', 'stdbuf'
 CHDIR_WORDS = frozenset({'-C', '--directory', '--chdir'})   # options of a wrapper that change the working directory of the command it runs (`--directory=DIR` and `--chdir=DIR` too); `cd` and `pushd` change that of the shell: together the only constructs that tell where a relative path is run from
 
 
-CLEARS_ENV = re.compile(r'-|-[A-Za-z]*[iuc][A-Za-z]*|--i[a-z-]*|--u[a-z-]*(?:=.*)?')   # the options that clear the environment of a command (env -i, env -, env -u NAME, env --unset, env --ignore-environment, exec -c): the PATH of the settings goes with it
+ENV_CLEARS = re.compile(r'-|-[A-Za-z]*i[A-Za-z]*|--i[a-z-]*')   # env -i, env -, env --ignore-environment: the whole environment goes, the PATH with it (see clear_index)
 SHELL_RESETS = frozenset({'popd', 'eval', 'source', '.', 'builtin'})   # words that change the directory of the shell in a way the scan does not read: popd returns to a directory that is not known, eval, source and `.` run what they are given, builtin may run a cd
 PATH_SETTERS = frozenset({'eval', 'source', '.', 'builtin', 'for', 'select', 'wait'})   # words after which the PATH that stood before them is not known: they run code, or assign a name that is no NAME=value word (`for PATH in`, `wait -p PATH`)
 DEFINERS = frozenset({'function', 'trap', 'alias', 'eval', 'source', '.', 'enable'})   # words that give the shell code that it runs or defines later (a function, a trap, an alias, what eval and source are given) or switch a builtin off (`enable -n cd`, after which the cd runs another program): a command with one of them may cd at any later point, so no cd of it counts
@@ -353,6 +353,23 @@ class UnknownProgram(ScanIncomplete):
 class FdWord(str):
     """A word that the shell reads as the descriptor of the redirection after it: digits glued to its operator and unquoted (`2>&1`, `12>out`).
     Digits with a blank before the operator, or quoted or escaped, are a word (see is_descriptor); a word that is a FdWord is equal to the same text."""
+
+
+def clear_index(head):
+    """The index of the last word of `head` (the words in front of the program) that clears the PATH the program is looked up on, or -1. `env -i`,
+    `env -` and `env --ignore-environment` clear the whole environment; `env -u PATH`, `env --unset PATH`, `-uPATH` and `--unset=PATH` clear the PATH only.
+    `env -u NAME` for another NAME and `exec -c` clear nothing the lookup uses: the program is looked up on the PATH that the command gives, and `exec -c`
+    only gives the program an empty environment (`PATH=/d exec -c prog` runs /d/prog)."""
+    at = -1
+    for i, word in enumerate(head):
+        if ENV_CLEARS.fullmatch(word):
+            at = i
+        elif word == '-u' or (word.startswith('--u') and '=' not in word):   # the name is the next word
+            if i + 1 < len(head) and head[i + 1] == 'PATH':
+                at = i
+        elif (word.startswith('--u') and word.partition('=')[2] == 'PATH') or word == '-uPATH':
+            at = i
+    return at
 
 
 def command_word(words):
@@ -517,7 +534,7 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
     if not path_values or path_unknown or any((m.group(1) or m.group(2) or m.group(5)) not in settled for value in path_values for m in PARAMETER.finditer(value)):
         if program and path_values:   # the name of the program is known and only its PATH is not (`PATH=$X:/opt/hooks audit`, a brace or `~` in an entry): a file of the guard of that name that does not exist yet in a known directory before the program is refused as with a known PATH; the other files of the guard are not refused for it, and the command is not read to its end
             shadowed(search, True)
-            raise ScanIncomplete('command runs a program from a PATH that is not known here, and a file of the guard of its name may be the program in one of its directories')
+            raise UnknownProgram('command runs a program from a PATH that is not known here, and a file of the guard of its name may be the program in one of its directories', search)
         return True   # the PATH that the session searches is not known here: none is given, an entry is relative where nothing moved, it is `~`, or it has a parameter that nothing gives a value to
     def operand_rule():
         return not any(key(path_key(c)) in written for c in word_files(path, directories, named))
@@ -1126,7 +1143,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         while prog is not None and prog > 0 and words[prog - 1] in CHDIR_WORDS:
             prog = None if command_word(words[prog + 1:]) is None else prog + 1 + command_word(words[prog + 1:])
         head = words[:prog] if prog is not None else words   # the words in front of the operand of the program: after it `PATH=x` is an argument
-        clear_at = max((i for i, w in enumerate(head) if CLEARS_ENV.fullmatch(w)), default=-1)   # env -i, env -u, exec -c: the environment and the PATH of the settings are cleared, and a PATH= word in front of that option is cleared with them
+        clear_at = clear_index(head)   # env -i, env -, env --ignore-environment, env -u PATH: the environment and the PATH of the settings are cleared, and a PATH= word in front of that option is cleared with them
         head_path = [w[5:] for w in head[clear_at + 1:] if w.startswith('PATH=')]
         path_values = head_path if clear_at >= 0 else (assigned.get('PATH', []) if 'PATH' in settled_at[k][0] else []) + head_path   # the PATH of this simple command: the one that holds for the whole command, and its own PATH= words as written (a PATH= in front of another command is not its PATH; a `$PATH` in one is the PATH before the assignment, which the session has, so session_dependent reads it as a parameter that may have no value here)
         raw_dirs = [d for v in path_values for variant in parameter_variants(v, assigned) for d in variant.split(os.pathsep)]   # the entries of that PATH, filled in with the values of its parameters
@@ -1134,7 +1151,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         path_unknown = default_path or code_later or any(d.startswith('~') or '\0' in d or (not os.path.isabs(d) and not here) or '{' in d or '}' in d for d in raw_dirs)   # a relative entry is relative to the directory of the session unless a cd or -C named one (here); `~` is the HOME of the session; a brace in an entry is a list that the shell expands into entries the scan does not read here, so it is not known
         path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [os.path.expanduser(os.path.expandvars(d)) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in piece[5:].split(os.pathsep)] + [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] + given_path   # a PATH= word is filled in with the values of its parameters first, then split; raw_dirs: every entry of the PATH that holds for this simple command (a prefix, a standalone assignment, export, several assignments in turn, $PATH after a PATH given before it), so that a file of the guard in one of those directories is found or shadowed
         directories = [''] + path_dirs + [c for d in path_dirs if d and not os.path.isabs(d) for n in named for c in entry_in(n, d)] + named   # a PATH=dir word adds its directories for every word of the simple command; a relative PATH entry is also looked up from each directory that the command names (`cd /dir; PATH=bin prog`)
-        search_dirs = [c for d in [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])] if path_values else [os.path.abspath(d) for d in os.environ.get('PATH', os.defpath).split(os.pathsep)]   # the entries of the PATH of this simple command in the order the shell searches them (a relative one from each directory that the command names): a file of the guard is shadowed only in a directory before the program of its name; a command without a PATH of its own searches the PATH of this process (variant B, see session_dependent)
+        search_dirs = system_search_dirs() if default_path or (clear_at >= 0 and not head_path) else ([c for d in [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])] if path_values else process_search_dirs())   # the entries of the PATH of this simple command in the order the shell searches them (a relative one from each directory that the command names): a file of the guard is shadowed only in a directory before the program of its name; a command without a PATH of its own searches the PATH of this process (variant B, see session_dependent)
         wrapped = False   # whether the program word has a name that is a wrapper of OPERAND_RUNNERS (`{env,x} audit`, read as `env audit`): the words after it are then programs too, but not a redirection and its file (`{env,x} audit > out`)
         redirected = redirect_words(words)
         for index, word in enumerate(words):
@@ -1153,7 +1170,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 try:
                     names = set(program_names(word, assigned))
                 except ScanIncomplete as e:
-                    raise (UnknownProgram(str(e), search_dirs) if path_values else e)
+                    raise UnknownProgram(str(e), search_dirs)
                 if index == prog:
                     wrapped = any(name in OPERAND_RUNNERS for name in names)
                     operand_path = [os.path.expanduser(os.path.expandvars(d)) for w in words[prog + 1:] if w.startswith('PATH=') for d in w[5:].split(os.pathsep)]
@@ -1164,7 +1181,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, settled_at[k][index], path_values, path_unknown, search_dirs, operand):
                     if program and path_values and has_unsettled(piece, settled_at[k][index]):   # the program is a name that only the session gives (`PATH=dir $CMD`): a file of the guard that is absent in a directory of that PATH may be it (a known name with a PATH that is not known is refused in session_dependent, as a ScanIncomplete)
                         raise UnknownProgram('command runs a program whose name only the session of the hook can give, and it may be a file the guard writes in a directory of its PATH', search_dirs)
-                    raise ScanIncomplete('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)')
+                    raise UnknownProgram('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)', search_dirs)
                 for path in word_files(piece, directories, named):
                     if path not in found:
                         found.append(path)
@@ -1249,12 +1266,12 @@ def registered_runtime_files():
                     found += [(UNSCANNED, f'{e}: {handler["command"][:60]}')] + [(SHADOWED, path) for path in absent_in(e.search)]
                 except ScanIncomplete as e:
                     words = []
-                    found.append((UNSCANNED, f'{e}: {handler["command"][:60]}'))
+                    found += unread_entries(f'{e}: {handler["command"][:60]}')
                 found += [(ENTRY_FILE, t) for t in words]
                 if marked:   # also where the command is not read to its end: its hook, interpreter and log stay protected
                     found += [('registered hook', t) for t in hooks] + [('registered interpreter', t) for t in interpreters] + [(ENTRY_LOG, t) for t in logs if os.path.isabs(t)]
             except ScanIncomplete as e:
-                found.append((UNSCANNED, f'{e}: {handler["command"][:60]}'))
+                found += unread_entries(f'{e}: {handler["command"][:60]}')
             except Exception:
                 pass
         ours = {id(h) for _g, h in entries}
@@ -1266,7 +1283,7 @@ def registered_runtime_files():
             except UnknownProgram as e:
                 found += [(UNSCANNED, f'{e}: {command[:60]}')] + [(SHADOWED, path) for path in absent_in(e.search)]
             except ScanIncomplete as e:
-                found.append((UNSCANNED, f'{e}: {command[:60]}'))
+                found += unread_entries(f'{e}: {command[:60]}')
             except Exception:
                 continue   # one command that cannot be read must not hide the others
     except Exception as e:
@@ -1301,6 +1318,27 @@ def absent_in(directories):
         except (OSError, ValueError):   # (a NUL character: no file is in that directory)
             pass
     return [path for _label, path in written_files() if not os.path.lexists(path) and path_key(os.path.dirname(path)) in keys]
+
+
+def process_search_dirs():
+    """The directories that a program is looked up in when its command gives no PATH of its own: the PATH of this process (variant B)."""
+    return [os.path.abspath(d) for d in os.environ.get('PATH', os.defpath).split(os.pathsep)]
+
+
+def system_search_dirs():
+    """The default path of the system (confstr CS_PATH): what `command -p` searches, and what the C library searches for a program when PATH is
+    unset (`env -i`, `env -u PATH`). Without it the default search is not known, and the command is not read to its end."""
+    value = os.confstr('CS_PATH')
+    if value is None:
+        raise ScanIncomplete('the default path of the system is not known, so the directories that a program may be run from are not known')
+    return [d for d in value.split(os.pathsep) if d]
+
+
+def unread_entries(text):
+    """The entries of a command that is not read to its end: UNSCANNED, and SHADOWED for each file of the guard that does not exist yet in a
+    directory of the PATH of this process or of the default path of the system. Where the command names its program, the lookup list of that
+    program is the one that UnknownProgram carries, and this is the list for a command that names nothing the scan can read."""
+    return [(UNSCANNED, text)] + [(SHADOWED, path) for path in absent_in(process_search_dirs() + system_search_dirs())]
 
 
 def program_collisions():
