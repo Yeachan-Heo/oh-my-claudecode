@@ -540,8 +540,9 @@ function destructiveLabel(tokens) {
 
 // The splitter above stays the first detector. The shared parser (scripts/lib/shell-parse.mjs) is the second one and
 // feeds the same destructiveLabel check. A command the splitter misses (a redirection glued to a word, a redirection
-// before the command word, an ANSI-C word) is still caught. The two verdicts only add up: a command blocked today stays
-// blocked.
+// before the command word, an ANSI-C word, a substitution after an apostrophe in an unquoted here-document body, a
+// substitution in an arithmetic expansion or an array assignment) is still caught. The two verdicts only add up: a
+// command blocked today stays blocked.
 function destructiveCommandLabel(command) {
   const commands = shellCommands(command);
   for (let index = 0; index < commands.length; index += 1) {
@@ -566,8 +567,9 @@ function isDescriptorName(token) {
 // Subcommands in the convention of the shared parser: operators split the list, a word is its value with quotes
 // removed, and the substitutions inside a word are listed after the subcommand that holds them. The word after a
 // redirection is the target of that redirection, not an argument of the command. A substitution inside it still runs,
-// so it is listed.
-function parsedSubcommands(source, tokens) {
+// so it is listed. The here-document bodies come last: an unquoted body is expanded like a double-quoted string, so its
+// substitutions run, and the body itself is not a command. A quoted body has no parts and is skipped.
+function parsedSubcommands(source, tokens, heredocs = []) {
   const subs = [];
   let current = [];
   let pending = [];
@@ -575,8 +577,10 @@ function parsedSubcommands(source, tokens) {
   const nested = (parts) => {
     for (const part of parts) {
       if (part.tokens) {
-        const text = part.kind === 'backtick' ? part.text.replace(/\\([`\\$])/g, '$1') : source;
-        pending.push(...parsedSubcommands(text, part.tokens));
+        // A backtick text is a command text of its own, with the here-documents read inside it.
+        const backtick = part.kind === 'backtick';
+        const text = backtick ? part.text.replace(/\\([`\\$])/g, '$1') : source;
+        pending.push(...parsedSubcommands(text, part.tokens, backtick ? part.heredocs : []));
       }
       if (part.parts) nested(part.parts);
     }
@@ -606,6 +610,11 @@ function parsedSubcommands(source, tokens) {
   }
   if (current.length) subs.push(current);
   subs.push(...pending);
+  pending = [];
+  for (const doc of heredocs) {
+    if (!doc.quoted && doc.parts) nested(doc.parts);
+  }
+  subs.push(...pending);
   return subs;
 }
 
@@ -615,10 +624,11 @@ function parsedSubcommands(source, tokens) {
 function parsedDestructiveLabel(command, seen = new Set()) {
   if (seen.has(command)) return null;
   seen.add(command);
-  for (const tokens of parsedSubcommands(command, tokenizeBash(command).tokens)) {
-    const label = destructiveLabel(tokens);
+  const parsed = tokenizeBash(command);
+  for (const words of parsedSubcommands(command, parsed.tokens, parsed.heredocs)) {
+    const label = destructiveLabel(words);
     if (label) return label;
-    const nestedCommand = shellCommand(tokens);
+    const nestedCommand = shellCommand(words);
     if (nestedCommand !== null) {
       const nestedLabel = parsedDestructiveLabel(nestedCommand, seen);
       if (nestedLabel) return nestedLabel;

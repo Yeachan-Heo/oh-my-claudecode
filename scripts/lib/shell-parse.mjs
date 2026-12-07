@@ -25,10 +25,11 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together: a run o
 //          { kind: 'param', text, start, end, parts?, closed? }    $x, $1, ${...} (parts: nested parts of ${...})
 //          { kind: 'cmdsub', tokens, start, end, closed }          $(...)
 //          { kind: 'procsub', op, tokens, start, end, closed }     <(...) >(...)
-//          { kind: 'arith', text, start, end, closed }             $((...)), $[...], ((...))
-//          { kind: 'backtick', text, tokens, start, end, closed }  `...` (tokens of the text after \` \\ \$ unescaping; their
-//                                                                  offsets are relative to that unescaped text, not to src)
-//          { kind: 'group', text, start, end, closed }             extglob @(...) and array assignment a=(...)
+//          { kind: 'arith', text, start, end, closed, parts }      $((...)), $[...], ((...)); parts: the expansions in the text
+//          { kind: 'backtick', text, tokens, heredocs, start, end, closed }  `...` (tokens and heredocs of the text after \` \\ \$
+//                                                                  unescaping; their offsets are relative to that unescaped text, not to src)
+//          { kind: 'group', text, start, end, closed, parts }      extglob @(...) and array assignment a=(...); parts: the expansions
+//                                                                  of the words inside a closed group (not set when it is unclosed)
 //   heredoc: { delimiter, quoted, strip, start, end, body, terminated, nested, redirStart, parts? } (body = text between the
 //          operator line and the closing line, start/end index it in src; parts: expansions of an unquoted body, offsets in src)
 //   errors: [{ kind: 'unterminated' | 'too-deep', what?, start }]
@@ -103,8 +104,10 @@ class BashLexer {
       if (c === '(' && s[this.i + 1] === '(' && (atCommand || (prev?.type === 'word' && wordText(prev) === 'for'))) {
         const end = this.arithmeticEnd(this.i + 2);
         if (end > 0) {
-          tokens.push({ type: 'word', start: this.i, end, parts: [{ kind: 'arith', text: s.slice(this.i + 2, end - 2), start: this.i, end, closed: true }] });
+          const from = this.i;
           this.i = end;
+          const part = { kind: 'arith', text: s.slice(from + 2, end - 2), start: from, end, closed: true, parts: this.arithParts(from + 2, end - 2) };
+          tokens.push({ type: 'word', start: from, end, parts: [part] });
           continue;
         }
       }
@@ -325,19 +328,20 @@ class BashLexer {
     if (!closed) this.errors.push({ kind: 'unterminated', what: '`', start });
     const text = s.slice(start + 1, Math.min(j, this.n));
     this.i = closed ? j + 1 : this.n;
-    return { kind: 'backtick', text, tokens: this.subTokens(text.replace(/\\([`\\$])/g, '$1')), start, end: this.i, closed };
+    const sub = this.subTokens(text.replace(/\\([`\\$])/g, '$1'));
+    return { kind: 'backtick', text, tokens: sub.tokens, heredocs: sub.heredocs, start, end: this.i, closed };
   }
 
-  // Tokens of a separate text (the inside of `...`), with the same nesting limit.
+  // Tokens and here-documents of a separate text (the inside of `...`), with the same nesting limit.
   subTokens(text) {
     if (this.level >= MAX_NESTING) {
       this.errors.push({ kind: 'too-deep', start: this.i });
-      return [];
+      return { tokens: [], heredocs: [] };
     }
     const sub = new BashLexer(text, this.level + 1);
     const { tokens } = sub.list(false);
     for (const e of sub.errors) if (e.kind === 'too-deep') this.errors.push({ kind: 'too-deep', start: this.i });
-    return tokens;
+    return { tokens, heredocs: sub.heredocs };
   }
 
   // "..." (this.i at the quote).
@@ -366,7 +370,7 @@ class BashLexer {
         const end = this.arithmeticEnd(this.i + 3);
         if (end > 0) {
           this.i = end;
-          return { kind: 'arith', text: s.slice(start + 3, end - 2), start, end, closed: true };
+          return { kind: 'arith', text: s.slice(start + 3, end - 2), start, end, closed: true, parts: this.arithParts(start + 3, end - 2) };
         }
       }
       this.i += 2;
@@ -385,7 +389,7 @@ class BashLexer {
       const closed = j < this.n;
       if (!closed) this.errors.push({ kind: 'unterminated', what: '$[', start });
       this.i = closed ? j + 1 : this.n;
-      return { kind: 'arith', text: s.slice(start + 2, Math.min(j, this.n)), start, end: this.i, closed };
+      return { kind: 'arith', text: s.slice(start + 2, Math.min(j, this.n)), start, end: this.i, closed, parts: this.arithParts(start + 2, Math.min(j, this.n)) };
     }
     if (d === '{') return this.brace();
     if (d !== undefined && /[A-Za-z_]/.test(d)) {
@@ -474,7 +478,33 @@ class BashLexer {
     const closed = depth === 0;
     this.i = Math.min(j, this.n);
     if (!closed) this.errors.push({ kind: 'unterminated', what: '(', start });
-    return { kind: 'group', text: s.slice(start, this.i), start, end: this.i, closed };
+    const group = { kind: 'group', text: s.slice(start, this.i), start, end: this.i, closed };
+    if (closed) group.parts = this.groupParts(start + 1, this.i - 1);
+    return group;
+  }
+
+  // Expansions of an arithmetic expression (text start..end of src): bash runs the $(...) and `...` in it before it evaluates.
+  arithParts(start, end) {
+    if (!this.enter()) return [];
+    try { return this.bodyParts(start, end); } finally { this.leave(); }
+  }
+
+  // Expansions of the words inside a closed group (a=(...), @(...)): they run, but the words themselves are data, not commands.
+  groupParts(start, end) {
+    if (!this.enter()) return [];
+    const save = { n: this.n, i: this.i, pending: this.pending };
+    this.n = end;
+    this.i = start;
+    this.pending = [];
+    try {
+      const { tokens } = this.list(false);
+      return tokens.flatMap((t) => (t.type === 'word' ? t.parts : []));
+    } finally {
+      this.n = save.n;
+      this.i = save.i;
+      this.pending = save.pending;
+      this.leave();
+    }
   }
 }
 

@@ -60,29 +60,32 @@ export interface ProcsubPart extends Span {
   closed: boolean;
 }
 
-/** $((...)), $[...] and the expression of a (( ... )) command. */
+/** $((...)), $[...] and the expression of a (( ... )) command; parts holds the expansions in the expression. */
 export interface ArithPart extends Span {
   kind: 'arith';
   text: string;
   closed: boolean;
+  parts?: Part[];
 }
 
 /**
- * `...`. tokens are read from the text after the unescaping of backslash-backtick, backslash-backslash and
- * backslash-dollar, so their offsets are relative to that text, not to the source.
+ * `...`. tokens and heredocs are read from the text after the unescaping of backslash-backtick, backslash-backslash
+ * and backslash-dollar, so their offsets are relative to that text, not to the source.
  */
 export interface BacktickPart extends Span {
   kind: 'backtick';
   text: string;
   tokens: Token[];
+  heredocs: Heredoc[];
   closed: boolean;
 }
 
-/** An extglob pattern such as @(...) and an array assignment a=(...). */
+/** An extglob pattern such as @(...) and an array assignment a=(...); parts is set for a closed group only. */
 export interface GroupPart extends Span {
   kind: 'group';
   text: string;
   closed: boolean;
+  parts?: Part[];
 }
 
 export type Part =

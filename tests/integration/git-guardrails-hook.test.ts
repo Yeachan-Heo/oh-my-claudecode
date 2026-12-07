@@ -247,6 +247,23 @@ describe('git-guardrails hook', () => {
     ['echo ${x:-a; git push; }', 'git push'],
     ['git\u00a0push origin main', 'git push'],
     ['git push\r', 'git push'],
+    // Unquoted here-document bodies: bash expands $(...), `...`, $((...)), $[...] and ${...} in them, and an apostrophe in
+    // the body is data. The splitter reads the apostrophe as an opening quote and misses the substitution after it; the
+    // second detector reads the expansions of the body. The quoted bodies with the same text are pinned as allows below.
+    ["cat <<EOF\nit's $(git push origin main)\nEOF", 'git push'],
+    ["cat <<-EOF\n\tit's $(git push origin main)\n\tEOF", 'git push'],
+    ["cat <<EOF\nit's `git push origin main`\nEOF", 'git push'],
+    ["echo `cat <<EOF\nit's $(git push origin main)\nEOF\n`", 'git push'],
+    ["cat <<EOF\ndon't $(( $(git push origin main) ))\nEOF", 'git push'],
+    ["cat <<EOF\ndon't $[ $(git push origin main) ]\nEOF", 'git push'],
+    ["cat <<EOF\ndon't ${x:-$(git push origin main)}\nEOF", 'git push'],
+    // An array assignment runs the substitutions of its words; the apostrophe in the body keeps the splitter in quote mode.
+    ["cat <<EOF\ndon't\nEOF\na=($(git push origin main))", 'git push'],
+    // A here-string: the substitution is a word of the redirection, which the second detector already reads.
+    ["cat <<EOF\ndon't\nEOF\nbash <<< \"$(git push origin main)\"", 'git push'],
+    // Already blocked before this change; pinned because they are the assignment and redirection gaps of the brief.
+    ["cat <<EOF\ndon't\nEOF\nx=$(git push origin main)", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\necho x > $(git push origin main)", 'git push'],
   ];
 
   it.each(destructive)('blocks %s', async (command, label) => {
@@ -304,6 +321,15 @@ describe('git-guardrails hook', () => {
     // Regressions of the second detector: a descriptor redirection on a command that is not git, and a dry run in a group.
     'echo {fd}>x git push',
     '{ git push --dry-run; }',
+    // The same texts with a quoted here-document word: bash does not expand a quoted body, so nothing runs. These are the
+    // controls of the blocks above.
+    "cat <<'EOF'\nit's $(git push origin main)\nEOF",
+    "cat <<\"EOF\"\nit's $(git push origin main)\nEOF",
+    "cat <<\\EOF\nit's $(git push origin main)\nEOF",
+    "cat <<-'EOF'\n\tit's $(git push origin main)\n\tEOF",
+    "cat <<'EOF'\nit's `git push origin main`\nEOF",
+    "echo `cat <<'EOF'\nit's $(git push origin main)\nEOF\n`",
+    "cat <<'EOF'\ndon't $(( $(git push origin main) ))\nEOF",
   ];
 
   it.each(allowed)('allows %s', async (command) => {
