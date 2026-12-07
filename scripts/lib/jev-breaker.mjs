@@ -40,7 +40,10 @@
  * lock section). OMC_JEV_BREAKER=1 turns the breaker on, OMC_JEV_MAX_RPM=<n>
  * the limit. When neither is set, breakerSettings() returns undefined and
  * callers use nothing else here. Every function is fail-open: a file system
- * error never blocks a request and never throws.
+ * error never blocks a request and never throws. The files are read and appended
+ * through regular-file.mjs: a FIFO, a device or a directory at one of these paths
+ * is never waited for; it is read as unreadable or missing and gets no line.
+ * breaker.json is replaced by a rename, which replaces such an entry.
  *
  * Failures are classified by HTTP status and by whether a response arrived at
  * all, never by the response body, so any System One compatible endpoint
@@ -54,11 +57,11 @@
  */
 
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { POINT_PRIORITY as REGISTRY_POINT_PRIORITY } from "./jev-points.mjs";
-import { readRegularFile } from "./regular-file.mjs";
+import { appendRegularFile, readRegularFile } from "./regular-file.mjs";
 
 /** Seconds a breaker stays open when the response gives no usable Retry-After. */
 export const BREAKER_SECONDS = {
@@ -256,7 +259,7 @@ function appendToMinute(settings, prefix, line, now) {
       // Best effort.
     }
   }
-  appendFileSync(path, line + "\n", { encoding: "utf8", mode: 0o600 });
+  appendRegularFile(path, line + "\n", 0o600);
   return path;
 }
 
@@ -377,7 +380,7 @@ function judgeLock(lockPath, now) {
   }
   let text;
   try {
-    text = readFileSync(lockPath, "utf8");
+    text = readRegularFile(lockPath);
   } catch (error) {
     if (error?.code === "ENOENT") return { missing: true };
   }
@@ -420,7 +423,7 @@ function removeLockIf(lockPath, tag, isSame) {
       // exclusive copy, and the tombstone stays when that fails too (removeStaleTemp sweeps it) rather than losing the only lock.
       if (error?.code !== "EEXIST") {
         try {
-          writeFileSync(lockPath, readFileSync(tomb), { flag: "wx" });
+          writeFileSync(lockPath, readRegularFile(tomb), { flag: "wx" });
         } catch (copyError) {
           if (copyError?.code !== "EEXIST") return "restored";
         }
@@ -438,7 +441,7 @@ function removeLockIf(lockPath, tag, isSame) {
 /** Does the lock hold this token? Checked right before a write. */
 function holdsLock(lockPath, token) {
   try {
-    return JSON.parse(readFileSync(lockPath, "utf8")).token === token;
+    return JSON.parse(readRegularFile(lockPath)).token === token;
   } catch {
     return false;
   }
@@ -491,7 +494,7 @@ function takeLock(lockPath, deadline) {
     else if (lock.free) {
       outcome = removeLockIf(lockPath, token, (tomb) => {
         const now = statSync(tomb);
-        return now.mtimeMs === lock.mtimeMs && now.size === lock.size && (lock.text === undefined || readFileSync(tomb, "utf8") === lock.text);
+        return now.mtimeMs === lock.mtimeMs && now.size === lock.size && (lock.text === undefined || readRegularFile(tomb) === lock.text);
       });
     }
     if (outcome === "refused") {
@@ -507,7 +510,7 @@ function takeLock(lockPath, deadline) {
 }
 
 function releaseLock(lockPath, token) {
-  removeLockIf(lockPath, token + "-own", (tomb) => JSON.parse(readFileSync(tomb, "utf8")).token === token);
+  removeLockIf(lockPath, token + "-own", (tomb) => JSON.parse(readRegularFile(tomb)).token === token);
 }
 
 /**
@@ -635,7 +638,7 @@ function recordOpening(settings, now, state, seconds) {
     const dir = openingsDirOf(settings);
     mkdirSync(dir, { recursive: true });
     const name = now + "-" + Math.random().toString(36).slice(2, 10) + ".json";
-    writeFileSync(join(dir, name), JSON.stringify({ ts: now, reason: state.reason, scope: state.scope === "low" ? state.scope : "all", seconds: Math.round(Math.min(seconds, BREAKER_MAX_SECONDS)), until: state.until, since: state.since }), "utf8");
+    writeFileSync(join(dir, name), JSON.stringify({ ts: now, reason: state.reason, scope: state.scope === "low" ? state.scope : "all", seconds: Math.round(Math.min(seconds, BREAKER_MAX_SECONDS)), until: state.until, since: state.since }), { encoding: "utf8", flag: "wx" });
     for (const old of readdirSync(dir)) {
       const at = Number(String(old).split("-")[0]);
       if (Number.isFinite(at) && now - at > OPENINGS_KEEP_MS) rmSync(join(dir, old), { force: true });
@@ -758,7 +761,7 @@ function noteNoResponse(settings, now, important) {
       for (const key of [minuteKey(now - 60_000), minuteKey(now), minuteKey(now + 60_000)]) {
         let text = "";
         try {
-          text = readFileSync(join(settings.dir, prefix + "-" + key), "utf8");
+          text = readRegularFile(join(settings.dir, prefix + "-" + key));
         } catch {
           continue;
         }

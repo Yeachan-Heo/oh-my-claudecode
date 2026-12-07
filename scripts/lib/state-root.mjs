@@ -19,11 +19,12 @@
  */
 
 import { join, basename, dirname, resolve } from 'path';
-import { existsSync, readFileSync } from 'fs';
+import { existsSync } from 'fs';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { homedir } from 'os';
 import { pathToFileURL } from 'url';
+import { readRegularFile } from './regular-file.mjs';
 
 function findWorkspaceRoot(directory) {
   if (process.env.OMC_DISABLE_MULTIREPO === '1') return null;
@@ -40,7 +41,7 @@ function findWorkspaceRoot(directory) {
 
 function workspaceIdentifier(workspaceRoot) {
   try {
-    const config = JSON.parse(readFileSync(join(workspaceRoot, '.omc-workspace'), 'utf8'));
+    const config = JSON.parse(readRegularFile(join(workspaceRoot, '.omc-workspace')));
     if (typeof config.id === 'string' && config.id.trim()) {
       const safeId = config.id.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
       return `${safeId}-${createHash('sha256').update(safeId).digest('hex').slice(0, 16)}`;
