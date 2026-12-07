@@ -79,6 +79,7 @@ describe('the exits of the call sites of the request admission', () => {
     const record = compactRecord(run);
     expect(record.local_error).toContain('injected: the body is not built');
     expect(record.failure).toBeUndefined();
+    expect(mod.failedInRowOf()).toBe(0);
   }, RUN_MS);
 
   it('a paste request whose deadline has passed before its send gives its admission back', async () => {
