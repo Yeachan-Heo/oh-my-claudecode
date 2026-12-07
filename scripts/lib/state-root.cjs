@@ -33,7 +33,7 @@ function findWorkspaceRoot(directory) {
 // The text of a regular file, opened without waiting for a writer: a FIFO, a device or a directory is refused (ENOTREG) and
 // never read. A mirror of readRegularFile in regular-file.mjs, which this CJS module cannot import on every supported Node.
 function readRegularText(path) {
-  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0));
   try {
     if (!fstatSync(fd).isFile()) {
       const error = new Error(`${path} is not a regular file`);

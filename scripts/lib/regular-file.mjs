@@ -12,16 +12,17 @@
 import { closeSync, constants, fstatSync, ftruncateSync, openSync, readFileSync, writeFileSync } from "node:fs";
 
 /**
- * The open flags of a read: O_RDONLY, and O_NONBLOCK where the platform defines it (Windows does not). Read at each open, not
- * when the module loads, so that loading the module never reads a constant of node:fs (a node:fs mock may not provide it).
+ * The open flags of a read: O_RDONLY, O_NONBLOCK and O_NOCTTY where the platform defines them (Windows does not define the first
+ * and the last one). O_NOCTTY keeps a terminal at the path from becoming the controlling terminal of this process. Read at each
+ * open, not when the module loads, so that loading the module never reads a constant of node:fs (a node:fs mock may not provide it).
  */
 function readFlags() {
-  return constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+  return constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0);
 }
 
-/** The open flags of a write: O_WRONLY and O_CREAT, O_NONBLOCK where defined, and O_APPEND for an append. */
+/** The open flags of a write: O_WRONLY and O_CREAT, O_NONBLOCK and O_NOCTTY where defined, and O_APPEND for an append. */
 function writeFlags(append) {
-  return constants.O_WRONLY | constants.O_CREAT | (constants.O_NONBLOCK ?? 0) | (append ? constants.O_APPEND : 0);
+  return constants.O_WRONLY | constants.O_CREAT | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0) | (append ? constants.O_APPEND : 0);
 }
 
 function notRegular(path) {
