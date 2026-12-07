@@ -650,8 +650,9 @@ class BashLexer {
         if (p) { flush(at); parts.push(p); continue; }
       }
       // An unquoted ${...} may hold a process substitution that bash runs and this lexer does not read: the '<(' or '>(' is refused as
-      // ambiguous, as a joined one is. Here close is '}' only for ${...}; $[...] and the arithmetic probes pass ']' or ')', and a quoted text is text.
-      if ((c === '<' || c === '>') && close === '}' && !quoted && s[skipJoins(s, this.i + 1)] === '(') this.errors.push({ kind: 'ambiguous', what: '<(', start: this.i });
+      // ambiguous, as a joined one is. $[...] and the arithmetic expressions are read with quoted true (bash treats them as double-quoted),
+      // so they are not refused here; the probes that read them with quoted false discard their errors (probe).
+      if ((c === '<' || c === '>') && !quoted && s[skipJoins(s, this.i + 1)] === '(') this.errors.push({ kind: 'ambiguous', what: '<(', start: this.i });
       if (c === open) depth++;
       else if (c === close) depth--;
       if (!lit) lit = { kind: 'lit', start: this.i };
