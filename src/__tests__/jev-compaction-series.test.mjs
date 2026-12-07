@@ -123,6 +123,7 @@ describe('series of traces: what is a series', () => {
   });
 
   it('counts calls by tool name as plain keys: __proto__, constructor, toString and hasOwnProperty are tools of their own, in the statistics and in what Jev is told', async () => {
+    const protoBefore = Object.getOwnPropertyNames(Object.prototype).sort();
     const cfg = await configOf({ OMC_JEV_COMPACT_BLOCKS: 'active' });
     // call(n) is a Read trace; the tool name is replaced in each line.
     const text = ['__proto__', 'constructor', 'toString', 'hasOwnProperty', 'constructor'].map((tool, n) => call(n + 1).replace('Read', tool)).join('\n');
@@ -143,6 +144,7 @@ describe('series of traces: what is a series', () => {
     expect(tools.constructor).toBe(2);
     expect(tools.toString).toBe(1);
     expect(tools.hasOwnProperty).toBe(1);
+    expect(Object.getOwnPropertyNames(Object.prototype).sort()).toEqual(protoBefore);
   });
 
   it('in a direct reply the traces of a reply and of an agent message stay and part the series, calls still merge', () => {

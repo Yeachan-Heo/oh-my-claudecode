@@ -46,6 +46,7 @@ describe('read budget preflight: binaries, pages, remedy order, byte budget (iss
   }
 
   it('keeps the warned map as plain keys: a state file with __proto__, constructor, toString or hasOwnProperty keeps them and records the new warning', () => {
+    const protoBefore = Object.getOwnPropertyNames(Object.prototype).sort();
     const big = writeLines('big-plain.ts', 4000);
     const now = Math.floor(Date.now() / 1000);
     mkdirSync(stateDir, { recursive: true });
@@ -60,6 +61,7 @@ describe('read budget preflight: binaries, pages, remedy order, byte budget (iss
     expect(keys).toEqual(expect.arrayContaining(['__proto__', 'constructor', 'toString', 'hasOwnProperty']));
     // The recorded path is read back as a warning already given: the second full read is denied.
     expect(evaluate({ file_path: big }, config)?.decision).toBe('block');
+    expect(Object.getOwnPropertyNames(Object.prototype).sort()).toEqual(protoBefore);
   });
 
   it('skips a binary by extension instead of decoding it as UTF-8', () => {

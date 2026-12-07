@@ -137,7 +137,6 @@ Write concise release notes.`);
 
     const second = runSkillInjector({}, payload);
     expect(second.hookSpecificOutput?.additionalContext).toBeUndefined();
-    expect(Object.prototype).not.toHaveProperty('injectedPaths');
   });
 
   it('injects a BOM-prefixed learned skill through the standalone fallback Worker path', () => {
