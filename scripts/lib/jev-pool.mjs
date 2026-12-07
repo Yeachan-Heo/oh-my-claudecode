@@ -120,8 +120,10 @@ function readPool(dir, now) {
     let record;
     try {
       record = JSON.parse(readRegularFile(path));
-    } catch {
-      // A corrupt or unreadable file is not counted. It is removed once its mtime is past the alive TTL.
+    } catch (error) {
+      // A pipe, a device or a directory is no reservation: it is neither counted nor removed.
+      if (error?.code === 'ENOTREG') continue;
+      // A corrupt or unreadable regular file is not counted. It is removed once its mtime is past the alive TTL.
       let mtimeMs = 0;
       try { mtimeMs = statSync(path).mtimeMs; } catch { continue; }
       if (mtimeMs < now - ALIVE_TTL_MS) { try { rmSync(path, { force: true }); } catch { /* best effort */ } }
@@ -287,7 +289,7 @@ export function releaseAgentByToolUseId(dir, toolUseId, now = Date.now(), option
 /**
  * The session launcher's reservation (scripts/jev-session.mjs): a launch in flight takes a slot of its own, so that two
  * launchers that both counted the sessions before either has started do not both pass the ceiling. Under the pool
- * lock it counts the launches in flight (reservations younger than sessionPendingTtlMs) and refuses at
+ * lock it counts the launches in flight (regular reservation files younger than sessionPendingTtlMs; a non-regular entry is not one) and refuses at
  * `counted + inFlight >= limit`; otherwise it creates the reservation. `counted` is the number of running sessions the
  * caller read from the session counter (before the lock, the counter command is slow). A limit of 0 reserves
  * nothing. Returns {ok: false, inFlight} on a refusal and {ok: true, file, inFlight} on a reservation (file is null with
@@ -306,7 +308,12 @@ export function reserveSession({ dir, counted, limit, sessionId, now = Date.now(
       if (!name.endsWith('.json')) continue;
       const path = join(folder, name);
       let ts = 0;
-      try { ts = JSON.parse(readRegularFile(path))?.ts; } catch { try { ts = statSync(path).mtimeMs; } catch { continue; } }
+      try {
+        ts = JSON.parse(readRegularFile(path))?.ts;
+      } catch (error) {
+        if (error?.code === 'ENOTREG') continue; // a pipe or a device is no reservation: not counted, not judged by its mtime
+        try { ts = statSync(path).mtimeMs; } catch { continue; } // a corrupt regular file counts by its mtime while it is young
+      }
       if (!Number.isFinite(ts) || ts < now - ttlMs) { try { rmSync(path, { force: true }); } catch { /* swept later */ } continue; }
       inFlight += 1;
     }

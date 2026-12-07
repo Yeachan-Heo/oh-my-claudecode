@@ -342,15 +342,20 @@ export function breakerCovers(breaker, point) {
  * minutes.
  */
 function removeStaleTemp(dir, now) {
+  let names;
   try {
-    for (const name of readdirSync(dir)) {
-      const leftover = name.startsWith(".breaker.json.tmp.") || /^breaker\.json\.lock\..+\.removed$/.test(name);
-      if (leftover && now - statSync(join(dir, name)).mtimeMs > 5 * 60_000) {
-        rmSync(join(dir, name), { force: true });
-      }
-    }
+    names = readdirSync(dir);
   } catch {
-    // Best effort.
+    return; // Best effort.
+  }
+  for (const name of names) {
+    const leftover = name.startsWith(".breaker.json.tmp.") || /^breaker\.json\.lock\..+\.removed$/.test(name);
+    if (!leftover) continue;
+    try {
+      if (now - statSync(join(dir, name)).mtimeMs > 5 * 60_000) rmSync(join(dir, name), { force: true });
+    } catch {
+      // Best effort: an entry that cannot be removed (a tombstone of a directory) does not stop the sweep of the others.
+    }
   }
 }
 
@@ -368,8 +373,10 @@ function removeStaleTemp(dir, now) {
 
 /**
  * The lock as it is now: {missing}, {unknown} when it cannot even be stat'ed, else {free, text,
- * mtimeMs, size}. Free: released by the compaction module, or stale. A lock that cannot be read is
- * judged by its mtime (stat needs no right to read the file).
+ * mtimeMs, size}. Free: released by the compaction module, or stale. A regular lock that cannot be read
+ * is judged by its mtime (stat needs no right to read the file). A path that is not a regular file (a
+ * pipe, a device, a directory) is no lock of this breaker: it is free at once, not judged by its mtime,
+ * and removeLockIf moves it aside like a released lock, so the lock can be created.
  */
 function judgeLock(lockPath, now) {
   let stat;
@@ -383,6 +390,7 @@ function judgeLock(lockPath, now) {
     text = readRegularFile(lockPath);
   } catch (error) {
     if (error?.code === "ENOENT") return { missing: true };
+    if (error?.code === "ENOTREG") return { free: true, text: undefined, mtimeMs: stat.mtimeMs, size: stat.size };
   }
   let lock;
   try {
