@@ -589,6 +589,9 @@ The tests run the scripts with `python3 -I` on a fake usage cache, a fake pause 
 a temporary directory; `HOME` and `CLAUDE_CONFIG_DIR` point there too, so nothing outside it is read or written. In CI
 the tests fail when `python3` is missing.
 
+The macOS tests run in their own workflow, `.github/workflows/five-hour-guard-macos.yml`, on pull requests and on pushes
+to `dev` and `main` only when the tool, its test files or that workflow change, and on manual dispatch.
+
 The weekly limit and the model buckets are tested on real data from `tests/tools/five-hour-guard-golden/`: the usage
 cache of one morning of an account that had hit its weekly limit (with the field that identifies the credentials
 removed), six files derived from it in which only percentages or credit fields differ, and two real API denials of
