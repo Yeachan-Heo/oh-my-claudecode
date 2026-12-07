@@ -208,6 +208,8 @@ describe('git-guardrails hook', () => {
     ['git reset >|x --hard', 'git reset --hard'],
     ['git $"push" origin main', 'git push'],
     ["git pu$'sh' origin main", 'git push'],
+    ["$'git' push origin main", 'git push'],
+    ["bash -c $'git push'", 'git push'],
     ["echo $'\\''; git push", 'git push'],
     ["cat <<EOF\ndon't\nEOF\ngit push origin main", 'git push'],
     ['echo `echo \\`git push\\``', 'git push'],
