@@ -220,7 +220,8 @@ const programExpansionDenial = (text, nest = 0) => programExpansionScan(text, ne
 const programExpansionScan = (text, nest) => {
   const subs = [];
   const masked = text.replace(SUBSTITUTION, (_m, a, b) => { subs.push(a ?? b); return '\uE002'; }).replace(/\$\{[^}]*\}|\$[A-Za-z_0-9@*#?!$-]+/g, '\uE002');
-  for (const statement of masked.split(/&&|\|\||[;|&\n()]/)) {
+  // A redirect ampersand (2>&1, >&, <&, &>) is no separator: splitting at it cut `2>&1 "{print}"` into a statement that starts with a brace word.
+  for (const statement of masked.split(/&&|\|\||(?<![<>])&(?!>)|[;|\n()]/)) {
     const words = statement.trim().split(/\s+/).filter(Boolean);
     for (let i = 0; i < words.length; i++) {
       const w = words[i];
