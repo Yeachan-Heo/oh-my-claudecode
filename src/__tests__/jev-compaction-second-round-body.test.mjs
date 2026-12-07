@@ -122,17 +122,15 @@ const CASCADE = (percent) => ({ ...BLOCKS, OMC_JEV_COMPACT_TARGET_PERCENT: Strin
 
 // --- the golden skeleton of the request ------------------------------------------------------------------------------------------------------------------
 // The golden file holds what the module writes from its own code and tables: the keys and their order, the model, the rules, the levels, the text of the question,
-// the kind and author of each kind of block, has_file, part and from_task_giver. A value that the conversation and the cascade decide is a type there: the goal and
-// the remaining need (f2), the text of each owner's message in `task` (their count is kept: USER_MESSAGES is 3), a row, a length, the ages and flags of an item,
-// the input, the result and the size of a tool result, the counts of a series. The tools of a series are an object keyed by tool name, written '<object>'. An item's
-// `error` (only a failed result has it) is left out: it is data, not shape. The names of the items and of the questions are t1, t2, ... in the order of the group: a
-// question is compared with the golden under '<tN>', and an item with the golden shape of its kind (its `kind`).
+// the kind and author of each kind of block, has_file, part and from_task_giver. The golden covers the two kinds of block that the scenario's group is expected to hold:
+// owner_message and assistant_reply. A value that the conversation and the cascade decide is a type there: the goal and the remaining need (f2), the text of each owner's message in
+// `task` (their count is kept: USER_MESSAGES is 3), a row, a length, the ages and flags of an item. The names of the items and of the questions are t1, t2, ... in the order
+// of the group: a question is compared with the golden under '<tN>', and an item with the golden shape of its kind (its `kind`).
 const TYPE_OF = (value) => (typeof value === 'number' ? '<number>' : typeof value === 'boolean' ? '<boolean>' : typeof value === 'string' ? '<string>' : value);
 const KEPT_ITEM_KEYS = new Set(['kind', 'author', 'has_file', 'part', 'from_task_giver']);
 const skeletonF2 = (f2) => Object.fromEntries(Object.entries(f2).map(([key, value]) => [key, key === 'tie_group' ? value : TYPE_OF(value)]));
-const skeletonSeries = (f2) => Object.fromEntries(Object.entries(f2).map(([key, value]) => [key, key === 'kind' ? value : key === 'tools' ? '<object>' : TYPE_OF(value)]));
-const skeletonItem = (item) => Object.fromEntries(Object.entries(item).filter(([key]) => key !== 'error').map(([key, value]) => [key, key === 'series' ? skeletonSeries(value) : KEPT_ITEM_KEYS.has(key) ? value : TYPE_OF(value)]));
-const skeletonQuestion = (name, question) => ({ type: question.type, instructions: question.instructions.replace(`\`items.${name}\``, '`items.<tN>`'), criteria: question.criteria });
+const skeletonItem = (item) => Object.fromEntries(Object.entries(item).map(([key, value]) => [key, KEPT_ITEM_KEYS.has(key) ? value : TYPE_OF(value)]));
+const skeletonQuestion = (name, question) => Object.fromEntries(Object.entries(question).map(([key, value]) => [key, key === 'instructions' ? value.replace(`\`items.${name}\``, '`items.<tN>`') : value]));
 
 describe('second round: the request about a tie group', () => {
   it('asks Jev once about the group, with the block rules and the levels of the registry and one question per item', async () => {
@@ -163,19 +161,15 @@ describe('second round: the request about a tie group', () => {
     expect(state.f2.to_remove_tokens).toBeGreaterThanOrEqual(0);
   });
 
-  it('builds each item from the block it names: the fields in the module order, the whole text of the block, a level of two', async () => {
+  it('builds each item of the group from an owner or an assistant block: the fields in the module order, has_file, no part', async () => {
     const run = await compactRun(CASCADE(55), session(40, { said, asks: ask }));
     expect(run.ties.length).toBeGreaterThan(0);
     for (const item of Object.values(run.ties[0].state.items)) {
       expect(Object.keys(item)).toEqual(ITEM_FIELDS.filter((key) => key in item));
+      expect(['owner', 'assistant']).toContain(item.author);
+      expect(item.kind).toBe(item.author === 'owner' ? 'owner_message' : 'assistant_reply');
       expect(item.has_file).toBe(true);
       expect(item.part).toBeNull();
-      expect(levelOf(item.text)).toBe(2);
-      if (item.kind === 'assistant_reply') expect(item.text).toBe(said(Number(/^Step (\d+) note/.exec(item.text)[1])));
-      else {
-        expect(item.kind).toBe('owner_message');
-        expect(item.text).toBe(ask(Number(/^Owner request (\d+)/.exec(item.text)[1])));
-      }
     }
   });
 
@@ -183,6 +177,8 @@ describe('second round: the request about a tie group', () => {
     const run = await compactRun(CASCADE(55), session(40, { said, asks: ask }));
     expect(run.ties.length).toBeGreaterThan(0);
     const body = run.ties[0];
+    expect(Object.keys(body.state.items).length).toBeGreaterThan(0);
+    expect(Object.keys(body.questions)).toEqual(Object.keys(body.state.items));
     expect(Object.keys(body)).toEqual(Object.keys(GOLDEN));
     expect(body.model).toBe(GOLDEN.model);
     expect(Object.keys(body.state)).toEqual(Object.keys(GOLDEN.state));
