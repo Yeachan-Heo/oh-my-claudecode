@@ -1,4 +1,4 @@
-// The Jev state files at a named pipe (FIFO): the breaker file and its lock, the reservation files of the agent and session pool, the daily check lock and the sweep lock of the previous hour, the per-minute request and no-response files, and the
+// The Jev state files at a named pipe (FIFO): the breaker file and its lock, the list lock of the task list, the reservation files of the agent and session pool, the daily check lock and the sweep lock of the previous hour, the per-minute request and no-response files, and the
 // .omc-workspace marker of the state root, the agent-type, plan-write-guard and fork-skip log lines of the hook, and the shadow log line of the resolver. A read or
 // an append that waits for the other end of the pipe never ends, so
 // each case runs in a child process with a timeout (the pattern of provider-slots.test.ts): the child is ended, and the
@@ -19,6 +19,7 @@ const STATE_ROOT_CJS = join(REPO, 'scripts', 'lib', 'state-root.cjs');
 const PRE_TOOL_ENFORCER = join(REPO, 'scripts', 'pre-tool-enforcer.mjs');
 const RESOLVER_URL = pathToFileURL(join(REPO, 'src', 'hooks', 'jev', 'resolver.ts')).href;
 const POOL_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-pool.mjs')).href;
+const TASK_LIST_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-task-list.mjs')).href;
 const DELIVERY_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-delivery-guard.mjs')).href;
 const SHADOW_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-shadow.mjs')).href;
 const CHILD_TIMEOUT_MS = 30000;
@@ -186,13 +187,13 @@ describe('jev-breaker: the breaker lock at a named pipe or a directory', () => {
   });
 
   it.skipIf(process.platform === 'win32')('a link at the lock path to a device that refuses the open (ENXIO) with a fresh time is no lock: the breaker opens at once', () => {
-    // The open of the lock is made to refuse (ENXIO), as it does for a terminal device with no controlling terminal. The lock path is
+    // Reads of the lock are refused (ENXIO), as they are for a terminal device with no controlling terminal, until this process takes the lock; the exclusive create is never refused. The lock path is
     // a link to /dev/null, a character device: stat sees it, and it is not a lock, so the mtime does not hold the breaker back.
     const run = runChild(
       `import fs from 'node:fs';\n` +
         `import { syncBuiltinESMExports } from 'node:module';\n` +
         `const open = fs.openSync;\n` +
-        `fs.openSync = function (p, ...rest) { if (String(p).endsWith('breaker.json.lock')) throw Object.assign(new Error('ENXIO: no such device or address'), { code: 'ENXIO' }); return open.call(this, p, ...rest); };\n` +
+        `let refuse = true; fs.openSync = function (p, ...rest) { if (String(p).endsWith('breaker.json.lock')) { if (rest[0] === 'wx') { const fd = open.call(this, p, ...rest); refuse = false; return fd; } if (refuse) throw Object.assign(new Error('ENXIO: no such device or address'), { code: 'ENXIO' }); } return open.call(this, p, ...rest); };\n` +
         `syncBuiltinESMExports();\n` +
         `const lib = await import(${J(BREAKER_URL)});\n` +
         `const now = Date.now();\n` +
@@ -222,6 +223,70 @@ describe('jev-breaker: the breaker lock at a named pipe or a directory', () => {
     expect(run.status, `the call returns: ${run.detail}`).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({ opened: null, token: 'other' });
     expect(existsSync(join(dir, 'breaker.json')), 'no breaker is written over a held lock').toBe(false);
+  });
+});
+
+describe('jev-task-list: the list lock at a pipe, a directory or a link to a device', () => {
+  // withFileLock takes <list>.lock with an exclusive create and breaks a holder that is stale or not a regular file. The child runs it
+  // once on a list path of the test folder; `setup` prepares the lock path (`lock` in the script). `refusal` makes the reads of the lock
+  // fail with that error code, as a device with no terminal behind it does, until the child takes the lock; the exclusive create is not
+  // patched.
+  const lockIn = (setup: string, refusal?: string): string =>
+    `import fs from 'node:fs';\n` +
+    `import { syncBuiltinESMExports } from 'node:module';\n` +
+    (refusal
+      ? `const open = fs.openSync;\n` +
+        `let refuse = true;\n` +
+        `fs.openSync = function (p, ...rest) { if (String(p).endsWith('.lock')) { if (rest[0] === 'wx') { const fd = open.call(this, p, ...rest); refuse = false; return fd; } if (refuse) throw Object.assign(new Error('${refusal}: test refusal'), { code: '${refusal}' }); } return open.call(this, p, ...rest); };\n` +
+        `syncBuiltinESMExports();\n`
+      : '') +
+    `const lib = await import(${J(TASK_LIST_URL)});\n` +
+    `const list = ${J(join(dir, 'list.json'))};\n` +
+    `const lock = list + '.lock';\n` +
+    `${setup}\n` +
+    `let calls = 0;\n` +
+    `const ok = lib.withFileLock(list, () => { calls += 1; }, { OMC_TASK_LIST_LOG_DIR: ${J(dir)} });\n` +
+    `process.stdout.write(JSON.stringify({ ok, calls, lockLeft: fs.lstatSync(lock, { throwIfNoEntry: false }) !== undefined }));`;
+
+  const staleRegular = `fs.writeFileSync(lock, 'other', 'utf8'); const old = new Date(Date.now() - 3_600_000); fs.utimesSync(lock, old, old);`;
+
+  it.skipIf(process.platform === 'win32')('a link to a device whose open is refused (ENXIO) is no list lock: it is moved aside and removed, and the list is written', () => {
+    const run = runChild(lockIn(`fs.symlinkSync('/dev/null', lock);`, 'ENXIO'));
+    expect(run.status, `the call returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ ok: true, calls: 1, lockLeft: false });
+    expect(lstatSync('/dev/null').isCharacterDevice(), 'the device is not touched').toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('a pipe at the list lock is no list lock: the list is written', () => {
+    execFileSync('mkfifo', [join(dir, 'list.json.lock')]);
+    const run = runChild(lockIn(''));
+    expect(run.status, `the call returns (a read that waits for a writer never ends): ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ ok: true, calls: 1, lockLeft: false });
+  });
+
+  it.skipIf(process.platform === 'win32')('a directory at the list lock is set aside, and the list is written', () => {
+    mkdirSync(join(dir, 'list.json.lock'));
+    const run = runChild(lockIn(''));
+    expect(run.status, `the call returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ ok: true, calls: 1, lockLeft: false });
+  });
+
+  it.skipIf(process.platform === 'win32')('a fresh regular lock holds the list back until the wait ends (control)', () => {
+    const run = runChild(lockIn(`fs.writeFileSync(lock, JSON.stringify({ token: 'other', ts: Date.now() }), 'utf8');`));
+    expect(run.status, `the call returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ ok: false, calls: 0, lockLeft: true });
+  });
+
+  it.skipIf(process.platform === 'win32')('a stale regular lock is broken, and the list is written (control)', () => {
+    const run = runChild(lockIn(staleRegular));
+    expect(run.status, `the call returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ ok: true, calls: 1, lockLeft: false });
+  });
+
+  it.skipIf(process.platform === 'win32')('a stale regular lock that cannot be opened (EACCES) stays a lock: the list is not written', () => {
+    const run = runChild(lockIn(staleRegular, 'EACCES'));
+    expect(run.status, `the call returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ ok: false, calls: 0, lockLeft: true });
   });
 });
 
