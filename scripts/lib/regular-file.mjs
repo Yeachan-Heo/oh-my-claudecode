@@ -9,11 +9,17 @@
 
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 
-const OPEN_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+/**
+ * The open flags: O_RDONLY, and O_NONBLOCK where the platform defines it (Windows does not). Read at each open, not when the
+ * module loads, so that loading the module never reads a constant of node:fs (a node:fs mock may not provide it).
+ */
+function openFlags() {
+  return constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+}
 
 /** The descriptor of a regular file, opened for reading without waiting for a writer. The caller closes it. */
 export function openRegularFile(path) {
-  const fd = openSync(path, OPEN_FLAGS);
+  const fd = openSync(path, openFlags());
   try {
     if (!fstatSync(fd).isFile()) {
       const error = new Error(`${path} is not a regular file`);
