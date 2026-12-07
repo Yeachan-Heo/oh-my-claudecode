@@ -260,6 +260,47 @@ jobs:
         if: runner.os != 'Windows'
         run: npx vitest run src/lib/__tests__/atomic-write.test.ts
 
+  test-five-hour-guard:
+    name: Five-hour guard tool tests (macOS)
+    if: github.event_name != 'push' || github.ref_type != 'tag'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      # /bin/bash on macOS is Bash 3.2, which has none of the options the guard's tests ask for (globstar, BASHOPTS,
+      # ${x^}); the tests call `bash`, so the Homebrew Bash goes first on PATH for the steps that follow
+      - name: Install Bash 5
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          brew install bash
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+
+      - name: Show the shells and the locale
+        run: |
+          bash --version
+          locale
+
+      - name: Run five-hour guard tool tests
+        env:
+          LC_ALL: en_US.UTF-8
+        run: >-
+          npx vitest run
+          tests/tools/five-hour-guard.test.ts
+          tests/tools/five-hour-guard-settings.test.ts
+          tests/tools/python3-in-ci.test.ts
+
   build:
     name: Build
     if: github.event_name != 'push' || github.ref_type != 'tag'
