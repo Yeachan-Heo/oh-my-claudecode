@@ -61,17 +61,27 @@ const corpus: { meta: any; cases: RecordedCase[] } = JSON.parse(
   readFileSync(join(ROOT, 'tests', 'fixtures', 'shell-guards', 'corpus.json'), 'utf8'),
 );
 
+// The shell field of a cases.txt header (`=== ID | SHELL | ...`), named the way RecordedCase.shell
+// names it.
+const headerShells = new Map<string, RecordedCase['shell']>([
+  ['Bash', 'bash'],
+  ['PowerShell', 'powershell'],
+]);
+
 // The cases of tests/fixtures/shell-checks/cases.txt, counted from the `=== ` headers the same way
-// tests/integration/shell-checks.test.ts counts them.
-function casesTxtCases(): Array<{ id: string; command: string }> {
+// tests/integration/shell-checks.test.ts counts them. A shell field outside headerShells fails with
+// the id of its case.
+function casesTxtCases(): Array<{ id: string; shell: RecordedCase['shell']; command: string }> {
   const text = readFileSync(join(ROOT, 'tests', 'fixtures', 'shell-checks', 'cases.txt'), 'utf8').replace(/\r\n/g, '\n');
   return text
     .split(/^(?==== )/m)
     .filter((block) => block.startsWith('=== '))
     .map((block) => {
       const newline = block.indexOf('\n');
-      const id = block.slice(4, newline).split(' | ')[0].trim();
-      return { id, command: block.slice(newline + 1).replace(/\n$/, '') };
+      const [id, shell] = block.slice(4, newline).split(' | ').map((field) => field.trim());
+      const recorded = headerShells.get(shell);
+      if (!recorded) throw new Error(`${id}: unknown shell "${shell}" in the cases.txt header`);
+      return { id, shell: recorded, command: block.slice(newline + 1).replace(/\n$/, '') };
     });
 }
 
@@ -252,13 +262,15 @@ describe('shell guards corpus', () => {
     expect(fromCasesTxt.length).toBe(headers.length);
     expect(new Set(fromCasesTxt.map((c) => c.id))).toEqual(new Set(headers.map((c) => c.id)));
 
-    // The command text of every cases.txt case matches the corpus as well, so an edited command
-    // that keeps its id cannot leave the corpus replaying the stale command. No whitespace is
-    // trimmed: it can be shell-significant (a space after a here-document delimiter), and
-    // casesTxtCases() already removes the block's terminal newline.
-    const headerCommands = new Map(headers.map((h) => [h.id, h.command]));
+    // The command text and the shell of every cases.txt case match the corpus as well, so an edited
+    // command or a changed shell field that keeps its id cannot leave the corpus replaying the
+    // stale command or shell. No whitespace is trimmed: it can be shell-significant (a space after
+    // a here-document delimiter), and casesTxtCases() already removes the block's terminal newline.
+    const headerCases = new Map(headers.map((h) => [h.id, h]));
     for (const c of fromCasesTxt) {
-      expect(c.command, `${c.id} command`).toBe(headerCommands.get(c.id)!);
+      const header = headerCases.get(c.id)!;
+      expect(c.command, `${c.id} command`).toBe(header.command);
+      expect(c.shell, `${c.id} shell`).toBe(header.shell);
     }
 
     // The decision and split shape of the corpus: which guards are recorded for which shell, and
