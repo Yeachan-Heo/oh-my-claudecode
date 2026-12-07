@@ -28,6 +28,7 @@ const JEV_ENV_NAMES = [
   'OMC_JEV',
   'OMC_JEV_ENDPOINT',
   'OMC_JEV_MODEL',
+  'OMC_JEV_PROFILE',
   'OMC_JEV_BREAKER',
   'OMC_JEV_BREAKER_DIR',
   'OMC_JEV_BREAKER_TIMEOUT_LOW',
@@ -83,6 +84,29 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
+});
+
+describe('the profile in the status', () => {
+  it('shows a known profile, its points in shadow, and the profile in the JSON', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV_PROFILE: 'evidenced' }), NOW);
+    expect(status.profile).toEqual({ name: 'evidenced', known: true });
+    expect(status.points.find((point) => point.name === 'learner-extraction')).toMatchObject({ state: 'shadow' });
+    expect(renderJevStatus(status)).toMatch(/^Profile: evidenced$/m);
+    expect(JSON.parse(JSON.stringify(status)).profile).toEqual({ name: 'evidenced', known: true });
+  });
+
+  it('marks an unknown profile as ignored, and opts in no point', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV_PROFILE: 'minimal' }), NOW);
+    expect(status.profile).toEqual({ name: 'minimal', known: false });
+    expect(status.state).toBe('off');
+    expect(renderJevStatus(status)).toMatch(/^Profile: minimal \(unknown, ignored\)$/m);
+  });
+
+  it('says none when the variable is unset', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY }), NOW);
+    expect(status.profile).toBeNull();
+    expect(renderJevStatus(status)).toMatch(/^Profile: none$/m);
+  });
 });
 
 describe('collectJevStatus', () => {

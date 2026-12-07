@@ -10,13 +10,13 @@
  * on stdin against a stub endpoint, reading one JSON result on stdout.
  */
 
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
 import { parseJevEnv, pointExcerptChars, readRequestFile, resolveExcerptChars, resolveJevTimeoutMs, resolveRequest, serializeQuestions, validateJevResponse } from '../../scripts/jev-resolve.mjs';
@@ -267,6 +267,78 @@ describe('parseJevEnv plan mode (OMC_JEV_PLAN_MODE)', () => {
 
   it.each(['active', 'bogus', ''])('ignores an unrecognized value (%j)', (value) => {
     expect(parseJevEnv('model-routing', { ...active, OMC_JEV_PLAN_MODE: value }, 'plan')).toBe('active');
+  });
+});
+
+describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every point', () => {
+  const POINTS = [
+    'intent', 'loop-continuation', 'skill-trigger', 'model-routing', 'context-pruning', 'ralph-verdict', 'task-size',
+    'learner-extraction', 'slop-warning', 'simplifier-trigger', 'compaction', 'delegation', 'session-routing',
+  ];
+  const ALL_SHADOW = ['loop-continuation', 'skill-trigger', 'model-routing', 'context-pruning', 'ralph-verdict', 'task-size', 'learner-extraction', 'slop-warning', 'simplifier-trigger'];
+  const PROFILES = [undefined, '', 'evidenced', 'all-shadow', 'minimal', 'off'];
+  const OMC_JEV_VALUES = [
+    undefined, '', 'off', 'all', 'all:active', 'all:off', 'intent:active', 'learner-extraction:off', 'learner-extraction:active',
+    'compaction:active', 'session-routing:shadow', 'all:active,learner-extraction:off', 'all:off,task-size:active', 'slop-warning:shadow,all:active',
+  ];
+
+  /** One environment: the key and the log directory are set; the profile and OMC_JEV only when given. Quiet, so the unknown-profile line stays out of the output. */
+  const profileEnv = (profile, omcJev) => ({
+    TYPESAFE_API_KEY: 'test-key',
+    OMC_JEV_LOG_DIR: tmp,
+    OMC_JEV_QUIET: '1',
+    ...(profile === undefined ? {} : { OMC_JEV_PROFILE: profile }),
+    ...(omcJev === undefined ? {} : { OMC_JEV: omcJev }),
+  });
+
+  it.each(PROFILES.flatMap((profile) => OMC_JEV_VALUES.map((omcJev) => [profile, omcJev])))(
+    'profile %j with OMC_JEV %j: the same state for every point on both channels',
+    (profile, omcJev) => {
+      const env = profileEnv(profile, omcJev);
+      const config = parseJevConfig(env);
+      for (const point of POINTS) {
+        expect(parseJevEnv(point, env), point).toBe(pointState(point, config));
+      }
+    },
+  );
+
+  it('each profile opts in exactly its points, in shadow, on the script channel', () => {
+    const statesOf = (profile) => Object.fromEntries(POINTS.map((point) => [point, parseJevEnv(point, profileEnv(profile, undefined))]));
+    expect(statesOf('evidenced')).toEqual(Object.fromEntries(POINTS.map((point) => [point, point === 'learner-extraction' ? 'shadow' : 'off'])));
+    expect(statesOf('all-shadow')).toEqual(Object.fromEntries(POINTS.map((point) => [point, ALL_SHADOW.includes(point) ? 'shadow' : 'off'])));
+  });
+
+  it('no profile alone gives active, named-only or retired points any state but off', () => {
+    for (const profile of ['evidenced', 'all-shadow']) {
+      expect(POINTS.map((point) => parseJevEnv(point, profileEnv(profile, undefined)))).not.toContain('active');
+      for (const point of ['compaction', 'delegation', 'session-routing', 'intent']) {
+        expect(parseJevEnv(point, profileEnv(profile, undefined)), `${profile} ${point}`).toBe('off');
+      }
+    }
+  });
+
+  it('OMC_JEV=off and a missing key turn a profile off', () => {
+    expect(POINTS.map((point) => parseJevEnv(point, profileEnv('all-shadow', 'off')))).toEqual(POINTS.map(() => 'off'));
+    expect(POINTS.map((point) => parseJevEnv(point, { ...profileEnv('all-shadow', undefined), TYPESAFE_API_KEY: undefined }))).toEqual(POINTS.map(() => 'off'));
+  });
+
+  it('an unknown profile changes nothing: the same states as with the variable unset', () => {
+    expect(POINTS.map((point) => parseJevEnv(point, profileEnv('minimal', 'all:active')))).toEqual(POINTS.map((point) => parseJevEnv(point, profileEnv(undefined, 'all:active'))));
+    expect(POINTS.map((point) => parseJevEnv(point, profileEnv('minimal', undefined)))).toEqual(POINTS.map(() => 'off'));
+  });
+
+  it('reports an unknown profile once per process, and not under OMC_JEV_QUIET=1', () => {
+    const code = `import(${JSON.stringify(pathToFileURL(SCRIPT).href)}).then((m) => {\n` +
+      "  for (const point of ['intent', 'task-size', 'model-routing']) console.log(m.parseJevEnv(point, process.env));\n" +
+      '});';
+    const run = (quiet) => spawnSync(NODE, ['-e', code], {
+      env: { ...process.env, TYPESAFE_API_KEY: 'test-key', OMC_JEV: '', OMC_JEV_PROFILE: 'minimal', OMC_JEV_QUIET: quiet },
+      encoding: 'utf8',
+    });
+    const loud = run('');
+    expect(loud.stdout.trim().split('\n')).toEqual(['off', 'off', 'off']);
+    expect(loud.stderr.split('\n').filter((line) => line.includes('OMC_JEV_PROFILE'))).toHaveLength(1);
+    expect(run('1').stderr).not.toContain('OMC_JEV_PROFILE');
   });
 });
 
