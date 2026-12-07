@@ -205,6 +205,8 @@ describe('hook and resolver log lines at a named pipe', () => {
   const TASK_CALL = { tool_name: 'Task', tool_input: { subagent_type: 'general-purpose', prompt: 'a probe' } };
   const FORK_CALL = { tool_name: 'Task', tool_input: { subagent_type: 'fork', prompt: 'Continue the work.' } };
   const WRITE_CALL = { tool_name: 'Write', tool_input: { file_path: 'src/no-type.js' } };
+  // parseJevEnv gives every Jev point off without TYPESAFE_API_KEY, so the fork-skip row needs a key. A fork call in shadow mode sends no request.
+  const FORK_ENV = { OMC_JEV: 'model-routing:shadow', TYPESAFE_API_KEY: 'test-key' };
 
   /** The PreToolUse hook on stdin, with the agent-type deny mode on shadow and `env` added to its environment. By default a Task call with a general-purpose type: one agent-type line per call. */
   function runHook(call: Record<string, unknown> = TASK_CALL, env: Record<string, string> = {}): { status: number | null; detail: string } {
@@ -269,13 +271,13 @@ describe('hook and resolver log lines at a named pipe', () => {
   it.skipIf(process.platform === 'win32')('the hook ends with a pipe at its fork-skip line in shadow.jsonl, and the pipe stays a pipe', () => {
     const fifo = join(dir, 'shadow.jsonl');
     execFileSync('mkfifo', [fifo]);
-    const run = runHook(FORK_CALL, { OMC_JEV: 'model-routing:shadow' });
+    const run = runHook(FORK_CALL, FORK_ENV);
     expect(run.status, `the hook ends (an append that waits for a reader never ends): ${run.detail}`).toBe(0);
     expect(lstatSync(fifo).isFIFO(), 'the pipe is not replaced by a file').toBe(true);
   });
 
   it('the hook appends its fork-skip line to a regular shadow log file (control)', () => {
-    const run = runHook(FORK_CALL, { OMC_JEV: 'model-routing:shadow' });
+    const run = runHook(FORK_CALL, FORK_ENV);
     expect(run.status, `the hook ends: ${run.detail}`).toBe(0);
     expect(logLines('shadow.jsonl')).toEqual([
       expect.objectContaining({ point: 'model-routing', subagent_type: 'fork', skipped: 'fork' }),
