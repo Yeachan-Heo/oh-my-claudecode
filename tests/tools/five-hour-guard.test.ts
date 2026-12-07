@@ -7041,6 +7041,28 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     }
   });
 
+  it('a shadowed write at the threshold refuses a glob pattern and an unknown program word too: a?dit and $FHG_UNSET_PROGRAM with a file of the guard that does not exist yet in the PATH directory before them', async () => {
+    for (const [i, program] of ['a?dit', '$FHG_UNSET_PROGRAM'].entries()) {
+      const f = nearLimit(`shadow-threshold-program-${i}`, 50);
+      const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the command that holds no file of the guard yet
+      const usr = join(f.dir, 'usr-bin');   // the next directory of that PATH
+      mkdirSync(shadow);
+      mkdirSync(usr);
+      writeConfig(f, { state_file: join(shadow, 'audit') });
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [guardEntry(f)] } }), 'utf8');
+      const g = startGuard(f);
+      try {
+        await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
+        writeBeside(f, `PATH=${shadow}:${usr} ${program}`);
+        setUsage(f, 98);
+        await waitFor(() => /tick failed[^\n]*comes before the program/.test(readText(f.log)), 20000, `the refusal of the write (${program})`);
+        expect(existsSync(f.pause), `${program}: no pause is written`).toBe(false);
+        expect(existsSync(join(shadow, 'audit')), `${program}: and no state file is written where the session would run it`).toBe(false);
+      } finally { await stopGuard(g); }
+      expect(g.out).not.toMatch(/Traceback/);
+    }
+  });
+
   it('a brace in a PATH entry given by a prefix assignment (PATH=hooks/{a,b}:/usr/bin audit) is not known either: the file of the guard named as the program, in the second entry, is refused as the state, pause and log file', () => {
     const f = nearLimit('brace-path-prefix', 50);
     const hooks = join(f.dir, 'hooks');
