@@ -52,7 +52,7 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together, the $[.
 // It also marks a backslash-newline between '<' or '>' and '(' inside an extglob or array group (what: '<('), where bash reads a process substitution.
 // It also marks a here-document delimiter with a backslash-newline (what: '<<'): bash joins it into the word, and whether the joined word
 // counts as quoted is not decided here.
-// It also marks a $'...' in double quotes, a here-document body or $[...] whose text holds a dollar, a back quote, a double quote, the
+// It also marks a $'...' inside ${...}, $((...)) or $[...] that sits in double quotes or in an unquoted here-document body (a $[...] anywhere) and whose text holds a dollar, a back quote, a double quote, the
 // character that closes or opens the construct, or whose $' is unclosed (what: "$'"): bash may read its apostrophe as data there, and
 // then the end of the construct and the substitutions in the text differ from the ANSI-C reading that this lexer keeps.
 // ---------------------------------------------------------------------------------------------------------------------------

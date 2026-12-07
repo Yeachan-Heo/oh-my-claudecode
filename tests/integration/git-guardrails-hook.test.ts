@@ -650,10 +650,15 @@ describe('git-guardrails hook', () => {
     // A '}' inside the ANSI-C word ends the expansion when the apostrophe is data, not in the ANSI-C reading: the two readings differ, so the text is refused.
     ['echo "${x:-$\'}\'}"', 'ambiguous arithmetic end to inspect'],
     ["cat <<EOF\n${x:-$'}'}\nEOF", 'ambiguous arithmetic end to inspect'],
-    // The plain apostrophe is data in an unquoted here-document body and in double quotes too: the substitution between the apostrophes runs,
-    // and the second detector reads it as a substitution, so the label is the push's own.
-    ["cat <<EOF\n${x:-'$(git push origin main)'}\nEOF", 'git push'],
+    // In double quotes a plain apostrophe is text: the substitution between two of them runs, and the splitter finds it.
     ['echo "${x:-\'$(git push origin main)\'}"', 'git push'],
+    // The text of a back quote is read the same way: a refusal of its ANSI-C word reaches the outer text. The splitter finds no push in it.
+    ["cat <<EOF\n`echo \"${x:-$'}'}\"`\nEOF", 'ambiguous arithmetic end to inspect'],
+    // The splitter reads the push in the back quote text first, so its label is shown. The parser test pins the refusal of the same text.
+    ["cat <<EOF\n`echo \"${x:-$'$(git push origin main)'}\"`\nEOF", 'git push'],
+    // Unquoted, the ANSI-C word of an arithmetic expansion or of (( )) is text, so the substitution in it runs: no refusal, the push is a subcommand.
+    ["echo $(( $'$(git push origin main)' ))", 'git push'],
+    ["(( $'$(git push origin main)' ))", 'git push'],
     // Over-block, no push here: a structure character in such a word refuses the text too.
     ['echo "${x:-$\'a$b\'}"', 'ambiguous arithmetic end to inspect'],
   ])('blocks %s', async (command, label) => {
