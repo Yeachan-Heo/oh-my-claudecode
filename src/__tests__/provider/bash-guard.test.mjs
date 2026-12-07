@@ -514,6 +514,11 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(denied(respond(`echo ${'{,'.repeat(4000)}a${'}'.repeat(4000)}`))).toBe(true);
     expect(Date.now() - started).toBeLessThan(5000);
   });
+  it('(27t) a word that leads to /proc/self, /proc/thread-self or /proc/<pid> is refused, also through //, /./ and .. and behind =; the other process files (cpuinfo, meminfo, uptime) and the directory /proc pass; the refusal names the process files', () => {
+    expect(refusedOf(['cat /proc/self/cmdline', 'cat /proc/self/status', 'cat /proc/thread-self/status', 'ls /proc/4242/fd', 'cat /proc//self/status', 'cat /proc/./self/status', 'cat /proc/x/../self/status', 'cat /proc/self/../4242/status', 'cat /../proc/self/cmdline', 'cat --file=/proc/self/status', "cat '/proc/se''lf/status'", 'cat /proc/self'])).toEqual([]);
+    expect(passedOf(['cat /proc/cpuinfo', 'cat /proc/meminfo', 'ls /proc', 'cat /proc/uptime'])).toEqual([]);
+    expect(why('cat /proc/./self/status')).toMatch(/process files of the own shell or of another process/);
+  });
   it('(27g) an ANSI C word with an escape outside the small decoded set is refused (Bash decodes an unknown control escape into a character that truncates or glues the word while the guard reads past the join); the decoded escapes pass', () => {
     expect(refusedOf(["$'printenv\\c@ignored'", "$'kill\\c@'", "$'printenv\\q'", "echo $'k\\cll'"])).toEqual([]);
     expect(why("$'printenv\\c@ignored'")).toMatch(/plain quoted string/);

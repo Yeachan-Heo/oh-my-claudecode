@@ -447,6 +447,24 @@ const wildcardMemberDenial = (text) => {
   const { ctx, scope } = readCommandText(text);
   return ctx.deep ? SCAN_DEPTH_MESSAGE : scopeDenial(scope, true);
 };
+// The process files of the own shell and of any other process (/proc/self, /proc/thread-self, /proc/<pid>) hold its environment, its command line and its files, and no name rule
+// cuts them to the files the guard allows. A word that leads there is refused as the kernel reads it: // and /./ are removed and .. goes up, so /proc//self, /proc/./self and
+// /proc/x/../self are refused too. A relative word is not judged (the directory of the shell is unknown); a glob that builds the name is read by the member rule.
+const PROC_PROCESS = /^(?:self|thread-self|\d+)$/;
+const PROC_MESSAGE = 'a word leads to the process files of the own shell or of another process (/proc/self, /proc/thread-self, /proc/<pid>, also written with .., // or /./), and those files hold the environment, the command line and the files of that process, which the guard cannot cut to the names it allows; instead ask the lead for the value you need';
+const procProcessDenial = (plain) => {
+  for (const piece of plain.split(/[\s;&|()<>{}`=:,]+/)) {
+    if (!piece.startsWith('/')) continue;
+    const segments = [];
+    for (const s of piece.split('/')) {
+      if (s === '' || s === '.') continue;
+      if (s === '..') segments.pop();
+      else segments.push(s);
+    }
+    if (segments[0] === 'proc' && segments[1] !== undefined && PROC_PROCESS.test(segments[1])) return PROC_MESSAGE;
+  }
+  return null;
+};
 const EXTGLOB = /extglob|[\w/.][+@!?*]\(/;
 const EXTGLOB_MESSAGE = 'an extended glob group (+( @( !( ?( *( ) or extglob builds the name of a program from a pattern, so the guard cannot tell which program runs; instead write the name of the program literally';
 const XARGS_MESSAGE = 'xargs stands in the command together with a replacement option (-I, -i, --replace), a shell or interpreter word (sh, bash, zsh, dash, ksh, fish, pwsh, powershell, cmd, eval, python, python3, node, perl, ruby, env), a wrapper word (nice, nohup, timeout, sudo, stdbuf, setsid and the like), a launcher word (setarch, prlimit, setpriv, runcon, numactl, fakeroot, eatmydata, linux64, i386 and the like) or the option -c, and then the text xargs reads from its input stream decides which program or shell body runs, a stream the guard does not see (printf with pri ntenv piped into xargs -I % sh -c % runs printenv); instead give xargs one literal program and no shell, wrapper or launcher (xargs ls, xargs grep foo), or ask the lead';
@@ -817,6 +835,7 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (!channel) {
     const ansiC = ansiCEscapeDenial(joined); if (ansiC) return ansiC; // a $' with a numeric or control escape anywhere, or a $'...' span with an escape the decoder does not handle
     const stop = stopTextDenial(raw, plain, plainWin); if (stop) return stop;
+    const proc = procProcessDenial(plain); if (proc) return proc; // the process files of any process, also through .., // or /./
     const wrapped = wrapperExpansionDenial(plain); if (wrapped) return wrapped; // a wrapper word plus an expansion anywhere: the wrapper may run a program built from pieces
     if (EXTGLOB.test(plain)) return EXTGLOB_MESSAGE;
     const built = builtWordDenial(plain) || builtWordDenial(plainWin); if (built) return built; // the second reading keeps the backslashes, so a Windows path can build a word from members (dir\k?ll)
