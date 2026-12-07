@@ -416,7 +416,7 @@ export function collectJevStatus(
 function offReason(config: JevConfig): string {
   if (config.masterOff) return 'OMC_JEV=off';
   if (config.apiKey === null) return 'TYPESAFE_API_KEY is not set';
-  return 'no point is enabled (set OMC_JEV)';
+  return 'no point is enabled (set OMC_JEV or OMC_JEV_PROFILE)';
 }
 
 /**

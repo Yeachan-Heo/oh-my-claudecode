@@ -122,8 +122,8 @@ Jev reads the variables below from the process environment first. A variable tha
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `TYPESAFE_API_KEY` | none | Key sent as a bearer token. A key alone sends nothing: a point must be enabled through `OMC_JEV`. |
-| `OMC_JEV` | unset (no point runs) | `off` switches every point off. A comma-separated list of points turns them on in shadow mode; `point:active` makes one active. `all` enables every point except `compaction`, `delegation` and `session-routing`, which need their own entry. Unknown names are ignored. |
+| `TYPESAFE_API_KEY` | none | Key sent as a bearer token. A key alone sends nothing: a point must be enabled through `OMC_JEV` or `OMC_JEV_PROFILE`. |
+| `OMC_JEV` | unset (no point runs unless `OMC_JEV_PROFILE` is set) | `off` switches every point off. A comma-separated list of points turns them on in shadow mode; `point:active` makes one active. `all` enables every point except `compaction`, `delegation` and `session-routing`, which need their own entry. Unknown names are ignored. |
 | `OMC_JEV_PROFILE` | unset (no profile) | Opts a set of points in, in shadow: `evidenced` (the points with status `opt-in-evidenced`) or `all-shadow` (every point except the named-only and the retired ones). Applied before `OMC_JEV`, whose entries decide the points they name. No profile enables active, and the key is still required. An unknown value adds no points and is reported once per process on stderr (not under `OMC_JEV_QUIET=1`). |
 | `OMC_JEV_ENDPOINT` | `https://api.typesafe.ai/v1/systemone` | Address of the Jev API. `omc doctor jev` probes it only when it is https or a loopback host (`localhost`, `127.0.0.1`, `[::1]`). |
 | `OMC_JEV_MODEL` | `jev-latest` | Model named in each request. Pin a version when a threshold was tuned to one version. |

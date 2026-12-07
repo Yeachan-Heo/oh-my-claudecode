@@ -4,7 +4,7 @@
  * - TYPESAFE_API_KEY: authenticates Jev calls (necessary but not sufficient)
  * - OMC_JEV=off: master switch, disables every point even with a key
  * - OMC_JEV=<point[,point...]>: explicit per-point opt-in; only these points
- *   run. Unset = no points enabled — a key alone sends nothing anywhere
+ *   (and the points of OMC_JEV_PROFILE) run. Unset = no points enabled — a key alone sends nothing anywhere
  *   (zero egress by default, per the owner's data-egress review of #4058)
  * - OMC_JEV_PROFILE=evidenced|all-shadow: opts a set of points in, in shadow
  *   (profilePoints in scripts/lib/jev-points.mjs). The OMC_JEV entries decide the
