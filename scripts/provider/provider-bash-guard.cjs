@@ -23,7 +23,7 @@
 // The stop rule and the environment rule are text rules without any reading of shell syntax. When the text of a command holds, anywhere (also in quotes,
 // a here-document, a commit message, after a redirect or a path), a word that ends or stops processes, units, sessions or the machine (STOP_WORDS: kill, pkill,
 // killall, systemctl, loginctl, tmux, cgroup.kill, cgroup.freeze, sysrq and the like) or a word that prints the environment (env, printenv, export, declare, typeset,
-// set, compgen, environ, ANTHROPIC, ${!, /proc glob, ps with option e), the command is refused. The environment words are read in any letter case (ENV, Env:, gci env:, Get-Item Env:, Get-ChildItem env, Get-Variable, gv, dir variable:, GetEnvironmentVariable, GetEnvironmentVariables, %ANTHROPIC, SET), so the PowerShell, .NET and cmd forms are refused by the same rule as the shell words. The Windows and PowerShell killers (taskkill, Stop-Process, wmic process, net stop and the like) are refused by the same rule in any letter case, with an .exe suffix and behind a full path. The exceptions are whole-command patterns only: the worker channel
+// set, compgen, environ, ANTHROPIC, ${!, /proc glob, ps with an option word holding the letter e), the command is refused. The environment words are read in any letter case (ENV, Env:, gci env:, Get-Item Env:, Get-ChildItem env, Get-Variable, gv, dir variable:, GetEnvironmentVariable, GetEnvironmentVariables, %ANTHROPIC, SET), so the PowerShell, .NET and cmd forms are refused by the same rule as the shell words. The Windows and PowerShell killers (taskkill, Stop-Process, wmic process, net stop and the like) are refused by the same rule in any letter case, with an .exe suffix and behind a full path. The exceptions are whole-command patterns only: the worker channel
 // `omc team api`, kill [-SIGNAL] N with literal numbers above 1, one plain read-only tmux call, and literal environment assignments that print nothing (export NAME=value,
 // set -e, env NAME=value command; the exact lower-case spelling only, so SET -e or EXPORT FOO=1 hits the rule and has no exception), alone or chained with && or ; with a command that holds none of the words. A program word built by an expansion, a glob or a brace is refused too.
 // A word that a glob, a brace or an expansion can spell from pieces and that matches one of the two lists (k?ll, print?nv, {printenv,}) is refused wherever it stands (builtWordDenial).
@@ -99,10 +99,10 @@ const ENV_WORDS = ['env', 'printenv', 'export', 'declare', 'typeset', 'set', 'co
 const wordRegex = (words, flags = '') => new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\\s)-[A-Za-z]{1,8}))(?:${words.map(ESCAPE_RE).join('|')})(?![A-Za-z0-9_-])`, flags);
 const STOP_WORD = wordRegex(STOP_WORDS);
 const ENV_WORD = wordRegex(ENV_WORDS, 'i');
-const INIT_CALL = /(?:^|[\s;&|(])init\s+[0-6sSqQ](?=\s|$|[;&|)])/; // init 0 and init 6 stop the machine; the word init alone is too common (git init)
-const ENV_OTHER = [/ANTHROPIC/i, /\$\{!/, /\/proc\/[^\s;|&]*[*?[{]/, /(?:^|[\s;&|(])ps\s+[A-Za-z]*e[A-Za-z]*(?=\s|$|[;&|<>])/]; // the token name in any letter case, indirect expansion, a glob in /proc, ps with the BSD option e
+const INIT_CALL = /(?<![A-Za-z0-9_-])init\s+[0-6sSqQ](?=\s|$|[;&|)])/; // init 0 and init 6 stop the machine, also behind a path (/sbin/init 6); the word init alone is too common (git init)
+const ENV_OTHER = [/ANTHROPIC/i, /\$\{!/, /\/proc\/[^\s;|&]*[*?[{]/]; // the token name in any letter case, indirect expansion, a glob in /proc; ps with an option word holding e is read by psEnvironmentHit below
 const STOP_MESSAGE = (word) => `the command spells ${word}, a word that ends or stops processes, units, sessions or the machine, and the guard refuses such a word by text wherever it stands (also in quotes, a message, a path or after a redirect) without reading the command; instead use the one allowed form kill [-SIGNAL] <pid> with a literal number greater than 1 (kill 4242), search with the Read, Grep and Glob tools, choose another word in a commit message, or ask the lead to do it on the host`;
-const ENV_MESSAGE = 'the command holds a word that prints or names the environment of the session (env, printenv, export, declare, typeset, set, compgen, environ, the PowerShell, .NET and cmd forms Env:, Get-Variable, gv, variable:, GetEnvironmentVariable, GetEnvironmentVariables, and ANTHROPIC, all read in any letter case, ${!, a /proc glob, ps with option e), which holds the provider key (ANTHROPIC_AUTH_TOKEN), and the guard refuses such a word by text wherever it stands; instead name the one value you need literally, use the forms that print nothing (export NAME=value, set -eu, env NAME=value command), use the Read and Grep tools for files, or ask the lead for the value';
+const ENV_MESSAGE = 'the command holds a word that prints or names the environment of the session (env, printenv, export, declare, typeset, set, compgen, environ, the PowerShell, .NET and cmd forms Env:, Get-Variable, gv, variable:, GetEnvironmentVariable, GetEnvironmentVariables, and ANTHROPIC, all read in any letter case, ${!, a /proc glob, ps with an option word that holds the letter e), which holds the provider key (ANTHROPIC_AUTH_TOKEN), and the guard refuses such a word by text wherever it stands; instead name the one value you need literally, use the forms that print nothing (export NAME=value, set -eu, env NAME=value command), use the Read and Grep tools for files, or ask the lead for the value';
 // Windows and PowerShell killers of processes, services and sessions: the same text rule over the whole text as the Unix words above, but the names are read in any letter case and with an
 // .exe suffix (TASKKILL.EXE, also behind a full Windows path such as C:\Windows\System32\taskkill.exe, whose backslashes this rule keeps), and the tools that end only with the right
 // object count as a pair of words anywhere in the text (wmic with process, Invoke-CimMethod or Invoke-WmiMethod with Terminate, sc or net with stop).
@@ -127,6 +127,22 @@ const LITERAL_VALUE = '[A-Za-z0-9_./:@%+,=-]*';
 const ASSIGNMENT_LIST = `[A-Za-z_][A-Za-z0-9_]*=${LITERAL_VALUE}(?: [A-Za-z_][A-Za-z0-9_]*=${LITERAL_VALUE})*`;
 const QUIET_ENV_STATEMENTS = [new RegExp(`^export ${ASSIGNMENT_LIST}$`), new RegExp(`^(?:declare|typeset)(?: -[riaAlug]+)* ${ASSIGNMENT_LIST}$`), /^set(?: [-+][euxvCfao]+(?: (?:pipefail|errexit|nounset|xtrace))?)+$/];
 const ENV_COMMAND = new RegExp(`^env ${ASSIGNMENT_LIST} ([A-Za-z0-9_./][A-Za-z0-9_./-]*(?: [A-Za-z0-9_./:=+,@% -]*)?)$`); // the exception needs a real command: the first word holds no = and starts with no -, so the last assignment (env FOO=1 BAR=2) is no command
+// `ps` with the environment option: the word ps in any letter case, with an .exe suffix and also behind a path (/usr/bin/ps, ./ps, C:\Tools\PS.exe), followed in the same
+// statement by an option word that holds the letter e (eww, aux e, -e, -ef, --format e): every such spelling shows the environment of the processes (procps:
+// e "show the environment after command"), which holds the provider key. The option words are the words with a leading dash and the bare letter words; an
+// argument or a word of another statement is not read, so ps -o pid,comm and ps aux | grep node pass. The price is that a harmless option word holding e is refused too, so ps -ef is refused as well.
+const PS_WORD = /(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\s)-[A-Za-z]{1,8}))ps(?:\.exe)?(?![A-Za-z0-9_-])/i;
+const psEnvironmentHit = (text) => {
+  for (const statement of text.split(/&&|\|\||[;|&\n()]/)) {
+    const words = statement.trim().split(/\s+/).filter(Boolean);
+    let psSeen = false;
+    for (const w of words) {
+      if (!psSeen) { if (PS_WORD.test(w)) psSeen = true; continue; }
+      if ((w.startsWith('-') || /^[A-Za-z][A-Za-z0-9]*$/.test(w)) && /e/i.test(w)) return true;
+    }
+  }
+  return false;
+};
 const stopHit = (text, winText = text) => {
   const stop = STOP_WORD.exec(text);
   if (stop) return STOP_MESSAGE(stop[0]);
@@ -134,7 +150,7 @@ const stopHit = (text, winText = text) => {
   if (windows) return WINDOWS_STOP_MESSAGE(windows);
   const initCall = INIT_CALL.exec(text);
   if (initCall) return STOP_MESSAGE('init');
-  return ENV_WORD.test(text) || ENV_OTHER.some((re) => re.test(text)) ? ENV_MESSAGE : null;
+  return ENV_WORD.test(text) || ENV_OTHER.some((re) => re.test(text)) || psEnvironmentHit(text) || (winText !== text && psEnvironmentHit(winText)) ? ENV_MESSAGE : null;
 };
 // One statement of a chain: a literal environment assignment that prints nothing is no hit; `env NAME=value command` is judged by the command behind it, and a real command it must be: the first word holds no = and does not start with -.
 const quietEnvStatement = (statement) => {
