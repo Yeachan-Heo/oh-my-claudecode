@@ -6,7 +6,8 @@
  * scripts/lib/jev-breaker.mjs and the last rows of shadow.jsonl and of its rotated archives. It sends no request and never prints the API
  * key, only whether one is set. Every value it returns passes withholdKeyFragments, and every line of its text passes
  * shownLine, and so is the error line as a whole, so a path, a log value or a label that holds part of the key is not
- * shown either. A notice that the state
+ * shown either. Its JSON prints the literal null in place of the object when a property name holds part of the key (shownJson).
+ * A notice that the state
  * directories both exist passes keyCheckedWarning before it is printed.
  */
 
@@ -41,6 +42,7 @@ export interface JevSettingsFile {
 
 export interface JevPointStatus {
   name: string;
+  /** When the API key equals a state, this holds the withheld placeholder instead (withholdKeyFragments). */
   state: JevPointState;
   /** The point's status in the registry, or null when the registry does not list it. */
   registryStatus: RegistryStatus | null;
@@ -49,10 +51,16 @@ export interface JevPointStatus {
 }
 
 export interface JevStatus {
-  /** The most active state of any point; `off` when Jev is disabled. */
+  /**
+   * The most active state of any point; `off` when Jev is disabled. When the API key equals a state, this holds the withheld
+   * placeholder instead (withholdKeyFragments).
+   */
   state: JevPointState;
   /** Why no point runs, or null when at least one point runs. */
   reason: string | null;
+  /**
+   * 'set' or 'missing'. When the API key equals 'set', this holds the withheld placeholder instead (withholdKeyFragments).
+   */
   apiKey: 'set' | 'missing';
   /** The endpoint without credentials, query or fragment. */
   endpoint: string;
@@ -124,11 +132,12 @@ export function displayEndpoint(endpoint: string): string {
  * The placeholder candidates, in order of preference. A text that holds part of the API key is replaced by the first candidate
  * that holds no part of that key (withheldText). The candidates use different characters.
  */
-const WITHHELD_CANDIDATES = ['[withheld]', '***', '###', '~~~'];
+const WITHHELD_CANDIDATES = ['[withheld]', '***'];
 
 /**
  * What a text that holds part of the API key shows in place of it: the first candidate that holds no part of the key, or the
- * empty text when none does.
+ * empty text when none does. The empty text is reachable only when the threshold of holdsPartOfKey changes: at 8 characters, a
+ * key that holds '***' is shorter than 8 characters, and no such key holds '[withheld]', so one candidate is always free.
  */
 export function withheldText(apiKey: string | null): string {
   return WITHHELD_CANDIDATES.find((candidate) => !holdsPartOfKey(candidate, apiKey)) ?? '';
@@ -143,8 +152,8 @@ export function shownUnlessKey(text: string, apiKey: string | null): string {
  * The check of the values the Jev commands return or print: at any depth of `value`, a string or a number that holds part
  * of the API key becomes the placeholder (a number as its digits). Every value is checked, the fixed ones too: a state, a
  * status, a name, an id and the key's presence. Booleans and null pass unchanged, and `value` is not changed. Property
- * names are not checked, so the shape of the object does not depend on the key. A text that is composed from several
- * fields is checked where it is printed (renderJevStatus, renderChecks).
+ * names are not replaced: shownJson prints the literal null in place of the JSON text when a name holds part of the key.
+ * A text that is composed from several fields is checked where it is printed (renderJevStatus, renderChecks).
  */
 export function withholdKeyFragments<T>(value: T, apiKey: string | null): T {
   return withheld(value, apiKey) as T;
@@ -158,6 +167,23 @@ function withheld(value: unknown, apiKey: string | null): unknown {
     return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, withheld(item, apiKey)]));
   }
   return value;
+}
+
+/**
+ * The JSON text as it may be shown: the text itself, or the literal `null` when a property name at any depth holds part of the
+ * API key. A name is not replaced, since it is the shape of the object; the values are checked by withholdKeyFragments. The
+ * exit code of the command does not change, and nothing else is printed.
+ */
+export function shownJson(value: unknown, apiKey: string | null): string {
+  return namesHoldPartOfKey(value, apiKey) ? 'null' : JSON.stringify(value, null, 2);
+}
+
+function namesHoldPartOfKey(value: unknown, apiKey: string | null): boolean {
+  if (Array.isArray(value)) return value.some((item) => namesHoldPartOfKey(item, apiKey));
+  if (value !== null && typeof value === 'object') {
+    return Object.entries(value).some(([name, item]) => holdsPartOfKey(name, apiKey) || namesHoldPartOfKey(item, apiKey));
+  }
+  return false;
 }
 
 /**
@@ -438,7 +464,7 @@ export async function jevStatusCommand(options: { json?: boolean }): Promise<num
     const source = jevEnvironment(process.env);
     apiKey = source.env.TYPESAFE_API_KEY || null;
     const status = collectJevStatus(source.env, Date.now(), JEV_POINTS, source.settingsFile);
-    console.log(options.json ? JSON.stringify(status, null, 2) : renderJevStatus(status, apiKey));
+    console.log(options.json ? shownJson(status, apiKey) : renderJevStatus(status, apiKey));
     return 0;
   } catch (err) {
     const detail = withholdKeyFragments(err instanceof Error ? err.message : String(err), apiKey);

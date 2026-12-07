@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { breakerSettings, minuteKey } from '../../../scripts/lib/jev-breaker.mjs';
 import { parseJevConfig } from '../../hooks/jev/config.js';
 import { WORKSPACE_MARKER } from '../../lib/worktree-paths.js';
-import { collectJevStatus, holdsPartOfKey, jevEnvironment, jevStatusCommand, renderJevStatus, shownLine, withheldText, withholdKeyFragments, type JevRegistry } from '../commands/jev-status.js';
+import { collectJevStatus, holdsPartOfKey, jevEnvironment, jevStatusCommand, renderJevStatus, shownJson, shownLine, withheldText, withholdKeyFragments, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-test-SECRET-KEY-8f3a2c91';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
@@ -1162,6 +1162,43 @@ describe('a key equal to a word the status prints', () => {
     const text = renderJevStatus(status, 'off');
     expect(text).toMatch(/^  intent\s+\[withheld\]\s+retired$/m);
     expect(text).not.toContain('retired, enabled');
+  });
+});
+
+describe('a key equal to a JSON property name of the status', () => {
+  it.each(['points', 'endpoint', 'lastServed'])('prints the literal null with exit code 0 and no message when the key is the property name %s', async (key) => {
+    stubJevEnv({ TYPESAFE_API_KEY: key, OMC_JEV: 'intent:active' });
+    const printed: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(' '));
+    });
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+
+    expect(await jevStatusCommand({ json: true })).toBe(0);
+
+    expect(printed).toEqual(['null']);
+    expect(errors).toEqual([]);
+  });
+
+  it('prints the object as before when the key equals no property name', async () => {
+    stubJevEnv({ TYPESAFE_API_KEY: 'unrelated-key-0987', OMC_JEV: 'intent:active' });
+    const printed: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(' '));
+    });
+
+    expect(await jevStatusCommand({ json: true })).toBe(0);
+
+    expect(JSON.parse(printed.join('\n'))).toMatchObject({ state: 'active', apiKey: 'set' });
+  });
+
+  it('finds a property name at any depth, in objects and in arrays, and prints the object when no name holds the key', () => {
+    expect(shownJson({ model: { lastServed: null } }, 'lastServed')).toBe('null');
+    expect(shownJson({ items: [{ endpoint: 'x' }] }, 'endpoint')).toBe('null');
+    expect(shownJson({ items: [{ endpoint: 'x' }] }, 'unrelated-key-0987')).toBe(JSON.stringify({ items: [{ endpoint: 'x' }] }, null, 2));
   });
 });
 

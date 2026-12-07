@@ -8,7 +8,8 @@
  * answer names is shown as the log shows it (servedModelForLog), or withheld when it holds the key
  * or is not a plain name; it is compared with the calibration version of the enabled points
  * (scripts/lib/jev-points.mjs). Every check passes withholdKeyFragments before it is returned, so its id, status and message
- * are checked whatever the field. Every line of the text, the heading and the error line pass shownLine, so no line shows a
+ * are checked whatever the field. The JSON output prints the literal null when a property name holds part of the key (shownJson).
+ * Every line of the text, the heading and the error line pass shownLine, so no line shows a
  * part of the key. A notice that the state
  * directories both exist passes keyCheckedWarning before it is printed.
  */
@@ -18,7 +19,7 @@ import { parseJevConfig, type JevConfig } from '../../hooks/jev/config.js';
 import { serializeQuestions } from '../../hooks/jev/client.js';
 import type { JevQuestions } from '../../hooks/jev/types.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
-import { displayEndpoint, jevEnvironment, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownLine, shownUnlessKey, holdsPartOfKey, withholdKeyFragments, type JevPointStatus, type JevRegistry, type JevSettingsFile } from './jev-status.js';
+import { displayEndpoint, jevEnvironment, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownJson, shownLine, shownUnlessKey, holdsPartOfKey, withholdKeyFragments, type JevPointStatus, type JevRegistry, type JevSettingsFile } from './jev-status.js';
 
 const PROBE_QUESTIONS: JevQuestions = {
   probe: {
@@ -43,7 +44,10 @@ export type JevCheckId = 'key' | 'points' | 'endpoint' | 'probe' | 'model';
 
 export interface JevCheck {
   id: JevCheckId;
-  /** info: a fact that needs no action (an unrecorded calibration version); warn: a problem; skip: the probe was not sent. */
+  /**
+   * info: a fact that needs no action (an unrecorded calibration version); warn: a problem; skip: the probe was not sent.
+   * When the API key equals one of these words, this holds the withheld placeholder instead (withholdKeyFragments).
+   */
   status: 'ok' | 'info' | 'warn' | 'skip';
   message: string;
 }
@@ -343,6 +347,6 @@ export async function doctorJevCommand(
     console.error(shownLine(`[OMC] Failed to load Jev configuration: ${detail}`, apiKey));
     return 1;
   }
-  console.log(options.json ? JSON.stringify({ checks }, null, 2) : renderChecks(checks, apiKey));
+  console.log(options.json ? shownJson({ checks }, apiKey) : renderChecks(checks, apiKey));
   return 0;
 }

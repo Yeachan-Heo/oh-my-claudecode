@@ -791,6 +791,16 @@ describe('a key equal to a word the doctor prints', () => {
   });
 });
 
+describe('a key equal to a JSON property name of the doctor', () => {
+  it.each(['checks', 'message'])('prints the literal null with exit code 0 when the key is the property name %s, the second one at depth 2', async (key) => {
+    expect(await printedFor(key, true)).toBe('null');
+  });
+
+  it('prints the checks as an object when the key equals no property name', async () => {
+    expect(JSON.parse(await printedFor('unrelated-key-0987', true))).toMatchObject({ checks: expect.any(Array) });
+  });
+});
+
 describe('omc doctor jev (Commander)', () => {
   const originalSkipParse = process.env.OMC_CLI_SKIP_PARSE;
 
