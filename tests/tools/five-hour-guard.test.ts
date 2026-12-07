@@ -5269,12 +5269,15 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
-  it('an option of env that takes an operand ends its cluster: `env -uhttpproxy audit` and `env -ui audit` clear nothing (the PATH of the command is kept), while `env -iu PATH audit` and `env -iuPATH audit` clear the environment (the program is looked up on the default path)', () => {
+  it.skipIf(process.platform === 'win32')('an option of env that takes an operand ends its cluster: `env -uhttpproxy audit` and `env -ui audit` clear nothing (the PATH of the command is kept, the program of another hook in it is found, and the file of the guard outside it is intact: status 0), while `env -iu PATH audit` and `env -iuPATH audit` clear the environment (the program is looked up on the default path, where an absent file of the guard refuses the start: status 2, "comes before the program")', () => {
     const f = fixture('env-cluster', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const bin = join(f.dir, 'hooks');
     mkdirSync(bin);
+    writeFileSync(join(bin, 'audit'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });   // the program of another hook, in the PATH of the command
     const system = join(f.dir, 'system-bin');
     mkdirSync(system);
+    const state = join(f.dir, 'audit');   // the file of the guard, outside every PATH of the command, holds foreign text
+    writeFileSync(state, 'not the output of the guard\n', 'utf8');
     const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
     const driver = ['import os, runpy, sys', 'real, system = os.confstr, sys.argv[1]', "os.confstr = lambda name: system if name == 'CS_PATH' else real(name)", 'sys.argv = sys.argv[2:]', "runpy.run_path(sys.argv[0], run_name='__main__')"].join('\n');
     const start = (command: string, file: string) => {
@@ -5283,8 +5286,6 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       return runPyCode(driver, [system, GUARD, '--config', f.cfg, '--once']);
     };
     for (const command of [`PATH=${bin} env -uhttpproxy audit`, `PATH=${bin} env -ui audit`]) {
-      const state = join(bin, 'audit');
-      writeFileSync(state, 'not the output of the guard\n', 'utf8');
       const r = start(command, state);
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
       expect(readText(state), `${command}: the file of the guard is intact`).toBe('not the output of the guard\n');
@@ -5293,10 +5294,11 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       const r = start(command, join(system, 'audit'));
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, command).toMatch(/comes before the program/);
+      expect(existsSync(join(system, 'audit')), `${command}: no file of the guard is written in the default path`).toBe(false);
     }
   });
 
-  it('a word that the scan cannot read to its end and that names a file of the guard by a path only the session knows (`$DIR/audit`, `"$AUDIT"` as a program) refuses the absent file of the guard that matches its last part (status 2, "may name"); the same word as an argument (`jq . "$AUDIT"`) refuses nothing (status 0), and a file of the guard with a name that the path does not end in is no refusal', () => {
+  it('a word that the scan cannot read to its end and that names a file of the guard by a path with a fixed name at its end (`"$FHG_UNSET_DIR/audit"`, `${FHG_UNSET_DIR}audit`) refuses the absent file of that name (status 2, "may name"); a last part that is only a parameter (`"$AUDIT"`, as a program or as an argument) names no file of the guard by its name, so with an absent file that is no refusal (status 0); a file of the guard with a name that the path does not end in is no refusal (status 0)', () => {
     const f = fixture('unread-path-word', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
     const state = join(f.dir, 'audit');   // absent: the guard may write it here
@@ -5305,14 +5307,17 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: file, log_file: f.log, settings_file: f.settings }), 'utf8');
       return runSync(GUARD, ['--config', f.cfg, '--once'], { env: { ...ENV, FHG_UNSET_DIR: '' } });
     };
-    for (const command of ['"$FHG_UNSET_DIR/audit"', '${FHG_UNSET_DIR}audit', '"$AUDIT"']) {
+    for (const command of ['"$FHG_UNSET_DIR/audit"', '${FHG_UNSET_DIR}audit']) {
       const r = start(command, state);
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, command).toMatch(/cannot be read to its end and may name/);
       expect(existsSync(state), `${command}: no file of the guard is written`).toBe(false);
     }
-    const argument = start('jq . "$AUDIT"', state);
-    expect(argument.status, `an argument of a word that is only read: ${argument.stdout}${argument.stderr}`).toBe(0);
+    for (const command of ['"$AUDIT"', 'jq . "$AUDIT"']) {
+      const r = start(command, state);
+      expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
+      expect(r.stderr, `${command}: no name is given`).not.toMatch(/may name/);
+    }
     const other = start('"$FHG_UNSET_DIR/other"', state);
     expect(other.status, `a name the path does not end in: ${other.stdout}${other.stderr}`).toBe(0);
   });
