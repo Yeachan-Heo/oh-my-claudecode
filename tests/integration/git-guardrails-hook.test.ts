@@ -496,6 +496,7 @@ describe('git-guardrails hook', () => {
     // The same text in double quotes, in a here-document body and in an arithmetic expansion is text, which bash does not run; the ordinary
     // expansions of ${...} and $[...] pass as well.
     'echo "${x:-<(git push origin main)}"',
+    'echo "${x:-<(sort a)}"',
     "cat <<EOF\ndon't ${x:-<(git push origin main)}\nEOF",
     'echo $[1<(2)]',
     'echo $(( ${x:-<(2)} ))',
@@ -603,6 +604,7 @@ describe('git-guardrails hook', () => {
     ["cat <<EOF\ndon't\nEOF\necho ${x:->(git push origin main)}", 'ambiguous arithmetic end to inspect'],
     ["cat <<EOF\ndon't\nEOF\necho ${x:-<\\\n(git push origin main)}", 'ambiguous arithmetic end to inspect'],
     ["cat <<EOF\ndon't\nEOF\necho ${x:-${y:-<(git push origin main)}}", 'ambiguous arithmetic end to inspect'],
+    ['echo ${x:-<(sort a)}', 'ambiguous arithmetic end to inspect'],
     // A $'...' in a parameter operand of a here-document body or of $[...] is data for bash where its apostrophe is not a quote, so a
     // substitution in it runs. The splitter reads that apostrophe as a quote and finds nothing, so the second detector refuses the text
     // as ambiguous, with the arithmetic label that the other $' openers use. The first row is the example of the review.

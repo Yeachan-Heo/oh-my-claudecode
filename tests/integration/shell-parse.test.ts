@@ -446,6 +446,17 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash('cat <<EOF\n${x:-<(git push origin main)}\nEOF\n').errors).toEqual([]);
     expect(tokenizeBash('echo $[1<(git push origin main)]').errors).toEqual([]);
     expect(tokenizeBash('echo $(( ${x:-<(2)} ))').errors).toEqual([]);
+    // The other operators of a parameter expansion read the same way: a '<(' there is refused at its '<' (index 10; 9 after '#').
+    expect(tokenizeBash('echo ${x:+<(git push origin main)}').errors).toContainEqual({ kind: 'ambiguous', what: '<(', start: 10 });
+    expect(tokenizeBash('echo ${x:=<(git push origin main)}').errors).toContainEqual({ kind: 'ambiguous', what: '<(', start: 10 });
+    expect(tokenizeBash('echo ${x#<(git push origin main)}').errors).toContainEqual({ kind: 'ambiguous', what: '<(', start: 9 });
+    expect(tokenizeBash('echo ${x:-<(sort a)}').errors).toContainEqual({ kind: 'ambiguous', what: '<(', start: 10 });
+    // Double quotes inside ${...} are quoted text, and the probe of $[...] drops the error of its unquoted reading: no error in these.
+    expect(tokenizeBash('echo ${x:-"<(sort a)"}').errors).toEqual([]);
+    expect(tokenizeBash('echo "${x:-<(sort a)}"').errors).toEqual([]);
+    expect(tokenizeBash('echo $[ ${x:-<(2)} ]').errors).toEqual([]);
+    // A command substitution in double quotes is read as a command list, so its unquoted ${...} is refused at the '<' (index 18).
+    expect(tokenizeBash('echo "$(echo ${x:-<(cmd)})"').errors).toContainEqual({ kind: 'ambiguous', what: '<(', start: 18 });
     // A command substitution inside ${...} is a command list of its own, where its '<(' is read; a quoted '<(' and an escaped '<' are text.
     expect(tokenizeBash('echo ${x:-$(cat <(git push origin main))}').errors).toEqual([]);
     expect(tokenizeBash("echo ${x:-'<(git push origin main)'}").errors).toEqual([]);

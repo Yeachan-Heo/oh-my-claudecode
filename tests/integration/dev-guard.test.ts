@@ -61,8 +61,6 @@ const BLOCKED: string[] = [
   // subshells, groups, substitutions, control flow
   '(rm /dev/null)', '{ rm /dev/null; }', 'echo $(rm /dev/null)', 'echo `rm /dev/null`', 'echo "$(rm /dev/null)"', 'x=$(rm -f /dev/null)',
   'if true; then rm /dev/null; fi', 'for i in 1; do rm /dev/null; done', 'cat <(rm /dev/null)', 'echo ${x:-$(rm /dev/null)}',
-  // a process substitution in an unquoted ${...}: bash runs it and this reader does not read it there, so the text is refused whole
-  'echo ${x:-<(rm /dev/null)}', 'echo ${x:->(rm /dev/null)}', 'echo ${x:-<\\\n(rm /dev/null)}', 'echo ${x:-${y:-<(rm /dev/null)}}',
   // a backslash-newline between $ and ( or { is joined by bash into a substitution or an expansion, so the write in it runs
   'echo "$\\\n(rm /dev/null)"', 'echo $\\\n(rm /dev/null)', 'echo "$\\\n{x:-$(rm /dev/null)}"', 'cat <<EOF\n$\\\n(rm /dev/null)\nEOF',
   // bash -c, sh -c, eval, here-documents and here-strings to a shell, ssh
@@ -229,7 +227,7 @@ const BLOCKED: string[] = [
 // Commands the guard must let through. Text only, never executed.
 const ALLOWED: string[] = [
   // a process substitution in double quotes or in an arithmetic expansion is text, and no write runs
-  'echo "${x:-<(rm /dev/null)}"', 'echo $[1<(2)]', 'echo $(( ${x:-<(2)} ))',
+  'echo "${x:-<(rm /dev/null)}"', 'echo $[1<(2)]', 'echo $(( ${x:-<(2)} ))', 'echo "${x:-<(sort a)}"', 'echo $[ ${x:-<(2)} ]',
   // a joined $( ) that redirects to an allowed sink stays allowed
   'echo "$\\\n(echo x > /dev/null)"',
   // redirects to the allowed sinks
@@ -1258,6 +1256,16 @@ describe('/dev guard: a text the tokenizer cannot read to its end is refused', (
     // the single-quoted text holds the expression with a backslash-newline: the nested text is ambiguous, and bash joins it and runs the substitution
     expect(check("bash -c 'echo $(( \"$(rm /dev/null)\" )\\\n)'").reason).toContain('ambiguous arithmetic end to inspect');
     expect(check("eval 'echo $(( \"$(rm /dev/null)\" )\\\n)'").reason).toContain('ambiguous arithmetic end to inspect');
+  });
+
+  it('refuses a process substitution in an unquoted ${...}: the tokenizer does not read it there, so the text is refused whole', () => {
+    // bash runs the substitution in the word of ${x:-...}; the same text in double quotes or in $[...] is text (the ALLOWED list pins those)
+    for (const command of ['echo ${x:-<(rm /dev/null)}', 'echo ${x:->(rm /dev/null)}', 'echo ${x:-<\\\n(rm /dev/null)}', 'echo ${x:-${y:-<(rm /dev/null)}}', 'echo ${x:-<(sort a)}']) {
+      const result = check(command);
+      expect(result, command).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+      expect(result.reason, command).toContain('ambiguous arithmetic end to inspect');
+    }
+    expect(check("bash -c 'echo ${x:-<(rm /dev/null)}'").reason).toContain('ambiguous arithmetic end to inspect');
   });
 
   it('allows the ordinary commands of the same shapes', () => {
