@@ -4491,7 +4491,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
-  it('a program name that the scan knows, behind a PATH that is partly not known (`PATH=$FHG_UNSET_DIR:dir audit`), refuses only a file of the guard of that name that does not exist yet in a known directory before the program; otherwise the command is not read to its end, and a file of the guard with another name, or the lock of a state file of that name, is not refused for it', () => {
+  it('a program name that the scan knows, behind a PATH that is partly not known (`PATH=$FHG_UNSET_DIR:dir audit`), refuses a file of the guard of that name that does not exist yet in a known directory before the program, with the other files of the guard that do not exist yet in those directories; otherwise the command is not read to its end, and a file of the guard with another name, or the lock of a state file of that name, is not refused for it', () => {
     const f = nearLimit('shadow-partly-known-name', 50);
     const shadow = join(f.dir, 'shadow-bin');   // a known directory of the PATH of the command that holds no file of the guard yet
     const usr = join(f.dir, 'usr-bin');   // a known directory of that PATH with the program of another hook in it
