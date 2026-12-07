@@ -106,11 +106,24 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash('cat <<EOF\nab\\\nEOF\necho done\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 4 });
     // A delimiter with a backslash-newline is ambiguous, whatever its body holds: bash joins it, and the quoting it gets is not decided here.
     expect(tokenizeBash("cat <<EO\\\nF\ndon't\n$(git push origin main)\nEOF\n").errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 6 });
-    // Inside $( ) 'EO\' and 'F)' join into 'EOF)' for bash; this lexer does not join there, so the body has no closing line.
+    // Inside $( ) 'EO\' and 'F)' join into 'EOF)' for bash, which closes the $( ) there. This lexer reads the raw 'F)' (no closing line) and the joined 'EOF)' (a closing line): the readings differ, so the text is ambiguous.
     expect(tokenizeBash('x=$(cat <<EOF\nEO\\\nF)\necho done\n').heredocs[0]).toMatchObject({ terminated: false });
-    // 'ab\' and 'EOF)' do not join into the closing line for this lexer: the raw 'EOF)' closes the body and 'echo done' is a command.
+    expect(tokenizeBash('x=$(cat <<EOF\nEO\\\nF)\necho done\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 8 });
+    // 'ab\' and 'EOF)': bash joins them into 'abEOF)', which is no closing line, so the body runs on. This lexer closes at the raw 'EOF)' line, and the readings differ: ambiguous.
     expect(tokenizeBash('x=$(cat <<EOF\nab\\\nEOF)\necho done\n').heredocs[0]).toMatchObject({ terminated: true, body: 'ab\\\n' });
-    expect(tokenizeBash('x=$(cat <<EOF\nab\\\nEOF)\necho done\n').errors).toEqual([]);
+    expect(tokenizeBash('x=$(cat <<EOF\nab\\\nEOF)\necho done\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 8 });
+  });
+
+  it('marks a here-document delimiter with a backslash-newline ambiguous wherever it stands', () => {
+    // The operator <<- and the quotes around the word do not change the rule: the word holds the backslash-newline.
+    expect(tokenizeBash('cat <<-EO\\\nF\nhi\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 7 });
+    expect(tokenizeBash("cat <<'EO\\\nF'\nhi\n").errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 6 });
+    expect(tokenizeBash('cat <<"EO\\\nF"\nhi\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 6 });
+    // Inside $( ), and in a backtick text (the error reaches the parent with its kind and what), the same word is refused.
+    expect(tokenizeBash('x=$(cat <<EO\\\nF\nhi\n)').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 10 });
+    expect(tokenizeBash('echo `cat <<EO\\\nF\nhi\n`').errors).toContainEqual(expect.objectContaining({ kind: 'ambiguous', what: '<<' }));
+    // In the body of an unquoted here-document, the $( ) of the body is read by the same lexer.
+    expect(tokenizeBash('cat <<EOF\nx $(cat <<EO\\\nF)\nEOF\n').errors).toContainEqual(expect.objectContaining({ kind: 'ambiguous', what: '<<' }));
   });
 
   it('reports an unterminated quote and ends the word at the end of the text', () => {

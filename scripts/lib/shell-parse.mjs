@@ -69,6 +69,11 @@ function endsInContinuation(text) {
   return count % 2 === 1;
 }
 
+// True when the line closes a here-document inside $( ): the delimiter, then blanks and the ')' that closes the $( (bash ends the body there, with a warning).
+function closesWithParen(line, delimiter) {
+  return delimiter !== '' && line.startsWith(delimiter) && /^[ \t]*\)/.test(line.slice(delimiter.length));
+}
+
 class BashLexer {
   constructor(src, level = 0) {
     this.s = String(src ?? '');
@@ -215,13 +220,15 @@ class BashLexer {
         const line = s.slice(pos, lineEnd);
         const check = h.strip ? line.replace(/^\t+/, '') : line;
         const rawCloses = check === h.delimiter || check === `${h.delimiter}\r`;
+        const rawParen = this.depth > 0 && closesWithParen(check, h.delimiter);
         // bash removes a backslash-newline of an unquoted body before it compares a line with the delimiter; this reader compares the raw
         // lines. Where the two readings end the body on different lines, the body is ambiguous (what: '<<'): the joined line that bash
         // closes on is not the one read here, or the raw closing line is joined to the line before it.
         const continued = !h.quoted && endsInContinuation(check);
         const logical = joined === null ? check : joined + check;
         joined = continued ? (joined ?? '') + check.slice(0, -1) : null;
-        if (!continued && !mismatch && (logical === h.delimiter || logical === `${h.delimiter}\r`) !== rawCloses) {
+        const logicalCloses = logical === h.delimiter || logical === `${h.delimiter}\r` || (this.depth > 0 && closesWithParen(logical, h.delimiter));
+        if (!continued && !mismatch && logicalCloses !== (rawCloses || rawParen)) {
           mismatch = true;
           this.errors.push({ kind: 'ambiguous', what: '<<', start: h.redirStart });
         }
@@ -231,8 +238,9 @@ class BashLexer {
           next = lineEnd < this.n ? lineEnd + 1 : this.n;
           break;
         }
-        // Inside $(...) bash also ends the body at "EOF)" (with a warning, but the command works): the ')' closes the $(.
-        if (this.depth > 0 && h.delimiter && check.startsWith(h.delimiter) && /^[ \t]*\)/.test(check.slice(h.delimiter.length))) {
+        // Inside $(...) bash also ends the body at the line EOF) (with a warning, but the command works): the ')' closes the $(. A continued
+        // line cannot close it, because bash joins it with the next line; the joined reading and this one are compared on the next line.
+        if (rawParen && !continued) {
           terminated = true;
           end = pos;
           next = s.indexOf(')', pos + (line.length - check.length) + h.delimiter.length);
