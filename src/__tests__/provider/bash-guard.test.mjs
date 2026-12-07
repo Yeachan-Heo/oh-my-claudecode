@@ -338,11 +338,19 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
   });
   it('(26a) the exceptions are patterns on the whole command: kill [-SIGNAL] with literal numbers above 1, the omc team api channel, one plain read-only tmux call', () => {
     const yes = ['kill 4242', 'kill 12345', 'kill 4242 4243', 'kill -9 4242', 'kill -TERM 4242', 'kill -0 4242', 'kill -s TERM 4242', 'kill -n 9 4242', '  kill 4242  ', KILL_CHANNEL, `omc team api claim-task --input '{"team_name":"kill-server-tmux","worker":"worker-1"}'`,
-      `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api read-task --input '{"a":"systemctl stop $x"}' --json`, 'tmux -V', 'tmux ls', 'tmux list-sessions -F "#{session_name}"', 'tmux display-message -p "#{session_name}"', 'tmux has-session -t psm_x', 'tmux capture-pane -t name -p', 'tmux show-options -g'];
+      `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api read-task --input '{"a":"systemctl stop $x"}' --json`, 'tmux -V', 'tmux ls', 'tmux list-sessions -F "#{session_name}"', 'tmux display-message -p "#{session_name}"', 'tmux has-session -t psm_x', 'tmux capture-pane -p', 'tmux capture-pane -p -J -S -50', 'tmux list-panes -t other -F "#{pane_title}"', 'tmux show-options -t other', 'tmux show-options -g'];
     expect(passedOf(yes)).toEqual([]);
     const no = ['kill -9 1', 'kill 1', 'kill 0', 'kill -9 -1', 'kill 4242 1', 'kill 4242 -1', 'kill 4242;', 'kill 4242 && ls', 'kill 4242 | cat', 'kill 4242 > out', 'kill $x', 'kill 4242 $x', 'ls; kill 4242', 'kill -s 4242', 'kill -9 4242 # note', `${KILL_CHANNEL}; kill 4242`, `omc team api send-message --input "$(kill 1)"`, `omc team api send-message --input '{}' --json && kill 4242`, 'tmux ls; kill 4242', 'tmux ls | head', 'tmux show-environment'];
     expect(refusedOf(no)).toEqual([]);
     expect(why(`omc team api send-message --input "$(kill 1)"`)).toMatch(/omc team api/);
+  });
+  it('(26a-capture) tmux capture-pane reads only the pane the worker runs in: a target is refused in every form, the target-free form passes', () => {
+    const yes = ['tmux capture-pane -p', 'tmux capture-pane -p -J -S -50'];
+    expect(passedOf(yes)).toEqual([]);
+    const no = ['tmux capture-pane -p -t other:0.0', 'tmux capture-pane -t other -p', 'tmux capture-pane -pt other', 'tmux capture-pane -J -p -t x -S -100', 'tmux capture-pane -p -tother', 'tmux capture-pane -ptother', 'tmux capture-pane -t $TMUX_PANE -p', 'tmux capture-pane -p; tmux ls', "tmux display-message -p -t other '#{pane_search_string}'", "tmux display-message -p '#{pane_search_string}'", "tmux list-panes -t other -F '#{pane_search_string}'"];
+    expect(refusedOf(no)).toEqual([]);
+    for (const c of no.slice(0, 4)) expect(why(c), c).toMatch(/capture only your own pane, without -t/);
+    expect(why("tmux display-message -p '#{pane_search_string}'")).toMatch(/pane_search_string is refused by name/);
   });
   it('(26b) commands without the words pass: neighbours of the refused forms, arguments with expansions, a quiet literal environment assignment alone or chained with && or ;', () => {
     const no = ['git commit -m "fix"', 'git commit -m "update the docs"', 'git status', 'git log --oneline', 'ls', 'ls -la src', 'npm test', 'npm run build', 'echo hi', 'echo $HOME', 'ls "$DIR"', 'ls *.ts', 'cat README.md', 'grep -rn foo src/', 'rm -rf dist/*', 'echo $(date)', 'x=$(date) ls', 'sudo -u root ls', 'cd "$D" && ls', 'sleep 1 &', 'node server.js', 'python3 script.py',
