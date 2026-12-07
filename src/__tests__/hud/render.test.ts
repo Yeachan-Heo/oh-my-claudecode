@@ -1101,6 +1101,67 @@ describe('Jev element', () => {
     );
   });
 
+  const openBreakerState = (): JevLiveState => ({
+    points: [{ name: 'intent', state: 'active' }],
+    breaker: undefined,
+    open: { until: NOW + 600_000, reason: 'transient', since: NOW },
+  });
+
+  const withWidth = (config: HudConfig, maxWidth: number, wrapMode: 'truncate' | 'wrap'): HudConfig => ({
+    ...config,
+    maxWidth,
+    wrapMode,
+    elements: { ...config.elements, maxOutputLines: 12 },
+  });
+
+  const plainMainLine = (output: string): string =>
+    stripAnsi(output.split('\n').find((line) => stripAnsi(line).includes('[OMC')) ?? '');
+
+  it('truncates the element without cutting an escape sequence, and never exceeds maxWidth', async () => {
+    const wide = await render(createJevContext(openBreakerState()), createJevConfig(true));
+    const maxWidth = stringWidth(wide.split('\n').find((line) => stripAnsi(line).includes('jev:')) ?? '') - 6;
+    const cut = await render(createJevContext(openBreakerState()), withWidth(createJevConfig(true), maxWidth, 'truncate'));
+
+    for (const line of cut.split('\n')) expect(stringWidth(line)).toBeLessThanOrEqual(maxWidth);
+    const cutJev = cut.split('\n').find((line) => stripAnsi(line).includes('jev:')) ?? '';
+    expect(stripAnsi(cutJev).endsWith('...')).toBe(true);
+    // Every escape character starts a complete SGR sequence (ESC [ digits and semicolons, then m).
+    expect(cutJev.split('\u001b').slice(1).every((part) => /^\[[0-9;]*m/.test(part))).toBe(true);
+  });
+
+  it('wraps the element as one piece in wrap mode, and no line exceeds maxWidth', async () => {
+    const output = await render(createJevContext(openBreakerState()), withWidth(createJevConfig(true), 60, 'wrap'));
+
+    for (const line of output.split('\n')) expect(stringWidth(line)).toBeLessThanOrEqual(60);
+    expect(
+      output.split('\n').some((line) => stripAnsi(line).includes('jev:1 active 0 shadow breaker open until 12:10')),
+    ).toBe(true);
+  });
+
+  it('places the element where elementOrder lists it, and after the listed elements when it is not listed', async () => {
+    const listed = plainMainLine(
+      await render(createJevContext(openBreakerState()), { ...createJevConfig(true), elementOrder: ['jev'] }),
+    );
+    expect(listed.indexOf('jev:')).toBeGreaterThanOrEqual(0);
+    expect(listed.indexOf('jev:')).toBeLessThan(listed.indexOf('[OMC'));
+
+    const unlisted = plainMainLine(
+      await render(createJevContext(openBreakerState()), { ...createJevConfig(true), elementOrder: ['omcLabel'] }),
+    );
+    expect(unlisted).toContain('jev:1 active 0 shadow');
+    expect(unlisted.indexOf('jev:')).toBeGreaterThan(unlisted.indexOf('[OMC'));
+  });
+
+  it('shows the element under layout.main only when layout.main lists it', async () => {
+    const layoutWith = (main: string[]): HudConfig =>
+      createJevConfig(true, { line1: DEFAULT_ELEMENT_ORDER.line1, main, detail: DEFAULT_ELEMENT_ORDER.detail });
+
+    expect(plainMainLine(await render(createJevContext(openBreakerState()), layoutWith(['omcLabel', 'model'])))).not.toContain('jev:');
+    expect(plainMainLine(await render(createJevContext(openBreakerState()), layoutWith(['omcLabel', 'jev'])))).toContain(
+      'jev:1 active 0 shadow',
+    );
+  });
+
   it('renders plain ASCII text once the color codes are removed', () => {
     const points: JevLiveState['points'] = [{ name: 'intent', state: 'active' }];
     const low = { until: NOW + 600_000, reason: 'transient', since: NOW, scope: 'low' as const };
