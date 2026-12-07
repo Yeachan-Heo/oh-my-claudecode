@@ -314,6 +314,7 @@ CHDIR_WORDS = frozenset({'-C', '--directory', '--chdir'})   # options of a wrapp
 
 CLEARS_ENV = re.compile(r'-|-[A-Za-z]*[iuc][A-Za-z]*|--i[a-z-]*|--u[a-z-]*(?:=.*)?')   # the options that clear the environment of a command (env -i, env -, env -u NAME, env --unset, env --ignore-environment, exec -c): the PATH of the settings goes with it
 SHELL_RESETS = frozenset({'popd', 'eval', 'source', '.', 'builtin'})   # words that change the directory of the shell in a way the scan does not read: popd returns to a directory that is not known, eval, source and `.` run what they are given, builtin may run a cd
+DEFINERS = frozenset({'function', 'trap', 'alias', 'eval', 'source', '.'})   # words that give the shell code that it runs or defines later (a function, a trap, an alias, what eval and source are given): a command with one of them may cd at any later point, so no cd of it counts
 
 
 class ScanIncomplete(Exception):
@@ -322,10 +323,19 @@ class ScanIncomplete(Exception):
 
 
 def command_word(words):
-    """The index of the word that a simple command runs, or None: the first word that is no operator, no NAME=value, no keyword of the shell and
-    no wrapper (`exec`, `command`, `env`, `time`, `nohup`) or option of a wrapper. Nothing else is recognised."""
-    wrapped = False
+    """The index of the word that a simple command runs, or None: the first word that is no operator, no NAME=value, no keyword of the shell,
+    no wrapper (`exec`, `command`, `env`, `time`, `nohup`) or option of a wrapper, and no redirection: an operator with `<` or `>` (not a process
+    substitution `<(`), the digits of a descriptor in front of it (`2>&1`), and the word after it, which is its file. Nothing else is recognised."""
+    wrapped = skip = False
     for i, word in enumerate(words):
+        if skip:
+            skip = False
+            continue
+        if is_operator(word) and ('<' in word or '>' in word) and not word.endswith('('):
+            skip = True
+            continue
+        if word.isdigit() and i + 1 < len(words) and is_operator(words[i + 1]) and ('<' in words[i + 1] or '>' in words[i + 1]) and not words[i + 1].endswith('('):
+            continue
         if is_operator(word) or word in SHELL_KEYWORDS or re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL):
             continue
         if word in SHELL_WRAPPERS:
@@ -333,6 +343,13 @@ def command_word(words):
         elif not (wrapped and word.startswith('-')):
             return i
     return None
+
+
+def unknown_run(words):
+    """Whether the program that a simple command runs is a word the scan cannot read: it holds a parameter, a backquote, braces, a glob pattern,
+    or a `[` that is more than the test command (`$CMD`, `{cd,dir}`). It may be cd, source or a function of the shell."""
+    run = command_word(words)
+    return run is not None and (any(c in words[run] for c in '$`{*?') or ('[' in words[run] and words[run] != '['))
 
 
 NAME_SETTERS = frozenset({'read', 'mapfile', 'readarray', 'getopts', 'let'})   # builtins that set the variable they are given by name, from input, from the options of the command or from an arithmetic expression (`let A=1+1`)
@@ -398,6 +415,10 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
     if os.sep in path or (os.altsep and os.altsep in path):
         if os.path.isabs(path) or (named and moved):
             return False
+        segments = path.split(os.sep)
+        lead = next((i for i, s in enumerate(segments) if s != '..'), len(segments))
+        if '..' in segments[lead:] and os.path.basename(path) and any(out.endswith(os.sep + key(os.path.basename(path))) for out in written):
+            return True   # a `..` after a name: the system goes up from the directory that a link leads to, which a lexical cut of the text does not follow (`link/../audit`)
         parts = os.path.normpath(path).split(os.sep)
         while parts and parts[0] == '..':
             parts.pop(0)
@@ -410,6 +431,8 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
         return not any(key(path_key(c)) in written for c in word_files(path, directories, named))
 
     def shadow(directory):   # a file the guard writes in a directory of the PATH that does not exist yet: the session may run it once it is there (one that exists is found by word_files)
+        if '\0' in directory:
+            return True   # (nothing is known of a directory with a NUL character: a process gets the PATH cut at it)
         try:
             candidate = os.path.join(directory, path)
             return key(path_key(candidate)) in written and not os.path.lexists(candidate)
@@ -847,10 +870,12 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 settled.update(m.group(2) for m in PARAMETER.finditer(word) if m.group(3) in (':=', '='))
         if run is not None and words[run] == 'unset':
             settled.difference_update(w for w in words[run + 1:] if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', w))   # (`unset -v NAME`: the option is no name)
+        if run is not None and words[run] in ('eval', 'source', '.'):
+            settled.discard('PATH')   # what they run may give PATH a value that no word here shows: after them no PATH is known
         row.append(frozenset(settled))
         settled_at.append(row)
         branched.append(branch)
-    defines = any(token in ('()', 'function', 'trap') for token in tokens)   # a function or a trap of the command may run a cd at any later point: no directory is known after one
+    defines = any('()' in token or token in DEFINERS for token in tokens) or any(a == '(' and b == ')' for a, b in zip(tokens, tokens[1:])) or any(unknown_run(words) for words in simple)   # a function, a trap, an alias, eval or source of the command (a `()` in a word too, `( )` as two words), or a program that the scan cannot read: one of them may cd or define a function that cds at any later point, so no cd of the command counts
     chain, moved_at = moved and not defines, []   # for each simple command: whether it moves its own working directory (-C, --directory, --chdir) or a cd stands before it in its chain, or the command it is quoted in moved: the shell runs a relative path from there
     for k, words in enumerate(simple):
         join = (words[0] if words and is_operator(words[0]) else '').strip('\n')   # the operator in front of the simple command
@@ -863,8 +888,19 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             counted = join in ('', ';', '&', '(') and not branched[k] and not any(w in ('env', 'nohup', 'exec') for w in words[:run])   # the cd counts where the shell surely runs it: in the chain, after `;`, `&` or in a subshell, not in a branch, and not after `&&`, `||`, a pipe or `|&` (it may not run), and not in front of env, nohup or exec (they run cd as a program); a cd in a branch may not run, and the directory it names is one more candidate through `named`
             operands = [j for j in range(run + 1, len(words)) if not (words[j].startswith('-') and len(words[j]) > 1)]   # (the first word that is no option: `cd -P dir`, `cd -- dir`; none, or `-`, is the HOME or the last directory of the session)
             known = len(operands) == 1 and is_directory(words[operands[0]], assigned) and not any(has_unsettled(w, settled_at[k][j]) for j, w in enumerate(words) if j > run) and not (words[run] == 'pushd' and any(w.startswith('-') and not w.startswith('--') and 'n' in w for w in words[run + 1:]))   # (exactly one operand, a directory, and not `pushd -n`, which changes no directory)
-            chain = counted and known   # (a target that is relative, `cd child`, is run from a directory that is not known, so it moves nothing that is known; a cd that follows a pipe, `||` or `&&` may not run, or runs in a pipe: it counts for nothing; one whose target only the session knows, `cd "$DIR"`, moves to a place that is not known: nothing after it, a cd before it included, tells where a relative path is run from)
-        moved_at.append(chain or any((w in CHDIR_WORDS and j + 1 < len(words) and not has_unsettled(words[j + 1], settled_at[k][j + 1]) and is_directory(words[j + 1], assigned)) or (w.startswith(('--directory=', '--chdir=')) and not has_unsettled(w, settled_at[k][j]) and is_directory(w.partition('=')[2], assigned)) for j, w in enumerate(words[:run if run is not None else 0])))
+            chain = counted and known and not defines   # (a target that is relative, `cd child`, is run from a directory that is not known, so it moves nothing that is known; a cd that follows a pipe, `||` or `&&` may not run, or runs in a pipe: it counts for nothing; one whose target only the session knows, `cd "$DIR"`, moves to a place that is not known: nothing after it, a cd before it included, tells where a relative path is run from)
+        known_dir = unknown_dir = False   # the working-directory options of a wrapper in front of the program (`env -C DIR prog`): a target that is no known directory, and an option that is not read (`-C/abs`, `--ch`, `--d`), move the program to a place that is not known
+        for j, w in enumerate(words[:run if run is not None else 0]):
+            if w in CHDIR_WORDS:
+                ok = j + 1 < len(words) and not has_unsettled(words[j + 1], settled_at[k][j + 1]) and is_directory(words[j + 1], assigned)
+            elif w.startswith(('--directory=', '--chdir=')):
+                ok = not has_unsettled(w, settled_at[k][j]) and is_directory(w.partition('=')[2], assigned)
+            elif w.startswith('-') and ('C' in w or w.startswith(('--c', '--d'))):
+                ok = False
+            else:
+                continue
+            known_dir, unknown_dir = known_dir or ok, unknown_dir or not ok
+        moved_at.append(not unknown_dir and (chain or known_dir))
     named = list(inherited)   # the directories that a word of the command names (cd DIR, env -C DIR, --directory DIR) and of the command it is quoted in: the shell may run a later word from there
     for words in simple:
         for word in words:
@@ -883,9 +919,9 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         path_values = head_path if clear_at >= 0 else (assigned.get('PATH', []) if 'PATH' in settled_at[k][0] else []) + head_path   # the PATH of this simple command: the one that holds for the whole command, and its own PATH= words as written (a PATH= in front of another command is not its PATH; a `$PATH` in one is the PATH before the assignment, which the session has, so session_dependent reads it as a parameter that may have no value here)
         raw_dirs = [d for v in path_values for variant in parameter_variants(v, assigned) for d in variant.split(os.pathsep)]   # the entries of that PATH, filled in with the values of its parameters
         default_path = 'command' in head and any(re.fullmatch(r'-[A-Za-z]*p[A-Za-z]*', w) for w in head)   # command -p searches the default PATH, not the one given
-        path_unknown = default_path or any(d.startswith('~') or (not os.path.isabs(d) and not here) for d in raw_dirs)   # a relative entry is relative to the directory of the session unless a cd or -C named one (here); `~` is the HOME of the session
+        path_unknown = default_path or any(d.startswith('~') or '\0' in d or (not os.path.isabs(d) and not here) for d in raw_dirs)   # a relative entry is relative to the directory of the session unless a cd or -C named one (here); `~` is the HOME of the session
         path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [os.path.expanduser(os.path.expandvars(d)) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in piece[5:].split(os.pathsep)] + given_path   # a PATH= word is filled in with the values of its parameters first, then split
-        directories = [''] + path_dirs + [os.path.normpath(os.path.join(n, d)) for d in path_dirs if d and not os.path.isabs(d) for n in named] + named   # a PATH=dir word adds its directories for every word of the simple command; a relative PATH entry is also looked up from each directory that the command names (`cd /dir; PATH=bin prog`)
+        directories = [''] + path_dirs + [os.path.join(n, d) for d in path_dirs if d and not os.path.isabs(d) for n in named] + named   # a PATH=dir word adds its directories for every word of the simple command; a relative PATH entry is also looked up from each directory that the command names (`cd /dir; PATH=bin prog`)
         for index, word in enumerate(words):
             if word in exclude:
                 exclude.remove(word)   # one occurrence of a word of the generated entry is that word of the entry, not a file it names besides

@@ -3135,14 +3135,14 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(missing.stderr).toMatch(/not read to its end/);
   });
 
-  it('a bare program name is looked up only in a PATH that is known where the command runs: after a cd that fails, follows && or a pipe, stands in a branch, in front of env, in a function, is popped, takes two operands or runs in sh -c, after a PATH before env -i, with ~ or with a relative entry where nothing moved, the file of the guard named ls is refused, also when a directory of the known PATH holds that file (ls is a program of the PATH of the guard in every system)', () => {
+  it('a bare program name is looked up only in a PATH that is known where the command runs: after a cd that fails, follows && or a pipe, stands in a branch, in front of env, in a function, is popped, takes two operands or runs in sh -c, follows a function, eval or a program that is a variable (which may cd), has a redirection or a relative -C in front of its cd, after a PATH before env -i, with ~ or with a relative entry where nothing moved, the file of the guard named ls is refused, also when a directory of the known PATH holds that file (ls is a program of the PATH of the guard in every system)', () => {
     const f = fixture('foreign-program-known-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     const other = join(f.dir, 'other');
     const missing = join(f.dir, 'nonexistent');
     mkdirSync(join(hooks, 'bin'), { recursive: true });
     mkdirSync(other);
-    const state = join(hooks, 'bin', 'ls');   // the file of the guard: ls in bin, below a directory that a cd names; it does not exist yet
+    const state = join(hooks, 'bin', 'ls');   // the file of the guard: ls in bin, below a directory that a cd names; it holds what is no output of the guard, so a command that is not read to its end stops the start
     const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
     const start = (command: string, env: Record<string, string> = {}) => {
       writeFileSync(f.settings, JSON.stringify({ env, hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
@@ -3154,11 +3154,17 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       `true && cd ${hooks}; PATH=bin ls`, `cd ${hooks}; if true; then cd ${other}; fi; PATH=bin ls`, `env cd ${hooks}; PATH=bin ls`, `pushd -n ${hooks}; PATH=bin ls`,
       `cd ${hooks} ${other}; PATH=bin ls`, `cd ${f.dir}; sh -c 'cd hooks; PATH=bin ls'`, `f() { cd ${hooks}; }; f; PATH=bin ls`, `cd ${hooks}; popd; PATH=bin ls`,
       `PATH=/x env -i ls`, `CMD='python3 ls'; PATH=/usr/bin $CMD`, `PATH=~/bin ls`, `PATH=bin ls`,
+      `f() { cd ${hooks}; }; cd ${f.dir}; f; PATH=bin ls`, `f ( ) { cd ${hooks}; }; cd ${f.dir}; f; PATH=bin ls`, `f()
+{ cd ${hooks}; }
+cd ${f.dir}; f; PATH=bin ls`,
+      `eval 'f() { cd ${hooks}; }'; cd ${f.dir}; f; PATH=bin ls`, `cd ${f.dir}; env -C hooks PATH=bin ls`, `cd ${f.dir}; env --chdir=hooks sh -c 'PATH=bin ls'`,
+      `cd ${f.dir}; >/dev/null cd ${hooks}; PATH=bin ls`, `C=cd; cd ${f.dir}; $C ${hooks}; PATH=bin ls`, `PATH=/usr/bin; eval 'export PATH=bin'; ls`,
     ];
+    writeFileSync(state, 'not the output of the guard\n', 'utf8');
     for (const command of refused) {
       const r = start(command);
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
-      expect(r.stderr, command).toMatch(/not read to its end/);
+      expect(r.stderr, command).toMatch(/not read to its end|are the same file/);
       expect(r.stderr, command).not.toMatch(/Traceback/);
     }
     // a known PATH whose directories do not hold the file of the guard, and a cd to a directory that is not the one of the file: the program is not the file
@@ -3167,6 +3173,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
     }
     // a PATH of the settings with a NUL character names no directory that can be read: the command is refused, and the guard does not fail
+    writeFileSync(state, 'not the output of the guard\n', 'utf8');
     const nul = start('ls', { PATH: `${hooks}/bin\u0000` });
     expect(nul.status, `${nul.stdout}${nul.stderr}`).toBe(2);
     expect(nul.stderr).toMatch(/not read to its end/);
