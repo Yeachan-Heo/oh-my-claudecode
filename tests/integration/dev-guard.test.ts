@@ -1224,8 +1224,15 @@ describe('/dev guard: a text the tokenizer cannot read to its end is refused', (
 
   it('refuses a redirection operator that a backslash-newline splits, and a join before a here-document delimiter', () => {
     // '>' and '|' are the clobber '>|' for bash, which writes /dev/sda: the lexer reads two operators, so the text is refused whole.
-    expect(check('echo x >\\\n|/dev/sda\n')).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
-    expect(check('cat <<\\\n EOF\nhi\nEOF\nrm -f /dev/null').decision).toBe('deny');
+    const clobber = check('echo x >\\\n|/dev/sda\n');
+    expect(clobber).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(clobber.reason).toContain('ambiguous here-document delimiter to inspect');
+    // '<' then '<' is '<<' for bash, and '<<' then '-' is '<<-': the operator is split and refused with the same label.
+    expect(check('cat <\\\n<EOF\nhi\nEOF\nrm -f /dev/null').reason).toContain('ambiguous here-document delimiter to inspect');
+    expect(check('cat <<\\\n-EOF\nhi\n-EOF\nrm -f /dev/null').reason).toContain('ambiguous here-document delimiter to inspect');
+    const join = check('cat <<\\\n EOF\nhi\nEOF\nrm -f /dev/null');
+    expect(join.decision).toBe('deny');
+    expect(join.reason).toContain('ambiguous here-document delimiter to inspect');
   });
 
   it('refuses a nested shell text that the tokenizer cannot read to its end', () => {
@@ -1238,5 +1245,8 @@ describe('/dev guard: a text the tokenizer cannot read to its end is refused', (
     expect(check('echo $((1+2)); ls').decision).toBe('allow');
     expect(check(`${arrayNest(63)} ; ls`).decision).toBe('allow');
     expect(check("bash -c 'echo hi'").decision).toBe('allow');
+    expect(check('echo a \\\n> out.txt').decision).toBe('allow');
+    expect(check('echo a >\\\nout.txt').decision).toBe('allow');
+    expect(check('echo a \\\n| wc -l').decision).toBe('allow');
   });
 });
