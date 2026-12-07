@@ -148,7 +148,7 @@ older than `--max-age` (`cache-stale`), has no `fiveHourPercent` (`cache-no-perc
 - The hook entry is a shell command line (`[ -f ... ] && ... || exit 0; exec python3 ...`). Claude Code runs it with
   `sh -c` on Linux and macOS and with Git Bash on Windows, and with PowerShell when Git Bash is not installed (its hooks
   documentation, read on 2026-11-21). The entry needs a POSIX `sh`; how it behaves under PowerShell was not checked.
-- Tested on Linux and macOS (the tool tests run in CI on both, on macOS with Bash 5 from Homebrew; Windows is not tested). The guard and the hook send no signals
+- Tested on Linux and macOS (the tool tests run in CI on both; on macOS they run with Bash 5 from Homebrew, and the Bash 3.2 that macOS ships as `/bin/bash` and zsh are not tested; Windows is not tested). The guard and the hook send no signals
   to other processes. The renewal of the pause file and the replacing of the state file use an exchange of two paths in one
   step (Linux `renameat2` with `RENAME_EXCHANGE`, so that the path is never empty and a file that came in late is never
   destroyed): where the system, the C library or the file system has none (macOS, Windows, some network file systems) they use
@@ -520,7 +520,7 @@ A line the guard keeps when it loads the state is one the pause it names backs: 
 - The weekly modules are off by default; on, they act only on what the cache shows. The hook reads the model of the
   session from the tail of the transcript: a transcript the session has not written (or has written somewhere the hook
   cannot read) is held by no bucket pause.
-- The unit file is Linux only. The scripts' tests run on Linux and macOS (CI); Windows is not tested.
+- The unit file is Linux only. The scripts' tests run on Linux and macOS (CI; on macOS with Bash 5 from Homebrew, the Bash 3.2 of `/bin/bash` and zsh are not tested); Windows is not tested.
 - A bare program name that a command runs with a relative PATH it sets after a `cd` into a directory that does not exist is decided by the
   directories of the guard, not by those of the command. When that name is also a system program (such as `audit` on macOS), the guard can
   let such a command through (fail-open). This is a known limit of the tool, not fixed here.
