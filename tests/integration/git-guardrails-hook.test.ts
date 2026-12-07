@@ -305,6 +305,9 @@ describe('git-guardrails hook', () => {
     // A redirection operator that a backslash-newline splits is '<<' for bash: its body holds an apostrophe, which blinds the splitter.
     ["cat <\\\n<EOF\ndon't\n$(git push origin main)\nEOF", 'ambiguous here-document delimiter to inspect'],
     ["cat <<\\\n-EOF\ndon't\n$(git push origin main)\nEOF", 'ambiguous here-document delimiter to inspect'],
+    // A redirection operator that a backslash-newline splits: '>' and '|' are the clobber '>|' for bash, and '<' and '(' a process substitution.
+    ["echo x >\\\n|out", 'ambiguous here-document delimiter to inspect'],
+    ["cat <\\\n(echo a)", 'ambiguous here-document delimiter to inspect'],
     // A backslash-newline between '<<' and its delimiter: bash reads EOF as the delimiter, so the unquoted body runs $(git push origin main).
     ["cat <<\\\n EOF\n\nit's $(git push origin main)\nEOF", 'ambiguous here-document delimiter to inspect'],
     // A delimiter with a backslash-newline is refused after <<-, in quotes, in $( ), in a backtick text and in the body of another here-document.
@@ -391,6 +394,7 @@ describe('git-guardrails hook', () => {
     'git status\necho "push is ready"',
     'git push --dry-run origin main',
     'cat <<EOF\na\\\nb\nEOF\necho done',
+    'echo a \\\n> out.txt', 'echo a >\\\nout.txt', 'echo a \\\n| wc -l',
     'git push -n origin main',
     'git pushd',
     'git reset --soft HEAD~1',
