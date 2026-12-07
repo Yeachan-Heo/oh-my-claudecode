@@ -628,7 +628,8 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     // "typo" is a small signal, so the classifier rates the prompt small; the TypeScript bridge drops ralph for it too.
     const prompt = 'ralph fix a typo';
     const env = { OMC_JEV_TASK_SIZE_NOTICE: '1' };
-    for (const answer of [{ type: 'choice', confidence: 0.95 }, { type: 'choice', choice: 42, confidence: 0.95 }]) {
+    const unreadable = [{ type: 'choice', confidence: 0.95 }, { type: 'choice', choice: false, confidence: 0.95 }, { type: 'choice', choice: null, confidence: 0.95 }, { type: 'choice', choice: 0, confidence: 0.95 }, { type: 'choice', choice: {}, confidence: 0.95 }, { type: 'choice', choice: 42, confidence: 0.95 }];
+    for (const answer of unreadable) {
       stubAnswers = { 'task-size': answer };
       const context = makeContext();
       const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt }, 'task-size', env);
@@ -645,6 +646,17 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: 'ralph fix a typo' }, 'task-size', { OMC_JEV_TASK_SIZE_NOTICE: '1' });
     expect(JSON.stringify(output)).not.toContain('suppressed: ralph');
     expect(JSON.stringify(output)).toContain('[MAGIC KEYWORD: RALPH]');
+  }, 90_000);
+
+  it('task-size: a prompt the classifier rates medium keeps ralph when the active answer has no readable choice', async () => {
+    // 73 words (over the 50-word small limit) and no size signals: the classifier rates it medium, so nothing is cut.
+    const prompt = 'Please use ralph to read the notes the team wrote about the spring release, then list every open question that still needs an answer from the people who own each part of the plan, with the name of the person who was asked and the date the question was raised in the meeting, so the next review starts from a complete list instead of memory and nobody has to search old emails again.';
+    stubAnswers = { 'task-size': { type: 'choice', confidence: 0.95 } };
+    const context = makeContext();
+    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt }, 'task-size', { OMC_JEV_TASK_SIZE_NOTICE: '1' });
+    expect(JSON.stringify(output)).toContain('[MAGIC KEYWORD: RALPH]');
+    expect(JSON.stringify(output)).not.toContain('suppressed: ralph');
+    expect(readLog(context, 'applied.jsonl')).toEqual([]);
   }, 90_000);
 
   it('task-size: no line for heavy modes that a winning size prefix dropped (OMC_JEV_TASK_SIZE_PREFIX_WINS)', async () => {
