@@ -2,11 +2,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decisionOf, endpointProblem, isSameFile, parseArgs, wireQuestions } from '../../tools/diagnostics/jev_replay.mjs';
+import { decisionOf, endpointProblem, identityOf, isSameFile, outAliasProblem, parseArgs, wireQuestions } from '../../tools/diagnostics/jev_replay.mjs';
 
 // Tests for tools/diagnostics/jev_replay.mjs. Two stub endpoints run on 127.0.0.1 in this process; the tool runs as a CLI in a
 // child process started with an async spawn (spawnSync would block the stubs). Synthetic log rows and a temp directory only.
@@ -622,16 +622,34 @@ describe('jev_replay.mjs with two stub endpoints', () => {
     });
   }
 
-  it.skipIf(process.platform === 'win32')('refuses an --out that names the log through a symbolic link to its directory, before any request', async () => {
+  it('refuses an --out that names the log through a link to its directory, before any request', async () => {
     const a = await startStub(A_REPLY);
     const b = await startStub(B_REPLY);
     try {
       const log = logFile([row({ n: 1 })]);
       const before = readFileSync(log, 'utf8');
       const linkDir = uniquePath('dir-link');
-      symlinkSync(dir, linkDir, 'dir');
+      symlinkSync(dir, linkDir, 'junction');
       const out = join(linkDir, basename(log));
       const r = await replay(runArgs(log, a.url, b.url, ['--out', out]));
+      expect(r.status, r.stderr).toBe(2);
+      expect(r.stderr).toContain('--out must not be the --log or the --questions file');
+      expect(a.seen).toHaveLength(0);
+      expect(b.seen).toHaveLength(0);
+      expect(readFileSync(log, 'utf8')).toBe(before);
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
+  it.skipIf(process.platform !== 'win32')('refuses an --out that names the log in other letter case, on Windows', async () => {
+    const a = await startStub(A_REPLY);
+    const b = await startStub(B_REPLY);
+    try {
+      const log = logFile([row({ n: 1 })]);
+      const before = readFileSync(log, 'utf8');
+      const r = await replay(runArgs(log, a.url, b.url, ['--out', log.toUpperCase()]));
       expect(r.status, r.stderr).toBe(2);
       expect(r.stderr).toContain('--out must not be the --log or the --questions file');
       expect(a.seen).toHaveLength(0);
@@ -726,6 +744,33 @@ describe('jev_replay.mjs helpers', () => {
     });
     expect(wire.s).toEqual({ type: 'score', criteria: ['bad', 'good'] });
     expect(wire.c).toEqual({ type: 'choice', criteria: { a: 'x' } });
+  });
+
+  it('gives identityOf the real path of a file, of a file reached through a directory link, and of a missing name under that link', () => {
+    const file = scratch('identity-file.tsv', 'x\n');
+    const linkDir = uniquePath('identity-dir-link');
+    symlinkSync(dir, linkDir, 'junction');
+    expect(identityOf(file).real).toBe(realpathSync.native(file));
+    expect(identityOf(file).stat).not.toBeNull();
+    expect(identityOf(join(linkDir, basename(file))).real).toBe(realpathSync.native(file));
+    const missing = join(linkDir, 'not-yet.tsv');
+    expect(identityOf(missing).real).toBe(join(realpathSync.native(dir), 'not-yet.tsv'));
+    expect(identityOf(missing).stat).toBeNull();
+  });
+
+  it('refuses --out as the log or the questions file on a file system that reports inode 0, through the same path and a directory link', () => {
+    // The stat is the real one with the inode replaced by 0, as on a file system without inode numbers. The paths and links are real.
+    const zeroIno = (path: string, options: { bigint: true }) => ({ dev: statSync(path, options).dev, ino: 0n });
+    const log = logFile([row({ n: 1 })]);
+    const args = { log, questions: questionsFile };
+    const linkDir = uniquePath('ino0-dir-link');
+    symlinkSync(dir, linkDir, 'junction');
+    expect(outAliasProblem({ ...args, out: log }, zeroIno)).not.toBeNull();
+    expect(outAliasProblem({ ...args, out: questionsFile }, zeroIno)).not.toBeNull();
+    expect(outAliasProblem({ ...args, out: join(linkDir, basename(log)) }, zeroIno)).not.toBeNull();
+    expect(outAliasProblem({ ...args, out: join(linkDir, basename(questionsFile)) }, zeroIno)).not.toBeNull();
+    expect(outAliasProblem({ ...args, out: scratch('ino0-other.tsv', 'x\n') }, zeroIno)).toBeNull();
+    expect(outAliasProblem({ ...args, out: join(linkDir, 'ino0-missing.tsv') }, zeroIno)).toBeNull();
   });
 
   it('takes two paths as one file by real path, or by device and inode only when the file system reports inodes', () => {

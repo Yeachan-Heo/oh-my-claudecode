@@ -322,10 +322,10 @@ function readInput(path) {
 
 /**
  * The identity of a path: { real, stat }. real is the real path (links followed); a name that does not exist yet is taken under the
- * real path of its parent directory. stat is the bigint stat (device and inode), or null when the file does not exist. The whole
- * result is null when neither the path nor its parent directory exists.
+ * real path of its parent directory. stat is the bigint stat read by `readStat` (statSync by default), or null when the file does not
+ * exist. The whole result is null when neither the path nor its parent directory exists.
  */
-function identityOf(path) {
+export function identityOf(path, readStat = statSync) {
   let real;
   try {
     real = realpathSync.native(path);
@@ -338,7 +338,7 @@ function identityOf(path) {
   }
   let stat = null;
   try {
-    stat = statSync(path, { bigint: true });
+    stat = readStat(path, { bigint: true });
   } catch {
     stat = null;
   }
@@ -357,14 +357,15 @@ export function isSameFile(a, b) {
 
 /**
  * The problem when --out is the --log or the --questions file, or a symbolic or hard link to one; null otherwise, and when --out is
- * not given. Run before any request and again just before the write.
+ * not given. Run before any request and again just before the write. readStat is passed to identityOf (tests pass a stat that
+ * reports inode 0).
  */
-function outAliasProblem(args) {
+export function outAliasProblem(args, readStat = statSync) {
   if (args.out === null) return null;
-  const out = identityOf(args.out);
+  const out = identityOf(args.out, readStat);
   if (out === null) return null;
   for (const input of [args.log, args.questions]) {
-    const id = identityOf(input);
+    const id = identityOf(input, readStat);
     if (id !== null && isSameFile(id, out)) {
       return '--out must not be the --log or the --questions file, nor a symbolic or hard link to one';
     }
