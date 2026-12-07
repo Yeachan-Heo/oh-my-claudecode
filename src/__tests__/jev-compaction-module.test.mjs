@@ -4770,6 +4770,18 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
   const STAGES = { ...ACTIVE_ENV, OMC_JEV_COMPACT_PASTES: 'active', OMC_JEV_COMPACT_BLOCKS: 'active' };
   const LIMIT1 = { ...STAGES, OMC_JEV_COMPACT_MAX_PARALLEL: '1' };
   const kindOf = (body) => (body.questions?.pasted ? 'pastes' : body.state?.items ? 'items' : body.state?.blocks ? 'blocks' : 'scoring');
+  // The granted lines of a minute file of RPM, as the module's own fold counts them: "<token> <threshold>" grants until the threshold, "-<token> 0" takes a grant back.
+  const grantedOf = (text) => {
+    let granted = 0;
+    const taken = new Set();
+    for (const line of String(text ?? '').split('\n')) {
+      const [token, threshold] = line.split(' ');
+      if (!token || threshold === undefined) continue;
+      if (token[0] === '-' && taken.delete(token.slice(1))) { granted -= 1; continue; }
+      if (granted < Number(threshold)) { granted += 1; taken.add(token); }
+    }
+    return granted;
+  };
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const tieCount = (run) => run.fake.calls.fetch.filter((c) => c.body.state?.items && c.body.state.f2?.tie_group).length;
   const seriesCount = (run) => run.fake.calls.fetch.filter((c) => c.body.state?.items && !c.body.state.f2?.tie_group).length;
@@ -5086,6 +5098,111 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     } finally {
       rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
     }
+  }, 20000);
+
+  it('with the limit 1 three requests that expire in the queue give their admission back: the cap and the minute of RPM hold the place of the sent request only', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'jev-compaction-queued-limits-'));
+    const diskPrefix = tmp.replace(/\\/g, '/');
+    try {
+      const dir = `${diskPrefix}/queued-limits`;
+      const env = { ...LIMIT1, OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir, OMC_JEV_MAX_REQUESTS: '4', OMC_JEV_MAX_RPM: '5' };
+      const settings = breakerSettings({ OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir }, 'https://api.typesafe.ai/v1/systemone', ACTIVE_ENV.TYPESAFE_API_KEY);
+      const handlers = load();
+      const t = { started: 0 };
+      let release;
+      const messages = conversation(160, { chars: 600 });
+      const fake = fakeDollar({
+        env, diskPrefix, messages, clockAfter: 50,
+        respond: async (body) => {
+          t.started++;
+          if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+          return okResponse({ answers: jevAnswers(body) });
+        },
+      });
+      const start = Date.now();
+      await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      const record = fake.records().find((r) => r.event === 'compact');
+      expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 4, requests_ok: 0 }); // one request went out, three expired in the queue
+      // The timers of the queue fire long before the faked deadline of their request: moving the clock past every deadline ends the waiters still in it.
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(start + 70000);
+      await sleep(150);
+      release();
+      await sleep(150);
+      vi.useRealTimers();
+      // The three queue expirations took their reservations back: the minute of RPM holds the grant of the sent request only.
+      const granted = () => (existsSync(settings.dir) ? readdirSync(settings.dir).filter((n) => n.startsWith('rpm-'))
+        .map((n) => readFileSync(join(settings.dir, n), 'utf8')).reduce((sum, text) => sum + grantedOf(text), 0) : 0);
+      expect(granted(), 'the minute of RPM holds the slot of the sent request only').toBe(1);
+      // The cap of 4 held the four admissions and, with the releases in, still has room for the next compaction.
+      await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages: conversation(30) }), summaryNext());
+      const compacts = fake.records().filter((r) => r.event === 'compact');
+      expect(compacts[compacts.length - 1], 'the next compaction runs under the cap and the minute as they stand after the releases').toMatchObject({ result: 'jev' });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    }
+  }, 20000);
+
+  it('with the limit 1 a block whose verdict request expires in the queue counts no attempt: the next pass asks about it at once', async () => {
+    const handlers = load();
+    const t = { started: 0 };
+    let release;
+    const fake = fakeDollar({
+      env: LIMIT1, messages: bgMessages(), clockAfter: 50,
+      respond: async (body) => {
+        t.started++;
+        if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+        return okResponse({ answers: jevAnswers(body) });
+      },
+    });
+    const sessionMessages = bgMessages();
+    const form = apiOf(sessionMessages);
+    fake.$.session.messages = async (opts) => (opts?.as === 'api' ? form : sessionMessages);
+    const start = Date.now();
+    const main = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages: tailConversation(240, { chars: 600 }) }), summaryNext());
+    expect(await until(() => t.started === 1), 'the first scoring request takes the slot and holds its answer').toBe(true);
+    await sleep(150); // the wrappers decide timeout and the later batches of the decision queue behind the cap
+    await main; // the compaction ends with the fallback while the held answer stays
+    // The pass in the background takes the configuration this turn read, and the next turn asks with it; its request queues behind the held one and expires in the queue there.
+    await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+    await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+    expect(await until(() => parallelGateOf().waiting >= 1), 'the request of the pass waits in the queue').toBe(true);
+    expect(await until(() => parallelGateOf().waiting === 0, 8000), 'the request gives up in the queue instead of going out').toBe(true);
+    await sleep(200); // the pass ends with its queued result
+    // The slot comes free and, past the gap between the passes of the background, the next turn asks again.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(start + 70000);
+    await sleep(150);
+    release();
+    await sleep(150);
+    vi.setSystemTime(start + 100000);
+    await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+    expect(await until(() => t.started >= 2, 8000), 'the block with no attempt counted is asked about again at once').toBe(true);
+    await sleep(150);
+    vi.useRealTimers();
+    expect(t.started, 'exactly the request of the second pass went out').toBe(2);
+    expect(parallelGateOf(), 'the queue holds nothing and the answer of the second pass left no waiter').toEqual({ open: 0, waiting: 0 });
+  }, 20000);
+
+  it('with the limit 1 and the usage switch three requests that expire in the queue leave no entry of usage', async () => {
+    const handlers = load();
+    const t = { started: 0 };
+    const messages = conversation(160, { chars: 600 });
+    const fake = fakeDollar({
+      env: { ...LIMIT1, OMC_JEV_COMPACT_JEV_USAGE: '1' }, messages, clockAfter: 50,
+      respond: async (body) => {
+        t.started++;
+        if (t.started === 1) return new Promise(() => {});
+        return okResponse({ answers: jevAnswers(body) });
+      },
+    });
+    await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+    const record = fake.records().find((r) => r.event === 'compact');
+    expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 4, requests_ok: 0 }); // one request went out, three expired in the queue
+    // One entry per request sent: the request that went out keeps its entry (no data of it, the answer never arrived), the queued-out ones keep none.
+    expect(record.jev_usage, 'the queued-out requests leave no entry of usage').toHaveLength(1);
+    expect(record.jev_usage[0].purpose, 'the entry is one of the scoring, without a purpose').toBeUndefined();
+    expect(record.jev_ms, 'the times stay parallel to the entries').toHaveLength(1);
   }, 20000);
 
   it('readConfig: only a positive whole number is a limit; 0, an empty or a wrong value and no variable mean no limit', async () => {

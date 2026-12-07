@@ -1361,15 +1361,18 @@ async function writeSharedFailure($, cfg, result) {
 }
 
 // Folds a minute file: a line "<token> <threshold>" is granted when fewer than <threshold> lines were
-// granted before it. With `token` the fold stops at that line. Returns {granted, ok} (ok undefined
-// when the token is absent or not given).
+// granted before it, and a line "-<token> 0" takes the grant of that token back (the release of a
+// request that gave up in the queue; a token the file never granted changes nothing). With `token` the
+// fold stops at that line. Returns {granted, ok} (ok undefined when the token is absent or not given).
 function foldMinute(text, token) {
   let granted = 0;
+  const grantedTokens = new Set();
   for (const line of String(text ?? '').split('\n')) {
     const [lineToken, thresholdText] = line.split(' ');
     if (!lineToken || thresholdText === undefined) continue;
+    if (lineToken[0] === '-' && grantedTokens.delete(lineToken.slice(1))) { granted -= 1; continue; }
     const ok = granted < Number(thresholdText);
-    if (ok) granted += 1;
+    if (ok) { granted += 1; grantedTokens.add(lineToken); }
     if (token !== undefined && lineToken === token) return { granted, ok };
   }
   return { granted, ok: undefined };
@@ -1394,17 +1397,28 @@ async function reserveRequest($, shared, now, deadline) {
     if (before.granted >= threshold) return { ok: false, count: before.granted, threshold, limit };
     const token = randomId();
     const { granted, ok } = foldMinute(await appendLine($, path, `${token} ${threshold}`), token);
-    if (ok === undefined) return { ok: true };
-    return { ok, count: granted, threshold, limit };
+    if (ok === undefined) return { ok: true, token };
+    return { ok, count: granted, threshold, limit, token };
   } catch {
     return { ok: true };
   }
 }
 
+// Gives a slot of the minute back that a request which gave up in the queue had reserved: the line
+// names the token whose grant the fold takes back, in the same per-minute file reserveRequest writes.
+// The minute may have rolled over since, and a line naming a token the file never granted is a no-op.
+// Never rejects.
+async function releaseRpmSlot($, shared, token) {
+  if (!shared?.maxRpm || !token) return;
+  await sharedStep($, () => appendLine($, `${shared.dir}/rpm-${minuteKey(Date.now())}`, `-${token} 0`), undefined);
+}
+
 // Admission of one request, right before the HTTP call: reserve the process cap atomically before
-// awaiting shared state, and release it if the breaker or shared limit refuses the request.
-// Returns {skip: {mode: 'circuit-open', breaker}} or {skip: {mode: 'cap', count, threshold, limit}}
-// when the request must not go out, {} otherwise.
+// awaiting shared state, and release it if the breaker or shared limit refuses the request. A request
+// that later gives up in the queue of the concurrency limit never goes out and gives both back
+// (releaseAdmission). Returns {skip: {mode: 'circuit-open', breaker}} or
+// {skip: {mode: 'cap', count, threshold, limit}} when the request must not go out, {} or {token} (the
+// slot of the minute, for the give-back) otherwise.
 async function admitRequest($, cfg, deadline) {
   if (Date.now() >= deadline) return { skip: { mode: 'deadline' } };
   if (cfg.maxRequests && session.requests >= cfg.maxRequests) return { skip: { mode: 'process-cap' } };
@@ -1426,7 +1440,17 @@ async function admitNow($, shared, deadline) {
   const slot = await reserveRequest($, shared, now, deadline);
   if (slot.expired) return { skip: { mode: 'deadline' } };
   if (!slot.ok) return { skip: { mode: 'cap', count: slot.count, threshold: slot.threshold, limit: slot.limit } };
-  return {};
+  return slot.token ? { token: slot.token } : {};
+}
+
+// Takes back what admission of a request took when it gave up in the queue of the concurrency limit and
+// never went out: the place of the process cap and, when shared RPM is on, the slot of the minute. Runs
+// once per admission.
+async function releaseAdmission($, cfg, admission) {
+  if (!admission || admission.released) return;
+  admission.released = true;
+  session.requests--;
+  await releaseRpmSlot($, cfg.shared, admission.token);
 }
 
 // Check if RPM capacity is available without reserving it (non-reserving peek).
@@ -4646,10 +4670,11 @@ function jevUsageOf(answers) {
   return { model: meta?.model ?? null, input_tokens: meta?.usage?.input_tokens ?? null, output_tokens: meta?.usage?.output_tokens ?? null, cost_usd: null };
 }
 // The requests other than the scoring of results (the question about a pasted tag, the questions about blocks, the tie of the second round) add their entry, with its
-// `purpose`, to the record being written (cfg.usageRecord). A request that failed counts too.
+// `purpose`, to the record being written (cfg.usageRecord). A request that failed counts too; one that gave up in the queue never went out and counts no entry.
 function noteJevUsage(cfg, purpose, r) {
   const record = cfg.usageRecord;
   if (!record) return;
+  if (r.queued) { releaseJevUsage(cfg, r); return; } // its slot leaves the tracker, so no drain adds an entry either
   (record.jev_usage ??= []).push({ ...jevUsageOf(r.value), purpose });
   if (costBasisOf(jevMetaOf(r.value)?.raw) === 'reported') record.cost_basis = 'reported';
   else record.cost_basis ??= 'unknown';
@@ -4699,8 +4724,8 @@ async function drainJevUsage(record, pending, scoring = true) {
   if (!open.length) return;
   await Promise.all(open.map((s) => s.promise.catch(() => undefined)));
   const still = open.filter((s) => pending.slots.has(s));
-  const sent = still.filter((s) => s.purpose === undefined);
-  const others = still.filter((s) => s.purpose !== undefined).sort((a, b) => a.order - b.order);
+  const sent = still.filter((s) => s.purpose === undefined && !s.value?.queued); // a queued-out request never went out: no time and no entry
+  const others = still.filter((s) => s.purpose !== undefined && !s.value?.queued).sort((a, b) => a.order - b.order);
   if (sent.length) {
     // The scoring entries first, parallel to jev_ms, in batch order (the order in which the batches went out).
     record.jev_ms = sent.map((s) => (s.value?.ms ?? null));
@@ -5011,6 +5036,7 @@ async function askPaste($, cfg, text, deadline) {
   if (t0 >= deadline) { session.requests--; return { held: true }; }
   const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
   const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJevQueued($, cfg, { fragment: { text, chars: text.length } }, PASTE_QUESTIONS, Math.min(deadline, t0 + timeoutMs)), timeoutMs));
+  if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
   noteJevUsage(cfg, 'pastes', r);
   const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
   if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
@@ -6092,6 +6118,7 @@ async function askBlockVerdicts($, cfg, items, opts) {
         const timeoutMs = Math.min(opts.requestMs, opts.deadline - t0);
         if (timeoutMs < 500) { session.requests--; results[k] = { skipped: true }; continue; }
         const r = await trackJevUsage(cfg, 'blocks', withDeadline($, askJevQueued($, cfg, requests[k].state, requests[k].questions, Math.min(opts.deadline, t0 + timeoutMs)), timeoutMs));
+        if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
         noteJevUsage(cfg, 'blocks', r);
         // Shared failure bookkeeping may finish later, but cannot extend the deadline.
         const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
@@ -6109,6 +6136,7 @@ async function askBlockVerdicts($, cfg, items, opts) {
     const redo = new Set();
     results.forEach((r, k) => {
       if (!r || r.skipped) return;
+      if (r.queued) return; // the request gave up in the queue and never went out: no attempt and no failure
       if (r.held) { stats.held++; return; }
       for (const en of requests[k].map.values()) started.add(en.it);
       stats.started++;
@@ -6153,7 +6181,7 @@ async function askBlockVerdicts($, cfg, items, opts) {
     for (const v of files) cache.set(v.key, v);
     stats.written = await writeBlockVerdicts($, cfg, opts.sessionId, files, opts.writeDeadline ?? opts.deadline);
   }
-  const sent = [...started].map((it) => it.key); // the blocks whose requests really went out: a held, skipped, cancelled or out-of-time one is not here
+  const sent = [...started].map((it) => it.key); // the blocks whose requests really went out: a held, skipped, cancelled, queued-out or out-of-time one is not here
   return { verdicts, stats, sent };
 }
 
@@ -6298,7 +6326,7 @@ export function withheldWithCopies(messages, cfg, marks, deadline) {
 // withholds (ctx.withheld: a function that gives their texts when a block is there to check; such a block loses a verdict made earlier, so no question and no file gets its words).
 // ctx: user (userTask), deadline, requestMs, minAge (only blocks that lived this many turns), low, cancel, writeDeadline, extra (fields of the header). Returns the counts; never rejects.
 // A block whose request really went out and got no verdict counts an attempt and waits blockRetryMs (four times the last interval per failed attempt, at most blockRetryMaxMs) before
-// it is asked about again; a request held back, skipped, cancelled or out of time is no attempt, and an answered block loses its counter.
+// it is asked about again; a request held back, skipped, cancelled, queued out or out of time is no attempt, and an answered block loses its counter.
 async function ensureBlockVerdicts($, cfg, plan, ctx) {
   const sessionId = plan.sessionId;
   const stats = { items: plan.items.length, aged: 0, eligible: 0, known: 0, secret: 0, unchecked: 0, too_long: 0, too_short: 0, deferred: 0, attempts: 0 };
@@ -6344,7 +6372,7 @@ async function ensureBlockVerdicts($, cfg, plan, ctx) {
     });
     for (const [key, v] of run.verdicts) { plan.verdicts.set(key, v); askState.delete(key); } // an answered block loses its counter
     let counted = 0;
-    for (const key of run.sent) { // only requests that really went out count as attempts; a held, skipped, cancelled or out-of-time one does not
+    for (const key of run.sent) { // only requests that really went out count as attempts; a held, skipped, cancelled, queued-out or out-of-time one does not
       if (run.verdicts.has(key)) continue;
       const st = askState.get(key) ?? { attempts: 0 };
       st.attempts += 1;
@@ -6747,6 +6775,7 @@ async function askTie($, cfg, group, ctx) {
         questions[n.name] = { type: 'score', instructions: `${F2_QUESTION} The item is \`items.${n.name}\`.`, criteria: BLOCK_LEVELS.map((what) => ({ what })) };
       }
       const r = await trackJevUsage(cfg, 'second_round', withDeadline($, askJevQueued($, cfg, { ...header, items, block_rules: BLOCK_RULES }, questions, Math.min(ctx.deadline, t0 + timeoutMs)), timeoutMs));
+      if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
       noteJevUsage(cfg, 'second_round', r);
       const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
       if (Date.now() < ctx.deadline) await withDeadline($, recording, ctx.deadline - Date.now());
@@ -8252,6 +8281,7 @@ async function decide($, e, cfg, record, started, pending) {
     const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
     runs.push(trackJevUsage(cfg, undefined,
       withDeadline($, askJevQueued($, cfg, state, questions, Math.min(deadline, t0 + timeoutMs)), timeoutMs).then(async (r) => {
+        if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
         // Shared failure bookkeeping may finish later, but cannot extend this decision's budget.
         const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
         if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
@@ -8288,11 +8318,12 @@ async function decide($, e, cfg, record, started, pending) {
       : readBlockVerdicts($, cfg, record.session_id, blockPlan.items.map((it) => it.key), deadline).then((known0) => { for (const [key, v] of known0) blockPlan.verdicts.set(key, v); return { known: known0.size }; }, () => ({ error: 1 }));
   }
   const [results, , blockAsked] = await Promise.all([Promise.all(runs), pasted?.asks, blocksAsk]);
-  record.jev_ms = results.map((r) => r.ms);
+  const sent = results.filter((r) => !r.queued); // a request that gave up in the queue never went out: no time and no entry
+  record.jev_ms = sent.map((r) => r.ms);
   if (cfg.jevUsage) {
     // The scoring entries first, parallel to jev_ms, then those of the other requests in the order in which they ended.
-    record.jev_usage = [...results.map((r) => jevUsageOf(r.value)), ...(record.jev_usage ?? [])];
-    record.cost_basis = results.some((r) => costBasisOf(jevMetaOf(r.value)?.raw) === 'reported') ? 'reported' : (record.cost_basis ?? 'unknown');
+    record.jev_usage = [...sent.map((r) => jevUsageOf(r.value)), ...(record.jev_usage ?? [])];
+    record.cost_basis = sent.some((r) => costBasisOf(jevMetaOf(r.value)?.raw) === 'reported') ? 'reported' : (record.cost_basis ?? 'unknown');
     releaseScoringUsage(cfg); // their entries are in the record now
   }
   let answered = 0;
