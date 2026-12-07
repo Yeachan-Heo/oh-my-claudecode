@@ -3975,8 +3975,7 @@ async function drainJevUsage(record, pending, scoring = true, withCosts = false)
 // Score 0-1 from an answer on the four levels (0-3), else undefined.
 function scoreOf(answer) {
   const s = answer && typeof answer === 'object' ? answer.score : undefined;
-  const top = COMPACTION_HOOK.main.criteria.length - 1;
-  return typeof s === 'number' && Number.isFinite(s) && s >= 0 && s <= top ? s / top : undefined;
+  return typeof s === 'number' && Number.isFinite(s) && s >= 0 && s <= COMPACTION_HOOK.main.criteria.length - 1 ? s / (COMPACTION_HOOK.main.criteria.length - 1) : undefined;
 }
 
 // Every record names the module this process loaded: module_rev is the sha256 of the module file (the digest sha256sum prints), read
@@ -5247,7 +5246,7 @@ const jsonBytes = (text) => (text ? utf8Bytes(JSON.stringify(text)) : 0);
 const BLOCK_LEVEL_NAMES = COMPACTION_HOOK.blocks.levels.map((what) => what.split(':')[0]);
 const sharedWording = (text) => text.replace(/\bthe block\b/, 'the block named in the question');
 function blockQuestion(name, mode = 'full') {
-  if (mode === 'shared') return { type: 'score', instructions: COMPACTION_HOOK.blocks.sharedInstructionsTemplate.replace('<NAME>', name), criteria: BLOCK_LEVEL_NAMES };
+  if (mode === 'shared') return { type: 'score', instructions: COMPACTION_HOOK.blocks.sharedInstructionsTemplate.replaceAll('<NAME>', () => name), criteria: BLOCK_LEVEL_NAMES };
   return {
     type: 'score',
     instructions: { question: COMPACTION_HOOK.blocks.question.replace('the block', `the block \`blocks.${name}\``), compare: [`\`blocks.${name}\``, '`task`'], focus: COMPACTION_HOOK.blocks.focus },
