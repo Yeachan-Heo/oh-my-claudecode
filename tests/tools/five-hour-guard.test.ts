@@ -3186,13 +3186,12 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
     }
     // a PATH of the settings with a NUL character names no directory that can be read: the command is refused, and the guard does not fail
-    writeFileSync(state, 'not the output of the guard\n', 'utf8');
     const nul = start('ls', { PATH: `${hooks}/bin\u0000` });
     expect(nul.status, `${nul.stdout}${nul.stderr}`).toBe(2);
     expect(nul.stderr).toMatch(/not read to its end/);
     expect(nul.stderr).not.toMatch(/Traceback/);
     // the file exists now: the known PATH holds it, so it is the program that runs and the guard names it
-    writeFileSync(state, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    writeFileSync(state, '#!/bin/sh\nexit 0\n', 'utf8');
     for (const command of [`cd ${hooks}; PATH=bin ls`, `cd ${hooks}; PATH=/usr/bin:bin ls`, `env -C ${hooks} PATH=bin ls`]) {
       const r = start(command);
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
