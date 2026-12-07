@@ -23,6 +23,8 @@ const ENV_KEYS = [
   'OMC_JEV_BREAKER',
   'OMC_JEV_BREAKER_DIR',
   'OMC_JEV_MAX_RPM',
+  'OMC_JEV_MODEL',
+  'OMC_JEV_COMPACT_PRIVATE_PATHS',
   'OMC_JEV_QUIET',
 ] as const;
 
@@ -472,5 +474,40 @@ describe('resolveJudgment', () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+});
+
+describe('the requested model (OMC_JEV_MODEL)', () => {
+  const bodyModel = async () => {
+    const { fetchFn, calls } = captureFetch(() => jevOk({ choice: 'opus' }));
+    await call({ point: 'model-routing', fetchFn });
+    return JSON.parse(calls[0].init?.body as string).model;
+  };
+
+  it('a set variable names the model in the request body, surrounding spaces trimmed', async () => {
+    process.env.TYPESAFE_API_KEY = 'test-key';
+    process.env.OMC_JEV_MODEL = 'jev-2026.2';
+    expect(await bodyModel()).toBe('jev-2026.2');
+    process.env.OMC_JEV_MODEL = '  jev-2026.3  ';
+    expect(await bodyModel()).toBe('jev-2026.3');
+  });
+
+  it('an unset or blank variable asks for the default alias', async () => {
+    process.env.TYPESAFE_API_KEY = 'test-key';
+    expect(await bodyModel()).toBe('jev-latest');
+    process.env.OMC_JEV_MODEL = '   ';
+    expect(await bodyModel()).toBe('jev-latest');
+    process.env.OMC_JEV_MODEL = '';
+    expect(await bodyModel()).toBe('jev-latest');
+  });
+});
+
+describe('a private path in the served model', () => {
+  it('is hidden in the shadow line', async () => {
+    process.env.TYPESAFE_API_KEY = 'test-key';
+    process.env.OMC_JEV_COMPACT_PRIVATE_PATHS = '/data/clients';
+    const { fetchFn } = captureFetch(() => ({ ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } }, model: 'jev-2026.1 (/data/clients/x)' }) }) as unknown as Response);
+    await call({ point: 'model-routing', fetchFn });
+    expect(JSON.parse(await readLog()).model).toBe('jev-2026.1 ([private path])');
   });
 });

@@ -57,6 +57,8 @@ export interface JevUsage {
 export interface JevResponse {
   answers: Record<string, JevAnswer>;
   usage?: JevUsage;
+  /** The model that answered, when the response names one (read for the logs, never sent). */
+  model?: string;
 }
 
 /**

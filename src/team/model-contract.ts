@@ -288,6 +288,9 @@ const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
     buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = []): string[] {
       const args = ['--always-approve'];
       if (model) args.push('--model', model);
+      if (reasoningEffort) {
+        args.push('--reasoning-effort', reasoningEffort);
+      }
       return [...args, ...extraFlags];
     },
     parseOutput(rawOutput: string): string {

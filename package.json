@@ -50,6 +50,8 @@
     "prompt-ssot:build": "tsx scripts/build-prompt-ssot.ts",
     "prompt-ssot:check": "tsx scripts/build-prompt-ssot.ts --check",
     "prompt-ssot:measure": "tsx scripts/measure-prompt-ssot.ts",
+    "jev-points:build": "node scripts/build-jev-points-docs.mjs",
+    "jev-points:check": "node scripts/build-jev-points-docs.mjs --check",
     "build": "npm run build:contained-fs && node scripts/generate-skill-entitlements.mjs --verify && tsc && node scripts/build-workflow-stage-prompts.mjs && node scripts/build-skill-bridge.mjs && node scripts/build-mcp-server.mjs && npm run compose-docs && npm run generate:prompt-projections && npm run build:claude-md-coordinator && npm run build:runtime-cli && npm run build:team-server && npm run build:cli",
     "build:bridge": "node scripts/build-skill-bridge.mjs",
     "build:claude-md-coordinator": "node scripts/build-claude-md-coordinator.mjs",

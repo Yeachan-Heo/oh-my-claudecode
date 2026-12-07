@@ -523,7 +523,7 @@ export interface TeamRoleAssignmentSpec {
   /** Tier name ('HIGH' | 'MEDIUM' | 'LOW') or explicit model ID. */
   model?: TeamRoleTier | string;
   agent?: KnownAgentName;
-  /** Reasoning effort level per provider. Codex: low|medium|high|xhigh|max|ultra; Claude: low|medium|high|xhigh|max; Antigravity: low|medium|high|max. Not allowed on orchestrator. */
+  /** Reasoning effort level per provider. Codex: low|medium|high|xhigh|max|ultra; Claude: low|medium|high|xhigh|max; Antigravity: low|medium|high|max; Grok: none|minimal|low|medium|high|xhigh|max. Not allowed on orchestrator. */
   reasoningEffort?: string;
 }
 
