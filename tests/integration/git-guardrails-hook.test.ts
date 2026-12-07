@@ -191,8 +191,8 @@ describe('git-guardrails hook', () => {
     ],
     ['git --no-pager restore .', 'git restore . (working-tree discard)'],
     // Allowed before the shared parser was added to the guard: a redirection glued to the subcommand or to an option, a
-    // redirection before the command word or before the -c flag, and an ANSI-C word. Bash runs each of them as the
-    // destructive command.
+    // redirection before the command word, between the command word and the subcommand, or before the -c flag, and an
+    // ANSI-C word. Bash runs each of them as the destructive command.
     ['git push>/dev/null', 'git push'],
     ['git reset --hard>/dev/null', 'git reset --hard'],
     ['>/dev/null git push', 'git push'],
