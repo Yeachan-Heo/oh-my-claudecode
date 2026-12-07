@@ -252,7 +252,7 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash('echo $[1\\\n+2]').errors).toEqual([]);
   });
 
-  it("refuses a $'...' in double quotes, a here-document body or $[...] whose text holds structure, and reads the rest as ANSI-C", () => {
+  it("refuses a $'...' inside ${...} or $[...] in double quotes or a here-document body (a $[...] anywhere) whose text holds structure, and reads the rest as ANSI-C", () => {
     // The apostrophe may be data there: the substitution in the text may run, and the end of the construct may differ with it.
     expect(tokenizeBash("cat <<EOF\n${x:-$'$(git push origin main)'}\nEOF").errors).toContainEqual(expect.objectContaining({ kind: 'ambiguous', what: "$'" }));
     expect(tokenizeBash('echo "${x:-$\'$(git push origin main)\'}"').errors).toContainEqual(expect.objectContaining({ kind: 'ambiguous', what: "$'" }));
@@ -260,11 +260,16 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash("cat <<EOF\n$[ $'$(git push origin main)' ]\nEOF").errors).toContainEqual(expect.objectContaining({ kind: 'ambiguous', what: "$'" }));
     // An unclosed $' has no end in either reading.
     expect(tokenizeBash('echo "${x:-$\'a"').errors).toContainEqual(expect.objectContaining({ kind: 'ambiguous', what: "$'" }));
+    // A back quote text in a here-document body: the refusal of the text in it reaches the outer lexer.
+    expect(tokenizeBash("cat <<EOF\n`echo \"${x:-$'$(git push origin main)'}\"`\nEOF").errors).toContainEqual(expect.objectContaining({ kind: 'ambiguous', what: "$'" }));
     // Without a substitution or a structure character the two readings agree: no error, and the ANSI-C part keeps its shape.
     expect(tokenizeBash("cat <<EOF\n${l%$'\\r'} ${x:-$'\\n'}\nEOF").errors).toEqual([]);
     expect(tokenizeBash('echo "${l%$\'\\r\'}"').errors).toEqual([]);
     // A '}' in the ANSI-C word closes ${...} for the reading with the apostrophe as data, so the two readings differ there.
     expect(tokenizeBash('echo "${x:-$\'}\'}"').errors).toContainEqual(expect.objectContaining({ kind: 'ambiguous', what: "$'" }));
+    // The ANSI-C part keeps its kind and text, which the CR check of shell-checks.mjs reads.
+    const heredocParts = tokenizeBash("cat <<EOF\n${l%$'\\r'}\nEOF").heredocs[0].parts;
+    expect(withoutLit(exprs(heredocParts)[0])).toMatchObject({ kind: 'param', parts: [{ kind: 'ansi', text: '\\r', closed: true }] });
     // Unquoted, the operand is a command's ANSI-C word, as before: no error.
     expect(tokenizeBash("echo ${x:-$'a$b'}").errors).toEqual([]);
     expect(tokenizeBash("echo $'a\\nb'").errors).toEqual([]);
