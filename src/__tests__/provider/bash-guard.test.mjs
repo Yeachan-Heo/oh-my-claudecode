@@ -582,7 +582,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(denied(respond(`bash -c '${"bash -c \\'echo hi\\'; ".repeat(700)}kill -9 -1'`))).toBe(true);
     expect(Date.now() - started).toBeLessThan(5000);
   });
-  it('(26h) a command longer than 16384 characters is refused with the way out before the text scan, and the scan of a long word stays fast: the echo word of the thread (60000 letters and kill) is denied at once, 16000 letters without a kill word answer below 2 s', () => {
+  it('(26h) a command longer than 16384 characters is refused with the way out before the text scan, and the scan of a long word stays fast: the echo word of the thread (60000 letters and kill) is denied at once, 16000 letters without a kill word, and runs of heredoc and comment signs, answer below 2 s', () => {
     const thread = `echo ${'a'.repeat(60000)}; kill -9 -1`;
     const plain = `echo ${'a'.repeat(16000)}`;
     const started = Date.now();
@@ -592,6 +592,9 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(denied(respond(`${plain} | cat`))).toBe(false); // the same word after a pipe sign: the pipe rules scan it too
     expect(denied(respond(`${plain} | cat $x`))).toBe(true); // a 16000-character pipe command with an expansion is refused by the whitelist
     respond(`ls | ${'.'.repeat(16000)}`); // a run of dots after a pipe sign: one start of the name() scan
+    expect(denied(respond(`ls | ${'<'.repeat(16000)}`))).toBe(true); // a run of heredoc signs after a pipe: the linear first-<< read, then the whitelist refuses the <
+    expect(denied(respond(`${'# '.repeat(8000)}| cat`))).toBe(true); // a run of comment signs after a pipe with no quote: one start per line, then the whitelist refuses the #
+    respond(`echo ${'<<'.repeat(8000)} 'x'`); // a run of << with a quote after it: the answer is only timed
     expect(Date.now() - started).toBeLessThan(2000);
   });
 });

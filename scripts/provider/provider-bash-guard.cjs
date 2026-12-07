@@ -407,7 +407,18 @@ const INTERPRETER_WORD = new RegExp(`(?<![A-Za-z0-9_.-])(?:${INTERPRETER_NAMES})
 const PROGRAM_TEXT_WORD = /(?<![A-Za-z0-9_.-])(?:g?awk|mawk|nawk|sed|gsed|jq|gojq)[-0-9.]*(?![A-Za-z0-9_-])/;
 // A comment (# after a blank, a start or a separator) or a heredoc (<<) with a quote after it: the scanner reads the quote of the comment or of the heredoc body as a quote, so
 // the statements and stages after it are cut in the wrong place (printf p | # it's, then awk -F';' -f prog.awk; A='1 2' . after such a comment). In nestedShellDenial such a text counts a dot or source anywhere as a command; a command with a pipe sign is refused by the whitelist of the pipe rule instead.
-const COMMENT_OR_HEREDOC_QUOTE = /(?:^|[\s;&|()])#[^\n]*["']|<<[\s\S]*["']/;
+// Linear reads of the two tests (a regex with [^\n]* or [\s\S]* after each start is quadratic on a text of many # or << with no quote after them). The first << of the text has the
+// most text after it, so a quote after any << is a quote after the first one; a # starts a comment after a start, a line break or a separator, and the first such # of a line has the most
+// text after it, so the line holds a quote after one of them when the first one has one.
+const COMMENT_START = /(?:^|[\s;&|()])#/;
+const commentOrHeredocQuote = (text) => {
+  const heredoc = text.indexOf('<<');
+  if (heredoc >= 0 && /["']/.test(text.slice(heredoc))) return true;
+  return text.split('\n').some((line) => {
+    const start = COMMENT_START.exec(line);
+    return start !== null && /["']/.test(line.slice(start.index));
+  });
+};
 // The word . or source anywhere in the text (a dot or source that the scan above cannot place, read on the text with the quotes taken off).
 const DOT_OR_SOURCE_ANYWHERE = /(?:^|[\s;&|()`{])(?:\.|source)(?=\s|$)/;
 // A backslash before a line break is removed from joined, so a comment that ends in a backslash would run on into the next line in this reading. bash ends a comment at the
@@ -415,7 +426,7 @@ const DOT_OR_SOURCE_ANYWHERE = /(?:^|[\s;&|()`{])(?:\.|source)(?=\s|$)/;
 const CONTINUED_COMMENT_MESSAGE = 'a comment (#) in a command whose line ends with a backslash, with a dot or source in the same command: the guard joins the next line to the comment, but bash ends a comment at the line break, so the dot or source on the next line is a command of its own; instead drop the comment, or write the command on one line without the backslash';
 const nestedShellDenial = (joined, plain, raw) => {
   if (raw.includes('#') && /\\\n/.test(raw) && DOT_OR_SOURCE_ANYWHERE.test(raw.replace(/["'\\]/g, ''))) return CONTINUED_COMMENT_MESSAGE;
-  const body = NESTED_SHELL_WORD.test(plain) || NESTED_SHELL_OPTION.test(plain) || PROGRAM_TEXT_WORD.test(plain) || INTERPRETER_WORD.test(plain) || dotOrSourceCommand(decodeAnsiC(joined)) || dotOrSourceCommand(plain) || (COMMENT_OR_HEREDOC_QUOTE.test(joined) && DOT_OR_SOURCE_ANYWHERE.test(plain)); // . in the position of a command counts like source; behind a comment or heredoc with a quote, a dot or source anywhere counts
+  const body = NESTED_SHELL_WORD.test(plain) || NESTED_SHELL_OPTION.test(plain) || PROGRAM_TEXT_WORD.test(plain) || INTERPRETER_WORD.test(plain) || dotOrSourceCommand(decodeAnsiC(joined)) || dotOrSourceCommand(plain) || (commentOrHeredocQuote(joined) && DOT_OR_SOURCE_ANYWHERE.test(plain)); // . in the position of a command counts like source; behind a comment or heredoc with a quote, a dot or source anywhere counts
   if (!body) return null;
   return joined.includes('$') || /`|<\(/.test(joined) ? NESTED_SPLICE_MESSAGE : null;
 };
