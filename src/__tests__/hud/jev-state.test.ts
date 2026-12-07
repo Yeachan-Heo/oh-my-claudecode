@@ -87,6 +87,29 @@ describe('readJevStateForHud', () => {
     expect(readJevStateForHud(envFor({}), NOW, null)).toBeNull();
   });
 
+  it('gives the same points with OMC_STATE_DIR and OMC_DISABLE_MULTIREPO in the settings object the HUD passes', () => {
+    // getOmcRoot is mocked to throw, and readJevStateForHud returns null on any error: a directory lookup fails this test.
+    const plain = { env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,model-routing' } };
+    const withRoot = { env: { ...plain.env, OMC_STATE_DIR: join(dir, 'central'), OMC_DISABLE_MULTIREPO: '1' } };
+    const state = readJevStateForHud(envFor({}), NOW, withRoot);
+    expect(state).not.toBeNull();
+    expect(state?.points).toEqual(readJevStateForHud(envFor({}), NOW, plain)?.points);
+    expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('active');
+  });
+
+  it('gives the same points with OMC_STATE_DIR and OMC_DISABLE_MULTIREPO in the settings file, and reads no directory', () => {
+    // getOmcRoot is mocked to throw, and readJevStateForHud returns null on any error: a directory lookup fails this test.
+    mkdirSync(join(dir, 'claude'), { recursive: true });
+    const settingsPath = join(dir, 'claude', 'settings.json');
+    writeFileSync(settingsPath, JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,model-routing' } }));
+    const plain = readJevStateForHud(envFor({}), NOW);
+    writeFileSync(settingsPath, JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,model-routing', OMC_STATE_DIR: join(dir, 'central'), OMC_DISABLE_MULTIREPO: '1' } }));
+    const state = readJevStateForHud(envFor({}), NOW);
+    expect(plain).not.toBeNull();
+    expect(state).not.toBeNull();
+    expect(state?.points).toEqual(plain?.points);
+  });
+
   it('reports an open breaker with the time it holds until', () => {
     const until = NOW + 600_000;
     writeBreakerFile(JSON.stringify({ until, reason: 'transient', since: NOW - 60_000 }));
