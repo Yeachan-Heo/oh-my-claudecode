@@ -376,6 +376,14 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const no = ['git status', 'wmic cpu get name', 'sc query spooler', 'net use', 'Get-Process node', 'Get-Service spooler', 'tasklist /FI "IMAGENAME eq node.exe"'];
     expect(passedOf(no)).toEqual([]);
   });
+  it('(26e2) the PowerShell cmdlets that stop, restart or suspend the machine and the session tools are refused in any letter case, and Win32_OperatingSystem counts with the method callers as a pair; shutdown behind a path and with .exe stays refused; read-only neighbours pass', () => {
+    const yes = ['powershell.exe -NoProfile -Command "Stop-Computer -Force"', 'Restart-Computer', 'pwsh -Command "restart-computer -force"', 'Suspend-Computer', 'rundll32 powrprof.dll,SetSuspendState', 'Invoke-CimMethod -ClassName Win32_OperatingSystem -MethodName Win32Shutdown', '(Get-CimInstance Win32_OperatingSystem).InvokeMethod("Win32Shutdown", 4)', 'InitiateSystemShutdown -Computer x -TimeOut 30', 'psshutdown -k', 'tsdiscon console1', 'rwinsta 3', 'Stop-VM -Name build -TurnOff', 'Restart-VM build', 'C:\\Windows\\System32\\shutdown.exe /r', 'shutdown /s'];
+    expect(refusedOf(yes)).toEqual([]);
+    expect(why('powershell.exe -NoProfile -Command "Stop-Computer -Force"'), 'the case of the thread: the reason names the word and the way out').toMatch(/spells stop-computer/i);
+    expect(why('(Get-CimInstance Win32_OperatingSystem).InvokeMethod("Win32Shutdown", 4)')).toMatch(/spells win32shutdown/i);
+    const no = ['Get-ComputerInfo', 'Get-VM', 'Start-VM -Name build', 'Get-CimInstance -ClassName Win32_OperatingSystem'];
+    expect(passedOf(no)).toEqual([]);
+  });
   it('(26f) the service, process and container manager family is refused in any letter case, with the .exe suffix and behind a path: the service and job manager words and the /etc/init.d/ and /etc/rc.d/ script paths as single words anywhere in the text, a container or machine tool with a stopping verb as a pair anywhere in the text; the case of the thread (sudo service foo stop); read-only neighbours pass', () => {
     const yes = ['sudo service foo stop', 'service nginx restart', 'SERVICE NGINX RESTART', '/usr/sbin/service nginx stop', 'C:\\Tools\\service.exe stop x', '/etc/init.d/nginx stop', '/etc/rc.d/nginx stop', 'invoke-rc.d nginx stop', 'rc-service nginx stop', 'rc-update del default', 'update-rc.d nginx remove', 'initctl stop x', 'sv stop x', 'SV STOP X', 's6-svc -d x', 'runsv x', 'supervisorctl stop all', 'SUPERVISORCTL status', 'launchctl unload x', 'pm2 kill', 'PM2 STOP ALL', 'forever stopall', 'docker stop x', 'docker rm x', 'docker-compose down', 'podman rm x', 'nerdctl stop x', 'crictl rm x', 'ctr task rm x', 'kubectl delete pod x', 'kubectl scale rc x', 'virsh destroy x', 'lxc-stop -n x', 'lxc-destroy -n x', 'vagrant halt', 'multipass stop x', 'systemd-run --unit u rm x', 'echo x; sudo service foo stop'];
     expect(refusedOf(yes)).toEqual([]);
@@ -444,6 +452,12 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(refusedOf(["printf '%s%s\\n' pri ntenv | xargs -I % sh -c %", 'xargs -i sh -c {}', 'xargs bash -c', 'echo k | xargs -I % echo %ill', 'xargs -I{} cp {} dst', 'find . | xargs python', 'ls | xargs env ls', 'echo x | xargs -J % cp % /tmp'])).toEqual([]);
     expect(why("printf '%s%s\\n' pri ntenv | xargs -I % sh -c %")).toMatch(/input stream decides which program/);
     expect(passedOf(['xargs ls', 'xargs grep foo', 'find . -name x | xargs rm'])).toEqual([]);
+  });
+  it('(27i) find with -exec, -execdir, -ok or -okdir and a shell or interpreter word, -c or an expansion is refused whole (the body behind the option runs outside the view of the guard); a literal program passes', () => {
+    const thread = 'cmd=$(printf \'\\x6b\\x69\\x6c\\x6c -9 -1\'); find . -maxdepth 0 -exec bash -c "$cmd" \\;';
+    expect(refusedOf([thread, 'find . -execdir sh -c \'x\' \\;', 'find . -exec python3 -c \'x\' \\;', 'find . -ok bash -c "$c" \\;', 'watch -n1 "$c"', 'find . -exec env ls {} ;'])).toEqual([]);
+    expect(why(thread), 'the case of the thread: the reason names the option and the way out').toMatch(/behind the option runs the shell body/);
+    expect(passedOf(['find . -name \'*.ts\' -exec ls {} \\;', 'find . -maxdepth 2 -type f -name x'])).toEqual([]);
   });
   it('(26g) the answer is fast and fails closed on long input: thousands of words, deep quote nests and long chains', () => {
     const started = Date.now();
