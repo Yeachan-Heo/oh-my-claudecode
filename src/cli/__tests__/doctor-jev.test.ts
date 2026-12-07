@@ -252,6 +252,27 @@ describe('diagnoseJev', () => {
     }
   });
 
+  it('withholds an endpoint whose address holds part of the key, and still probes the endpoint as configured', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const checks = await diagnoseJev(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: `https://jev.example.test/${KEY}/v1`, TYPESAFE_API_KEY: KEY }), fetchFn);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(`https://jev.example.test/${KEY}/v1`);
+    expect(checkOf(checks, 'endpoint')).toMatchObject({ status: 'ok', message: '[withheld: it holds part of the key]' });
+    const text = JSON.stringify(checks);
+    for (const fragment of [KEY, ...fragments(KEY, 8)]) {
+      expect(text).not.toContain(fragment);
+    }
+  });
+
+  it('reports a body with no bytes as empty', async () => {
+    const { fetchFn } = fakeFetch(() => new Response('', { status: 200 }));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn, calibrated('jev-2026-12-01'));
+    expect(checkOf(checks, 'model')).toMatchObject({
+      status: 'info',
+      message: 'jev-latest accepted by the endpoint (the body is empty, so no served model is read and the calibration is not compared)',
+    });
+  });
+
   it('withholds a served model name that holds a run of 8 characters of the key', async () => {
     const { fetchFn } = fakeFetch(() => new Response(JSON.stringify({ model: `jev-${KEY.slice(4, 14)}` }), { status: 200 }));
     const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn);
