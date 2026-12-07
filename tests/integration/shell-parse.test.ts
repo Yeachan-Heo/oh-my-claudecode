@@ -141,6 +141,35 @@ describe('shell-parse.mjs', () => {
     expect(withoutLit(first("(( '$(git push origin main)' ))", 0))).toMatchObject({ kind: 'arith', parts: [{ kind: 'cmdsub' }] });
   });
 
+  it('ends $((...)) and (( )) with the two readings of $[...]: a scan cut before its end, or readings that differ, is ambiguous', () => {
+    const ambiguous = (src: string, what: string, start: number) =>
+      expect(tokenizeBash(src).errors).toContainEqual({ kind: 'ambiguous', what, start });
+    ambiguous("(( ')' ))", '((', 0);
+    ambiguous("$(( ')' ))", '$((', 0);
+    // The scan reaches its limit (2000 characters) before the expression ends: the text is ambiguous, not two subshells.
+    const long = ' '.repeat(2100);
+    ambiguous(`echo $(( '$(git push origin main)' ${long}))`, '$((', 5);
+    ambiguous(`(( '$(git push origin main)' ${long}))`, '((', 0);
+    // Double quotes are read the same way in both readings: the ')' inside them is text, and the expression ends at the last '))'.
+    const quoted = tokenizeBash("echo $(( \"a))b '$(git push origin main)' c\" ))");
+    expect(quoted.errors).toEqual([]);
+    expect(quoted.tokens[1].parts[0]).toMatchObject({ kind: 'arith', closed: true });
+  });
+
+  it('reads a $[...] probe without a trace: its here-documents and errors are dropped', () => {
+    const probed = tokenizeBash('echo $[ $(cat <<EOF\nx\nEOF\n) ]');
+    expect(probed.heredocs).toHaveLength(1);
+    expect(probed.heredocs[0]).toMatchObject({ delimiter: 'EOF', terminated: true });
+    expect(probed.errors).toEqual([]);
+    expect(tokenizeBash("cat <<EOF\ndon't\nEOF\necho $[ ']' ]").errors).toContainEqual({ kind: 'ambiguous', what: '$[', start: 25 });
+  });
+
+  it('refuses a backslash-newline inside the opener of $[, $(( or (( as ambiguous, since bash joins it and this lexer does not', () => {
+    expect(tokenizeBash('echo $\\\n[ 1 ]').errors).toContainEqual({ kind: 'ambiguous', what: '$[', start: 5 });
+    expect(tokenizeBash('echo $\\\n(( 1 ))').errors).toContainEqual({ kind: 'ambiguous', what: '$((', start: 5 });
+    expect(tokenizeBash('(\\\n( 1 ))').errors).toContainEqual({ kind: 'ambiguous', what: '((', start: 0 });
+  });
+
   it('takes a nest of substitutions past the tokenizer limit as too-deep', () => {
     const deep = tokenizeBash(`echo ${'$('.repeat(65)}x${')'.repeat(65)}`);
     expect(deep.errors.some((e: { kind: string }) => e.kind === 'too-deep')).toBe(true);

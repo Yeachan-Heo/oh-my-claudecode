@@ -422,6 +422,13 @@ describe('git-guardrails hook', () => {
     "cat <<EOF\ndon't\nEOF\na=(@(@(x)) # $(git push origin main)\n y)",
     // The control of the ambiguity rule below: an arithmetic expansion without an apostrophe reads the same way both ways.
     'echo $[ 1 + 2 ]',
+    // Plain arithmetic: the two readings of the end agree, so these pass as they did before the end was read twice.
+    'echo $((1+2))',
+    '((i++))',
+    'for ((i=0;i<3;i++)); do :; done',
+    'echo $[x+1]',
+    '(cd x && ls)',
+    '( (ls) )',
   ];
 
   it.each(allowed)('allows %s', async (command) => {
@@ -464,6 +471,19 @@ describe('git-guardrails hook', () => {
     ["cat <<EOF\ndon't\nEOF\n(( ')' )); git push origin main", 'ambiguous arithmetic end to inspect'],
     // The ambiguity inside backticks reaches the guard: the backtick text is read by its own tokenizer, and its error counts.
     ["echo `cat <<EOF\ndon't\nEOF\necho $[ ']' ]; git push origin main`", 'ambiguous arithmetic end to inspect'],
+    // An unclosed $[ or an apostrophe that gives the two readings of the end different ends: bash reads no end or two, so refused (no push here).
+    ['echo $[ 1 + 2', 'ambiguous arithmetic end to inspect'],
+    ["echo $[ '[' ]", 'ambiguous arithmetic end to inspect'],
+    ["echo $(( ')' ))", 'ambiguous arithmetic end to inspect'],
+    ["(( ')' ))", 'ambiguous arithmetic end to inspect'],
+    // The scan of $((...)) and (( )) stops at 2000 characters before the end of the text: refused, not read as two subshells.
+    ["echo $(( '$(git push origin main)' " + ' '.repeat(2100) + '))', 'ambiguous arithmetic end to inspect'],
+    ["(( '$(git push origin main)' " + ' '.repeat(2100) + '))', 'ambiguous arithmetic end to inspect'],
+    // Double quotes are read in both readings of the end: the substitution in them is the expression's text and runs.
+    ['echo $(( "a))b \'$(git push origin main)\' c" ))', 'git push'],
+    ['(( "a))b \'$(git push origin main)\' c" ))', 'git push'],
+    // A backslash-newline inside the opener: bash joins it into $[ and reads an expression, this lexer does not, so the text is refused where it is found.
+    ["echo $\\\n[ 1 + 2 ]", 'ambiguous arithmetic end to inspect'],
   ])('blocks %s', async (command, label) => {
     const result = await runHook(command, enabled);
     expect(result.code).toBe(2);
