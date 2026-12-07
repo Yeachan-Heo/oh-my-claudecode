@@ -28,8 +28,8 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together: a run o
 //          { kind: 'arith', text, start, end, closed, parts }      $((...)), $[...], ((...)); parts: the expansions in the text
 //          { kind: 'backtick', text, tokens, heredocs, start, end, closed }  `...` (tokens and heredocs of the text after \` \\ \$
 //                                                                  unescaping; their offsets are relative to that unescaped text, not to src)
-//          { kind: 'group', text, start, end, closed, parts }      extglob @(...) and array assignment a=(...); parts: the quotes and
-//                                                                  expansions inside a closed group, read in its one scan (not set when it is unclosed)
+//          { kind: 'group', text, start, end, closed, parts }      extglob @(...) and array assignment a=(...); parts: the quotes, expansions and
+//                                                                  process substitutions inside a closed group, read in its one scan (not set when it is unclosed)
 //   heredoc: { delimiter, quoted, strip, start, end, body, terminated, nested, redirStart, parts? } (body = text between the
 //          operator line and the closing line, start/end index it in src; parts: expansions of an unquoted body, offsets in src)
 //   errors: [{ kind: 'unterminated' | 'too-deep', what?, start }]
@@ -477,7 +477,7 @@ class BashLexer {
     return { parts, closed: false };
   }
 
-  // (...) glued to a word: extglob pattern or array assignment. One scan: the quotes and expansions inside are read as parts
+  // (...) glued to a word: extglob pattern or array assignment. One scan: the quotes, expansions and process substitutions inside are read as parts
   // while the bracket depth is counted, so each text is lexed once, whatever the nesting.
   balancedGroup() {
     const s = this.s;
@@ -496,8 +496,8 @@ class BashLexer {
         if (c === "'") { flush(); parts.push(this.single()); continue; }
         if (c === '"') { flush(); parts.push(this.double(false)); continue; }
         if (c === '`') { flush(); parts.push(this.backtick()); continue; }
-        // A process substitution starts a word, as in word(): after the group's '(' or after a blank. Bash runs it, so its commands are read.
-        if ((c === '<' || c === '>') && s[this.i + 1] === '(' && /[\s(]/.test(s[this.i - 1])) {
+        // A process substitution is read wherever it stands in the group, as at the top level: bash runs it, so its commands are read.
+        if ((c === '<' || c === '>') && s[this.i + 1] === '(') {
           flush();
           const p = { kind: 'procsub', op: c + '(', start: this.i };
           this.i += 2;

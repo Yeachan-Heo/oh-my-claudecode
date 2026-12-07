@@ -197,9 +197,12 @@ describe('shell-parse.mjs', () => {
     expect(group.parts[0].tokens.filter((t: Token) => t.type === 'word')).toHaveLength(4);
     const ext = tokenizeBash('echo @(>(git push))').tokens[1].parts[1];
     expect(ext).toMatchObject({ kind: 'group', closed: true, parts: [{ kind: 'procsub', op: '>(' }] });
-    // A '<' inside a word is a literal, as in word(): only a '<(' at the start of a word or after a blank is a substitution.
-    const literal = tokenizeBash('x=(a<(b))').tokens[0].parts[1];
-    expect(literal.parts.map((p: Part) => p.kind)).toEqual(['lit']);
+    // A '<(' glued to a word inside a group is a substitution too: the group reads it wherever it stands, as the top level does.
+    const glued = tokenizeBash('x=(a<(b))').tokens[0].parts[1];
+    expect(glued.parts.map((p: Part) => p.kind)).toEqual(['lit', 'procsub']);
+    expect(glued.parts[1]).toMatchObject({ kind: 'procsub', op: '<(', closed: true });
+    const assigned = tokenizeBash('x=(k=<(b))').tokens[0].parts[1];
+    expect(assigned.parts.map((p: Part) => p.kind)).toEqual(['lit', 'procsub']);
   });
 
   it('splits PowerShell at the separators outside its quotes', () => {

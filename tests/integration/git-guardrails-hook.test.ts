@@ -281,6 +281,10 @@ describe('git-guardrails hook', () => {
     // A process substitution in an array assignment runs its command: the group's words are read, not only the substitutions.
     ["cat <<EOF\ndon't\nEOF\na=(<(git push origin main))", 'git push'],
     ["cat <<EOF\ndon't\nEOF\na=(>(git push origin main))", 'git push'],
+    // A process substitution glued to a word of the group is read too: the '<(' follows 'x', 'k=' or '$x', not a blank or '('.
+    ["cat <<EOF\ndon't\nEOF\na=(x<(git push origin main))", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(k=<(git push origin main))", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=($x<(git push origin main))", 'git push'],
     // A nest deeper than the tokenizer limit is refused: the guard cannot read its end. The label names the reason.
     [`cat <<EOF\ndon't\nEOF\necho ${'$('.repeat(65)}git push origin main${')'.repeat(65)}`, 'nest too deep to inspect'],
   ];
