@@ -208,6 +208,21 @@ ls -la "$C"/skills/ 2>/dev/null
 
 ---
 
+### Step 8: Check Jev Configuration
+
+Run this step only when the user asks about Jev, or when `OMC_JEV` or `TYPESAFE_API_KEY` is set and the user reports a Jev problem. Jev is the judgment service: `OMC_JEV` switches its points, and `TYPESAFE_API_KEY` is its key. If the `omc` command is not on `PATH`, report that Jev was not checked and why.
+
+Run `omc jev status --json` first: it reads the state of the points, the breaker, the request count and the last error from local files and sends no request. Then run `omc doctor jev --json`: it reads the same configuration and sends one probe request to the configured endpoint, with a fixed question and no user data. It sends nothing when the key is missing, Jev is off, no point is enabled, or the endpoint is not https (plain http is probed for loopback hosts only).
+
+Report what the commands print and nothing more:
+- A check with status `warn` is a WARN with its message. A rejected key (HTTP 401 or 403) is a WARN; never repeat the key.
+- A check with status `skip` is INFO with the reason it was not sent.
+- Every check `ok` is OK.
+
+Never print the key, a part of it, or the body of an endpoint response, and never write the key into a file. Jev has no automatic fix: changing `OMC_JEV`, the key or the endpoint is the user's decision. State the change; do not make it.
+
+---
+
 ## Report Format
 
 After running all checks, output a report:
@@ -227,6 +242,7 @@ After running all checks, output a report:
 | Legacy Scripts (~/.claude/hooks/) | OK/WARN | ... |
 | CLAUDE.md | OK/INFO/WARN/CRITICAL | ... |
 | Ralph Runtime Prerequisites (Node, config dir) | OK/CRITICAL | ... |
+| Jev configuration (Step 8, only when run) | OK/INFO/WARN | ... |
 | Plugin Cache | OK/WARN | ... |
 | Legacy Agents (~/.claude/agents/) | OK/WARN | ... |
 | Legacy Commands (~/.claude/commands/) | OK/WARN | ... |
