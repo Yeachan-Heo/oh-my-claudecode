@@ -6944,6 +6944,31 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     expect(readText(existing), 'the program is intact').toBe('# a program of another hook\n');
   });
 
+  it('a PATH that a word after a program which runs its operand gives (`sudo env PATH=dir audit`, `timeout 5 env PATH=dir audit`, `nice PATH=dir audit`, `sudo -u root PATH=dir audit`) is the PATH of that operand: a file of the guard that does not exist yet in one of its directories refuses the start, and a file of the guard in a directory that no such PATH names is no refusal', () => {
+    const f = nearLimit('shadow-path-after-wrapper', 50);
+    const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH given after the wrapper that holds no file of the guard yet
+    const usr = join(f.dir, 'usr-bin');   // the next directory of that PATH, with the program of another hook in it
+    mkdirSync(shadow);
+    mkdirSync(usr);
+    writeFileSync(join(usr, 'audit'), '# the program of another hook\n', 'utf8');
+    const start = (command: string, state: string) => {
+      writeBeside(f, command);
+      writeConfig(f, { state_file: state });
+      return runSync(GUARD, guardArgs(f, ['--once']));
+    };
+    for (const command of [`sudo env PATH=${shadow}:${usr} audit`, `timeout 5 env PATH=${shadow}:${usr} audit`, `nice PATH=${shadow}:${usr} audit`, `sudo -u root PATH=${shadow}:${usr} audit`]) {
+      const r = start(command, join(shadow, 'audit'));
+      expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, command).toMatch(/comes before the program/);
+      expect(existsSync(join(shadow, 'audit')), `${command}: nothing is written at start`).toBe(false);
+    }
+    const outside = join(f.dir, 'outside-bin');   // a directory that no PATH of the command names
+    mkdirSync(outside);
+    const control = start(`sudo env PATH=${usr} audit`, join(outside, 'audit'));
+    expect(control.status, `${control.stdout}${control.stderr}`).toBe(0);
+    expect(control.stderr).not.toMatch(/comes before the program/);
+  });
+
   it('a program of a command with no PATH of its own is looked up in the PATH of the guard process (variant B: the session is taken to have that PATH): a file of the guard in one of its directories refuses the start, existing or not; a directory outside it is as before', () => {
     const f = nearLimit('shadow-process-path', 50);
     const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the guard process that holds no file of the guard yet

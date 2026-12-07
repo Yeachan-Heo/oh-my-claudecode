@@ -340,7 +340,8 @@ class ShadowedGuardFile(ScanIncomplete):
 
 class UnknownProgram(ScanIncomplete):
     """A program word whose name is not known here, while the command gives a PATH (`search`): its names cannot be computed (program_names: too
-    many brace expansions), or only the session of the hook gives them (`PATH=dir $CMD`, a parameter nothing here gives a value to). The program
+    many brace expansions), or only the session of the hook gives them (`PATH=dir $CMD`, a parameter nothing here gives a value to); a PATH that a
+    word after a wrapper of OPERAND_RUNNERS gives to its operand (`sudo env PATH=dir prog`) is searched the same way. The program
     may then be a file of the guard in any directory of that PATH, so the files of the guard that do not exist yet there are refused (SHADOWED,
     absent_in), and the rest of the command is not read to its end (UNSCANNED)."""
 
@@ -1139,6 +1140,9 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     raise (UnknownProgram(str(e), search_dirs) if path_values else e)
                 if index == prog:
                     wrapped = any(name in OPERAND_RUNNERS for name in names)
+                    operand_path = [os.path.expanduser(os.path.expandvars(d)) for w in words[prog + 1:] if w.startswith('PATH=') for d in w[5:].split(os.pathsep)]
+                    if wrapped and operand_path:   # `sudo env PATH=dir audit`, `timeout 5 env PATH=dir audit`: the operand is searched on a PATH that a word after the program gives, which this command does not show as its own (the operand is not read here); its directories are searched as for a name that cannot be read, and the command is not read to its end
+                        raise UnknownProgram('command runs an operand of a wrapper on a PATH given after the wrapper (`sudo env PATH=dir prog`), which the scan does not read as the PATH of the command: a file of the guard may be that program in one of its directories', [c for d in operand_path for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])])
             for piece in word_pieces(word, assigned):
                 program = piece in names
                 if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, settled_at[k][index], path_values, path_unknown, search_dirs):
