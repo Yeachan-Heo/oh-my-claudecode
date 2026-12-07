@@ -323,6 +323,60 @@ Exit codes: `0` valid run (also `no threshold`), `2` argument or input error, in
 - Without it the ratio is judged directly. `too little data` means fewer rows than `min_support`.
 - A warning `small sample` is printed when `n < 100`; the status does not change.
 
+# Jev replay
+
+`jev_replay.mjs` replays the rows of a Jev shadow log (`shadow.jsonl`) against two endpoints, with the same questions for each row,
+and writes the comparison as a TSV that `wilson_threshold.mjs` reads. Endpoint A is the reference and endpoint B the one under test:
+`result` is `1` when B gives the same decision as A for the first question, `0` when it gives another one, and empty when either
+endpoint failed. It is a standalone diagnostic run by hand. It does not change OMC behaviour and is not shipped in the npm package.
+
+**Every replayed row sends its state to both endpoints.** The state in the log is the one the hook wrote after masking it; secrets
+written in prose are masked only with `OMC_JEV_MASK_PROSE=1`. Name only endpoints that may receive that state. There is no default endpoint.
+
+## Requirements and usage
+
+- Node 20 or later, built-in modules only.
+
+```
+JEV_REPLAY_KEY_A=<key> JEV_REPLAY_KEY_B=<key> node tools/diagnostics/jev_replay.mjs --log shadow.jsonl --questions questions.json \
+  --endpoint-a https://reference.example/v1 --endpoint-b http://127.0.0.1:8080/v1 --out replay.tsv
+node tools/diagnostics/wilson_threshold.mjs --input replay.tsv --target 0.9
+```
+
+| Option | Meaning |
+|---|---|
+| `--log <file>` | the shadow log, one JSON object per line; only rows with a point, a logged answer, a `model` field and a `state` are replayed |
+| `--questions <file>` | a JSON object of questions (`type` `choice`, `score` or `noul`, and `criteria`), sent as the hooks send them |
+| `--endpoint-a <url>`, `--endpoint-b <url>` | the reference and the endpoint under test: https, or http on `127.0.0.1`, `localhost` or `[::1]`; no user information in the URL |
+| `--model-a <name>`, `--model-b <name>` | the model named in each request (default `jev-latest`) |
+| `--point <name>` | replay only the rows of this point |
+| `--concurrency <1-16>` | requests in flight at once, across both endpoints (default 1) |
+| `--timeout-ms <1-60000>` | timeout of one request (default 2000) |
+| `--out <file>` | write the TSV to this file instead of standard output; it must not be the log or the questions file |
+
+Keys are read only from `JEV_REPLAY_KEY_A` (endpoint A) and `JEV_REPLAY_KEY_B` (endpoint B), sent as bearer tokens. They are never read from
+an argument, never written to the output and never printed in a message. A key is needed only when a row has to be sent.
+
+Exit codes: `0` run done (a failed request is counted, not an error); `2` argument or input error, including an endpoint that is not allowed,
+an input file that is missing, a directory, unreadable or not valid UTF-8, and a key variable that is not set while rows are sent; `1` internal error.
+
+## Input format
+
+- The log: a line is used when it is a JSON object with a `point` (letters, digits, `-` and `_`), a logged answer (`answers` is not null:
+  a degraded row has none), a non-empty `model` and a `state`. Other lines are counted by reason (not JSON, bad point, other point,
+  no answer, no model, no state) and skipped.
+- The questions file: the shape the hooks write. The criteria of a `score` question are sent as the ordered list of their values.
+
+## Output
+
+- A TSV with the header `result`, `confidence`, `point`, `jev_model` and one line per replayed row, in log order. It is the input of
+  `wilson_threshold.mjs`; the other columns are not written.
+- A decision is `yes` or `no` for a `noul` answer (a probability of yes at or above 0.5 is `yes`), otherwise the choice or the score.
+- `confidence` is the confidence B gives for the first question (0-1, six decimals); empty when B gives none.
+- `jev_model` is the model B names in its answer when it fits (letters, digits and `. _ : / -`, at most 128 characters); otherwise empty.
+- The output holds only these identifiers and numbers. Standard error carries counts only: rows read and skipped per reason, requests per
+  endpoint, failures per kind, and requests that took more than 2000 ms or timed out.
+
 # Jev outcome labels
 
 `jev_outcome_labels.mjs` labels the outcome of each learner hint (`learner-extraction` in `applied.jsonl`) and each denial of an
