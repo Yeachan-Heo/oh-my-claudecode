@@ -4846,8 +4846,10 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
   // Runs the queue of a dueClock out. The first timer of 6 s that was set fires first: the deadline of the request that went out, or, with none sent, the wait of
   // the first waiter, which then exits (a waiter exits once its deadline has passed). Then the timers of `ms` fire, round after round, until the compaction has returned:
   // a waiter whose wait and deadline are due has no time left to send. `step` moves the Date forward by that many ms before each firing (only when > 0), and every
-  // firing is followed by a flush, so a record written by a firing carries the time of that firing. Timers of other lengths (the 3 s of the steps of the shared
-  // breaker, the 2 s of the host checks) keep their own pace and are not fired here.
+  // firing is followed by a flush, so a record written by a firing carries the time of that firing. `ms` lists the lengths that fire: the 6 s of the requests by
+  // default, and in the full-pipeline test also the 2 s of the request that a block worker starts once a slot frees. The other lengths keep their own pace: the 3 s
+  // of the shared-breaker steps, and the 2 s host checks, which settle in microtasks and cancel their timers, so none of them is pending when a round runs (a test
+  // that lists 2 s fires such a timer if one is still pending).
   const expireQueue = async (clock, run, { step = 0, ms = [6000] } = {}) => {
     let done = false;
     run.then(() => { done = true; }, () => { done = true; });
@@ -4948,14 +4950,14 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
   });
 
   it('with the limit 1 one compaction of the main loop never keeps two requests open and still asks everything', async () => {
-    const run = await compactPeak(fullMessages(), { holdMs: 800, holdUntil: (t) => t.open === 1 && parallelGateOf().waiting >= 9 });
+    const run = await compactPeak(fullMessages(), { holdMs: 800, holdUntil: (t) => t.open === 1 && parallelGateOf().waiting >= 13 });
     expect(run.peak).toBe(1);
     expect(run.record).toMatchObject({ result: 'jev' });
     expect(run.kinds).toEqual({ scoring: 6, pastes: 4, blocks: 5 });
   }, 20000);
 
   it('with the limit 1 a compaction of a subagent never keeps two requests open and still asks everything', async () => {
-    const run = await compactPeak(fullMessages(), { event: { agentId: 'agent-1' }, holdMs: 800, holdUntil: (t) => t.open === 1 && parallelGateOf().waiting >= 5 });
+    const run = await compactPeak(fullMessages(), { event: { agentId: 'agent-1' }, holdMs: 800, holdUntil: (t) => t.open === 1 && parallelGateOf().waiting >= 9 });
     expect(run.peak).toBe(1);
     expect(run.record).toMatchObject({ result: 'jev', agent_id: 'agent-1' });
   }, 20000);
@@ -5241,7 +5243,8 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
       const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
       expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 3, 10000), 'one request goes out and three wait for the slot').toBe(true);
       // The Date steps 1 ms before each firing: the holder's record carries its deadline, the three waiters' records the next three milliseconds. Without the guard
-      // of recordSharedFailure those four no-response records are four distinct lines (count 4, the breaker opens); with it only the holder's line is written.
+      // of recordSharedFailure those records are distinct lines whenever their times differ: four lines when each record is written before the next step (count 4,
+      // the breaker opens); at least two otherwise, which the first assertion still catches. With the guard only the holder's line is written.
       await expireQueue(clock, run, { step: 1 });
       const record = fake.records().find((r) => r.event === 'compact');
       expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 4, requests_ok: 0 }); // one request went out, three expired in the queue
