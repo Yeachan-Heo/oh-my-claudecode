@@ -21,10 +21,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runInNewContext } from 'node:vm';
 
 import { recordJudgment } from '../points.js';
 import { resetJevResolverState } from '../resolver.js';
 
+import { JEV_POINTS } from '../../../../scripts/lib/jev-points.mjs';
 const REPO_ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..', '..', '..');
 const FIXTURE_PATH = join(REPO_ROOT, 'src', 'hooks', 'jev', '__tests__', 'fixtures', 'request-bodies.json');
 const WRITE_FIXTURES = process.env.OMC_REQUEST_BODY_FIXTURES_WRITE === '1';
@@ -142,8 +144,10 @@ function skipTemplate(source: string, start: number): number {
 function extractDeclarations(relativePath: string, names: string[]): Record<string, unknown> {
   const source = readFileSync(join(REPO_ROOT, relativePath), 'utf8');
   const snippets = names.map((name) => declarationSource(source, relativePath, name));
-  const evaluate = new Function(`${snippets.join('\n')}\nreturn { ${names.join(', ')} };`);
-  return evaluate() as Record<string, unknown>;
+  // The hook scripts bind their constants to the judgment-point registry, so
+  // the extracted declarations evaluate with the registry in scope.
+  const evaluationScope = { JEV_POINTS };
+  return runInNewContext(`${snippets.join('\n')}\n({ ${names.join(', ')} })`, evaluationScope) as Record<string, unknown>;
 }
 
 // --- script-side question sources (the literals the hook scripts pass on) ---

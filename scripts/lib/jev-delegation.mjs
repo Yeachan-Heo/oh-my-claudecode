@@ -3,22 +3,14 @@
 // itself (not by a subagent) in a session whose role is `coordinator` (OMC_SESSION_ROLE, set through the env block of
 // the settings file that scripts/jev-session.mjs passes to the session). The code gives facts, Jev judges; the hook
 // never denies and never changes the call: with the point active the answer `session` only adds a hint.
-// Only node built-ins are imported.
+// The question texts come from the judgment-point registry (scripts/lib/jev-points.mjs).
+import { JEV_POINTS } from './jev-points.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const SESSION_ROLES = ['coordinator', 'worker'];
 
-export const DELEGATION_QUESTIONS = {
-  delegation: {
-    type: 'choice',
-    instructions: 'A coordinator session is handing this task to a background agent right now. The agent lives in the process of this session: its report returns to the coordinator\'s transcript, and a restart of the session interrupts it. A separate background session has its own transcript and its own plan and survives a restart of the coordinator. Where should this task be done? The length of the brief and its formal conditions (language rules, bans, report format) do not decide; what counts is the work that has to be done.',
-    criteria: {
-      agent: 'Agent: a small step that ends with a short report: search, reading, diagnosis, a single fix or script, a review, a measurement, a copy, a check; usually up to a few dozen minutes, without gates of its own and without further tracks',
-      session: 'Session: an independent track of multi-track work lasting hours: several steps or tracks with their own gates, measurements and state, which have to survive a restart of the coordinator and must not load its transcript',
-    },
-  },
-};
+export const DELEGATION_QUESTIONS = JEV_POINTS.delegation.variants.script.questionSets[0];
 
 // The role of this session from the env block of the launcher's settings file; anything else (unset, a typo) is an ordinary session.
 export function sessionRoleFacts(env = process.env) {

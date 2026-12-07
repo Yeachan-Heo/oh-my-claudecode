@@ -20,6 +20,7 @@ import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
+import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -36,18 +37,7 @@ const DEFAULT_AGENT_OUTPUT_ANALYSIS_LIMIT = 12_000;
 const DEFAULT_AGENT_OUTPUT_SUMMARY_LIMIT = 360;
 const DEFAULT_PREEMPTIVE_COOLDOWN_MS = 60_000;
 
-const CONTEXT_PRUNING_QUESTIONS = {
-  staleness: {
-    type: 'score',
-    instructions: 'How stale is this context candidate?',
-    criteria: {
-      fresh: 'Fresh — keep',
-      recent: 'Recent',
-      aging: 'Aging',
-      stale: 'Stale — prune candidate',
-    },
-  },
-};
+const CONTEXT_PRUNING_QUESTIONS = JEV_POINTS['context-pruning'].variants.script.questionSets[0];
 
 const STALENESS_LABELS = Object.keys(CONTEXT_PRUNING_QUESTIONS.staleness.criteria);
 

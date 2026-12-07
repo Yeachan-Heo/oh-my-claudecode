@@ -52,6 +52,7 @@ import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 
 import { privatePathMask } from "./lib/jev-private-paths.mjs";
+import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS } from "./lib/jev-points.mjs";
 import { resolveOmcStateRoot } from "./lib/state-root.mjs";
 
 const DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
@@ -90,17 +91,9 @@ export function pointExcerptChars(point, env = process.env) {
  * characters). task-size, skill-trigger and intent judge the user's prompt and
  * learner-extraction the assistant message; a 200-character cut keeps only
  * the opening of either. learner-extraction uses the same 2000 characters as
- * loop-continuation. Mirror of POINT_DEFAULT_EXCERPT_CHARS in config.ts.
+ * loop-continuation. Read from the judgment-point registry (lib/jev-points.mjs).
  */
-const POINT_DEFAULT_EXCERPT_CHARS = {
-  "model-routing": 12000,
-  "task-size": 4000,
-  "skill-trigger": 1000,
-  intent: 1000,
-  "learner-extraction": 2000,
-  "loop-continuation": 2000,
-  compaction: 4000,
-};
+const POINT_DEFAULT_EXCERPT_CHARS = REGISTRY_POINT_DEFAULT_EXCERPT_CHARS;
 
 /**
  * Excerpt limit for one point: its own variable, else the point's default
@@ -225,9 +218,9 @@ export function serializeQuestions(questions) {
  * bounded excerpts of the other points (`compaction`), or are asked outside the
  * hooks' own judgment path (`delegation` of a coordinator session,
  * `session-routing` of scripts/jev-session.mjs), so each needs its own opt-in.
- * Mirror of NAMED_ONLY_POINTS in src/hooks/jev/config.ts.
+ * Read from the judgment-point registry (lib/jev-points.mjs).
  */
-export const NAMED_ONLY_POINTS = new Set(["compaction", "delegation", "session-routing"]);
+export const NAMED_ONLY_POINTS = new Set(REGISTRY_NAMED_ONLY_POINTS);
 
 /**
  * Mirror of parseJevConfig + pointState in src/hooks/jev/config.ts. Returns
