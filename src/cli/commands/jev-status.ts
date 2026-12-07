@@ -3,13 +3,13 @@
  *
  * Reads the Jev environment (jevEnvironment: the process environment, then the env block of settings.json),
  * the judgment-point registry (scripts/lib/jev-points.mjs), the breaker and request-count files of
- * scripts/lib/jev-breaker.mjs and the last rows of shadow.jsonl. It sends no request and never prints the API
+ * scripts/lib/jev-breaker.mjs and the last rows of shadow.jsonl and of its rotated archives. It sends no request and never prints the API
  * key, only whether one is set. Every value it returns passes withholdKeyFragments, and every line of its text passes
  * shownLine, so a path or a log value that holds part of the key is not shown either. A notice that the state
  * directories both exist passes keyCheckedWarning before it is printed.
  */
 
-import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { breakerSettings, grantedThisMinute, readBreaker } from '../../../scripts/lib/jev-breaker.mjs';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
@@ -57,7 +57,7 @@ export interface JevStatus {
   endpoint: string;
   model: {
     requested: string;
-    /** The last row of the shadow log that names the model which answered. */
+    /** The last row of the shadow log, or of its rotated archives, that names the model which answered. */
     lastServed: { ts: string; model: string } | null;
   };
   /** The directory of the Jev logs that this status reads (OMC_JEV_LOG_DIR, else state/jev under the OMC root). */
@@ -70,14 +70,20 @@ export interface JevStatus {
   };
   /** Requests the limit granted in the current UTC minute (the fold of its file); null without OMC_JEV_MAX_RPM. */
   requestsThisMinute: { count: number | string; limit: number | string } | null;
-  /** The last row of the shadow log that is a degraded call (Jev failed and the twin decided). */
+  /** The last row of the shadow log, or of its rotated archives, that is a degraded call (Jev failed and the twin decided). */
   lastError: { ts: string; point: string; detail: string } | null;
   /** The settings file the env block was read from; null when the environment was given without one. */
   settingsFile: JevSettingsFile | null;
 }
 
 const STATE_RANK: Record<JevPointState, number> = { off: 0, shadow: 1, active: 2 };
+/** The bytes read for the last rows of the shadow log and its rotated archives, all the files counted together. */
 const LOG_TAIL_BYTES = 256 * 1024;
+/**
+ * A rotated shadow log: rotateJevLog (src/hooks/jev/resolver.ts) names it shadow-<YYYYMMDD-HHmmss>-<pid>.jsonl, in UTC.
+ * The groups are the stamp and the process ID.
+ */
+const ROTATED_SHADOW_LOG = /^shadow-(\d{8}-\d{6})-(\d+)\.jsonl$/;
 
 type LogRow = Record<string, unknown>;
 
@@ -248,25 +254,76 @@ function parseRow(line: string): LogRow | undefined {
   }
 }
 
-/** The rows of the last LOG_TAIL_BYTES of a JSONL file, oldest first. A missing or unreadable file has no rows. */
-function readLogRows(path: string): LogRow[] {
+/** A regular file, by lstat: a symbolic link, a FIFO or a directory is not one. A path that cannot be stat'ed is not one either. */
+function isRegularFile(path: string): boolean {
+  try {
+    return lstatSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The shadow log and its rotated archives, newest first: the live file, then the regular-file archives by the stamp in their
+ * names (never by modification time), and by the process ID as a number when two share a second. Other names are not read,
+ * nor are links, FIFOs or directories. A directory that cannot be listed has no archives; the live file is still read.
+ */
+function shadowLogFiles(logDir: string): string[] {
+  const archives: { path: string; stamp: string; pid: number }[] = [];
+  try {
+    for (const name of readdirSync(logDir)) {
+      const match = ROTATED_SHADOW_LOG.exec(name);
+      const path = join(logDir, name);
+      if (match && isRegularFile(path)) archives.push({ path, stamp: match[1], pid: Number(match[2]) });
+    }
+  } catch {
+    // Missing or unlistable directory: nothing to add to the live file.
+  }
+  // The stamp has a fixed width and is UTC, so comparing its text compares the time.
+  archives.sort((a, b) => (a.stamp === b.stamp ? b.pid - a.pid : a.stamp < b.stamp ? 1 : -1));
+  return [join(logDir, 'shadow.jsonl'), ...archives.map((archive) => archive.path)];
+}
+
+/**
+ * The rows of the last `maxBytes` of a JSONL file, oldest first, and the bytes read. A missing or unreadable file has no rows
+ * and reads nothing.
+ */
+function readLogRows(path: string, maxBytes: number): { rows: LogRow[]; bytes: number } {
   let fd: number | undefined;
   try {
     fd = openSync(path, 'r');
     const size = fstatSync(fd).size;
-    const start = Math.max(0, size - LOG_TAIL_BYTES);
-    const length = size - start;
+    const length = Math.min(size, maxBytes);
+    const start = size - length;
     const buffer = Buffer.alloc(length);
     readSync(fd, buffer, 0, length, start);
     const lines = buffer.toString('utf8').split('\n');
     // The first line of a partial read may begin inside a row.
     if (start > 0) lines.shift();
-    return lines.map(parseRow).filter((row): row is LogRow => row !== undefined);
+    return { rows: lines.map(parseRow).filter((row): row is LogRow => row !== undefined), bytes: length };
   } catch {
-    return [];
+    return { rows: [], bytes: 0 };
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
+}
+
+/**
+ * The last row that names a model and the last degraded row, searched newest first through the shadow log and its rotated
+ * archives. Every file read counts against one LOG_TAIL_BYTES budget, so a row beyond it is not read. The search stops when
+ * both rows are found, when the budget is spent, or when the files are used up.
+ */
+function findLastRows(logDir: string): { served?: LogRow; failed?: LogRow } {
+  const found: { served?: LogRow; failed?: LogRow } = {};
+  let budget = LOG_TAIL_BYTES;
+  for (const path of shadowLogFiles(logDir)) {
+    if (budget <= 0 || (found.served && found.failed)) break;
+    const { rows, bytes } = readLogRows(path, budget);
+    budget -= bytes;
+    found.served ??= rows.findLast((row) => typeof row.model === 'string' && row.model !== '');
+    found.failed ??= rows.findLast((row) => row.mode === 'degraded');
+  }
+  return found;
 }
 
 function describeFailure(row: LogRow): string {
@@ -289,9 +346,7 @@ export function collectJevStatus(
   const settings = breakerSettings(env, config.endpoint, config.apiKey);
   const open = readBreaker(settings, now);
   const limit = settings?.maxRpm;
-  const rows = readLogRows(join(config.logDir, 'shadow.jsonl'));
-  const served = rows.findLast((row) => typeof row.model === 'string' && row.model !== '');
-  const failed = rows.findLast((row) => row.mode === 'degraded');
+  const { served, failed } = findLastRows(config.logDir);
   const status: JevStatus = {
     state,
     reason: state === 'off' ? offReason(config) : null,
