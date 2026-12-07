@@ -3159,6 +3159,11 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
 cd ${f.dir}; f; PATH=bin ls`,
       `eval 'f() { cd ${hooks}; }'; cd ${f.dir}; f; PATH=bin ls`, `cd ${f.dir}; env -C hooks PATH=bin ls`, `cd ${f.dir}; env --chdir=hooks sh -c 'PATH=bin ls'`,
       `cd ${f.dir}; >/dev/null cd ${hooks}; PATH=bin ls`, `C=cd; cd ${f.dir}; $C ${hooks}; PATH=bin ls`, `PATH=/usr/bin; eval 'export PATH=bin'; ls`,
+      `PATH=/usr/bin; builtin eval 'export PATH=bin'; ls`, `E=eval; PATH=/usr/bin; $E 'export PATH=bin'; ls`, `PATH=/usr/bin; for PATH in bin; do ls; done`,
+      `cat <<EOF
+cd ${hooks}
+EOF
+PATH=bin ls`, `f() { cd ${f.dir}; }; sh -c 'cd ${hooks}; f; PATH=bin ls'`,
     ];
     writeFileSync(state, 'not the output of the guard\n', 'utf8');
     for (const command of refused) {
