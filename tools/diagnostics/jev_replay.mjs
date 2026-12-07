@@ -11,8 +11,11 @@
 //     --log <shadow.jsonl> --questions <questions.json> --endpoint-a <url> --endpoint-b <url>
 //     [--model-a <name>] [--model-b <name>] [--point <name>] [--concurrency 1-16] [--timeout-ms 1-60000] [--out <file.tsv>]
 //
-// Rows used: a log row that is a JSON object with a point (letters, digits, - and _), a logged answer (`answers` is not null:
-// a degraded row has none) and a `state`. Each such row is sent, with the same questions, to both endpoints.
+// Rows used: a log row that is a JSON object with a point (letters, digits, - and _), a logged answer (`answers` is an object:
+// a degraded row has none), an answer to the first question of --questions, and a `state`. Each such row is sent, with the same
+// questions, to both endpoints. The log holds no question-set id, only the answer names: a row of another question set (for
+// example the Score call of loop-continuation, next to the Noul call of the same state) does not answer that first question, so
+// it is counted as other question set and not replayed.
 // The state is the one the log holds. The hook masks it before the log line is written, but that mask is not verified to cover
 // every secret; a secret written in prose is masked only with OMC_JEV_MASK_PROSE=1. Endpoint A is the reference, endpoint B is
 // the one under test. The state goes to exactly the two endpoints named: there is no default endpoint, and a redirect is not
@@ -172,10 +175,12 @@ export function validateArgs(args) {
 
 /**
  * The replayable rows of a log text, in log order, and the counts of the lines that are not used. A row is used when it is a
- * JSON object with an allowed point (the --point filter when given), a logged answer and a state.
+ * JSON object with an allowed point (the --point filter when given), a logged answer to the first question of `questions` and a
+ * state. A row whose answers have no own key for that question belongs to another question set, or to none: it is counted, not guessed.
  */
-export function selectRows(text, point = null) {
-  const counts = { lines: 0, badJson: 0, badPoint: 0, otherPoint: 0, noAnswer: 0, noState: 0 };
+export function selectRows(text, point, questions) {
+  const firstName = Object.keys(questions)[0];
+  const counts = { lines: 0, badJson: 0, badPoint: 0, otherPoint: 0, noAnswer: 0, otherSet: 0, noState: 0 };
   const rows = [];
   for (const line of text.split('\n')) {
     if (line.trim() === '') continue;
@@ -197,6 +202,10 @@ export function selectRows(text, point = null) {
     }
     if (!isPlainObject(row.answers)) {
       counts.noAnswer += 1;
+      continue;
+    }
+    if (!Object.hasOwn(row.answers, firstName)) {
+      counts.otherSet += 1;
       continue;
     }
     if (row.state === undefined || row.state === null) {
@@ -341,6 +350,7 @@ function countsText(counts) {
     `bad point ${counts.badPoint}`,
     `other point ${counts.otherPoint}`,
     `no answer ${counts.noAnswer}`,
+    `other question set ${counts.otherSet}`,
     `no state ${counts.noState}`,
   ].join(', ');
 }
@@ -394,7 +404,7 @@ async function main() {
   if (logFile.error !== undefined) return fail(logFile.error);
   const aliasProblem = outAliasProblem(args);
   if (aliasProblem !== null) return fail(aliasProblem);
-  const { rows, counts } = selectRows(logFile.text, args.point);
+  const { rows, counts } = selectRows(logFile.text, args.point, questions);
 
   if (rows.length > 0) {
     for (const side of ['a', 'b']) {
@@ -404,7 +414,10 @@ async function main() {
 
   const points = new Set(rows.map((row) => row.point));
   if (args.point === null && points.size > 1) {
-    console.error(`jev_replay: the log has ${points.size} points and the same questions are sent for every row; use --point to replay one point`);
+    console.error(`jev_replay: the log has ${points.size} points; the rows of every point that answer the first question of --questions are replayed; use --point to replay one point`);
+  }
+  if (rows.length === 0 && counts.otherSet > 0) {
+    console.error('jev_replay: no log row is replayed; rows of another question set were skipped; check that --questions is the question set of the rows');
   }
 
   const sides = {

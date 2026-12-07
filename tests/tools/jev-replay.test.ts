@@ -18,6 +18,15 @@ const KEY_A = 'replay-test-key-a-7f3c9d1e';
 const KEY_B = 'replay-test-key-b-2b8a0c44';
 const HEADER = 'result\tconfidence\tpoint\tjev_model';
 const QUESTIONS = { route: { type: 'noul', instructions: 'Is the routing right?', criteria: { yes: 'the routing is right' } } };
+/** The two question sets of loop-continuation as the hooks write them: the Noul call and the Score call of the same state. */
+const NOUL_SET = { task_complete: { type: 'noul', instructions: 'Is the task complete?', criteria: {} } };
+const SCORE_SET = {
+  iteration_progress: {
+    type: 'score',
+    instructions: 'How much progress?',
+    criteria: { no_progress: 'No progress', substantial_progress: 'Substantial progress' },
+  },
+};
 
 let dir: string;
 let questionsFile: string;
@@ -84,8 +93,8 @@ interface Stub {
 let inFlight = 0;
 let maxInFlight = 0;
 
-/** A stub endpoint on 127.0.0.1; `reply` decides each answer from the state of the request. */
-async function startStub(reply: (state: unknown) => Reply): Promise<Stub> {
+/** A stub endpoint on 127.0.0.1; `reply` decides each answer from the state and the questions of the request. */
+async function startStub(reply: (state: unknown, questions: unknown) => Reply): Promise<Stub> {
   const seen: Seen[] = [];
   const timers = new Set<NodeJS.Timeout>();
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -97,7 +106,7 @@ async function startStub(reply: (state: unknown) => Reply): Promise<Stub> {
     req.on('end', () => {
       const body = JSON.parse(raw) as Seen['body'];
       seen.push({ authorization: req.headers.authorization, body });
-      const { status = 200, body: answer = {}, delayMs = 0, redirectTo } = reply(body.state);
+      const { status = 200, body: answer = {}, delayMs = 0, redirectTo } = reply(body.state, body.questions);
       inFlight += 1;
       maxInFlight = Math.max(maxInFlight, inFlight);
       const timer = setTimeout(() => {
@@ -135,6 +144,22 @@ function B_REPLY(state: unknown): Reply {
   const n = (state as { n: number }).n;
   if (n === 3) return { status: 503, body: { error: 'busy' } };
   return n === 1 ? noulReply(0.8, 0.8, 'stub-b-1') : noulReply(0.2, 0.6, 'stub-b-1');
+}
+
+/** A loop-continuation answer to the question set a request carries: noul for task_complete, score for iteration_progress. */
+function setReply(questions: unknown, answer: { noul: number; score: number; confidence: number; model: string }): Reply {
+  if (Object.hasOwn(questions as object, 'task_complete')) {
+    return { body: { answers: { task_complete: { type: 'noul', noul: answer.noul, confidence: answer.confidence } }, model: answer.model } };
+  }
+  return { body: { answers: { iteration_progress: { type: 'score', score: answer.score, confidence: answer.confidence } }, model: answer.model } };
+}
+
+/** The two rows the hooks log for one loop-continuation state: the Noul call (task_complete) and the Score call (iteration_progress). */
+function loopRows(n: number): Array<Record<string, unknown>> {
+  return [
+    row({ n }, { point: 'loop-continuation', answers: { task_complete: { type: 'noul', noul: 0.9, confidence: 0.9 } } }),
+    row({ n }, { point: 'loop-continuation', answers: { iteration_progress: { type: 'score', score: 3, confidence: 0.9 } } }),
+  ];
 }
 
 interface Run {
@@ -398,7 +423,7 @@ describe('jev_replay.mjs with two stub endpoints', () => {
       const questions = scratch('choice-questions.json', JSON.stringify({
         tone: { type: 'choice', instructions: 'Which tone?', criteria: { formal: 'formal tone', casual: 'casual tone' } },
       }));
-      const r = await replay(['--log', logFile([row({ n: 1 }), row({ n: 2 })]), '--questions', questions, '--endpoint-a', a.url, '--endpoint-b', b.url]);
+      const r = await replay(['--log', logFile([row({ n: 1 }, { answers: { tone: { type: 'choice', choice: 'formal', confidence: 0.9 } } }), row({ n: 2 }, { answers: { tone: { type: 'choice', choice: 'casual', confidence: 0.6 } } })]), '--questions', questions, '--endpoint-a', a.url, '--endpoint-b', b.url]);
       expect(r.status, r.stderr).toBe(0);
       expect(r.stdout).toBe([HEADER, '1\t0.700000\tmodel-routing\tstub-b-1', '0\t0.600000\tmodel-routing\tstub-b-1', ''].join('\n'));
       expect(a.seen[0].body.questions).toEqual({
@@ -433,6 +458,64 @@ describe('jev_replay.mjs with two stub endpoints', () => {
       await a.close();
       await b.close();
     }
+  });
+
+  it('replays each state of a mixed log once, with the question set of the file, and counts the rows of the other set', async () => {
+    const a = await startStub((_state, questions) => setReply(questions, { noul: 0.9, score: 3, confidence: 0.9, model: 'stub-a-1' }));
+    const b = await startStub((state, questions) => {
+      const n = (state as { n: number }).n;
+      if (n === 3) return { status: 503, body: { error: 'busy' } };
+      return setReply(questions, { noul: n === 1 ? 0.8 : 0.2, score: 1, confidence: n === 1 ? 0.8 : 0.6, model: 'stub-b-1' });
+    });
+    try {
+      const questions = scratch('noul-set.json', JSON.stringify(NOUL_SET));
+      // Each state has a Noul row and a Score row; the empty answers name no question set at all.
+      const log = logFile([...loopRows(1), ...loopRows(2), ...loopRows(3), row({ n: 4 }, { point: 'loop-continuation', answers: {} })]);
+      const r = await replay(['--log', log, '--questions', questions, '--endpoint-a', a.url, '--endpoint-b', b.url]);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toBe([HEADER, '1\t0.800000\tloop-continuation\tstub-b-1', '0\t0.600000\tloop-continuation\tstub-b-1', '\t\tloop-continuation\t', ''].join('\n'));
+      expect(ns(a)).toEqual([1, 2, 3]);
+      expect(ns(b)).toEqual([1, 2, 3]);
+      expect(a.seen[0].body.questions).toEqual(NOUL_SET);
+      expect(r.stderr).toContain('jev_replay: log rows 7, not JSON 0, bad point 0, other point 0, no answer 0, other question set 4, no state 0; replayed 3');
+      expect(r.stderr).toContain('endpoint A: requests 3, answered 3, failed none');
+      expect(r.stderr).toContain('endpoint B: requests 3, answered 2, failed http-503 1');
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
+  it('with the score file of the same mixed log, replays each state once and counts the Noul rows as the other set', async () => {
+    const a = await startStub((_state, questions) => setReply(questions, { noul: 0.9, score: 3, confidence: 0.9, model: 'stub-a-1' }));
+    const b = await startStub((state, questions) => {
+      const n = (state as { n: number }).n;
+      if (n === 3) return { status: 503, body: { error: 'busy' } };
+      return setReply(questions, { noul: 0.2, score: n === 1 ? 3 : 1, confidence: n === 1 ? 0.7 : 0.6, model: 'stub-b-1' });
+    });
+    try {
+      const questions = scratch('score-set.json', JSON.stringify(SCORE_SET));
+      const r = await replay(['--log', logFile([...loopRows(1), ...loopRows(2), ...loopRows(3)]), '--questions', questions, '--endpoint-a', a.url, '--endpoint-b', b.url]);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toBe([HEADER, '1\t0.700000\tloop-continuation\tstub-b-1', '0\t0.600000\tloop-continuation\tstub-b-1', '\t\tloop-continuation\t', ''].join('\n'));
+      expect(ns(a)).toEqual([1, 2, 3]);
+      expect(ns(b)).toEqual([1, 2, 3]);
+      expect(a.seen[0].body.questions).toEqual({ iteration_progress: { type: 'score', instructions: 'How much progress?', criteria: ['No progress', 'Substantial progress'] } });
+      expect(r.stderr).toContain('jev_replay: log rows 6, not JSON 0, bad point 0, other point 0, no answer 0, other question set 3, no state 0; replayed 3');
+      expect(r.stderr).toContain('endpoint B: requests 3, answered 2, failed http-503 1');
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
+  it('sends nothing and warns when no row of a mixed log answers the first question of the file', async () => {
+    const questions = scratch('noul-only.json', JSON.stringify(NOUL_SET));
+    const r = await replay(['--log', logFile([loopRows(1)[1]]), '--questions', questions, '--endpoint-a', 'https://reference.example/', '--endpoint-b', 'https://candidate.example/'], {});
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toBe(`${HEADER}\n`);
+    expect(r.stderr).toContain('no log row is replayed; rows of another question set were skipped');
+    expect(r.stderr).toContain('other question set 1');
   });
 
   it('stops before any request when a key variable is not set', async () => {
@@ -533,13 +616,18 @@ describe('jev_replay.mjs with two stub endpoints', () => {
       // The constructor answer comes first and says the opposite: a reply read by position instead of by name gives another decision and confidence.
       body: { answers: JSON.parse(`{"constructor": {"type": "noul", "noul": ${noul >= 0.5 ? 0.1 : 0.9}, "confidence": 0.1}, "__proto__": {"type": "noul", "noul": ${noul}, "confidence": ${confidence}}}`), model },
     });
+    // The logged answers name the two questions of the file as the reply does; JSON.parse keeps __proto__ as an own key.
+    const protoAnswers = JSON.parse('{"constructor": {"type": "noul", "noul": 0.1, "confidence": 0.1}, "__proto__": {"type": "noul", "noul": 0.9, "confidence": 0.9}}');
     const a = await startStub(() => protoReply(0.9, 0.9, 'stub-a-1'));
     const b = await startStub((state) => ((state as { n: number }).n === 1 ? protoReply(0.8, 0.8, 'stub-b-1') : protoReply(0.2, 0.6, 'stub-b-1')));
     try {
-      const r = await replay(['--log', logFile([row({ n: 1 }), row({ n: 2 })]), '--questions', questions, '--endpoint-a', a.url, '--endpoint-b', b.url]);
+      // The last row answers another question name only: it is not of this set, so it is not sent.
+      const r = await replay(['--log', logFile([row({ n: 1 }, { answers: protoAnswers }), row({ n: 2 }, { answers: protoAnswers }), row({ n: 9 }, { answers: JSON.parse('{"toString": {"type": "noul", "noul": 0.9, "confidence": 0.9}}') })]), '--questions', questions, '--endpoint-a', a.url, '--endpoint-b', b.url]);
       expect(r.status, r.stderr).toBe(0);
       expect(r.stdout).toBe([HEADER, '1\t0.800000\tmodel-routing\tstub-b-1', '0\t0.600000\tmodel-routing\tstub-b-1', ''].join('\n'));
       expect(Object.keys(a.seen[0].body.questions as object)).toEqual(['__proto__', 'constructor']);
+      expect(ns(a)).toEqual([1, 2]);
+      expect(r.stderr).toContain('other question set 1');
     } finally {
       await a.close();
       await b.close();

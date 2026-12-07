@@ -347,7 +347,7 @@ node tools/diagnostics/wilson_threshold.mjs --input replay.tsv --target 0.9
 
 | Option | Meaning |
 |---|---|
-| `--log <file>` | the shadow log, one JSON object per line; only rows with a point, a logged answer and a `state` are replayed |
+| `--log <file>` | the shadow log, one JSON object per line; only rows with a point, a logged answer to the first question of `--questions` and a `state` are replayed |
 | `--questions <file>` | a JSON object of questions (`type` `choice`, `score` or `noul`, and `criteria`), sent as the hooks send them |
 | `--endpoint-a <url>`, `--endpoint-b <url>` | the reference and the endpoint under test: https, or http on `127.0.0.1` or `[::1]`; no user information in the URL |
 | `--model-a <name>`, `--model-b <name>` | the model named in each request (default `jev-latest`) |
@@ -364,12 +364,16 @@ an input file that is missing, a directory, unreadable or not valid UTF-8, and a
 
 ## Input format
 
-- The log: a line is used when it is a JSON object with a `point` (letters, digits, `-` and `_`), a logged answer (`answers` is not null:
-  a degraded row has none) and a `state`. Other lines are counted by reason (not JSON, bad point, other point, no answer, no state)
-  and skipped. The model of a row is not needed: the models compared are the ones named by `--model-a` and `--model-b`.
+- The log: a line is used when it is a JSON object with a `point` (letters, digits, `-` and `_`), a logged answer to the first question of the file (`answers` is an object:
+  a degraded row has none) and a `state`. Other lines are counted by reason (not JSON, bad point, other point, no answer, other question set,
+  no state) and skipped. The model of a row is not needed: the models compared are the ones named by `--model-a` and `--model-b`.
 - The questions file: the shape the hooks write. The criteria of a `score` question are sent as the ordered list of their values.
-  One questions file is sent for every replayed row, whatever its point. A log with more than one point needs `--point`, or the
-  questions of one point are compared with the rows of another; without `--point` the run warns on standard error.
+  The log holds no question-set id, only the names of the answers. So a row is replayed only when its `answers` has an answer to the
+  first question of the file (the first key of the JSON object). A row of another question set is counted as `other question set` and
+  not sent: a `loop-continuation` log holds the Noul call (answer `task_complete`) and the Score call (answer `iteration_progress`)
+  of each state, and with the file of one set each state is replayed once. A row with no answer names counts the same way. Two points
+  that share question names are not told apart by their answers: a log with more than one point needs `--point`, and without it the
+  run warns on standard error. When no row is replayed and some row was skipped as another question set, the run says so on standard error.
 
 ## Output
 
