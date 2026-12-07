@@ -43,6 +43,8 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together, the $[.
 // a backslash-newline in the text read for the end, between the two closing parentheses too, which bash joins into the end. $[ needs
 // no such mark: its end is one ']'. The parse keeps the reading with the apostrophe as data. It also marks a here-document delimiter with an ANSI-C escape that
 // ansiValue does not decode (what: '<<'): bash may read another word there, so the body cannot be found; the delimiter then holds the raw text of the word.
+// It also marks an unquoted here-document whose body has a backslash-newline that bash joins into a line the reader compares with the
+// delimiter, where bash and this lexer end the body on different lines (what: '<<').
 // ---------------------------------------------------------------------------------------------------------------------------
 
 const BASH_META = new Set([' ', '\t', '\n', ';', '&', '|', '<', '>', '(', ')']);
@@ -55,6 +57,14 @@ const RESERVED_BEFORE_COMMAND = new Set(['then', 'do', 'else', 'elif', '{', '!',
 function skipJoins(s, j) {
   while (s[j] === '\\' && s[j + 1] === '\n') j += 2;
   return j;
+}
+
+// True when the text ends in an odd number of backslashes: the newline after it is joined to the next line, as bash joins it in an unquoted
+// here-document body.
+function endsInContinuation(text) {
+  let count = 0;
+  while (count < text.length && text[text.length - 1 - count] === '\\') count++;
+  return count % 2 === 1;
 }
 
 class BashLexer {
@@ -193,12 +203,25 @@ class BashLexer {
       let end = this.n;
       let next = this.n;
       let pos = this.i;
+      let joined = null; // unquoted body: the text bash reads for the logical line so far, while the raw lines end in a backslash-newline
+      let mismatch = false;
       while (pos < this.n) {
         const nl = s.indexOf('\n', pos);
         const lineEnd = nl < 0 || nl > this.n ? this.n : nl;
         const line = s.slice(pos, lineEnd);
         const check = h.strip ? line.replace(/^\t+/, '') : line;
-        if (check === h.delimiter || check === `${h.delimiter}\r`) {
+        const rawCloses = check === h.delimiter || check === `${h.delimiter}\r`;
+        // bash removes a backslash-newline of an unquoted body before it compares a line with the delimiter; this reader compares the raw
+        // lines. Where the two readings end the body on different lines, the body is ambiguous (what: '<<'): the joined line that bash
+        // closes on is not the one read here, or the raw closing line is joined to the line before it.
+        const continued = !h.quoted && endsInContinuation(check);
+        const logical = joined === null ? check : joined + check;
+        joined = continued ? (joined ?? '') + check.slice(0, -1) : null;
+        if (!continued && !mismatch && (logical === h.delimiter || logical === `${h.delimiter}\r`) !== rawCloses) {
+          mismatch = true;
+          this.errors.push({ kind: 'ambiguous', what: '<<', start: h.redirStart });
+        }
+        if (rawCloses) {
           terminated = true;
           end = pos;
           next = lineEnd < this.n ? lineEnd + 1 : this.n;

@@ -94,6 +94,18 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash("cat <<$'E\\0F'\nhi\n").errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 6 });
   });
 
+  it('joins a backslash-newline into the closing line of an unquoted here-document as bash does, and marks a disagreement ambiguous', () => {
+    expect(tokenizeBash('cat <<EOF\na\\\nb\nEOF\n').errors).toEqual([]);
+    expect(tokenizeBash('cat <<EOF\na\\\nb\nEOF\n').heredocs[0]).toMatchObject({ terminated: true, body: 'a\\\nb\n' });
+    expect(tokenizeBash('cat <<EOF\nab\\\\\nEOF\n').errors).toEqual([]);
+    expect(tokenizeBash("cat <<'EOF'\nab\\\nEOF\n").errors).toEqual([]);
+    expect(tokenizeBash("cat <<'EOF'\nab\\\nEOF\n").heredocs[0]).toMatchObject({ terminated: true, body: 'ab\\\n' });
+    // 'EO\' and 'F' join into EOF, which bash reads as the closing line; this lexer reads on to the end of the text.
+    expect(tokenizeBash('cat <<EOF\nEO\\\nF\nhi\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 4 });
+    // 'ab\' and the closing line: bash joins them into abEOF and reads on, this lexer closes at the raw line.
+    expect(tokenizeBash('cat <<EOF\nab\\\nEOF\necho done\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 4 });
+  });
+
   it('reports an unterminated quote and ends the word at the end of the text', () => {
     expect(tokenizeBash('echo "x').errors).toEqual([{ kind: 'unterminated', what: '"', start: 5 }]);
   });

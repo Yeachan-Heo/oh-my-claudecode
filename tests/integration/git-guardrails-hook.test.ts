@@ -289,6 +289,9 @@ describe('git-guardrails hook', () => {
     // A delimiter with an escape that does not decode is refused, and so is a quoted body with no closing line: the rest of its text is unknown.
     ["cat <<$'E\\q'\nhi\nE\\q\ngit status", 'ambiguous here-document delimiter to inspect'],
     ["cat <<'EOF'\nit's $(git push origin main)", 'unterminated here-document to inspect'],
+    // An unquoted body whose backslash-newline bash joins into the closing line: the body ends on another line for bash, so the text is refused.
+    ["cat <<EOF\nEO\\\nF\necho done", 'ambiguous here-document delimiter to inspect'],
+    ["cat <<EOF\nab\\\nEOF\necho done", 'ambiguous here-document delimiter to inspect'],
     // The apostrophe is in a here-document body, so the splitter is blind after it: only the second detector finds these.
     ["cat <<EOF\ndon't\nEOF\necho \"${x:-it's $(git push origin main)}\"", 'git push'],
     ["cat <<EOF\ndon't $[ \"]\" $(git push origin main) ]\nEOF", 'git push'],
@@ -361,6 +364,7 @@ describe('git-guardrails hook', () => {
     'echo git push\ngit status',
     'git status\necho "push is ready"',
     'git push --dry-run origin main',
+    'cat <<EOF\na\\\nb\nEOF\necho done',
     'git push -n origin main',
     'git pushd',
     'git reset --soft HEAD~1',
