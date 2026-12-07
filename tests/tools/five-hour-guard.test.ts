@@ -2423,7 +2423,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       expect(r.status, `${redirect}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, `${redirect}: the file of the guard in the PATH of the command, before its program, is refused`).toMatch(/comes before the program/);
     }
-    // the same PATH for a program and for an operand: a file of the guard that does not exist yet in the first directory shadows the program, but an operand is looked up in the directories that hold a file, so an empty log of the guard in the second directory is its collision; the program is refused before the directories are searched
+    // the same PATH for a program and for an operand: a file of the guard that does not exist yet in the first directory shadows the program, and it shadows an operand too (a bare word after a PATH of the command is a name that a wrapper may run from it); with the state elsewhere, the empty log of the guard in the second directory is the collision of the operand
     const pair = join(f.dir, 'pair');
     const pairLog = join(f.dir, 'pair-log');
     mkdirSync(pair);
@@ -2432,7 +2432,10 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const pairConfig = { state_file: join(pair, 'audit'), log_file: join(pairLog, 'audit') };
     const operand = start(`PATH=${pair}:${pairLog} echo audit`, pairConfig);
     expect(operand.status, `${operand.stdout}${operand.stderr}`).toBe(2);
-    expect(operand.stderr, 'as an operand the file of the guard in the PATH is found: the log is its collision').toContain(`"log_file" (${join(pairLog, 'audit')}) and "program of another hook" (${join(pairLog, 'audit')}) are the same file`);
+    expect(operand.stderr, 'as an operand the file of the guard in the first directory of the PATH is refused too').toMatch(/comes before the program/);
+    const operandLog = start(`PATH=${pair}:${pairLog} echo audit`, { state_file: join(pair, 'other'), log_file: join(pairLog, 'audit') });
+    expect(operandLog.status, `${operandLog.stdout}${operandLog.stderr}`).toBe(2);
+    expect(operandLog.stderr, 'with the state elsewhere, the log in the second directory is the collision of the operand').toContain(`"log_file" (${join(pairLog, 'audit')}) and "program of another hook" (${join(pairLog, 'audit')}) are the same file`);
     const program = start(`PATH=${pair}:${pairLog} 2>/dev/null audit $'\\x78'`, pairConfig);
     expect(program.status, `${program.stdout}${program.stderr}`).toBe(2);
     expect(program.stderr, 'as the program, the file of the guard in the PATH before the program of its name is refused').toMatch(/comes before the program/);
@@ -6881,7 +6884,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     expect(g.out).not.toMatch(/Traceback/);
   });
 
-  it('a program word that is a brace expansion (audit{1,2}, {audit,x}), a glob pattern (a?dit) or a parameter that only the session gives ($FHG_UNSET_PROGRAM), with a PATH of its own command, may be a file of the guard in a PATH directory before it: the guard does not start with a file of that name that does not exist yet, the file that exists there is the program of another hook, and an operand in braces (echo {a,b}) is read as before', () => {
+  it('a program word that is a brace expansion (audit{1,2}, {audit,x}), a glob pattern (a?dit) or a parameter that only the session gives ($FHG_UNSET_PROGRAM), with a PATH of its own command, may be a file of the guard in a PATH directory before it: the guard does not start with a file of that name that does not exist yet, the file that exists there is the program of another hook, and an operand in braces after that PATH (echo {a,b}) is a name the PATH may find too, while without a PATH of its own it is read as before', () => {
     const f = nearLimit('shadow-unknown-program', 50);
     const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the command that holds no file of the guard yet
     const usr = join(f.dir, 'usr-bin');   // the next directory of that PATH, with the program of another hook
@@ -6913,9 +6916,13 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     expect(same.status, `${same.stdout}${same.stderr}`).toBe(2);
     expect(same.stderr).toContain(`"state_file" (${existing}) and "program of another hook" (${existing}) are the same file`);
     expect(readText(existing), 'the program is intact').toBe('# a program of another hook\n');
-    // a brace in an operand is no program: a and b are the operands of echo, which no PATH looks up
+    // a brace in an operand after a PATH of the command is a name that a wrapper may run from it: a and b are looked up there, so the file of the guard named a is refused
     const operand = start(`PATH=${shadow}:${usr} echo {a,b}`, join(shadow, 'a'));
-    expect(operand.status, `${operand.stdout}${operand.stderr}`).toBe(0);
+    expect(operand.status, `${operand.stdout}${operand.stderr}`).toBe(2);
+    expect(operand.stderr, 'the operand a is a name of the PATH of the command').toMatch(/comes before the program/);
+    // without a PATH of its own the operands are no names: the command is read as before
+    const noPath = start('echo {a,b}', join(shadow, 'a'));
+    expect(noPath.status, `${noPath.stdout}${noPath.stderr}`).toBe(0);
   });
 
   it('the operand of a program that runs its operand (timeout 5 audit, sudo -u root audit, nice, xargs, stdbuf, ionice) is a program of the PATH of the command: a file of the guard that does not exist yet in a PATH directory before it refuses the start, the file that exists there is the same file', () => {
