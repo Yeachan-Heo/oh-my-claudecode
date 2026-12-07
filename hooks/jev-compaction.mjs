@@ -871,9 +871,10 @@ export async function readConfig($) {
     USERPROFILE: await $.env.get('USERPROFILE'),
     HOME: await $.env.get('HOME'),
   };
-  // Read settings to fill activation values (OMC_JEV, TYPESAFE_API_KEY) and shared settings
+  // Read settings to fill activation values (OMC_JEV, TYPESAFE_API_KEY, OMC_JEV_ENDPOINT) and shared settings
   // (OMC_JEV_BREAKER, OMC_JEV_MAX_RPM), but only if they're needed. With a deadline to prevent stalls.
-  if (env.OMC_JEV === undefined || env.TYPESAFE_API_KEY === undefined) {
+  // With a blank key a point is on only for a literal loopback endpoint (pointMode), so the endpoint decides whether it is read.
+  if (env.OMC_JEV === undefined || env.TYPESAFE_API_KEY === undefined || (!env.TYPESAFE_API_KEY && env.OMC_JEV_ENDPOINT === undefined)) {
     try {
       const result = await withDeadline($, $.settings.read({ key: 'env' }), CONFIG_TTL_MS);
       const fromSettings = result && typeof result === 'object' ? (result.value || result) : result;

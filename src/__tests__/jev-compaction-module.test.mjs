@@ -3005,6 +3005,31 @@ describe('jev-compaction module: settings fallback for the options of the stages
     expect(keyed.cfg.shared.dir).toBe(breakerSettings(breaker, LOOPBACK, 'test-key').dir);
   });
 
+  it('a blank key with the loopback endpoint only in settings: the point is on and the requests go to that endpoint with no key', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    const blank = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: '', HOME: '/home/u' };
+    const { cfg } = await configFor(blank, { OMC_JEV_ENDPOINT: LOOPBACK });
+    expect(cfg.mode).toBe('active');
+    expect(cfg.endpoint).toBe(LOOPBACK);
+    const { calls } = await compactOnce(conversation(300, { chars: 400 }), { env: blank, settingsEnv: { OMC_JEV_ENDPOINT: LOOPBACK } });
+    expect(calls.fetch.length).toBeGreaterThan(0);
+    for (const call of calls.fetch) {
+      expect(call.url).toBe(LOOPBACK);
+      expect(call.init.headers).not.toHaveProperty('authorization');
+    }
+  });
+
+  it('a blank key keeps the endpoint rule: a remote endpoint in settings or none at all is off, and the endpoint in the process environment wins over the settings', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    const REMOTE = 'https://api.typesafe.ai/v1/systemone';
+    const blank = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: '', HOME: '/home/u' };
+    expect((await configFor(blank, { OMC_JEV_ENDPOINT: REMOTE })).cfg.mode).toBe('off');
+    expect((await configFor(blank)).cfg.mode).toBe('off');
+    const fromProcess = await configFor({ ...blank, OMC_JEV_ENDPOINT: LOOPBACK }, { OMC_JEV_ENDPOINT: REMOTE });
+    expect(fromProcess.cfg.mode).toBe('active');
+    expect(fromProcess.cfg.endpoint).toBe(LOOPBACK);
+  });
+
   it('blockTraces (the lines of moved blocks read as traces by the long replies, the direct replies, the estimate and the words of the user) is on only for the blocks switch active with the point active', async () => {
     const point = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key' };
     const traces = async (env) => { const { cfg } = await configFor(env); expect(cfg.rates.blockTraces).toBe(cfg.blockTraces); return cfg.blockTraces; };
