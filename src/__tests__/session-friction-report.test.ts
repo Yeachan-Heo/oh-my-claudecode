@@ -106,4 +106,170 @@ describe('session friction report', () => {
     expect(session?.sources).toContain('omc-session-replay');
     expect(session?.replayToolCalls).toBe(1);
   });
+
+  it('reads message.usage tokens from Claude Code format (issue #5279 repro)', async () => {
+    const currentProjectDir = join(claudeDir, 'projects', encodeProjectPath(repoRoot));
+    // Create a 200 KB transcript with 20000 input tokens in message.usage
+    const padding = 'x'.repeat(200_000);
+    writeJsonl(join(currentProjectDir, 'session-5279.jsonl'), [
+      {
+        sessionId: 'session-5279',
+        cwd: repoRoot,
+        type: 'user',
+        timestamp: '2026-03-09T10:00:00.000Z',
+        message: { role: 'user', content: padding },
+      },
+      {
+        sessionId: 'session-5279',
+        cwd: repoRoot,
+        type: 'assistant',
+        timestamp: '2026-03-09T10:05:00.000Z',
+        message: {
+          role: 'assistant',
+          content: 'response',
+          usage: {
+            input_tokens: 20000,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+          },
+        },
+      },
+      {
+        sessionId: 'session-5279',
+        cwd: repoRoot,
+        type: 'user',
+        timestamp: '2026-03-09T10:10:00.000Z',
+        message: { role: 'user', content: padding },
+      },
+      {
+        sessionId: 'session-5279',
+        cwd: repoRoot,
+        type: 'assistant',
+        timestamp: '2026-03-09T10:15:00.000Z',
+        message: {
+          role: 'assistant',
+          content: 'response',
+          usage: {
+            input_tokens: 20000,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+          },
+        },
+      },
+    ]);
+
+    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot });
+    const session = report.sessions.find((s) => s.sessionId === 'session-5279');
+
+    expect(session).toBeDefined();
+    expect(session?.inputTokens).toBe(20000);
+    expect(session?.estimatedContextPercent).toBe(10);
+    // Should NOT have context-critical or context-high signals
+    expect(session?.signals.some((signal) => signal.code === 'context-critical')).toBe(false);
+    expect(session?.signals.some((signal) => signal.code === 'context-high')).toBe(false);
+  });
+
+  it('sums cache tokens correctly (input + cache_read + cache_creation)', async () => {
+    const currentProjectDir = join(claudeDir, 'projects', encodeProjectPath(repoRoot));
+    writeJsonl(join(currentProjectDir, 'session-cache.jsonl'), [
+      {
+        sessionId: 'session-cache',
+        cwd: repoRoot,
+        type: 'assistant',
+        timestamp: '2026-03-09T10:00:00.000Z',
+        message: {
+          role: 'assistant',
+          content: 'response',
+          usage: {
+            input_tokens: 1000,
+            cache_read_input_tokens: 150000,
+            cache_creation_input_tokens: 29000,
+          },
+        },
+      },
+    ]);
+
+    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot });
+    const session = report.sessions.find((s) => s.sessionId === 'session-cache');
+
+    expect(session).toBeDefined();
+    expect(session?.inputTokens).toBe(180000);
+    expect(session?.estimatedContextPercent).toBe(90);
+    // Should have context-critical signal (90% threshold)
+    expect(session?.signals.some((signal) => signal.code === 'context-critical')).toBe(true);
+  });
+
+  it('returns null percent when no usage data is available', async () => {
+    const currentProjectDir = join(claudeDir, 'projects', encodeProjectPath(repoRoot));
+    // Create a large transcript with no usage
+    const padding = 'x'.repeat(180_000);
+    writeJsonl(join(currentProjectDir, 'session-no-usage.jsonl'), [
+      {
+        sessionId: 'session-no-usage',
+        cwd: repoRoot,
+        type: 'user',
+        timestamp: '2026-03-09T10:00:00.000Z',
+        message: { role: 'user', content: padding },
+      },
+      {
+        sessionId: 'session-no-usage',
+        cwd: repoRoot,
+        type: 'assistant',
+        timestamp: '2026-03-09T10:05:00.000Z',
+        message: { role: 'assistant', content: 'response' },
+      },
+    ]);
+
+    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot });
+    const session = report.sessions.find((s) => s.sessionId === 'session-no-usage');
+
+    expect(session).toBeDefined();
+    expect(session?.estimatedContextPercent).toBeNull();
+    // Should NOT have context signals when percent is null
+    expect(session?.signals.some((signal) => signal.code === 'context-critical')).toBe(false);
+    expect(session?.signals.some((signal) => signal.code === 'context-high')).toBe(false);
+  });
+
+  it('returns null percent when tokens exceed the context window', async () => {
+    const currentProjectDir = join(claudeDir, 'projects', encodeProjectPath(repoRoot));
+    writeJsonl(join(currentProjectDir, 'session-over-window.jsonl'), [
+      {
+        sessionId: 'session-over-window',
+        cwd: repoRoot,
+        type: 'assistant',
+        timestamp: '2026-03-09T10:00:00.000Z',
+        message: {
+          role: 'assistant',
+          content: 'response',
+          usage: {
+            input_tokens: 400000,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+          },
+        },
+      },
+    ]);
+
+    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot });
+    const session = report.sessions.find((s) => s.sessionId === 'session-over-window');
+
+    expect(session).toBeDefined();
+    expect(session?.inputTokens).toBe(400000);
+    expect(session?.estimatedContextPercent).toBeNull();
+    // Should NOT have context signals when percent is null
+    expect(session?.signals.some((signal) => signal.code === 'context-critical')).toBe(false);
+    expect(session?.signals.some((signal) => signal.code === 'context-high')).toBe(false);
+  });
+
+  it('still uses top-level input_tokens and context_window when present', async () => {
+    // The existing test 'reports local metadata without raw prompt or tool-result content' already verifies this
+    // by checking estimatedContextPercent = 82 for top-level context_window=100_000, input_tokens=82_000
+    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot });
+    const session = report.sessions.find((s) => s.sessionId === 'session-current');
+
+    expect(session).toBeDefined();
+    expect(session?.inputTokens).toBe(82000);
+    expect(session?.contextWindowTokens).toBe(100000);
+    expect(session?.estimatedContextPercent).toBe(82);
+  });
 });

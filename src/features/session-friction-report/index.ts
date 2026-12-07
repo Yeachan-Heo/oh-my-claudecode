@@ -5,10 +5,10 @@ import { createInterface } from 'readline';
 import { getOmcRoot, resolveToWorktreeRoot, validateSessionId, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
+import { CLAUDE_DEFAULT_CONTEXT_LIMIT } from '../../hooks/preemptive-compaction/constants.js';
 import type { SessionFrictionReport, SessionFrictionReportOptions, SessionFrictionSession, SessionFrictionSignal } from './types.js';
 
 const DEFAULT_LIMIT = 10;
-const DEFAULT_CONTEXT_WINDOW = 200_000;
 const LARGE_MESSAGE_BYTES = 32 * 1024;
 const LARGE_LINE_BYTES = 16 * 1024;
 const ERROR_RATE_WARN = 0.2;
@@ -289,12 +289,40 @@ function getStats(map: Map<string, MutableSessionStats>, sessionId: string): Mut
 }
 
 function updateContextEstimate(stats: MutableSessionStats, record: Record<string, unknown>): void {
-  const windowValue = typeof record.context_window === 'number' ? record.context_window : null;
-  const inputValue = typeof record.input_tokens === 'number' ? record.input_tokens : null;
-  if (windowValue && inputValue !== null) {
-    stats.contextWindowTokens = windowValue;
+  // Try top-level input_tokens and context_window first (legacy format)
+  let inputValue = typeof record.input_tokens === 'number' ? record.input_tokens : null;
+  let windowValue = typeof record.context_window === 'number' ? record.context_window : null;
+
+  // If top-level tokens not found, read from message.usage (Claude Code format)
+  if (inputValue === null) {
+    const message = record.message;
+    if (message !== null && typeof message === 'object' && message !== undefined) {
+      const usage = (message as Record<string, unknown>).usage;
+      if (usage !== null && typeof usage === 'object' && usage !== undefined) {
+        const usageRecord = usage as Record<string, unknown>;
+        const inputTokens = typeof usageRecord.input_tokens === 'number' ? usageRecord.input_tokens : 0;
+        const cacheReadTokens = typeof usageRecord.cache_read_input_tokens === 'number' ? usageRecord.cache_read_input_tokens : 0;
+        const cacheCreationTokens = typeof usageRecord.cache_creation_input_tokens === 'number' ? usageRecord.cache_creation_input_tokens : 0;
+        // Only set if we have valid non-negative numbers
+        if (inputTokens >= 0 && cacheReadTokens >= 0 && cacheCreationTokens >= 0) {
+          inputValue = inputTokens + cacheReadTokens + cacheCreationTokens;
+        }
+      }
+    }
+  }
+
+  // Use CLAUDE_DEFAULT_CONTEXT_LIMIT as the window if not provided
+  if (windowValue === null) {
+    windowValue = CLAUDE_DEFAULT_CONTEXT_LIMIT;
+  }
+
+  if (inputValue !== null && windowValue !== null) {
     stats.inputTokens = inputValue;
-    stats.estimatedContextPercent = Math.round((inputValue / windowValue) * 100);
+    stats.contextWindowTokens = windowValue;
+    // If tokens exceed the window, we don't have a reliable estimate; leave as null
+    if (inputValue <= windowValue) {
+      stats.estimatedContextPercent = Math.round((inputValue / windowValue) * 100);
+    }
   }
 }
 
@@ -482,10 +510,7 @@ export async function generateSessionFrictionReport(rawOptions: SessionFrictionR
   }
 
   const sessionReports: SessionFrictionSession[] = Array.from(sessions.values()).map((stats) => {
-    if (stats.estimatedContextPercent === null && stats.contextWindowTokens === null && stats.inputTokens === null) {
-      const approximatePercent = Math.round((stats.transcriptBytes / DEFAULT_CONTEXT_WINDOW) * 100);
-      stats.estimatedContextPercent = approximatePercent > 0 ? Math.min(100, approximatePercent) : null;
-    }
+    // With no token data, estimatedContextPercent remains null (no fallback to bytes)
     const { score, signals } = computeSignals(stats);
     return {
       ...stats,
