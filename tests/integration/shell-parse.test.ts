@@ -86,6 +86,14 @@ describe('shell-parse.mjs', () => {
     expect(t.errors).toEqual([]);
   });
 
+  it('reads the delimiter of a here-document with ANSI-C escapes as bash does, and refuses an escape it does not decode', () => {
+    expect(tokenizeBash("cat <<$'E\\x4fF'\nhi\nEOF\n").heredocs[0]).toMatchObject({ delimiter: 'EOF', terminated: true, quoted: true });
+    expect(tokenizeBash("cat <<$'E\\x4fF'\nhi\nEOF\n").errors).toEqual([]);
+    expect(tokenizeBash("cat <<$'EOF'\nhi\nEOF\n").heredocs[0]).toMatchObject({ delimiter: 'EOF', terminated: true });
+    expect(tokenizeBash("cat <<$'E\\q'\nhi\nE\\q\n").errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 6 });
+    expect(tokenizeBash("cat <<$'E\\0F'\nhi\n").errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 6 });
+  });
+
   it('reports an unterminated quote and ends the word at the end of the text', () => {
     expect(tokenizeBash('echo "x').errors).toEqual([{ kind: 'unterminated', what: '"', start: 5 }]);
   });

@@ -41,7 +41,8 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together, the $[.
 // ARITH_SCAN_MAX characters, the budget or the end of the text first). It also marks a backslash-newline inside $[, $(( or ((, or
 // between $ and ', which bash joins before it reads the opener (or the ANSI-C word) and this lexer does not. For $(( and (( it marks
 // a backslash-newline in the text read for the end, between the two closing parentheses too, which bash joins into the end. $[ needs
-// no such mark: its end is one ']'. The parse keeps the reading with the apostrophe as data.
+// no such mark: its end is one ']'. The parse keeps the reading with the apostrophe as data. It also marks a here-document delimiter with an ANSI-C escape that
+// ansiValue does not decode (what: '<<'): bash may read another word there, so the body cannot be found; the delimiter then holds the raw text of the word.
 // ---------------------------------------------------------------------------------------------------------------------------
 
 const BASH_META = new Set([' ', '\t', '\n', ';', '&', '|', '<', '>', '(', ')']);
@@ -173,7 +174,10 @@ class BashLexer {
         const word = this.word();
         token.target = word;
         token.end = word.end;
-        this.pending.push({ delimiter: wordValue(word, this.s), quoted: word.parts.some((p) => p.kind === 'single' || p.kind === 'ansi' || p.kind === 'double') || /\\/.test(this.s.slice(word.start, word.end)), strip: op === '<<-', redirStart: start });
+        // A delimiter whose $'...' escapes do not decode is refused: bash may read another word, so the body cannot be found.
+        const delimiter = heredocDelimiter(word, this.s);
+        if (delimiter === null) this.errors.push({ kind: 'ambiguous', what: '<<', start: word.start });
+        this.pending.push({ delimiter: delimiter ?? wordValue(word, this.s), quoted: word.parts.some((p) => p.kind === 'single' || p.kind === 'ansi' || p.kind === 'double') || /\\/.test(this.s.slice(word.start, word.end)), strip: op === '<<-', redirStart: start });
       }
     }
     return token;
@@ -667,6 +671,37 @@ export function wordValue(word, src) {
     if (p.kind === 'double') return p.parts.map((q) => (q.kind === 'lit' ? q.text.replace(/\\([$`"\\\n])/g, '$1') : written(q))).join('');
     return written(p);
   }).join('');
+}
+
+// The value of a $'...' text (the text between the quotes) for a here-document delimiter: only the escapes that give one printable
+// ASCII character are read: \\ \' \" \?, \xHH and \NNN in octal. Any other escape, or a value outside 0x20-0x7e, gives null: bash may
+// read it as a control character, a NUL, a byte or a character of the locale, so the caller refuses the text.
+function ansiValue(text) {
+  let unknown = false;
+  const value = text.replace(/\\(?:x([0-9a-fA-F]{1,2})|([0-7]{1,3})|(.))/gs, (_, hex, oct, other) => {
+    if (hex !== undefined) return String.fromCharCode(parseInt(hex, 16));
+    if (oct !== undefined) return String.fromCharCode(parseInt(oct, 8));
+    if (other === '\\' || other === "'" || other === '"' || other === '?') return other;
+    unknown = true;
+    return '';
+  });
+  return unknown || !/^[\x20-\x7e]*$/.test(value) ? null : value;
+}
+
+// The delimiter of a here-document as bash reads it: quote removal as wordValue does it, and the escapes of $'...' (ansiValue).
+// null when an ANSI-C part does not decode or does not close: the caller refuses the text.
+function heredocDelimiter(word, src) {
+  let value = '';
+  for (const p of word.parts) {
+    if (p.kind !== 'ansi') {
+      value += wordValue({ parts: [p] }, src);
+      continue;
+    }
+    const decoded = p.closed ? ansiValue(p.text) : null;
+    if (decoded === null) return null;
+    value += decoded;
+  }
+  return value;
 }
 
 export function tokenizeBash(src) {
