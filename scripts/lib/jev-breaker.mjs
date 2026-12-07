@@ -58,6 +58,7 @@ import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, 
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { POINT_PRIORITY as REGISTRY_POINT_PRIORITY } from "./jev-points.mjs";
+import { readRegularFile } from "./regular-file.mjs";
 
 /** Seconds a breaker stays open when the response gives no usable Retry-After. */
 export const BREAKER_SECONDS = {
@@ -279,7 +280,7 @@ function readBreakerState(settings) {
     if (attempt > 0) sleepSync(3);
     let text;
     try {
-      text = readFileSync(path, "utf8");
+      text = readRegularFile(path);
     } catch (error) {
       if (error?.code === "ENOENT") return { state: undefined };
       failed = true;
@@ -822,7 +823,7 @@ export function recordFailure(settings, failure, now = Date.now(), point) {
 function foldMinute(path, token) {
   let text = "";
   try {
-    text = readFileSync(path, "utf8");
+    text = readRegularFile(path);
   } catch {
     // Nothing reserved in this minute yet.
   }
@@ -837,6 +838,11 @@ function foldMinute(path, token) {
     if (token !== undefined && lineToken === token) return { granted, ok };
   }
   return { granted, ok: undefined };
+}
+
+/** The requests granted in the UTC minute of `now` by the fold of its file: the same count the limit uses. */
+export function grantedThisMinute(settings, now = Date.now()) {
+  return foldMinute(join(settings.dir, "rpm-" + minuteKey(now))).granted;
 }
 
 /**

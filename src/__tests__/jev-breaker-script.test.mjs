@@ -471,12 +471,13 @@ describe('jev-breaker library', () => {
     const now = Date.now();
     const longer = recordFailure(settings, classifyFailure({ status: 402 }), now);
     expect(longer).toMatchObject({ reason: 'http-402' });
-    // Every read of breaker.json fails with EPERM (Windows: a rename landing, a scanner holding the file), however often it is retried.
+    // Every open of breaker.json fails with EPERM (Windows: a rename landing, a scanner holding the file), however often it is retried.
+    // The breaker reads the file through openRegularFile (scripts/lib/regular-file.mjs), so the open is what fails.
     const child = await openInChild('unreadable', String((fs) => {
-      const read = fs.readFileSync;
-      fs.readFileSync = function (path, ...rest) {
+      const open = fs.openSync;
+      fs.openSync = function (path, ...rest) {
         if (String(path).endsWith('breaker.json')) throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
-        return read.call(this, path, ...rest);
+        return open.call(this, path, ...rest);
       };
     }), 429);
     expect(child.opened).toBeNull();

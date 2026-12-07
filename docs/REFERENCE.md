@@ -1480,6 +1480,8 @@ Checks for:
 - Agent availability
 - Skill registration
 
+For Jev, `omc jev status` shows the state of its judgment points, and `omc doctor jev` checks the key, the endpoint and the model. The variables are in [settings-schema.md](./settings-schema.md#jev-variables-in-the-env-block).
+
 ### Configure HUD Statusline
 
 ```bash
