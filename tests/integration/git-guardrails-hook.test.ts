@@ -420,6 +420,8 @@ describe('git-guardrails hook', () => {
     // Both nested groups closed: the '#' is at the level of the array again, so it starts a comment.
     'a=(@(@(x)) # $(git push origin main)\n y)',
     "cat <<EOF\ndon't\nEOF\na=(@(@(x)) # $(git push origin main)\n y)",
+    // The control of the ambiguity rule below: an arithmetic expansion without an apostrophe reads the same way both ways.
+    'echo $[ 1 + 2 ]',
   ];
 
   it.each(allowed)('allows %s', async (command) => {
@@ -439,6 +441,29 @@ describe('git-guardrails hook', () => {
     ["cat <<EOF\ndon't\nEOF\n(( '$(git push origin main)' ))", 'git push'],
     ['git commit -m "$(cat <<EOF\nit\'s $(git push origin main)\nEOF\n)"', 'git push'],
     ['a=("$(cat <<EOF\n# (it\'s) $(git push origin main)\nEOF\n)")', 'git push'],
+    // A push after a $( or a backtick that the splitter cannot close: the splitter takes nothing after it, the second detector reads it.
+    ["echo \"$(cat <<'EOF'\nit's\nEOF\n)\" \"$(git push origin main)\"", 'git push'],
+    ["echo \"$(cat <<'EOF'\nit's\nEOF\n)\" \"`git push origin main`\"", 'git push'],
+    ["echo \"$(cat <<'EOF'\nfoo (\nEOF\n) $(git push origin main)\"", 'git push'],
+    ["echo \"$(echo hi # it's\n) $(git push origin main)\"", 'git push'],
+    ["echo \"$(echo $'it\\'s') $(git push origin main)\"", 'git push'],
+    // A substitution in a $[...] nested in another one, in double quotes or in ${...}: the apostrophe is data there, so it is read.
+    // An unclosed $[...] has no end, so it is refused as ambiguous.
+    ["echo $[ $[ '$(git push origin main)' ] ]", 'git push'],
+    ['echo "$[ \'$(git push origin main)\' ]"', 'git push'],
+    ["echo ${x:$[ '$(git push origin main)' ]}", 'git push'],
+    ["echo $[ '$(git push origin main)'", 'ambiguous arithmetic end to inspect'],
+    // An apostrophe in $[...] that gives the two readings of the end different ends: bash may close the expression at either ']',
+    // so the guard refuses the command as ambiguous. After a here-document's apostrophe the splitter is blind, so the second detector decides.
+    ["echo $[ ']' ]; git push origin main", 'git push'],
+    ["echo $[ '[' ]; git push origin main", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\necho $[ ']' ]; git push origin main", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\ndon't\nEOF\necho $[ '[' ]; git push origin main", 'ambiguous arithmetic end to inspect'],
+    // The same for $((...)) and (( )): the apostrophe is a quote in one reading of the end and data in the other.
+    ["cat <<EOF\ndon't\nEOF\necho $(( ')' )); git push origin main", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\ndon't\nEOF\n(( ')' )); git push origin main", 'ambiguous arithmetic end to inspect'],
+    // The ambiguity inside backticks reaches the guard: the backtick text is read by its own tokenizer, and its error counts.
+    ["echo `cat <<EOF\ndon't\nEOF\necho $[ ']' ]; git push origin main`", 'ambiguous arithmetic end to inspect'],
   ])('blocks %s', async (command, label) => {
     const result = await runHook(command, enabled);
     expect(result.code).toBe(2);
