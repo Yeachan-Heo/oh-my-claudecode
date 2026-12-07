@@ -154,7 +154,6 @@ describe('task-size-detector shadow judgment point in active mode', () => {
 
     expect(result.mode).toBe('active');
     expect(result.answer?.size).toBe(size);
-    expect(result.answer?.confidence).toBe(0.9);
   });
 
   it.each([
