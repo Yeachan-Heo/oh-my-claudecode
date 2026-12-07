@@ -160,6 +160,7 @@ describe('HUD watch mode initialization', () => {
       readRalphStateForHud,
       readPrdStateForHud: vi.fn(() => null),
       readAutopilotStateForHud,
+      readJevStateForHud: vi.fn(() => null),
     }));
 
     vi.doMock('../../hud/usage-api.js', () => ({

@@ -4,7 +4,8 @@ import { render } from '../../hud/render.js';
 import { DEFAULT_ELEMENT_ORDER, DEFAULT_HUD_CONFIG, PRESET_CONFIGS, type HudRenderContext, type HudConfig } from '../../hud/types.js';
 import { renderJev } from '../../hud/elements/jev.js';
 import type { JevLiveState } from '../../hooks/jev/live-state.js';
-import { stringWidth } from '../../utils/string-width.js';
+import { stringWidth, stripAnsi } from '../../utils/string-width.js';
+import { red, yellow } from '../../hud/colors.js';
 
 // Force non-local so the OMC banner omits the "L" local-build suffix under test.
 vi.mock('../../lib/version.js', async (importOriginal) => ({
@@ -1030,5 +1031,49 @@ describe('Jev element', () => {
         open: { until: NOW + 1000, reason: 'transient', since: NOW },
       }),
     ).toBeNull();
+  });
+
+  it('does not render the element while its switch is off, even while a point runs with an open breaker', async () => {
+    const before = await render(createJevContext(null), createJevConfig(false, beforeJevLayout));
+    const running: JevLiveState = {
+      points: [{ name: 'intent', state: 'active' }],
+      breaker: undefined,
+      open: { until: NOW + 600_000, reason: 'transient', since: NOW },
+    };
+    expect(await render(createJevContext(running), createJevConfig(false))).toBe(before);
+  });
+
+  it('renders the exact text of the counts, with and without a breaker', () => {
+    expect(
+      renderJev({
+        points: [
+          { name: 'intent', state: 'active' },
+          { name: 'model-routing', state: 'shadow' },
+          { name: 'slop-warning', state: 'shadow' },
+        ],
+        breaker: undefined,
+        open: undefined,
+      }),
+    ).toBe('jev:1 active 2 shadow');
+    expect(
+      renderJev({ points: [{ name: 'model-routing', state: 'shadow' }], breaker: undefined, open: undefined }),
+    ).toBe('jev:0 active 1 shadow');
+  });
+
+  it('colors an open breaker yellow when only low-priority points wait, red otherwise', () => {
+    const clock = new Date(NOW + 600_000);
+    const at = `${String(clock.getHours()).padStart(2, '0')}:${String(clock.getMinutes()).padStart(2, '0')}`;
+    const points: JevLiveState['points'] = [{ name: 'intent', state: 'active' }];
+    const low = { until: NOW + 600_000, reason: 'transient', since: NOW, scope: 'low' as const };
+    const all = { until: NOW + 600_000, reason: 'transient', since: NOW };
+    expect(renderJev({ points, breaker: undefined, open: low })).toBe(`jev:1 active 0 shadow ${yellow(`breaker open until ${at}`)}`);
+    expect(renderJev({ points, breaker: undefined, open: all })).toBe(`jev:1 active 0 shadow ${red(`breaker open until ${at}`)}`);
+  });
+
+  it('renders plain ASCII text once the color codes are removed', () => {
+    const points: JevLiveState['points'] = [{ name: 'intent', state: 'active' }];
+    const low = { until: NOW + 600_000, reason: 'transient', since: NOW, scope: 'low' as const };
+    const text = stripAnsi(renderJev({ points, breaker: undefined, open: low }) ?? '');
+    expect(text).toMatch(/^[\x20-\x7e]+$/);
   });
 });

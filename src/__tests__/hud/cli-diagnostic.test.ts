@@ -75,6 +75,7 @@ describe('HUD CLI diagnostic (no stdin, no watch mode)', () => {
       readUltraworkStateForHud: vi.fn(() => null),
       readPrdStateForHud: vi.fn(() => null),
       readAutopilotStateForHud: vi.fn(() => null),
+      readJevStateForHud: vi.fn(() => null),
     }));
 
     vi.doMock('../../hud/usage-api.js', () => ({ getUsage: vi.fn(async () => null) }));

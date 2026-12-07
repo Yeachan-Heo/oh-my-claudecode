@@ -7,6 +7,7 @@ import { JEV_POINT_NAMES } from '../../../scripts/lib/jev-points.mjs';
 import { collectJevStatus, jevPointNames } from '../../cli/commands/jev-status.js';
 import { parseJevConfig, parseJevCore } from '../../hooks/jev/config.js';
 import { readJevLiveState } from '../../hooks/jev/live-state.js';
+import { renderJev } from '../../hud/elements/jev.js';
 import { readJevStateForHud } from '../../hud/omc-state.js';
 
 // The Jev state is read without asking git for the project root: any call fails the test.
@@ -77,6 +78,18 @@ describe('readJevStateForHud', () => {
     const state = readJevStateForHud(envFor(BREAKER_ENV), NOW);
     expect(state?.open?.until).toBe(until);
     expect(state?.open?.scope).toBeUndefined();
+  });
+
+  it('never puts the key or the endpoint into the state or the element, with a breaker open', () => {
+    writeBreakerFile(JSON.stringify({ until: NOW + 600_000, reason: 'transient', since: NOW - 60_000 }));
+    const state = readJevStateForHud(envFor(BREAKER_ENV), NOW);
+    const shown = renderJev(state) ?? '';
+    expect(state?.open).toBeDefined();
+    expect(JSON.stringify(state)).not.toContain(KEY);
+    expect(JSON.stringify(state)).not.toContain(ENDPOINT);
+    expect(shown).toContain('breaker open until');
+    expect(shown).not.toContain(KEY);
+    expect(shown).not.toContain(ENDPOINT);
   });
 
   it('reads a missing breaker file as a closed breaker and keeps the point states', () => {
