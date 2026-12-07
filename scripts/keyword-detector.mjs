@@ -33,6 +33,7 @@ import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/stat
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { isJevShadowOptedIn, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
+import { isYesProbability } from './lib/jev-answers.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
@@ -2400,8 +2401,7 @@ async function main() {
         !disabledKeywords.has('intent') &&
         !resolved.some((match) => match.name === 'intent')
       ) {
-        const noul = jevNoulOf(jevResult, 'intent');
-        if (noul !== undefined && noul >= 0.5) {
+        if (isYesProbability(jevNoulOf(jevResult, 'intent'))) {
           resolved.push({ name: 'intent', args: '' });
         }
       }
