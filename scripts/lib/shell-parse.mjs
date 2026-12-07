@@ -660,7 +660,7 @@ class BashLexer {
           flush();
           const ansi = this.ansi();
           // Bash may read the apostrophe of this $'...' as data here (ansiHoldsStructure): the text then holds substitutions and the closing
-          // character ends the construct in its reading. The two readings agree only without that structure, so any other text is ambiguous,
+          // character ends the construct in its reading. The two readings agree only without that structure, so a text with it is ambiguous,
           // and so is an unclosed one, whose end is not known.
           if (quoted && (!ansi.closed || ansiHoldsStructure(ansi.text, close, open))) {
             this.quotedAnsi++;
