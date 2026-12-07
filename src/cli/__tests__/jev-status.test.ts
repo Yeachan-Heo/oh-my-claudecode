@@ -268,18 +268,26 @@ describe('collectJevStatus and the rotated shadow logs', () => {
     expect(status.lastError).toEqual({ ts: '2026-12-07T08:05:00.000Z', point: 'intent', detail: 'http-429' });
   });
 
-  it('reads no row beyond the LOG_TAIL_BYTES budget, counted over the live log and its archives together', () => {
-    // The served row is about 130 KB before the end of the live log: beyond the 64 KiB budget, so neither it nor the archive is read.
+  it('counts the budget over the live log and its archives together: an archive row past the rest of the budget is not read', () => {
+    // The live log is about 190 KB, so about 67 KiB of the 256 KiB budget is left for the archive. The archive's degraded row
+    // lies about 11 KB from its end and is read. Its served row lies about 120 KB from its end: a budget counted per file
+    // (256 KiB) would reach it, the shared budget does not.
     const pad = 'x'.repeat(1000);
-    const filler = Array.from({ length: 120 }, () => `{"ts":"2026-12-07T09:10:00.000Z","point":"intent","mode":"shadow","pad":"${pad}"}`);
-    writeLog(['{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow","model":"jev-2026-11-01"}', ...filler]);
+    const line = `{"ts":"2026-12-07T09:10:00.000Z","point":"intent","mode":"shadow","pad":"${pad}"}`;
+    const filler = (count: number) => Array.from({ length: count }, () => line);
+    writeLog(filler(180));
     writeLog(
-      ['{"ts":"2026-12-07T08:05:00.000Z","point":"intent","mode":"degraded","error":{"status":429,"kind":"http-429"}}'],
+      [
+        '{"ts":"2026-12-07T08:00:00.000Z","point":"intent","mode":"shadow","model":"jev-2026-11-01"}',
+        ...filler(100),
+        '{"ts":"2026-12-07T08:05:00.000Z","point":"intent","mode":"degraded","error":{"status":429,"kind":"http-429"}}',
+        ...filler(10),
+      ],
       'shadow-20261207-090000-4242.jsonl',
     );
     const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.lastError).toEqual({ ts: '2026-12-07T08:05:00.000Z', point: 'intent', detail: 'http-429' });
     expect(status.model.lastServed).toBeNull();
-    expect(status.lastError).toBeNull();
   });
 });
 

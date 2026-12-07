@@ -77,7 +77,7 @@ export interface JevStatus {
 
 const STATE_RANK: Record<JevPointState, number> = { off: 0, shadow: 1, active: 2 };
 /** The bytes read for the last rows of the shadow log and its rotated archives, all the files counted together. */
-const LOG_TAIL_BYTES = 64 * 1024;
+const LOG_TAIL_BYTES = 256 * 1024;
 /** A rotated shadow log: rotateJevLog (src/hooks/jev/resolver.ts) names it shadow-<YYYYMMDD-HHmmss>-<pid>.jsonl, in UTC. */
 const ROTATED_SHADOW_LOG = /^shadow-\d{8}-\d{6}-\d+\.jsonl$/;
 
