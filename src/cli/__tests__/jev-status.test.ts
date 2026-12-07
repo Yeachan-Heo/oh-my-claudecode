@@ -93,6 +93,16 @@ describe('collectJevStatus', () => {
     expect(renderJevStatus(status)).not.toContain('\u001b');
   });
 
+  it('withholds an endpoint or a requested model that holds part of the key, in the text and in the JSON', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: `https://jev.example.test/${KEY}`, OMC_JEV_MODEL: `jev-${KEY}` }), NOW);
+    expect(status.endpoint).toBe('[withheld: it holds part of the key]');
+    expect(status.model.requested).toBe('[withheld: it holds part of the key]');
+    const text = renderJevStatus(status) + JSON.stringify(status);
+    for (const fragment of [KEY, ...fragments(KEY, 8)]) {
+      expect(text).not.toContain(fragment);
+    }
+  });
+
   it('reports off with the reason when no key is set', () => {
     const status = collectJevStatus(envFor({ OMC_JEV: 'intent:active' }), NOW);
     expect(status).toMatchObject({ state: 'off', reason: 'TYPESAFE_API_KEY is not set', apiKey: 'missing' });
@@ -216,6 +226,20 @@ describe('jevEnvironment', () => {
     expect(source.env.PATH_HINT).toBeUndefined();
     expect(source.env.OMC_JEV).toBe('intent');
     expect(source.env.OMC_JEV_MODEL).toBeUndefined();
+  });
+
+  it('reads the Jev variables from the settings env block through the status command, when the process has none', async () => {
+    mkdirSync(join(dir, 'claude'), { recursive: true });
+    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' } }));
+    stubJevEnv({});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await jevStatusCommand({ json: true })).toBe(0);
+    const printed = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as { state: string; apiKey: string; settingsFile: unknown };
+    expect(printed).toMatchObject({
+      state: 'shadow',
+      apiKey: 'set',
+      settingsFile: { path: join(dir, 'claude', 'settings.json'), state: 'read' },
+    });
   });
 
   it('reports a missing settings file as not found, and a broken one as unreadable, with the process environment alone', () => {

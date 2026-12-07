@@ -106,6 +106,11 @@ export function displayEndpoint(endpoint: string): string {
   }
 }
 
+/** The text as it may be shown: the text itself, or a placeholder when it holds part of the API key. */
+export function shownUnlessKey(text: string, apiKey: string | null): string {
+  return holdsPartOfKey(text, apiKey) ? '[withheld: it holds part of the key]' : text;
+}
+
 /**
  * Whether `text` holds part of the API key: a run of 8 of its characters (the whole key when it is shorter), with white
  * space and control characters removed first, so a key split by them is still found. Such text is never shown. A blank
@@ -212,9 +217,9 @@ export function collectJevStatus(
     state,
     reason: state === 'off' ? offReason(config) : null,
     apiKey: config.apiKey === null ? 'missing' : 'set',
-    endpoint: displayEndpoint(config.endpoint),
+    endpoint: shownUnlessKey(displayEndpoint(config.endpoint), config.apiKey),
     model: {
-      requested: config.model,
+      requested: shownUnlessKey(config.model, config.apiKey),
       lastServed: served ? { ts: String(served.ts ?? ''), model: logModelOf(String(served.model), env, config.apiKey) } : null,
     },
     logDir: config.logDir,

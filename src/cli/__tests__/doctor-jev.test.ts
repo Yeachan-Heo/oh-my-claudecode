@@ -238,6 +238,20 @@ describe('diagnoseJev', () => {
     }
   });
 
+  it('withholds a configured model name that holds the key, in every check, and keeps the request body', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY, OMC_JEV_MODEL: `jev-${KEY}` }), fetchFn);
+    expect(JSON.parse(String(calls[0].init.body)).model).toBe(`jev-${KEY}`);
+    expect(checkOf(checks, 'model')).toMatchObject({
+      status: 'info',
+      message: '[withheld: it holds part of the key] accepted by the endpoint (the body is empty, so no served model is read and the calibration is not compared)',
+    });
+    const text = JSON.stringify(checks);
+    for (const fragment of [KEY, ...fragments(KEY, 8)]) {
+      expect(text).not.toContain(fragment);
+    }
+  });
+
   it('withholds a served model name that holds a run of 8 characters of the key', async () => {
     const { fetchFn } = fakeFetch(() => new Response(JSON.stringify({ model: `jev-${KEY.slice(4, 14)}` }), { status: 200 }));
     const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn);

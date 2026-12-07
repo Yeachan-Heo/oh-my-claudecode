@@ -15,7 +15,7 @@ import { parseJevConfig, type JevConfig } from '../../hooks/jev/config.js';
 import { serializeQuestions } from '../../hooks/jev/client.js';
 import type { JevQuestions } from '../../hooks/jev/types.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
-import { displayEndpoint, holdsPartOfKey, jevEnvironment, jevPointStates, NOT_RECORDED, type JevPointStatus, type JevRegistry } from './jev-status.js';
+import { displayEndpoint, jevEnvironment, jevPointStates, NOT_RECORDED, shownUnlessKey, holdsPartOfKey, type JevPointStatus, type JevRegistry } from './jev-status.js';
 
 const PROBE_QUESTIONS: JevQuestions = {
   probe: {
@@ -49,7 +49,7 @@ export interface JevCheck {
 type ServedBody =
   | { kind: 'named'; model: string }
   | { kind: 'unnamed' }
-  | { kind: 'unreadable'; reason: 'is not JSON' | 'is longer than 64 KiB' | 'could not be read' };
+  | { kind: 'unreadable'; reason: 'is empty' | 'is not JSON' | 'is longer than 64 KiB' | 'could not be read' };
 
 /** A served model name as it may be shown: cleaned, or withheld with the reason. */
 type ShownModel = { kind: 'shown'; model: string } | { kind: 'withheld'; reason: string };
@@ -60,7 +60,7 @@ type ProbeOutcome =
   | { kind: 'network'; code: string };
 
 /** The problem with the endpoint that stops the probe, or undefined when the endpoint may receive the key. */
-function endpointProblem(endpoint: string): string | undefined {
+function endpointProblem(endpoint: string, shown: string): string | undefined {
   let url: URL;
   try {
     url = new URL(endpoint);
@@ -68,7 +68,7 @@ function endpointProblem(endpoint: string): string | undefined {
     return 'not a valid URL';
   }
   if (url.protocol === 'https:' || LOOPBACK_HOSTS.has(url.hostname)) return undefined;
-  return `${displayEndpoint(endpoint)}: must use https, since plain http would send the key unencrypted (plain http is allowed for loopback hosts only)`;
+  return `${shown}: must use https, since plain http would send the key unencrypted (plain http is allowed for loopback hosts only)`;
 }
 
 function keyCheck(config: JevConfig): JevCheck {
@@ -100,7 +100,7 @@ function networkErrorCode(error: unknown): string {
 /** What the body of a 2xx response says about the model. The body is read up to MAX_BODY_BYTES and never printed. */
 async function servedBodyOf(response: Response): Promise<ServedBody> {
   const reader = response.body?.getReader();
-  if (!reader) return { kind: 'unreadable', reason: 'is not JSON' };
+  if (!reader) return { kind: 'unreadable', reason: 'is empty' };
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
@@ -116,6 +116,7 @@ async function servedBodyOf(response: Response): Promise<ServedBody> {
   } finally {
     await reader.cancel().catch(() => undefined);
   }
+  if (total === 0) return { kind: 'unreadable', reason: 'is empty' };
   let body: unknown;
   try {
     body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -250,12 +251,14 @@ export async function diagnoseJev(env: NodeJS.ProcessEnv, fetchFn: typeof fetch,
   const points = jevPointStates(config, registry);
   const enabled = points.filter((point) => point.state !== 'off');
   const active = enabled.filter((point) => point.state === 'active');
-  const problem = endpointProblem(config.endpoint);
+  const shownEndpoint = shownUnlessKey(displayEndpoint(config.endpoint), config.apiKey);
+  const shownModel = shownUnlessKey(config.model, config.apiKey);
+  const problem = endpointProblem(config.endpoint, shownEndpoint);
   const checks: JevCheck[] = [
     keyCheck(config),
     pointsCheck(config, enabled.length, active.length),
     problem === undefined
-      ? { id: 'endpoint', status: 'ok', message: displayEndpoint(config.endpoint) }
+      ? { id: 'endpoint', status: 'ok', message: shownEndpoint }
       : { id: 'endpoint', status: 'warn', message: problem },
   ];
   const apiKey = config.apiKey;
@@ -270,12 +273,12 @@ export async function diagnoseJev(env: NodeJS.ProcessEnv, fetchFn: typeof fetch,
           : undefined;
   if (apiKey === null || skip !== undefined) {
     checks.push({ id: 'probe', status: 'skip', message: `not sent: ${skip ?? 'no key'}` });
-    checks.push({ id: 'model', status: 'skip', message: `${config.model} not checked: no probe was sent` });
+    checks.push({ id: 'model', status: 'skip', message: `${shownModel} not checked: no probe was sent` });
     return checks;
   }
   const outcome = await probeEndpoint(config.endpoint, apiKey, config.model, config.timeoutMs, fetchFn);
   checks.push(probeCheck(outcome, config.timeoutMs));
-  checks.push(modelCheck(config.model, outcome, enabled, env, apiKey));
+  checks.push(modelCheck(shownModel, outcome, enabled, env, apiKey));
   return checks;
 }
 
