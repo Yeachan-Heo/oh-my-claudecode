@@ -4,9 +4,9 @@
  * file and the breaker file.
  */
 
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { breakerSettings, readBreaker, type BreakerSettings, type OpenBreaker } from '../../../scripts/lib/jev-breaker.mjs';
+import { readRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { ACTIVATED_POINTS, pointState, type JevCoreConfig } from './config.js';
 
@@ -97,7 +97,7 @@ export function jevEnvironment(
   let settings: unknown = null;
   let state: JevSettingsFile['state'] = 'read';
   try {
-    settings = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    settings = JSON.parse(readRegularFile(settingsPath));
     if (!isJsonObject(settings) || (settings.env !== undefined && !isJsonObject(settings.env))) state = 'unreadable';
   } catch (error) {
     state = (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'not found' : 'unreadable';

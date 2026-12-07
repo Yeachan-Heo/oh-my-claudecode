@@ -12,10 +12,11 @@
 import { createHash } from 'crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'child_process';
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, readdirSync, writeFileSync, unlinkSync, statSync } from 'fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, readSync, realpathSync, readdirSync, writeFileSync, unlinkSync, statSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { resolve, normalize, relative, sep, join, isAbsolute, basename, dirname } from 'path';
 import { pathToFileURL } from 'url';
+import { openRegularFile, readRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
 
@@ -178,7 +179,7 @@ export function findWorkspaceRoot(startDir?: string, env: NodeJS.ProcessEnv = pr
  */
 export function readWorkspaceMarkerConfig(workspaceRoot: string): WorkspaceMarkerConfig {
   try {
-    const raw = readFileSync(join(workspaceRoot, WORKSPACE_MARKER), 'utf-8').trim();
+    const raw = readRegularFile(join(workspaceRoot, WORKSPACE_MARKER)).trim();
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -722,7 +723,7 @@ function readGitMarker(path: string): string | null {
   let descriptor: number | undefined;
   try {
     if (!lstatSync(path).isFile()) return null;
-    descriptor = openSync(path, 'r');
+    descriptor = openRegularFile(path);
     const buffer = Buffer.alloc(MAX_GIT_MARKER_BYTES);
     const bytesRead = readSync(descriptor, buffer, 0, buffer.length, 0);
     return buffer.toString('utf8', 0, bytesRead);
@@ -1029,7 +1030,7 @@ function discoverCentralizedDirFromSettings(): string | null {
   } catch { /* ignore */ }
   for (const p of candidates) {
     try {
-      const raw = readFileSync(p, 'utf-8');
+      const raw = readRegularFile(p);
       const parsed = JSON.parse(raw) as Record<string, unknown>;
       const env = parsed?.env as Record<string, unknown> | undefined;
       const val = env?.OMC_STATE_DIR;
