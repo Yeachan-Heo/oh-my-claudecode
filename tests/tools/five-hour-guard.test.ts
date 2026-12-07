@@ -3161,9 +3161,17 @@ cd ${f.dir}; f; PATH=bin ls`,
       `cd ${f.dir}; >/dev/null cd ${hooks}; PATH=bin ls`, `C=cd; cd ${f.dir}; $C ${hooks}; PATH=bin ls`, `PATH=/usr/bin; eval 'export PATH=bin'; ls`,
       `PATH=/usr/bin; builtin eval 'export PATH=bin'; ls`, `E=eval; PATH=/usr/bin; $E 'export PATH=bin'; ls`, `PATH=/usr/bin; for PATH in bin; do ls; done`,
       `cat <<EOF
-cd ${hooks}
+cd ${other}
 EOF
-PATH=bin ls`, `f() { cd ${f.dir}; }; sh -c 'cd ${hooks}; f; PATH=bin ls'`,
+PATH=bin ls`, `f() { cd ${f.dir}; }; sh -c 'cd ${other}; f; PATH=bin ls'`,
+      `cat <<EOF
+it's
+EOF
+PATH=bin ls`, `true;<<EOF cat
+cd ${other}
+EOF
+PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
+      `PATH=/usr/bin; R=PATH; declare "$R=bin"; ls`, `PATH=/usr/bin; trap 'PATH=bin' DEBUG; ls`,
     ];
     writeFileSync(state, 'not the output of the guard\n', 'utf8');
     for (const command of refused) {
