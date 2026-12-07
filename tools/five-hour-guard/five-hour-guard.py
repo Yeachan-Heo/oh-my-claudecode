@@ -939,7 +939,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             operands = [after] if after < len(words) and not bad else []
             if after + 1 < len(words) and operands:
                 operands = [after, after + 1]   # a second word after the operand is an extra argument: no known move
-            known = len(operands) == 1 and starts[k] + operands[0] < clean and is_directory(words[operands[0]], assigned) and not any(has_unsettled(w, settled_at[k][j]) for j, w in enumerate(words) if j > run) and not (words[run] == 'pushd' and any(w.startswith('-') and not w.startswith('--') and 'n' in w for w in words[run + 1:]))   # (exactly one operand, which stands in the text that is read as it is (`starts[k] + operands[0] < clean`), a directory, and not `pushd -n`, which changes no directory)
+            known = len(operands) == 1 and starts[k] + operands[0] < clean and is_directory(words[operands[0]], assigned) and not (words[run] == 'pushd' and any(w.startswith('-') and not w.startswith('--') and 'n' in w for w in words[run + 1:]))   # (exactly one operand, which stands in the text that is read as it is (`starts[k] + operands[0] < clean`), a directory, and not `pushd -n`, which changes no directory)
             chain = counted and known and not defines   # (a target that is relative, `cd child`, is run from a directory that is not known, so it moves nothing that is known; a cd after `||`, a pipe or `|&` may not run or runs in a pipe, so it counts for nothing; a cd after `&&` counts only after a known cd, as `cd a && cd b` runs the second one only when the first succeeded; one whose target only the session knows, `cd "$DIR"`, moves to a place that is not known: nothing after it, a cd before it included, tells where a relative path is run from)
             prev_known = chain   # the next `&&` counts only after this known cd
         else:
@@ -990,7 +990,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             if word in exclude:
                 exclude.remove(word)   # one occurrence of a word of the generated entry is that word of the entry, not a file it names besides
                 continue
-            if any(c.isspace() for c in word) and not is_operator(word):   # (a newline is an operator: not a command to read)
+            if re.search(r'[ \t\n]', word) and not is_operator(word):   # (the blanks of the lexer, and a new line inside quotes; a carriage return is a character of a word, not a blank, so a word that holds one is read as a word; a newline outside quotes is an operator: not a command to read)
                 if depth >= 2:
                     raise ScanIncomplete('quoted commands nested too deeply to scan')
                 here_names = {w.partition('=')[0] for w in words if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL)}   # the quoted command gets what is set for the whole command and what stands in front of it in its own simple command (`env A=x sh -c '...'`)

@@ -3201,7 +3201,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(readText(state), 'the program is intact').toBe('#!/bin/sh\nexit 0\n');
   });
 
-  it('a cd that may not run, or that the shell runs where the scan does not follow it, moves nothing that is known: after && or ||, a pipe, in a group, an if or a loop of a command that follows one of them, behind a quoted or escaped operator character alone, behind a redirection, after command -v, in a for or select list, or with a loop in the command; a bare name of the file of the guard after such a cd is refused (not read to its end), and a cd that does run still moves the chain', () => {
+  it('a cd that may not run, or that the shell runs where the scan does not follow it, moves nothing that is known: after && or ||, a pipe, in a group, an if or a loop of a command that follows one of them, behind a quoted or escaped operator character alone, behind a redirection, after command -v, in a for or select list, or with a loop in the command, and a cd whose text is not plain (a quote, `$` or `#` before it or in its operand, as in `cd "D"`) moves nothing that is known; a bare name of the file of the guard after such a cd is refused (not read to its end), and a cd that does run still moves the chain', () => {
     const f = fixture('foreign-cd-may-not-run', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     const other = join(f.dir, 'other');   // no file of the guard in it: a cd to it that counts shows as a clean run (status 0) on the previous commit
@@ -3239,6 +3239,9 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       `cd "${other}"; PATH=bin ls`, `time true; cd ${other}; PATH=bin ls`, `! true; cd ${other}; PATH=bin ls`, `coproc true; cd ${other}; PATH=bin ls`,
       `enable -n cd; cd ${other}; PATH=bin ls`, `cd ${other} || exit; PATH=bin ls`, `cd ${other} && cd ${other} || true; PATH=bin ls`,
       `function f { cd ${other}; }; PATH=bin ls`,
+      // the shapes of the fifth review: a cd that popd, builtin or source moves elsewhere, a carriage return glued to the operand, and a cd after an unknown one
+      `cd ${other}; popd; PATH=bin ls`, `cd ${other}; builtin cd /; PATH=bin ls`, `cd ${other}; source x; PATH=bin ls`, `cd ${other}\r; PATH=bin ls`,
+      `cd ${missing} && cd ${f.dir} && PATH=bin ls`,
     ];
     for (const command of refused) {
       const r = start(command);
@@ -3248,7 +3251,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       expect(readText(state), `${command}: the file is intact`).toBe('not the output of the guard\n');
     }
     // the cd that runs moves the chain: the program runs in the directory it names, which holds no file of the guard
-    for (const command of [`true; cd ${other}; PATH=bin ls`, `cd ${other} && PATH=bin ls`, `cd ${other}; pwd; PATH=bin ls`, `cd ${other} && cd ${other} && PATH=bin ls`, `cd ${other}\ncd ${other}\nPATH=bin ls`]) {
+    for (const command of [`true; cd ${other}; PATH=bin ls`, `cd ${other} && PATH=bin ls`, `cd ${other}; pwd; PATH=bin ls`, `cd ${other} && cd ${other} && PATH=bin ls`, `cd ${other}\ncd ${other}\nPATH=bin ls`, `cd ${other} && cd ${f.dir} && PATH=bin ls`, `cd ${other}; git status; PATH=bin ls`]) {
       const r = start(command);
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
     }
@@ -3260,6 +3263,36 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     // a plain ls is refused while the file of the guard is named ls (the session may find it on its PATH): with the state file under its own name, the same cd allows it
     const lsControl = start(`cd ${other} && ls`, f.state);
     expect(lsControl.status, `cd other && ls: ${lsControl.stdout}${lsControl.stderr}`).toBe(0);
+    // the same bare name after a cd that runs is refused while the state file is named ls: no PATH word of the command makes its PATH known, whatever cd runs before it
+    const plainLs = start(`cd ${other} && ls`);
+    expect(plainLs.status, `cd other && ls with the state file named ls: ${plainLs.stdout}${plainLs.stderr}`).toBe(2);
+    expect(plainLs.stderr, 'cd other && ls').toMatch(/not read to its end/);
+  });
+
+  it('a carriage return is a character of a word, as in the shell (CRLF): a word that holds one is read as a word, not as a quoted command, and a # after one is no comment, so the command behind it is read', () => {
+    const f = fixture('foreign-carriage-return', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const hooks = join(f.dir, 'hooks');
+    const state = join(hooks, 'bin', 'ls');   // the file of the guard, named like a bare program of the commands below
+    mkdirSync(join(hooks, 'bin'), { recursive: true });
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const start = (command: string) => {
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    writeFileSync(state, 'not the output of the guard\n', 'utf8');
+    // `ok\r` is one word (a CRLF line ending): it is no quoted command, so the second line is scanned and names no file of the guard
+    const crlf = start('echo ok\r\necho done');
+    expect(crlf.status, `${crlf.stdout}${crlf.stderr}`).toBe(0);
+    expect(crlf.stderr).not.toMatch(/nested too deeply/);
+    // the shell reads `x\r#` as one word, so the # is no comment and `ls` after the `;` runs: the guard refuses the bare name
+    const hash = start('echo x\r# ; ls');
+    expect(hash.status, `${hash.stdout}${hash.stderr}`).toBe(2);
+    expect(hash.stderr, 'a # after a carriage return').toMatch(/not read to its end/);
+    expect(readText(state), 'the state file is intact').toBe('not the output of the guard\n');
+    // the control: a # after a blank is a comment, so the same ls is not read
+    const comment = start('echo x # ; ls');
+    expect(comment.status, `${comment.stdout}${comment.stderr}`).toBe(0);
   });
 
   it('a quoted word that starts with an operator character is a word and a file name (python3 \';audit\', \'&&audit\', \'|audit\', \'>audit\'); a real operator between two commands is no file of its own', () => {
@@ -4157,7 +4190,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
-  it('a cd, a pushd or a chdir option moves the directory that a relative path is run from only when its target is known at that place: cd "$DIR/other" with DIR only in the session does not, so ./audit is checked against the directory of the session however many other directories the command names; a target that the command, the settings or the words give is settled as before', () => {
+  it('a cd, a pushd or a chdir option moves the directory that a relative path is run from only when its target is known at that place: cd "$DIR/other" with DIR only in the session does not, so ./audit is checked against the directory of the session however many other directories the command names; a target that the command or the words give is settled as before, while a quoted operand (`cd "$FHG_DIR/other"`) is no plain text and is refused even when the settings give its variable', () => {
     const f = fixture('foreign-chdir-target', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project');   // what only the session has in FHG_DIR
     const other = join(project, 'other');
@@ -4201,7 +4234,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(start(`cd "$FHG_DIR/other"; ./other ${unrelated}`, { state_file: audit }).status).toBe(0);
   });
 
-  it('a cd, a pushd or a chdir option with a relative target moves nothing that is known: the target is run from a directory that is not known (cd child, and cd child after cd /dir), so ./audit is checked against the directory of the session however many other directories the command names; a target that is an absolute path in every way its parameters are filled in, after an option such as -P or --, is settled as before', () => {
+  it('a cd, a pushd or a chdir option with a relative target moves nothing that is known: the target is run from a directory that is not known (cd child, and cd child after cd /dir), so ./audit is checked against the directory of the session however many other directories the command names; a target that is an absolute path in every way its parameters are filled in, after an option such as -P or --, is settled as before, while a quoted variable in the operand (`cd "$D"`) is no plain text and is refused', () => {
     const f = fixture('foreign-chdir-relative', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project');   // the directory of the session
     const child = join(project, 'child');
