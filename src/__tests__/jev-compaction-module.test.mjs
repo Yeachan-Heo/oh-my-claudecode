@@ -5071,11 +5071,11 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
       await sleep(150);
       vi.useRealTimers();
       // The one request that really went out counts as without an answer; the three queue expirations write nothing.
-      const noresp = () => (existsSync(dir) ? readdirSync(dir).filter((n) => n.startsWith('noresp-')) : []);
+      const noresp = () => (existsSync(settings.dir) ? readdirSync(settings.dir).filter((n) => n.startsWith('noresp-')) : []);
       let lines = [];
       for (let waited = 0; waited < 2000 && !lines.length; waited += 20) {
         await sleep(20);
-        lines = noresp().flatMap((n) => readFileSync(join(dir, n), 'utf8').split('\n').filter(Boolean));
+        lines = noresp().flatMap((n) => readFileSync(join(settings.dir, n), 'utf8').split('\n').filter(Boolean));
       }
       expect(lines, 'only the request that went out is counted without an answer').toHaveLength(1);
       expect(readBreaker(settings, Date.now()), 'the shared breaker stays closed').toBeUndefined();
