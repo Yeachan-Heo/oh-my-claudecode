@@ -1416,7 +1416,7 @@ async function admitRequest($, cfg, deadline) {
   const admission = {};
   const outcome = cfg.shared ? await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), {}, Math.min(SHARED_OP_MS, deadline - Date.now())) : {};
   if (outcome.skip || Date.now() >= deadline) {
-    await releaseAdmission($, cfg, admission);
+    void releaseAdmission($, cfg, admission);
     return { skip: outcome.skip ?? { mode: 'deadline' } };
   }
   return admission;
@@ -1436,12 +1436,16 @@ async function admitNow($, shared, deadline, admission) {
 // Takes back what admission of a request took when the request never went out: refused after the
 // admission, the deadline passed, the wait in the queue of the concurrency limit ended without a send, or
 // a failure came before the fetch. The place of the process cap and, when shared RPM is on, the slot of the
-// minute go back here, the only path that gives them back. Runs once per admission.
+// minute go back here, the only path that gives them back. Runs once per admission. The callers do not wait for it:
+// the process cap goes back at once and the slot of the minute follows in the shared queue, bounded by SHARED_OP_MS,
+// so a give-back never holds a caller past its deadline. A failure of the give-back never throws into the request.
 async function releaseAdmission($, cfg, admission) {
   if (!admission || admission.released) return;
   admission.released = true;
   session.requests--;
-  await releaseRpmSlot($, cfg.shared, admission.token);
+  try {
+    await releaseRpmSlot($, cfg.shared, admission.token);
+  } catch { /* the slot of the minute stays taken until the minute ends */ }
 }
 
 // Check if RPM capacity is available without reserving it (non-reserving peek).
@@ -4025,13 +4029,19 @@ function jevUsageOf(answers) {
 function noteJevUsage(cfg, purpose, r) {
   const record = cfg.usageRecord;
   if (!record) return;
-  if (r.queued) { releaseJevUsage(cfg, r); return; } // its slot leaves the tracker, so no drain adds an entry either
+  if (r.queued) { noteLocalError(record, r); releaseJevUsage(cfg, r); return; } // its slot leaves the tracker, so no drain adds an entry either
   (record.jev_usage ??= []).push({ ...jevUsageOf(r.value), purpose });
   if (cfg.jevUsage) {
     if (costBasisOf(jevMetaOf(r.value)?.raw) === 'reported') record.cost_basis = 'reported';
     else record.cost_basis ??= 'unknown';
   }
   releaseJevUsage(cfg, r); // the entry is in the record, so its slot must not be drained again
+}
+// A request that failed before its fetch never went out (queued: true, with its error), so it is no failure of the endpoint. The record keeps the first
+// such error, masked and cut like the record's own error, so a local fault that repeats in every compaction shows in the record.
+function noteLocalError(record, r) {
+  if (!r.queued || r.error === undefined || record.local_error !== undefined) return;
+  record.local_error = clip(oneLine(maskSecrets(String(r.error?.message ?? r.error))), 200);
 }
 
 // The exception path: the requests whose entries are not in the record yet ride in a tracker of the decision (cfg.usagePending). A slot settles once and carries its order among the settled; it leaves the tracker when its entry is added, so no entry is
@@ -4387,10 +4397,10 @@ async function askPaste($, cfg, text, deadline) {
   const admission = await admitRequest($, cfg, deadline);
   if (admission.skip) return { held: true };
   const t0 = Date.now();
-  if (t0 >= deadline) { await releaseAdmission($, cfg, admission); return { held: true }; }
+  if (t0 >= deadline) { void releaseAdmission($, cfg, admission); return { held: true }; }
   const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
   const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJevQueued($, cfg, { fragment }, COMPACTION_HOOK.pastes, Math.min(deadline, t0 + timeoutMs)), timeoutMs));
-  if (r.queued) await releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
+  if (r.queued) void releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
   noteJevUsage(cfg, 'pastes', r);
   const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
   if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
@@ -5461,9 +5471,9 @@ async function askBlockVerdicts($, cfg, items, opts) {
         if (admission.skip) { results[k] = { held: admission.skip }; continue; }
         const t0 = Date.now();
         const timeoutMs = Math.min(opts.requestMs, opts.deadline - t0);
-        if (timeoutMs < 500) { await releaseAdmission($, cfg, admission); results[k] = { skipped: true }; continue; }
+        if (timeoutMs < 500) { void releaseAdmission($, cfg, admission); results[k] = { skipped: true }; continue; }
         const r = await trackJevUsage(cfg, 'blocks', withDeadline($, askJevQueued($, cfg, requests[k].state, requests[k].questions, Math.min(opts.deadline, t0 + timeoutMs)), timeoutMs));
-        if (r.queued) await releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
+        if (r.queued) void releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
         noteJevUsage(cfg, 'blocks', r);
         // Shared failure bookkeeping may finish later, but cannot extend the deadline.
         const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
@@ -6116,9 +6126,9 @@ async function askTie($, cfg, group, ctx) {
       if (admission.skip) continue;
       const t0 = Date.now();
       const timeoutMs = Math.min(REQUEST_MS, ctx.deadline - t0);
-      if (timeoutMs < 500) { await releaseAdmission($, cfg, admission); continue; }
+      if (timeoutMs < 500) { void releaseAdmission($, cfg, admission); continue; }
       const r = await trackJevUsage(cfg, 'second_round', withDeadline($, askJevQueued($, cfg, { ...header, items, block_rules: COMPACTION_HOOK.blocks.rules }, questions, Math.min(ctx.deadline, t0 + timeoutMs)), timeoutMs));
-      if (r.queued) await releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
+      if (r.queued) void releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
       noteJevUsage(cfg, 'second_round', r);
       const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
       if (Date.now() < ctx.deadline) await withDeadline($, recording, ctx.deadline - Date.now());
@@ -7619,11 +7629,11 @@ async function decide($, e, cfg, record, started, pending) {
     const admission = await admitRequest($, cfg, deadline);
     if (admission.skip) { held = admission.skip; break; }
     const t0 = Date.now();
-    if (t0 >= deadline) { await releaseAdmission($, cfg, admission); held = { mode: 'deadline' }; break; }
+    if (t0 >= deadline) { void releaseAdmission($, cfg, admission); held = { mode: 'deadline' }; break; }
     const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
     runs.push(trackJevUsage(cfg, undefined,
       withDeadline($, askJevQueued($, cfg, state, questions, Math.min(deadline, t0 + timeoutMs)), timeoutMs).then(async (r) => {
-        if (r.queued) await releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
+        if (r.queued) void releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
         // Shared failure bookkeeping may finish later, but cannot extend this decision's budget.
         const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
         if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
@@ -7678,7 +7688,8 @@ async function decide($, e, cfg, record, started, pending) {
       else { c.score = s; c.answered = true; answered++; }
     }
     // A request that gave up in the queue never went out: it is no failure of the endpoint, and its questions stay out of the share below.
-    if (!r.value && !r.queued) failures.push(classifyFailure(r));
+    if (r.queued) noteLocalError(record, r); // never went out: no failure of the endpoint, but the record names a local error
+    else if (!r.value) failures.push(classifyFailure(r));
   }
   record.requests_ok = results.filter((r) => r.value).length;
   record.answered = answered;
