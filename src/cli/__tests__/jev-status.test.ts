@@ -8,7 +8,7 @@ import { breakerSettings, minuteKey } from '../../../scripts/lib/jev-breaker.mjs
 import { parseJevConfig } from '../../hooks/jev/config.js';
 import { jevEnvironment } from '../../hooks/jev/live-state.js';
 import { WORKSPACE_MARKER } from '../../lib/worktree-paths.js';
-import { collectJevStatus, holdsPartOfKey, jevStatusCommand, renderJevStatus, withholdKeyFragments, type JevRegistry } from '../commands/jev-status.js';
+import { collectJevStatus, holdsPartOfKey, jevStatusCommand, renderJevStatus, shownLine, withholdKeyFragments, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-test-SECRET-KEY-8f3a2c91';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
@@ -1052,6 +1052,53 @@ describe('the key check of joined lines, numbers, short keys and the env block',
     expect(status.apiKey).toBe('set');
     expect(JSON.stringify(status)).toContain('"apiKey":"set"');
     expect(renderJevStatus(status, 'set')).not.toContain('API key: missing');
+  });
+});
+
+describe('the label of a status line that the key equals or holds', () => {
+  it('withholds the line whose label is a short key that the label holds as a word', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'API', OMC_JEV: 'intent:active' }), NOW);
+    const lines = renderJevStatus(status, 'API').split('\n');
+    expect(lines[0]).toBe('Jev: active');
+    expect(lines[1]).toBe(WITHHELD);
+    expect(lines.join('\n')).not.toContain('API key:');
+  });
+
+  it('withholds the model line when a short key equals its label', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'Model', OMC_JEV: 'intent:active' }), NOW);
+    const lines = renderJevStatus(status, 'Model').split('\n');
+    expect(lines[3]).toBe(WITHHELD);
+    expect(lines.join('\n')).not.toContain('Model:');
+  });
+
+  it('withholds the endpoint line when a key of 8 characters is the whole of its label', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'Endpoint', OMC_JEV: 'intent:active' }), NOW);
+    const lines = renderJevStatus(status, 'Endpoint').split('\n');
+    expect(lines[2]).toBe(WITHHELD);
+    expect(lines.join('\n')).not.toContain('Endpoint:');
+  });
+
+  it('keeps the label of a line whose text holds the key, and withholds the text', () => {
+    expect(shownLine(`Log directory: /tmp/${KEY}/log`, KEY)).toBe(`Log directory: ${WITHHELD}`);
+    expect(shownLine('Log directory: /tmp/log', KEY)).toBe('Log directory: /tmp/log');
+  });
+
+  it('withholds the whole line when a key run starts in the label and ends in the text', () => {
+    expect(shownLine('Label: xyzwvut', 'l:xyzwvut')).toBe(WITHHELD);
+  });
+
+  it('withholds the error line when the key equals a word of its prefix', async () => {
+    stubJevEnv({ TYPESAFE_API_KEY: 'status', OMC_JEV: 'intent:active' });
+    vi.spyOn(console, 'log').mockImplementation(() => {
+      throw new Error('cannot print the log');
+    });
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+
+    expect(await jevStatusCommand({})).toBe(1);
+    expect(errors).toEqual([WITHHELD]);
   });
 });
 

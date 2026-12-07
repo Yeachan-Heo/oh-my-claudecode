@@ -667,6 +667,71 @@ describe('the settings file that cannot be read, in the doctor', () => {
   });
 });
 
+describe('the label, the heading and the mark that the key equals, in the doctor text', () => {
+  it('withholds the check line whose label the key equals as a word', async () => {
+    const { fetchFn } = fakeFetch(status(200));
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    expect(await doctorJevCommand({}, envFor({ ...enabled, TYPESAFE_API_KEY: 'model' }), fetchFn)).toBe(0);
+
+    const printed = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(printed).toContain(WITHHELD);
+    expect(printed).not.toContain('model:');
+  });
+
+  it('withholds the check line whose label is a key of 8 characters, which the label holds in full', async () => {
+    const { fetchFn } = fakeFetch(status(200));
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    expect(await doctorJevCommand({}, envFor({ ...enabled, TYPESAFE_API_KEY: 'endpoint' }), fetchFn)).toBe(0);
+
+    const printed = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(printed).toContain(WITHHELD);
+    expect(printed).not.toContain('endpoint:');
+  });
+
+  it('withholds the status mark that the key equals', async () => {
+    const { fetchFn } = fakeFetch(status(200));
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    expect(await doctorJevCommand({}, envFor({ TYPESAFE_API_KEY: 'skip' }), fetchFn)).toBe(0);
+
+    const printed = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(printed).toContain(WITHHELD);
+    expect(printed).not.toContain('skip');
+  });
+
+  it('withholds the heading when the key equals a word of it', async () => {
+    const { fetchFn } = fakeFetch(status(200));
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    expect(await doctorJevCommand({}, envFor({ TYPESAFE_API_KEY: 'diagnosis' }), fetchFn)).toBe(0);
+
+    const printed = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(printed).toContain(WITHHELD);
+    expect(printed).not.toContain('diagnosis');
+  });
+
+  it('withholds the error line when the key equals a word of its prefix', async () => {
+    const env = new Proxy({ TYPESAFE_API_KEY: 'configuration' } as NodeJS.ProcessEnv, {
+      get(target, name) {
+        if (name === 'OMC_JEV') throw new Error('cannot read the file');
+        return Reflect.get(target, name);
+      },
+    });
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+    const { fetchFn, calls } = fakeFetch(status(200));
+
+    expect(await doctorJevCommand({}, env, fetchFn)).toBe(1);
+
+    expect(calls).toHaveLength(0);
+    expect(errors).toEqual([WITHHELD]);
+  });
+});
+
 describe('omc doctor jev (Commander)', () => {
   const originalSkipParse = process.env.OMC_CLI_SKIP_PARSE;
 
