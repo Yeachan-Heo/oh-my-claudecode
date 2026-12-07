@@ -6,8 +6,9 @@
  * that goes out keeps it. The minute files are the in-memory files of the harness (`run.files`).
  *
  * The exits are reached with an injected statement in a copy of the module (moduleCopy), which waits for the
- * time the exit needs. The count of the admissions a statement holds back is kept in globalThis, as the
- * exception tests of the usage switch do. Admission and give-back as such: jev-compaction-rpm-release.test.mjs.
+ * time the exit needs or throws where the body of one kind of request is built. The count of the admissions a
+ * statement holds back is kept in globalThis, as the exception tests of the usage switch do. The admission and
+ * its give-back as such are tested in jev-compaction-rpm-release.test.mjs.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -52,24 +53,29 @@ describe('the exits of the call sites of the request admission', () => {
     expect(compactRecord(run)).not.toHaveProperty('local_error');
   }, RUN_MS);
 
-  // A failure before the fetch: the body of the request is not built, so no request goes out (the copy throws where the body is built).
-  // Every admission of the run is given back, the error is recorded, and it is no failure of the endpoint.
+  // A failure before the fetch: the body of the request is not built, so the request does not go out. The copy throws where the body is built,
+  // for the requests of one kind (the state of the request names it). Every admission of that kind is given back, the error is recorded, and it
+  // is no failure of the endpoint.
   it.each([
-    ['scoring', { ...ACTIVE_ENV, ...MAX_RPM }, session],
-    ['pastes', { ...ACTIVE_ENV, ...MAX_RPM, OMC_JEV_COMPACT_PASTES: 'active' }, pastesConversation],
-    ['blocks', SECOND_ROUND, session],
-    ['second round', SECOND_ROUND, session],
-  ])('a failure before the fetch gives every admission back, with no endpoint failure (%s)', async (_kind, env, messages) => {
+    ['scoring', 'results', { ...ACTIVE_ENV, ...MAX_RPM }, session],
+    ['pastes', 'fragment', { ...ACTIVE_ENV, ...MAX_RPM, OMC_JEV_COMPACT_PASTES: 'active' }, pastesConversation],
+    ['blocks', 'blocks', SECOND_ROUND, session],
+    ['second round', 'items', SECOND_ROUND, session],
+  ])('a failure before the fetch gives the admission back, with no endpoint failure (%s)', async (_kind, key, env, messages) => {
+    globalThis.jevRpmBodyFailed = 0;
     const mod = await moduleCopy(
       'const requestBody = wellFormedBody({ model: cfg.model, state, questions });',
-      "  throw new Error('injected: the body is not built');",
+      `\n  if (state.${key}) { globalThis.jevRpmBodyFailed = (globalThis.jevRpmBodyFailed ?? 0) + 1; throw new Error('injected: the body is not built'); }`,
       true,
     );
     const run = await compactOnce(messages(), { env, mod, usage: high });
-    expect(run.calls.fetch).toHaveLength(0);
-    expect(grantsOf(run).length).toBeGreaterThan(0);
-    await until(() => releasesOf(run).length === grantsOf(run).length);
-    expect(tokensOf(releasesOf(run))).toEqual(tokensOf(grantsOf(run)));
+    const failed = globalThis.jevRpmBodyFailed;
+    expect(failed).toBeGreaterThan(0);
+    expect(run.calls.fetch.filter((c) => c.body.state?.[key])).toHaveLength(0);
+    await until(() => releasesOf(run).length === failed);
+    expect(releasesOf(run)).toHaveLength(failed);
+    expect(grantsOf(run)).toHaveLength(run.calls.fetch.length + failed);
+    expect(tokensOf(grantsOf(run))).toEqual(expect.arrayContaining(tokensOf(releasesOf(run))));
     const record = compactRecord(run);
     expect(record.local_error).toContain('injected: the body is not built');
     expect(record.failure).toBeUndefined();
@@ -84,7 +90,7 @@ describe('the exits of the call sites of the request admission', () => {
     const run = await compactOnce(pastesConversation(), { env: { ...ACTIVE_ENV, ...MAX_RPM, OMC_JEV_COMPACT_PASTES: 'active' }, mod, usage: high });
     const held = globalThis.jevRpmPastesAdmitted;
     expect(held).toBeGreaterThan(0);
-    expect(run.calls.fetch.filter((c) => c.body.questions?.pasted)).toHaveLength(0);
+    expect(run.calls.fetch.filter((c) => c.body.state?.fragment)).toHaveLength(0);
     await until(() => releasesOf(run).length === held);
     expect(releasesOf(run)).toHaveLength(held);
     expect(grantsOf(run)).toHaveLength(run.calls.fetch.length + held);
