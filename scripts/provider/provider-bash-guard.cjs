@@ -27,7 +27,8 @@
 // `omc team api`, kill [-SIGNAL] N with literal numbers above 1, one plain read-only tmux call, and literal environment assignments that print nothing (export NAME=value,
 // set -e, env NAME=value command; the exact lower-case spelling only, so SET -e or EXPORT FOO=1 hits the rule and has no exception), alone or chained with && or ; with a command that holds none of the words. A program word built by an expansion, a glob or a brace is refused too.
 // A word that a glob, a brace or an expansion can spell from pieces and that matches one of the two lists (k?ll, print?nv, {printenv,}) is refused wherever it stands (builtWordDenial).
-// Three refuse-on-doubt rules: a command over MAX_COMMAND_CHARS (16384) characters is refused before the text scan (a long word can push the scan past the 10 s limit of the hook), the quiet exception env NAME=value command needs a real command (a first word without = and without a leading -), and a wrapper word (flock, sudo, stdbuf, xargs and the like) together with an expansion ($, a backtick, <(, >() anywhere refuses the whole command (the wrapper may run a program built from pieces). Three more refuse-on-doubt rules: a command with $' and a numeric escape (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH; Bash drops the NUL of \0 while it joins the word) or \cX anywhere in its text, or an ANSI C word with an escape outside the named set, is refused (an unknown control escape such as \cX truncates or glues the word when Bash runs it, and the decoder would read past the join), and so is a NUL byte in the command text (a shell may drop it); a nested shell word (sh, bash, eval, ssh and the like), the option -c, an interpreter that takes its body from an option or its input (perl, node, python, ruby and the like), or awk, sed and jq with their program text, with a $, a backtick or <(, refuses the whole command (the outer text builds the body that runs); and xargs together with a replacement option (-I, -i, --replace), a shell or interpreter word or -c refuses the whole command (the input stream, which the guard does not see, decides which program or shell body runs). A fourth of the family: find with -exec, -execdir, -ok or -okdir together with a shell or interpreter word, the option -c or an expansion ($, a backtick, <(, >() refuses the whole command (the body behind the option, which the guard does not see, is what runs).
+// Three refuse-on-doubt rules: a command over MAX_COMMAND_CHARS (16384) characters is refused before the text scan (a long word can push the scan past the 10 s limit of the hook), the quiet exception env NAME=value command needs a real command (a first word without = and without a leading -), and a wrapper word (flock, sudo, stdbuf, xargs and the like) together with an expansion ($, a backtick, <(, >() anywhere refuses the whole command (the wrapper may run a program built from pieces). Three more refuse-on-doubt rules: a command with $' and a numeric escape (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH; Bash drops the NUL of \0 while it joins the word) or \cX anywhere in its text, or an ANSI C word with an escape outside the named set, is refused (an unknown control escape such as \cX truncates or glues the word when Bash runs it, and the decoder would read past the join), and so is a NUL byte in the command text (a shell may drop it); a nested shell word (sh, bash, eval, ssh and the like), the option -c, an interpreter by its name (perl, node, python, ruby and the like), whatever its options, or awk, sed and jq with their program text, with a $, a backtick or <(, refuses the whole command (the outer text builds the body that runs); and xargs together with a replacement option (-I, -i, --replace), a shell or interpreter word or -c refuses the whole command (the input stream, which the guard does not see, decides which program or shell body runs). A fourth of the family: find with -exec, -execdir, -ok or -okdir together with a shell or interpreter word, the option -c or an expansion ($, a backtick, <(, >() refuses the whole command (the body behind the option, which the guard does not see, is what runs).
+// A shell or an interpreter that is the first program after a pipe and gets no script file reads its program from the pipe, which the guard does not read: refused (printf 'kill 1' | sh, curl x | python3 -), also behind a wrapper or a launcher.
 // Only the search for `claude` at the start of a statement reads the text without the message of git commit/tag; every other rule reads the whole text.
 // The last rule refuses a command with two or more expansions ($, <(, >(, and a pair of backticks counts once) anywhere in its text, the family where a program name or a launcher argument comes from
 // a parameter expansion and another expansion sits in the same command (eatmydata "$SHELL" "$o" "$b"); a single expansion is not refused by it.
@@ -382,20 +383,57 @@ const NUL_MESSAGE = 'the command holds a NUL byte, which a shell drops from the 
 // inner text (bash -c "k\$'\\0'ill" gives the inner shell k$'\0'ill), and a substitution builds any text. The guard reads only the outer text, so a nested shell word with
 // a dollar sign, a backtick or <( in the command is refused whole: a dollar sign is the only way the outer text builds a $' for the inner shell (the quotes and the backslashes can come
 // from printf or a variable, so they are not tested); a literal body (bash -c 'echo hi') passes. The option -c counts as a nested shell word: any option with one dash, letters only and a lower-case c (-lc, -ec, -cx; also -czf or -ctime, a price), read linearly.
-const NESTED_SHELL_WORD = /(?<![A-Za-z0-9_.-])(?:sh|bash|zsh|dash|ksh|ash|mksh|yash|rbash|fish|pwsh|powershell|tcsh|csh|elvish|nu|xonsh|posh|oksh|lksh|eval|ssh|trap|source)[-0-9.]*(?![A-Za-z0-9_-])/;
+const SHELL_NAMES = 'sh|bash|zsh|dash|ksh|ash|mksh|yash|rbash|fish|pwsh|powershell|tcsh|csh|elvish|nu|xonsh|posh|oksh|lksh';
+const NESTED_SHELL_WORD = new RegExp(`(?<![A-Za-z0-9_.-])(?:${SHELL_NAMES}|eval|ssh|trap|source)[-0-9.]*(?![A-Za-z0-9_-])`);
 // The option -c that hands a command body to a shell or to a launcher the guard does not list (eatmydata "$SHELL" -c "..."), in a cluster too; linear: a dash starts it only after a blank or a punctuation mark
 const NESTED_SHELL_OPTION = /(?<![\w-])-(?=[A-Za-z]*c)[A-Za-z]+(?![\w-])/;
 const NESTED_SPLICE_MESSAGE = "a nested shell or a builtin that runs shell text (sh, bash, zsh, dash, ksh, ash, mksh, yash, rbash, fish, pwsh, powershell, tcsh, csh, elvish, nu, xonsh, posh, oksh, lksh, eval, ssh, trap, source), the option -c (also in a cluster such as -lc), an interpreter (perl, node, python, ruby, php, lua, tclsh and the like, also with a version or a path), or a program text (awk, gawk, sed, gsed, jq and the like) stands in the command together with a dollar sign, a backtick or <(: the outer text builds the body that the inner one runs (bash -c \"k\\$'\\\\0'ill\" gives the inner shell k$'\\0'ill), and the guard reads only the outer text, so it cannot tell which program runs; instead write the body of the nested shell without $ (bash -c 'echo hi'), run the program directly (ls, not bash -c 'ls'), keep the variable out of the command, or give a question to provider-advisor on standard input (provider-advisor < question.md)";
 // An interpreter runs the text it is given, and the text can come from any option (-e, -0777ne, -M, -m, -R, --import), from its input (<<, <<<) or from a file. The rule does not list
 // the options that carry the body: the name decides. An interpreter name (by its base name, behind a path or a launcher, with a version: python3.12, perl5.36) with a dollar sign,
 // a backtick or <( anywhere in the command is refused, whatever the options. A call without an expansion passes (perl -e 'print 1', python3 script.py), and so does a literal file name.
-const INTERPRETER_WORD = /(?<![A-Za-z0-9_.-])(?:python|pypy|ipython|perl|ruby|php|lua|luajit|node|nodejs|deno|bun|tclsh|raku|julia|Rscript|groovy|runghc|ghci|scala)[-0-9.]*(?![A-Za-z0-9_-])/;
+const INTERPRETER_NAMES = 'python|pypy|ipython|perl|ruby|php|lua|luajit|node|nodejs|deno|bun|tclsh|raku|julia|Rscript|groovy|runghc|ghci|scala|tsx|ts-node|jruby|micropython|bpython|pythonw|octave|emacs|elixir|erl|sbcl|racket|jshell|ed|dc|sqlite3|gdb';
+const INTERPRETER_WORD = new RegExp(`(?<![A-Za-z0-9_.-])(?:${INTERPRETER_NAMES})[-0-9.]*(?![A-Za-z0-9_-])`);
 // awk, sed, jq and their variants take their program text from the first argument, or after an option such as -n: with an expansion in the command that text is a body the guard cannot read
-const PROGRAM_TEXT_WORD = /(?<![A-Za-z0-9_.-])(?:g?awk|mawk|nawk|sed|gsed|jq|gojq)(?![A-Za-z0-9_-])/;
+const PROGRAM_TEXT_WORD = /(?<![A-Za-z0-9_.-])(?:g?awk|mawk|nawk|sed|gsed|jq|gojq)[-0-9.]*(?![A-Za-z0-9_-])/;
 const nestedShellDenial = (joined, plain) => {
   const body = NESTED_SHELL_WORD.test(plain) || NESTED_SHELL_OPTION.test(plain) || PROGRAM_TEXT_WORD.test(plain) || INTERPRETER_WORD.test(plain);
   if (!body) return null;
   return joined.includes('$') || /`|<\(/.test(joined) ? NESTED_SPLICE_MESSAGE : null;
+};
+// A shell or an interpreter that is the first program after a pipe reads its program from the pipe when it gets no script file (printf 'kill 1' | sh, curl x | bash -s -- arg,
+// cat x | python3 -), and the guard does not read the data of the pipe. A wrapper or a launcher in front of it does not change this (timeout 5 node, sudo -u root sh): the first name
+// word of such a stage counts. A script file is a plain operand (python3 script.py); an input redirect gives the program from its file (sh < x.sh); a quoted body is literal
+// (python3 -c 'print(1)'); `-` and a shell's `-s` mean standard input and are refused. sed, awk and jq are not names here: their program comes from an operand. The stages are read
+// outside quotes, so a pipe sign inside a quoted span (grep -E "a|node" f) is no pipe.
+const PIPE_SHELL = new RegExp(`^(?:${SHELL_NAMES})[-0-9.]*(?:\\.exe)?$`);
+const PIPE_PROGRAM = new RegExp(`^(?:${SHELL_NAMES}|${INTERPRETER_NAMES})[-0-9.]*(?:\\.exe)?$`);
+const PIPE_STAGE = /(?<!\|)\|(?!\|)&?([^;&|()\n]*)/g;
+const PIPE_PROGRAM_MESSAGE = 'a shell or an interpreter (sh, bash, python, node, perl and the like) is the first program after a pipe, a wrapper or a launcher in front of it does not change that, and it gets no script file: it reads its program from the pipe (printf ... | sh, curl x | bash -s -- arg, cat x | python3 -), and the guard does not read the data that the pipe carries; instead write the program to a file and run it by its name (python3 script.py), or give the program in the command (python3 -c "print(1)")';
+const pipeProgramDenial = (joined) => {
+  const unquoted = joined.replace(/\\[|&;()]/g, 'Q').replace(/"([^"]*)"|'([^']*)'/g, (_q, a, b) => {
+    const inner = a ?? b;
+    return /^[^\s|;&()<>\n]*$/.test(inner) ? inner : 'Q';
+  });
+  for (const [, text] of unquoted.matchAll(PIPE_STAGE)) {
+    const words = text.split(/\s+/).filter(Boolean).map((w) => w.replace(/\\/g, ''));
+    if (!words.length) continue;
+    const first = base(words[0]);
+    const at = WRAPPERS.has(first) || LAUNCHERS.has(first) ? words.findIndex((w, k) => k > 0 && PIPE_PROGRAM.test(base(w))) : (PIPE_PROGRAM.test(first) ? 0 : -1);
+    if (at < 0) continue;
+    const shell = PIPE_SHELL.test(base(words[at]));
+    let script = false;
+    for (let k = at + 1; k < words.length; k++) {
+      const x = words[k];
+      if (x === '-' || (shell && /^-[A-Za-z]*s/.test(x))) break; // the program is read from standard input
+      if (/^\d*(?:&>>?|>>?|>\||>&)$/.test(x)) { k++; continue; } // an output redirect and its target
+      if (/^\d*(?:&>|>)/.test(x)) continue; // an attached output redirect
+      if (/^\d*<|^<</.test(x)) { script = true; break; } // an input redirect gives the program from its file
+      if (x.startsWith('-')) continue;
+      script = true; break; // a plain operand is the script file
+    }
+    if (!script) return PIPE_PROGRAM_MESSAGE;
+  }
+  return null;
 };
 // Two or more expansions in one command are refused whole. The family: a program name, or the argument of a launcher (an unknown one, eatmydata too), comes from a
 // parameter expansion and the same command holds another expansion (eatmydata "$SHELL" "$o" "$b" runs a shell whose program and body the variables hold). Every $,
@@ -431,6 +469,7 @@ function reason(command, config = guardConfig(), depth = 0) {
     const x = xargsDenial(plain); if (x) return x;
     const f = findExecDenial(plain); if (f) return f; // find -exec with a shell word, -c or an expansion: the body behind the option is unread
     const nested = nestedShellDenial(joined, plain); if (nested) return nested; // a nested shell word or the option -c with a $, a backtick or <(: the body it runs is built outside the view of the guard
+    const pipe = pipeProgramDenial(joined); if (pipe) return pipe; // a shell or an interpreter after a pipe with no script file reads its program from the pipe
     // The text the program words are read from: the whitespace of a quoted span without shell separators and an escaped blank do not split a word (A='1 B' kill, A=1\ B kill).
     const words = decodeAnsiC(joined).replace(/"[^"]*"|'[^']*'/g, (q) => { const inner = q.slice(1, -1); return /[;&|`(){}<>\n]/.test(inner) ? inner : inner.replace(/\s/g, GLUE); }).replace(/\\[ \t]/g, GLUE).replace(/["'\\]/g, '');
     const program = programExpansionDenial(words); if (program) return program;
