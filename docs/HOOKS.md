@@ -1356,22 +1356,31 @@ When neither variable is set, nothing is read or written and the behavior is the
 
 ### Judgment Points Registry
 
-Every registered judgment point with its lifecycle hook, decision type, and blocking behavior:
+Every registered judgment point with its status, lifecycle hook, decision, and blocking behavior. Where the sending paths ask different question types, the Type column lists the types per path (`ts` the TypeScript hook side, `node` the plain-Node scripts, `hook` the hooks-host compaction module). The table is built from `scripts/lib/jev-points.mjs` by `npm run jev-points:build`; do not edit it by hand (`npm run jev-points:check` fails on a hand-edited table):
 
-| Point Name | Event | Hook | Decision | Type | Blocking | Activated* |
-|------------|-------|------|----------|------|----------|------------|
-| `intent` | UserPromptSubmit | keyword-detector | Is this an Intent-intake request? | Noul (yes/no) | No | — |
-| `skill-trigger` | UserPromptSubmit | keyword-detector | Which skill should this prompt trigger? | Choice (cancel/ralph/autopilot/…) | No | — |
-| `task-size` | UserPromptSubmit | task-size-detector | Is this small/medium/large? | Choice (small/medium/large) | No | — |
-| `model-routing` | PreToolUse | delegation-enforcer | Which is the cheapest model (haiku/sonnet/opus, and fable with `OMC_JEV_MODEL_ROUTING_FABLE`) that does the work well? + How much reasoning effort? | Choice (haiku/sonnet/opus, and fable with `OMC_JEV_MODEL_ROUTING_FABLE`) + Score (effort 0-4) | No | — |
-| `slop-warning` | PreToolUse | jev-slop-warning | Does this tool input have advisory language? | Noul (yes/no) | No | — |
-| `context-pruning` | PostToolUse | post-tool-verifier | How stale is this context candidate? | Score (fresh/recent/aging/stale) | No | — |
-| `loop-continuation` | Stop | persistent-mode | Is task complete? + Progress level? | Noul + Score | **Yes** | — |
-| `ralph-verdict` | Stop | ralph | Does completion satisfy PRD criteria? | Noul (yes/no) | **Yes** | — |
-| `learner-extraction` | Stop | learner | Does this message have extractable memory? | Noul (yes/no) | No | — |
-| `simplifier-trigger` | Stop | code-simplifier | Is this change simplification-worthy? | Noul (yes/no) | No | — |
+<!-- jev-points:begin -->
+`compaction`, `delegation`, `session-routing` are named-only: `all` and `all:active` never enable them, so each needs its own entry in `OMC_JEV`.
 
-**Activated**: asterisk (`*`) means the point is in `ACTIVATED_POINTS` (empty in all releases; promoted by ticket 07). Use `OMC_JEV=<point>:active` to activate via environment instead.
+| Point | Status | Event | Hook | Decision | Type | Blocking | Excerpt default | Priority | Calibration model |
+|---|---|---|---|---|---|---|---|---|---|
+| `intent` | `retired` | UserPromptSubmit | keyword-detector | Is this prompt an Intent-intake request? | Noul | No | 1000 | medium | not recorded |
+| `loop-continuation` | `experimental` | Stop | persistent-mode | Is the task complete, and how much progress did the iteration make? | ts: Noul + Score; node: Noul | **Yes** | 2000 | high | not recorded |
+| `skill-trigger` | `experimental` | UserPromptSubmit | keyword-detector | Which skill or mode should this prompt trigger? | Choice | No | 1000 | medium | not recorded |
+| `model-routing` | `experimental` | PreToolUse | delegation-enforcer | Which is the cheapest model that does the work well, and how much reasoning effort does it need? | Choice + Score | No | 12000 | high | not recorded |
+| `context-pruning` | `experimental` | PostToolUse | post-tool-verifier | How stale is this context candidate? | Score | No | 200 | low | not recorded |
+| `ralph-verdict` | `experimental` | Stop | ralph | Does the completion claim satisfy the PRD acceptance criteria? | Noul | **Yes** | 200 | high | not recorded |
+| `task-size` | `experimental` | UserPromptSubmit | task-size-detector | Is this task small, medium or large? | Choice | No | 4000 | medium | not recorded |
+| `learner-extraction` | `opt-in-evidenced` | Stop | learner | Does this assistant message contain an extractable memory-worthy moment? | Noul | No | 2000 | low | not recorded |
+| `slop-warning` | `experimental` | PreToolUse | delegation-enforcer | Does this tool input contain fallback/workaround language worth an advisory warning? | Noul | No | 200 | low | not recorded |
+| `simplifier-trigger` | `experimental` | Stop | code-simplifier | Is this change simplification-worthy? | Noul | No | 200 | low | not recorded |
+| `compaction`* | `experimental` | session.compact | jev-compaction module | How much will each tool result still be needed (plus: is a pasted tag the user's own writing, and is each block still needed word for word)? | ts: Score; hook: Score + Noul paste + block score (paste and block score depend on OMC_JEV_COMPACT_PASTES and OMC_JEV_COMPACT_BLOCKS) | **Yes** | 4000 | medium | not recorded |
+| `delegation`* | `experimental` | PreToolUse | delegation-enforcer (coordinator sessions) | Should this task go to an agent in this session or to a separate background session? | Choice | No | 200 | medium | not recorded |
+| `session-routing`* | `experimental` | session start | jev-session launcher | Which model and effort should a launched background session run with? | Choice + Score | No | 200 | medium | not recorded |
+
+Excerpt default: the maximum string length sent in state when neither `OMC_JEV_EXCERPT_CHARS_<POINT>` nor, for a point without its own default, `OMC_JEV_EXCERPT_CHARS` is set (global default 200). Priority: the share of a machine-wide `OMC_JEV_MAX_RPM` limit the point may use before it is held back (high 100%, medium 85%, low 60%), together with the shared breaker pauses (60/600/60 s, capped at 1800 s; see [Shared breaker and request limit](#shared-breaker-and-request-limit)).
+<!-- jev-points:end -->
+
+Statuses: `experimental` (shadow or opt-in, still collecting evidence), `opt-in-evidenced` (positive evidence, promoted by explicit opt-in), `retired` (kept for compatibility, off by default with no plan to promote). Known negative results and the evidence behind each status live in [docs/jev](./jev/negative-results/README.md).
 
 **Advisory vs. Blocking**:
 - **Advisory points** (Blocking=No): Jev answers are recorded in shadow log but do not affect workflow, except where you opt in to an action (see [Advisory points: opt-in actions](#advisory-points-opt-in-actions)). Useful for collecting calibration data.
