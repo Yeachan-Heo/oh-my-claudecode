@@ -191,12 +191,14 @@ describe('git-guardrails hook', () => {
     ],
     ['git --no-pager restore .', 'git restore . (working-tree discard)'],
     // Allowed before the shared parser was added to the guard: a redirection glued to the subcommand or to an option, a
-    // redirection before the command word, and an ANSI-C word. Bash runs each of them as the destructive command.
+    // redirection before the command word or before the -c flag, and an ANSI-C word. Bash runs each of them as the
+    // destructive command.
     ['git push>/dev/null', 'git push'],
     ['git reset --hard>/dev/null', 'git reset --hard'],
     ['>/dev/null git push', 'git push'],
     ['2>&1 git push', 'git push'],
     ['git >x push', 'git push'],
+    ['bash >out -c "git push"', 'git push'],
     ["git $'push' origin main", 'git push'],
     // Blocked today and kept blocked: no allow may replace a block. Some of these blocks come from the splitter's
     // over-splitting (ANSI-C and double-quote escapes, ${...}, a no-break space, a carriage return), which bash does not
