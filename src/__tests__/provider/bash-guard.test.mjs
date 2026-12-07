@@ -346,8 +346,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(refusedOf(no)).toEqual([]);
     expect(why(`omc team api send-message --input "$(kill 1)"`)).toMatch(/omc team api/);
   });
-  it('(26a-capture) tmux capture-pane reads only the pane the worker runs in: a target is refused in every form, and the target-free form passes only while TMUX_PANE is set', () => {
-    const OWN = { ...ENV, TMUX_PANE: '%1' };
+  it('(26a-capture) tmux capture-pane reads only the pane the worker runs in: a target is refused in every form, and the target-free form passes only while TMUX and TMUX_PANE are set', () => {
+    const OWN = { ...ENV, TMUX: '/tmp/tmux-1000/default,1,0', TMUX_PANE: '%1' };
     const yes = ['tmux capture-pane -p', 'tmux capture-pane -p -J -S -50', 'tmux capture-pane -p -e', 'tmux capture-pane -e -p -E 10', 'tmux capture-pane -p -S -50 -E -1'];
     expect(deniedWith(OWN, yes)).toEqual([]);
     const no = ['tmux capture-pane -p -t other:0.0', 'tmux capture-pane -t other -p', 'tmux capture-pane -pt other', 'tmux capture-pane -J -p -t x -S -100', 'tmux capture-pane -p -tother', 'tmux capture-pane -ptother', 'tmux capture-pane -t $TMUX_PANE -p', 'tmux capture-pane -p; tmux ls',
@@ -364,6 +364,15 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(allowedWith(BLANK, ['tmux capture-pane -p'])).toEqual([]);
     expect(reasonOf(respond('tmux capture-pane -p', 'Bash', ENV))).toMatch(/TMUX_PANE/);
     expect(reasonOf(respond('tmux capture-pane -p', 'Bash', BLANK))).toMatch(/TMUX_PANE/);
+    // TMUX names the server that holds the pane: both variables are needed, and a blank TMUX refuses the call as a blank TMUX_PANE does
+    const TMUX_ONLY = { ...ENV, TMUX: '/tmp/tmux-1000/default,1,0' };
+    const PANE_ONLY = { ...ENV, TMUX_PANE: '%1' };
+    const BLANK_TMUX = { ...ENV, TMUX: ' ', TMUX_PANE: '%1' };
+    expect(allowedWith(TMUX_ONLY, ['tmux capture-pane -p', 'tmux capture-pane -p -J -S -50'])).toEqual([]);
+    expect(allowedWith(PANE_ONLY, ['tmux capture-pane -p', 'tmux capture-pane -p -J -S -50'])).toEqual([]);
+    expect(allowedWith(BLANK_TMUX, ['tmux capture-pane -p'])).toEqual([]);
+    expect(reasonOf(respond('tmux capture-pane -p', 'Bash', TMUX_ONLY))).toMatch(/TMUX_PANE/);
+    expect(reasonOf(respond('tmux capture-pane -p', 'Bash', PANE_ONLY))).toMatch(/TMUX_PANE/);
     // the hook script itself reads TMUX_PANE from its environment, the worker environment
     expect(run({ tool_name: 'Bash', tool_input: { command: 'tmux capture-pane -p' } }, ENV).stdout).toMatch(/TMUX_PANE/);
     expect(run({ tool_name: 'Bash', tool_input: { command: 'tmux capture-pane -p' } }, OWN).stdout).toBe('');
@@ -372,7 +381,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(reasonOf(respond('echo x; tmux capture-pane -t a -p', 'Bash', OWN))).toMatch(/capture only your own pane, without -t/);
   });
   it('(26a-env) a command that sets TMUX or TMUX_PANE is refused in every form (export, declare, typeset, readonly, local, a plain assignment, a prefix before a command, env, the appending form); the read-only calls and other exports pass', () => {
-    const OWN = { ...ENV, TMUX_PANE: '%1' };
+    const OWN = { ...ENV, TMUX: '/tmp/tmux-1000/default,1,0', TMUX_PANE: '%1' };
     const set = ['export TMUX_PANE=%3', 'export TMUX=/tmp/sock,1,0', 'declare -x TMUX_PANE=%3', 'typeset TMUX_PANE=%3', 'readonly TMUX_PANE=%3', 'local TMUX=x', 'TMUX_PANE=%3', 'TMUX_PANE=%3 tmux capture-pane -p', 'TMUX=x tmux ls', 'env TMUX_PANE=%3 tmux capture-pane -p', 'env TMUX=x ls', 'export "TMUX_PANE=%3"', 'export TMUX_PANE+=%3', 'ls; export TMUX_PANE=%3', 'export TMUX_PANE=%3 && ls'];
     expect(allowedWith(OWN, set)).toEqual([]);
     expect(reasonOf(respond('export TMUX_PANE=%3', 'Bash', OWN))).toMatch(/sets TMUX or TMUX_PANE/);
