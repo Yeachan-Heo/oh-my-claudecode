@@ -80,12 +80,12 @@ export interface BacktickPart extends Span {
   closed: boolean;
 }
 
-/** An extglob pattern such as @(...) and an array assignment a=(...); parts is set for a closed group only. */
+/** An extglob pattern such as @(...) and an array assignment a=(...); parts holds the quotes and expansions read in the group, closed or not. */
 export interface GroupPart extends Span {
   kind: 'group';
   text: string;
   closed: boolean;
-  parts?: Part[];
+  parts: Part[];
 }
 
 export type Part =

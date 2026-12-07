@@ -101,10 +101,12 @@ describe('shell-parse.mjs', () => {
     expect(back.heredocs).toHaveLength(1);
   });
 
-  it('keeps the quotes of an array assignment inside its group once, and an unclosed group has no parts', () => {
+  it('keeps the quotes of an array assignment inside its group once, and an unclosed group keeps the parts read before the end', () => {
     const group = tokenizeBash("x=(\"a\" 'b' $(c))").tokens[0].parts[1];
     expect(exprs(group.parts).map((p: Part) => p.kind)).toEqual(['double', 'single', 'cmdsub']);
-    expect(tokenizeBash('x=(a').tokens[0].parts[1]).not.toHaveProperty('parts');
+    const open = tokenizeBash('x=(a $(git push)').tokens[0].parts[1];
+    expect(open).toMatchObject({ kind: 'group', closed: false });
+    expect(exprs(open.parts).map((p: Part) => p.kind)).toEqual(['cmdsub']);
   });
 
   it('reads the quotes of ${...} as data in a here-document body and as quotes elsewhere', () => {
@@ -159,6 +161,14 @@ describe('shell-parse.mjs', () => {
     expect(group('a=(x #$(git push)\n y)')).toMatchObject({ kind: 'group', closed: true });
     expect(exprs(group('a=(x #$(git push)\n y)').parts)).toEqual([]);
     expect(exprs(group('a+=(# $(git push))\n y)').parts)).toEqual([]);
+    // A '(' in a comment is not counted: the group closes where bash closes it, and the substitution after the comment is read.
+    expect(group('a=(# (\n$(git push origin main))')).toMatchObject({ kind: 'group', closed: true });
+    expect(exprs(group('a=(# (\n$(git push origin main))').parts).map((p: Part) => p.kind)).toEqual(['cmdsub']);
+    expect(group('a=(# )\n x)')).toMatchObject({ kind: 'group', closed: true });
+    expect(exprs(group('a=(# )\n x)').parts)).toEqual([]);
+    // A backslash-newline does not change where a word starts: after 'x ' the '#' is a comment, after 'x' it is a character.
+    expect(exprs(group('a=(x \\\n# (\n$(git push origin main))').parts).map((p: Part) => p.kind)).toEqual(['cmdsub']);
+    expect(exprs(group('a=(x\\\n#$(git push))').parts).map((p: Part) => p.kind)).toEqual(['cmdsub']);
     // A '#' inside a word is a character: after 'x', after an escaped blank, and after a carriage return (bash takes none of them as a blank).
     expect(exprs(group('a=(x#$(git push))').parts)).toMatchObject([{ kind: 'cmdsub' }]);
     expect(exprs(group('a=(x\\ #$(git push))').parts)).toMatchObject([{ kind: 'cmdsub' }]);

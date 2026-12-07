@@ -295,6 +295,13 @@ describe('git-guardrails hook', () => {
     ['a=(# c\n $(git push origin main))', 'git push'],
     ["cat <<EOF\ndon't\nEOF\na=(# c\n $(git push origin main))", 'git push'],
     ['echo @(# $(git push origin main))', 'git push'],
+    // A '(' in a comment of an array assignment is not counted, so the group closes where bash closes it and the substitution after the comment is read.
+    ['a=(# (\n$(git push origin main))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(# (\n$(git push origin main))", 'git push'],
+    // A backslash-newline does not change where a word starts: after 'x ' the '#' is a comment, after 'x' it is a character.
+    ['a=(x \\\n# (\n$(git push origin main))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(x \\\n# (\n$(git push origin main))", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(x\\ #$(git push origin main))", 'git push'],
     // A nest deeper than the tokenizer limit is refused: the guard cannot read its end. The label names the reason.
     [`cat <<EOF\ndon't\nEOF\necho ${'$('.repeat(65)}git push origin main${')'.repeat(65)}`, 'nest too deep to inspect'],
   ];
@@ -383,6 +390,9 @@ describe('git-guardrails hook', () => {
     "cat <<EOF\ndon't\nEOF\na=(# $(git push origin main)\n true)",
     "cat <<EOF\ndon't\nEOF\na=(x #$(git push origin main)\n true)",
     "cat <<EOF\ndon't\nEOF\na+=(# $(git push origin main)\n true)",
+    // A ')' after the comment mark of an array assignment closes nothing: the comment runs to the end of the line, and the group ends on the next line.
+    'a=(# ) $(git push origin main)\n)',
+    "cat <<EOF\ndon't\nEOF\na=(# ) $(git push origin main)\n)",
   ];
 
   it.each(allowed)('allows %s', async (command) => {

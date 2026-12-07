@@ -29,7 +29,7 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together: a run o
 //          { kind: 'backtick', text, tokens, heredocs, start, end, closed }  `...` (tokens and heredocs of the text after \` \\ \$
 //                                                                  unescaping; their offsets are relative to that unescaped text, not to src)
 //          { kind: 'group', text, start, end, closed, parts }      extglob @(...) and array assignment a=(...); parts: the quotes, expansions and
-//                                                                  process substitutions inside a closed group, read in its one scan (not set when it is unclosed);
+//                                                                  process substitutions inside the group, read in its one scan whether it is closed or not;
 //                                                                  in an array assignment the text of a comment (a '#' that starts a word) is not read
 //   heredoc: { delimiter, quoted, strip, start, end, body, terminated, nested, redirStart, parts? } (body = text between the
 //          operator line and the closing line, start/end index it in src; parts: expansions of an unquoted body, offsets in src)
@@ -482,10 +482,11 @@ class BashLexer {
   // (...) glued to a word: extglob pattern or array assignment. One scan: the quotes, expansions and process substitutions inside are read as parts
   // while the bracket depth is counted, so each text is lexed once, whatever the nesting. In an array assignment (the '(' follows '=') a '#' that
   // starts a word is a comment to the end of the line, as in bash, so its text gives no part. In an extglob group '#' is a character.
+  // A backslash-newline is removed before words are read, as in bash, so it does not change where a word starts. An unclosed group keeps the parts read before the end of the text.
   balancedGroup() {
     const s = this.s;
     const start = this.i;
-    if (!this.enter()) return { kind: 'group', text: s.slice(start, this.n), start, end: this.n, closed: false };
+    if (!this.enter()) return { kind: 'group', text: s.slice(start, this.n), start, end: this.n, closed: false, parts: [] };
     const array = s[start - 1] === '=';
     const parts = [];
     let lit = null;
@@ -496,6 +497,7 @@ class BashLexer {
       this.i++;
       while (this.i < this.n) {
         const c = s[this.i];
+        if (c === '\\' && s[this.i + 1] === '\n') { this.i += 2; continue; }
         const wordStart = startsWord;
         startsWord = c === ' ' || c === '\t' || c === '\n';
         if (c === ')' && depth === 0) break;
@@ -537,8 +539,7 @@ class BashLexer {
       const closed = this.i < this.n && s[this.i] === ')';
       if (closed) this.i++;
       else this.errors.push({ kind: 'unterminated', what: '(', start });
-      const group = { kind: 'group', text: s.slice(start, this.i), start, end: this.i, closed };
-      if (closed) group.parts = parts;
+      const group = { kind: 'group', text: s.slice(start, this.i), start, end: this.i, closed, parts };
       return group;
     } finally {
       this.leave();
