@@ -220,8 +220,6 @@ const BLOCKED: string[] = [
   "tar --get -f a.tar --to-command='rm /dev/null'", "tar xf a.tar --to-command='rm /dev/null'", "tar --extract -f a.tar --to-command 'rm /dev/null'", "tar -xf a.tar rel/x --to-command='rm /dev/null'", "tar -xvf a.tar --to-c='rm /dev/null'",
   // a substitution in an arithmetic expansion, in an array assignment or in the body of an unquoted here-document runs: the guard reads the expansions of those parts
   'echo $(( $(rm /dev/null) + 1 ))', 'echo $[ $(rm /dev/null) ]', '(( $(rm /dev/null) ))', 'a=($(rm /dev/null))', 'cat <<EOF\n$(( $(rm /dev/null) ))\nEOF',
-  // A text the tokenizer cannot read to its end is refused whole, as a write under /dev may hide in the part it did not read: a $'...' that holds structure in a quoted operand. No write here.
-  'echo "${x:-$\'a$b\'}"', "cat <<EOF\n${x:-$'}'}\nEOF",
 ];
 
 // Commands the guard must let through. Text only, never executed.
@@ -1256,6 +1254,9 @@ describe('/dev guard: a text the tokenizer cannot read to its end is refused', (
     // the single-quoted text holds the expression with a backslash-newline: the nested text is ambiguous, and bash joins it and runs the substitution
     expect(check("bash -c 'echo $(( \"$(rm /dev/null)\" )\\\n)'").reason).toContain('ambiguous arithmetic end to inspect');
     expect(check("eval 'echo $(( \"$(rm /dev/null)\" )\\\n)'").reason).toContain('ambiguous arithmetic end to inspect');
+    // a $'...' that holds structure in a quoted operand or in the body of an unquoted here-document is refused whole, as a write under /dev may hide in the part the tokenizer did not read; no write here
+    expect(check('echo "${x:-$\'a$b\'}"').reason).toContain('ambiguous arithmetic end to inspect');
+    expect(check("cat <<EOF\n${x:-$'}'}\nEOF").reason).toContain('ambiguous arithmetic end to inspect');
   });
 
   it('refuses a process substitution in an unquoted ${...}: the tokenizer does not read it there, so the text is refused whole', () => {
