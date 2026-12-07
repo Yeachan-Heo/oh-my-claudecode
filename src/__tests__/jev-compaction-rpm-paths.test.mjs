@@ -2,7 +2,7 @@
  * Tests of the exits of the request admission at the call sites in hooks/jev-compaction.mjs: a request
  * admitted under OMC_JEV_MAX_RPM that does not go out (its deadline has passed, its timeout is under 500 ms,
  * or a failure came before the fetch) gives its slot of the process cap and of the minute back, and a request
- * that goes out keeps it, also one that got an HTTP 500 after it was sent. The minute files are the in-memory
+ * that goes out keeps it, also one that got an HTTP 500 or an answer that shows a redirect after it was sent. The minute files are the in-memory
  * files of the harness (`run.files`).
  *
  * The exits are reached with an injected statement in a copy of the module (moduleCopy). The statement waits
@@ -15,7 +15,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { ACTIVE_ENV, assistantRow, compactOnce, compactRecord, filler, frozen, hostUsage, moduleCopy, ownerRow, pastedTag, until, withRows } from './jev-compaction-tail-harness.mjs';
+import { ACTIVE_ENV, assistantRow, compactOnce, compactRecord, filler, frozen, hostUsage, jev, moduleCopy, ownerRow, pastedTag, until, withRows } from './jev-compaction-tail-harness.mjs';
 
 const MAX_RPM = { OMC_JEV_MAX_RPM: '100' };
 // The shared breaker is on, so a request without a response would write its noresp- line: the check of that line means something then.
@@ -150,13 +150,17 @@ describe('the exits of the call sites of the request admission', () => {
     expect(grantsOf(run)).toHaveLength(run.calls.fetch.length + held);
   }, RUN_MS);
 
-  // An HTTP 500 comes after the request was sent: the request keeps its slot, for a scoring request and for a paste request. The blocks and the
-  // second round take the same branch in their workers, but no case here sends them an HTTP 500.
+  // An HTTP 500 or an answer that shows a redirect comes after the request was sent: the request keeps its slot, for a scoring request and for a paste
+  // request. The blocks and the second round take the same branch in their workers, but no case here sends them these answers.
+  const HTTP_500 = () => ({ ok: false, status: 500, headers: {}, text: '' });
+  const REDIRECTED = (body) => ({ ...jev(body), redirected: true });
   it.each([
-    ['scoring', session, { ...ACTIVE_ENV, ...MAX_RPM }, 'results', (record) => expect(record.failure).toBeDefined()],
-    ['pastes', pastesConversation, { ...ACTIVE_ENV, ...MAX_RPM, OMC_JEV_COMPACT_PASTES: 'active' }, 'fragment', (record) => expect(record.pastes.unanswered).toBeGreaterThan(0)],
-  ])('a request that got an HTTP 500 after it was sent keeps its slot (%s): no give-back, one grant per request sent', async (_kind, messages, env, key, recorded) => {
-    const run = await compactOnce(messages(), { env, respond: () => ({ ok: false, status: 500, headers: {}, text: '' }), usage: high });
+    ['scoring, HTTP 500', session, { ...ACTIVE_ENV, ...MAX_RPM }, 'results', HTTP_500, (record) => expect(record.failure).toBeDefined()],
+    ['pastes, HTTP 500', pastesConversation, { ...ACTIVE_ENV, ...MAX_RPM, OMC_JEV_COMPACT_PASTES: 'active' }, 'fragment', HTTP_500, (record) => expect(record.pastes.unanswered).toBeGreaterThan(0)],
+    ['scoring, redirect', session, { ...ACTIVE_ENV, ...MAX_RPM }, 'results', REDIRECTED, (record) => expect(record.failure).toMatch(/^redirect(,redirect)*$/)],
+    ['pastes, redirect', pastesConversation, { ...ACTIVE_ENV, ...MAX_RPM, OMC_JEV_COMPACT_PASTES: 'active' }, 'fragment', REDIRECTED, (record) => expect(record.pastes.unanswered).toBeGreaterThan(0)],
+  ])('a request that got an HTTP 500 or a redirect after it was sent keeps its slot (%s): no give-back, one grant per request sent', async (_kind, messages, env, key, respond, recorded) => {
+    const run = await compactOnce(messages(), { env, respond, usage: high });
     expect(run.calls.fetch.filter((c) => c.body.state?.[key])).not.toHaveLength(0);
     expect(releasesOf(run)).toEqual([]);
     expect(grantsOf(run)).toHaveLength(run.calls.fetch.length);

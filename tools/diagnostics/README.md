@@ -337,10 +337,10 @@ endpoints that may receive that state. There is no default endpoint. A redirect 
 
 ## Requirements and usage
 
-- Node 20 or later, built-in modules only.
+- Node 20 or later. Built-in modules, and `scripts/lib/jev-endpoint.mjs` of this repository (the loopback check the hooks use), so run it from a checkout.
 
 ```
-JEV_REPLAY_KEY_A=<key> JEV_REPLAY_KEY_B=<key> node tools/diagnostics/jev_replay.mjs --log shadow.jsonl --questions questions.json \
+JEV_REPLAY_KEY_A=<key> node tools/diagnostics/jev_replay.mjs --log shadow.jsonl --questions questions.json \
   --endpoint-a https://reference.example/v1 --endpoint-b http://127.0.0.1:8080/v1 --out replay.tsv
 node tools/diagnostics/wilson_threshold.mjs --input replay.tsv --target 0.9
 ```
@@ -349,18 +349,20 @@ node tools/diagnostics/wilson_threshold.mjs --input replay.tsv --target 0.9
 |---|---|
 | `--log <file>` | the shadow log, one JSON object per line; only rows with a point, a logged answer to the first question of `--questions` and a `state` are replayed |
 | `--questions <file>` | a JSON object of questions (`type` `choice`, `score` or `noul`, and `criteria`), sent as the hooks send them |
-| `--endpoint-a <url>`, `--endpoint-b <url>` | the reference and the endpoint under test: https, or http on `127.0.0.1` or `[::1]`; no user information in the URL |
+| `--endpoint-a <url>`, `--endpoint-b <url>` | the reference and the endpoint under test: https, or http on `127.0.0.1` or `[::1]`; no user information in the URL; a literal loopback endpoint takes no key |
 | `--model-a <name>`, `--model-b <name>` | the model named in each request (default `jev-latest`) |
 | `--point <name>` | replay only the rows of this point |
 | `--concurrency <1-16>` | requests in flight at once, across both endpoints (default 1) |
 | `--timeout-ms <1-60000>` | timeout of one request (default 2000) |
 | `--out <file>` | write the TSV to this file instead of standard output; it must not be the log or the questions file, nor a symbolic or hard link to one (checked before any request and again before the write: by the real path, links followed, and by device and inode where the file system reports inode numbers; on a file system that reports inode 0 a hard link is not detected) |
 
-Keys are read only from `JEV_REPLAY_KEY_A` (endpoint A) and `JEV_REPLAY_KEY_B` (endpoint B), sent as bearer tokens. They are never read from
-an argument, never written to the output and never printed in a message. A key is needed only when a row has to be sent.
+Keys are read only from `JEV_REPLAY_KEY_A` (endpoint A) and `JEV_REPLAY_KEY_B` (endpoint B), sent as bearer tokens to a remote endpoint. A literal
+loopback endpoint (`127.0.0.1` or `[::1]`) takes no key: no `Authorization` header is sent to it, even when its variable is set, and none is
+required for it, as in the hooks. A key is needed for a remote endpoint only, and only when a row has to be sent. Keys are never read from an
+argument, never written to the output and never printed in a message. In the example above endpoint B is a loopback address and needs no key.
 
 Exit codes: `0` run done (a failed request is counted, not an error); `2` argument or input error, including an endpoint that is not allowed,
-an input file that is missing, a directory, unreadable or not valid UTF-8, and a key variable that is not set while rows are sent; `1` internal error.
+an input file that is missing, a directory, unreadable or not valid UTF-8, and the key variable of a remote endpoint that is not set while rows are sent; `1` internal error.
 
 ## Input format
 

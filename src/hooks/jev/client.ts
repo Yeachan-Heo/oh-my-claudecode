@@ -7,6 +7,7 @@
  * Throws JevClientError on any failure; the resolver catches and degrades.
  */
 
+import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import type { JevAnswer, JevQuestionDef, JevQuestions, JevResponse } from './types.js';
 import { NOUL_YES_THRESHOLD, noulIsYes } from '../../../scripts/lib/jev-answers.mjs';
 
@@ -42,7 +43,8 @@ export class JevClientError extends Error {
 
 export interface JevClientOptions {
   endpoint: string;
-  apiKey: string;
+  /** Null only for a literal loopback endpoint, which takes no key; the key is never sent to one. */
+  apiKey: string | null;
   timeoutMs: number;
   /**
    * Opt-in shared breaker: for a 429, called with the Retry-After header; when it
@@ -79,9 +81,11 @@ export async function queryJev(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${options.apiKey}`,
+        ...(options.apiKey !== null && !isLoopbackJevEndpoint(options.endpoint) ? { Authorization: `Bearer ${options.apiKey}` } : {}),
       },
       body: JSON.stringify({ state, questions: serializeQuestions(questions), model: options.model ?? JEV_MODEL }),
+      // 'manual' hands back a 3xx reply, which is not ok: it fails the request (HTTP <status>) and is never followed to another address.
+      redirect: 'manual',
       signal: controller.signal,
     }), timeoutPromise]);
     responded = true;
