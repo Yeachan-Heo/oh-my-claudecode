@@ -1360,10 +1360,13 @@ function foldMinute(text, token) {
 }
 
 // Reserves one request in the current UTC minute: refused without writing anything when the minute
-// already reached the threshold; otherwise the line is added and the file folded again. ok is true
-// without a limit and whenever the files cannot be used. A read that outlives the decision deadline
-// returns {expired: true} without writing: the caller already gave up, so no request will use the slot.
-async function reserveRequest($, shared, now, deadline) {
+// already reached the threshold; otherwise the line is added and the file folded again. The token of the
+// line is stored in `admission` before the line is written, so a give-back that comes meanwhile takes the
+// slot back, even when the caller stopped waiting for this step. ok is true without a limit and whenever
+// the files cannot be used. A read that outlives the decision deadline, or a read after the admission was
+// given back, returns {expired: true} without writing: the caller already gave up, so no request will use
+// the slot.
+async function reserveRequest($, shared, now, deadline, admission) {
   const limit = shared.maxRpm;
   if (limit === undefined) return { ok: true };
   const threshold = mediumThreshold(limit);
@@ -1371,21 +1374,22 @@ async function reserveRequest($, shared, now, deadline) {
     if (Date.now() >= deadline) return { expired: true };
     const path = `${shared.dir}/rpm-${minuteKey(now)}`;
     const readResult = await readTextSafe($, path);
-    if (Date.now() >= deadline) return { expired: true };
+    if (Date.now() >= deadline || admission.released) return { expired: true };
     // Fail-open on unreadable: an error reading the RPM file is not grounds to block a request.
     if (readResult.unreadable) return { ok: true };
     const before = foldMinute(readResult.text ?? '');
     if (before.granted >= threshold) return { ok: false, count: before.granted, threshold, limit };
     const token = randomId();
+    admission.token = token;
     const { granted, ok } = foldMinute(await appendLine($, path, `${token} ${threshold}`), token);
-    if (ok === undefined) return { ok: true, token };
-    return { ok, count: granted, threshold, limit, token };
+    if (ok === undefined) return { ok: true };
+    return { ok, count: granted, threshold, limit };
   } catch {
     return { ok: true };
   }
 }
 
-// Gives a slot of the minute back that a request which gave up in the queue had reserved: the line
+// Gives a slot of the minute back that an admission reserved for a request that did not go out: the line
 // names the token whose grant the fold takes back, in the same per-minute file reserveRequest writes.
 // The minute may have rolled over since, and a line naming a token the file never granted is a no-op.
 // Never rejects.
@@ -1394,39 +1398,43 @@ async function releaseRpmSlot($, shared, token) {
   await sharedStep($, () => appendLine($, `${shared.dir}/rpm-${minuteKey(Date.now())}`, `-${token} 0`), undefined);
 }
 
-// Admission of one request, right before the HTTP call: reserve the process cap atomically before
-// awaiting shared state, and release it if the breaker or shared limit refuses the request. A request
-// that later gives up in the queue of the concurrency limit never goes out and gives both back
-// (releaseAdmission). Returns {skip: {mode: 'circuit-open', breaker}} or
-// {skip: {mode: 'cap', count, threshold, limit}} when the request must not go out, {} or {token} (the
-// slot of the minute, for the give-back) otherwise.
+// Admission of one request, right before the HTTP call: the process cap is taken before the shared state
+// is awaited. Whatever keeps the request from going out (the breaker or the shared limit refuses it, the
+// deadline passes, or the request later gives up in the queue of the concurrency limit, see askJevQueued)
+// gives both back through releaseAdmission, which takes back the slot of the minute too when the minute
+// file took one for this admission: its token is stored in the admission object before the file is written,
+// so the give-back also covers a write that lands after the shared step gave up on it.
+// Returns {skip: {mode: 'circuit-open', breaker}}, {skip: {mode: 'cap', count, threshold, limit}} or
+// {skip: {mode: 'deadline'}} when the request must not go out, else the admission to give back if the
+// request does not go out.
 async function admitRequest($, cfg, deadline) {
   if (Date.now() >= deadline) return { skip: { mode: 'deadline' } };
   if (cfg.maxRequests && session.requests >= cfg.maxRequests) return { skip: { mode: 'process-cap' } };
   session.requests++;
-  const admission = cfg.shared ? await sharedStep($, () => admitNow($, cfg.shared, deadline), {}, Math.min(SHARED_OP_MS, deadline - Date.now())) : {};
-  if (Date.now() >= deadline) {
-    session.requests--;
-    return { skip: { mode: 'deadline' } };
+  const admission = {};
+  const outcome = cfg.shared ? await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), {}, Math.min(SHARED_OP_MS, deadline - Date.now())) : {};
+  if (outcome.skip || Date.now() >= deadline) {
+    await releaseAdmission($, cfg, admission);
+    return { skip: outcome.skip ?? { mode: 'deadline' } };
   }
-  if (admission.skip) session.requests--;
   return admission;
 }
-async function admitNow($, shared, deadline) {
+async function admitNow($, shared, deadline, admission) {
   const now = Date.now();
   const open = await readSharedBreaker($, shared, now);
   if (holdsBack(open)) return { skip: { mode: 'circuit-open', breaker: open } };
   // Recheck deadline after I/O to avoid writing reservations after the compaction deadline has passed.
   if (Date.now() >= deadline) return { skip: { mode: 'deadline' } };
-  const slot = await reserveRequest($, shared, now, deadline);
+  const slot = await reserveRequest($, shared, now, deadline, admission);
   if (slot.expired) return { skip: { mode: 'deadline' } };
   if (!slot.ok) return { skip: { mode: 'cap', count: slot.count, threshold: slot.threshold, limit: slot.limit } };
-  return slot.token ? { token: slot.token } : {};
+  return {};
 }
 
-// Takes back what admission of a request took when it gave up in the queue of the concurrency limit and
-// never went out: the place of the process cap and, when shared RPM is on, the slot of the minute. Runs
-// once per admission.
+// Takes back what admission of a request took when the request never went out: refused after the
+// admission, the deadline passed, the wait in the queue of the concurrency limit ended without a send, or
+// a failure came before the fetch. The place of the process cap and, when shared RPM is on, the slot of the
+// minute go back here, the only path that gives them back. Runs once per admission.
 async function releaseAdmission($, cfg, admission) {
   if (!admission || admission.released) return;
   admission.released = true;
@@ -3943,16 +3951,19 @@ async function askJev($, cfg, state, questions, deadline, note) {
     gate.parallelWake = [];
     for (const resolve of wake) resolve();
   };
+  // The body is made before the request counts as sent: a failure before the fetch call leaves note.sent unset, so the caller gives its admission back.
+  const body = wellFormedBody({ model: cfg.model, state, questions });
   gate.parallelOpen++;
-  note.sent = true;
-  note.release = release;
   let response;
   try {
-    response = await $.http.fetch(cfg.endpoint, {
+    const answer = $.http.fetch(cfg.endpoint, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}` },
-      body: wellFormedBody({ model: cfg.model, state, questions }),
+      body,
     });
+    note.sent = true;
+    note.release = release;
+    response = await answer;
   } finally {
     release();
   }
