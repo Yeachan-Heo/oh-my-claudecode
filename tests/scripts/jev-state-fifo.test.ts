@@ -185,6 +185,29 @@ describe('jev-breaker: the breaker lock at a named pipe or a directory', () => {
     expect(lstatSync(join(dir, 'breaker.json')).isFile()).toBe(true);
   });
 
+  it.skipIf(process.platform === 'win32')('a link at the lock path to a device that refuses the open (ENXIO) with a fresh time is no lock: the breaker opens at once', () => {
+    // The open of the lock is made to refuse (ENXIO), as it does for a terminal device with no controlling terminal. The lock path is
+    // a link to /dev/null, a character device: stat sees it, and it is not a lock, so the mtime does not hold the breaker back.
+    const run = runChild(
+      `import fs from 'node:fs';\n` +
+        `import { syncBuiltinESMExports } from 'node:module';\n` +
+        `const open = fs.openSync;\n` +
+        `fs.openSync = function (p, ...rest) { if (String(p).endsWith('breaker.json.lock')) throw Object.assign(new Error('ENXIO: no such device or address'), { code: 'ENXIO' }); return open.call(this, p, ...rest); };\n` +
+        `syncBuiltinESMExports();\n` +
+        `const lib = await import(${J(BREAKER_URL)});\n` +
+        `const now = Date.now();\n` +
+        `const lock = ${J(join(dir, 'breaker.json.lock'))};\n` +
+        `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, timeoutLow: false, hookDeadline: now + 700, settleMs: 0 };\n` +
+        `fs.symlinkSync('/dev/null', lock);\n` +
+        `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now, 'compaction') ?? null;\n` +
+        `process.stdout.write(JSON.stringify({ opened, lockLeft: fs.existsSync(lock) || fs.lstatSync(lock, { throwIfNoEntry: false }) !== undefined }));`,
+    );
+    expect(run.status, `the call returns: ${run.detail}`).toBe(0);
+    const result = JSON.parse(run.stdout);
+    expect(result.opened, 'the breaker is written before the deadline').toMatchObject({ reason: 'timeout' });
+    expect(result.lockLeft, 'the link is moved aside and removed').toBe(false);
+  });
+
   it.skipIf(process.platform === 'win32')('a regular lock that is fresh holds the breaker back until the deadline (control)', () => {
     const run = runChild(
       `const fs = await import('node:fs');\n` +
@@ -225,6 +248,45 @@ describe('jev-pool: the reservation files at a named pipe or a directory', () =>
     const run = runChild(reserveSessionIn(dir, Date.now()));
     expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({ ok: false, inFlight: 1, reserved: false });
+  });
+
+  // A device or a link to one can refuse the open itself (ENXIO, a terminal device with no controlling terminal in a process that has none).
+  // The open is made to refuse here, through a patched openSync, for a path that is a link to a character device, so the test does not
+  // depend on the terminal of the runner. The refusal must not fall back to the mtime: a fresh entry is not a reservation in flight.
+  const refusingOpen = (path: string): string =>
+    `import fs from 'node:fs';\nimport { syncBuiltinESMExports } from 'node:module';\n` +
+    `const open = fs.openSync;\n` +
+    `fs.openSync = function (p, ...rest) { if (String(p).includes('refuse-')) throw Object.assign(new Error('ENXIO: no such device or address'), { code: 'ENXIO' }); return open.call(this, p, ...rest); };\n` +
+    `syncBuiltinESMExports();\n` +
+    `fs.symlinkSync('/dev/null', ${J(path)});\n`;
+
+  it.skipIf(process.platform === 'win32')('a link to a device that refuses the open (ENXIO) at a fresh time is no launch in flight: the launcher is granted, and the link stays', () => {
+    mkdirSync(join(dir, 'pool-sessions'));
+    const folder = join(dir, 'pool-sessions', 'refuse-1.json');
+    const setup = refusingOpen(folder);
+    const run = runChild(setup + reserveSessionIn(dir, Date.now()));
+    expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ ok: true, inFlight: 0, reserved: true });
+    expect(lstatSync(folder).isSymbolicLink(), 'the link is not removed by the refusal').toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('a link to a device that refuses the open (ENXIO) in pool-agents is neither counted nor removed', () => {
+    mkdirSync(join(dir, 'pool-agents'));
+    const folder = join(dir, 'pool-agents', 'refuse-1.json');
+    const setup = refusingOpen(folder);
+    const run = runChild(setup + reserveAgentIn(dir, Date.now()));
+    expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ ok: true, occupied: 0, reserved: true });
+    expect(lstatSync(folder).isSymbolicLink(), 'the link is not removed by the refusal').toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('a corrupt regular file at a fresh time still counts as a reservation in flight (control for the mtime fallback)', () => {
+    mkdirSync(join(dir, 'pool-sessions'));
+    const file = join(dir, 'pool-sessions', 'corrupt-1.json');
+    writeFileSync(file, 'not json', 'utf8');
+    const run = runChild(reserveSessionIn(dir, Date.now()));
+    expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ ok: true, inFlight: 1, reserved: true });
   });
 
   it.skipIf(process.platform === 'win32')('a directory named with .json in pool-sessions is no launch in flight: the launcher is granted, and the directory stays', () => {
@@ -326,6 +388,13 @@ describe('jev-delivery: the daily check lock at a named pipe, a directory or a l
     const run = runChild(dailyCheckIn(`fs.mkdirSync(lock); fs.writeFileSync(lock + '/inner.txt', 'x', 'utf8');`));
     expect(run.status, `the claim returns: ${run.detail}`).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({ spawns: 1, isFile: true, text: '', asides: 1, kept: null });
+  });
+
+  it.skipIf(process.platform === 'win32')('a link to a character device at the lock is no check in progress: the link is removed, the device is not touched, and the check starts', () => {
+    const run = runChild(dailyCheckIn(`fs.symlinkSync('/dev/null', lock);`));
+    expect(run.status, `the claim returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ spawns: 1, isFile: true, text: '', asides: 0, kept: null });
+    expect(lstatSync('/dev/null').isCharacterDevice(), 'the device is still there').toBe(true);
   });
 
   it.skipIf(process.platform === 'win32')('a link at the lock is no check in progress: the link is removed, its target is not touched, and the check starts', () => {
