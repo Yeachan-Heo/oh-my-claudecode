@@ -8,6 +8,7 @@ import type { JevAnswer, JevQuestions } from '../types.js';
 const ENV_KEYS = [
   'TYPESAFE_API_KEY',
   'OMC_JEV',
+  'OMC_JEV_PROFILE',
   'OMC_JEV_TIMEOUT_MS',
   'OMC_JEV_MAX_REQUESTS',
   'OMC_JEV_EXCERPT_CHARS',
@@ -65,6 +66,51 @@ function jevOk(answer: Partial<JevAnswer>): Response {
 function httpErrorResponse(): Response {
   return { ok: false, status: 500, json: async () => ({}) } as unknown as Response;
 }
+
+describe('OMC_JEV_PROFILE with a value that names no known profile', () => {
+  beforeEach(() => {
+    delete process.env.OMC_JEV;
+    process.env.TYPESAFE_API_KEY = 'test-key';
+    process.env.OMC_JEV_PROFILE = 'minimal';
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** The calls of console.error that carry the profile warning. */
+  function warningsOf(spy: { mock: { calls: unknown[][] } }): unknown[][] {
+    return spy.mock.calls.filter((call) => String(call[0]).includes('OMC_JEV_PROFILE'));
+  }
+
+  const judge = () => resolveJudgment({ point: 'model-routing', state: {}, questions: QUESTIONS, twin: () => TWIN });
+
+  it('is ignored, with one line on stderr however many calls read it', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect((await judge()).mode).toBe('off');
+    expect((await judge()).mode).toBe('off');
+    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE "minimal" is not a known profile (evidenced, all-shadow): ignored']]);
+  });
+
+  it.each([
+    ['OMC_JEV_QUIET=1', () => { process.env.OMC_JEV_QUIET = '1'; }],
+    ['OMC_JEV_QUIET with surrounding blanks', () => { process.env.OMC_JEV_QUIET = ' 1 '; }],
+    ['no key', () => { delete process.env.TYPESAFE_API_KEY; }],
+    ['OMC_JEV=off', () => { process.env.OMC_JEV = 'off'; }],
+  ])('prints nothing with %s', async (_case, setup) => {
+    setup();
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await judge();
+    expect(warningsOf(spy)).toEqual([]);
+  });
+
+  it('prints nothing for a known profile', async () => {
+    process.env.OMC_JEV_PROFILE = 'evidenced';
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await judge();
+    expect(warningsOf(spy)).toEqual([]);
+  });
+});
 
 interface CapturedCall {
   url: string;

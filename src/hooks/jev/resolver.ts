@@ -305,7 +305,7 @@ export async function resolveJudgment<T>(resolveJudgmentArgs: ResolveJudgmentArg
 
   // One stderr line when OMC_JEV_PROFILE names no known profile (the value is then ignored). Once per process, as the env-activation line.
   if (
-    process.env.OMC_JEV_QUIET !== '1' &&
+    (process.env.OMC_JEV_QUIET ?? '').trim() !== '1' &&
     config.profile !== null &&
     !config.profileKnown &&
     isJevEnabled(config) &&
