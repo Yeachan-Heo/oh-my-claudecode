@@ -321,6 +321,23 @@ describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every 
     expect(POINTS.map((point) => parseJevEnv(point, { ...profileEnv('all-shadow', undefined), TYPESAFE_API_KEY: undefined }))).toEqual(POINTS.map(() => 'off'));
   });
 
+  it('a literal loopback endpoint needs no key: the profile opts its points in, in shadow, on the script channel', () => {
+    const loopbackEnv = (profile, omcJev) => ({ ...profileEnv(profile, omcJev), TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' });
+    expect(POINTS.map((point) => parseJevEnv(point, loopbackEnv('all-shadow', undefined)))).toEqual(POINTS.map((point) => (ALL_SHADOW.includes(point) ? 'shadow' : 'off')));
+    expect(POINTS.map((point) => parseJevEnv(point, loopbackEnv('all-shadow', 'off')))).toEqual(POINTS.map(() => 'off'));
+  });
+
+  it.each(PROFILES.flatMap((profile) => [undefined, 'all:active', 'off', 'learner-extraction:off'].map((omcJev) => [profile, omcJev])))(
+    'a literal loopback endpoint with no key: profile %j with OMC_JEV %j gives the same state for every point on both channels',
+    (profile, omcJev) => {
+      const env = { ...profileEnv(profile, omcJev), TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' };
+      const config = parseJevConfig(env);
+      for (const point of POINTS) {
+        expect(parseJevEnv(point, env), point).toBe(pointState(point, config));
+      }
+    },
+  );
+
   it('an unknown profile changes nothing: the same states as with the variable unset', () => {
     expect(POINTS.map((point) => parseJevEnv(point, profileEnv('minimal', 'all:active')))).toEqual(POINTS.map((point) => parseJevEnv(point, profileEnv(undefined, 'all:active'))));
     expect(POINTS.map((point) => parseJevEnv(point, profileEnv('minimal', undefined)))).toEqual(POINTS.map(() => 'off'));

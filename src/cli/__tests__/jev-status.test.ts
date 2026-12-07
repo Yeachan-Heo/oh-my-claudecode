@@ -165,7 +165,7 @@ describe('collectJevStatus', () => {
     expect(on.reason).toBeNull();
     expect(on).toMatchObject({ apiKey: 'missing' });
     const idle = collectJevStatus(envFor({ OMC_JEV_ENDPOINT: loopback }), NOW);
-    expect(idle).toMatchObject({ state: 'off', reason: 'no point is enabled (set OMC_JEV)', apiKey: 'missing' });
+    expect(idle).toMatchObject({ state: 'off', reason: 'no point is enabled (set OMC_JEV or OMC_JEV_PROFILE)', apiKey: 'missing' });
   });
 
   it('reports off with the reason when OMC_JEV=off, even with a key', () => {
