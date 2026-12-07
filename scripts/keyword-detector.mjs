@@ -33,7 +33,7 @@ import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/stat
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { isJevShadowOptedIn, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
-import { isYesProbability } from './lib/jev-answers.mjs';
+import { choiceOf, isYesProbability } from './lib/jev-answers.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
@@ -2369,7 +2369,7 @@ async function main() {
       
       // In active mode, use Jev's skill choice
       if (jevResult && jevResult.mode === 'active' && jevResult.answer) {
-        const jevChoice = jevResult.answer.choice?.toLowerCase();
+        const jevChoice = choiceOf(jevResult.answer);
         const keywordsBefore = resolved.map((match) => match.name);
         if (jevChoice && jevChoice !== 'none') {
           // Override with Jev's chosen skill
@@ -2446,12 +2446,13 @@ async function main() {
           heuristic: heuristicTaskSize.size,
           permissionMode,
         });
-        // In active mode, consume the Jev answer to suppress heavy keywords for small tasks
-        if (jevResult && jevResult.mode === 'active' && jevResult.answer) {
-          const choice = (jevResult.answer.choice || '').toLowerCase();
+        // In active mode, consume the Jev answer to suppress heavy keywords for small tasks.
+        // An answer without a readable choice leaves the heuristic in place.
+        const jevChoice = jevResult?.mode === 'active' ? choiceOf(jevResult.answer) : undefined;
+        if (jevChoice !== undefined) {
           jevTaskSizeResult = {
-            size: choice === 'small' ? 'small' : choice === 'large' ? 'large' : 'medium',
-            reason: `Jev active-mode classification: ${choice}`,
+            size: jevChoice === 'small' ? 'small' : jevChoice === 'large' ? 'large' : 'medium',
+            reason: `Jev active-mode classification: ${jevChoice}`,
             wordCount: 0,
             hasEscapeHatch: false,
             confidence: jevResult.answer.confidence,
