@@ -295,22 +295,136 @@ const builtWordDenial = (plain, nest = 0) => {
 };
 // A member of a word (between slashes or backslashes, or the whole word) that only a glob or a brace builds (`*`, `?`, `[..]` and `{a,b}`, in any mix, with no letter beside them;
 // a digit is no letter) can spell any name, a protected path or kill, and the guard cannot tell which name the shell picks, so the word is refused wherever it stands (a wrapper or an
-// argument alike). Examples: `/*/[p-p]*[n-n][v-v]`, `cat /pro?/self/[e-e]*[o-o][n-n]` (the member `[e-e]*[o-o][n-n]`), `dist/*`, `ls *`, `ls 1*`, `ls [a-z]*`, `flock /tmp/x /bin/{k,k}{i,i}`.
-// A member with a letter beside its wildcards (`*.md`, `src/k*.ts`, `x[0-9]*`) is read by the name rules above; a member with no wildcard (`.`, `..`, `src`) is not read here.
-// A quoted glob character is a plain character (`git commit -m "fix * bug"`, `grep '^[0-9]+$' f` pass) when the caller passes the text with its quotes; the caller takes the quotes
-// off in shell text (shellTextOf), where the quoted text is run by a shell (bash <<< '{k,k}{i,i}' is refused). A variable or a substitution is removed before the members are read:
-// `$DIR/*.md` passes, `$DIR/*` is refused. The price is listed in docs.
+// argument alike). Examples: `/*/[p-p]*[n-n][v-v]`, `cat /pro?/self/[e-e]*[o-o][n-n]` (the member `[e-e]*[o-o][n-n]`), `cat /pro?/self/[]e]*[o-o][n-n]` (a ] first in a bracket
+// expression is a member character), `cat /pro?/self/{{e,e}{n,n},x}` (braces to a fixed point), `dist/*`, `ls *`, `ls 1*`, `ls [a-z]*`, `flock /tmp/x /bin/{k,k}{i,i}`.
+// A member with a letter beside its wildcards (`*.md`, `src/k*.ts`, `x[0-9]*`) is not refused here: the name rules judge it, and they match a built word only against the names of the stop and environment lists.
+// The text is read by the quoting rules of the shell (readCommandText): a quoted glob character is a plain character only when no expansion outside quotes stands in its command, so
+// `git commit -m "fix * bug"` and `grep '^[0-9]+$' "$f"` pass, while `grep '^[0-9]+$' $f` and `p='/pro?/self/[e-e]*[o-o][n-n]'; cat $p` are refused (an unquoted value is globbed).
+// The caller takes the quotes off in shell text (shellTextOf), where the quoted text is run by a shell (bash <<< '{k,k}{i,i}' is refused). A variable is removed before the members are read:
+// `$DIR/*.md` passes, `$DIR/*` is refused, and the word of ${X:-...} is read. The price is listed in docs.
 const WILDCARD_MEMBER_MESSAGE = 'a member of a word (between slashes, or the whole word) is built only by a glob or a brace (*, ?, [..] or {a,b}, in any mix, with no letter beside them; a digit is no letter), and such a member can spell any name, a protected path or a program that ends processes, so the guard cannot tell which file or program the word reaches; instead put a letter beside the wildcards (ls dist/*.js, ls *.md), name the directory literally (ls dist), or give the pattern to a program in quotes outside shell text (grep "^[0-9]+$" f)';
-const wildcardMemberDenial = (text, nest = 0) => {
-  if (nest > 4) return null;
-  for (const m of text.matchAll(/\$\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)|`([^`]*)`/g)) { const inner = wildcardMemberDenial(m[1] ?? m[2], nest + 1); if (inner) return inner; } // a substitution body is read on its own, quotes included
-  const masked = text
-    .replace(/\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|`[^`]*`|\$\{[^}]*\}|\$\[[^\]]*\]|\$(?:[A-Za-z_][A-Za-z_0-9]*|[0-9@*#?!$-])/g, '') // a variable, an arithmetic expansion or a substitution: its value is not a pattern, the rest of the word is read
-    .replace(/\\["']/g, '_') // an escaped quote is a plain character, not the start of a quoted span: the glob after it stays unquoted
-    .replace(/"([^"]*)"|'([^']*)'/g, (q, a, b) => (a ?? b).replace(/[*?[\]{}]/g, '_')) // a quoted glob character is a plain character
-    .replace(/["']/g, '')
-    .replace(/\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}/g, '\uE000')
-    .replace(/\[[^\]\s]+\]|\?/g, '\uE001')
+// The quoting rules of the shell, read left to right in one pass (no regex over the quotes). Outside quotes a backslash escapes the next character, and \' and \" are plain
+// characters; a single quote runs to the next single quote and nothing expands in it; a double quote runs to the next double quote, a backslash in it escapes only " \ $ ` and a newline,
+// and $ and a backtick expand in it. Outside quotes an expansion's value is word-split and globbed, so the quoted glob characters of its command are no plain characters then.
+// A # that starts a word is a comment to the end of its line, read as plain text. A here-document sign (<<) or a quote that never closes makes the whole text read again with plain
+// quotes: the body of a here-document is data, and a quote in it must not open a span that hides the glob after it. ${NAME:-word} keeps its word (globbed when the expansion is
+// unquoted); the pattern operators (% # / ^ ,) and the offsets keep no word. A substitution is a scope of its own: its quotes are read there, and its words are judged with the scope it sits in.
+const GLOB_CHARS = '*?[]{}';
+const SCAN_DEPTH = 32; // the substitutions nested deeper than this are refused (the scan is recursive)
+const SCAN_DEPTH_MESSAGE = 'the command nests substitutions deeper than the analysis limit of the guard (32 levels), so the guard cannot read every word; simplify the command';
+const PARAM_HEAD = /[!#]?(?:[A-Za-z_]\w*|\d+|[@*#?$!-])?(?::?[-=?+]|:|[%#\/^,]{1,2})?/y; // the name and the operator of ${...}, read from the text after ${
+const newScope = () => ({ out: [], quoted: [], bodies: [], expansion: false });
+// Reads the text from index i into the scope up to the closing character close (')' of $(...), '}' of ${...}; '' reads to the end) met outside the quotes the reading began
+// with (dq: it begins inside double quotes). Returns the index after the closing character. A quoted glob character is kept in scope.quoted for the released decision.
+const readShell = (text, i, close, dq, scope, ctx, depth) => {
+  if (depth > SCAN_DEPTH) { ctx.deep = true; return text.length; }
+  const entry = dq;
+  const open = close === ')' ? '(' : close === '}' ? '{' : '';
+  const put = (ch, quoted) => { if (quoted && GLOB_CHARS.includes(ch)) scope.quoted.push(scope.out.length); scope.out.push(ch); };
+  let level = 0; // the brackets of the same kind opened inside this reading
+  while (i < text.length) {
+    const c = text[i];
+    if (close && c === close && dq === entry) {
+      if (level === 0) return i + 1;
+      level--;
+    } else if (open && c === open && !dq) {
+      level++;
+    }
+    if (c === "'" && !dq && !ctx.plain) {
+      const end = text.indexOf("'", i + 1);
+      if (end < 0) { ctx.unclosed = true; put(c, false); i++; continue; }
+      for (let k = i + 1; k < end; k++) put(text[k], true);
+      i = end + 1;
+      continue;
+    }
+    if (c === '"' && !ctx.plain) { dq = !dq; i++; continue; }
+    if (c === '\\') {
+      const n = text[i + 1];
+      if (n === undefined) { put(c, false); i++; continue; }
+      if (dq) {
+        if (n === '\n') { i += 2; continue; }
+        if ('"\\$`'.includes(n)) { put(n, false); i += 2; continue; }
+        put(c, false); i++; continue;
+      }
+      if (n === "'" || n === '"') { put(n, false); i += 2; continue; }
+      put(c, false); put(n, false); i += 2; continue; // an unquoted escaped character keeps its wildcard (the price of the rule)
+    }
+    if (c === '$' && i + 1 < text.length) {
+      const n = text[i + 1];
+      if (n === '(') {
+        if (!dq) scope.expansion = true;
+        const body = newScope();
+        scope.bodies.push(body);
+        i = readShell(text, i + 2, ')', false, body, ctx, depth + 1);
+        continue;
+      }
+      if (n === '{') {
+        if (!dq) scope.expansion = true;
+        PARAM_HEAD.lastIndex = i + 2;
+        const head = PARAM_HEAD.exec(text)[0];
+        const from = i + 2 + head.length;
+        if (/:?[-=?+]$/.test(head)) {
+          i = readShell(text, from, '}', dq, scope, ctx, depth + 1);
+        } else {
+          const cut = newScope(); // a pattern or an offset: its word is no glob, its substitutions still are read
+          i = readShell(text, from, '}', dq, cut, ctx, depth + 1);
+          scope.bodies.push(...cut.bodies);
+        }
+        continue;
+      }
+      if (/[A-Za-z_]/.test(n)) { if (!dq) scope.expansion = true; i += 2; while (i < text.length && /\w/.test(text[i])) i++; continue; }
+      if (/[0-9@*#?!$-]/.test(n)) { if (!dq) scope.expansion = true; i += 2; continue; }
+      if (n === '[') { if (!dq) scope.expansion = true; const e = text.indexOf(']', i + 2); i = e < 0 ? text.length : e + 1; continue; } // an arithmetic expansion
+    }
+    if (c === '`') {
+      if (!dq) scope.expansion = true;
+      const end = text.indexOf('`', i + 1);
+      if (end < 0) ctx.unclosed = true;
+      const body = newScope();
+      scope.bodies.push(body);
+      readShell(text.slice(i + 1, end < 0 ? text.length : end), 0, '', false, body, ctx, depth + 1);
+      i = end < 0 ? text.length : end + 1;
+      continue;
+    }
+    if (c === '#' && !dq && (i === 0 || /[\s;&|()<>]/.test(text[i - 1]))) { // a comment: to the end of its line, read as plain text
+      const end = text.indexOf('\n', i);
+      const stop = end < 0 ? text.length : end;
+      for (let k = i; k < stop; k++) put(text[k], false);
+      i = stop;
+      continue;
+    }
+    if (c === '<' && text[i + 1] === '<' && !dq) {
+      if (text[i + 2] === '<') { put(c, false); put(c, false); put(c, false); i += 3; continue; } // a here-string is no here-document
+      ctx.heredoc = true;
+      put(c, false); put(c, false); i += 2;
+      continue;
+    }
+    put(c, dq);
+    i++;
+  }
+  if (close || dq) ctx.unclosed = true;
+  return text.length;
+};
+// The first reading keeps the quotes; a reading that met a quote which never closes or a here-document sign is read again with every quote plain.
+const readWord = (text, plain) => {
+  const ctx = { plain, unclosed: false, heredoc: false, deep: false };
+  const scope = newScope();
+  readShell(text, 0, '', false, scope, ctx, 0);
+  return { ctx, scope };
+};
+const readCommandText = (text) => {
+  const first = readWord(text, false);
+  return first.ctx.unclosed || first.ctx.heredoc ? readWord(text, true) : first;
+};
+const BRACE_GROUP = /\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}/g;
+// The members of the words of one scope with the wildcards masked: a brace group (to a fixed point, so a group inside a group is read on the next pass), a bracket expression
+// (a ] first in it is a member character) and a single-character wildcard are \uE001, a star is \uE000.
+const memberDenial = (text) => {
+  let braces = text;
+  let prev;
+  do { prev = braces; braces = braces.replace(BRACE_GROUP, '\uE000'); } while (braces !== prev);
+  const masked = braces
+    .replace(/\[(?:[!^]?\][^\]\s]*|[^\]\s]+)\]|\?/g, '\uE001')
     .replace(/\*/g, '\uE000');
   for (const word of masked.split(/[\s;&|()<>{}]+/)) {
     for (const member of word.split(/[\/\\]/)) {
@@ -318,6 +432,20 @@ const wildcardMemberDenial = (text, nest = 0) => {
     }
   }
   return null;
+};
+// The glob rule of one scope (a command or a substitution body): a quoted glob character stays a plain character only when neither this scope nor a scope it sits in holds an
+// expansion outside quotes (released); the words of the scope are then judged by memberDenial, and so are the words of its substitution bodies.
+const scopeDenial = (scope, released) => {
+  const rel = released && !scope.expansion;
+  if (rel) for (const k of scope.quoted) scope.out[k] = '_';
+  const denial = memberDenial(scope.out.join(''));
+  if (denial) return denial;
+  for (const body of scope.bodies) { const inner = scopeDenial(body, rel); if (inner) return inner; }
+  return null;
+};
+const wildcardMemberDenial = (text) => {
+  const { ctx, scope } = readCommandText(text);
+  return ctx.deep ? SCAN_DEPTH_MESSAGE : scopeDenial(scope, true);
 };
 const EXTGLOB = /extglob|[\w/.][+@!?*]\(/;
 const EXTGLOB_MESSAGE = 'an extended glob group (+( @( !( ?( *( ) or extglob builds the name of a program from a pattern, so the guard cannot tell which program runs; instead write the name of the program literally';

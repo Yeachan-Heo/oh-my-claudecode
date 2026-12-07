@@ -501,6 +501,19 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(refusedOf(yes), 'the cgroup control files and sysrq behind a glob are refused').toEqual([]);
     expect(why('echo 1 > /sys/fs/cgroup/user.slice/cgroup.k?ll')).toMatch(/built by a glob/);
   });
+  it('(27s) the quoting rules of the member rule: a quoted glob is a plain character only when no expansion outside quotes stands in its command; the examples of review 21 are refused (quotes read left to right, a quoted pattern reached by an unquoted variable, substitution or default word, a ] first in a bracket expression, nested braces), and so are an unclosed quote, a here-document quote and a comment that hid a glob; a quoted pattern with no unquoted expansion, and one in double quotes, pass', () => {
+    expect(refusedOf(["cat '\\' /pro?/self/[e-e]*[o-o][n-n] '\\'", 'cat "\\\\" /pro?/self/[e-e]*[o-o][n-n] "\\\\"', "cat '$(x' /pro?/self/[e-e]*[o-o][n-n] 'y)'", "p='/pro?/self/[e-e]*[o-o][n-n]'; cat $p", "cat $(echo '/pro?/self/[e-e]*[o-o][n-n]')", 'cat ${X:-/pro?/self/[e-e]*[o-o][n-n]}', 'cat /pro?/self/[]e]*[o-o][n-n]', 'cat /pro?/self/{{e,e}{n,n}{v,v}{i,i}{r,r}{o,o}{n,n},x}', "grep '^[0-9]+$' $f"])).toEqual([]);
+    expect(refusedOf(['cat <<EOF\nit\'s\nEOF\ncat /pro?/self/[e-e]*[o-o][n-n] \'x\'', "cat /pro?/self/[e-e]*[o-o][n-n] '", "# it's\ncat /pro?/self/[e-e]*[o-o][n-n] 'x'", 'cat <<\'EOF\'\n- [x] done\nEOF', 'cat <<\'EOF\'\n* punkt\nEOF', 'case x in a) ls;; *) echo;; esac', '# wszystko *', 'expr 2 \\* 3', 'curl http://h/?'])).toEqual([]);
+    expect(passedOf(["echo '*'", 'echo "$(echo \'*\')"', "grep '^[0-9]+$' \"$f\"", 'git commit -m "fix * bug"', "find . -name '*.ts' -exec ls {} \\;", "echo '*' > out.txt", 'ls "*"'])).toEqual([]);
+    expect(why("p='/pro?/self/[e-e]*[o-o][n-n]'; cat $p")).toMatch(/built only by a glob or a brace/);
+  });
+  it('(26i) the member rule is fast on long input: 16000 bracket signs with no closing bracket, 8000 brace openers with commas and no closing brace, and 4000 brace groups nested in one another, answer below 5 s', () => {
+    const started = Date.now();
+    expect(denied(respond(`echo ${'['.repeat(16000)}`))).toBe(false);
+    expect(denied(respond(`echo ${'{,'.repeat(8000)}`))).toBe(false);
+    expect(denied(respond(`echo ${'{,'.repeat(4000)}a${'}'.repeat(4000)}`))).toBe(true);
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
   it('(27g) an ANSI C word with an escape outside the small decoded set is refused (Bash decodes an unknown control escape into a character that truncates or glues the word while the guard reads past the join); the decoded escapes pass', () => {
     expect(refusedOf(["$'printenv\\c@ignored'", "$'kill\\c@'", "$'printenv\\q'", "echo $'k\\cll'"])).toEqual([]);
     expect(why("$'printenv\\c@ignored'")).toMatch(/plain quoted string/);
