@@ -2346,7 +2346,10 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const inPath = join(f.dir, 'in-path');
     mkdirSync(inPath);
     writeFileSync(f.settings, settings(`PATH=${inPath} 2 > out`), 'utf8');
-    expect(start({ state_file: join(inPath, '2') }).stdout, 'a file of the guard in a PATH directory of the command is shadowed, not read to its end').toMatch(/WARNING \(hook-unread\)/);
+    const shadowed = start({ state_file: join(inPath, '2') });
+    expect(shadowed.status, `${shadowed.stdout}${shadowed.stderr}`).toBe(2);
+    expect(shadowed.stderr, 'a file of the guard in a PATH directory of the command, before the program of its name, is refused at start').toMatch(/comes before the program/);
+    expect(existsSync(join(inPath, '2')), 'and nothing is written there').toBe(false);
   });
 
   it('a descriptor glued to its operator runs no program: `2>out`, `12>out`, `2>>out`, `2>|out` and `2<>f` run nothing, and `2>&1 audit`, `cmd 2> out` and `cmd 2>&1` read as before', () => {
@@ -2417,7 +2420,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       const dir = join(f.dir, name);
       mkdirSync(dir);
       const r = start(`PATH=${dir}:${other} ${redirect} audit $'\\x78'`, { state_file: join(dir, 'audit') });
-      expect(r.stdout, `${redirect}: the file of the guard in the PATH of the command is shadowed`).toMatch(/WARNING \(hook-unread\)/);
+      expect(r.status, `${redirect}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, `${redirect}: the file of the guard in the PATH of the command, before its program, is refused`).toMatch(/comes before the program/);
     }
     // the same PATH for a program and for an operand: a file of the guard that does not exist yet in the first directory shadows the program, but an operand is looked up in the directories that hold a file, so an empty log of the guard in the second directory is its collision; the program is refused before the directories are searched
     const pair = join(f.dir, 'pair');
@@ -2430,8 +2434,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(operand.status, `${operand.stdout}${operand.stderr}`).toBe(2);
     expect(operand.stderr, 'as an operand the file of the guard in the PATH is found: the log is its collision').toContain(`"log_file" (${join(pairLog, 'audit')}) and "program of another hook" (${join(pairLog, 'audit')}) are the same file`);
     const program = start(`PATH=${pair}:${pairLog} 2>/dev/null audit $'\\x78'`, pairConfig);
-    expect(program.status, `${program.stdout}${program.stderr}`).toBe(0);
-    expect(program.stdout, 'as the program the file of the guard that is shadowed in the PATH is not read to its end').toMatch(/WARNING \(hook-unread\)/);
+    expect(program.status, `${program.stdout}${program.stderr}`).toBe(2);
+    expect(program.stderr, 'as the program, the file of the guard in the PATH before the program of its name is refused').toMatch(/comes before the program/);
     expect(program.stderr, 'and it is no collision').not.toMatch(/are the same file/);
     // a file of the guard outside that PATH is no program: the command is read to its end and runs
     writeFileSync(join(outside, 'audit'), text, 'utf8');
@@ -4517,13 +4521,15 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
         expect(readText(audit), `${command} as ${key}: the program is intact`).toBe(text);
       }
     }
-    // a file of the guard in a directory of such a PATH that does not exist yet is shadowed: nothing is there to lose, the guard starts and warns
+    // a file of the guard in a directory of such a PATH that does not exist yet is refused at start: the session would run the file of the guard once it is there
     const missing = join(shadow, 'fhg-audit');
     for (const command of [`PATH=${shadow}:${usr}; fhg-audit`, `PATH=${shadow}:${usr} fhg-audit`, `cd ${shadow}; PATH=:${usr} fhg-audit`]) {
-      const r = start(command, { state_file: missing });
-      expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
-      expect(r.stdout, command).toMatch(/WARNING \(hook-unread\)/);
-      expect(existsSync(missing), `${command}: nothing is written at start`).toBe(false);
+      for (const key of ['state_file', 'pause_file', 'log_file']) {
+        const r = start(command, { [key]: missing });
+        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
+        expect(r.stderr, `${command} as ${key}`).toMatch(/comes before the program/);
+        expect(existsSync(missing), `${command} as ${key}: nothing is written at start`).toBe(false);
+      }
     }
     // a $PATH that no PATH gives before it is the PATH of the session, which the guard does not have: the program is not read to its end
     for (const command of [`PATH=$PATH:${hooks}; fhg-audit`, `PATH=${hooks}:$PATH; fhg-audit`, `PATH=$PATH:${hooks} fhg-audit`]) {
@@ -6756,6 +6762,72 @@ const setUsage = (f: Fixture, pct: number) => writeCache(f, { pct, resetMs: Date
 
 describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not read to its end', { timeout: 90000 }, () => {
   const UNREAD = ['echo "$(date)" >/dev/null', 'echo `date` >/dev/null', 'read -r line', 'echo "$?"'];
+
+  it('a brace in a PATH entry is not read: the entries the shell makes of `${hooks}/{a,b}` are not known, so a file of the guard named as the program is refused where the directory of the second entry holds it', () => {
+    const f = nearLimit('brace-path-entry', 50);
+    const hooks = join(f.dir, 'hooks');
+    mkdirSync(join(hooks, 'b'), { recursive: true });
+    const text = '# a hook of another tool\n';
+    const file = join(hooks, 'b', 'audit');
+    writeFileSync(file, text, 'utf8');
+    for (const command of [`export PATH=${hooks}/{a,b}:/usr/bin; audit`, `PATH=${hooks}/{a,b}:/usr/bin; audit`]) {
+      writeBeside(f, command);
+      for (const key of ['state_file', 'pause_file', 'log_file']) {
+        writeConfig(f, { [key]: file });
+        expectUnread(runSync(GUARD, guardArgs(f, ['--once'])), key, `${command} as ${key}`);
+        expect(readText(file), `${command} as ${key}: the file is intact`).toBe(text);
+      }
+    }
+  });
+
+  it('a PATH that a command sets in a form the rules do not read is not known: unset PATH, a subshell, a group, a function, command -p and hash -p are refused; export -n and declare set PATH as export does', () => {
+    const f = nearLimit('path-forms-not-read', 50);
+    const hooks = join(f.dir, 'hooks');
+    mkdirSync(hooks);
+    const text = '# a hook of another tool\n';
+    const file = join(hooks, 'audit');
+    writeFileSync(file, text, 'utf8');
+    const unknown = [`PATH=${hooks}; unset PATH; audit`, 'unset PATH; audit', `(PATH=${hooks}; audit)`, `{ PATH=${hooks}; audit; }`, `f() { PATH=${hooks}; audit; }; f`, `PATH=${hooks} command -p audit`, `hash -p ${file} audit; audit`];
+    for (const command of unknown) {
+      writeBeside(f, command);
+      for (const key of ['state_file', 'pause_file', 'log_file']) {
+        writeConfig(f, { [key]: file });
+        expectUnread(runSync(GUARD, guardArgs(f, ['--once'])), key, `${command} as ${key}`);
+        expect(readText(file), `${command} as ${key}: the file is intact`).toBe(text);
+      }
+    }
+    for (const command of [`export -n PATH=${hooks}; audit`, `declare PATH=${hooks}; audit`]) {
+      writeBeside(f, command);
+      for (const key of ['state_file', 'pause_file', 'log_file']) {
+        writeConfig(f, { [key]: file });
+        const r = runSync(GUARD, guardArgs(f, ['--once']));
+        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
+        expect(r.stderr, `${command} as ${key}`).toMatch(/are the same file/);
+        expect(readText(file), `${command} as ${key}: the file is intact`).toBe(text);
+      }
+    }
+  });
+
+  it('a file of the guard that a command of settings.json runs from a PATH directory before the program of its name is refused at the threshold too: the guard writes no pause and no state there, and logs why', async () => {
+    const f = nearLimit('shadow-at-threshold', 50);
+    const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the command that holds no file of the guard yet
+    const usr = join(f.dir, 'usr-bin');   // the next directory of that PATH, with the program of another hook
+    mkdirSync(shadow);
+    mkdirSync(usr);
+    writeFileSync(join(usr, 'fhg-audit'), '# a program of another hook\n', 'utf8');
+    writeConfig(f, { state_file: join(shadow, 'fhg-audit') });
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [guardEntry(f)] } }), 'utf8');
+    const g = startGuard(f);
+    try {
+      await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
+      writeBeside(f, `PATH=${shadow}:${usr} fhg-audit`);
+      setUsage(f, 98);
+      await waitFor(() => /tick failed[^\n]*comes before the program/.test(readText(f.log)), 20000, 'the refusal of the write');
+      expect(existsSync(f.pause), 'no pause is written').toBe(false);
+      expect(existsSync(join(shadow, 'fhg-audit')), 'and no state file is written where the session would run it').toBe(false);
+    } finally { await stopGuard(g); }
+    expect(g.out).not.toMatch(/Traceback/);
+  });
 
   it('a hook or status line whose command is not read to its end does not stop the guard: --dry-run exits 0, the guard pauses at the threshold, renews the pause, ends it and says which command it cannot read', () => {
     const forms: Array<[string, (f: Fixture) => void]> = [
