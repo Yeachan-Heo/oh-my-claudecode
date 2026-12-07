@@ -2460,6 +2460,35 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
+  it('on a known PATH a bare word after the program is a name the program may have: a file of the guard in front of that name is refused, and with none there the word is an operand again, so a file of the guard that is in no directory of that PATH refuses the start as before the PATH rule; the wrappers that are no operand runner (setsid, flock -x lock) are the same', () => {
+    const f = fixture('known-path-operand', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const bin = join(f.dir, 'bin');   // the PATH of the command: it holds no file of the guard
+    const elsewhere = join(f.dir, 'elsewhere');   // the state file of the guard is here, outside that PATH
+    mkdirSync(bin);
+    mkdirSync(elsewhere);
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const settings = (command: string) => JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } });
+    const start = (command: string, config: Record<string, string>) => {
+      writeFileSync(f.settings, settings(command), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings, ...config }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    // the state file holds a file of another tool, so a command that is not read to its end stops the start (as the operand rule does here)
+    writeFileSync(join(elsewhere, 'audit'), '# a file of another tool\n', 'utf8');
+    // no file of the guard is in the PATH directory: the name audit is an operand that the session may run from its working directory, so the command is not read to its end
+    for (const command of [`PATH=${bin} python3 audit`, `PATH=${bin} setsid audit`, `PATH=${bin} flock -x lock audit`]) {
+      expectUnread(start(command, { state_file: join(elsewhere, 'audit') }), 'state_file', `${command} with the state outside the PATH`);
+    }
+    // a name that no file of the guard has is quiet
+    expect(start(`PATH=${bin} python3 other`, { state_file: join(elsewhere, 'audit') }).status, 'no file of the guard has the name').toBe(0);
+    // the file of the guard in the PATH directory before the name is refused as the program's, for each of the forms
+    for (const command of [`PATH=${bin} echo audit`, `PATH=${bin} setsid audit`, `PATH=${bin} flock -x lock audit`]) {
+      const r = start(command, { state_file: join(bin, 'audit') });
+      expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, command).toMatch(/comes before the program/);
+    }
+  });
+
   it('a guard that starts while settings.json cannot be read writes nothing until one read of it succeeds, and a missing settings.json is a read that succeeded', async () => {
     const f = fixture('no-scan-yet', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
     const script = join(f.dir, 'audit.py');
