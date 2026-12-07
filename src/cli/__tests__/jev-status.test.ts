@@ -1,7 +1,8 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { breakerSettings, minuteKey } from '../../../scripts/lib/jev-breaker.mjs';
 import { parseJevConfig } from '../../hooks/jev/config.js';
@@ -12,6 +13,11 @@ const KEY = 'tsk-test-SECRET-KEY-8f3a2c91';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
 const NOW = Date.UTC(2026, 11, 7, 10, 0, 0);
 const WITHHELD = '[withheld: it holds part of the key]';
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
+const STATUS_URL = pathToFileURL(join(REPO_ROOT, 'src', 'cli', 'commands', 'jev-status.ts')).href;
+// A child that waits on a named pipe (the old code) is ended by this timeout, so its test fails instead of hanging the run.
+const CHILD_TIMEOUT_MS = 30000;
 
 const JEV_ENV_NAMES = [
   'TYPESAFE_API_KEY',
@@ -381,6 +387,36 @@ function makeFifo(path: string): void {
   execFileSync('mkfifo', [path]);
 }
 
+/** The environment of a child process: the process environment without the Jev names, then `values`. */
+function childEnv(values: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const name of JEV_ENV_NAMES) delete env[name];
+  return { ...env, ...values };
+}
+
+/**
+ * Runs `script` as an ES module in a child Node process, with the TypeScript loader. The timeout ends a child that waits on a
+ * named pipe, so its status is null and the test fails instead of hanging the run.
+ */
+function runChild(script: string, env: NodeJS.ProcessEnv): { status: number | null; stdout: string; detail: string } {
+  const result = spawnSync(process.execPath, ['--import', TSX_LOADER, '--input-type=module', '--eval', script], {
+    encoding: 'utf8',
+    env,
+    timeout: CHILD_TIMEOUT_MS,
+  });
+  return { status: result.status, stdout: result.stdout, detail: result.error?.message ?? result.stderr };
+}
+
+/** The status that collectJevStatus returns at NOW for `env`, read by a child process. */
+function statusInChild(env: NodeJS.ProcessEnv): ReturnType<typeof collectJevStatus> {
+  const run = runChild(
+    `const { collectJevStatus } = await import(${JSON.stringify(STATUS_URL)});\nconsole.log(JSON.stringify(collectJevStatus(process.env, ${NOW})));`,
+    env,
+  );
+  expect(run.status, `the status returns (a read that waits for a named pipe never ends): ${run.detail}`).toBe(0);
+  return JSON.parse(run.stdout);
+}
+
 describe('the files the status reads: a named pipe is not waited for, and a link to a regular file is read', () => {
   const liveEnv = () => envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' });
 
@@ -394,21 +430,20 @@ describe('the files the status reads: a named pipe is not waited for, and a link
       ],
       'shadow-20261207-080000-2222.jsonl',
     );
-    const status = collectJevStatus(liveEnv(), NOW);
+    const status = statusInChild(childEnv(liveEnv()));
     expect(status.model.lastServed).toEqual({ ts: '2026-12-07T06:00:00.000Z', model: 'jev-2026-11-01' });
     expect(status.lastError).toEqual({ ts: '2026-12-07T06:10:00.000Z', point: 'intent', detail: 'http-429' });
   });
 
-  it.skipIf(process.platform === 'win32')('a named pipe named settings.json is not waited for: the settings file is unreadable and the status returns', async () => {
+  it.skipIf(process.platform === 'win32')('a named pipe named settings.json is not waited for: the settings file is unreadable and the status returns', () => {
     mkdirSync(join(dir, 'claude'), { recursive: true });
     makeFifo(join(dir, 'claude', 'settings.json'));
-    stubJevEnv({});
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-
-    expect(await jevStatusCommand({ json: true })).toBe(0);
-
-    const [json = ''] = logSpy.mock.calls.map((call) => String(call[0]));
-    expect(JSON.parse(json)).toMatchObject({ apiKey: 'missing', settingsFile: { path: join(dir, 'claude', 'settings.json'), state: 'unreadable' } });
+    const run = runChild(
+      `const { jevStatusCommand } = await import(${JSON.stringify(STATUS_URL)});\nprocess.exitCode = await jevStatusCommand({ json: true });`,
+      childEnv(envFor({ CLAUDE_CONFIG_DIR: join(dir, 'claude') })),
+    );
+    expect(run.status, `the status returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toMatchObject({ apiKey: 'missing', settingsFile: { path: join(dir, 'claude', 'settings.json'), state: 'unreadable' } });
   });
 
   it.skipIf(process.platform === 'win32')('a named pipe as breaker.json or as the minute file of the limit is not waited for: the breaker is closed and no request is counted', () => {
@@ -418,7 +453,7 @@ describe('the files the status reads: a named pipe is not waited for, and a link
     mkdirSync(settings!.dir, { recursive: true });
     makeFifo(join(settings!.dir, 'breaker.json'));
     makeFifo(join(settings!.dir, `rpm-${minuteKey(NOW)}`));
-    const status = collectJevStatus(env, NOW);
+    const status = statusInChild(childEnv(env));
     expect(status.breaker).toEqual({ enabled: true, open: null });
     expect(status.requestsThisMinute).toEqual({ count: 0, limit: 60 });
   });

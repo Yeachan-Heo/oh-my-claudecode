@@ -1,7 +1,8 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseJevConfig } from '../../hooks/jev/config.js';
 import { diagnoseJev, doctorJevCommand, type JevCheck } from '../commands/doctor-jev.js';
@@ -10,6 +11,11 @@ import { holdsPartOfKey, jevEnvironment, type JevRegistry } from '../commands/je
 const KEY = 'tsk-probe-SECRET-KEY-6d5c4b3a';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
 const WITHHELD = '[withheld: it holds part of the key]';
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
+const DOCTOR_URL = pathToFileURL(join(REPO_ROOT, 'src', 'cli', 'commands', 'doctor-jev.ts')).href;
+// A child that waits on a named pipe (the old code) is ended by this timeout, so its test fails instead of hanging the run.
+const CHILD_TIMEOUT_MS = 30000;
 
 /** Every substring of `secret` that is `size` characters long. */
 function fragments(secret: string, size: number): string[] {
@@ -40,6 +46,28 @@ function fakeFetch(respond: (init: RequestInit) => Promise<Response> | Response)
 
 function status(response: number): () => Response {
   return () => new Response(null, { status: response });
+}
+
+/** The environment of a child process: the process environment without the Jev variables, then `values`. */
+function childEnv(values: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (!name.startsWith('OMC_JEV') && name !== 'TYPESAFE_API_KEY' && name !== 'OMC_STATE_DIR' && name !== 'OMC_DISABLE_MULTIREPO') env[name] = value;
+  }
+  return { ...env, ...values };
+}
+
+/**
+ * Runs `script` as an ES module in a child Node process, with the TypeScript loader. The timeout ends a child that waits on a
+ * named pipe, so its status is null and the test fails instead of hanging the run.
+ */
+function runChild(script: string, env: NodeJS.ProcessEnv): { status: number | null; stdout: string; detail: string } {
+  const result = spawnSync(process.execPath, ['--import', TSX_LOADER, '--input-type=module', '--eval', script], {
+    encoding: 'utf8',
+    env,
+    timeout: CHILD_TIMEOUT_MS,
+  });
+  return { status: result.status, stdout: result.stdout, detail: result.error?.message ?? result.stderr };
 }
 
 function checkOf(checks: JevCheck[], id: JevCheck['id']): JevCheck {
@@ -569,14 +597,11 @@ describe('the settings file that cannot be read, in the doctor', () => {
     }
   }
 
-  // A named pipe is not waited for: the open does not block, and the file counts as unreadable (win32 has no mkfifo to make one).
-  const NAMED_PIPE: [string, (settingsPath: string) => void] = ['is a named pipe, which is not waited for', (path) => { execFileSync('mkfifo', [path]); }];
   const UNREADABLE: Array<[string, (settingsPath: string) => void]> = [
     ['is not valid JSON', (path) => writeFileSync(path, '{broken')],
     ['cannot be read, because it is a directory', (path) => mkdirSync(path)],
     ['is a JSON array, not an object', (path) => writeFileSync(path, '[]')],
     ['has an env block that is not an object', (path) => writeFileSync(path, JSON.stringify({ env: [KEY] }))],
-    ...(process.platform === 'win32' ? [] : [NAMED_PIPE]),
   ];
 
   it.each(UNREADABLE)('exits 1 with the read error when the settings file %s, and no variable is in the process', async (_case, write) => {
@@ -588,6 +613,37 @@ describe('the settings file that cannot be read, in the doctor', () => {
     ]);
     expect(run.stdout).toEqual([]);
     expect(run.probes).toBe(0);
+  });
+
+  it.skipIf(process.platform === 'win32')('a named pipe as the settings file is not waited for: exits 1 with the same read error and sends no probe', () => {
+    const configDir = mkdtempSync(join(tmpdir(), 'jev-doctor-config-'));
+    try {
+      const settingsPath = join(configDir, 'settings.json');
+      execFileSync('mkfifo', [settingsPath]);
+      const run = runChild(
+        `const { doctorJevCommand } = await import(${JSON.stringify(DOCTOR_URL)});\n` +
+          'const out = [];\nconst err = [];\n' +
+          'console.log = (...args) => out.push(args.map(String).join(" "));\n' +
+          'console.error = (...args) => err.push(args.map(String).join(" "));\n' +
+          'let probes = 0;\n' +
+          'const fetchFn = async () => { probes += 1; return new Response(null, { status: 200 }); };\n' +
+          'const exitCode = await doctorJevCommand({}, undefined, fetchFn);\n' +
+          'process.stdout.write(JSON.stringify({ exitCode, stdout: out, stderr: err, probes }));',
+        childEnv({ CLAUDE_CONFIG_DIR: configDir }),
+      );
+
+      expect(run.status, `the doctor returns (a read that waits for a named pipe never ends): ${run.detail}`).toBe(0);
+      expect(JSON.parse(run.stdout)).toEqual({
+        exitCode: 1,
+        stdout: [],
+        stderr: [
+          `[OMC] Failed to load Jev configuration: settings file ${settingsPath} cannot be read, or is not a JSON object whose env block, if any, is an object`,
+        ],
+        probes: 0,
+      });
+    } finally {
+      rmSync(configDir, { recursive: true, force: true });
+    }
   });
 
   it('exits 1 with the same read error when the variables are also in the process, and sends no probe', async () => {
