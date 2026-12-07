@@ -80,6 +80,7 @@ describe('the exits of the call sites of the request admission', () => {
     expect(record.local_error).toContain('injected: the body is not built');
     expect(record.failure).toBeUndefined();
     expect(mod.failedInRowOf()).toBe(0);
+    expect([...run.files.keys()].filter((path) => /noresp-/.test(path))).toEqual([]);
   }, RUN_MS);
 
   it('a paste request whose deadline has passed before its send gives its admission back', async () => {
