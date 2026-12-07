@@ -3008,10 +3008,13 @@ describe('jev-compaction module: settings fallback for the options of the stages
   it('a blank key with the loopback endpoint only in settings: the point is on and the requests go to that endpoint with no key', async () => {
     const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
     const blank = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: '', HOME: '/home/u' };
-    const { cfg } = await configFor(blank, { OMC_JEV_ENDPOINT: LOOPBACK });
+    // The settings hold a key as well: a blank key in the process environment stays blank, so no key is sent.
+    const settingsEnv = { OMC_JEV_ENDPOINT: LOOPBACK, TYPESAFE_API_KEY: 'k' };
+    const { cfg } = await configFor(blank, settingsEnv);
     expect(cfg.mode).toBe('active');
     expect(cfg.endpoint).toBe(LOOPBACK);
-    const { calls } = await compactOnce(conversation(300, { chars: 400 }), { env: blank, settingsEnv: { OMC_JEV_ENDPOINT: LOOPBACK } });
+    expect(cfg.key).toBe('');
+    const { calls } = await compactOnce(conversation(300, { chars: 400 }), { env: blank, settingsEnv });
     expect(calls.fetch.length).toBeGreaterThan(0);
     for (const call of calls.fetch) {
       expect(call.url).toBe(LOOPBACK);
@@ -3023,11 +3026,26 @@ describe('jev-compaction module: settings fallback for the options of the stages
     const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
     const REMOTE = 'https://api.typesafe.ai/v1/systemone';
     const blank = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: '', HOME: '/home/u' };
-    expect((await configFor(blank, { OMC_JEV_ENDPOINT: REMOTE })).cfg.mode).toBe('off');
-    expect((await configFor(blank)).cfg.mode).toBe('off');
+    // A blank key reads the settings for the endpoint (one read), and a remote endpoint or none stays off.
+    const remote = await configFor(blank, { OMC_JEV_ENDPOINT: REMOTE });
+    expect(remote.cfg.mode).toBe('off');
+    expect(remote.calls.settings).toBe(1);
+    const none = await configFor(blank);
+    expect(none.cfg.mode).toBe('off');
+    expect(none.calls.settings).toBe(1);
     const fromProcess = await configFor({ ...blank, OMC_JEV_ENDPOINT: LOOPBACK }, { OMC_JEV_ENDPOINT: REMOTE });
     expect(fromProcess.cfg.mode).toBe('active');
     expect(fromProcess.cfg.endpoint).toBe(LOOPBACK);
+  });
+
+  it('a blank key is not filled from the settings: a key held only in the settings, with no endpoint, is off and sends nothing', async () => {
+    const blank = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: '', HOME: '/home/u' };
+    const settingsEnv = { TYPESAFE_API_KEY: 'k' };
+    const { cfg } = await configFor(blank, settingsEnv);
+    expect(cfg.key).toBe('');
+    expect(cfg.mode).toBe('off');
+    const { calls } = await compactOnce(conversation(300, { chars: 400 }), { env: blank, settingsEnv });
+    expect(calls.fetch).toHaveLength(0);
   });
 
   it('blockTraces (the lines of moved blocks read as traces by the long replies, the direct replies, the estimate and the words of the user) is on only for the blocks switch active with the point active', async () => {
