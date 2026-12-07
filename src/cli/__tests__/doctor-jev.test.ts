@@ -1,7 +1,9 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createServer, type Server } from 'node:http';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
+import type { AddressInfo } from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseJevConfig } from '../../hooks/jev/config.js';
@@ -47,6 +49,23 @@ function fakeFetch(respond: (init: RequestInit) => Promise<Response> | Response)
 
 function status(response: number): () => Response {
   return () => new Response(null, { status: response });
+}
+
+/** A loopback server that reads each request and answers `status`, with a Location header when `location` is given; `hits` counts its requests. */
+async function listenLoopback(servers: Server[], status: number, location?: string): Promise<{ url: string; hits: () => number }> {
+  let hits = 0;
+  const server = createServer((req, res) => {
+    hits += 1;
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(status, location === undefined ? {} : { location });
+      res.end();
+    });
+  });
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  return { url: `http://127.0.0.1:${port}/v1/systemone`, hits: () => hits };
 }
 
 /** The environment of a child process: the process environment without the Jev variables, then `values`. */
@@ -134,7 +153,24 @@ describe('diagnoseJev', () => {
     const { fetchFn, calls } = fakeFetch(status(302));
     const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn);
     expect(calls[0].init.redirect).toBe('manual');
-    expect(checkOf(checks, 'probe').message).toBe('HTTP 302: redirect not followed, so the key was not sent to the new address');
+    expect(checkOf(checks, 'probe').message).toBe('HTTP 302: redirect not followed, so the probe failed and the key was not sent to the new address');
+  });
+
+  it.each([307, 308])('a %i from a loopback endpoint fails the probe, and the address it names gets no request', async (code) => {
+    const servers: Server[] = [];
+    try {
+      const elsewhere = await listenLoopback(servers, 200);
+      const redirecting = await listenLoopback(servers, code, elsewhere.url);
+      const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: redirecting.url }), fetch);
+      expect(checkOf(checks, 'probe')).toMatchObject({ status: 'warn', message: `HTTP ${code}: redirect not followed, so the probe failed` });
+      expect(redirecting.hits()).toBe(1);
+      expect(elsewhere.hits()).toBe(0);
+    } finally {
+      for (const server of servers) {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
   });
 
   it('reports a network failure by its error code, never by the message', async () => {

@@ -84,6 +84,8 @@ export async function queryJev(
         ...(options.apiKey !== null && !isLoopbackJevEndpoint(options.endpoint) ? { Authorization: `Bearer ${options.apiKey}` } : {}),
       },
       body: JSON.stringify({ state, questions: serializeQuestions(questions), model: options.model ?? JEV_MODEL }),
+      // 'manual' hands back a 3xx reply, which is not ok: it fails the request (HTTP <status>) and is never followed to another address.
+      redirect: 'manual',
       signal: controller.signal,
     }), timeoutPromise]);
     responded = true;

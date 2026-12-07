@@ -217,8 +217,8 @@ function probeCheck(outcome: ProbeOutcome, timeoutMs: number, keySent: boolean):
       id: 'probe',
       status: 'warn',
       message: keySent
-        ? `HTTP ${httpStatus}: redirect not followed, so the key was not sent to the new address`
-        : `HTTP ${httpStatus}: redirect not followed`,
+        ? `HTTP ${httpStatus}: redirect not followed, so the probe failed and the key was not sent to the new address`
+        : `HTTP ${httpStatus}: redirect not followed, so the probe failed`,
     };
   }
   return { id: 'probe', status: 'warn', message: `HTTP ${httpStatus}: the endpoint answered with an error` };

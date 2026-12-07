@@ -3969,6 +3969,8 @@ async function askJev($, cfg, state, questions, deadline, note) {
       // The key goes to a remote endpoint only: a literal loopback address takes none.
       headers: { 'content-type': 'application/json', ...(cfg.key && !isLoopbackJevEndpoint(cfg.endpoint) ? { authorization: `Bearer ${cfg.key}` } : {}) },
       body: wellFormedBody({ model: cfg.model, state, questions }),
+      // 'manual': a 3xx reply is not ok, so the request fails and is never followed to another address.
+      redirect: 'manual',
     });
   } finally {
     release();

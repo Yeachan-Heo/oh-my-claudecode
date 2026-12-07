@@ -793,6 +793,8 @@ export async function resolveRequest(
           questions: serializeQuestions(bound.questions),
           model: resolveJevModel(env),
         }),
+        // 'manual' hands back a 3xx reply, which is not ok: it fails the request and is never followed to another address.
+        redirect: "manual",
         signal: controller.signal,
       }),
       timeoutPromise,

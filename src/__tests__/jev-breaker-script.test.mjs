@@ -1006,6 +1006,20 @@ function runResolver(input, env) {
   });
 }
 
+describe('a redirect of a Jev request is a failed request, never followed', () => {
+  for (const status of [307, 308]) {
+    it(`a ${status} from a literal loopback endpoint with no key: the request fails, and the address it names gets no request`, async () => {
+      const elsewhere = await startStub(() => ({ status: 200 }));
+      const redirecting = await startStub(() => ({ status, headers: { Location: elsewhere.endpoint } }));
+      const env = jevEnv({ TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: redirecting.endpoint });
+      const result = await resolveRequest(request(), env);
+      expect(result.mode).toBe('degraded');
+      expect(redirecting.count()).toBe(1);
+      expect(elsewhere.count()).toBe(0);
+    });
+  }
+});
+
 describe('shared between processes', () => {
   it('after one 429, ten concurrent resolver processes send no request', async () => {
     const stub = await startStub(() => ({ status: 429, headers: { 'Retry-After': '120' } }));

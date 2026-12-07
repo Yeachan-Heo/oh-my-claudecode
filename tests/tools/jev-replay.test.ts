@@ -309,15 +309,15 @@ describe('jev_replay.mjs with two stub endpoints', () => {
     }
   });
 
-  it('does not follow a redirect, so the state reaches only the endpoint named', async () => {
+  it.each([307, 308])('does not follow a %i redirect, so the state reaches only the endpoint named', async (status) => {
     const a = await startStub(A_REPLY);
     const elsewhere = await startStub(A_REPLY);
-    const b = await startStub(() => ({ status: 307, body: {}, redirectTo: elsewhere.url }));
+    const b = await startStub(() => ({ status, body: {}, redirectTo: elsewhere.url }));
     try {
       const r = await replay(runArgs(logFile([row({ n: 1 })]), a.url, b.url));
       expect(r.status, r.stderr).toBe(0);
       expect(elsewhere.seen).toHaveLength(0);
-      expect(r.stderr).toMatch(/endpoint B: requests 1, answered 0, failed http-307 1/);
+      expect(r.stderr).toContain(`endpoint B: requests 1, answered 0, failed http-${status} 1`);
       expect(r.stdout).toBe([HEADER, '\t\tmodel-routing\t', ''].join('\n'));
     } finally {
       await a.close();
