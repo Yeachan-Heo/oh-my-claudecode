@@ -36,7 +36,7 @@ async function listen(status, location) {
 function realTransport(sent) {
   return async (url, init) => {
     sent.push({ url, init });
-    const reply = await fetch(url, init);
+    const reply = await globalThis.fetch(url, init);
     return { ok: reply.ok, status: reply.status, headers: Object.fromEntries(reply.headers), text: await reply.text() };
   };
 }
