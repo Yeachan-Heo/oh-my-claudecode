@@ -51,7 +51,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 
-import { privatePathMask } from "./lib/jev-private-paths.mjs";
+import { privatePathMask, servedModelForLog } from "./lib/jev-private-paths.mjs";
 import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS } from "./lib/jev-points.mjs";
 import { resolveOmcStateRoot } from "./lib/state-root.mjs";
 
@@ -437,16 +437,6 @@ function fnv(text, seed = 0x811c9dc5) {
 export function questionsVersion(questions) {
   const text = JSON.stringify(serializeQuestions(questions ?? {}));
   return fnv(text) + fnv(text, 0x050c5d1f);
-}
-
-/**
- * The response's model for the log: private paths hidden (as a cwd is), on one line, cut to the
- * same 100 characters the compaction record cuts the model to. Null when the body names none.
- */
-function servedModelForLog(model, env) {
-  if (typeof model !== "string" || model === "") return null;
-  const hidden = privatePathMask(env)?.(model) ?? model;
-  return hidden.replace(/\s+/g, " ").trim().slice(0, 100);
 }
 
 /** A string counts by its length, anything else by its JSON text; null and undefined count 0. */

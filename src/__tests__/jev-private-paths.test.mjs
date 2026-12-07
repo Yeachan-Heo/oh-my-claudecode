@@ -9,7 +9,7 @@ import { parse } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { omitSecretLines } from '../../hooks/jev-compaction.mjs';
-import { PRIVATE_PATH_MARKER, privatePathMask } from '../../scripts/lib/jev-private-paths.mjs';
+import { PRIVATE_PATH_MARKER, privatePathMask, servedModelForLog } from '../../scripts/lib/jev-private-paths.mjs';
 import { JevStateMaskError, LINE_EXTENSION, SECRET_LINE, WINDOW_MARGIN, maskJevState } from '../../scripts/lib/jev-state-mask.mjs';
 
 const maskOf = (list, extra = {}) => privatePathMask({ OMC_JEV_COMPACT_PRIVATE_PATHS: list, ...extra });
@@ -130,6 +130,26 @@ describe('privatePathMask: spellings of a listed path', () => {
       expect(omitSecretLines(text, ['kappa-box']), text).not.toBe(text);
       expect(hide(text), text).toContain(M);
     }
+  });
+});
+
+describe('servedModelForLog', () => {
+  it('returns null for a value that is not a non-empty string', () => {
+    expect(servedModelForLog(undefined, {})).toBeNull();
+    expect(servedModelForLog('', {})).toBeNull();
+    expect(servedModelForLog(42, {})).toBeNull();
+  });
+
+  it('removes escape and other control characters and collapses white space, including line breaks', () => {
+    expect(servedModelForLog('jev-2026\u001b[31m.1\u009b\r\nnext\tline', {})).toBe('jev-2026 [31m.1 next line');
+  });
+
+  it('hides a listed private path as the log does', () => {
+    expect(servedModelForLog('jev-2026.1 /vol/acme-ledger/x', { OMC_JEV_COMPACT_PRIVATE_PATHS: '/vol/acme-ledger' })).toBe(`jev-2026.1 ${M}`);
+  });
+
+  it('cuts the name to 100 characters', () => {
+    expect(servedModelForLog('m'.repeat(150), {})).toBe('m'.repeat(100));
   });
 });
 
