@@ -7,13 +7,13 @@
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import process from 'node:process';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, URL } from 'node:url';
 import assert from 'node:assert/strict';
 import { afterAll, describe, it } from 'vitest';
-import { jevLogFiles, rotateJevLog } from '../../scripts/jev-resolve.mjs';
+import { jevLogFiles, jevLogGroups, rotateJevLog } from '../../scripts/jev-resolve.mjs';
 import {
   DEFAULT_HANDOFF_FILE, DEFAULT_LAUNCHER_COMMAND, DEFAULT_TAKEOVER_MARKER, HANDOFF_BLOCK_BYTES, LAUNCHER_ATTEMPT_LIMIT, LAUNCHER_IN_FLIGHT_MS,
   assessMode, handedOverText, handoffFileName, handoffModeTools, handoffStepBytes, handoffSteps, handoffWarnBytes,
@@ -112,6 +112,27 @@ describe('handoff module', () => {
     writeFileSync(join(rotated, 'sessions.jsonl'), JSON.stringify({ session_id: 's14', started_with: { model: 'sonnet', effort: 'high' } }) + '\n');
     assert.equal(successorUseLine({ sessionId: 's13', stateDir, env: { OMC_JEV_LOG_DIR: rotated } }), 'use opus low');
     assert.equal(successorUseLine({ sessionId: 's14', stateDir, env: { OMC_JEV_LOG_DIR: rotated } }), 'use sonnet high');
+  });
+
+  it('successor use line: the archives of one second are one group, and the row with the latest time wins whatever the process ID', () => {
+    const journal = tempDir();
+    const stateDir = join(journal, 'state');
+    const env = { OMC_JEV_LOG_DIR: journal };
+    // Process 9 holds the earlier row of s20 and the later one of s21; process 10, the larger ID, holds the reverse. s22 has a row
+    // without a time in 9 and a timed one in 10: the timed row wins.
+    writeFileSync(join(journal, 'sessions-20261101-120000-9.jsonl'), [
+      JSON.stringify({ ts: '2026-11-01T12:00:01.000Z', session_id: 's20', started_with: { model: 'opus', effort: 'low' } }),
+      JSON.stringify({ ts: '2026-11-01T12:00:06.000Z', session_id: 's21', started_with: { model: 'sonnet', effort: 'high' } }),
+      JSON.stringify({ session_id: 's22', started_with: { model: 'opus', effort: 'max' } }),
+    ].join('\n') + '\n');
+    writeFileSync(join(journal, 'sessions-20261101-120000-10.jsonl'), [
+      JSON.stringify({ ts: '2026-11-01T12:00:05.000Z', session_id: 's20', started_with: { model: 'haiku', effort: 'high' } }),
+      JSON.stringify({ ts: '2026-11-01T12:00:02.000Z', session_id: 's21', started_with: { model: 'opus', effort: 'low' } }),
+      JSON.stringify({ ts: '2026-11-01T12:00:03.000Z', session_id: 's22', started_with: { model: 'haiku', effort: 'low' } }),
+    ].join('\n') + '\n');
+    assert.equal(successorUseLine({ sessionId: 's20', stateDir, env }), 'use haiku high');
+    assert.equal(successorUseLine({ sessionId: 's21', stateDir, env }), 'use sonnet high');
+    assert.equal(successorUseLine({ sessionId: 's22', stateDir, env }), 'use haiku low');
   });
 
   it('texts of the warning, the refusal and the handed-over denial, and the handoff steps', () => {
@@ -254,6 +275,27 @@ describe('handoff module', () => {
     assert.deepEqual(jevLogFiles(logDir, 'sessions', second + 999), [archive]);
     assert.deepEqual(jevLogFiles(logDir, 'sessions', second + 1000), []);
     assert.deepEqual(jevLogFiles(logDir, 'sessions', second), [archive]);
+  });
+
+  it('jevLogGroups: the live file alone, then one group per stamp, newest first, and the archives of one stamp together', () => {
+    const logDir = tempDir();
+    for (const name of [
+      'sessions.jsonl',
+      'sessions-20261101-120000-9.jsonl',
+      'sessions-20261101-120000-10.jsonl',
+      'sessions-20261101-120500-3.jsonl',
+      'sessions-20261031-235959-4.jsonl',
+      'sessions-20261101-120000-x.jsonl',
+    ]) writeFileSync(join(logDir, name), '');
+    // the order inside a group is not asserted: the name gives no time between the archives of one stamp
+    assert.deepEqual(jevLogGroups(logDir, 'sessions').map((group) => group.map((file) => basename(file)).sort()), [
+      ['sessions.jsonl'],
+      ['sessions-20261101-120500-3.jsonl'],
+      ['sessions-20261101-120000-10.jsonl', 'sessions-20261101-120000-9.jsonl'],
+      ['sessions-20261031-235959-4.jsonl'],
+    ]);
+    assert.equal(jevLogFiles(logDir, 'sessions').length, 5);
+    assert.equal(basename(jevLogFiles(logDir, 'sessions')[0]), 'sessions.jsonl');
   });
 
   it('the refusal text names why the launcher is refused', () => {

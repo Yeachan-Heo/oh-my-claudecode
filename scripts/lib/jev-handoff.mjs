@@ -17,7 +17,7 @@ import { createHash } from 'crypto';
 import { existsSync, lstatSync, openSync, readFileSync, readSync, closeSync, statSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
 import { acquireStateFileLockAtPathSync, atomicWriteFileSync, releaseStateFileLockSync } from './atomic-write.mjs';
-import { jevLogFiles, resolveJevTimeoutMs } from '../jev-resolve.mjs';
+import { jevLogFiles, jevLogGroups, resolveJevTimeoutMs } from '../jev-resolve.mjs';
 import { denialLogDir, writeDenialRow } from './jev-denial-counter.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 import { parseUseMarker, USE_MARKER_EFFORTS } from './jev-routing.mjs';
@@ -255,6 +255,29 @@ function buildUseLine(model, effort) { // the syntax is checked by parseUseMarke
   return marker.active && marker.model === model && (marker.effort ?? '') === effort ? line : '';
 }
 
+// The row of one session among the files of one group of the launcher journal (jevLogGroups): the one with the latest time. The
+// rows are compared by their `ts`, which the launcher writes as ISO UTC; a row without a readable time loses to a timed row, and
+// among rows of equal time the one read later wins. The name of a file gives no order here.
+function latestSessionRow(group, sessionId) {
+  let best;
+  let bestAt = -Infinity;
+  for (const file of group) {
+    for (const line of readFileSync(file, 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      let row;
+      try { row = JSON.parse(line); } catch { continue; }
+      if (row?.session_id !== sessionId) continue;
+      const at = Date.parse(row.ts);
+      const time = Number.isFinite(at) ? at : -Infinity;
+      if (best === undefined || time >= bestAt) {
+        best = row;
+        bestAt = time;
+      }
+    }
+  }
+  return best;
+}
+
 // The `use` line of the successor. (i) the row of sessions.jsonl with this session_id (the log in the Jev log directory, a
 // row written by jev-session.mjs): started_with.model, and when empty model.to; the effort of started_with.effort, then
 // effort.to; unknown or `max` gives a line without the effort (parseUseMarker refuses max). (ii) fallback: the model field of
@@ -265,21 +288,15 @@ export function successorUseLine({ sessionId, transcriptPath, stateDir, env = pr
   let effort = '';
   try {
     if (typeof sessionId === 'string' && sessionId) {
-      // The live journal of the launcher and its rotated archives, newest first: the last row of this session wins.
-      for (const file of jevLogFiles(denialLogDir(stateDir, env), 'sessions')) {
-        const rows = readFileSync(file, 'utf8').trim().split('\n').filter(Boolean);
-        let found = false;
-        for (let i = rows.length - 1; i >= 0; i--) {
-          let row; // the last row of this session (a start or a fallback, both have started_with/model.to)
-          try { row = JSON.parse(rows[i]); } catch { continue; }
-          if (row?.session_id !== sessionId) continue;
-          model = String(row?.started_with?.model || row?.model?.to || '');
-          const rawEffort = String(row?.started_with?.effort || row?.effort?.to || '');
-          effort = USE_MARKER_EFFORTS.includes(rawEffort) ? rawEffort : '';
-          found = true;
-          break;
-        }
-        if (found) break;
+      // The live journal of the launcher and its rotated archives, group by group, newest first: the last row of this session, by
+      // its time, decides (a start or a fallback, both have started_with/model.to), and the first group that holds a row of it gives it.
+      for (const group of jevLogGroups(denialLogDir(stateDir, env), 'sessions')) {
+        const row = latestSessionRow(group, sessionId);
+        if (!row) continue;
+        model = String(row.started_with?.model || row.model?.to || '');
+        const rawEffort = String(row.started_with?.effort || row.effort?.to || '');
+        effort = USE_MARKER_EFFORTS.includes(rawEffort) ? rawEffort : '';
+        break;
       }
     }
   } catch { /* reading the journal must not stop the hook */ }
