@@ -39,8 +39,9 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together, the $[.
 // 'ambiguous' marks an arithmetic expression that bash may read two ways or cannot end: the end of $[...], $((...)) or (( )) differs
 // when an apostrophe is a quote and when it is data, or one reading finds no end (for $((...)) and (( )): the scan reaches
 // ARITH_SCAN_MAX characters, the budget or the end of the text first). It also marks a backslash-newline inside $[, $(( or ((, or
-// between $ and ', which bash joins before it reads the opener (or the ANSI-C word) and this lexer does not. The parse keeps the reading
-// with the apostrophe as data.
+// between $ and ', which bash joins before it reads the opener (or the ANSI-C word) and this lexer does not. For $(( and (( it marks
+// a backslash-newline in the text read for the end, between the two closing parentheses too, which bash joins into the end. $[ needs
+// no such mark: its end is one ']'. The parse keeps the reading with the apostrophe as data.
 // ---------------------------------------------------------------------------------------------------------------------------
 
 const BASH_META = new Set([' ', '\t', '\n', ';', '&', '|', '<', '>', '(', ')']);
@@ -118,8 +119,8 @@ class BashLexer {
       const atCommand = !prev || prev.type === 'op' || (prev.type === 'word' && RESERVED_BEFORE_COMMAND.has(wordText(prev)));
       const arithOpen = c === '(' && (atCommand || (prev?.type === 'word' && wordText(prev) === 'for'));
       if (arithOpen && s[this.i + 1] === '(') {
-        const { end, quotedEnd } = this.arithmeticReadings(this.i + 2);
-        if (end === null || quotedEnd === null || end !== quotedEnd) this.errors.push({ kind: 'ambiguous', what: '((', start: this.i });
+        const { end, quotedEnd, joined } = this.arithmeticReadings(this.i + 2);
+        if (end === null || quotedEnd === null || end !== quotedEnd || joined) this.errors.push({ kind: 'ambiguous', what: '((', start: this.i });
         if (end > 0) {
           const from = this.i;
           this.i = end;
@@ -400,8 +401,8 @@ class BashLexer {
     const d = s[this.i + 1];
     if (d === '(') {
       if (s[this.i + 2] === '(') {
-        const { end, quotedEnd } = this.arithmeticReadings(this.i + 3);
-        if (end === null || quotedEnd === null || end !== quotedEnd) this.errors.push({ kind: 'ambiguous', what: '$((', start });
+        const { end, quotedEnd, joined } = this.arithmeticReadings(this.i + 3);
+        if (end === null || quotedEnd === null || end !== quotedEnd || joined) this.errors.push({ kind: 'ambiguous', what: '$((', start });
         if (end > 0) {
           this.i = end;
           return { kind: 'arith', text: s.slice(start + 3, end - 2), start, end, closed: true, parts: this.arithParts(start + 3, end - 2) };
@@ -431,13 +432,24 @@ class BashLexer {
   // The two ends of the arithmetic expression that starts at from, read twice: with an apostrophe as data (end, the reading the
   // parse keeps) and as a quote (quotedEnd). Each is the index after '))', -1 when the (( are two subshells, or null when the text
   // ends first: at the scan limit, at the budget or at the end of the text. The reads charge the characters they scan to the budget (the
-  // backtick texts a read holds are charged by their own scans), so a run of thousands of '(' stays linear.
+  // backtick texts a read holds are charged by their own scans), so a run of thousands of '(' stays linear. joined: a backslash-newline
+  // starts in the text read for the end (from to the character after the first ')', both included), so it is inside the expression or
+  // between its two ')'. bash joins it before it reads the end and this lexer does not, so the caller refuses the text as ambiguous. The
+  // ends themselves are not changed.
   arithmeticReadings(from) {
     const stop = Math.min(this.n, from + ARITH_SCAN_MAX, from + Math.max(0, this.arithBudget));
     const data = this.arithEnd(from, stop, true);
     const quote = this.arithEnd(from, stop, false);
     this.arithBudget -= data.read + quote.read;
-    return { end: data.end, quotedEnd: quote.end };
+    const joined = this.joinedIn(from, from + Math.max(data.read, quote.read));
+    return { end: data.end, quotedEnd: quote.end, joined };
+  }
+
+  // True when a backslash-newline starts at an index from..to of the text (both included).
+  joinedIn(from, to) {
+    const s = this.s;
+    for (let k = from; k <= to; k++) if (s[k] === '\\' && s[k + 1] === '\n') return true;
+    return false;
   }
 
   // One reading of arithmeticReadings: the body is read as matched() reads it (quotes, backticks, $(...) and backslashes in both
@@ -494,7 +506,8 @@ class BashLexer {
   // in the text and does not read its quotes as quotes. The brackets are counted, so the ']' that ends it is the one that is not inside
   // a double-quoted string, an expansion or a nested [...]. Bash may read an apostrophe as a quote while it looks for that ']', so the end
   // is found a second time with the apostrophe as a quote. When the two ends differ, or one reading finds no end, the expression is
-  // ambiguous: the parse keeps the reading with the apostrophe as data and records an 'ambiguous' error.
+  // ambiguous: the parse keeps the reading with the apostrophe as data and records an 'ambiguous' error. A backslash-newline inside
+  // needs no check here: the end is one ']', which no backslash-newline can split, and matched() reads an escape as bash does.
   bracket() {
     const s = this.s;
     const start = this.i;

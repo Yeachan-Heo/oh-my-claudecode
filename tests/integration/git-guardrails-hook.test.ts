@@ -429,6 +429,8 @@ describe('git-guardrails hook', () => {
     'echo $[x+1]',
     '(cd x && ls)',
     '( (ls) )',
+    // A backslash-newline after an expression, outside the text read for its end, is not part of the expression: the command passes.
+    'echo $((1+2)) \\\n ls',
     // A ')' inside a backtick text of an expression is text in both readings: the expression ends at the last '))' and nothing is ambiguous.
     "echo $(( `echo ')'` ))",
     // An apostrophe inside a substitution in double quotes is text of the substitution: both readings end at the same '))'.
@@ -499,6 +501,12 @@ describe('git-guardrails hook', () => {
     // A ')' inside a backtick text of an expression, and a backslash-escaped ')', are read the same in both readings: the substitution after them runs.
     ["echo $(( `echo ')'` $(git push origin main) ))", 'git push'],
     ["echo $(( a\x5c)) $(git push origin main) ))", 'git push'],
+    // A backslash-newline between the two ')' that close $(( or (( is joined by bash into '))': the expression ends after the quoted text and the
+    // substitution in it runs. This lexer does not join it, so the text is refused where the end is read (the same for (( ).
+    ["echo $(( '$(git push origin main)' )\\\n)", 'ambiguous arithmetic end to inspect'],
+    ["(( '$(git push origin main)' )\\\n)", 'ambiguous arithmetic end to inspect'],
+    // Over-block, no push here: a backslash-newline inside an expression is refused by the same rule (bash runs nothing in this text).
+    ['echo $((1+\\\n2))', 'ambiguous arithmetic end to inspect'],
   ])('blocks %s', async (command, label) => {
     const result = await runHook(command, enabled);
     expect(result.code).toBe(2);

@@ -170,6 +170,19 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash('(\\\n( 1 ))').errors).toContainEqual({ kind: 'ambiguous', what: '((', start: 0 });
   });
 
+  it('refuses a backslash-newline in the text read for the end of $(( or (( as ambiguous: bash joins it into the end, this lexer does not', () => {
+    // Between the two ')' that close the expression the apostrophe as data and the apostrophe as a quote both end at the backslash, so there is
+    // no end and the lexer falls back to a subshell. bash joins the backslash-newline, ends the expression at '))' and runs the substitution after the quote.
+    expect(tokenizeBash("echo $(( '$(git push origin main)' )\\\n)").errors).toContainEqual({ kind: 'ambiguous', what: '$((', start: 5 });
+    expect(tokenizeBash("(( '$(git push origin main)' )\\\n)").errors).toContainEqual({ kind: 'ambiguous', what: '((', start: 0 });
+    // Inside the expression the same rule refuses it (a cost: bash runs nothing here). A backslash-newline after the expression is not in its text.
+    expect(tokenizeBash('echo $((1+\\\n2))').errors).toContainEqual({ kind: 'ambiguous', what: '$((', start: 5 });
+    expect(tokenizeBash('echo $((1+2)) \\\n ls').errors).toEqual([]);
+    expect(tokenizeBash('((i++)); echo $((1+2))').errors).toEqual([]);
+    // $[...] has no such check: its end is one ']' that a backslash-newline cannot split.
+    expect(tokenizeBash('echo $[1\\\n+2]').errors).toEqual([]);
+  });
+
   it("refuses a backslash-newline between $ and an apostrophe as ambiguous: bash joins them and reads $'...' as ANSI-C", () => {
     // Joined, bash reads the ANSI-C word $'...' with two escaped quotes, so the $(git push origin main) after it is a live substitution.
     expect(tokenizeBash("echo $\x5c\n'\x5c'\x5c'' $(git push origin main) \x5c'").errors).toContainEqual({ kind: 'ambiguous', what: "$'", start: 5 });
