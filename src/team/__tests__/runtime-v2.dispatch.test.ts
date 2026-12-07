@@ -3755,6 +3755,56 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(retryCalls).toBe(0);
   });
 
+  it('gives a grok worker whose provider still runs one bounded engaged recheck', async () => {
+    vi.useFakeTimers();
+    const policy = getWorkerStartupEvidencePolicy('grok');
+    const startedAt = Date.now();
+    let hasEvidence = false;
+    setTimeout(() => { hasEvidence = true; }, 31_500);
+    const evidencePromise = settleStartupEvidence(
+      policy,
+      budgetMs => waitForStartupEvidenceBudget(async () => hasEvidence, budgetMs),
+      undefined,
+      async () => 'busy',
+    );
+    let settled = false;
+    void evidencePromise.finally(() => { settled = true; });
+
+    await vi.advanceTimersByTimeAsync(31_499);
+    expect(settled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(evidencePromise).resolves.toEqual({ settled: true, paneBusy: true });
+    expect(Date.now() - startedAt).toBe(31_500);
+    expect(policy).toMatchObject({
+      initialBudgetMs: 30_000,
+      engagedPaneRecheckBudgetMs: 30_000,
+      resubmitAttempts: 0,
+    });
+  });
+
+  it('fails a grok worker fast once its provider exits, without engaged grace', async () => {
+    vi.useFakeTimers();
+    const policy = getWorkerStartupEvidencePolicy('grok');
+    const startedAt = Date.now();
+    let providerExited = false;
+    setTimeout(() => { providerExited = true; }, 2_000);
+    const evidencePromise = settleStartupEvidence(
+      policy,
+      budgetMs => waitForStartupEvidenceBudget(async () => false, budgetMs, 250, async () => providerExited),
+      undefined,
+      async () => (providerExited ? 'dead' : 'busy'),
+    );
+    let settled = false;
+    void evidencePromise.finally(() => { settled = true; });
+
+    await vi.advanceTimersByTimeAsync(2_500);
+
+    expect(settled).toBe(true);
+    await expect(evidencePromise).resolves.toEqual({ settled: false, paneBusy: false });
+    expect(Date.now() - startedAt).toBeLessThan(3_000);
+  });
+
   it.each(['idle', 'unknown', 'dead'] as const)(
     'does not grant Cursor engaged grace for a %s pane or treat it as evidence',
     async activity => {
@@ -3993,6 +4043,76 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     },
   );
+
+  it('keeps a grok worker whose provider still runs alive for evidence at 31.5s without teardown', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    cwd = await mkdtempFixture('omc-runtime-v2-grok-engaged-late-');
+    await useActualModelContractLaunchBuilder();
+    mocks.autoStartupEvidence = false;
+    const evidenceWaitGate = deferred<void>();
+    const activityProbeGate = deferred<void>();
+    const evidenceWriteGate = deferred<void>();
+    mocks.startupProviderExited.mockImplementation(async () => {
+      evidenceWaitGate.resolve();
+      return false;
+    });
+    mocks.probeStartupPaneActivity.mockImplementation(async (context: {
+      attempt: { attempt_id: string; team_name: string; worker_name: string };
+    }) => {
+      setTimeout(() => {
+        void (async () => {
+          await mkdir(absPath(cwd, TeamPaths.workerDir(context.attempt.team_name, context.attempt.worker_name)), {
+            recursive: true,
+          });
+          await writeFile(absPath(cwd, TeamPaths.workerStatus(
+            context.attempt.team_name,
+            context.attempt.worker_name,
+          )), JSON.stringify({
+            state: 'working',
+            current_task_id: '1',
+            updated_at: new Date().toISOString(),
+            launch_attempt_id: context.attempt.attempt_id,
+          }), 'utf8');
+        })().then(evidenceWriteGate.resolve, evidenceWriteGate.reject);
+      }, 1_500);
+      activityProbeGate.resolve();
+      return 'busy';
+    });
+
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const startedAt = Date.now();
+    let startPromise: ReturnType<typeof startTeamV2> | undefined;
+    try {
+      startPromise = startTeamV2({
+        teamName: 'dispatch-team',
+        workerCount: 1,
+        agentTypes: ['grok'],
+        tasks: [{ subject: 'Dispatch test', description: 'Verify delayed grok startup evidence' }],
+        cwd,
+      });
+
+      await awaitGateOrRecoveryFailure(evidenceWaitGate.promise, startPromise, 'startup evidence wait');
+      await flushRealIo();
+      await vi.advanceTimersByTimeAsync(30_000);
+      await flushRealIo();
+      await awaitGateOrRecoveryFailure(activityProbeGate.promise, startPromise, 'startup activity probe');
+      await vi.advanceTimersByTimeAsync(1_500);
+      await awaitGateOrRecoveryFailure(evidenceWriteGate.promise, startPromise, 'startup evidence');
+      await flushRealIo();
+      await vi.advanceTimersByTimeAsync(250);
+
+      const runtime = await startPromise;
+      expect(runtime.startupFailures ?? []).toEqual([]);
+      expect(runtime.config.workers[0]?.assigned_tasks).toEqual(['1']);
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(31_500);
+      expect(mocks.probeStartupPaneActivity).toHaveBeenCalledTimes(1);
+      expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+      const requests = await listDispatchRequests('dispatch-team', cwd, { kind: 'inbox' });
+      expect(requests[0]).toMatchObject({ status: 'notified', last_reason: 'prompt_mode_worker_confirmed' });
+    } finally {
+      if (startPromise) await startPromise;
+    }
+  });
 
   it.each(['codex', 'cursor'] as const)(
     'rejects stale %s evidence during busy grace and fails closed within the bounded override',
