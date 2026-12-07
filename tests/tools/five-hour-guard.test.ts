@@ -2082,7 +2082,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it.skipIf(!IS_WINDOWS)('on Windows a drive letter is no PATH separator: a parameter right after a drive, the extended-length and device prefixes, and a name relative to the working directory of a drive (C:audit, C:sub/audit, C:sub backslash audit, C: then two dots and a name) are refused as a file of the guard, and the command is not read to its end', () => {
+  it.skipIf(!IS_WINDOWS)('on Windows a drive letter is no PATH separator: a parameter right after a drive, the extended-length and device prefixes, and a name relative to the working directory of a drive (C:audit, C:sub/audit, C:sub\\audit, C:..\\hooks\\sub\\audit) are refused as a file of the guard, and the command is not read to its end', () => {
     const f = fixture('win-drive-param', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const dir = join(f.dir, 'hooks');
     mkdirSync(join(dir, 'sub'), { recursive: true });
@@ -2106,7 +2106,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       [`${drive}audit`, audit],
       [`${drive}sub/audit`, sub],
       [`'${drive}sub${bs}audit'`, sub],
-      [`'${drive}..${bs}hooks${bs}audit'`, audit],
+      [`'${drive}..${bs}hooks${bs}sub${bs}audit'`, sub],
     ];
     for (const [form, state] of forms) {
       writeBeside(f, `cat ${form}`);
@@ -2117,6 +2117,46 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       expect(readText(audit), `${form}: the program is intact`).toBe(program);
       expect(readText(sub), `${form}: the program is intact`).toBe(program);
     }
+  });
+
+  it.skipIf(!IS_WINDOWS)('on Windows a relative name of a drive is refused only when its last parts name a file of the guard: C:inny/audit with the guard file in hooks\\sub\\audit, and C:..\\inny\\audit (quoted) with the guard file in hooks\\audit, are no refusal and the command is read to its end', () => {
+    const bs = String.fromCharCode(92);
+    const cases: Array<{ tail: string; state: string[]; quoted: boolean }> = [
+      { tail: 'inny/audit', state: ['sub', 'audit'], quoted: false },   // a name of the drive with a forward slash: the parts inny and audit name no file of the guard
+      { tail: `..${bs}inny${bs}audit`, state: ['audit'], quoted: true },   // one directory up: the name is inny\\audit, and the trailing audit alone is no reason to refuse it
+    ];
+    for (const [i, c] of cases.entries()) {
+      const f = fixture(`win-drive-relative-ok-${i}`, { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+      const dir = join(f.dir, 'hooks');
+      mkdirSync(join(dir, 'sub'), { recursive: true });
+      const native = dir.replace(/\//g, bs);
+      const drive = native.slice(0, 2);
+      const word = `${drive}${c.tail}`;
+      const shown = c.quoted ? `'${word}'` : word;
+      writeBeside(f, `cat ${shown}`);
+      writeConfig(f, { state_file: join(dir, ...c.state) });
+      const r = runSync(GUARD, guardArgs(f, ['--once']));
+      expect(r.status, `${shown}: ${r.stdout}${r.stderr}`).toBe(0);
+      expect(`${r.stdout}${r.stderr}`, shown).not.toMatch(/not read to its end/);
+    }
+  });
+
+  it.skipIf(!IS_WINDOWS)('on Windows a drive entry with no separator in the PATH of settings.json (C:bin) is the working directory of that drive, which only the session knows: the PATH is unknown, so a file of the guard named by a bare word after a cd is not read past', () => {
+    const f = fixture('win-settings-drive-entry', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const dir = join(f.dir, 'hooks');
+    mkdirSync(dir);
+    const audit = join(dir, 'audit');
+    const program = '# the program of another hook\n';
+    writeFileSync(audit, program, 'utf8');
+    const bs = String.fromCharCode(92);
+    const native = dir.replace(/\//g, bs);   // the directory of the test with the separators Windows writes, as a second entry that exists
+    const drive = native.slice(0, 2);
+    writeFileSync(f.settings, JSON.stringify({ env: { PATH: `${drive}bin;${native}` }, hooks: { PreToolUse: [guardEntry(f), { matcher: 'Bash', hooks: [{ type: 'command', command: `cd ${dir} && audit` }] }] } }), 'utf8');
+    writeConfig(f, { state_file: audit });
+    const r = runSync(GUARD, guardArgs(f, ['--once']));
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr, 'the PATH of the settings with C:bin is unknown, so the command is not read to its end').toMatch(/not read to its end/);
+    expect(readText(audit), 'the program is intact').toBe(program);
   });
 
   it.skipIf(!IS_WINDOWS)('on Windows a PATH in the form Git Bash writes (/c/...) is read as the drive, and an entry of the MSYS tree (/usr/bin) makes the PATH unknown: a file of the guard named by a bare word is refused where the directory of the drive holds it before the program, and not read past where the PATH is unknown', () => {

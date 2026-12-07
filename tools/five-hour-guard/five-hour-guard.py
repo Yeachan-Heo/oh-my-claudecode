@@ -451,14 +451,19 @@ def path_entries(text):
 
 def settings_path(text):
     """The PATH that settings.json gives, in the form path_entries reads. On Windows its entries are split at os.pathsep (';', the form the system
-    writes), and each drive entry is written as /c/... as the shell writes it in the text of a command. Elsewhere it is unchanged."""
+    writes), and each drive entry with a separator after the drive is written as /c/... as the shell writes it in the text of a command.
+    An entry with a colon that is not such a drive entry (`C:bin`, the working directory of that drive, which only the session knows; or a
+    colon in the middle of an entry) gets a backslash in front: path_entries would split it at the colon, and the backslash makes
+    unreadable_entry refuse the first piece. Elsewhere it is unchanged."""
     if os.name != 'nt':
         return text
     entries = []
     for d in text.split(os.pathsep):
-        m = re.fullmatch(r'([A-Za-z]):([\\/].*)', d, re.DOTALL)   # a drive with a separator after it; `C:` or `C:bin` names the working directory of that drive and stays as it is
+        m = re.fullmatch(r'([A-Za-z]):([\\/][^:]*)', d, re.DOTALL)
         if m:
             entries.append('/' + m.group(1).lower() + m.group(2).replace('\\', '/'))
+        elif ':' in d:
+            entries.append('\\' + d)
         else:
             entries.append(d)
     return ':'.join(entries)
@@ -466,12 +471,9 @@ def settings_path(text):
 
 def unreadable_entry(entry):
     """On Windows an entry that starts with a slash or a backslash (after path_entries) is no drive: `/usr/bin` names a directory of the MSYS
-    tree, and `\\x` one of the drive of the session, which the scan does not place. A PATH with such an entry is not known, and so is one with a colon after its drive (`C:/a:/b`, a list that was split at ';'). A drive with no separator after it (`C:`, `C:bin`) names the working directory of that drive, which only the session knows: unknown too. Always False elsewhere."""
-    if os.name != 'nt':
-        return False
-    if re.match(r'[A-Za-z]:(?![\\/])', entry):
-        return True
-    return entry[:1] in ('/', '\\') or ':' in (entry[2:] if re.match(r'[A-Za-z]:', entry) else entry)
+    tree, `\\x` one of the drive of the session, and `\\C` the working directory of drive C that settings_path marks for `C:bin` (the scan
+    places neither). A PATH with such an entry is not known. Always False elsewhere."""
+    return os.name == 'nt' and entry[:1] in ('/', '\\')
 
 
 def path_known(path_values, path_unknown, settled):
