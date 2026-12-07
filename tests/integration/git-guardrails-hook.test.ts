@@ -272,10 +272,15 @@ describe('git-guardrails hook', () => {
     // The apostrophe is data inside ${...} and $[...] in a here-document body and in a double-quoted string.
     ["cat <<EOF\n${x:-it's $(git push origin main)}\nEOF", 'git push'],
     ["cat <<EOF\n${x:-'$(git push origin main)'}\nEOF", 'git push'],
-    ['echo "${x:-it\'s $(git push origin main)}"', 'git push'],
-    ["cat <<EOF\n$[ \"]\" $(git push origin main) ]\nEOF", 'git push'],
-    ['echo "$(( "1" + $(git push origin main) ))"', 'git push'],
-    ['echo "$[ "1" + $(git push origin main) ]"', 'git push'],
+    // The apostrophe is in a here-document body, so the splitter is blind after it: only the second detector finds these.
+    ["cat <<EOF\ndon't\nEOF\necho \"${x:-it's $(git push origin main)}\"", 'git push'],
+    ["cat <<EOF\ndon't $[ \"]\" $(git push origin main) ]\nEOF", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\necho $(( \"1\" + $(git push origin main) ))", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\necho $[ \"1\" + $(git push origin main) ]", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\necho $[ $(echo ']'; git push origin main) ]", 'git push'],
+    // A process substitution in an array assignment runs its command: the group's words are read, not only the substitutions.
+    ["cat <<EOF\ndon't\nEOF\na=(<(git push origin main))", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(>(git push origin main))", 'git push'],
     // A nest deeper than the tokenizer limit is refused: the guard cannot read its end. The label names the reason.
     [`cat <<EOF\ndon't\nEOF\necho ${'$('.repeat(65)}git push origin main${')'.repeat(65)}`, 'nest too deep to inspect'],
   ];
@@ -368,10 +373,11 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toContain('blocked "nest too deep to inspect"');
   });
 
-  it('refuses a substitution nest deeper than the tokenizer limit that holds git push', async () => {
+  // The splitter reads a nest of any depth, so a git command in it is found first and keeps its own label.
+  it('blocks a substitution nest deeper than the tokenizer limit that holds git push with the splitter label', async () => {
     const result = await runHook(`echo ${'$('.repeat(70)}git push${')'.repeat(70)}`, enabled);
     expect(result.code).toBe(2);
-    expect(result.stderr).toContain('blocked "nest too deep to inspect"');
+    expect(result.stderr).toContain('blocked "git push"');
   });
 
   // The apostrophe of a here-document body hides the rest of the line from the splitter, so only the second detector can see

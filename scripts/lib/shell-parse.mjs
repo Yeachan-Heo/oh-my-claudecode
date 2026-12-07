@@ -496,6 +496,19 @@ class BashLexer {
         if (c === "'") { flush(); parts.push(this.single()); continue; }
         if (c === '"') { flush(); parts.push(this.double(false)); continue; }
         if (c === '`') { flush(); parts.push(this.backtick()); continue; }
+        // A process substitution starts a word, as in word(): after the group's '(' or after a blank. Bash runs it, so its commands are read.
+        if ((c === '<' || c === '>') && s[this.i + 1] === '(' && /[\s(]/.test(s[this.i - 1])) {
+          flush();
+          const p = { kind: 'procsub', op: c + '(', start: this.i };
+          this.i += 2;
+          const inner = this.nested();
+          p.tokens = inner.tokens;
+          p.closed = inner.closed && s[this.i] === ')';
+          if (p.closed) this.i++;
+          p.end = this.i;
+          parts.push(p);
+          continue;
+        }
         if (c === '$') {
           if (s[this.i + 1] === "'") { flush(); parts.push(this.ansi()); continue; }
           const at = this.i;

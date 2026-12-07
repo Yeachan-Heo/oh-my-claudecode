@@ -301,10 +301,11 @@ describe('shell checks: helpers', () => {
     for (const text of no) expect(lib.ansiProducesCarriageReturn(text), text).toBe(false);
   });
 
-  it('does not extend the carriage-return refusal to the words of an array assignment (not measured on Git Bash)', () => {
-    // The measured forms are the substitutions and parameters of double quotes. A $'\r' inside a group is not refused.
+  it('does not extend the carriage-return refusal to array assignments, extglob groups or arithmetic expansions (not measured on Git Bash)', () => {
+    // The measured forms are the substitutions and parameters of double quotes. A $'\r' inside a group or an arithmetic expansion is not refused.
     expect(lib.findCrParserBug('echo "$(a) $(b a=($\'\\r\'))"')).toBeNull();
     expect(lib.findCrParserBug('echo "$(a) $(b a=(x))"')).toBeNull();
+    expect(lib.findCrParserBug('echo "$(a) $(b $(( $(printf $\'\\r\') )))"')).toBeNull();
   });
 
   it('masks secrets and keeps ordinary paths', () => {

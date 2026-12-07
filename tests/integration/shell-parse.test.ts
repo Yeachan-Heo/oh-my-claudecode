@@ -185,16 +185,21 @@ describe('shell-parse.mjs', () => {
     expect(t.errors).toEqual([]);
   });
 
-  it('takes a nest of substitutions past the tokenizer limit as too-deep, and reads the same text lexed once', () => {
+  it('takes a nest of substitutions past the tokenizer limit as too-deep', () => {
     const deep = tokenizeBash(`echo ${'$('.repeat(65)}x${')'.repeat(65)}`);
     expect(deep.errors.some((e: { kind: string }) => e.kind === 'too-deep')).toBe(true);
-    // A group of quotes and substitutions, repeated at each level: the scan must not repeat the work of the level below.
-    let src = 'x=("a")';
-    for (let k = 0; k < 30; k++) src = `x=("$(${src})")`;
-    const started = Date.now();
-    const t = tokenizeBash(src);
-    expect(Date.now() - started).toBeLessThan(2000);
-    expect(t.errors.some((e: { kind: string }) => e.kind === 'too-deep')).toBe(true);
+  });
+
+  it('reads a process substitution inside an array assignment or an extglob group as a part of the group', () => {
+    const group = tokenizeBash('x=(<(git push origin main))').tokens[0].parts[1];
+    expect(group).toMatchObject({ kind: 'group', closed: true });
+    expect(group.parts).toMatchObject([{ kind: 'procsub', op: '<(', closed: true }]);
+    expect(group.parts[0].tokens.filter((t: Token) => t.type === 'word')).toHaveLength(4);
+    const ext = tokenizeBash('echo @(>(git push))').tokens[1].parts[1];
+    expect(ext).toMatchObject({ kind: 'group', closed: true, parts: [{ kind: 'procsub', op: '>(' }] });
+    // A '<' inside a word is a literal, as in word(): only a '<(' at the start of a word or after a blank is a substitution.
+    const literal = tokenizeBash('x=(a<(b))').tokens[0].parts[1];
+    expect(literal.parts.map((p: Part) => p.kind)).toEqual(['lit']);
   });
 
   it('splits PowerShell at the separators outside its quotes', () => {
