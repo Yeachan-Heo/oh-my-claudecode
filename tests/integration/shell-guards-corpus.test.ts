@@ -302,10 +302,11 @@ describe('shell guards corpus', () => {
     expect(String(corpus.meta.splitDivergence.permissionHandler)).toContain('not observable');
   });
 
-  // The guards that do not use bash: the powershell checks and, for the bash cases, the
-  // permission-handler and git-guardrails and provider-guard decisions and the git-guardrails
-  // split (its parser runs in a fresh vm context). A host without bash runs this describe too;
-  // only the shellChecks share of the bash cases needs bash (the bash describe below).
+  // The guards that do not need a bash executable: the powershell checks; for the bash cases the
+  // shellChecks split (pure tokenizer), the permission-handler, git-guardrails and provider-guard
+  // decisions and the git-guardrails split (its parser runs in a fresh vm context). A host without
+  // bash runs this test too; only the shellChecks decisions of the bash cases need bash (the
+  // replay below).
   it.each(corpus.cases.map((c) => [c.id, c] as const))('%s: bash-independent decisions and splits match the recording', (_id, c) => {
     if (c.shell === 'powershell') {
       expect(
@@ -322,10 +323,28 @@ describe('shell guards corpus', () => {
     expect(gitGuardrailsDecision(c.command), `${c.id} gitGuardrails decision`).toEqual(c.decisions.gitGuardrails);
     expect(providerDecision(c.command), `${c.id} providerBashGuard decision`).toEqual(c.decisions.providerBashGuard?.decision);
     expect(guardrailSplit(guardrailSource, c.command), `${c.id} gitGuardrails split`).toEqual(c.splits.gitGuardrails);
+    expect(bashTokenSubcommands(lib, c.command, lib.tokenizeBash(c.command).tokens), `${c.id} shellChecks split`).toEqual(c.splits.shellChecks);
+  });
+
+  it('records the split divergence of every observable guard', () => {
+    const counts: Record<string, Record<string, number>> = {
+      shellChecks: { bash: 0, powershell: 0 },
+      gitGuardrails: { bash: 0 },
+    };
+    for (const c of corpus.cases) {
+      const key = c.shell === 'powershell' ? 'powershell' : 'bash';
+      const observed = observedSplits(c);
+      for (const name of ['shellChecks', 'gitGuardrails'] as const) {
+        if (observed[name] === null) continue;
+        if (!sameSubcommands(observed[name], c.expectedSubcommands)) counts[name][key] += 1;
+      }
+    }
+    const { permissionHandler: _note, ...recorded } = corpus.meta.splitDivergence;
+    expect(counts).toEqual(recorded);
   });
 
   describe.skipIf(!bashPath)('bash shellChecks replay', () => {
-    it.each(corpus.cases.filter((c) => c.shell === 'bash').map((c) => [c.id, c] as const))('%s: shellChecks decisions and splits match the recording', (_id, c) => {
+    it.each(corpus.cases.filter((c) => c.shell === 'bash').map((c) => [c.id, c] as const))('%s: shellChecks decisions match the recording', (_id, c) => {
       expect(
         {
           win: lib.checkBashCommand(c.command, { platform: 'win32', bashPath, timeoutMs: 15000, cwd: gitDir }).decision,
@@ -333,24 +352,6 @@ describe('shell guards corpus', () => {
         },
         `${c.id} shellChecks decision`,
       ).toEqual(c.decisions.shellChecks);
-      expect(bashTokenSubcommands(lib, c.command, lib.tokenizeBash(c.command).tokens), `${c.id} shellChecks split`).toEqual(c.splits.shellChecks);
-    });
-
-    it('records the split divergence of every observable guard', () => {
-      const counts: Record<string, Record<string, number>> = {
-        shellChecks: { bash: 0, powershell: 0 },
-        gitGuardrails: { bash: 0 },
-      };
-      for (const c of corpus.cases) {
-        const key = c.shell === 'powershell' ? 'powershell' : 'bash';
-        const observed = observedSplits(c);
-        for (const name of ['shellChecks', 'gitGuardrails'] as const) {
-          if (observed[name] === null) continue;
-          if (!sameSubcommands(observed[name], c.expectedSubcommands)) counts[name][key] += 1;
-        }
-      }
-      const { permissionHandler: _note, ...recorded } = corpus.meta.splitDivergence;
-      expect(counts).toEqual(recorded);
     });
   });
 });
