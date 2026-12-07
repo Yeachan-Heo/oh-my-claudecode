@@ -13,17 +13,17 @@
       "cases-txt": 76,
       "local-quotes-file": 5,
       "review-threads": 31,
-      "total": 130,
-      "heredoc-parts": 4,
+      "total": 131,
+      "heredoc-parts": 5,
       "repo-tests": 14
     },
     "splitDivergence": {
       "shellChecks": {
-        "bash": 59,
+        "bash": 60,
         "powershell": 5
       },
       "gitGuardrails": {
-        "bash": 68
+        "bash": 69
       },
       "permissionHandler": "not observable: the guard rejects multi-command texts before parsing, the corpus carries its decision only"
     }
@@ -8759,6 +8759,74 @@
           [
             "echo",
             "b"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "HD05",
+      "source": "heredoc-parts",
+      "origin": "covers the here-document parts walked by bashSubcommands (thread 4822535921); no existing test has this shape",
+      "shell": "bash",
+      "command": "x=$(cat <<EOF\n$(echo a)\nEOF\n)",
+      "expectedSubcommands": [
+        [
+          "x="
+        ],
+        [
+          "cat"
+        ],
+        [
+          "echo",
+          "a"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 0,
+          "label": ""
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "x=$(cat <<EOF\n$(echo a)\nEOF\n)"
+          ],
+          [
+            "cat"
+          ],
+          [
+            "echo",
+            "a"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "x="
+          ],
+          [
+            "cat",
+            "<<EOF"
+          ],
+          [
+            ""
+          ],
+          [
+            "EOF"
+          ],
+          [
+            "echo",
+            "a"
           ]
         ]
       }
