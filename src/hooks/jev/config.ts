@@ -6,12 +6,12 @@
  *   address (127.0.0.1 or [::1]); `localhost` counts as a remote address
  * - OMC_JEV=off: master switch, disables every point even with a key
  * - OMC_JEV=<point[,point...]>: explicit per-point opt-in; only these points
- *   (and the points of OMC_JEV_PROFILE) run. Unset = no points enabled — a key alone sends nothing anywhere
+ *   (and the points of OMC_JEV_PROFILE) run. Unset = no points enabled unless OMC_JEV_PROFILE is set — a key alone sends nothing anywhere
  *   (zero egress by default, per the owner's data-egress review of #4058)
  * - OMC_JEV_PROFILE=evidenced|all-shadow: opts a set of points in, in shadow
  *   (profilePoints in scripts/lib/jev-points.mjs). The OMC_JEV entries decide the
  *   points they name, so they come after it. An unknown name adds no points. The
- *   key is still required. No profile enables active.
+ *   a key or a literal loopback endpoint is still required. No profile enables active.
  * - OMC_JEV_TIMEOUT_MS: per-call timeout, default 2000 (measured single-question
  *   round-trips are 465-605 ms, so a sub-second default degrades every call)
  * - OMC_JEV_MAX_REQUESTS: per-process request cap (0/absent = unlimited)

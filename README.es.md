@@ -496,7 +496,7 @@ export OMC_JEV_TIMEOUT_MS="2000"               # Timeout por llamada (por defect
 - `active`: la respuesta de Jev anula a la heurística; añade latencia (acotada por `OMC_JEV_TIMEOUT_MS`)
 - `off`: no se envían consultas a Jev (cero salida de datos)
 
-Jev decide el disparo de habilidades, el enrutamiento de modelos, la continuación de bucles, la poda de contexto, el dimensionamiento de tareas y los veredictos de finalización. Ante un timeout, un error HTTP o un fallo de análisis, el modo activo degrada a la heurística sin bloquear. Por defecto no sale ningún dato: sin configuración, no se envía nada a la API. Consulta **[Jev Judgment Points](docs/HOOKS.md#jev-judgment-points)** en HOOKS.md para la referencia completa de configuración y el registro de puntos.
+Jev decide el disparo de habilidades, el enrutamiento de modelos, la continuación de bucles, la poda de contexto, el dimensionamiento de tareas y los veredictos de finalización. Ante un timeout, un error HTTP o un fallo de análisis, el modo activo degrada a la heurística sin bloquear. Por defecto no sale ningún dato: sin `OMC_JEV` ni `OMC_JEV_PROFILE`, no se envía nada a la API, aunque haya clave. Consulta **[Jev Judgment Points](docs/HOOKS.md#jev-judgment-points)** en HOOKS.md para la referencia completa de configuración y el registro de puntos.
 
 ### Etiquetas de notificación (Telegram/Discord/Slack)
 
