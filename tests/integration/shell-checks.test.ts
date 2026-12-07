@@ -417,6 +417,14 @@ describe('shell checks: a text the tokenizer cannot read to its end is refused',
     expect(result.reason).toContain('ambiguous arithmetic end to inspect');
   });
 
+  it('refuses a here-document whose backslash-newline joins the body into the closing line, so the /dev/null removal after it is not missed', () => {
+    // 'EO\' and 'F' join into EOF for bash, so bash and this reader end the body on different lines: the text is ambiguous.
+    const result = check('cat <<EOF\nEO\\\nF\nhi\nEOF\nrm -f /dev/null');
+    expect(result.decision).toBe('deny');
+    expect(result.checks).toContain('dev-path');
+    expect(result.reason).toContain('ambiguous here-document delimiter to inspect');
+  });
+
   it('allows the ordinary commands of the same shapes', () => {
     expect(check('echo $((1+2)); ls')).toMatchObject({ decision: 'allow', checks: [] });
     expect(check(`${arrayNest(63)} ; ls`).decision).toBe('allow');

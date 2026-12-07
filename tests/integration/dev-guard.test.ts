@@ -1198,6 +1198,14 @@ describe('/dev guard: a text the tokenizer cannot read to its end is refused', (
     expect(check('echo $((1+\\\n2)); rm -f /dev/null').reason).toContain('ambiguous arithmetic end to inspect');
   });
 
+  it('refuses a here-document whose backslash-newline joins the body into the closing line, before a /dev write', () => {
+    // 'EO\' and 'F' join into EOF for bash, so bash and this reader end the body on different lines: the text is ambiguous.
+    const result = check('cat <<EOF\nEO\\\nF\nhi\nEOF\nrm -f /dev/null');
+    expect(result.decision).toBe('deny');
+    expect(result.checks).toContain('dev-path');
+    expect(result.reason).toContain('ambiguous here-document delimiter to inspect');
+  });
+
   it('refuses a nested shell text that the tokenizer cannot read to its end', () => {
     // the single-quoted text holds the expression with a backslash-newline: the nested text is ambiguous, and bash joins it and runs the substitution
     expect(check("bash -c 'echo $(( \"$(rm /dev/null)\" )\\\n)'").reason).toContain('ambiguous arithmetic end to inspect');
