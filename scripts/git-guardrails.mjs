@@ -662,7 +662,7 @@ function parsedSubcommands(source, tokens, heredocs = []) {
 // lexer does not read), or that has a backslash-newline bash joins into it, is refused the same way, and so is an unquoted here-document whose backslash-newline bash joins into a closing line
 // (the two readings end the body on different lines), and a here-document with no closing line: the rest of its text is its body, and a
 // command after a closing line this guard cannot find would be hidden there. The /dev guard refuses the same errors with the same labels
-// (dev-guard.mjs); the unclosed here-document is denied by the shell checks instead (check heredoc).
+// (dev-guard.mjs); the unclosed here-document is denied by the shell checks instead (check heredoc). A redirection operator that a backslash-newline splits is refused with the delimiter label.
 const TOO_DEEP_LABEL = 'nest too deep to inspect';
 const AMBIGUOUS_LABEL = 'ambiguous arithmetic end to inspect';
 const DELIMITER_LABEL = 'ambiguous here-document delimiter to inspect';
