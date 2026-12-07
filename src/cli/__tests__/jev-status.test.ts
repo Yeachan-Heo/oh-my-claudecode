@@ -324,8 +324,14 @@ describe('collectJevStatus and the rotated shadow logs', () => {
   });
 
   it('drops the row that a live-log read cuts in its middle: the model in it is not shown', () => {
-    // 500 bytes more after row 299 move the start 500 bytes into row 44, and the byte before the start is inside that row.
-    writeRawLog([...rowsWithModelAt(44), `${'x'.repeat(499)}\n`]);
+    // Row 44 is 400 bytes of junk, 200 spaces, then the JSON object with the model. The 500 bytes after row 299 move the start
+    // 500 bytes into row 44, into its spaces. From the start the rest of the row is valid JSON with the model, since JSON
+    // allows spaces around a value. Only the byte before the start, a space and not a newline, drops the row.
+    const junk = `${'x'.repeat(400)}${' '.repeat(200)}`;
+    const served = JSON.stringify({ ts: '2026-12-07T09:44:00.000Z', point: 'intent', mode: 'shadow', model: 'jev-2026-12-01' });
+    const cutRow = `${junk}${served}${' '.repeat(1023 - junk.length - served.length)}\n`;
+    const rows = Array.from({ length: 300 }, (_, index) => (index === 44 ? cutRow : modelRow(undefined)));
+    writeRawLog([...rows, `${'x'.repeat(499)}\n`]);
     const status = collectJevStatus(liveEnv(), NOW);
     expect(status.model.lastServed).toBeNull();
   });

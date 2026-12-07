@@ -315,7 +315,8 @@ function readLogRows(path: string, maxBytes: number): { rows: LogRow[]; bytes: n
 
 /**
  * The last row that names a model and the last degraded row, searched newest first through the shadow log and its rotated
- * archives. Every file read counts against one LOG_TAIL_BYTES budget, so a row beyond it is not read. The search stops when
+ * archives. The bytes read from each file count against one LOG_TAIL_BYTES budget, so a row beyond it is not read. The one
+ * byte read before a partial read, which only decides whether its first line is whole, does not count. The search stops when
  * both rows are found, when the budget is spent, or when the files are used up.
  */
 function findLastRows(logDir: string): { served?: LogRow; failed?: LogRow } {
