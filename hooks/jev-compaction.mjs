@@ -871,17 +871,29 @@ export async function readConfig($) {
     USERPROFILE: await $.env.get('USERPROFILE'),
     HOME: await $.env.get('HOME'),
   };
+  // The env block of the settings is read at most once per readConfig: both rounds below take their values from the same read, which
+  // starts with the deadline of the round that needs it first. A read that fails or runs out of time gives no values, and it is not repeated.
+  let settingsRead;
+  const settingsEnv = (deadline) => {
+    if (!settingsRead) {
+      settingsRead = (async () => {
+        try {
+          const result = await withDeadline($, $.settings.read({ key: 'env' }), deadline);
+          const value = result && typeof result === 'object' ? (result.value || result) : result;
+          return value && typeof value === 'object' ? value : undefined;
+        } catch { /* no settings: the process environment stands */ return undefined; }
+      })();
+    }
+    return settingsRead;
+  };
   // Read settings to fill the mode's values (OMC_JEV, TYPESAFE_API_KEY, OMC_JEV_ENDPOINT), but only if they're needed: an unset or blank OMC_JEV (unless
   // the process turns every point off), an unset key, or an unset or blank endpoint (a blank key stays blank). With a deadline to prevent stalls.
   const activation = String(env.OMC_JEV ?? '').trim();
   if (activation !== 'off' && (!activation || env.TYPESAFE_API_KEY === undefined || !env.OMC_JEV_ENDPOINT)) {
-    try {
-      const result = await withDeadline($, $.settings.read({ key: 'env' }), CONFIG_TTL_MS);
-      const fromSettings = result && typeof result === 'object' ? (result.value || result) : result;
-      if (fromSettings && typeof fromSettings === 'object') {
-        for (const name of Object.keys(env)) if (takesSettingsValue(name, env[name]) && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
-      }
-    } catch { /* no settings: the process environment stands */ }
+    const fromSettings = await settingsEnv(CONFIG_TTL_MS);
+    if (fromSettings) {
+      for (const name of Object.keys(env)) if (takesSettingsValue(name, env[name]) && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
+    }
   }
   // Short-circuit: if mode is 'off' after filling from settings, don't read the other settings.
   const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY, env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT);
@@ -889,13 +901,10 @@ export async function readConfig($) {
   // the mode stands in the process environment: the first read may have been skipped for them. The mode's variables are not refilled here.
   const gaps = Object.keys(env).filter((name) => takesSettingsValue(name, env[name]) && !MODE_ENV_KEYS.has(name));
   if (mode !== 'off' && gaps.length) {
-    try {
-      const result = await withDeadline($, $.settings.read({ key: 'env' }), 1000);
-      const fromSettings = result && typeof result === 'object' ? (result.value || result) : result;
-      if (fromSettings && typeof fromSettings === 'object') {
-        for (const name of gaps) if (typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
-      }
-    } catch { /* no settings: the process environment stands */ }
+    const fromSettings = await settingsEnv(1000);
+    if (fromSettings) {
+      for (const name of gaps) if (typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
+    }
   }
   // Home for shared-state directory: HOME on POSIX (matching jev-breaker.mjs, which uses os.homedir()),
   // USERPROFILE on Windows. On POSIX, do not use USERPROFILE as a fallback when HOME is unset,

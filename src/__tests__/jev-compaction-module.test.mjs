@@ -3083,6 +3083,20 @@ describe('jev-compaction module: settings fallback for the options of the stages
     expect(blocks.cfg.blocks).toBe('active');
   });
 
+  it('reads the settings once per config, also when the mode and an option both need them', async () => {
+    // The endpoint and the model are missing from the process: the mode needs the first round, the model the second one. One read serves both.
+    const on = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k', HOME: '/home/u' };
+    const settingsEnv = { OMC_JEV_ENDPOINT: 'https://gateway.example/v1/systemone', OMC_JEV_MODEL: 'jev-2026.2' };
+    const unset = await configFor(on, settingsEnv);
+    expect(unset.calls.settings).toBe(1);
+    expect(unset.cfg.endpoint).toBe('https://gateway.example/v1/systemone');
+    expect(unset.cfg.model).toBe('jev-2026.2');
+    const blank = await configFor({ ...on, OMC_JEV_ENDPOINT: '', OMC_JEV_MODEL: '' }, settingsEnv);
+    expect(blank.calls.settings).toBe(1);
+    expect(blank.cfg.endpoint).toBe('https://gateway.example/v1/systemone');
+    expect(blank.cfg.model).toBe('jev-2026.2');
+  });
+
   it('the endpoint the status, the doctor and the hook show is the same for each settings and process combination', async () => {
     const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
     const GATEWAY = 'https://gateway.example/v1/systemone';
