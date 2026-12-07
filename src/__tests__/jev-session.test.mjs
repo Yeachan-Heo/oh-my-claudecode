@@ -186,6 +186,14 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
     assert.ok(body.state.tool_name === 'SessionLauncher' && body.state.subagent_type === 'session-worker' && body.state.task.includes('payment module') && body.state.description === 'Test track 1', js(body.state).slice(0, 300));
     assert.ok(!js(body).includes(project) && !js(body).includes('d7ec31aa'), 'the query carries the project path or the coordinator id');
   }, SLOW);
+  it('(A3) an answered query names the served model in the sessions.jsonl row (jevModel, the value the shadow row carries as model); rows without an answer have no such field', async () => {
+    const r = await start({ answerFun: (body) => ({ body: { ...answerFor(body), model: 'jev-2026.12.07' } }) });
+    assert.ok(r.row.result === 'decided' && r.row.jevModel === 'jev-2026.12.07' && r.shadow[0].model === 'jev-2026.12.07', js({ row: r.row, shadow: r.shadow }));
+    const f = await start({ answerFun: (body) => ({ body: answerFor(body) }) });
+    assert.ok(f.row.result === 'decided' && !('jevModel' in f.row), js(f.row));
+    const g = await start({ answerFun: () => ({ status: 500, body: { error: 'x' } }), args: ['--mode', 'active'] });
+    assert.ok(g.row.result === 'degraded' && !('jevModel' in g.row), js(g.row));
+  }, SLOW);
 
   it('(D) the role goes through the --settings file with an env block (OMC_SESSION_ROLE, OMC_SESSION_COORDINATOR, OMC_SESSION_NAME); the file is in the durable log directory, not in tmp', async () => {
     const r = await start({ role: 'coordinator' });

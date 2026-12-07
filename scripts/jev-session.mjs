@@ -33,7 +33,7 @@
 //     which holds the text for Jev as maskJevState left it until the resolver reads and deletes it.
 // The session itself gets its name as it is.
 // The log: <Jev log directory>/sessions.jsonl, one row per start (the directory of the other Jev logs: OMC_JEV_LOG_DIR, else state/jev under the state
-// root of the working directory); the query itself is in shadow.jsonl (point session-routing).
+// root of the working directory); the query itself is in shadow.jsonl (point session-routing). A row of an answered query also carries the model that answered it (jevModel).
 // The session pool (OMC_JEV_POOL=1, OMC_JEV_POOL_MAX_SESSIONS, scripts/lib/jev-pool.mjs): at the ceiling the start is refused; off by default.
 // The ceiling covers the launches in flight: a launch takes a reservation under the pool lock before the Jev query and gives it back when it is
 // over, so two launchers that counted the sessions at the same time do not both start.
@@ -187,7 +187,7 @@ function writeRow(logDir, row, env) { // a failing log never stops the start
 }
 
 // The decision of the launcher, without any side effect except the Jev query (injectable for tests): marker, Jev answers, cap.
-// Returns { model, effort, source: {model, effort}, score, confidence, marker, refused, degraded, reason, asked }.
+// Returns { model, effort, source: {model, effort}, score, confidence, marker, refused, degraded, reason, asked, jevModel (the model that answered, absent without an answer) }.
 export function decideSession({ brief, name, role, ask = recordJevShadow, env = process.env, noQuery = false }) {
   const cap = resolveMaxEffort(env);
   const marker = parseUseMarker(brief);
@@ -208,6 +208,7 @@ export function decideSession({ brief, name, role, ask = recordJevShadow, env = 
   } catch (error) {
     result.degraded = true; result.reason = `query-error: ${String(error?.message || error).slice(0, 120)}`; return result;
   }
+  if (typeof answered?.jevModel === 'string' && answered.jevModel !== '') result.jevModel = answered.jevModel; // the model that answered, when the answer names one; a query without an answer leaves the field out
   const answers = answered && answered.mode === 'active' && answered.answers && typeof answered.answers === 'object' ? answered.answers : undefined;
   if (!answers) {
     result.degraded = true; result.reason = answered ? `no-answers (mode ${answered.mode ?? 'unknown'}${answered.skipped ? `, skipped ${answered.skipped}` : ''})` : 'no-result'; return result;
@@ -412,7 +413,7 @@ async function launch(argv, env, held) {
   };
 
   // The log row keeps paths only through the shared private path mask and the secret mask, never the text of the brief.
-  const row = { mode, ...advisorField, role: args.role, name: loggedName, ...providerField(env), ...(args.coordinator ? { coordinator: args.coordinator } : {}), brief: maskedBrief, ...briefDigest, cwd: maskedCwd, cwd_source: cwdSource, result: decision.degraded ? 'degraded' : mode === 'off' ? 'off' : 'decided', ...(decision.reason ? { reason: decision.reason } : {}), ...(decision.marker ? { marker: decision.marker } : {}), ...(decision.refused ? { refused: decision.refused } : {}), ...(decision.capped ? { capped: decision.capped } : {}), ...(decision.model ? { model: { to: decision.model, source: decision.source.model } } : {}), ...(decision.effort ? { effort: { to: decision.effort, source: decision.source.effort, ...(decision.score !== undefined ? { score: decision.score, confidence: decision.confidence } : {}) } } : {}), ...(gate.pool ? { pool: gate.pool } : {}), started_with: { model: passModel ?? null, effort: passEffort ?? null }, queryMs };
+  const row = { mode, ...advisorField, role: args.role, name: loggedName, ...providerField(env), ...(args.coordinator ? { coordinator: args.coordinator } : {}), brief: maskedBrief, ...briefDigest, cwd: maskedCwd, cwd_source: cwdSource, result: decision.degraded ? 'degraded' : mode === 'off' ? 'off' : 'decided', ...(decision.reason ? { reason: decision.reason } : {}), ...(decision.marker ? { marker: decision.marker } : {}), ...(decision.refused ? { refused: decision.refused } : {}), ...(decision.capped ? { capped: decision.capped } : {}), ...(decision.model ? { model: { to: decision.model, source: decision.source.model } } : {}), ...(decision.jevModel ? { jevModel: decision.jevModel } : {}), ...(decision.effort ? { effort: { to: decision.effort, source: decision.source.effort, ...(decision.score !== undefined ? { score: decision.score, confidence: decision.confidence } : {}) } } : {}), ...(gate.pool ? { pool: gate.pool } : {}), started_with: { model: passModel ?? null, effort: passEffort ?? null }, queryMs };
 
   if (args.dryRun) { // a dry run writes no settings file; it prints the one it would write
     writeRow(logDir, { ...row, result: 'dry-run' }, env);
