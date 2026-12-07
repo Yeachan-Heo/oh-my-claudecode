@@ -207,20 +207,34 @@ describe('jev-pool: the reservation files at a named pipe', () => {
     expect(JSON.parse(run.stdout)).toEqual({ ok: false, inFlight: 1, reserved: false });
   });
 
+  // One agent slot in total: the reservation is granted only when the entries in the folder take no slot.
+  const reserveAgentIn = (folder: string, now: number): string =>
+    `const pool = await import(${J(POOL_URL)});\n` +
+    `const r = pool.reserveAgent({ dir: ${J(folder)}, sessionId: 'probe', toolUseId: 'tool', subagentType: 'general-purpose', now: ${now}, env: { OMC_JEV_POOL_MAX_AGENTS: '1' } });\n` +
+    `process.stdout.write(JSON.stringify({ ok: r.ok, occupied: r.occupied }));`;
+
   it.skipIf(process.platform === 'win32')('a pipe in pool-agents is neither counted nor removed, even when it is older than the alive TTL', () => {
     mkdirSync(join(dir, 'pool-agents'));
     const fifo = join(dir, 'pool-agents', 'stray.json');
     execFileSync('mkfifo', [fifo]);
     const old = new Date(Date.now() - 25 * 3_600_000);
     utimesSync(fifo, old, old);
-    const run = runChild(
-      `const pool = await import(${J(POOL_URL)});\n` +
-        `const r = pool.reserveAgent({ dir: ${J(dir)}, sessionId: 'probe', toolUseId: 'tool', subagentType: 'general-purpose', now: ${Date.now()}, env: { OMC_JEV_POOL_MAX_AGENTS: '1' } });\n` +
-        `process.stdout.write(JSON.stringify({ ok: r.ok, occupied: r.occupied }));`,
-    );
+    const run = runChild(reserveAgentIn(dir, Date.now()));
     expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({ ok: true, occupied: 0 });
     expect(lstatSync(fifo).isFIFO(), 'the pipe is not removed by the sweep').toBe(true);
+  });
+
+  it('a corrupt regular file in pool-agents older than the alive TTL is swept (control)', () => {
+    mkdirSync(join(dir, 'pool-agents'));
+    const file = join(dir, 'pool-agents', 'stray.json');
+    writeFileSync(file, 'not json', 'utf8');
+    const old = new Date(Date.now() - 25 * 3_600_000);
+    utimesSync(file, old, old);
+    const run = runChild(reserveAgentIn(dir, Date.now()));
+    expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ ok: true, occupied: 0 });
+    expect(existsSync(file), 'the stale corrupt file is swept').toBe(false);
   });
 });
 
