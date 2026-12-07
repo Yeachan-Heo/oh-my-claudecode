@@ -1,11 +1,12 @@
 // The Jev state files at a named pipe (FIFO): the breaker file, the per-minute request and no-response files, and the
-// .omc-workspace marker of the state root. A read or an append that waits for the other end of the pipe never ends, so
+// .omc-workspace marker of the state root, and the shadow and agent-type log lines of the hook and of the resolver. A read or
+// an append that waits for the other end of the pipe never ends, so
 // each case runs in a child process with a timeout (the pattern of provider-slots.test.ts): the child is ended, and the
 // test fails with a reason instead of hanging the run. Each case with a pipe is paired with a control on a regular file.
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -15,6 +16,9 @@ const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const BREAKER_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-breaker.mjs')).href;
 const STATE_ROOT_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'state-root.mjs')).href;
 const STATE_ROOT_CJS = join(REPO, 'scripts', 'lib', 'state-root.cjs');
+const PRE_TOOL_ENFORCER = join(REPO, 'scripts', 'pre-tool-enforcer.mjs');
+const RESOLVER_URL = pathToFileURL(join(REPO, 'src', 'hooks', 'jev', 'resolver.ts')).href;
+const TSX_LOADER = join(REPO, 'node_modules', 'tsx', 'dist', 'loader.mjs');
 const CHILD_TIMEOUT_MS = 30000;
 // A fixed instant, so that the minute files of the tests have known names.
 const NOW = Date.parse('2026-12-07T12:00:30Z');
@@ -192,5 +196,69 @@ describe('state-root: the .omc-workspace marker at a named pipe', () => {
     );
     expect(run.status, `the root is returned: ${run.detail}`).toBe(0);
     expect(JSON.parse(run.stdout)).toBe(join(stateDir, idIdentity('alpha')));
+  });
+});
+
+describe('hook and resolver log lines at a named pipe', () => {
+  const logLines = (name: string): Array<Record<string, unknown>> =>
+    readFileSync(join(dir, name), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+
+  /** The PreToolUse hook with a Task call on stdin, the agent-type deny mode on shadow: one agent-type line per call. */
+  function runHook(): { status: number | null; detail: string } {
+    const run = spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
+      encoding: 'utf8',
+      input: J({ tool_name: 'Task', tool_input: { subagent_type: 'general-purpose', prompt: 'a probe' }, cwd: dir }),
+      cwd: dir,
+      env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV_LOG_DIR: dir, OMC_AGENT_TYPE_DENY_MODE: 'shadow' },
+      timeout: CHILD_TIMEOUT_MS,
+    });
+    return { status: run.status, detail: run.error?.message ?? run.stderr };
+  }
+
+  /** One resolver judgment whose request fails: the judgment is degraded, and its shadow line is written. The resolver is TypeScript, so the child loads it with the tsx loader. */
+  function runResolver(): { status: number | null; stdout: string; detail: string } {
+    const script =
+      `const { resolveJudgment } = await import(${J(RESOLVER_URL)});\n` +
+      `const failing = async () => ({ ok: false, status: 503, json: async () => ({}) });\n` +
+      `const result = await resolveJudgment({ point: 'model-routing', state: { prompt: 'hi' }, questions: { route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } } }, twin: () => 'sonnet', fetchFn: failing });\n` +
+      `process.stdout.write(JSON.stringify({ mode: result.mode }));`;
+    const run = spawnSync(process.execPath, ['--import', TSX_LOADER, '--input-type=module', '--eval', script], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV: 'model-routing', OMC_JEV_LOG_DIR: dir, TYPESAFE_API_KEY: 'test-key' },
+      timeout: CHILD_TIMEOUT_MS,
+    });
+    return { status: run.status, stdout: run.stdout, detail: run.error?.message ?? run.stderr };
+  }
+
+  it.skipIf(process.platform === 'win32')('the hook ends with a pipe at its agent-type log, and the pipe stays a pipe', () => {
+    const fifo = join(dir, 'agent-type.jsonl');
+    execFileSync('mkfifo', [fifo]);
+    const run = runHook();
+    expect(run.status, `the hook ends (an append that waits for a reader never ends): ${run.detail}`).not.toBeNull();
+    expect(lstatSync(fifo).isFIFO(), 'the pipe is not replaced by a file').toBe(true);
+  });
+
+  it('the hook appends its agent-type line to a regular log file (control)', () => {
+    const run = runHook();
+    expect(run.status, `the hook ends: ${run.detail}`).not.toBeNull();
+    expect(logLines('agent-type.jsonl')).toEqual([
+      expect.objectContaining({ point: 'agent-type', tool_name: 'Task', mode: 'shadow', decision: 'allow' }),
+    ]);
+  });
+
+  it.skipIf(process.platform === 'win32')('the resolver returns its judgment with a pipe at its shadow log, and the pipe stays a pipe', () => {
+    const fifo = join(dir, 'shadow.jsonl');
+    execFileSync('mkfifo', [fifo]);
+    const run = runResolver();
+    expect(run.status, `the judgment returns (an append that waits for a reader never ends): ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ mode: 'degraded' });
+    expect(lstatSync(fifo).isFIFO(), 'the pipe is not replaced by a file').toBe(true);
+  });
+
+  it('the resolver appends its shadow line to a regular log file (control)', () => {
+    const run = runResolver();
+    expect(run.status, `the judgment returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ mode: 'degraded' });
+    expect(logLines('shadow.jsonl')).toEqual([expect.objectContaining({ point: 'model-routing', mode: 'degraded' })]);
   });
 });
