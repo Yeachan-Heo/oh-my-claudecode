@@ -235,6 +235,17 @@ describe('git-guardrails hook', () => {
     ['nohup { git push; }', 'git push'],
     ['{fd}>x git push', 'git push'],
     ['git {fd}>x push', 'git push'],
+    // An ANSI-C word in the command or subcommand position is decoded as bash decodes it: \x70 is p, so each of these runs git push.
+    ["git $'\\x70ush' origin main", 'git push'],
+    ["$'git' push", 'git push'],
+    ["g$'i't push", 'git push'],
+    ["git $'p'ush", 'git push'],
+    // Decoded flags of a destructive subcommand are read as they are: \x2d\x2d is --, so this is git reset --hard.
+    ["git reset $'\\x2d\\x2dhard'", 'git reset --hard'],
+    // A word whose escapes do not decode may be the command, the subcommand or a flag of a destructive subcommand: the guard cannot tell, so it refuses it.
+    ["git $'pu\\tsh' origin main", 'ambiguous ANSI-C word to inspect'],
+    ["git reset $'--hard\\0x'", 'ambiguous ANSI-C word to inspect'],
+    ["bash -c $'git\\tpush'", 'ambiguous ANSI-C word to inspect'],
     // Blocked today and kept blocked: no allow may replace a block. Some of these blocks come from the splitter's
     // over-splitting (ANSI-C and double-quote escapes, ${...}, a no-break space, a carriage return), which bash does not
     // run as git. Keeping them is deliberate, and removing any of them is a decision for the owner.
@@ -381,6 +392,10 @@ describe('git-guardrails hook', () => {
     // Incomplete input: an open double quote and an open ANSI-C word. Neither detector may throw.
     'git status "',
     "git $'x",
+    // Decoded words that are not git's command or subcommand, and an escape in a commit message, which is not a destructive argument.
+    "git $'status'",
+    "echo $'\\x70ush'",
+    "git commit -m $'fix\\n\\nbody'",
     // Regressions of the second detector: a descriptor redirection on a command that is not git, and a dry run in a group.
     'echo {fd}>x git push',
     '{ git push --dry-run; }',
