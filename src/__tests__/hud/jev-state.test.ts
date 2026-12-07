@@ -79,6 +79,12 @@ describe('readJevStateForHud', () => {
     expect(state?.open?.scope).toBeUndefined();
   });
 
+  it('reads a missing breaker file as a closed breaker and keeps the point states', () => {
+    const state = readJevStateForHud(envFor(BREAKER_ENV), NOW);
+    expect(state?.open).toBeUndefined();
+    expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('active');
+  });
+
   it('reads a corrupt breaker file as a closed breaker and keeps the point states', () => {
     writeBreakerFile('{not json');
     const env = envFor(BREAKER_ENV);
@@ -108,12 +114,15 @@ describe('shared Jev state', () => {
     expect([...jevPointNames()].sort()).toEqual([...JEV_POINT_NAMES].sort());
   });
 
-  it('gives the HUD the same point states as omc jev status', () => {
-    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,model-routing,delegation' });
-    const status = collectJevStatus(env, NOW);
-    const live = readJevLiveState(env, parseJevConfig(env), JEV_POINT_NAMES, NOW);
-    expect(Object.fromEntries(live.points.map((point) => [point.name, point.state]))).toEqual(
-      Object.fromEntries(status.points.map((point) => [point.name, point.state])),
-    );
-  });
+  it.each(['off', 'intent', 'all', 'all:active', 'intent:active,model-routing,delegation'])(
+    'gives the HUD the same point states as omc jev status for OMC_JEV=%s',
+    (omcJev) => {
+      const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: omcJev });
+      const status = collectJevStatus(env, NOW);
+      const live = readJevLiveState(env, parseJevConfig(env), JEV_POINT_NAMES, NOW);
+      expect(Object.fromEntries(live.points.map((point) => [point.name, point.state]))).toEqual(
+        Object.fromEntries(status.points.map((point) => [point.name, point.state])),
+      );
+    },
+  );
 });
