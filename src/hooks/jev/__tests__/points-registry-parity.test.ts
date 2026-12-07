@@ -248,8 +248,8 @@ describe('TypeScript runtime parity', () => {
       'cancel', 'ralph', 'autopilot', 'ralplan', 'tdd', 'code-review', 'security-review', 'ultrathink',
       'deepsearch', 'analyze', 'deep-interview', 'codex', 'ultragoal', 'ai-slop-cleaner', 'wiki', 'none',
     ];
-    expect(Object.keys(tsSet['skill-trigger'].criteria)).toEqual(order);
-    expect(Object.keys(scriptSet['skill-trigger'].criteria)).toEqual(order);
+    expect(Object.keys(tsSet['skill-trigger'].criteria ?? {})).toEqual(order);
+    expect(Object.keys(scriptSet['skill-trigger'].criteria ?? {})).toEqual(order);
     expect(tsSet).toEqual(scriptSet);
   });
 
@@ -261,7 +261,7 @@ describe('TypeScript runtime parity', () => {
     // The list omits `team` (never detected) and the triggers that neither path asks about (see the next test).
     const expected = KEYWORD_PRIORITY.filter((type) => type !== 'team' && !SKILL_TRIGGER_NOT_ASKED.includes(type));
     const criteria = tsQuestionSets('skill-trigger')[0] as JevQuestions;
-    expect(Object.keys(criteria['skill-trigger'].criteria).sort()).toEqual([...expected, 'none'].sort());
+    expect(Object.keys(criteria['skill-trigger'].criteria ?? {}).sort()).toEqual([...expected, 'none'].sort());
   });
 
   it('does not ask Jev about gemini, cursor or antigravity in either path, while TypeScript detection still acts on them', () => {
