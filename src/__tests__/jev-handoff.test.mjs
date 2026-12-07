@@ -135,6 +135,18 @@ describe('handoff module', () => {
     assert.equal(successorUseLine({ sessionId: 's22', stateDir, env }), 'use haiku low');
   });
 
+  it('successor use line: a row whose ts is not a string has no time, so a timed row wins over it even when that one is earlier', () => {
+    const journal = tempDir();
+    const stateDir = join(journal, 'state');
+    const env = { OMC_JEV_LOG_DIR: journal };
+    // The array holds a time that String() would read: as a time it would be the later row of s30.
+    writeFileSync(join(journal, 'sessions.jsonl'), [
+      JSON.stringify({ ts: ['2026-11-01T12:00:09.000Z'], session_id: 's30', started_with: { model: 'haiku', effort: 'low' } }),
+      JSON.stringify({ ts: '2026-11-01T12:00:01.000Z', session_id: 's30', started_with: { model: 'opus', effort: 'high' } }),
+    ].join('\n') + '\n');
+    assert.equal(successorUseLine({ sessionId: 's30', stateDir, env }), 'use opus high');
+  });
+
   it('texts of the warning, the refusal and the handed-over denial, and the handoff steps', () => {
     const facts = { role: 'worker', coordinator: 'abc123', name: 'Track A' };
     const steps = handoffSteps({ useLine: 'use opus high', facts });

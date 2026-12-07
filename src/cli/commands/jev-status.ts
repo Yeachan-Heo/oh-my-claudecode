@@ -219,18 +219,19 @@ export function keyCheckedWarning(env: NodeJS.ProcessEnv): (message: string) => 
 
 /**
  * Whether `text` holds part of the API key: a run of 8 of its characters, with white space and control characters removed
- * first, so a key split by them is still found. A key shorter than 8 characters is held only as a whole word, in the text as it
- * is or with white space removed. Such text
- * is never shown. A blank key holds nothing.
+ * first, so a key split by them is still found. A key shorter than 8 characters is held only as a whole word: its characters
+ * in order, with white space and control characters allowed between any two of them, the word boundaries checked on `text` as
+ * it is, so a key split by white space is held wherever it stands in the line. A blank key holds nothing.
  */
 export function holdsPartOfKey(text: string, apiKey: string | null): boolean {
   const key = (apiKey ?? '').replace(/[\s\p{Cc}]+/gu, '');
   if (key === '') return false;
   if (key.length < 8) {
-    // A key shorter than 8 characters is held only as a whole word, in the text as it is or with white space removed: a key
-    // split by white space, such as 'ok model' printed as 'ok   model', is then held. A word that merely contains the key is shown.
-    const word = new RegExp(`(?<![\\p{L}\\p{N}])${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'u');
-    return word.test(text) || word.test(text.replace(/[\s\p{Cc}]+/gu, ''));
+    // The characters of the key in order, with white space and control characters allowed between any two of them, so 'ok model'
+    // printed as 'ok   model', or 'x ab c', is held. The word boundaries are checked on the text as it is, not on the text with
+    // its white space removed, so a word that merely contains the key is shown.
+    const pattern = Array.from(key, (char) => char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[\\s\\p{Cc}]*');
+    return new RegExp(`(?<![\\p{L}\\p{N}])${pattern}(?![\\p{L}\\p{N}])`, 'u').test(text);
   }
   const squeezed = text.replace(/[\s\p{Cc}]+/gu, '');
   const size = Math.min(8, key.length);
@@ -389,8 +390,10 @@ function latestRow(rows: LogRow[], matches: (row: LogRow) => boolean): LogRow | 
  * archives, group by group (shadowLogGroups). Every file of a group is read before the group decides its fields: two archives
  * of one stamp can each hold the latest row of a field, and the row with the latest time wins whichever file holds it. A group
  * fills only the fields the newer groups lack. The bytes read from each file count against one LOG_TAIL_BYTES budget, so a row
- * beyond it is not read. The one byte read before a partial read, which only decides whether its first line is whole, does not
- * count. The search stops after a group once both rows are found, when the budget is spent, or when the files are used up.
+ * beyond it is not read. When the budget runs out inside a group, the group's later files are not read either, so the group
+ * decides its fields from the part it read. The one byte read before a partial read, which only decides whether its first line
+ * is whole, does not count. The search stops after a group once both rows are found, when the budget is spent, or when the files
+ * are used up.
  */
 function findLastRows(logDir: string): { served?: LogRow; failed?: LogRow } {
   const found: { served?: LogRow; failed?: LogRow } = {};
@@ -399,6 +402,8 @@ function findLastRows(logDir: string): { served?: LogRow; failed?: LogRow } {
     if (budget <= 0 || (found.served && found.failed)) break;
     const rows: LogRow[] = [];
     for (const path of group) {
+      // A budget spent inside a group leaves the group's later files unread: the group then decides its fields from the files it
+      // read, and a row of an unread file, even with a later time, is not seen. The budget is not split between the files.
       if (budget <= 0) break;
       const read = readLogRows(path, budget);
       budget -= read.bytes;

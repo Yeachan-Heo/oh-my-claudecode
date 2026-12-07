@@ -267,7 +267,7 @@ function latestSessionRow(group, sessionId) {
       let row;
       try { row = JSON.parse(line); } catch { continue; }
       if (row?.session_id !== sessionId) continue;
-      const at = Date.parse(row.ts);
+      const at = typeof row.ts === 'string' ? Date.parse(row.ts) : Number.NaN;
       const time = Number.isFinite(at) ? at : -Infinity;
       if (best === undefined || time >= bestAt) {
         best = row;

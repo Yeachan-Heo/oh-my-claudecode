@@ -1091,6 +1091,15 @@ describe('the key check of joined lines, numbers, short keys and the env block',
     expect(holdsPartOfKey('ab cdef', 'abc')).toBe(false);
   });
 
+  it('holds a key shorter than 8 characters that white space splits wherever it stands in the line, and shows an ordinary line', () => {
+    expect(holdsPartOfKey('x ab c', 'ab c')).toBe(true);
+    expect(holdsPartOfKey('ab c d', 'ab c')).toBe(true);
+    expect(holdsPartOfKey('warn ab c: x', 'ab c')).toBe(true);
+    expect(holdsPartOfKey('a b cd', 'ab c')).toBe(false);
+    expect(shownLine('warn ab c: x', 'ab c')).toBe(WITHHELD);
+    expect(shownLine('Last error: none in the log', 'ab c')).toBe('Last error: none in the log');
+  });
+
   it('keeps a state that a short key only contains in the status and in the text', () => {
     const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'act', OMC_JEV: 'intent:active' }), NOW);
     expect(status.state).toBe('active');
