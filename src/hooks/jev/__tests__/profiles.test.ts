@@ -87,14 +87,14 @@ describe('OMC_JEV_PROFILE contents', () => {
 
 describe('OMC_JEV_PROFILE with the key and with OMC_JEV', () => {
   it('still needs the key or a literal loopback endpoint: a profile with neither enables nothing', () => {
-    expect(Object.values(statesOf({ TYPESAFE_API_KEY: undefined, OMC_JEV_PROFILE: 'all-shadow' }))).not.toContain('shadow');
-    expect(Object.values(statesOf({ TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: 'http://localhost:9/v1/systemone', OMC_JEV_PROFILE: 'all-shadow' }))).not.toContain('shadow');
+    expect(statesOf({ TYPESAFE_API_KEY: undefined, OMC_JEV_PROFILE: 'all-shadow' })).toEqual(expectedStates([], 'shadow'));
+    expect(statesOf({ TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: 'http://localhost:9/v1/systemone', OMC_JEV_PROFILE: 'all-shadow' })).toEqual(expectedStates([], 'shadow'));
   });
 
   it('a literal loopback endpoint needs no key: the profile opts its points in, in shadow, and never active', () => {
     const loopback = { TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' };
     expect(statesOf({ ...loopback, OMC_JEV_PROFILE: 'all-shadow' })).toEqual(expectedStates(ALL_SHADOW, 'shadow'));
-    expect(Object.values(statesOf({ ...loopback, OMC_JEV_PROFILE: 'evidenced' }))).not.toContain('active');
+    expect(statesOf({ ...loopback, OMC_JEV_PROFILE: 'evidenced' })).toEqual(expectedStates(EVIDENCED, 'shadow'));
   });
 
   it('OMC_JEV=off turns every point off, profile or not', () => {
