@@ -3097,6 +3097,18 @@ describe('jev-compaction module: settings fallback for the options of the stages
     expect(blank.cfg.model).toBe('jev-2026.2');
   });
 
+  it('a settings read that rejects is not repeated: the mode and the endpoint stand in the process, and nothing is filled from the settings', async () => {
+    const env = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k', OMC_JEV_ENDPOINT: '', HOME: '/home/u' };
+    const fake = fakeDollar({ env, settingsEnv: { OMC_JEV_ENDPOINT: 'https://gateway.example/v1/systemone', OMC_JEV_MODEL: 'jev-2026.2' } });
+    fake.$.settings.read = async () => { fake.calls.settings++; throw new Error('settings unreadable'); };
+    const cfg = await readConfig(fake.$);
+    expect(fake.calls.settings).toBe(1);
+    expect(cfg.mode).toBe('active');
+    expect(cfg.key).toBe('k');
+    expect(cfg.endpoint).toBe('https://api.typesafe.ai/v1/systemone');
+    expect(cfg.model).toBe('jev-latest');
+  });
+
   it('the endpoint the status, the doctor and the hook show is the same for each settings and process combination', async () => {
     const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
     const GATEWAY = 'https://gateway.example/v1/systemone';
@@ -3123,14 +3135,21 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ];
     for (const [processEnv, settingsEnv] of cases) {
       const { cfg } = await configFor(processEnv, settingsEnv);
-      const tsEnv = jevEnvironmentFromSettings(processEnv, { env: settingsEnv }).env;
+      const tsEnv = jevEnvironmentFromSettings(processEnv, { env: settingsEnv });
       const probes = [];
-      const checks = await diagnoseJev(tsEnv, async (url) => { probes.push(url); throw new Error('no network in the test'); });
+      const checks = await diagnoseJev(tsEnv, async (url, init) => { probes.push({ url, init }); throw new Error('no network in the test'); });
       const status = collectJevStatus(tsEnv, NOW);
       expect(status.endpoint).toBe(displayEndpoint(cfg.endpoint));
       expect(status.apiKey).toBe(cfg.key ? 'set' : 'missing');
       expect(checks.find((check) => check.id === 'endpoint').message).toBe(displayEndpoint(cfg.endpoint));
-      expect(probes).toEqual(checks.find((check) => check.id === 'probe').status === 'skip' ? [] : [cfg.endpoint]);
+      const sent = checks.find((check) => check.id === 'probe').status !== 'skip';
+      expect(probes.map((probe) => probe.url)).toEqual(sent ? [cfg.endpoint] : []);
+      // The key goes to a remote endpoint only: a literal loopback address gets none, whichever side the key came from.
+      const loopback = ['127.0.0.1', '[::1]'].includes(new URL(cfg.endpoint).hostname);
+      for (const probe of probes) {
+        if (loopback) expect(JSON.stringify(probe.init.headers)).not.toContain(KEY);
+        else expect(probe.init.headers.Authorization).toBe(`Bearer ${KEY}`);
+      }
     }
   });
 

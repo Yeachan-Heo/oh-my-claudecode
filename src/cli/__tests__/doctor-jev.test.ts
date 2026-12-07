@@ -375,8 +375,10 @@ describe('diagnoseJev', () => {
 
   it('an empty key in the process environment is reported as empty, also when the settings hold a key, and no key is sent', async () => {
     const { fetchFn, calls } = fakeFetch(status(200));
-    const source = jevEnvironmentFromSettings(envFor({ ...enabled, TYPESAFE_API_KEY: '' }), { env: { TYPESAFE_API_KEY: KEY } });
-    const checks = await diagnoseJev(source.env, fetchFn);
+    const env = jevEnvironmentFromSettings(envFor({ ...enabled, TYPESAFE_API_KEY: '' }), { env: { TYPESAFE_API_KEY: KEY } });
+    // The merged environment keeps the blank key blank, so the settings key is not used (a mutant that fills it fails here).
+    expect(env.TYPESAFE_API_KEY).toBe('');
+    const checks = await diagnoseJev(env, fetchFn);
     expect(calls).toHaveLength(0);
     expect(checkOf(checks, 'key')).toMatchObject({
       status: 'warn',
