@@ -25,6 +25,7 @@
 import { existsSync, readFileSync } from 'fs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { tokenizeBash, wordValue } from './lib/shell-parse.mjs';
 
 const LABELS = {
   push: 'git push',
@@ -531,6 +532,9 @@ function destructiveLabel(tokens) {
   return null;
 }
 
+// The splitter above stays the first detector. The shared parser (scripts/lib/shell-parse.mjs) is the second one and feeds
+// the same destructiveLabel check, so a command that the splitter misses (a redirection glued to a word, an ANSI-C word) is
+// still caught. The two verdicts only add up: a command blocked today stays blocked.
 function destructiveCommandLabel(command) {
   const commands = shellCommands(command);
   for (let index = 0; index < commands.length; index += 1) {
@@ -539,6 +543,50 @@ function destructiveCommandLabel(command) {
     if (nestedCommand !== null) commands.push(...shellCommands(nestedCommand));
     const label = destructiveLabel(tokens);
     if (label) return label;
+  }
+  return parsedDestructiveLabel(command);
+}
+
+// Subcommands in the convention of the shared parser: operators split the list, a word is its value with quotes removed,
+// and the substitutions inside a word are listed after the subcommand that holds them.
+function parsedSubcommands(source, tokens) {
+  const subs = [];
+  let current = [];
+  let pending = [];
+  const nested = (parts) => {
+    for (const part of parts) {
+      if (part.tokens) {
+        const text = part.kind === 'backtick' ? part.text.replace(/\\([`\\$])/g, '$1') : source;
+        pending.push(...parsedSubcommands(text, part.tokens));
+      }
+      if (part.parts) nested(part.parts);
+    }
+  };
+  for (const token of tokens) {
+    if (token.type === 'word') {
+      current.push(wordValue(token, source));
+      nested(token.parts);
+    } else if (token.type === 'op') {
+      if (current.length) subs.push(current);
+      subs.push(...pending);
+      current = [];
+      pending = [];
+    }
+  }
+  if (current.length) subs.push(current);
+  subs.push(...pending);
+  return subs;
+}
+
+function parsedDestructiveLabel(command) {
+  for (const tokens of parsedSubcommands(command, tokenizeBash(command).tokens)) {
+    const label = destructiveLabel(tokens);
+    if (label) return label;
+    const nestedCommand = shellCommand(tokens);
+    if (nestedCommand !== null) {
+      const nestedLabel = parsedDestructiveLabel(nestedCommand);
+      if (nestedLabel) return nestedLabel;
+    }
   }
   return null;
 }
