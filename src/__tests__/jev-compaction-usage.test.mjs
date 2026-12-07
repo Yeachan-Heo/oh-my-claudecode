@@ -81,6 +81,16 @@ describe('JEV_USAGE: every request to Jev has an entry', () => {
     expect(record.cost_basis).toBe('unknown');
   });
 
+  it('a model name that holds part of the key is withheld in every entry, where the 100-character cut would split the key run', async () => {
+    const key = 'tsk-test-SECRET-KEY-8f3a2c91';
+    const model = 'm'.repeat(95) + key.slice(0, 12);
+    const run = await compactOnce(withRows([], 50), { env: { ...ACTIVE_ENV, ...USAGE, TYPESAFE_API_KEY: key }, respond: metered({ extra: { model } }) });
+    const record = compactRecord(run);
+    expect(record.jev_usage.length).toBeGreaterThan(0);
+    for (const entry of record.jev_usage) expect(entry.model).toBe('[withheld]');
+    expect(JSON.stringify(record)).not.toContain(key.slice(0, 5));
+  });
+
   it('the questions about blocks and about a tie follow the scoring entries, each with its purpose', async () => {
     const run = await compactOnce(session(), { env: { ...SECOND_ROUND, ...USAGE }, respond: metered(), usage: high });
     const record = compactRecord(run);

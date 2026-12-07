@@ -170,7 +170,7 @@
  * messages or more is compacted. The first and the newest user message stay as they are in the paste stage.
  *
  * The requests to Jev and their usage: every record of a decision that sent requests carries `jev_usage`, one entry per request, with `model` (as the answer
- * names it, through both secret masks and cut to JEV_MODEL_MAX_CHARS characters) always; `input_tokens`, `output_tokens` and `cost_usd` (always null; a missing
+ * names it, or `[withheld]` when the name holds part of the key; otherwise through both secret masks and cut to JEV_MODEL_MAX_CHARS characters) always; `input_tokens`, `output_tokens` and `cost_usd` (always null; a missing
  * value is null, never 0) and `cost_basis` (`reported` when an answer carries a cost, else `unknown`) only behind OMC_JEV_COMPACT_JEV_USAGE=1 or active. The
  * scoring requests come first, parallel to `jev_ms` and without `purpose`; the others carry `purpose` (pastes, blocks, second_round). When the owner tail makes
  * the compaction decide again, the entries of the decisions that were given up follow with `abandoned: true`. The pass before the
@@ -262,6 +262,7 @@
 import { maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
 import { RESIDUAL_SECRET, archiveMaskedLong, cleanForJevLong, maskResidualLines } from '../scripts/lib/jev-series-mask.mjs';
 import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS, PRIORITY_SHARE } from '../scripts/lib/jev-points.mjs';
+import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -3978,7 +3979,7 @@ async function askJev($, cfg, state, questions, deadline, note) {
   return withJevMeta(body.answers, {
     usage: cfg.jevUsage ? sanitizeJevUsage(body.usage) : undefined,
     raw: cfg.jevUsage ? body.usage : undefined,
-    model: usageModel(body.model, cfg.privatePaths),
+    model: usageModel(body.model, cfg.privatePaths, cfg.key),
   });
 }
 
@@ -3990,11 +3991,16 @@ function withJevMeta(answers, meta) {
   return answers;
 }
 const jevMetaOf = (answers) => answers?.[JEV_META_KEY];
-// The model name is text of the server and goes into the record: through both masks (the shared one under the mask of a series), with a line that names a path of
-// OMC_JEV_COMPACT_PRIVATE_PATHS left out (omitSecretLines), on one line, and cut. The masks read a bounded start of it.
+// The model name is text of the server and goes into the record. A name that holds part of the API key is the withheld placeholder, checked on the whole
+// name before the cut (as servedModelForLog checks it for the shadow log). Otherwise: through both masks (the shared one under the mask of a series), with a line
+// that names a path of OMC_JEV_COMPACT_PRIVATE_PATHS left out (omitSecretLines), on one line, and cut. The masks read a bounded start of it.
 const JEV_MODEL_MAX_CHARS = 100;
 const JEV_MODEL_SCAN_CHARS = 600;
-const usageModel = (model, privatePaths) => (typeof model === 'string' ? clip(oneLine(cleanForJevLong(maskSecrets(omitSecretLines(model.slice(0, JEV_MODEL_SCAN_CHARS), privatePaths)))), JEV_MODEL_MAX_CHARS) : null);
+const usageModel = (model, privatePaths, key) => {
+  if (typeof model !== 'string') return null;
+  if (holdsPartOfKey(model, key)) return withheldText(key);
+  return clip(oneLine(cleanForJevLong(maskSecrets(omitSecretLines(model.slice(0, JEV_MODEL_SCAN_CHARS), privatePaths)))), JEV_MODEL_MAX_CHARS);
+};
 // Only finite token counts of zero or more; anything else is no data.
 function sanitizeJevUsage(usage) {
   const isCount = (n) => Number.isFinite(n) && n >= 0;
