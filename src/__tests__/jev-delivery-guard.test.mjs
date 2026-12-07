@@ -431,6 +431,15 @@ describe('(c) the daily figures', () => {
     expect((await computeDelivery({ logDir, configDir, now: NOW + 48 * HOUR, env: {} })).decisions).toBe(0);
   });
 
+  it('with the effort check a decision needs a model choice that is a string and an effort score in 0-4', async () => {
+    const logDir = join(root, 'jev-log-effort-range');
+    mkdirSync(logDir, { recursive: true });
+    const row = (id, choice, score) => JSON.stringify({ ts: new Date(NOW - 3 * HOUR).toISOString(), point: 'model-routing', mode: 'active', tool_use_id: id, answers: { 'model-tier': { type: 'choice', choice }, effort: { type: 'score', score } } });
+    writeFileSync(join(logDir, 'shadow.jsonl'), [row('ok', 'opus', 2), row('high', 'opus', 7), row('text', 'opus', 'x'), row('model', 42, 2)].join('\n') + '\n');
+    const result = await computeDelivery({ logDir, configDir, now: NOW, env: { OMC_JEV_GUARD_EFFORT: '1' } });
+    expect(result.decisions).toBe(1);
+  });
+
   it('matches the model by word, not by substring', async () => {
     const logDir = writeFixture();
     const sessionDir = join(configDir, 'projects', 'proj', 'sess');

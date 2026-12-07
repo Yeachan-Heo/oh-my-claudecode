@@ -576,6 +576,14 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     expect(line).toMatchObject({ point: 'skill-trigger', applied: { keywords: { from: ['ralph'], to: [] }, choice: 'none' } });
   }, 60_000);
 
+  it('skill-trigger: a choice that is not a string leaves the keywords the detector found', async () => {
+    stubAnswers = { 'skill-trigger': { type: 'choice', choice: 42 } };
+    const context = makeContext();
+    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: '/oh-my-claudecode:ralph fix the regression' }, 'skill-trigger');
+    expect(JSON.stringify(output)).toContain('[MAGIC KEYWORD: RALPH]');
+    expect(readLog(context, 'applied.jsonl')).toEqual([]);
+  }, 60_000);
+
   it('skill-trigger: no line when the follow-up routing of a ralplan session ends the hook without the keywords', async () => {
     stubAnswers = { 'skill-trigger': { type: 'choice', choice: 'none' } };
     const input = (context) => ({ cwd: context.cwd, session_id: 'session-1', prompt: '/ralph' });
@@ -601,6 +609,18 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     const [line] = readLog(context, 'applied.jsonl');
     expect(line).toMatchObject({ point: 'task-size', applied: { size: 'small', confidence: 0.95, suppressed: ['ralph'] } });
   }, 60_000);
+
+  it('task-size: an answer without a choice leaves the heuristic in place, as the shadow run gives it', async () => {
+    const prompt = 'quick: ralph fix the typo in the readme';
+    stubAnswers = { 'task-size': { type: 'choice', confidence: 0.95 } };
+    const active = makeContext();
+    const activeOutput = await runHook(active, 'keyword-detector.mjs', { cwd: active.cwd, session_id: 'session-1', prompt }, 'task-size');
+    expect(readLog(active, 'applied.jsonl')).toEqual([]);
+    stubAnswers = {};
+    const shadow = makeContext();
+    const shadowOutput = await runHook(shadow, 'keyword-detector.mjs', { cwd: shadow.cwd, session_id: 'session-1', prompt }, 'task-size', { OMC_JEV: 'task-size' });
+    expect(activeOutput).toEqual(shadowOutput);
+  }, 90_000);
 
   it('task-size: no line for heavy modes that a winning size prefix dropped (OMC_JEV_TASK_SIZE_PREFIX_WINS)', async () => {
     const prompt = 'quick: ralph fix the typo in the readme';
