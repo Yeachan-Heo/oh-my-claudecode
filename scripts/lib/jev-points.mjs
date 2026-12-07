@@ -15,7 +15,7 @@
  * - `script` - the plain-Node hook scripts (scripts/*.mjs) that send through
  *              scripts/lib/jev-shadow.mjs and scripts/jev-resolve.mjs;
  * - `hook`   - the hooks-host module hooks/jev-compaction.mjs, which cannot
- *              import Node and keeps its own question shapes (score criteria as
+ *              import Node and reads its question shapes here (score criteria as
  *              an ordered list, the endpoint's {question, compare, focus} form
  *              for named questions).
  *
