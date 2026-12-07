@@ -1,0 +1,77 @@
+name: Five-hour guard Windows tests
+
+# The tool tests on Windows. The job runs only when the tool, its test files, the provider slot scripts the tests
+# run, the test runner configuration, the lockfile or this workflow change, so the Windows runner is not used for
+# the other pull requests and pushes. The tests of POSIX-only behavior are skipped here (tools/five-hour-guard/README.md).
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - 'tools/five-hour-guard/**'
+      - 'tests/tools/five-hour-guard*'
+      - 'tests/tools/five-hour-guard*/**'
+      - 'tests/tools/python3-in-ci.test.ts'
+      - 'scripts/provider/provider-slot-hold.cjs'
+      - 'scripts/provider/lib/slots.cjs'
+      - 'scripts/provider/lib/profile.cjs'
+      - 'scripts/provider/lib/redact.cjs'
+      - 'vitest.config.ts'
+      - 'package-lock.json'
+      - '.github/workflows/five-hour-guard-windows.yml'
+  pull_request:
+    branches: [main, dev]
+    paths:
+      - 'tools/five-hour-guard/**'
+      - 'tests/tools/five-hour-guard*'
+      - 'tests/tools/five-hour-guard*/**'
+      - 'tests/tools/python3-in-ci.test.ts'
+      - 'scripts/provider/provider-slot-hold.cjs'
+      - 'scripts/provider/lib/slots.cjs'
+      - 'scripts/provider/lib/profile.cjs'
+      - 'scripts/provider/lib/redact.cjs'
+      - 'vitest.config.ts'
+      - 'package-lock.json'
+      - '.github/workflows/five-hour-guard-windows.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test-five-hour-guard:
+    name: Five-hour guard tool tests (Windows)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The tests call `bash` (Git Bash on this image) and `python3`; the checks stop the job when either one is missing
+      # or is not the version the tests ask for, so that a missing interpreter is a failure and not a skipped test
+      - name: Show the shells and Python
+        shell: bash
+        run: |
+          command -v bash
+          bash --version
+          bash -c '[ "${BASH_VERSINFO[0]}" -ge 5 ]'
+          python3 --version
+
+      - name: Run five-hour guard tool tests
+        run: >-
+          npx vitest run
+          tests/tools/five-hour-guard.test.ts
+          tests/tools/five-hour-guard-settings.test.ts
+          tests/tools/python3-in-ci.test.ts
