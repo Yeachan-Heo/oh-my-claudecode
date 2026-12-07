@@ -70,6 +70,7 @@ function guardConfig(env = process.env) {
     credentials: [new RegExp(GENERAL_CREDENTIAL_PATTERN), ...extra],
     fileCredentials: [new RegExp(GENERAL_FILE_CREDENTIAL_PATTERN), ...extra],
     extraPaths,
+    ownPane: /\S/.test(env.TMUX_PANE ?? ''), // TMUX_PANE names the pane of the worker, which a capture without a target reads
     binary: names ? new RegExp(`(^|\\/)(${names})$` + (launchers ? `|(^|\\/)(${launchers})\\.cjs$` : '')) : /(?!)/,
   };
 }
@@ -327,11 +328,11 @@ const keepWord = (span) => (/\s/.test(span) && !/[;&|`(){}<>\n]/.test(span) ? sp
 // command (trimmed, as it stands) is one of the calls below. Nothing else is read for tmux: a program, a wrapper, a variable, a heredoc or a comment that spells tmux is refused; the price is that
 // rg tmux, git log --grep tmux, man tmux and echo tmux are refused too (the message names the way out: another spelling of the pattern, the file tools or the user).
 // The calls are plain words (no ; | & < > $ backtick ( ) { } \ newline * ? [ ~ and no # outside a format) and only the commands that change no state and run no shell, in tmux 3.5a:
-// list-sessions, list-windows, list-panes, list-clients, has-session, capture-pane -p with no target (prints the pane the worker runs in, writes no buffer), display-message -p (prints), show-options. show-environment is not among them: it prints the
+// list-sessions, list-windows, list-panes, list-clients, has-session, capture-pane -p with no target (prints the pane the worker runs in, writes no buffer; only while TMUX_PANE is set), display-message -p (prints), show-options. show-environment is not among them: it prints the
 // environment of the server, the variables the guard refuses for env and printenv.
 // A format is one word in single or double quotes whose # forms are #X (one letter) and #{name} where name is a variable of the tmux format table (a prefix session_, window_, pane_, client_ or server_; tmux looks any other name up in the environment of the server, http_proxy included): no #(, no modifier (E: T: s/ ?), no ; (tmux ends a command at an argument that ends in ;),
 // and none of $, backtick and backslash (the shell expands them inside double quotes).
-// capture-pane is the one call that reads the screen and the history of a pane, so it takes no target: without -t tmux captures the pane of the worker (TMUX_PANE, which the worker environment keeps). Any target (-t, -pt, a glued -t name, in any place among the options) is refused with TMUX_CAPTURE_MESSAGE.
+// capture-pane is the one call that reads the screen and the history of a pane, so it takes no target: without -t tmux captures the pane named by TMUX_PANE, the pane of the worker, and without TMUX_PANE it would capture the active pane of another session, so the call passes only while config.ownPane holds (the hook environment has TMUX_PANE). Any target (-t, -pt, a glued -t name, in any place among the options) is refused with TMUX_CAPTURE_MESSAGE, and a command that sets TMUX or TMUX_PANE is refused with TMUX_ASSIGNMENT_MESSAGE, because the setting points the next capture at another pane.
 // The other calls with a target (list-*, has-session, display-message -p, show-options) print names, ids, paths, titles, flags and option values; the variables of the format table that the guard allows give no screen or history text, and pane_search_string (the text searched for in copy mode) is refused by name.
 // A target is a name of [A-Za-z0-9_.:%@-], also in double quotes, or a session id in single quotes ('$1').
 const TMUX_TARGET = `(?:[A-Za-z0-9_.:%@-]+|"[A-Za-z0-9_.:%@-]+"|'\\$[0-9]+')`;
@@ -345,30 +346,38 @@ const TMUX_CALLS = [
   `list-panes(?: -a| -s| -t ${TMUX_TARGET}| -F ${TMUX_FORMAT})*`,
   `list-clients(?: -t ${TMUX_TARGET}| -F ${TMUX_FORMAT})*`,
   `has-session -t ${TMUX_TARGET}`,
-  `capture-pane${TMUX_CAPTURE_OPTIONS} -p${TMUX_CAPTURE_OPTIONS}`,
   `display-message -p(?: -t ${TMUX_TARGET}| -F ${TMUX_FORMAT})*(?: ${TMUX_FORMAT})?`,
   'show-options(?: -[gqsvw]+| -t [A-Za-z0-9_.:%@-]+)*(?: [A-Za-z@][A-Za-z0-9_@-]*)?',
 ].map((call) => new RegExp(`^tmux ${call}$`));
 TMUX_CALLS.push(/^tmux -V$/);
+const TMUX_CAPTURE_CALL = new RegExp(`^tmux capture-pane${TMUX_CAPTURE_OPTIONS} -p${TMUX_CAPTURE_OPTIONS}$`); // the call without a target: passed only while config.ownPane holds
 // The messages: one per family of refusals, each with the reason and what to do instead.
-const TMUX_ALLOWED = 'tmux ls | list-sessions | list-windows | list-panes | list-clients [-a|-s] [-t target] [-F format], tmux has-session -t target, tmux capture-pane -p [-J] [-e] [-S n] [-E n] (own pane, no target), tmux display-message -p [-t target] [format], tmux show-options [-g] [-t target] [name] and tmux -V (a format is one word in quotes with #X and #{name} only)';
+const TMUX_ALLOWED = 'tmux ls | list-sessions | list-windows | list-panes | list-clients [-a|-s] [-t target] [-F format], tmux has-session -t target, tmux capture-pane -p [-J] [-e] [-S n] [-E n] (own pane, no target, TMUX_PANE set), tmux display-message -p [-t target] [format], tmux show-options [-g] [-t target] [name] and tmux -V (a format is one word in quotes with #X and #{name} only)';
 const TMUX_KILL_MESSAGE = 'a command whose text holds kill-server, kill-session or kill-window is refused: these verbs end the tmux server or sessions of other agents and of the user, also when a shell builds the program name, and the guard cannot tell your own session from a foreign one; instead end only what you started: kill its pid written as a number (kill 4242), or ask the lead to end the session';
 const TMUX_SEND_MESSAGE = 'tmux send-keys types text into the shell of a pane, so it runs any command there unchecked, also in the pane of the lead or of another worker; instead run the command in your own shell, or report to the lead what has to be typed into a pane';
 const TMUX_ENVIRONMENT_MESSAGE = 'tmux show-environment prints the environment of the tmux server, the same variables the guard refuses for env and printenv (the session env holds the provider key); instead read one option with tmux show-options [-g] name, or ask the lead for the value you need';
-const TMUX_CAPTURE_MESSAGE = 'tmux capture-pane reads the screen and the history of the pane it names, so a target (-t, -pt, a glued -t name, in any place among the options) reads the output of another pane, of the lead or of another agent, with its tokens and private output: you may capture only your own pane, without -t, as tmux capture-pane -p [-J] [-e] [-S n] [-E n] alone; instead capture your own pane without -t, or ask the lead for the output of another pane';
+const TMUX_CAPTURE_MESSAGE = 'tmux capture-pane reads the screen and the history of the pane it names, so a target (-t, -pt, a glued -t name, in any place among the options) reads the output of another pane, of the lead or of another agent, with its tokens and private output: you may capture only your own pane, without -t, as tmux capture-pane -p [-J] [-e] [-S n] [-E n] alone (no other flag, no pipe, no chain); instead capture your own pane in that form, or ask the lead for the output of another pane';
+const TMUX_CAPTURE_NO_PANE_MESSAGE = 'tmux capture-pane without a target reads the pane that TMUX_PANE names, the pane the worker runs in, and this process has no TMUX_PANE, so tmux would read the active pane of another session, of the lead or of the user; instead ask the lead for the output you need';
+const TMUX_ASSIGNMENT_MESSAGE = 'a command that sets TMUX or TMUX_PANE (export, declare, typeset, readonly, local, a plain assignment, a prefix before a command, or env TMUX_PANE=...) points tmux at another server or another pane, so a later capture or call would read it; the guard refuses every such setting; instead run the tmux call without setting these variables (the worker environment already holds them), or ask the lead';
+const TMUX_ASSIGNMENT = /(?<![A-Za-z0-9_])TMUX(?:_PANE)?\+?=/i; // the names in any letter case, also the appending form
 const TMUX_FORMAT_MESSAGE = 'a tmux format may name only variables of the tmux format table (#{session_name}, #{window_index}, #{pane_id}, #{client_name}, #{server_pid}): tmux looks every other name up in the environment of the server, which holds proxy credentials and keys, and a modifier or #( would run or rewrite text; instead use a format name with one of the prefixes session_, window_, pane_, client_ or server_ (pane_search_string is refused by name: it is the text searched for in the history of a pane), or ask the lead for the value';
 const TMUX_CALL_MESSAGE = `a tmux call is passed only as one plain read-only call: ${TMUX_ALLOWED}; other subcommands (new-session, split-window, run-shell, set-option, attach), wrappers, a socket (-L, -S), pipes, redirects and variables can start shells or change and end sessions of others, and the guard does not read shell syntax around tmux; instead use one of the listed calls alone, run the work in your own shell, or ask the lead`;
 const TMUX_TEXT_MESSAGE = `a command whose text holds tmux is refused unless it is one plain read-only tmux call: the guard does not read shell syntax, so it cannot tell a search for the word (rg, grep, git log --grep, man, which, echo, cat, a file name such as tmux-session.ts) from a call that a variable, wrapper, path, heredoc or script builds; instead write the pattern or name so that the word is not whole (rg 't[m]ux', src/team/tm[u]x-session.ts), use the file tools (Read, Grep, Glob), use one listed call alone (${TMUX_ALLOWED}), or ask the user`;
-const plainTmuxCall = (command) => TMUX_CALLS.some((re) => re.test(String(command).replace(/^[ \t\n]+|[ \t\n]+$/g, '')));
-const tmuxRuleDenial = (command) => {
+const plainTmuxCall = (command, config) => {
+  const call = String(command).replace(/^[ \t\n]+|[ \t\n]+$/g, '');
+  return TMUX_CALLS.some((re) => re.test(call)) || (config.ownPane && TMUX_CAPTURE_CALL.test(call));
+};
+const tmuxRuleDenial = (command, config) => {
   const text = decodeAnsiC(String(command).replace(/\\\n/g, '')).replace(/["'\\]/g, '');
   if (!/tmux|kill-(?:server|session|window)/i.test(text)) return null;
   const call = String(command).replace(/^[ \t\n]+|[ \t\n]+$/g, ''); // blanks and newlines at the edges only: a carriage return or another control character is part of the last word
-  if (TMUX_CALLS.some((re) => re.test(call))) return null;
+  if (plainTmuxCall(call, config)) return null;
+  if (TMUX_CAPTURE_CALL.test(call)) return TMUX_CAPTURE_NO_PANE_MESSAGE; // the call without a target that plainTmuxCall refused: TMUX_PANE is unset
   if (/kill-(?:server|session|window)/i.test(text)) return TMUX_KILL_MESSAGE;
   if (/^\s*tmux\s+send(?:-keys|-prefix)?(?![\w-])/i.test(text)) return TMUX_SEND_MESSAGE;
+  if (TMUX_ASSIGNMENT.test(text)) return TMUX_ASSIGNMENT_MESSAGE;
   if (/^\s*tmux\s+(?:show-environment|showenv)(?![\w-])/i.test(text)) return TMUX_ENVIRONMENT_MESSAGE;
-  if (/(?:^|[^\w-])tmux\s+capture-pane(?![\w-])/i.test(text)) return TMUX_CAPTURE_MESSAGE;
+  if (/(?:^|[;&|({\n])\s*tmux\s+capture-pane(?![\w-])/i.test(text)) return TMUX_CAPTURE_MESSAGE;
   if (/^\s*tmux(?![\w-])/i.test(text) && /#[{(]/.test(call) && /^tmux (?:ls|list-(?:sessions|windows|panes|clients)|display-message|has-session|capture-pane|show-options)(?![\w-])/.test(call)) return TMUX_FORMAT_MESSAGE;
   return /^\s*tmux(?![\w-])/i.test(text) ? TMUX_CALL_MESSAGE : TMUX_TEXT_MESSAGE;
 };
@@ -623,8 +632,8 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (raw.length > MAX_COMMAND_CHARS) return COMMAND_TOO_LONG_MESSAGE; // the length rule first: a long command must not outlast the 10 s limit of the hook
   if (raw.includes('\u0000')) return NUL_MESSAGE; // before the channel exemption too: a NUL byte is refused in every command
   if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed
-  const channel = depth === 0 && (TEAM_API_CHANNEL.test(raw.trim()) || plainTmuxCall(raw)); // the worker channel and one plain read-only tmux call are exempt from the text rules
-  if (depth === 0 && !channel) { const t = tmuxRuleDenial(raw); if (t) return t; }
+  const channel = depth === 0 && (TEAM_API_CHANNEL.test(raw.trim()) || plainTmuxCall(raw, config)); // the worker channel and one plain read-only tmux call are exempt from the text rules
+  if (depth === 0 && !channel) { const t = tmuxRuleDenial(raw, config); if (t) return t; }
   const joined = raw.replace(/\\\n/g, ''); // a backslash before a newline is removed with the newline (kill \<newline>-9 -1 runs kill -9 -1)
   const plain = decodeAnsiC(joined).replace(/["'\\]/g, ''); // cla""ude, \claude, 'claude': the words the programs receive
   const plainWin = decodeAnsiC(joined).replace(/["']/g, ''); // the same words with the backslashes kept: in a Windows path (C:\Windows\System32\taskkill.exe) the program name stays whole
