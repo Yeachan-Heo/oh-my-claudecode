@@ -783,6 +783,8 @@ export const parallelGateOf = () => ({ open: session.parallelOpen, waiting: sess
 export const failedInRowOf = () => session.failedInRow;
 // The reason the next compaction is held back (undefined when none), for the tests of the queue.
 export const blockedReasonOf = ($, cfg) => blockedReason($, cfg, Date.now(), undefined);
+// The admission of one request and its give-back (the only path that returns the process cap and the slot of the minute), for the tests of the request limit.
+export const admissionForTests = { admit: admitRequest, giveBack: releaseAdmission };
 
 // The keys of readConfig's environment table that it read before the options of the token, agent, notification, paste and reply stages: the activation,
 // the breaker, the endpoint, the model, the state directory, the request limits, the own threshold, the private paths and the home directory.
@@ -3864,7 +3866,7 @@ export function pairingOk(original, built) {
   return subset(b.orphanResults, a.orphanResults) && subset(b.openCalls, a.openCalls) && subset(adjacencyBreaks(built), adjacencyBreaks(original));
 }
 
-// Resolves {value}, {timeout: true}, {queued: true} or {error}; never rejects. $.clock.after is a timer, not the
+// Resolves {value}, {timeout: true}, {queued: true} or {error}; a failure of a request that never went out (before its fetch) comes as {error, queued: true}. Never rejects. $.clock.after is a timer, not the
 // hook's own time (only $.clock.sleep would be), and $.http.fetch time does not count either. A promise marked
 // as queued (askJevQueued) that has no slot when this timer fires is answered as {queued: true}, not as a timeout
 // of the server, and is abandoned: it never sends later. A request already sent and still open when this timer fires is abandoned too: it gives its
@@ -3886,7 +3888,7 @@ function withDeadline($, promise, ms) {
     } catch { /* no timer: the request alone decides */ }
     promise.then(
       (value) => { if (!settled) { settled = true; try { timer?.cancel(); } catch { /* gone */ } resolve({ value }); } },
-      (error) => { if (!settled) { settled = true; try { timer?.cancel(); } catch { /* gone */ } resolve({ error }); } },
+      (error) => { if (!settled) { settled = true; try { timer?.cancel(); } catch { /* gone */ } resolve(promise?.queued === true ? { error, queued: true } : { error }); } },
     );
   });
 }
@@ -4381,13 +4383,14 @@ function planPastes(messages, api, keepFrom, cfg, sessionId, stats, queued = new
 // The probability that no part of the tag is the user's own writing, from Jev's answer; undefined when there is none.
 // The tag goes whole (never cut, so every character that moves was read), as one request within the module's limits.
 async function askPaste($, cfg, text, deadline) {
+  const fragment = { text, chars: text.length };
   const admission = await admitRequest($, cfg, deadline);
   if (admission.skip) return { held: true };
   const t0 = Date.now();
-  if (t0 >= deadline) { session.requests--; return { held: true }; }
+  if (t0 >= deadline) { await releaseAdmission($, cfg, admission); return { held: true }; }
   const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
-  const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJevQueued($, cfg, { fragment: { text, chars: text.length } }, COMPACTION_HOOK.pastes, Math.min(deadline, t0 + timeoutMs)), timeoutMs));
-  if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
+  const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJevQueued($, cfg, { fragment }, COMPACTION_HOOK.pastes, Math.min(deadline, t0 + timeoutMs)), timeoutMs));
+  if (r.queued) await releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
   noteJevUsage(cfg, 'pastes', r);
   const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
   if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
@@ -5458,9 +5461,9 @@ async function askBlockVerdicts($, cfg, items, opts) {
         if (admission.skip) { results[k] = { held: admission.skip }; continue; }
         const t0 = Date.now();
         const timeoutMs = Math.min(opts.requestMs, opts.deadline - t0);
-        if (timeoutMs < 500) { session.requests--; results[k] = { skipped: true }; continue; }
+        if (timeoutMs < 500) { await releaseAdmission($, cfg, admission); results[k] = { skipped: true }; continue; }
         const r = await trackJevUsage(cfg, 'blocks', withDeadline($, askJevQueued($, cfg, requests[k].state, requests[k].questions, Math.min(opts.deadline, t0 + timeoutMs)), timeoutMs));
-        if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
+        if (r.queued) await releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
         noteJevUsage(cfg, 'blocks', r);
         // Shared failure bookkeeping may finish later, but cannot extend the deadline.
         const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
@@ -6103,19 +6106,19 @@ async function askTie($, cfg, group, ctx) {
     while (next < requests.length) {
       const req = requests[next++];
       if (Date.now() >= ctx.deadline) continue;
-      const admission = await admitRequest($, cfg, ctx.deadline);
-      if (admission.skip) continue;
-      const t0 = Date.now();
-      const timeoutMs = Math.min(REQUEST_MS, ctx.deadline - t0);
-      if (timeoutMs < 500) { session.requests--; continue; }
       const items = {};
       const questions = {};
       for (const { n, fields } of req.items) {
         items[n.name] = fields;
         questions[n.name] = { type: 'score', instructions: `${F2_QUESTION} The item is \`items.${n.name}\`.`, criteria: COMPACTION_HOOK.blocks.levels.map((what) => ({ what })) };
       }
+      const admission = await admitRequest($, cfg, ctx.deadline);
+      if (admission.skip) continue;
+      const t0 = Date.now();
+      const timeoutMs = Math.min(REQUEST_MS, ctx.deadline - t0);
+      if (timeoutMs < 500) { await releaseAdmission($, cfg, admission); continue; }
       const r = await trackJevUsage(cfg, 'second_round', withDeadline($, askJevQueued($, cfg, { ...header, items, block_rules: COMPACTION_HOOK.blocks.rules }, questions, Math.min(ctx.deadline, t0 + timeoutMs)), timeoutMs));
-      if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
+      if (r.queued) await releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
       noteJevUsage(cfg, 'second_round', r);
       const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
       if (Date.now() < ctx.deadline) await withDeadline($, recording, ctx.deadline - Date.now());
@@ -7598,8 +7601,6 @@ async function decide($, e, cfg, record, started, pending) {
   const runs = [];
   let held;
   for (let b = 0; b * BATCH < asked.length; b++) {
-    const admission = await admitRequest($, cfg, deadline);
-    if (admission.skip) { held = admission.skip; break; }
     const batch = asked.slice(b * BATCH, (b + 1) * BATCH);
     const results = {};
     const questions = {};
@@ -7615,12 +7616,14 @@ async function decide($, e, cfg, record, started, pending) {
       questions[c.question] = scoreQuestion(c.question, cfg.questionNamed);
     });
     const state = boundExcerpts({ task: user.task, ...(user.instructions ? { compact_instructions: user.instructions } : {}), results }, cfg.excerptChars);
+    const admission = await admitRequest($, cfg, deadline);
+    if (admission.skip) { held = admission.skip; break; }
     const t0 = Date.now();
-    if (t0 >= deadline) { session.requests--; held = { mode: 'deadline' }; break; }
+    if (t0 >= deadline) { await releaseAdmission($, cfg, admission); held = { mode: 'deadline' }; break; }
     const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
     runs.push(trackJevUsage(cfg, undefined,
       withDeadline($, askJevQueued($, cfg, state, questions, Math.min(deadline, t0 + timeoutMs)), timeoutMs).then(async (r) => {
-        if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
+        if (r.queued) await releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
         // Shared failure bookkeeping may finish later, but cannot extend this decision's budget.
         const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
         if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
