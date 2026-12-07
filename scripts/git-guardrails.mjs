@@ -26,6 +26,7 @@ import { existsSync, readFileSync } from 'fs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
+import { GIT_WRAPPERS, wrapperTakesValue } from './lib/shell-wrappers.mjs';
 
 const LABELS = {
   push: 'git push',
@@ -273,6 +274,78 @@ function shellCommands(source) {
   return commands;
 }
 
+// What the option word a of a wrapper does with the word after it: { text, attached } when a takes a value (text: the value is shell text;
+// attached: the value is the rest of the word, null when it is the next word), undefined for any other word.
+function wrapperOption(spec, a) {
+  if (!a.startsWith('-')) return undefined;
+  if (a.startsWith('--')) {
+    const eq = a.indexOf('=');
+    const name = eq === -1 ? a : a.slice(0, eq);
+    const attached = eq === -1 ? null : a.slice(eq + 1);
+    if (wrapperTakesValue(spec.text ?? [], name)) return { text: true, attached };
+    if (wrapperTakesValue(spec.val, name)) return { text: false, attached };
+    return undefined;
+  }
+  // A cluster of short options: the first letter that takes a value takes the rest of the word, or the next word when it ends the cluster.
+  // An optional-value letter (xargs -l, -e, -i; script -t) ends the scan without a value.
+  for (let k = 1; k < a.length; k += 1) {
+    const flag = `-${a[k]}`;
+    const text = spec.text?.includes(flag) ?? false;
+    if (text || spec.val.includes(flag)) return { text, attached: k < a.length - 1 ? a.slice(k + 1) : null };
+    if (spec.opt?.includes(a[k])) return undefined;
+  }
+  return undefined;
+}
+
+const isAssignment = (word) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word);
+const shellWord = (word) => `'${word.replace(/'/g, "'\\''")}'`;
+const joinTexts = (first, second) => (first === undefined ? second : `${first}\n${second}`);
+// The text env -S splits: a backslash and an underscore is a separator of arguments (the same reading as the /dev guard).
+const envSplitText = (text) => text.replace(/\\(.)/gs, (pair, c) => (c === '_' ? ' ' : pair));
+
+// The shell text a text option runs: its value. For env -S the words after the option are the words env runs after the text, so they are
+// quoted and added to it, each one kept as one word.
+function wrapperText(name, tokens, i, option) {
+  const value = option.attached ?? tokens[i + 1] ?? '';
+  if (name !== 'env') return value;
+  const rest = tokens.slice(option.attached === null ? i + 2 : i + 1).map(shellWord);
+  return ['env', envSplitText(value), ...rest].join(' ');
+}
+
+// The wrapper at tokens[at] is skipped with its options and the operands before its command. The result: { index } of the word its command
+// starts at; { text } for the shell text it runs (a text option, the words of watch); { lookup } for command -v and -V, which run nothing;
+// { undecoded } for an option word that does not decode, since it may be an option the guard cannot read.
+function skipWrapper(tokens, at, name, spec) {
+  let i = at + 1;
+  let lookup = false;
+  for (; i < tokens.length; i += 1) {
+    const a = tokens[i];
+    if (a.includes(UNDECODED)) return { undecoded: true };
+    if (a === '--') {
+      i += 1;
+      break;
+    }
+    if (spec.assign && isAssignment(a)) continue;
+    if (!a.startsWith('-') || (a === '-' && name !== 'env')) break;
+    if (name === 'command' && /^-[a-z]*[vV]/.test(a)) lookup = true;
+    const option = wrapperOption(spec, a);
+    if (option?.text) return { index: tokens.length, text: wrapperText(name, tokens, i, option) };
+    if (option?.attached === null) i += 1;
+  }
+  if (lookup) return { lookup: true };
+  if (spec.joined) return { index: tokens.length, text: tokens.slice(i).join(' ') };
+  // flock, script and su take their text option after their operands too (`flock FILE -c TEXT`): the options after the operands are read, and
+  // the scan stops at the first word that is not an option, which starts the command.
+  if (spec.text && name !== 'env') {
+    for (let j = i + (spec.skip ?? 0); j < tokens.length && tokens[j].startsWith('-') && tokens[j] !== '--'; j += 1) {
+      const option = wrapperOption(spec, tokens[j]);
+      if (option?.text) return { index: tokens.length, text: wrapperText(name, tokens, j, option) };
+      if (option?.attached === null) j += 1;
+    }
+  }
+  return { index: i + (spec.skip ?? 0) };
+}
+
 function commandStart(tokens) {
   let index = 0;
   while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index] ?? '')) index += 1;
@@ -284,11 +357,15 @@ function commandStart(tokens) {
     index += 1;
   }
 
+  let xargs = false;
+  let text; // the shell text the wrappers run, when they run one
   while (index < tokens.length) {
     if (tokens[index].includes(UNDECODED)) return { executable: UNDECODED, index };
+    // Under xargs the words of the input are arguments of the command, and a replace string (xargs -I) can be its command word: what runs is unknown.
+    if (xargs && tokens[index].includes('{')) return { executable: 'xargs', index, label: XARGS_LABEL };
     const executable = tokens[index].split(/[\\/]/).pop().toLowerCase();
     if (executable === 'git' || executable === 'git.exe')
-      return { executable: 'git', index };
+      return { executable: 'git', index, xargs, text };
 
     // A brace group runs its commands, so its first word is the command: `{ git push; }`, `time { git push; }`.
     if (executable === '{') {
@@ -296,101 +373,37 @@ function commandStart(tokens) {
       continue;
     }
 
-    if (executable === 'command') {
-      index += 1;
-      if (tokens[index] === '-p' || tokens[index] === '--') index += 1;
+    // A function definition runs its body when it is called, so the body is read as a command: `function f { git push; }`.
+    if (executable === 'function') {
+      index += 2;
       continue;
     }
 
-    if (executable === 'exec') {
-      index += 1;
-      if (tokens[index] === '--') index += 1;
-      else if (tokens[index] === '-a') index += 2;
+    // coproc NAME { ...; } runs the group in the background: NAME is not a command.
+    if (executable === 'coproc' && tokens[index + 2] === '{') {
+      index += 2;
       continue;
     }
 
-    if (executable === 'nohup') {
-      index += 1;
-      if (tokens[index] === '--') index += 1;
-      continue;
+    // eval runs its words as a shell text, joined with a blank: `eval 'git push'`.
+    if (executable === 'eval') {
+      const words = tokens.slice(index + 1);
+      if (words[0] === '--') words.shift();
+      text = joinTexts(text, words.join(' '));
+      break;
     }
 
-    if (executable === 'time') {
-      index += 1;
-      while (['-p', '-v'].includes(tokens[index])) index += 1;
-      if (['-f', '--format', '-o', '--output'].includes(tokens[index]))
-        index += 2;
-      continue;
-    }
-
-    if (executable === 'sudo') {
-      index += 1;
-      while (index < tokens.length && tokens[index].startsWith('-')) {
-        const option = tokens[index];
-        if (option.includes(UNDECODED)) return { executable: UNDECODED, index };
-        if (option === '--') {
-          index += 1;
-          break;
-        }
-        if (
-          [
-            '-u',
-            '--user',
-            '-g',
-            '--group',
-            '-h',
-            '--host',
-            '-p',
-            '--prompt',
-            '-C',
-            '--close-from',
-            '-T',
-            '--command-timeout',
-            '-R',
-            '--chroot',
-            '-D',
-            '--chdir',
-            '-r',
-            '--role',
-            '-t',
-            '--type',
-          ].includes(option)
-        ) {
-          index += 2;
-        } else {
-          index += 1;
-        }
-      }
-      continue;
-    }
-
-    if (executable === 'env') {
-      index += 1;
-      while (index < tokens.length && tokens[index].startsWith('-')) {
-        const option = tokens[index];
-        if (option.includes(UNDECODED)) return { executable: UNDECODED, index };
-        if (option === '--') {
-          index += 1;
-          break;
-        }
-        if (
-          ['-u', '--unset', '-C', '--chdir', '-S', '--split-string'].includes(
-            option,
-          )
-        ) {
-          index += 2;
-        } else {
-          index += 1;
-        }
-      }
-      while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index] ?? '')) index += 1;
-      continue;
-    }
-
-    return { executable, index };
+    const spec = Object.hasOwn(GIT_WRAPPERS, executable) ? GIT_WRAPPERS[executable] : null;
+    if (!spec) return { executable, index, xargs, text };
+    if (executable === 'xargs') xargs = true;
+    const skipped = skipWrapper(tokens, index, executable, spec);
+    if (skipped.undecoded) return { executable: UNDECODED, index };
+    if (skipped.lookup) return null;
+    if (skipped.text !== undefined) text = joinTexts(text, skipped.text);
+    index = skipped.index;
   }
 
-  return null;
+  return text === undefined ? null : { executable: 'text', index: tokens.length, text };
 }
 
 // Git global options that take their value as the next word. Every other
@@ -411,12 +424,13 @@ const GIT_GLOBAL_VALUE_OPTIONS = new Set([
 function gitInvocation(tokens) {
   const command = commandStart(tokens);
   if (!command) return null;
-  if (command.executable === UNDECODED) return { undecoded: true };
+  if (command.executable === UNDECODED) return { label: UNDECODED_LABEL };
+  if (command.label) return { label: command.label };
   if (command.executable !== 'git') return null;
   let index = command.index + 1;
 
   while (index < tokens.length && tokens[index].startsWith('-')) {
-    if (tokens[index].includes(UNDECODED)) return { undecoded: true };
+    if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
     if (GIT_GLOBAL_VALUE_OPTIONS.has(tokens[index])) {
       if (index + 1 >= tokens.length) return null;
       index += 2;
@@ -425,30 +439,39 @@ function gitInvocation(tokens) {
     }
   }
 
-  if (index >= tokens.length) return null;
-  if (tokens[index].includes(UNDECODED)) return { undecoded: true };
-  return { subcommand: tokens[index], args: tokens.slice(index + 1) };
+  // Under xargs the subcommand can be a word of the input: without one of its own, or with a replace string, what runs is unknown.
+  if (index >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
+  if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
+  if (command.xargs && tokens[index].includes('{')) return { label: XARGS_LABEL };
+  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs };
 }
 
+// The shell text a command runs: the text of its wrappers (eval, env -S, a text option, watch) and the text of a shell's -c, joined with a
+// newline; null when it runs no text.
 function shellCommand(tokens) {
   const command = commandStart(tokens);
-  if (
-    !command ||
-    !['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh'].includes(command.executable)
-  ) {
-    return null;
+  if (!command) return null;
+  const texts = command.text === undefined ? [] : [command.text];
+  if (['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh'].includes(command.executable)) {
+    for (let index = command.index + 1; index < tokens.length; index += 1) {
+      const option = tokens[index];
+      if (option.includes(UNDECODED)) {
+        texts.push(UNDECODED); // this word may be -c, or the script: the text that runs is not known
+        break;
+      }
+      if (option === '--') continue;
+      if (['-o', '-O', '+o', '+O'].includes(option)) {
+        index += 1; // the option takes its value as the next word: bash -o pipefail -c TEXT
+        continue;
+      }
+      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(option)) {
+        if (index + 1 < tokens.length) texts.push(tokens[index + 1]);
+        break;
+      }
+      if (!option.startsWith('-')) break;
+    }
   }
-
-  for (let index = command.index + 1; index < tokens.length; index += 1) {
-    const option = tokens[index];
-    if (option.includes(UNDECODED)) return UNDECODED; // this word may be -c, or the script: the text that runs is not known
-    if (option === '--') continue;
-    if (option === '-c') return tokens[index + 1] ?? null;
-    if (/^-[A-Za-z]*c[A-Za-z]*$/.test(option)) return tokens[index + 1] ?? null;
-    if (!option.startsWith('-')) return null;
-  }
-
-  return null;
+  return texts.length > 0 ? texts.join('\n') : null;
 }
 
 function optionsBeforeSeparator(args, valueOptions = []) {
@@ -485,9 +508,11 @@ const DESTRUCTIVE_SUBCOMMANDS = new Set(['reset', 'clean', 'branch', 'checkout',
 function destructiveLabel(tokens) {
   const invocation = gitInvocation(tokens);
   if (!invocation) return null;
-  if (invocation.undecoded) return UNDECODED_LABEL;
+  if (invocation.label) return invocation.label;
 
-  const { subcommand, args } = invocation;
+  const { subcommand, args, xargs } = invocation;
+  // Under xargs a word of the input completes these subcommands into the destructive form, so the form is refused whatever the static words are.
+  if (xargs && XARGS_LABELS.has(subcommand)) return XARGS_LABELS.get(subcommand);
   if (DESTRUCTIVE_SUBCOMMANDS.has(subcommand) && args.some((arg) => arg.includes(UNDECODED))) return UNDECODED_LABEL;
 
   if (subcommand === 'push') {
@@ -671,6 +696,15 @@ const UNTERMINATED_LABEL = 'unterminated here-document to inspect';
 // the subcommand of git (an option or the subcommand itself), as an argument of a destructive subcommand (reset, clean, branch, checkout,
 // restore), and as the text of a shell (bash -c). A word of any other argument is not read, so a commit message with an escape passes.
 const UNDECODED_LABEL = 'ambiguous ANSI-C word to inspect';
+// A git command under xargs whose command word or subcommand comes from the input is not known: it is refused.
+const XARGS_LABEL = 'command from xargs input to inspect';
+const XARGS_LABELS = new Map([
+  ['reset', LABELS.hardReset],
+  ['clean', LABELS.clean],
+  ['branch', LABELS.forceDelete],
+  ['checkout', LABELS.checkout],
+  ['restore', LABELS.restore],
+]);
 
 // True when a here-document at any depth of a text has no closing line: among the here-documents of the text (the ones in the body of
 // another here-document included) and, recursively, among those of every backtick text in the text, in the tokens and in the bodies.

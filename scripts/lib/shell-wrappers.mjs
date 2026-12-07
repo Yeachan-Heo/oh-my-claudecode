@@ -11,6 +11,23 @@ export const DEV_WRAPPERS = {
   xargs: { val: ['-n', '-I', '-L', '-P', '-d', '-E', '-s', '-a', '--max-args', '--max-procs', '--delimiter', '--max-chars', '--arg-file', '--process-slot-var'], opt: 'lei' }, // opt: -l, -e and -i (and their long forms) take an attached value only, so the rest of a cluster after them is that value
 };
 
+// The wrappers the git guard reads: DEV_WRAPPERS plus the names of the provider guard's list (provider-bash-guard.cjs) that DEV_WRAPPERS
+// does not hold. A text option (env -S, the -c of flock, script and su) gives the shell text the wrapper runs; watch runs the words after its
+// options as a shell text. Every other wrapper is skipped with its options; the options that take a value take it as the table says.
+export const GIT_WRAPPERS = {
+  ...DEV_WRAPPERS,
+  env: { ...DEV_WRAPPERS.env, text: ['-S', '--split-string'] },
+  chrt: { val: ['-T', '--sched-runtime', '-P', '--sched-period', '-D', '--sched-deadline'], skip: 1 },
+  taskset: { val: [], skip: 1 },
+  flock: { val: ['-E', '--conflict-exit-code', '-w', '--timeout'], skip: 1, text: ['-c', '--command'] },
+  script: { val: ['-E', '--echo', '-I', '--log-in', '-O', '--log-out', '-B', '--log-io', '-T', '--log-timing'], opt: 't', skip: 1, text: ['-c', '--command'] },
+  su: { val: ['-g', '--group', '-G', '--supp-group', '-s', '--shell', '-w', '--whitelist-environment'], skip: 1, text: ['-c', '--command'] },
+  watch: { val: ['-n', '--interval'], joined: true },
+  strace: { val: ['-a', '-b', '-e', '-E', '-I', '-o', '-O', '-p', '-P', '-s', '-S', '-u', '-X'] },
+  ltrace: { val: ['-a', '-A', '-e', '-l', '-n', '-o', '-p', '-s', '-u', '-w'] },
+  unshare: { val: ['-R', '--root', '-w', '--wd', '-S', '--setuid', '-G', '--setgid', '--propagation', '--map-user', '--map-group'] },
+};
+
 // A long option of a wrapper written as a prefix takes its value in the next word too (measured: env --unse, nice --a, timeout --s, stdbuf --o and xargs --process
 // do); a prefix that two options share makes the tool stop with an error, so it does not matter how it is read.
 export const wrapperTakesValue = (val, a) => val.includes(a) || (a.startsWith('--') && a.length > 2 && !a.includes('=') && val.some((v) => v.startsWith(a)));
