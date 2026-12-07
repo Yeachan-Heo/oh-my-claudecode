@@ -590,7 +590,8 @@ a temporary directory; `HOME` and `CLAUDE_CONFIG_DIR` point there too, so nothin
 the tests fail when `python3` is missing.
 
 The macOS tests run in their own workflow, `.github/workflows/five-hour-guard-macos.yml`, on pull requests and on pushes
-to `dev` and `main` only when the tool, its test files or that workflow change, and on manual dispatch.
+to `dev` and `main` only when the tool, its test files, the provider slot scripts the tests run, the test runner
+configuration, the lockfile or that workflow change, and on manual dispatch once the workflow is on the default branch.
 
 The weekly limit and the model buckets are tested on real data from `tests/tools/five-hour-guard-golden/`: the usage
 cache of one morning of an account that had hit its weekly limit (with the field that identifies the credentials

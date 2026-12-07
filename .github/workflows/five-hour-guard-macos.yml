@@ -1,7 +1,8 @@
 name: Five-hour guard macOS tests
 
-# The tool tests on macOS. The job runs only when the tool, its test files or this workflow change, so the
-# macOS runner is not used for the other pull requests and pushes.
+# The tool tests on macOS. The job runs only when the tool, its test files, the provider slot scripts the tests
+# run, the test runner configuration, the lockfile or this workflow change, so the macOS runner is not used for
+# the other pull requests and pushes.
 on:
   push:
     branches: [main, dev]
@@ -9,6 +10,13 @@ on:
       - 'tools/five-hour-guard/**'
       - 'tests/tools/five-hour-guard*'
       - 'tests/tools/five-hour-guard*/**'
+      - 'tests/tools/python3-in-ci.test.ts'
+      - 'scripts/provider/provider-slot-hold.cjs'
+      - 'scripts/provider/lib/slots.cjs'
+      - 'scripts/provider/lib/profile.cjs'
+      - 'scripts/provider/lib/redact.cjs'
+      - 'vitest.config.ts'
+      - 'package-lock.json'
       - '.github/workflows/five-hour-guard-macos.yml'
   pull_request:
     branches: [main, dev]
@@ -16,6 +24,13 @@ on:
       - 'tools/five-hour-guard/**'
       - 'tests/tools/five-hour-guard*'
       - 'tests/tools/five-hour-guard*/**'
+      - 'tests/tools/python3-in-ci.test.ts'
+      - 'scripts/provider/provider-slot-hold.cjs'
+      - 'scripts/provider/lib/slots.cjs'
+      - 'scripts/provider/lib/profile.cjs'
+      - 'scripts/provider/lib/redact.cjs'
+      - 'vitest.config.ts'
+      - 'package-lock.json'
       - '.github/workflows/five-hour-guard-macos.yml'
   workflow_dispatch:
 
