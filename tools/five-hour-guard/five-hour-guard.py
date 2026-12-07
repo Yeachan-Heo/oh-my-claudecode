@@ -316,7 +316,7 @@ OPERAND_RUNNERS = SHELL_WRAPPERS | {'timeout', 'sudo', 'nice', 'xargs', 'stdbuf'
 CHDIR_WORDS = frozenset({'-C', '--directory', '--chdir'})   # options of a wrapper that change the working directory of the command it runs (`--directory=DIR` and `--chdir=DIR` too); `cd` and `pushd` change that of the shell: together the only constructs that tell where a relative path is run from
 
 
-ENV_TAKES = frozenset({'-u', '--unset', '-C', '--chdir', '--directory', '-S', '--split-string', '-a', '--argv0', '-P'})   # options that take the word after them as their operand (`env -u NAME`, `env -C DIR`, `exec -a NAME`, GNU `env --argv0 NAME`, BSD and macOS `env -P DIR`): that word is no program name (see takes_operand)
+ENV_TAKES = frozenset({'-u', '--unset', '-C', '--chdir', '--directory', '-a', '--argv0', '-P'})   # options that take the word after them as their operand (`env -u NAME`, `env -C DIR`, `exec -a NAME`, GNU `env --argv0 NAME`, BSD and macOS `env -P DIR`): that word is no program name (see takes_operand). `env -S` is not one of them: its word is the command, which the scan reads as the program
 SHELL_RESETS = frozenset({'popd', 'eval', 'source', '.', 'builtin'})   # words that change the directory of the shell in a way the scan does not read: popd returns to a directory that is not known, eval, source and `.` run what they are given, builtin may run a cd
 PATH_SETTERS = frozenset({'eval', 'source', '.', 'builtin', 'for', 'select', 'wait'})   # words after which the PATH that stood before them is not known: they run code, or assign a name that is no NAME=value word (`for PATH in`, `wait -p PATH`)
 DEFINERS = frozenset({'function', 'trap', 'alias', 'eval', 'source', '.', 'enable'})   # words that give the shell code that it runs or defines later (a function, a trap, an alias, what eval and source are given) or switch a builtin off (`enable -n cd`, after which the cd runs another program): a command with one of them may cd at any later point, so no cd of it counts
@@ -364,8 +364,10 @@ def takes_operand(word):
         return True
     if word.startswith('-') and not word.startswith('--') and len(word) > 1:
         for c in word[1:]:
-            if c in 'uCSa':
+            if c in 'uCa':
                 return c == word[-1]
+            if c == 'S':
+                return False   # -S: the word after it is the command, read as the program
     return False
 
 
@@ -388,21 +390,28 @@ def clears_environment(word):
 
 def unsets_path(words, i):
     """Whether the option words[i] of env unsets the PATH: `-u PATH` and `--unset PATH` (the name is the next word), `--unset=PATH`, `-uPATH` and
-    `-iuPATH`. The name after `-u` is read from `words` as it stands; the scan takes it for the program only where no other word comes first."""
+    `-iuPATH`, and a name with a parameter (`-u "$V"`), which may be PATH. The name after `-u` is read from `words` as it stands; the scan takes it for the program only where no other word comes first."""
     word = words[i]
     nxt = words[i + 1] if i + 1 < len(words) else None
     if word.startswith('--'):
         name, eq, value = word[2:].partition('=')
         if not name or not 'unset'.startswith(name):
             return False
-        return value == 'PATH' if eq else nxt == 'PATH'
+        return may_be_path(value) if eq else may_be_path(nxt)
     if word.startswith('-') and len(word) > 1:
         for k, c in enumerate(word[1:], 1):
             if c == 'u':
-                return word[k + 1:] == 'PATH' if word[k + 1:] else nxt == 'PATH'
+                rest = word[k + 1:]
+                return may_be_path(rest) if rest else may_be_path(nxt)
             if c in 'CSa':
                 return False
     return False
+
+
+def may_be_path(name):
+    """Whether the name that env -u or --unset is given may be PATH: the word PATH, or a word with a parameter that may give it (`env -u "$V"`):
+    the scan cannot read its value, so the PATH may be cleared and the default path is searched too."""
+    return name is not None and (name == 'PATH' or PARAMETER.search(name) is not None)
 
 
 def clear_index(words):
@@ -1422,15 +1431,16 @@ def key_name(text):
 def named_by_path(piece):
     """The files of the guard that do not exist yet and that a word `piece`, which the scan cannot read to its end, may be by its last part
     (`$DIR/audit`, `${DIR}audit`, `./audit` after a cd that is not known): the files whose name ends with the fixed text after the last
-    separator. The text is taken as written, not expanded: the guard's own values of the parameters are candidates, not the values of the hook
-    (`"$HOOK_AUDIT"` with a guard value `/old/other` would otherwise look for `other`). A last part that is only a parameter (`"$AUDIT"`, the
-    program or its argument alike) has no fixed text, so no file is named by it here: that word keeps the refusal of the command as not read to its
-    end (UNSCANNED), and the files of the guard are not refused by name."""
+    parameter of that part (a parameter before the text stands for any text, so `${DIR}audit` names every file that ends in audit), or with the
+    whole part when it has no parameter. The text is taken as written, not expanded: the values the guard has for its parameters are candidates,
+    not the values of the hook. A last part that ends with a parameter (`"$AUDIT"`, `$DIR/au$SUFFIX`) has no fixed text after it, so no file is
+    named by it here: that word keeps the refusal of the command as not read to its end (UNSCANNED)."""
     tail = re.split(r'[\\/]', piece)[-1]
-    literal = PARAMETER.sub('', tail)
-    if not literal:   # the last part has no fixed text (`"$AUDIT"`): no file of the guard is named by it
+    found = list(PARAMETER.finditer(tail))
+    rest = tail[found[-1].end():] if found else tail   # the fixed text after the last parameter (the whole part when it has none)
+    if not rest:   # the last part ends with a parameter: no file of the guard is named by it
         return []
-    pattern = ('*' if PARAMETER.search(tail) else '') + literal
+    pattern = ('*' if found else '') + rest
     return [path for _label, path in written_files() if not os.path.lexists(path) and os.path.basename(path) and fnmatch.fnmatchcase(key_name(os.path.basename(path)), key_name(pattern))]
 
 
