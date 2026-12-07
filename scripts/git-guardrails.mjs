@@ -25,7 +25,7 @@
 import { existsSync, readFileSync } from 'fs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
+import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
 
 const LABELS = {
   push: 'git push',
@@ -35,6 +35,10 @@ const LABELS = {
   checkout: 'git checkout . (working-tree discard)',
   restore: 'git restore . (working-tree discard)',
 };
+
+// The mark of a $'...' part whose escapes do not decode (ansiValue gives null): bash may read any text there, so the value of the word
+// is unknown. The checks that need such a word refuse it with UNDECODED_LABEL; a NUL in the source text is refused the same way.
+const UNDECODED = '\u0000';
 
 const GUARDED_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
 
@@ -281,6 +285,7 @@ function commandStart(tokens) {
   }
 
   while (index < tokens.length) {
+    if (tokens[index].includes(UNDECODED)) return { executable: UNDECODED, index };
     const executable = tokens[index].split(/[\\/]/).pop().toLowerCase();
     if (executable === 'git' || executable === 'git.exe')
       return { executable: 'git', index };
@@ -322,6 +327,7 @@ function commandStart(tokens) {
       index += 1;
       while (index < tokens.length && tokens[index].startsWith('-')) {
         const option = tokens[index];
+        if (option.includes(UNDECODED)) return { executable: UNDECODED, index };
         if (option === '--') {
           index += 1;
           break;
@@ -362,6 +368,7 @@ function commandStart(tokens) {
       index += 1;
       while (index < tokens.length && tokens[index].startsWith('-')) {
         const option = tokens[index];
+        if (option.includes(UNDECODED)) return { executable: UNDECODED, index };
         if (option === '--') {
           index += 1;
           break;
@@ -403,10 +410,13 @@ const GIT_GLOBAL_VALUE_OPTIONS = new Set([
 
 function gitInvocation(tokens) {
   const command = commandStart(tokens);
-  if (!command || command.executable !== 'git') return null;
+  if (!command) return null;
+  if (command.executable === UNDECODED) return { undecoded: true };
+  if (command.executable !== 'git') return null;
   let index = command.index + 1;
 
   while (index < tokens.length && tokens[index].startsWith('-')) {
+    if (tokens[index].includes(UNDECODED)) return { undecoded: true };
     if (GIT_GLOBAL_VALUE_OPTIONS.has(tokens[index])) {
       if (index + 1 >= tokens.length) return null;
       index += 2;
@@ -416,6 +426,7 @@ function gitInvocation(tokens) {
   }
 
   if (index >= tokens.length) return null;
+  if (tokens[index].includes(UNDECODED)) return { undecoded: true };
   return { subcommand: tokens[index], args: tokens.slice(index + 1) };
 }
 
@@ -430,6 +441,7 @@ function shellCommand(tokens) {
 
   for (let index = command.index + 1; index < tokens.length; index += 1) {
     const option = tokens[index];
+    if (option.includes(UNDECODED)) return UNDECODED; // this word may be -c, or the script: the text that runs is not known
     if (option === '--') continue;
     if (option === '-c') return tokens[index + 1] ?? null;
     if (/^-[A-Za-z]*c[A-Za-z]*$/.test(option)) return tokens[index + 1] ?? null;
@@ -467,11 +479,16 @@ function containsForceFlag(options, valueOptions = []) {
   );
 }
 
+// The subcommands whose flags and pathspecs decide the verdict: an undecoded argument of one of them may be such a flag or pathspec.
+const DESTRUCTIVE_SUBCOMMANDS = new Set(['reset', 'clean', 'branch', 'checkout', 'restore']);
+
 function destructiveLabel(tokens) {
   const invocation = gitInvocation(tokens);
   if (!invocation) return null;
+  if (invocation.undecoded) return UNDECODED_LABEL;
 
   const { subcommand, args } = invocation;
+  if (DESTRUCTIVE_SUBCOMMANDS.has(subcommand) && args.some((arg) => arg.includes(UNDECODED))) return UNDECODED_LABEL;
 
   if (subcommand === 'push') {
     const options = optionsBeforeSeparator(args, [
@@ -573,6 +590,12 @@ function isDescriptorName(token) {
   );
 }
 
+// The value of a word as bash reads it: quote removal as wordValue does it, and each $'...' part decoded by ansiValue. A part that
+// does not decode gives UNDECODED in its place.
+function decodedWordValue(word, source) {
+  return word.parts.map((part) => (part.kind === 'ansi' ? (ansiValue(part.text) ?? UNDECODED) : wordValue({ parts: [part] }, source))).join('');
+}
+
 // Subcommands in the convention of the shared parser: operators split the list, a word is its value with quotes
 // removed, and the substitutions inside a word are listed after the subcommand that holds them. The word after a
 // redirection is the target of that redirection, not an argument of the command. A substitution inside it still runs,
@@ -603,7 +626,7 @@ function parsedSubcommands(source, tokens, heredocs = []) {
         next?.type === 'redir' &&
         next.start === token.end &&
         isDescriptorName(token);
-      if (!target && !descriptor) current.push(wordValue(token, source));
+      if (!target && !descriptor) current.push(decodedWordValue(token, source));
       target = false;
       nested(token.parts);
     } else if (token.type === 'redir') {
@@ -643,6 +666,10 @@ const TOO_DEEP_LABEL = 'nest too deep to inspect';
 const AMBIGUOUS_LABEL = 'ambiguous arithmetic end to inspect';
 const DELIMITER_LABEL = 'ambiguous here-document delimiter to inspect';
 const UNTERMINATED_LABEL = 'unterminated here-document to inspect';
+// A $'...' word whose escapes do not decode is refused the same way where its value decides the verdict: as a command word, as a word before
+// the subcommand of git (an option or the subcommand itself), as an argument of a destructive subcommand (reset, clean, branch, checkout,
+// restore), and as the text of a shell (bash -c). A word of any other argument is not read, so a commit message with an escape passes.
+const UNDECODED_LABEL = 'ambiguous ANSI-C word to inspect';
 
 // True when a here-document at any depth has no closing line: among the top-level ones, the ones in a backtick text, and the ones in the
 // body of another here-document.
@@ -671,6 +698,8 @@ function parsedDestructiveLabel(command, seen = new Set()) {
     if (label) return label;
     const nestedCommand = shellCommand(words);
     if (nestedCommand !== null) {
+      // A shell text with an undecoded word cannot be read again: the words it holds are not known.
+      if (nestedCommand.includes(UNDECODED)) return UNDECODED_LABEL;
       const nestedLabel = parsedDestructiveLabel(nestedCommand, seen);
       if (nestedLabel) return nestedLabel;
     }
