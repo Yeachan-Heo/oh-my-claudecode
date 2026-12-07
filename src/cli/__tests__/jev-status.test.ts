@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -49,9 +49,9 @@ function stubJevEnv(values: Record<string, string> = {}): void {
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
 }
 
-function writeLog(lines: string[]): void {
+function writeLog(lines: string[], file = 'shadow.jsonl'): void {
   mkdirSync(join(dir, 'log'), { recursive: true });
-  writeFileSync(join(dir, 'log', 'shadow.jsonl'), lines.join('\n') + '\n');
+  writeFileSync(join(dir, 'log', file), lines.join('\n') + '\n');
 }
 
 beforeEach(() => {
@@ -210,6 +210,76 @@ describe('collectJevStatus', () => {
     const text = renderJevStatus(status);
     expect(text).toContain('no served model in the log');
     expect(text).toContain('Last error: none in the log');
+  });
+});
+
+describe('collectJevStatus and the rotated shadow logs', () => {
+  const liveEnv = () => envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' });
+
+  it('reads the last served model and the last degraded call from a rotated archive when the live log has neither', () => {
+    writeLog(['{"ts":"2026-12-07T09:30:00.000Z","point":"intent","mode":"shadow"}']);
+    writeLog(
+      [
+        '{"ts":"2026-12-07T08:00:00.000Z","point":"intent","mode":"shadow","model":"jev-2026-11-01"}',
+        '{"ts":"2026-12-07T08:05:00.000Z","point":"intent","mode":"degraded","error":{"status":429,"kind":"http-429"}}',
+      ],
+      'shadow-20261207-090000-4242.jsonl',
+    );
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T08:00:00.000Z', model: 'jev-2026-11-01' });
+    expect(status.lastError).toEqual({ ts: '2026-12-07T08:05:00.000Z', point: 'intent', detail: 'http-429' });
+  });
+
+  it('takes the newer of two archives by the stamp in its name, not by its modification time', () => {
+    writeLog(['{"ts":"2026-12-07T09:30:00.000Z","point":"intent","mode":"shadow"}']);
+    writeLog(
+      [
+        '{"ts":"2026-12-06T22:00:00.000Z","point":"intent","mode":"shadow","model":"jev-2026-10-01"}',
+        '{"ts":"2026-12-06T22:10:00.000Z","point":"intent","mode":"degraded","error":{"status":500,"kind":"http-500"}}',
+      ],
+      'shadow-20261206-230000-1111.jsonl',
+    );
+    writeLog(
+      [
+        '{"ts":"2026-12-07T06:00:00.000Z","point":"intent","mode":"shadow","model":"jev-2026-11-01"}',
+        '{"ts":"2026-12-07T06:10:00.000Z","point":"intent","mode":"degraded","error":{"status":429,"kind":"http-429"}}',
+      ],
+      'shadow-20261207-080000-2222.jsonl',
+    );
+    // The older archive is modified last, so a reader that sorted by modification time would take it first.
+    utimesSync(join(dir, 'log', 'shadow-20261206-230000-1111.jsonl'), new Date('2026-12-07T09:00:00.000Z'), new Date('2026-12-07T09:00:00.000Z'));
+    utimesSync(join(dir, 'log', 'shadow-20261207-080000-2222.jsonl'), new Date('2026-12-06T23:00:00.000Z'), new Date('2026-12-06T23:00:00.000Z'));
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T06:00:00.000Z', model: 'jev-2026-11-01' });
+    expect(status.lastError).toEqual({ ts: '2026-12-07T06:10:00.000Z', point: 'intent', detail: 'http-429' });
+  });
+
+  it('takes a row of the live log over the archive for the same kind, and reads the archive only for a kind the live log lacks', () => {
+    writeLog(['{"ts":"2026-12-07T09:30:00.000Z","point":"intent","mode":"shadow","model":"jev-2026-12-01"}']);
+    writeLog(
+      [
+        '{"ts":"2026-12-07T08:00:00.000Z","point":"intent","mode":"shadow","model":"jev-2026-11-01"}',
+        '{"ts":"2026-12-07T08:05:00.000Z","point":"intent","mode":"degraded","error":{"status":429,"kind":"http-429"}}',
+      ],
+      'shadow-20261207-090000-4242.jsonl',
+    );
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T09:30:00.000Z', model: 'jev-2026-12-01' });
+    expect(status.lastError).toEqual({ ts: '2026-12-07T08:05:00.000Z', point: 'intent', detail: 'http-429' });
+  });
+
+  it('reads no row beyond the LOG_TAIL_BYTES budget, counted over the live log and its archives together', () => {
+    // The served row is about 130 KB before the end of the live log: beyond the 64 KiB budget, so neither it nor the archive is read.
+    const pad = 'x'.repeat(1000);
+    const filler = Array.from({ length: 120 }, () => `{"ts":"2026-12-07T09:10:00.000Z","point":"intent","mode":"shadow","pad":"${pad}"}`);
+    writeLog(['{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow","model":"jev-2026-11-01"}', ...filler]);
+    writeLog(
+      ['{"ts":"2026-12-07T08:05:00.000Z","point":"intent","mode":"degraded","error":{"status":429,"kind":"http-429"}}'],
+      'shadow-20261207-090000-4242.jsonl',
+    );
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toBeNull();
+    expect(status.lastError).toBeNull();
   });
 });
 
