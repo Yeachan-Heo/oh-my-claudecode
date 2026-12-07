@@ -122,9 +122,9 @@ Jev reads the variables below from the process environment first. A variable tha
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `TYPESAFE_API_KEY` | none | Key sent as a bearer token. A key alone sends nothing: a point must be enabled through `OMC_JEV`. |
+| `TYPESAFE_API_KEY` | none | Key sent as a bearer token, except to a literal loopback endpoint (`127.0.0.1` or `[::1]`), which needs no key and gets none. A key alone sends nothing: a point must be enabled through `OMC_JEV`. |
 | `OMC_JEV` | unset (no point runs) | `off` switches every point off. A comma-separated list of points turns them on in shadow mode; `point:active` makes one active. `all` enables every point except `compaction`, `delegation` and `session-routing`, which need their own entry. Unknown names are ignored. |
-| `OMC_JEV_ENDPOINT` | `https://api.typesafe.ai/v1/systemone` | Address of the Jev API. `omc doctor jev` probes it only when it is https or a loopback host (`localhost`, `127.0.0.1`, `[::1]`). |
+| `OMC_JEV_ENDPOINT` | `https://api.typesafe.ai/v1/systemone` | Address of the Jev API. `omc doctor jev` probes it only when it is https or plain http to a loopback host (`localhost`, `127.0.0.1`, `[::1]`). The key rule counts only the literal addresses `127.0.0.1` and `[::1]` as loopback: no key is needed or sent there. |
 | `OMC_JEV_MODEL` | `jev-latest` | Model named in each request. Pin a version when a threshold was tuned to one version. |
 | `OMC_JEV_TIMEOUT_MS` | `2000` | Timeout of one call, in milliseconds. The doctor's probe uses the same value. |
 | `OMC_JEV_MAX_REQUESTS` | `0` (no limit) | Request cap of one process. |

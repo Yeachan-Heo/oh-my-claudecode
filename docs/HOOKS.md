@@ -838,9 +838,11 @@ Example preset for Z.ai: `OMC_PANEL_QUOTA_WAIT_CODES=1308`, `OMC_PANEL_QUOTA_END
 ### Zero Egress by Default
 
 Jev is **zero egress** — nothing is sent anywhere without explicit configuration:
-- No `TYPESAFE_API_KEY` → Jev is disabled; all points run heuristic twins
+- No `TYPESAFE_API_KEY` → Jev is disabled; all points run heuristic twins, unless `OMC_JEV_ENDPOINT` is a literal loopback address (see the paragraph below)
 - No `OMC_JEV` configuration → no points are opted in; even with a key, zero requests are sent
 - Heuristic fallback → if Jev times out, is unavailable, or over budget, every point runs its heuristic twin and workflows never block on Jev
+
+A literal loopback endpoint (`127.0.0.1` or `[::1]`, over http or https) is the one exception to the key rule: it needs no `TYPESAFE_API_KEY`, and the key is never sent to it, even when one is set. The rule follows the address, not the name: `localhost` is a remote address, so it needs the key and receives it like any other host. Requests to a loopback endpoint carry no `Authorization` header. An address written in another IPv4 form (`127.1`, `0x7f.1`) counts as `127.0.0.1`, because the URL parser normalizes it first; an IPv4-mapped IPv6 address (`[::ffff:127.0.0.1]`) does not count. The default endpoint with no key still sends zero requests.
 
 ### Configuration
 
@@ -861,7 +863,7 @@ export OMC_JEV_ENDPOINT="https://jev-proxy.example.com/v1/systemone"
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `TYPESAFE_API_KEY` | (absent) | API key for the Jev API at `OMC_JEV_ENDPOINT` (TypeSafe System One by default). Required to enable Jev; the key alone does not enable any points. |
+| `TYPESAFE_API_KEY` | (absent) | API key for the Jev API at `OMC_JEV_ENDPOINT` (TypeSafe System One by default). Required to enable Jev, unless `OMC_JEV_ENDPOINT` is a literal loopback address, which takes no key and never receives it; the key alone does not enable any points. |
 | `OMC_JEV` | (absent) | Per-point opt-in: `point`, `point:active`, `all` (every point, shadow), `all:active` (every point, active), `point:shadow` (that point in shadow, also under `all:active`, when it is the last entry naming the point), or `point:off` (that point off, also under `all` and `all:active`). Comma-separated; unknown point names are ignored. |
 | `OMC_JEV_TIMEOUT_MS` | `2000` | Per-call timeout in milliseconds (single round-trip measured at 465–605 ms; default allows margin). In active mode the requests of one hook process add up: each waits up to this value plus the resolver buffer (500 ms; 3500 ms for `model-routing`), and the resolver process needs time to start (0.5-1.2 s on a busy Windows laptop). The timeouts in `hooks/hooks.json` of the hooks that wait for Jev (`pre-tool-enforcer`, `post-tool-verifier`, `persistent-mode`, `code-simplifier`) are sized for the default. If you raise this value, check that the sum over the requests of one hook (`persistent-mode` also waits up to 6 s for the bridge) still fits the hook timeout minus the `run.cjs` cushion (0.5 s POSIX, 1.5 s Windows); otherwise `run.cjs` stops the hook and drops its whole output. `keyword-detector.mjs` is capped at 8 s by `run.cjs` whatever its manifest timeout says, so with three active points (`skill-trigger`, `intent`, `task-size`) at the defaults it can still be stopped. |
 | `OMC_JEV_MAX_REQUESTS` | `0` (unlimited) | Maximum Jev requests per process. When reached, heuristic twins run for remaining calls. |
@@ -912,7 +914,7 @@ export OMC_JEV_ENDPOINT="https://jev-proxy.example.com/v1/systemone"
 | `OMC_JEV_HOOK_DEADLINE` | (set by the hook) | With `OMC_JEV_BREAKER=1`, the moment (epoch milliseconds) an active-mode hook will kill its resolver, less 100 ms. The resolver ends its request by then. Not meant to be set by hand. See [Shared breaker and request limit](#shared-breaker-and-request-limit). |
 | `OMC_JEV_EXCERPT_CHARS` | `200` | Maximum string length sent in state and shadow log. Recursively bounds all strings in the judgment state; question definitions are static text and are sent whole. Does not apply to the points that have their own default (next row). |
 | `OMC_JEV_EXCERPT_CHARS_<POINT>` | (unset) | The same limit for one point: the point name upper-cased with dashes as underscores, for example `OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING` (the variable name itself must be upper case). Order for a point: its own variable, then the point's default, then `OMC_JEV_EXCERPT_CHARS`. Point defaults: `model-routing` `12000`; `task-size` `4000`; `skill-trigger` and `intent` `1000`; `learner-extraction` and `loop-continuation` `2000` (the length to which `persistent-mode.mjs` cuts the last assistant message it sends for `loop-continuation`). An invalid value is ignored. To send less of one of these points, set its own variable, for example `OMC_JEV_EXCERPT_CHARS_TASK_SIZE=200`, the limit of earlier releases; `OMC_JEV_EXCERPT_CHARS` alone does not reach a point that has its own default. |
-| `OMC_JEV_ENDPOINT` | `https://api.typesafe.ai/v1/systemone` | Address of the Jev API. Any endpoint that implements the same API works, for example a proxy or gateway in front of it, or a stub server in tests. `TYPESAFE_API_KEY` is sent to this address as a bearer token. |
+| `OMC_JEV_ENDPOINT` | `https://api.typesafe.ai/v1/systemone` | Address of the Jev API. Any endpoint that implements the same API works, for example a proxy or gateway in front of it, or a stub server in tests. `TYPESAFE_API_KEY` is sent to this address as a bearer token, except when the address is a literal loopback one (`127.0.0.1` or `[::1]`): then no key is sent, and none is needed. |
 | `OMC_JEV_MODEL` | `jev-latest` | Model named in the `model` field of every request body (script hooks, the TypeScript resolver and the compaction module alike). Surrounding whitespace is trimmed; unset or empty asks for the default alias. Pin a version (for example `jev-2026.2`) instead of the alias when a threshold is tuned to one version: the alias can move to a newer model and leave the tuning without its ground. |
 | `OMC_JEV_LOG_DIR` | `.omc/state/jev` | Directory of the Jev logs: `shadow.jsonl` and the files the hook scripts write next to it. The default is `state/jev` under the project's state root, so it follows `OMC_STATE_DIR`; set this variable to keep the logs of every project in one place. `scripts/run.cjs` (`OMC_HOOK_TIMING`) does not resolve a state root: its default is `~/.omc/state/jev` in your home directory. |
 | `OMC_JEV_LOG_MAX_MB` | (unset) | Size limit in megabytes (MiB) for each Jev log file. Before a line is appended, a file larger than the limit is renamed and the line starts a new file. Unset, `0`, a value that is not a canonical positive integer (a sign, spaces, a decimal point, an exponent or a leading zero), or a value above `8589934591`: no rotation, the log grows as before. See [Log rotation](#log-rotation). |
@@ -1005,7 +1007,7 @@ Each judgment point operates in one of three states:
 
 | State | Behavior | When It Occurs |
 |-------|----------|----------------|
-| **off** | Point does not run; heuristic twin is used | No `TYPESAFE_API_KEY`, `OMC_JEV=off`, a `point:off` entry, or point not opted in |
+| **off** | Point does not run; heuristic twin is used | No `TYPESAFE_API_KEY` (and no literal loopback endpoint), `OMC_JEV=off`, a `point:off` entry, or point not opted in |
 | **shadow** | Both Jev and heuristic run; Jev answer is logged but NOT acted on; heuristic is authoritative; fire-and-forget for non-blocking points | Point is opted in but not activated; Jev unavailable, times out, or over budget |
 | **active** | Jev answer IS acted on; blocking points gate behavior, non-blocking points wait (bounded by `OMC_JEV_TIMEOUT_MS`) | Point is opted in and activated via env `:active` or code-time `ACTIVATED_POINTS` |
 
@@ -1463,7 +1465,7 @@ In active mode Jev replaces the model and the effort of a delegated call, an exp
 - `<model>` is `haiku`, `sonnet`, `opus`, or `fable`; `<effort>` is `low`, `medium`, `high`, or `xhigh`. The two sets do not overlap, so `use high` is an effort. `fable` can be chosen this way, or by Jev when `OMC_JEV_MODEL_ROUTING_FABLE` is set; otherwise Jev answers haiku, sonnet, or opus.
 - The whole first non-empty line must have this form; case and surrounding spaces do not matter. A marker on a later line, in `description`, or in a line with other text is plain text and changes nothing.
 - The marker wins over the call's own `model` and `effort` and over Jev's answers. Jev, when it is asked, sees the task without the marker line.
-- While the `model-routing` point is on (shadow or active, which needs `TYPESAFE_API_KEY` and an `OMC_JEV` entry), a call of type `fork` is not asked about, and a marker on it is not applied. The hook instead writes one `shadow.jsonl` line with `skipped: "fork"` and `durationMs: 0` (the telemetry fields as `null` with `OMC_JEV_ROW_TELEMETRY`); Jev and the marker change nothing on the call, and the `use` marker line stays in its prompt; with the point off nothing about a fork call changes, and a marker works on it like on any other call.
+- While the `model-routing` point is on (shadow or active, which needs `TYPESAFE_API_KEY` or a literal loopback endpoint, and an `OMC_JEV` entry), a call of type `fork` is not asked about, and a marker on it is not applied. The hook instead writes one `shadow.jsonl` line with `skipped: "fork"` and `durationMs: 0` (the telemetry fields as `null` with `OMC_JEV_ROW_TELEMETRY`); Jev and the marker change nothing on the call, and the `use` marker line stays in its prompt; with the point off nothing about a fork call changes, and a marker works on it like on any other call.
 - Whether Jev is asked about the call at all follows the usual rules for the call's model, with the marker's model counted as the call's: a call that names no model is asked about only with `OMC_JEV_MODEL_ROUTING_ALL_AGENTS=1`, so `use opus` on such a call pins the model and leaves the effort question to Jev, while `use high` alone on it sends nothing to Jev. The same holds for a call that names a model other than haiku, sonnet or opus, unless `OMC_JEV_MODEL_ROUTING_NAMED_MODELS=1` is set: then `use high` leaves the model question to Jev, and `use fable` pins the model and leaves the effort question to Jev, as `use sonnet` and `use opus` do. Without the variable such a call is not asked, so `use fable` on it asks Jev nothing, except with `OMC_JEV_MODEL_ROUTING_FABLE=1`, where `fable` is a known tier and Jev is asked the effort question.
 - The line, the empty lines before it, and one empty line after it are removed from the prompt in `updatedInput`, because the line is an instruction for the hook, not for the agent. A prompt that is only the marker keeps it.
 - `max` stays Jev's decision (and the cap's). `use max` and `use <model> max` do not set an effort: `use <model> max` still pins the model, `use max` alone changes nothing and leaves the line in the prompt. The refusal is logged in `rejected`.
@@ -1649,7 +1651,7 @@ export OMC_JEV_MAX_REQUESTS=1000  # Cost control
 export OMC_JEV="off"  # Master switch
 ```
 
-Or simply omit `TYPESAFE_API_KEY`.
+Or simply omit `TYPESAFE_API_KEY` (with the default endpoint).
 
 ### Debugging
 
