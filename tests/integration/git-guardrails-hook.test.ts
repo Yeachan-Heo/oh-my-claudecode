@@ -565,13 +565,18 @@ describe('git-guardrails hook', () => {
     ["(( '$(git push origin main)' )\\\n)", 'ambiguous arithmetic end to inspect'],
     // Over-block, no push here: a backslash-newline inside an expression is refused by the same rule (bash runs nothing in this text).
     ['echo $((1+\\\n2))', 'ambiguous arithmetic end to inspect'],
-    // A backslash-newline between $ and ( or { is joined by bash into a substitution or an expansion, and the command in it runs. The splitter does
+    // A backslash-newline between $ and ( is joined by bash into a command substitution, and the command in it runs. The splitter does
     // not read a substitution inside double quotes, so the tokenizer reads the joined one (the example of the review thread).
     ['echo "$\\\n(git push origin main)"', 'git push'],
+    // The next two are controls: the splitter blocks them as well, so they do not show the tokenizer's reading.
     ['echo "$\\\n{x:-$(git push origin main)}"', 'git push'],
     ['cat <<EOF\n$\\\n(git push origin main)\nEOF', 'git push'],
     // A backslash-newline between $ and a double quote is joined into $" by bash, so the quote after it does not close the string: refused where it is found.
     ['echo "x$\\\n"y"; git push origin main', 'ambiguous arithmetic end to inspect'],
+    // A backslash-newline between $ and a double quote outside quotes: bash reads $" there, and the text holds no command. A cost, not a push.
+    ['echo $\\\n"x"', 'ambiguous arithmetic end to inspect'],
+    // A backslash-newline between < and ( in an extglob group: bash reads a process substitution there. The text holds no command, so this is a cost.
+    ['echo @(<\\\n(x))', 'ambiguous arithmetic end to inspect'],
   ])('blocks %s', async (command, label) => {
     const result = await runHook(command, enabled);
     expect(result.code).toBe(2);
