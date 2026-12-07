@@ -222,6 +222,8 @@ const BLOCKED: string[] = [
   "tar --get -f a.tar --to-command='rm /dev/null'", "tar xf a.tar --to-command='rm /dev/null'", "tar --extract -f a.tar --to-command 'rm /dev/null'", "tar -xf a.tar rel/x --to-command='rm /dev/null'", "tar -xvf a.tar --to-c='rm /dev/null'",
   // a substitution in an arithmetic expansion, in an array assignment or in the body of an unquoted here-document runs: the guard reads the expansions of those parts
   'echo $(( $(rm /dev/null) + 1 ))', 'echo $[ $(rm /dev/null) ]', '(( $(rm /dev/null) ))', 'a=($(rm /dev/null))', 'cat <<EOF\n$(( $(rm /dev/null) ))\nEOF',
+  // A text the tokenizer cannot read to its end is refused whole, as a write under /dev may hide in the part it did not read: a $'...' that holds structure in a quoted operand. No write here.
+  'echo "${x:-$\'a$b\'}"', "cat <<EOF\n${x:-$'}'}\nEOF",
 ];
 
 // Commands the guard must let through. Text only, never executed.

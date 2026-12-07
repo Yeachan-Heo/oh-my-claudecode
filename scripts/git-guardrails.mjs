@@ -656,7 +656,8 @@ function parsedSubcommands(source, tokens, heredocs = []) {
 // A text nested deeper than the tokenizer goes (too-deep) is not read to its end, so this guard cannot tell whether a git command
 // sits in the part it did not read. It refuses such a text; the label names the reason. An arithmetic end that bash may read two
 // ways (ambiguous: an apostrophe is a quote or data there), or that cannot be ended within the scan limit, the budget or the text, is
-// refused the same way, and so is an unclosed $[, a backslash-newline that bash joins into $[, $((, $' or $", a '<(' or '>(' in an unquoted ${ } (the lexer does not read the substitution there), a backslash-newline between < or > and ( in an extglob or array group, and a backslash-newline
+// refused the same way, and so is an unclosed $[, a $'...' inside ${...}, $((...)) or $[...] that sits in double quotes or in an unquoted here-document body (a $[...] anywhere), whose text holds a dollar, a back quote, a double quote or the character that closes or opens its construct, or whose $' is unclosed (shell-parse.mjs),
+// a '<(' or '>(' in an unquoted ${ } (the lexer does not read the substitution there), a backslash-newline that bash joins into $[, $((, $' or $", a backslash-newline between < or > and ( in an extglob or array group, and a backslash-newline
 // in the text that bash joins into the end of $(( or (( (inside the expression or between its two closing parentheses). The splitter runs first and
 // keeps its own label for a git command it finds before that point. A here-document delimiter that does not decode (an ANSI-C escape this
 // lexer does not read), or that has a backslash-newline bash joins into it, is refused the same way, and so is an unquoted here-document whose backslash-newline bash joins into a closing line
