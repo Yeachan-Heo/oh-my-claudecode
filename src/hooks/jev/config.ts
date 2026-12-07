@@ -193,8 +193,8 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig 
  * characters). task-size, skill-trigger and intent judge the user's prompt and
  * learner-extraction the assistant message; a 200-character cut keeps only
  * the opening of either. learner-extraction uses the same 2000 characters as
- * loop-continuation. Mirror of POINT_DEFAULT_EXCERPT_CHARS in scripts/jev-resolve.mjs
- * and DEFAULT_EXCERPT_CHARS in hooks/jev-compaction.mjs.
+ * loop-continuation. Mirror of POINT_DEFAULT_EXCERPT_CHARS in scripts/jev-resolve.mjs;
+ * hooks/jev-compaction.mjs reads its default from the registry (scripts/lib/jev-points.mjs).
  */
 export const POINT_DEFAULT_EXCERPT_CHARS: Readonly<Record<string, number>> = {
   'model-routing': 12000,

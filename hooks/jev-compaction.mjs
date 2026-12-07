@@ -56,8 +56,8 @@
  * What goes to the endpoint: the /compact instructions and the last USER_MESSAGES user messages
  * (together USER_CHARS characters), and for each scored result its tool, its input (STATE_INPUT_CHARS)
  * and the result's first STATE_HEAD_CHARS and last STATE_TAIL_CHARS characters, all after secret
- * masking, with every string bounded by OMC_JEV_EXCERPT_CHARS_COMPACTION (default
- * DEFAULT_EXCERPT_CHARS). Results of calls on secret paths (and on OMC_JEV_COMPACT_PRIVATE_PATHS, which a call also reaches through
+ * masking, with every string bounded by OMC_JEV_EXCERPT_CHARS_COMPACTION (default: the point default of the
+ * registry, POINT_DEFAULT_EXCERPT_CHARS.compaction). Results of calls on secret paths (and on OMC_JEV_COMPACT_PRIVATE_PATHS, which a call also reaches through
  * the directory it runs in or a relative path: see privateByDirectory; with one configured the result of every shell call is held, see heldShell) and results without text are never sent; neither is the result of an agent, message or task call
  * whose prose names such a path (it is kept as if unanswered), nor what TaskOutput or BashOutput returns
  * (the output of a call started in the background; it is kept the same way), nor a Read or `tail` of the
@@ -254,8 +254,9 @@
  * A hooks module reaches files, the network and the environment only through `$`, may import only
  * plain files of its plugin, and its hooks must be functions declared at the top of the file (the host
  * checks this when it loads the module; `claude plugin validate` runs the same check). The masking is
- * shared (scripts/lib/jev-mask.mjs); the HTTP client, the OMC_JEV parse, boundExcerpts and the
- * question are mirrors, and src/__tests__/jev-compaction-module.test.mjs locks their parity.
+ * shared (scripts/lib/jev-mask.mjs); the questions, the excerpt default and the breaker and priority limits are read from the
+ * judgment-point registry (scripts/lib/jev-points.mjs). The HTTP client, the OMC_JEV parse and boundExcerpts are mirrors, and
+ * src/__tests__/jev-compaction-module.test.mjs locks their parity.
  */
 
 import { maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
@@ -429,8 +430,8 @@ const NO_RESPONSE_TO_PAUSE = 3;
 const NO_RESPONSE_WINDOW_MS = 60_000;
 const FAILURES_TO_OPEN = 3;
 
-// Shared breaker and request limit: BREAKER_SECONDS and BREAKER_MAX_SECONDS come from the registry; the rest are mirrors of
-// scripts/lib/jev-breaker.mjs (src/__tests__/jev-compaction-module.test.mjs locks the parity, with that library on the same files).
+// Shared breaker and request limit: BREAKER_SECONDS and BREAKER_MAX_SECONDS come from the registry; the constants below are the
+// breaker's own, mirrors of scripts/lib/jev-breaker.mjs (src/__tests__/jev-compaction-module.test.mjs locks the parity, with that library on the same files).
 // A recorded no-response time further ahead of the clock than this is a corrupt line or a clock set back.
 const NO_RESPONSE_SKEW_MS = 5000;
 const SAME_OUTAGE_GAP_MS = 15 * 60_000;
@@ -983,7 +984,7 @@ export function parseMaxRpm(raw) {
   return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
-/** Mirror of thresholdFor(limit, 'compaction'): a medium-priority point. */
+/** Mirror of thresholdFor(limit, 'compaction'): a medium-priority point, with the share of PRIORITY_SHARE.medium. */
 export function mediumThreshold(limit) {
   return Math.max(1, Math.round(limit * PRIORITY_SHARE.medium));
 }
