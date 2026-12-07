@@ -2939,8 +2939,8 @@ describe('jev-compaction module: mirrors and mods API', () => {
     const envReads = [...source.matchAll(/\$\.env\.get\(([^)]*)\)/g)].map((m) => m[1].trim());
     expect(envReads.length).toBeGreaterThan(5);
     for (const arg of envReads) expect(arg).toMatch(/^'[A-Z_]+'$/);
-    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs']);
-    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
+    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-answers.mjs']);
+    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-answers.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
     expect(source).not.toMatch(/\bimport\s*\(|\brequire\s*\(|\bprocess\.(?:env|argv|cwd|exit|platform)\b/);
     expect(source).not.toMatch(/\$\.ui\.log\s*\(|\$\.clock\.sleep\s*\(/);
   });
@@ -3685,6 +3685,20 @@ describe('jev-compaction module: refused batches, unrated results, well-formed b
     expect(Date.now() - t1).toBeLessThan(1500);
   });
 
+  it('a score that is a boolean or outside 0-3 leaves its result unrated: only the numbers in range are answers', async () => {
+    const scores = new Map();
+    const answers = (body) => Object.fromEntries(Object.keys(body.questions).map((q, k) => {
+      const score = [4, true, 3][k % 3];
+      scores.set(q, score);
+      return [q, { type: 'score', score, confidence: 0.9 }];
+    }));
+    const run = await compactOnce(conversation(30, { chars: 600 }), { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_TARGET: '0.2' }, respond: (body) => okResponse({ answers: answers(body) }) });
+    const threes = [...scores.values()].filter((s) => s === 3).length;
+    expect(threes).toBeGreaterThan(0);
+    expect(threes).toBeLessThan(scores.size);
+    expect(run.records()[0]).toMatchObject({ asked: scores.size, answered: threes, unanswered: scores.size - threes });
+  });
+
   it('an answer that lacks some of the asked results leaves them unrated: they may be kept short, the rated-0 ones are traces', async () => {
     const answers = (body) => Object.fromEntries(Object.keys(body.questions).filter((q, k) => k % 2 === 0).map((q) => [q, { type: 'score', score: 0, confidence: 0.9 }]));
     const run = await compactOnce(conversation(30, { chars: 600 }), { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_TARGET: '0.2' }, respond: (body) => okResponse({ answers: answers(body) }) });
@@ -4118,6 +4132,17 @@ describe('jev-compaction module: pasted text (OMC_JEV_COMPACT_PASTES)', () => {
     expect(userRow(run.out, OUTSIDE).text).toBe(text);
     expect(run.written).toHaveLength(0);
     expect(run.record.pastes).toMatchObject({ asked: 1, yes: 0, moved: 0, installed: false });
+  });
+
+  it('reads a boolean Noul as 1 for yes and 0 for no, and moves the tag by it like any probability', async () => {
+    const text = `${OUTSIDE} ${sized(3000)}`;
+    const yes = await compactPastes(withPastes([text]), { jev: jevSays(true) });
+    expect(yes.record.pastes).toMatchObject({ yes: 1, no: 0, moved: 1 });
+    expect(yes.record.pastes.answers).toMatchObject([{ p: 1 }]);
+    const no = await compactPastes(withPastes([text]), { jev: jevSays(false) });
+    expect(no.record.pastes).toMatchObject({ yes: 0, no: 1, unanswered: 0, moved: 0 });
+    expect(no.record.pastes.answers).toMatchObject([{ p: 0 }]);
+    expect(userRow(no.out, OUTSIDE).text).toBe(text);
   });
 
   it('moves a tag at 0.7 and keeps it when the request fails or times out', async () => {

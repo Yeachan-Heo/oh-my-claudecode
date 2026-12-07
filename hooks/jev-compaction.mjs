@@ -263,6 +263,7 @@
 import { maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
 import { RESIDUAL_SECRET, archiveMaskedLong, cleanForJevLong, maskResidualLines } from '../scripts/lib/jev-series-mask.mjs';
 import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS, PRIORITY_SHARE } from '../scripts/lib/jev-points.mjs';
+import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -4158,8 +4159,9 @@ async function drainJevUsage(record, pending, scoring = true, withCosts = false)
 
 // Score 0-1 from an answer on the four levels (0-3), else undefined.
 function scoreOf(answer) {
-  const s = answer && typeof answer === 'object' ? answer.score : undefined;
-  return typeof s === 'number' && Number.isFinite(s) && s >= 0 && s <= COMPACTION_HOOK.main.criteria.length - 1 ? s / (COMPACTION_HOOK.main.criteria.length - 1) : undefined;
+  const max = COMPACTION_HOOK.main.criteria.length - 1;
+  const s = answerScore(answer, 0, max);
+  return s === undefined ? undefined : s / max;
 }
 
 // Every record names the module this process loaded: module_rev is the sha256 of the module file (the digest sha256sum prints), read
@@ -4457,8 +4459,7 @@ async function askPaste($, cfg, text, deadline) {
   const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
   if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
   if (!r.value) { if (!r.queued) noteFailures([classifyFailure(r)], Date.now()); return {}; }
-  const noul = r.value.pasted?.noul;
-  return { p: typeof noul === 'boolean' ? Number(noul) : typeof noul === 'number' && noul >= 0 && noul <= 1 ? noul : undefined };
+  return { p: noulProbability(r.value.pasted) };
 }
 
 // Asks about the tags and marks the cleared ones (`yes`). Never rejects: a tag that cannot be asked about stays.

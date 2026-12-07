@@ -61,6 +61,8 @@ const BLOCKED: string[] = [
   // subshells, groups, substitutions, control flow
   '(rm /dev/null)', '{ rm /dev/null; }', 'echo $(rm /dev/null)', 'echo `rm /dev/null`', 'echo "$(rm /dev/null)"', 'x=$(rm -f /dev/null)',
   'if true; then rm /dev/null; fi', 'for i in 1; do rm /dev/null; done', 'cat <(rm /dev/null)', 'echo ${x:-$(rm /dev/null)}',
+  // a backslash-newline between $ and ( or { is joined by bash into a substitution or an expansion, so the write in it runs
+  'echo "$\\\n(rm /dev/null)"', 'echo $\\\n(rm /dev/null)', 'echo "$\\\n{x:-$(rm /dev/null)}"', 'cat <<EOF\n$\\\n(rm /dev/null)\nEOF',
   // bash -c, sh -c, eval, here-documents and here-strings to a shell, ssh
   "bash -c 'rm /dev/null'", 'sh -c "rm -f /dev/null"', "bash -lc 'rm /dev/null'", 'bash -c "echo hi; sed -i x /dev/null"',
   "sh -c 'echo a && rm /dev/null'", "eval 'rm /dev/null'", "bash <<'EOF'\nrm /dev/null\nEOF", "bash <<< 'rm /dev/null'",
@@ -216,10 +218,14 @@ const BLOCKED: string[] = [
   'unzip a.zip -x etc/x -P dev/null -d /', 'sudo unzip -o a.zip -P dev/null -d /',
   // --to-command runs for the members of an extraction to files, in every spelling of the extraction
   "tar --get -f a.tar --to-command='rm /dev/null'", "tar xf a.tar --to-command='rm /dev/null'", "tar --extract -f a.tar --to-command 'rm /dev/null'", "tar -xf a.tar rel/x --to-command='rm /dev/null'", "tar -xvf a.tar --to-c='rm /dev/null'",
+  // a substitution in an arithmetic expansion, in an array assignment or in the body of an unquoted here-document runs: the guard reads the expansions of those parts
+  'echo $(( $(rm /dev/null) + 1 ))', 'echo $[ $(rm /dev/null) ]', '(( $(rm /dev/null) ))', 'a=($(rm /dev/null))', 'cat <<EOF\n$(( $(rm /dev/null) ))\nEOF',
 ];
 
 // Commands the guard must let through. Text only, never executed.
 const ALLOWED: string[] = [
+  // a joined $( ) that redirects to an allowed sink stays allowed
+  'echo "$\\\n(echo x > /dev/null)"',
   // redirects to the allowed sinks
   'echo x > /dev/null', 'echo x >> /dev/null', 'cmd 2> /dev/null', 'cmd 2>/dev/null', 'cmd &> /dev/null', 'cmd >| /dev/null',
   'cmd 3>/dev/null', 'cmd > /dev/stdout', 'cmd 2>/dev/stderr', 'cmd > /dev/tty', 'cmd > /dev/fd/3', 'cmd 2>&1', 'cmd >&2',
@@ -1172,5 +1178,91 @@ describe('/dev guard: spellings of round 6', () => {
     ['if x; then\ncd /tmp\nfi; rm null\ncd /tmp\nrm null', '/tmp', 'allow'],
   ])('keeps the body open across the newline after then, else and do: %s (session in %s) is %s', (command, cwd, expected) => {
     expect(check(command, cwd).decision).toBe(expected);
+  });
+});
+
+// A text the tokenizer cannot read to its end is refused whole, with the labels of the git guard, and so is a nested shell text that the tokenizer
+// cannot read to its end. No case runs bash; the state of /dev/null is a stub.
+describe('/dev guard: a text the tokenizer cannot read to its end is refused', () => {
+  const check = (command: string) => shell.checkBashCommand(command, { platform: 'linux', syntax: false, env: {}, devNullProbe: probeOf('healthy') });
+  const arrayNest = (levels: number) => `a=(${'$('.repeat(levels)}x${')'.repeat(levels)})`;
+
+  it('reads 64 nested substitutions in an array assignment, so the rm after them is refused as a /dev write', () => {
+    const result = check(`${arrayNest(64)} ; rm -f /dev/null`);
+    expect(result).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(result.reason).not.toContain('nest too deep to inspect');
+  });
+
+  it('refuses a nest past the limit whatever comes after it', () => {
+    expect(check(`${arrayNest(65)} ; ls`).reason).toContain('nest too deep to inspect');
+    expect(check(`${arrayNest(65)} ; rm -f /dev/null`).decision).toBe('deny');
+  });
+
+  it('refuses a backslash-newline between $ and a quote before a /dev write, as ambiguous', () => {
+    expect(check('echo "x$\\\n"y"; rm -f /dev/null').reason).toContain('ambiguous arithmetic end to inspect');
+    expect(check("echo $\\\n'x'; rm -f /dev/null").reason).toContain('ambiguous arithmetic end to inspect');
+  });
+
+  it('names the path of a /dev write that a backslash-newline joins into a substitution', () => {
+    expect(check('echo "$\\\n(echo x > /dev/sda)"').reason).toMatch(/\/dev\/sda/);
+  });
+
+  it('refuses an ambiguous arithmetic end before a /dev write', () => {
+    expect(check('echo $((1+\\\n2)); rm -f /dev/null').reason).toContain('ambiguous arithmetic end to inspect');
+  });
+
+  it('refuses a here-document whose backslash-newline joins the body into the closing line, before a /dev write', () => {
+    // 'EO\' and 'F' join into EOF for bash, so bash and this reader end the body on different lines: the text is ambiguous.
+    const result = check('cat <<EOF\nEO\\\nF\nhi\nEOF\nrm -f /dev/null');
+    expect(result.decision).toBe('deny');
+    expect(result.checks).toContain('dev-path');
+    expect(result.reason).toContain('ambiguous here-document delimiter to inspect');
+  });
+
+  it('refuses a $( ) here-document whose closing line a backslash-newline joins, before a /dev write', () => {
+    // bash joins 'EO\' and 'F)' into 'EOF)' and closes the $( ); this reader reads the raw 'F)' and the joined 'EOF)', so the readings differ.
+    const result = check('x=$(cat <<EOF\nEO\\\nF)\nrm -f /dev/null');
+    expect(result).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(result.reason).toContain('ambiguous here-document delimiter to inspect');
+    // 'ab\' and 'EOF)': the raw line closes the body and the joined line does not, so the text is refused as well.
+    expect(check('x=$(cat <<EOF\nab\\\nEOF)\nrm -f /dev/null').reason).toContain('ambiguous here-document delimiter to inspect');
+  });
+
+  it('refuses the review HIGH text, whose apostrophe hides the push from the splitter, as an ambiguous here-document', () => {
+    // 'ab\' and 'EOF)' close the body on the raw line only. The push after the apostrophe is refused with the delimiter label, not read.
+    const high = check("x=$(cat <<EOF\nab\\\nEOF)\ndon't\n$(git push origin main)\nEOF\n)");
+    expect(high).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(high.reason).toContain('ambiguous here-document delimiter to inspect');
+  });
+
+  it('refuses a redirection operator that a backslash-newline splits, and a join before a here-document delimiter', () => {
+    // '>' and '|' are the clobber '>|' for bash, which writes /dev/sda: the lexer reads two operators, so the text is refused whole.
+    const clobber = check('echo x >\\\n|/dev/sda\n');
+    expect(clobber).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(clobber.reason).toContain('ambiguous here-document delimiter to inspect');
+    // '<' then '<' is '<<' for bash, and '<<' then '-' is '<<-': the operator is split and refused with the same label.
+    expect(check('cat <\\\n<EOF\nhi\nEOF\nrm -f /dev/null').reason).toContain('ambiguous here-document delimiter to inspect');
+    expect(check('cat <<\\\n-EOF\nhi\n-EOF\nrm -f /dev/null').reason).toContain('ambiguous here-document delimiter to inspect');
+    const join = check('cat <<\\\n EOF\nhi\nEOF\nrm -f /dev/null');
+    expect(join.decision).toBe('deny');
+    expect(join.reason).toContain('ambiguous here-document delimiter to inspect');
+  });
+
+  it('refuses a nested shell text that the tokenizer cannot read to its end', () => {
+    // the single-quoted text holds the expression with a backslash-newline: the nested text is ambiguous, and bash joins it and runs the substitution
+    expect(check("bash -c 'echo $(( \"$(rm /dev/null)\" )\\\n)'").reason).toContain('ambiguous arithmetic end to inspect');
+    expect(check("eval 'echo $(( \"$(rm /dev/null)\" )\\\n)'").reason).toContain('ambiguous arithmetic end to inspect');
+    // a $'...' that holds structure in a quoted operand or in the body of an unquoted here-document is refused whole, as a write under /dev may hide in the part the tokenizer did not read; no write here
+    expect(check('echo "${x:-$\'a$b\'}"').reason).toContain('ambiguous arithmetic end to inspect');
+    expect(check("cat <<EOF\n${x:-$'}'}\nEOF").reason).toContain('ambiguous arithmetic end to inspect');
+  });
+
+  it('allows the ordinary commands of the same shapes', () => {
+    expect(check('echo $((1+2)); ls').decision).toBe('allow');
+    expect(check(`${arrayNest(63)} ; ls`).decision).toBe('allow');
+    expect(check("bash -c 'echo hi'").decision).toBe('allow');
+    expect(check('echo a \\\n> out.txt').decision).toBe('allow');
+    expect(check('echo a >\\\nout.txt').decision).toBe('allow');
+    expect(check('echo a \\\n| wc -l').decision).toBe('allow');
   });
 });
