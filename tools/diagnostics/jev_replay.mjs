@@ -38,40 +38,40 @@
 //     --endpoint-a https://reference.example/v1 --endpoint-b http://127.0.0.1:8080/v1 --out replay.tsv
 //   node tools/diagnostics/wilson_threshold.mjs --input replay.tsv --target 0.9
 
-import { readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-export const DEFAULT_MODEL = "jev-latest";
+export const DEFAULT_MODEL = 'jev-latest';
 export const DEFAULT_CONCURRENCY = 1;
 export const DEFAULT_TIMEOUT_MS = 2000;
 export const SLOW_MS = 2000;
 export const NOUL_YES_THRESHOLD = 0.5;
-export const KEY_ENV = { a: "JEV_REPLAY_KEY_A", b: "JEV_REPLAY_KEY_B" };
+export const KEY_ENV = { a: 'JEV_REPLAY_KEY_A', b: 'JEV_REPLAY_KEY_B' };
 
 const MAX_CONCURRENCY = 16;
 const MAX_TIMEOUT_MS = 60000;
-const QUESTION_TYPES = new Set(["choice", "score", "noul"]);
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+const QUESTION_TYPES = new Set(['choice', 'score', 'noul']);
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const POINT_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const CODE_PATTERN = /^[A-Z0-9_]{1,40}$/;
-const HEADER = "result\tconfidence\tpoint\tjev_model";
+const HEADER = 'result\tconfidence\tpoint\tjev_model';
 const VALUE_OPTIONS = {
-  "--log": "log",
-  "--questions": "questions",
-  "--endpoint-a": "endpointA",
-  "--endpoint-b": "endpointB",
-  "--model-a": "modelA",
-  "--model-b": "modelB",
-  "--point": "point",
-  "--out": "out",
-  "--concurrency": "concurrency",
-  "--timeout-ms": "timeoutMs",
+  '--log': 'log',
+  '--questions': 'questions',
+  '--endpoint-a': 'endpointA',
+  '--endpoint-b': 'endpointB',
+  '--model-a': 'modelA',
+  '--model-b': 'modelB',
+  '--point': 'point',
+  '--out': 'out',
+  '--concurrency': 'concurrency',
+  '--timeout-ms': 'timeoutMs',
 };
 
-const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-const nonEmpty = (value) => typeof value === "string" && value.trim() !== "";
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const nonEmpty = (value) => typeof value === 'string' && value.trim() !== '';
 const isModelName = (value) => nonEmpty(value) && value.length <= 128;
 
 /**
@@ -80,10 +80,10 @@ const isModelName = (value) => nonEmpty(value) && value.length <= 128;
  */
 export function decisionOf(answer) {
   if (!isPlainObject(answer)) return null;
-  if (typeof answer.noul === "boolean") return answer.noul ? "yes" : "no";
-  if (typeof answer.noul === "number" && Number.isFinite(answer.noul)) return answer.noul >= NOUL_YES_THRESHOLD ? "yes" : "no";
-  if (typeof answer.choice === "string") return `choice:${answer.choice}`;
-  if (typeof answer.score === "number" && Number.isFinite(answer.score)) return `score:${answer.score}`;
+  if (typeof answer.noul === 'boolean') return answer.noul ? 'yes' : 'no';
+  if (typeof answer.noul === 'number' && Number.isFinite(answer.noul)) return answer.noul >= NOUL_YES_THRESHOLD ? 'yes' : 'no';
+  if (typeof answer.choice === 'string') return `choice:${answer.choice}`;
+  if (typeof answer.score === 'number' && Number.isFinite(answer.score)) return `score:${answer.score}`;
   return null;
 }
 
@@ -91,17 +91,17 @@ export function decisionOf(answer) {
 export function wireQuestions(questions) {
   const wire = {};
   for (const [name, question] of Object.entries(questions)) {
-    wire[name] = question.type === "score" ? { ...question, criteria: Object.values(question.criteria) } : question;
+    wire[name] = question.type === 'score' ? { ...question, criteria: Object.values(question.criteria) } : question;
   }
   return wire;
 }
 
 /** The questions file: a non-empty object of questions, each with a known type and a criteria object. Returns the problem, or null. */
 function questionsProblem(questions) {
-  if (!isPlainObject(questions) || Object.keys(questions).length === 0) return "must be a non-empty JSON object of questions";
+  if (!isPlainObject(questions) || Object.keys(questions).length === 0) return 'must be a non-empty JSON object of questions';
   for (const question of Object.values(questions)) {
     if (!isPlainObject(question) || !QUESTION_TYPES.has(question.type) || !isPlainObject(question.criteria)) {
-      return "each question needs a type (choice, score or noul) and a criteria object";
+      return 'each question needs a type (choice, score or noul) and a criteria object';
     }
   }
   return null;
@@ -113,12 +113,12 @@ export function endpointProblem(text) {
   try {
     url = new URL(text);
   } catch {
-    return "not a URL";
+    return 'not a URL';
   }
-  if (url.username !== "" || url.password !== "") return "user information is not allowed in the URL; the key comes from the environment";
-  if (url.protocol === "https:") return null;
-  if (url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname)) return null;
-  return "use https (http is allowed only for 127.0.0.1, localhost or [::1])";
+  if (url.username !== '' || url.password !== '') return 'user information is not allowed in the URL; the key comes from the environment';
+  if (url.protocol === 'https:') return null;
+  if (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname)) return null;
+  return 'use https (http is allowed only for 127.0.0.1, localhost or [::1])';
 }
 
 /** The arguments as an object, or null when an argument is unknown or an option has no value. */
@@ -140,25 +140,25 @@ export function parseArgs(argv) {
     if (!Object.hasOwn(VALUE_OPTIONS, option) || i + 1 >= argv.length) return null;
     i += 1;
     const key = VALUE_OPTIONS[option];
-    args[key] = key === "concurrency" || key === "timeoutMs" ? Number(argv[i]) : argv[i];
+    args[key] = key === 'concurrency' || key === 'timeoutMs' ? Number(argv[i]) : argv[i];
   }
   return args;
 }
 
 /** The argument check (no file is read here): an error message, or null. */
 export function validateArgs(args) {
-  if (args === null) return "unknown argument, or an option without a value";
-  if (args.log === null) return "missing --log";
-  if (args.questions === null) return "missing --questions";
-  if (args.endpointA === null) return "missing --endpoint-a";
-  if (args.endpointB === null) return "missing --endpoint-b";
+  if (args === null) return 'unknown argument, or an option without a value';
+  if (args.log === null) return 'missing --log';
+  if (args.questions === null) return 'missing --questions';
+  if (args.endpointA === null) return 'missing --endpoint-a';
+  if (args.endpointB === null) return 'missing --endpoint-b';
   const problemA = endpointProblem(args.endpointA);
   if (problemA !== null) return `--endpoint-a: ${problemA}`;
   const problemB = endpointProblem(args.endpointB);
   if (problemB !== null) return `--endpoint-b: ${problemB}`;
-  if (!isModelName(args.modelA)) return "--model-a: a name of 1 to 128 characters";
-  if (!isModelName(args.modelB)) return "--model-b: a name of 1 to 128 characters";
-  if (args.point !== null && !POINT_PATTERN.test(args.point)) return "--point: letters, digits, - and _ only (at most 64 characters)";
+  if (!isModelName(args.modelA)) return '--model-a: a name of 1 to 128 characters';
+  if (!isModelName(args.modelB)) return '--model-b: a name of 1 to 128 characters';
+  if (args.point !== null && !POINT_PATTERN.test(args.point)) return '--point: letters, digits, - and _ only (at most 64 characters)';
   if (!Number.isInteger(args.concurrency) || args.concurrency < 1 || args.concurrency > MAX_CONCURRENCY) {
     return `--concurrency: an integer from 1 to ${MAX_CONCURRENCY}`;
   }
@@ -166,7 +166,7 @@ export function validateArgs(args) {
     return `--timeout-ms: an integer from 1 to ${MAX_TIMEOUT_MS}`;
   }
   if (args.out !== null && (resolve(args.out) === resolve(args.log) || resolve(args.out) === resolve(args.questions))) {
-    return "--out must not be the --log or the --questions file";
+    return '--out must not be the --log or the --questions file';
   }
   return null;
 }
@@ -178,8 +178,8 @@ export function validateArgs(args) {
 export function selectRows(text, point = null) {
   const counts = { lines: 0, badJson: 0, badPoint: 0, otherPoint: 0, noAnswer: 0, noModel: 0, noState: 0 };
   const rows = [];
-  for (const line of text.split("\n")) {
-    if (line.trim() === "") continue;
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') continue;
     counts.lines += 1;
     let row;
     try {
@@ -188,7 +188,7 @@ export function selectRows(text, point = null) {
       counts.badJson += 1;
       continue;
     }
-    if (!isPlainObject(row) || typeof row.point !== "string" || !POINT_PATTERN.test(row.point)) {
+    if (!isPlainObject(row) || typeof row.point !== 'string' || !POINT_PATTERN.test(row.point)) {
       counts.badPoint += 1;
       continue;
     }
@@ -217,7 +217,7 @@ export function selectRows(text, point = null) {
 function replyAnswers(body) {
   if (!isPlainObject(body) || !isPlainObject(body.answers)) return null;
   const entries = Object.entries(body.answers);
-  if (entries.length === 0 || entries.some(([, answer]) => !isPlainObject(answer) || typeof answer.type !== "string")) return null;
+  if (entries.length === 0 || entries.some(([, answer]) => !isPlainObject(answer) || typeof answer.type !== 'string')) return null;
   return body.answers;
 }
 
@@ -228,13 +228,13 @@ function firstAnswer(answers, name) {
 
 /** The model a reply names, when it is an identifier that fits the output; else empty. */
 function modelText(model) {
-  return typeof model === "string" && MODEL_PATTERN.test(model) ? model : "";
+  return typeof model === 'string' && MODEL_PATTERN.test(model) ? model : '';
 }
 
 /** The error kind of a failed fetch: the network error code when it is a plain upper-case code, else plain "network". */
 function networkKind(error) {
   const code = error?.cause?.code ?? error?.code;
-  return typeof code === "string" && CODE_PATTERN.test(code) ? `network-${code}` : "network";
+  return typeof code === 'string' && CODE_PATTERN.test(code) ? `network-${code}` : 'network';
 }
 
 /**
@@ -249,13 +249,13 @@ async function ask({ url, key, model, state, questions, firstName, timeoutMs }) 
     timedOut = true;
     controller.abort();
   }, timeoutMs);
-  const failed = (failure) => ({ ms: Date.now() - started, answer: null, model: "", failure });
+  const failed = (failure) => ({ ms: Date.now() - started, answer: null, model: '', failure });
   try {
     const response = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
       body: JSON.stringify({ state, questions, model }),
-      redirect: "error",
+      redirect: 'error',
       signal: controller.signal,
     });
     if (!response.ok) {
@@ -264,11 +264,11 @@ async function ask({ url, key, model, state, questions, firstName, timeoutMs }) 
     }
     const body = await response.json();
     const answers = replyAnswers(body);
-    if (answers === null) return failed("invalid");
+    if (answers === null) return failed('invalid');
     return { ms: Date.now() - started, answer: firstAnswer(answers, firstName), model: modelText(body.model), failure: undefined };
   } catch (error) {
-    if (timedOut) return failed("timeout");
-    return failed(error instanceof SyntaxError ? "invalid" : networkKind(error));
+    if (timedOut) return failed('timeout');
+    return failed(error instanceof SyntaxError ? 'invalid' : networkKind(error));
   } finally {
     clearTimeout(timer);
   }
@@ -293,21 +293,21 @@ export async function mapLimit(items, limit, fn) {
 export function outcomeOf(replyA, replyB) {
   const decisionA = decisionOf(replyA.answer);
   const decisionB = decisionOf(replyB.answer);
-  let result = "";
-  if (decisionA !== null && decisionB !== null) result = decisionA === decisionB ? "1" : "0";
+  let result = '';
+  if (decisionA !== null && decisionB !== null) result = decisionA === decisionB ? '1' : '0';
   return { result, confidence: confidenceText(replyB.answer?.confidence), model: replyB.model };
 }
 
 function confidenceText(value) {
-  return typeof value === "number" && value >= 0 && value <= 1 ? value.toFixed(6) : "";
+  return typeof value === 'number' && value >= 0 && value <= 1 ? value.toFixed(6) : '';
 }
 
 /** The text of an input file, or the error: it names the file and the reason, never the content. */
 function readInput(path) {
   try {
-    return { text: new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(path)) };
+    return { text: new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(path)) };
   } catch (error) {
-    const reason = error?.code === "ERR_ENCODING_INVALID_ENCODED_DATA" ? "not valid UTF-8" : (error?.code ?? "cannot be read");
+    const reason = error?.code === 'ERR_ENCODING_INVALID_ENCODED_DATA' ? 'not valid UTF-8' : (error?.code ?? 'cannot be read');
     return { error: `unreadable input file ${path}: ${reason}` };
   }
 }
@@ -321,7 +321,7 @@ function countsText(counts) {
     `no answer ${counts.noAnswer}`,
     `no model ${counts.noModel}`,
     `no state ${counts.noState}`,
-  ].join(", ");
+  ].join(', ');
 }
 
 function endpointSummary(label, replies) {
@@ -331,17 +331,17 @@ function endpointSummary(label, replies) {
   for (const reply of replies) {
     if (reply.failure === undefined) answered += 1;
     else failures[reply.failure] = (failures[reply.failure] ?? 0) + 1;
-    if (reply.ms > SLOW_MS || reply.failure === "timeout") slow += 1;
+    if (reply.ms > SLOW_MS || reply.failure === 'timeout') slow += 1;
   }
-  const failed = Object.entries(failures).map(([kind, count]) => `${kind} ${count}`).join(", ") || "none";
+  const failed = Object.entries(failures).map(([kind, count]) => `${kind} ${count}`).join(', ') || 'none';
   return `jev_replay: endpoint ${label}: requests ${replies.length}, answered ${answered}, failed ${failed}, over ${SLOW_MS} ms or timed out ${slow}`;
 }
 
 function usage() {
-  console.error("usage: JEV_REPLAY_KEY_A=<key> JEV_REPLAY_KEY_B=<key> node tools/diagnostics/jev_replay.mjs --log <shadow.jsonl>"
-    + " --questions <file.json> --endpoint-a <url> --endpoint-b <url> [--model-a <name>] [--model-b <name>] [--point <name>]"
-    + " [--concurrency 1-16] [--timeout-ms 1-60000] [--out <file.tsv>]");
-  console.error("  an endpoint is https, or http on 127.0.0.1, localhost or [::1]; its URL carries no user information; keys come only from the environment");
+  console.error('usage: JEV_REPLAY_KEY_A=<key> JEV_REPLAY_KEY_B=<key> node tools/diagnostics/jev_replay.mjs --log <shadow.jsonl>'
+    + ' --questions <file.json> --endpoint-a <url> --endpoint-b <url> [--model-a <name>] [--model-b <name>] [--point <name>]'
+    + ' [--concurrency 1-16] [--timeout-ms 1-60000] [--out <file.tsv>]');
+  console.error('  an endpoint is https, or http on 127.0.0.1, localhost or [::1]; its URL carries no user information; keys come only from the environment');
 }
 
 function fail(message) {
@@ -374,7 +374,7 @@ async function main() {
   const { rows, counts } = selectRows(logFile.text, args.point);
 
   if (rows.length > 0) {
-    for (const side of ["a", "b"]) {
+    for (const side of ['a', 'b']) {
       if (!nonEmpty(process.env[KEY_ENV[side]])) return fail(`${KEY_ENV[side]} is not set`);
     }
   }
@@ -386,8 +386,8 @@ async function main() {
   const firstName = Object.keys(questions)[0];
   const wire = wireQuestions(questions);
   const jobs = rows.flatMap((row) => [
-    { row, side: "a" },
-    { row, side: "b" },
+    { row, side: 'a' },
+    { row, side: 'b' },
   ]);
   const replies = await mapLimit(jobs, args.concurrency, (job) => ask({
     ...sides[job.side],
@@ -402,14 +402,14 @@ async function main() {
   const lines = [HEADER];
   rows.forEach((row, index) => {
     const cells = outcomeOf(repliesA[index], repliesB[index]);
-    lines.push([cells.result, cells.confidence, row.point, cells.model].join("\t"));
+    lines.push([cells.result, cells.confidence, row.point, cells.model].join('\t'));
   });
-  const text = `${lines.join("\n")}\n`;
+  const text = `${lines.join('\n')}\n`;
   if (args.out !== null) {
     try {
-      writeFileSync(args.out, text, "utf8");
+      writeFileSync(args.out, text, 'utf8');
     } catch (error) {
-      return fail(`cannot write ${args.out}: ${error?.code ?? "error"}`);
+      return fail(`cannot write ${args.out}: ${error?.code ?? 'error'}`);
     }
   } else {
     process.stdout.write(text);
@@ -417,14 +417,14 @@ async function main() {
 
   console.error(`jev_replay: log ${countsText(counts)}; replayed ${rows.length}`);
   if (rows.length > 0) {
-    console.error(endpointSummary("A", repliesA));
-    console.error(endpointSummary("B", repliesB));
+    console.error(endpointSummary('A', repliesA));
+    console.error(endpointSummary('B', repliesB));
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((error) => {
-    console.error(`jev_replay: internal error (${error?.name ?? "error"})`);
+    console.error(`jev_replay: internal error (${error?.name ?? 'error'})`);
     process.exitCode = 1;
   });
 }
