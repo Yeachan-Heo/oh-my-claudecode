@@ -220,6 +220,12 @@ describe('shell-parse.mjs', () => {
     expect(deep.errors.some((e: { kind: string }) => e.kind === 'too-deep')).toBe(true);
   });
 
+  it('reads 64 nested substitutions in an array assignment, since the group takes no level, and takes the 65th as too-deep', () => {
+    const nest = (n: number) => `a=(${'$('.repeat(n)}x${')'.repeat(n)})`;
+    expect(tokenizeBash(nest(64)).errors).toEqual([]);
+    expect(tokenizeBash(nest(65)).errors.some((e: { kind: string }) => e.kind === 'too-deep')).toBe(true);
+  });
+
   it('reads a process substitution inside an array assignment or an extglob group as a part of the group', () => {
     const group = tokenizeBash('x=(<(git push origin main))').tokens[0].parts[1];
     expect(group).toMatchObject({ kind: 'group', closed: true });

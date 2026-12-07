@@ -586,67 +586,63 @@ class BashLexer {
   // starts a word is a comment to the end of the line, as in bash, so its text gives no part, but only at the group's own level: inside a
   // parenthesis nested in the group (an extglob @( ) or a bare '(') '#' is a character. In an extglob group itself '#' is a character.
   // A backslash-newline is removed before words are read, as in bash, so it does not change where a word starts. An unclosed group keeps the parts read before the end of the text.
+  // The group takes no nesting level of its own: each substitution in it takes one when it is read, so a group holds up to MAX_NESTING nested ones.
   balancedGroup() {
     const s = this.s;
     const start = this.i;
-    if (!this.enter()) return { kind: 'group', text: s.slice(start, this.n), start, end: this.n, closed: false, parts: [] };
     const array = s[start - 1] === '=';
     const parts = [];
     let lit = null;
     let depth = 0;
     let startsWord = true; // true when the character before this one is the '(' that opens the group or a blank (space, tab, newline)
     const flush = (end = this.i) => { if (lit) { lit.end = end; lit.text = s.slice(lit.start, end); parts.push(lit); lit = null; } };
-    try {
-      this.i++;
-      while (this.i < this.n) {
-        const c = s[this.i];
-        if (c === '\\' && s[this.i + 1] === '\n') { this.i += 2; continue; }
-        const wordStart = startsWord;
-        startsWord = c === ' ' || c === '\t' || c === '\n';
-        if (c === ')' && depth === 0) break;
-        if (array && depth === 0 && c === '#' && wordStart) {
-          flush();
-          const end = s.indexOf('\n', this.i);
-          this.i = end < 0 || end > this.n ? this.n : end;
-          continue;
-        }
-        if (c === '\\') { if (!lit) lit = { kind: 'lit', start: this.i }; this.i = Math.min(this.n, this.i + 2); continue; }
-        if (c === "'") { flush(); parts.push(this.single()); continue; }
-        if (c === '"') { flush(); parts.push(this.double(false)); continue; }
-        if (c === '`') { flush(); parts.push(this.backtick()); continue; }
-        // A process substitution is read wherever it stands in the group, as at the top level: bash runs it, so its commands are read.
-        if ((c === '<' || c === '>') && s[this.i + 1] === '(') {
-          flush();
-          const p = { kind: 'procsub', op: c + '(', start: this.i };
-          this.i += 2;
-          const inner = this.nested();
-          p.tokens = inner.tokens;
-          p.closed = inner.closed && s[this.i] === ')';
-          if (p.closed) this.i++;
-          p.end = this.i;
-          parts.push(p);
-          continue;
-        }
-        if (c === '$') {
-          if (s[this.i + 1] === "'") { flush(); parts.push(this.ansi()); continue; }
-          const at = this.i;
-          const p = this.dollar();
-          if (p) { flush(at); parts.push(p); continue; }
-        }
-        if (c === '(') depth++;
-        else if (c === ')') depth--;
-        if (!lit) lit = { kind: 'lit', start: this.i };
-        this.i++;
+    this.i++;
+    while (this.i < this.n) {
+      const c = s[this.i];
+      if (c === '\\' && s[this.i + 1] === '\n') { this.i += 2; continue; }
+      const wordStart = startsWord;
+      startsWord = c === ' ' || c === '\t' || c === '\n';
+      if (c === ')' && depth === 0) break;
+      if (array && depth === 0 && c === '#' && wordStart) {
+        flush();
+        const end = s.indexOf('\n', this.i);
+        this.i = end < 0 || end > this.n ? this.n : end;
+        continue;
       }
-      flush();
-      const closed = this.i < this.n && s[this.i] === ')';
-      if (closed) this.i++;
-      else this.errors.push({ kind: 'unterminated', what: '(', start });
-      const group = { kind: 'group', text: s.slice(start, this.i), start, end: this.i, closed, parts };
-      return group;
-    } finally {
-      this.leave();
+      if (c === '\\') { if (!lit) lit = { kind: 'lit', start: this.i }; this.i = Math.min(this.n, this.i + 2); continue; }
+      if (c === "'") { flush(); parts.push(this.single()); continue; }
+      if (c === '"') { flush(); parts.push(this.double(false)); continue; }
+      if (c === '`') { flush(); parts.push(this.backtick()); continue; }
+      // A process substitution is read wherever it stands in the group, as at the top level: bash runs it, so its commands are read.
+      if ((c === '<' || c === '>') && s[this.i + 1] === '(') {
+        flush();
+        const p = { kind: 'procsub', op: c + '(', start: this.i };
+        this.i += 2;
+        const inner = this.nested();
+        p.tokens = inner.tokens;
+        p.closed = inner.closed && s[this.i] === ')';
+        if (p.closed) this.i++;
+        p.end = this.i;
+        parts.push(p);
+        continue;
+      }
+      if (c === '$') {
+        if (s[this.i + 1] === "'") { flush(); parts.push(this.ansi()); continue; }
+        const at = this.i;
+        const p = this.dollar();
+        if (p) { flush(at); parts.push(p); continue; }
+      }
+      if (c === '(') depth++;
+      else if (c === ')') depth--;
+      if (!lit) lit = { kind: 'lit', start: this.i };
+      this.i++;
     }
+    flush();
+    const closed = this.i < this.n && s[this.i] === ')';
+    if (closed) this.i++;
+    else this.errors.push({ kind: 'unterminated', what: '(', start });
+    const group = { kind: 'group', text: s.slice(start, this.i), start, end: this.i, closed, parts };
+    return group;
   }
 
   // Expansions of an arithmetic expression (text start..end of src): bash runs the $(...) and `...` in it before it evaluates.

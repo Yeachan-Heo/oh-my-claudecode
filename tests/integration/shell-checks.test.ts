@@ -284,8 +284,9 @@ describe('shell checks: tokenizer', () => {
     }
     expect(lib.tokenizeBash('$('.repeat(15000)).errors.some((e: { kind: string }) => e.kind === 'too-deep')).toBe(true);
     // Closed groups of quotes and substitutions, nested: each level lexes its text once, so the input stays fast and the result is too-deep.
+    // Each level takes two nesting levels (the quotes and the substitution in them; the array group itself takes none), so 40 levels pass the limit.
     let nested = 'x=("a")';
-    for (let k = 0; k < 30; k++) nested = `x=("$(${nested})")`;
+    for (let k = 0; k < 40; k++) nested = `x=("$(${nested})")`;
     const started = process.hrtime.bigint();
     const t = lib.tokenizeBash(nested);
     expect(Number(process.hrtime.bigint() - started) / 1e6).toBeLessThan(2000);
