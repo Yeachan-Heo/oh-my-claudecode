@@ -736,6 +736,16 @@ export function jevLastRequestId(point) {
 }
 
 /**
+ * The served model of this process's last answer for the point. Capture it
+ * with an answer the caller keeps for later, whose row is written only after
+ * further requests for the point replaced the point's last answer, and pass
+ * it to recordJevApplied as `servedModel`.
+ */
+export function jevLastModel(point) {
+  return lastModelByPoint.get(point);
+}
+
+/**
  * Remember the served model of an answered request (the resolver result carries it without
  * OMC_JEV_ROW_TELEMETRY), for the applied rows of this process: by request_id where the result
  * echoes one, else as the point's last answer. A degraded result (no answer) remembers nothing.
@@ -762,15 +772,23 @@ function rememberJevModel(point, parsed) {
  * `requestId`. Only with OMC_JEV_APPLIED_LOG=1; never throws.
  * The line names the served model itself (`jev_model`): the model of the point's last answer in
  * this process (by `requestId` where the ids travel), `null` when the response named none, and no
- * field at all when no request of the point was answered here (a marker-only line). `extra` holds
+ * field at all when no request of the point was answered here (a marker-only line). An explicit
+ * `servedModel` (a string or null from jevLastModel, captured with the answer the row applies)
+ * replaces the point's last answer: a caller that keeps the row for later, until further requests
+ * for the point have been answered, names the model of its own answer this way. `extra` holds
  * further top-level fields of the line. `fallbackLogDir` is the
  * directory used when the hook has no Jev log directory (a line written
  * without a Jev request, such as a `use` marker's).
  */
-export function recordJevApplied(point, applied, requestId = lastRequestIds.get(point), extra = {}, fallbackLogDir = undefined) {
+export function recordJevApplied(point, applied, requestId = lastRequestIds.get(point), extra = {}, fallbackLogDir = undefined, servedModel = undefined) {
   if (!isJevAppliedLogEnabled(process.env)) return;
   const byRequest = typeof requestId === "string" ? modelsByRequestId.get(requestId) : undefined;
-  const served = byRequest !== undefined ? byRequest : lastModelByPoint.get(point);
+  const served =
+    servedModel !== undefined
+      ? servedModel
+      : byRequest !== undefined
+        ? byRequest
+        : lastModelByPoint.get(point);
   appendJevLogLine("applied.jsonl", {
     ts: new Date().toISOString(),
     point,

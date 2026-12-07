@@ -26,7 +26,7 @@ import { spawn, spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
 import { homedir } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
-import { isJevShadowOptedIn, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
+import { isJevShadowOptedIn, jevLastModel, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
 import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCKS_WITHOUT_PROGRESS } from "./lib/jev-progress.mjs";
 import { JEV_POINTS } from "./lib/jev-points.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
@@ -2032,14 +2032,22 @@ async function main() {
     // OMC_JEV_APPLIED_LOG: the noul of a child Ralph that Jev released while its autopilot parent decides the Stop;
     // its row is written only if the parent then releases the Stop too.
     let childRalphRelease = null;
-    // The request_id is kept because the parent's later request replaces the point's last one.
+    // The request_id and the served model are kept because the parent's later request replaces
+    // the point's last ones: the child's row names the model of the child's own answer.
     const takeChildRalphRelease = (result) => {
       const noul = jevNoulOf(result, "task_complete");
-      return noul === undefined ? null : { noul, requestId: jevLastRequestId("loop-continuation") };
+      return noul === undefined ? null : { noul, requestId: jevLastRequestId("loop-continuation"), model: jevLastModel("loop-continuation") };
     };
     const writeChildRalphRelease = () => {
       if (childRalphRelease === null) return;
-      recordJevApplied("loop-continuation", { mode: "ralph", block: { from: true, to: false }, noul: childRalphRelease.noul }, childRalphRelease.requestId);
+      recordJevApplied(
+        "loop-continuation",
+        { mode: "ralph", block: { from: true, to: false }, noul: childRalphRelease.noul },
+        childRalphRelease.requestId,
+        {},
+        undefined,
+        childRalphRelease.model,
+      );
       childRalphRelease = null;
     };
 

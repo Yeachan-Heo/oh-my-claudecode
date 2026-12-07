@@ -26,6 +26,8 @@ let server;
 let stubAnswers = {};
 // Answers for the next requests one by one (question name -> answer); once used up, stubAnswers answers.
 let stubQueue = [];
+// The model each next response names, one by one; once used up, responses name none.
+let stubModels = [];
 
 beforeAll(async () => {
   server = createServer((req, res) => {
@@ -35,11 +37,12 @@ beforeAll(async () => {
     req.on('end', () => {
       const answers = {};
       const source = stubQueue.shift() ?? stubAnswers;
+      const model = stubModels.shift();
       for (const name of Object.keys(JSON.parse(body).questions ?? {})) {
         if (source[name]) answers[name] = source[name];
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ answers: Object.keys(answers).length > 0 ? answers : { unknown: { type: 'noul', noul: 0 } } }));
+      res.end(JSON.stringify({ answers: Object.keys(answers).length > 0 ? answers : { unknown: { type: 'noul', noul: 0 } }, ...(typeof model === 'string' && model !== '' ? { model } : {}) }));
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -262,6 +265,29 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
       applied: { model: { from: 'sonnet', to: 'haiku' } },
     });
     expect(applied.applied).not.toHaveProperty('effort');
+  }, 60_000);
+
+  it('model-routing: a response with a model names the applied row by its request_id (OMC_JEV_LOG_CONTEXT=1)', async () => {
+    stubAnswers = { 'model-tier': { type: 'choice', choice: 'opus' } };
+    stubModels = ['jev-opus-5'];
+    const context = makeContext();
+    await runHook(context, 'pre-tool-enforcer.mjs', TASK_CALL(context.cwd), 'model-routing', { OMC_JEV_LOG_CONTEXT: '1' });
+    stubModels = [];
+    const [shadow] = readLog(context, 'shadow.jsonl');
+    const [applied] = readLog(context, 'applied.jsonl');
+    expect(shadow.model).toBe('jev-opus-5');
+    expect(applied).toMatchObject({ point: 'model-routing', request_id: shadow.request_id, jev_model: 'jev-opus-5' });
+  }, 60_000);
+
+  it('model-routing: a response with a model names the applied row without ids too (per-point fallback)', async () => {
+    stubAnswers = { 'model-tier': { type: 'choice', choice: 'opus' } };
+    stubModels = ['jev-opus-5'];
+    const context = makeContext();
+    await runHook(context, 'pre-tool-enforcer.mjs', TASK_CALL(context.cwd), 'model-routing');
+    stubModels = [];
+    const [applied] = readLog(context, 'applied.jsonl');
+    expect(applied).toMatchObject({ point: 'model-routing', jev_model: 'jev-opus-5' });
+    expect(applied).not.toHaveProperty('request_id');
   }, 60_000);
 
   it('model-routing: no line when the answer changes nothing, in shadow mode, or without the variable', async () => {
@@ -760,8 +786,9 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
   const NOT_COMPLETE = { task_complete: { type: 'noul', noul: 0.1 } };
 
   /** A child Ralph (optionally at its iteration limit) under an autopilot parent with the given reinforcement count. */
-  async function childRalphUnderAutopilot(ralphAnswers, parentAnswers, { atLimit = false, reinforcementCount = 0, env = {} } = {}) {
+  async function childRalphUnderAutopilot(ralphAnswers, parentAnswers, { atLimit = false, reinforcementCount = 0, env = {}, models = [] } = {}) {
     stubQueue = [ralphAnswers, parentAnswers];
+    stubModels = models;
     const context = makeContext();
     const ralphPath = ralphState(context, 'jev-session');
     const ralph = JSON.parse(readFileSync(ralphPath, 'utf8'));
@@ -779,6 +806,7 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     }));
     const output = await runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: 'jev-session', last_assistant_message: 'The task is complete.' }, 'loop-continuation', { OMC_JEV_LOOP_RELEASE_ONLY: '1', ...env });
     stubQueue = [];
+    stubModels = [];
     if (atLimit) expect(JSON.parse(readFileSync(ralphPath, 'utf8')).max_iterations).toBe(ralph.max_iterations + 10);
     const lines = readLog(context, 'applied.jsonl');
     return { output, context, lines, modes: lines.map((line) => line.applied.mode) };
@@ -841,6 +869,23 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     expect(requestIds.indexOf(ralphRow.request_id)).toBeLessThan(requestIds.indexOf(autopilotRow.request_id));
     expect(requestIds.indexOf(ralphRow.request_id)).toBeGreaterThanOrEqual(0);
   }, 60_000);
+
+  it('loop-continuation: a deferred child Ralph row keeps the model of its own answer, null when its answer names none', async () => {
+    const distinct = await childRalphUnderAutopilot(COMPLETE, COMPLETE, { models: ['jev-child-model', 'jev-parent-model'] });
+    expect(distinct.lines.map((line) => line.applied.mode)).toEqual(['autopilot', 'ralph']);
+    expect(distinct.lines[0].jev_model).toBe('jev-parent-model');
+    expect(distinct.lines[1].jev_model).toBe('jev-child-model');
+
+    // The child's answer names no model: its row stays null instead of the parent's model.
+    const parentOnly = await childRalphUnderAutopilot(COMPLETE, COMPLETE, { models: [undefined, 'jev-parent-model'] });
+    expect(parentOnly.lines[0].jev_model).toBe('jev-parent-model');
+    expect(parentOnly.lines[1].jev_model).toBeNull();
+
+    // The parent's answer names no model: the child's row keeps the child's model anyway.
+    const childOnly = await childRalphUnderAutopilot(COMPLETE, COMPLETE, { models: ['jev-child-model', undefined] });
+    expect(childOnly.lines[0].jev_model).toBeNull();
+    expect(childOnly.lines[1].jev_model).toBe('jev-child-model');
+  }, 90_000);
 
   it('loop-continuation: a child Ralph released by Jev writes its row when the capped autopilot parent has no valid answer and the Stop is released', async () => {
     const { output, modes } = await childRalphUnderAutopilot(COMPLETE, {}, { reinforcementCount: 20 });
