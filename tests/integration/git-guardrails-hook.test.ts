@@ -190,6 +190,23 @@ describe('git-guardrails hook', () => {
       'git checkout . (working-tree discard)',
     ],
     ['git --no-pager restore .', 'git restore . (working-tree discard)'],
+    // Allowed before the shared parser was added to the guard: a redirection glued to the subcommand or to an option, and
+    // an ANSI-C word. Bash runs each of them as the destructive command.
+    ['git push>/dev/null', 'git push'],
+    ['git reset --hard>/dev/null', 'git reset --hard'],
+    ["git $'push' origin main", 'git push'],
+    // Blocked today and kept blocked: no allow may replace a block. Some of these blocks come from the splitter's
+    // over-splitting (ANSI-C and double-quote escapes, ${...}, a no-break space, a carriage return), which bash does not
+    // run as git. Keeping them is deliberate, and removing any of them is a decision for the owner.
+    ['bash <<EOF\ngit push origin main\nEOF', 'git push'],
+    ['cat <<EOF\n$(git push origin main)\nEOF', 'git push'],
+    ['echo $(( $(git push origin main) ))', 'git push'],
+    ['(( $(git push origin main) ))', 'git push'],
+    ["echo $'a\\'; git push'", 'git push'],
+    ['git "pu\\sh" origin main', 'git push'],
+    ['echo ${x:-a; git push; }', 'git push'],
+    ['git\u00a0push origin main', 'git push'],
+    ['git push\r', 'git push'],
   ];
 
   it.each(destructive)('blocks %s', async (command, label) => {
@@ -237,6 +254,8 @@ describe('git-guardrails hook', () => {
     'git --no-pager log --oneline -5',
     'git --no-pager push --dry-run origin main',
     'git --git-dir push status',
+    "git commit -m 'git push later'",
+    "echo $'git push'",
     'ls -la',
   ];
 
