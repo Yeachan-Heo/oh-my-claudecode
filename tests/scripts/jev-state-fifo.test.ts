@@ -238,7 +238,7 @@ describe('hook and resolver log lines at a named pipe', () => {
     const fifo = join(dir, 'agent-type.jsonl');
     execFileSync('mkfifo', [fifo]);
     const run = runHook();
-    expect(run.status, `the hook ends (an append that waits for a reader never ends): ${run.detail}`).not.toBeNull();
+    expect(run.status, `the hook ends (an append that waits for a reader never ends): ${run.detail}`).toBe(0);
     expect(lstatSync(fifo).isFIFO(), 'the pipe is not replaced by a file').toBe(true);
   });
 
