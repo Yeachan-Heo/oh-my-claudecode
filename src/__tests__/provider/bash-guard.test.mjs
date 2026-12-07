@@ -491,8 +491,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(passedOf(['cat x | sort', 'cat x | grep x', 'ls | grep x', 'git log | head', 'ls | xargs ls', 'echo x | sed -n 1p', 'echo x | sed -E "s/a/b/"', "echo x | awk '{print}'", 'echo x | awk -F: "{print}"', 'echo x | gawk-5.2.1 "{print}"', 'echo x | tee f | sort', 'a || sh', 'a || python3 x.py', 'a || sh x.sh', 'git log | head -5', "echo 'a|b'", 'echo x | tee ed.txt', 'ls | sed "s/a/b/" | cut -f1', 'cat f | awk "{print}" | grep -E x', 'cat f | awk "{print}" | sort -fu', 'echo x | awk 2>&1 "{print}"', 'echo x | sed -n p 2>&1 | cat', ])).toEqual([]);
     expect(why("printf '%s' ls | sh")).toMatch(/holds a pipe sign/);
     expect(why('printf x |\nsh')).toMatch(/holds a pipe sign/);
-    expect(why('echo x | awk -f prog.awk')).toMatch(/reads its program from a file or from the pipe/);
-    expect(why('echo x | awk -E p')).toMatch(/reads its program from a file or from the pipe/);
+    expect(why('echo x | awk -f prog.awk')).toMatch(/reads its program, or a file that an option names/);
+    expect(why('echo x | awk -E p')).toMatch(/reads its program, or a file that an option names/);
   });
   it('(27k) the shapes of the review rounds 7 and 8 are refused by the pipe rule, with no kill word in them: groups and subshells, a sign before a comment and a line break, time -p, a redirect or a duplicated descriptor before the name, a file operand that reads the pipe (/dev/stdin, /dev/fd/0, /proc/self/fd/0 and their spellings with dots, slashes, braces or a glob), the options -s, -, +x and a brace option, a nested body in bash -c, eval, su -c and script -qc, and a quote that a backslash or a comment leaves open', () => {
     expect(refusedOf([
@@ -515,7 +515,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       'eatmydata $b', 'eatmydata $(cat file)', '. "$f"', "A='1 2' . \"$f\"",
     ])).toEqual([]);
     expect(passedOf(['ls | grep execute', 'ls | tee exec.log', 'ls | grep exe_x', 'ls | grep exe-x', 'echo x | awk -v x=1 "{print}"', 'echo x | sed -e "s/-f/x/"', 'ls | sort -f', 'grep -rn "foo" src | head', 'ls | grep source-map', '. ./setup.sh', "A='1 2' . ./setup.sh", 'source ./setup.sh && ls', 'A=1 . ./setup.sh'])).toEqual([]);
-    expect(why("echo x | awk -F';' -f /dev/stdin")).toMatch(/reads its program from a file or from the pipe/);
+    expect(why("echo x | awk -F';' -f /dev/stdin")).toMatch(/reads its program, or a file that an option names/);
     expect(why("ls | A='1 2' . f")).toMatch(/a command whose text holds a pipe sign/);
     expect(why('grep -rn "foo()" src | head')).toMatch(/a function definition \(name\(\)\)/);
     expect(why('eatmydata $b')).toMatch(/the program word is built by an expansion/);
@@ -567,6 +567,11 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(refusedOf(['echo x | sed p -', 'echo x | awk "{print}" -', 'echo x | sed p "-"', "echo x | sed p '-'", 'echo x | sed -- -', 'echo x | jq length -', 'printf x | sed -f -', 'printf x | sed -f-', 'printf x | sed --file=-', 'printf x | jq --from-file=-', 'printf x | awk -nf- p'])).toEqual([]);
     expect(passedOf(['git diff -- f | sed -n 1,5p', 'git diff -- f | sed -n 1p', 'git log -- src | awk "{print}"', 'cut -d- -f1 f | sed p', 'echo x | awk -F- "{print}" f | sort', 'echo x | sed -n p -- f', "echo x | jq '.a - .b'", "echo x | awk '{print 5 - 2}'", 'echo x | sed -n p -d- f', 'echo x | cat -'])).toEqual([]);
     expect(why('echo x | sed p -')).toMatch(/gives awk, sed or jq a program that it reads from the standard input/);
+  });
+  it('(27q) the long options that read a program or a file after a pipe are refused whole, and a prefix of their name counts as GNU getopt reads it (--f, --fi, --fil, --inc, --e, --fil=x, --lo=x); jq matches its long options by exact name, so its file and module options are refused by name (--rawfile, --slurpfile, --argfile, --library-path, -L); the controls --posix, --quiet, --lint, -n, --slurp, --raw-output, --arg, --indent and --in-place pass', () => {
+    expect(refusedOf(['echo x | awk --f p', 'echo x | awk --fi p', 'echo x | awk --fil p', 'echo x | awk --fil=x "{print}"', 'echo x | awk --file p', 'echo x | awk --inc lib.awk "{print}"', 'echo x | awk --inc=lib.awk "{print}"', 'echo x | awk --e p', 'echo x | awk --exe=p "{print}"', 'echo x | awk --lo x "{print}"', 'echo x | sed --fil=x p', 'echo x | sed --f=x p', 'echo x | sed --e p', 'echo x | jq --from-f=p length', 'echo x | jq --fil p length', 'echo x | jq -L lib length', 'echo x | jq -Llib length', 'echo x | jq --library-path lib length', 'echo x | jq --rawfile a f length', 'echo x | jq --slurpfile a f length', 'echo x | jq --argfile a f length'])).toEqual([]);
+    expect(passedOf(['echo x | awk --posix "{print}"', 'echo x | awk --quiet "{print}"', 'echo x | awk --lint "{print}"', 'echo x | awk -L "{print}"', 'echo x | sed --posix p', 'echo x | sed --quiet p', 'echo x | sed --expression=p', 'echo x | sed --exp p', 'echo x | sed --in-place p', 'echo x | sed --line-length=5 p', 'echo x | jq --raw-output length', 'echo x | jq --slurp length', 'echo x | jq --arg a 1 length', 'echo x | jq --indent 2 length', 'echo x | jq -n length'])).toEqual([]);
+    expect(why('echo x | awk --fil=x "{print}"')).toMatch(/reads its program, or a file that an option names/);
   });
   it('(26g) the answer is fast and fails closed on long input: thousands of words, deep quote nests and long chains', () => {
     const started = Date.now();

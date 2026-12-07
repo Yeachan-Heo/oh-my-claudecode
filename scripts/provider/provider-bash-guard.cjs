@@ -490,8 +490,16 @@ const dotOrSourceCommand = (text) => {
   return false;
 };
 const PIPE_STAGE_SEPARATOR = /\|\||(?<!>)\||[;&\n()]/;
-const PIPE_FILE_LONG_OPTION = /^--(?:from-)?file(?![\w-])/;
-const PIPE_AWK_LONG_OPTION = /^--(?:exec|include|load)(?![\w-])/;
+// The long options that read a program or a source file. GNU getopt_long (awk and sed) takes an unambiguous prefix of a long option too: --fil is --file, --inc is --include and
+// --e is --exec, so a word --X (with or without =value, X at least one letter) names the option when X is a prefix of one of these names. One list serves the three programs: sed --e
+// is refused too (a prefix of exec), while --exp and --in-place pass. jq matches its long options by exact name (its isoption is a strcmp), so its names count whole: --rawfile,
+// --slurpfile and --argfile read files and --library-path names the module directory; --slurp, --raw-output, --arg and --args are other options and pass.
+const LONG_SOURCE_PREFIXES = ['file', 'from-file', 'include', 'exec', 'load'];
+const LONG_SOURCE_EXACT = ['rawfile', 'slurpfile', 'argfile', 'library-path'];
+const longOptionDenial = (word) => {
+  const name = /^--([A-Za-z][\w-]*)(?:=|$)/.exec(word)?.[1];
+  return name !== undefined && (LONG_SOURCE_PREFIXES.some((option) => option.startsWith(name)) || LONG_SOURCE_EXACT.includes(name));
+};
 // The short options that take an argument (or a suffix, as sed -i does): the rest of the word is that argument, so a letter after one of them is no option.
 const PIPE_ARGUMENT_LETTERS = 'eFvWLli';
 // A short option in a word, read as getopt reads a cluster: -nf and -fprog hold f; -vfoo=1 is -v with the argument foo=1 and holds no f.
@@ -504,20 +512,21 @@ const shortOptionIn = (word, letters) => {
   return false;
 };
 const PIPE_NAME_MESSAGE = 'a command whose text holds a pipe sign (|, |&, also inside quotes; || is no pipe) and, anywhere in its text, the name of a shell or an interpreter (sh, bash, python3, node, perl, sqlite3 and the like, with a version or a path), a word that runs shell text in this shell (eval, exec, alias, function, coproc, enable, builtin, trap and source anywhere, and the word . anywhere, quoted or not), a function definition (name()), a process substitution (<( or >(), or the word exe as the last element of a path (/proc/self/exe, ./exe), is refused whole: the guard does not read the program that the pipe feeds, so printf x | sh, curl x | python3 -, cat x | python3 script.py, ps aux | grep node, echo x | tee log.txt && python3 a.py and source env.sh && ls | wc -l are refused alike; instead write the output of the first command to a file (ps aux > ps.txt) and run the second command alone (grep node ps.txt), or give a script its input as a redirect (python3 script.py < x.txt)';
-const PIPE_TEXT_MESSAGE = 'awk, sed or jq reads its program from a file or from the pipe after a pipe (-f, --file, --from-file, and for awk -E, -W, --exec, -i, --include, -l, --load or @include in the program), and the guard does not read that file; instead give the program as a literal argument (echo x | awk "{print}"), or write the program with the Write tool and run it in a command of its own (awk -f prog.awk < x)';
+const PIPE_TEXT_MESSAGE = 'awk, sed or jq reads its program, or a file that an option names, from a file after a pipe (-f, --file, --from-file; for awk -E, -W, -i, -l, --exec, --include, --load and @include in the program; for jq -L, --library-path, --rawfile, --slurpfile and --argfile; a prefix of a long option counts as GNU getopt reads it, so --fil=p.awk and --inc=lib.awk are refused too), and the guard does not read that file; instead give the program as a literal argument (echo x | awk "{print}"), or write the program with the Write tool and run it in a command of its own (awk -f prog.awk < x)';
 // The names are read in the raw text and in the same text with the quotes and the backslashes taken off, so a
 // name that quotes or a backslash split (pe''rl, p\erl) is read as the name.
 const pipeWordHit = (text) => PIPE_NAME.test(text) || PIPE_KEYWORD.test(text) || PIPE_FUNCTION_DEFINITION.test(text) || PIPE_SUBSTITUTION.test(text) || PIPE_EXE_WORD.test(text);
 // A stage holds an option that reads the program of its awk, sed or jq from a file or from the pipe. The words are read with the quotes and the backslashes taken off, so a
-// quoted blank may split a word, which only adds words to read. From the program word on: -f, --file and --from-file; for awk also -E, -W, --exec, -i, --include, -l, --load and
-// @include anywhere in the program.
+// quoted blank may split a word, which only adds words to read. From the program word on: -f and the long options of longOptionDenial; for awk also -E, -W, -i, -l and @include
+// anywhere in the program; for jq also -L.
 const stageOptionDenial = (stage) => {
   const words = stage.replace(/["'\\]/g, '').split(/\s+/);
   const program = words.findIndex((w) => PROGRAM_TEXT_WORD.test(w));
   if (program < 0) return false;
   const rest = words.slice(program);
   const awk = rest.some((w) => AWK_WORD.test(w)); // an awk among the words of the program, not only the first program word (A=sed gawk -i and jq.txt gawk -l are read too)
-  return rest.some((w) => PIPE_FILE_LONG_OPTION.test(w) || shortOptionIn(w, 'f')) || (awk && rest.some((w) => PIPE_AWK_LONG_OPTION.test(w) || shortOptionIn(w, 'EWil') || w.includes('@include')));
+  const jq = rest.some((w) => JQ_WORD.test(w)); // the -L of jq takes the directory its modules come from (the -L of awk is the lint option and passes)
+  return rest.some((w) => longOptionDenial(w) || shortOptionIn(w, jq ? 'fL' : 'f')) || (awk && rest.some((w) => shortOptionIn(w, 'EWil') || w.includes('@include')));
 };
 // A /dev/ or /proc/ path anywhere in the quote-stripped text, except the word /dev/null: a program reads the standard input (/dev/stdin, /dev/fd/N), a process file or a terminal
 // through such a path. /dev/null is no stream and passes.
@@ -529,6 +538,7 @@ const PIPE_DOT_WORD = /(?:^|[\s|])\.(?=[\s|]|$)/;
 const STDIN_PROGRAM_WORD = /^-$/;
 // awk and its variants (gawk, mawk, nawk, busybox awk, with a version): the awk-only options are read when one of them stands among the words of the program.
 const AWK_WORD = /(?<![A-Za-z0-9_.-])(?:g|m|n)?awk[-0-9.]*(?![A-Za-z0-9_-])/;
+const JQ_WORD = /(?<![A-Za-z0-9_.-])(?:jq|gojq)[-0-9.]*(?![A-Za-z0-9_-])/;
 const PIPE_STREAM_MESSAGE = 'a command with a pipe sign gives awk, sed or jq a program that it reads from the standard input (the word - alone after one of them, quoted or not); the guard does not read the stream that the pipe feeds, so a program or data that comes through it passes unseen, and the quotes around the word change nothing; instead write the output of the first command to a file (ps aux > ps.txt) and run the second command with the file as its argument (grep node ps.txt, wc -c ps.txt), or give the program as a literal argument (echo x | awk "{print}")';
 // The pipe sign: a | that is no part of a pair ||. A pair is blanked unless a backslash stands before it: \|| is an escaped | and then a pipe sign (printf x \|| sh), so the
 // pair stays in the text and the whitelist of pipeCharsDenial refuses the backslash. A command with a pipe sign passes that whitelist; pipeSignAt gives the position of the first sign.
