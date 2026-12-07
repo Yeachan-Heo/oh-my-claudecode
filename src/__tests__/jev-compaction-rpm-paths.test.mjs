@@ -1,4 +1,3 @@
-/* global setTimeout */
 /**
  * Tests of the exits of the request admission at the call sites in hooks/jev-compaction.mjs: a request
  * admitted under OMC_JEV_MAX_RPM that does not go out (its deadline has passed, its timeout is under 500 ms,
