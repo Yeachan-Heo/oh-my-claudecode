@@ -30,10 +30,12 @@
 // set -e, env NAME=value command; the exact lower-case spelling only, so SET -e or EXPORT FOO=1 hits the rule and has no exception), alone or chained with && or ; with a command that holds none of the words. A program word built by an expansion, a glob or a brace is refused too.
 // A word that a glob, a brace or an expansion can spell from pieces and that matches one of the two lists (k?ll, print?nv, {printenv,}) is refused wherever it stands (builtWordDenial).
 // Three refuse-on-doubt rules: a command over MAX_COMMAND_CHARS (16384) characters is refused before the text scan (a long word can push the scan past the 10 s limit of the hook), the quiet exception env NAME=value command needs a real command (a first word without = and without a leading -), and a wrapper word (flock, sudo, stdbuf, xargs and the like) together with an expansion ($, a backtick, <(, >() anywhere refuses the whole command (the wrapper may run a program built from pieces). Three more refuse-on-doubt rules: a command with $' and a numeric escape (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH; Bash drops the NUL of \0 while it joins the word) or \cX anywhere in its text, or an ANSI C word with an escape outside the named set, is refused (an unknown control escape such as \cX truncates or glues the word when Bash runs it, and the decoder would read past the join), and so is a NUL byte in the command text (a shell may drop it); a nested shell word (sh, bash, eval, ssh and the like), the option -c, an interpreter by its name (perl, node, python, ruby and the like), whatever its options, or awk, sed and jq with their program text, with a $, a backtick or <(, refuses the whole command (the outer text builds the body that runs); and xargs together with a replacement option (-I, -i, --replace), a shell or interpreter word or -c refuses the whole command (the input stream, which the guard does not see, decides which program or shell body runs). A fourth of the family: find with -exec, -execdir, -ok or -okdir together with a shell or interpreter word, the option -c or an expansion ($, a backtick, <(, >() refuses the whole command (the body behind the option, which the guard does not see, is what runs).
-// A pipe sign with a shell or interpreter name, a shell-text word (eval, exec, alias, function, coproc, enable, builtin, trap; source anywhere, . in the position of a command), a function definition, a process
-// substitution (<( or >(), or the word exe as the last element of a path (/proc/self/exe, ./exe), anywhere in the command is refused whole (printf '%s' ls | sh, cat x | python3 script.py, ps aux | grep node,
-// source env.sh && ls | wc -l: no exception for arguments, script files or redirects); awk, sed and jq after a pipe are refused when they read their program from a file
-// (-f, --file, --from-file; for awk also -E, -W, --exec, -i, --include, -l, --load and @include in the program). With a pipe sign, a standard input path (/dev/stdin, /dev/fd/N, /proc/PID/fd/N) anywhere in the command, and a standalone - (or --file=-, --from-file=-, -f-) after awk, sed or jq, is refused too: those read the program or the data from the pipe, and the position of the word does not matter.
+// A pipe sign (a | that is no part of a pair ||; a clobber >| or |& counts too) passes only when its whole command is in the whitelist of pipeCharsDenial: letters, digits and the
+// characters _ . / = : , + @ % ^ -, blanks, | and ||, quoted strings with no $, backtick, backslash, ! or double quote inside, and the redirects 2>&1, >/dev/null, 2>/dev/null, > file, >> file
+// and 2> file. Any other character refuses it. A command that passes is refused whole when it holds a program or a stream that the pipe feeds or that the guard cannot read: a shell or
+// interpreter name, a shell-text word (eval, exec, alias, function, coproc, enable, builtin, trap; source and . anywhere), a function definition, a process substitution, the word exe
+// as the last element of a path, a /dev/ or /proc/ path (but not /dev/null), an option that reads the program or a file of awk, sed or jq (-f, the long options by prefix such as
+// --fil and --inc, -E -W -i -l for awk, -L for jq; see stageOptionDenial), or the word - alone after awk, sed or jq. The position of the word does not matter.
 // Only the search for `claude` at the start of a statement reads the text without the message of git commit/tag; every other rule reads the whole text.
 // The last rule refuses a command with two or more expansions ($, <(, >(, and a pair of backticks counts once) anywhere in its text, the family where a program name or a launcher argument comes from
 // a parameter expansion and another expansion sits in the same command (eatmydata "$SHELL" "$o" "$b"); a single expansion is not refused by it.
@@ -437,8 +439,8 @@ const nestedShellDenial = (joined, plain, raw) => {
 // quotes: its stages are the pieces between the pipe signs. Then, with the quotes and the backslashes taken off, the command is refused for a name of a shell or an interpreter
 // (the lists of the name rule, with a version or a path), a word that runs shell text in this shell (eval, exec, alias, function, coproc, enable, builtin, trap and source
 // anywhere), a function definition (name()), a process substitution (<( or >( inside quotes), the word exe as the last element of a path (/proc/self/exe, ./exe), the word .
-// anywhere, a /dev/ or /proc/ path (but not /dev/null), an option of awk, sed or jq that reads the program from a file or from the pipe (stageOptionDenial), and a word that
-// starts and ends with - after awk, sed or jq. The guard does not read the program that a pipe feeds, so none of these passes. A name takes its version (python3.12, perl5.36)
+// anywhere, a /dev/ or /proc/ path (but not /dev/null), an option of awk, sed or jq that reads the program or a file (stageOptionDenial), and the word - alone
+// after awk, sed or jq. The guard does not read the program that a pipe feeds, so none of these passes. A name takes its version (python3.12, perl5.36)
 // and a .exe suffix; a dot that starts another word ends it, so ed.txt, node.log and bun.lockb are files, not names.
 const PIPE_NAME = new RegExp(`(?<![A-Za-z0-9_.-])(?:${SHELL_NAMES}|${INTERPRETER_NAMES})[-0-9.]*(?:\\.exe)?(?![A-Za-z0-9_.-])`);
 const PIPE_KEYWORD = /(?<![A-Za-z0-9_.-])(?:eval|exec|alias|function|coproc|enable|builtin|trap|source)(?![A-Za-z0-9_.-])/;
@@ -593,8 +595,8 @@ const pipeDenial = (raw) => {
   // pieces cut outside quotes (a quoted sign, blank or semicolon is no separator), and the pieces of the text with the quotes taken off (a quote cannot hide an option).
   const stages = [...splitOutsideQuotes(raw, stageSeparatorAt).filter(({ end }) => end > at).map(({ piece }) => piece), ...raw.slice(at).replace(/["'\\]/g, '').split(PIPE_STAGE_SEPARATOR)];
   if (stages.some(stageOptionDenial)) return PIPE_TEXT_MESSAGE;
-  // The position-free rules: a /dev/ or /proc/ path, and a word that starts and ends with - after awk, sed or jq, refuse the command wherever they stand,
-  // the quotes around the word change nothing, since the words are read with the quotes taken off.
+  // The position-free rules: a /dev/ or /proc/ path, and the word - alone after awk, sed or jq, refuse the command wherever they stand; the quotes around the - change
+  // nothing (a quoted - is a word of its own), while a - inside a quoted span is part of that span.
   if (PIPE_DEVICE_PATH.test(plain)) return PIPE_DEVICE_MESSAGE;
   if (PROGRAM_TEXT_WORD.test(plain) && splitOutsideQuotes(raw, blankOrPipeAt).some(({ piece }) => STDIN_PROGRAM_WORD.test(piece.replace(/["']/g, '')))) return PIPE_STREAM_MESSAGE;
   return null;
