@@ -298,6 +298,7 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash('echo "${\\\nx}"').errors).toEqual([]);
     // The joined '(' of an array assignment is a substitution in the group's parts; a backtick text in double quotes reads its joined $( too.
     expect(exprs(tokenizeBash('echo a=($\\\n(git push origin main))').tokens[1].parts[1].parts)).toMatchObject([{ kind: 'cmdsub', start: 8, end: 33, closed: true }]);
+    expect(exprs(tokenizeBash('echo @($\\\n(git push origin main))').tokens[1].parts[1].parts)).toMatchObject([{ kind: 'cmdsub', start: 7, end: 32, closed: true }]);
     expect(tokenizeBash('echo "`echo $\\\n(git push origin main)`"').errors).toEqual([]);
     // Unquoted here-document body (the body starts at index 10): a joined $[ or $(( is refused where its $ is.
     expect(tokenizeBash('cat <<EOF\n$\\\n[1]\nEOF\n').errors).toContainEqual({ kind: 'ambiguous', what: '$[', start: 10 });
