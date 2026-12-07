@@ -560,6 +560,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(why('find . | wc -l')).toMatch(/a command whose text holds a pipe sign/);
     expect(why('echo x |& cat')).toMatch(/a command whose text holds a pipe sign/);
     expect(why('printf x \\|| sh'), 'a backslash before a pair: the pair is a pipe sign with an escaped sign before it').toMatch(/a command whose text holds a pipe sign/);
+    expect(why('printf x \\|| sh')).toMatch(/with a backslash before it counts as a pipe/);
+    expect(why('echo a \\\\|| b')).toMatch(/with a backslash before it counts as a pipe/);
     expect(passedOf(["echo 'a\\||' | cat", 'ls || wc -l'])).toEqual([]);
     expect(why('cat /proc/cpuinfo | head')).toMatch(/names a device or process path/);
   });
