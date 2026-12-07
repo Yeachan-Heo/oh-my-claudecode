@@ -9,8 +9,8 @@
  *   with the registry in scope; these assertions lock each script's binding to
  *   the registry set the script sends.
  * - The compaction hooks module (hooks/jev-compaction.mjs): read out of the
- *   file source the same way; its assertions are grouped separately and go
- *   away together with the module's own copies.
+ *   file source the same way; its assertions check that the module builds its
+ *   questions from the registry, and stay while the module has those functions.
  *
  * The docs status block is checked against the registry with the same command
  * the repository gate uses (`npm run jev-points:check`).
@@ -330,20 +330,11 @@ describe('script-side parity (the scripts bind these constants to the registry)'
   });
 });
 
-describe('compaction hooks module parity (these assertions go away together with the module copies)', () => {
+describe('compaction module builds its questions from the registry', () => {
   const compaction = extractDeclarations('hooks/jev-compaction.mjs', [
-    'DEFAULT_EXCERPT_CHARS',
-    'BREAKER_SECONDS',
-    'BREAKER_MAX_SECONDS',
-    'PASTE_QUESTIONS',
-    'QUESTION_INSTRUCTIONS',
-    'QUESTION_CRITERIA',
-    'scoreQuestion',
     'BLOCK_HEAD_CHARS',
-    'BLOCK_LEVELS',
-    'BLOCK_QUESTION',
-    'BLOCK_FOCUS',
-    'BLOCK_RULES',
+    'COMPACTION_HOOK',
+    'scoreQuestion',
     'BLOCK_LEVEL_NAMES',
     'blockQuestion',
   ]);
@@ -353,11 +344,6 @@ describe('compaction hooks module parity (these assertions go away together with
 
   it('matches the main score question in both the unnamed and the named shape', () => {
     const hook = compactionHook();
-    expect(hook.main).toEqual({
-      type: 'score',
-      instructions: compaction.QUESTION_INSTRUCTIONS,
-      criteria: compaction.QUESTION_CRITERIA,
-    });
     expect(hook.main).toEqual(scoreQuestion('r1', false));
     const template = hook.mainNamedTemplate;
     expect({
@@ -371,16 +357,8 @@ describe('compaction hooks module parity (these assertions go away together with
     }).toEqual(scoreQuestion('r1', true));
   });
 
-  it('matches the pasted-text question', () => {
-    expect(compactionHook().pastes).toEqual(compaction.PASTE_QUESTIONS);
-  });
-
   it('matches the block-verdict question in the full and the shared shape', () => {
     const blocks = compactionHook().blocks;
-    expect(blocks.question).toBe(compaction.BLOCK_QUESTION);
-    expect(blocks.focus).toBe(compaction.BLOCK_FOCUS);
-    expect(blocks.levels).toEqual(compaction.BLOCK_LEVELS);
-    expect(blocks.rules).toBe(compaction.BLOCK_RULES);
     expect({
       type: 'score',
       instructions: {
@@ -394,10 +372,11 @@ describe('compaction hooks module parity (these assertions go away together with
     expect((blocks.levels as string[]).map((level) => level.split(':')[0])).toEqual(compaction.BLOCK_LEVEL_NAMES);
   });
 
-  it('matches the excerpt default and the breaker constants of the module', () => {
-    expect(compaction.DEFAULT_EXCERPT_CHARS).toBe(POINT_DEFAULT_EXCERPT_CHARS.compaction);
-    expect(compaction.BREAKER_SECONDS).toEqual(BREAKER_SECONDS);
-    expect(compaction.BREAKER_MAX_SECONDS).toBe(BREAKER_MAX_SECONDS);
+  it('the level and rule texts name the head length that the module keeps in block traces', () => {
+    const head = compaction.BLOCK_HEAD_CHARS as number;
+    const blocks = compactionHook().blocks;
+    expect((blocks.levels as string[])[1]).toContain(`(${head} characters)`);
+    expect(blocks.rules).toContain(`(${head} characters)`);
   });
 });
 
