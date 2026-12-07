@@ -493,6 +493,15 @@ describe('git-guardrails hook', () => {
     "echo $(( `echo ')'` ))",
     // An apostrophe inside a substitution in double quotes is text of the substitution: both readings end at the same '))'.
     "echo $(( $(echo \"it's\" | wc -c) ))",
+    // The same text in double quotes, in a here-document body and in an arithmetic expansion starts no substitution, so bash runs none of it;
+    // the ordinary expansions of ${...} and $[...] pass as well.
+    'echo "${x:-<(git push origin main)}"',
+    'echo "${x:-<(sort a)}"',
+    "cat <<EOF\ndon't ${x:-<(git push origin main)}\nEOF",
+    'echo $[1<(2)]',
+    'echo $(( ${x:-<(2)} ))',
+    'echo ${x:-default}',
+    'echo $[1+2]',
     // A $'...' in a parameter operand with no substitution and no structure character reads the same in both readings of its apostrophe.
     "cat <<EOF\n${l%$'\\r'} ${x:-$'\\n'}\nEOF",
     'echo "${l%$\'\\r\'} $(echo a)"',
@@ -501,9 +510,8 @@ describe('git-guardrails hook', () => {
     "echo $(( $'()' ))",
     "cat <<'EOF'\n${x:-$'$(git push origin main)'}\nEOF",
     "cat <<\"EOF\"\n${x:-$'$(git push origin main)'}\nEOF",
-    // Outside a here-document and quotes, an ANSI-C word is an argument as before, and a parameter default with no quote is plain text.
+    // Outside a here-document and quotes, an ANSI-C word is an argument as before.
     "echo $'a\\nb'",
-    'echo ${x:-default}',
   ];
 
   it.each(allowed)('allows %s', async (command) => {
@@ -588,6 +596,15 @@ describe('git-guardrails hook', () => {
     ['echo $\\\n"x"', 'ambiguous arithmetic end to inspect'],
     // A backslash-newline between < and ( in an extglob group: bash reads a process substitution there. The text holds no command, so this is a cost.
     ['echo @(<\\\n(x))', 'ambiguous arithmetic end to inspect'],
+    // An unquoted ${...} holds a process substitution that bash runs. The splitter finds the command after its '(' unless an apostrophe in a
+    // here-document body hides the rest of the line from it; then the tokenizer refuses the '<(' or '>(', joined by a backslash-newline or not.
+    ['echo ${x:-<(git push origin main)}', 'git push'],
+    ['echo ${x:->(git push origin main)}', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\necho ${x:-<(git push origin main)}", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\ndon't\nEOF\necho ${x:->(git push origin main)}", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\ndon't\nEOF\necho ${x:-<\\\n(git push origin main)}", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\ndon't\nEOF\necho ${x:-${y:-<(git push origin main)}}", 'ambiguous arithmetic end to inspect'],
+    ['echo ${x:-<(sort a)}', 'ambiguous arithmetic end to inspect'],
     // A $'...' in a parameter operand of a here-document body or of $[...] is data for bash where its apostrophe is not a quote, so a
     // substitution in it runs. The splitter reads that apostrophe as a quote and finds nothing, so the second detector refuses the text
     // as ambiguous, with the arithmetic label that the other $' openers use. The first row is the example of the review.

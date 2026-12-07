@@ -806,12 +806,12 @@ export const blockedReasonOf = ($, cfg) => blockedReason($, cfg, Date.now(), und
 // settled resolves once the file work queued so far (a give-back runs in that queue without a wait of its caller) is done.
 export const admissionForTests = { admit: admitRequest, giveBack: releaseAdmission, settled: () => session.sharedQueue };
 
-// The keys of readConfig's environment table that it read before the options of the token, agent, notification, paste and reply stages: the activation,
-// the breaker, the endpoint, the model, the state directory, the request limits, the own threshold, the private paths and the home directory.
-const BASE_ENV_KEYS = new Set([
-  'OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT',
-  'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME',
-]);
+// The variables that decide the mode of the point: readConfig fills them from the settings first, and the gap check below leaves them out.
+const MODE_ENV_KEYS = new Set(['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT']);
+// A variable takes the settings value when the process leaves it unset, or sets a Jev variable (OMC_JEV*) to an empty string. The key is not such a
+// variable: TYPESAFE_API_KEY does not start with OMC_JEV, so a blank key stays blank whatever the endpoint is (the same rule as jevEnvironment in
+// src/hooks/jev/live-state.ts, which takes the settings value for every other blank Jev variable).
+const takesSettingsValue = (name, value) => value === undefined || (value === '' && name.startsWith('OMC_JEV'));
 
 // Configuration from the process environment, with the settings' env as a fallback for a host that did
 // not put it into its environment. $.env.get takes literal names only. Without a state directory
@@ -873,32 +873,40 @@ export async function readConfig($) {
     USERPROFILE: await $.env.get('USERPROFILE'),
     HOME: await $.env.get('HOME'),
   };
-  // Read settings to fill activation values (OMC_JEV, TYPESAFE_API_KEY, OMC_JEV_ENDPOINT) and shared settings
-  // (OMC_JEV_BREAKER, OMC_JEV_MAX_RPM), but only if they're needed. With a deadline to prevent stalls.
-  // With a blank key a point is on only for a literal loopback endpoint (pointMode), so the endpoint decides whether it is read.
-  if (env.OMC_JEV === undefined || env.TYPESAFE_API_KEY === undefined || (!env.TYPESAFE_API_KEY && env.OMC_JEV_ENDPOINT === undefined)) {
-    try {
-      const result = await withDeadline($, $.settings.read({ key: 'env' }), CONFIG_TTL_MS);
-      const fromSettings = result && typeof result === 'object' ? (result.value || result) : result;
-      if (fromSettings && typeof fromSettings === 'object') {
-        for (const name of Object.keys(env)) if (env[name] === undefined && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
-      }
-    } catch { /* no settings: the process environment stands */ }
+  // The env block of the settings is read at most once per readConfig: both rounds below take their values from the same read, which
+  // starts with the deadline of the round that needs it first. A read that fails or runs out of time gives no values, and it is not repeated.
+  let settingsRead;
+  const settingsEnv = (deadline) => {
+    if (!settingsRead) {
+      settingsRead = (async () => {
+        try {
+          const result = await withDeadline($, $.settings.read({ key: 'env' }), deadline);
+          const value = result && typeof result === 'object' ? (result.value || result) : result;
+          return value && typeof value === 'object' ? value : undefined;
+        } catch { /* no settings: the process environment stands */ return undefined; }
+      })();
+    }
+    return settingsRead;
+  };
+  // Read settings to fill the mode's values (OMC_JEV, TYPESAFE_API_KEY, OMC_JEV_ENDPOINT), but only if they're needed: an unset or blank OMC_JEV (unless
+  // the process turns every point off), an unset key, or an unset or blank endpoint (a blank key stays blank). With a deadline to prevent stalls.
+  const activation = String(env.OMC_JEV ?? '').trim();
+  if (activation !== 'off' && (!activation || env.TYPESAFE_API_KEY === undefined || !env.OMC_JEV_ENDPOINT)) {
+    const fromSettings = await settingsEnv(CONFIG_TTL_MS);
+    if (fromSettings) {
+      for (const name of Object.keys(env)) if (takesSettingsValue(name, env[name]) && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
+    }
   }
-  // Short-circuit: if mode is 'off' after filling from settings, don't read breaker/rpm settings.
+  // Short-circuit: if mode is 'off' after filling from settings, don't read the other settings.
   const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY, env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT);
-  // The options of the stages (every key above but the ones in BASE_ENV_KEYS) are read from the settings too, also when the activation and breaker
-  // values all stand in the process environment. Then only they are filled, so a key read before them behaves as it did.
-  const breakerGap = env.OMC_JEV_BREAKER === undefined || env.OMC_JEV_MAX_RPM === undefined;
-  const optionGaps = Object.keys(env).filter((name) => env[name] === undefined && !BASE_ENV_KEYS.has(name));
-  if (mode !== 'off' && (breakerGap || optionGaps.length)) {
-    try {
-      const result = await withDeadline($, $.settings.read({ key: 'env' }), 1000);
-      const fromSettings = result && typeof result === 'object' ? (result.value || result) : result;
-      if (fromSettings && typeof fromSettings === 'object') {
-        for (const name of breakerGap ? Object.keys(env) : optionGaps) if (env[name] === undefined && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
-      }
-    } catch { /* no settings: the process environment stands */ }
+  // Every other variable that is a gap (the options of the stages, the breaker and the shared request limit) is read from the settings too, also when
+  // the mode stands in the process environment: the first read may have been skipped for them. The mode's variables are not refilled here.
+  const gaps = Object.keys(env).filter((name) => takesSettingsValue(name, env[name]) && !MODE_ENV_KEYS.has(name));
+  if (mode !== 'off' && gaps.length) {
+    const fromSettings = await settingsEnv(1000);
+    if (fromSettings) {
+      for (const name of gaps) if (typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
+    }
   }
   // Home for shared-state directory: HOME on POSIX (matching jev-breaker.mjs, which uses os.homedir()),
   // USERPROFILE on Windows. On POSIX, do not use USERPROFILE as a fallback when HOME is unset,

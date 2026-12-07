@@ -5,7 +5,7 @@
 // /dev/random, /dev/urandom, /dev/stdout, /dev/stderr, /dev/tty, /dev/fd/N, /dev/tcp/... and /dev/udp/..., reads from /dev and /dev as
 // the source of cp, install and ln stay allowed (/dev/stdin, other terminals and serial ports are refused: a write can reach something real).
 // It reads the tokens of tokenizeBash. A text the tokenizer cannot read to its end (a nest past MAX_NESTING, an ambiguous arithmetic end, or an
-// ambiguous here-document delimiter), and a nested shell text that it cannot read to its end, is refused whole, as the git guard refuses it. A redirection operator that a backslash-newline splits is refused with the delimiter label. Every function is fail-open at the call site: the hook catches anything thrown.
+// ambiguous here-document delimiter), and a nested shell text that it cannot read to its end, is refused whole, as the git guard refuses it. An unquoted ${...} with a '<(' or '>(' in it is one of these ambiguous ends, labelled as the arithmetic one. A redirection operator that a backslash-newline splits is refused with the delimiter label. Every function is fail-open at the call site: the hook catches anything thrown.
 //
 // Recognized: every simple command of a list (; && || | |& & newline), ( ) { } $( ) ` ` <( ), bash -c and sh -c (any shell, -lc too),
 // eval with literal arguments, a script given to a shell as here-document or here-string, ssh with a remote command, and the

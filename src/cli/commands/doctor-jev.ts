@@ -24,7 +24,7 @@ import type { JevQuestions } from '../../hooks/jev/types.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { holdsPartOfKey } from '../../../scripts/lib/jev-key-check.mjs';
 import { jevEnvironment, type JevSettingsFile } from '../../hooks/jev/live-state.js';
-import { displayEndpoint, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownJson, shownLine, shownUnlessKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
+import { displayEndpoint, EMPTY_KEY_TEXT, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownJson, shownLine, shownUnlessKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
 
 const PROBE_QUESTIONS: JevQuestions = {
   probe: {
@@ -85,10 +85,11 @@ function endpointProblem(endpoint: string, shown: string): string | undefined {
   return `${shown}: must use https, since plain http would send the key unencrypted (plain http is allowed for loopback hosts only)`;
 }
 
-function keyCheck(config: JevConfig): JevCheck {
+function keyCheck(config: JevConfig, env: NodeJS.ProcessEnv): JevCheck {
   const loopback = isLoopbackJevEndpoint(config.endpoint);
   if (config.apiKey === null) {
     if (loopback) return { id: 'key', status: 'ok', message: 'no key needed: the endpoint is a loopback address' };
+    if (env.TYPESAFE_API_KEY === '') return { id: 'key', status: 'warn', message: `${EMPTY_KEY_TEXT}, so no Jev request can be sent` };
     return { id: 'key', status: 'warn', message: 'TYPESAFE_API_KEY is not set (in the process environment or the env block of settings.json): no Jev request can be sent' };
   }
   if (loopback) {
@@ -306,7 +307,7 @@ async function checksOf(config: JevConfig, env: NodeJS.ProcessEnv, fetchFn: type
   const shownModel = shownUnlessKey(config.model, config.apiKey);
   const problem = endpointProblem(config.endpoint, shownEndpoint);
   const checks: JevCheck[] = [
-    keyCheck(config),
+    keyCheck(config, env),
     pointsCheck(config, enabled.length, active.length),
     problem === undefined
       ? { id: 'endpoint', status: 'ok', message: shownEndpoint }
