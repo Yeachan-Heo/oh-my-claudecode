@@ -16,6 +16,7 @@
  */
 
 import { homedir } from 'node:os';
+import { holdsPartOfKey, withheldText } from './jev-key-check.mjs';
 
 /** What a private path becomes. */
 export const PRIVATE_PATH_MARKER = '[private path]';
@@ -77,12 +78,15 @@ export function privatePathMask(env) {
 }
 
 /**
- * The name of the model a response names, as the log shows it and as `omc doctor jev` shows it: private paths
- * hidden (privatePathMask), control characters and runs of white space made one space, cut to 100 characters.
- * Null when the value is not a non-empty string.
+ * The name of the model a response names, as the log shows it and as `omc doctor jev` shows it: a name that holds part of the
+ * API key of `env` is the withheld placeholder (withheldText), checked before the cut, since a key run that the cut would split
+ * would leave its first characters in the log. Otherwise private paths hidden (privatePathMask), control characters and runs of
+ * white space made one space, cut to 100 characters. Null when the value is not a non-empty string.
  */
 export function servedModelForLog(model, env) {
   if (typeof model !== 'string' || model === '') return null;
+  const apiKey = env.TYPESAFE_API_KEY || null;
+  if (holdsPartOfKey(model, apiKey)) return withheldText(apiKey);
   const hidden = privatePathMask(env)?.(model) ?? model;
   return hidden.replace(/[\s\p{Cc}]+/gu, ' ').trim().slice(0, 100);
 }

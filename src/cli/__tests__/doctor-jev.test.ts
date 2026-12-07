@@ -6,7 +6,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseJevConfig } from '../../hooks/jev/config.js';
 import { diagnoseJev, doctorJevCommand, type JevCheck } from '../commands/doctor-jev.js';
-import { holdsPartOfKey, jevEnvironment, withheldText, type JevRegistry } from '../commands/jev-status.js';
+import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';
+import { jevEnvironment, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-probe-SECRET-KEY-6d5c4b3a';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
