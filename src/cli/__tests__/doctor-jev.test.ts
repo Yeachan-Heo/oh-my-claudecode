@@ -27,7 +27,7 @@ interface FetchCall {
 /** A stand-in transport that records each call and answers with `respond`. */
 function fakeFetch(respond: (init: RequestInit) => Promise<Response> | Response): { fetchFn: typeof fetch; calls: FetchCall[] } {
   const calls: FetchCall[] = [];
-  const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  const fetchFn = (async (input: unknown, init?: RequestInit) => {
     calls.push({ url: String(input), init: init ?? {} });
     return respond(init ?? {});
   }) as unknown as typeof fetch;
