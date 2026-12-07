@@ -5756,7 +5756,8 @@ async function fillBlockVerdicts($, cfg, messages, ctx) {
   const used = {}; // the usage of the requests of this pass (OMC_JEV_COMPACT_JEV_USAGE)
   let pending; // the requests whose entries are not in the record yet
   try {
-    if (cfg.mode !== 'active' || cfg.blocks === 'off' || cfg.verdicts === 'off' || !cfg.pasteDir || !Array.isArray(messages)) return { skipped: 'off' };
+    // No key and no literal loopback endpoint: no request leaves (the same rule as pointMode).
+    if (cfg.mode !== 'active' || (!cfg.key && !isLoopbackJevEndpoint(cfg.endpoint)) || cfg.blocks === 'off' || cfg.verdicts === 'off' || !cfg.pasteDir || !Array.isArray(messages)) return { skipped: 'off' };
     const sessionId = await sessionIdOf($);
     if (!sessionId) return { skipped: 'no_session' };
     const read = await withDeadline($, Promise.resolve().then(() => $.session.messages({ as: 'api' })), HOST_MS);
