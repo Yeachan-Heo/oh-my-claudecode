@@ -795,7 +795,7 @@ function freshState() {
     // Following the private paths (privateByDirectory), by loop (an agent id, undefined for the main loop): the calls the last compaction held, and whether a shell call stood in it.
     dirCalls: new Map(), shellSeen: new Set(),
     sharedQueue: Promise.resolve(), compacting: 0, pausedUntil: 0, pauseReason: null, failedInRow: 0, noResponseAt: [], requests: 0,
-    // Requests of the module on the transport right now, for OMC_JEV_COMPACT_MAX_PARALLEL: one slot per request, taken before the call and returned when the response promise settles, with or without the limit (so a limit set later counts the open ones); a request over the limit waits for a slot within the deadline its caller passes (the request's own timeout capped by the deadline of the pass).
+    // Requests of the module on the transport right now, for OMC_JEV_COMPACT_MAX_PARALLEL: one slot per request, taken before the call and returned when the response promise settles or its caller's deadline passes, whichever comes first, with or without the limit (so a limit set later counts the open ones); a request over the limit waits for a slot within the deadline its caller passes (the request's own timeout capped by the deadline of the pass).
     parallelOpen: 0, parallelWake: [],
     turnCount: 0, lastAttempt: -Infinity, hostCannot: false, compactWindow: undefined, windowTurn: -Infinity,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
@@ -805,7 +805,7 @@ function freshState() {
   };
 }
 let session = freshState();
-// The gate of OMC_JEV_COMPACT_MAX_PARALLEL, for the tests of the limit: how many requests of the module hold a slot on the transport right now, and how many wait for one.
+// The gate of OMC_JEV_COMPACT_MAX_PARALLEL, for the tests of the limit: how many requests of the module hold a slot right now (sent, not settled and not past the deadline of their caller), and how many wait for one.
 export const parallelGateOf = () => ({ open: session.parallelOpen, waiting: session.parallelWake.length });
 // The count of compactions that failed in a row (three of them stop the module for the session), for the tests of the queue.
 export const failedInRowOf = () => session.failedInRow;
@@ -3887,7 +3887,8 @@ export function pairingOk(original, built) {
 // Resolves {value}, {timeout: true}, {queued: true} or {error}; never rejects. $.clock.after is a timer, not the
 // hook's own time (only $.clock.sleep would be), and $.http.fetch time does not count either. A promise marked
 // as queued (askJevQueued) that has no slot when this timer fires is answered as {queued: true}, not as a timeout
-// of the server, and is abandoned: it never sends later.
+// of the server, and is abandoned: it never sends later. A request already sent and still open when this timer fires is abandoned too: it gives its
+// slot back (askJev), and an answer that comes later is dropped.
 function withDeadline($, promise, ms) {
   return new Promise((resolve) => {
     let settled = false;
@@ -3917,12 +3918,15 @@ const wellFormed = (text) => (typeof text.toWellFormed === 'function' ? text.toW
 export const wellFormedBody = (value) => JSON.stringify(value, (_key, v) => (typeof v === 'string' ? wellFormed(v) : v));
 
 // askJev with the queue marker of withDeadline: a request that has no slot when its caller's timer fires never went out, so it is answered as
-// {queued: true}, not as a timeout of the server, and abandon() keeps it from sending later.
+// {queued: true}, not as a timeout of the server, and abandon() keeps it from sending later. A request that was already sent gives its slot back there.
+// A waiter that had to wait sends only with QUEUE_MIN_SEND_MS of its deadline left: a slot that frees at the deadline of another request wakes the
+// queue at once, and a request sent with a few milliseconds left would time out and count against the server.
+const QUEUE_MIN_SEND_MS = 500;
 function askJevQueued($, cfg, state, questions, deadline) {
   const note = { sent: false, abandoned: false };
   const pending = askJev($, cfg, state, questions, deadline, note);
   Object.defineProperty(pending, 'queued', { get: () => !note.sent });
-  Object.defineProperty(pending, 'abandon', { value: () => { note.abandoned = true; } });
+  Object.defineProperty(pending, 'abandon', { value: () => { note.abandoned = true; note.release?.(); } });
   return pending;
 }
 
@@ -3932,13 +3936,16 @@ async function askJev($, cfg, state, questions, deadline, note) {
   // is the request's own timeout capped by the deadline of the pass. A waiter whose caller already gave up (note.abandoned, set when withDeadline
   // answered it) or whose deadline passed sends nothing and never takes a slot: it is answered as queued by its caller. The waiter takes its own timer
   // out of the queue with the deadline (only the release of a slot drains the queue otherwise, so behind a request that never settles a waiter would
-  // hold its frame and its request for good). The slot returns when the response promise settles: a server that never answers holds its slot and
-  // every later request of this process waits for it, so a slow endpoint slows the module instead of getting a burst.
+  // hold its frame and its request for good). The slot returns once: when the response promise settles, or when the caller's deadline passes (abandon),
+  // whichever comes first. A server that never answers gives its slot back at its own deadline, so it does not block the later requests of this process
+  // for good; the connection itself is not cancelled (the module passes the host no abort signal), so a late answer is dropped and the host may keep the connection.
   // The gate is read once: a request that was open when register() started a new session returns its slot to the session it took it from.
   const gate = session;
   if (cfg.maxParallel) {
+    let waited = false;
     while (gate.parallelOpen >= cfg.maxParallel) {
       if (note.abandoned || Date.now() >= deadline) return new Promise(() => {});
+      waited = true;
       await new Promise((done) => {
         let timer;
         const resolve = () => { try { timer?.cancel(); } catch { /* gone */ } done(); };
@@ -3952,10 +3959,20 @@ async function askJev($, cfg, state, questions, deadline, note) {
         gate.parallelWake.push(resolve);
       });
     }
-    if (note.abandoned || Date.now() >= deadline) return new Promise(() => {});
+    if (note.abandoned || Date.now() >= deadline - (waited ? QUEUE_MIN_SEND_MS : 0)) return new Promise(() => {});
   }
+  let held = true;
+  const release = () => {
+    if (!held) return;
+    held = false;
+    gate.parallelOpen--;
+    const wake = gate.parallelWake;
+    gate.parallelWake = [];
+    for (const resolve of wake) resolve();
+  };
   gate.parallelOpen++;
   note.sent = true;
+  note.release = release;
   let response;
   try {
     response = await $.http.fetch(cfg.endpoint, {
@@ -3964,10 +3981,7 @@ async function askJev($, cfg, state, questions, deadline, note) {
       body: wellFormedBody({ model: cfg.model, state, questions }),
     });
   } finally {
-    gate.parallelOpen--;
-    const wake = gate.parallelWake;
-    gate.parallelWake = [];
-    for (const resolve of wake) resolve();
+    release();
   }
   if (!response.ok) {
     const failure = new Error(`HTTP ${response.status}`);

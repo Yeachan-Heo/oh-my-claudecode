@@ -45,10 +45,11 @@ function okResponse(json) {
   return { ok: true, status: 200, headers: {}, text: JSON.stringify(json) };
 }
 
-function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okResponse(scoreByMarker(body)), clockAfter, usage, messages = [], compactResult, writeThrows = false, diskPrefix, flakyBreakerRead = false, stallBreakerRead = false, stallRpmRead = false, rpmReadGate, rpmReadGates = {}, fsDelayMs = 0, brokenBreakerRead = false, breakerWriteDelayMs = 0, lockReadDelayMs = 0, sessionId = 'sess-1', stallModuleRead = false } = {}) {
+function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okResponse(scoreByMarker(body)), clockAfter, usage, messages = [], compactResult, writeThrows = false, diskPrefix, flakyBreakerRead = false, stallBreakerRead = false, stallRpmRead = false, rpmReadGate, rpmReadGates = {}, fsDelayMs = 0, brokenBreakerRead = false, breakerWriteDelayMs = 0, lockReadDelayMs = 0, sessionId = 'sess-1', stallModuleRead = false, firstDeadlineLateMs } = {}) {
   const files = new Map();
   const mtimes = new Map();
   let flaked = false;
+  let lateFired = false;
   let gated = false;
   let rpmReads = 0;
   const calls = { fetch: [], write: 0, toast: [], log: 0, compact: 0, usage: 0, messages: 0, settings: 0 };
@@ -90,7 +91,16 @@ function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okRespo
       },
     },
     clock: {
-      after: (ms, fn) => { const t = setTimeout(fn, clockAfter !== undefined && ms >= 5000 ? clockAfter : ms); return { cancel: () => clearTimeout(t) }; },
+      // firstDeadlineLateMs: the first deadline of a request (REQUEST_MS) fires that many ms after clockAfter, so the requests queued behind it expire first.
+      // In production the deadline of the sent request and those of the queued requests come within milliseconds of each other, and a waiter that gets the
+      // released slot with less than QUEUE_MIN_SEND_MS left is not sent. A compressed clock that fires the sent request's deadline first would hand the slot
+      // to a waiter that still has its whole deadline, so the order is set here.
+      after: (ms, fn) => {
+        const late = firstDeadlineLateMs !== undefined && ms === 6000 && !lateFired;
+        if (late) lateFired = true;
+        const t = setTimeout(fn, late ? clockAfter + firstDeadlineLateMs : clockAfter !== undefined && ms >= 5000 ? clockAfter : ms);
+        return { cancel: () => clearTimeout(t) };
+      },
       sleep: async () => { throw new Error('the module must not use $.clock.sleep'); },
     },
     session: {
@@ -5033,7 +5043,7 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     const t = { started: 0 };
     let release;
     const fake = fakeDollar({
-      env: { ...LIMIT1, OMC_JEV_COMPACT_JEV_USAGE: '1' }, messages: bgMessages(), clockAfter: 50, // the pass in the background leaves its record only with the usage switch
+      env: { ...LIMIT1, OMC_JEV_COMPACT_JEV_USAGE: '1' }, messages: bgMessages(), clockAfter: 50, firstDeadlineLateMs: 300, // the pass in the background leaves its record only with the usage switch
       respond: async (body) => {
         t.started++;
         if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
@@ -5063,11 +5073,11 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     }
   }, 20000);
 
-  it('with the limit 1 and a server that never answers the waiters whose deadline passes leave the queue: it holds no entry, and the request that went out keeps its slot', async () => {
+  it('with the limit 1 and a server that never answers the waiters whose deadline passes leave the queue: it holds no entry, and the request that went out gives its slot back at its deadline', async () => {
     const handlers = load();
     const t = { started: 0 };
     const messages = conversation(240, { chars: 600 });
-    const fake = fakeDollar({ env: LIMIT1, messages, clockAfter: 50, respond: async () => { t.started++; return new Promise(() => {}); } });
+    const fake = fakeDollar({ env: LIMIT1, messages, clockAfter: 50, firstDeadlineLateMs: 300, respond: async () => { t.started++; return new Promise(() => {}); } });
     const start = Date.now();
     await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
     const record = fake.records().find((r) => r.event === 'compact');
@@ -5078,7 +5088,7 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     await sleep(150);
     vi.useRealTimers();
     expect(t.started, 'no expired waiter starts a request of its own').toBe(1);
-    expect(parallelGateOf(), 'the suspended request holds its slot, the expired waiters hold nothing').toEqual({ open: 1, waiting: 0 });
+    expect(parallelGateOf(), 'the suspended request gave its slot back at its deadline, the expired waiters hold nothing').toEqual({ open: 0, waiting: 0 });
   }, 20000);
 
   it('with the limit 1 three requests that expire in the queue arm neither the no-response pause nor the shared breaker', async () => {
@@ -5093,7 +5103,7 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
       let release;
       const messages = conversation(160, { chars: 600 });
       const fake = fakeDollar({
-        env, diskPrefix, messages, clockAfter: 50,
+        env, diskPrefix, messages, clockAfter: 50, firstDeadlineLateMs: 300,
         respond: async (body) => {
           t.started++;
           if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
@@ -5141,7 +5151,7 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
       let release;
       const messages = conversation(160, { chars: 600 });
       const fake = fakeDollar({
-        env, diskPrefix, messages, clockAfter: 50,
+        env, diskPrefix, messages, clockAfter: 50, firstDeadlineLateMs: 300,
         respond: async (body) => {
           t.started++;
           if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
@@ -5177,7 +5187,7 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     const t = { started: 0 };
     let release;
     const fake = fakeDollar({
-      env: LIMIT1, messages: bgMessages(), clockAfter: 50,
+      env: LIMIT1, messages: bgMessages(), clockAfter: 50, firstDeadlineLateMs: 300,
       respond: async (body) => {
         t.started++;
         if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
@@ -5190,14 +5200,14 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     const start = Date.now();
     const main = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages: tailConversation(240, { chars: 600 }) }), summaryNext());
     expect(await until(() => t.started === 1), 'the first scoring request takes the slot and holds its answer').toBe(true);
-    await sleep(150); // the wrappers decide timeout and the later batches of the decision queue behind the cap
-    await main; // the compaction ends with the fallback while the held answer stays
+    await sleep(150); // the later batches of the decision expire in the queue; the held request is still open until its own deadline
     // The pass in the background takes the configuration this turn read, and the next turn asks with it; its request queues behind the held one and expires in the queue there.
     await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
     await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
     expect(await until(() => parallelGateOf().waiting >= 1), 'the request of the pass waits in the queue').toBe(true);
     expect(await until(() => parallelGateOf().waiting === 0, 8000), 'the request gives up in the queue instead of going out').toBe(true);
     await sleep(200); // the pass ends with its queued result
+    await main; // the held request gives its slot back at its deadline and the compaction ends with the fallback
     // The slot comes free and, past the gap between the passes of the background, the next turn asks again.
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(start + 70000);
@@ -5218,7 +5228,7 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     const t = { started: 0 };
     const messages = conversation(160, { chars: 600 });
     const fake = fakeDollar({
-      env: { ...LIMIT1, OMC_JEV_COMPACT_JEV_USAGE: '1' }, messages, clockAfter: 50,
+      env: { ...LIMIT1, OMC_JEV_COMPACT_JEV_USAGE: '1' }, messages, clockAfter: 50, firstDeadlineLateMs: 300,
       respond: async (body) => {
         t.started++;
         if (t.started === 1) return new Promise(() => {});
@@ -5324,6 +5334,45 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     await compacting;
     expect(t.maxInFlight, 'never two requests on the transport at once').toBe(1);
     expect(mine.records().find((r) => r.event === 'compact'), 'the compaction with the limit goes on once the slot is free').toMatchObject({ requests: 4, requests_ok: 4 });
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+  }, 20000);
+
+  it('a request sent with no limit that never answers gives its slot back once, at its deadline: a limit set later sends its request at once, and the late answer gives nothing back', async () => {
+    const handlers = load();
+    const t = { oldSent: 0, newSent: 0 };
+    let settleOld;
+    let answerNew;
+    const oldMessages = conversation(30);
+    const old = fakeDollar({
+      env: ACTIVE_ENV, messages: oldMessages,
+      respond: (body) => { t.oldSent++; return new Promise((resolve) => { settleOld = () => resolve(okResponse({ answers: jevAnswers(body) })); }); },
+    });
+    old.$.session.messages = async (opts) => (opts?.as === 'api' ? apiOf(oldMessages) : oldMessages);
+    const clock = manualClock(old);
+    const first = handlers['session.compact'](old.$, Object.freeze({ trigger: 'auto', messages: oldMessages }), summaryNext());
+    expect(await until(() => t.oldSent === 1), 'the request without a limit is on the transport').toBe(true);
+    expect(parallelGateOf()).toEqual({ open: 1, waiting: 0 });
+    const deadlines = clock.pending().filter((timer) => timer.ms === 6000);
+    expect(deadlines, 'the deadline of the request is the one timer of 6 s').toHaveLength(1);
+    clock.fire(deadlines[0]); // the caller gives up, the request never answered
+    await first;
+    expect(old.records().find((r) => r.event === 'compact'), 'the caller got its timeout').toMatchObject({ result: 'fallback', reason: 'timeout' });
+    expect(parallelGateOf(), 'the slot is back at the deadline while the request stays open').toEqual({ open: 0, waiting: 0 });
+    const nextMessages = conversation(30);
+    const next = fakeDollar({
+      env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_MAX_PARALLEL: '1' }, messages: nextMessages,
+      respond: (body) => { t.newSent++; return new Promise((resolve) => { answerNew = () => resolve(okResponse({ answers: jevAnswers(body) })); }); },
+    });
+    next.$.session.messages = async (opts) => (opts?.as === 'api' ? apiOf(nextMessages) : nextMessages);
+    const second = handlers['session.compact'](next.$, Object.freeze({ trigger: 'auto', messages: nextMessages }), summaryNext());
+    expect(await until(() => t.newSent === 1), 'the request with the limit goes out at once, it does not end queued').toBe(true);
+    expect(parallelGateOf()).toEqual({ open: 1, waiting: 0 });
+    settleOld(); // the late answer of the request that gave up: it returns no slot again
+    await sleep(30);
+    expect(parallelGateOf(), 'the late answer does not give back the slot of the request in flight').toEqual({ open: 1, waiting: 0 });
+    answerNew();
+    await second;
+    expect(next.records().find((r) => r.event === 'compact'), 'the second compaction got its answer').toMatchObject({ requests: 1, requests_ok: 1 });
     expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
   }, 20000);
 
