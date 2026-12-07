@@ -17,7 +17,8 @@
  *                           only low-priority points, and since_all is the start
  *                           of the stretch in which every point waited
  *   rpm-<YYYYMMDDHHmm>      one line "<token> <threshold>" per reservation in
- *                           that UTC minute (see foldMinute)
+ *                           that UTC minute, "-<token> 0" per release (see
+ *                           foldMinute)
  *   noresp-<YYYYMMDDHHmm>   one line (epoch ms) per request that got no HTTP
  *                           response in that UTC minute
  *   noresp-imp-<YYYYMMDDHHmm>  with OMC_JEV_BREAKER_TIMEOUT_LOW=1, the same for
@@ -56,6 +57,8 @@ import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { POINT_PRIORITY as REGISTRY_POINT_PRIORITY } from "./jev-points.mjs";
+import { readRegularFile } from "./regular-file.mjs";
 
 /** Seconds a breaker stays open when the response gives no usable Retry-After. */
 export const BREAKER_SECONDS = {
@@ -113,24 +116,11 @@ const LOCK_KILL_MARGIN_MS = 40;
 /**
  * Priority of each judgment point under OMC_JEV_MAX_RPM. Gate and routing
  * decisions are high, prompt classification medium, advisory detectors low.
- * A point missing here is medium. Mirror of the point registry
- * (src/hooks/jev/points.ts); the test suite checks that every registered
- * point has an entry.
+ * A point missing here is medium; the test suite checks that every registered
+ * point has an entry. Read from the judgment-point registry
+ * (scripts/lib/jev-points.mjs).
  */
-export const POINT_PRIORITY = {
-  "model-routing": "high",
-  "loop-continuation": "high",
-  "ralph-verdict": "high",
-  intent: "medium",
-  "skill-trigger": "medium",
-  "task-size": "medium",
-  "slop-warning": "low",
-  "learner-extraction": "low",
-  "simplifier-trigger": "low",
-  "context-pruning": "low",
-  // Resolved by hooks/jev-compaction.mjs, which mirrors this file's rules (a hooks module cannot import Node).
-  compaction: "medium",
-};
+export const POINT_PRIORITY = REGISTRY_POINT_PRIORITY;
 /**
  * Share of the minute's limit a priority may use: low points stop at 60 % and
  * medium at 85 %, so the last 40 % of the minute stays for medium and high
@@ -290,7 +280,7 @@ function readBreakerState(settings) {
     if (attempt > 0) sleepSync(3);
     let text;
     try {
-      text = readFileSync(path, "utf8");
+      text = readRegularFile(path);
     } catch (error) {
       if (error?.code === "ENOENT") return { state: undefined };
       failed = true;
@@ -822,28 +812,37 @@ export function recordFailure(settings, failure, now = Date.now(), point) {
 
 /**
  * Fold a minute file: a line "<token> <threshold>" is granted when fewer than
- * <threshold> lines were granted before it. The verdict on a line depends only
- * on the lines before it, so every process reaches the same verdict however
- * the appends interleave, and a refused line takes no slot. With `token` the
- * fold stops at that line. Returns {granted, ok} (ok undefined when the token
- * is absent or not given).
+ * <threshold> lines were granted before it, and a line "-<token> 0" takes the
+ * grant of that token back (the release of a request that gave up in the
+ * queue; a token the file never granted changes nothing). The verdict on a
+ * line depends only on the lines before it, so every process reaches the same
+ * verdict however the appends interleave, and a refused line takes no slot.
+ * With `token` the fold stops at that line. Returns {granted, ok} (ok
+ * undefined when the token is absent or not given).
  */
 function foldMinute(path, token) {
   let text = "";
   try {
-    text = readFileSync(path, "utf8");
+    text = readRegularFile(path);
   } catch {
     // Nothing reserved in this minute yet.
   }
   let granted = 0;
+  const grantedTokens = new Set();
   for (const line of text.split("\n")) {
     const [lineToken, thresholdText] = line.split(" ");
     if (!lineToken || thresholdText === undefined) continue;
+    if (lineToken[0] === "-" && grantedTokens.delete(lineToken.slice(1))) { granted -= 1; continue; }
     const ok = granted < Number(thresholdText);
-    if (ok) granted += 1;
+    if (ok) { granted += 1; grantedTokens.add(lineToken); }
     if (token !== undefined && lineToken === token) return { granted, ok };
   }
   return { granted, ok: undefined };
+}
+
+/** The requests granted in the UTC minute of `now` by the fold of its file: the same count the limit uses. */
+export function grantedThisMinute(settings, now = Date.now()) {
+  return foldMinute(join(settings.dir, "rpm-" + minuteKey(now))).granted;
 }
 
 /**

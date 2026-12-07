@@ -45,10 +45,15 @@ describe('JEV_USAGE: the switch', () => {
     expect(await get(ACTIVE_ENV, USAGE)).toBe(true);
   });
 
-  it.each(scenarios())('$name: unset and values outside the list give the same answer, records, requests and files, with no usage field', async (scenario) => {
+  it.each(scenarios())('$name: unset and values outside the list give the same answer, records, requests and files; entries name the model alone', async (scenario) => {
     const unset = await outcomeOfScenario(scenario);
     for (const record of unset.records) {
-      expect(record).not.toHaveProperty('jev_usage');
+      if (Array.isArray(record.jev_ms)) expect(record.jev_usage?.length ?? 0).toBeGreaterThan(0);
+      for (const entry of record.jev_usage ?? []) {
+        expect(entry.input_tokens, JSON.stringify(entry)).toBeNull();
+        expect(entry.output_tokens).toBeNull();
+        expect(entry.cost_usd).toBeNull();
+      }
       expect(record).not.toHaveProperty('cost_basis');
     }
     for (const value of ['', '0', 'off', 'true', 'Active']) expect(await outcomeOfScenario(scenario, { OMC_JEV_COMPACT_JEV_USAGE: value }), value).toEqual(unset);
@@ -183,7 +188,7 @@ describe('JEV_USAGE: the passes that fill the verdicts', () => {
     expect(fill.cost_basis).toBe('unknown');
   });
 
-  it('a pass in the background that asked writes a record of its own; with the switch off it writes none', async () => {
+  it('a pass in the background that asked writes a record of its own; without the switch it carries the model alone', async () => {
     const on = fakeDollar({ env: { ...env, ...USAGE }, messages: messages(), respond: metered() });
     await twoTurns(on);
     expect(await until(() => on.records().some((r) => r.event === 'verdicts_fill'))).toBe(true);
@@ -194,8 +199,16 @@ describe('JEV_USAGE: the passes that fill the verdicts', () => {
     const off = fakeDollar({ env, messages: messages(), respond: metered() });
     await twoTurns(off);
     expect(await until(() => [...off.files.keys()].filter((p) => p.includes('/verdict-block-')).length === 3)).toBe(true);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(off.records()).toEqual([]);
+    const offFill = off.records().find((r) => r.event === 'verdicts_fill');
+    expect(offFill).toMatchObject({ point: 'compaction', background: true, asked: 3 });
+    expect(offFill.jev_usage).toHaveLength(off.blockRequests().length);
+    for (const entry of offFill.jev_usage) {
+      expect(entry.model).toBe('jev-x');
+      expect(entry.input_tokens).toBeNull();
+      expect(entry.output_tokens).toBeNull();
+      expect(entry.cost_usd).toBeNull();
+    }
+    expect(offFill).not.toHaveProperty('cost_basis');
   });
 
   it('a pass in the background that asks nothing writes no record, also with the switch', async () => {
@@ -273,7 +286,7 @@ describe('JEV_USAGE: the exception path (the entries of the requests still open)
   // The scoring entries are added in one step after every answer is collected; a throw at that point keeps all of them, in batch order.
   it('an exception after the answers are collected but before the entries are added keeps all of them, in batch order', async () => {
     const mod = await moduleCopy(
-      'record.jev_ms = results.map((r) => r.ms);',
+      'record.jev_ms = sent.map((r) => r.ms);',
       "  throw new Error('injected: the answers are in, the entries are not added');",
       true,
     );
@@ -341,9 +354,9 @@ describe('JEV_USAGE: the exception path (the entries of the requests still open)
     expect(record.jev_usage.filter((entry) => entry.purpose === 'second_round').every((entry) => entry.input_tokens !== null)).toBe(true);
   });
 
-  // Without the usage switch the exception changes nothing: no entry is added, no record gains a field, and the answer and the requests are the ones of
-  // the same run with the switch (the drain adds record fields only).
-  it('without the switch an exception adds no field and changes nothing in the answer or the requests', async () => {
+  // Without the usage switch the entries land all the same, with the model alone (the drain adds them); no cost fields, and the answer and the requests are the
+  // ones of the same run with the switch.
+  it('without the switch an exception leaves the model-only entries and changes nothing in the answer or the requests', async () => {
     const mod = await moduleCopy(
       'const [results, , blockAsked] = await Promise.all([Promise.all(runs), pasted?.asks, blocksAsk]);',
       "  await globalThis.jevCompactionPastedOut; throw new Error('injected: the paste answer is still open');",
@@ -353,8 +366,15 @@ describe('JEV_USAGE: the exception path (the entries of the requests still open)
     const run = (extra) => compactOnce(withRows(rows), { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_PASTES: 'active', ...extra }, mod, respond: pastedOut(slowMetered({ kinds: ['pastes'], ms: 60 })) });
     const off = await run({});
     const on = await run(USAGE);
-    expect(compactRecord(off)).not.toHaveProperty('jev_usage');
-    expect(compactRecord(off)).not.toHaveProperty('cost_basis');
+    const record = compactRecord(off);
+    expect(record.jev_usage?.length).toBeGreaterThan(0);
+    expect(record.jev_usage.some((entry) => entry.purpose === 'pastes')).toBe(true);
+    for (const entry of record.jev_usage) {
+      expect(entry.input_tokens).toBeNull();
+      expect(entry.output_tokens).toBeNull();
+      expect(entry.cost_usd).toBeNull();
+    }
+    expect(record).not.toHaveProperty('cost_basis');
     expect(on.out).toEqual(off.out);
     expect(on.calls.fetch.map((c) => c.body)).toEqual(off.calls.fetch.map((c) => c.body));
   });

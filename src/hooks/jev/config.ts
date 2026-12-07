@@ -25,6 +25,10 @@
  * - OMC_JEV_ENDPOINT: address of the Jev API (default JEV_DEFAULT_ENDPOINT);
  *   base URL overlay for stub servers and tests. TYPESAFE_API_KEY is sent as
  *   a bearer token.
+ * - OMC_JEV_MODEL: model named in the request body, default the `jev-latest`
+ *   alias. Surrounding whitespace is trimmed; absent or empty asks for the
+ *   default. Pin a version instead of the alias when a threshold is tuned to
+ *   one version.
  * - OMC_JEV_LOG_DIR: directory of the Jev logs, default state/jev under the
  *   state root; the hook scripts write their own logs there too
  * - OMC_JEV_LOG_MAX_MB: size limit in MiB of each Jev log file; a larger
@@ -53,7 +57,9 @@
 
 import { join } from 'node:path';
 
+import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS } from '../../../scripts/lib/jev-points.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { JEV_MODEL } from './client.js';
 
 export const JEV_DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 
@@ -71,10 +77,9 @@ export const ACTIVATED_POINTS: ReadonlySet<string> = new Set<string>();
  * bounded excerpts of the other points (`compaction` sends tool results and
  * user messages from the conversation), or are asked outside the hooks' own
  * judgment path (`delegation` of a coordinator session, `session-routing` of
- * scripts/jev-session.mjs), so each needs its own entry in OMC_JEV. Mirror of
- * NAMED_ONLY_POINTS in scripts/jev-resolve.mjs.
+ * scripts/jev-session.mjs), so each needs its own entry in OMC_JEV.
  */
-export const NAMED_ONLY_POINTS: ReadonlySet<string> = new Set<string>(['compaction', 'delegation', 'session-routing']);
+export const NAMED_ONLY_POINTS: ReadonlySet<string> = new Set<string>(REGISTRY_NAMED_ONLY_POINTS);
 
 export interface JevConfig {
   apiKey: string | null;
@@ -98,6 +103,8 @@ export interface JevConfig {
   /** OMC_JEV_EXCERPT_CHARS_<POINT> overrides, keyed by the upper-cased variable suffix. */
   pointExcerptChars: Readonly<Record<string, number>>;
   endpoint: string;
+  /** Model named in the request body (OMC_JEV_MODEL, trimmed; default the `jev-latest` alias). */
+  model: string;
   logDir: string;
   /** Rotation limit of each log file in bytes (OMC_JEV_LOG_MAX_MB); 0 = no rotation. */
   logMaxBytes: number;
@@ -105,7 +112,11 @@ export interface JevConfig {
   logContext: boolean;
 }
 
-export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig {
+/**
+ * `warn` receives the notice that the legacy and the centralized state directory both exist (getOmcRoot). Hooks keep the
+ * default; the Jev commands pass a sink that checks the notice against the API key.
+ */
+export function parseJevConfig(env: NodeJS.ProcessEnv = process.env, warn?: (message: string) => void): JevConfig {
   const raw = env.OMC_JEV?.trim();
   const masterOff = raw === 'off';
   const points = new Set<string>();
@@ -167,7 +178,8 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig 
     excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS, DEFAULT_EXCERPT_CHARS),
     pointExcerptChars,
     endpoint: env.OMC_JEV_ENDPOINT || JEV_DEFAULT_ENDPOINT,
-    logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(), 'state', 'jev'),
+    model: (env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL,
+    logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(undefined, env, warn), 'state', 'jev'),
     logMaxBytes: positiveInt(env.OMC_JEV_LOG_MAX_MB, 0, MAX_LOG_MB) * BYTES_PER_MB,
     logContext: isJevLogContextEnabled(env),
   };
@@ -185,18 +197,10 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig 
  * characters). task-size, skill-trigger and intent judge the user's prompt and
  * learner-extraction the assistant message; a 200-character cut keeps only
  * the opening of either. learner-extraction uses the same 2000 characters as
- * loop-continuation. Mirror of POINT_DEFAULT_EXCERPT_CHARS in scripts/jev-resolve.mjs
- * and DEFAULT_EXCERPT_CHARS in hooks/jev-compaction.mjs.
+ * loop-continuation. The values are the registry's (scripts/lib/jev-points.mjs), which
+ * hooks/jev-compaction.mjs and scripts/jev-resolve.mjs read as well.
  */
-export const POINT_DEFAULT_EXCERPT_CHARS: Readonly<Record<string, number>> = {
-  'model-routing': 12000,
-  'task-size': 4000,
-  'skill-trigger': 1000,
-  intent: 1000,
-  'learner-extraction': 2000,
-  'loop-continuation': 2000,
-  compaction: 4000,
-};
+export const POINT_DEFAULT_EXCERPT_CHARS: Readonly<Record<string, number>> = REGISTRY_POINT_DEFAULT_EXCERPT_CHARS;
 
 /**
  * Excerpt limit for one point: its own variable, else the point's default

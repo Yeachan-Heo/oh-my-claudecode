@@ -24,6 +24,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { noulAsBoolean } from './lib/jev-answers.mjs';
 
 const MODES = ['shadow', 'active', 'degraded', 'off', 'cap', 'circuit-open'];
 // Calls held back by the request cap or an open breaker were never sent: they
@@ -31,6 +32,8 @@ const MODES = ['shadow', 'active', 'degraded', 'off', 'cap', 'circuit-open'];
 const HELD_BACK_MODES = new Set(['cap', 'circuit-open']);
 const MAX_EXAMPLES = 5;
 const MAX_ROTATION_PASSES = 3;
+// The stamp of a rotated file: YYYYMMDD-HHmmss.
+const STAMP_LENGTH = 15;
 const BOUND_CHARS = 200;
 
 /**
@@ -66,12 +69,13 @@ function gitTopLevel(cwd) {
  * Comparable shapes: twin boolean <-> Jev noul.noul; twin string <-> Jev
  * choice.choice; twin number <-> Jev score.score. Answer types are the
  * lower-case wire literals the API returns. The API returns noul as the
- * probability of "yes" (0-1); 0.5 or more reads as yes, as in the hooks.
+ * probability of "yes" (0-1); 0.5 or more reads as yes, as in the hooks. A noul
+ * value outside 0-1 is unreadable, so the pair is null.
  */
 export function comparePair(heuristic, jev) {
   if (jev === null || typeof jev !== 'object') return null;
   if (jev.type === 'noul' && typeof heuristic === 'boolean') {
-    const yes = noulAsBoolean(jev.noul);
+    const yes = noulAsBoolean(jev);
     return yes === null ? null : heuristic === yes;
   }
   if (jev.type === 'choice' && typeof heuristic === 'string' && typeof jev.choice === 'string') {
@@ -80,13 +84,6 @@ export function comparePair(heuristic, jev) {
   if (jev.type === 'score' && typeof heuristic === 'number' && typeof jev.score === 'number') {
     return heuristic === jev.score;
   }
-  return null;
-}
-
-/** A Noul answer as a boolean: a boolean as-is, a finite probability >= 0.5 as yes, anything else null. */
-function noulAsBoolean(noul) {
-  if (typeof noul === 'boolean') return noul;
-  if (typeof noul === 'number' && Number.isFinite(noul)) return noul >= 0.5;
   return null;
 }
 
@@ -250,7 +247,9 @@ function usage() {
 /**
  * Files that log rotation (OMC_JEV_LOG_MAX_MB, rotateJevLog in
  * jev-resolve.mjs and resolver.ts) renamed from logPath:
- * <name>-<YYYYMMDD-HHmmss>-<pid>.jsonl in the same directory, oldest first.
+ * <name>-<YYYYMMDD-HHmmss>-<pid>.jsonl in the same directory, oldest first. The stamp is UTC and orders the stamps. Two processes
+ * can rotate in the same second, and the process ID is no order for them: the archives that share a stamp come in the order of
+ * their rows (orderByRowTime).
  */
 export function rotatedLogPaths(logPath) {
   const dir = dirname(logPath);
@@ -262,10 +261,52 @@ export function rotatedLogPaths(logPath) {
   } catch {
     return [];
   }
-  return entries
+  const names = entries
     .filter((entry) => entry.startsWith(prefix) && /^\d{8}-\d{6}-\d+\.jsonl$/.test(entry.slice(prefix.length)))
-    .sort()
-    .map((entry) => join(dir, entry));
+    .sort();
+  // The names sort by stamp, so the archives of one stamp are consecutive in `names`: each stamp keeps its first-seen order.
+  const byStamp = new Map();
+  for (const entry of names) {
+    const stamp = entry.slice(prefix.length, prefix.length + STAMP_LENGTH);
+    byStamp.set(stamp, [...(byStamp.get(stamp) ?? []), entry]);
+  }
+  return [...byStamp.values()].flatMap((group) => orderByRowTime(dir, group)).map((entry) => join(dir, entry));
+}
+
+/**
+ * The archives of one stamp in the order of their rows: the file whose latest timed row is earlier comes first, so the file that
+ * was closed first is read first. A file with no timed row counts as the earliest. Equal times keep the name order. Each file is
+ * read on its own, and only its time is kept, so one file is in memory at a time. A group of one file is not read.
+ */
+function orderByRowTime(dir, names) {
+  if (names.length < 2) return names;
+  return names
+    .map((entry) => ({ entry, time: latestRowTime(join(dir, entry)) }))
+    .sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0))
+    .map(({ entry }) => entry);
+}
+
+/** The latest time of the rows of a log file whose `ts` is a readable ISO string, or -Infinity when there is none. */
+function latestRowTime(file) {
+  let text;
+  try {
+    text = readLogFile(file);
+  } catch {
+    return -Infinity;
+  }
+  let latest = -Infinity;
+  for (const line of (text ?? '').split('\n')) {
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (row === null || typeof row !== 'object' || typeof row.ts !== 'string') continue;
+    const time = Date.parse(row.ts);
+    if (time > latest) latest = time;
+  }
+  return latest;
 }
 
 /**

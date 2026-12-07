@@ -278,6 +278,22 @@ describe('jev-breaker library', () => {
     expect(minutes).toEqual(['rpm-' + minuteKey(start + 5 * 60_000), 'rpm-' + minuteKey(start + 11 * 60_000)]);
   });
 
+  it('folds a release line like the compaction module: a slot given back in the queue is free again', () => {
+    const settings = breakerSettings({ OMC_JEV_MAX_RPM: '1', OMC_JEV_BREAKER_DIR: caseDir }, ENDPOINT, 'k');
+    const now = Date.parse('2026-11-09T12:00:10Z');
+    mkdirSync(settings.dir, { recursive: true });
+    const minute = join(settings.dir, 'rpm-' + minuteKey(now));
+    // The grant of the only slot the minute has (threshold 1) holds the next request back.
+    writeFileSync(minute, 'queued 1\n');
+    expect(reserveRequest(settings, 'intent', now)).toEqual({ ok: false, priority: 'medium', count: 1, threshold: 1, limit: 1 });
+    // The compaction module's release line "-<token> 0" (releaseRpmSlot) takes that grant back for the breaker too.
+    writeFileSync(minute, 'queued 1\n-queued 0\n');
+    expect(reserveRequest(settings, 'intent', now)).toEqual({ ok: true, priority: 'medium', count: 1, threshold: 1, limit: 1 });
+    // A release naming a token the file never granted changes nothing.
+    writeFileSync(minute, '-ghost 0\nqueued 1\n-queued 0\n');
+    expect(reserveRequest(settings, 'intent', now)).toEqual({ ok: true, priority: 'medium', count: 1, threshold: 1, limit: 1 });
+  });
+
   it('opens on three requests without a response within a minute, not on two or on old ones', () => {
     const settings = breakerSettings({ OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: caseDir }, ENDPOINT, 'k');
     const now = Date.parse('2026-11-09T12:00:00Z');
@@ -455,12 +471,13 @@ describe('jev-breaker library', () => {
     const now = Date.now();
     const longer = recordFailure(settings, classifyFailure({ status: 402 }), now);
     expect(longer).toMatchObject({ reason: 'http-402' });
-    // Every read of breaker.json fails with EPERM (Windows: a rename landing, a scanner holding the file), however often it is retried.
+    // Every open of breaker.json fails with EPERM (Windows: a rename landing, a scanner holding the file), however often it is retried.
+    // The breaker reads the file through openRegularFile (scripts/lib/regular-file.mjs), so the open is what fails.
     const child = await openInChild('unreadable', String((fs) => {
-      const read = fs.readFileSync;
-      fs.readFileSync = function (path, ...rest) {
+      const open = fs.openSync;
+      fs.openSync = function (path, ...rest) {
         if (String(path).endsWith('breaker.json')) throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
-        return read.call(this, path, ...rest);
+        return open.call(this, path, ...rest);
       };
     }), 429);
     expect(child.opened).toBeNull();
@@ -695,7 +712,7 @@ describe('resolveRequest with the shared breaker and limit', () => {
     const rows = logRows(env);
     expect(rows.map((row) => row.mode)).toEqual(['degraded', 'shadow']);
     for (const row of rows) {
-      expect(Object.keys(row).sort()).toEqual(['answers', 'confidence', 'durationMs', 'heuristic', 'jev', 'mode', 'point', 'state', 'ts'].filter((key) => key !== 'confidence' || row.confidence !== undefined));
+      expect(Object.keys(row).sort()).toEqual(['answers', 'confidence', 'durationMs', 'heuristic', 'jev', 'mode', 'model', 'point', 'state', 'ts'].filter((key) => (key !== 'confidence' || row.confidence !== undefined) && (key !== 'model' || row.mode !== 'degraded')));
     }
   });
 

@@ -19,7 +19,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, renameSync, statSync } from 'node:fs';
 import { appendFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { privatePathMask } from '../../../scripts/lib/jev-private-paths.mjs';
+import { privatePathMask, servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import type * as JevBreaker from '../../../scripts/lib/jev-breaker.mjs';
 import type * as JevStateMask from '../../../scripts/lib/jev-state-mask.mjs';
 import { JevClientError, queryJev } from './client.js';
@@ -163,6 +163,8 @@ interface ShadowLogEntry extends JevLogContext {
   durationMs: number;
   /** Jev-reported token usage; absent on degraded lines. */
   usage?: JevUsage;
+  /** The model that answered, private paths hidden (null when the response names none); absent on lines without an answer. */
+  model?: string | null;
 }
 
 /** Keep only finite, non-negative token counts; the client does not validate `usage`. */
@@ -402,6 +404,7 @@ export async function resolveJudgment<T>(resolveJudgmentArgs: ResolveJudgmentArg
         endpoint: config.endpoint,
         apiKey: config.apiKey as string,
         timeoutMs: config.timeoutMs,
+        model: config.model,
         fetchFn: args.fetchFn,
         ...(shared?.settings.breaker
           ? {
@@ -529,6 +532,7 @@ function buildLogEntry(
     answers: response ? response.answers : null,
     confidence: jev?.confidence,
     durationMs: Date.now() - startedAt,
+    ...(response ? { model: servedModelForLog(response.model, process.env) } : {}),
     ...extra,
     ...(safeUsage ? { usage: safeUsage } : {}),
   };
