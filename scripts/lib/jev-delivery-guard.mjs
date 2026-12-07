@@ -37,7 +37,7 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, createReadStream, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync } from 'node:fs';
+import { closeSync, createReadStream, existsSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { homedir, setPriority } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -305,8 +305,7 @@ function deliveryPart(result) {
 
 // Takes the slot of the daily check: a lock file created exclusively; a lock older than 30 minutes is a dead check.
 // An entry at the lock path that is not a regular file (a pipe, a device, a directory, a link: Jev never creates one of
-// them as its lock) is no check in progress: it is removed at once, so the claim is not held back by it.
-// Serializes stale-lock reclamation to prevent two sessions from both reclaiming and starting workers.
+// them as its lock) is no check in progress: it is set aside and removed, so the claim is not held back by it.
 function claimDailyCheck(dir, logDir, now) {
   const lock = dailyFile(dir, logDir, 'daily.lock');
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -314,36 +313,45 @@ function claimDailyCheck(dir, logDir, now) {
     try {
       // lstat, not stat: the exclusive create above never follows a link, so a link at the path is not a lock.
       const stat = lstatSync(lock);
-      if (!stat.isFile() || now - stat.mtimeMs > LOCK_STALE_MS) {
-        // Stale lock: serialize reclamation by creating a replacement lock first, then deleting the old one.
-        // This ensures only one session claims the slot after a stale lock is reclaimed.
-        const tmpLock = `${lock}.${process.pid}.tmp`;
-        try {
-          closeSync(openSync(tmpLock, 'wx')); // Claim a temp lock
-          try {
-            removeLockEntry(lock); // Delete the stale lock, or the entry that is not a file
-            renameSync(tmpLock, lock); // Atomic swap
-            return lock;
-          } catch {
-            unlinkSync(tmpLock); // The reclamation failed: the temp lock does not stay behind
-          }
-        } catch { /* temp lock failed, another session is reclaiming */ }
-      } else {
-        return null; // Fresh lock exists
-      }
+      if (stat.isFile() && now - stat.mtimeMs <= LOCK_STALE_MS) return null; // a fresh lock: a check is in progress
+      if (reclaimDailyLock(lock, stat)) return lock;
     } catch { mkdirSync(dir, { recursive: true }); }
   }
   return null;
 }
 
-// Removes a lock path: a file, a link, a pipe or a device is unlinked, an empty directory is removed. A directory that is not
-// empty stays, so the claim fails on it.
-function removeLockEntry(path) {
+// Reclaims the lock path while its entry is stale or is not a regular file (`judged` is the lstat of that entry). The entry
+// is moved aside first, and it is removed only when the entry moved is the judged one (same device and inode). Another entry,
+// one that took the path after the judgement, is linked back. The lock is then created exclusively, so a claim that came in
+// between wins. A reclaim that finds another entry than the one it judged puts it back, so two sessions that reclaim the same
+// entry do not both win; a claim that lands in the moment between the move and the link back can still start a second worker.
+// True when this call holds the lock.
+function reclaimDailyLock(lock, judged) {
+  const aside = `${lock}.${process.pid}-${Math.random().toString(36).slice(2, 10)}.aside`;
+  try {
+    renameSync(lock, aside);
+  } catch {
+    return false; // the entry is gone (another session took it) or cannot be moved: the caller looks again
+  }
+  let moved = null;
+  try { moved = lstatSync(aside); } catch { /* gone */ }
+  if (moved && moved.dev === judged.dev && moved.ino === judged.ino) {
+    dropEntry(aside);
+    try { closeSync(openSync(lock, 'wx')); return true; } catch { return false; } // a claim that came in first
+  }
+  try { linkSync(aside, lock); } catch { /* a newer lock took the path, or a link is not possible here */ }
+  dropEntry(aside);
+  return false;
+}
+
+// Removes an entry that was set aside: a file, a link, a pipe or a device is unlinked; a directory is removed only when it is
+// empty. A directory with content stays where it was set aside: it is never removed recursively.
+function dropEntry(path) {
   try {
     unlinkSync(path);
   } catch (error) {
-    if (error?.code !== 'EISDIR' && error?.code !== 'EPERM') throw error;
-    rmdirSync(path);
+    if (error?.code !== 'EISDIR' && error?.code !== 'EPERM') return;
+    try { rmdirSync(path); } catch { /* not empty: it stays set aside */ }
   }
 }
 
