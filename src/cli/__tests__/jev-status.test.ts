@@ -134,6 +134,15 @@ describe('collectJevStatus', () => {
     expect(status).toMatchObject({ state: 'off', reason: 'TYPESAFE_API_KEY is not set', apiKey: 'missing' });
   });
 
+  it('an empty key in the process environment is the off reason, and the status does not call it missing', () => {
+    const status = collectJevStatus(envFor({ OMC_JEV: 'intent:active', TYPESAFE_API_KEY: '' }), NOW);
+    expect(status).toMatchObject({
+      state: 'off',
+      reason: 'TYPESAFE_API_KEY is set but empty: the empty value hides any key of the settings',
+      apiKey: 'missing',
+    });
+  });
+
   it('a literal loopback endpoint is on with no key; without OMC_JEV its off reason is the points, not the key', () => {
     const loopback = 'http://127.0.0.1:9/v1/systemone';
     const on = collectJevStatus(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: loopback }), NOW);

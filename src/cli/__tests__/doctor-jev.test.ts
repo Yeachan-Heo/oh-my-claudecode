@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseJevConfig } from '../../hooks/jev/config.js';
 import { diagnoseJev, doctorJevCommand, type JevCheck } from '../commands/doctor-jev.js';
-import { jevEnvironment } from '../../hooks/jev/live-state.js';
+import { jevEnvironment, jevEnvironmentFromSettings } from '../../hooks/jev/live-state.js';
 import { holdsPartOfKey, withheldText, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-probe-SECRET-KEY-6d5c4b3a';
@@ -373,6 +373,18 @@ describe('diagnoseJev', () => {
     expect(checkOf(checks, 'probe')).toMatchObject({ status: 'skip', message: 'not sent: no key' });
   });
 
+  it('an empty key in the process environment is reported as empty, also when the settings hold a key, and no key is sent', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const source = jevEnvironmentFromSettings(envFor({ ...enabled, TYPESAFE_API_KEY: '' }), { env: { TYPESAFE_API_KEY: KEY } });
+    const checks = await diagnoseJev(source.env, fetchFn);
+    expect(calls).toHaveLength(0);
+    expect(checkOf(checks, 'key')).toMatchObject({
+      status: 'warn',
+      message: 'TYPESAFE_API_KEY is set but empty: the empty value hides any key of the settings, so no Jev request can be sent',
+    });
+    expect(JSON.stringify(checks)).not.toContain(KEY);
+  });
+
   it('a literal loopback endpoint needs no key: the probe goes out with no Authorization header and the key check does not warn', async () => {
     const { fetchFn, calls } = fakeFetch(status(200));
     const checks = await diagnoseJev(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' }), fetchFn);
@@ -729,12 +741,12 @@ describe('the settings file that cannot be read, in the doctor', () => {
     expect(run.probes).toBe(0);
   });
 
-  it('does not fail on a settings file that does not exist: exit 0, and the key is reported missing', async () => {
+  it('does not fail on a settings file that does not exist: exit 0, and the key the harness leaves empty is reported as empty', async () => {
     const run = await runAsCli(() => {});
 
     expect(run.exitCode).toBe(0);
     expect(run.stderr).toEqual([]);
-    expect(run.stdout.join('\n')).toContain('TYPESAFE_API_KEY is not set');
+    expect(run.stdout.join('\n')).toContain('TYPESAFE_API_KEY is set but empty: the empty value hides any key of the settings');
   });
 });
 
