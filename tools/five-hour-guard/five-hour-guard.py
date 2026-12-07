@@ -324,10 +324,16 @@ class ScanIncomplete(Exception):
     may be a file of the guard (see UNSCANNED)."""
 
 
+class FdWord(str):
+    """A word that the shell reads as the descriptor of the redirection after it: digits glued to its operator and unquoted (`2>&1`, `12>out`).
+    Digits with a blank before the operator, or quoted or escaped, are a word (see is_descriptor); a word that is a FdWord is equal to the same text."""
+
+
 def command_word(words):
     """The index of the word that a simple command runs, or None: the first word that is no operator, no NAME=value, no keyword of the shell,
     no wrapper (`exec`, `command`, `env`, `time`, `nohup`) or option of a wrapper, and no redirection: an operator with `<` or `>` (not a process
-    substitution `<(`), the digits of a descriptor in front of it (`2>&1`), and the word after it, which is its file. Nothing else is recognised."""
+    substitution `<(`), a descriptor in front of it (a FdWord: digits glued to the operator, `2>&1`; `2 >&1` and `'2'>out` have a word there), and
+    the word after it, which is its file. Nothing else is recognised."""
     wrapped = skip = False
     for i, word in enumerate(words):
         if skip:
@@ -336,7 +342,7 @@ def command_word(words):
         if is_operator(word) and ('<' in word or '>' in word) and not word.endswith('('):
             skip = True
             continue
-        if word.isdigit() and i + 1 < len(words) and is_operator(words[i + 1]) and ('<' in words[i + 1] or '>' in words[i + 1]) and not words[i + 1].endswith('('):
+        if isinstance(word, FdWord) and i + 1 < len(words) and is_operator(words[i + 1]) and ('<' in words[i + 1] or '>' in words[i + 1]) and not words[i + 1].endswith('('):
             continue
         if is_operator(word) or word in SHELL_KEYWORDS or re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL):
             continue
@@ -618,6 +624,17 @@ def shell_lexer(text):
     return lex
 
 
+def is_descriptor(text, token, end):
+    """Whether the token that the lexer returned from `text` is the descriptor of the redirection after it. `end` is the position in `text` after
+    the last character that the lexer read for the token: the blank or the operator that ends it (shlex pushes an operator back, but it was read).
+    The digits must be the raw text right before that operator, with a blank, an operator character or the start of the text in front of them: a
+    quote or an escape in the digits (`'2'>out`, `\\2>out`) and a blank between the digits and the operator (`2 > out`) make them a word."""
+    if not re.fullmatch(r'[0-9]+', token) or end < 1 or text[end - 1] not in ('<', '>'):
+        return False
+    begin = end - 1 - len(token)
+    return begin >= 0 and text[begin:end - 1] == token and (begin == 0 or text[begin - 1] in ' \t' + PUNCTUATION)
+
+
 def command_tokens(command, quoted=False):
     """The words and the operators of a command as the shell splits them (shlex), None for a command with a NUL character or one that cannot be
     parsed. Raises ScanIncomplete past MAX_COMMAND_CHARS or MAX_COMMAND_WORDS: a prefix would pass for the whole command."""
@@ -628,12 +645,15 @@ def command_tokens(command, quoted=False):
     command = join_continuations(command)
     tokens = None
     for text in dict.fromkeys([decode_ansi_c(command), command]):   # the command with its `$'...'` decoded first, then as written: a shell that has no such quote (dash) reads `$` and the text
+        as_written = text == command   # (a descriptor is read in the command as written only: a decoded `$'2'` is a word for the shell)
         if not quoted:   # the text of a quoted word is not told apart from data (`echo "a #b file"`), so no comment is removed from it
             text = ENTRY.strip_comments(text)
         try:
             lex = shell_lexer(text)
             found = []
             for token in lex:
+                if as_written and is_descriptor(text, token, lex.instream.tell()):
+                    token = FdWord(token)   # (tell() is the end of the token: the lexer reads nothing past the character that ends it)
                 found.append(token)
                 if len(found) > MAX_COMMAND_WORDS:
                     raise ScanIncomplete('command has too many words to scan')
@@ -643,7 +663,11 @@ def command_tokens(command, quoted=False):
             if tokens is None:
                 return None   # (the command that cannot be read when it is decoded is not read at all)
             continue
-        tokens = found if tokens is None else tokens + [t for t in found if t not in tokens]
+        if tokens is None:
+            tokens = found
+        else:
+            known = {(t, type(t)) for t in tokens}   # (a descriptor and a plain word with the same digits are two words: both are read)
+            tokens = tokens + [t for t in found if (t, type(t)) not in known]
     return tokens
 
 

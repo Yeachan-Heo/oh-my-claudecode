@@ -2311,6 +2311,49 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(existsSync(f.pause), 'and the pause is published beside it').toBe(true);
   });
 
+  it('a number is a word unless a descriptor is glued to the operator after it: `2 > out`, `2 >> out`, `2 >out`, `12 > out`, two blanks, a tab and a quoted number are the program 2 or 12, refused where the PATH of the session is not known (with a PATH of the command the file is the same file); `2>out` runs nothing, and `2>&1 audit`, `cmd 2> out` and `cmd 2>&1` read as before', () => {
+    const f = fixture('foreign-descriptor', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const hooks = join(f.dir, 'hooks');
+    mkdirSync(hooks);
+    const text = '# a file of another tool\n';
+    for (const name of ['2', '12', 'audit', 'cmd']) writeFileSync(join(hooks, name), text, 'utf8');
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const settings = (command: string) => JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } });
+    const start = (config: Record<string, string>) => {
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings, ...config }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    // the number is the program of its command: no PATH is known, so the file of the guard with that name is refused
+    const spaced: Array<[string, string]> = [['2 > out', '2'], ['2 >> out', '2'], ['2 >out', '2'], ['12 > out', '12'], ['2  > out', '2'], ['2\t> out', '2'], ["'2'>out", '2']];
+    for (const [command, name] of spaced) {
+      writeFileSync(f.settings, settings(command), 'utf8');
+      const file = join(hooks, name);
+      for (const key of ['log_file', 'state_file', 'pause_file']) {
+        expectUnread(start({ [key]: file }), key, `${command} as ${key}`);
+        expect(readText(file), `${command} as ${key}: the file is intact`).toBe(text);
+      }
+    }
+    // with a PATH of the command the number is found in its directory: the file of the guard is the same file
+    writeFileSync(f.settings, settings(`PATH=${hooks} 2 > out`), 'utf8');
+    for (const key of ['log_file', 'state_file', 'pause_file']) {
+      const file = join(hooks, '2');
+      const r = start({ [key]: file });
+      expect(r.status, `${key}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, key).toContain(`"${key}" (${file}) and "program of another hook" (${file}) are the same file`);
+      expect(readText(file), `${key}: the file is intact`).toBe(text);
+    }
+    // a descriptor glued to its operator runs nothing (2>out), or it stands in front of the program that follows it (2>&1 audit, cmd 2> out, cmd 2>&1)
+    writeFileSync(f.settings, settings('2>out'), 'utf8');
+    expect(start({ state_file: join(hooks, '2') }).status, '2>out runs no program').toBe(0);
+    const glued: Array<[string, string]> = [['2>&1 audit', 'audit'], ['cmd 2> out', 'cmd'], ['cmd 2>&1', 'cmd']];
+    for (const [command, name] of glued) {
+      writeFileSync(f.settings, settings(command), 'utf8');
+      for (const key of ['log_file', 'state_file', 'pause_file']) {
+        expectUnread(start({ [key]: join(hooks, name) }), key, `${command} as ${key}`);
+      }
+    }
+  });
+
   it('a guard that starts while settings.json cannot be read writes nothing until one read of it succeeds, and a missing settings.json is a read that succeeded', async () => {
     const f = fixture('no-scan-yet', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
     const script = join(f.dir, 'audit.py');
