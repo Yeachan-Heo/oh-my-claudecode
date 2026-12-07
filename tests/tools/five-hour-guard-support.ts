@@ -8,9 +8,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join as nodeJoin } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/** join with forward slashes on every system: the paths go into shell commands (Git Bash reads a backslash as an escape) and into Python
- * source (which takes forward slashes on Windows too). On the other systems it is the same join. */
-export const join = (...parts: string[]): string => nodeJoin(...parts).replace(/\\/g, '/');
+// POSIX file modes, signals and links have no counterpart on Windows: the tests of those are skipped there (tools/five-hour-guard/README.md, Requirements and platforms)
+export const IS_WINDOWS = process.platform === 'win32';
+/** join with forward slashes on Windows: the paths go into shell commands (Git Bash reads a backslash as an escape) and into Python
+ * source (which takes forward slashes on Windows too). On the other systems it is the node join: a backslash is a character of a file name there. */
+export const join = (...parts: string[]): string => (IS_WINDOWS ? nodeJoin(...parts).replace(/\\/g, '/') : nodeJoin(...parts));
 /** The path as the guard itself writes it on this system (os.path.join in the script: backslashes on Windows). A hook entry that `add` writes
  * carries that form, so a fixture that builds one must give the same form, or the two spellings of the one hook file are taken for two files. */
 export const native = (path: string): string => (process.platform === 'win32' ? path.replace(/\//g, '\\') : path);
@@ -27,8 +29,6 @@ export const SLOTS_LIB = join(REPO, 'scripts', 'provider', 'lib', 'slots.cjs'); 
 
 const probe = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' });
 export const HAS_PYTHON3 = probe.status === 0;
-// POSIX file modes, signals and links have no counterpart on Windows: the tests of those are skipped there (tools/five-hour-guard/README.md, Requirements and platforms)
-export const IS_WINDOWS = process.platform === 'win32';
 if (!HAS_PYTHON3) console.warn('five-hour guard tests are skipped: python3 is not available');
 /** Absolute path of the python3 that runs the scripts (the settings tool writes it into the hook command). */
 export const PYBIN = HAS_PYTHON3 ? probe.stdout.trim() : 'python3';
