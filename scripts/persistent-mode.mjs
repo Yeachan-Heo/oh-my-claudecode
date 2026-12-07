@@ -29,6 +29,7 @@ import { fileURLToPath, pathToFileURL } from "url";
 import { isJevShadowOptedIn, jevLastModel, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
 import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCKS_WITHOUT_PROGRESS } from "./lib/jev-progress.mjs";
 import { JEV_POINTS } from "./lib/jev-points.mjs";
+import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
 
@@ -231,8 +232,7 @@ function isStateUnchangedSinceJevRequest(originalState, statePath) {
 
 function jevSaysTaskComplete(result) {
   // jevNoulOf() requires an active result, a Noul answer to this question and a value in 0-1.
-  const noul = jevNoulOf(result, "task_complete");
-  return noul !== undefined && noul >= 0.5;
+  return isYesProbability(jevNoulOf(result, "task_complete"));
 }
 
 /**

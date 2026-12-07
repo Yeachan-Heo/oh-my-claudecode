@@ -36,6 +36,7 @@ import {
   rotateJevLog,
 } from "../jev-resolve.mjs";
 import { privatePathMask } from "./jev-private-paths.mjs";
+import { noulProbability } from "./jev-answers.mjs";
 
 const SWEEP_THROTTLE_MS = 60 * 60 * 1000; // 1 hour
 const ACTIVE_RESOLVER_TIMEOUT_BUFFER_MS = 500;
@@ -446,9 +447,7 @@ export function jevNoulOf(result, questionName) {
         : undefined
       : result.answer;
   if (answer?.type !== "noul") return undefined;
-  const noul = answer.noul;
-  if (typeof noul === "boolean") return noul ? 1 : 0;
-  return typeof noul === "number" && Number.isFinite(noul) && noul >= 0 && noul <= 1 ? noul : undefined;
+  return noulProbability(answer);
 }
 
 /**

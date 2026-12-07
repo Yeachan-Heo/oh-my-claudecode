@@ -9,6 +9,9 @@
 
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import type { JevAnswer, JevQuestionDef, JevQuestions, JevResponse } from './types.js';
+import { NOUL_YES_THRESHOLD, noulIsYes } from '../../../scripts/lib/jev-answers.mjs';
+
+export { NOUL_YES_THRESHOLD };
 
 /** What a failed request tells about the endpoint (read by the opt-in shared breaker). */
 export interface JevFailureDetails {
@@ -191,17 +194,12 @@ export function validateJevResponse(body: unknown): JevResponse {
   return body as JevResponse;
 }
 
-/** A Noul probability at or above this value reads as "yes". */
-export const NOUL_YES_THRESHOLD = 0.5;
-
 /**
  * Read a Noul answer as yes/no. The API returns `noul` as the probability of
  * "yes" (0-1), not as a boolean, so `noul === true` never matches a real
- * answer. A boolean is still accepted; a missing or non-finite value reads as
- * "no". Same rule as jevSaysTaskComplete() in scripts/persistent-mode.mjs.
+ * answer. A boolean is still accepted; a missing, non-finite or out-of-range
+ * (outside 0-1) value reads as "no". The rule lives in scripts/lib/jev-answers.mjs.
  */
 export function noulAnswerIsYes(answer: JevAnswer | undefined): boolean {
-  const noul = answer?.noul;
-  if (typeof noul === 'boolean') return noul;
-  return typeof noul === 'number' && Number.isFinite(noul) && noul >= NOUL_YES_THRESHOLD;
+  return noulIsYes(answer);
 }

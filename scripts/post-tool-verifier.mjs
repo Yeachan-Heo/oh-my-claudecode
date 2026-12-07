@@ -13,6 +13,7 @@ import { basename, join, dirname, resolve } from 'path';
 import { homedir, tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
@@ -50,12 +51,10 @@ const STALENESS_LABELS = Object.keys(CONTEXT_PRUNING_QUESTIONS.staleness.criteri
  */
 function stalenessLabelOf(answer) {
   if (answer?.type !== 'score') return undefined;
-  const choice = typeof answer.choice === 'string' ? answer.choice.toLowerCase() : undefined;
+  const choice = choiceOf(answer);
   if (choice !== undefined && STALENESS_LABELS.includes(choice)) return choice;
-  const { score } = answer;
-  if (typeof score !== 'number' || !Number.isFinite(score)) return undefined;
-  if (score < 0 || score > STALENESS_LABELS.length - 1) return undefined;
-  return STALENESS_LABELS[Math.round(score)];
+  const score = scoreOf(answer, 0, STALENESS_LABELS.length - 1);
+  return score === undefined ? undefined : STALENESS_LABELS[Math.round(score)];
 }
 
 function readPositiveIntegerEnv(name, fallback) {

@@ -147,7 +147,11 @@ import {
 } from "./pane-tree-read.js";
 import { resolveStartupReadyTimeoutMs } from "./ready-timeout.js";
 import { herdrWorkspaceIdFromSessionTarget, herdrCloseWorkspace, herdrWorkspaceExists } from "./herdr-session.js";
-import { classifyPane, observePane } from "./pane-readiness.js";
+import {
+  classifyPane,
+  observePane,
+  startupActivitySignal,
+} from "./pane-readiness.js";
 import {
   composeInitialInbox,
   ensureWorkerStateDir,
@@ -1723,7 +1727,7 @@ const WORKER_STARTUP_EVIDENCE_POLICIES: Readonly<
     finalRecheckBudgetMs: 1_000,
     resubmitAttempts: 0,
     resubmitBudgetMs: 0,
-    engagedPaneRecheckBudgetMs: 0,
+    engagedPaneRecheckBudgetMs: 30_000,
   },
   antigravity: {
     initialBudgetMs: 30_000,
@@ -1838,10 +1842,9 @@ async function waitForWorkerStatusTransition(
  * actively working, so resubmitting would duplicate the inbox and stopping the
  * wait would tear down a healthy provider (issue #3849). In that case the loop
  * stops resubmitting and one bounded read-only engaged-pane recheck runs before
- * the caller's fail-closed teardown. Interactive providers may also supply a
- * read-only activity probe when resubmission is disabled. `paneBusy` records
- * that observation and is not startup success. Panes that are idle, wrong, or
- * dead never earn that recheck and keep the existing fast failure path.
+ * the caller's fail-closed teardown. `paneBusy` records that observation and is
+ * not startup success. Panes that are idle, wrong, or dead never earn that
+ * recheck and keep the existing fast failure path.
  */
 export async function settleStartupEvidence(
   policy: WorkerStartupEvidencePolicy,
@@ -2355,13 +2358,12 @@ async function spawnV2Worker(
       budgetMs,
       () => startupProviderExited(startupContext),
     );
-  const probeActivity =
-    opts.agentType === "cursor" || opts.agentType === "codex"
-      ? () =>
-          probeStartupPaneActivity(startupContext, {
-            attemptAlreadyFenced: true,
-          })
-      : undefined;
+  const probeActivity = startupActivitySignal(opts.agentType)
+    ? () =>
+        probeStartupPaneActivity(startupContext, {
+          attemptAlreadyFenced: true,
+        })
+    : undefined;
   const waitForBoundedStartupEvidence = (
     resubmit?: () => Promise<StartupInboxResubmitOutcome>,
   ) =>
@@ -5749,13 +5751,12 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 budgetMs,
                 () => startupProviderExited(startupContext),
               );
-        const probeActivity =
-          pending.agentType === "cursor" || pending.agentType === "codex"
-            ? () =>
-                probeStartupPaneActivity(startupContext, {
-                  attemptAlreadyFenced: true,
-                })
-            : undefined;
+        const probeActivity = startupActivitySignal(pending.agentType)
+          ? () =>
+              probeStartupPaneActivity(startupContext, {
+                attemptAlreadyFenced: true,
+              })
+          : undefined;
         const waitForBoundedStartupEvidence = (
           resubmit?: () => Promise<StartupInboxResubmitOutcome>,
         ) =>
@@ -6865,7 +6866,7 @@ export async function startTeamV2(
             ? generatePromptModeStartupPrompt(
                 sanitized,
                 workerName,
-                workerInstructionStateRoot(leaderCwd, sanitized),
+                teamStateRoot(leaderCwd, sanitized),
                 outputContract,
               )
             : undefined;

@@ -57,8 +57,8 @@
  * What goes to the endpoint: the /compact instructions and the last USER_MESSAGES user messages
  * (together USER_CHARS characters), and for each scored result its tool, its input (STATE_INPUT_CHARS)
  * and the result's first STATE_HEAD_CHARS and last STATE_TAIL_CHARS characters, all after secret
- * masking, with every string bounded by OMC_JEV_EXCERPT_CHARS_COMPACTION (default
- * DEFAULT_EXCERPT_CHARS). Results of calls on secret paths (and on OMC_JEV_COMPACT_PRIVATE_PATHS, which a call also reaches through
+ * masking, with every string bounded by OMC_JEV_EXCERPT_CHARS_COMPACTION (default: the point default of the
+ * registry, POINT_DEFAULT_EXCERPT_CHARS.compaction). Results of calls on secret paths (and on OMC_JEV_COMPACT_PRIVATE_PATHS, which a call also reaches through
  * the directory it runs in or a relative path: see privateByDirectory; with one configured the result of every shell call is held, see heldShell) and results without text are never sent; neither is the result of an agent, message or task call
  * whose prose names such a path (it is kept as if unanswered), nor what TaskOutput or BashOutput returns
  * (the output of a call started in the background; it is kept the same way), nor a Read or `tail` of the
@@ -255,12 +255,14 @@
  * A hooks module reaches files, the network and the environment only through `$`, may import only
  * plain files of its plugin, and its hooks must be functions declared at the top of the file (the host
  * checks this when it loads the module; `claude plugin validate` runs the same check). The masking is
- * shared (scripts/lib/jev-mask.mjs); the HTTP client, the OMC_JEV parse, boundExcerpts and the
- * question are mirrors, and src/__tests__/jev-compaction-module.test.mjs locks their parity.
+ * shared (scripts/lib/jev-mask.mjs); the questions, the excerpt default and the breaker and priority limits are read from the
+ * judgment-point registry (scripts/lib/jev-points.mjs). The HTTP client, the OMC_JEV parse and boundExcerpts are mirrors, and
+ * src/__tests__/jev-compaction-module.test.mjs locks their parity.
  */
 
 import { maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
 import { RESIDUAL_SECRET, archiveMaskedLong, cleanForJevLong, maskResidualLines } from '../scripts/lib/jev-series-mask.mjs';
+import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS, PRIORITY_SHARE } from '../scripts/lib/jev-points.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -359,9 +361,6 @@ const USER_CHARS = 4000;
 // than the part that is used, so a secret that starts inside the used part is still seen whole.
 const MASK_SLACK_CHARS = 20000;
 const USER_MESSAGES = 3;
-// Mirror of POINT_DEFAULT_EXCERPT_CHARS.compaction in src/hooks/jev/config.ts: the longest string the
-// state holds (USER_CHARS), so the default bounds nothing the limits above do not already bound.
-export const DEFAULT_EXCERPT_CHARS = 4000;
 const MIN_TURNS_BETWEEN = 5;
 const WINDOW_REFRESH_TURNS = 20;
 const CONFIG_TTL_MS = 30000;
@@ -416,17 +415,8 @@ const BLOCK_TRACE_PREFIX = '[block moved at compaction: ';
 // The header of the files the traces of blocks name (once per compaction, the first row of the result): the traces carry the letter and the file name only.
 const TRACE_HEADER_PREFIX = '[compaction trace files: ';
 const BLOCK_LETTER = 'b';
-const PASTE_QUESTIONS = {
-  pasted: {
-    type: 'noul',
-    instructions:
-      'Is state.fragment.text entirely text that the user pasted from elsewhere (an answer of another AI, a document, a log, the output of a command), with no part of it written by the user themselves: no instruction to the assistant, decision, answer, opinion, comment, question, note, draft or message of their own?',
-    criteria: {
-      true: 'Everything in it is pasted material; nothing in it is the user\'s own writing.',
-      false: 'The user wrote at least a part of it (even one sentence or a comment between quotations), or it cannot be told.',
-    },
-  },
-};
+// The compaction questions of the judgment-point registry (scripts/lib/jev-points.mjs, hook variant): sent as they are.
+const COMPACTION_HOOK = JEV_POINTS.compaction.variants.hook;
 const DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 const JEV_MODEL = 'jev-latest';
 // Pause after a failed request, by status only (a response body is read only for the retry time of a
@@ -441,12 +431,8 @@ const NO_RESPONSE_TO_PAUSE = 3;
 const NO_RESPONSE_WINDOW_MS = 60_000;
 const FAILURES_TO_OPEN = 3;
 
-// Shared breaker and request limit: mirrors of the constants in scripts/lib/jev-breaker.mjs
-// (src/__tests__/jev-compaction-module.test.mjs locks the parity, with that library on the same files).
-// Seconds a breaker stays open when the response gives no usable Retry-After; a Retry-After above the
-// maximum is capped.
-const BREAKER_SECONDS = { transient: 60, account: 600, noResponse: 60 };
-const BREAKER_MAX_SECONDS = 1800;
+// Shared breaker and request limit: BREAKER_SECONDS and BREAKER_MAX_SECONDS come from the registry; the constants below are the
+// breaker's own, mirrors of scripts/lib/jev-breaker.mjs (src/__tests__/jev-compaction-module.test.mjs locks the parity, with that library on the same files).
 // A recorded no-response time further ahead of the clock than this is a corrupt line or a clock set back.
 const NO_RESPONSE_SKEW_MS = 5000;
 const SAME_OUTAGE_GAP_MS = 15 * 60_000;
@@ -462,36 +448,22 @@ const LOCK_POLL_MS = 5;
 const LOCK_CONFIRM_MS = 20;
 const LOCK_REFUSALS_TO_GIVE_UP = 3;
 const CLOCK_SLACK_MS = 60_000;
-// `compaction` is a medium-priority point: it may use this share of the minute's limit.
-const MEDIUM_SHARE = 0.85;
 const RETRY_BODY_MAX_CHARS = 2000;
 const APPEND_TRIES = 3;
 // One step of file work on the shared state may take this long before the request goes on without it.
 const SHARED_OP_MS = 3000;
 
-// Mirror of the `compaction` score question in src/hooks/jev/points.ts (criteria low to high).
-export const QUESTION_INSTRUCTIONS =
-  "How much will the tool result described under this question's name in state.results still be needed for further work on the user's task (state.task)? " +
-  'Judge whether further work will use it, not whether it was needed before.';
-export const QUESTION_CRITERIA = [
-  'Not needed: the work it served is finished, or the result is easy to reproduce (a file listing, repository status, a write confirmation, a result repeated later).',
-  'Probably not needed: background from which further work needs at most a conclusion already written in the conversation.',
-  'May be useful: details that further work may come back to.',
-  'Needed: data that further work relies on and that is nowhere else in the conversation (file contents before an edit, numbers for later calculations, findings, an error to fix).',
-];
 // The score question of one result. With OMC_JEV_COMPACT_QUESTION_NAME=1 the question text names the result's key in state.results (the keys
 // are not sent to the model otherwise), in the shape of the Typesafe documentation: instructions as {question, compare, focus}, criteria as
-// {what}. Off by default: the plain question above.
+// {what}. Off by default: the plain question of the registry.
 export function scoreQuestion(name, named) {
-  if (!named) return { type: 'score', instructions: QUESTION_INSTRUCTIONS, criteria: QUESTION_CRITERIA };
+  if (!named) return { type: 'score', instructions: COMPACTION_HOOK.main.instructions, criteria: COMPACTION_HOOK.main.criteria };
+  const { question, compare, focus } = COMPACTION_HOOK.mainNamedTemplate.instructions;
+  const withName = (text) => text.replaceAll('<NAME>', () => name);
   return {
     type: 'score',
-    instructions: {
-      question: `How much will the tool result \`results.${name}\` still be needed for further work on the user's task (\`task\`)?`,
-      compare: [`\`results.${name}\``, '`task`'],
-      focus: 'Judge whether further work will use it, not whether it was needed before.',
-    },
-    criteria: QUESTION_CRITERIA.map((what) => ({ what })),
+    instructions: { question: withName(question), compare: compare.map(withName), focus },
+    criteria: COMPACTION_HOOK.mainNamedTemplate.criteria.map((item) => ({ what: item.what })),
   };
 }
 
@@ -738,6 +710,8 @@ export function retryAfterMs(value, now = Date.now()) {
 /** A failed request: {kind, pauseMs?, noResponse?}. Status codes only; bodies are never read. */
 export function classifyFailure(result, now = Date.now()) {
   if (result.timeout) return { kind: 'timeout', noResponse: true };
+  // A request that never left the queue of the concurrency limit was skipped before it went out: a skip like a timeout for the caller, but no miss of the server (no pause, no no-response count).
+  if (result.queued) return { kind: 'timeout' };
   if (result.error?.invalid) return { kind: 'invalid_response' };
   const status = result.error && Number.isInteger(result.error.status) ? result.error.status : undefined;
   if (status === undefined) return { kind: 'no_response', noResponse: true };
@@ -808,6 +782,8 @@ function freshState() {
     // Following the private paths (privateByDirectory), by loop (an agent id, undefined for the main loop): the calls the last compaction held, and whether a shell call stood in it.
     dirCalls: new Map(), shellSeen: new Set(),
     sharedQueue: Promise.resolve(), compacting: 0, pausedUntil: 0, pauseReason: null, failedInRow: 0, noResponseAt: [], requests: 0,
+    // Requests of the module waiting for an answer right now, for OMC_JEV_COMPACT_MAX_PARALLEL: one slot per request, taken before the call and returned when the response promise settles or its caller's deadline passes, whichever comes first, with or without the limit (so a limit set later counts the open ones); a request over the limit waits for a slot within the deadline its caller passes (the request's own timeout capped by the deadline of the pass).
+    parallelOpen: 0, parallelWake: [],
     turnCount: 0, lastAttempt: -Infinity, hostCannot: false, compactWindow: undefined, windowTurn: -Infinity,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
@@ -816,6 +792,12 @@ function freshState() {
   };
 }
 let session = freshState();
+// The gate of OMC_JEV_COMPACT_MAX_PARALLEL, for the tests of the limit: how many requests of the module hold a slot right now (sent, not settled and not past the deadline of their caller), and how many wait for one.
+export const parallelGateOf = () => ({ open: session.parallelOpen, waiting: session.parallelWake.length });
+// The count of compactions that failed in a row (three of them stop the module for the session), for the tests of the queue.
+export const failedInRowOf = () => session.failedInRow;
+// The reason the next compaction is held back (undefined when none), for the tests of the queue.
+export const blockedReasonOf = ($, cfg) => blockedReason($, cfg, Date.now(), undefined);
 
 // The keys of readConfig's environment table that it read before the options of the token, agent, notification, paste and reply stages: the activation,
 // the breaker, the endpoint, the model, the state directory, the request limits, the own threshold, the private paths and the home directory.
@@ -865,6 +847,7 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_VERDICTS: await $.env.get('OMC_JEV_COMPACT_VERDICTS'),
     OMC_JEV_COMPACT_BLOCK_QUESTIONS: await $.env.get('OMC_JEV_COMPACT_BLOCK_QUESTIONS'),
     OMC_JEV_COMPACT_WINDOW_CHARS: await $.env.get('OMC_JEV_COMPACT_WINDOW_CHARS'),
+    OMC_JEV_COMPACT_MAX_PARALLEL: await $.env.get('OMC_JEV_COMPACT_MAX_PARALLEL'),
     OMC_JEV_COMPACT_FULL_INPUT: await $.env.get('OMC_JEV_COMPACT_FULL_INPUT'),
     OMC_JEV_COMPACT_OWNER_LAST: await $.env.get('OMC_JEV_COMPACT_OWNER_LAST'),
     OMC_JEV_COMPACT_ARCHIVE: await $.env.get('OMC_JEV_COMPACT_ARCHIVE'),
@@ -943,7 +926,9 @@ export async function readConfig($) {
     shared: mode === 'off' ? undefined : await sharedSettings(env, endpoint, homeForState),
     spoolDir: stateDir ? `${stateDir}/compaction-spool` : undefined,
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
-    excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS_COMPACTION, DEFAULT_EXCERPT_CHARS),
+    // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
+    maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
+    excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS_COMPACTION, POINT_DEFAULT_EXCERPT_CHARS.compaction),
     atPercent: fraction(env.OMC_JEV_COMPACT_AT_PERCENT, undefined, 1, 99),
     target: fraction(env.OMC_JEV_COMPACT_TARGET, DEFAULT_TARGET, 0.1, 0.9),
     tokenAccounting: String(env.OMC_JEV_COMPACT_TOKEN_ACCOUNTING ?? '').trim() === '1',
@@ -1027,9 +1012,9 @@ export function parseMaxRpm(raw) {
   return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
-/** Mirror of thresholdFor(limit, 'compaction'): a medium-priority point. */
+/** Mirror of thresholdFor(limit, 'compaction'): a medium-priority point, with the share of PRIORITY_SHARE.medium. */
 export function mediumThreshold(limit) {
-  return Math.max(1, Math.round(limit * MEDIUM_SHARE));
+  return Math.max(1, Math.round(limit * PRIORITY_SHARE.medium));
 }
 
 // {breaker, maxRpm, dir} for this endpoint and key, or undefined when neither OMC_JEV_BREAKER=1 nor
@@ -1352,9 +1337,9 @@ async function recordSharedFailureClass($, shared, failure, now) {
 }
 
 // A request that ended without a value (withDeadline's {timeout} or {error}), recorded with the shared
-// breaker, as one step of file work after the other.
+// breaker, as one step of file work after the other; a {queued} request never went out and says nothing about the endpoint.
 function recordSharedFailure($, cfg, result) {
-  if (!cfg.shared?.breaker || result.value) return Promise.resolve();
+  if (!cfg.shared?.breaker || result.value || result.queued) return Promise.resolve();
   return sharedStep($, () => writeSharedFailure($, cfg, result), undefined);
 }
 async function writeSharedFailure($, cfg, result) {
@@ -1373,15 +1358,18 @@ async function writeSharedFailure($, cfg, result) {
 }
 
 // Folds a minute file: a line "<token> <threshold>" is granted when fewer than <threshold> lines were
-// granted before it. With `token` the fold stops at that line. Returns {granted, ok} (ok undefined
-// when the token is absent or not given).
+// granted before it, and a line "-<token> 0" takes the grant of that token back (the release of a
+// request that gave up in the queue; a token the file never granted changes nothing). With `token` the
+// fold stops at that line. Returns {granted, ok} (ok undefined when the token is absent or not given).
 function foldMinute(text, token) {
   let granted = 0;
+  const grantedTokens = new Set();
   for (const line of String(text ?? '').split('\n')) {
     const [lineToken, thresholdText] = line.split(' ');
     if (!lineToken || thresholdText === undefined) continue;
+    if (lineToken[0] === '-' && grantedTokens.delete(lineToken.slice(1))) { granted -= 1; continue; }
     const ok = granted < Number(thresholdText);
-    if (ok) granted += 1;
+    if (ok) { granted += 1; grantedTokens.add(lineToken); }
     if (token !== undefined && lineToken === token) return { granted, ok };
   }
   return { granted, ok: undefined };
@@ -1406,17 +1394,28 @@ async function reserveRequest($, shared, now, deadline) {
     if (before.granted >= threshold) return { ok: false, count: before.granted, threshold, limit };
     const token = randomId();
     const { granted, ok } = foldMinute(await appendLine($, path, `${token} ${threshold}`), token);
-    if (ok === undefined) return { ok: true };
-    return { ok, count: granted, threshold, limit };
+    if (ok === undefined) return { ok: true, token };
+    return { ok, count: granted, threshold, limit, token };
   } catch {
     return { ok: true };
   }
 }
 
+// Gives a slot of the minute back that a request which gave up in the queue had reserved: the line
+// names the token whose grant the fold takes back, in the same per-minute file reserveRequest writes.
+// The minute may have rolled over since, and a line naming a token the file never granted is a no-op.
+// Never rejects.
+async function releaseRpmSlot($, shared, token) {
+  if (!shared?.maxRpm || !token) return;
+  await sharedStep($, () => appendLine($, `${shared.dir}/rpm-${minuteKey(Date.now())}`, `-${token} 0`), undefined);
+}
+
 // Admission of one request, right before the HTTP call: reserve the process cap atomically before
-// awaiting shared state, and release it if the breaker or shared limit refuses the request.
-// Returns {skip: {mode: 'circuit-open', breaker}} or {skip: {mode: 'cap', count, threshold, limit}}
-// when the request must not go out, {} otherwise.
+// awaiting shared state, and release it if the breaker or shared limit refuses the request. A request
+// that later gives up in the queue of the concurrency limit never goes out and gives both back
+// (releaseAdmission). Returns {skip: {mode: 'circuit-open', breaker}} or
+// {skip: {mode: 'cap', count, threshold, limit}} when the request must not go out, {} or {token} (the
+// slot of the minute, for the give-back) otherwise.
 async function admitRequest($, cfg, deadline) {
   if (Date.now() >= deadline) return { skip: { mode: 'deadline' } };
   if (cfg.maxRequests && session.requests >= cfg.maxRequests) return { skip: { mode: 'process-cap' } };
@@ -1438,7 +1437,17 @@ async function admitNow($, shared, deadline) {
   const slot = await reserveRequest($, shared, now, deadline);
   if (slot.expired) return { skip: { mode: 'deadline' } };
   if (!slot.ok) return { skip: { mode: 'cap', count: slot.count, threshold: slot.threshold, limit: slot.limit } };
-  return {};
+  return slot.token ? { token: slot.token } : {};
+}
+
+// Takes back what admission of a request took when it gave up in the queue of the concurrency limit and
+// never went out: the place of the process cap and, when shared RPM is on, the slot of the minute. Runs
+// once per admission.
+async function releaseAdmission($, cfg, admission) {
+  if (!admission || admission.released) return;
+  admission.released = true;
+  session.requests--;
+  await releaseRpmSlot($, cfg.shared, admission.token);
 }
 
 // Check if RPM capacity is available without reserving it (non-reserving peek).
@@ -3863,14 +3872,25 @@ export function pairingOk(original, built) {
   return subset(b.orphanResults, a.orphanResults) && subset(b.openCalls, a.openCalls) && subset(adjacencyBreaks(built), adjacencyBreaks(original));
 }
 
-// Resolves {value}, {timeout: true} or {error}; never rejects. $.clock.after is a timer, not the
-// hook's own time (only $.clock.sleep would be), and $.http.fetch time does not count either.
+// Resolves {value}, {timeout: true}, {queued: true} or {error}; never rejects. $.clock.after is a timer, not the
+// hook's own time (only $.clock.sleep would be), and $.http.fetch time does not count either. A promise marked
+// as queued (askJevQueued) that has no slot when this timer fires is answered as {queued: true}, not as a timeout
+// of the server, and is abandoned: it never sends later. A request already sent and still open when this timer fires is abandoned too: it gives its
+// slot back (askJev), and an answer that comes later is dropped. Without a timer ($.clock.after throws) nothing abandons the request: its slot returns
+// only when the response settles.
 function withDeadline($, promise, ms) {
   return new Promise((resolve) => {
     let settled = false;
     let timer;
     try {
-      timer = $.clock.after(ms, () => { if (!settled) { settled = true; resolve({ timeout: true }); } });
+      timer = $.clock.after(ms, () => {
+        if (!settled) {
+          settled = true;
+          const queued = promise?.queued === true;
+          promise?.abandon?.();
+          resolve(queued ? { queued: true } : { timeout: true });
+        }
+      });
     } catch { /* no timer: the request alone decides */ }
     promise.then(
       (value) => { if (!settled) { settled = true; try { timer?.cancel(); } catch { /* gone */ } resolve({ value }); } },
@@ -3886,13 +3906,73 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
 const wellFormed = (text) => (typeof text.toWellFormed === 'function' ? text.toWellFormed() : text.replace(LONE_SURROGATE, '\uFFFD'));
 export const wellFormedBody = (value) => JSON.stringify(value, (_key, v) => (typeof v === 'string' ? wellFormed(v) : v));
 
-async function askJev($, cfg, state, questions) {
-  const response = await $.http.fetch(cfg.endpoint, {
-    method: 'POST',
-    // The key goes to a remote endpoint only: a literal loopback address takes none.
-    headers: { 'content-type': 'application/json', ...(cfg.key && !isLoopbackJevEndpoint(cfg.endpoint) ? { authorization: `Bearer ${cfg.key}` } : {}) },
-    body: wellFormedBody({ model: cfg.model, state, questions }),
-  });
+// A waiter that had to wait sends only with QUEUE_MIN_SEND_MS of its deadline left: a slot that frees at the deadline of another request wakes the
+// queue at once, and a request sent with a few milliseconds left would time out and count against the server.
+const QUEUE_MIN_SEND_MS = 500;
+// askJev with the queue marker of withDeadline: a request that has no slot when its caller's timer fires never went out, so it is answered as
+// {queued: true}, not as a timeout of the server, and abandon() keeps it from sending later. A request that was already sent gives its slot back there.
+function askJevQueued($, cfg, state, questions, deadline) {
+  const note = { sent: false, abandoned: false };
+  const pending = askJev($, cfg, state, questions, deadline, note);
+  Object.defineProperty(pending, 'queued', { get: () => !note.sent });
+  Object.defineProperty(pending, 'abandon', { value: () => { note.abandoned = true; note.release?.(); } });
+  return pending;
+}
+
+async function askJev($, cfg, state, questions, deadline, note) {
+  // OMC_JEV_COMPACT_MAX_PARALLEL: every request takes a slot of the process while it waits for its answer (until the response settles or its caller's
+  // deadline passes), with or without the limit, so a limit set while a request is open counts that request. With the limit, a request over it waits for a free slot within the deadline its caller passed, which
+  // is the request's own timeout capped by the deadline of the pass. A waiter whose caller already gave up (note.abandoned, set when withDeadline
+  // answered it) or whose deadline passed sends nothing and never takes a slot: it is answered as queued by its caller. The waiter takes its own timer
+  // out of the queue with the deadline (only the release of a slot drains the queue otherwise, so behind a request that never settles a waiter would
+  // hold its frame and its request for good). The slot returns once: when the response promise settles, or when the caller's deadline passes (abandon),
+  // whichever comes first. A server that never answers gives its slot back at its own deadline, so it does not block the later requests of this process
+  // for good; the connection itself is not cancelled (the module passes the host no abort signal), so a late answer is dropped and the host may keep the connection.
+  // The gate is read once: a request that was open when register() started a new session returns its slot to the session it took it from.
+  const gate = session;
+  if (cfg.maxParallel) {
+    let waited = false;
+    while (gate.parallelOpen >= cfg.maxParallel) {
+      if (note.abandoned || Date.now() >= deadline) return new Promise(() => {});
+      waited = true;
+      await new Promise((done) => {
+        let timer;
+        const resolve = () => { try { timer?.cancel(); } catch { /* gone */ } done(); };
+        try {
+          timer = $.clock.after(deadline - Date.now(), () => {
+            const at = gate.parallelWake.indexOf(resolve);
+            if (at >= 0) gate.parallelWake.splice(at, 1);
+            resolve();
+          });
+        } catch { /* no timer: the wake of the queue alone decides */ }
+        gate.parallelWake.push(resolve);
+      });
+    }
+    if (note.abandoned || Date.now() >= deadline - (waited ? QUEUE_MIN_SEND_MS : 0)) return new Promise(() => {});
+  }
+  let held = true;
+  const release = () => {
+    if (!held) return;
+    held = false;
+    gate.parallelOpen--;
+    const wake = gate.parallelWake;
+    gate.parallelWake = [];
+    for (const resolve of wake) resolve();
+  };
+  gate.parallelOpen++;
+  note.sent = true;
+  note.release = release;
+  let response;
+  try {
+    response = await $.http.fetch(cfg.endpoint, {
+      method: 'POST',
+      // The key goes to a remote endpoint only: a literal loopback address takes none.
+      headers: { 'content-type': 'application/json', ...(cfg.key && !isLoopbackJevEndpoint(cfg.endpoint) ? { authorization: `Bearer ${cfg.key}` } : {}) },
+      body: wellFormedBody({ model: cfg.model, state, questions }),
+    });
+  } finally {
+    release();
+  }
   if (!response.ok) {
     const failure = new Error(`HTTP ${response.status}`);
     failure.status = response.status;
@@ -3945,10 +4025,11 @@ function jevUsageOf(answers) {
   return { model: meta?.model ?? null, input_tokens: meta?.usage?.input_tokens ?? null, output_tokens: meta?.usage?.output_tokens ?? null, cost_usd: null };
 }
 // The requests other than the scoring of results (the question about a pasted tag, the questions about blocks, the tie of the second round) add their entry, with its
-// `purpose`, to the record being written (cfg.usageRecord). A request that failed counts too.
+// `purpose`, to the record being written (cfg.usageRecord). A request that failed counts too; one that gave up in the queue never went out and counts no entry.
 function noteJevUsage(cfg, purpose, r) {
   const record = cfg.usageRecord;
   if (!record) return;
+  if (r.queued) { releaseJevUsage(cfg, r); return; } // its slot leaves the tracker, so no drain adds an entry either
   (record.jev_usage ??= []).push({ ...jevUsageOf(r.value), purpose });
   if (cfg.jevUsage) {
     if (costBasisOf(jevMetaOf(r.value)?.raw) === 'reported') record.cost_basis = 'reported';
@@ -3999,8 +4080,8 @@ async function drainJevUsage(record, pending, scoring = true, withCosts = false)
   if (!open.length) return;
   await Promise.all(open.map((s) => s.promise.catch(() => undefined)));
   const still = open.filter((s) => pending.slots.has(s));
-  const sent = still.filter((s) => s.purpose === undefined);
-  const others = still.filter((s) => s.purpose !== undefined).sort((a, b) => a.order - b.order);
+  const sent = still.filter((s) => s.purpose === undefined && !s.value?.queued); // a queued-out request never went out: no time and no entry
+  const others = still.filter((s) => s.purpose !== undefined && !s.value?.queued).sort((a, b) => a.order - b.order);
   if (sent.length) {
     // The scoring entries first, parallel to jev_ms, in batch order (the order in which the batches went out).
     record.jev_ms = sent.map((s) => (s.value?.ms ?? null));
@@ -4020,7 +4101,7 @@ async function drainJevUsage(record, pending, scoring = true, withCosts = false)
 // Score 0-1 from an answer on the four levels (0-3), else undefined.
 function scoreOf(answer) {
   const s = answer && typeof answer === 'object' ? answer.score : undefined;
-  return typeof s === 'number' && Number.isFinite(s) && s >= 0 && s <= QUESTION_CRITERIA.length - 1 ? s / (QUESTION_CRITERIA.length - 1) : undefined;
+  return typeof s === 'number' && Number.isFinite(s) && s >= 0 && s <= COMPACTION_HOOK.main.criteria.length - 1 ? s / (COMPACTION_HOOK.main.criteria.length - 1) : undefined;
 }
 
 // Every record names the module this process loaded: module_rev is the sha256 of the module file (the digest sha256sum prints), read
@@ -4311,11 +4392,12 @@ async function askPaste($, cfg, text, deadline) {
   const t0 = Date.now();
   if (t0 >= deadline) { session.requests--; return { held: true }; }
   const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
-  const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJev($, cfg, { fragment: { text, chars: text.length } }, PASTE_QUESTIONS), timeoutMs));
+  const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJevQueued($, cfg, { fragment: { text, chars: text.length } }, COMPACTION_HOOK.pastes, Math.min(deadline, t0 + timeoutMs)), timeoutMs));
+  if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
   noteJevUsage(cfg, 'pastes', r);
   const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
   if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
-  if (!r.value) { noteFailures([classifyFailure(r)], Date.now()); return {}; }
+  if (!r.value) { if (!r.queued) noteFailures([classifyFailure(r)], Date.now()); return {}; }
   const noul = r.value.pasted?.noul;
   return { p: typeof noul === 'boolean' ? Number(noul) : typeof noul === 'number' && noul >= 0 && noul <= 1 ? noul : undefined };
 }
@@ -5047,15 +5129,6 @@ const BLOCK_BACKGROUND_MS = 30000; // and it ends by then (no deadline of the tu
 const BLOCK_BACKGROUND_REQUEST_MS = 3000;
 const BLOCK_AUTHOR = { w: 'owner', a: 'assistant', g: 'agent', t: 'task_giver' };
 const BLOCK_KIND = { w: 'owner_message', a: 'assistant_reply', g: 'agent_report', t: 'task_giver_message' };
-const BLOCK_LEVELS = [
-  'Not needed: it concerns a finished task or none; only a trace with the file stays (the length, no start of the text).',
-  `Probably not needed: it concerns a finished, abandoned or no task; the start (${BLOCK_HEAD_CHARS} characters), the length and the file stay.`,
-  'May be useful: work on an open task may come back to its details; the block stays word for word.',
-  'Needed word for word: without its literal text an open task cannot be finished; the block stays word for word.',
-];
-const BLOCK_QUESTION = "Is the block still needed word for word for further work on the owner's tasks? What the owner asked for and decided in their messages is the direction of the agent's work. There is no task list in the state: open tasks are inferred from the owner's messages (`task` holds only the latest of them, earlier ones are among the blocks). `budget` is a signal of the size of the conversation against its limit, not an order to lower levels.";
-const BLOCK_FOCUS = 'Judge the effect on further work if only a trace and a file were left of the block. The rules of judging are in `block_rules`.';
-const BLOCK_RULES = `The fields of a block (author, pasted, length, age_turns, current_turn, in_tail, has_file, repeated, first_message, owner_style, row) are signals for your judgement, not rules; the author too: in the session of an agent the messages of the task giver (author task_giver) are the command of that session. Judge whether further work on the owner's tasks will use the literal text of the block, not whether it was needed before. The full text of the block stays in a file and in the transcript, so a mistake is cheap. The levels describe the effect: 3 the task cannot be finished without the literal text of the block, 2 work on the task may come back to its details, 1 the block concerns a finished, abandoned or no task and the start (${BLOCK_HEAD_CHARS} characters), the length and the file stay, 0 it concerns a finished task or none and only a trace with the file stays.`;
 // The version of the question: a verdict made under another wording is none (readBlockVerdicts), its block is asked again.
 function fnv(text, seed = 0x811c9dc5) {
   let h = seed;
@@ -5063,7 +5136,7 @@ function fnv(text, seed = 0x811c9dc5) {
   return h.toString(16).padStart(8, '0');
 }
 const contentHash = (text) => fnv(text) + fnv(text, 0x050c5d1f);
-const BLOCK_QUESTION_VERSION = contentHash([BLOCK_QUESTION, BLOCK_FOCUS, BLOCK_LEVELS.join('\n'), BLOCK_RULES].join('\0')).slice(0, 8);
+const BLOCK_QUESTION_VERSION = contentHash([COMPACTION_HOOK.blocks.question, COMPACTION_HOOK.blocks.focus, COMPACTION_HOOK.blocks.levels.join('\n'), COMPACTION_HOOK.blocks.rules].join('\0')).slice(0, 8);
 
 const BLOCK_FENCE = /^ {0,3}(```|~~~)/;
 // A line that starts a trace of this module or of the compaction (a removed call, pasted text, a moved reply or block, an agent message).
@@ -5237,7 +5310,7 @@ function planBlocks(cfg, messages, trimmed, api, queued, keepFrom, sessionId, ag
 const sessionMap = (map, sessionId, make) => { if (!map.has(sessionId)) map.set(sessionId, make()); return map.get(sessionId); };
 // The settings a verdict depends on besides the text: the private paths a block may not name (a verdict made under other ones is none, and its block is checked again).
 const blockSettings = (cfg) => contentHash(JSON.stringify(cfg.privatePaths ?? []));
-const validVerdict = (v, key, settings) => Boolean(v) && typeof v === 'object' && v.key === key && v.question_version === BLOCK_QUESTION_VERSION && v.settings === settings && Number.isInteger(v.level) && v.level >= 0 && v.level < QUESTION_CRITERIA.length;
+const validVerdict = (v, key, settings) => Boolean(v) && typeof v === 'object' && v.key === key && v.question_version === BLOCK_QUESTION_VERSION && v.settings === settings && Number.isInteger(v.level) && v.level >= 0 && v.level < COMPACTION_HOOK.main.criteria.length;
 
 // One call of `work` for each of `list`, BLOCK_FILE_PARALLEL at a time.
 async function inParallel(list, work) {
@@ -5297,17 +5370,17 @@ function chunksOf(text, size) {
 const jsonBytes = (text) => (text ? utf8Bytes(JSON.stringify(text)) : 0);
 // The question about one block, in the shape the documentation of the endpoint gives: the block and the task by their paths in backticks (`full`, the default). With
 // `shared` the wording and the levels stand once in the state of a request (`block_assessment`) and the question of a block names the block and the short names of the levels.
-const BLOCK_LEVEL_NAMES = BLOCK_LEVELS.map((what) => what.split(':')[0]);
+const BLOCK_LEVEL_NAMES = COMPACTION_HOOK.blocks.levels.map((what) => what.split(':')[0]);
 const sharedWording = (text) => text.replace(/\bthe block\b/, 'the block named in the question');
 function blockQuestion(name, mode = 'full') {
-  if (mode === 'shared') return { type: 'score', instructions: `Rate the block \`blocks.${name}\` by the question and the levels in \`block_assessment\`.`, criteria: BLOCK_LEVEL_NAMES };
+  if (mode === 'shared') return { type: 'score', instructions: COMPACTION_HOOK.blocks.sharedInstructionsTemplate.replaceAll('<NAME>', () => name), criteria: BLOCK_LEVEL_NAMES };
   return {
     type: 'score',
-    instructions: { question: BLOCK_QUESTION.replace('the block', `the block \`blocks.${name}\``), compare: [`\`blocks.${name}\``, '`task`'], focus: BLOCK_FOCUS },
-    criteria: BLOCK_LEVELS.map((what) => ({ what })),
+    instructions: { question: COMPACTION_HOOK.blocks.question.replace('the block', `the block \`blocks.${name}\``), compare: [`\`blocks.${name}\``, '`task`'], focus: COMPACTION_HOOK.blocks.focus },
+    criteria: COMPACTION_HOOK.blocks.levels.map((what) => ({ what })),
   };
 }
-const sharedAssessment = () => ({ block_assessment: { question: sharedWording(BLOCK_QUESTION), levels: BLOCK_LEVELS } });
+const sharedAssessment = () => ({ block_assessment: { question: sharedWording(COMPACTION_HOOK.blocks.question), levels: COMPACTION_HOOK.blocks.levels } });
 // The fields of one block (or one part of it) in the request.
 function blockFields(it, part) {
   const key = it.giver ? 't' : it.author;
@@ -5329,7 +5402,7 @@ function blockHeader(user, windowBytes, extra) {
 // [{state, questions, map: Map question -> {it, nr, z}}]
 function packBlockRequests(items, header, windowBytes, mode = 'full') {
   const shared = mode === 'shared';
-  const budget = Math.max(BLOCK_PART_MIN * 2, windowBytes - utf8Bytes(JSON.stringify(header)) - jsonBytes(BLOCK_RULES) - (shared ? utf8Bytes(JSON.stringify(sharedAssessment())) : 0) - 40);
+  const budget = Math.max(BLOCK_PART_MIN * 2, windowBytes - utf8Bytes(JSON.stringify(header)) - jsonBytes(COMPACTION_HOOK.blocks.rules) - (shared ? utf8Bytes(JSON.stringify(sharedAssessment())) : 0) - 40);
   const fixed = (it) => utf8Bytes(JSON.stringify(blockFields(it, { text: '', nr: 1, z: 2 }))) + utf8Bytes(JSON.stringify(blockQuestion('b999', mode))) + BLOCK_ITEM_OVERHEAD;
   const entries = [];
   for (const it of items) {
@@ -5358,7 +5431,7 @@ function packBlockRequests(items, header, windowBytes, mode = 'full') {
       blocks[q] = blockFields(en.it, en);
       questions[q] = blockQuestion(q, mode);
     });
-    return { state: { ...header, blocks, block_rules: BLOCK_RULES, ...(shared ? sharedAssessment() : {}) }, questions, map };
+    return { state: { ...header, blocks, block_rules: COMPACTION_HOOK.blocks.rules, ...(shared ? sharedAssessment() : {}) }, questions, map };
   });
 }
 
@@ -5392,7 +5465,8 @@ async function askBlockVerdicts($, cfg, items, opts) {
         const t0 = Date.now();
         const timeoutMs = Math.min(opts.requestMs, opts.deadline - t0);
         if (timeoutMs < 500) { session.requests--; results[k] = { skipped: true }; continue; }
-        const r = await trackJevUsage(cfg, 'blocks', withDeadline($, askJev($, cfg, requests[k].state, requests[k].questions), timeoutMs));
+        const r = await trackJevUsage(cfg, 'blocks', withDeadline($, askJevQueued($, cfg, requests[k].state, requests[k].questions, Math.min(opts.deadline, t0 + timeoutMs)), timeoutMs));
+        if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
         noteJevUsage(cfg, 'blocks', r);
         // Shared failure bookkeeping may finish later, but cannot extend the deadline.
         const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
@@ -5410,6 +5484,7 @@ async function askBlockVerdicts($, cfg, items, opts) {
     const redo = new Set();
     results.forEach((r, k) => {
       if (!r || r.skipped) return;
+      if (r.queued) return; // the request gave up in the queue and never went out: no attempt and no failure
       if (r.held) { stats.held++; return; }
       for (const en of requests[k].map.values()) started.add(en.it);
       stats.started++;
@@ -5420,9 +5495,9 @@ async function askBlockVerdicts($, cfg, items, opts) {
       }
       for (const [q, en] of requests[k].map) {
         const s = scoreOf(r.value[q]);
-        const scaled = s === undefined ? NaN : s * (QUESTION_CRITERIA.length - 1);
+        const scaled = s === undefined ? NaN : s * (COMPACTION_HOOK.main.criteria.length - 1);
         const level = Math.round(scaled); // a fractional score rounds to the nearest level; the verdicts of the field made before the whole-number check existed show exactly these level bands
-        if (!(level >= 0 && level < QUESTION_CRITERIA.length)) continue; // no number, out of the scale, or a failed request still gives no verdict
+        if (!(level >= 0 && level < COMPACTION_HOOK.main.criteria.length)) continue; // no number, out of the scale, or a failed request still gives no verdict
         const row = levels.get(en.it) ?? { done: 0, z: en.z, max: -1, noul: 0 };
         row.done++;
         row.max = Math.max(row.max, level);
@@ -5454,7 +5529,7 @@ async function askBlockVerdicts($, cfg, items, opts) {
     for (const v of files) cache.set(v.key, v);
     stats.written = await writeBlockVerdicts($, cfg, opts.sessionId, files, opts.writeDeadline ?? opts.deadline);
   }
-  const sent = [...started].map((it) => it.key); // the blocks whose requests really went out: a held, skipped, cancelled or out-of-time one is not here
+  const sent = [...started].map((it) => it.key); // the blocks whose requests really went out: a held, skipped, cancelled, queued-out or out-of-time one is not here
   return { verdicts, stats, sent };
 }
 
@@ -5599,7 +5674,7 @@ export function withheldWithCopies(messages, cfg, marks, deadline) {
 // withholds (ctx.withheld: a function that gives their texts when a block is there to check; such a block loses a verdict made earlier, so no question and no file gets its words).
 // ctx: user (userTask), deadline, requestMs, minAge (only blocks that lived this many turns), low, cancel, writeDeadline, extra (fields of the header). Returns the counts; never rejects.
 // A block whose request really went out and got no verdict counts an attempt and waits blockRetryMs (four times the last interval per failed attempt, at most blockRetryMaxMs) before
-// it is asked about again; a request held back, skipped, cancelled or out of time is no attempt, and an answered block loses its counter.
+// it is asked about again; a request held back, skipped, cancelled, queued out or out of time is no attempt, and an answered block loses its counter.
 async function ensureBlockVerdicts($, cfg, plan, ctx) {
   const sessionId = plan.sessionId;
   const stats = { items: plan.items.length, aged: 0, eligible: 0, known: 0, secret: 0, unchecked: 0, too_long: 0, too_short: 0, deferred: 0, attempts: 0 };
@@ -5645,7 +5720,7 @@ async function ensureBlockVerdicts($, cfg, plan, ctx) {
     });
     for (const [key, v] of run.verdicts) { plan.verdicts.set(key, v); askState.delete(key); } // an answered block loses its counter
     let counted = 0;
-    for (const key of run.sent) { // only requests that really went out count as attempts; a held, skipped, cancelled or out-of-time one does not
+    for (const key of run.sent) { // only requests that really went out count as attempts; a held, skipped, cancelled, queued-out or out-of-time one does not
       if (run.verdicts.has(key)) continue;
       const st = askState.get(key) ?? { attempts: 0 };
       st.attempts += 1;
@@ -6013,7 +6088,7 @@ async function askTie($, cfg, group, ctx) {
       : { ...blockFields(x.item, { text: x.item.body, nr: 1, z: 1 }) });
   const windowBytes = windowBytesOf(cfg);
   const header = blockHeader(ctx.user, windowBytes, { f2: { goal_tokens: Math.round(ctx.goal), to_remove_tokens: Math.round(ctx.restNeed), ...(ctx.rateOnly ? {} : { tie_group: true }) } });
-  const budget = Math.max(BLOCK_PART_MIN * 2, windowBytes - utf8Bytes(JSON.stringify(header)) - jsonBytes(BLOCK_RULES) - 40);
+  const budget = Math.max(BLOCK_PART_MIN * 2, windowBytes - utf8Bytes(JSON.stringify(header)) - jsonBytes(COMPACTION_HOOK.blocks.rules) - 40);
   const requests = [];
   let cur;
   for (const n of named) {
@@ -6044,13 +6119,14 @@ async function askTie($, cfg, group, ctx) {
       const questions = {};
       for (const { n, fields } of req.items) {
         items[n.name] = fields;
-        questions[n.name] = { type: 'score', instructions: `${F2_QUESTION} The item is \`items.${n.name}\`.`, criteria: BLOCK_LEVELS.map((what) => ({ what })) };
+        questions[n.name] = { type: 'score', instructions: `${F2_QUESTION} The item is \`items.${n.name}\`.`, criteria: COMPACTION_HOOK.blocks.levels.map((what) => ({ what })) };
       }
-      const r = await trackJevUsage(cfg, 'second_round', withDeadline($, askJev($, cfg, { ...header, items, block_rules: BLOCK_RULES }, questions), timeoutMs));
+      const r = await trackJevUsage(cfg, 'second_round', withDeadline($, askJevQueued($, cfg, { ...header, items, block_rules: COMPACTION_HOOK.blocks.rules }, questions, Math.min(ctx.deadline, t0 + timeoutMs)), timeoutMs));
+      if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
       noteJevUsage(cfg, 'second_round', r);
       const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
       if (Date.now() < ctx.deadline) await withDeadline($, recording, ctx.deadline - Date.now());
-      if (!r.value) { failures.push(classifyFailure(r)); continue; }
+      if (!r.value) { if (!r.queued) failures.push(classifyFailure(r)); continue; }
       for (const { n } of req.items) { const s = scoreOf(r.value[n.name]); if (s !== undefined) n.x.score = s; }
     }
   };
@@ -7550,7 +7626,8 @@ async function decide($, e, cfg, record, started, pending) {
     if (t0 >= deadline) { session.requests--; held = { mode: 'deadline' }; break; }
     const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
     runs.push(trackJevUsage(cfg, undefined,
-      withDeadline($, askJev($, cfg, state, questions), timeoutMs).then(async (r) => {
+      withDeadline($, askJevQueued($, cfg, state, questions, Math.min(deadline, t0 + timeoutMs)), timeoutMs).then(async (r) => {
+        if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
         // Shared failure bookkeeping may finish later, but cannot extend this decision's budget.
         const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
         if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
@@ -7587,12 +7664,13 @@ async function decide($, e, cfg, record, started, pending) {
       : readBlockVerdicts($, cfg, record.session_id, blockPlan.items.map((it) => it.key), deadline).then((known0) => { for (const [key, v] of known0) blockPlan.verdicts.set(key, v); return { known: known0.size }; }, () => ({ error: 1 }));
   }
   const [results, , blockAsked] = await Promise.all([Promise.all(runs), pasted?.asks, blocksAsk]);
-  record.jev_ms = results.map((r) => r.ms);
+  const sent = results.filter((r) => !r.queued); // a request that gave up in the queue never went out: no time and no entry
+  record.jev_ms = sent.map((r) => r.ms);
   // The scoring entries first, parallel to jev_ms, then those of the other requests in the order in which they ended.
-  record.jev_usage = [...results.map((r) => jevUsageOf(r.value)), ...(record.jev_usage ?? [])];
+  record.jev_usage = [...sent.map((r) => jevUsageOf(r.value)), ...(record.jev_usage ?? [])];
   releaseScoringUsage(cfg); // their entries are in the record now
   if (cfg.jevUsage) {
-    record.cost_basis = results.some((r) => costBasisOf(jevMetaOf(r.value)?.raw) === 'reported') ? 'reported' : (record.cost_basis ?? 'unknown');
+    record.cost_basis = sent.some((r) => costBasisOf(jevMetaOf(r.value)?.raw) === 'reported') ? 'reported' : (record.cost_basis ?? 'unknown');
   }
   let answered = 0;
   const failures = [];
@@ -7603,14 +7681,16 @@ async function decide($, e, cfg, record, started, pending) {
       if (s === undefined) c.score = UNRATED_SCORE;
       else { c.score = s; c.answered = true; answered++; }
     }
-    if (!r.value) failures.push(classifyFailure(r));
+    // A request that gave up in the queue never went out: it is no failure of the endpoint, and its questions stay out of the share below.
+    if (!r.value && !r.queued) failures.push(classifyFailure(r));
   }
   record.requests_ok = results.filter((r) => r.value).length;
   record.answered = answered;
   if (failures.length) {
     record.failure = failures.map((f) => f.kind).join(',');
     noteFailures(failures, Date.now());
-    if (!asked.length || answered / asked.length < PARTIAL_OK) {
+    const sentAsked = asked.length - results.reduce((n, r) => (r.queued ? n + r.batch.length : n), 0);
+    if (answered / sentAsked < PARTIAL_OK) {
       // Only a compaction that ends in the summary because of a refused batch is remembered; one that went on with the other batches is not.
       if (results.some((r) => !r.value && BATCH_REFUSED_STATUSES.includes(r.error?.status))) {
         session.batchRefusedUntil.set(refusedKey(record.session_id, e.agentId), Date.now() + BATCH_REFUSED_MS);
@@ -7622,6 +7702,8 @@ async function decide($, e, cfg, record, started, pending) {
       return { fallback: failures.every((f) => f.kind === 'timeout') ? 'timeout' : 'jev_error' };
     }
   }
+  // Every batch gave up in the queue: nothing went out, so the counter neither grows nor resets.
+  if (results.length && results.every((r) => r.queued)) return { fallback: 'timeout' };
   session.failedInRow = 0;
   if (held?.mode === 'deadline') return { fallback: 'timeout' };
 
