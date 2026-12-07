@@ -6808,6 +6808,28 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     }
   });
 
+  it('a group that a pipe or `&` follows runs in a subshell, so the PATH it sets is gone after it: the command after it is read with the PATH of the session (not read to its end); a group followed by && keeps the PATH, and that program is the same file', () => {
+    const f = nearLimit('group-pipe-path', 50);
+    const hooks = join(f.dir, 'hooks');
+    mkdirSync(hooks);
+    const text = '# a hook of another tool\n';
+    const file = join(hooks, 'audit');
+    writeFileSync(file, text, 'utf8');
+    for (const command of [`{ PATH=${hooks}; } | cat; audit`, `{ PATH=${hooks}; } & audit`]) {
+      writeBeside(f, command);
+      for (const key of ['state_file', 'pause_file', 'log_file']) {
+        writeConfig(f, { [key]: file });
+        expectUnread(runSync(GUARD, guardArgs(f, ['--once'])), key, `${command} as ${key}`);
+        expect(readText(file), `${command} as ${key}: the file is intact`).toBe(text);
+      }
+    }
+    writeBeside(f, `{ PATH=${hooks}; } && audit`);
+    writeConfig(f, { state_file: file });
+    const r = runSync(GUARD, guardArgs(f, ['--once']));
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr).toMatch(/are the same file/);
+  });
+
   it('a file of the guard that a command of settings.json runs from a PATH directory before the program of its name is refused at the threshold too: the guard writes no pause and no state there, and logs why', async () => {
     const f = nearLimit('shadow-at-threshold', 50);
     const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the command that holds no file of the guard yet
