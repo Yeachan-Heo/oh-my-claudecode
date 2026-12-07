@@ -17,7 +17,7 @@ import { parseJevConfig, type JevConfig } from '../../hooks/jev/config.js';
 import { serializeQuestions } from '../../hooks/jev/client.js';
 import type { JevQuestions } from '../../hooks/jev/types.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
-import { displayEndpoint, jevEnvironment, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownLine, shownUnlessKey, holdsPartOfKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
+import { displayEndpoint, jevEnvironment, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownLine, shownUnlessKey, holdsPartOfKey, withholdKeyFragments, type JevPointStatus, type JevRegistry, type JevSettingsFile } from './jev-status.js';
 
 const PROBE_QUESTIONS: JevQuestions = {
   probe: {
@@ -246,9 +246,18 @@ function modelCheck(model: string, outcome: ProbeOutcome, enabled: JevPointStatu
  * The checks of the Jev configuration. The probe runs only when every
  * condition holds: a key, Jev not switched off, one enabled point, and an
  * endpoint that may receive the key. Otherwise the probe and model checks are
- * skipped and say why.
+ * skipped and say why. A settings file that is unreadable (settingsFile.state) leaves the configuration unknown: the
+ * diagnosis throws with the file named, and makes no check.
  */
-export async function diagnoseJev(env: NodeJS.ProcessEnv, fetchFn: typeof fetch, registry?: JevRegistry): Promise<JevCheck[]> {
+export async function diagnoseJev(
+  env: NodeJS.ProcessEnv,
+  fetchFn: typeof fetch,
+  registry?: JevRegistry,
+  settingsFile: JevSettingsFile | null = null,
+): Promise<JevCheck[]> {
+  if (settingsFile?.state === 'unreadable') {
+    throw new Error(`settings file ${settingsFile.path} cannot be read, or is not a JSON object whose env block, if any, is an object`);
+  }
   const config = parseJevConfig(env, keyCheckedWarning(env));
   return withholdKeyFragments(await checksOf(config, env, fetchFn, registry), config.apiKey);
 }
@@ -306,23 +315,28 @@ function renderChecks(checks: JevCheck[], apiKey: string | null): string {
 }
 
 /**
- * `omc doctor jev`. A problem found is a warning, as in `doctor team-routing`:
- * the exit code is 0, and 1 only when the configuration cannot be read.
- * The variables are the process environment, then the env block of settings.json (see jevEnvironment).
+ * `omc doctor jev`. A problem found is a warning, as in `doctor team-routing`: the exit code is 0. The exit code is 1
+ * only when the configuration cannot be read: an unreadable settings file (see diagnoseJev), or a configuration that
+ * cannot be loaded. Without `env` the variables are read as the hooks read them (jevEnvironment: the process environment,
+ * then the env block of settings.json), and the state of that settings file is carried into the diagnosis. A given `env`
+ * is used as it is, and no settings file is read.
  */
 export async function doctorJevCommand(
   options: { json?: boolean },
-  env: NodeJS.ProcessEnv = jevEnvironment(process.env).env,
+  env?: NodeJS.ProcessEnv,
   fetchFn: typeof fetch = fetch,
 ): Promise<number> {
+  const source: { env: NodeJS.ProcessEnv; settingsFile: JevSettingsFile | null } =
+    env === undefined ? jevEnvironment(process.env) : { env, settingsFile: null };
+  const apiKey = source.env.TYPESAFE_API_KEY || null;
   let checks: JevCheck[];
   try {
-    checks = await diagnoseJev(env, fetchFn);
+    checks = await diagnoseJev(source.env, fetchFn, undefined, source.settingsFile);
   } catch (err) {
-    const detail = withholdKeyFragments(err instanceof Error ? err.message : String(err), env.TYPESAFE_API_KEY || null);
+    const detail = withholdKeyFragments(err instanceof Error ? err.message : String(err), apiKey);
     console.error(`[OMC] Failed to load Jev configuration: ${detail}`);
     return 1;
   }
-  console.log(options.json ? JSON.stringify({ checks }, null, 2) : renderChecks(checks, env.TYPESAFE_API_KEY || null));
+  console.log(options.json ? JSON.stringify({ checks }, null, 2) : renderChecks(checks, apiKey));
   return 0;
 }

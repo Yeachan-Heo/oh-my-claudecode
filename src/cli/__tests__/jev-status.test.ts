@@ -252,6 +252,28 @@ describe('jevEnvironment', () => {
     });
   });
 
+  it.each([
+    ['is a JSON array', '[]'],
+    ['is a JSON string', '"env"'],
+    ['is null', 'null'],
+    ['has an env block that is an array', JSON.stringify({ env: [KEY] })],
+    ['has an env block that is null', JSON.stringify({ env: null })],
+  ])('reports a settings file that %s as unreadable, and reads none of its variables', (_case, content) => {
+    writeFileSync(settingsPath(), content);
+    expect(jevEnvironment({ OMC_JEV: 'intent' }, settingsPath())).toEqual({
+      env: { OMC_JEV: 'intent' },
+      settingsFile: { path: settingsPath(), state: 'unreadable' },
+    });
+  });
+
+  it('reads a settings file without an env block as read', () => {
+    writeFileSync(settingsPath(), JSON.stringify({ omcHud: {} }));
+    expect(jevEnvironment({ OMC_JEV: 'intent' }, settingsPath())).toEqual({
+      env: { OMC_JEV: 'intent' },
+      settingsFile: { path: settingsPath(), state: 'read' },
+    });
+  });
+
   it('reports a missing settings file as not found, and a broken one as unreadable, with the process environment alone', () => {
     expect(jevEnvironment({ OMC_JEV: 'intent' }, settingsPath())).toEqual({
       env: { OMC_JEV: 'intent' },
@@ -262,6 +284,22 @@ describe('jevEnvironment', () => {
       env: { OMC_JEV: 'intent' },
       settingsFile: { path: settingsPath(), state: 'unreadable' },
     });
+  });
+});
+
+describe('the status when the settings file cannot be read', () => {
+  it('shows the unreadable settings file in the text and in the JSON, and exits 0 with the key missing', async () => {
+    const settingsFilePath = join(dir, 'claude', 'settings.json');
+    mkdirSync(settingsFilePath, { recursive: true });
+    stubJevEnv({});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    expect(await jevStatusCommand({})).toBe(0);
+    expect(await jevStatusCommand({ json: true })).toBe(0);
+
+    const [text = '', json = ''] = logSpy.mock.calls.map((call) => String(call[0]));
+    expect(text).toContain(`Settings file: ${settingsFilePath} (unreadable)`);
+    expect(JSON.parse(json)).toMatchObject({ apiKey: 'missing', settingsFile: { path: settingsFilePath, state: 'unreadable' } });
   });
 });
 
