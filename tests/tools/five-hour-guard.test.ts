@@ -4487,6 +4487,62 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
+  it('a PATH that a command gives its program is every directory the scan looks in for it, in each form (a standalone PATH=dir:dir2; prog, a prefix, export, two assignments in turn, a $PATH after a PATH given before it): a file of the guard that exists there is the same file as the program of another hook, one that does not exist yet is shadowed; an empty entry is the directory of the session, which a cd names; a $PATH that no PATH gives before it is a PATH that is not known; a program outside those directories is read as before', () => {
+    const f = fixture('path-shadow-every-form', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const hooks = join(f.dir, 'hooks');   // a directory of the PATH of the other hook, with its program in it
+    const usr = join(f.dir, 'usr-bin');   // the next directory of that PATH
+    const shadow = join(f.dir, 'shadow-bin');   // a directory of that PATH that holds no file of the guard yet
+    const guard = join(f.dir, 'guard');   // a directory that no PATH of the command names
+    mkdirSync(hooks);
+    mkdirSync(usr);
+    mkdirSync(shadow);
+    mkdirSync(guard);
+    const text = '# the program of another hook\n';
+    const audit = join(hooks, 'fhg-audit');
+    writeFileSync(audit, text, 'utf8');
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const settings = (command: string) => JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } });
+    const start = (command: string, config: Record<string, string>) => {
+      writeFileSync(f.settings, settings(command), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings, ...config }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    // the PATH that the command gives holds the directory of the program: the file of the guard is that program, the same file
+    const same = [`PATH=${hooks}:${usr}; fhg-audit`, `PATH=${hooks}:${usr} fhg-audit`, `export PATH=${hooks}:${usr}; fhg-audit`, `PATH=${usr}; PATH=${hooks}:$PATH; fhg-audit`];
+    for (const command of same) {
+      for (const key of ['log_file', 'state_file', 'pause_file']) {
+        const r = start(command, { [key]: audit });
+        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
+        expect(r.stderr, `${command} as ${key}`).toContain(`"${key}" (${audit}) and "program of another hook" (${audit}) are the same file`);
+        expect(readText(audit), `${command} as ${key}: the program is intact`).toBe(text);
+      }
+    }
+    // a file of the guard in a directory of such a PATH that does not exist yet is shadowed: nothing is there to lose, the guard starts and warns
+    const missing = join(shadow, 'fhg-audit');
+    for (const command of [`PATH=${shadow}:${usr}; fhg-audit`, `PATH=${shadow}:${usr} fhg-audit`, `cd ${shadow}; PATH=:${usr} fhg-audit`]) {
+      const r = start(command, { state_file: missing });
+      expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
+      expect(r.stdout, command).toMatch(/WARNING \(hook-unread\)/);
+      expect(existsSync(missing), `${command}: nothing is written at start`).toBe(false);
+    }
+    // a $PATH that no PATH gives before it is the PATH of the session, which the guard does not have: the program is not read to its end
+    for (const command of [`PATH=$PATH:${hooks}; fhg-audit`, `PATH=${hooks}:$PATH; fhg-audit`, `PATH=$PATH:${hooks} fhg-audit`]) {
+      for (const key of ['log_file', 'state_file', 'pause_file']) expectUnread(start(command, { [key]: audit }), key, `${command} as ${key}`);
+      expect(readText(audit), `${command}: the program is intact`).toBe(text);
+    }
+    // an empty entry is the directory of the session: where no cd names one, the PATH is not known; where a cd moved there, that directory is looked in
+    for (const key of ['log_file', 'state_file', 'pause_file']) {
+      expectUnread(start(`PATH=:${usr} fhg-audit`, { [key]: audit }), key, `PATH=:${usr} fhg-audit as ${key}`);
+      const r = start(`cd ${hooks}; PATH=:${usr} fhg-audit`, { [key]: audit });
+      expect(r.status, `cd hooks; PATH=:usr as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, `cd hooks; PATH=:usr as ${key}`).toContain(`"${key}" (${audit}) and "program of another hook" (${audit}) are the same file`);
+    }
+    expect(readText(audit), 'the empty entry: the program is intact').toBe(text);
+    // a program outside those directories is read as before: another name, or a file of the guard in a directory that no PATH of the command names
+    expect(start(`PATH=${hooks}:${usr}; fhg-other`, { state_file: join(guard, 'fhg-audit') }).status, 'a program that no file of the guard has').toBe(0);
+    expect(start(`PATH=${usr}; fhg-audit`, { state_file: join(guard, 'fhg-audit') }).status, 'a file of the guard in a directory that no PATH names').toBe(0);
+  });
+
   it('a PATH= word that stands after the program of a simple command is an argument, not the PATH of that program: the guard cannot tell which file a bare name runs and keeps the file, while a PATH= word in front of the program, also after env, settles it as before', () => {
     const f = fixture('foreign-path-argument', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project-bin');   // on the PATH of the session only
