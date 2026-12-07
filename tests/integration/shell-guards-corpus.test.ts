@@ -325,6 +325,15 @@ describe('shell guards corpus', () => {
     expect(fromCasesTxt.length).toBe(headers.length);
     expect(new Set(fromCasesTxt.map((c) => c.id))).toEqual(new Set(headers.map((c) => c.id)));
 
+    // The command text of every cases.txt case matches the corpus as well, so an edited command
+    // that keeps its id cannot leave the corpus replaying the stale command. Only trailing
+    // whitespace is ignored: a cases.txt block runs to the next `=== ` header and the corpus
+    // stores the bare command.
+    const headerCommands = new Map(headers.map((h) => [h.id, h.command]));
+    for (const c of fromCasesTxt) {
+      expect(c.command.trimEnd(), `${c.id} command`).toBe(headerCommands.get(c.id)!.trimEnd());
+    }
+
     // The decision and split shape of the corpus: which guards are recorded for which shell, and
     // the not-observable note for permission-handler.
     for (const c of corpus.cases) {
