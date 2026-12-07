@@ -265,6 +265,13 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash('echo "${l%$\'\\r\'}"').errors).toEqual([]);
     // Unquoted, the operand is a command's ANSI-C word, as before: no error.
     expect(tokenizeBash("echo ${x:-$'a$b'}").errors).toEqual([]);
+    expect(tokenizeBash("echo $'a\\nb'").errors).toEqual([]);
+    expect(tokenizeBash('echo ${x:-default}').errors).toEqual([]);
+    // The forms of the family: a substitution in the ANSI-C operand of :+, :?, % and nested ${...} in a here-document body is refused as well.
+    expect(tokenizeBash("cat <<EOF\n${x:+$'$(git push origin main)'}\nEOF").errors).toContainEqual(expect.objectContaining({ kind: 'ambiguous', what: "$'" }));
+    expect(tokenizeBash("cat <<EOF\n${x:?$'$(git push origin main)'}\nEOF").errors).toContainEqual(expect.objectContaining({ kind: 'ambiguous', what: "$'" }));
+    expect(tokenizeBash("cat <<EOF\n${x%$'$(git push origin main)'}\nEOF").errors).toContainEqual(expect.objectContaining({ kind: 'ambiguous', what: "$'" }));
+    expect(tokenizeBash("cat <<EOF\n${x:-${y:-$'$(git push origin main)'}}\nEOF").errors).toContainEqual(expect.objectContaining({ kind: 'ambiguous', what: "$'" }));
   });
 
   it('refuses a $((...)) in double quotes whose $\'...\' holds structure, though both readings of its end agree', () => {

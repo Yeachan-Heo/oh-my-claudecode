@@ -501,6 +501,9 @@ describe('git-guardrails hook', () => {
     "echo $(( $'()' ))",
     "cat <<'EOF'\n${x:-$'$(git push origin main)'}\nEOF",
     "cat <<\"EOF\"\n${x:-$'$(git push origin main)'}\nEOF",
+    // Outside a here-document and quotes, an ANSI-C word is an argument as before, and a parameter default with no quote is plain text.
+    "echo $'a\\nb'",
+    'echo ${x:-default}',
   ];
 
   it.each(allowed)('allows %s', async (command) => {
@@ -595,6 +598,14 @@ describe('git-guardrails hook', () => {
     ["cat <<EOF\n${x/$'$(git push origin main)'/y}\nEOF", 'ambiguous arithmetic end to inspect'],
     ["cat <<EOF\n${x:-${y:-$'$(git push origin main)'}}\nEOF", 'ambiguous arithmetic end to inspect'],
     ["cat <<EOF\n$[ $'$(git push origin main)' ]\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n$(( $'$(git push origin main)' ))\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x:+$'$(git push origin main)'}\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x:?$'$(git push origin main)'}\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x%$'$(git push origin main)'}\nEOF", 'ambiguous arithmetic end to inspect'],
+    // The plain apostrophe is data in an unquoted here-document body and in double quotes too: the substitution between the apostrophes runs,
+    // and the second detector reads it as a substitution, so the label is the push's own.
+    ["cat <<EOF\n${x:-'$(git push origin main)'}\nEOF", 'git push'],
+    ['echo "${x:-\'$(git push origin main)\'}"', 'git push'],
     // Over-block, no push here: a structure character in such a word refuses the text too.
     ['echo "${x:-$\'a$b\'}"', 'ambiguous arithmetic end to inspect'],
   ])('blocks %s', async (command, label) => {
