@@ -287,10 +287,18 @@ jobs:
           brew install bash
           echo "$(brew --prefix bash)/bin" >> "$GITHUB_PATH"
 
+      # the checks stop the job when the PATH has no Bash 5, when the UTF-8 locale is missing, or when the locale does not encode the e-acute of
+      # the Bash quote test (c3 a9): with a locale other than UTF-8 the test would get other bytes and fail for another reason
       - name: Show the shells and the locale
+        env:
+          LC_ALL: en_US.UTF-8
         run: |
+          command -v bash
           bash --version
+          bash -c '[ "${BASH_VERSINFO[0]}" -ge 5 ]'
+          locale -a | grep -x 'en_US.UTF-8'
           locale
+          [ "$(printf '%s' $'\u00e9' | od -An -tx1 | tr -d ' ')" = c3a9 ]
 
       - name: Run five-hour guard tool tests
         env:
