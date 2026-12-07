@@ -170,6 +170,38 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash('(\\\n( 1 ))').errors).toContainEqual({ kind: 'ambiguous', what: '((', start: 0 });
   });
 
+  it("refuses a backslash-newline between $ and an apostrophe as ambiguous: bash joins them and reads $'...' as ANSI-C", () => {
+    // Joined, bash reads the ANSI-C word $'...' with two escaped quotes, so the $(git push origin main) after it is a live substitution.
+    expect(tokenizeBash("echo $\x5c\n'\x5c'\x5c'' $(git push origin main) \x5c'").errors).toContainEqual({ kind: 'ambiguous', what: "$'", start: 5 });
+    expect(tokenizeBash("echo $'\x5c'\x5c''").errors).toEqual([]);
+  });
+
+  it('ends $((...)) and (( )) at the end of the text as ambiguous, and reads a ) in backticks or a backslash-escaped ) the same in both readings', () => {
+    expect(tokenizeBash('echo $((1+2)').errors).toContainEqual({ kind: 'ambiguous', what: '$((', start: 5 });
+    expect(tokenizeBash('((x').errors).toContainEqual({ kind: 'ambiguous', what: '((', start: 0 });
+    expect(tokenizeBash("echo $(( `echo ')'` ))").errors).toEqual([]);
+    expect(tokenizeBash("echo $(( a\x5c)) $(git push origin main) ))").errors).toEqual([]);
+  });
+
+  it('charges every (( ... )) and $((...)) scan of one text to one budget: the expression that runs past it is ambiguous', () => {
+    // Each expression is 1997 characters: $((, 1990 spaces, 1)) and a space. Its two readings read 1992 characters each, so the budget of 200000
+    // pays for 50 of them (50 x 3984). The 51st has 800 characters left, cannot end there, and is ambiguous at its '$'.
+    const expression = `$((${' '.repeat(1990)}1)) `;
+    expect(tokenizeBash(`echo ${expression.repeat(60)}`).errors).toContainEqual({ kind: 'ambiguous', what: '$((', start: 5 + 50 * 1997 });
+  });
+
+  it('reads nested backticks with (( ) and $[ openers on the budget of the whole text: the nest is ambiguous and finishes fast', () => {
+    // Six levels. Each text holds openers that read to its end (no ')' or ']' anywhere), then the next text, escaped as bash escapes it inside another backtick.
+    const escape = (s: string) => s.replace(/[\x5c`]/g, '\x5c$&');
+    let text = 'echo done';
+    for (let level = 0; level < 6; level++) text = '(( $[ '.repeat(8) + '`' + escape(text) + '`';
+    const started = Date.now();
+    const parsed = tokenizeBash(text);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(parsed.errors).toContainEqual(expect.objectContaining({ kind: 'ambiguous' }));
+    expect(parsed.errors.some((e: { kind: string }) => e.kind === 'too-deep')).toBe(false);
+  });
+
   it('takes a nest of substitutions past the tokenizer limit as too-deep', () => {
     const deep = tokenizeBash(`echo ${'$('.repeat(65)}x${')'.repeat(65)}`);
     expect(deep.errors.some((e: { kind: string }) => e.kind === 'too-deep')).toBe(true);
