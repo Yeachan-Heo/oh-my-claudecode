@@ -826,6 +826,15 @@ def word_pieces(word, assigned):
     return list(dict.fromkeys(pieces))
 
 
+def entry_in(directory, entry):
+    """The spellings of a relative PATH entry under a directory that the command names: the entry joined to it and normalised (`./` and `//` cut,
+    the same file for the system), and, where the joined path holds a `..`, also as written. The system goes up from the directory that a link leads
+    to, not from the name of the link, so a `..` cut lexically may name another directory (`cd LINK; PATH=../bin prog`, where LINK leads to
+    real/sub: the program is real/bin/prog)."""
+    joined = os.path.join(directory, entry)
+    return [os.path.normpath(joined)] + ([joined] if '..' in joined.split(os.sep) else [])
+
+
 def command_programs(command, exclude=None, depth=0, inherited=(), values=None, moved=False, defined=False):
     """The files that a shell command of a hook that is not ours may run or read, the same for every command and without knowing what any
     word means (nothing is run, nothing is expanded by a shell): every word of the command, each word that is a quoted command (it holds a
@@ -985,7 +994,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         default_path = 'command' in head and any(re.fullmatch(r'-[A-Za-z]*p[A-Za-z]*', w) for w in head)   # command -p searches the default PATH, not the one given
         path_unknown = default_path or code_later or any(d.startswith('~') or '\0' in d or (not os.path.isabs(d) and not here) for d in raw_dirs)   # a relative entry is relative to the directory of the session unless a cd or -C named one (here); `~` is the HOME of the session
         path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [os.path.expanduser(os.path.expandvars(d)) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in piece[5:].split(os.pathsep)] + given_path   # a PATH= word is filled in with the values of its parameters first, then split
-        directories = [''] + path_dirs + [os.path.join(n, d) for d in path_dirs if d and not os.path.isabs(d) for n in named] + named   # a PATH=dir word adds its directories for every word of the simple command; a relative PATH entry is also looked up from each directory that the command names (`cd /dir; PATH=bin prog`)
+        directories = [''] + path_dirs + [c for d in path_dirs if d and not os.path.isabs(d) for n in named for c in entry_in(n, d)] + named   # a PATH=dir word adds its directories for every word of the simple command; a relative PATH entry is also looked up from each directory that the command names (`cd /dir; PATH=bin prog`)
         for index, word in enumerate(words):
             if word in exclude:
                 exclude.remove(word)   # one occurrence of a word of the generated entry is that word of the entry, not a file it names besides

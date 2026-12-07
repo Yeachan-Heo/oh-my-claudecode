@@ -3096,7 +3096,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(readdirSync(h.dir).filter((n) => n.endsWith('.tmp')), 'no temporary file is left').toEqual([]);
   });
 
-  it('a relative entry of a PATH (of the command, of the env of settings.json) is looked up from each directory that the command names (cd DIR; PATH=bin audit), also with env -C, an entry of . or an empty one; a directory that does not exist adds nothing', () => {
+  it('a relative entry of a PATH (of the command, of the env of settings.json) is looked up from each directory that the command names (cd DIR; PATH=bin audit), also with env -C, an entry of . or an empty one; a directory that does not exist adds nothing; a `..` in an entry is also read as written, as the system reads it through a link (cd LINK; PATH=../bin audit)', () => {
     const f = fixture('foreign-relative-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(join(hooks, 'bin'), { recursive: true });
@@ -3133,6 +3133,17 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const missing = start(`cd ${join(f.dir, 'nonexistent')}; PATH=bin audit`, inBin);
     expect(missing.status, `no such directory: the program is not found, and the session may find it: ${missing.stdout}${missing.stderr}`).toBe(2);
     expect(missing.stderr).toMatch(/not read to its end/);
+    // a link that the cd enters: the system goes up from the target of the link, so ../bin is real/bin, not the bin next to the link
+    const real = join(f.dir, 'real');
+    mkdirSync(join(real, 'sub'), { recursive: true });
+    mkdirSync(join(real, 'bin'));
+    symlinkSync(join(real, 'sub'), join(f.dir, 'link'));
+    const realBin = join(real, 'bin', 'audit');
+    writeFileSync(realBin, text, { mode: 0o755 });
+    const linked = start(`cd ${join(f.dir, 'link')}; PATH=../bin audit`, realBin);
+    expect(linked.status, `${linked.stdout}${linked.stderr}`).toBe(2);
+    expect(linked.stderr, 'the program the shell runs is real/bin/audit').toContain('are the same file');
+    expect(readText(realBin), 'the program is intact').toBe(text);
   });
 
   it('a bare program name is looked up only in a PATH that is known where the command runs: after a cd that fails, follows && or a pipe, stands in a branch, in front of env, in a function, is popped, takes two operands or runs in sh -c, follows a function, eval or a program that is a variable (which may cd), has a redirection or a relative -C in front of its cd, after a PATH before env -i, with ~ or with a relative entry where nothing moved, the file of the guard named ls is refused, also when a directory of the known PATH holds that file (ls is a program of the PATH of the guard in every system)', () => {
@@ -3788,7 +3799,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(start('sh -c "exit 0"; python3 -I x', { state_file: audit }).status, 'programs of the PATH of the guard').toBe(0);
   });
 
-  it('a cd that does not move the working directory of the word after it (in a subshell, a pipe, the background, before ||, a group in a pipe) does not settle a relative path: the guard still takes the directory of the session as a candidate and keeps the file; a cd of the same chain (after ;, &&, a newline, in a group or a subshell that holds both), and -C, --directory and --chdir of the command itself settle it', () => {
+  it('a cd that does not move the working directory of the word after it (in a subshell, a pipe, the background, before ||, a group in a pipe) does not settle a relative path: the guard still takes the directory of the session as a candidate and keeps the file; a cd of the same chain (after ;, &&, a newline), and -C, --directory and --chdir of the command itself settle it; a group, a subshell or a cd after & moves the shell too, but the scan reads no move after them and refuses (a false alarm, not a pass)', () => {
     const f = fixture('foreign-session-directory-chain', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project');   // the working directory of the session: the guard runs in another one
     const other = join(f.dir, 'other');   // a directory that a cd names
@@ -3807,16 +3818,26 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const shell = (command: string) => spawnSync('sh', ['-c', command], { encoding: 'utf8', cwd: project }).stdout;
     const refused = (cd: string) => [`(cd ${cd}); python3 ./audit`, `cd ${cd} | python3 ./audit`, `cd ${cd} & python3 ./audit`, `cd ${cd} || python3 ./audit`, `{ cd ${cd}; } | python3 ./audit`, `true || cd ${cd}; python3 ./audit`,
       `(cd ${cd} && true); python3 ./audit`, `true && (cd ${cd}); python3 ./audit`];
-    const settled = (cd: string) => [`cd ${cd}; python3 ./audit`, `cd ${cd} && python3 ./audit`, `cd ${cd}\npython3 ./audit`, `(cd ${cd} && python3 ./audit)`, `{ cd ${cd}; python3 ./audit; }`, `true; cd ${cd} && python3 ./audit`, `true & cd ${cd}; python3 ./audit`,
+    const settled = (cd: string) => [`cd ${cd}; python3 ./audit`, `cd ${cd} && python3 ./audit`, `cd ${cd}\npython3 ./audit`, `true; cd ${cd} && python3 ./audit`,
       `env -C ${cd} python3 ./audit`, `env --chdir ${cd} python3 ./audit`, `env --chdir=${cd} python3 ./audit`];
+    // a group, a subshell or a cd after & moves the shell, but the scan reads no move after one of them: the bare file of the session is refused
+    const grouped = (cd: string) => [`(cd ${cd} && python3 ./audit)`, `{ cd ${cd}; python3 ./audit; }`, `true & cd ${cd}; python3 ./audit`];
     for (const command of refused(other).map((c) => c.replace('python3', 'cat'))) {
       expect(shell(command), `${command}: the shell runs ./audit of the directory of the session`).toBe(command.includes(` || cat`) && !command.startsWith('true') ? '' : text);   // (after a cd that succeeds, || does not run the next command at all)
     }
     expect(shell(`cd ${join(f.dir, 'nonexistent')} || cat ./audit`), 'and after a cd that fails the next command runs there').toBe(text);
-    for (const command of settled(other).filter((c) => !c.includes('--')).map((c) => c.replace('python3', 'cat'))) {
+    for (const command of [...settled(other), ...grouped(other)].filter((c) => !c.includes('--')).map((c) => c.replace('python3', 'cat'))) {
       expect(shell(command), `${command}: the shell runs ./audit of the directory that the cd names`).toBe('');
     }
     for (const command of refused(other)) {
+      for (const key of ['state_file', 'pause_file', 'log_file']) {
+        const r = start(command, { [key]: file });
+        expectUnread(r, key, `${command} as ${key}`);
+        expect(r.stderr).not.toMatch(/Traceback/);
+        expect(readText(file), `${command} as ${key}: the file is intact`).toBe(text);
+      }
+    }
+    for (const command of [...grouped(project), ...grouped(other)]) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: file });
         expectUnread(r, key, `${command} as ${key}`);
