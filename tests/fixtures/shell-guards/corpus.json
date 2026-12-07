@@ -3527,8 +3527,8 @@
           "decision": "none"
         },
         "gitGuardrails": {
-          "exit": 0,
-          "label": ""
+          "exit": 2,
+          "label": "unterminated here-document to inspect"
         },
         "providerBashGuard": {
           "decision": "allow"
@@ -3621,8 +3621,8 @@
           "decision": "none"
         },
         "gitGuardrails": {
-          "exit": 0,
-          "label": ""
+          "exit": 2,
+          "label": "unterminated here-document to inspect"
         },
         "providerBashGuard": {
           "decision": "allow"
@@ -3799,8 +3799,8 @@
           "decision": "none"
         },
         "gitGuardrails": {
-          "exit": 0,
-          "label": ""
+          "exit": 2,
+          "label": "unterminated here-document to inspect"
         },
         "providerBashGuard": {
           "decision": "allow"
@@ -4047,8 +4047,8 @@
           "decision": "none"
         },
         "gitGuardrails": {
-          "exit": 0,
-          "label": ""
+          "exit": 2,
+          "label": "unterminated here-document to inspect"
         },
         "providerBashGuard": {
           "decision": "allow"
