@@ -487,7 +487,7 @@ omc wait --stop   # 데몬 비활성화
 **Jev**는 OMC 오케스트레이션에 보정된(calibrated) 의사결정을 더합니다. 환경 변수로 켤 수 있습니다:
 
 ```bash
-export TYPESAFE_API_KEY="sk-..."              # Jev API 키 (필수)
+export TYPESAFE_API_KEY="sk-..."              # Jev API 키 (OMC_JEV_ENDPOINT가 127.0.0.1 또는 [::1]이 아니면 필수)
 export OMC_JEV="all:active"                    # 모든 판단 지점 활성화
 export OMC_JEV_TIMEOUT_MS="2000"               # 호출당 타임아웃 (기본값: 2000ms)
 ```

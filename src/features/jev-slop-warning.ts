@@ -29,8 +29,8 @@ export interface SlopWarningShadowArgs {
 
 /**
  * Record the shadow comparison for one tool input and return the twin
- * decision unchanged. With no TYPESAFE_API_KEY (or OMC_JEV not naming this
- * point) the resolver short-circuits: zero HTTP calls, no logging, same
+ * decision unchanged. With no TYPESAFE_API_KEY and no literal loopback endpoint
+ * (or OMC_JEV not naming this point) the resolver short-circuits: zero HTTP calls, no logging, same
  * decision.
  */
 export function recordSlopWarningShadow(

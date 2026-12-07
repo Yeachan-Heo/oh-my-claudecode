@@ -150,6 +150,7 @@ When agents are running, the HUD shows detailed information on separate lines:
 | `agents:2` | Running subagent count |
 | `bg:3/5` | Background task slots |
 | `todos:2/5` | Todo completion |
+| `jev:1 active 0 shadow` | Jev judgment points that run, and an open breaker; nothing while Jev is off |
 
 ## Color Coding
 

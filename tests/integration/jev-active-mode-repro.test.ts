@@ -311,7 +311,8 @@ describe("jev active-mode subprocess repro", () => {
   ) {
     expect(request.method).toBe("POST");
     expect(request.url).toBe("/v1/systemone");
-    expect(request.headers.authorization).toBe(`Bearer ${API_KEY}`);
+    // The endpoint is a literal loopback address: the key is never sent to it, even when one is set.
+    expect(request.headers.authorization).toBeUndefined();
     expect(request.headers["content-type"]).toBe("application/json");
     expect(Object.keys(request.body).sort()).toEqual([
       "model",
@@ -1030,7 +1031,8 @@ describe("jev active-mode subprocess repro", () => {
     const req = taskCompleteRequest!;
     expect(req.method).toBe("POST");
     expect(req.url).toBe("/v1/systemone");
-    expect(req.headers.authorization).toBe(`Bearer ${API_KEY}`);
+    // The endpoint is a literal loopback address: the key is never sent to it, even when one is set.
+    expect(req.headers.authorization).toBeUndefined();
     expect(req.headers["content-type"]).toBe("application/json");
     expect(req.body.questions["task_complete"].type).toBe("noul");
     expect(req.body.questions["task_complete"].instructions).toEqual(

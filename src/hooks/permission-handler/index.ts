@@ -32,7 +32,7 @@ export interface HookOutput {
 
 const SAFE_PATTERNS = [
   /^git status$/,
-  /^gh (issue|pr) (view|list|status)(?=$|\s)/,
+  /^gh (issue|pr) (view|list|status)(?=$| )/,
   /^ls( |$)/,
   // REMOVED: cat, head, tail - they allow reading arbitrary files
 ];
@@ -42,6 +42,26 @@ const SAFE_PATTERNS = [
 // Note: Quotes ("') intentionally excluded - they're needed for paths with spaces
 // and command substitution is already caught by $ detection
 const DANGEROUS_SHELL_CHARS = /[;&|`$()<>\n\r\t\0\\{}\[\]*?~!#]/;
+
+// Whitespace other than the bash blanks: Unicode spaces, vertical tab, form feed and carriage return. The shell keeps
+// such a character inside a word, so a command that contains one is never auto-allowed.
+const NON_BASH_SPACE_CHARS = /[^\S \t\n]/;
+
+const BASH_BLANKS = new Set([' ', '\t', '\n']);
+
+// Bash splits words on space, tab and newline only. String.prototype.trim() also removes U+00A0, U+FEFF, U+2028 and other
+// Unicode spaces that the shell keeps inside a word, so the checked command would differ from the one that runs.
+function trimBashBlanks(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && BASH_BLANKS.has(text.charAt(start))) {
+    start += 1;
+  }
+  while (end > start && BASH_BLANKS.has(text.charAt(end - 1))) {
+    end -= 1;
+  }
+  return text.slice(start, end);
+}
 
 const SAFE_RIPGREP_FLAGS = new Set([
   '-n',
@@ -123,7 +143,7 @@ export function hasClaudePermissionApproval(
     return true;
   }
 
-  const trimmedCommand = command?.trim();
+  const trimmedCommand = command && trimBashBlanks(command);
   if (!trimmedCommand) {
     return false;
   }
@@ -186,7 +206,7 @@ export function hasClaudePermissionAsk(
     return hasGenericToolPermission(askEntries, toolName);
   }
 
-  const trimmedCommand = command?.trim();
+  const trimmedCommand = command && trimBashBlanks(command);
   if (!trimmedCommand) {
     return false;
   }
@@ -451,8 +471,8 @@ function isSafeRipgrepInspectionCommand(tokens: string[], cwd: string): boolean 
 }
 
 export function isSafeRepoInspectionCommand(command: string, cwd: string): boolean {
-  const trimmed = command.trim();
-  if (!trimmed || DANGEROUS_SHELL_CHARS.test(trimmed)) {
+  const trimmed = trimBashBlanks(command);
+  if (!trimmed || DANGEROUS_SHELL_CHARS.test(trimmed) || NON_BASH_SPACE_CHARS.test(trimmed)) {
     return false;
   }
 
@@ -476,11 +496,11 @@ export function isSafeAutoApprovedCommand(command: string, cwd: string): boolean
  * Check if a command matches safe patterns
  */
 export function isSafeCommand(command: string): boolean {
-  const trimmed = command.trim();
+  const trimmed = trimBashBlanks(command);
 
-  // SECURITY: Reject ANY command with shell metacharacters
+  // SECURITY: Reject ANY command with shell metacharacters or whitespace the shell does not split on
   // These allow command chaining that bypasses safe pattern checks
-  if (DANGEROUS_SHELL_CHARS.test(trimmed)) {
+  if (DANGEROUS_SHELL_CHARS.test(trimmed) || NON_BASH_SPACE_CHARS.test(trimmed)) {
     return false;
   }
 

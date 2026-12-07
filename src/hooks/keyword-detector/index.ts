@@ -97,9 +97,8 @@ const KEYWORD_SKIP_PREDICATES: Partial<Record<KeywordType, (text: string) => boo
 };
 
 /**
- * Priority order for keyword detection. Exported so the shadow judgment
- * points (jev-shadow.ts) can derive their criteria from the same constants
- * the detector emits.
+ * Priority order for keyword detection. The skill-trigger criteria list in the
+ * judgment-point registry is checked against it (points-registry-parity test).
  */
 export const KEYWORD_PRIORITY: KeywordType[] = [
   'cancel', 'ralph', 'autopilot', 'team',

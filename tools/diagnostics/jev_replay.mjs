@@ -7,7 +7,7 @@
 // The --out file is only inspected (its real path, and its device and inode where the file system reports them) before any request
 // and again just before the write: it must not be an input file or a link to one.
 //
-//   JEV_REPLAY_KEY_A=<key> JEV_REPLAY_KEY_B=<key> node tools/diagnostics/jev_replay.mjs
+//   [JEV_REPLAY_KEY_A=<key>] [JEV_REPLAY_KEY_B=<key>] node tools/diagnostics/jev_replay.mjs
 //     --log <shadow.jsonl> --questions <questions.json> --endpoint-a <url> --endpoint-b <url>
 //     [--model-a <name>] [--model-b <name>] [--point <name>] [--concurrency 1-16] [--timeout-ms 1-60000] [--out <file.tsv>]
 //
@@ -23,8 +23,9 @@
 // the one under test. The state goes to exactly the two endpoints named: there is no default endpoint, and a redirect is not
 // followed (the 3xx reply counts as a failed request, http-<status>). An endpoint is https, or http on 127.0.0.1 or [::1],
 // and its URL carries no user information.
-// Keys: JEV_REPLAY_KEY_A (endpoint A) and JEV_REPLAY_KEY_B (endpoint B), sent as bearer tokens. A key is read only from the
-// environment; it is never printed, never written to the output and never put in an error message.
+// Keys: JEV_REPLAY_KEY_A (endpoint A) and JEV_REPLAY_KEY_B (endpoint B), sent as bearer tokens to a remote endpoint. A literal loopback
+// endpoint (127.0.0.1 or [::1]) takes no key: none is sent to it, even when its variable is set, and none is required for it. A key is
+// read only from the environment; it is never printed, never written to the output and never put in an error message.
 // The questions file is a JSON object of name -> { type: choice|score|noul, instructions?, criteria: {...} }, as the hooks write it.
 //
 // Output: TSV, UTF-8, a header and one line per replayed row, in log order. It is the input of wilson_threshold.mjs:
@@ -38,17 +39,18 @@
 // Standard error: counts (log rows read and skipped per reason, requests per endpoint, failures per kind, and requests that
 // took more than 2000 ms or timed out), and on failure a message that names the option or the input file and the reason. It
 // never carries the state, an answer, a reply body or a key.
-// Exit codes: 0 run done (a failed request is counted, not an error); 2 argument or input error, including a key variable
-// that is not set while rows have to be sent; 1 internal error.
+// Exit codes: 0 run done (a failed request is counted, not an error); 2 argument or input error, including the key variable of a
+// remote endpoint that is not set while rows have to be sent; 1 internal error.
 //
-// Example: endpoint B is a local server, endpoint A the reference.
-//   JEV_REPLAY_KEY_A=... JEV_REPLAY_KEY_B=... node tools/diagnostics/jev_replay.mjs --log shadow.jsonl --questions questions.json
+// Example: endpoint B is a local server, endpoint A the reference. B takes no key; A needs JEV_REPLAY_KEY_A.
+//   JEV_REPLAY_KEY_A=... node tools/diagnostics/jev_replay.mjs --log shadow.jsonl --questions questions.json
 //     --endpoint-a https://reference.example/v1 --endpoint-b http://127.0.0.1:8080/v1 --out replay.tsv
 //   node tools/diagnostics/wilson_threshold.mjs --input replay.tsv --target 0.9
 
 import { readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isLoopbackJevEndpoint } from '../../scripts/lib/jev-endpoint.mjs';
 
 export const DEFAULT_MODEL = 'jev-latest';
 export const DEFAULT_CONCURRENCY = 1;
@@ -60,7 +62,6 @@ export const KEY_ENV = { a: 'JEV_REPLAY_KEY_A', b: 'JEV_REPLAY_KEY_B' };
 const MAX_CONCURRENCY = 16;
 const MAX_TIMEOUT_MS = 60000;
 const QUESTION_TYPES = new Set(['choice', 'score', 'noul']);
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]']);
 const POINT_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const CODE_PATTERN = /^[A-Z0-9_]{1,40}$/;
@@ -124,8 +125,7 @@ export function endpointProblem(text) {
     return 'not a URL';
   }
   if (url.username !== '' || url.password !== '') return 'user information is not allowed in the URL; the key comes from the environment';
-  if (url.protocol === 'https:') return null;
-  if (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname)) return null;
+  if (url.protocol === 'https:' || isLoopbackJevEndpoint(text)) return null;
   return 'use https (http is allowed only for 127.0.0.1 or [::1])';
 }
 
@@ -245,6 +245,17 @@ function networkKind(error) {
 }
 
 /**
+ * The headers of a request to an endpoint. The bearer key goes to a remote endpoint only: a literal loopback address takes no key, so
+ * none is sent there, even when its variable is set. The same rule as the hooks (isLoopbackJevEndpoint).
+ */
+export function requestHeaders(endpoint, key) {
+  return {
+    'Content-Type': 'application/json',
+    ...(key && !isLoopbackJevEndpoint(endpoint) ? { Authorization: `Bearer ${key}` } : {}),
+  };
+}
+
+/**
  * One request to one endpoint. Resolves with { ms, answer, model, failure }: failure is undefined when the reply is valid,
  * else a kind: http-<status>, timeout, invalid, network or network-<code>. Never throws and never prints.
  */
@@ -260,7 +271,7 @@ async function ask({ url, key, model, state, questions, firstName, timeoutMs }) 
   try {
     const response = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+      headers: requestHeaders(url, key),
       body: JSON.stringify({ state, questions, model }),
       // 'manual' hands back the 3xx reply itself, which is not ok: the redirect is counted as http-<status> and never followed.
       redirect: 'manual',
@@ -399,10 +410,10 @@ function endpointSummary(label, replies) {
 }
 
 function usage() {
-  console.error('usage: JEV_REPLAY_KEY_A=<key> JEV_REPLAY_KEY_B=<key> node tools/diagnostics/jev_replay.mjs --log <shadow.jsonl>'
+  console.error('usage: [JEV_REPLAY_KEY_A=<key>] [JEV_REPLAY_KEY_B=<key>] node tools/diagnostics/jev_replay.mjs --log <shadow.jsonl>'
     + ' --questions <file.json> --endpoint-a <url> --endpoint-b <url> [--model-a <name>] [--model-b <name>] [--point <name>]'
     + ' [--concurrency 1-16] [--timeout-ms 1-60000] [--out <file.tsv>]');
-  console.error('  an endpoint is https, or http on 127.0.0.1 or [::1]; its URL carries no user information; keys come only from the environment');
+  console.error('  an endpoint is https, or http on 127.0.0.1 or [::1]; its URL carries no user information; keys come only from the environment and are never sent to 127.0.0.1 or [::1]');
 }
 
 function fail(message) {
@@ -436,9 +447,13 @@ async function main() {
   if (aliasProblem !== null) return fail(aliasProblem);
   const { rows, counts } = selectRows(logFile.text, args.point, questions);
 
+  const sides = {
+    a: { url: args.endpointA, model: args.modelA, key: process.env[KEY_ENV.a] },
+    b: { url: args.endpointB, model: args.modelB, key: process.env[KEY_ENV.b] },
+  };
   if (rows.length > 0) {
     for (const side of ['a', 'b']) {
-      if (!nonEmpty(process.env[KEY_ENV[side]])) return fail(`${KEY_ENV[side]} is not set`);
+      if (!isLoopbackJevEndpoint(sides[side].url) && !nonEmpty(sides[side].key)) return fail(`${KEY_ENV[side]} is not set`);
     }
   }
 
@@ -450,10 +465,6 @@ async function main() {
     console.error('jev_replay: no log row is replayed; rows of another question set were skipped; check that --questions is the question set of the rows');
   }
 
-  const sides = {
-    a: { url: args.endpointA, model: args.modelA, key: process.env[KEY_ENV.a] },
-    b: { url: args.endpointB, model: args.modelB, key: process.env[KEY_ENV.b] },
-  };
   const firstName = Object.keys(questions)[0];
   const wire = wireQuestions(questions);
   const jobs = rows.flatMap((row) => [
