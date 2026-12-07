@@ -1367,7 +1367,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(runSync(GUARD, guardArgs(b, ['--once'])).status, 'the lock goes with the first guard').toBe(0);
   });
 
-  it('without fcntl (Windows) the pause file and state file are still locked, through msvcrt.locking: a second guard on one pause_file does not start', async () => {
+  // the driver imports fcntl to play msvcrt.locking with a real flock, which does not exist on Windows: the test is skipped there (README, Requirements and platforms)
+  it.skipIf(IS_WINDOWS)('without fcntl (Windows) the pause file and state file are still locked, through msvcrt.locking: a second guard on one pause_file does not start', async () => {
     // the driver hides fcntl and offers an msvcrt whose locking is a byte-range lock on the file, here played by flock of the real fcntl
     const driver = ['import sys, runpy, types, fcntl as real', 'm = types.ModuleType("msvcrt")', 'm.LK_NBLCK = 2',
       'def locking(fd, mode, n):', '    assert mode == 2 and n == 1', '    real.flock(fd, real.LOCK_EX | real.LOCK_NB)',
@@ -1384,7 +1385,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     } finally { await stopGuard(first); }
   });
 
-  it('where no lock is available a guard that finds a live guard\'s pause when it enters a pause leaves it alone: the pause stays with its owner and its stop does not remove it', async () => {
+  // on Windows the lock is always there (msvcrt.locking), so the pid probe that these tests exercise is not reached: they are skipped there
+  it.skipIf(IS_WINDOWS)('where no lock is available a guard that finds a live guard\'s pause when it enters a pause leaves it alone: the pause stays with its owner and its stop does not remove it', async () => {
     // both guards start while the pause file is absent, so both pass the check of the start; the first one then publishes
     const noLocks = ['import runpy, sys', 'sys.modules["fcntl"] = None', 'sys.modules["msvcrt"] = None', 'sys.argv = sys.argv[1:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const a = fixture('nolock-owner-a', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
@@ -1410,7 +1412,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(readJson(a.state).paused, 'and stores "not paused"').toBe(false);
   });
 
-  it('where no lock is available two guards that cross their first publication leave the pause of the winner in force when the loser stops: the cleanup of the loser does not remove a pause that a live process published', async () => {
+  it.skipIf(IS_WINDOWS)('where no lock is available two guards that cross their first publication leave the pause of the winner in force when the loser stops: the cleanup of the loser does not remove a pause that a live process published', async () => {
     // the loser has stored its pause and finds the winner's file at the moment it links its own into place (the driver writes it there)
     const driver = [
       'import os, runpy, sys', 'sys.modules["fcntl"] = None', 'sys.modules["msvcrt"] = None',
@@ -5384,11 +5386,14 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(huge.stderr).not.toMatch(/Traceback/);
     expect(existsSync(f.pause), 'a pid no process can have: the leftover is removed').toBe(false);
     // where no lock is available the pid of a pause with a current heartbeat is probed: a pid that no process can have is not a crash
-    const noLocks = ['import runpy, sys', 'sys.modules["fcntl"] = None', 'sys.modules["msvcrt"] = None', 'sys.argv = sys.argv[1:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
-    writePause(f, { pid: 1e20 });
-    const unlocked = runPyCode(noLocks, [GUARD, ...guardArgs(f, ['--once'])]);
-    expect(unlocked.status, `${unlocked.stdout}${unlocked.stderr}`).toBe(0);
-    expect(unlocked.stderr).not.toMatch(/Traceback/);
+    // (on Windows the probe is not made, see pid_alive: the case is skipped there, README, Requirements and platforms)
+    if (!IS_WINDOWS) {
+      const noLocks = ['import runpy, sys', 'sys.modules["fcntl"] = None', 'sys.modules["msvcrt"] = None', 'sys.argv = sys.argv[1:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
+      writePause(f, { pid: 1e20 });
+      const unlocked = runPyCode(noLocks, [GUARD, ...guardArgs(f, ['--once'])]);
+      expect(unlocked.status, `${unlocked.stdout}${unlocked.stderr}`).toBe(0);
+      expect(unlocked.stderr).not.toMatch(/Traceback/);
+    }
     expect(existsSync(f.pause), 'the pause of a pid no process can have is a leftover also without locks').toBe(false);
   });
 
@@ -7668,7 +7673,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard pause_command', { timeout: 90000 
     expect(readJson(g.pause).paused).toBe(true);
   });
 
-  it('where no lock is available pause_command ends when the pause is found to be that of another running process, and that pause is left alone', async () => {
+  it.skipIf(IS_WINDOWS)('where no lock is available pause_command ends when the pause is found to be that of another running process, and that pause is left alone', async () => {
     const noLocks = ['import runpy, sys', 'sys.modules["fcntl"] = None', 'sys.modules["msvcrt"] = None', 'sys.argv = sys.argv[1:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const f = nearLimit('pause-command-other-owner');
     const p = pauseProgram(f, 'wait');
