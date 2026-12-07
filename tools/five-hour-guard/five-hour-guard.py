@@ -456,7 +456,7 @@ def settings_path(text):
         return text
     entries = []
     for d in text.split(os.pathsep):
-        m = re.fullmatch(r'([A-Za-z]):(.*)', d, re.DOTALL)
+        m = re.fullmatch(r'([A-Za-z]):([\\/].*)', d, re.DOTALL)   # a drive with a separator after it; `C:` or `C:bin` names the working directory of that drive and stays as it is
         if m:
             entries.append('/' + m.group(1).lower() + m.group(2).replace('\\', '/'))
         else:
@@ -466,9 +466,11 @@ def settings_path(text):
 
 def unreadable_entry(entry):
     """On Windows an entry that starts with a slash or a backslash (after path_entries) is no drive: `/usr/bin` names a directory of the MSYS
-    tree, and `\\x` one of the drive of the session, which the scan does not place. A PATH with such an entry is not known, and so is one with a colon after its drive (`C:/a:/b`, a list that was split at ';'). Always False elsewhere."""
+    tree, and `\\x` one of the drive of the session, which the scan does not place. A PATH with such an entry is not known, and so is one with a colon after its drive (`C:/a:/b`, a list that was split at ';'). A drive with no separator after it (`C:`, `C:bin`) names the working directory of that drive, which only the session knows: unknown too. Always False elsewhere."""
     if os.name != 'nt':
         return False
+    if re.match(r'[A-Za-z]:(?![\\/])', entry):
+        return True
     return entry[:1] in ('/', '\\') or ':' in (entry[2:] if re.match(r'[A-Za-z]:', entry) else entry)
 
 
@@ -523,9 +525,15 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
     if '$' in path:
         return False
     if os.name == 'nt':
-        relative = re.fullmatch(r'(?:[\\/]{2}[?.][\\/])?[A-Za-z]:([^/\\]+)', path)   # `C:audit`: a name relative to the working directory of drive C, which only the session has
-        if relative and any(out.endswith(os.sep + key(relative.group(1))) for out in written):
-            return True
+        drive_relative = re.fullmatch(r'(?:[\\/]{2}[?.][\\/])?[A-Za-z]:(?![\\/])(.+)', path, re.DOTALL)   # `C:audit`, `C:sub/audit`, `C:` then `..` and a name: a path relative to the working directory of that drive, which only the session has
+        if drive_relative:
+            parts = [p for p in re.split(r'[\\/]+', drive_relative.group(1)) if p not in ('', '.')]
+            while parts and parts[0] == '..':
+                parts.pop(0)
+            if parts:
+                name = parts[-1] if '..' in parts else os.sep.join(parts)   # a `..` after a name: only the name is compared, as for a relative path (a link may lead elsewhere)
+                if any(out.endswith(os.sep + key(name)) for out in written):
+                    return True
     if os.sep in path or (os.altsep and os.altsep in path):
         if os.path.isabs(path) or (named and moved):
             return False

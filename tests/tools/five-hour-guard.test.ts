@@ -2082,25 +2082,40 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it.skipIf(!IS_WINDOWS)('on Windows a drive letter is no PATH separator: a parameter right after a drive (C:$X/audit, C:/dir/$X/audit, the extended-length and device prefixes) and a name relative to the working directory of a drive (C:audit) are refused as a file of the guard, and the command is not read to its end', () => {
+  it.skipIf(!IS_WINDOWS)('on Windows a drive letter is no PATH separator: a parameter right after a drive, the extended-length and device prefixes, and a name relative to the working directory of a drive (C:audit, C:sub/audit, C:sub backslash audit, C: then two dots and a name) are refused as a file of the guard, and the command is not read to its end', () => {
     const f = fixture('win-drive-param', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const dir = join(f.dir, 'hooks');
-    mkdirSync(dir);
+    mkdirSync(join(dir, 'sub'), { recursive: true });
     const audit = join(dir, 'audit');
-    writeFileSync(audit, '# the program of another hook\n', 'utf8');
-    const native = dir.replace(/\//g, '\\');   // the directory with the separators Windows writes (join of the support file gives forward slashes)
-    expect(native, 'the test directory has a drive letter').toMatch(/^[A-Za-z]:\\/);
+    const sub = join(dir, 'sub', 'audit');
+    const program = '# the program of another hook\n';
+    writeFileSync(audit, program, 'utf8');
+    writeFileSync(sub, program, 'utf8');
+    const bs = String.fromCharCode(92);   // one backslash, so that each form below reads as the command writes it
+    const native = dir.replace(/\//g, bs);   // the directory with the separators Windows writes (the join of the support file gives forward slashes)
+    expect(/^[A-Za-z]:/.test(native), 'the test directory has a drive letter').toBe(true);
     const drive = native.slice(0, 2);   // the drive as written, C:
-    // the parameter FHG_UNSET has no value anywhere, so the file the word names is not known: the guard refuses the file of its own that matches
-    const forms = [`${dir}/$FHG_UNSET/audit`, `${drive}$FHG_UNSET/audit`, `\\\\?\\${native}\\$FHG_UNSET\\audit`, `\\\\.\\${native}\\$FHG_UNSET\\audit`, `${drive}audit`];
-    for (const form of forms) {
+    // each form is the word as the command writes it, with the file of the guard that it names; the forms with a backslash are quoted,
+    // because unquoted the shell takes each backslash as an escape and the word names another file. The parameter FHG_UNSET has no value
+    // anywhere, so the file the word names is not known: the guard refuses the word, and the command is not read to its end
+    const forms: Array<[string, string]> = [
+      [`${dir}/$FHG_UNSET/audit`, audit],
+      [`${drive}$FHG_UNSET/audit`, audit],
+      [`'${bs}${bs}?${bs}${native}${bs}$FHG_UNSET${bs}audit'`, audit],   // the extended-length prefix
+      [`'${bs}${bs}.${bs}${native}${bs}$FHG_UNSET${bs}audit'`, audit],   // the device prefix
+      [`${drive}audit`, audit],
+      [`${drive}sub/audit`, sub],
+      [`'${drive}sub${bs}audit'`, sub],
+      [`'${drive}..${bs}hooks${bs}audit'`, audit],
+    ];
+    for (const [form, state] of forms) {
       writeBeside(f, `cat ${form}`);
-      writeConfig(f, { state_file: audit });
+      writeConfig(f, { state_file: state });
       const r = runSync(GUARD, guardArgs(f, ['--once']));
-      // before the fix the drive was taken for a separator and the word was read as ending at /audit (or as a name of the PATH), and the guard started
       expect(r.status, `${form}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, form).toMatch(/is not read to its end/);
-      expect(readText(audit), `${form}: the program is intact`).toBe('# the program of another hook\n');
+      expect(readText(audit), `${form}: the program is intact`).toBe(program);
+      expect(readText(sub), `${form}: the program is intact`).toBe(program);
     }
   });
 

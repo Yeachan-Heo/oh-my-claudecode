@@ -46,7 +46,7 @@ jobs:
     name: Five-hour guard tool tests (Windows, informational)
     runs-on: windows-2022
     # informational: the job is not a required check. continue-on-error makes it end as success even when a test fails, so the result is read
-    # from the log of the run; the failures not yet classified are listed in the pull request description
+    # from the log of the run; the failures are not classified yet: the log of the run shows them
     continue-on-error: true
     timeout-minutes: 30
     steps:
