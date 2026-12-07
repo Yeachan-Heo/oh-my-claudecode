@@ -4,14 +4,15 @@
  * The only Jev command that sends a request: one probe to the configured endpoint. The probe
  * is sent only when a key is set, Jev is not switched off and at least one point is enabled,
  * because a key alone sends nothing. It carries a fixed question and no user data. Its output
- * never shows the key, a part of it, or the body of a response.
+ * never shows the key, a part of it, or the body of a response. The model that a 2xx answer names
+ * is compared with the calibration version of the enabled points (scripts/lib/jev-points.mjs).
  */
 
 import { colors } from '../utils/formatting.js';
 import { parseJevConfig, type JevConfig } from '../../hooks/jev/config.js';
 import { serializeQuestions } from '../../hooks/jev/client.js';
 import type { JevQuestions } from '../../hooks/jev/types.js';
-import { displayEndpoint, jevPointStates } from './jev-status.js';
+import { displayEndpoint, jevPointStates, NOT_RECORDED, type JevPointStatus, type JevRegistry } from './jev-status.js';
 
 const PROBE_QUESTIONS: JevQuestions = {
   probe: {
@@ -25,6 +26,9 @@ const PROBE_QUESTIONS: JevQuestions = {
 };
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+/** The body of a 2xx response is read up to this many bytes; a model named further in is not seen. */
+const MAX_BODY_BYTES = 64 * 1024;
+const MAX_MODEL_CHARS = 100;
 
 export type JevCheckId = 'key' | 'points' | 'endpoint' | 'probe' | 'model';
 
@@ -35,7 +39,7 @@ export interface JevCheck {
 }
 
 type ProbeOutcome =
-  | { kind: 'response'; httpStatus: number }
+  | { kind: 'response'; httpStatus: number; servedModel: string | null }
   | { kind: 'timeout' }
   | { kind: 'network'; code: string };
 
@@ -77,6 +81,34 @@ function networkErrorCode(error: unknown): string {
   return typeof code === 'string' && /^[A-Z0-9_]+$/.test(code) ? code : 'network error';
 }
 
+/** The model the endpoint names in the body of a 2xx response, or null when the body names none or is not JSON. */
+async function servedModelOf(response: Response): Promise<string | null> {
+  const reader = response.body?.getReader();
+  if (!reader) return null;
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < MAX_BODY_BYTES) {
+      const result = await reader.read();
+      if (result.done) break;
+      chunks.push(result.value);
+      total += result.value.byteLength;
+    }
+  } catch {
+    return null;
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(Buffer.concat(chunks).subarray(0, MAX_BODY_BYTES).toString('utf8'));
+  } catch {
+    return null;
+  }
+  const model = body !== null && typeof body === 'object' ? (body as { model?: unknown }).model : undefined;
+  return typeof model === 'string' && model.trim() !== '' ? model.trim().slice(0, MAX_MODEL_CHARS) : null;
+}
+
 async function probeEndpoint(
   endpoint: string,
   apiKey: string,
@@ -98,9 +130,10 @@ async function probeEndpoint(
       redirect: 'manual',
       signal: controller.signal,
     });
-    // Only the status is used; the body is dropped unread and never printed.
-    await response.body?.cancel().catch(() => undefined);
-    return { kind: 'response', httpStatus: response.status };
+    // The model is read from a 2xx body only; any other body is dropped unread. Neither is ever printed.
+    const servedModel = response.ok ? await servedModelOf(response) : null;
+    if (!response.ok) await response.body?.cancel().catch(() => undefined);
+    return { kind: 'response', httpStatus: response.status, servedModel };
   } catch (error) {
     return controller.signal.aborted ? { kind: 'timeout' } : { kind: 'network', code: networkErrorCode(error) };
   } finally {
@@ -128,9 +161,30 @@ function probeCheck(outcome: ProbeOutcome, timeoutMs: number): JevCheck {
   return { id: 'probe', status: 'warn', message: `HTTP ${httpStatus}: the endpoint answered with an error` };
 }
 
-function modelCheck(model: string, outcome: ProbeOutcome): JevCheck {
+/**
+ * The problems of the served model against the calibration version of each enabled point: one message
+ * per calibration version, naming the points that were calibrated on it.
+ */
+function calibrationProblems(served: string, enabled: JevPointStatus[]): string[] {
+  const byCalibration = new Map<string, string[]>();
+  for (const point of enabled) {
+    if (point.calibrationModel === served) continue;
+    byCalibration.set(point.calibrationModel, [...(byCalibration.get(point.calibrationModel) ?? []), point.name]);
+  }
+  return [...byCalibration].map(([calibration, names]) => calibration === NOT_RECORDED
+    ? `calibration version unknown (not recorded in the registry) for ${names.join(', ')}; served ${served}`
+    : `served ${served} differs from the calibration version ${calibration} of ${names.join(', ')}`);
+}
+
+function modelCheck(model: string, outcome: ProbeOutcome, enabled: JevPointStatus[]): JevCheck {
   if (outcome.kind === 'response' && outcome.httpStatus >= 200 && outcome.httpStatus < 300) {
-    return { id: 'model', status: 'ok', message: `${model} accepted by the endpoint` };
+    if (outcome.servedModel === null) {
+      return { id: 'model', status: 'ok', message: `${model} accepted by the endpoint (it named no served model, so the calibration is not compared)` };
+    }
+    const problems = calibrationProblems(outcome.servedModel, enabled);
+    return problems.length === 0
+      ? { id: 'model', status: 'ok', message: `${outcome.servedModel} served; it is the calibration version of every enabled point` }
+      : { id: 'model', status: 'warn', message: problems.join('; ') };
   }
   const reason = outcome.kind === 'response' ? `HTTP ${outcome.httpStatus}` : outcome.kind === 'timeout' ? 'no response' : outcome.code;
   return { id: 'model', status: 'warn', message: `${model} not confirmed: ${reason}` };
@@ -142,9 +196,9 @@ function modelCheck(model: string, outcome: ProbeOutcome): JevCheck {
  * endpoint that may receive the key. Otherwise the probe and model checks are
  * skipped and say why.
  */
-export async function diagnoseJev(env: NodeJS.ProcessEnv, fetchFn: typeof fetch): Promise<JevCheck[]> {
+export async function diagnoseJev(env: NodeJS.ProcessEnv, fetchFn: typeof fetch, registry?: JevRegistry): Promise<JevCheck[]> {
   const config = parseJevConfig(env);
-  const points = jevPointStates(config);
+  const points = jevPointStates(config, registry);
   const enabled = points.filter((point) => point.state !== 'off');
   const active = enabled.filter((point) => point.state === 'active');
   const problem = endpointProblem(config.endpoint);
@@ -172,7 +226,7 @@ export async function diagnoseJev(env: NodeJS.ProcessEnv, fetchFn: typeof fetch)
   }
   const outcome = await probeEndpoint(config.endpoint, apiKey, config.model, config.timeoutMs, fetchFn);
   checks.push(probeCheck(outcome, config.timeoutMs));
-  checks.push(modelCheck(config.model, outcome));
+  checks.push(modelCheck(config.model, outcome, enabled));
   return checks;
 }
 

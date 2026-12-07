@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { diagnoseJev, doctorJevCommand, type JevCheck } from '../commands/doctor-jev.js';
+import type { JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-probe-SECRET-KEY-6d5c4b3a';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
@@ -42,6 +43,10 @@ function checkOf(checks: JevCheck[], id: JevCheck['id']): JevCheck {
 }
 
 const enabled = { OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: ENDPOINT };
+
+/** A registry in which the one enabled point, intent, records the given calibration version. */
+const calibrated = (calibrationModel: string): JevRegistry =>
+  ({ intent: { status: 'experimental', calibrationModel } }) as unknown as JevRegistry;
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -110,6 +115,61 @@ describe('diagnoseJev', () => {
     }));
     const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY, OMC_JEV_TIMEOUT_MS: '20' }), fetchFn);
     expect(checkOf(checks, 'probe')).toMatchObject({ status: 'warn', message: 'no response within 20 ms (OMC_JEV_TIMEOUT_MS)' });
+  });
+
+  it('warns when the model the endpoint served differs from the calibration version of an enabled point', async () => {
+    const { fetchFn } = fakeFetch(() => new Response(JSON.stringify({ model: 'jev-2026-11-01' }), { status: 200 }));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn, calibrated('jev-2026-12-01'));
+    expect(checkOf(checks, 'probe').status).toBe('ok');
+    expect(checkOf(checks, 'model')).toMatchObject({
+      status: 'warn',
+      message: 'served jev-2026-11-01 differs from the calibration version jev-2026-12-01 of intent',
+    });
+  });
+
+  it('says the calibration version is unknown when the registry records none', async () => {
+    const { fetchFn } = fakeFetch(() => new Response(JSON.stringify({ model: 'jev-2026-12-01' }), { status: 200 }));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn, calibrated('not recorded'));
+    expect(checkOf(checks, 'model')).toMatchObject({
+      status: 'warn',
+      message: 'calibration version unknown (not recorded in the registry) for intent; served jev-2026-12-01',
+    });
+  });
+
+  it('accepts a served model that is the calibration version of every enabled point', async () => {
+    const { fetchFn } = fakeFetch(() => new Response(JSON.stringify({ model: 'jev-2026-12-01' }), { status: 200 }));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn, calibrated('jev-2026-12-01'));
+    expect(checkOf(checks, 'model')).toMatchObject({
+      status: 'ok',
+      message: 'jev-2026-12-01 served; it is the calibration version of every enabled point',
+    });
+  });
+
+  it('does not compare with the calibration when the endpoint names no served model', async () => {
+    const { fetchFn } = fakeFetch(() => new Response('{}', { status: 200 }));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn, calibrated('jev-2026-12-01'));
+    expect(checkOf(checks, 'model')).toMatchObject({
+      status: 'ok',
+      message: 'jev-latest accepted by the endpoint (it named no served model, so the calibration is not compared)',
+    });
+  });
+
+  it('does not see a model named past the body bound', async () => {
+    const body = JSON.stringify({ pad: 'a'.repeat(70 * 1024), model: 'jev-late' });
+    const { fetchFn } = fakeFetch(() => new Response(body, { status: 200 }));
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn, calibrated('jev-2026-12-01'));
+    expect(checkOf(checks, 'model').message).toContain('it named no served model');
+    expect(JSON.stringify(checks)).not.toContain('jev-late');
+  });
+
+  it('never prints the body, even when the endpoint echoes the key in it', async () => {
+    const { fetchFn } = fakeFetch(() => new Response(`{"model":"jev-2026-12-01","echo":"${KEY}"}`, { status: 200 }));
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await doctorJevCommand({}, envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn)).toBe(0);
+    const printed = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    for (const fragment of [KEY, ...fragments(KEY, 8)]) {
+      expect(printed).not.toContain(fragment);
+    }
   });
 
   it('sends nothing without a key and says so', async () => {
