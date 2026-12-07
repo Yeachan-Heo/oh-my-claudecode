@@ -4,10 +4,10 @@
  *
  * Three groups:
  * - TypeScript runtime values (src/hooks/jev): compared as imported values.
- * - Script literals (scripts/*.mjs, scripts/lib/*.mjs): read out of the file
- *   source, because the constants are module-private. These assertions are the
- *   record of the per-path variants; they are grouped here and go away
- *   together with the copies when the scripts start importing the registry.
+ * - Script constants (scripts/*.mjs, scripts/lib/*.mjs): read out of the file
+ *   source. The scripts bind them to the registry, so the extraction evaluates
+ *   with the registry in scope; these assertions lock each script's binding to
+ *   the registry set the script sends.
  * - The compaction hooks module (hooks/jev-compaction.mjs): read out of the
  *   file source the same way; its assertions check that the module builds its
  *   questions from the registry, and stay while the module has those functions.
@@ -20,6 +20,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
 
 import { NOUL_YES_THRESHOLD as TS_NOUL_YES_THRESHOLD } from '../client.js';
@@ -36,8 +37,10 @@ import {
   JEV_POINTS,
   JEV_POINT_NAMES,
   NAMED_ONLY_POINTS,
+  NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS,
   NOUL_YES_THRESHOLD,
   POINT_DEFAULT_EXCERPT_CHARS,
+  POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS,
   POINT_PRIORITY,
   PRIORITY_SHARE,
 } from '../../../../scripts/lib/jev-points.mjs';
@@ -55,14 +58,15 @@ const REPO_ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..', '..', '
 /**
  * Read named `const`/`function` declarations out of a script's source and
  * evaluate them. Returns the declarations by name; list the names in
- * dependency order (a declaration may reference the earlier ones). `globals`
- * supplies the imported values a declaration reads.
+ * dependency order (a declaration may reference the earlier ones). The
+ * judgment-point registry is in scope, under the names the scripts import it
+ * by (JEV_POINTS, REGISTRY_NAMED_ONLY_POINTS, REGISTRY_POINT_DEFAULT_EXCERPT_CHARS).
  */
-export function extractDeclarations(relativePath: string, names: string[], globals: Record<string, unknown> = {}): Record<string, unknown> {
+export function extractDeclarations(relativePath: string, names: string[]): Record<string, unknown> {
   const source = readFileSync(join(REPO_ROOT, relativePath), 'utf8');
   const snippets = names.map((name) => declarationSource(source, relativePath, name));
-  const evaluate = new Function(...Object.keys(globals), `${snippets.join('\n')}\nreturn { ${names.join(', ')} };`);
-  return evaluate(...Object.values(globals)) as Record<string, unknown>;
+  const evaluationScope = { JEV_POINTS, REGISTRY_NAMED_ONLY_POINTS, REGISTRY_POINT_DEFAULT_EXCERPT_CHARS };
+  return runInNewContext(`${snippets.join('\n')}\n({ ${names.join(', ')} })`, evaluationScope) as Record<string, unknown>;
 }
 
 /** The source of one `const NAME = ...` or `function NAME(...) {...}` declaration. */
@@ -249,7 +253,7 @@ describe('TypeScript runtime parity', () => {
   });
 });
 
-describe('script copy parity (these assertions go away together with the copies)', () => {
+describe('script-side parity (the scripts bind these constants to the registry)', () => {
   const keywordDetector = extractDeclarations('scripts/keyword-detector.mjs', [
     'INTENT_QUESTIONS',
     'SKILL_TRIGGER_QUESTIONS',
@@ -263,7 +267,7 @@ describe('script copy parity (these assertions go away together with the copies)
   const codeSimplifier = extractDeclarations('scripts/code-simplifier.mjs', ['SIMPLIFIER_TRIGGER_QUESTIONS']);
   const jevDelegation = extractDeclarations('scripts/lib/jev-delegation.mjs', ['DELEGATION_QUESTIONS']);
 
-  it('matches the static question literals of every script copy', () => {
+  it('matches the question constants of every script sender', () => {
     expect(scriptVariant('intent').questionSets[0]).toEqual(keywordDetector.INTENT_QUESTIONS);
     expect(scriptVariant('skill-trigger').questionSets[0]).toEqual(keywordDetector.SKILL_TRIGGER_QUESTIONS);
     expect(scriptVariant('task-size').questionSets[0]).toEqual(keywordDetector.TASK_SIZE_QUESTIONS);
@@ -333,7 +337,7 @@ describe('compaction module builds its questions from the registry', () => {
     'scoreQuestion',
     'BLOCK_LEVEL_NAMES',
     'blockQuestion',
-  ], { JEV_POINTS });
+  ]);
   const scoreQuestion = compaction.scoreQuestion as (name: string, named: boolean) => unknown;
   const blockQuestion = compaction.blockQuestion as (name: string, mode?: string) => unknown;
   const substitute = (text: string, name: string) => text.replaceAll('<NAME>', name);

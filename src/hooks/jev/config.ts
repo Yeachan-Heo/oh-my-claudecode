@@ -57,6 +57,7 @@
 
 import { join } from 'node:path';
 
+import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS } from '../../../scripts/lib/jev-points.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { JEV_MODEL } from './client.js';
 
@@ -76,10 +77,9 @@ export const ACTIVATED_POINTS: ReadonlySet<string> = new Set<string>();
  * bounded excerpts of the other points (`compaction` sends tool results and
  * user messages from the conversation), or are asked outside the hooks' own
  * judgment path (`delegation` of a coordinator session, `session-routing` of
- * scripts/jev-session.mjs), so each needs its own entry in OMC_JEV. Mirror of
- * NAMED_ONLY_POINTS in scripts/jev-resolve.mjs.
+ * scripts/jev-session.mjs), so each needs its own entry in OMC_JEV.
  */
-export const NAMED_ONLY_POINTS: ReadonlySet<string> = new Set<string>(['compaction', 'delegation', 'session-routing']);
+export const NAMED_ONLY_POINTS: ReadonlySet<string> = new Set<string>(REGISTRY_NAMED_ONLY_POINTS);
 
 export interface JevConfig {
   apiKey: string | null;
@@ -193,18 +193,10 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig 
  * characters). task-size, skill-trigger and intent judge the user's prompt and
  * learner-extraction the assistant message; a 200-character cut keeps only
  * the opening of either. learner-extraction uses the same 2000 characters as
- * loop-continuation. Mirror of POINT_DEFAULT_EXCERPT_CHARS in scripts/jev-resolve.mjs;
- * hooks/jev-compaction.mjs reads its default from the registry (scripts/lib/jev-points.mjs).
+ * loop-continuation. The values are the registry's (scripts/lib/jev-points.mjs), which
+ * hooks/jev-compaction.mjs and scripts/jev-resolve.mjs read as well.
  */
-export const POINT_DEFAULT_EXCERPT_CHARS: Readonly<Record<string, number>> = {
-  'model-routing': 12000,
-  'task-size': 4000,
-  'skill-trigger': 1000,
-  intent: 1000,
-  'learner-extraction': 2000,
-  'loop-continuation': 2000,
-  compaction: 4000,
-};
+export const POINT_DEFAULT_EXCERPT_CHARS: Readonly<Record<string, number>> = REGISTRY_POINT_DEFAULT_EXCERPT_CHARS;
 
 /**
  * Excerpt limit for one point: its own variable, else the point's default

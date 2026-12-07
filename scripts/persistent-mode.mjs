@@ -28,6 +28,7 @@ import { homedir } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import { isJevShadowOptedIn, jevLastModel, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
 import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCKS_WITHOUT_PROGRESS } from "./lib/jev-progress.mjs";
+import { JEV_POINTS } from "./lib/jev-points.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
 
@@ -41,23 +42,8 @@ const DEFAULT_SAFETY_TIMEOUT_MS = 18000;
 const SAFE_EXIT_FLUSH_TIMEOUT_MS = 100;
 /** Shared budget for all bridge delegation attempts inside one Stop event. */
 const BRIDGE_DELEGATION_TIMEOUT_MS = 6000;
-const LOOP_CONTINUATION_NOUL_QUESTIONS = {
-  task_complete: {
-    type: "noul",
-    instructions: "Is the task complete — is there no substantive work left for this mode?",
-    criteria: {},
-  },
-};
-const LEARNER_EXTRACTION_QUESTIONS = {
-  extractable_moment: {
-    type: "noul",
-    instructions: "Does this assistant message contain an extractable memory-worthy moment?",
-    criteria: {
-      true: "Contains a reusable pattern, decision, or correction worth persisting",
-      false: "Routine work with nothing worth extracting",
-    },
-  },
-};
+const LOOP_CONTINUATION_NOUL_QUESTIONS = JEV_POINTS["loop-continuation"].variants.script.questionSets[0];
+const LEARNER_EXTRACTION_QUESTIONS = JEV_POINTS["learner-extraction"].variants.script.questionSets[0];
 
 function isJevFlagOn(name, env = process.env) {
   return ["1", "true"].includes(String(env[name] ?? "").trim().toLowerCase());
