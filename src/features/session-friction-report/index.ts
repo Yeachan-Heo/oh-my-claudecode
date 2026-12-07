@@ -310,7 +310,9 @@ function updateContextEstimate(stats: MutableSessionStats, record: Record<string
         const parts = [usageRecord.input_tokens, usageRecord.cache_read_input_tokens, usageRecord.cache_creation_input_tokens]
           .filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0);
         // A usage block without any input count (e.g. output_tokens only) says nothing about the context.
-        if (parts.length > 0) inputValue = parts.reduce((sum, value) => sum + value, 0);
+        // A window of 0 is no measurement either (compaction_window_drops.py skips such a call): it must not replace the last estimate.
+        const window = parts.reduce((sum, value) => sum + value, 0);
+        if (window > 0) inputValue = window;
       }
     }
   }

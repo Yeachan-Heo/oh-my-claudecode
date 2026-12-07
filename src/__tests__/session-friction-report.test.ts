@@ -275,6 +275,10 @@ describe('session friction report', () => {
       row('session-output-only', 0, { input_tokens: 20000 }),
       row('session-output-only', 1, { output_tokens: 500 }),
     ]);
+    writeJsonl(join(currentProjectDir, 'session-zero-window.jsonl'), [
+      row('session-zero-window', 0, { input_tokens: 190000 }),
+      row('session-zero-window', 1, { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }),
+    ]);
 
     const report = await generateSessionFrictionReport({ workingDirectory: repoRoot });
     const grows = report.sessions.find((s) => s.sessionId === 'session-grows-past');
@@ -284,6 +288,10 @@ describe('session friction report', () => {
     const outputOnly = report.sessions.find((s) => s.sessionId === 'session-output-only');
     expect(outputOnly?.inputTokens).toBe(20000);
     expect(outputOnly?.estimatedContextPercent).toBe(10);
+    const zeroWindow = report.sessions.find((s) => s.sessionId === 'session-zero-window');
+    expect(zeroWindow?.inputTokens).toBe(190000);
+    expect(zeroWindow?.estimatedContextPercent).toBe(95);
+    expect(zeroWindow?.signals.some((signal) => signal.code === 'context-critical')).toBe(true);
   });
 
   it('a subagent record does not set the context of its parent session: subagents/*.jsonl and isSidechain records are skipped (#5279)', async () => {
