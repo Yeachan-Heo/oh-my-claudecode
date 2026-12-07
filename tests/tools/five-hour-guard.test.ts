@@ -4759,7 +4759,8 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       return runSync(GUARD, ['--config', f.cfg, '--once'], { env: guardEnv });
     };
     const guardOnly = { ...ENV, PATH: `${usr}:${ENV.PATH}` };
-    const sessionEnv = { ...process.env, PATH: `${project}:${usr}:${process.env.PATH}` };
+    const sessionEnv = { ...process.env, PATH: `${project}:${usr}:${process.env.PATH}` };   // (what the shell of the session runs with)
+    const guardSession = { ...ENV, PATH: `${project}:${usr}:${ENV.PATH}` };   // the guard with the PATH of the session, isolated like every guard run in this file (HOME, CLAUDE_CONFIG_DIR)
     expect(spawnSync('sh', ['-c', 'audit'], { encoding: 'utf8', env: sessionEnv }).stdout, 'the session runs the file that is first on its PATH').toBe('session\n');
     expect(spawnSync('sh', ['-c', 'audit'], { encoding: 'utf8', env: guardOnly }).stdout, 'the guard finds the other one').toBe('guard\n');
     for (const command of ['audit', 'exec audit', 'command audit', 'env audit --flag', 'true; audit', "sh -c 'audit --flag'", 'FOO=1 audit', '[ -f x ] || audit']) {
@@ -4768,7 +4769,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
         expectUnread(unseen, key, `${command} as ${key} with the PATH of the guard`);
         expect(readText(audit), `${command} as ${key}: the program is intact`).toBe(text);
         // the PATH of the guard process has that directory first: variant B takes it for the PATH of the session, so the file of the guard there is refused as a shadow, which is the program of that name
-        const shadowed = start(command, { [key]: audit }, {}, sessionEnv);
+        const shadowed = start(command, { [key]: audit }, {}, guardSession);
         expect(shadowed.status, `${command} as ${key} with the PATH of the session: ${shadowed.stdout}${shadowed.stderr}`).toBe(2);
         expect(shadowed.stderr, `${command} as ${key}`).toMatch(/comes before the program itself/);
         expect(shadowed.stderr).not.toMatch(/Traceback/);
