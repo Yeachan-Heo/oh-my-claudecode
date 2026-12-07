@@ -254,7 +254,7 @@
  * A hooks module reaches files, the network and the environment only through `$`, may import only
  * plain files of its plugin, and its hooks must be functions declared at the top of the file (the host
  * checks this when it loads the module; `claude plugin validate` runs the same check). The masking is
- * shared (scripts/lib/jev-mask.mjs); the questions, the excerpt default and the breaker and priority limits are read from the
+ * shared (scripts/lib/jev-mask.mjs), and so is the check of a key fragment (scripts/lib/jev-key-check.mjs); the questions, the excerpt default and the breaker and priority limits are read from the
  * judgment-point registry (scripts/lib/jev-points.mjs). The HTTP client, the OMC_JEV parse and boundExcerpts are mirrors, and
  * src/__tests__/jev-compaction-module.test.mjs locks their parity.
  */
@@ -3993,7 +3993,7 @@ function withJevMeta(answers, meta) {
 const jevMetaOf = (answers) => answers?.[JEV_META_KEY];
 // The model name is text of the server and goes into the record. A name that holds part of the API key is the withheld placeholder, checked on the whole
 // name before the cut (as servedModelForLog checks it for the shadow log). Otherwise: through both masks (the shared one under the mask of a series), with a line
-// that names a path of OMC_JEV_COMPACT_PRIVATE_PATHS left out (omitSecretLines), on one line, and cut. The masks read a bounded start of it.
+// that names a path of OMC_JEV_COMPACT_PRIVATE_PATHS left out (omitSecretLines), on one line, and cut. The key check reads the whole name; the masks read only a bounded start of it.
 const JEV_MODEL_MAX_CHARS = 100;
 const JEV_MODEL_SCAN_CHARS = 600;
 const usageModel = (model, privatePaths, key) => {
