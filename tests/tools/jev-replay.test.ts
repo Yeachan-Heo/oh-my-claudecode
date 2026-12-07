@@ -62,6 +62,7 @@ interface Reply {
   status?: number;
   body?: unknown;
   delayMs?: number;
+  redirectTo?: string;
 }
 
 interface Seen {
@@ -91,13 +92,13 @@ async function startStub(reply: (state: unknown) => Reply): Promise<Stub> {
     req.on('end', () => {
       const body = JSON.parse(raw) as Seen['body'];
       seen.push({ authorization: req.headers.authorization, body });
-      const { status = 200, body: answer = {}, delayMs = 0 } = reply(body.state);
+      const { status = 200, body: answer = {}, delayMs = 0, redirectTo } = reply(body.state);
       inFlight += 1;
       maxInFlight = Math.max(maxInFlight, inFlight);
       const timer = setTimeout(() => {
         timers.delete(timer);
         inFlight -= 1;
-        res.writeHead(status, { 'content-type': 'application/json' });
+        res.writeHead(status, { 'content-type': 'application/json', ...(redirectTo === undefined ? {} : { location: redirectTo }) });
         res.end(JSON.stringify(answer));
       }, delayMs);
       timers.add(timer);
@@ -240,6 +241,23 @@ describe('jev_replay.mjs with two stub endpoints', () => {
       expect(r.stdout + r.stderr).not.toContain(KEY_B);
     } finally {
       await a.close();
+    }
+  });
+
+  it('does not follow a redirect, so the state reaches only the endpoint named', async () => {
+    const a = await startStub(A_REPLY);
+    const elsewhere = await startStub(A_REPLY);
+    const b = await startStub(() => ({ status: 307, body: {}, redirectTo: elsewhere.url }));
+    try {
+      const r = await replay(runArgs(logFile([row({ n: 1 })]), a.url, b.url));
+      expect(r.status, r.stderr).toBe(0);
+      expect(elsewhere.seen).toHaveLength(0);
+      expect(r.stderr).toMatch(/endpoint B: requests 1, answered 0, failed network/);
+      expect(r.stdout).toBe([HEADER, '\t\tmodel-routing\t', ''].join('\n'));
+    } finally {
+      await a.close();
+      await b.close();
+      await elsewhere.close();
     }
   });
 

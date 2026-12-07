@@ -11,10 +11,10 @@
 //
 // Rows used: a log row that is a JSON object with a point (letters, digits, - and _), a logged answer (`answers` is not null:
 // a degraded row has none), the `model` field and a `state`. Each such row is sent, with the same questions, to both endpoints.
-// The state is the one the hook logged: the hook masks it before the log line is written (secrets written in prose are masked
-// only with OMC_JEV_MASK_PROSE=1). Endpoint A is the reference, endpoint B is the one under test. The state goes to exactly
-// the two endpoints named: there is no default endpoint. An endpoint is https, or http on 127.0.0.1, localhost or [::1], and
-// its URL carries no user information.
+// The state is the one the log holds. The hook masks it before the log line is written, but that mask is not verified to cover
+// every secret; a secret written in prose is masked only with OMC_JEV_MASK_PROSE=1. Endpoint A is the reference, endpoint B is
+// the one under test. The state goes to exactly the two endpoints named: there is no default endpoint, and a redirect is not
+// followed. An endpoint is https, or http on 127.0.0.1, localhost or [::1], and its URL carries no user information.
 // Keys: JEV_REPLAY_KEY_A (endpoint A) and JEV_REPLAY_KEY_B (endpoint B), sent as bearer tokens. A key is read only from the
 // environment; it is never printed, never written to the output and never put in an error message.
 // The questions file is a JSON object of name -> { type: choice|score|noul, instructions?, criteria: {...} }, as the hooks write it.
@@ -27,8 +27,9 @@
 //   point       the point of the row
 //   jev_model   the model B names in its answer (letters, digits and . _ : / -, at most 128 characters); empty when none fits
 // The output holds only these numbers and identifiers: no state, no answer text, no error text.
-// Standard error: counts only (log rows read and skipped per reason, requests per endpoint, failures per kind, and requests
-// that took more than 2000 ms or timed out).
+// Standard error: counts (log rows read and skipped per reason, requests per endpoint, failures per kind, and requests that
+// took more than 2000 ms or timed out), and on failure a message that names the option or the input file and the reason. It
+// never carries the state, an answer, a reply body or a key.
 // Exit codes: 0 run done (a failed request is counted, not an error); 2 argument or input error, including a key variable
 // that is not set while rows have to be sent; 1 internal error.
 //
@@ -73,7 +74,10 @@ const isPlainObject = (value) => value !== null && typeof value === "object" && 
 const nonEmpty = (value) => typeof value === "string" && value.trim() !== "";
 const isModelName = (value) => nonEmpty(value) && value.length <= 128;
 
-/** The decision of an answer, comparable across endpoints: yes or no for a noul answer, else the choice or the score; null when none. */
+/**
+ * The decision of an answer, comparable across endpoints: yes or no for a noul answer, else the choice or the score; null when
+ * none. A noul answer with no boolean or finite number has no decision here; the hook reads it as no, the replay leaves it out.
+ */
 export function decisionOf(answer) {
   if (!isPlainObject(answer)) return null;
   if (typeof answer.noul === "boolean") return answer.noul ? "yes" : "no";
@@ -251,6 +255,7 @@ async function ask({ url, key, model, state, questions, firstName, timeoutMs }) 
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
       body: JSON.stringify({ state, questions, model }),
+      redirect: "error",
       signal: controller.signal,
     });
     if (!response.ok) {
