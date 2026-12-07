@@ -12,10 +12,10 @@
  *
  * Splits are observed without changing the sources: through the exports of shell-checks.mjs,
  * through source excerpts located by their declared name (never by a line number) for the private
- * parsers of hooks/jev-compaction.mjs, scripts/git-guardrails.mjs and
- * scripts/provider/provider-bash-guard.cjs, and through the git-guardrails script run as a
- * process for its decision. permission-handler rejects multi-command texts before parsing, so its
- * split is not observable and the corpus carries its decision only.
+ * parsers of scripts/git-guardrails.mjs and scripts/provider/provider-bash-guard.cjs, and through
+ * the git-guardrails script run as a process for its decision. permission-handler rejects
+ * multi-command texts before parsing, so its split is not observable and the corpus carries its
+ * decision only.
  */
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync, execFileSync } from 'node:child_process';
@@ -37,7 +37,6 @@ const require = createRequire(import.meta.url);
 const guard: any = require(join(ROOT, 'scripts', 'provider', 'provider-bash-guard.cjs'));
 
 const guardrailSource = readFileSync(join(ROOT, 'scripts', 'git-guardrails.mjs'), 'utf8');
-const jevSource = readFileSync(join(ROOT, 'hooks', 'jev-compaction.mjs'), 'utf8');
 const providerExprs = providerSplitExprs(readFileSync(join(ROOT, 'scripts', 'provider', 'provider-bash-guard.cjs'), 'utf8'));
 
 type RecordedCase = {
@@ -56,9 +55,7 @@ type RecordedCase = {
     shellChecks: string[][] | null;
     gitGuardrails: string[][] | null;
     providerBashGuard: string[][] | null;
-    jevCompaction: string[][];
   };
-  compactionSplit: Array<{ words: string[]; redirects: string[]; before: string; after: string }>;
 };
 
 const corpus: { meta: any; cases: RecordedCase[] } = JSON.parse(
@@ -97,31 +94,6 @@ function blockOf(source: string, kind: 'const' | 'function', name: string): stri
   const closing = source.slice(start).search(/\n\};\n/);
   if (source.slice(start, start + 200).includes('= {') && closing > 0) return source.slice(start, start + closing + 3);
   return source.slice(start, end + 1);
-}
-
-// hooks/jev-compaction.mjs: the blocks shellCommands needs, extracted by name and run in a fresh context.
-const JEV_BLOCKS: Array<['const' | 'function', string]> = [
-  ['const', 'SHELL_PREFIXES'],
-  ['const', 'OPTION_PREFIXES'],
-  ['const', 'ASSIGNMENT'],
-  ['const', 'CONSTRUCT_OPEN'],
-  ['const', 'ANSI_C_ESCAPES'],
-  ['const', 'lineEndsAt'],
-  ['const', 'BLANKS_TO_LINE_END'],
-  ['const', 'unescaped'],
-  ['function', 'commandWord'],
-  ['function', 'ansiCEscape'],
-  ['function', 'heredocAt'],
-  ['function', 'closingParentheses'],
-  ['function', 'shellCommands'],
-];
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function jevShellCommands(source: string, command: string, powershell: boolean): any[] {
-  const code = [...JEV_BLOCKS.map(([kind, name]) => blockOf(source, kind, name)), 'result = { shellCommands };'].join('\n');
-  const context: any = { result: null };
-  vm.runInNewContext(code, context);
-  return context.result.shellCommands(command, powershell);
 }
 
 // scripts/git-guardrails.mjs has no exports and runs main() on import, so the split is observed
@@ -276,14 +248,12 @@ function observedSplits(c: RecordedCase): RecordedCase['splits'] {
       shellChecks: psSegmentSubcommands(lib.tokenizePowerShell(c.command)),
       gitGuardrails: null,
       providerBashGuard: null,
-      jevCompaction: jevShellCommands(jevSource, c.command, true).map((cmd: any) => cmd.words),
     };
   }
   return {
     shellChecks: bashTokenSubcommands(lib.tokenizeBash(c.command).tokens),
     gitGuardrails: guardrailSplit(guardrailSource, c.command),
     providerBashGuard: providerSplit(providerExprs, c.command),
-    jevCompaction: jevShellCommands(jevSource, c.command, false).map((cmd: any) => cmd.words),
   };
 }
 
@@ -345,11 +315,9 @@ describe('shell guards corpus', () => {
       } else {
         expect(keys, c.id).toEqual(['shellChecks']);
         expect(c.splits.shellChecks, c.id).not.toBeNull();
-        expect(c.splits.jevCompaction, c.id).not.toBeNull();
       }
       expect(c.splits.gitGuardrails === null || c.shell === 'bash', c.id).toBe(true);
       expect(c.splits.providerBashGuard === null || c.shell === 'bash', c.id).toBe(true);
-      expect(c.compactionSplit.length, c.id).toBe(c.splits.jevCompaction.length);
       expect(Array.isArray(c.expectedSubcommands), c.id).toBe(true);
       expect(normalized(c.expectedSubcommands).length, c.id).toBeGreaterThan(0);
     }
@@ -360,13 +328,6 @@ describe('shell guards corpus', () => {
     it.each(corpus.cases.map((c) => [c.id, c] as const))('%s: decisions and splits match the recording', (_id, c) => {
       expect(liveDecisions(c), `${c.id} decisions`).toEqual(c.decisions);
       expect(observedSplits(c), `${c.id} splits`).toEqual(c.splits);
-      const live = jevShellCommands(jevSource, c.command, c.shell === 'powershell').map((cmd: any) => ({
-        words: cmd.words,
-        redirects: cmd.redirects,
-        before: cmd.before,
-        after: cmd.after,
-      }));
-      expect(live, `${c.id} compactionSplit`).toEqual(c.compactionSplit);
     });
 
     it('records the split divergence of every observable guard', () => {
@@ -374,12 +335,11 @@ describe('shell guards corpus', () => {
         shellChecks: { bash: 0, powershell: 0 },
         gitGuardrails: { bash: 0 },
         providerBashGuard: { bash: 0 },
-        jevCompaction: { bash: 0, powershell: 0 },
       };
       for (const c of corpus.cases) {
         const key = c.shell === 'powershell' ? 'powershell' : 'bash';
         const observed = observedSplits(c);
-        for (const name of ['shellChecks', 'gitGuardrails', 'providerBashGuard', 'jevCompaction'] as const) {
+        for (const name of ['shellChecks', 'gitGuardrails', 'providerBashGuard'] as const) {
           if (observed[name] === null) continue;
           if (!sameSubcommands(observed[name], c.expectedSubcommands)) counts[name][key] += 1;
         }

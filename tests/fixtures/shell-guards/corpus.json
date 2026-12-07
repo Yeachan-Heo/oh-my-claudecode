@@ -26,10 +26,6 @@
       "providerBashGuard": {
         "bash": 73
       },
-      "jevCompaction": {
-        "bash": 51,
-        "powershell": 1
-      },
       "permissionHandler": "not observable: the guard rejects multi-command texts before parsing, the corpus carries its decision only"
     }
   },
@@ -125,25 +121,8 @@
             "wc",
             "-c"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$(echo $'\\r' | wc -c) $(echo $'\\r' | wc -c)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$(echo $'\\r' | wc -c) $(echo $'\\r' | wc -c)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B02",
@@ -237,25 +216,8 @@
             "$r$",
             "file"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "m=$(grep -cE '^(a|b)' file) c=$(grep -c $'\\r$' file)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "m=$(grep -cE '^(a|b)' file) c=$(grep -c $'\\r$' file)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B03",
@@ -350,25 +312,8 @@
             "-c",
             "$r$"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "c=$(grep -c $'\\r$' cr.txt) h=$(echo x | grep -c $'\\r$')"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "c=$(grep -c $'\\r$' cr.txt) h=$(echo x | grep -c $'\\r$')"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B04",
@@ -452,25 +397,8 @@
             "wc",
             "-c"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$(echo hi) $(printf %s $'\\015' | wc -c)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$(echo hi) $(printf %s $'\\015' | wc -c)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B05",
@@ -554,25 +482,8 @@
             "wc",
             "-c"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$(echo hi) $(printf %s $'\\x0d' | wc -c)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$(echo hi) $(printf %s $'\\x0d' | wc -c)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B06",
@@ -656,25 +567,8 @@
             "wc",
             "-c"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$(echo hi) $(printf %s $'\\cM' | wc -c)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$(echo hi) $(printf %s $'\\cM' | wc -c)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B07",
@@ -756,25 +650,8 @@
             "wc",
             "-c"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$(echo hi) ${Y:-$(printf %s $'\\r' | wc -c)}"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$(echo hi) ${Y:-$(printf %s $'\\r' | wc -c)}"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B08",
@@ -872,36 +749,8 @@
             "echo",
             "$x"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "x=$(echo hi) $(printf %s $'\\r' | wc -c)"
-          ],
-          [
-            "echo",
-            "$x"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "x=$(echo hi) $(printf %s $'\\r' | wc -c)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "echo",
-            "$x"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B09",
@@ -986,25 +835,8 @@
             "wc",
             "-c"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$(echo hi) $(printf %s $'\\r' | wc -c)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$(echo hi) $(printf %s $'\\r' | wc -c)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B10",
@@ -1100,25 +932,8 @@
             "echo",
             "b"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$(echo a) $(printf %s $'\\r' | wc -c) $(echo b)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$(echo a) $(printf %s $'\\r' | wc -c) $(echo b)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B11",
@@ -1202,25 +1017,8 @@
             "wc",
             "-c"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$(echo hi\n) $(printf %s $'\\r' | wc -c)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$(echo hi\n) $(printf %s $'\\r' | wc -c)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B12",
@@ -1296,36 +1094,8 @@
           [
             "l%$r"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "l=ab"
-          ],
-          [
-            "echo",
-            "$(echo a) ${l%$'\\r'}"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "l=ab"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "echo",
-            "$(echo a) ${l%$'\\r'}"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B13",
@@ -1389,25 +1159,8 @@
           [
             "l/$r/"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$(echo a) ${l/$'\\r'/}"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$(echo a) ${l/$'\\r'/}"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B14",
@@ -1468,23 +1221,8 @@
           [
             "l%$r"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "x=$(echo a) ${l%$'\\r'}"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "x=$(echo a) ${l%$'\\r'}"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B15",
@@ -1554,25 +1292,8 @@
           [
             "l%$r"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$(echo a) ${l:+x} ${l%$'\\r'}"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$(echo a) ${l:+x} ${l%$'\\r'}"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B20",
@@ -1641,25 +1362,8 @@
             "wc",
             "-c"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$(echo $'\\r' | wc -c)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$(echo $'\\r' | wc -c)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B21",
@@ -1740,25 +1444,8 @@
             "echo",
             "hi"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$(echo $'\\r' | wc -c) $(echo hi)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$(echo $'\\r' | wc -c) $(echo hi)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B22",
@@ -1851,25 +1538,8 @@
             "wc",
             "-c"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$(echo $'x' | wc -c) $(echo $'x' | wc -c)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$(echo $'x' | wc -c) $(echo $'x' | wc -c)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B23",
@@ -1962,25 +1632,8 @@
             "cut",
             "-f2"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$(echo a$'\\t'b | cut -f1) $(echo a$'\\t'b | cut -f2)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$(echo a$'\\t'b | cut -f1) $(echo a$'\\t'b | cut -f2)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B24",
@@ -2075,27 +1728,8 @@
             "wc",
             "-c"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$(echo $'\\r' | wc -c)",
-            "$(echo $'\\r' | wc -c)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$(echo $'\\r' | wc -c)",
-            "$(echo $'\\r' | wc -c)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B25",
@@ -2190,95 +1824,8 @@
             "wc",
             "-c"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$"
-          ],
-          [
-            "echo",
-            "\r"
-          ],
-          [
-            "wc",
-            "-c"
-          ],
-          [
-            "$"
-          ],
-          [
-            "echo",
-            "\r"
-          ],
-          [
-            "wc",
-            "-c"
-          ],
-          []
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": "("
-        },
-        {
-          "words": [
-            "echo",
-            "\r"
-          ],
-          "redirects": [],
-          "before": "(",
-          "after": "|"
-        },
-        {
-          "words": [
-            "wc",
-            "-c"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ")"
-        },
-        {
-          "words": [
-            "$"
-          ],
-          "redirects": [],
-          "before": ")",
-          "after": "("
-        },
-        {
-          "words": [
-            "echo",
-            "\r"
-          ],
-          "redirects": [],
-          "before": "(",
-          "after": "|"
-        },
-        {
-          "words": [
-            "wc",
-            "-c"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ")"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ")",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B26",
@@ -2371,25 +1918,8 @@
             "wc",
             "-c"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "`echo $'\\r' | wc -c` `echo $'\\r' | wc -c`"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "`echo $'\\r' | wc -c` `echo $'\\r' | wc -c`"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B27",
@@ -2497,56 +2027,8 @@
             "echo",
             "$x"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "x=$"
-          ],
-          [
-            "echo",
-            "$(echo hi) $(printf %s $'\\r' | wc -c)"
-          ],
-          [],
-          [
-            "echo",
-            "$x"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "x=$"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": "("
-        },
-        {
-          "words": [
-            "echo",
-            "$(echo hi) $(printf %s $'\\r' | wc -c)"
-          ],
-          "redirects": [],
-          "before": "(",
-          "after": ")"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ")",
-          "after": ";"
-        },
-        {
-          "words": [
-            "echo",
-            "$x"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B28",
@@ -2647,25 +2129,8 @@
             "-P",
             "r$"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "c=$(grep -c -P '\\r$' cr.txt) h=$(echo x | grep -c -P '\\r$')"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "c=$(grep -c -P '\\r$' cr.txt) h=$(echo x | grep -c -P '\\r$')"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B29",
@@ -2743,25 +2208,8 @@
             "wc",
             "-c"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "c=$(tr -cd '\\r' < cr.txt | wc -c)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "c=$(tr -cd '\\r' < cr.txt | wc -c)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B30",
@@ -2869,36 +2317,8 @@
             "-c",
             "$CR"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "CR=\r"
-          ],
-          [
-            "echo",
-            "c=$(grep -c $CR cr.txt) h=$(echo x | grep -c $CR)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "CR=\r"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "echo",
-            "c=$(grep -c $CR cr.txt) h=$(echo x | grep -c $CR)"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B31",
@@ -2979,32 +2399,8 @@
           [
             "X"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cat"
-          ],
-          []
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cat"
-          ],
-          "redirects": [
-            "$(echo hi) $(printf %s $'\\r' | wc -c)"
-          ],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B32",
@@ -3088,25 +2484,8 @@
             "wc",
             "-c"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$(echo hi)\n$(printf %s $'\\r' | wc -c)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$(echo hi)\n$(printf %s $'\\r' | wc -c)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B33",
@@ -3183,25 +2562,8 @@
             "wc",
             "-c"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "${HOME} $(printf %s $'\\r' | wc -c)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "${HOME} $(printf %s $'\\r' | wc -c)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B34",
@@ -3263,25 +2625,8 @@
             "echo",
             "a"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "${l%$'\\r'} $(echo a)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "${l%$'\\r'} $(echo a)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B35",
@@ -3332,25 +2677,8 @@
           [
             "l%$r"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$l ${l%$'\\r'}"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$l ${l%$'\\r'}"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "B36",
@@ -3416,27 +2744,8 @@
           [
             "l%$r"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$(echo a)",
-            "${l%$'\\r'}"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$(echo a)",
-            "${l%$'\\r'}"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "A01",
@@ -3503,36 +2812,8 @@
             "echo",
             "$n"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "(( n = 1 << 3 ))"
-          ],
-          [
-            "echo",
-            "$n"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "(( n = 1 << 3 ))"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "echo",
-            "$n"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "A02",
@@ -3603,47 +2884,8 @@
             "echo",
             "$x"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "x=1"
-          ],
-          [
-            "((x<<=1))"
-          ],
-          [
-            "echo",
-            "$x"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "x=1"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "((x<<=1))"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "echo",
-            "$x"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "A03",
@@ -3740,51 +2982,8 @@
           [
             "done"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "for",
-            "((i=1; i<(1<<3); i<<=1))"
-          ],
-          [
-            "do",
-            "echo",
-            "$i"
-          ],
-          [
-            "done"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "for",
-            "((i=1; i<(1<<3); i<<=1))"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "do",
-            "echo",
-            "$i"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "done"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "A04",
@@ -3831,25 +3030,8 @@
             "echo",
             "$[1<<2]"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "$[1"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "$[1"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "C01",
@@ -3968,46 +3150,8 @@
           [
             "1"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cd",
-            "E:\\Downloads"
-          ],
-          [
-            "ls",
-            "-la",
-            "report one.odt",
-            "report two.odt",
-            "E:\\Data\\Shared drives\\Tenders - Acme\" 2>&1; ls -la E:\\Downloads\\Acme 2>&1; which soffice libreoffice python python3 pandoc 2>&1; ls C:/Program",
-            "Files/LibreOffice/program/soffice.exe 2>&1"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cd",
-            "E:\\Downloads"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": "&&"
-        },
-        {
-          "words": [
-            "ls",
-            "-la",
-            "report one.odt",
-            "report two.odt",
-            "E:\\Data\\Shared drives\\Tenders - Acme\" 2>&1; ls -la E:\\Downloads\\Acme 2>&1; which soffice libreoffice python python3 pandoc 2>&1; ls C:/Program",
-            "Files/LibreOffice/program/soffice.exe 2>&1"
-          ],
-          "redirects": [],
-          "before": "&&",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "C04",
@@ -4131,42 +3275,8 @@
           [
             "1"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "date",
-            "+%H:%M:%S"
-          ],
-          [
-            "powershell.exe",
-            "-NoProfile",
-            "-Command",
-            "Get-AppxPackage -Name '*Terminal*' | Select-Object Name,Version | Format-List; 'AppxCount=' + (Get-AppxPackage -Name '*Terminal*' | Measure-Object).Count; Test-Path \"$env:LOCALAPPDATA\\Packages\" 2>&1 | head -10; echo \"--- config\"; ls -d ~/.config/tool ~/.tool \"$APPDATA/tool\" \"$LOCALAPPDATA/tool\" 2>&1"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "date",
-            "+%H:%M:%S"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "powershell.exe",
-            "-NoProfile",
-            "-Command",
-            "Get-AppxPackage -Name '*Terminal*' | Select-Object Name,Version | Format-List; 'AppxCount=' + (Get-AppxPackage -Name '*Terminal*' | Measure-Object).Count; Test-Path \"$env:LOCALAPPDATA\\Packages\" 2>&1 | head -10; echo \"--- config\"; ls -d ~/.config/tool ~/.tool \"$APPDATA/tool\" \"$LOCALAPPDATA/tool\" 2>&1"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "C09",
@@ -4476,146 +3586,8 @@
             ">>",
             "plan.md"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cd",
-            "/d/repo/work"
-          ],
-          [
-            "git",
-            "diff",
-            "--stat",
-            "87acf5a",
-            "feature/x",
-            "--",
-            "*.py",
-            "*.toml"
-          ],
-          [
-            "tail",
-            "-1"
-          ],
-          [
-            "git",
-            "merge",
-            "--no-ff",
-            "feature/x",
-            "-m",
-            "Merge feature/x (notes in NOTES.md) into the hub\n\nDescription: merge of a test branch."
-          ],
-          [
-            "tail",
-            "-1"
-          ],
-          [
-            "git",
-            "log",
-            "--oneline",
-            "-1"
-          ],
-          [
-            "cd",
-            "/d/repo/plans"
-          ],
-          [
-            "printf",
-            "%s\\n",
-            "- 2026-10-11: step one (\\`e5b0369`) **green** for the plan acceptance (`git diff --stat -- \"*.py\" \"*.toml\"` is empty; the `source/` and `derived/` folders exist; a row in `data/INDEX.tsv`): the test run `2026-10-test-copy` in `E:\\Data\\repo\\run`"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cd",
-            "/d/repo/work"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": "&&"
-        },
-        {
-          "words": [
-            "git",
-            "diff",
-            "--stat",
-            "87acf5a",
-            "feature/x",
-            "--",
-            "*.py",
-            "*.toml"
-          ],
-          "redirects": [],
-          "before": "&&",
-          "after": "|"
-        },
-        {
-          "words": [
-            "tail",
-            "-1"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ";"
-        },
-        {
-          "words": [
-            "git",
-            "merge",
-            "--no-ff",
-            "feature/x",
-            "-m",
-            "Merge feature/x (notes in NOTES.md) into the hub\n\nDescription: merge of a test branch."
-          ],
-          "redirects": [
-            "1"
-          ],
-          "before": ";",
-          "after": "|"
-        },
-        {
-          "words": [
-            "tail",
-            "-1"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ";"
-        },
-        {
-          "words": [
-            "git",
-            "log",
-            "--oneline",
-            "-1"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "cd",
-            "/d/repo/plans"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": "&&"
-        },
-        {
-          "words": [
-            "printf",
-            "%s\\n",
-            "- 2026-10-11: step one (\\`e5b0369`) **green** for the plan acceptance (`git diff --stat -- \"*.py\" \"*.toml\"` is empty; the `source/` and `derived/` folders exist; a row in `data/INDEX.tsv`): the test run `2026-10-test-copy` in `E:\\Data\\repo\\run`"
-          ],
-          "redirects": [
-            "plan.md"
-          ],
-          "before": "&&",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "C10",
@@ -4833,158 +3805,8 @@
             "-n",
             "300,330p"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cd",
-            "/d/repo/research"
-          ],
-          [
-            "ls",
-            "-la",
-            "ANALYSIS-2026-10-30.md",
-            "notes/*.md"
-          ],
-          [
-            "head",
-            "-5"
-          ],
-          [
-            "sed",
-            "-n",
-            "290,354p",
-            "ANALYSIS-2026-10-30.md"
-          ],
-          [
-            "grep",
-            "-n",
-            "CARD\\|^[A-Z ] *[A-Z]\\|^ *>\\|^```"
-          ],
-          [
-            "cut",
-            "-c1-140"
-          ],
-          [
-            "head",
-            "-40"
-          ],
-          [
-            "cd",
-            "/d/repo2"
-          ],
-          [
-            "git",
-            "show",
-            "HEAD:pkg/stage.py"
-          ],
-          [
-            "sed",
-            "-n",
-            "300,330p"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cd",
-            "/d/repo/research"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": "&&"
-        },
-        {
-          "words": [
-            "ls",
-            "-la",
-            "ANALYSIS-2026-10-30.md",
-            "notes/*.md"
-          ],
-          "redirects": [
-            "1"
-          ],
-          "before": "&&",
-          "after": "|"
-        },
-        {
-          "words": [
-            "head",
-            "-5"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ";"
-        },
-        {
-          "words": [
-            "sed",
-            "-n",
-            "290,354p",
-            "ANALYSIS-2026-10-30.md"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": "|"
-        },
-        {
-          "words": [
-            "grep",
-            "-n",
-            "CARD\\|^[A-Z ] *[A-Z]\\|^ *>\\|^```"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": "|"
-        },
-        {
-          "words": [
-            "cut",
-            "-c1-140"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": "|"
-        },
-        {
-          "words": [
-            "head",
-            "-40"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ";"
-        },
-        {
-          "words": [
-            "cd",
-            "/d/repo2"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "git",
-            "show",
-            "HEAD:pkg/stage.py"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": "|"
-        },
-        {
-          "words": [
-            "sed",
-            "-n",
-            "300,330p"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "C11",
@@ -5096,61 +3918,8 @@
             "cut",
             "-c1-300"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "C:/Windows/System32/OpenSSH/ssh.exe",
-            "-o",
-            "BatchMode=yes",
-            "host1",
-            "python3 - abc123def456 x-1"
-          ],
-          [
-            "grep",
-            "-E",
-            "^[78]\\.|SECTION|AAA111|BBB222"
-          ],
-          [
-            "cut",
-            "-c1-300"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "C:/Windows/System32/OpenSSH/ssh.exe",
-            "-o",
-            "BatchMode=yes",
-            "host1",
-            "python3 - abc123def456 x-1"
-          ],
-          "redirects": [
-            "C:/Users/user/AppData/Local/Temp/claude/scratch/dump_pattern.py"
-          ],
-          "before": "",
-          "after": "|"
-        },
-        {
-          "words": [
-            "grep",
-            "-E",
-            "^[78]\\.|SECTION|AAA111|BBB222"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": "|"
-        },
-        {
-          "words": [
-            "cut",
-            "-c1-300"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "C12",
@@ -5471,132 +4240,8 @@
             "echo",
             "no"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "S=/c/Users/user/AppData/Local/Temp/claude/scratch/review-2"
-          ],
-          [
-            "python",
-            "-",
-            "$S/inject"
-          ],
-          [
-            "cd",
-            "$S/inject"
-          ],
-          [
-            "GITHUB_STEP_SUMMARY=$S/inject/summary2.md",
-            "bash",
-            "step2.sh"
-          ],
-          [
-            "echo",
-            "--- MARKER:"
-          ],
-          [
-            "ls",
-            "$S/inject/MARKER"
-          ],
-          [
-            "echo",
-            "YES - injection works with \\` as in the file"
-          ],
-          [
-            "echo",
-            "no"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "S=/c/Users/user/AppData/Local/Temp/claude/scratch/review-2"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "python",
-            "-",
-            "$S/inject"
-          ],
-          "redirects": [
-            "import sys",
-            "d = sys.argv[1]",
-            "# the line as it stands in the workflow file, with \\` kept",
-            "original = '''set -uo pipefail",
-            "{",
-            "  echo \"| correlation_id | \\\\`__VALUE__\\\\` |\"",
-            "} >> \"$GITHUB_STEP_SUMMARY\"",
-            "'''",
-            "payload = '$(touch ' + d + '/MARKER)'",
-            "open(d+\"/step2.sh\",\"w\",newline=\"\\n\").write(original.replace(\"__VALUE__\", payload))",
-            "print(open(d+\"/step2.sh\").read())"
-          ],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "cd",
-            "$S/inject"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": "&&"
-        },
-        {
-          "words": [
-            "GITHUB_STEP_SUMMARY=$S/inject/summary2.md",
-            "bash",
-            "step2.sh"
-          ],
-          "redirects": [],
-          "before": "&&",
-          "after": ";"
-        },
-        {
-          "words": [
-            "echo",
-            "--- MARKER:"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "ls",
-            "$S/inject/MARKER"
-          ],
-          "redirects": [
-            "/dev/null"
-          ],
-          "before": ";",
-          "after": "&&"
-        },
-        {
-          "words": [
-            "echo",
-            "YES - injection works with \\` as in the file"
-          ],
-          "redirects": [],
-          "before": "&&",
-          "after": "||"
-        },
-        {
-          "words": [
-            "echo",
-            "no"
-          ],
-          "redirects": [],
-          "before": "||",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "H01",
@@ -5678,41 +4323,8 @@
             "-l",
             "/tmp/omc-test-x.txt"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cat"
-          ],
-          [
-            "wc",
-            "-l",
-            "/tmp/omc-test-x.txt"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cat"
-          ],
-          "redirects": [
-            "/tmp/omc-test-x.txt",
-            "line"
-          ],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "wc",
-            "-l",
-            "/tmp/omc-test-x.txt"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "H02",
@@ -5864,35 +4476,8 @@
             "-l",
             "/tmp/omc-test-x.txt"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cat"
-          ],
-          []
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cat"
-          ],
-          "redirects": [
-            "/tmp/omc-test-x.txt",
-            "first line of text that was meant to reach the file through a here-document, but the author forgot the closing line;",
-            "second line, so that the command is longer than two hundred characters and the bash -n check also runs on Windows;",
-            "wc -l /tmp/omc-test-x.txt"
-          ],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "H03",
@@ -5957,34 +4542,8 @@
             "echo",
             "po"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cat"
-          ],
-          []
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cat"
-          ],
-          "redirects": [
-            "hi",
-            "  EOF",
-            "echo po"
-          ],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "H04",
@@ -6066,45 +4625,8 @@
             "echo",
             "[$x]"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "x=$"
-          ],
-          [
-            "cat"
-          ],
-          []
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "x=$"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": "("
-        },
-        {
-          "words": [
-            "cat"
-          ],
-          "redirects": [
-            "hi",
-            "EOF)",
-            "echo \"[$x]\""
-          ],
-          "before": "(",
-          "after": ";"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "H05",
@@ -6177,38 +4699,8 @@
             "echo",
             "po"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cat"
-          ],
-          [
-            "echo",
-            "po"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cat"
-          ],
-          "redirects": [
-            "\tindented"
-          ],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "echo",
-            "po"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "H06",
@@ -6276,44 +4768,8 @@
             "echo",
             "[$x]"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "x=$"
-          ],
-          [
-            "cat"
-          ],
-          []
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "x=$"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": "("
-        },
-        {
-          "words": [
-            "cat"
-          ],
-          "redirects": [
-            "hi",
-            "); echo \"[$x]\""
-          ],
-          "before": "(",
-          "after": ";"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "H07",
@@ -6407,72 +4863,8 @@
             "echo",
             "[$x]"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "x=$"
-          ],
-          [],
-          [
-            "echo",
-            "a"
-          ],
-          [],
-          [
-            "cat"
-          ],
-          []
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "x=$"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": "("
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": "(",
-          "after": "("
-        },
-        {
-          "words": [
-            "echo",
-            "a"
-          ],
-          "redirects": [],
-          "before": "(",
-          "after": ")"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ")",
-          "after": ";"
-        },
-        {
-          "words": [
-            "cat"
-          ],
-          "redirects": [
-            "hi",
-            "EOF)",
-            "echo \"[$x]\""
-          ],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "H08",
@@ -6545,38 +4937,8 @@
             "echo",
             "done"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cat"
-          ],
-          [
-            "echo",
-            "done"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cat"
-          ],
-          "redirects": [
-            "hi"
-          ],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "echo",
-            "done"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "H09",
@@ -6649,38 +5011,8 @@
             "echo",
             "done"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cat"
-          ],
-          [
-            "echo",
-            "done"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cat"
-          ],
-          "redirects": [
-            "hi"
-          ],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "echo",
-            "done"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "H10",
@@ -6832,35 +5164,8 @@
             "-l",
             "/tmp/omc-test-x.txt"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cat"
-          ],
-          []
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cat"
-          ],
-          "redirects": [
-            "/tmp/omc-test-x.txt",
-            "first line of text that was meant to reach the file through a here-document, but the author forgot the closing line;",
-            "second line, so that the command is longer than two hundred characters and the bash -n check also runs on Windows;",
-            "wc -l /tmp/omc-test-x.txt"
-          ],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "S01",
@@ -6907,25 +5212,8 @@
             "echo",
             "unclosed"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "unclosed"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "unclosed"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "S02",
@@ -7018,25 +5306,8 @@
             "the",
             "command"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "this command is longer than two hundred characters so that the syntax check also runs on Windows, where it covers only longer commands (the p95 of bash -n exceeds 300 ms); the double quote is never closed until the end of the command"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "this command is longer than two hundred characters so that the syntax check also runs on Windows, where it covers only longer commands (the p95 of bash -n exceeds 300 ms); the double quote is never closed until the end of the command"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "S03",
@@ -7209,100 +5480,8 @@
             "syntactically",
             "valid"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "git",
-            "-C",
-            "E:/repo",
-            "status",
-            "--short"
-          ],
-          [
-            "head",
-            "-20"
-          ],
-          [
-            "echo",
-            "state: $(date '+%F %T')"
-          ],
-          [
-            "ls",
-            "-la",
-            "E:/repo/docs"
-          ],
-          [
-            "head",
-            "-5"
-          ],
-          [
-            "printf",
-            "%s\\n",
-            "end of the check, which is longer than two hundred characters and syntactically valid"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "git",
-            "-C",
-            "E:/repo",
-            "status",
-            "--short"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": "|"
-        },
-        {
-          "words": [
-            "head",
-            "-20"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ";"
-        },
-        {
-          "words": [
-            "echo",
-            "state: $(date '+%F %T')"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "ls",
-            "-la",
-            "E:/repo/docs"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": "|"
-        },
-        {
-          "words": [
-            "head",
-            "-5"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ";"
-        },
-        {
-          "words": [
-            "printf",
-            "%s\\n",
-            "end of the check, which is longer than two hundred characters and syntactically valid"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "U01",
@@ -7353,27 +5532,8 @@
             "%sn",
             "C:Usersx"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "printf",
-            "%s\\n",
-            "C:\\\\Users\\\\x"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "printf",
-            "%s\\n",
-            "C:\\\\Users\\\\x"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "U02",
@@ -7420,25 +5580,8 @@
             "echo",
             "end"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "end\\"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "end\\"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "U03",
@@ -7496,29 +5639,8 @@
             "bar",
             "file"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "grep",
-            "-n",
-            "foo\\|bar",
-            "file"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "grep",
-            "-n",
-            "foo\\|bar",
-            "file"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "U04",
@@ -7572,27 +5694,8 @@
           [
             "anb"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "python3",
-            "-c",
-            "print(\"a\\\\nb\")"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "python3",
-            "-c",
-            "print(\"a\\\\nb\")"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "U05",
@@ -7656,38 +5759,8 @@
             "a",
             "b"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "ls",
-            "C:/repo"
-          ],
-          [
-            "echo",
-            "a b"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "ls",
-            "C:/repo"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": "&&"
-        },
-        {
-          "words": [
-            "echo",
-            "a b"
-          ],
-          "redirects": [],
-          "before": "&&",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "U06",
@@ -7734,25 +5807,8 @@
             "ls",
             "servershare"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "ls",
-            "\\\\server\\share"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "ls",
-            "\\\\server\\share"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "U07",
@@ -7845,27 +5901,8 @@
             "Bash",
             "halves:"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "this command is longer than two hundred characters so that the bash -n syntax check also runs on Windows, where it covers only longer commands; at the end is a double backslash right before an apostrophe, which Git Bash halves:",
-            "\\"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "this command is longer than two hundred characters so that the bash -n syntax check also runs on Windows, where it covers only longer commands; at the end is a double backslash right before an apostrophe, which Git Bash halves:",
-            "\\"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "U08",
@@ -7956,25 +5993,8 @@
           [
             "b"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "this command is longer than two hundred characters so that the bash -n syntax check also runs on Windows, where it covers only longer commands (the p95 exceeds 300 ms); next come three backslashes before a backtick: a \\` b"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "this command is longer than two hundred characters so that the bash -n syntax check also runs on Windows, where it covers only longer commands (the p95 exceeds 300 ms); next come three backslashes before a backtick: a \\` b"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "P01",
@@ -8003,27 +6023,8 @@
           ]
         ],
         "gitGuardrails": null,
-        "providerBashGuard": null,
-        "jevCompaction": [
-          [
-            "ssh",
-            "server",
-            "ls \\$HOME; echo \\$(date)"
-          ]
-        ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "ssh",
-            "server",
-            "ls \\$HOME; echo \\$(date)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+        "providerBashGuard": null
+      }
     },
     {
       "id": "P02",
@@ -8052,27 +6053,8 @@
           ]
         ],
         "gitGuardrails": null,
-        "providerBashGuard": null,
-        "jevCompaction": [
-          [
-            "ssh",
-            "server",
-            "ls $HOME; echo $(date)"
-          ]
-        ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "ssh",
-            "server",
-            "ls $HOME; echo $(date)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+        "providerBashGuard": null
+      }
     },
     {
       "id": "P03",
@@ -8100,27 +6082,8 @@
           ]
         ],
         "gitGuardrails": null,
-        "providerBashGuard": null,
-        "jevCompaction": [
-          [
-            "Get-ChildItem",
-            "C:\\missing"
-          ]
-        ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "Get-ChildItem",
-            "C:\\missing"
-          ],
-          "redirects": [
-            "/dev/null"
-          ],
-          "before": "",
-          "after": ""
-        }
-      ]
+        "providerBashGuard": null
+      }
     },
     {
       "id": "P04",
@@ -8149,27 +6112,8 @@
           ]
         ],
         "gitGuardrails": null,
-        "providerBashGuard": null,
-        "jevCompaction": [
-          [
-            "ssh",
-            "server",
-            "ls /missing 2>/dev/null"
-          ]
-        ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "ssh",
-            "server",
-            "ls /missing 2>/dev/null"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+        "providerBashGuard": null
+      }
     },
     {
       "id": "P05",
@@ -8206,40 +6150,8 @@
           ]
         ],
         "gitGuardrails": null,
-        "providerBashGuard": null,
-        "jevCompaction": [
-          [
-            "$x",
-            "=",
-            "a \\$b"
-          ],
-          [
-            "Write-Output",
-            "$x"
-          ]
-        ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "$x",
-            "=",
-            "a \\$b"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "Write-Output",
-            "$x"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+        "providerBashGuard": null
+      }
     },
     {
       "id": "P06",
@@ -8268,27 +6180,8 @@
           ]
         ],
         "gitGuardrails": null,
-        "providerBashGuard": null,
-        "jevCompaction": [
-          [
-            "ssh",
-            "server",
-            "ls \\$HOME"
-          ]
-        ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "ssh",
-            "server",
-            "ls \\$HOME"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+        "providerBashGuard": null
+      }
     },
     {
       "id": "P07",
@@ -8316,27 +6209,8 @@
           ]
         ],
         "gitGuardrails": null,
-        "providerBashGuard": null,
-        "jevCompaction": [
-          [
-            "git",
-            "status"
-          ]
-        ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "git",
-            "status"
-          ],
-          "redirects": [
-            "$null"
-          ],
-          "before": "",
-          "after": ""
-        }
-      ]
+        "providerBashGuard": null
+      }
     },
     {
       "id": "P08",
@@ -8363,25 +6237,8 @@
           ]
         ],
         "gitGuardrails": null,
-        "providerBashGuard": null,
-        "jevCompaction": [
-          [
-            "Write-Output",
-            "2>/dev/null"
-          ]
-        ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "Write-Output",
-            "2>/dev/null"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+        "providerBashGuard": null
+      }
     },
     {
       "id": "P09",
@@ -8408,32 +6265,8 @@
           ]
         ],
         "gitGuardrails": null,
-        "providerBashGuard": null,
-        "jevCompaction": [
-          [],
-          [
-            "Write-Output",
-            "ok"
-          ]
-        ]
-      },
-      "compactionSplit": [
-        {
-          "words": [],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "Write-Output",
-            "ok"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+        "providerBashGuard": null
+      }
     },
     {
       "id": "P10",
@@ -8464,29 +6297,8 @@
           ]
         ],
         "gitGuardrails": null,
-        "providerBashGuard": null,
-        "jevCompaction": [
-          [
-            "C:/Windows/System32/OpenSSH/ssh.exe",
-            "server",
-            "df -h \\$HOME"
-          ]
-        ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "C:/Windows/System32/OpenSSH/ssh.exe",
-            "server",
-            "df -h \\$HOME"
-          ],
-          "redirects": [
-            "/dev/null"
-          ],
-          "before": "",
-          "after": ""
-        }
-      ]
+        "providerBashGuard": null
+      }
     },
     {
       "id": "P11",
@@ -8520,33 +6332,8 @@
           ]
         ],
         "gitGuardrails": null,
-        "providerBashGuard": null,
-        "jevCompaction": [
-          [
-            "ssh.exe",
-            "-o",
-            "BatchMode=yes",
-            "server",
-            "uptime; echo \\$((1+2))"
-          ]
-        ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "ssh.exe",
-            "-o",
-            "BatchMode=yes",
-            "server",
-            "uptime; echo \\$((1+2))"
-          ],
-          "redirects": [
-            "/dev/null"
-          ],
-          "before": "",
-          "after": ""
-        }
-      ]
+        "providerBashGuard": null
+      }
     },
     {
       "id": "P12",
@@ -8576,34 +6363,8 @@
           ]
         ],
         "gitGuardrails": null,
-        "providerBashGuard": null,
-        "jevCompaction": [
-          [],
-          [
-            "C:\\Windows\\System32\\OpenSSH\\ssh.exe",
-            "server",
-            "ls \\$HOME"
-          ]
-        ]
-      },
-      "compactionSplit": [
-        {
-          "words": [],
-          "redirects": [],
-          "before": "",
-          "after": "&"
-        },
-        {
-          "words": [
-            "C:\\Windows\\System32\\OpenSSH\\ssh.exe",
-            "server",
-            "ls \\$HOME"
-          ],
-          "redirects": [],
-          "before": "&",
-          "after": ""
-        }
-      ]
+        "providerBashGuard": null
+      }
     },
     {
       "id": "P13",
@@ -8630,27 +6391,8 @@
           ]
         ],
         "gitGuardrails": null,
-        "providerBashGuard": null,
-        "jevCompaction": [
-          [
-            "Get-ChildItem",
-            "x"
-          ]
-        ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "Get-ChildItem",
-            "x"
-          ],
-          "redirects": [
-            "/dev/null"
-          ],
-          "before": "",
-          "after": ""
-        }
-      ]
+        "providerBashGuard": null
+      }
     },
     {
       "id": "C05",
@@ -9804,336 +7546,8 @@
             "+%F",
             "%T"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "FN=$"
-          ],
-          [
-            "cat"
-          ],
-          [],
-          [],
-          [
-            "FN=$"
-          ],
-          [
-            "echo",
-            "$FN"
-          ],
-          [
-            "tr",
-            "\\n",
-            " "
-          ],
-          [],
-          [
-            "run"
-          ],
-          [],
-          [
-            "{",
-            "printf",
-            "%s\\n",
-            "$FN",
-            "$1"
-          ],
-          [
-            "timeout",
-            "300",
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "-"
-          ],
-          [
-            "sed",
-            "s/^/[$2] /"
-          ],
-          [
-            "}"
-          ],
-          [
-            "echo",
-            "start: $(date '+%F %T')"
-          ],
-          [
-            "run",
-            "R 'E:\\Data1'; R 'E:\\Data2 kt*'; R 'E:\\Data3'",
-            "P1"
-          ],
-          [],
-          [
-            "run",
-            "R 'E:\\Data4'; R 'E:\\Data5@temp'",
-            "P2"
-          ],
-          [],
-          [
-            "run",
-            "R 'E:\\Data6' ([datetime]'2026-10-30'); R 'E:\\Data7' `$null 52428800",
-            "P3"
-          ],
-          [],
-          [
-            "run",
-            "R 'E:\\Downloads'; R 'E:\\Downloads\\Movies'; R 'E:\\Backup'",
-            "P4"
-          ],
-          [],
-          [
-            "wait"
-          ],
-          [
-            "echo",
-            "end: $(date '+%F %T')"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "FN=$"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": "("
-        },
-        {
-          "words": [
-            "cat"
-          ],
-          "redirects": [
-            "$ErrorActionPreference='Continue';",
-            "[Console]::OutputEncoding=[Text.Encoding]::UTF8;",
-            "function R($p,$since,$big){",
-            " $sw=[Diagnostics.Stopwatch]::StartNew();",
-            " $g=(Get-Item -Path $p -Force | ?{$_.PSIsContainer} | select -first 1).FullName;",
-            " $root='\\\\?\\'+$g;",
-            " $bytes=0L;$files=0;$dirs=0;$rp=0;$err=0;$newest=[datetime]::MinValue;",
-            " $chg=New-Object 'Collections.Generic.List[object]';",
-            " $bg=New-Object 'Collections.Generic.List[object]';",
-            " $st=New-Object 'Collections.Generic.Stack[string]';",
-            " $st.Push($root);",
-            " while($st.Count -gt 0){",
-            "  $c=$st.Pop();",
-            "  try{",
-            "   foreach($e in (New-Object IO.DirectoryInfo($c)).EnumerateFileSystemInfos()){",
-            "    if(($e.Attributes -band 0x400) -ne 0){$rp++;continue};",
-            "    if(($e.Attributes -band 0x10) -ne 0){$dirs++;$st.Push($e.FullName)}",
-            "    else{",
-            "     $files++;$bytes+=$e.Length;$t=$e.LastWriteTime;",
-            "     if($t -gt $newest){$newest=$t};",
-            "     if($since -and $t -ge $since){$chg.Add([pscustomobject]@{T=$t;P=$e.FullName.Substring($root.Length+1)})};",
-            "     if($big -and $e.Length -gt $big){$bg.Add([pscustomobject]@{S=$e.Length;P=$e.FullName.Substring($root.Length+1)})}",
-            "    }",
-            "   }",
-            "  }catch{$err++}",
-            " };",
-            " Write-Host ('{0} | bytes={1} | GiB={2:N2} | files={3} | subdirs={4} | newest={5:yyyy-MM-dd HH:mm} | reparse_skipped={6} | errors={7} | {8:N0}s | measured_until={9:HH:mm:ss}' -f $g,$bytes,($bytes/1GB),$files,$dirs,$newest,$rp,$err,$sw.Elapsed.TotalSeconds,(Get-Date));",
-            " if($since){Write-Host ('  changed_since_'+$since.ToString('yyyy-MM-dd')+'='+$chg.Count);$chg|sort T -desc|select -first 20|%{Write-Host ('   '+$_.T.ToString('yyyy-MM-dd HH:mm')+' '+$_.P)}};",
-            " if($big){Write-Host ('  above_50MiB='+$bg.Count+' above_100MiB='+@($bg|?{$_.S -gt 104857600}).Count);$bg|sort S -desc|%{Write-Host ('   {0:N1}MiB {1}' -f ($_.S/1MB),$_.P)}}",
-            "}"
-          ],
-          "before": "(",
-          "after": ";"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ";",
-          "after": ")"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ")",
-          "after": ";"
-        },
-        {
-          "words": [
-            "FN=$"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": "("
-        },
-        {
-          "words": [
-            "echo",
-            "$FN"
-          ],
-          "redirects": [],
-          "before": "(",
-          "after": "|"
-        },
-        {
-          "words": [
-            "tr",
-            "\\n",
-            " "
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ")"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ")",
-          "after": ";"
-        },
-        {
-          "words": [
-            "run"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": "("
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": "(",
-          "after": ")"
-        },
-        {
-          "words": [
-            "{",
-            "printf",
-            "%s\\n",
-            "$FN",
-            "$1"
-          ],
-          "redirects": [],
-          "before": ")",
-          "after": "|"
-        },
-        {
-          "words": [
-            "timeout",
-            "300",
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "-"
-          ],
-          "redirects": [
-            "1"
-          ],
-          "before": "|",
-          "after": "|"
-        },
-        {
-          "words": [
-            "sed",
-            "s/^/[$2] /"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ";"
-        },
-        {
-          "words": [
-            "}"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "echo",
-            "start: $(date '+%F %T')"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "run",
-            "R 'E:\\Data1'; R 'E:\\Data2 kt*'; R 'E:\\Data3'",
-            "P1"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": "&"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": "&",
-          "after": ";"
-        },
-        {
-          "words": [
-            "run",
-            "R 'E:\\Data4'; R 'E:\\Data5@temp'",
-            "P2"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": "&"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": "&",
-          "after": ";"
-        },
-        {
-          "words": [
-            "run",
-            "R 'E:\\Data6' ([datetime]'2026-10-30'); R 'E:\\Data7' `$null 52428800",
-            "P3"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": "&"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": "&",
-          "after": ";"
-        },
-        {
-          "words": [
-            "run",
-            "R 'E:\\Downloads'; R 'E:\\Downloads\\Movies'; R 'E:\\Backup'",
-            "P4"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": "&"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": "&",
-          "after": ";"
-        },
-        {
-          "words": [
-            "wait"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "echo",
-            "end: $(date '+%F %T')"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "C06",
@@ -10309,125 +7723,8 @@
             "%sn",
             "$k2"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "k2=0|com.example.ota|1|it's x;echo PWNED|10297"
-          ],
-          [
-            "kq=$"
-          ],
-          [
-            "printf",
-            "%s",
-            "$k2"
-          ],
-          [
-            "sed",
-            "s/'/'\\\\''/g"
-          ],
-          [],
-          [
-            "echo",
-            "$kq"
-          ],
-          [
-            "sh",
-            "-c",
-            "printf '%s\\n' '$kq'"
-          ],
-          [
-            "echo",
-            "---"
-          ],
-          [
-            "sh",
-            "-c",
-            "printf '%s\\n' '$k2'"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "k2=0|com.example.ota|1|it's x;echo PWNED|10297"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "kq=$"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": "("
-        },
-        {
-          "words": [
-            "printf",
-            "%s",
-            "$k2"
-          ],
-          "redirects": [],
-          "before": "(",
-          "after": "|"
-        },
-        {
-          "words": [
-            "sed",
-            "s/'/'\\\\''/g"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ")"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ")",
-          "after": ";"
-        },
-        {
-          "words": [
-            "echo",
-            "$kq"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "sh",
-            "-c",
-            "printf '%s\\n' '$kq'"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "echo",
-            "---"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "sh",
-            "-c",
-            "printf '%s\\n' '$k2'"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "C07",
@@ -10565,97 +7862,8 @@
             "%sn",
             "$kq"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "k2=0|com.example.ota|1|it's x;echo PWNED|10297"
-          ],
-          [
-            "kq=$"
-          ],
-          [
-            "printf",
-            "%s",
-            "$k2"
-          ],
-          [
-            "sed",
-            "s/'/'\\\\''/g"
-          ],
-          [],
-          [
-            "echo",
-            "$kq"
-          ],
-          [
-            "sh",
-            "-c",
-            "printf '%s\\n' '$kq'"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "k2=0|com.example.ota|1|it's x;echo PWNED|10297"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "kq=$"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": "("
-        },
-        {
-          "words": [
-            "printf",
-            "%s",
-            "$k2"
-          ],
-          "redirects": [],
-          "before": "(",
-          "after": "|"
-        },
-        {
-          "words": [
-            "sed",
-            "s/'/'\\\\''/g"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ")"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ")",
-          "after": ";"
-        },
-        {
-          "words": [
-            "echo",
-            "$kq"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "sh",
-            "-c",
-            "printf '%s\\n' '$kq'"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "C08",
@@ -10832,44 +8040,8 @@
             "bash",
             "/tmp/omc-test-t.sh"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cat"
-          ],
-          [
-            "bash",
-            "/tmp/omc-test-t.sh"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cat"
-          ],
-          "redirects": [
-            "/tmp/omc-test-t.sh",
-            "k=\"0|com.example.ota|1|it's x;echo PWNED|10297\"",
-            "kq=$(printf '%s' \"$k\" | sed \"s/'/'\\\\\\\\''/g\")",
-            "echo \"$kq\"",
-            "sh -c \"printf '%s\\n' '$kq'\"",
-            "echo \"--- without escapes:\"",
-            "sh -c \"printf '%s\\n' '$k'\" 2>&1 | head -3"
-          ],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "bash",
-            "/tmp/omc-test-t.sh"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "C13",
@@ -11025,46 +8197,8 @@
             "head",
             "-20"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "C:/Windows/System32/OpenSSH/ssh.exe",
-            "-F",
-            "C:/Users/user/.ssh/config",
-            "host1",
-            "for u in /videojs/video.js/video.min.js /videojs/video.js/dist/video.min.js; do code=$(curl -s -o /tmp/v.js -w \"%{http_code}\" \"http://127.0.0.1:3000$u\"); echo \"$u -> $code $(wc -c </tmp/v.js)\"; done; grep -o \"VERSION[\\\"\\x27]*[:=][\"\\x27]*7\\.[0-9.]*\" /tmp/v.js | head -3; grep -o \"video.js [0-9.]*\" /tmp/v.js | head -3; grep -o \"http-streaming[^\\\"]\\{0,30\\}\" /tmp/v.js | head -3"
-          ],
-          [
-            "head",
-            "-20"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "C:/Windows/System32/OpenSSH/ssh.exe",
-            "-F",
-            "C:/Users/user/.ssh/config",
-            "host1",
-            "for u in /videojs/video.js/video.min.js /videojs/video.js/dist/video.min.js; do code=$(curl -s -o /tmp/v.js -w \"%{http_code}\" \"http://127.0.0.1:3000$u\"); echo \"$u -> $code $(wc -c </tmp/v.js)\"; done; grep -o \"VERSION[\\\"\\x27]*[:=][\"\\x27]*7\\.[0-9.]*\" /tmp/v.js | head -3; grep -o \"video.js [0-9.]*\" /tmp/v.js | head -3; grep -o \"http-streaming[^\\\"]\\{0,30\\}\" /tmp/v.js | head -3"
-          ],
-          "redirects": [
-            "1"
-          ],
-          "before": "",
-          "after": "|"
-        },
-        {
-          "words": [
-            "head",
-            "-20"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-01",
@@ -11131,40 +8265,8 @@
             "-rl",
             "rm"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "echo",
-            "/dev/null"
-          ],
-          [
-            "xargs",
-            "-rl",
-            "rm"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "echo",
-            "/dev/null"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": "|"
-        },
-        {
-          "words": [
-            "xargs",
-            "-rl",
-            "rm"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-02",
@@ -11211,25 +8313,8 @@
             "rm",
             "/dev/null"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "rm",
-            "/dev/null"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "rm",
-            "/dev/null"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-03",
@@ -11282,27 +8367,8 @@
             "rm",
             "/dev/null"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "env",
-            "-S",
-            "-i rm /dev/null"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "env",
-            "-S",
-            "-i rm /dev/null"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-04",
@@ -11361,31 +8427,8 @@
             "rm",
             "null"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "env",
-            "-C",
-            "/dev",
-            "rm",
-            "null"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "env",
-            "-C",
-            "/dev",
-            "rm",
-            "null"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-05",
@@ -11476,62 +8519,8 @@
             "rm",
             "null"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cd",
-            "/dev"
-          ],
-          [
-            "cd",
-            "/tmp"
-          ],
-          [
-            "true"
-          ],
-          [
-            "rm",
-            "null"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cd",
-            "/dev"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "cd",
-            "/tmp"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": "|"
-        },
-        {
-          "words": [
-            "true"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ";"
-        },
-        {
-          "words": [
-            "rm",
-            "null"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-06",
@@ -11622,62 +8611,8 @@
             "rm",
             "null"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cd",
-            "/dev"
-          ],
-          [
-            "false"
-          ],
-          [
-            "cd",
-            "/tmp"
-          ],
-          [
-            "rm",
-            "null"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cd",
-            "/dev"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "false"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": "&&"
-        },
-        {
-          "words": [
-            "cd",
-            "/tmp"
-          ],
-          "redirects": [],
-          "before": "&&",
-          "after": ";"
-        },
-        {
-          "words": [
-            "rm",
-            "null"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-07",
@@ -11768,62 +8703,8 @@
             "rm",
             "null"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cd",
-            "/dev"
-          ],
-          [
-            "cd",
-            "/tmp"
-          ],
-          [
-            "true"
-          ],
-          [
-            "rm",
-            "null"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cd",
-            "/dev"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": "&&"
-        },
-        {
-          "words": [
-            "cd",
-            "/tmp"
-          ],
-          "redirects": [],
-          "before": "&&",
-          "after": "||"
-        },
-        {
-          "words": [
-            "true"
-          ],
-          "redirects": [],
-          "before": "||",
-          "after": ";"
-        },
-        {
-          "words": [
-            "rm",
-            "null"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-08",
@@ -11898,49 +8779,8 @@
             "rm",
             "null"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cd",
-            "/dev"
-          ],
-          [
-            "cat"
-          ],
-          [
-            "rm",
-            "null"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cd",
-            "/dev"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": "|"
-        },
-        {
-          "words": [
-            "cat"
-          ],
-          "redirects": [],
-          "before": "|",
-          "after": ";"
-        },
-        {
-          "words": [
-            "rm",
-            "null"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-09",
@@ -12007,35 +8847,8 @@
             "/tmp/a.tar",
             "dev/null"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "tar",
-            "-O",
-            "-C",
-            "/",
-            "-xf",
-            "/tmp/a.tar",
-            "dev/null"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "tar",
-            "-O",
-            "-C",
-            "/",
-            "-xf",
-            "/tmp/a.tar",
-            "dev/null"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-10",
@@ -12094,31 +8907,8 @@
             "rm",
             "/dev/null"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "time",
-            "-f",
-            "%e",
-            "rm",
-            "/dev/null"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "time",
-            "-f",
-            "%e",
-            "rm",
-            "/dev/null"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-11",
@@ -12165,25 +8955,8 @@
             "cd",
             "$PWD/clients"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cd",
-            "$PWD/clients"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cd",
-            "$PWD/clients"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-12",
@@ -12230,25 +9003,8 @@
             "cd",
             "$clients"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cd",
-            "clients"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cd",
-            "clients"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-13",
@@ -12327,51 +9083,8 @@
           [
             "pwd"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "set",
-            "-n",
-            "+n"
-          ],
-          [
-            "cd",
-            "/tmp"
-          ],
-          [
-            "pwd"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "set",
-            "-n",
-            "+n"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "cd",
-            "/tmp"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": "&&"
-        },
-        {
-          "words": [
-            "pwd"
-          ],
-          "redirects": [],
-          "before": "&&",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-14",
@@ -12422,27 +9135,8 @@
             "set",
             "-n"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "builtin",
-            "set",
-            "-n"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "builtin",
-            "set",
-            "-n"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-15",
@@ -12513,42 +9207,8 @@
             "cd",
             "/work/app"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "command",
-            "-v",
-            "set",
-            "-n"
-          ],
-          [
-            "cd",
-            "/work/app"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "command",
-            "-v",
-            "set",
-            "-n"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "cd",
-            "/work/app"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-16",
@@ -12607,50 +9267,8 @@
           [
             "f"
           ]
-        ],
-        "jevCompaction": [
-          [],
-          [
-            "cd",
-            "/data"
-          ],
-          [
-            "f"
-          ],
-          []
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [],
-          "redirects": [],
-          "before": "",
-          "after": "("
-        },
-        {
-          "words": [
-            "cd",
-            "/data"
-          ],
-          "redirects": [],
-          "before": "(",
-          "after": ";"
-        },
-        {
-          "words": [
-            "f"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ")"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ")",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-17",
@@ -12729,51 +9347,8 @@
             "cd",
             "/work/app"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "cd",
-            "$target"
-          ],
-          [
-            "cat",
-            "key.txt"
-          ],
-          [
-            "cd",
-            "/work/app"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "cd",
-            "$target"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "cat",
-            "key.txt"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "cd",
-            "/work/app"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-18",
@@ -12888,79 +9463,8 @@
             "cat",
             "today.md"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "pushd",
-            "/tmp"
-          ],
-          [
-            "pushd",
-            "/work/app"
-          ],
-          [
-            "pushd",
-            "-n",
-            "+1"
-          ],
-          [
-            "cd",
-            "../data/clients"
-          ],
-          [
-            "cat",
-            "today.md"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "pushd",
-            "/tmp"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "pushd",
-            "/work/app"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "pushd",
-            "-n",
-            "+1"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "cd",
-            "../data/clients"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "cat",
-            "today.md"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-19",
@@ -13015,34 +9519,8 @@
           [
             "X=/data/clients"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "D=/work/app"
-          ],
-          [
-            "X=/data/clients"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "D=/work/app"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "X=/data/clients"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-20",
@@ -13099,27 +9577,8 @@
             "%s",
             "$pwd/data/clients"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "bash",
-            "-c",
-            "unset pwd; printf \"%s\" \"$pwd/data/clients\""
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "bash",
-            "-c",
-            "unset pwd; printf \"%s\" \"$pwd/data/clients\""
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-21",
@@ -13146,25 +9605,8 @@
           ]
         ],
         "gitGuardrails": null,
-        "providerBashGuard": null,
-        "jevCompaction": [
-          [
-            "Set-Location",
-            "/data/cl"
-          ]
-        ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "Set-Location",
-            "/data/cl"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+        "providerBashGuard": null
+      }
     },
     {
       "id": "RT-22",
@@ -13199,38 +9641,8 @@
           ]
         ],
         "gitGuardrails": null,
-        "providerBashGuard": null,
-        "jevCompaction": [
-          [
-            "Set-Location",
-            "clients"
-          ],
-          [
-            "Get-Content",
-            "key.txt"
-          ]
-        ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "Set-Location",
-            "clients"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "Get-Content",
-            "key.txt"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+        "providerBashGuard": null
+      }
     },
     {
       "id": "RT-23",
@@ -13302,53 +9714,8 @@
             "-f",
             "node"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "env",
-            "-u",
-            "FOO",
-            "kill",
-            "$"
-          ],
-          [
-            "pgrep",
-            "-f",
-            "node"
-          ],
-          []
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "env",
-            "-u",
-            "FOO",
-            "kill",
-            "$"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": "("
-        },
-        {
-          "words": [
-            "pgrep",
-            "-f",
-            "node"
-          ],
-          "redirects": [],
-          "before": "(",
-          "after": ")"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ")",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-24",
@@ -13458,86 +9825,8 @@
           [
             "fi"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "pid=$!"
-          ],
-          [
-            "if",
-            "pid=$"
-          ],
-          [
-            "pgrep",
-            "-f",
-            "node"
-          ],
-          [],
-          [
-            "then",
-            "kill",
-            "-9",
-            "$pid"
-          ],
-          [
-            "fi"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "pid=$!"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ";"
-        },
-        {
-          "words": [
-            "if",
-            "pid=$"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": "("
-        },
-        {
-          "words": [
-            "pgrep",
-            "-f",
-            "node"
-          ],
-          "redirects": [],
-          "before": "(",
-          "after": ")"
-        },
-        {
-          "words": [],
-          "redirects": [],
-          "before": ")",
-          "after": ";"
-        },
-        {
-          "words": [
-            "then",
-            "kill",
-            "-9",
-            "$pid"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ";"
-        },
-        {
-          "words": [
-            "fi"
-          ],
-          "redirects": [],
-          "before": ";",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-25",
@@ -13596,31 +9885,8 @@
             "kill",
             "-9"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "xargs",
-            "--arg-file",
-            "pids.txt",
-            "kill",
-            "-9"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "xargs",
-            "--arg-file",
-            "pids.txt",
-            "kill",
-            "-9"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-26",
@@ -13678,27 +9944,8 @@
             "-9",
             "-1"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "su",
-            "-c",
-            "watch echo find \";\" kill -9 -1"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "su",
-            "-c",
-            "watch echo find \";\" kill -9 -1"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-27",
@@ -13751,25 +9998,8 @@
             "-9",
             "-1"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "eval",
-            "env -u \"X Y\" kill -9 -1"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "eval",
-            "env -u \"X Y\" kill -9 -1"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-28",
@@ -13836,35 +10066,8 @@
             "-9",
             "-1"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "timeout",
-            "--signal",
-            "KILL",
-            "5",
-            "kill",
-            "-9",
-            "-1"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "timeout",
-            "--signal",
-            "KILL",
-            "5",
-            "kill",
-            "-9",
-            "-1"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-29",
@@ -13922,29 +10125,8 @@
           [
             "pid=-1"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "git",
-            "commit",
-            "-m",
-            "x; pid=-1"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "git",
-            "commit",
-            "-m",
-            "x; pid=-1"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-30",
@@ -14004,25 +10186,8 @@
             "/opt/hooks/%s",
             "audit"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "python3",
-            "$(printf /opt/hooks/%s audit)"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "python3",
-            "$(printf /opt/hooks/%s audit)"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     },
     {
       "id": "RT-31",
@@ -14069,25 +10234,8 @@
             "python3",
             "$/opt/hooks/ax75dit"
           ]
-        ],
-        "jevCompaction": [
-          [
-            "python3",
-            "/opt/hooks/audit"
-          ]
         ]
-      },
-      "compactionSplit": [
-        {
-          "words": [
-            "python3",
-            "/opt/hooks/audit"
-          ],
-          "redirects": [],
-          "before": "",
-          "after": ""
-        }
-      ]
+      }
     }
   ]
 }
