@@ -534,7 +534,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(why("printf p | # it's\nawk -F';' -f /dev/stdin")).toMatch(/a command whose text holds a pipe sign/);
     expect(why('ls | awk >|o -f p')).toMatch(/a command whose text holds a pipe sign/);
     expect(why('printf p | .f()')).toMatch(/a command whose text holds a pipe sign/);
-    expect(why('echo x | awk "{print}" -')).toMatch(/gives awk, sed or jq a program that it reads from the standard input/);
+    expect(why('echo x | awk "{print}" -')).toMatch(/the word - alone \(quoted or not\) and awk, sed or jq anywhere/);
     expect(why('cat /dev/stdin | wc -c')).toMatch(/names a device or process path/);
     expect(why("printf p | # it's\nawk -F';' -f prog.awk")).toMatch(/a command whose text holds a pipe sign/);
   });
@@ -565,10 +565,10 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(passedOf(["echo 'a\\||' | cat", 'ls || wc -l'])).toEqual([]);
     expect(why('cat /proc/cpuinfo | head')).toMatch(/names a device or process path/);
   });
-  it('(27p) the word - alone after awk, sed or jq after a pipe is refused: the standard input is the program or the input, quoted or not; a - as the value of an option is refused by the option rule (-f-, -f -, --file=-, -nf-); a - inside a quoted program, an option whose value is not a - (-F-, -d-, --) and the commands without awk, sed or jq pass', () => {
-    expect(refusedOf(['echo x | sed p -', 'echo x | awk "{print}" -', 'echo x | sed p "-"', "echo x | sed p '-'", 'echo x | sed -- -', 'echo x | jq length -', 'printf x | sed -f -', 'printf x | sed -f-', 'printf x | sed --file=-', 'printf x | jq --from-file=-', 'printf x | awk -nf- p'])).toEqual([]);
+  it('(27p) the word - alone is refused in a command with a pipe and awk, sed or jq anywhere in its text, also where the - feeds no awk, sed or jq (sed p f | cat -): the standard input is the program or the input, quoted or not; a - as the value of an option is refused by the option rule (-f-, -f -, --file=-, -nf-); a - inside a quoted program, an option whose value is not a - (-F-, -d-, --) and the commands without awk, sed or jq pass', () => {
+    expect(refusedOf(['echo x | sed p -', 'echo x | awk "{print}" -', 'echo x | sed p "-"', "echo x | sed p '-'", 'echo x | sed -- -', 'echo x | jq length -', 'printf x | sed -f -', 'printf x | sed -f-', 'printf x | sed --file=-', 'printf x | jq --from-file=-', 'printf x | awk -nf- p', 'sed p f | cat -', "jq '.a' f | diff - g"])).toEqual([]);
     expect(passedOf(['git diff -- f | sed -n 1,5p', 'git diff -- f | sed -n 1p', 'git log -- src | awk "{print}"', 'cut -d- -f1 f | sed p', 'echo x | awk -F- "{print}" f | sort', 'echo x | sed -n p -- f', "echo x | jq '.a - .b'", "echo x | awk '{print 5 - 2}'", 'echo x | sed -n p -d- f', 'echo x | cat -'])).toEqual([]);
-    expect(why('echo x | sed p -')).toMatch(/gives awk, sed or jq a program that it reads from the standard input/);
+    expect(why('echo x | sed p -')).toMatch(/the word - alone \(quoted or not\) and awk, sed or jq anywhere/);
   });
   it('(27q) the long options that read a program or a file after a pipe are refused whole, and a prefix of their name counts as GNU getopt reads it (--f, --fi, --fil, --inc, --e, --fil=x, --lo=x); jq matches its long options by exact name, so its file and module options are refused by name (--rawfile, --slurpfile, --argfile, --library-path, -L), and a cluster of jq short options with f anywhere in it (-ef, -nf, -nef) is refused; the controls --posix, --quiet, --lint, -n, --slurp, --raw-output, --arg, --indent and --in-place pass', () => {
     expect(refusedOf(['echo x | awk --f p', 'echo x | awk --fi p', 'echo x | awk --fil p', 'echo x | awk --fil=x "{print}"', 'echo x | awk --file p', 'echo x | awk --inc lib.awk "{print}"', 'echo x | awk --inc=lib.awk "{print}"', 'echo x | awk --e p', 'echo x | awk --exe=p "{print}"', 'echo x | awk --lo x "{print}"', 'echo x | sed --fil=x p', 'echo x | sed --f=x p', 'echo x | sed --e p', 'echo x | jq --from-f=p length', 'echo x | jq --fil p length', 'echo x | jq -L lib length', 'echo x | jq -Llib length', 'echo x | jq --library-path lib length', 'echo x | jq --rawfile a f length', 'echo x | jq --slurpfile a f length', 'echo x | jq --argfile a f length', 'echo x | jq -ef p.jq', 'echo x | jq -nf p.jq', 'echo x | jq -nef p.jq'])).toEqual([]);

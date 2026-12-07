@@ -35,7 +35,7 @@
 // and 2> file. Any other character refuses it. A command that passes is refused whole when it holds a program or a stream that the pipe feeds or that the guard cannot read: a shell or
 // interpreter name, a shell-text word (eval, exec, alias, function, coproc, enable, builtin, trap; source and . anywhere), a function definition, a process substitution, the word exe
 // as the last element of a path, a /dev/ or /proc/ path (but not /dev/null), an option that reads the program or a file of awk, sed or jq (-f, the long options by prefix such as
-// --fil and --inc, -E -W -i -l for awk, -L for jq; see stageOptionDenial), or the word - alone after awk, sed or jq. The position of the word does not matter.
+// --fil and --inc, -E -W -i -l for awk, -L for jq; see stageOptionDenial), or the word - alone in a command that holds awk, sed or jq. The position of the word does not matter.
 // Only the search for `claude` at the start of a statement reads the text without the message of git commit/tag; every other rule reads the whole text.
 // The last rule refuses a command with two or more expansions ($, <(, >(, and a pair of backticks counts once) anywhere in its text, the family where a program name or a launcher argument comes from
 // a parameter expansion and another expansion sits in the same command (eatmydata "$SHELL" "$o" "$b"); a single expansion is not refused by it.
@@ -440,7 +440,7 @@ const nestedShellDenial = (joined, plain, raw) => {
 // (the lists of the name rule, with a version or a path), a word that runs shell text in this shell (eval, exec, alias, function, coproc, enable, builtin, trap and source
 // anywhere), a function definition (name()), a process substitution (<( or >( inside quotes), the word exe as the last element of a path (/proc/self/exe, ./exe), the word .
 // anywhere, a /dev/ or /proc/ path (but not /dev/null), an option of awk, sed or jq that reads the program or a file (stageOptionDenial), and the word - alone
-// after awk, sed or jq. The guard does not read the program that a pipe feeds, so none of these passes. A name takes its version (python3.12, perl5.36)
+// in a command that holds awk, sed or jq. The guard does not read the program that a pipe feeds, so none of these passes. A name takes its version (python3.12, perl5.36)
 // and a .exe suffix; a dot that starts another word ends it, so ed.txt, node.log and bun.lockb are files, not names.
 const PIPE_NAME = new RegExp(`(?<![A-Za-z0-9_.-])(?:${SHELL_NAMES}|${INTERPRETER_NAMES})[-0-9.]*(?:\\.exe)?(?![A-Za-z0-9_.-])`);
 const PIPE_KEYWORD = /(?<![A-Za-z0-9_.-])(?:eval|exec|alias|function|coproc|enable|builtin|trap|source)(?![A-Za-z0-9_.-])/;
@@ -549,13 +549,13 @@ const stageOptionDenial = (stage) => {
 const PIPE_DEVICE_PATH = /\/(?:dev|proc)\/(?!null(?![A-Za-z0-9_.\/=:,+@%^-]))/;
 // The word . (quoted or not) anywhere in the quote-stripped text: the dot command reads the file it is given, and the guard does not read that file.
 const PIPE_DOT_WORD = /(?:^|[\s|])\.(?=[\s|]|$)/;
-// The word - alone after awk, sed or jq: it names the standard input as the program or the input. A - as the value of an option (-f-, -f -, --file=-, -nf-) is refused by the option rule
+// The word - alone in a command that holds awk, sed or jq: it names the standard input as the program or the input. A - as the value of an option (-f-, -f -, --file=-, -nf-) is refused by the option rule
 // of stageOptionDenial, and a - inside a quoted program ('.a - .b') is part of that program, not a word of its own.
 const STDIN_PROGRAM_WORD = /^-$/;
 // awk and its variants (gawk, mawk, nawk, busybox awk, with a version): the awk-only options are read when one of them stands among the words of the program.
 const AWK_WORD = /(?<![A-Za-z0-9_.-])(?:g|m|n)?awk[-0-9.]*(?![A-Za-z0-9_-])/;
 const JQ_WORD = /(?<![A-Za-z0-9_.-])(?:jq|gojq)[-0-9.]*(?![A-Za-z0-9_-])/;
-const PIPE_STREAM_MESSAGE = 'a command with a pipe sign gives awk, sed or jq a program that it reads from the standard input (the word - alone after one of them, quoted or not); the guard does not read the stream that the pipe feeds, so a program or data that comes through it passes unseen, and the quotes around the word change nothing; instead write the output of the first command to a file (ps aux > ps.txt) and run the second command with the file as its argument (grep node ps.txt, wc -c ps.txt), or give the program as a literal argument (echo x | awk "{print}")';
+const PIPE_STREAM_MESSAGE = 'a command with a pipe sign that holds the word - alone (quoted or not) and awk, sed or jq anywhere in its text: the - names the standard input, and the guard does not read what a pipe feeds into it, so a program or data that comes through it passes unseen; the position of the word does not matter, and the quotes around the word change nothing; instead write the output of the first command to a file (ps aux > ps.txt) and run the second command with the file as its argument (grep node ps.txt, wc -c ps.txt), or give the program as a literal argument (echo x | awk "{print}")';
 // The pipe sign: a | that is no part of a pair ||. A pair is blanked unless a backslash stands before it: \|| is an escaped | and then a pipe sign (printf x \|| sh), so the
 // pair stays in the text and the whitelist of pipeCharsDenial refuses the backslash. A command with a pipe sign passes that whitelist; pipeSignAt gives the position of the first sign.
 const blankPairs = (text) => text.replace(/(?<!\\)\|\|/g, '**'); // a pair || is no pipe; the blanks keep the positions of the text
@@ -598,7 +598,7 @@ const pipeDenial = (raw) => {
   // pieces cut outside quotes (a quoted sign, blank or semicolon is no separator), and the pieces of the text with the quotes taken off (a quote cannot hide an option).
   const stages = [...splitOutsideQuotes(raw, stageSeparatorAt).filter(({ end }) => end > at).map(({ piece }) => piece), ...raw.slice(at).replace(/["'\\]/g, '').split(PIPE_STAGE_SEPARATOR)];
   if (stages.some(stageOptionDenial)) return PIPE_TEXT_MESSAGE;
-  // The position-free rules: a /dev/ or /proc/ path, and the word - alone after awk, sed or jq, refuse the command wherever they stand; the quotes around the - change
+  // The position-free rules: a /dev/ or /proc/ path, and the word - alone in a command that holds awk, sed or jq, refuse the command wherever they stand; the quotes around the - change
   // nothing (a quoted - is a word of its own), while a - inside a quoted span is part of that span.
   if (PIPE_DEVICE_PATH.test(plain)) return PIPE_DEVICE_MESSAGE;
   if (PROGRAM_TEXT_WORD.test(plain) && splitOutsideQuotes(raw, blankOrPipeAt).some(({ piece }) => STDIN_PROGRAM_WORD.test(piece.replace(/["']/g, '')))) return PIPE_STREAM_MESSAGE;
