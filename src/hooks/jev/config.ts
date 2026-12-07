@@ -6,6 +6,10 @@
  * - OMC_JEV=<point[,point...]>: explicit per-point opt-in; only these points
  *   run. Unset = no points enabled — a key alone sends nothing anywhere
  *   (zero egress by default, per the owner's data-egress review of #4058)
+ * - OMC_JEV_PROFILE=evidenced|all-shadow: opts a set of points in, in shadow
+ *   (profilePoints in scripts/lib/jev-points.mjs). The OMC_JEV entries decide the
+ *   points they name, so they come after it. An unknown name adds no points. The
+ *   key is still required. No profile enables active.
  * - OMC_JEV_TIMEOUT_MS: per-call timeout, default 2000 (measured single-question
  *   round-trips are 465-605 ms, so a sub-second default degrades every call)
  * - OMC_JEV_MAX_REQUESTS: per-process request cap (0/absent = unlimited)
@@ -57,7 +61,7 @@
 
 import { join } from 'node:path';
 
-import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS } from '../../../scripts/lib/jev-points.mjs';
+import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS, profilePoints } from '../../../scripts/lib/jev-points.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { JEV_MODEL } from './client.js';
 
@@ -96,6 +100,10 @@ export interface JevConfig {
   shadowPoints: ReadonlySet<string>;
   /** `all:active`: every opted-in point is active. */
   activateAll: boolean;
+  /** OMC_JEV_PROFILE as set (trimmed); null when unset or empty. */
+  profile: string | null;
+  /** Whether `profile` names a known profile. An unknown one adds no points. */
+  profileKnown: boolean;
   timeoutMs: number;
   /** 0 = unlimited. */
   maxRequests: number;
@@ -118,7 +126,7 @@ export interface JevConfig {
  */
 export type JevCoreConfig = Pick<
   JevConfig,
-  'apiKey' | 'masterOff' | 'points' | 'allPoints' | 'activatedPoints' | 'offPoints' | 'shadowPoints' | 'activateAll' | 'endpoint'
+  'apiKey' | 'masterOff' | 'points' | 'allPoints' | 'activatedPoints' | 'offPoints' | 'shadowPoints' | 'activateAll' | 'profile' | 'profileKnown' | 'endpoint'
 >;
 
 export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfig {
@@ -130,6 +138,10 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
   const shadowPoints = new Set<string>();
   let allPoints = false;
   let activateAll = false;
+  // The profile opts its points in, in shadow, before the OMC_JEV entries: an entry naming one of them decides it.
+  const profile = env.OMC_JEV_PROFILE?.trim() || null;
+  const profileNames = profile === null ? undefined : profilePoints(profile);
+  if (!masterOff) for (const name of profileNames ?? []) points.add(name);
   if (raw && raw !== 'off') {
     for (const entry of raw.split(',')) {
       const token = entry.trim();
@@ -172,6 +184,8 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
     offPoints,
     shadowPoints,
     activateAll,
+    profile,
+    profileKnown: profileNames !== undefined,
     endpoint: env.OMC_JEV_ENDPOINT || JEV_DEFAULT_ENDPOINT,
   };
 }

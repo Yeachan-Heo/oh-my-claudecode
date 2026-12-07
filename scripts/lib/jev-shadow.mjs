@@ -27,6 +27,7 @@ import {
   isJevStateOmitIdsEnabled,
   JEV_ROW_NO_ANSWER,
   jevLogContextOf,
+  jevProfilePoints,
   parseJevEnv,
   resolveJevEndpoint,
   resolveJevLogDir,
@@ -669,10 +670,10 @@ export function jevStateIds(ids) {
   return isJevStateOmitIdsEnabled(process.env) ? {} : ids;
 }
 
-/** True when this configuration can send a Jev request at all (a key and OMC_JEV entries). */
+/** True when this configuration can send a Jev request at all (a key and OMC_JEV entries or a known OMC_JEV_PROFILE). */
 function mayRequestJev(env) {
   const raw = (env.OMC_JEV || "").trim();
-  return Boolean(env.TYPESAFE_API_KEY) && raw !== "" && raw !== "off";
+  return Boolean(env.TYPESAFE_API_KEY) && raw !== "off" && (raw !== "" || jevProfilePoints(env).length > 0);
 }
 
 /**
