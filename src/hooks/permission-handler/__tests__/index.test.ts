@@ -251,6 +251,49 @@ describe('permission-handler', () => {
         fs.rmSync(nonGitDir, { recursive: true, force: true });
       }
     });
+
+    it.each(['\v', '\f', '\u00a0', '\u2003', '\u3000'])('does not split a command on whitespace the shell keeps inside a word (%j)', (ws) => {
+      expect(isSafeRepoInspectionCommand(`cat${ws}src/sample.ts`, testDir)).toBe(false);
+
+      fs.writeFileSync(path.join(testDir, 'src', 'other.ts'), 'export const other = 2;\n');
+      expect(isSafeRepoInspectionCommand(`cat src/sample.ts${ws}src/other.ts`, testDir)).toBe(false);
+    });
+
+    it.each([
+      'cat "" src/sample.ts',
+      'cat src/sample.ts ""',
+      "cat '' src/sample.ts",
+      'head "" src/sample.ts',
+      'rg -n value "" src/sample.ts',
+      'sed -n 1,20p "" src/sample.ts',
+    ])('rejects a command with an empty quoted word: %s', (command) => {
+      expect(isSafeRepoInspectionCommand(command, testDir)).toBe(false);
+    });
+
+    it('does not read an empty quoted word as the head -n value', () => {
+      expect(isSafeRepoInspectionCommand('head -n "" src/sample.ts', testDir)).toBe(false);
+    });
+
+    it('does not treat a sensitive file as the rg pattern when the pattern is empty', () => {
+      expect(isSafeRepoInspectionCommand('rg -n "" .env.local src/sample.ts', testDir)).toBe(false);
+      expect(isSafeRepoInspectionCommand("rg -n '' .env.local src/sample.ts", testDir)).toBe(false);
+    });
+
+    it('reads quoted words the way the shell does', () => {
+      fs.writeFileSync(path.join(testDir, 'src', 'my file.ts'), 'export const spaced = 3;\n');
+
+      expect(isSafeRepoInspectionCommand('cat "src/my file.ts"', testDir)).toBe(true);
+      expect(isSafeRepoInspectionCommand("cat 'src/my file.ts'", testDir)).toBe(true);
+      expect(isSafeRepoInspectionCommand('cat sr"c"/sample.ts', testDir)).toBe(true);
+      expect(isSafeRepoInspectionCommand('cat src/my file.ts', testDir)).toBe(false);
+      expect(isSafeRepoInspectionCommand('cat "src/sample.ts', testDir)).toBe(false);
+    });
+
+    it.each(['\u00a0', '\u2003', '\u3000'])('does not read a quoted name with whitespace %j as an existing file', (ws) => {
+      fs.writeFileSync(path.join(testDir, 'src', `a${ws}b.ts`), 'export const a = 4;\n');
+
+      expect(isSafeRepoInspectionCommand(`cat "src/a${ws}b.ts"`, testDir)).toBe(false);
+    });
   });
   describe('isActiveModeRunning', () => {
     const testDir = '/tmp/omc-permission-test';
@@ -440,6 +483,18 @@ describe('permission-handler', () => {
         const result = processPermissionRequest(createInput('cat src/safe.ts'));
         expect(result.continue).toBe(true);
         expect(result.hookSpecificOutput?.decision?.behavior).toBe('allow');
+      });
+
+      it('should not auto-approve repo inspection commands with words the shell splits differently', () => {
+        fs.mkdirSync(path.join(testDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, 'src', 'safe.ts'), 'export const value = 1;\n');
+        initializeGitRepo(testDir);
+
+        for (const command of ['cat\u00a0src/safe.ts', 'cat "" src/safe.ts']) {
+          const result = processPermissionRequest(createInput(command));
+          expect(result.continue).toBe(true);
+          expect(result.hookSpecificOutput?.decision?.behavior, command).not.toBe('allow');
+        }
       });
 
       it('should not auto-approve private-key files while allowing public keys and ordinary files', () => {
