@@ -7005,6 +7005,23 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     }
   });
 
+  it('a cd or a popd in braces ({cd,DIR}, {popd,+0}) settles no directory: a relative PATH after it is not known, so the command is not read to its end and the file of the guard that it names stops the start, as a state, pause or log file', () => {
+    const f = nearLimit('brace-cd-forms', 50);
+    const moved = join(f.dir, 'moved');   // the directory that the brace cd names
+    mkdirSync(moved);
+    const audit = join(f.dir, 'audit');   // a file of the guard with other text: `PATH=bin audit` may run it from a directory `bin` that the scan does not know
+    const text = '{"not": "the state of the guard"}\n';
+    writeFileSync(audit, text, 'utf8');
+    for (const command of [`{cd,${moved}}; PATH=bin audit`, '{popd,+0}; PATH=bin audit']) {
+      writeBeside(f, command);
+      for (const key of ['state_file', 'pause_file', 'log_file']) {
+        writeConfig(f, { [key]: audit });
+        expectUnread(runSync(GUARD, guardArgs(f, ['--once'])), key, `${command} as ${key}`);
+        expect(readText(audit), `${command} as ${key}: the file is intact`).toBe(text);
+      }
+    }
+  });
+
   it('a wrapper in front of the program makes the words after it programs of the PATH of the command: {env,x} audit and $W audit (W=env) refuse a file of the guard that does not exist yet in its first PATH directory', () => {
     const f = nearLimit('shadow-wrapper-forms', 50);
     const shadow = join(f.dir, 'shadow-bin');
