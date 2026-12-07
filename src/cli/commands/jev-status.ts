@@ -14,6 +14,7 @@
 import { closeSync, fstatSync, lstatSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { grantedThisMinute } from '../../../scripts/lib/jev-breaker.mjs';
+import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { openRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { NAMED_ONLY_POINTS, parseJevConfig, type JevConfig, type JevCoreConfig } from '../../hooks/jev/config.js';
@@ -412,7 +413,7 @@ export function collectJevStatus(
 
 function offReason(config: JevConfig): string {
   if (config.masterOff) return 'OMC_JEV=off';
-  if (config.apiKey === null) return 'TYPESAFE_API_KEY is not set';
+  if (config.apiKey === null && !isLoopbackJevEndpoint(config.endpoint)) return 'TYPESAFE_API_KEY is not set';
   return 'no point is enabled (set OMC_JEV)';
 }
 

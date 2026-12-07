@@ -736,6 +736,21 @@ describe('resolveRequest with the shared breaker and limit', () => {
     expect(new Date(rows[1].until).getTime()).toBe(first.breaker.until);
   });
 
+  it('a loopback endpoint without a key: the breaker opens in the state directory of the empty key, and the request carries no key', async () => {
+    const env = jevEnv({ TYPESAFE_API_KEY: undefined, OMC_JEV_BREAKER: '1' });
+    const settings = breakerSettings(env, ENDPOINT, undefined);
+    const { fetchFn, calls } = countingFetch(() => errorResponse(429, { 'Retry-After': '120' }));
+    const first = await resolveRequest(request(), env, fetchFn);
+    expect(first).toMatchObject({ mode: 'degraded', breaker: { reason: 'http-429' } });
+    expect(calls[0].init.headers).toEqual({ 'Content-Type': 'application/json' });
+    expect(readBreaker(settings)).toMatchObject({ reason: 'http-429' });
+    expect(readBreaker(breakerSettings(env, ENDPOINT, 'test-key'))).toBeUndefined();
+    const held = await resolveRequest(request(), env, fetchFn);
+    expect(held).toMatchObject({ mode: 'circuit-open' });
+    expect(calls).toHaveLength(1);
+    expect(logRows(env).map((row) => row.mode)).toEqual(['degraded', 'circuit-open']);
+  });
+
   it('a 429 without a usable Retry-After takes the retry time from its body; the header wins; other statuses and an off breaker read no body', async () => {
     const withBody = (status, text, headers = {}) => {
       const response = errorResponse(status, headers);
@@ -990,6 +1005,34 @@ function runResolver(input, env) {
     child.stdin.end(JSON.stringify(input));
   });
 }
+
+describe('a redirect of a Jev request is a failed request, never followed', () => {
+  for (const status of [307, 308]) {
+    it(`a ${status} from a literal loopback endpoint with no key: the request fails, and the address it names gets no request`, async () => {
+      const elsewhere = await startStub(() => ({ status: 200 }));
+      const redirecting = await startStub(() => ({ status, headers: { Location: elsewhere.endpoint } }));
+      const env = jevEnv({ TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: redirecting.endpoint });
+      const result = await resolveRequest(request(), env);
+      expect(result.mode).toBe('degraded');
+      expect(redirecting.count()).toBe(1);
+      expect(elsewhere.count()).toBe(0);
+    });
+  }
+
+  it('with OMC_JEV_BREAKER=1 a 307 is an http-307 row with no retry, opens no breaker, and the next request is still sent', async () => {
+    const elsewhere = await startStub(() => ({ status: 200 }));
+    const redirecting = await startStub(() => ({ status: 307, headers: { Location: elsewhere.endpoint } }));
+    const env = jevEnv({ TYPESAFE_API_KEY: undefined, OMC_JEV_BREAKER: '1', OMC_JEV_ENDPOINT: redirecting.endpoint });
+    await resolveRequest(request(), env);
+    const row = logRows(env).at(-1);
+    expect(row).toMatchObject({ mode: 'degraded', error: { status: 307, kind: 'http-307' } });
+    expect(row.error).not.toHaveProperty('retry_s');
+    expect(readBreaker(settingsFor(env))).toBeUndefined();
+    await resolveRequest(request(), env);
+    expect(redirecting.count()).toBe(2);
+    expect(elsewhere.count()).toBe(0);
+  });
+});
 
 describe('shared between processes', () => {
   it('after one 429, ten concurrent resolver processes send no request', async () => {
