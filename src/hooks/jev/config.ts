@@ -176,8 +176,12 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
   };
 }
 
-/** The whole configuration of the hooks and of `omc jev status`; the log directory defaults to the project's state. */
-export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig {
+/**
+ * The whole configuration of the hooks and of `omc jev status`; the log directory defaults to the project's state.
+ * `warn` receives the notice that the legacy and the centralized state directory both exist (getOmcRoot). Hooks keep the
+ * default; the Jev commands pass a sink that checks the notice against the API key.
+ */
+export function parseJevConfig(env: NodeJS.ProcessEnv = process.env, warn?: (message: string) => void): JevConfig {
   const pointExcerptChars: Record<string, number> = {};
   for (const [key, value] of Object.entries(env)) {
     const match = /^OMC_JEV_EXCERPT_CHARS_([A-Z0-9_]+)$/.exec(key);
@@ -191,7 +195,7 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig 
     excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS, DEFAULT_EXCERPT_CHARS),
     pointExcerptChars,
     model: (env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL,
-    logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(), 'state', 'jev'),
+    logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(undefined, env, warn), 'state', 'jev'),
     logMaxBytes: positiveInt(env.OMC_JEV_LOG_MAX_MB, 0, MAX_LOG_MB) * BYTES_PER_MB,
     logContext: isJevLogContextEnabled(env),
   };
