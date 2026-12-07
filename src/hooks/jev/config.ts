@@ -115,7 +115,11 @@ export interface JevConfig {
   logContext: boolean;
 }
 
-export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig {
+/**
+ * `warn` receives the notice that the legacy and the centralized state directory both exist (getOmcRoot). Hooks keep the
+ * default; the Jev commands pass a sink that checks the notice against the API key.
+ */
+export function parseJevConfig(env: NodeJS.ProcessEnv = process.env, warn?: (message: string) => void): JevConfig {
   const raw = env.OMC_JEV?.trim();
   const masterOff = raw === 'off';
   const points = new Set<string>();
@@ -178,7 +182,7 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig 
     pointExcerptChars,
     endpoint: env.OMC_JEV_ENDPOINT || JEV_DEFAULT_ENDPOINT,
     model: (env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL,
-    logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(), 'state', 'jev'),
+    logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(undefined, env, warn), 'state', 'jev'),
     logMaxBytes: positiveInt(env.OMC_JEV_LOG_MAX_MB, 0, MAX_LOG_MB) * BYTES_PER_MB,
     logContext: isJevLogContextEnabled(env),
   };

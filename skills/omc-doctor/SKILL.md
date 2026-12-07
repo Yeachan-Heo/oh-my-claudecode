@@ -220,7 +220,7 @@ Report what the commands print and nothing more:
 - A check with status `skip` is INFO with the reason it was not sent.
 - Every check `ok` is OK.
 
-The variables are read from the process environment first, then from the `env` block of the settings file of the configuration directory; project settings are not read. Say so when a key is reported missing.
+The variables are read from the process environment first, then from the `env` block of the settings file of the configuration directory; project settings are not read. Say so when a key is reported missing. If `omc doctor jev` exits 1 with `[OMC] Failed to load Jev configuration: settings file ...`, that settings file cannot be read or is not a JSON object: report it as a WARN naming the file, and do not report the key or the points as missing.
 
 Never print the key, a part of it, or the body of an endpoint response, and never write the key into a file. The served model name that `omc doctor jev` shows is the only part of an endpoint response it prints; it is shown only when the command shows it as a plain name. Jev has no automatic fix: changing `OMC_JEV`, the key or the endpoint is the user's decision. State the change; do not make it.
 

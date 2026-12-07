@@ -1,7 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { parseJevConfig } from '../../hooks/jev/config.js';
 import { diagnoseJev, doctorJevCommand, type JevCheck } from '../commands/doctor-jev.js';
 import { holdsPartOfKey, jevEnvironment, type JevRegistry } from '../commands/jev-status.js';
 
@@ -501,6 +502,131 @@ describe('the key check of the doctor, beyond the endpoint and the model', () =>
     expect(await doctorJevCommand({}, env, fakeFetch(status(200)).fetchFn)).toBe(0);
     const printed = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
     expect(printed).not.toContain('undefined');
+  });
+});
+
+describe('the settings env block the doctor reads', () => {
+  it('reads OMC_STATE_DIR from settings.json, so its configuration resolves the log directory the hooks use', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jev-doctor-state-'));
+    try {
+      const central = join(dir, 'central');
+      writeFileSync(join(dir, 'settings.json'), JSON.stringify({ env: { OMC_STATE_DIR: central, TYPESAFE_API_KEY: KEY, ...enabled } }));
+      const env = jevEnvironment({}, join(dir, 'settings.json')).env;
+      // What a hook resolves: Claude Code gives the hook the env block, so its process environment holds OMC_STATE_DIR.
+      vi.stubEnv('OMC_STATE_DIR', central);
+      vi.stubEnv('OMC_JEV_LOG_DIR', '');
+      const hookLogDir = parseJevConfig(process.env).logDir;
+      vi.unstubAllEnvs();
+
+      expect(parseJevConfig(env).logDir).toBe(hookLogDir);
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      const { fetchFn, calls } = fakeFetch(status(200));
+      expect(await doctorJevCommand({ json: true }, env, fetchFn)).toBe(0);
+      expect(calls).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the notice that the legacy and the centralized state directory both exist, in the doctor', () => {
+  it('withholds the notice when the centralized path holds a fragment of the key, in stderr and in the output', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jev-doctor-notice-'));
+    try {
+      const central = join(dir, `state-${KEY.slice(-8)}`);
+      // A project outside git with a legacy .omc directory; getOmcRoot finds the centralized directory of such a project under `non-git`.
+      mkdirSync(join(dir, 'project', '.omc'), { recursive: true });
+      mkdirSync(join(central, 'non-git'), { recursive: true });
+      vi.spyOn(process, 'cwd').mockReturnValue(join(dir, 'project'));
+      const stderr: string[] = [];
+      const stdout: string[] = [];
+      const recordInto = (sink: string[]) => (...args: unknown[]) => {
+        sink.push(args.map(String).join(' '));
+      };
+      vi.spyOn(console, 'warn').mockImplementation(recordInto(stderr));
+      vi.spyOn(console, 'error').mockImplementation(recordInto(stderr));
+      vi.spyOn(console, 'log').mockImplementation(recordInto(stdout));
+      const { fetchFn } = fakeFetch(status(200));
+      const env = { TYPESAFE_API_KEY: KEY, ...enabled, OMC_STATE_DIR: central, OMC_JEV_LOG_DIR: '' };
+
+      expect(await doctorJevCommand({}, env, fetchFn)).toBe(0);
+
+      expect(stderr).toEqual([WITHHELD]);
+      const output = [...stderr, ...stdout].join('\n');
+      expect(output).not.toContain(KEY.slice(-8));
+      expect(holdsPartOfKey(output, KEY)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the settings file that cannot be read, in the doctor', () => {
+  const JEV_NAMES = ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_ENDPOINT', 'OMC_STATE_DIR', 'OMC_DISABLE_MULTIREPO', 'OMC_JEV_LOG_DIR'];
+
+  /**
+   * Runs the doctor as the CLI does, with no env argument: the Jev variables come from the process environment (the given
+   * values, the others empty) and from the settings.json that `write` leaves in the configuration directory.
+   */
+  async function runAsCli(write: (settingsPath: string) => void, processValues: Record<string, string> = {}) {
+    const configDir = mkdtempSync(join(tmpdir(), 'jev-doctor-config-'));
+    const settingsPath = join(configDir, 'settings.json');
+    try {
+      write(settingsPath);
+      for (const name of JEV_NAMES) vi.stubEnv(name, processValues[name] ?? '');
+      vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+      const stderr: string[] = [];
+      const stdout: string[] = [];
+      vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+        stderr.push(args.map(String).join(' '));
+      });
+      vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+        stdout.push(args.map(String).join(' '));
+      });
+      const { fetchFn, calls } = fakeFetch(status(200));
+      const exitCode = await doctorJevCommand({}, undefined, fetchFn);
+      return { exitCode, stderr, stdout, probes: calls.length, settingsPath };
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(configDir, { recursive: true, force: true });
+    }
+  }
+
+  const UNREADABLE: Array<[string, (settingsPath: string) => void]> = [
+    ['is not valid JSON', (path) => writeFileSync(path, '{broken')],
+    ['cannot be read, because it is a directory', (path) => mkdirSync(path)],
+    ['is a JSON array, not an object', (path) => writeFileSync(path, '[]')],
+    ['has an env block that is not an object', (path) => writeFileSync(path, JSON.stringify({ env: [KEY] }))],
+  ];
+
+  it.each(UNREADABLE)('exits 1 with the read error when the settings file %s, and no variable is in the process', async (_case, write) => {
+    const run = await runAsCli(write);
+
+    expect(run.exitCode).toBe(1);
+    expect(run.stderr).toEqual([
+      `[OMC] Failed to load Jev configuration: settings file ${run.settingsPath} cannot be read, or is not a JSON object whose env block, if any, is an object`,
+    ]);
+    expect(run.stdout).toEqual([]);
+    expect(run.probes).toBe(0);
+  });
+
+  it('exits 1 with the same read error when the variables are also in the process, and sends no probe', async () => {
+    const run = await runAsCli((path) => writeFileSync(path, '{broken'), { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: ENDPOINT });
+
+    expect(run.exitCode).toBe(1);
+    expect(run.stderr).toEqual([
+      `[OMC] Failed to load Jev configuration: settings file ${run.settingsPath} cannot be read, or is not a JSON object whose env block, if any, is an object`,
+    ]);
+    expect(run.probes).toBe(0);
+    expect(run.stderr.join('\n')).not.toContain(KEY.slice(-8));
+  });
+
+  it('does not fail on a settings file that does not exist: exit 0, and the key is reported missing', async () => {
+    const run = await runAsCli(() => {});
+
+    expect(run.exitCode).toBe(0);
+    expect(run.stderr).toEqual([]);
+    expect(run.stdout.join('\n')).toContain('TYPESAFE_API_KEY is not set');
   });
 });
 

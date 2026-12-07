@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { breakerSettings, minuteKey } from '../../../scripts/lib/jev-breaker.mjs';
+import { parseJevConfig } from '../../hooks/jev/config.js';
+import { WORKSPACE_MARKER } from '../../lib/worktree-paths.js';
 import { collectJevStatus, holdsPartOfKey, jevEnvironment, jevStatusCommand, renderJevStatus, withholdKeyFragments, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-test-SECRET-KEY-8f3a2c91';
@@ -12,6 +14,8 @@ const WITHHELD = '[withheld: it holds part of the key]';
 
 const JEV_ENV_NAMES = [
   'TYPESAFE_API_KEY',
+  'OMC_STATE_DIR',
+  'OMC_DISABLE_MULTIREPO',
   'OMC_JEV',
   'OMC_JEV_ENDPOINT',
   'OMC_JEV_MODEL',
@@ -239,6 +243,13 @@ describe('jevEnvironment', () => {
     expect(source.env.OMC_JEV_MODEL).toBeUndefined();
   });
 
+  it('takes OMC_STATE_DIR from the settings env block, and a non-empty process value wins over it', () => {
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: '/settings/state' } }));
+    expect(jevEnvironment({}, settingsPath()).env.OMC_STATE_DIR).toBe('/settings/state');
+    expect(jevEnvironment({ OMC_STATE_DIR: '' }, settingsPath()).env.OMC_STATE_DIR).toBe('/settings/state');
+    expect(jevEnvironment({ OMC_STATE_DIR: '/process/state' }, settingsPath()).env.OMC_STATE_DIR).toBe('/process/state');
+  });
+
   it('reads the Jev variables from the settings env block through the status command, when the process has none', async () => {
     mkdirSync(join(dir, 'claude'), { recursive: true });
     writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' } }));
@@ -253,6 +264,28 @@ describe('jevEnvironment', () => {
     });
   });
 
+  it.each([
+    ['is a JSON array', '[]'],
+    ['is a JSON string', '"env"'],
+    ['is null', 'null'],
+    ['has an env block that is an array', JSON.stringify({ env: [KEY] })],
+    ['has an env block that is null', JSON.stringify({ env: null })],
+  ])('reports a settings file that %s as unreadable, and reads none of its variables', (_case, content) => {
+    writeFileSync(settingsPath(), content);
+    expect(jevEnvironment({ OMC_JEV: 'intent' }, settingsPath())).toEqual({
+      env: { OMC_JEV: 'intent' },
+      settingsFile: { path: settingsPath(), state: 'unreadable' },
+    });
+  });
+
+  it('reads a settings file without an env block as read', () => {
+    writeFileSync(settingsPath(), JSON.stringify({ omcHud: {} }));
+    expect(jevEnvironment({ OMC_JEV: 'intent' }, settingsPath())).toEqual({
+      env: { OMC_JEV: 'intent' },
+      settingsFile: { path: settingsPath(), state: 'read' },
+    });
+  });
+
   it('reports a missing settings file as not found, and a broken one as unreadable, with the process environment alone', () => {
     expect(jevEnvironment({ OMC_JEV: 'intent' }, settingsPath())).toEqual({
       env: { OMC_JEV: 'intent' },
@@ -263,6 +296,226 @@ describe('jevEnvironment', () => {
       env: { OMC_JEV: 'intent' },
       settingsFile: { path: settingsPath(), state: 'unreadable' },
     });
+  });
+});
+
+describe('the log directory when OMC_DISABLE_MULTIREPO is set only in settings.json', () => {
+  const settingsPath = () => join(dir, 'settings.json');
+
+  /** A multi-repo workspace named ws-one: a marker in the parent of the project, and the process runs in the project. */
+  function workspaceWithProject(): void {
+    mkdirSync(join(dir, 'ws', 'project'), { recursive: true });
+    writeFileSync(join(dir, 'ws', WORKSPACE_MARKER), JSON.stringify({ id: 'ws-one' }));
+    vi.spyOn(process, 'cwd').mockReturnValue(join(dir, 'ws', 'project'));
+  }
+
+  /**
+   * The log directory a hook resolves: Claude Code gives the hook the env block, so its process environment holds these
+   * variables. They are cleared again before the caller reads the status, which then sees only the settings file.
+   */
+  function hookLogDirWith(values: Record<string, string>): string {
+    const names = ['OMC_STATE_DIR', 'OMC_DISABLE_MULTIREPO'];
+    for (const name of names) vi.stubEnv(name, values[name] ?? '');
+    try {
+      return parseJevConfig(process.env).logDir;
+    } finally {
+      for (const name of names) vi.stubEnv(name, '');
+    }
+  }
+
+  it('the status reads the directory of the hook when the flag comes only from settings.json', () => {
+    const central = join(dir, 'central');
+    workspaceWithProject();
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: central, OMC_DISABLE_MULTIREPO: '1' } }));
+    stubJevEnv({ OMC_JEV_LOG_DIR: '' });
+    const hookLogDir = hookLogDirWith({ OMC_STATE_DIR: central, OMC_DISABLE_MULTIREPO: '1' });
+
+    const status = collectJevStatus(jevEnvironment({}, settingsPath()).env, NOW);
+
+    expect(hookLogDir).toBe(join(central, 'non-git', 'state', 'jev'));
+    expect(status.logDir).toBe(hookLogDir);
+  });
+
+  it('keeps the workspace directory of the hook when the flag is set in neither place', () => {
+    const central = join(dir, 'central');
+    workspaceWithProject();
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: central } }));
+    stubJevEnv({ OMC_JEV_LOG_DIR: '' });
+    const hookLogDir = hookLogDirWith({ OMC_STATE_DIR: central });
+
+    const status = collectJevStatus(jevEnvironment({}, settingsPath()).env, NOW);
+
+    expect(hookLogDir.startsWith(join(central, 'ws-one-'))).toBe(true);
+    expect(status.logDir).toBe(hookLogDir);
+  });
+});
+
+describe('the status when the settings file cannot be read', () => {
+  it('shows the unreadable settings file in the text and in the JSON, and exits 0 with the key missing', async () => {
+    const settingsFilePath = join(dir, 'claude', 'settings.json');
+    mkdirSync(settingsFilePath, { recursive: true });
+    stubJevEnv({});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    expect(await jevStatusCommand({})).toBe(0);
+    expect(await jevStatusCommand({ json: true })).toBe(0);
+
+    const [text = '', json = ''] = logSpy.mock.calls.map((call) => String(call[0]));
+    expect(text).toContain(`Settings file: ${settingsFilePath} (unreadable)`);
+    expect(JSON.parse(json)).toMatchObject({ apiKey: 'missing', settingsFile: { path: settingsFilePath, state: 'unreadable' } });
+  });
+});
+
+describe('the log directory when OMC_STATE_DIR is set only in settings.json', () => {
+  const settingsPath = () => join(dir, 'settings.json');
+
+  /** The log directory a hook resolves: Claude Code gives a hook the env block, so its process environment holds OMC_STATE_DIR. */
+  function hookLogDirFor(stateDir: string): string {
+    vi.stubEnv('OMC_STATE_DIR', stateDir);
+    try {
+      return parseJevConfig(process.env).logDir;
+    } finally {
+      vi.stubEnv('OMC_STATE_DIR', '');
+    }
+  }
+
+  function writeHookLog(logDir: string): void {
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      join(logDir, 'shadow.jsonl'),
+      [
+        JSON.stringify({ ts: '2026-12-07T09:00:00.000Z', point: 'intent', model: 'served-model-a' }),
+        JSON.stringify({ ts: '2026-12-07T09:30:00.000Z', point: 'intent', mode: 'degraded', error: { kind: 'timeout' } }),
+      ].join('\n') + '\n',
+    );
+  }
+
+  it('status reads the log under the state root that the hooks use, and shows its last model and last error', () => {
+    const central = join(dir, 'central');
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: central, TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    stubJevEnv({ OMC_JEV_LOG_DIR: '' });
+    const hookLogDir = hookLogDirFor(central);
+    writeHookLog(hookLogDir);
+
+    const status = collectJevStatus(jevEnvironment({}, settingsPath()).env, NOW);
+
+    expect(status.logDir).toBe(hookLogDir);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T09:00:00.000Z', model: 'served-model-a' });
+    expect(status.lastError).toEqual({ ts: '2026-12-07T09:30:00.000Z', point: 'intent', detail: 'timeout' });
+  });
+
+  it('the status command reads the same log directory from the settings file of CLAUDE_CONFIG_DIR', async () => {
+    const central = join(dir, 'central');
+    mkdirSync(join(dir, 'claude'), { recursive: true });
+    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_STATE_DIR: central, TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    stubJevEnv({ OMC_JEV_LOG_DIR: '' });
+    const hookLogDir = hookLogDirFor(central);
+    writeHookLog(hookLogDir);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    expect(await jevStatusCommand({ json: true })).toBe(0);
+
+    const printed = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as { logDir: string; lastError: unknown };
+    expect(printed.logDir).toBe(hookLogDir);
+    expect(printed.lastError).toEqual({ ts: '2026-12-07T09:30:00.000Z', point: 'intent', detail: 'timeout' });
+  });
+
+  it('keeps the OMC_STATE_DIR of the process environment over the one in settings.json', () => {
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: join(dir, 'settings-central'), TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    const processCentral = join(dir, 'process-central');
+
+    const status = collectJevStatus(jevEnvironment({ OMC_STATE_DIR: processCentral }, settingsPath()).env, NOW);
+
+    expect(status.logDir.startsWith(processCentral)).toBe(true);
+    expect(status.logDir).not.toContain('settings-central');
+  });
+
+  it('withholds a key fragment that the centralized state root from settings.json holds', () => {
+    const fragment = KEY.slice(-8);
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: join(dir, `state-${fragment}`), TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+
+    const status = collectJevStatus(jevEnvironment({}, settingsPath()).env, NOW);
+    const text = renderJevStatus(status, KEY);
+    const json = JSON.stringify(status);
+
+    expect(status.logDir).toBe(WITHHELD);
+    expect(text).toContain(`Log directory: ${WITHHELD}`);
+    for (const output of [text, json]) {
+      expect(output).not.toContain(fragment);
+      expect(holdsPartOfKey(output, KEY)).toBe(false);
+    }
+  });
+});
+
+describe('the notice that the legacy and the centralized state directory both exist', () => {
+  /** The last 8 characters of KEY: a fragment of exactly the length the check holds. */
+  const FRAGMENT = KEY.slice(-8);
+
+  /**
+   * A project outside git with a legacy .omc directory, and a centralized root that holds the directory getOmcRoot
+   * uses for a project outside git (`non-git`). The process runs in the project, so getOmcRoot finds both directories.
+   */
+  function bothDirsIn(central: string): void {
+    mkdirSync(join(dir, 'project', '.omc'), { recursive: true });
+    mkdirSync(join(central, 'non-git'), { recursive: true });
+    vi.spyOn(process, 'cwd').mockReturnValue(join(dir, 'project'));
+  }
+
+  /** Every console.warn and console.error call of the test, one string per call. */
+  function captureStderr(): string[] {
+    const stderr: string[] = [];
+    const record = (...args: unknown[]) => {
+      stderr.push(args.map(String).join(' '));
+    };
+    vi.spyOn(console, 'warn').mockImplementation(record);
+    vi.spyOn(console, 'error').mockImplementation(record);
+    return stderr;
+  }
+
+  it('withholds the notice when the centralized path holds a fragment of the key, in stderr and in the output', async () => {
+    const central = join(dir, `state-${FRAGMENT}`);
+    bothDirsIn(central);
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active', OMC_STATE_DIR: central, OMC_JEV_LOG_DIR: '' });
+    const stderr = captureStderr();
+    const stdout: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      stdout.push(args.map(String).join(' '));
+    });
+
+    expect(await jevStatusCommand({})).toBe(0);
+
+    expect(stderr).toEqual([WITHHELD]);
+    expect(stdout.join('\n')).toContain(`Log directory: ${WITHHELD}`);
+    const output = [...stderr, ...stdout].join('\n');
+    expect(output).not.toContain(FRAGMENT);
+    expect(holdsPartOfKey(output, KEY)).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('withholds the whole notice when a fragment of the key comes before a colon in the path', async () => {
+    const central = join(dir, `state-${FRAGMENT}: x`);
+    bothDirsIn(central);
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active', OMC_STATE_DIR: central, OMC_JEV_LOG_DIR: '' });
+    const stderr = captureStderr();
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    expect(await jevStatusCommand({})).toBe(0);
+
+    expect(stderr).toEqual([WITHHELD]);
+  });
+
+  it('prints the notice unchanged when neither path holds a fragment of the key', async () => {
+    const central = join(dir, 'state-plain');
+    bothDirsIn(central);
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active', OMC_STATE_DIR: central, OMC_JEV_LOG_DIR: '' });
+    const stderr = captureStderr();
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    expect(await jevStatusCommand({})).toBe(0);
+
+    expect(stderr).toHaveLength(1);
+    expect(stderr[0]).toContain(`legacy state dir (${join(dir, 'project', '.omc')})`);
+    expect(stderr[0]).toContain(`centralized state dir (${join(central, 'non-git')})`);
+    expect(stderr[0]).not.toContain(WITHHELD);
   });
 });
 
