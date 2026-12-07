@@ -72,6 +72,21 @@ describe('readJevStateForHud', () => {
     expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('active');
   });
 
+  it('reads the settings object the HUD passes, and not the settings file', () => {
+    mkdirSync(join(dir, 'claude'), { recursive: true });
+    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    const passed = { env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing' } };
+    const state = readJevStateForHud(envFor({}), NOW, passed);
+    expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('off');
+    expect(state?.points.find((point) => point.name === 'model-routing')?.state).toBe('shadow');
+  });
+
+  it('reads no Jev variable from the settings file when the HUD passes null', () => {
+    mkdirSync(join(dir, 'claude'), { recursive: true });
+    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    expect(readJevStateForHud(envFor({}), NOW, null)).toBeNull();
+  });
+
   it('reports an open breaker with the time it holds until', () => {
     const until = NOW + 600_000;
     writeBreakerFile(JSON.stringify({ until, reason: 'transient', since: NOW - 60_000 }));
