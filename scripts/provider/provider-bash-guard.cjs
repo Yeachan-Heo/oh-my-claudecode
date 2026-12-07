@@ -513,14 +513,17 @@ const longOptionDenial = (word) => {
   const name = /^--([A-Za-z][\w-]*)(?:=|$)/.exec(word)?.[1];
   return name !== undefined && (LONG_SOURCE_PREFIXES.some((option) => option.startsWith(name)) || LONG_SOURCE_EXACT.includes(name));
 };
-// The short options that take an argument (or a suffix, as sed -i does): the rest of the word is that argument, so a letter after one of them is no option.
+// The short options of awk and sed that take an argument (or a suffix, as sed -i does): the rest of the word is that argument, so a letter after one of them is no option.
 const PIPE_ARGUMENT_LETTERS = 'eFvWLli';
+// The short option of jq that takes an argument: -L takes the directory of the modules, and the jq 1.8 manual lists no other short option with an argument.
+// The letters of a jq cluster are read in full, so -ef, -nf and -nef hold f, and a letter after -L is its argument.
+const JQ_ARGUMENT_LETTERS = 'L';
 // A short option in a word, read as getopt reads a cluster: -nf and -fprog hold f; -vfoo=1 is -v with the argument foo=1 and holds no f.
-const shortOptionIn = (word, letters) => {
+const shortOptionIn = (word, letters, argumentLetters) => { // argumentLetters: the letters of the program that take an argument; a letter after one of them ends the cluster
   if (!/^-[A-Za-z]/.test(word)) return false;
   for (const ch of word.slice(1)) {
     if (letters.includes(ch)) return true;
-    if (PIPE_ARGUMENT_LETTERS.includes(ch)) return false;
+    if (argumentLetters.includes(ch)) return false;
   }
   return false;
 };
@@ -531,7 +534,7 @@ const PIPE_TEXT_MESSAGE = 'awk, sed or jq reads its program, or a file that an o
 const pipeWordHit = (text) => PIPE_NAME.test(text) || PIPE_KEYWORD.test(text) || PIPE_FUNCTION_DEFINITION.test(text) || PIPE_SUBSTITUTION.test(text) || PIPE_EXE_WORD.test(text);
 // A stage holds an option that reads the program of its awk, sed or jq from a file or from the pipe. The words are read with the quotes and the backslashes taken off, so a
 // quoted blank may split a word, which only adds words to read. From the program word on: -f and the long options of longOptionDenial; for awk also -E, -W, -i, -l and @include
-// anywhere in the program; for jq also -L.
+// anywhere in the program; for jq also -L, and -f in any place of a cluster of short options (-nf, -ef).
 const stageOptionDenial = (stage) => {
   const words = stage.replace(/["'\\]/g, '').split(/\s+/);
   const program = words.findIndex((w) => PROGRAM_TEXT_WORD.test(w));
@@ -539,7 +542,7 @@ const stageOptionDenial = (stage) => {
   const rest = words.slice(program);
   const awk = rest.some((w) => AWK_WORD.test(w)); // an awk among the words of the program, not only the first program word (A=sed gawk -i and jq.txt gawk -l are read too)
   const jq = rest.some((w) => JQ_WORD.test(w)); // the -L of jq takes the directory its modules come from (the -L of awk is the lint option and passes)
-  return rest.some((w) => longOptionDenial(w) || shortOptionIn(w, jq ? 'fL' : 'f')) || (awk && rest.some((w) => shortOptionIn(w, 'EWil') || w.includes('@include')));
+  return rest.some((w) => longOptionDenial(w) || shortOptionIn(w, jq ? 'fL' : 'f', jq ? JQ_ARGUMENT_LETTERS : PIPE_ARGUMENT_LETTERS)) || (awk && rest.some((w) => shortOptionIn(w, 'EWil', PIPE_ARGUMENT_LETTERS) || w.includes('@include')));
 };
 // A /dev/ or /proc/ path anywhere in the quote-stripped text, except the word /dev/null: a program reads the standard input (/dev/stdin, /dev/fd/N), a process file or a terminal
 // through such a path. /dev/null is no stream and passes.
