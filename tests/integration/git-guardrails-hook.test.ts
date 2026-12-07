@@ -493,6 +493,14 @@ describe('git-guardrails hook', () => {
     "echo $(( `echo ')'` ))",
     // An apostrophe inside a substitution in double quotes is text of the substitution: both readings end at the same '))'.
     "echo $(( $(echo \"it's\" | wc -c) ))",
+    // A $'...' in a parameter operand with no substitution and no structure character reads the same in both readings of its apostrophe.
+    "cat <<EOF\n${l%$'\\r'} ${x:-$'\\n'}\nEOF",
+    'echo "${l%$\'\\r\'} $(echo a)"',
+    // Unquoted, a $'...' in an operand is an ANSI-C word, as in a command; a quoted here-document body is data.
+    "echo ${x:-$'a$b'}",
+    "echo $(( $'()' ))",
+    "cat <<'EOF'\n${x:-$'$(git push origin main)'}\nEOF",
+    "cat <<\"EOF\"\n${x:-$'$(git push origin main)'}\nEOF",
   ];
 
   it.each(allowed)('allows %s', async (command) => {
@@ -577,11 +585,33 @@ describe('git-guardrails hook', () => {
     ['echo $\\\n"x"', 'ambiguous arithmetic end to inspect'],
     // A backslash-newline between < and ( in an extglob group: bash reads a process substitution there. The text holds no command, so this is a cost.
     ['echo @(<\\\n(x))', 'ambiguous arithmetic end to inspect'],
+    // A $'...' in a parameter operand of a here-document body or of $[...] is data for bash where its apostrophe is not a quote, so a
+    // substitution in it runs. The splitter reads that apostrophe as a quote and finds nothing, so the second detector refuses the text
+    // as ambiguous, with the arithmetic label that the other $' openers use. The first row is the example of the review.
+    ["cat <<EOF\n${x:-$'$(git push origin main)'}\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x:-$'`git push origin main`'}\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x:=$'$(git push origin main)'}\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x#$'$(git push origin main)'}\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x/$'$(git push origin main)'/y}\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x:-${y:-$'$(git push origin main)'}}\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n$[ $'$(git push origin main)' ]\nEOF", 'ambiguous arithmetic end to inspect'],
+    // Over-block, no push here: a structure character in such a word refuses the text too.
+    ['echo "${x:-$\'a$b\'}"', 'ambiguous arithmetic end to inspect'],
   ])('blocks %s', async (command, label) => {
     const result = await runHook(command, enabled);
     expect(result.code).toBe(2);
     expect(result.stderr).toContain(`blocked "${label}"`);
     expect(result.stderr).toContain('You do not have authority');
+  });
+
+  // The splitter may find the push inside a double-quoted substitution before the second detector reads the text: either label is a block.
+  it.each([
+    'echo "${x:-$\'$(git push origin main)\'}"',
+    'echo "$(( $\'()\' ))"',
+  ])('blocks %s whichever detector finds it first', async (command) => {
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toMatch(/blocked "(git push|ambiguous arithmetic end to inspect)"/);
   });
 
   // The (( ... )) and $((...)) scans of one command share one budget: the expression that runs past it is refused, not read as two subshells.
