@@ -52,7 +52,7 @@ import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 
 import { privatePathMask, servedModelForLog } from "./lib/jev-private-paths.mjs";
-import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS } from "./lib/jev-points.mjs";
+import { JEV_PROFILE_NAMES, NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS, profilePoints } from "./lib/jev-points.mjs";
 import { resolveOmcStateRoot } from "./lib/state-root.mjs";
 import { appendRegularFile, readRegularFile } from "./lib/regular-file.mjs";
 import { isLoopbackJevEndpoint } from "./lib/jev-endpoint.mjs";
@@ -225,6 +225,28 @@ export function serializeQuestions(questions) {
  */
 export const NAMED_ONLY_POINTS = new Set(REGISTRY_NAMED_ONLY_POINTS);
 
+let profileWarned = false;
+
+/**
+ * The points OMC_JEV_PROFILE opts in, in shadow: [] when the variable is unset
+ * or empty. A name that is not a profile adds no points and is reported once per
+ * process, as parseJevCore in src/hooks/jev/config.ts reports it. The value is not
+ * printed: it may hold the API key.
+ */
+export function jevProfilePoints(env = process.env) {
+  const profile = String(env.OMC_JEV_PROFILE ?? "").trim();
+  if (profile === "") return [];
+  const points = profilePoints(profile);
+  if (points !== undefined) return points;
+  if (!profileWarned) {
+    profileWarned = true;
+    if (String(env.OMC_JEV_QUIET ?? "").trim() !== "1") {
+      console.error("[jev] OMC_JEV_PROFILE is not a known profile (" + JEV_PROFILE_NAMES.join(", ") + "): ignored");
+    }
+  }
+  return [];
+}
+
 /**
  * Mirror of parseJevConfig + pointState in src/hooks/jev/config.ts. Returns
  * the tri-state decision the TS resolver makes for one point:
@@ -241,10 +263,12 @@ export const NAMED_ONLY_POINTS = new Set(REGISTRY_NAMED_ONLY_POINTS);
 export function parseJevEnv(point, env = process.env, permissionMode) {
   const raw = (env.OMC_JEV || "").trim();
   if (!jevMayAsk(env) || raw === "off") return "off";
+  // The profile lists its points (shadow) before the OMC_JEV entries, which decide the points they name.
+  const profile = jevProfilePoints(env);
   let sawAll = false;
   let activateAll = false;
   let active = false;
-  let listed = false;
+  let listed = profile.includes(point);
   let off = false;
   let explicitShadow = false; // the last entry naming this point is `point:shadow`
   for (const entry of raw.split(",")) {

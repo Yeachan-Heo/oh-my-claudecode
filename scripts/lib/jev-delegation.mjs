@@ -5,6 +5,7 @@
 // never denies and never changes the call: with the point active the answer `session` only adds a hint.
 // The question texts come from the judgment-point registry (scripts/lib/jev-points.mjs).
 import { JEV_POINTS } from './jev-points.mjs';
+import { choiceOf } from './jev-answers.mjs';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { readRegularFile } from './regular-file.mjs';
@@ -44,7 +45,7 @@ export function delegationState({ toolName, toolInput, facts, running }) {
 // The answer: session or agent (the "delegation" choice); anything else is no decision.
 export function decideDelegation(answers) {
   const answer = answers?.delegation;
-  const choice = typeof answer?.choice === 'string' ? answer.choice.trim().toLowerCase() : undefined;
+  const choice = choiceOf(answer);
   const raw = answer?.confidence;
   return { choice: choice === 'agent' || choice === 'session' ? choice : undefined, confidence: typeof raw === 'number' && raw >= 0 && raw <= 1 ? raw : null };
 }

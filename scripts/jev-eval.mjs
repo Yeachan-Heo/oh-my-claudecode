@@ -25,7 +25,7 @@ import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { readRegularFile } from './lib/regular-file.mjs';
-import { noulAsBoolean } from './lib/jev-answers.mjs';
+import { choiceOf, noulAsBoolean, scoreOf } from './lib/jev-answers.mjs';
 
 const MODES = ['shadow', 'active', 'degraded', 'off', 'cap', 'circuit-open'];
 // Calls held back by the request cap or an open breaker were never sent: they
@@ -68,8 +68,9 @@ function gitTopLevel(cwd) {
  * Returns true/false when the pair is comparable, null when incommensurable
  * (including missing Jev answer, e.g. degraded lines).
  * Comparable shapes: twin boolean <-> Jev noul.noul; twin string <-> Jev
- * choice.choice; twin number <-> Jev score.score. Answer types are the
- * lower-case wire literals the API returns. The API returns noul as the
+ * choice.choice; twin number <-> Jev score.score. The choice is read in lower
+ * case (the wire literals are lower case). The score is any finite number: the
+ * eval does not know the scale of a point. The API returns noul as the
  * probability of "yes" (0-1); 0.5 or more reads as yes, as in the hooks. A noul
  * value outside 0-1 is unreadable, so the pair is null.
  */
@@ -79,11 +80,13 @@ export function comparePair(heuristic, jev) {
     const yes = noulAsBoolean(jev);
     return yes === null ? null : heuristic === yes;
   }
-  if (jev.type === 'choice' && typeof heuristic === 'string' && typeof jev.choice === 'string') {
-    return heuristic === jev.choice;
+  if (jev.type === 'choice' && typeof heuristic === 'string') {
+    const choice = choiceOf(jev);
+    return choice === undefined ? null : heuristic === choice;
   }
-  if (jev.type === 'score' && typeof heuristic === 'number' && typeof jev.score === 'number') {
-    return heuristic === jev.score;
+  if (jev.type === 'score' && typeof heuristic === 'number') {
+    const score = scoreOf(jev, -Infinity, Infinity);
+    return score === undefined ? null : heuristic === score;
   }
   return null;
 }

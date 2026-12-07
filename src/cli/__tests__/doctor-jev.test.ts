@@ -416,8 +416,15 @@ describe('diagnoseJev', () => {
     const { fetchFn, calls } = fakeFetch(status(200));
     const checks = await diagnoseJev(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: ENDPOINT }), fetchFn);
     expect(calls).toHaveLength(0);
-    expect(checkOf(checks, 'points')).toMatchObject({ status: 'warn', message: 'no point is enabled: set OMC_JEV (a key alone sends nothing)' });
+    expect(checkOf(checks, 'points')).toMatchObject({ status: 'warn', message: 'no point is enabled: set OMC_JEV or OMC_JEV_PROFILE (a key alone sends nothing)' });
     expect(checkOf(checks, 'probe')).toMatchObject({ status: 'skip', message: 'not sent: no point is enabled' });
+  });
+
+  it('prints no part of a profile that holds the key, and sends nothing', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const checks = await diagnoseJev(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_PROFILE: `minimal-${KEY}` }), fetchFn);
+    expect(calls).toHaveLength(0);
+    expect(JSON.stringify(checks)).not.toContain(KEY);
   });
 
   it('does not send the key over plain http to a remote host', async () => {
@@ -628,7 +635,7 @@ describe('the notice that the legacy and the centralized state directory both ex
 });
 
 describe('the settings file that cannot be read, in the doctor', () => {
-  const JEV_NAMES = ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_ENDPOINT', 'OMC_STATE_DIR', 'OMC_DISABLE_MULTIREPO', 'OMC_JEV_LOG_DIR'];
+  const JEV_NAMES = ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_PROFILE', 'OMC_JEV_ENDPOINT', 'OMC_STATE_DIR', 'OMC_DISABLE_MULTIREPO', 'OMC_JEV_LOG_DIR'];
 
   /**
    * Runs the doctor as the CLI does, with no env argument: the Jev variables come from the process environment (the given
@@ -921,7 +928,7 @@ describe('omc doctor jev (Commander)', () => {
 
   it('registers doctor jev and runs it with --json without any key, exiting 0 and sending nothing', async () => {
     process.env.OMC_CLI_SKIP_PARSE = '1';
-    for (const name of ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_ENDPOINT', 'OMC_JEV_LOG_DIR']) vi.stubEnv(name, '');
+    for (const name of ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_PROFILE', 'OMC_JEV_ENDPOINT', 'OMC_JEV_LOG_DIR']) vi.stubEnv(name, '');
     // A directory with no settings file: the command reads the env block of none.
     vi.stubEnv('CLAUDE_CONFIG_DIR', join(tmpdir(), 'jev-doctor-no-config-dir'));
     vi.resetModules();

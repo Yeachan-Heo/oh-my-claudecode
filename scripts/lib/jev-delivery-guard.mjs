@@ -46,6 +46,7 @@ import { fileURLToPath } from 'node:url';
 import { parseJevEnv } from '../jev-resolve.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 import { getClaudeConfigDir } from './config-dir.mjs';
+import { choiceOf, scoreOf } from './jev-answers.mjs';
 
 export const DEFAULT_MIN_TIMEOUT_S = 60;
 export const DELIVERY_ALERT_PERCENT = 95;
@@ -499,8 +500,8 @@ async function* linesOf(path) {
 // Active model-routing decisions of the window that carry a tool_use_id field:
 // tool_use_id -> the model Jev chose. Rotated files (shadow-<stamp>-<pid>.jsonl) are read too.
 // With `withEffort` (OMC_JEV_GUARD_EFFORT) the value is {model, effort}, the effort being the level of the
-// answer's effort score (rounded half to even, capped by OMC_JEV_MAX_EFFORT); a decision without a numeric
-// score is left out then.
+// answer's effort score (rounded half to even, capped by OMC_JEV_MAX_EFFORT); a number outside 0-4 leaves the effort
+// undefined and the decision is compared on the model only, while a score that is not a number leaves the decision out.
 async function readDecisions(logDir, since, until, { withEffort = false, env = process.env } = {}) {
   const decisions = new Map();
   if (!logDir) return decisions;
@@ -510,13 +511,13 @@ async function readDecisions(logDir, since, until, { withEffort = false, env = p
       let row;
       try { row = JSON.parse(line); } catch { continue; }
       const at = Date.parse(row?.ts);
-      const choice = row?.answers?.['model-tier']?.choice;
-      if (row.point !== 'model-routing' || row.mode !== 'active' || typeof row.tool_use_id !== 'string' || typeof choice !== 'string') continue;
+      const choice = choiceOf(row?.answers?.['model-tier']);
+      if (row.point !== 'model-routing' || row.mode !== 'active' || typeof row.tool_use_id !== 'string' || choice === undefined) continue;
       if (!(at > since && at <= until)) continue;
-      if (!withEffort) { decisions.set(row.tool_use_id, choice.toLowerCase()); continue; }
-      const score = row?.answers?.effort?.score;
-      if (typeof score !== 'number') continue;
-      decisions.set(row.tool_use_id, { model: choice.toLowerCase(), effort: levelFromScore(score, env.OMC_JEV_MAX_EFFORT ?? 'max') });
+      if (!withEffort) { decisions.set(row.tool_use_id, choice); continue; }
+      if (typeof row?.answers?.effort?.score !== 'number') continue;
+      const score = scoreOf(row.answers.effort, 0, 4);
+      decisions.set(row.tool_use_id, { model: choice, effort: score === undefined ? undefined : levelFromScore(score, env.OMC_JEV_MAX_EFFORT ?? 'max') });
     }
   }
   return decisions;
@@ -724,7 +725,7 @@ export async function computeDelivery({ logDir, configDir = getClaudeConfigDir()
         continue;
       }
       result.withAgent++;
-      if (modelMatches(meta.model, wantedModel, env) && (!withEffort || meta.effort === wanted.effort)) result.delivered++;
+      if (modelMatches(meta.model, wantedModel, env) && (!withEffort || wanted.effort === undefined || meta.effort === wanted.effort)) result.delivered++;
     }
   } else {
     const models = readAgentModels(projectsDir, since - SETTLE_MS - 3600 * 1000);
