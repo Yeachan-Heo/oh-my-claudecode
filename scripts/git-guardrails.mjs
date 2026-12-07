@@ -573,10 +573,12 @@ function shellCommand(tokens, fed = false) {
   if (!command) return null;
   const texts = command.text === undefined ? [] : [command.text];
   if (SHELL_NAMES.has(command.executable)) {
+    let scripted = false; // the -c option, or an undecoded word that may stand for it, has decided the text
     for (let index = command.index + 1; index < tokens.length; index += 1) {
       const option = tokens[index];
       if (option.includes(UNDECODED)) {
         texts.push(UNDECODED); // this word may be -c, or the script: the text that runs is not known
+        scripted = true;
         break;
       }
       if (option === '--') continue;
@@ -585,12 +587,15 @@ function shellCommand(tokens, fed = false) {
         continue;
       }
       if (/^-[A-Za-z]*c[A-Za-z]*$/.test(option)) {
+        scripted = true;
         const script = shellScript(command, tokens, index);
         if (script !== null) texts.push(script);
         break;
       }
       if (!option.startsWith('-')) break;
     }
+    // Under xargs or parallel a shell with no -c runs the input: its script, or the files it names (xargs sh, xargs bash -x, xargs bash file).
+    if (command.xargs && !scripted) texts.push(INPUT_TEXT);
   }
   return texts.length > 0 ? texts.join('\n') : null;
 }

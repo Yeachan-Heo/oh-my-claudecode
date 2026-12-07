@@ -333,6 +333,15 @@ describe('git-guardrails hook', () => {
     ["xargs sh -c 'eval \"$@\"' _", 'command from input to inspect'],
     ["xargs -I@ sh -c 'git reset --hard @'", 'command from input to inspect'],
     ['xargs sh -c', 'command from input to inspect'],
+    // xargs or parallel with a shell that has no -c: the input is its script or the files it names, so what runs is not known (also with options).
+    ['xargs bash', 'command from input to inspect'],
+    ['xargs sh', 'command from input to inspect'],
+    ['xargs -n1 sh', 'command from input to inspect'],
+    ['xargs bash -x', 'command from input to inspect'],
+    ['xargs bash -o pipefail', 'command from input to inspect'],
+    ['xargs -- sh', 'command from input to inspect'],
+    ['xargs env bash', 'command from input to inspect'],
+    ['parallel sh ::: x', 'command from input to inspect'],
     // eval, sh -c and bash -c: the literal text is read by the same parser, options of the shell included.
     ["eval 'git push --force'", 'git push'],
     ['eval "git reset --hard"', 'git reset --hard'],
@@ -490,6 +499,8 @@ describe('git-guardrails hook', () => {
     'xargs rm',
     'xargs timeout 5 npm test',
     'xargs -I@ echo @',
+    // a shell under xargs with its own -c text: the text is read, and it does not name the input, so it is not refused for the input.
+    "xargs bash -c 'echo ok'",
     'sudo apt install',
     'sudo -s echo ok',
     'su user -c "echo ok"',
