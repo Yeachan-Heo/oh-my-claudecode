@@ -1416,20 +1416,22 @@ async function admitRequest($, cfg, deadline) {
   session.requests++;
   const admission = {};
   const outcome = cfg.shared ? await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), {}, Math.min(SHARED_OP_MS, deadline - Date.now())) : {};
-  if (outcome.skip || Date.now() >= deadline) {
+  // The deadline comes first: a refusal of the shared step that is answered after the deadline has passed is a deadline, so decide falls back to the timeout.
+  const skip = Date.now() >= deadline ? { mode: 'deadline' } : outcome.skip;
+  if (skip) {
     void releaseAdmission($, cfg, admission);
-    return { skip: outcome.skip ?? { mode: 'deadline' } };
+    return { skip };
   }
   return admission;
 }
 async function admitNow($, shared, deadline, admission) {
   const now = Date.now();
   const open = await readSharedBreaker($, shared, now);
-  if (holdsBack(open)) return { skip: { mode: 'circuit-open', breaker: open } };
-  // Recheck deadline after I/O to avoid writing reservations after the compaction deadline has passed.
+  // Recheck deadline after I/O to avoid writing reservations after the compaction deadline has passed. The deadline comes before a refusal, as in admitRequest.
   if (Date.now() >= deadline) return { skip: { mode: 'deadline' } };
+  if (holdsBack(open)) return { skip: { mode: 'circuit-open', breaker: open } };
   const slot = await reserveRequest($, shared, now, deadline, admission);
-  if (slot.expired) return { skip: { mode: 'deadline' } };
+  if (slot.expired || Date.now() >= deadline) return { skip: { mode: 'deadline' } };
   if (!slot.ok) return { skip: { mode: 'cap', count: slot.count, threshold: slot.threshold, limit: slot.limit } };
   return {};
 }

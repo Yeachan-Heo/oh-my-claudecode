@@ -182,4 +182,25 @@ describe('the exits of the call sites of the request admission', () => {
     expect(releasesOf(run)).toHaveLength(held);
     expect(run.calls.fetch.filter((c) => c.body.state?.fragment)).toHaveLength(0);
   }, RUN_MS);
+
+  // The shared step refuses the request (the breaker is open, or the minute is full) and its answer comes after the deadline has passed. The refusal
+  // does not win over the deadline: no request goes out, the decision falls back to the timeout, and the admission is given back. The refusal is set
+  // up before the step (a breaker file that is open, or a minute file that is full); the clock is waited past the deadline after the step has answered,
+  // so the refusal is in hand when the clock passes the deadline.
+  it.each([
+    ['breaker', { ...ACTIVE_ENV, ...BREAKER }, "await $.fs.write(cfg.shared.dir + '/breaker.json', JSON.stringify({ until: Date.now() + 60000, since: Date.now(), reason: 'no-response' }));"],
+    ['minute', { ...ACTIVE_ENV, OMC_JEV_MAX_RPM: '1' }, "await $.fs.write(cfg.shared.dir + '/rpm-' + minuteKey(Date.now()), 'seed 1\\n');"],
+  ])('a refusal of the shared step that comes after the deadline gives the deadline (%s)', async (_kind, env, refusal) => {
+    const mod = await moduleCopy(
+      'const admission = {};',
+      `\n  ${refusal}`,
+      true,
+      [['const outcome = cfg.shared ? await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), {}, Math.min(SHARED_OP_MS, deadline - Date.now())) : {};', `\n  ${waitPast('deadline + 20')}`, false]],
+    );
+    const run = await compactOnce(session(), { env, mod, usage: high });
+    expect(run.calls.fetch).toHaveLength(0);
+    expect(compactRecord(run)).toMatchObject({ result: 'fallback', reason: 'timeout', held: 'deadline' });
+    expect(releasesOf(run)).toEqual([]);
+    expect(await mod.blockedReasonOf(run.$, { maxRequests: 1 })).toBeUndefined();
+  }, RUN_MS);
 });
