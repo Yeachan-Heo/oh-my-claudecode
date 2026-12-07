@@ -373,7 +373,7 @@ function removeStaleTemp(dir, now) {
 
 /**
  * The lock as it is now: {missing}, {unknown} when it cannot even be stat'ed, else {free, text,
- * mtimeMs, size}. Free: released by the compaction module, or stale. A regular lock that cannot be read
+ * dev, ino, mtimeMs, size}. Free: released by the compaction module, or stale. A regular lock that cannot be read
  * is judged by its mtime (stat needs no right to read the file). A path that is not a regular file (a
  * pipe, a device, a directory) is no lock of this breaker: it is free at once, not judged by its mtime,
  * and removeLockIf moves it aside like a released lock, so the lock can be created.
@@ -390,7 +390,7 @@ function judgeLock(lockPath, now) {
     text = readRegularFile(lockPath);
   } catch (error) {
     if (error?.code === "ENOENT") return { missing: true };
-    if (error?.code === "ENOTREG") return { free: true, text: undefined, mtimeMs: stat.mtimeMs, size: stat.size };
+    if (error?.code === "ENOTREG") return { free: true, text: undefined, dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size };
   }
   let lock;
   try {
@@ -399,7 +399,7 @@ function judgeLock(lockPath, now) {
     lock = undefined;
   }
   const at = lock && Number.isFinite(lock.ts) ? lock.ts : stat.mtimeMs;
-  return { free: Boolean(lock && lock.released === true) || Math.abs(now - at) > LOCK_STALE_MS, text, mtimeMs: stat.mtimeMs, size: stat.size };
+  return { free: Boolean(lock && lock.released === true) || Math.abs(now - at) > LOCK_STALE_MS, text, dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size };
 }
 
 /**
@@ -502,7 +502,7 @@ function takeLock(lockPath, deadline) {
     else if (lock.free) {
       outcome = removeLockIf(lockPath, token, (tomb) => {
         const now = statSync(tomb);
-        return now.mtimeMs === lock.mtimeMs && now.size === lock.size && (lock.text === undefined || readRegularFile(tomb) === lock.text);
+        return now.dev === lock.dev && now.ino === lock.ino && now.mtimeMs === lock.mtimeMs && now.size === lock.size && (lock.text === undefined || readRegularFile(tomb) === lock.text);
       });
     }
     if (outcome === "refused") {
