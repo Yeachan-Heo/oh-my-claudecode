@@ -37,10 +37,11 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { homedir, setPriority } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { openRegularFile, readRegularFile, writeRegularFile } from './regular-file.mjs';
 import { fileURLToPath } from 'node:url';
 import { parseJevEnv } from '../jev-resolve.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
@@ -112,7 +113,7 @@ export const dailyStatePath = (configDir, logDir, kind, cwd) => dailyFile(jevDel
 
 function readJson(path) {
   try {
-    const text = readFileSync(path, 'utf8');
+    const text = readRegularFile(path);
     return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
   } catch {
     return null;
@@ -123,7 +124,7 @@ function writeJson(path, value) {
   const tmp = `${path}.${process.pid}.tmp`;
   try {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(tmp, JSON.stringify(value) + '\n', 'utf8');
+    writeRegularFile(tmp, JSON.stringify(value) + '\n');
     renameSync(tmp, path);
     return true;
   } catch {
@@ -137,7 +138,12 @@ export function hooksJsonHash(pluginRoot = PLUGIN_ROOT) {
   try {
     const path = join(pluginRoot, 'hooks', 'hooks.json');
     if (existsSync(path)) {
-      return digest(readFileSync(path));
+      const fd = openRegularFile(path); // a FIFO or a device is a transient error here, not waited for
+      try {
+        return digest(readFileSync(fd));
+      } finally {
+        closeSync(fd);
+      }
     }
     return 'missing'; // Stable hash for absent manifest: the session baseline records "manifest deleted"
   } catch {
@@ -214,7 +220,7 @@ function pruneSessions(configDir, now) {
     const dir = join(configDir, '.omc', 'state', 'sessions');
     const marker = join(dir, '.swept');
     try { if (now - statSync(marker).mtimeMs < DAY_MS) return; } catch { /* never swept */ }
-    writeFileSync(marker, String(now));
+    writeRegularFile(marker, String(now));
     for (const sessionId of readdirSync(dir)) {
       if (sessionId === '.swept') continue;
       const sessionDir = join(dir, sessionId);
@@ -454,7 +460,10 @@ function listFiles(dir, matches, since, depth = 0, found = []) {
 }
 
 async function* linesOf(path) {
-  const lines = createInterface({ input: createReadStream(path, { encoding: 'utf8' }), crlfDelay: Infinity });
+  // The file is opened without waiting for a writer (a FIFO named like a log is refused): the stream reads the descriptor it is given.
+  let fd;
+  try { fd = openRegularFile(path); } catch { return; }
+  const lines = createInterface({ input: createReadStream(path, { encoding: 'utf8', fd }), crlfDelay: Infinity });
   try {
     for await (const line of lines) yield line;
   } catch { /* unreadable file: the lines read so far stand */ }

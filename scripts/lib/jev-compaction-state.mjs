@@ -48,10 +48,11 @@
  * then also with scripts/lib/jev-series-mask.mjs.
  */
 
-import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, readdirSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { appendRegularFile, openRegularFile, readRegularFile, writeRegularFile } from './regular-file.mjs';
 import { fileURLToPath } from 'node:url';
 
 import { parseJevEnv, resolveJevLogMaxBytes, rotateJevLog } from '../jev-resolve.mjs';
@@ -162,7 +163,7 @@ function writeAtomic(path, text) {
 
 function readJson(path, fallback) {
   for (let attempt = 0; attempt < 3; attempt++) {
-    try { return JSON.parse(readFileSync(path, 'utf8')); } catch (error) { if (error?.code === 'ENOENT') return fallback; sleepSync(3); }
+    try { return JSON.parse(readRegularFile(path)); } catch (error) { if (error?.code === 'ENOENT') return fallback; sleepSync(3); }
   }
   return fallback;
 }
@@ -230,14 +231,14 @@ export function recordCompactionState(kind, data, env = process.env) {
     }
     if (!events.length) return;
     mkdirSync(dirname(path), { recursive: true });
-    appendFileSync(path, events.map((ev) => JSON.stringify(ev)).join('\n') + '\n', 'utf8');
+    appendRegularFile(path, events.map((ev) => JSON.stringify(ev)).join('\n') + '\n');
   } catch { /* the registry never breaks a hook */ }
 }
 
 /** The registry folded from its event file: {files, git, tasks, error}, its lists within `budgets`, or undefined without a file. */
 export function foldRegistry(sessionId, agentId, env = process.env, budgets = REFERENCE_BUDGETS) {
   let text;
-  try { text = readFileSync(registryPath(sessionId, agentId, env), 'utf8'); } catch { return undefined; }
+  try { text = readRegularFile(registryPath(sessionId, agentId, env)); } catch { return undefined; }
   const reg = { files: [], git: [], tasks: [], error: null };
   for (const line of text.split('\n').slice(-MAX_REGISTRY_LINES)) {
     let ev;
@@ -288,7 +289,7 @@ function appendRows(logDir, rows, env = process.env) {
     const compactionPath = join(logDir, 'compaction.jsonl');
     // Apply the rotation limit to the compaction log like other Jev logs (OMC_JEV_LOG_MAX_MB)
     rotateJevLog(compactionPath, resolveJevLogMaxBytes(env));
-    appendFileSync(compactionPath, rows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+    appendRegularFile(compactionPath, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
     return true;
   } catch { return false; }
 }
@@ -304,7 +305,7 @@ function startedBeforeModule(transcriptPath) {
   if (!transcriptPath) return false;
   let head = '';
   try {
-    const fd = openSync(transcriptPath, 'r');
+    const fd = openRegularFile(transcriptPath);
     try { const buf = Buffer.alloc(65536); head = buf.toString('utf8', 0, readSync(fd, buf, 0, buf.length, 0)); } finally { closeSync(fd); }
   } catch { return false; }
   const m = /"timestamp"\s*:\s*"([^"]+)"/.exec(head);
@@ -362,7 +363,7 @@ export function sweepPastes(sessionId, now = Date.now(), env = process.env) {
     try {
       const marker = join(root, current, '.compaction');
       if (lstatSync(join(root, current)).isDirectory()) {
-        writeFileSync(marker, `${new Date(now).toISOString()}\n`);
+        writeRegularFile(marker, `${new Date(now).toISOString()}\n`);
         utimesSync(marker, new Date(now), new Date(now));
       }
     } catch { /* no directory of this session */ }
@@ -476,7 +477,7 @@ function readSpool(spoolDir, sessionId) {
   try { names = readdirSync(spoolDir).filter((n) => n.startsWith(`${safeName(sessionId)}--`) && n.endsWith('.json')).sort(); } catch { return []; }
   return names.map((name) => {
     let record;
-    try { record = JSON.parse(readFileSync(join(spoolDir, name), 'utf8')); } catch { record = undefined; }
+    try { record = JSON.parse(readRegularFile(join(spoolDir, name))); } catch { record = undefined; }
     return { name, record: record && typeof record === 'object' ? record : undefined };
   });
 }

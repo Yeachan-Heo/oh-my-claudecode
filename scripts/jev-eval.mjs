@@ -20,10 +20,11 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { readRegularFile } from './lib/regular-file.mjs';
 import { noulAsBoolean } from './lib/jev-answers.mjs';
 
 const MODES = ['shadow', 'active', 'degraded', 'off', 'cap', 'circuit-open'];
@@ -315,7 +316,7 @@ function latestRowTime(file) {
  */
 function readLogFile(file) {
   try {
-    return readFileSync(file, 'utf8');
+    return readRegularFile(file);
   } catch (error) {
     if (error && error.code === 'ENOENT') return null;
     throw error;

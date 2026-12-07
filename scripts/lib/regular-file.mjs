@@ -64,8 +64,8 @@ function openRegularForWrite(path, mode, append) {
   }
 }
 
-/** Append `text` to a regular file (created with `mode` when missing). Fails as openRegularFile does, and writes nothing then. */
-export function appendRegularFile(path, text, mode = 0o600) {
+/** Append `text` to a regular file (created with `mode` when missing, 0o666 as appendFileSync). Fails as openRegularFile does, and writes nothing then. */
+export function appendRegularFile(path, text, mode = 0o666) {
   const fd = openRegularForWrite(path, mode, true);
   try {
     writeFileSync(fd, text, "utf8");
@@ -74,8 +74,8 @@ export function appendRegularFile(path, text, mode = 0o600) {
   }
 }
 
-/** Replace the content of a regular file with `text` (created with `mode` when missing). Fails as openRegularFile does. */
-export function writeRegularFile(path, text, mode = 0o600) {
+/** Replace the content of a regular file with `text` (created with `mode` when missing, 0o666 as writeFileSync). Fails as openRegularFile does. */
+export function writeRegularFile(path, text, mode = 0o666) {
   const fd = openRegularForWrite(path, mode, false);
   try {
     ftruncateSync(fd, 0);

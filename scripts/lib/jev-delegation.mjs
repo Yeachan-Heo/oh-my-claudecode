@@ -5,8 +5,9 @@
 // never denies and never changes the call: with the point active the answer `session` only adds a hint.
 // The question texts come from the judgment-point registry (scripts/lib/jev-points.mjs).
 import { JEV_POINTS } from './jev-points.mjs';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { readRegularFile } from './regular-file.mjs';
 
 export const SESSION_ROLES = ['coordinator', 'worker'];
 
@@ -25,7 +26,7 @@ export function sessionRoleFacts(env = process.env) {
 export function readRunningAgents(trackerFile, now = Date.now()) {
   try {
     if (typeof trackerFile !== 'string' || !trackerFile || !existsSync(trackerFile)) return undefined;
-    const data = JSON.parse(readFileSync(trackerFile, 'utf8'));
+    const data = JSON.parse(readRegularFile(trackerFile));
     if (!data || !Array.isArray(data.agents)) return undefined;
     return data.agents.filter((a) => a && a.status === 'running' && Number.isFinite(Date.parse(a.started_at)) && now - Date.parse(a.started_at) < 6 * 3600 * 1000).length;
   } catch { return undefined; }
