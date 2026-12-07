@@ -460,6 +460,8 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
     for m in PARAMETER.finditer(scan):
         name = m.group(1) or m.group(2) or m.group(5)
         if unknown(m):
+            if os.pathsep in scan[:m.start()] and not any(os.pathsep in out for out in written):   # a literal separator before the parameter (`/dir:$X`, the value of a PATH word): a file of the guard has none, so this piece is no file of the guard whatever the parameter gives, and the program word after it is read on its own (`PATH=/dir:$X audit`, `PATH=/dir:$X` with the parameter last)
+                continue
             rest = os.path.expandvars(scan[m.end():])
             if not rest or any(out.endswith(key(rest)) for out in written):
                 return True
