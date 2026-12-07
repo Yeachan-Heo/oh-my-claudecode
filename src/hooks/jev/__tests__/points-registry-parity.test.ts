@@ -247,6 +247,10 @@ describe('TypeScript runtime parity', () => {
     expect(tsSet).toEqual(scriptSet);
   });
 
+  it('declares one skill-trigger question object for both paths, not a copy per path', () => {
+    expect(tsVariant('skill-trigger').questionSets[0]).toBe(scriptVariant('skill-trigger').questionSets[0]);
+  });
+
   it('keeps the one skill-trigger criteria list in step with KEYWORD_PRIORITY', () => {
     // The list omits `team` (never detected) and the triggers that neither path asks about (see the next test).
     const expected = KEYWORD_PRIORITY.filter((type) => type !== 'team' && !SKILL_TRIGGER_NOT_ASKED.includes(type));
