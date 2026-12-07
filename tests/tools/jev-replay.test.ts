@@ -6,7 +6,7 @@ import { linkSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, sy
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decisionOf, endpointProblem, identityOf, isSameFile, outAliasProblem, parseArgs, wireQuestions } from '../../tools/diagnostics/jev_replay.mjs';
+import { decisionOf, endpointProblem, identityOf, isSameFile, outAliasProblem, parseArgs, requestHeaders, wireQuestions } from '../../tools/diagnostics/jev_replay.mjs';
 
 // Tests for tools/diagnostics/jev_replay.mjs. Two stub endpoints run on 127.0.0.1 in this process; the tool runs as a CLI in a
 // child process started with an async spawn (spawnSync would block the stubs). Synthetic log rows and a temp directory only.
@@ -238,14 +238,15 @@ describe('jev_replay.mjs with two stub endpoints', () => {
     }
   });
 
-  it('sends each key to its own endpoint and prints neither key', async () => {
+  it('sends no key to a literal loopback endpoint, even when its variable is set, and prints neither key', async () => {
     const a = await startStub(A_REPLY);
     const b = await startStub(() => ({ status: 503, body: {} }));
     try {
       const r = await replay(runArgs(logFile([row({ n: 1 })]), a.url, b.url));
       expect(r.status, r.stderr).toBe(0);
-      expect(a.seen.map((request) => request.authorization)).toEqual([`Bearer ${KEY_A}`]);
-      expect(b.seen.map((request) => request.authorization)).toEqual([`Bearer ${KEY_B}`]);
+      // Both stubs are literal loopback addresses: neither gets an Authorization header, though both key variables are set (a remote endpoint gets its key: see the helper test).
+      expect(a.seen.map((request) => request.authorization)).toEqual([undefined]);
+      expect(b.seen.map((request) => request.authorization)).toEqual([undefined]);
       expect(r.stdout).not.toContain(KEY_A);
       expect(r.stdout).not.toContain(KEY_B);
       expect(r.stderr).not.toContain(KEY_A);
@@ -253,6 +254,41 @@ describe('jev_replay.mjs with two stub endpoints', () => {
     } finally {
       await a.close();
       await b.close();
+    }
+  });
+
+  it('needs no key for literal loopback endpoints: with no key variable set, both are replayed and no Authorization header is sent', async () => {
+    const a = await startStub(A_REPLY);
+    const b = await startStub(B_REPLY);
+    try {
+      const r = await replay(runArgs(logFile([row({ n: 1 }), row({ n: 2 })]), a.url, b.url), {});
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toBe([HEADER, '1\t0.800000\tmodel-routing\tstub-b-1', '0\t0.600000\tmodel-routing\tstub-b-1', ''].join('\n'));
+      expect(ns(a)).toEqual([1, 2]);
+      expect(ns(b)).toEqual([1, 2]);
+      expect(a.seen.map((request) => request.authorization)).toEqual([undefined, undefined]);
+      expect(b.seen.map((request) => request.authorization)).toEqual([undefined, undefined]);
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
+  it('still needs the key of a remote endpoint when the other endpoint is literal loopback: the run stops before any request', async () => {
+    const a = await startStub(A_REPLY);
+    try {
+      const log = logFile([row({ n: 1 })]);
+      const remoteB = await replay(runArgs(log, a.url, 'https://candidate.example/'), {});
+      expect(remoteB.status).toBe(2);
+      expect(remoteB.stderr).toContain('JEV_REPLAY_KEY_B is not set');
+      expect(remoteB.stdout).toBe('');
+      const remoteA = await replay(runArgs(log, 'https://reference.example/', a.url), { b: KEY_B });
+      expect(remoteA.status).toBe(2);
+      expect(remoteA.stderr).toContain('JEV_REPLAY_KEY_A is not set');
+      expect(remoteA.stdout).toBe('');
+      expect(a.seen).toHaveLength(0);
+    } finally {
+      await a.close();
     }
   });
 
@@ -796,6 +832,16 @@ describe('jev_replay.mjs helpers', () => {
     expect(endpointProblem('http://example.com/')).not.toBeNull();
     expect(endpointProblem('ftp://127.0.0.1/')).not.toBeNull();
     expect(endpointProblem('not a url')).not.toBeNull();
+  });
+
+  it('sends the key to a remote endpoint only: no Authorization header to 127.0.0.1 or [::1], whatever the key', () => {
+    const json = { 'Content-Type': 'application/json' };
+    expect(requestHeaders('http://127.0.0.1:9/v1', KEY_A)).toEqual(json);
+    expect(requestHeaders('https://127.0.0.1/v1', KEY_A)).toEqual(json);
+    expect(requestHeaders('http://[::1]:9/v1', KEY_A)).toEqual(json);
+    expect(requestHeaders('https://reference.example/v1', KEY_A)).toEqual({ ...json, Authorization: `Bearer ${KEY_A}` });
+    expect(requestHeaders('https://localhost:9/v1', KEY_A)).toEqual({ ...json, Authorization: `Bearer ${KEY_A}` });
+    expect(requestHeaders('https://reference.example/v1', undefined)).toEqual(json);
   });
 
   it('parses the options, and gives null for an unknown option or one without a value', () => {

@@ -5360,6 +5360,49 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     }
   }, 20000);
 
+  it('with the limit 1 and a literal loopback endpoint with no key: the requests go out one at a time with no Authorization header, and the three that expire in the queue give their RPM grant back', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'jev-compaction-loopback-queued-'));
+    const diskPrefix = tmp.replace(/\\/g, '/');
+    try {
+      const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+      const dir = `${diskPrefix}/loopback-queued`;
+      const settings = breakerSettings({ OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir }, LOOPBACK, undefined);
+      // No key variable: the endpoint is literal loopback, so the module sends with no key and the limit still holds one request at a time.
+      const env = { ...LIMIT1, TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: LOOPBACK, OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir, OMC_JEV_MAX_RPM: '5' };
+      const handlers = load();
+      const t = { started: 0 };
+      let release;
+      const messages = conversation(160, { chars: 600 });
+      const fake = fakeDollar({
+        env, diskPrefix, messages,
+        respond: async (body) => {
+          t.started++;
+          if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+          return okResponse({ answers: jevAnswers(body) });
+        },
+      });
+      const clock = dueClock(fake);
+      const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 3, 10000), 'one request goes out and three wait for the slot').toBe(true);
+      await expireQueue(clock, run);
+      const record = fake.records().find((r) => r.event === 'compact');
+      expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 4, requests_ok: 0 }); // one request went out, three expired in the queue
+      release(); // the late answer of the request that went out is dropped
+      await flush();
+      expect(fake.calls.fetch.length).toBeGreaterThan(0);
+      for (const call of fake.calls.fetch) {
+        expect(call.url).toBe(LOOPBACK);
+        expect(call.init.headers, 'no key is sent to a literal loopback endpoint').not.toHaveProperty('authorization');
+      }
+      // The three queue expirations gave their reservations back: the minute of RPM holds the grant of the sent request only.
+      const granted = () => (existsSync(settings.dir) ? readdirSync(settings.dir).filter((n) => n.startsWith('rpm-'))
+        .map((n) => readFileSync(join(settings.dir, n), 'utf8')).reduce((sum, text) => sum + grantedOf(text), 0) : 0);
+      expect(granted(), 'the minute of RPM holds the slot of the sent request only').toBe(1);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    }
+  }, 20000);
+
   it('with the limit 1 and the usage switch three requests that expire in the queue leave no entry of usage', async () => {
     const handlers = load();
     const t = { started: 0 };
