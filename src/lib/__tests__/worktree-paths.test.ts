@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdirSync, rmSync, existsSync, mkdtempSync, writeFileSync, symlinkSync, realpathSync } from 'fs';
-import { execSync } from 'child_process';
+import { execFileSync, execSync } from 'child_process';
 import { join, basename, resolve } from 'path';
 import { homedir, tmpdir } from 'os';
 import {
@@ -942,6 +942,18 @@ describe('worktree-paths', () => {
   // ==========================================================================
   // warnSiblingRetrofit + clearSiblingRetrofitWarnings
   // ==========================================================================
+
+  describe('readWorkspaceMarkerConfig with a named pipe as the marker', () => {
+    it.skipIf(process.platform === 'win32')('does not wait for the pipe: the config is empty', () => {
+      const workspace = mkdtempSync(join(tmpdir(), 'omc-marker-fifo-'));
+      try {
+        execFileSync('mkfifo', [join(workspace, '.omc-workspace')]);
+        expect(readWorkspaceMarkerConfig(workspace)).toEqual({});
+      } finally {
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    });
+  });
 
   describe('warnSiblingRetrofit + clearSiblingRetrofitWarnings', () => {
     let anchorDir: string;

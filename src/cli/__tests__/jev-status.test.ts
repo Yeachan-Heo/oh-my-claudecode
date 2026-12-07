@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -372,6 +373,62 @@ describe('collectJevStatus and the rotated shadow logs', () => {
     const text = renderJevStatus(status, KEY);
     expect(text).not.toContain('8f3a2c91');
     expect(JSON.stringify(status)).not.toContain('8f3a2c91');
+  });
+});
+
+/** A named pipe at `path`, made with mkfifo. The tests that call it skip on win32. */
+function makeFifo(path: string): void {
+  execFileSync('mkfifo', [path]);
+}
+
+describe('the files the status reads: a named pipe is not waited for, and a link to a regular file is read', () => {
+  const liveEnv = () => envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' });
+
+  it.skipIf(process.platform === 'win32')('a named pipe named shadow.jsonl is not waited for: the live log has no rows and an archive is still read', () => {
+    mkdirSync(join(dir, 'log'), { recursive: true });
+    makeFifo(join(dir, 'log', 'shadow.jsonl'));
+    writeLog(
+      [
+        '{"ts":"2026-12-07T06:00:00.000Z","point":"intent","mode":"shadow","model":"jev-2026-11-01"}',
+        '{"ts":"2026-12-07T06:10:00.000Z","point":"intent","mode":"degraded","error":{"status":429,"kind":"http-429"}}',
+      ],
+      'shadow-20261207-080000-2222.jsonl',
+    );
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T06:00:00.000Z', model: 'jev-2026-11-01' });
+    expect(status.lastError).toEqual({ ts: '2026-12-07T06:10:00.000Z', point: 'intent', detail: 'http-429' });
+  });
+
+  it.skipIf(process.platform === 'win32')('a named pipe named settings.json is not waited for: the settings file is unreadable and the status returns', async () => {
+    mkdirSync(join(dir, 'claude'), { recursive: true });
+    makeFifo(join(dir, 'claude', 'settings.json'));
+    stubJevEnv({});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    expect(await jevStatusCommand({ json: true })).toBe(0);
+
+    const [json = ''] = logSpy.mock.calls.map((call) => String(call[0]));
+    expect(JSON.parse(json)).toMatchObject({ apiKey: 'missing', settingsFile: { path: join(dir, 'claude', 'settings.json'), state: 'unreadable' } });
+  });
+
+  it.skipIf(process.platform === 'win32')('a named pipe as breaker.json or as the minute file of the limit is not waited for: the breaker is closed and no request is counted', () => {
+    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '60' });
+    const settings = breakerSettings(env, ENDPOINT, KEY);
+    expect(settings).toBeDefined();
+    mkdirSync(settings!.dir, { recursive: true });
+    makeFifo(join(settings!.dir, 'breaker.json'));
+    makeFifo(join(settings!.dir, `rpm-${minuteKey(NOW)}`));
+    const status = collectJevStatus(env, NOW);
+    expect(status.breaker).toEqual({ enabled: true, open: null });
+    expect(status.requestsThisMinute).toEqual({ count: 0, limit: 60 });
+  });
+
+  it('a link named shadow.jsonl to a regular file is still read: the target decides', () => {
+    mkdirSync(join(dir, 'log'), { recursive: true });
+    writeFileSync(join(dir, 'elsewhere.jsonl'), '{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow","model":"jev-linked"}\n');
+    symlinkSync(join(dir, 'elsewhere.jsonl'), join(dir, 'log', 'shadow.jsonl'));
+    const status = collectJevStatus(liveEnv(), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T09:00:00.000Z', model: 'jev-linked' });
   });
 });
 

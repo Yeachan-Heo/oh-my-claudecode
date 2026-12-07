@@ -9,9 +9,10 @@
  * directories both exist passes keyCheckedWarning before it is printed.
  */
 
-import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { breakerSettings, grantedThisMinute, readBreaker } from '../../../scripts/lib/jev-breaker.mjs';
+import { openRegularFile, readRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { ACTIVATED_POINTS, NAMED_ONLY_POINTS, parseJevConfig, pointState, type JevConfig } from '../../hooks/jev/config.js';
 import { JUDGMENT_POINTS } from '../../hooks/jev/points.js';
@@ -225,7 +226,7 @@ export function jevEnvironment(
   let block: Record<string, unknown> = {};
   let state: JevSettingsFile['state'] = 'read';
   try {
-    const settings: unknown = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    const settings: unknown = JSON.parse(readRegularFile(settingsPath));
     if (!isJsonObject(settings)) {
       state = 'unreadable';
     } else if (settings.env !== undefined) {
@@ -290,7 +291,7 @@ function shadowLogFiles(logDir: string): string[] {
 function readLogRows(path: string, maxBytes: number): { rows: LogRow[]; bytes: number } {
   let fd: number | undefined;
   try {
-    fd = openSync(path, 'r');
+    fd = openRegularFile(path);
     const size = fstatSync(fd).size;
     const length = Math.min(size, maxBytes);
     const start = size - length;

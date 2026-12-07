@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -568,11 +569,14 @@ describe('the settings file that cannot be read, in the doctor', () => {
     }
   }
 
+  // A named pipe is not waited for: the open does not block, and the file counts as unreadable (win32 has no mkfifo to make one).
+  const NAMED_PIPE: [string, (settingsPath: string) => void] = ['is a named pipe, which is not waited for', (path) => { execFileSync('mkfifo', [path]); }];
   const UNREADABLE: Array<[string, (settingsPath: string) => void]> = [
     ['is not valid JSON', (path) => writeFileSync(path, '{broken')],
     ['cannot be read, because it is a directory', (path) => mkdirSync(path)],
     ['is a JSON array, not an object', (path) => writeFileSync(path, '[]')],
     ['has an env block that is not an object', (path) => writeFileSync(path, JSON.stringify({ env: [KEY] }))],
+    ...(process.platform === 'win32' ? [] : [NAMED_PIPE]),
   ];
 
   it.each(UNREADABLE)('exits 1 with the read error when the settings file %s, and no variable is in the process', async (_case, write) => {
