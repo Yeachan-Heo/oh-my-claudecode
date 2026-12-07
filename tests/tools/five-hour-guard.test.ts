@@ -6780,14 +6780,14 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     }
   });
 
-  it('a PATH that a command sets in a form the rules do not read is not known: unset PATH, a subshell, a group, a function, command -p and hash -p are refused; export -n and declare set PATH as export does', () => {
+  it('a PATH that a command sets in a form the rules do not read is not known: unset PATH, a subshell, a function, command -p and hash -p are refused; export -n, declare and a group set PATH as export does', () => {
     const f = nearLimit('path-forms-not-read', 50);
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
     const text = '# a hook of another tool\n';
     const file = join(hooks, 'audit');
     writeFileSync(file, text, 'utf8');
-    const unknown = [`PATH=${hooks}; unset PATH; audit`, 'unset PATH; audit', `(PATH=${hooks}; audit)`, `{ PATH=${hooks}; audit; }`, `f() { PATH=${hooks}; audit; }; f`, `PATH=${hooks} command -p audit`, `hash -p ${file} audit; audit`];
+    const unknown = [`PATH=${hooks}; unset PATH; audit`, 'unset PATH; audit', `(PATH=${hooks}; audit)`, `f() { PATH=${hooks}; audit; }; f`, `PATH=${hooks} command -p audit`, `hash -p ${file} audit; audit`];
     for (const command of unknown) {
       writeBeside(f, command);
       for (const key of ['state_file', 'pause_file', 'log_file']) {
@@ -6796,7 +6796,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
         expect(readText(file), `${command} as ${key}: the file is intact`).toBe(text);
       }
     }
-    for (const command of [`export -n PATH=${hooks}; audit`, `declare PATH=${hooks}; audit`]) {
+    for (const command of [`export -n PATH=${hooks}; audit`, `declare PATH=${hooks}; audit`, `{ PATH=${hooks}; audit; }`]) {
       writeBeside(f, command);
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         writeConfig(f, { [key]: file });
