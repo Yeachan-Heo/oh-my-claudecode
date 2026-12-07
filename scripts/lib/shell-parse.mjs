@@ -39,7 +39,9 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together, the $[.
 // 'ambiguous' marks an arithmetic expression that bash may read two ways or cannot end: the end of $[...], $((...)) or (( )) differs
 // when an apostrophe is a quote and when it is data, or one reading finds no end (for $((...)) and (( )): the scan reaches
 // ARITH_SCAN_MAX characters, the budget or the end of the text first). It also marks a backslash-newline inside $[, $(( or ((, or
-// between $ and ', which bash joins before it reads the opener (or the ANSI-C word) and this lexer does not. For $(( and (( it marks
+// between $ and [, ', " (what: '$[', "$'", '$"'; '$((' for the joined $(( ), which bash joins before it reads the opener or the word and this
+// lexer does not. A backslash-newline between $ and ( or { is not marked: bash joins it into $( or ${, which the lexer reads as the
+// command substitution or parameter expansion it makes. For $(( and (( it marks
 // a backslash-newline in the text read for the end, between the two closing parentheses too, which bash joins into the end. $[ needs
 // no such mark: its end is one ']'. The parse keeps the reading with the apostrophe as data. It also marks a here-document delimiter with an ANSI-C escape that
 // ansiValue does not decode (what: '<<'): bash may read another word there, so the body cannot be found; the delimiter then holds the raw text of the word.
@@ -47,6 +49,7 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together, the $[.
 // delimiter, where bash and this lexer end the body on different lines (what: '<<').
 // It also marks a redirection operator that a backslash-newline splits (what: '<<'), as in '<' newline '<' or '<' newline '(' (bash reads a
 // here-document or a process substitution there).
+// It also marks a backslash-newline between '<' or '>' and '(' inside an extglob or array group (what: '<('), where bash reads a process substitution.
 // It also marks a here-document delimiter with a backslash-newline (what: '<<'): bash joins it into the word, and whether the joined word
 // counts as quoted is not decided here.
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -56,8 +59,8 @@ const BASH_OPS = ['&&', '||', ';;&', ';;', ';&', '|&', '|', '&', ';', '(', ')'];
 const BASH_REDIRS = ['<<<', '<<-', '<<', '&>>', '&>', '>>', '>|', '>&', '<&', '<>', '<', '>'];
 const RESERVED_BEFORE_COMMAND = new Set(['then', 'do', 'else', 'elif', '{', '!', 'time', 'if', 'while', 'until']);
 
-// The index after the backslash-newlines (\<nl>) that start at j. bash removes them before it reads $[, $(( and ((, so the lexer
-// checks for those openers through them (dollar and list) and refuses the text there.
+// The index after the backslash-newlines (\<nl>) that start at j. bash removes them before it reads an opener, so the lexer checks for
+// $[, $((, ((, $' and $" through them (dollar and list) and refuses the text there; $( and ${ are read where they are joined.
 function skipJoins(s, j) {
   while (s[j] === '\\' && s[j + 1] === '\n') j += 2;
   return j;
@@ -448,29 +451,33 @@ class BashLexer {
   dollar(quoted = false) {
     const s = this.s;
     const start = this.i;
-    // bash joins a backslash-newline inside $[, $(( or $' before it reads the opener (a $'...' is ANSI-C there); this lexer does not, so the
-    // text is refused here. Inside double quotes and here-document bodies $' is not ANSI-C; the refusal there is a cost, not a missed push.
+    // bash joins a backslash-newline between $ and the character after it before it reads the expansion. A joined $( is the command
+    // substitution it makes and a joined ${ the parameter expansion (cmdsubAt, brace). A joined $[, $((, $' or $" is refused: this lexer does
+    // not read those openers through a join. Inside double quotes and here-document bodies $' is not ANSI-C; the refusal there is a cost, not a missed push.
     const one = skipJoins(s, start + 1);
     const two = skipJoins(s, one + 1);
-    const joinedBracket = s[one] === '[' && one > start + 1;
-    const joinedArith = s[one] === '(' && s[two] === '(' && (one > start + 1 || two > one + 1);
-    const joinedAnsi = s[one] === "'" && one > start + 1;
-    if (joinedBracket || joinedArith || joinedAnsi) this.errors.push({ kind: 'ambiguous', what: joinedBracket ? '$[' : joinedArith ? '$((' : "$'", start });
+    const joined = one > start + 1;
+    const joinedBracket = joined && s[one] === '[';
+    const joinedArith = s[one] === '(' && s[two] === '(' && (joined || two > one + 1);
+    const joinedAnsi = joined && s[one] === "'";
+    const joinedDouble = joined && s[one] === '"';
+    if (joinedBracket || joinedArith || joinedAnsi || joinedDouble) {
+      this.errors.push({ kind: 'ambiguous', what: joinedBracket ? '$[' : joinedArith ? '$((' : joinedAnsi ? "$'" : '$"', start });
+      return null;
+    }
+    if (joined && s[one] === '(') return this.cmdsubAt(start, one);
+    if (joined && s[one] === '{') return this.brace(quoted, start, one);
     const d = s[this.i + 1];
     if (d === '(') {
       if (s[this.i + 2] === '(') {
-        const { end, quotedEnd, joined } = this.arithmeticReadings(this.i + 3);
-        if (end === null || quotedEnd === null || end !== quotedEnd || joined) this.errors.push({ kind: 'ambiguous', what: '$((', start });
+        const { end, quotedEnd, joined: joinedEnd } = this.arithmeticReadings(this.i + 3);
+        if (end === null || quotedEnd === null || end !== quotedEnd || joinedEnd) this.errors.push({ kind: 'ambiguous', what: '$((', start });
         if (end > 0) {
           this.i = end;
           return { kind: 'arith', text: s.slice(start + 3, end - 2), start, end, closed: true, parts: this.arithParts(start + 3, end - 2) };
         }
       }
-      this.i += 2;
-      const inner = this.nested();
-      const closed = inner.closed && s[this.i] === ')';
-      if (closed) this.i++;
-      return { kind: 'cmdsub', tokens: inner.tokens, start, end: this.i, closed };
+      return this.cmdsubAt(start, start + 1);
     }
     if (d === '[') return this.bracket();
     if (d === '{') return this.brace(quoted);
@@ -485,6 +492,15 @@ class BashLexer {
       return { kind: 'param', text: s.slice(start, this.i), start, end: this.i };
     }
     return null;
+  }
+
+  // $( ... ) whose '(' is at open (the '$' is at start): the list up to the matching ')' is read as the substitution's tokens.
+  cmdsubAt(start, open) {
+    this.i = open + 1;
+    const inner = this.nested();
+    const closed = inner.closed && this.s[this.i] === ')';
+    if (closed) this.i++;
+    return { kind: 'cmdsub', tokens: inner.tokens, start, end: this.i, closed };
   }
 
   // The two ends of the arithmetic expression that starts at from, read twice: with an apostrophe as data (end, the reading the
@@ -545,13 +561,13 @@ class BashLexer {
     }
   }
 
-  // ${...} (this.i at the '$'). quoted: the text is in double quotes or in a here-document body, where a single quote is data.
-  brace(quoted) {
+  // ${...} (start at the '$', open at the '{'; by default both are this.i). quoted: the text is in double quotes or in a here-document body, where a
+  // single quote is data.
+  brace(quoted, start = this.i, open = start + 1) {
     const s = this.s;
-    const start = this.i;
     if (!this.enter()) return { kind: 'param', text: s.slice(start, this.n), start, end: this.n, parts: [], closed: false };
     try {
-      this.i += 2;
+      this.i = open + 1;
       const { parts, closed } = this.matched('}', null, quoted);
       if (!closed) this.errors.push({ kind: 'unterminated', what: '${', start });
       return { kind: 'param', text: s.slice(start, this.i), start, end: this.i, parts, closed };
@@ -671,6 +687,8 @@ class BashLexer {
       if (c === "'") { flush(); parts.push(this.single()); continue; }
       if (c === '"') { flush(); parts.push(this.double(false)); continue; }
       if (c === '`') { flush(); parts.push(this.backtick()); continue; }
+      // A '<' or '>' that a backslash-newline splits from its '(' is a process substitution for bash; this lexer does not join it, so it is refused.
+      if ((c === '<' || c === '>') && s[this.i + 1] !== '(' && s[skipJoins(s, this.i + 1)] === '(') this.errors.push({ kind: 'ambiguous', what: '<(', start: this.i });
       // A process substitution is read wherever it stands in the group, as at the top level: bash runs it, so its commands are read.
       if ((c === '<' || c === '>') && s[this.i + 1] === '(') {
         flush();
