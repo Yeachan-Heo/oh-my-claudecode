@@ -4991,7 +4991,7 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     const t = { started: 0 };
     let release;
     const fake = fakeDollar({
-      env: LIMIT1, messages: bgMessages(), clockAfter: 50,
+      env: { ...LIMIT1, OMC_JEV_COMPACT_JEV_USAGE: '1' }, messages: bgMessages(), clockAfter: 50, // the pass in the background leaves its record only with the usage switch
       respond: async (body) => {
         t.started++;
         if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
@@ -5007,13 +5007,14 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     await sleep(150); // the wrappers decide timeout (clockAfter) and the five later batches of the decision queue behind the cap
     await main; // the pass ends with the fallback while the queued waits and the held answer stay
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(start + 7000); // past the 6 s of every queued request, before the 8 s deadline of the pass
+    vi.setSystemTime(start + 70000); // past the 6 s of every queued request and past the 60 s no-response pause the pass's timeout cascade armed
     release();
     await sleep(150);
     try {
       expect(t.started, 'a request whose own timeout passed in the queue starts no fetch when the slot frees').toBe(1);
+      await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({})); // the pass takes the configuration an earlier turn read
       handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
-      expect(await waitUntil(() => fake.records().some((r) => r.event === 'verdicts_fill' && r.asked > 0)), 'the pass in the background gets the free slot').toBe(true);
+      expect(await waitUntil(() => fake.records().some((r) => r.event === 'verdicts_fill' && r.background && r.asked > 0)), 'the pass in the background gets the free slot').toBe(true);
       expect(t.started).toBeGreaterThanOrEqual(2);
     } finally {
       vi.useRealTimers();
