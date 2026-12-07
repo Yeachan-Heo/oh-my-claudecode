@@ -1,11 +1,12 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { breakerSettings, minuteKey } from '../../../scripts/lib/jev-breaker.mjs';
 import { parseJevConfig } from '../../hooks/jev/config.js';
+import { resolveJudgment } from '../../hooks/jev/resolver.js';
 import { WORKSPACE_MARKER } from '../../lib/worktree-paths.js';
 import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';
 import { collectJevStatus, jevEnvironment, jevStatusCommand, renderJevStatus, shownJson, shownLine, withholdKeyFragments, type JevRegistry } from '../commands/jev-status.js';
@@ -119,13 +120,15 @@ describe('collectJevStatus', () => {
     expect(renderJevStatus(status)).not.toContain('\u001b');
   });
 
-  it('withholds a served model whose key run the 100-character cut would split: the raw name is checked before the cut', () => {
+  it('withholds a hand-written row whose model is longer than 100 characters and whose key run a cut would split: the raw name is checked before the cut', () => {
+    // The log path never writes such a row (servedModelForLog checks the name before it cuts it, see the test of the log in
+    // jev-private-paths.test.mjs and the end-to-end test below). The status checks it anyway, for a row written by hand.
     // 95 characters that hold no part of the key, then 12 characters of it: the cut keeps 5, which hold no run of 8 characters.
     writeLog([`{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow","model":"${'m'.repeat(95)}${KEY.slice(0, 12)}"}`]);
     const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW);
     expect(status.model.lastServed).toEqual({ ts: '2026-12-07T09:00:00.000Z', model: WITHHELD });
     expect(renderJevStatus(status, KEY)).not.toContain(KEY.slice(0, 5));
-    expect(JSON.stringify(status)).not.toContain(KEY.slice(0, 5));
+    expect(shownJson(status, KEY)).not.toContain(KEY.slice(0, 5));
   });
 
   it('withholds an endpoint or a requested model that holds part of the key, in the text and in the JSON', () => {
@@ -240,6 +243,29 @@ describe('collectJevStatus', () => {
     const text = renderJevStatus(status);
     expect(text).toContain('no served model in the log');
     expect(text).toContain('Last error: none in the log');
+  });
+});
+
+describe('the served model the log path writes, read back by the status', () => {
+  it('withholds the name in the log row and in the status, with no fragment of the key in either', async () => {
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' });
+    // 95 characters that hold no part of the key, then 12 of it: the cut would keep 5, so the log path checks the raw name first.
+    const model = 'm'.repeat(95) + KEY.slice(0, 12);
+    const fetchFn = (async () => ({ ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } }, model }) })) as unknown as typeof fetch;
+    await resolveJudgment({
+      point: 'intent',
+      state: { prompt: 'hi' },
+      questions: { route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } } },
+      twin: () => 'sonnet',
+      fetchFn,
+    });
+    const row = readFileSync(join(dir, 'log', 'shadow.jsonl'), 'utf8');
+    expect(JSON.parse(row).model).toBe(WITHHELD);
+    expect(row).not.toContain(KEY.slice(0, 5));
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW);
+    expect(status.model.lastServed?.model).toBe(WITHHELD);
+    expect(renderJevStatus(status, KEY)).not.toContain(KEY.slice(0, 5));
+    expect(shownJson(status, KEY)).not.toContain(KEY.slice(0, 5));
   });
 });
 
