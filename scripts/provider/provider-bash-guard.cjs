@@ -8,7 +8,7 @@
 // `export -p`, /proc/*/environ); (3) reading credential files (.credentials.json, copies of the --settings file, the profile and key files named in the configuration).
 // It works only when the process env has OMC_PROVIDER set (the marker from the --settings copy); in other processes it does nothing. The parsing is a
 // heuristic: it does not see commands hidden in scripts, interpreters with an expansion (python -c, node -e), variables, or a program that reads its commands from a pipe
-// (ssh host, su, make -f -, a literal sed e or awk program: the pipe rule refuses a command with a pipe sign and a name or a shell-text word in its text, but not
+// (ssh host, su, make -f -, a literal sed e or awk program: the pipe rule refuses a command with a pipe sign unless its text is in a whitelist of characters and forms, and then the names, dot words and device paths it reads, but not
 // every such program), so it is not a security boundary.
 // Reason: a `claude` process with the provider address in its env but without the provider credentials sends the user's login token to that address;
 // the env from --settings is inherited by child processes.
@@ -406,23 +406,29 @@ const INTERPRETER_WORD = new RegExp(`(?<![A-Za-z0-9_.-])(?:${INTERPRETER_NAMES})
 // awk, sed, jq and their variants take their program text from the first argument, or after an option such as -n: with an expansion in the command that text is a body the guard cannot read
 const PROGRAM_TEXT_WORD = /(?<![A-Za-z0-9_.-])(?:g?awk|mawk|nawk|sed|gsed|jq|gojq)[-0-9.]*(?![A-Za-z0-9_-])/;
 // A comment (# after a blank, a start or a separator) or a heredoc (<<) with a quote after it: the scanner reads the quote of the comment or of the heredoc body as a quote, so
-// the statements and stages after it are cut in the wrong place (printf p | # it's, then awk -F';' -f prog.awk; A='1 2' . after such a comment). Such a text is refused.
+// the statements and stages after it are cut in the wrong place (printf p | # it's, then awk -F';' -f prog.awk; A='1 2' . after such a comment). In nestedShellDenial such a text counts a dot or source anywhere as a command; a command with a pipe sign is refused by the whitelist of the pipe rule instead.
 const COMMENT_OR_HEREDOC_QUOTE = /(?:^|[\s;&|()])#[^\n]*["']|<<[\s\S]*["']/;
 // The word . or source anywhere in the text (a dot or source that the scan above cannot place, read on the text with the quotes taken off).
 const DOT_OR_SOURCE_ANYWHERE = /(?:^|[\s;&|()`{])(?:\.|source)(?=\s|$)/;
-const nestedShellDenial = (joined, plain) => {
+// A backslash before a line break is removed from joined, so a comment that ends in a backslash would run on into the next line in this reading. bash ends a comment at the
+// line break, so a dot or source on that line is a command: a comment with a backslash at a line end and a dot or source anywhere is refused.
+const CONTINUED_COMMENT_MESSAGE = 'a comment (#) in a command whose line ends with a backslash, with a dot or source in the same command: the guard joins the next line to the comment, but bash ends a comment at the line break, so the dot or source on the next line is a command of its own; instead drop the comment, or write the command on one line without the backslash';
+const nestedShellDenial = (joined, plain, raw) => {
+  if (raw.includes('#') && /\\\n/.test(raw) && DOT_OR_SOURCE_ANYWHERE.test(raw.replace(/["'\\]/g, ''))) return CONTINUED_COMMENT_MESSAGE;
   const body = NESTED_SHELL_WORD.test(plain) || NESTED_SHELL_OPTION.test(plain) || PROGRAM_TEXT_WORD.test(plain) || INTERPRETER_WORD.test(plain) || dotOrSourceCommand(decodeAnsiC(joined)) || dotOrSourceCommand(plain) || (COMMENT_OR_HEREDOC_QUOTE.test(joined) && DOT_OR_SOURCE_ANYWHERE.test(plain)); // . in the position of a command counts like source; behind a comment or heredoc with a quote, a dot or source anywhere counts
   if (!body) return null;
   return joined.includes('$') || /`|<\(/.test(joined) ? NESTED_SPLICE_MESSAGE : null;
 };
-// The pipe rule is a text rule with no legs by position or by path. The text holds a pipe sign (|, |&, also in quotes, after a redirect or in a message; a pair || is
-// no pipe), and then, anywhere in the text (before the sign or after it, in quotes, in a body, with the quotes and the backslashes taken off as well), one of these: the name
-// of a shell or an interpreter (the lists of the name rule, with a version or a path); a word that runs shell text in this shell (eval, exec, alias, function, coproc, enable,
-// builtin, trap); a function definition (name() or name ()); a process substitution (<( or >(); the word . or source as the first word of a command, after assignments, redirects,
-// options and the words if, then, do, time and the like, its operand is not read); the word exe as the last element of a path (/proc/self/exe, ./exe). The command is refused whole, with no
-// exception for arguments, script files, redirects or a stdin path, because the guard does not read the program that a pipe feeds. awk, sed and jq are not in the name list:
-// after a pipe, each stage (the words up to the next separator) is refused when an option of its program reads the program from a file or from the pipe.
-// A name takes its version (python3.12, perl5.36) and a .exe suffix; a dot that starts another word ends it, so ed.txt, node.log and bun.lockb are files, not names.
+// The pipe rule. A command whose text holds a pipe sign (a | that is no part of ||; a | in quotes, the clobber >| and |& count too) passes only when its whole raw text is in
+// the whitelist of pipeCharsDenial: the characters A-Z a-z 0-9 _ . / = : , + @ % ^ -, blanks and tabs; the signs | and ||; a single-quoted string with no apostrophe inside; a
+// double-quoted string with no dollar sign, backtick, backslash, ! or double quote inside; and the redirects 2>&1, >/dev/null, 2>/dev/null, > file, >> file and 2> file, the file a
+// word of the same characters. Anything else refuses the command, so a passing text has no expansion, comment, heredoc, glob, group, background, separator or line break outside
+// quotes: its stages are the pieces between the pipe signs. Then, with the quotes and the backslashes taken off, the command is refused for a name of a shell or an interpreter
+// (the lists of the name rule, with a version or a path), a word that runs shell text in this shell (eval, exec, alias, function, coproc, enable, builtin, trap and source
+// anywhere), a function definition (name()), a process substitution (<( or >( inside quotes), the word exe as the last element of a path (/proc/self/exe, ./exe), the word .
+// anywhere, a /dev/ or /proc/ path (but not /dev/null), an option of awk, sed or jq that reads the program from a file or from the pipe (stageOptionDenial), and a word that
+// starts and ends with - after awk, sed or jq. The guard does not read the program that a pipe feeds, so none of these passes. A name takes its version (python3.12, perl5.36)
+// and a .exe suffix; a dot that starts another word ends it, so ed.txt, node.log and bun.lockb are files, not names.
 const PIPE_NAME = new RegExp(`(?<![A-Za-z0-9_.-])(?:${SHELL_NAMES}|${INTERPRETER_NAMES})[-0-9.]*(?:\\.exe)?(?![A-Za-z0-9_.-])`);
 const PIPE_KEYWORD = /(?<![A-Za-z0-9_.-])(?:eval|exec|alias|function|coproc|enable|builtin|trap|source)(?![A-Za-z0-9_.-])/;
 // name() after a pipe sign: the match starts at the first character of a run of word, dot and dash characters (the lookbehind), so 1foo(), x.foo(), .f() and -f() all count,
@@ -497,11 +503,11 @@ const shortOptionIn = (word, letters) => {
   }
   return false;
 };
-const PIPE_NAME_MESSAGE = 'a command whose text holds a pipe sign (|, |&, also inside quotes; || is no pipe) and, anywhere in its text, the name of a shell or an interpreter (sh, bash, python3, node, perl, sqlite3 and the like, with a version or a path), a word that runs shell text in this shell (eval, exec, alias, function, coproc, enable, builtin, trap and source anywhere, and . as the first word of a command), a function definition (name()), a process substitution (<( or >(), or the word exe as the last element of a path (/proc/self/exe, ./exe), is refused whole: the guard does not read the program that the pipe feeds, so printf x | sh, curl x | python3 -, cat x | python3 script.py, ps aux | grep node, echo x | tee log.txt && python3 a.py and source env.sh && ls | wc -l are refused alike; instead write the output of the first command to a file (ps aux > ps.txt) and run the second command alone (grep node ps.txt), or give a script its input as a redirect (python3 script.py < x.txt)';
+const PIPE_NAME_MESSAGE = 'a command whose text holds a pipe sign (|, |&, also inside quotes; || is no pipe) and, anywhere in its text, the name of a shell or an interpreter (sh, bash, python3, node, perl, sqlite3 and the like, with a version or a path), a word that runs shell text in this shell (eval, exec, alias, function, coproc, enable, builtin, trap and source anywhere, and the word . anywhere, quoted or not), a function definition (name()), a process substitution (<( or >(), or the word exe as the last element of a path (/proc/self/exe, ./exe), is refused whole: the guard does not read the program that the pipe feeds, so printf x | sh, curl x | python3 -, cat x | python3 script.py, ps aux | grep node, echo x | tee log.txt && python3 a.py and source env.sh && ls | wc -l are refused alike; instead write the output of the first command to a file (ps aux > ps.txt) and run the second command alone (grep node ps.txt), or give a script its input as a redirect (python3 script.py < x.txt)';
 const PIPE_TEXT_MESSAGE = 'awk, sed or jq reads its program from a file or from the pipe after a pipe (-f, --file, --from-file, and for awk -E, -W, --exec, -i, --include, -l, --load or @include in the program), and the guard does not read that file; instead give the program as a literal argument (echo x | awk "{print}"), or write the program with the Write tool and run it in a command of its own (awk -f prog.awk < x)';
-// The pipe rule reads the raw text (a sign in quotes, after a redirect or in a message counts too) and the same text with the quotes and the backslashes taken off, so a
-// name that quotes or a backslash split (pe''rl, p\erl) is read as the name. An ANSI C span is read as its decoded text.
-const pipeWordHit = (text) => PIPE_NAME.test(text) || PIPE_KEYWORD.test(text) || PIPE_FUNCTION_DEFINITION.test(text) || PIPE_SUBSTITUTION.test(text) || PIPE_EXE_WORD.test(text) || dotOrSourceCommand(text);
+// The names are read in the raw text and in the same text with the quotes and the backslashes taken off, so a
+// name that quotes or a backslash split (pe''rl, p\erl) is read as the name.
+const pipeWordHit = (text) => PIPE_NAME.test(text) || PIPE_KEYWORD.test(text) || PIPE_FUNCTION_DEFINITION.test(text) || PIPE_SUBSTITUTION.test(text) || PIPE_EXE_WORD.test(text);
 // A stage holds an option that reads the program of its awk, sed or jq from a file or from the pipe. The words are read with the quotes and the backslashes taken off, so a
 // quoted blank may split a word, which only adds words to read. From the program word on: -f, --file and --from-file; for awk also -E, -W, --exec, -i, --include, -l, --load and
 // @include anywhere in the program.
@@ -513,31 +519,59 @@ const stageOptionDenial = (stage) => {
   const awk = rest.some((w) => AWK_WORD.test(w)); // an awk among the words of the program, not only the first program word (A=sed gawk -i and jq.txt gawk -l are read too)
   return rest.some((w) => PIPE_FILE_LONG_OPTION.test(w) || shortOptionIn(w, 'f')) || (awk && rest.some((w) => PIPE_AWK_LONG_OPTION.test(w) || shortOptionIn(w, 'EWil') || w.includes('@include')));
 };
-// The standard input named as a path: /dev/stdin, /dev/fd/N (any N) and /proc/PID/fd/N (a /proc path that holds /fd/). /dev/tty is no standard input.
-const STDIN_PATH = /\/dev\/stdin|\/dev\/fd\/|\/proc\/[^\s;|&]*\/fd\//;
-// A standalone word that makes awk, sed or jq read its program from the standard input: -, --file=-, --from-file=-, -f-.
-const STDIN_PROGRAM_WORD = /^(?:-|--file=-|--from-file=-|-f-)$/;
+// A /dev/ or /proc/ path anywhere in the quote-stripped text, except the word /dev/null: a program reads the standard input (/dev/stdin, /dev/fd/N), a process file or a terminal
+// through such a path. /dev/null is no stream and passes.
+const PIPE_DEVICE_PATH = /\/(?:dev|proc)\/(?!null(?![A-Za-z0-9_.\/=:,+@%^-]))/;
+// The word . (quoted or not) anywhere in the quote-stripped text: the dot command reads the file it is given, and the guard does not read that file.
+const PIPE_DOT_WORD = /(?:^|[\s|])\.(?=[\s|]|$)/;
+// A word that starts and ends with - (or is -) after awk, sed or jq: it names the standard input as the program file (-, --file=-, --fil=-, -f-, --from-file=-, -nf-).
+const STDIN_PROGRAM_WORD = /^-(?:.*-)?$/;
 // awk and its variants (gawk, mawk, nawk, busybox awk, with a version): the awk-only options are read when one of them stands among the words of the program.
 const AWK_WORD = /(?<![A-Za-z0-9_.-])(?:g|m|n)?awk[-0-9.]*(?![A-Za-z0-9_-])/;
-const PIPE_STREAM_MESSAGE = 'a command with a pipe sign names the standard input as a path (/dev/stdin, /dev/fd/N, /proc/PID/fd/N), or gives awk, sed or jq a program that it reads from the standard input (a standalone - after one of them, --file=-, --from-file=-, -f-); the guard does not read the stream that the pipe feeds, so a program or data that comes through it passes unseen, and the position of the word or the quotes around it changes nothing; instead write the output of the first command to a file (ps aux > ps.txt) and run the second command with the file as its argument (grep node ps.txt, wc -c ps.txt), or give the program as a literal argument (echo x | awk "{print}")';
-const COMMENT_OR_HEREDOC_MESSAGE = 'a command with a pipe sign holds a comment (#) or a heredoc (<<) with a quote after it (on the same line for a comment, anywhere below for a heredoc): the guard cannot tell where a comment, a heredoc body or a quoted span ends, so the statements and stages after it are read wrong; instead drop the comment, or write the heredoc text with the Write tool to a file and give the command that file as its input (cmd < file.txt)';
-// The position of the first pipe sign of a text: a pair || is no pipe and the clobber operator >| is no pipe, so both are blanked before the search.
-const pipeSignAt = (text) => text.replace(/\|\|/g, '**').replace(/>\|/g, '>*').indexOf('|');
-const pipeDenial = (joined) => {
-  const text = decodeAnsiC(joined);
-  const at = pipeSignAt(text);
-  if (at < 0) return null;
-  if (pipeWordHit(text) || pipeWordHit(text.replace(/["'\\]/g, '')) || dotOrSourceCommand(joined)) return PIPE_NAME_MESSAGE; // the dot is also read on the raw text: A=$'1 2' . keeps its quotes there
+const PIPE_STREAM_MESSAGE = 'a command with a pipe sign gives awk, sed or jq a program that it reads from the standard input (a word that starts and ends with -, such as -, --file=-, --fil=-, -f-, after one of them); the guard does not read the stream that the pipe feeds, so a program or data that comes through it passes unseen, and the position of the word or the quotes around it changes nothing; instead write the output of the first command to a file (ps aux > ps.txt) and run the second command with the file as its argument (grep node ps.txt, wc -c ps.txt), or give the program as a literal argument (echo x | awk "{print}")';
+// The pipe sign: a | that is no part of ||. A command with one passes the whitelist of pipeCharsDenial; pipeSignAt gives the position of the first sign (a pair || is blanked).
+const hasPipeSign = (raw) => raw.replace(/\|\|/g, '').includes('|');
+// The tokens of a raw text: a single-quoted or double-quoted span, a run of unquoted characters, blanks and a pipe sign. A lone quote matches no token and is caught by the length check.
+const PIPE_TOKEN = /'[^']*'|"[^"]*"|[^ \t'"|]+|[ \t]+|\|/g;
+const PIPE_WORD = /^[A-Za-z0-9_.\/=:,+@%^-]+$/; // an unquoted run of the whitelist; a redirect file is one too
+const PIPE_BLANK = /^[ \t]+$/;
+const PIPE_SPAN_TEXT = /^[\t\x20-\x7e]*$/; // printable ASCII and tabs: a line break, a carriage return or any other character refuses
+const PIPE_DOUBLE_TEXT = /[$`\\!]/; // what a double-quoted span may not hold besides a double quote, which cannot stand inside the span
+const PIPE_REDIRECT_JOINED = new Set(['2>&1', '>/dev/null', '2>/dev/null']);
+const PIPE_REDIRECT_OPERATOR = new Set(['>', '>>', '2>']); // the file is the next word, after a blank
+const PIPE_CHARS_MESSAGE = 'a command whose text holds a pipe sign (|, also in quotes and in >| or |&; || is no pipe) and a character or form outside the whitelist of such a command: its text may hold only the letters and digits, the characters _ . / = : , + @ % ^ -, blanks and tabs, the signs | and ||, single-quoted strings with no apostrophe inside, double-quoted strings with no dollar sign, backtick, backslash, ! or double quote inside, and the redirects 2>&1, >/dev/null, 2>/dev/null, > file, >> file and 2> file (the file a word of the same characters); every other character or form is refused, among them a dollar sign or a backtick outside single quotes, a backslash, #, ;, &, parentheses, braces, < and > (apart from the redirects), a glob (* ? [), ~, ! and a line break; instead write the output of the first command to a file (cmd > out.txt) and give the next command that file (wc -l out.txt), or write the script with the Write tool and run it in a command of its own';
+const PIPE_DEVICE_MESSAGE = 'a command with a pipe sign names a device or process path (a path that holds /dev/ or /proc/, also glued to an option such as -f/dev/stdin, except the word /dev/null: /dev/stdin, /dev/fd/0, /dev/tty, /proc/self/fd/0, /proc/cpuinfo), and the guard cannot tell which stream or file the program takes through it, the standard input of the pipe included; instead write the output of the first command to a file (ps aux > ps.txt) and give the second command that file as its argument (grep foo ps.txt), or name the file itself (sort x.txt)';
+// The whitelist of a raw text with a pipe sign: every token is a quoted span, a word of the whitelist, a pipe sign, a blank or a redirect (a redirect operator takes the file after a blank).
+const pipeCharsDenial = (raw) => {
+  const tokens = raw.match(PIPE_TOKEN) ?? [];
+  if (tokens.join('') !== raw) return PIPE_CHARS_MESSAGE; // a lone quote with no closing quote matches no token
+  for (let k = 0; k < tokens.length; k++) {
+    const t = tokens[k];
+    if (t[0] === "'") { if (!PIPE_SPAN_TEXT.test(t.slice(1, -1))) return PIPE_CHARS_MESSAGE; }
+    else if (t[0] === '"') { const body = t.slice(1, -1); if (!PIPE_SPAN_TEXT.test(body) || PIPE_DOUBLE_TEXT.test(body)) return PIPE_CHARS_MESSAGE; }
+    else if (t === '|' || PIPE_BLANK.test(t) || PIPE_WORD.test(t) || PIPE_REDIRECT_JOINED.has(t)) continue;
+    else if (PIPE_REDIRECT_OPERATOR.has(t) && PIPE_BLANK.test(tokens[k + 1] ?? '') && PIPE_WORD.test(tokens[k + 2] ?? '')) k += 2;
+    else return PIPE_CHARS_MESSAGE;
+  }
+  return null;
+};
+// The position of the first pipe sign of a text: a pair || is no pipe, so it is blanked before the search.
+const pipeSignAt = (text) => text.replace(/\|\|/g, '**').indexOf('|');
+const pipeDenial = (raw) => {
+  if (!hasPipeSign(raw)) return null;
+  const chars = pipeCharsDenial(raw);
+  if (chars) return chars;
+  const plain = raw.replace(/["'\\]/g, '');
+  if (pipeWordHit(raw) || pipeWordHit(plain) || PIPE_DOT_WORD.test(plain)) return PIPE_NAME_MESSAGE; // the word . is refused anywhere, quoted or not
+  const at = pipeSignAt(raw);
   // The stages after the first sign are read in two readings, and the command is refused when an option of its program reads the program from a file or from the pipe: the
-  // pieces cut outside quotes (a quoted sign, blank or semicolon is no separator), and the pieces of the text with the quotes taken off (a decoded quote cannot hide an option).
-  const stages = [...splitOutsideQuotes(text, stageSeparatorAt).filter(({ end }) => end > at).map(({ piece }) => piece), ...text.slice(at).replace(/["'\\]/g, '').split(PIPE_STAGE_SEPARATOR)];
+  // pieces cut outside quotes (a quoted sign, blank or semicolon is no separator), and the pieces of the text with the quotes taken off (a quote cannot hide an option).
+  const stages = [...splitOutsideQuotes(raw, stageSeparatorAt).filter(({ end }) => end > at).map(({ piece }) => piece), ...raw.slice(at).replace(/["'\\]/g, '').split(PIPE_STAGE_SEPARATOR)];
   if (stages.some(stageOptionDenial)) return PIPE_TEXT_MESSAGE;
-  // The position-free rules: with a pipe sign anywhere in the command, a standard input path or a standalone - that awk, sed or jq read their program from refuses the command,
-  // whatever the position of the word, the quotes, the comments and the heredocs around it (the readings: the raw text and the text with the quotes taken off, decoded or not).
-  if ([joined, text, joined.replace(/["'\\]/g, ''), text.replace(/["'\\]/g, '')].some((r) => STDIN_PATH.test(r))) return PIPE_STREAM_MESSAGE;
-  const plain = text.replace(/["'\\]/g, '');
+  // The position-free rules: a /dev/ or /proc/ path, and a word that starts and ends with - after awk, sed or jq, refuse the command wherever they stand,
+  // the quotes around the word change nothing, since the words are read with the quotes taken off.
+  if (PIPE_DEVICE_PATH.test(plain)) return PIPE_DEVICE_MESSAGE;
   if (PROGRAM_TEXT_WORD.test(plain) && plain.split(/[\s|;&()<>`]+/).some((w) => STDIN_PROGRAM_WORD.test(w))) return PIPE_STREAM_MESSAGE;
-  if (COMMENT_OR_HEREDOC_QUOTE.test(joined)) return COMMENT_OR_HEREDOC_MESSAGE; // last: a comment or heredoc with a quote hides the stage after it from the scans above
   return null;
 };
 // Two or more expansions in one command are refused whole. The family: a program name, or the argument of a launcher (an unknown one, eatmydata too), comes from a
@@ -573,8 +607,8 @@ function reason(command, config = guardConfig(), depth = 0) {
     const built = builtWordDenial(plain) || builtWordDenial(plainWin); if (built) return built; // the second reading keeps the backslashes, so a Windows path can build a word from members (dir\k?ll)
     const x = xargsDenial(plain); if (x) return x;
     const f = findExecDenial(plain); if (f) return f; // find -exec with a shell word, -c or an expansion: the body behind the option is unread
-    const nested = nestedShellDenial(joined, plain); if (nested) return nested; // a nested shell word or the option -c with a $, a backtick or <(: the body it runs is built outside the view of the guard
-    const pipe = pipeDenial(joined); if (pipe) return pipe; // a pipe sign with a shell, interpreter or builtin name after it: the program that the pipe feeds is not read
+    const nested = nestedShellDenial(joined, plain, raw); if (nested) return nested; // a nested shell word or the option -c with a $, a backtick or <(: the body it runs is built outside the view of the guard
+    const pipe = pipeDenial(raw); if (pipe) return pipe; // a command with a pipe sign passes the whitelist of pipeCharsDenial and holds no name, dot or device path that the pipe feeds: the program that the pipe feeds is not read
     // The text the program words are read from: the whitespace of a quoted span without shell separators and an escaped blank do not split a word (A='1 B' kill, A=1\ B kill).
     const words = decodeAnsiC(joined).replace(/"[^"]*"|'[^']*'/g, (q) => { const inner = q.slice(1, -1); return /[;&|`(){}<>\n]/.test(inner) ? inner : inner.replace(/\s/g, GLUE); }).replace(/\\[ \t]/g, GLUE).replace(/["'\\]/g, '');
     const program = programExpansionDenial(words); if (program) return program;
