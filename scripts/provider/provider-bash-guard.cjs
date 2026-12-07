@@ -380,7 +380,7 @@ const tmuxRuleDenial = (command, config) => {
   if (!/tmux|kill-(?:server|session|window)/i.test(text)) return null;
   const call = String(command).replace(/^[ \t\n]+|[ \t\n]+$/g, ''); // blanks and newlines at the edges only: a carriage return or another control character is part of the last word
   if (plainTmuxCall(call, config)) return null;
-  if (TMUX_CAPTURE_CALL.test(call)) return TMUX_CAPTURE_NO_PANE_MESSAGE; // the call without a target that plainTmuxCall refused: TMUX_PANE is unset
+  if (TMUX_CAPTURE_CALL.test(call)) return TMUX_CAPTURE_NO_PANE_MESSAGE; // the call without a target that plainTmuxCall refused: TMUX or TMUX_PANE is unset or blank
   if (/kill-(?:server|session|window)/i.test(text)) return TMUX_KILL_MESSAGE;
   if (/^\s*tmux\s+send(?:-keys|-prefix)?(?![\w-])/i.test(text)) return TMUX_SEND_MESSAGE;
   if (TMUX_ASSIGNMENT.test(text)) return TMUX_ASSIGNMENT_MESSAGE;
