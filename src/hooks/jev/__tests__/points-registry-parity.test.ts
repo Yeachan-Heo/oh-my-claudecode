@@ -9,8 +9,8 @@
  *   record of the per-path variants; they are grouped here and go away
  *   together with the copies when the scripts start importing the registry.
  * - The compaction hooks module (hooks/jev-compaction.mjs): read out of the
- *   file source the same way; its assertions are grouped separately and go
- *   away together with the module's own copies.
+ *   file source the same way; its assertions check that the module builds its
+ *   questions from the registry, and stay while the module has those functions.
  *
  * The docs status block is checked against the registry with the same command
  * the repository gate uses (`npm run jev-points:check`).
@@ -326,8 +326,9 @@ describe('script copy parity (these assertions go away together with the copies)
   });
 });
 
-describe('compaction hooks module parity (these assertions go away together with the module copies)', () => {
+describe('compaction module builds its questions from the registry', () => {
   const compaction = extractDeclarations('hooks/jev-compaction.mjs', [
+    'BLOCK_HEAD_CHARS',
     'COMPACTION_HOOK',
     'scoreQuestion',
     'BLOCK_LEVEL_NAMES',
@@ -365,6 +366,13 @@ describe('compaction hooks module parity (these assertions go away together with
     }).toEqual(blockQuestion('b1'));
     expect(substitute(blocks.sharedInstructionsTemplate, 'b1')).toEqual((blockQuestion('b1', 'shared') as { instructions: string }).instructions);
     expect((blocks.levels as string[]).map((level) => level.split(':')[0])).toEqual(compaction.BLOCK_LEVEL_NAMES);
+  });
+
+  it('the level and rule texts name the head length that the module keeps in block traces', () => {
+    const head = compaction.BLOCK_HEAD_CHARS as number;
+    const blocks = compactionHook().blocks;
+    expect((blocks.levels as string[])[1]).toContain(`(${head} characters)`);
+    expect(blocks.rules).toContain(`(${head} characters)`);
   });
 });
 
