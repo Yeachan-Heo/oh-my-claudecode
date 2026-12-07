@@ -792,7 +792,7 @@ function freshState() {
     // the shell stood at the last summary of the host and what the last compaction of the module installed (its rows with marks, the calls it held).
     startCwd: undefined, restarts: new Map(), dirRows: new Map(), dirCalls: new Map(), dirPaths: undefined,
     sharedQueue: Promise.resolve(), compacting: 0, pausedUntil: 0, pauseReason: null, failedInRow: 0, noResponseAt: [], requests: 0,
-    // Requests of the module on the transport right now, for OMC_JEV_COMPACT_MAX_PARALLEL: one slot per request, taken before the call and returned when the response promise settles; a request over the limit waits for a slot within the deadline of its caller.
+    // Requests of the module on the transport right now, for OMC_JEV_COMPACT_MAX_PARALLEL: one slot per request, taken before the call and returned when the response promise settles; a request over the limit waits for a slot within the deadline its caller passes (the request's own timeout capped by the deadline of the pass).
     parallelOpen: 0, parallelWake: [],
     turnCount: 0, lastAttempt: -Infinity, hostCannot: false, compactWindow: undefined, windowTurn: -Infinity,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
@@ -4541,10 +4541,11 @@ const wellFormed = (text) => (typeof text.toWellFormed === 'function' ? text.toW
 export const wellFormedBody = (value) => JSON.stringify(value, (_key, v) => (typeof v === 'string' ? wellFormed(v) : v));
 
 async function askJev($, cfg, state, questions, deadline) {
-  // OMC_JEV_COMPACT_MAX_PARALLEL: a request over the limit waits for a free slot within the deadline of its caller. A caller whose deadline passed
-  // while it waited sends nothing and answers as a timeout, as if the request had gone out (the promise here never settles, and withDeadline of
-  // the caller decides). The slot returns when the response promise settles: a server that never answers holds its slot and every later request
-  // of this process waits for it, so a slow endpoint slows the module instead of getting a burst.
+  // OMC_JEV_COMPACT_MAX_PARALLEL: a request over the limit waits for a free slot within the deadline its caller passed, which is the request's own
+  // timeout capped by the deadline of the pass, so a waiter whose caller already answered timeout starts no request of its own. A waiter whose
+  // deadline passed while it waited sends nothing and answers as a timeout, as if the request had gone out (the promise here never settles, and
+  // withDeadline of the caller decides). The slot returns when the response promise settles: a server that never answers holds its slot and every
+  // later request of this process waits for it, so a slow endpoint slows the module instead of getting a burst.
   let slot = false;
   if (cfg.maxParallel) {
     while (session.parallelOpen >= cfg.maxParallel) {
@@ -4980,7 +4981,7 @@ async function askPaste($, cfg, text, deadline) {
   const t0 = Date.now();
   if (t0 >= deadline) { session.requests--; return { held: true }; }
   const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
-  const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJev($, cfg, { fragment: { text, chars: text.length } }, PASTE_QUESTIONS, deadline), timeoutMs));
+  const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJev($, cfg, { fragment: { text, chars: text.length } }, PASTE_QUESTIONS, Math.min(deadline, t0 + timeoutMs)), timeoutMs));
   noteJevUsage(cfg, 'pastes', r);
   const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
   if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
@@ -6061,7 +6062,7 @@ async function askBlockVerdicts($, cfg, items, opts) {
         const t0 = Date.now();
         const timeoutMs = Math.min(opts.requestMs, opts.deadline - t0);
         if (timeoutMs < 500) { session.requests--; results[k] = { skipped: true }; continue; }
-        const r = await trackJevUsage(cfg, 'blocks', withDeadline($, askJev($, cfg, requests[k].state, requests[k].questions, opts.deadline), timeoutMs));
+        const r = await trackJevUsage(cfg, 'blocks', withDeadline($, askJev($, cfg, requests[k].state, requests[k].questions, Math.min(opts.deadline, t0 + timeoutMs)), timeoutMs));
         noteJevUsage(cfg, 'blocks', r);
         // Shared failure bookkeeping may finish later, but cannot extend the deadline.
         const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
@@ -6716,7 +6717,7 @@ async function askTie($, cfg, group, ctx) {
         items[n.name] = fields;
         questions[n.name] = { type: 'score', instructions: `${F2_QUESTION} The item is \`items.${n.name}\`.`, criteria: BLOCK_LEVELS.map((what) => ({ what })) };
       }
-      const r = await trackJevUsage(cfg, 'second_round', withDeadline($, askJev($, cfg, { ...header, items, block_rules: BLOCK_RULES }, questions, ctx.deadline), timeoutMs));
+      const r = await trackJevUsage(cfg, 'second_round', withDeadline($, askJev($, cfg, { ...header, items, block_rules: BLOCK_RULES }, questions, Math.min(ctx.deadline, t0 + timeoutMs)), timeoutMs));
       noteJevUsage(cfg, 'second_round', r);
       const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
       if (Date.now() < ctx.deadline) await withDeadline($, recording, ctx.deadline - Date.now());
@@ -8221,7 +8222,7 @@ async function decide($, e, cfg, record, started, pending) {
     if (t0 >= deadline) { session.requests--; held = { mode: 'deadline' }; break; }
     const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
     runs.push(trackJevUsage(cfg, undefined,
-      withDeadline($, askJev($, cfg, state, questions, deadline), timeoutMs).then(async (r) => {
+      withDeadline($, askJev($, cfg, state, questions, Math.min(deadline, t0 + timeoutMs)), timeoutMs).then(async (r) => {
         // Shared failure bookkeeping may finish later, but cannot extend this decision's budget.
         const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
         if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());

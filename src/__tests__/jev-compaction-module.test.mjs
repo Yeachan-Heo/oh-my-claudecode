@@ -4760,8 +4760,8 @@ describe('jev-compaction module: pasted text (OMC_JEV_COMPACT_PASTES)', () => {
 });
 describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPACT_MAX_PARALLEL)', () => {
   // The limit keeps the transport of a slow endpoint free of a burst: at most N requests of the module are
-  // open on it at once in one process, and a request over the limit waits for a slot within the deadline of
-  // its caller (never held back for good: with answers at once everything is asked and the compaction ends
+  // open on it at once in one process, and a request over the limit waits for a slot within its own
+  // timeout capped by the deadline of its caller (never held back for good: with answers at once everything is asked and the compaction ends
   // in jev). The scenarios here are the places a request starts: the scoring of the results, the questions
   // about the pasted tags, the verdicts of the blocks (in the decision, before the module's own request and
   // in the background), the tie of the second round and the rating of a series, for one compaction of the
@@ -4982,6 +4982,42 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     await sleep(300);
     expect(t.started).toBe(1);
     expect(out?.messages).toBeDefined();
+  }, 20000);
+
+  it('with the limit 1 a request timed out in the queue starts nothing when its slot would come, and the next request still gets it', async () => {
+    const realNow = Date.now;
+    const waitUntil = async (cond, ms = 3000) => { const stop = realNow() + ms; while (!cond() && realNow() < stop) await sleep(10); return cond(); };
+    const handlers = load();
+    const t = { started: 0 };
+    let release;
+    const fake = fakeDollar({
+      env: LIMIT1, messages: bgMessages(), clockAfter: 50,
+      respond: async (body) => {
+        t.started++;
+        if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+        return okResponse({ answers: jevAnswers(body) });
+      },
+    });
+    const sessionMessages = bgMessages();
+    const form = apiOf(sessionMessages);
+    fake.$.session.messages = async (opts) => (opts?.as === 'api' ? form : sessionMessages);
+    const start = realNow();
+    const main = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages: tailConversation(240, { chars: 600 }) }), summaryNext());
+    expect(await waitUntil(() => t.started === 1), 'the first request takes the slot and holds its answer').toBe(true);
+    await sleep(150); // the wrappers decide timeout (clockAfter) and the five later batches of the decision queue behind the cap
+    await main; // the pass ends with the fallback while the queued waits and the held answer stay
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(start + 7000); // past the 6 s of every queued request, before the 8 s deadline of the pass
+    release();
+    await sleep(150);
+    try {
+      expect(t.started, 'a request whose own timeout passed in the queue starts no fetch when the slot frees').toBe(1);
+      handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+      expect(await waitUntil(() => fake.records().some((r) => r.event === 'verdicts_fill' && r.asked > 0)), 'the pass in the background gets the free slot').toBe(true);
+      expect(t.started).toBeGreaterThanOrEqual(2);
+    } finally {
+      vi.useRealTimers();
+    }
   }, 20000);
 
   it('readConfig: only a positive whole number is a limit; 0, an empty or a wrong value and no variable mean no limit', async () => {
