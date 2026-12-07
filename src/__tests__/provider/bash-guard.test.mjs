@@ -391,7 +391,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(reasonOf(respond('grep TMUX_PANE= f', 'Bash', OWN))).toMatch(/a text that only writes TMUX= or TMUX_PANE=/);
   });
   it('(26b) commands without the words pass: neighbours of the refused forms, arguments with expansions, a quiet literal environment assignment alone or chained with && or ;', () => {
-    const no = ['git commit -m "fix"', 'git commit -m "update the docs"', 'git status', 'git log --oneline', 'ls', 'ls -la src', 'npm test', 'npm run build', 'echo hi', 'echo $HOME', 'ls "$DIR"', 'ls *.ts', 'cat README.md', 'grep -rn foo src/', 'rm -rf dist/*', 'echo $(date)', 'x=$(date) ls', 'sudo -u root ls', 'cd "$D" && ls', 'sleep 1 &', 'node server.js', 'python3 script.py',
+    const no = ['git commit -m "fix"', 'git commit -m "update the docs"', 'git status', 'git log --oneline', 'ls', 'ls -la src', 'npm test', 'npm run build', 'echo hi', 'echo $HOME', 'ls "$DIR"', 'ls *.ts', 'cat README.md', 'grep -rn foo src/', 'echo $(date)', 'x=$(date) ls', 'sudo -u root ls', 'cd "$D" && ls', 'sleep 1 &', 'node server.js', 'python3 script.py',
       'export FOO=bar', 'export FOO=bar BAZ=1', 'declare -r X=1', 'typeset -i N=3', 'set -e', 'set -eu', 'set -euo pipefail', 'set -o pipefail', 'env FOO=1 ls', 'env FOO=1 BAR=2 npm test', 'set -e && npm test', 'export FOO=bar; ls', 'set -eu; export A=1 && ls -l', 'FOO=1 ls', 'git init', 'npm init', 'git remote -v'];
     expect(passedOf(no)).toEqual([]);
   });
@@ -454,14 +454,17 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       '/usr/bin/print?nv', '/usr/bin/e[n]v', '{a,b} x', '/bin/k?ll -9 -1', '/bin/k[i]ll 1', 'k*ll 1', 'ki$(printf ll) 1', 'tm{u..u}x ls', './*.sh', 'shopt -s extglob\n/bin/ki!(x)l -9 -1', 'echo k | xargs -I % /bin/%ill -9 -1', 'echo $(case a in a) /bin/k?ll -9 -1;; esac)', 'i686 /bin/k?ll 1', 'numactl -N0 /bin/k?ll 1', 'ls s*', 'ls e[n]v', 'ls src/k*.ts', 'echo $(case a in a) $T go;; esac)', 'i686 $T go', 'numactl -N0 $T go', 'ls & $X', 'echo x >&2 & $T go', 'sleep 1 &$T go'];
     expect(refusedOf(yes)).toEqual([]);
     expect(why('$CMD -9 -1')).toMatch(/write the program name literally/);
-    const no = ['echo $HOME', 'ls "$DIR"', 'x=$(date) ls', 'sudo -u root ls', 'git add -A', 'find . -exec ls {} ;', 'cat README*', 'rm -rf dist/*', 'if [ -n "$x" ]; then ls; fi', '[[ -f x ]] && ls', 'case $x in a) ls;; esac', `omc team api send-message --input '{"a":"$x"}' --json`];
+    const no = ['echo $HOME', 'ls "$DIR"', 'x=$(date) ls', 'sudo -u root ls', 'git add -A', 'find . -exec ls {} ;', 'cat README*', 'if [ -n "$x" ]; then ls; fi', '[[ -f x ]] && ls', 'case $x in a) ls;; esac', `omc team api send-message --input '{"a":"$x"}' --json`];
     expect(passedOf(no)).toEqual([]);
   });
-  it('(27g) a word that only wildcards build is refused where a shell, a substitution or a here-document body runs it: single-character wildcards as long as a name of the lists (?? is gv, ??? is env, ???? is kill), and a word of wildcards (* or /???/[k-k][i-i][l-l][l-l]) in a command with a nested shell, eval or a dot (the body of > >(sh), a file that sh runs in the same command, eval); a star with a letter (ls *.md) and a plain star pass', () => {
+  it('(27g) a word that only wildcards build is refused where a shell, a substitution or a here-document body runs it: single-character wildcards as long as a name of the lists (?? is gv, ??? is env, ???? is kill), and a word of wildcards (* or /???/[k-k][i-i][l-l][l-l]) in a command with a nested shell, eval or a dot (the body of > >(sh), a file that sh runs in the same command, eval); a member of wildcards only (ls *, cat ./*, cat /pro?/self/[e-e]*[o-o][n-n]) is refused wherever it stands, and a member with a letter (ls *.md) passes', () => {
     expect(refusedOf([
       "echo '/???/[k-k][i-i][l-l][l-l] -9 -1' > >(sh)", "printf '%s' '/???/[k-k][i-i][l-l][l-l] -9 -1' > f; sh f", "echo '/*/[k-k][i-i][l-l][l-l]' > >(sh)", "echo '* -9 -1' > >(sh)",
       "printf '%s' '* -9 -1' > f; sh f", "eval '* -9 -1'", 'ls ????', 'ls ??? x', 'ls ??', 'ls /usr/???/x', 'cat <<EOF\n$(/???/[k-k][i-i][l-l][l-l] -9 -1)\nEOF'])).toEqual([]);
-    expect(passedOf(['ls *', 'ls *.md'])).toEqual([]);
+    expect(refusedOf(['ls *', 'rm -rf dist/*', 'cat ./*', 'ls [a-z]*', 'ls 1*', 'cat /pro?/self/[e-e]*[o-o][n-n]', 'flock /tmp/x /*/[p-p]*[n-n][v-v]', "bash <<< '{k,k}{i,i}{l,l}{l,l} -9 -1'", 'ls {a,b}', 'echo {k,k}{i,i}{l,l}{l,l}', 'printf "%s\\n" *'])).toEqual([]);
+    expect(passedOf(['ls *.md', 'bash run.sh *.md', 'sh f', 'echo hi > >(cat)', 'ls src/*.ts', 'grep -rn foo src/*.ts', 'cat dist/index.js', "grep '^[0-9]+$' f", 'git commit -m "fix * bug"', 'find . -name \'*.ts\' -exec ls {} \\;'])).toEqual([]);
+    expect(why('cat /pro?/self/[e-e]*[o-o][n-n]')).toMatch(/built only by a glob or a brace/);
+    expect(why("bash <<< '{k,k}{i,i}{l,l}{l,l} -9 -1'")).toMatch(/built only by a glob or a brace/);
     expect(why('ls ????')).toMatch(/built by a glob/);
     expect(why('cat <<EOF\n$(/???/[k-k][i-i][l-l][l-l] -9 -1)\nEOF')).toMatch(/built by a glob/);
     expect(why("eval '* -9 -1'")).toMatch(/a nested shell or a builtin that runs shell text/);

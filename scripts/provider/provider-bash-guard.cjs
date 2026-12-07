@@ -28,7 +28,7 @@
 // set, compgen, environ, ANTHROPIC, ${!, /proc glob, ps with an option word holding the letter e), the command is refused. The environment words are read in any letter case (ENV, Env:, gci env:, Get-Item Env:, Get-ChildItem env, Get-Variable, gv, dir variable:, GetEnvironmentVariable, GetEnvironmentVariables, %ANTHROPIC, SET), so the PowerShell, .NET and cmd forms are refused by the same rule as the shell words. The Windows and PowerShell killers (taskkill, Stop-Process, wmic process, net stop and the like) are refused by the same rule in any letter case, with an .exe suffix and behind a full path. The service, process and container manager family (service, invoke-rc.d, rc-service, rc-update, initctl, update-rc.d, sv, s6-svc, s6-rc, runsv, supervisorctl, launchctl, pm2, forever, the /etc/init.d/ and /etc/rc.d/ script paths) takes the same rule in any letter case, with an .exe suffix and behind a full path, and a container or machine tool (docker, podman, nerdctl, ctr, crictl, kubectl, lxc, incus, virsh, vagrant, multipass, docker-compose, systemd-run) with a stopping verb (stop, kill, restart, rm, down, delete, destroy, shutdown, reboot, pause, scale, prune, terminate, halt, poweroff, suspend) counts as a pair of words anywhere in the text. The exceptions are whole-command patterns only: the worker channel
 // `omc team api`, kill [-SIGNAL] N with literal numbers above 1, one plain read-only tmux call, and literal environment assignments that print nothing (export NAME=value,
 // set -e, env NAME=value command; the exact lower-case spelling only, so SET -e or EXPORT FOO=1 hits the rule and has no exception), alone or chained with && or ; with a command that holds none of the words. A program word built by an expansion, a glob or a brace is refused too.
-// A word that a glob, a brace or an expansion can spell from pieces and that matches one of the two lists (k?ll, print?nv, {printenv,}) is refused wherever it stands (builtWordDenial).
+// A word that a glob, a brace or an expansion can spell from pieces and that matches one of the two lists (k?ll, print?nv, {printenv,}) is refused wherever it stands (builtWordDenial). A member of a word that only a glob or a brace builds (`dist/*`, `1*`, `{k,k}{i,i}`) is refused wherever it stands too (wildcardMemberDenial).
 // Three refuse-on-doubt rules: a command over MAX_COMMAND_CHARS (16384) characters is refused before the text scan (a long word can push the scan past the 10 s limit of the hook), the quiet exception env NAME=value command needs a real command (a first word without = and without a leading -), and a wrapper word (flock, sudo, stdbuf, xargs and the like) together with an expansion ($, a backtick, <(, >() anywhere refuses the whole command (the wrapper may run a program built from pieces). Three more refuse-on-doubt rules: a command with $' and a numeric escape (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH; Bash drops the NUL of \0 while it joins the word) or \cX anywhere in its text, or an ANSI C word with an escape outside the named set, is refused (an unknown control escape such as \cX truncates or glues the word when Bash runs it, and the decoder would read past the join), and so is a NUL byte in the command text (a shell may drop it); a nested shell word (sh, bash, eval, ssh and the like), the option -c, an interpreter by its name (perl, node, python, ruby and the like), whatever its options, or awk, sed and jq with their program text, with a $, a backtick or <(, refuses the whole command (the outer text builds the body that runs); and xargs together with a replacement option (-I, -i, --replace), a shell or interpreter word or -c refuses the whole command (the input stream, which the guard does not see, decides which program or shell body runs). A fourth of the family: find with -exec, -execdir, -ok or -okdir together with a shell or interpreter word, the option -c or an expansion ($, a backtick, <(, >() refuses the whole command (the body behind the option, which the guard does not see, is what runs).
 // A pipe sign (a | that is no part of a pair ||; a clobber >| or |& counts too) passes only when its whole command is in the whitelist of pipeCharsDenial: letters, digits and the
 // characters _ . / = : , + @ % ^ -, blanks, | and ||, quoted strings with no $, backtick, backslash, ! or double quote inside, and the redirects 2>&1, >/dev/null, 2>/dev/null, > file, >> file
@@ -243,7 +243,7 @@ const programExpansionScan = (text, nest) => {
 };
 // A word that a glob, a brace or an expansion builds from literal pieces (k?ll, print?nv, e[n]v, ki$(printf ll), tm{u..u}x, {printenv,}) is read as a pattern wherever it stands, also behind a
 // launcher the guard does not list: when it can spell a word of the two lists the command is refused. A word that is only an expansion is no pattern here. A piece that is only wildcards
-// with a star is no pattern either (`ls *.md`); a piece of single-character wildcards only (`?`, `[k-k]`, one bracket per character) is refused when its length is the length of a name of
+// with a star is no pattern here (`ls *.md`: the piece `*` of the dot-split member; a member of wildcards only is refused by wildcardMemberDenial); a piece of single-character wildcards only (`?`, `[k-k]`, one bracket per character) is refused when its length is the length of a name of
 // the lists (`????` spells kill, `???` env and set, `??` gv), and the price is those listings. The word is matched
 // whole and in every part separated by `.`, `/` and `\` (each member and each suffix from a separator), like the literal rule reads the `kill` of `cgroup.kill` behind the dot; the price: `ls src/k*.ts`
 // is refused like `ls s*`, because the member `k*` can spell `kill`.
@@ -291,6 +291,32 @@ const builtWordDenial = (plain, nest = 0) => {
   }
   if (nest > 4) return null;
   for (const m of plain.matchAll(/\$\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)|`([^`]*)`/g)) { const inner = builtWordDenial(m[1] ?? m[2], nest + 1); if (inner) return inner; } // the words inside a substitution are read on their own too
+  return null;
+};
+// A member of a word (between slashes or backslashes, or the whole word) that only a glob or a brace builds (`*`, `?`, `[..]` and `{a,b}`, in any mix, with no letter beside them;
+// a digit is no letter) can spell any name, a protected path or kill, and the guard cannot tell which name the shell picks, so the word is refused wherever it stands (a wrapper or an
+// argument alike). Examples: `/*/[p-p]*[n-n][v-v]`, `cat /pro?/self/[e-e]*[o-o][n-n]` (the member `[e-e]*[o-o][n-n]`), `dist/*`, `ls *`, `ls 1*`, `ls [a-z]*`, `flock /tmp/x /bin/{k,k}{i,i}`.
+// A member with a letter beside its wildcards (`*.md`, `src/k*.ts`, `x[0-9]*`) is read by the name rules above; a member with no wildcard (`.`, `..`, `src`) is not read here.
+// A quoted glob character is a plain character (`git commit -m "fix * bug"`, `grep '^[0-9]+$' f` pass) when the caller passes the text with its quotes; the caller takes the quotes
+// off in shell text (shellTextOf), where the quoted text is run by a shell (bash <<< '{k,k}{i,i}' is refused). A variable or a substitution is removed before the members are read:
+// `$DIR/*.md` passes, `$DIR/*` is refused. The price is listed in docs.
+const WILDCARD_MEMBER_MESSAGE = 'a member of a word (between slashes, or the whole word) is built only by a glob or a brace (*, ?, [..] or {a,b}, in any mix, with no letter beside them; a digit is no letter), and such a member can spell any name, a protected path or a program that ends processes, so the guard cannot tell which file or program the word reaches; instead put a letter beside the wildcards (ls dist/*.js, ls *.md), name the directory literally (ls dist), or give the pattern to a program in quotes outside shell text (grep "^[0-9]+$" f)';
+const wildcardMemberDenial = (text, nest = 0) => {
+  if (nest > 4) return null;
+  for (const m of text.matchAll(/\$\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)|`([^`]*)`/g)) { const inner = wildcardMemberDenial(m[1] ?? m[2], nest + 1); if (inner) return inner; } // a substitution body is read on its own, quotes included
+  const masked = text
+    .replace(/\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|`[^`]*`|\$\{[^}]*\}|\$\[[^\]]*\]|\$(?:[A-Za-z_][A-Za-z_0-9]*|[0-9@*#?!$-])/g, '') // a variable, an arithmetic expansion or a substitution: its value is not a pattern, the rest of the word is read
+    .replace(/\\["']/g, '_') // an escaped quote is a plain character, not the start of a quoted span: the glob after it stays unquoted
+    .replace(/"([^"]*)"|'([^']*)'/g, (q, a, b) => (a ?? b).replace(/[*?[\]{}]/g, '_')) // a quoted glob character is a plain character
+    .replace(/["']/g, '')
+    .replace(/\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}/g, '\uE000')
+    .replace(/\[[^\]\s]+\]|\?/g, '\uE001')
+    .replace(/\*/g, '\uE000');
+  for (const word of masked.split(/[\s;&|()<>{}]+/)) {
+    for (const member of word.split(/[\/\\]/)) {
+      if (/[\uE000\uE001]/.test(member) && !/\p{L}/u.test(member)) return WILDCARD_MEMBER_MESSAGE;
+    }
+  }
   return null;
 };
 const EXTGLOB = /extglob|[\w/.][+@!?*]\(/;
@@ -452,12 +478,14 @@ const CONTINUED_COMMENT_MESSAGE = 'a comment (#) in a command whose line ends wi
 const WILDCARD_ONLY_WORD = /^(?:[*?./\\]|\[[^\]\s[]+\])+$/;
 const wildcardOnlyWord = (text) => text.split(/[\s;&|()<>{}`]+/).some((w) => /[*?[]/.test(w) && WILDCARD_ONLY_WORD.test(w));
 const NESTED_WILDCARD_MESSAGE = 'a nested shell or a builtin that runs shell text (sh, bash, zsh, dash, ksh, ssh, eval, trap, source or . in the position of a command) stands in the command together with a word that only wildcards build (*, ?, [..] with . or / between them, such as * or /???/[k-k][i-i][l-l][l-l]): the shell expands that word into a program name the guard cannot read, and wildcards can spell kill or printenv; instead write the program name literally, give the pattern a letter (ls *.md), or keep the pattern out of the shell text';
+// The shell text of a command: a nested shell word, or a dot or source in the position of a command. The quotes of such a command are read as shell text (bash <<< '...' runs the text).
+const shellTextOf = (joined, plain) => NESTED_SHELL_WORD.test(plain) || dotOrSourceCommand(decodeAnsiC(joined)) || dotOrSourceCommand(plain);
 const nestedShellDenial = (joined, plain, raw) => {
   if (raw.includes('#') && /\\\n/.test(raw) && DOT_OR_SOURCE_ANYWHERE.test(raw.replace(/["'\\]/g, ''))) return CONTINUED_COMMENT_MESSAGE;
   const body = NESTED_SHELL_WORD.test(plain) || NESTED_SHELL_OPTION.test(plain) || PROGRAM_TEXT_WORD.test(plain) || INTERPRETER_WORD.test(plain) || dotOrSourceCommand(decodeAnsiC(joined)) || dotOrSourceCommand(plain) || (commentOrHeredocQuote(joined) && DOT_OR_SOURCE_ANYWHERE.test(plain)); // . in the position of a command counts like source; behind a comment or heredoc with a quote, a dot or source anywhere counts
   if (!body) return null;
   if (joined.includes('$') || /`|<\(|>\(/.test(joined)) return NESTED_SPLICE_MESSAGE; // a process substitution in either direction hands its text to the nested shell
-  const shellText = NESTED_SHELL_WORD.test(plain) || dotOrSourceCommand(decodeAnsiC(joined)) || dotOrSourceCommand(plain);
+  const shellText = shellTextOf(joined, plain);
   return shellText && wildcardOnlyWord(plain) ? NESTED_WILDCARD_MESSAGE : null;
 };
 // The pipe rule. A command whose text holds a pipe sign (a | that is no part of a pair ||, a pair with a backslash before it counts too; a | in quotes, the clobber >| and |& count too) passes only when its whole raw text is in
@@ -671,6 +699,8 @@ function reason(command, config = guardConfig(), depth = 0) {
     // The text the program words are read from: the whitespace of a quoted span without shell separators and an escaped blank do not split a word (A='1 B' kill, A=1\ B kill).
     const words = decodeAnsiC(joined).replace(/"[^"]*"|'[^']*'/g, (q) => { const inner = q.slice(1, -1); return /[;&|`(){}<>\n]/.test(inner) ? inner : inner.replace(/\s/g, GLUE); }).replace(/\\[ \t]/g, GLUE).replace(/["'\\]/g, '');
     const program = programExpansionDenial(words); if (program) return program;
+    // a member of a word that only a glob or a brace builds (dist/*, 1*, {k,k}{i,i}) is refused wherever it stands; in shell text the quotes are taken off first
+    const wild = wildcardMemberDenial(decodeAnsiC(joined)) || (shellTextOf(joined, plain) && (wildcardMemberDenial(plain) || wildcardMemberDenial(plainWin))); if (wild) return wild;
     if (/(?<![\w.-])enable\s+(?:[^;&|\n]*\s)?-[A-Za-z]*f|command_not_found_handle/.test(plain)) return 'enable -f loads a builtin from a library and command_not_found_handle runs code for every unknown command; the guard cannot read that code, so it refuses it; instead call the program by its path';
   }
   // Only the rule that finds `claude` at the start of a statement reads the text without the message of git commit/tag (-m/-F/-C): a message line that starts with a blocked name is no command.
