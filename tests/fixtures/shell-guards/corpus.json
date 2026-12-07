@@ -17,7 +17,7 @@
     },
     "splitDivergence": {
       "shellChecks": {
-        "bash": 63,
+        "bash": 57,
         "powershell": 5
       },
       "gitGuardrails": {
@@ -73,7 +73,23 @@
         "shellChecks": [
           [
             "echo",
-            " "
+            "$(echo $'\\r' | wc -c) $(echo $'\\r' | wc -c)"
+          ],
+          [
+            "echo",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
+          ],
+          [
+            "echo",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
           ]
         ],
         "gitGuardrails": [
@@ -143,7 +159,19 @@
         "shellChecks": [
           [
             "echo",
-            "m= c="
+            "m=$(grep -cE '^(a|b)' file) c=$(grep -c $'\\r$' file)"
+          ],
+          [
+            "grep",
+            "-cE",
+            "^(a|b)",
+            "file"
+          ],
+          [
+            "grep",
+            "-c",
+            "\\r$",
+            "file"
           ]
         ],
         "gitGuardrails": [
@@ -212,7 +240,22 @@
         "shellChecks": [
           [
             "echo",
-            "c= h="
+            "c=$(grep -c $'\\r$' cr.txt) h=$(echo x | grep -c $'\\r$')"
+          ],
+          [
+            "grep",
+            "-c",
+            "\\r$",
+            "cr.txt"
+          ],
+          [
+            "echo",
+            "x"
+          ],
+          [
+            "grep",
+            "-c",
+            "\\r$"
           ]
         ],
         "gitGuardrails": [
@@ -281,7 +324,20 @@
         "shellChecks": [
           [
             "echo",
-            " "
+            "$(echo hi) $(printf %s $'\\015' | wc -c)"
+          ],
+          [
+            "echo",
+            "hi"
+          ],
+          [
+            "printf",
+            "%s",
+            "\\015"
+          ],
+          [
+            "wc",
+            "-c"
           ]
         ],
         "gitGuardrails": [
@@ -348,7 +404,20 @@
         "shellChecks": [
           [
             "echo",
-            " "
+            "$(echo hi) $(printf %s $'\\x0d' | wc -c)"
+          ],
+          [
+            "echo",
+            "hi"
+          ],
+          [
+            "printf",
+            "%s",
+            "\\x0d"
+          ],
+          [
+            "wc",
+            "-c"
           ]
         ],
         "gitGuardrails": [
@@ -415,7 +484,20 @@
         "shellChecks": [
           [
             "echo",
-            " "
+            "$(echo hi) $(printf %s $'\\cM' | wc -c)"
+          ],
+          [
+            "echo",
+            "hi"
+          ],
+          [
+            "printf",
+            "%s",
+            "\\cM"
+          ],
+          [
+            "wc",
+            "-c"
           ]
         ],
         "gitGuardrails": [
@@ -474,7 +556,20 @@
         "shellChecks": [
           [
             "echo",
-            " "
+            "$(echo hi) ${Y:-$(printf %s $'\\r' | wc -c)}"
+          ],
+          [
+            "echo",
+            "hi"
+          ],
+          [
+            "printf",
+            "%s",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
           ]
         ],
         "gitGuardrails": [
@@ -544,11 +639,24 @@
       "splits": {
         "shellChecks": [
           [
-            "x= "
+            "x=$(echo hi) $(printf %s $'\\r' | wc -c)"
           ],
           [
             "echo",
-            ""
+            "hi"
+          ],
+          [
+            "printf",
+            "%s",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
+          ],
+          [
+            "echo",
+            "$x"
           ]
         ],
         "gitGuardrails": [
@@ -618,7 +726,20 @@
         "shellChecks": [
           [
             "echo",
-            " "
+            "$(echo hi) $(printf %s $'\\r' | wc -c)"
+          ],
+          [
+            "echo",
+            "hi"
+          ],
+          [
+            "printf",
+            "%s",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
           ]
         ],
         "gitGuardrails": [
@@ -689,7 +810,24 @@
         "shellChecks": [
           [
             "echo",
-            "  "
+            "$(echo a) $(printf %s $'\\r' | wc -c) $(echo b)"
+          ],
+          [
+            "echo",
+            "a"
+          ],
+          [
+            "printf",
+            "%s",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
+          ],
+          [
+            "echo",
+            "b"
           ]
         ],
         "gitGuardrails": [
@@ -760,7 +898,20 @@
         "shellChecks": [
           [
             "echo",
-            " "
+            "$(echo hi\n) $(printf %s $'\\r' | wc -c)"
+          ],
+          [
+            "echo",
+            "hi"
+          ],
+          [
+            "printf",
+            "%s",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
           ]
         ],
         "gitGuardrails": [
@@ -825,7 +976,11 @@
           ],
           [
             "echo",
-            " "
+            "$(echo a) ${l%$'\\r'}"
+          ],
+          [
+            "echo",
+            "a"
           ]
         ],
         "gitGuardrails": [
@@ -878,7 +1033,11 @@
         "shellChecks": [
           [
             "echo",
-            " "
+            "$(echo a) ${l/$'\\r'/}"
+          ],
+          [
+            "echo",
+            "a"
           ]
         ],
         "gitGuardrails": [
@@ -926,7 +1085,11 @@
       "splits": {
         "shellChecks": [
           [
-            "x= "
+            "x=$(echo a) ${l%$'\\r'}"
+          ],
+          [
+            "echo",
+            "a"
           ]
         ],
         "gitGuardrails": [
@@ -975,7 +1138,11 @@
         "shellChecks": [
           [
             "echo",
-            "  "
+            "$(echo a) ${l:+x} ${l%$'\\r'}"
+          ],
+          [
+            "echo",
+            "a"
           ]
         ],
         "gitGuardrails": [
@@ -1028,7 +1195,15 @@
         "shellChecks": [
           [
             "echo",
-            ""
+            "$(echo $'\\r' | wc -c)"
+          ],
+          [
+            "echo",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
           ]
         ],
         "gitGuardrails": [
@@ -1089,7 +1264,19 @@
         "shellChecks": [
           [
             "echo",
-            " "
+            "$(echo $'\\r' | wc -c) $(echo hi)"
+          ],
+          [
+            "echo",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
+          ],
+          [
+            "echo",
+            "hi"
           ]
         ],
         "gitGuardrails": [
@@ -1158,7 +1345,23 @@
         "shellChecks": [
           [
             "echo",
-            " "
+            "$(echo $'x' | wc -c) $(echo $'x' | wc -c)"
+          ],
+          [
+            "echo",
+            "x"
+          ],
+          [
+            "wc",
+            "-c"
+          ],
+          [
+            "echo",
+            "x"
+          ],
+          [
+            "wc",
+            "-c"
           ]
         ],
         "gitGuardrails": [
@@ -1231,7 +1434,23 @@
         "shellChecks": [
           [
             "echo",
-            " "
+            "$(echo a$'\\t'b | cut -f1) $(echo a$'\\t'b | cut -f2)"
+          ],
+          [
+            "echo",
+            "a\\tb"
+          ],
+          [
+            "cut",
+            "-f1"
+          ],
+          [
+            "echo",
+            "a\\tb"
+          ],
+          [
+            "cut",
+            "-f2"
           ]
         ],
         "gitGuardrails": [
@@ -1304,8 +1523,24 @@
         "shellChecks": [
           [
             "echo",
-            "",
-            ""
+            "$(echo $'\\r' | wc -c)",
+            "$(echo $'\\r' | wc -c)"
+          ],
+          [
+            "echo",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
+          ],
+          [
+            "echo",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
           ]
         ],
         "gitGuardrails": [
@@ -1379,8 +1614,24 @@
         "shellChecks": [
           [
             "echo",
-            "",
-            ""
+            "$(echo $'\\r' | wc -c)",
+            "$(echo $'\\r' | wc -c)"
+          ],
+          [
+            "echo",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
+          ],
+          [
+            "echo",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
           ]
         ],
         "gitGuardrails": [
@@ -1454,7 +1705,23 @@
         "shellChecks": [
           [
             "echo",
-            " "
+            "`echo $'\\r' | wc -c` `echo $'\\r' | wc -c`"
+          ],
+          [
+            "echo",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
+          ],
+          [
+            "echo",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
           ]
         ],
         "gitGuardrails": [
@@ -1530,11 +1797,28 @@
       "splits": {
         "shellChecks": [
           [
-            "x="
+            "x=$(echo \"$(echo hi) $(printf %s $'\\r' | wc -c)\")"
           ],
           [
             "echo",
-            ""
+            "$(echo hi) $(printf %s $'\\r' | wc -c)"
+          ],
+          [
+            "echo",
+            "hi"
+          ],
+          [
+            "printf",
+            "%s",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
+          ],
+          [
+            "echo",
+            "$x"
           ]
         ],
         "gitGuardrails": [
@@ -1613,7 +1897,24 @@
         "shellChecks": [
           [
             "echo",
-            "c= h="
+            "c=$(grep -c -P '\\r$' cr.txt) h=$(echo x | grep -c -P '\\r$')"
+          ],
+          [
+            "grep",
+            "-c",
+            "-P",
+            "\\r$",
+            "cr.txt"
+          ],
+          [
+            "echo",
+            "x"
+          ],
+          [
+            "grep",
+            "-c",
+            "-P",
+            "\\r$"
           ]
         ],
         "gitGuardrails": [
@@ -1681,7 +1982,17 @@
         "shellChecks": [
           [
             "echo",
-            "c="
+            "c=$(tr -cd '\\r' < cr.txt | wc -c)"
+          ],
+          [
+            "tr",
+            "-cd",
+            "\\r",
+            "cr.txt"
+          ],
+          [
+            "wc",
+            "-c"
           ]
         ],
         "gitGuardrails": [
@@ -1756,7 +2067,22 @@
           ],
           [
             "echo",
-            "c= h="
+            "c=$(grep -c \"$CR\" cr.txt) h=$(echo x | grep -c \"$CR\")"
+          ],
+          [
+            "grep",
+            "-c",
+            "$CR",
+            "cr.txt"
+          ],
+          [
+            "echo",
+            "x"
+          ],
+          [
+            "grep",
+            "-c",
+            "$CR"
           ]
         ],
         "gitGuardrails": [
@@ -1888,7 +2214,20 @@
         "shellChecks": [
           [
             "echo",
-            "\n"
+            "$(echo hi)\n$(printf %s $'\\r' | wc -c)"
+          ],
+          [
+            "echo",
+            "hi"
+          ],
+          [
+            "printf",
+            "%s",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
           ]
         ],
         "gitGuardrails": [
@@ -1952,7 +2291,16 @@
         "shellChecks": [
           [
             "echo",
-            " "
+            "${HOME} $(printf %s $'\\r' | wc -c)"
+          ],
+          [
+            "printf",
+            "%s",
+            "\\r"
+          ],
+          [
+            "wc",
+            "-c"
           ]
         ],
         "gitGuardrails": [
@@ -2007,7 +2355,11 @@
         "shellChecks": [
           [
             "echo",
-            " "
+            "${l%$'\\r'} $(echo a)"
+          ],
+          [
+            "echo",
+            "a"
           ]
         ],
         "gitGuardrails": [
@@ -2053,7 +2405,7 @@
         "shellChecks": [
           [
             "echo",
-            " "
+            "$l ${l%$'\\r'}"
           ]
         ],
         "gitGuardrails": [
@@ -2099,8 +2451,12 @@
         "shellChecks": [
           [
             "echo",
-            "",
-            ""
+            "$(echo a)",
+            "${l%$'\\r'}"
+          ],
+          [
+            "echo",
+            "a"
           ]
         ],
         "gitGuardrails": [
@@ -2149,11 +2505,11 @@
       "splits": {
         "shellChecks": [
           [
-            ""
+            "(( n = 1 << 3 ))"
           ],
           [
             "echo",
-            ""
+            "$n"
           ]
         ],
         "gitGuardrails": [
@@ -2210,11 +2566,11 @@
             "x=1"
           ],
           [
-            ""
+            "((x<<=1))"
           ],
           [
             "echo",
-            ""
+            "$x"
           ]
         ],
         "gitGuardrails": [
@@ -2266,12 +2622,12 @@
         "shellChecks": [
           [
             "for",
-            ""
+            "((i=1; i<(1<<3); i<<=1))"
           ],
           [
             "do",
             "echo",
-            ""
+            "$i"
           ],
           [
             "done"
@@ -2335,7 +2691,7 @@
         "shellChecks": [
           [
             "echo",
-            ""
+            "$[1<<2]"
           ]
         ],
         "gitGuardrails": [
@@ -2743,7 +3099,10 @@
           [
             "grep",
             "-n",
-            "CARD\\|^[A-Z ] *[A-Z]\\|^ *>\\|^"
+            "CARD\\|^[A-Z ] *[A-Z]\\|^ *>\\|^```\" | cut -c1-140 | head -40; cd /d/repo2; git show HEAD:pkg/stage.py | sed -n '300,330p'"
+          ],
+          [
+            " | cut -c1-140 | head -40; cd /d/repo2; git show HEAD:pkg/stage.py | sed -n '300,330p'"
           ]
         ],
         "gitGuardrails": [
@@ -2947,14 +3306,14 @@
           [
             "python",
             "-",
-            "/inject"
+            "$S/inject"
           ],
           [
             "cd",
-            "/inject"
+            "$S/inject"
           ],
           [
-            "GITHUB_STEP_SUMMARY=/inject/summary2.md",
+            "GITHUB_STEP_SUMMARY=$S/inject/summary2.md",
             "bash",
             "step2.sh"
           ],
@@ -2964,7 +3323,7 @@
           ],
           [
             "ls",
-            "/inject/MARKER",
+            "$S/inject/MARKER",
             "/dev/null"
           ],
           [
@@ -3313,11 +3672,14 @@
       "splits": {
         "shellChecks": [
           [
-            "x="
+            "x=$(cat <<EOF\nhi\nEOF)"
+          ],
+          [
+            "cat"
           ],
           [
             "echo",
-            "[]"
+            "[$x]"
           ]
         ],
         "gitGuardrails": [
@@ -3431,7 +3793,10 @@
       "splits": {
         "shellChecks": [
           [
-            "x="
+            "x=$(cat <<EOF\nhi\n); echo \"[$x]\""
+          ],
+          [
+            "cat"
           ]
         ],
         "gitGuardrails": [
@@ -3492,11 +3857,18 @@
       "splits": {
         "shellChecks": [
           [
-            "x="
+            "x=$( (echo a); cat <<EOF\nhi\nEOF)"
           ],
           [
             "echo",
-            "[]"
+            "a"
+          ],
+          [
+            "cat"
+          ],
+          [
+            "echo",
+            "[$x]"
           ]
         ],
         "gitGuardrails": [
@@ -3889,7 +4261,11 @@
           ],
           [
             "echo",
-            "state: "
+            "state: $(date '+%F %T')"
+          ],
+          [
+            "date",
+            "+%F %T"
           ],
           [
             "ls",
@@ -4807,10 +5183,22 @@
       "splits": {
         "shellChecks": [
           [
-            "FN="
+            "FN=$(cat <<'EOF'\n$ErrorActionPreference='Continue';\n[Console]::OutputEncoding=[Text.Encoding]::UTF8;\nfunction R($p,$since,$big){\n $sw=[Diagnostics.Stopwatch]::StartNew();\n $g=(Get-Item -Path $p -Force | ?{$_.PSIsContainer} | select -first 1).FullName;\n $root='\\\\?\\'+$g;\n $bytes=0L;$files=0;$dirs=0;$rp=0;$err=0;$newest=[datetime]::MinValue;\n $chg=New-Object 'Collections.Generic.List[object]';\n $bg=New-Object 'Collections.Generic.List[object]';\n $st=New-Object 'Collections.Generic.Stack[string]';\n $st.Push($root);\n while($st.Count -gt 0){\n  $c=$st.Pop();\n  try{\n   foreach($e in (New-Object IO.DirectoryInfo($c)).EnumerateFileSystemInfos()){\n    if(($e.Attributes -band 0x400) -ne 0){$rp++;continue};\n    if(($e.Attributes -band 0x10) -ne 0){$dirs++;$st.Push($e.FullName)}\n    else{\n     $files++;$bytes+=$e.Length;$t=$e.LastWriteTime;\n     if($t -gt $newest){$newest=$t};\n     if($since -and $t -ge $since){$chg.Add([pscustomobject]@{T=$t;P=$e.FullName.Substring($root.Length+1)})};\n     if($big -and $e.Length -gt $big){$bg.Add([pscustomobject]@{S=$e.Length;P=$e.FullName.Substring($root.Length+1)})}\n    }\n   }\n  }catch{$err++}\n };\n Write-Host ('{0} | bytes={1} | GiB={2:N2} | files={3} | subdirs={4} | newest={5:yyyy-MM-dd HH:mm} | reparse_skipped={6} | errors={7} | {8:N0}s | measured_until={9:HH:mm:ss}' -f $g,$bytes,($bytes/1GB),$files,$dirs,$newest,$rp,$err,$sw.Elapsed.TotalSeconds,(Get-Date));\n if($since){Write-Host ('  changed_since_'+$since.ToString('yyyy-MM-dd')+'='+$chg.Count);$chg|sort T -desc|select -first 20|%{Write-Host ('   '+$_.T.ToString('yyyy-MM-dd HH:mm')+' '+$_.P)}};\n if($big){Write-Host ('  above_50MiB='+$bg.Count+' above_100MiB='+@($bg|?{$_.S -gt 104857600}).Count);$bg|sort S -desc|%{Write-Host ('   {0:N1}MiB {1}' -f ($_.S/1MB),$_.P)}}\n}\nEOF\n)"
           ],
           [
-            "FN="
+            "cat"
+          ],
+          [
+            "FN=$(echo \"$FN\" | tr '\\n' ' ')"
+          ],
+          [
+            "echo",
+            "$FN"
+          ],
+          [
+            "tr",
+            "\\n",
+            " "
           ],
           [
             "run"
@@ -4819,8 +5207,8 @@
             "{",
             "printf",
             "%s\\n",
-            "",
-            ""
+            "$FN",
+            "$1"
           ],
           [
             "timeout",
@@ -4834,14 +5222,18 @@
           ],
           [
             "sed",
-            "s/^/[] /"
+            "s/^/[$2] /"
           ],
           [
             "}"
           ],
           [
             "echo",
-            "start: "
+            "start: $(date '+%F %T')"
+          ],
+          [
+            "date",
+            "+%F %T"
           ],
           [
             "run",
@@ -4855,7 +5247,25 @@
           ],
           [
             "run",
-            "R 'E:\\Data6' ([datetime]'2026-10-30'); R 'E:\\Data7' "
+            "R 'E:\\Data6' ([datetime]'2026-10-30'); R 'E:\\Data7' `$null 52428800\" P3 &\nrun \"R 'E:\\Downloads'; R 'E:\\Downloads\\Movies'; R 'E:\\Backup'\" P4 &\nwait\necho \"end: $(date '+%F %T')\""
+          ],
+          [
+            "$null",
+            "52428800 P3 &\nrun R",
+            "E:\\Downloads"
+          ],
+          [
+            "R",
+            "E:\\Downloads\\Movies"
+          ],
+          [
+            "R",
+            "E:\\Backup P4 &\nwait\necho end:",
+            "$(date '+%F %T')"
+          ],
+          [
+            "date",
+            "+%F %T"
           ]
         ],
         "gitGuardrails": [
@@ -5377,16 +5787,25 @@
             "k2=0|com.example.ota|1|it's x;echo PWNED|10297"
           ],
           [
-            "kq="
+            "kq=$(printf '%s' \"$k2\" | sed \"s/'/'\\\\\\\\''/g\")"
+          ],
+          [
+            "printf",
+            "%s",
+            "$k2"
+          ],
+          [
+            "sed",
+            "s/'/'\\\\''/g"
           ],
           [
             "echo",
-            ""
+            "$kq"
           ],
           [
             "sh",
             "-c",
-            "printf '%s\\n' ''"
+            "printf '%s\\n' '$kq'"
           ],
           [
             "echo",
@@ -5395,7 +5814,7 @@
           [
             "sh",
             "-c",
-            "printf '%s\\n' ''"
+            "printf '%s\\n' '$k2'"
           ]
         ],
         "gitGuardrails": [
@@ -5489,16 +5908,25 @@
             "k2=0|com.example.ota|1|it's x;echo PWNED|10297"
           ],
           [
-            "kq="
+            "kq=$(printf '%s' \"$k2\" | sed 's/'\"'\"'/'\"'\"'\\\\'\"'\"''\"'\"'/g')"
+          ],
+          [
+            "printf",
+            "%s",
+            "$k2"
+          ],
+          [
+            "sed",
+            "s/'/'\\\\''/g"
           ],
           [
             "echo",
-            ""
+            "$kq"
           ],
           [
             "sh",
             "-c",
-            "printf '%s\\n' ''"
+            "printf '%s\\n' '$kq'"
           ]
         ],
         "gitGuardrails": [
@@ -6318,7 +6746,7 @@
         "shellChecks": [
           [
             "cd",
-            "/clients"
+            "$PWD/clients"
           ]
         ],
         "gitGuardrails": [
@@ -6632,7 +7060,7 @@
         "shellChecks": [
           [
             "cd",
-            ""
+            "$target"
           ],
           [
             "cat",
@@ -6948,7 +7376,12 @@
             "-u",
             "FOO",
             "kill",
-            ""
+            "$(pgrep -f node)"
+          ],
+          [
+            "pgrep",
+            "-f",
+            "node"
           ]
         ],
         "gitGuardrails": [
@@ -7014,17 +7447,22 @@
       "splits": {
         "shellChecks": [
           [
-            "pid="
+            "pid=$!"
           ],
           [
             "if",
-            "pid="
+            "pid=$(pgrep -f node)"
+          ],
+          [
+            "pgrep",
+            "-f",
+            "node"
           ],
           [
             "then",
             "kill",
             "-9",
-            ""
+            "$pid"
           ],
           [
             "fi"
@@ -7333,7 +7771,12 @@
         "shellChecks": [
           [
             "python3",
-            ""
+            "$(printf /opt/hooks/%s audit)"
+          ],
+          [
+            "printf",
+            "/opt/hooks/%s",
+            "audit"
           ]
         ],
         "gitGuardrails": [

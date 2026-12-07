@@ -110,19 +110,35 @@ function guardrailSplit(source: string, command: string): string[][] {
 }
 
 // Subcommand view over the token list of shell-checks.mjs: op tokens are the boundaries,
-// redirections and comments carry no subcommand.
+// redirections and comments carry no subcommand. Word values keep the source text: wordValue
+// with the source spells every expansion as written. Command substitutions and backticks in
+// word parts carry nested token streams, recorded recursively after their subcommand, so a
+// change of the nested parsing alters the snapshot.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function bashTokenSubcommands(tokens: any[]): string[][] {
+function bashTokenSubcommands(lib: any, source: string, tokens: any[]): string[][] {
   const subs: string[][] = [];
   let current: string[] = [];
+  let pending: string[][] = [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const nested = (parts: any[]): void => {
+    for (const p of parts) {
+      if (p.tokens) pending.push(...bashTokenSubcommands(lib, p.kind === 'backtick' ? p.text.replace(/\\([`\\$])/g, '$1') : source, p.tokens));
+      if (p.parts) nested(p.parts);
+    }
+  };
   for (const token of tokens) {
-    if (token.type === 'word') current.push(lib.wordValue(token));
-    else if (token.type === 'op') {
+    if (token.type === 'word') {
+      current.push(lib.wordValue(token, source));
+      nested(token.parts);
+    } else if (token.type === 'op') {
       if (current.length) subs.push(current);
+      subs.push(...pending);
       current = [];
+      pending = [];
     }
   }
   if (current.length) subs.push(current);
+  subs.push(...pending);
   return subs;
 }
 
@@ -213,7 +229,7 @@ function observedSplits(c: RecordedCase): RecordedCase['splits'] {
     };
   }
   return {
-    shellChecks: bashTokenSubcommands(lib.tokenizeBash(c.command).tokens),
+    shellChecks: bashTokenSubcommands(lib, c.command, lib.tokenizeBash(c.command).tokens),
     gitGuardrails: guardrailSplit(guardrailSource, c.command),
   };
 }
@@ -237,12 +253,12 @@ describe('shell guards corpus', () => {
     expect(new Set(fromCasesTxt.map((c) => c.id))).toEqual(new Set(headers.map((c) => c.id)));
 
     // The command text of every cases.txt case matches the corpus as well, so an edited command
-    // that keeps its id cannot leave the corpus replaying the stale command. Only trailing
-    // whitespace is ignored: a cases.txt block runs to the next `=== ` header and the corpus
-    // stores the bare command.
+    // that keeps its id cannot leave the corpus replaying the stale command. No whitespace is
+    // trimmed: it can be shell-significant (a space after a here-document delimiter), and
+    // casesTxtCases() already removes the block's terminal newline.
     const headerCommands = new Map(headers.map((h) => [h.id, h.command]));
     for (const c of fromCasesTxt) {
-      expect(c.command.trimEnd(), `${c.id} command`).toBe(headerCommands.get(c.id)!.trimEnd());
+      expect(c.command, `${c.id} command`).toBe(headerCommands.get(c.id)!);
     }
 
     // The decision and split shape of the corpus: which guards are recorded for which shell, and
@@ -294,7 +310,7 @@ describe('shell guards corpus', () => {
         },
         `${c.id} shellChecks decision`,
       ).toEqual(c.decisions.shellChecks);
-      expect(bashTokenSubcommands(lib.tokenizeBash(c.command).tokens), `${c.id} shellChecks split`).toEqual(c.splits.shellChecks);
+      expect(bashTokenSubcommands(lib, c.command, lib.tokenizeBash(c.command).tokens), `${c.id} shellChecks split`).toEqual(c.splits.shellChecks);
     });
 
     it('records the split divergence of every observable guard', () => {
