@@ -29,7 +29,8 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together: a run o
 //          { kind: 'backtick', text, tokens, heredocs, start, end, closed }  `...` (tokens and heredocs of the text after \` \\ \$
 //                                                                  unescaping; their offsets are relative to that unescaped text, not to src)
 //          { kind: 'group', text, start, end, closed, parts }      extglob @(...) and array assignment a=(...); parts: the quotes, expansions and
-//                                                                  process substitutions inside a closed group, read in its one scan (not set when it is unclosed)
+//                                                                  process substitutions inside a closed group, read in its one scan (not set when it is unclosed);
+//                                                                  in an array assignment the text of a comment (a '#' that starts a word) is not read
 //   heredoc: { delimiter, quoted, strip, start, end, body, terminated, nested, redirStart, parts? } (body = text between the
 //          operator line and the closing line, start/end index it in src; parts: expansions of an unquoted body, offsets in src)
 //   errors: [{ kind: 'unterminated' | 'too-deep', what?, start }]
@@ -479,20 +480,31 @@ class BashLexer {
   }
 
   // (...) glued to a word: extglob pattern or array assignment. One scan: the quotes, expansions and process substitutions inside are read as parts
-  // while the bracket depth is counted, so each text is lexed once, whatever the nesting.
+  // while the bracket depth is counted, so each text is lexed once, whatever the nesting. In an array assignment (the '(' follows '=') a '#' that
+  // starts a word is a comment to the end of the line, as in bash, so its text gives no part. In an extglob group '#' is a character.
   balancedGroup() {
     const s = this.s;
     const start = this.i;
     if (!this.enter()) return { kind: 'group', text: s.slice(start, this.n), start, end: this.n, closed: false };
+    const array = s[start - 1] === '=';
     const parts = [];
     let lit = null;
     let depth = 0;
+    let startsWord = true; // true when the character before this one is the '(' that opens the group or a blank (space, tab, newline)
     const flush = (end = this.i) => { if (lit) { lit.end = end; lit.text = s.slice(lit.start, end); parts.push(lit); lit = null; } };
     try {
       this.i++;
       while (this.i < this.n) {
         const c = s[this.i];
+        const wordStart = startsWord;
+        startsWord = c === ' ' || c === '\t' || c === '\n';
         if (c === ')' && depth === 0) break;
+        if (array && c === '#' && wordStart) {
+          flush();
+          const end = s.indexOf('\n', this.i);
+          this.i = end < 0 || end > this.n ? this.n : end;
+          continue;
+        }
         if (c === '\\') { if (!lit) lit = { kind: 'lit', start: this.i }; this.i = Math.min(this.n, this.i + 2); continue; }
         if (c === "'") { flush(); parts.push(this.single()); continue; }
         if (c === '"') { flush(); parts.push(this.double(false)); continue; }

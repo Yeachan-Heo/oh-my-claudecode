@@ -285,6 +285,16 @@ describe('git-guardrails hook', () => {
     ["cat <<EOF\ndon't\nEOF\na=(x<(git push origin main))", 'git push'],
     ["cat <<EOF\ndon't\nEOF\na=(k=<(git push origin main))", 'git push'],
     ["cat <<EOF\ndon't\nEOF\na=($x<(git push origin main))", 'git push'],
+    // A '#' that starts a word of an array assignment is a comment to the end of the line, so its text is not read. A '#' inside a word
+    // (after 'x', after an escaped blank or a carriage return, which bash does not take as a blank) is a character, and so is a '#' in an
+    // extglob group: the substitution after it runs.
+    ['a=(x#$(git push origin main))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(x#$(git push origin main))", 'git push'],
+    ['a=(x\\ #$(git push origin main))', 'git push'],
+    ['a=(x\r# $(git push origin main)\n y)', 'git push'],
+    ['a=(# c\n $(git push origin main))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(# c\n $(git push origin main))", 'git push'],
+    ['echo @(# $(git push origin main))', 'git push'],
     // A nest deeper than the tokenizer limit is refused: the guard cannot read its end. The label names the reason.
     [`cat <<EOF\ndon't\nEOF\necho ${'$('.repeat(65)}git push origin main${')'.repeat(65)}`, 'nest too deep to inspect'],
   ];
@@ -367,6 +377,12 @@ describe('git-guardrails hook', () => {
     "cat <<EOF\ndon't\nEOF\na=(<(git status))",
     "cat <<EOF\ndon't\nEOF\na=(x<(git status))",
     "cat <<EOF\ndon't\nEOF\na=(x<(git push --dry-run))",
+    // A '#' that starts a word of an array assignment (after the '(' or after a blank, the '+=' form included) is a comment: bash runs
+    // nothing in it. The apostrophe keeps the splitter in quote mode, so the rows after a here-document are decided by the second detector.
+    'a=(# $(git push origin main)\n true)',
+    "cat <<EOF\ndon't\nEOF\na=(# $(git push origin main)\n true)",
+    "cat <<EOF\ndon't\nEOF\na=(x #$(git push origin main)\n true)",
+    "cat <<EOF\ndon't\nEOF\na+=(# $(git push origin main)\n true)",
   ];
 
   it.each(allowed)('allows %s', async (command) => {

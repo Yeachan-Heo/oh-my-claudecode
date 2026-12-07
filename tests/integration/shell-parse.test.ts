@@ -151,6 +151,24 @@ describe('shell-parse.mjs', () => {
     expect(exprs(assigned.parts)).toMatchObject([{ kind: 'procsub', op: '<(', closed: true }]);
   });
 
+  it('takes a # that starts a word of an array assignment as a comment, and the text of the comment gives no part', () => {
+    const group = (src: string) => tokenizeBash(src).tokens[0].parts[1];
+    // The comment runs to the end of the line: a ')' or a substitution inside it is not read, and the group closes on the next line.
+    expect(group('a=(# $(git push origin main)\n true)')).toMatchObject({ kind: 'group', closed: true });
+    expect(exprs(group('a=(# $(git push origin main)\n true)').parts)).toEqual([]);
+    expect(group('a=(x #$(git push)\n y)')).toMatchObject({ kind: 'group', closed: true });
+    expect(exprs(group('a=(x #$(git push)\n y)').parts)).toEqual([]);
+    expect(exprs(group('a+=(# $(git push))\n y)').parts)).toEqual([]);
+    // A '#' inside a word is a character: after 'x', after an escaped blank, and after a carriage return (bash takes none of them as a blank).
+    expect(exprs(group('a=(x#$(git push))').parts)).toMatchObject([{ kind: 'cmdsub' }]);
+    expect(exprs(group('a=(x\\ #$(git push))').parts)).toMatchObject([{ kind: 'cmdsub' }]);
+    expect(exprs(group('a=(x\r# $(git push))').parts)).toMatchObject([{ kind: 'cmdsub' }]);
+    // $# and ${#x} are not comments either: the '#' is read by the expansion that holds it.
+    expect(exprs(group('a=($# ${#x} $(git push))').parts).map((p: Part) => p.kind)).toEqual(['param', 'param', 'cmdsub']);
+    // In an extglob group a '#' that starts a word is a character.
+    expect(exprs(tokenizeBash('echo @(# $(git push))').tokens[1].parts[1].parts)).toMatchObject([{ kind: 'cmdsub' }]);
+  });
+
   it('splits PowerShell at the separators outside its quotes', () => {
     expect(psSegmentSubcommands(tokenizePowerShell("ssh h 'a;b'; ls"))).toEqual([['ssh', 'h', 'a;b'], ['ls']]);
   });
