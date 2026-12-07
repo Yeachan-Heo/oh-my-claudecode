@@ -711,7 +711,7 @@ describe('resolveRequest with the shared breaker and limit', () => {
     const rows = logRows(env);
     expect(rows.map((row) => row.mode)).toEqual(['degraded', 'shadow']);
     for (const row of rows) {
-      expect(Object.keys(row).sort()).toEqual(['answers', 'confidence', 'durationMs', 'heuristic', 'jev', 'mode', 'point', 'state', 'ts'].filter((key) => key !== 'confidence' || row.confidence !== undefined));
+      expect(Object.keys(row).sort()).toEqual(['answers', 'confidence', 'durationMs', 'heuristic', 'jev', 'mode', 'model', 'point', 'state', 'ts'].filter((key) => (key !== 'confidence' || row.confidence !== undefined) && (key !== 'model' || row.mode !== 'degraded')));
     }
   });
 

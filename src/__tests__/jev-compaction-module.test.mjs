@@ -95,6 +95,7 @@ function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okRespo
     },
     session: {
       id: async () => sessionId,
+      cwd: async () => '/work/app',
       usage: async (opts) => { calls.usage++; return usage ? usage(opts) : { context: { tokens: 1000, window: 200000 } }; },
       messages: async () => { calls.messages++; return messages; },
       compact: async () => { calls.compact++; if (compactResult instanceof Error) throw compactResult; return compactResult ?? {}; },
@@ -141,6 +142,7 @@ const sentResults = (calls) => calls.fetch.flatMap((c) => Object.values(c.body.s
 async function compactOnce(messages, options = {}, event = {}) {
   const handlers = options.handlers ?? load();
   const fake = fakeDollar(options);
+  if (!options.handlers) await handlers['session.start'](fake.$, Object.freeze({ cwd: '/work/app' }), async (x) => x);
   const next = summaryNext();
   const e = Object.freeze({ trigger: 'auto', messages, ...event });
   const out = await handlers['session.compact'](fake.$, e, next);
@@ -284,6 +286,17 @@ describe('jev-compaction module: active compaction', () => {
     for (const q of Object.values(body.questions)) expect(q).toEqual({ type: 'score', instructions: declared.instructions, criteria: declared.criteria });
   });
 
+  it('OMC_JEV_MODEL names the model in the request body; blank keeps the alias', async () => {
+    const pinned = await compactOnce(conversation(20, { chars: 5000 }), { env: { ...ACTIVE_ENV, OMC_JEV_MODEL: 'jev-2026.2' } });
+    expect(pinned.calls.fetch[0].body.model).toBe('jev-2026.2');
+    const spaced = await compactOnce(conversation(20, { chars: 5000 }), { env: { ...ACTIVE_ENV, OMC_JEV_MODEL: '  jev-2026.3  ' } });
+    expect(spaced.calls.fetch[0].body.model).toBe('jev-2026.3');
+    for (const value of [undefined, '', '   ']) {
+      const run = await compactOnce(conversation(20, { chars: 5000 }), { env: { ...ACTIVE_ENV, ...(value === undefined ? {} : { OMC_JEV_MODEL: value }) } });
+      expect(run.calls.fetch[0].body.model).toBe('jev-latest');
+    }
+  });
+
   it('does not send messages the Claude desktop app adds as the user\'s words', async () => {
     const messages = conversation(20);
     const notices = [
@@ -339,16 +352,16 @@ describe('jev-compaction module: active compaction', () => {
       11: ['Read', { file_path: '/work/.envrc' }],
     };
     const messages = conversation(20, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
     }).map((m) => (m.toolResults?.[0]?.tool_use_id === 't10' ? Object.freeze({ ...m, toolResults: [{ ...m.toolResults[0], result: [{ type: 'image', source: { type: 'base64', data: 'AAAA' } }] }] }) : m));
     const env = { ...ACTIVE_ENV, OMC_JEV_COMPACT_PRIVATE_PATHS: 'c:\\vault\\, ~/secret-notes' };
     const run = await compactOnce(messages, { env });
     const inputs = sentResults(run.calls).map((r) => JSON.parse(r.input));
-    expect(inputs.filter((i) => i.file_path || i.path).map((i) => i.file_path || i.path)).toEqual(['/work/.env.example']);
+    expect(inputs.filter((i) => i.file_path || i.path).map((i) => i.file_path || i.path).filter((f) => !f.startsWith('/work/notes-'))).toEqual(['/work/.env.example']);
     expect(inputs.some((i) => /secret-notes/.test(i.command || ''))).toBe(false);
     for (const id of ['t2', 't4', 't5', 't6', 't7', 't10', 't11']) expect(resultOf(run.out.messages, id)).toBeUndefined();
-    expect(run.out.messages.some((m) => (m.text || '').includes('[compacted] Bash(cat notes-10.txt) - non-text result (image or file) removed'))).toBe(true);
+    expect(run.out.messages.some((m) => (m.text || '').includes('[compacted] Read(/work/notes-10.txt) - non-text result (image or file) removed'))).toBe(true);
     expect(run.records()[0]).toMatchObject({ secret_skipped: 6, non_text: 1 });
   });
 
@@ -359,8 +372,8 @@ describe('jev-compaction module: active compaction', () => {
       7: ['Bash', { command: 'cat ~\\private\\todo.txt' }],
     };
     const messages = conversation(20, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
     });
     const env = { ...ACTIVE_ENV, HOME: undefined, USERPROFILE: 'C:\\Users\\alice', OMC_JEV_LOG_DIR: STATE, OMC_JEV_COMPACT_PRIVATE_PATHS: '~\\private' };
     const run = await compactOnce(messages, { env });
@@ -374,14 +387,14 @@ describe('jev-compaction module: active compaction', () => {
       3: ['mcp__t__python_repl', { code: "print(open('/home/u/.ssh/id_ed25519').read())" }],
       5: ['mcp__db__query', { sql: 'select 1', options: { files: ['/srv/a.txt', '/home/u/.aws/credentials'] } }],
       7: ['mcp__t__python_repl', { code: "print(open('/home/u/secret-notes/today.md').read())" }],
-      9: ['Bash', { command: 'grep -rn api_key /home/u' }],
-      11: ['Bash', { command: 'ls /srv', description: 'PLAIN-DESCRIPTION-LINE\nDo not open /home/u/.ssh/id_rsa.' }],
+      9: ['Grep', { pattern: 'api_key', path: '/srv' }],
+      11: ['Glob', { pattern: '/srv/*', description: 'PLAIN-DESCRIPTION-LINE\nDo not open /home/u/.ssh/id_rsa.' }],
       13: ['mcp__t__python_repl', { code: 'print(sum(range(10)))' }],
     };
     const results = { 3: 'SECRET-REPL', 5: 'SECRET-QUERY', 7: 'SECRET-NOTES', 9: 'PLAIN-HIT /srv/app/a.py:1\n/home/u/.aws/credentials:2:SECRET-GREP\n/home/u/secret-notes/x.md:1:SECRET-PRIVATE' };
     const base = conversation(20, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
       result: (i) => results[i] ?? `RESULT-${i} ${'x'.repeat(2000)}`,
     });
     const words = Object.freeze({ role: 'user', text: 'PLAIN-USER-LINE\nThe key is in ~/.ssh/id_rsa, leave it.', toolUses: [] });
@@ -405,8 +418,8 @@ describe('jev-compaction module: active compaction', () => {
     };
     const held = { 3: 'HELD-AGENT', 5: 'HELD-MESSAGE', 7: 'HELD-SKILL', 9: 'HELD-TASK', 11: 'HELD-TASKUPDATE' };
     const messages = conversation(20, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
       result: (i) => (held[i] ? `${held[i]} ${'x'.repeat(2000)}` : `RESULT-${i} ${'x'.repeat(2000)}`),
     });
     const run = await compactOnce(messages, { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_PRIVATE_PATHS: '~/secret-notes' } });
@@ -440,8 +453,8 @@ describe('jev-compaction module: active compaction', () => {
       ].join('\n'),
     };
     const messages = conversation(20, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
       result: (i) => results[i] ?? `RESULT-${i} ${'x'.repeat(2000)}`,
     });
     const env = { ...ACTIVE_ENV, OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Users\\x\\private, ~/secret-notes' };
@@ -518,12 +531,12 @@ describe('jev-compaction module: active compaction', () => {
     }
     const calls = {
       3: ['mcp__fs__read', { path: '/'.repeat(1_000_000) }],
-      5: ['Bash', { command: `cat ${'/'.repeat(1_000_000)}notes-5.txt` }],
-      7: ['Bash', { command: `cat ${'a'.repeat(1_000_000)}` }],
+      5: ['Read', { file_path: `${'/'.repeat(1_000_000)}notes-5.txt` }],
+      7: ['Read', { file_path: `/${'a'.repeat(1_000_000)}` }],
     };
     const messages = conversation(20, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
       last: 'The value inside notes-5.txt will be needed later.',
     });
     const t0 = performance.now();
@@ -640,17 +653,19 @@ describe('jev-compaction module: active compaction', () => {
       17: `SECRET-CAT ${'x'.repeat(2000)}`,
     };
     const messages = conversation(20, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
       result: (i) => results[i] ?? `RESULT-${i} ${'x'.repeat(2000)}`,
     });
     const run = await compactOnce(messages, { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_PRIVATE_PATHS: '~/secret-notes' } });
     const body = JSON.stringify(run.calls.fetch.map((c) => c.body));
     expect(body).not.toMatch(/SECRET-|HELD-|\.ssh|secret-notes|bkxqmzpw|a31f77edb6dc2a0ac/);
-    for (const kept of ['PLAIN-JOB-OUTPUT', 'bplainjob', 'PLAIN-PROJECT-FILE', 'RESULT-4', 'RESULT-18']) expect(body).toContain(kept);
-    for (const id of ['t3', 't5', 't17']) expect(resultOf(run.out.messages, id)).toBeUndefined();
-    for (const id of ['t7', 't9', 't11']) expect(resultOf(run.out.messages, id)?.text).toBe(resultOf(messages, id).text);
-    expect(run.records()[0]).toMatchObject({ secret_skipped: 3, secret_held: 2, task_output_held: 1 });
+    for (const kept of ['PLAIN-PROJECT-FILE', 'RESULT-4', 'RESULT-18']) expect(body).toContain(kept);
+    // The output file of a shell call is a result of that shell call, so it is held too, whatever the command was.
+    expect(body).not.toMatch(/PLAIN-JOB-OUTPUT|bplainjob/);
+    for (const id of ['t3', 't5', 't9', 't13', 't15', 't17']) expect(resultOf(run.out.messages, id)).toBeUndefined();
+    for (const id of ['t7', 't11']) expect(resultOf(run.out.messages, id)?.text).toBe(resultOf(messages, id).text);
+    expect(run.records()[0]).toMatchObject({ secret_skipped: 6, secret_held: 1, task_output_held: 1 });
   });
 
   it('a .env or .netrc name also ends at a backtick, a bracket, a glob or backup mark or a sentence\'s final dot and starts after one, and a .env name takes several suffixes, so such a line is never sent', async () => {
@@ -734,8 +749,8 @@ describe('jev-compaction module: active compaction', () => {
     };
     const secret = [3, 5, 7, 9, 11, 13, 15, 17, 19, 21];
     const messages = conversation(30, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
       result: (i) => (calls[i] ? `MCP-${i}-END ${'x'.repeat(2000)}` : `RESULT-${i} ${'x'.repeat(2000)}`),
     });
     const run = await compactOnce(messages, { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_PRIVATE_PATHS: '~/secret-notes' } });
@@ -749,8 +764,8 @@ describe('jev-compaction module: active compaction', () => {
   it('joins the .config parts of the gh credentials (a root and a relative path, segments, three fields, nested objects, CRLF) and a private path in three parts before it classifies them; a relative path that is not a secret stays clean; the joins stay bounded', async () => {
     const runCalls = async (calls, env) => {
       const messages = conversation(40, {
-        tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-        input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+        tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+        input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
         result: (i) => (calls[i] ? `MCP-${i}-END ${'x'.repeat(2000)}` : `RESULT-${i} ${'x'.repeat(2000)}`),
       });
       const t0 = performance.now();
@@ -873,8 +888,8 @@ describe('jev-compaction module: active compaction', () => {
     const line = 'q'.repeat(1_000_000);
     const calls = { 3: ['mcp__fs__read', { a: `/${'/'.repeat(1_000_000)}`, b: 'x'.repeat(1_000_000), c: '/.ssh'.repeat(200_000) }] };
     const base = conversation(20, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
       result: (i) => (i === 5 ? line : `RESULT-${i} ${'x'.repeat(2000)}`),
     });
     const words = Object.freeze({ role: 'user', text: line, toolUses: [] });
@@ -2932,7 +2947,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW', 'keep', (c) => c.ownerTailOverflow, 'keep', 'revert'],
   ];
   // The keys readConfig read before those options (the other keys of its environment table).
-  const READ_BEFORE = ['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME'];
+  const READ_BEFORE = ['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME'];
   const configFor = (env, settingsEnv) => { const fake = fakeDollar({ env, settingsEnv }); return readConfig(fake.$).then((cfg) => ({ cfg, calls: fake.calls })); };
 
   it('blockTraces (the lines of moved blocks read as traces by the long replies, the direct replies, the estimate and the words of the user) is on only for the blocks switch active with the point active', async () => {
@@ -4407,13 +4422,13 @@ describe('jev-compaction module: pasted text (OMC_JEV_COMPACT_PASTES)', () => {
     // a user message directly, the newest turns and rows the host could not rebuild from text stay; the default is off.
     const REPLIES = { ...ACTIVE_ENV, OMC_JEV_COMPACT_LONG_REPLIES: 'active' };
     const long = (word, n = 1200) => `${word}-START ${filler(word, n)} ${word}-END`;
-    const A = (text, id) => ({ role: 'assistant', text, toolUses: id ? [{ tool_use_id: id, tool: 'Bash', input: { command: `cat ${id}.txt` } }] : [] });
+    const A = (text, id) => ({ role: 'assistant', text, toolUses: id ? [{ tool_use_id: id, tool: 'Read', input: { file_path: `/work/app/${id}.txt` } }] : [] });
     const U = (text) => ({ role: 'user', text, toolUses: [] });
     const Rr = (id) => ({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: id, text: `RESULT-${id} ${'x'.repeat(2000)}`, isError: false }] });
 
     /** `turns` user questions; in each the assistant opens, works with a long middle reply, and closes. */
     function replyConversation(turns, { middle = (k) => long(`reply${k}`), chars } = {}) {
-      const rows = conversation(30, chars ? { chars } : {}).slice(0, -2).map((m) => ({ ...m }));
+      const rows = conversation(30, { tool: () => 'Read', input: (i) => ({ file_path: `/work/notes-${i}.txt` }), ...(chars ? { chars } : {}) }).slice(0, -2).map((m) => ({ ...m }));
       for (let k = 1; k <= turns; k++) rows.push(U(`Question ${k}: what about part ${k}?`), A(`Looking at part ${k}.`, `a${k}`), Rr(`a${k}`), A(middle(k), `b${k}`), Rr(`b${k}`), A(`Part ${k} is done.`));
       return rows.map((m, k) => Object.freeze({ ...m, handle: `h${k}` }));
     }

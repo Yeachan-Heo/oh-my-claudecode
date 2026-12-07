@@ -590,7 +590,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
   describe('worker rule text', () => {
     const rule = () => readFileSync(RULE_FILE, 'utf8');
 
-    it('(worker-hooks-8) the result block: six canon lines literally, the status dictionary equal to the vocabulary without in_progress and unknown, the subagent line requirement, the cause dictionary; the block comes before the consultation block and the whole file reaches --append-system-prompt', () => {
+    it('(worker-hooks-8) the result block: six canon lines literally, the status dictionary equal to the vocabulary without in_progress and unknown, the subagent line requirement, the cause dictionary; the block comes before the consultation block and the whole rule reaches the append file', () => {
       const text = rule();
       for (const line of ['Status: success', 'Summary: added function X and its test', 'Files: tools/x.cjs, tests/x.mjs', 'Verification: node --test tests/x.mjs 5/5', 'Risks: none', 'Subagent skip reason: worker protocol forbids nested subagents; completed focused task in-session']) expect(text).toContain(line);
       const statusLine = text.split('\n').find((l) => l.startsWith('Status comes from the dictionary'));
@@ -606,7 +606,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       cpSync(PROVIDER_DIR, dir, { recursive: true });
       writeFileSync(join(dir, 'provider-advisor.cjs'), "'use strict';\nprocess.exit(0);\n");
       const e = f.run({ ...TEAM }, ['--model', 'sonnet'], { script: join(dir, 'provider-worker.cjs') });
-      expect(e.argv[e.argv.indexOf('--append-system-prompt') + 1].endsWith(text.trim())).toBe(true);
+      expect(readFileSync(e.argv[e.argv.indexOf('--append-system-prompt-file') + 1], 'utf8').endsWith(text.trim())).toBe(true);
     });
 
     it('(worker-hooks-9) the paragraph about questions to the lead: close with the failure call and an error field whose first line is NEED:, the status blocked only from the evaluation code, no other channel; the block sits between the consultation block and the escalation rule', () => {
@@ -864,16 +864,17 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       expect(existsSync(other)).toBe(false);
     });
 
-    it('(25b) an executor gets the worker rule at the end of the value of --append-system-prompt (one flag, with the git rule before it); a code-reviewer gets no such flag', () => {
+    it('(25b) an executor gets the worker rule at the end of the append file (one flag, with the git rule before it); a code-reviewer gets no such flag', () => {
       const f = withRule();
       const e = f.run({ ...TEAM }, ['--model', 'sonnet'], { script: join(copyDir, 'provider-worker.cjs') });
-      const at = e.argv.indexOf('--append-system-prompt');
-      expect(e.argv.filter((x) => x === '--append-system-prompt').length).toBe(1);
+      const at = e.argv.indexOf('--append-system-prompt-file');
+      expect(e.argv.filter((x) => x === '--append-system-prompt-file').length).toBe(1);
       expect(at).toBeGreaterThanOrEqual(0);
-      expect(e.argv[at + 1].endsWith(ruleText())).toBe(true);
-      expect(e.argv[at + 1]).toContain('git config');
+      const append = readFileSync(e.argv[at + 1], 'utf8');
+      expect(append.endsWith(ruleText())).toBe(true);
+      expect(append).toContain('git config');
       const c = f.run({ ...TEAM, OMC_TEAM_ROLE: 'code-reviewer' }, ['--model', 'sonnet'], { script: join(copyDir, 'provider-worker.cjs') });
-      expect(c.argv).not.toContain('--append-system-prompt');
+      expect(c.argv).not.toContain('--append-system-prompt-file');
     });
 
     it('(25c) without the advisor script and the rule file next to the wrapper a provider worker starts without the rule and without the advisor shim (the start does not die)', () => {
@@ -930,13 +931,15 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     expect(r.argv.filter((x) => x === '--tools').length).toBe(1);
     expect(arg('--tools').split(',').length).toBe(6);
     expect(arg('--permission-mode')).toBe('dontAsk');
-    expect(arg('--append-system-prompt')).toMatch(/git config/);
-    expect(arg('--append-system-prompt')).toMatch(/git remote/);
-    expect(r.argv.indexOf('--settings')).toBeGreaterThan(r.argv.indexOf('--append-system-prompt'));
+    expect(r.argv).not.toContain('--append-system-prompt');
+    const append = readFileSync(arg('--append-system-prompt-file'), 'utf8');
+    expect(append).toMatch(/git config/);
+    expect(append).toMatch(/git remote/);
+    expect(r.argv.indexOf('--append-system-prompt-file')).toBeGreaterThan(r.argv.indexOf('--settings'));
     expect(r.argv.indexOf('--session-id')).toBeGreaterThan(r.argv.indexOf('--tools'));
     const c = f.run({ ...TEAM, OMC_TEAM_ROLE: 'code-reviewer' }, ['--dangerously-skip-permissions', '--model', 'sonnet']);
     expect(c.argv).toContain('--dangerously-skip-permissions');
-    for (const flag of ['--tools', '--permission-mode', '--append-system-prompt']) expect(c.argv).not.toContain(flag);
+    for (const flag of ['--tools', '--permission-mode', '--append-system-prompt', '--append-system-prompt-file']) expect(c.argv).not.toContain(flag);
   });
 
   it('(24b) the integrity check of the worker: an executor that changes .git/hooks gives exit 1, an integrity row (git_change, launcher_exit, session_id) and a message on stderr; no change: exit 0 and no such row; a failed run still gets the check; a working directory outside a repository: the check is skipped', () => {
@@ -1266,7 +1269,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       expect(entries.length).toBeGreaterThanOrEqual(1);
       expect(entries[0].matcher).toBe('AskUserQuestion');
       expect(u.hooks.PreToolUse.some((h) => h.hooks?.[0]?.command.includes('provider-bash-guard'))).toBe(true);
-      const prompt = arg('--append-system-prompt');
+      const prompt = readFileSync(arg('--append-system-prompt-file'), 'utf8');
       expect(prompt).toContain('NEED:');
       expect(prompt.endsWith(readFileSync(RULE_FILE, 'utf8').trim())).toBe(true);
     });
@@ -1278,7 +1281,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       expect(r.status, r.stderr).toBe(0);
       const dash = r.argv.indexOf('--');
       expect(r.argv.slice(dash), JSON.stringify(r.argv)).toEqual(['--', 'PROMPT']);
-      for (const flag of ['--settings', '--session-id', '--model', '--effort', '--append-system-prompt']) {
+      for (const flag of ['--settings', '--session-id', '--model', '--effort', '--append-system-prompt-file']) {
         expect(r.argv.filter((x) => x === flag).length, flag).toBe(1);
         expect(r.argv.indexOf(flag), `${flag}: ${JSON.stringify(r.argv)}`).toBeLessThan(dash);
       }
@@ -1311,18 +1314,19 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       expect(u.env.OMC_PROVIDER_MAX_TOOL_CALLS).toBe('4');
     });
 
-    it('(28) the value of --append-system-prompt of a provider role contains the ESCALATE: <lane> rule after the consultation block and ends with the whole rule; a Claude role has none', () => {
+    it('(28) the append file of a provider role contains the ESCALATE: <lane> rule after the consultation block and ends with the whole rule; a Claude role has none', () => {
       const f = fixture({ worker: { ruleFile: RULE_FILE } });
       const copy = copyScripts();
       const e = f.run({ ...TEAM }, ['--model', 'sonnet'], { script: join(copy, 'provider-worker.cjs') });
       expect(e.status, e.stderr).toBe(0);
-      const prompt = e.argv[e.argv.indexOf('--append-system-prompt') + 1];
+      const prompt = readFileSync(e.argv[e.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
       const whole = readFileSync(RULE_FILE, 'utf8').trim();
       expect(whole).toMatch(/ESCALATE: <lane>/);
       expect(prompt.endsWith(whole)).toBe(true);
       expect(prompt.indexOf('ESCALATE: <lane>')).toBeGreaterThan(prompt.indexOf('CONSULTING THE ADVISOR'));
       const c = f.run({ ...TEAM, OMC_TEAM_ROLE: 'code-reviewer' }, ['--model', 'sonnet'], { script: join(copy, 'provider-worker.cjs') });
       expect(c.argv).not.toContain('--append-system-prompt');
+      expect(c.argv).not.toContain('--append-system-prompt-file');
     });
   });
 

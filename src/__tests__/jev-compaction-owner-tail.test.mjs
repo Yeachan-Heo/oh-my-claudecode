@@ -338,10 +338,16 @@ describe('OWNER_TAIL: the usage of every request, also of the decisions that wer
     expect(record.cost_basis).toBe('reported');
   });
 
-  it('without the usage switch the record gains no field when the compaction is decided again', async () => {
+  it('without the usage switch the record still names the model of every request when the compaction is decided again', async () => {
     const record = compactRecord(await run({ OMC_JEV_COMPACT_JEV_USAGE: undefined }));
     expect(record).toHaveProperty('owner_tail');
-    expect(record).not.toHaveProperty('jev_usage');
+    expect(record.jev_usage?.length).toBeGreaterThan(0);
+    for (const entry of record.jev_usage) {
+      expect(typeof entry.model === 'string' || entry.model === null).toBe(true);
+      expect(entry.input_tokens).toBeNull();
+      expect(entry.output_tokens).toBeNull();
+      expect(entry.cost_usd).toBeNull();
+    }
     expect(record).not.toHaveProperty('cost_basis');
   });
 });

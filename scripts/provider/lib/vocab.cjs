@@ -88,6 +88,7 @@ function signalExitCode(signalNumber) {
 const WORKER_EVENT_RESULTS = Object.freeze({
   ABORTED_NO_KEY: 'aborted-no-key',
   ABORTED_QUOTA: 'aborted-quota',
+  ABORTED_PROJECT_SETTINGS: 'aborted-project-settings',
   ABORTED_BAD_CONFIG: 'aborted-bad-config',
   ABORTED_NO_ROLE: 'aborted-no-role',
   ABORTED_NO_SLOT: 'aborted-no-slot',
