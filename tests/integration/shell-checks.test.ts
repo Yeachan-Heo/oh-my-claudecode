@@ -283,6 +283,13 @@ describe('shell checks: tokenizer', () => {
       expect(ms, `${label}: ${Math.round(ms)} ms`).toBeLessThan(2000);
     }
     expect(lib.tokenizeBash('$('.repeat(15000)).errors.some((e: { kind: string }) => e.kind === 'too-deep')).toBe(true);
+    // Closed groups of quotes and substitutions, nested: each level lexes its text once, so the input stays fast and the result is too-deep.
+    let nested = 'x=("a")';
+    for (let k = 0; k < 30; k++) nested = `x=("$(${nested})")`;
+    const started = process.hrtime.bigint();
+    const t = lib.tokenizeBash(nested);
+    expect(Number(process.hrtime.bigint() - started) / 1e6).toBeLessThan(2000);
+    expect(t.errors.some((e: { kind: string }) => e.kind === 'too-deep')).toBe(true);
   });
 });
 
@@ -294,12 +301,9 @@ describe('shell checks: helpers', () => {
     for (const text of no) expect(lib.ansiProducesCarriageReturn(text), text).toBe(false);
   });
 
-  it('reads the words of an array assignment inside a substitution for the carriage-return parser bug', () => {
-    // The array assignment is a group part and the detector walks its words, so the $'\r' in it is seen. The bash behaviour of this form is not measured here.
-    const command = 'echo "$(a) $(b a=($\'\\r\'))"';
-    const bug = lib.findCrParserBug(command);
-    expect(bug).not.toBeNull();
-    expect(command.slice(bug.start, bug.end)).toBe("$(b a=($'\\r'))");
+  it('does not extend the carriage-return refusal to the words of an array assignment (not measured on Git Bash)', () => {
+    // The measured forms are the substitutions and parameters of double quotes. A $'\r' inside a group is not refused.
+    expect(lib.findCrParserBug('echo "$(a) $(b a=($\'\\r\'))"')).toBeNull();
     expect(lib.findCrParserBug('echo "$(a) $(b a=(x))"')).toBeNull();
   });
 

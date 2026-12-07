@@ -264,6 +264,20 @@ describe('git-guardrails hook', () => {
     // Already blocked before this change; pinned because they are the assignment and redirection gaps of the brief.
     ["cat <<EOF\ndon't\nEOF\nx=$(git push origin main)", 'git push'],
     ["cat <<EOF\ndon't\nEOF\necho x > $(git push origin main)", 'git push'],
+    // A here-document inside a command substitution, and a here-document inside a here-document body: the inner text is read.
+    ['echo "$(cat <<EOF\nit\'s $(git push origin main)\nEOF\n)"', 'git push'],
+    ["cat <<B\nit's $(cat <<EOF\nx\nEOF\n)\nB\necho $(git push origin main)", 'git push'],
+    ["cat <<-EOF\n\tit's $(cat <<-B\n\t\tit's $(git push origin main)\n\t\tB\n\t)\n\tEOF", 'git push'],
+    ["echo $(cat <<-EOF\n\tit's $(git push origin main)\n\tEOF\n)", 'git push'],
+    // The apostrophe is data inside ${...} and $[...] in a here-document body and in a double-quoted string.
+    ["cat <<EOF\n${x:-it's $(git push origin main)}\nEOF", 'git push'],
+    ["cat <<EOF\n${x:-'$(git push origin main)'}\nEOF", 'git push'],
+    ['echo "${x:-it\'s $(git push origin main)}"', 'git push'],
+    ["cat <<EOF\n$[ \"]\" $(git push origin main) ]\nEOF", 'git push'],
+    ['echo "$(( "1" + $(git push origin main) ))"', 'git push'],
+    ['echo "$[ "1" + $(git push origin main) ]"', 'git push'],
+    // A nest deeper than the tokenizer limit is refused: the guard cannot read its end. The label names the reason.
+    [`cat <<EOF\ndon't\nEOF\necho ${'$('.repeat(65)}git push origin main${')'.repeat(65)}`, 'nest too deep to inspect'],
   ];
 
   it.each(destructive)('blocks %s', async (command, label) => {
@@ -330,6 +344,15 @@ describe('git-guardrails hook', () => {
     "cat <<'EOF'\nit's `git push origin main`\nEOF",
     "echo `cat <<'EOF'\nit's $(git push origin main)\nEOF\n`",
     "cat <<'EOF'\ndon't $(( $(git push origin main) ))\nEOF",
+    // The usual form of a commit message: a quoted here-document inside a command substitution inside double quotes.
+    "git commit -m \"$(cat <<'EOF'\nit's $(git push origin main)\nEOF\n)\"",
+    "echo \"$(cat <<'EOF'\nit's $(echo hi)\nEOF\n)\"",
+    // A quoted delimiter written in pieces is quoted too: bash removes the quotes of the delimiter word.
+    `cat <<E"O"F\nit's $(git push origin main)\nEOF`,
+    "cat <<$'EOF'\nit's $(git push origin main)\nEOF",
+    // The apostrophe in ${...} of a quoted body is data too: nothing is expanded there.
+    "cat <<'EOF'\n${x:-it's $(git push origin main)}\nEOF",
+    "cat <<\"EOF\"\n${x:-'$(git push origin main)'}\nEOF",
   ];
 
   it.each(allowed)('allows %s', async (command) => {
@@ -338,16 +361,25 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toBe('');
   });
 
-  it('allows a substitution nest deeper than the tokenizer limit when it holds no git command', async () => {
+  // A text nested past the tokenizer limit is refused whatever it holds: the guard cannot read its end, so it cannot tell.
+  it('refuses a substitution nest deeper than the tokenizer limit even when it holds no git command', async () => {
     const result = await runHook(`echo ${'$('.repeat(70)}true${')'.repeat(70)}`, enabled);
-    expect(result.code).toBe(0);
-    expect(result.stderr).toBe('');
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "nest too deep to inspect"');
   });
 
-  it('blocks git push in a substitution nest deeper than the tokenizer limit', async () => {
+  it('refuses a substitution nest deeper than the tokenizer limit that holds git push', async () => {
     const result = await runHook(`echo ${'$('.repeat(70)}git push${')'.repeat(70)}`, enabled);
     expect(result.code).toBe(2);
-    expect(result.stderr).toContain('blocked "git push"');
+    expect(result.stderr).toContain('blocked "nest too deep to inspect"');
+  });
+
+  // The apostrophe of a here-document body hides the rest of the line from the splitter, so only the second detector can see
+  // the nest. It must refuse it too, with the same label, instead of letting it through.
+  it('refuses a too-deep nest behind an apostrophe in an unquoted here-document body', async () => {
+    const result = await runHook(`cat <<EOF\ndon't\nEOF\necho ${'$('.repeat(65)}git push origin main${')'.repeat(65)}`, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "nest too deep to inspect"');
   });
 
   it('registers the guard script as the Bash PreToolUse hook with a five-second timeout', () => {

@@ -151,6 +151,52 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash('echo "x').errors).toEqual([{ kind: 'unterminated', what: '"', start: 5 }]);
   });
 
+  it('reads the expansions of an arithmetic expansion, a group and a backtick text into their parts', () => {
+    const word = (src: string) => tokenizeBash(src).tokens[1].parts[0];
+    expect(word('echo $((1 + $(a)))')).toMatchObject({ kind: 'arith', parts: [{ kind: 'cmdsub' }] });
+    expect(word('echo $[$(a)]')).toMatchObject({ kind: 'arith', parts: [{ kind: 'cmdsub' }] });
+    expect(tokenizeBash('(( $(a) ))').tokens[0].parts[0]).toMatchObject({ kind: 'arith', parts: [{ kind: 'cmdsub' }] });
+    expect(tokenizeBash('x=($(a))').tokens[0].parts[1]).toMatchObject({ kind: 'group', closed: true, parts: [{ kind: 'cmdsub' }] });
+    const back = tokenizeBash('echo `cat <<EOF\nhi\nEOF\n`').tokens[1].parts[0];
+    expect(back).toMatchObject({ kind: 'backtick' });
+    expect(back.heredocs).toHaveLength(1);
+  });
+
+  it('keeps the quotes of an array assignment inside its group once, and an unclosed group has no parts', () => {
+    const group = tokenizeBash("x=(\"a\" 'b' $(c))").tokens[0].parts[1];
+    expect(group.parts.map((p: Part) => p.kind)).toEqual(['double', 'single', 'cmdsub']);
+    expect(tokenizeBash('x=(a').tokens[0].parts[1]).not.toHaveProperty('parts');
+  });
+
+  it('reads the quotes of ${...} as data in a here-document body and as quotes elsewhere', () => {
+    const inBody = tokenizeBash("cat <<EOF\n${x:-it's $(git push)}\nEOF").heredocs[0].parts;
+    expect(inBody.some((p: Part) => p.kind === 'param')).toBe(true);
+    const param = inBody.find((p: Part) => p.kind === 'param');
+    expect(param.parts.map((p: Part) => p.kind)).toContain('cmdsub');
+    const bare = tokenizeBash("echo ${x:-'$(git push)'}").tokens[1].parts[0];
+    expect(bare.parts.map((p: Part) => p.kind)).toEqual(['lit', 'single']);
+  });
+
+  it('ends $[...] at the bracket that is not inside a quote or a substitution', () => {
+    const t = tokenizeBash('echo $[ "]" $(echo ]) ] tail');
+    const arith = t.tokens[1].parts[0];
+    expect(arith).toMatchObject({ kind: 'arith', closed: true });
+    expect(arith.text).toBe(' "]" $(echo ]) ');
+    expect(t.errors).toEqual([]);
+  });
+
+  it('takes a nest of substitutions past the tokenizer limit as too-deep, and reads the same text lexed once', () => {
+    const deep = tokenizeBash(`echo ${'$('.repeat(65)}x${')'.repeat(65)}`);
+    expect(deep.errors.some((e: { kind: string }) => e.kind === 'too-deep')).toBe(true);
+    // A group of quotes and substitutions, repeated at each level: the scan must not repeat the work of the level below.
+    let src = 'x=("a")';
+    for (let k = 0; k < 30; k++) src = `x=("$(${src})")`;
+    const started = Date.now();
+    const t = tokenizeBash(src);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(t.errors.some((e: { kind: string }) => e.kind === 'too-deep')).toBe(true);
+  });
+
   it('splits PowerShell at the separators outside its quotes', () => {
     expect(psSubcommands(tokenizePowerShell("ssh h 'a;b'; ls"))).toEqual([['ssh', 'h', 'a;b'], ['ls']]);
   });

@@ -28,8 +28,8 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together: a run o
 //          { kind: 'arith', text, start, end, closed, parts }      $((...)), $[...], ((...)); parts: the expansions in the text
 //          { kind: 'backtick', text, tokens, heredocs, start, end, closed }  `...` (tokens and heredocs of the text after \` \\ \$
 //                                                                  unescaping; their offsets are relative to that unescaped text, not to src)
-//          { kind: 'group', text, start, end, closed, parts }      extglob @(...) and array assignment a=(...); parts: the expansions
-//                                                                  of the words inside a closed group (not set when it is unclosed)
+//          { kind: 'group', text, start, end, closed, parts }      extglob @(...) and array assignment a=(...); parts: the quotes and
+//                                                                  expansions inside a closed group, read in its one scan (not set when it is unclosed)
 //   heredoc: { delimiter, quoted, strip, start, end, body, terminated, nested, redirStart, parts? } (body = text between the
 //          operator line and the closing line, start/end index it in src; parts: expansions of an unquoted body, offsets in src)
 //   errors: [{ kind: 'unterminated' | 'too-deep', what?, start }]
@@ -229,7 +229,7 @@ class BashLexer {
       if (c === '`') { flush(); parts.push(this.backtick()); continue; }
       if (c === '$') {
         const at = this.i;
-        const p = this.dollar();
+        const p = this.dollar(true);
         if (p) { flush(at); parts.push(p); continue; }
       }
       if (!lit) lit = { kind: 'lit', start: this.i };
@@ -361,7 +361,7 @@ class BashLexer {
   }
 
   // $(...), $((...)), $[...], ${...}, $name, $1, $@ ... at this.i (a '$'); null for a lone '$'.
-  dollar() {
+  dollar(quoted = false) {
     const s = this.s;
     const start = this.i;
     const d = s[this.i + 1];
@@ -379,19 +379,8 @@ class BashLexer {
       if (closed) this.i++;
       return { kind: 'cmdsub', tokens: inner.tokens, start, end: this.i, closed };
     }
-    if (d === '[') {
-      let depth = 0;
-      let j = this.i + 2;
-      for (; j < this.n; j++) {
-        if (s[j] === '[') depth++;
-        else if (s[j] === ']') { if (depth === 0) break; depth--; }
-      }
-      const closed = j < this.n;
-      if (!closed) this.errors.push({ kind: 'unterminated', what: '$[', start });
-      this.i = closed ? j + 1 : this.n;
-      return { kind: 'arith', text: s.slice(start + 2, Math.min(j, this.n)), start, end: this.i, closed, parts: this.arithParts(start + 2, Math.min(j, this.n)) };
-    }
-    if (d === '{') return this.brace();
+    if (d === '[') return this.bracket(quoted);
+    if (d === '{') return this.brace(quoted);
     if (d !== undefined && /[A-Za-z_]/.test(d)) {
       let j = this.i + 2;
       while (j < this.n && /[A-Za-z0-9_]/.test(s[j])) j++;
@@ -422,23 +411,87 @@ class BashLexer {
     return -1;
   }
 
-  // ${...} with nested quotes and expansions; this.i at '$'.
-  brace() {
+  // ${...} (this.i at the '$'). quoted: the text is in double quotes or in a here-document body, where a single quote is data.
+  brace(quoted) {
     const s = this.s;
     const start = this.i;
     if (!this.enter()) return { kind: 'param', text: s.slice(start, this.n), start, end: this.n, parts: [], closed: false };
     try {
       this.i += 2;
-      const parts = [];
-      let lit = null;
-      const flush = (end = this.i) => { if (lit) { lit.end = end; lit.text = s.slice(lit.start, end); parts.push(lit); lit = null; } };
+      const { parts, closed } = this.matched('}', null, quoted);
+      if (!closed) this.errors.push({ kind: 'unterminated', what: '${', start });
+      return { kind: 'param', text: s.slice(start, this.i), start, end: this.i, parts, closed };
+    } finally {
+      this.leave();
+    }
+  }
+
+  // $[...] (this.i at the '$'): read like ${...}, with the brackets counted, so the ']' that ends it is the one that is not inside
+  // a quote, an expansion or a nested [...].
+  bracket(quoted) {
+    const s = this.s;
+    const start = this.i;
+    if (!this.enter()) return { kind: 'arith', text: s.slice(start, this.n), start, end: this.n, closed: false, parts: [] };
+    try {
+      this.i += 2;
+      const { parts, closed } = this.matched(']', '[', quoted);
+      if (!closed) this.errors.push({ kind: 'unterminated', what: '$[', start });
+      return { kind: 'arith', text: s.slice(start + 2, closed ? this.i - 1 : this.n), start, end: this.i, closed, parts };
+    } finally {
+      this.leave();
+    }
+  }
+
+  // The parts of the text from this.i up to the closing character, which is consumed (closed: true). open is the character that
+  // nests (a '[' for $[...], null for ${...}). quoted: a single quote is data, as in double quotes and here-document bodies.
+  // Unclosed: closed: false, and this.i is at the end of the text.
+  matched(close, open, quoted) {
+    const s = this.s;
+    const parts = [];
+    let lit = null;
+    let depth = 0;
+    const flush = (end = this.i) => { if (lit) { lit.end = end; lit.text = s.slice(lit.start, end); parts.push(lit); lit = null; } };
+    while (this.i < this.n) {
+      const c = s[this.i];
+      if (c === close && depth === 0) {
+        flush();
+        this.i++;
+        return { parts, closed: true };
+      }
+      if (c === '\\') { if (!lit) lit = { kind: 'lit', start: this.i }; this.i = Math.min(this.n, this.i + 2); continue; }
+      if (c === "'" && !quoted) { flush(); parts.push(this.single()); continue; }
+      if (c === '"') { flush(); parts.push(this.double(false)); continue; }
+      if (c === '`') { flush(); parts.push(this.backtick()); continue; }
+      if (c === '$') {
+        if (!quoted && s[this.i + 1] === "'") { flush(); parts.push(this.ansi()); continue; }
+        const at = this.i;
+        const p = this.dollar(quoted);
+        if (p) { flush(at); parts.push(p); continue; }
+      }
+      if (c === open) depth++;
+      else if (c === close) depth--;
+      if (!lit) lit = { kind: 'lit', start: this.i };
+      this.i++;
+    }
+    flush();
+    return { parts, closed: false };
+  }
+
+  // (...) glued to a word: extglob pattern or array assignment. One scan: the quotes and expansions inside are read as parts
+  // while the bracket depth is counted, so each text is lexed once, whatever the nesting.
+  balancedGroup() {
+    const s = this.s;
+    const start = this.i;
+    if (!this.enter()) return { kind: 'group', text: s.slice(start, this.n), start, end: this.n, closed: false };
+    const parts = [];
+    let lit = null;
+    let depth = 0;
+    const flush = (end = this.i) => { if (lit) { lit.end = end; lit.text = s.slice(lit.start, end); parts.push(lit); lit = null; } };
+    try {
+      this.i++;
       while (this.i < this.n) {
         const c = s[this.i];
-        if (c === '}') {
-          flush();
-          this.i++;
-          return { kind: 'param', text: s.slice(start, this.i), start, end: this.i, parts, closed: true };
-        }
+        if (c === ')' && depth === 0) break;
         if (c === '\\') { if (!lit) lit = { kind: 'lit', start: this.i }; this.i = Math.min(this.n, this.i + 2); continue; }
         if (c === "'") { flush(); parts.push(this.single()); continue; }
         if (c === '"') { flush(); parts.push(this.double(false)); continue; }
@@ -449,62 +502,26 @@ class BashLexer {
           const p = this.dollar();
           if (p) { flush(at); parts.push(p); continue; }
         }
+        if (c === '(') depth++;
+        else if (c === ')') depth--;
         if (!lit) lit = { kind: 'lit', start: this.i };
         this.i++;
       }
       flush();
-      this.errors.push({ kind: 'unterminated', what: '${', start });
-      return { kind: 'param', text: s.slice(start, this.n), start, end: this.n, parts, closed: false };
+      const closed = this.i < this.n && s[this.i] === ')';
+      if (closed) this.i++;
+      else this.errors.push({ kind: 'unterminated', what: '(', start });
+      const group = { kind: 'group', text: s.slice(start, this.i), start, end: this.i, closed, parts: closed ? parts : undefined };
+      return group;
     } finally {
       this.leave();
     }
-  }
-
-  // (...) glued to a word: extglob pattern or array assignment; quotes inside are skipped as units.
-  balancedGroup() {
-    const s = this.s;
-    const start = this.i;
-    let depth = 0;
-    let j = this.i;
-    while (j < this.n) {
-      const c = s[j];
-      if (c === '\\') { j += 2; continue; }
-      if (c === "'") { const k = s.indexOf("'", j + 1); j = k < 0 || k >= this.n ? this.n : k + 1; continue; }
-      if (c === '"') { const save = this.i; this.i = j; this.double(false); j = this.i; this.i = save; continue; }
-      if (c === '(') depth++;
-      else if (c === ')') { depth--; if (depth === 0) { j++; break; } }
-      j++;
-    }
-    const closed = depth === 0;
-    this.i = Math.min(j, this.n);
-    if (!closed) this.errors.push({ kind: 'unterminated', what: '(', start });
-    const group = { kind: 'group', text: s.slice(start, this.i), start, end: this.i, closed };
-    if (closed) group.parts = this.groupParts(start + 1, this.i - 1);
-    return group;
   }
 
   // Expansions of an arithmetic expression (text start..end of src): bash runs the $(...) and `...` in it before it evaluates.
   arithParts(start, end) {
     if (!this.enter()) return [];
     try { return this.bodyParts(start, end); } finally { this.leave(); }
-  }
-
-  // Expansions of the words inside a closed group (a=(...), @(...)): they run, but the words themselves are data, not commands.
-  groupParts(start, end) {
-    if (!this.enter()) return [];
-    const save = { n: this.n, i: this.i, pending: this.pending };
-    this.n = end;
-    this.i = start;
-    this.pending = [];
-    try {
-      const { tokens } = this.list(false);
-      return tokens.flatMap((t) => (t.type === 'word' ? t.parts : []));
-    } finally {
-      this.n = save.n;
-      this.i = save.i;
-      this.pending = save.pending;
-      this.leave();
-    }
   }
 }
 

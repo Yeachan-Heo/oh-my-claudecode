@@ -621,10 +621,14 @@ function parsedSubcommands(source, tokens, heredocs = []) {
 // Each text is checked once per call. A text that appears twice (a bash -c string nested in a substitution) returns
 // null the second time, as it did the first time: a label would have ended the call. Without this, nested bash -c
 // strings double the work at every level.
+// A text nested deeper than the tokenizer goes (too-deep) is not read to its end, so the guard cannot tell whether a git command
+// sits in the part it did not read. It refuses such a text, as the /dev guard does: the label names the reason.
+const TOO_DEEP_LABEL = 'nest too deep to inspect';
 function parsedDestructiveLabel(command, seen = new Set()) {
   if (seen.has(command)) return null;
   seen.add(command);
   const parsed = tokenizeBash(command);
+  if (parsed.errors.some((e) => e.kind === 'too-deep')) return TOO_DEEP_LABEL;
   for (const words of parsedSubcommands(command, parsed.tokens, parsed.heredocs)) {
     const label = destructiveLabel(words);
     if (label) return label;

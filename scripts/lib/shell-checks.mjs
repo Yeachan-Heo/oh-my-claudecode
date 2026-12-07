@@ -147,9 +147,14 @@ export function ansiProducesCarriageReturn(text) {
 export function findCrParserBug(command, tokenized = tokenizeBash(command)) {
   const text = String(command ?? '');
   let found = null;
+  // The words of an array assignment or extglob group (group parts) are not read here: the measurement above covers the
+  // substitutions of double quotes and their parameters, and a group inside a substitution has not been measured on Git Bash.
   const hasCr = (unit) => {
     let cr = false;
-    const visit = (q) => { if (q.kind === 'ansi' && ansiProducesCarriageReturn(q.text)) cr = true; };
+    const visit = (q, ancestors) => {
+      if (ancestors.some((a) => a.kind === 'group')) return;
+      if (q.kind === 'ansi' && ansiProducesCarriageReturn(q.text)) cr = true;
+    };
     if (unit.kind === 'cmdsub') walkBashParts(unit.tokens, visit);
     else walkParts(unit.parts || [], visit);
     return cr;
