@@ -67,6 +67,7 @@ import {
   paneLooksReady,
   claudeDialogFocus,
   detectClaudeStartupDialog,
+  startupActivitySignal,
   type ClaudeStartupDialogKind,
   type PaneTrustPromptKind,
 } from "./pane-readiness.js";
@@ -5139,7 +5140,8 @@ export async function probeStartupPaneActivity(
 ): Promise<StartupPaneActivity> {
   if (!(await startupContextIsActive(context, options.attemptAlreadyFenced)))
     return "unknown";
-  if (await startupProviderExited(context)) return "dead";
+  const providerProcess = await observeWorkerLaunchProvider(context.attempt);
+  if (providerProcess === "dead") return "dead";
 
   const membership = await verifyTeamTargetOwnership({
     provider: context.ownership.provider,
@@ -5160,6 +5162,8 @@ export async function probeStartupPaneActivity(
     context.ownership.paneId,
     context.ownership.tmuxServerIdentity,
   );
+  if (copyMode === true && startupActivitySignal(context.provider) === "live_process")
+    return providerProcess === "alive" ? "busy" : "unknown";
   if (copyMode !== false) return "unknown";
 
   const observation = await capturePaneObservation(context.ownership.paneId, {
@@ -5171,6 +5175,8 @@ export async function probeStartupPaneActivity(
   if (!observation.ok) return "unknown";
   if (detectPaneTrustPromptKind(observation.captured, context.provider))
     return "idle";
+  if (startupActivitySignal(context.provider) === "live_process")
+    return providerProcess === "alive" ? "busy" : "unknown";
   return paneHasActiveTask(observation.captured, context.provider)
     ? "busy"
     : "idle";

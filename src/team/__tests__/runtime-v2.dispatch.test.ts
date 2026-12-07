@@ -581,7 +581,10 @@ describe('runtime v2 startup inbox dispatch', () => {
     });
   }
 
-  type RecoveryProvider = 'codex' | 'cursor';
+  type RecoveryProvider = 'codex' | 'cursor' | 'grok';
+
+  // A grok worker runs in prompt mode, so its descriptor ends with `-p <prompt>`.
+  const GROK_PROMPT_ARGS = ['--always-approve', '-p', 'Read your team inbox and start your assigned task.'];
 
   async function seedOwnerRecoveryFixture(
     provider: RecoveryProvider,
@@ -603,7 +606,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       provider,
       model: null,
       binary: `/usr/bin/${provider}`,
-      args: [],
+      args: provider === 'grok' ? GROK_PROMPT_ARGS : [],
     };
     const worker = {
       name: 'worker-1',
@@ -3758,6 +3761,56 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(retryCalls).toBe(0);
   });
 
+  it('gives a grok worker whose provider still runs one bounded engaged recheck', async () => {
+    vi.useFakeTimers();
+    const policy = getWorkerStartupEvidencePolicy('grok');
+    const startedAt = Date.now();
+    let hasEvidence = false;
+    setTimeout(() => { hasEvidence = true; }, 31_500);
+    const evidencePromise = settleStartupEvidence(
+      policy,
+      budgetMs => waitForStartupEvidenceBudget(async () => hasEvidence, budgetMs),
+      undefined,
+      async () => 'busy',
+    );
+    let settled = false;
+    void evidencePromise.finally(() => { settled = true; });
+
+    await vi.advanceTimersByTimeAsync(31_499);
+    expect(settled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(evidencePromise).resolves.toEqual({ settled: true, paneBusy: true });
+    expect(Date.now() - startedAt).toBe(31_500);
+    expect(policy).toMatchObject({
+      initialBudgetMs: 30_000,
+      engagedPaneRecheckBudgetMs: 30_000,
+      resubmitAttempts: 0,
+    });
+  });
+
+  it('fails a grok worker fast once its provider exits, without engaged grace', async () => {
+    vi.useFakeTimers();
+    const policy = getWorkerStartupEvidencePolicy('grok');
+    const startedAt = Date.now();
+    let providerExited = false;
+    setTimeout(() => { providerExited = true; }, 2_000);
+    const evidencePromise = settleStartupEvidence(
+      policy,
+      budgetMs => waitForStartupEvidenceBudget(async () => false, budgetMs, 250, async () => providerExited),
+      undefined,
+      async () => (providerExited ? 'dead' : 'busy'),
+    );
+    let settled = false;
+    void evidencePromise.finally(() => { settled = true; });
+
+    await vi.advanceTimersByTimeAsync(2_500);
+
+    expect(settled).toBe(true);
+    await expect(evidencePromise).resolves.toEqual({ settled: false, paneBusy: false });
+    expect(Date.now() - startedAt).toBeLessThan(3_000);
+  });
+
   it.each(['idle', 'unknown', 'dead'] as const)(
     'does not grant Cursor engaged grace for a %s pane or treat it as evidence',
     async activity => {
@@ -3996,6 +4049,76 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     },
   );
+
+  it('keeps a grok worker whose provider still runs alive for evidence at 31.5s without teardown', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    cwd = await mkdtempFixture('omc-runtime-v2-grok-engaged-late-');
+    await useActualModelContractLaunchBuilder();
+    mocks.autoStartupEvidence = false;
+    const evidenceWaitGate = deferred<void>();
+    const activityProbeGate = deferred<void>();
+    const evidenceWriteGate = deferred<void>();
+    mocks.startupProviderExited.mockImplementation(async () => {
+      evidenceWaitGate.resolve();
+      return false;
+    });
+    mocks.probeStartupPaneActivity.mockImplementation(async (context: {
+      attempt: { attempt_id: string; team_name: string; worker_name: string };
+    }) => {
+      setTimeout(() => {
+        void (async () => {
+          await mkdir(absPath(cwd, TeamPaths.workerDir(context.attempt.team_name, context.attempt.worker_name)), {
+            recursive: true,
+          });
+          await writeFile(absPath(cwd, TeamPaths.workerStatus(
+            context.attempt.team_name,
+            context.attempt.worker_name,
+          )), JSON.stringify({
+            state: 'working',
+            current_task_id: '1',
+            updated_at: new Date().toISOString(),
+            launch_attempt_id: context.attempt.attempt_id,
+          }), 'utf8');
+        })().then(evidenceWriteGate.resolve, evidenceWriteGate.reject);
+      }, 1_500);
+      activityProbeGate.resolve();
+      return 'busy';
+    });
+
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const startedAt = Date.now();
+    let startPromise: ReturnType<typeof startTeamV2> | undefined;
+    try {
+      startPromise = startTeamV2({
+        teamName: 'dispatch-team',
+        workerCount: 1,
+        agentTypes: ['grok'],
+        tasks: [{ subject: 'Dispatch test', description: 'Verify delayed grok startup evidence' }],
+        cwd,
+      });
+
+      await awaitGateOrRecoveryFailure(evidenceWaitGate.promise, startPromise, 'startup evidence wait');
+      await flushRealIo();
+      await vi.advanceTimersByTimeAsync(30_000);
+      await flushRealIo();
+      await awaitGateOrRecoveryFailure(activityProbeGate.promise, startPromise, 'startup activity probe');
+      await vi.advanceTimersByTimeAsync(1_500);
+      await awaitGateOrRecoveryFailure(evidenceWriteGate.promise, startPromise, 'startup evidence');
+      await flushRealIo();
+      await vi.advanceTimersByTimeAsync(250);
+
+      const runtime = await startPromise;
+      expect(runtime.startupFailures ?? []).toEqual([]);
+      expect(runtime.config.workers[0]?.assigned_tasks).toEqual(['1']);
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(31_500);
+      expect(mocks.probeStartupPaneActivity).toHaveBeenCalledTimes(1);
+      expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+      const requests = await listDispatchRequests('dispatch-team', cwd, { kind: 'inbox' });
+      expect(requests[0]).toMatchObject({ status: 'notified', last_reason: 'prompt_mode_worker_confirmed' });
+    } finally {
+      if (startPromise) await startPromise;
+    }
+  });
 
   it.each(['codex', 'cursor'] as const)(
     'rejects stale %s evidence during busy grace and fails closed within the bounded override',
@@ -4567,6 +4690,124 @@ describe('runtime v2 startup inbox dispatch', () => {
       });
     },
   );
+
+  // A grok replacement runs `grok -p` behind the recovery gate, so a recovery
+  // that owns work settles startup on the prompt-mode branch, with no inbox
+  // delivered to the pane.
+  async function startGrokOwnerRecovery(label: string, providerExited: () => boolean) {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    cwd = await mkdtempFixture(`omc-runtime-v2-owner-grok-${label}-`);
+    mocks.autoStartupEvidence = false;
+    const contract = await vi.importActual<typeof import('../model-contract.js')>('../model-contract.js');
+    modelContractMocks.isPromptModeAgent.mockImplementation(contract.isPromptModeAgent);
+    const fixture = await seedOwnerRecoveryFixture('grok', label);
+    await seedOwnedRecoveryTask(fixture.teamName);
+    configureOwnerPaneLifecycle();
+    const evidenceWait = deferred<void>();
+    mocks.startupProviderExited.mockImplementation(async () => {
+      evidenceWait.resolve();
+      return providerExited();
+    });
+
+    const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+    const startedAt = Date.now();
+    let settledAt: number | undefined;
+    const recovery = executeRecoverDeadWorkerV2Owner({
+      teamName: fixture.teamName,
+      cwd,
+      workerName: 'worker-1',
+      requestId: fixture.requestId,
+      instanceId: fixture.instanceId,
+    });
+    void recovery.finally(() => { settledAt = Date.now(); });
+    await awaitGateOrRecoveryFailure(evidenceWait.promise, recovery, 'grok recovery evidence wait');
+    await flushRealIo();
+    return { fixture, recovery, elapsedAtSettlement: () => settledAt === undefined ? undefined : settledAt - startedAt };
+  }
+
+  it('keeps a grok recovery whose provider still runs alive for current-attempt evidence at 31.5s', async () => {
+    const probeGate = deferred<void>();
+    const evidenceGate = deferred<void>();
+    configureOwnerEvidenceProbe('current', probeGate, evidenceGate);
+    const { fixture, recovery, elapsedAtSettlement } = await startGrokOwnerRecovery('late-evidence', () => false);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    await flushRealIo();
+    await awaitGateOrRecoveryFailure(probeGate.promise, recovery, 'grok recovery probe');
+    await vi.advanceTimersByTimeAsync(1_500);
+    await awaitGateOrRecoveryFailure(evidenceGate.promise, recovery, 'grok recovery evidence');
+    await flushRealIo();
+    await vi.advanceTimersByTimeAsync(250);
+
+    const result = await recovery;
+    expect(result).toMatchObject({ outcome: 'recovered', committed: true, oldPaneId: '%91', newPaneId: '%2' });
+    expect(elapsedAtSettlement()).toBeGreaterThanOrEqual(31_500);
+    expect(mocks.probeStartupPaneActivity).toHaveBeenCalledTimes(1);
+    expect(mocks.deliverStartupInbox).not.toHaveBeenCalled();
+    expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+    const launch = mocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2] as {
+      launchArgs: string[];
+      envVars: Record<string, string>;
+    };
+    expect(launch.launchArgs.at(-1)).toBe('--recovery-gate');
+    expect(JSON.parse(launch.envVars.OMC_RECOVERY_GATE_SPEC ?? '{}')).toMatchObject({
+      providerArgv: ['/usr/bin/grok', ...GROK_PROMPT_ARGS],
+    });
+    expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({ kind: 'final', outcome: 'succeeded' });
+  });
+
+  it('fails a grok recovery whose provider still runs without evidence only after the engaged recheck', async () => {
+    const probeGate = deferred<void>();
+    configureOwnerEvidenceProbe('none', probeGate, deferred<void>());
+    const { fixture, recovery, elapsedAtSettlement } = await startGrokOwnerRecovery('no-evidence', () => false);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    await flushRealIo();
+    await awaitGateOrRecoveryFailure(probeGate.promise, recovery, 'grok recovery probe');
+    await vi.advanceTimersByTimeAsync(29_999);
+    await flushRealIo();
+    expect(elapsedAtSettlement()).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+
+    const result = await recovery;
+    expect(result).toMatchObject({
+      outcome: 'failed',
+      committed: false,
+      error: 'runtime_owner_unavailable',
+      message: 'grok_startup_evidence_missing_pane_busy',
+    });
+    expect(elapsedAtSettlement()).toBe(60_000);
+    expect(mocks.probeStartupPaneActivity).toHaveBeenCalledTimes(1);
+    expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+    const persistedConfig = JSON.parse(await readFile(
+      absPath(cwd, TeamPaths.config(fixture.teamName)),
+      'utf8',
+    )) as { active_recovery?: { recovery_id?: string } };
+    expect(persistedConfig.active_recovery?.recovery_id).toBe(fixture.recoveryId);
+    expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final', outcome: 'succeeded' });
+  });
+
+  it('fails a grok recovery fast once its provider exits, before any startup budget runs out', async () => {
+    let providerExited = false;
+    mocks.probeStartupPaneActivity.mockImplementation(async () => (providerExited ? 'dead' : 'busy'));
+    const { fixture, recovery, elapsedAtSettlement } = await startGrokOwnerRecovery('provider-exited', () => providerExited);
+    setTimeout(() => { providerExited = true; }, 2_000);
+
+    await vi.advanceTimersByTimeAsync(2_500);
+    // waitFor moves the fake clock 10ms per check, so a 30s deadline cannot pass within its timeout.
+    await vi.waitFor(() => expect(elapsedAtSettlement()).toBeDefined(), { timeout: 5_000, interval: 10 });
+
+    expect(elapsedAtSettlement()).toBeLessThan(30_000);
+    await expect(recovery).resolves.toMatchObject({
+      outcome: 'failed',
+      committed: false,
+      error: 'runtime_owner_unavailable',
+      message: 'provider_exited',
+    });
+    expect(mocks.probeStartupPaneActivity).toHaveBeenCalledTimes(1);
+    expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+    expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final', outcome: 'succeeded' });
+  });
 
   it.each(['codex', 'cursor'] as const)(
     'fails closed at the restart pending-dispatch checkpoint for %s before notify or evidence polling',
