@@ -834,6 +834,11 @@ function foldMinute(path, token) {
   return { granted, ok: undefined };
 }
 
+/** The requests granted in the UTC minute of `now` by the fold of its file: the same count the limit uses. */
+export function grantedThisMinute(settings, now = Date.now()) {
+  return foldMinute(join(settings.dir, "rpm-" + minuteKey(now))).granted;
+}
+
 /**
  * Reserve one request in the current UTC minute. A request is refused without
  * writing anything when the minute already reached the point's threshold;

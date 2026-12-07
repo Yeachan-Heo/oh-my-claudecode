@@ -133,6 +133,15 @@ describe('collectJevStatus', () => {
     expect(renderJevStatus(collectJevStatus(env, NOW))).toContain('Requests this UTC minute: 3 of 60');
   });
 
+  it('counts the requests the limit granted, not the lines: a line refused at a lower threshold takes no slot', () => {
+    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_MAX_RPM: '60' });
+    const settings = breakerSettings(env, ENDPOINT, KEY);
+    expect(settings).toBeDefined();
+    mkdirSync(settings!.dir, { recursive: true });
+    writeFileSync(join(settings!.dir, `rpm-${minuteKey(NOW)}`), 'a1 60\nb2 60\nc3 1\n');
+    expect(collectJevStatus(env, NOW).requestsThisMinute).toEqual({ count: 2, limit: 60 });
+  });
+
   it('has no request count and says so when OMC_JEV_MAX_RPM is not set', () => {
     const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW);
     expect(status.requestsThisMinute).toBeNull();

@@ -6,9 +6,9 @@
  * of shadow.jsonl. It sends no request and never prints the API key, only whether one is set.
  */
 
-import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
-import { breakerSettings, minuteKey, readBreaker } from '../../../scripts/lib/jev-breaker.mjs';
+import { breakerSettings, grantedThisMinute, readBreaker } from '../../../scripts/lib/jev-breaker.mjs';
 import { ACTIVATED_POINTS, NAMED_ONLY_POINTS, parseJevConfig, pointState, type JevConfig } from '../../hooks/jev/config.js';
 import { JUDGMENT_POINTS } from '../../hooks/jev/points.js';
 import { JEV_POINTS } from '../../../scripts/lib/jev-points.mjs';
@@ -50,7 +50,7 @@ export interface JevStatus {
     /** The open breaker and the time it closes (ISO, UTC). */
     open: { until: string; reason: string } | null;
   };
-  /** Reservations of the request limit in the current UTC minute; null without OMC_JEV_MAX_RPM. */
+  /** Requests the limit granted in the current UTC minute (the fold of its file); null without OMC_JEV_MAX_RPM. */
   requestsThisMinute: { count: number; limit: number } | null;
   /** The last row of the shadow log that is a degraded call (Jev failed and the twin decided). */
   lastError: { ts: string; point: string; detail: string } | null;
@@ -123,18 +123,6 @@ function readLogRows(path: string): LogRow[] {
   }
 }
 
-/** Lines of a per-minute reservation file: one `<token> <threshold>` line per reservation (see scripts/lib/jev-breaker.mjs). */
-function countReservations(path: string): number {
-  try {
-    return readFileSync(path, 'utf8').split('\n').filter((line) => {
-      const [token, threshold] = line.split(' ');
-      return Boolean(token) && threshold !== undefined;
-    }).length;
-  } catch {
-    return 0;
-  }
-}
-
 function describeFailure(row: LogRow): string {
   const error = row.error;
   if (error !== null && typeof error === 'object' && typeof (error as { kind?: unknown }).kind === 'string') {
@@ -167,9 +155,7 @@ export function collectJevStatus(env: NodeJS.ProcessEnv = process.env, now: numb
       enabled: settings?.breaker === true,
       open: open ? { until: new Date(open.until).toISOString(), reason: open.reason } : null,
     },
-    requestsThisMinute: settings && limit !== undefined
-      ? { count: countReservations(join(settings.dir, 'rpm-' + minuteKey(now))), limit }
-      : null,
+    requestsThisMinute: settings && limit !== undefined ? { count: grantedThisMinute(settings, now), limit } : null,
     lastError: failed ? { ts: String(failed.ts ?? ''), point: String(failed.point ?? ''), detail: describeFailure(failed) } : null,
   };
 }
