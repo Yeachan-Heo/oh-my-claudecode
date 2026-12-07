@@ -115,3 +115,27 @@ name, the project profile replaces the entire user profile rather than merging i
 fields. Environment variables do not define or replace workflow profiles.
 
 When no profiles are configured, `/autopilot` keeps its existing behavior.
+
+## Jev variables in the `env` block
+
+Jev reads the variables below from the process environment. Put them in the `env` block of the Claude Code settings file so that every session sees them; Claude Code reads that block once, at session start. The judgment points and the complete variable list are in `docs/HOOKS.md`.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `TYPESAFE_API_KEY` | none | Key sent as a bearer token. A key alone sends nothing: a point must be enabled through `OMC_JEV`. |
+| `OMC_JEV` | unset (no point runs) | `off` switches every point off. A comma-separated list of points turns them on in shadow mode; `point:active` makes one active. `all` enables every point except `compaction`, `delegation` and `session-routing`, which need their own entry. Unknown names are ignored. |
+| `OMC_JEV_ENDPOINT` | `https://api.typesafe.ai/v1/systemone` | Address of the Jev API. `omc doctor jev` probes it only when it is https or a loopback host (`localhost`, `127.0.0.1`, `[::1]`). |
+| `OMC_JEV_MODEL` | `jev-latest` | Model named in each request. Pin a version when a threshold was tuned to one version. |
+| `OMC_JEV_TIMEOUT_MS` | `2000` | Timeout of one call, in milliseconds. The doctor's probe uses the same value. |
+| `OMC_JEV_MAX_REQUESTS` | `0` (no limit) | Request cap of one process. |
+| `OMC_JEV_BREAKER` | off | `1` turns on the circuit breaker shared by every process of the machine. After a 429 or 5xx response it holds requests back for 60 seconds, and after 401, 402 or 403 for 600 seconds, unless the response gives a usable `Retry-After` (capped at 1800 seconds). |
+| `OMC_JEV_MAX_RPM` | none (no limit) | Requests per UTC minute for the whole machine, by point priority. |
+| `OMC_JEV_BREAKER_DIR` | `~/.omc/state/jev/breaker` | Replaces the breaker's state directory; meant for tests. |
+| `OMC_JEV_LOG_DIR` | `state/jev` under the OMC root | Directory of the Jev logs, including `shadow.jsonl`. |
+| `OMC_JEV_LOG_MAX_MB` | unset (no rotation) | Size limit in MiB of each Jev log file; a larger file is renamed before the next append. |
+| `OMC_JEV_QUIET` | unset | `1` silences the stderr warnings about these variables. |
+
+### Commands that read these variables
+
+- `omc jev status [--json]` prints the state of each point (`off`, `shadow` or `active`), the breaker and whether it is open, the requests counted in the current UTC minute, the endpoint, the requested model and the last served model, and the last degraded row of the shadow log. It reads files only and sends no request. It shows whether the key is set, never its value.
+- `omc doctor jev [--json]` checks the key, the enabled points, the endpoint and the model. It sends one probe request, with a fixed question and no user data, and only when a key is set, Jev is not off, a point is enabled and the endpoint is https or a loopback host. The response body is discarded. A failed probe is a warning; the exit code is 1 only when the configuration cannot be read.
