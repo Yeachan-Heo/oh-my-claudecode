@@ -308,7 +308,7 @@ PUNCTUATION = '();<>|&\n'
 
 SHELL_KEYWORDS = frozenset({'if', 'then', 'else', 'elif', 'fi', 'while', 'until', 'do', 'done', '!', '{', '}'})   # words that stand before the command of a simple command
 BRANCH_WORDS = frozenset({'then', 'else', 'elif', 'do', 'case', 'for', 'select'})   # the words that start a branch, a case, a loop body, or the list of a `for` or `select` (its body may run zero times): what stands after them in the command may not run, so no assignment and no `cd` from there on settles anything
-SHELL_GROUPING = frozenset({'case', 'esac', 'function', 'time', 'coproc', '!'})   # words that group or time a command, or define one: a simple command with one of them may run its cd in a way the scan does not follow
+SHELL_GROUPING = frozenset({'esac', 'function', 'time', 'coproc'})   # words that group or time a command, or define one: a simple command with one of them may run its cd in a way the scan does not follow (`case` and `!` are in BRANCH_WORDS and SHELL_KEYWORDS)
 SHELL_WRAPPERS = frozenset({'exec', 'command', 'env', 'time', 'nohup'})   # words that run the word after them (and its options)
 CHDIR_WORDS = frozenset({'-C', '--directory', '--chdir'})   # options of a wrapper that change the working directory of the command it runs (`--directory=DIR` and `--chdir=DIR` too); `cd` and `pushd` change that of the shell: together the only constructs that tell where a relative path is run from
 
@@ -608,6 +608,16 @@ def join_continuations(command):
     return re.sub(r'(?<!\\)((?:\\\\)*)\\\n', r'\1', command)
 
 
+CD_TEXT = re.compile(r'(?:[A-Za-z0-9_./=:,+@%~;\t \n-]|&&)*')   # the text that a cd is read as it stands: words of these characters, blanks, new lines, `;` and `&&`; a quote, an escape, `$`, `#`, a brace, a parenthesis, a redirection, a lone `&` or `|`, `*`, `?`, `[`, `]`, `!`, a carriage return or any other character ends it
+
+
+def shell_lexer(text):
+    """The lexer of the words of a command: shlex, with a blank that is a space or a tab, each run of PUNCTUATION characters an operator, and no comment."""
+    lex = shlex.shlex(text, posix=True, punctuation_chars=PUNCTUATION)
+    lex.whitespace, lex.whitespace_split, lex.commenters = ' \t', True, ''
+    return lex
+
+
 def command_tokens(command, quoted=False):
     """The words and the operators of a command as the shell splits them (shlex), None for a command with a NUL character or one that cannot be
     parsed. Raises ScanIncomplete past MAX_COMMAND_CHARS or MAX_COMMAND_WORDS: a prefix would pass for the whole command."""
@@ -621,8 +631,7 @@ def command_tokens(command, quoted=False):
         if not quoted:   # the text of a quoted word is not told apart from data (`echo "a #b file"`), so no comment is removed from it
             text = ENTRY.strip_comments(text)
         try:
-            lex = shlex.shlex(text, posix=True, punctuation_chars=PUNCTUATION)
-            lex.whitespace, lex.whitespace_split, lex.commenters = ' \t\r', True, ''
+            lex = shell_lexer(text)
             found = []
             for token in lex:
                 found.append(token)
@@ -636,6 +645,17 @@ def command_tokens(command, quoted=False):
             continue
         tokens = found if tokens is None else tokens + [t for t in found if t not in tokens]
     return tokens
+
+
+def cd_text_words(command):
+    """How many words and operators that command_tokens gives the command lie in its raw text before the first character that CD_TEXT does not
+    match: a cd whose operand is among them stands in text that the shell reads as it is. The last one does not count when a character that
+    CD_TEXT does not match follows it directly (`cd D'x'`, `;(`): that character may go on with it."""
+    text = command[:CD_TEXT.match(command).end()]
+    found = list(shell_lexer(text))
+    if len(text) < len(command) and not text.endswith((' ', '\t')):
+        found = found[:-1]
+    return len(found)
 
 
 PARAMETER = re.compile(r'\$(?:(\w+)|\{(\w+)(?:(:?[-=+?]|%%?|##?)([^{}]*))?\}|\{#(\w+)\})')   # $NAME, ${NAME}, ${NAME:-word} (also -, =, :=, +, :+, ?, :?, % and %%, # and ##), ${#NAME}
@@ -834,6 +854,11 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 words = []
         words.append(token)   # an operator is a candidate too: shlex does not tell a quoted `;` (a script operand, `python3 ';'`) from the operator, so no word is left out
     simple.append(words)
+    starts, at = [], 0   # the index in tokens of the first word of each simple command
+    for words in simple:
+        starts.append(at)
+        at += len(words)
+    clean = cd_text_words(command)   # the words and operators that stand in the text before the first character that CD_TEXT does not match: a cd whose operand is among them is read as it stands
     found = []
     assigned = {n: [own_value(n, x) for x in v] for n, v in (values or {}).items()}   # the NAME=value words of the whole command (and of the command it is quoted in)
     given_path = [os.path.expanduser(os.path.expandvars(d)) for v in assigned.get('PATH', []) for variant in parameter_variants(v, assigned) for d in variant.split(os.pathsep)]   # the PATH that settings.json gives the hook processes: the guard does not have it, the shell of the hook looks a bare word up there
@@ -855,7 +880,6 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 if m.group(3) in (':=', '='):   # ${NAME:=word} and ${NAME=word} assign NAME for the words that follow: the word is a value of NAME in the whole command, as an assignment is
                     if own_value(m.group(2), m.group(4)) not in assigned.setdefault(m.group(2), []):
                         assigned[m.group(2)].append(own_value(m.group(2), m.group(4)))
-    branched = []   # for each simple command: whether a branch word came before it (below), which the `cd` rule of moved_at reads too
     settled_at = []   # for each simple command, for each word and once more after the last: the names that have a value for the whole command at that place, in the order of the words (the settings, an assignment that stands alone or after export, declare, typeset, readonly or local, and ${NAME:=word} count from the word after theirs on, but only in a simple command that stands first or after `;` or a new line, that no pipe or `&` follows and that no `then`, `else`, `elif`, `do` or `case` has come before in the command, `unset NAME` takes the name away from the next command on): `"$A"; A=/x` runs the A of the session, `A=/x; "$A"` does not, and neither does `false && A=/x; "$A"` or `if false; then A=/x; fi; "$A"`. The operators around the simple command and those five words are read, no other word of control flow and no reachability: from the first of them on nothing settles a name (the branch or the body may not run, and the command does not tell where it ends), so an assignment after the `fi` or `done` that closes it counts as not made too
     branch = False   # set at the first `then`, `else`, `elif`, `do` or `case` that starts a simple command, and for the rest of the command: it does not tell where the branch ends
     for k, words in enumerate(simple):
@@ -878,17 +902,15 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             settled.discard('PATH')   # what they run may give PATH a value that no word here shows, and a bare PATH word is a name that a loop or a builtin may set: after them no PATH is known
         row.append(frozenset(settled))
         settled_at.append(row)
-        branched.append(branch)
     heredoc = any(re.search(r'(?<!<)<<(?!<)', token) for token in tokens)   # a here-document: its text is read here as words, but the shell does not run it as the commands it looks like (a cd in it is no move, a PATH= in it is no PATH)
     code_later = defined or heredoc or any(token in ('while', 'until', 'for', 'select') for token in tokens) or any('()' in token or token in ('function', 'trap', 'alias') for token in tokens) or any(a == '(' and b == ')' for a, b in zip(tokens, tokens[1:]))   # code that the shell runs at a later point than its place in the text (a function body, a trap, an alias, a here-document's text): a bare name in such a command is looked up on a PATH that the text does not show; a loop (`while`, `until`, `for`, `select`) runs its text again, where a PATH or a directory that one pass changes is not the one of the next
     defines = code_later or any(token in DEFINERS for token in tokens) or any(unknown_run(words) for words in simple)   # a function, a trap, an alias, eval or source of the command (a `()` in a word too, `( )` as two words), or a program that the scan cannot read: one of them may cd or define a function that cds at any later point, so no cd of the command counts
     # The cd rule is an allow-list. A cd moves the directory of the scan as a known one only when every word before it is a plain simple
     # command. The boundaries allowed between them are `;`, a new line (also `;\n`, `&&\n`, which the lexer makes one token) and `&&`, and
     # `&&` only after a cd that is itself known (`cd a && cd b`); a keyword, a brace, a parenthesis, `|`, `||`, `|&` or `&` anywhere before the cd,
-    # in any simple command, makes the cd unknown. A quoted or escaped operator character (`';'`, `\;`), in the command as written or in its
-    # decoded form (`$'\x3b'`), makes every boundary of the command unknown: the lexer hands those words out as operators.
-    loose = any(re.search(r"""(['"])[;&|()<>\n]+\1|\\[;&|()<>\n]|\$\{[^}'"]*[;&|()<>\n]""", text) for text in dict.fromkeys([command, decode_ansi_c(command)]))   # (a `${` whose `}` comes after an operator character is a parameter that the lexer cuts: `${X:-; cd D;}`)
-    loose = loose or (any(t.startswith('#') for t in tokens) and any(s in command for s in ('`', "$'", '<<')))   # (a comment that strip_comments does not remove, after a backquote, `$'` or `<<`, may hold a cd the shell never runs: `echo '`' # x; cd D`, so every boundary is unknown)
+    # in any simple command, makes the cd unknown. The raw text of the command up to the operand of the cd must be CD_TEXT (cd_text_words, `clean`):
+    # a quote, an escape, `$`, `#` or any other character before it or in the operand (`echo ';' cd D`, `echo '`' # x; cd D`, `${X:-; cd D;}`,
+    # `cd "$D"`) makes the cd unknown, because the lexer may cut words there that the shell does not cut.
     plain = True   # every word so far is a plain word or an allowed boundary
     prev_known = False   # the simple command before is a cd that is known: only then may a `&&` before the next cd count
     chain, moved_at = moved and not defines, []   # for each simple command: whether it moves its own working directory (-C, --directory, --chdir) or a cd stands before it in its chain, or the command it is quoted in moved: the shell runs a relative path from there
@@ -900,15 +922,13 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             plain = False   # a subshell, a pipe, `&`, `||`, `|&`, or a boundary glued to a word or cited (`)&&`, `|(`): the operator is not the one it looks like
         if join == '&&' and not prev_known:
             plain = False   # `&&` before a cd runs it only when the command before succeeded: a cd after anything but a known cd may not run
-        if loose:
-            plain = False   # a quoted or escaped operator character makes every boundary of the command unknown
-        if join not in ('', ';', '&&') or loose:
+        if join not in ('', ';', '&&'):
             chain = False   # a cd before this command does not move what comes after it
         run = command_word(words)   # only the word that the simple command runs is a cd, and only an option in front of it is the option of a wrapper (`env -C DIR prog`): after it, `--chdir` is an argument of the program
         if run is not None and words[run] in SHELL_RESETS:
             chain = False
         if run is not None and words[run] in ('cd', 'pushd'):
-            counted = plain and join in ('', ';', '&&') and not branched[k] and not any(w in SHELL_KEYWORDS or w in BRANCH_WORDS or w in SHELL_GROUPING for w in words[:run]) and not any(w in ('env', 'nohup', 'exec') for w in words[:run]) and not any(is_operator(w) and ('<' in w or '>' in w) for w in words[:run]) and not ('command' in words[:run] and any(re.fullmatch(r'-[A-Za-z]*[vV][A-Za-z]*', w) for w in words[:run]))   # the cd counts where the shell surely runs it: at the start of the command or after `;`, a new line or a `&&` that follows a known cd, and only while every word before it is a plain simple command (`plain`); not in a branch, not in front of env, nohup or exec (they run cd as a program), not behind a redirection or after command -v
+            counted = plain and not any(w in ('env', 'nohup', 'exec') for w in words[:run]) and not ('command' in words[:run] and any(re.fullmatch(r'-[A-Za-z]*[vV][A-Za-z]*', w) for w in words[:run]))   # the cd counts where the shell surely runs it: at the start of the command or after `;`, a new line or a `&&` that follows a known cd, and only while every word before it is a plain simple command (`plain`, which also refuses a keyword, a branch, a group or a redirection in any of them); not in front of env, nohup or exec (they run cd as a program), not after command -v
             # bash and POSIX sh take the options -L and -P before the operand, and `--`; any other option fails the cd, and a word after the operand is an extra argument (`too many arguments`): either way the shell does not move, so such a cd is no known move
             after = run + 1
             while after < len(words) and re.fullmatch(r'-[LP]+', words[after]):
@@ -919,7 +939,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             operands = [after] if after < len(words) and not bad else []
             if after + 1 < len(words) and operands:
                 operands = [after, after + 1]   # a second word after the operand is an extra argument: no known move
-            known = len(operands) == 1 and is_directory(words[operands[0]], assigned) and not any(has_unsettled(w, settled_at[k][j]) for j, w in enumerate(words) if j > run) and not (words[run] == 'pushd' and any(w.startswith('-') and not w.startswith('--') and 'n' in w for w in words[run + 1:]))   # (exactly one operand, a directory, and not `pushd -n`, which changes no directory)
+            known = len(operands) == 1 and starts[k] + operands[0] < clean and is_directory(words[operands[0]], assigned) and not any(has_unsettled(w, settled_at[k][j]) for j, w in enumerate(words) if j > run) and not (words[run] == 'pushd' and any(w.startswith('-') and not w.startswith('--') and 'n' in w for w in words[run + 1:]))   # (exactly one operand, which stands in the text that is read as it is (`starts[k] + operands[0] < clean`), a directory, and not `pushd -n`, which changes no directory)
             chain = counted and known and not defines   # (a target that is relative, `cd child`, is run from a directory that is not known, so it moves nothing that is known; a cd after `||`, a pipe or `|&` may not run or runs in a pipe, so it counts for nothing; a cd after `&&` counts only after a known cd, as `cd a && cd b` runs the second one only when the first succeeded; one whose target only the session knows, `cd "$DIR"`, moves to a place that is not known: nothing after it, a cd before it included, tells where a relative path is run from)
             prev_known = chain   # the next `&&` counts only after this known cd
         else:

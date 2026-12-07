@@ -3205,13 +3205,14 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const f = fixture('foreign-cd-may-not-run', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     const other = join(f.dir, 'other');   // no file of the guard in it: a cd to it that counts shows as a clean run (status 0) on the previous commit
+    const missing = join(f.dir, 'nonexistent');   // no such directory: a cd to it is never known
     mkdirSync(join(hooks, 'bin'), { recursive: true });
     mkdirSync(other);
     const state = join(hooks, 'bin', 'ls');   // the file of the guard, named like the program: it holds foreign text, so a refusal stops the start
     const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
-    const start = (command: string) => {
+    const start = (command: string, stateFile = state) => {
       writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
-      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: stateFile, log_file: f.log, settings_file: f.settings }), 'utf8');
       return runSync(GUARD, ['--config', f.cfg, '--once']);
     };
     writeFileSync(state, 'not the output of the guard\n', 'utf8');
@@ -3231,6 +3232,13 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       `echo $'\n' cd ${other}; PATH=bin ls`, `echo $'\x26\x26' cd ${other}; PATH=bin ls`, `echo \${X:-; cd ${other};}; PATH=bin ls`,
       `test -d ${other} && cd ${other}; PATH=bin ls`, `cd ${missing} && cd ${other}; PATH=bin ls`,
       'echo \'`\' # x; cd ' + other + '\nPATH=bin ls',
+      // the shapes of review fhg4: a quote or a parameter before the cd (also inside `${...}`), a marker or `$'` in a comment before it, a keyword or a
+      // builtin that may run the cd elsewhere, and `||` after a cd (a cd that is not known or does not run)
+      // the marker in the middle of a command is a comment and no entry (has_marker wants it last), but strip_comments keeps it
+      `echo \${X:-'a'; cd ${other};}; PATH=bin ls`, 'echo x # five-hour-guard-entry; cd ' + other + '\nPATH=bin ls', `echo $'x' # ; cd ${other}\nPATH=bin ls`,
+      `cd "${other}"; PATH=bin ls`, `time true; cd ${other}; PATH=bin ls`, `! true; cd ${other}; PATH=bin ls`, `coproc true; cd ${other}; PATH=bin ls`,
+      `enable -n cd; cd ${other}; PATH=bin ls`, `cd ${other} || exit; PATH=bin ls`, `cd ${other} && cd ${other} || true; PATH=bin ls`,
+      `function f { cd ${other}; }; PATH=bin ls`,
     ];
     for (const command of refused) {
       const r = start(command);
@@ -3245,10 +3253,13 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
     }
     // the ordinary shapes: no word of the command is the name of a file of the guard, so nothing is refused
-    for (const command of [`cd ${other} && pwd`, `cd ${other}; git status`, `if [ -d ${other} ]; then echo ok; fi`, `cd ${other}; echo ok`]) {
+    for (const command of [`cd ${other} && pwd`, `cd ${other} && cd ${f.dir} && make`, `cd ${other}; git status`, `if [ -d ${other} ]; then echo ok; fi`, `cd ${other}; echo ok`]) {
       const r = start(command);
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
     }
+    // a plain ls is refused while the file of the guard is named ls (the session may find it on its PATH): with the state file under its own name, the same cd allows it
+    const lsControl = start(`cd ${other} && ls`, f.state);
+    expect(lsControl.status, `cd other && ls: ${lsControl.stdout}${lsControl.stderr}`).toBe(0);
   });
 
   it('a quoted word that starts with an operator character is a word and a file name (python3 \';audit\', \'&&audit\', \'|audit\', \'>audit\'); a real operator between two commands is no file of its own', () => {
@@ -4174,12 +4185,17 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       }
     }
     // the target is known: the directory is a candidate for the relative path, so the file is found and is the same file
-    for (const [command, env] of [[`cd ${other}; ./audit ${unrelated}`, {}], [`env -C ${other} ./audit ${unrelated}`, {}], [`FHG_DIR=${project}; cd "$FHG_DIR/other"; ./audit ${unrelated}`, {}],
-      [`cd "$FHG_DIR/other"; ./audit ${unrelated}`, { FHG_DIR: project }]] as Array<[string, Record<string, string>]>) {
+    for (const [command, env] of [[`cd ${other}; ./audit ${unrelated}`, {}], [`env -C ${other} ./audit ${unrelated}`, {}]] as Array<[string, Record<string, string>]>) {
       const r = start(command, { state_file: audit }, env);
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, command).toContain('are the same file');
       expect(r.stderr, command).not.toMatch(/not read to its end/);
+    }
+    // a quote in the operand (also with the variable given by the settings) is not read as it stands: the cd moves nothing that is known, so the ./audit it leaves relative is refused
+    for (const [command, env] of [[`FHG_DIR=${project}; cd "$FHG_DIR/other"; ./audit ${unrelated}`, {}], [`cd "$FHG_DIR/other"; ./audit ${unrelated}`, { FHG_DIR: project }]] as Array<[string, Record<string, string>]>) {
+      const r = start(command, { state_file: audit }, env);
+      expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, command).toMatch(/not read to its end/);
     }
     // another file name is no file of the guard
     expect(start(`cd "$FHG_DIR/other"; ./other ${unrelated}`, { state_file: audit }).status).toBe(0);
@@ -4214,12 +4230,16 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       }
     }
     // the target is an absolute path: the directory is a candidate for the relative path, so the file is found and is the same file
-    for (const command of [`cd ${child}; ./audit ${unrelated}`, `env -C ${child} ./audit ${unrelated}`, `cd -P ${child}; ./audit ${unrelated}`, `cd -- ${child}; ./audit ${unrelated}`, `env --directory=${child} ./audit ${unrelated}`, `D=${child}; cd "$D"; ./audit ${unrelated}`]) {
+    for (const command of [`cd ${child}; ./audit ${unrelated}`, `env -C ${child} ./audit ${unrelated}`, `cd -P ${child}; ./audit ${unrelated}`, `cd -- ${child}; ./audit ${unrelated}`, `env --directory=${child} ./audit ${unrelated}`]) {
       const r = start(command, { state_file: audit });
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, command).toContain('are the same file');
       expect(r.stderr, command).not.toMatch(/not read to its end/);
     }
+    // a variable written in quotes is not read as it stands: the cd moves nothing that is known, so the ./audit it leaves relative is refused
+    const quotedTarget = start(`D=${child}; cd "$D"; ./audit ${unrelated}`, { state_file: audit });
+    expect(quotedTarget.status, `${quotedTarget.stdout}${quotedTarget.stderr}`).toBe(2);
+    expect(quotedTarget.stderr, 'a quoted variable in the operand').toMatch(/not read to its end/);
     // a variable that makes the target relative is a relative target
     const viaName = start(`D=child; cd "$D"; ./audit ${unrelated}`, { state_file: audit });
     expect(viaName.status, `${viaName.stdout}${viaName.stderr}`).toBe(2);
