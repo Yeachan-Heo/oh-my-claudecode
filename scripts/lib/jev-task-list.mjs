@@ -139,8 +139,9 @@ function breakStaleLock(lockPath, staleMs = LOCK_STALE_MS) {
     if (!seen.isFile() || Date.now() - Number(seen.mtimeMs) <= staleMs) return;
     token = readFileSync(fd, 'utf8');
   } catch (error) {
-    // A non-regular entry, also one whose open the system refused: it is no lock (see breakNonRegularLock).
-    if (error?.code === 'ENOTREG') breakNonRegularLock(lockPath);
+    // A non-regular entry, also one whose open the system refused, and a link that leads nowhere (ENOENT while an entry is at the path):
+    // it is no lock (see breakNonRegularLock). Nothing at the path is nothing to break, and breakNonRegularLock does nothing then.
+    if (error?.code === 'ENOTREG' || error?.code === 'ENOENT') breakNonRegularLock(lockPath);
     return; // gone or unreadable: nothing to break
   } finally {
     if (fd !== undefined) { try { closeSync(fd); } catch { /* closed */ } }
@@ -153,8 +154,8 @@ function breakStaleLock(lockPath, staleMs = LOCK_STALE_MS) {
   });
 }
 
-// An entry at the lock path that is not a regular file (a pipe, a device, a directory, or a link to one of them, also one whose open
-// the system refused) is no lock: Jev creates its lock with an exclusive create, which never takes such an entry over. It is moved
+// An entry at the lock path that is not a regular file (a pipe, a device, a directory, a link to one of them, also one whose open
+// the system refused, or a link that leads nowhere) is no lock: Jev creates its lock with an exclusive create, which never takes such an entry over. It is moved
 // aside and removed the way a released lock is, and only when the entry moved is the one judged. The judgement is an lstat, so a link
 // is compared as a link. An entry that is a regular file now (a new lock took the path after the judgement) is left alone.
 function breakNonRegularLock(lockPath) {

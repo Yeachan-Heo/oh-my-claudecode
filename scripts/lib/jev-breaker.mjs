@@ -57,7 +57,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { POINT_PRIORITY as REGISTRY_POINT_PRIORITY } from "./jev-points.mjs";
@@ -378,14 +378,16 @@ function removeStaleTemp(dir, now) {
  * pipe, a device, a directory, a link to one of them) is no lock of this breaker: it is free at once, not judged by
  * its mtime, and removeLockIf moves it aside like a released lock, so the lock can be created. The judgement comes
  * from stat before any open: a device can refuse the open (ENXIO, a terminal device with no controlling terminal),
- * and that refusal must not fall back to the mtime of the entry.
+ * and that refusal must not fall back to the mtime of the entry. A link that leads nowhere (stat finds no target) is an
+ * entry at the path all the same: it is judged by its own identity, as a free lock (danglingLink).
  */
 function judgeLock(lockPath, now) {
   let stat;
   try {
     stat = statSync(lockPath);
   } catch (error) {
-    return error?.code === "ENOENT" ? { missing: true } : { unknown: true };
+    if (error?.code !== "ENOENT") return { unknown: true };
+    return danglingLink(lockPath) ?? { missing: true };
   }
   if (!stat.isFile()) return { free: true, text: undefined, dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size };
   let text;
@@ -403,6 +405,20 @@ function judgeLock(lockPath, now) {
   }
   const at = lock && Number.isFinite(lock.ts) ? lock.ts : stat.mtimeMs;
   return { free: Boolean(lock && lock.released === true) || Math.abs(now - at) > LOCK_STALE_MS, text, dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size };
+}
+
+// The judgement of an entry at the lock path that stat cannot follow to a target: a link that leads nowhere. The entry is free and
+// its identity is the link's own (lstat: true), which takeLock compares after the move. Null when no entry is at the path, or when
+// the path names a regular file (the entry was replaced meanwhile).
+function danglingLink(lockPath) {
+  let entry;
+  try {
+    entry = lstatSync(lockPath);
+  } catch {
+    return null;
+  }
+  if (entry.isFile()) return null;
+  return { free: true, text: undefined, lstat: true, dev: entry.dev, ino: entry.ino, mtimeMs: entry.mtimeMs, size: entry.size };
 }
 
 /**
@@ -504,7 +520,7 @@ function takeLock(lockPath, deadline) {
     if (lock.missing) outcome = code === "EEXIST" ? "gone" : "refused";
     else if (lock.free) {
       outcome = removeLockIf(lockPath, token, (tomb) => {
-        const now = statSync(tomb);
+        const now = lock.lstat ? lstatSync(tomb) : statSync(tomb);
         return now.dev === lock.dev && now.ino === lock.ino && now.mtimeMs === lock.mtimeMs && now.size === lock.size && (lock.text === undefined || readRegularFile(tomb) === lock.text);
       });
     }
