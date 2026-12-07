@@ -285,6 +285,17 @@ describe('jev-compaction module: active compaction', () => {
     for (const q of Object.values(body.questions)) expect(q).toEqual({ type: 'score', instructions: declared.instructions, criteria: declared.criteria });
   });
 
+  it('OMC_JEV_MODEL names the model in the request body; blank keeps the alias', async () => {
+    const pinned = await compactOnce(conversation(20, { chars: 5000 }), { env: { ...ACTIVE_ENV, OMC_JEV_MODEL: 'jev-2026.2' } });
+    expect(pinned.calls.fetch[0].body.model).toBe('jev-2026.2');
+    const spaced = await compactOnce(conversation(20, { chars: 5000 }), { env: { ...ACTIVE_ENV, OMC_JEV_MODEL: '  jev-2026.3  ' } });
+    expect(spaced.calls.fetch[0].body.model).toBe('jev-2026.3');
+    for (const value of [undefined, '', '   ']) {
+      const run = await compactOnce(conversation(20, { chars: 5000 }), { env: { ...ACTIVE_ENV, ...(value === undefined ? {} : { OMC_JEV_MODEL: value }) } });
+      expect(run.calls.fetch[0].body.model).toBe('jev-latest');
+    }
+  });
+
   it('does not send messages the Claude desktop app adds as the user\'s words', async () => {
     const messages = conversation(20);
     const notices = [
@@ -2933,7 +2944,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW', 'keep', (c) => c.ownerTailOverflow, 'keep', 'revert'],
   ];
   // The keys readConfig read before those options (the other keys of its environment table).
-  const READ_BEFORE = ['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME'];
+  const READ_BEFORE = ['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME'];
   const configFor = (env, settingsEnv) => { const fake = fakeDollar({ env, settingsEnv }); return readConfig(fake.$).then((cfg) => ({ cfg, calls: fake.calls })); };
 
   it('blockTraces (the lines of moved blocks read as traces by the long replies, the direct replies, the estimate and the words of the user) is on only for the blocks switch active with the point active', async () => {

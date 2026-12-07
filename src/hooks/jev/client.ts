@@ -1,7 +1,8 @@
 /**
  * Zero-dependency Jev client (TypeSafe System One).
  *
- * POSTs {state, questions, model:"jev-latest"} with bearer auth and an
+ * POSTs {state, questions, model} - the model from options.model, else the
+ * "jev-latest" alias - with bearer auth and an
  * AbortController timeout. No retry — the interactive path degrades instead.
  * Throws JevClientError on any failure; the resolver catches and degrades.
  */
@@ -48,6 +49,11 @@ export interface JevClientOptions {
   bodyForRetry?: (retryAfter: string | undefined) => { maxChars: number } | undefined;
   /** Test hook: injected transport. Defaults to globalThis.fetch. */
   fetchFn?: typeof fetch;
+  /**
+   * Model named in the request body. Defaults to the JEV_MODEL alias; a
+   * pinned version keeps thresholds tuned on it valid (OMC_JEV_MODEL).
+   */
+  model?: string;
 }
 
 export async function queryJev(
@@ -72,7 +78,7 @@ export async function queryJev(
         'Content-Type': 'application/json',
         Authorization: `Bearer ${options.apiKey}`,
       },
-      body: JSON.stringify({ state, questions: serializeQuestions(questions), model: JEV_MODEL }),
+      body: JSON.stringify({ state, questions: serializeQuestions(questions), model: options.model ?? JEV_MODEL }),
       signal: controller.signal,
     }), timeoutPromise]);
     responded = true;

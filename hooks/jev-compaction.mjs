@@ -169,11 +169,11 @@
  * stays before the last user messages and turns as before; the series of traces stop at the open loop with the switch or without it). A conversation of three
  * messages or more is compacted. The first and the newest user message stay as they are in the paste stage.
  *
- * Usage of Jev's requests (OMC_JEV_COMPACT_JEV_USAGE=1 or active, off by default; without it no record gains a field and no record is added). The record of a
- * compaction gets `jev_usage`, one entry per request sent to Jev: `model` (as the answer names it, through both secret masks and cut to JEV_MODEL_MAX_CHARS characters),
- * `input_tokens`, `output_tokens` and `cost_usd` (always null; a missing value is null, never 0). The scoring requests come first, parallel to `jev_ms` and without
- * `purpose`; the others carry `purpose` (pastes, blocks, second_round). When the owner tail makes the compaction decide again, the entries of the decisions that
- * were given up follow with `abandoned: true`. `cost_basis` is `reported` when an answer carries a cost, else `unknown`. The pass before the
+ * The requests to Jev and their usage: every record of a decision that sent requests carries `jev_usage`, one entry per request, with `model` (as the answer
+ * names it, through both secret masks and cut to JEV_MODEL_MAX_CHARS characters) always; `input_tokens`, `output_tokens` and `cost_usd` (always null; a missing
+ * value is null, never 0) and `cost_basis` (`reported` when an answer carries a cost, else `unknown`) only behind OMC_JEV_COMPACT_JEV_USAGE=1 or active. The
+ * scoring requests come first, parallel to `jev_ms` and without `purpose`; the others carry `purpose` (pastes, blocks, second_round). When the owner tail makes
+ * the compaction decide again, the entries of the decisions that were given up follow with `abandoned: true`. The pass before the
  * module's own request puts both fields into its `verdicts_fill` record, and a pass in the background that asked something writes such a record of its own.
  * When the decision ends with an exception, the module waits for the requests it has already sent (each ends by its own timeout, never beyond the
  * decision deadline) before the record is written, and the record holds their entries: the scoring ones first, in batch order, the others in the
@@ -803,9 +803,9 @@ function freshState() {
 let session = freshState();
 
 // The keys of readConfig's environment table that it read before the options of the token, agent, notification, paste and reply stages: the activation,
-// the breaker, the endpoint, the state directory, the request limits, the own threshold, the private paths and the home directory.
+// the breaker, the endpoint, the model, the state directory, the request limits, the own threshold, the private paths and the home directory.
 const BASE_ENV_KEYS = new Set([
-  'OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT',
+  'OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT',
   'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME',
 ]);
 
@@ -817,6 +817,7 @@ export async function readConfig($) {
     OMC_JEV: await $.env.get('OMC_JEV'),
     TYPESAFE_API_KEY: await $.env.get('TYPESAFE_API_KEY'),
     OMC_JEV_ENDPOINT: await $.env.get('OMC_JEV_ENDPOINT'),
+    OMC_JEV_MODEL: await $.env.get('OMC_JEV_MODEL'),
     OMC_JEV_LOG_DIR: await $.env.get('OMC_JEV_LOG_DIR'),
     OMC_JEV_MAX_REQUESTS: await $.env.get('OMC_JEV_MAX_REQUESTS'),
     OMC_JEV_EXCERPT_CHARS_COMPACTION: await $.env.get('OMC_JEV_EXCERPT_CHARS_COMPACTION'),
@@ -909,6 +910,8 @@ export async function readConfig($) {
     // Runs of slashes and backslashes as one slash, as in namesSecretPath.
     .map((p) => p.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase());
   const endpoint = env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT;
+  // The model the requests ask for: surrounding whitespace trimmed, empty or absent = the default alias.
+  const model = String(env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL;
   const agentTrim = ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_AGENT_TRIM ?? '').trim());
   const notifications = ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_NOTIFICATIONS ?? '').trim());
   const pastes = pasteMode(env.OMC_JEV_COMPACT_PASTES);
@@ -921,6 +924,7 @@ export async function readConfig($) {
     mode,
     key: env.TYPESAFE_API_KEY,
     endpoint,
+    model,
     shared: mode === 'off' ? undefined : await sharedSettings(env, endpoint, homeForState),
     spoolDir: stateDir ? `${stateDir}/compaction-spool` : undefined,
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
@@ -3870,7 +3874,7 @@ async function askJev($, cfg, state, questions) {
   const response = await $.http.fetch(cfg.endpoint, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}` },
-    body: wellFormedBody({ model: JEV_MODEL, state, questions }),
+    body: wellFormedBody({ model: cfg.model, state, questions }),
   });
   if (!response.ok) {
     const failure = new Error(`HTTP ${response.status}`);
@@ -3889,10 +3893,16 @@ async function askJev($, cfg, state, questions) {
     invalid.invalid = true;
     throw invalid;
   }
-  return cfg.jevUsage ? withJevMeta(body.answers, { usage: sanitizeJevUsage(body.usage), raw: body.usage, model: usageModel(body.model, cfg.privatePaths) }) : body.answers;
+  // The served model rides on every answer (the record names it without the usage switch); the token
+  // counts and the raw usage stay behind OMC_JEV_COMPACT_JEV_USAGE.
+  return withJevMeta(body.answers, {
+    usage: cfg.jevUsage ? sanitizeJevUsage(body.usage) : undefined,
+    raw: cfg.jevUsage ? body.usage : undefined,
+    model: usageModel(body.model, cfg.privatePaths),
+  });
 }
 
-// Usage of Jev's requests (OMC_JEV_COMPACT_JEV_USAGE). The usage and the model of an answer ride along with the answers as a non-enumerable property: spread,
+// The meta of an answer (the served model always, the usage behind OMC_JEV_COMPACT_JEV_USAGE) rides with the answers as a non-enumerable property: spread,
 // Object.keys and JSON.stringify do not see it, so no reader of the answers changes and no question name collides with it.
 const JEV_META_KEY = '__jevMeta';
 function withJevMeta(answers, meta) {
@@ -3923,13 +3933,14 @@ function noteJevUsage(cfg, purpose, r) {
   const record = cfg.usageRecord;
   if (!record) return;
   (record.jev_usage ??= []).push({ ...jevUsageOf(r.value), purpose });
-  if (costBasisOf(jevMetaOf(r.value)?.raw) === 'reported') record.cost_basis = 'reported';
-  else record.cost_basis ??= 'unknown';
+  if (cfg.jevUsage) {
+    if (costBasisOf(jevMetaOf(r.value)?.raw) === 'reported') record.cost_basis = 'reported';
+    else record.cost_basis ??= 'unknown';
+  }
   releaseJevUsage(cfg, r); // the entry is in the record, so its slot must not be drained again
 }
 
-// The exception path of the usage switch: the requests whose entries are not in the record yet ride in a tracker of the decision (cfg.usagePending, only
-// with the usage switch). A slot settles once and carries its order among the settled; it leaves the tracker when its entry is added, so no entry is
+// The exception path: the requests whose entries are not in the record yet ride in a tracker of the decision (cfg.usagePending). A slot settles once and carries its order among the settled; it leaves the tracker when its entry is added, so no entry is
 // doubled: noteJevUsage takes the settled slot of its answer out, and the scoring entries are added in one step for all batches (releaseScoringUsage).
 // When the decision ends with an exception, the drain waits for the requests still tracked (each ends by its own timeout, never beyond the decision
 // deadline) and adds their entries: the scoring ones first, in batch order, parallel to jev_ms, then the others in the order in which they ended.
@@ -3965,7 +3976,7 @@ function releaseScoringUsage(cfg) {
 // question drains, then its error goes on to the catch of the compaction, which drains once more). A drain inside the decision (the catch of a
 // question; `scoring` false) leaves the scoring requests out: the decision adds their entries itself when it goes on, else the drain of the catch
 // of the compaction does, so they are added once. Never rejects.
-async function drainJevUsage(record, pending, scoring = true) {
+async function drainJevUsage(record, pending, scoring = true, withCosts = false) {
   if (!pending || !pending.slots.size) return;
   const open = [...pending.slots].filter((s) => scoring || s.purpose !== undefined);
   if (!open.length) return;
@@ -3977,12 +3988,14 @@ async function drainJevUsage(record, pending, scoring = true) {
     // The scoring entries first, parallel to jev_ms, in batch order (the order in which the batches went out).
     record.jev_ms = sent.map((s) => (s.value?.ms ?? null));
     record.jev_usage = [...sent.map((s) => jevUsageOf(s.value?.value)), ...(record.jev_usage ?? [])];
-    record.cost_basis = sent.some((s) => costBasisOf(jevMetaOf(s.value?.value)?.raw) === 'reported') ? 'reported' : (record.cost_basis ?? 'unknown');
+    if (withCosts) record.cost_basis = sent.some((s) => costBasisOf(jevMetaOf(s.value?.value)?.raw) === 'reported') ? 'reported' : (record.cost_basis ?? 'unknown');
   }
   for (const s of others) {
     (record.jev_usage ??= []).push({ ...jevUsageOf(s.value?.value), purpose: s.purpose });
-    if (costBasisOf(jevMetaOf(s.value?.value)?.raw) === 'reported') record.cost_basis = 'reported';
-    else record.cost_basis ??= 'unknown';
+    if (withCosts) {
+      if (costBasisOf(jevMetaOf(s.value?.value)?.raw) === 'reported') record.cost_basis = 'reported';
+      else record.cost_basis ??= 'unknown';
+    }
   }
   for (const s of still) pending.slots.delete(s);
 }
@@ -5374,7 +5387,7 @@ async function askBlockVerdicts($, cfg, items, opts) {
     // timeout) and adds their entries, then the error goes on to the catch of ensureBlockVerdicts as before. The scoring requests that are open
     // beside them (the decision asks both at once) stay to the decision, which goes on and adds their entries itself.
     await Promise.all(Array.from({ length: Math.min(BLOCK_PARALLEL, requests.length) }, worker)).catch(async (error) => {
-      await drainJevUsage(cfg.usageRecord, cfg.usagePending, false);
+      await drainJevUsage(cfg.usageRecord, cfg.usagePending, false, cfg.jevUsage);
       throw error;
     });
     const redo = new Set();
@@ -5765,13 +5778,12 @@ async function fillBlockVerdicts($, cfg, messages, ctx) {
       if (win) limit = ruleTargetOf(win, cfg);
     }
     const extra = blockSignals(cfg.rates, prefix + listTokens(api, cfg.rates), plan.items, prefix, limit);
-    pending = cfg.jevUsage ? newJevUsagePending() : undefined;
-    const stats = await ensureBlockVerdicts($, cfg.jevUsage ? { ...cfg, usageRecord: used, usagePending: pending } : cfg, plan, { ...ctx, user, extra, withheld });
+    pending = newJevUsagePending();
+    const stats = await ensureBlockVerdicts($, { ...cfg, usageRecord: used, usagePending: pending }, plan, { ...ctx, user, extra, withheld });
     return { rows: plan.stats.rows, blocks: plan.stats.blocks, ...stats, ...used };
   } catch (error) {
-    // The requests still tracked wait for their answers (each ends by its own timeout) and their entries go into the record this pass writes; without
-    // the usage switch nothing is tracked and the catch returns as before.
-    await drainJevUsage(used, pending);
+    // The requests still tracked wait for their answers (each ends by its own timeout) and their entries go into the record this pass writes.
+    await drainJevUsage(used, pending, true, cfg.jevUsage);
     if (cfg.jevUsage && used.jev_usage) used.cost_basis ??= 'unknown';
     return { skipped: 'error', error: clip(oneLine(maskSecrets(String(error?.message ?? error))), 200), ...used }; // the error masked, as in the catch of compact
   }
@@ -5810,7 +5822,7 @@ async function backgroundBlockVerdicts($, cfg) {
     const read = await withDeadline($, Promise.resolve().then(() => $.session.messages()), HOST_MS);
     if (!Array.isArray(read.value) || session.compacting > 0) return;
     const fill = await fillBlockVerdicts($, cfg, read.value, { minAge: 1, low: true, deadline: Date.now() + BLOCK_BACKGROUND_MS, requestMs: BLOCK_BACKGROUND_REQUEST_MS, cancel: () => session.compacting > 0 || state.stop });
-    // With the usage switch, a pass in the background that asked something leaves a record of what it used; without it the pass writes none.
+    // A pass in the background that asked something leaves a record of what it used; the model of every answer is in it, the rest behind the usage switch.
     if (fill.jev_usage) await writeRecord($, cfg, { ts: isoNow(), point: POINT, event: 'verdicts_fill', session_id: (await sessionIdOf($)) ?? null, agent_id: null, background: true, ...fill });
   } catch { /* the pass in the background never breaks a turn */ } finally {
     state.busy = false;
@@ -6027,7 +6039,7 @@ async function askTie($, cfg, group, ctx) {
   // A worker that throws (no throw can come out of the request itself) leaves the entries of the requests that went out missing: the drain waits for
   // the ones still open (each ends by its own timeout) and adds their entries, then the error goes on as before (its caller catches it).
   await Promise.all(Array.from({ length: Math.min(BLOCK_PARALLEL, requests.length) }, worker)).catch(async (error) => {
-    await drainJevUsage(cfg.usageRecord, cfg.usagePending, false);
+    await drainJevUsage(cfg.usageRecord, cfg.usagePending, false, cfg.jevUsage);
     throw error;
   });
   noteFailures(failures, Date.now());
@@ -7256,7 +7268,7 @@ function ownerProtectedCfg(cfg, messages, early) {
 // --- end of the owner tail ----------------------------------------------------------------------------------------------------------------------
 
 async function decide($, e, cfg, record, started, pending) {
-  if (cfg.jevUsage) cfg = { ...cfg, usageRecord: record, usagePending: pending }; // every request of this decision adds to its record
+  cfg = { ...cfg, usageRecord: record, usagePending: pending }; // every request of this decision adds to its record
   const messages = Array.isArray(e.messages) ? e.messages : [];
   let before = messages.reduce((s, m) => s + messageChars(m), 0);
   record.chars_before = before;
@@ -7558,11 +7570,11 @@ async function decide($, e, cfg, record, started, pending) {
   }
   const [results, , blockAsked] = await Promise.all([Promise.all(runs), pasted?.asks, blocksAsk]);
   record.jev_ms = results.map((r) => r.ms);
+  // The scoring entries first, parallel to jev_ms, then those of the other requests in the order in which they ended.
+  record.jev_usage = [...results.map((r) => jevUsageOf(r.value)), ...(record.jev_usage ?? [])];
+  releaseScoringUsage(cfg); // their entries are in the record now
   if (cfg.jevUsage) {
-    // The scoring entries first, parallel to jev_ms, then those of the other requests in the order in which they ended.
-    record.jev_usage = [...results.map((r) => jevUsageOf(r.value)), ...(record.jev_usage ?? [])];
     record.cost_basis = results.some((r) => costBasisOf(jevMetaOf(r.value)?.raw) === 'reported') ? 'reported' : (record.cost_basis ?? 'unknown');
-    releaseScoringUsage(cfg); // their entries are in the record now
   }
   let answered = 0;
   const failures = [];
@@ -7839,7 +7851,7 @@ async function compact($, e, next) {
     const initial = { ...record }; // the record a repeated decision starts from
     const abandoned = []; // the usage of the requests of the decisions that were repeated
     let reported = false;
-    const pending = cfg.jevUsage ? newJevUsagePending() : undefined; // the requests whose entries are not in the record yet
+    const pending = newJevUsagePending(); // the requests whose entries are not in the record yet
     try {
       decision = await decide($, e, cfg, record, started, pending);
       // Owner tail: the floor or the plan with the protected text (nothing of it can be lowered) is over the bound of the host. The compaction is decided again with the
@@ -7859,12 +7871,12 @@ async function compact($, e, next) {
       record.error = clip(oneLine(maskSecrets(String(error?.message ?? error))), 200);
       // Every request that went out keeps its entry: the ones whose answers are not in the record yet wait for them (each ends by its own timeout,
       // never beyond the decision deadline) and their entries go in here, before the entries of the given up decisions follow marked `abandoned`.
-      await drainJevUsage(record, pending);
+      await drainJevUsage(record, pending, true, cfg.jevUsage);
     }
     // Every request sent keeps its entry: those of the repeated decisions follow, marked `abandoned`.
     if (abandoned.length) {
       record.jev_usage = [...(record.jev_usage ?? []), ...abandoned];
-      record.cost_basis = reported ? 'reported' : (record.cost_basis ?? 'unknown');
+      if (cfg.jevUsage) record.cost_basis = reported ? 'reported' : (record.cost_basis ?? 'unknown');
     }
     record.duration_ms = Date.now() - started;
     if (decision.fallback) Object.assign(record, { result: 'fallback', reason: decision.fallback });

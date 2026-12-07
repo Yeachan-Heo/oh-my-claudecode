@@ -65,7 +65,7 @@ async function judge({ env = {}, state = { task: 'short task' }, questions = QUE
 }
 
 const TELEMETRY_ENV = { OMC_JEV_ROW_TELEMETRY: '1' };
-const DEV_LINE_KEYS = ['ts', 'point', 'mode', 'state', 'heuristic', 'jev', 'answers', 'confidence', 'durationMs'];
+const DEV_LINE_KEYS = ['ts', 'point', 'mode', 'state', 'heuristic', 'jev', 'answers', 'confidence', 'durationMs', 'model'];
 
 describe('isJevRowTelemetryEnabled', () => {
   it('is on for 1 and true only', () => {
@@ -121,9 +121,9 @@ describe('resolveRequest shadow line', () => {
     const { result, row } = await judge();
     expect(Object.keys(row).sort()).toEqual([...DEV_LINE_KEYS].sort());
     expect(row).not.toHaveProperty('usage');
-    expect(row).not.toHaveProperty('model');
+    expect(row.model).toBe('jev-2026.1');
     expect(Object.keys(JEV_ROW_NO_ANSWER).every((key) => !(key in row))).toBe(true);
-    expect(result).not.toHaveProperty('jevModel');
+    expect(result.jevModel).toBe('jev-2026.1');
   });
 
   it('an answered line carries the telemetry of the classifier input and the answer', async () => {
@@ -270,6 +270,42 @@ describe('resolveRequest shadow line: the state mask and the telemetry', () => {
     const without = await judge({ env: { OMC_JEV_QUIET: '1' }, state: deep });
     const http = await judge({ fetchFn: async () => ({ ok: false, status: 500, json: async () => ({}) }) });
     expect(Object.keys(without.row).sort()).toEqual(Object.keys(http.row).sort());
-    expect(without.result).not.toHaveProperty('jevModel');
+    expect(without.result.jevModel).toBeNull();
+  });
+});
+
+describe('the requested model (OMC_JEV_MODEL)', () => {
+  const bodies = [];
+  const recordBody = async (_url, init) => {
+    bodies.push(init.body);
+    return { ok: true, json: async () => ANSWER_BODY };
+  };
+  const bodyModel = async (env) => {
+    bodies.length = 0;
+    await judge({ env, fetchFn: recordBody });
+    return JSON.parse(bodies[0]).model;
+  };
+
+  it('a set variable names the model in the request body, surrounding spaces trimmed', async () => {
+    expect(await bodyModel({ OMC_JEV_MODEL: 'jev-2026.2' })).toBe('jev-2026.2');
+    expect(await bodyModel({ OMC_JEV_MODEL: '  jev-2026.3  ' })).toBe('jev-2026.3');
+  });
+
+  it('an unset or blank variable asks for the default alias', async () => {
+    expect(await bodyModel({})).toBe('jev-latest');
+    expect(await bodyModel({ OMC_JEV_MODEL: '   ' })).toBe('jev-latest');
+    expect(await bodyModel({ OMC_JEV_MODEL: '' })).toBe('jev-latest');
+  });
+});
+
+describe('a private path in the served model', () => {
+  it('is hidden in the shadow line and the result without OMC_JEV_ROW_TELEMETRY', async () => {
+    const { result, row } = await judge({
+      env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '/data/clients' },
+      fetchFn: ok({ ...ANSWER_BODY, model: 'jev-2026.1 (/data/clients/x)' }),
+    });
+    expect(row.model).toBe('jev-2026.1 ([private path])');
+    expect(result.jevModel).toBe('jev-2026.1 ([private path])');
+    expect(row.model).not.toContain('/data/clients');
   });
 });
