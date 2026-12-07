@@ -397,6 +397,25 @@ describe('shell-parse.mjs', () => {
     expect(exprs(tokenizeBash('echo @(# $(git push))').tokens[1].parts[1].parts)).toMatchObject([{ kind: 'cmdsub' }]);
   });
 
+  it('refuses a process substitution in an unquoted ${...} as ambiguous, and reads the same text as text where bash does', () => {
+    // bash runs the substitution in the word of ${x:-...}; this lexer does not read it there, so the text is refused at its '<' or '>'.
+    expect(tokenizeBash('echo ${x:-<(git push origin main)}').errors).toContainEqual({ kind: 'ambiguous', what: '<(', start: 10 });
+    expect(tokenizeBash('echo ${x:->(git push origin main)}').errors).toContainEqual({ kind: 'ambiguous', what: '<(', start: 10 });
+    // A backslash-newline between < and ( is joined by bash into the same substitution, so it is refused too.
+    expect(tokenizeBash('echo ${x:-<\\\n(git push origin main)}').errors).toContainEqual({ kind: 'ambiguous', what: '<(', start: 10 });
+    // A ${...} inside another one is unquoted as well.
+    expect(tokenizeBash('echo ${x:-${y:-<(git push)}}').errors).toContainEqual({ kind: 'ambiguous', what: '<(', start: 15 });
+    // In double quotes, in a here-document body, in $[...] and in an arithmetic expansion the text is not a substitution: no error.
+    expect(tokenizeBash('echo "${x:-<(git push origin main)}"').errors).toEqual([]);
+    expect(tokenizeBash('cat <<EOF\n${x:-<(git push origin main)}\nEOF\n').errors).toEqual([]);
+    expect(tokenizeBash('echo $[1<(git push origin main)]').errors).toEqual([]);
+    expect(tokenizeBash('echo $(( ${x:-<(2)} ))').errors).toEqual([]);
+    // A command substitution inside ${...} is a command list of its own, where its '<(' is read; a quoted '<(' and an escaped '<' are text.
+    expect(tokenizeBash('echo ${x:-$(cat <(git push origin main))}').errors).toEqual([]);
+    expect(tokenizeBash("echo ${x:-'<(git push origin main)'}").errors).toEqual([]);
+    expect(tokenizeBash('echo ${x:-\\<(git push origin main)}').errors).toEqual([]);
+  });
+
   it('splits PowerShell at the separators outside its quotes', () => {
     expect(psSegmentSubcommands(tokenizePowerShell("ssh h 'a;b'; ls"))).toEqual([['ssh', 'h', 'a;b'], ['ls']]);
   });

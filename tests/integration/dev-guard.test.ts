@@ -61,6 +61,8 @@ const BLOCKED: string[] = [
   // subshells, groups, substitutions, control flow
   '(rm /dev/null)', '{ rm /dev/null; }', 'echo $(rm /dev/null)', 'echo `rm /dev/null`', 'echo "$(rm /dev/null)"', 'x=$(rm -f /dev/null)',
   'if true; then rm /dev/null; fi', 'for i in 1; do rm /dev/null; done', 'cat <(rm /dev/null)', 'echo ${x:-$(rm /dev/null)}',
+  // a process substitution in an unquoted ${...}: bash runs it and this reader does not read it there, so the text is refused whole
+  'echo ${x:-<(rm /dev/null)}', 'echo ${x:->(rm /dev/null)}', 'echo ${x:-<\\\n(rm /dev/null)}', 'echo ${x:-${y:-<(rm /dev/null)}}',
   // a backslash-newline between $ and ( or { is joined by bash into a substitution or an expansion, so the write in it runs
   'echo "$\\\n(rm /dev/null)"', 'echo $\\\n(rm /dev/null)', 'echo "$\\\n{x:-$(rm /dev/null)}"', 'cat <<EOF\n$\\\n(rm /dev/null)\nEOF',
   // bash -c, sh -c, eval, here-documents and here-strings to a shell, ssh
@@ -224,6 +226,8 @@ const BLOCKED: string[] = [
 
 // Commands the guard must let through. Text only, never executed.
 const ALLOWED: string[] = [
+  // a process substitution in double quotes or in an arithmetic expansion is text, and no write runs
+  'echo "${x:-<(rm /dev/null)}"', 'echo $[1<(2)]', 'echo $(( ${x:-<(2)} ))',
   // a joined $( ) that redirects to an allowed sink stays allowed
   'echo "$\\\n(echo x > /dev/null)"',
   // redirects to the allowed sinks

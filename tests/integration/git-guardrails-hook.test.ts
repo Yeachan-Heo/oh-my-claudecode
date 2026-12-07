@@ -493,6 +493,14 @@ describe('git-guardrails hook', () => {
     "echo $(( `echo ')'` ))",
     // An apostrophe inside a substitution in double quotes is text of the substitution: both readings end at the same '))'.
     "echo $(( $(echo \"it's\" | wc -c) ))",
+    // The same text in double quotes, in a here-document body and in an arithmetic expansion is text, which bash does not run; the ordinary
+    // expansions of ${...} and $[...] pass as well.
+    'echo "${x:-<(git push origin main)}"',
+    "cat <<EOF\ndon't ${x:-<(git push origin main)}\nEOF",
+    'echo $[1<(2)]',
+    'echo $(( ${x:-<(2)} ))',
+    'echo ${x:-default}',
+    'echo $[1+2]',
   ];
 
   it.each(allowed)('allows %s', async (command) => {
@@ -577,6 +585,14 @@ describe('git-guardrails hook', () => {
     ['echo $\\\n"x"', 'ambiguous arithmetic end to inspect'],
     // A backslash-newline between < and ( in an extglob group: bash reads a process substitution there. The text holds no command, so this is a cost.
     ['echo @(<\\\n(x))', 'ambiguous arithmetic end to inspect'],
+    // An unquoted ${...} holds a process substitution that bash runs. The splitter finds the command after its '(' unless an apostrophe in a
+    // here-document body hides the rest of the line from it; then the tokenizer refuses the '<(' or '>(', joined by a backslash-newline or not.
+    ['echo ${x:-<(git push origin main)}', 'git push'],
+    ['echo ${x:->(git push origin main)}', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\necho ${x:-<(git push origin main)}", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\ndon't\nEOF\necho ${x:->(git push origin main)}", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\ndon't\nEOF\necho ${x:-<\\\n(git push origin main)}", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\ndon't\nEOF\necho ${x:-${y:-<(git push origin main)}}", 'ambiguous arithmetic end to inspect'],
   ])('blocks %s', async (command, label) => {
     const result = await runHook(command, enabled);
     expect(result.code).toBe(2);
