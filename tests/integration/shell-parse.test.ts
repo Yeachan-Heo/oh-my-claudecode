@@ -135,6 +135,10 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash('cat <\\\n(echo a)\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 4 });
     // '>' and '|' are the clobber '>|' for bash.
     expect(tokenizeBash('echo x >\\\n|/dev/sda\n').errors).toContainEqual({ kind: 'ambiguous', what: '<<', start: 7 });
+    // A join before a redirection operator, after it, or before '|' leaves the operator as it is: no split, no error.
+    expect(tokenizeBash('echo a \\\n> f\n').errors).toEqual([]);
+    expect(tokenizeBash('echo a >\\\nf\n').errors).toEqual([]);
+    expect(tokenizeBash('a \\\n| b\n').errors).toEqual([]);
     // A join that leaves the operator as it is ('<' then a word) is no split.
     expect(tokenizeBash('cat <\\\nfile\n').errors).toEqual([]);
     // A backslash-newline between '<<' and its delimiter starts the delimiter word, which holds it: the delimiter rule marks it at the word.
