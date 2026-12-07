@@ -250,9 +250,11 @@ export function getBackgroundBashPermissionFallback(
 }
 
 // Words of a command as the shell splits them (scripts/lib/shell-parse.mjs, shared with the other shell guards).
-// Returns null for anything that is not a plain run of words: an unclosed quote, an operator or a redirection,
-// an empty word (its path check would reject it, and the guard must not read it as a missing argument), or a word
-// with whitespace other than the space (the shell keeps it inside the word, and this guard does not check such names).
+// Returns null for anything that is not a plain run of words: an unclosed quote, an operator or a redirection, an
+// empty word (the shell passes it as an argument, and dropping it would move the words after it into other argument
+// positions, such as the pattern of rg), or a word with whitespace other than the space (the shell keeps it inside the
+// word, and this guard does not check such names). Expansions do not reach this function: DANGEROUS_SHELL_CHARS
+// rejects $ and backslash before it runs.
 function tokenizeShellCommand(command: string): string[] | null {
   const parsed = tokenizeBash(command);
   if (parsed.errors.length > 0 || parsed.tokens.length === 0) {

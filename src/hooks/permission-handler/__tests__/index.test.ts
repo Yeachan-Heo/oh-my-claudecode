@@ -274,6 +274,11 @@ describe('permission-handler', () => {
       expect(isSafeRepoInspectionCommand('head -n "" src/sample.ts', testDir)).toBe(false);
     });
 
+    it('does not treat a sensitive file as the rg pattern when the pattern is empty', () => {
+      expect(isSafeRepoInspectionCommand('rg -n "" .env.local src/sample.ts', testDir)).toBe(false);
+      expect(isSafeRepoInspectionCommand("rg -n '' .env.local src/sample.ts", testDir)).toBe(false);
+    });
+
     it('reads quoted words the way the shell does', () => {
       fs.writeFileSync(path.join(testDir, 'src', 'my file.ts'), 'export const spaced = 3;\n');
 
@@ -284,10 +289,10 @@ describe('permission-handler', () => {
       expect(isSafeRepoInspectionCommand('cat "src/sample.ts', testDir)).toBe(false);
     });
 
-    it('does not read a quoted name with a non-space whitespace as an existing file', () => {
-      fs.writeFileSync(path.join(testDir, 'src', 'a\u00a0b.ts'), 'export const a = 4;\n');
+    it.each(['\u00a0', '\u2003', '\u3000'])('does not read a quoted name with whitespace %j as an existing file', (ws) => {
+      fs.writeFileSync(path.join(testDir, 'src', `a${ws}b.ts`), 'export const a = 4;\n');
 
-      expect(isSafeRepoInspectionCommand('cat "src/a\u00a0b.ts"', testDir)).toBe(false);
+      expect(isSafeRepoInspectionCommand(`cat "src/a${ws}b.ts"`, testDir)).toBe(false);
     });
   });
   describe('isActiveModeRunning', () => {
