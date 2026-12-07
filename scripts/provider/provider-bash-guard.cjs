@@ -269,10 +269,18 @@ const builtGlobMatch = (pattern, name) => {
   while (pi < p.length && p[pi] === '\uE000') pi++;
   return pi === p.length;
 };
+// The glob characters of a text, masked for the name rules and the member rule: a brace group is masked to a fixed point (a group inside a group is masked on the next pass),
+// a bracket expression (a ] first in it is a member character) and a single-character wildcard are \uE001, a star is \uE000.
+const BRACE_GROUP = /\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}/g;
+const CLASS_OR_QUESTION = /\[(?:[!^]?\][^\]\s]*|[^\]\s]+)\]|\?/g;
+const maskGlobs = (text) => {
+  let braces = text;
+  let prev;
+  do { prev = braces; braces = braces.replace(BRACE_GROUP, '\uE000'); } while (braces !== prev);
+  return braces.replace(CLASS_OR_QUESTION, '\uE001').replace(/\*/g, '\uE000');
+};
 const builtWordDenial = (plain, nest = 0) => {
-  const masked = plain
-    .replace(/\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|`[^`]*`|\$\{[^}]*\}|\$[A-Za-z_0-9@*#?!$-]+|\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}/g, '\uE000')
-    .replace(/\[[^\]\s]+\]|\?/g, '\uE001').replace(/\*/g, '\uE000');
+  const masked = maskGlobs(plain.replace(/\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|`[^`]*`|\$\{[^}]*\}|\$[A-Za-z_0-9@*#?!$-]+/g, '\uE000'));
   for (const word of masked.split(/[\s;&|()<>{}]+/)) {
     if (!/[\uE000\uE001]/.test(word)) continue;
     const members = word.split(/[./\\]/);
@@ -416,17 +424,9 @@ const readCommandText = (text) => {
   const first = readWord(text, false);
   return first.ctx.unclosed || first.ctx.heredoc ? readWord(text, true) : first;
 };
-const BRACE_GROUP = /\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}/g;
-// The members of the words of one scope with the wildcards masked: a brace group (to a fixed point, so a group inside a group is read on the next pass), a bracket expression
-// (a ] first in it is a member character) and a single-character wildcard are \uE001, a star is \uE000.
+// The members of the words of one scope (the glob characters masked by maskGlobs): a member with a wildcard and no letter is refused.
 const memberDenial = (text) => {
-  let braces = text;
-  let prev;
-  do { prev = braces; braces = braces.replace(BRACE_GROUP, '\uE000'); } while (braces !== prev);
-  const masked = braces
-    .replace(/\[(?:[!^]?\][^\]\s]*|[^\]\s]+)\]|\?/g, '\uE001')
-    .replace(/\*/g, '\uE000');
-  for (const word of masked.split(/[\s;&|()<>{}]+/)) {
+  for (const word of maskGlobs(text).split(/[\s;&|()<>{}]+/)) {
     for (const member of word.split(/[\/\\]/)) {
       if (/[\uE000\uE001]/.test(member) && !/\p{L}/u.test(member)) return WILDCARD_MEMBER_MESSAGE;
     }

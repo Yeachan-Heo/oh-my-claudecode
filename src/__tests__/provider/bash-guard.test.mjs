@@ -519,6 +519,10 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(passedOf(['cat /proc/cpuinfo', 'cat /proc/meminfo', 'ls /proc', 'cat /proc/uptime'])).toEqual([]);
     expect(why('cat /proc/./self/status')).toMatch(/process files of the own shell or of another process/);
   });
+  it('(27u) the name rule masks nested braces to a fixed point and a bracket expression with ] first as the member rule does: k{{i,i}l,x}l spells kill and []e]nv spells env, so both are refused as built words', () => {
+    expect(refusedOf(['echo k{{i,i}l,x}l', 'echo []e]nv', 'cat /usr/bin/[]e]nv', 'echo k{{i,i}l,x}l > out'])).toEqual([]);
+    expect(why('echo []e]nv')).toMatch(/built by a glob, a brace or an expansion/);
+  });
   it('(27g) an ANSI C word with an escape outside the small decoded set is refused (Bash decodes an unknown control escape into a character that truncates or glues the word while the guard reads past the join); the decoded escapes pass', () => {
     expect(refusedOf(["$'printenv\\c@ignored'", "$'kill\\c@'", "$'printenv\\q'", "echo $'k\\cll'"])).toEqual([]);
     expect(why("$'printenv\\c@ignored'")).toMatch(/plain quoted string/);
