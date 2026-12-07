@@ -48,17 +48,32 @@ const PARALLEL = '\u0002parallel';
 const SHELL_NAMES = new Set(['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'mksh', 'rbash', 'yash', 'fish', 'csh', 'tcsh']);
 // A positional parameter ($0, $1, $@, $*, ${1}, ${@}...): its value is a word after the shell text, or the input of xargs.
 const POSITIONAL = /\$(?:[0-9@*]|\{[0-9@*])/;
-// The options of the shells the guard reads, by letter (short) and by name (long). script: the letter that takes the shell text (-c). init: the letter
-// whose text fish runs before the script (fish -C), so the options go on after it. restIsText: a text letter takes the rest of its word as the text too
-// (fish -cTEXT, -CTEXT). value: the letters whose value is not text (-o NAME and -O NAME of the POSIX shells; fish -d, -o, -p and -f). valueLong: the long
-// options whose value is not text (bash --rcfile FILE and --init-file FILE; fish's long forms of its value options). The lists follow the fish 4.9 manual
-// (fish --help); they are not checked against a live fish.
-const POSIX_SHELL_OPTIONS = { script: 'c', init: null, restIsText: false, value: 'oO', scriptLong: ['--command'], initLong: [], valueLong: ['--rcfile', '--init-file'] };
-const FISH_SHELL_OPTIONS = {
-  script: 'c', init: 'C', restIsText: true, value: 'dopf', scriptLong: ['--command'], initLong: ['--init-command'],
-  valueLong: ['--debug', '--debug-output', '--profile', '--profile-startup', '--features'],
+// The options of the shells the guard reads (readShellOptions). script: the letter whose value is the shell text (-c). init: the letter whose value fish
+// runs before its script (fish -C), or null. textRest: the rest of a script or init word is its text too (fish -cTEXT, -CTEXT). value: the letters that take
+// a value: the rest of their word, or the next word when the rest is empty. valueRest: the letters whose value is only the rest of their word (csh -DFOO,
+// never the next word). readings: how a value letter is read. true: it takes the next word even when more letters follow in its word (the POSIX shells:
+// -oc pipefail takes pipefail, and c is still read). false: it takes the rest of its word, as getopt does. A shell that may take either form (ksh, mksh)
+// is read both ways. scriptLong and initLong: the long options whose value is shell text; valueLong: the long options whose value is not text. --command is
+// read as the script in every shell, bash does not take it: the conservative reading. None of these lists is checked on a live shell.
+const POSIX_SHELL_OPTIONS = {
+  script: 'c', init: null, textRest: false, value: 'oO', valueRest: '', readings: [true],
+  scriptLong: ['--command'], initLong: [], valueLong: ['--rcfile', '--init-file'],
 };
-// The option of a long list that a word names: the whole name, or a prefix of at least three characters (getopt_long reads an unambiguous prefix).
+const KSH_SHELL_OPTIONS = { ...POSIX_SHELL_OPTIONS, readings: [true, false] };
+// csh and tcsh: -o and -O are no value letters; -D takes the rest of its word (tcsh -DFOO -c TEXT), and no next word.
+const CSH_SHELL_OPTIONS = { ...POSIX_SHELL_OPTIONS, value: '', valueRest: 'D', readings: [false], valueLong: [] };
+// fish: -d, -D, -o, -p and -f take a value that is not text (-d, -o, -p, -f are on the manual page; -D and --debug-stack-frames are not, and are read as
+// value options: the conservative reading).
+const FISH_SHELL_OPTIONS = {
+  script: 'c', init: 'C', textRest: true, value: 'dDfop', valueRest: '', readings: [false],
+  scriptLong: ['--command'], initLong: ['--init-command'],
+  valueLong: ['--debug', '--debug-output', '--debug-stack-frames', '--features', '--profile', '--profile-startup'],
+};
+const SHELL_OPTIONS = new Map([
+  ['ksh', KSH_SHELL_OPTIONS], ['mksh', KSH_SHELL_OPTIONS], ['csh', CSH_SHELL_OPTIONS], ['tcsh', CSH_SHELL_OPTIONS], ['fish', FISH_SHELL_OPTIONS],
+]);
+// The option of a long list that a word names: the whole name, or a prefix of it with at least one character after the dashes (getopt_long reads an
+// unambiguous prefix as the option it abbreviates).
 const longOption = (list, name) => list.find((v) => v === name || (name.length >= 3 && v.startsWith(name)));
 // The options of GNU parallel that take their value as the next word, from its manual; not checked on a live parallel. A long option written with =
 // and a short option with its value in the same word take no next word. A value option that is not listed hides the word after it from the command
@@ -609,76 +624,92 @@ function shellCommand(tokens, fed = false, inputReplace) {
   if (!command) return null;
   const texts = command.text === undefined ? [] : [command.text];
   if (SHELL_NAMES.has(command.executable)) {
-    const options = command.executable === 'fish' ? FISH_SHELL_OPTIONS : POSIX_SHELL_OPTIONS;
-    let scripted = false; // the script (-c, or --command) has decided the text, or an undecoded word may stand for it
-    for (let index = command.index + 1; index < tokens.length; index += 1) {
-      const option = tokens[index];
-      if (option.includes(UNDECODED)) {
-        texts.push(UNDECODED); // this word may be -c, or the script: the text that runs is not known
-        scripted = true;
-        break;
-      }
-      if (option === '--') continue;
-      if (option.startsWith('--')) {
-        // A long option takes its value after = or in the next word. A text option that is not the script (fish --init-command) is read, and the
-        // options go on; the script (--command) ends them, and the words after it are its positional parameters.
-        const eq = option.indexOf('=');
-        const name = eq === -1 ? option : option.slice(0, eq);
-        const isScript = longOption(options.scriptLong, name) !== undefined;
-        if (isScript || longOption(options.initLong, name) !== undefined) {
-          const attached = eq === -1 ? undefined : option.slice(eq + 1);
-          const valueIndex = attached === undefined ? index + 1 : index;
-          const text = shellScript(command, attached ?? tokens[valueIndex], valueIndex + 1 < tokens.length);
-          if (text !== null) texts.push(text);
-          if (attached === undefined) index += 1;
-          if (isScript) {
-            scripted = true;
-            break;
-          }
-        } else if (eq === -1 && longOption(options.valueLong, name) !== undefined) {
-          index += 1; // the value is the next word: bash --rcfile FILE -c TEXT
-        }
-        continue;
-      }
-      if (option[0] !== '-' && option[0] !== '+') break; // a word that is no option: the script file, or an argument of it
-      // A short option cluster. A letter with a value takes the rest of the word, or the next word when the rest is empty. The script letter takes the
-      // next word after the values of the cluster (bash -lc TEXT, bash -co pipefail TEXT). A fish text letter takes the rest of its word too (-cTEXT).
-      let scriptNext = false; // the script is the next word after the values of this cluster
-      let ended = false; // a letter has taken the rest of the cluster or the next word as its value
-      const letters = option.slice(1);
-      for (let k = 0; k < letters.length && !ended; k += 1) {
-        const letter = letters[k];
-        const rest = letters.slice(k + 1);
-        if (letter === options.init || (options.restIsText && letter === options.script)) {
-          const valueIndex = rest === '' ? index + 1 : index;
-          const text = shellScript(command, rest === '' ? tokens[valueIndex] : rest, valueIndex + 1 < tokens.length);
-          if (text !== null) texts.push(text);
-          if (rest === '') index += 1;
-          if (letter === options.script) scripted = true;
-          ended = true;
-        } else if (letter === options.script) {
-          // The rest of a POSIX -c word is not a shell option, but it is read as text too; the script is the next word.
-          if (rest !== '') texts.push(shellScript(command, rest, true));
-          scriptNext = true;
-        } else if (options.value.includes(letter)) {
-          if (rest === '') index += 1; // the value is the next word: bash -o pipefail -c TEXT
-          ended = true;
-        }
-      }
-      if (scripted) break;
-      if (scriptNext) {
-        const valueIndex = index + 1;
-        const text = shellScript(command, tokens[valueIndex], valueIndex + 1 < tokens.length);
-        if (text !== null) texts.push(text);
-        index = valueIndex;
-        scripted = true;
-        break;
-      }
-    }
-    // Under xargs or parallel a shell with no -c runs the input: its script, or the files it names (xargs sh, xargs bash -x, xargs bash file).
-    if (command.xargs && !scripted) texts.push(INPUT_TEXT);
+    const spec = SHELL_OPTIONS.get(command.executable) ?? POSIX_SHELL_OPTIONS;
+    for (const nextValue of spec.readings) texts.push(...readShellOptions(command, tokens, spec, nextValue));
   }
   return texts.length > 0 ? texts.join('\n') : null;
+}
+
+// Reads the options of a shell command from the words after its name: the script (the value of -c or --command), the text fish runs first (the value
+// of -C or --init-command), and the values of the options that are skipped. nextValue: a value letter takes the next word even when more letters follow
+// in its word (-oc pipefail); otherwise it takes the rest of its word, or the next word when the rest is empty. Returns the texts it found. Under xargs
+// or parallel a shell with no script runs the input: its script, or the files it names (xargs sh, xargs bash -x, xargs bash file).
+function readShellOptions(command, tokens, spec, nextValue) {
+  const texts = [];
+  let scripted = false; // the script has decided the text, or an undecoded word may stand for it
+  const add = (text) => {
+    if (text !== null) texts.push(text);
+  };
+  for (let index = command.index + 1; index < tokens.length; index += 1) {
+    const option = tokens[index];
+    if (option.includes(UNDECODED)) {
+      texts.push(UNDECODED); // this word may be -c, or the script: the text that runs is not known
+      scripted = true;
+      break;
+    }
+    if (option === '--') continue;
+    if (option.startsWith('--')) {
+      // A long option takes its value after = or in the next word. The text of the script ends the options; the words after it are its positional
+      // parameters. The text of an init option (fish --init-command) is read, and the options go on.
+      const eq = option.indexOf('=');
+      const name = eq === -1 ? option : option.slice(0, eq);
+      const isScript = longOption(spec.scriptLong, name) !== undefined;
+      if (isScript || longOption(spec.initLong, name) !== undefined) {
+        const attached = eq === -1 ? undefined : option.slice(eq + 1);
+        const valueIndex = attached === undefined ? index + 1 : index;
+        add(shellScript(command, attached ?? tokens[valueIndex], valueIndex + 1 < tokens.length));
+        if (attached === undefined) index += 1;
+        if (isScript) {
+          scripted = true;
+          break;
+        }
+      } else if (eq === -1 && longOption(spec.valueLong, name) !== undefined) {
+        index += 1; // the value is the next word: bash --rcfile FILE -c TEXT
+      }
+      continue;
+    }
+    if (option[0] !== '-' && option[0] !== '+') break; // a word that is no option: the script file, or an argument of it
+    // A short option cluster. The script letter takes the rest of its word as text too where the shell does (fish), otherwise the next word is the
+    // script (bash -lc TEXT); a value letter follows nextValue.
+    let scriptNext = false; // the script is the next word after the values of this cluster
+    let ended = false; // a letter took the rest of the cluster as its value
+    const letters = option.slice(1);
+    for (let k = 0; k < letters.length && !ended; k += 1) {
+      const letter = letters[k];
+      const rest = letters.slice(k + 1);
+      if (letter === spec.init || (spec.textRest && letter === spec.script)) {
+        // fish -C TEXT runs TEXT before its script; fish -cTEXT is the script in the rest of its word.
+        const valueIndex = rest === '' ? index + 1 : index;
+        add(shellScript(command, rest === '' ? tokens[valueIndex] : rest, valueIndex + 1 < tokens.length));
+        if (rest === '') index += 1;
+        if (letter === spec.script) scripted = true;
+        ended = true;
+      } else if (letter === spec.script) {
+        // The rest of a -c word is read as text too (conservative: dash rejects -c'...'), and the script is the next word.
+        if (rest !== '') add(shellScript(command, rest, true));
+        scriptNext = true;
+      } else if (spec.value.includes(letter)) {
+        if (nextValue) {
+          index += 1; // -oc pipefail: pipefail is the value, and the letters after o are still read
+        } else {
+          if (rest === '') index += 1;
+          ended = true;
+        }
+      } else if (spec.valueRest.includes(letter)) {
+        ended = true; // csh -DFOO: the rest of the word is the value, and no next word is taken
+      }
+    }
+    if (scripted) break;
+    if (scriptNext) {
+      const valueIndex = index + 1;
+      add(shellScript(command, tokens[valueIndex], valueIndex + 1 < tokens.length));
+      index = valueIndex;
+      scripted = true;
+      break;
+    }
+  }
+  if (command.xargs && !scripted) texts.push(INPUT_TEXT);
+  return texts;
 }
 
 function optionsBeforeSeparator(args, valueOptions = []) {
