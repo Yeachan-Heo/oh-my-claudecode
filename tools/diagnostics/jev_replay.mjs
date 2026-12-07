@@ -10,7 +10,7 @@
 //     [--model-a <name>] [--model-b <name>] [--point <name>] [--concurrency 1-16] [--timeout-ms 1-60000] [--out <file.tsv>]
 //
 // Rows used: a log row that is a JSON object with a point (letters, digits, - and _), a logged answer (`answers` is not null:
-// a degraded row has none), the `model` field and a `state`. Each such row is sent, with the same questions, to both endpoints.
+// a degraded row has none) and a `state`. Each such row is sent, with the same questions, to both endpoints.
 // The state is the one the log holds. The hook masks it before the log line is written, but that mask is not verified to cover
 // every secret; a secret written in prose is masked only with OMC_JEV_MASK_PROSE=1. Endpoint A is the reference, endpoint B is
 // the one under test. The state goes to exactly the two endpoints named: there is no default endpoint, and a redirect is not
@@ -173,10 +173,10 @@ export function validateArgs(args) {
 
 /**
  * The replayable rows of a log text, in log order, and the counts of the lines that are not used. A row is used when it is a
- * JSON object with an allowed point (the --point filter when given), a logged answer, a model field and a state.
+ * JSON object with an allowed point (the --point filter when given), a logged answer and a state.
  */
 export function selectRows(text, point = null) {
-  const counts = { lines: 0, badJson: 0, badPoint: 0, otherPoint: 0, noAnswer: 0, noModel: 0, noState: 0 };
+  const counts = { lines: 0, badJson: 0, badPoint: 0, otherPoint: 0, noAnswer: 0, noState: 0 };
   const rows = [];
   for (const line of text.split('\n')) {
     if (line.trim() === '') continue;
@@ -198,10 +198,6 @@ export function selectRows(text, point = null) {
     }
     if (!isPlainObject(row.answers)) {
       counts.noAnswer += 1;
-      continue;
-    }
-    if (!nonEmpty(row.model)) {
-      counts.noModel += 1;
       continue;
     }
     if (row.state === undefined || row.state === null) {
@@ -319,7 +315,6 @@ function countsText(counts) {
     `bad point ${counts.badPoint}`,
     `other point ${counts.otherPoint}`,
     `no answer ${counts.noAnswer}`,
-    `no model ${counts.noModel}`,
     `no state ${counts.noState}`,
   ].join(', ');
 }

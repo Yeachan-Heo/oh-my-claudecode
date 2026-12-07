@@ -346,7 +346,7 @@ node tools/diagnostics/wilson_threshold.mjs --input replay.tsv --target 0.9
 
 | Option | Meaning |
 |---|---|
-| `--log <file>` | the shadow log, one JSON object per line; only rows with a point, a logged answer, a `model` field and a `state` are replayed |
+| `--log <file>` | the shadow log, one JSON object per line; only rows with a point, a logged answer and a `state` are replayed |
 | `--questions <file>` | a JSON object of questions (`type` `choice`, `score` or `noul`, and `criteria`), sent as the hooks send them |
 | `--endpoint-a <url>`, `--endpoint-b <url>` | the reference and the endpoint under test: https, or http on `127.0.0.1`, `localhost` or `[::1]`; no user information in the URL |
 | `--model-a <name>`, `--model-b <name>` | the model named in each request (default `jev-latest`) |
@@ -364,8 +364,8 @@ an input file that is missing, a directory, unreadable or not valid UTF-8, and a
 ## Input format
 
 - The log: a line is used when it is a JSON object with a `point` (letters, digits, `-` and `_`), a logged answer (`answers` is not null:
-  a degraded row has none), a non-empty `model` and a `state`. Other lines are counted by reason (not JSON, bad point, other point,
-  no answer, no model, no state) and skipped.
+  a degraded row has none) and a `state`. Other lines are counted by reason (not JSON, bad point, other point, no answer, no state)
+  and skipped. The model of a row is not needed: the models compared are the ones named by `--model-a` and `--model-b`.
 - The questions file: the shape the hooks write. The criteria of a `score` question are sent as the ordered list of their values.
 
 ## Output

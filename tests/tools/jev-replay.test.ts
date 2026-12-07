@@ -182,7 +182,6 @@ describe('jev_replay.mjs with two stub endpoints', () => {
         row({ n: 2 }),
         row({ n: 3 }),
         row('[state not sent: mask failed]', { answers: null, mode: 'degraded', model: null }),
-        row({ n: 4 }, { model: undefined }),
         'not json',
       ]);
       const out = join(dir, 'replay-1.tsv');
@@ -344,6 +343,21 @@ describe('jev_replay.mjs with two stub endpoints', () => {
       const r = await replay(runArgs(logFile([row({ n: 1 })]), a.url, b.url));
       expect(r.status, r.stderr).toBe(0);
       expect(r.stdout).toBe([HEADER, '1\t0.800000\tmodel-routing\t', ''].join('\n'));
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
+  it('replays a row whose model is null or missing: the model is not needed to compare', async () => {
+    const a = await startStub(A_REPLY);
+    const b = await startStub(B_REPLY);
+    try {
+      const log = logFile([row({ n: 1 }, { model: null }), row({ n: 2 }, { model: undefined })]);
+      const r = await replay(runArgs(log, a.url, b.url));
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toBe([HEADER, '1\t0.800000\tmodel-routing\tstub-b-1', '0\t0.600000\tmodel-routing\tstub-b-1', ''].join('\n'));
+      expect(r.stderr).toContain('replayed 2');
     } finally {
       await a.close();
       await b.close();
