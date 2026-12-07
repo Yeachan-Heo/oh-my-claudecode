@@ -3389,6 +3389,24 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(readText(state), 'the program is intact').toBe('#!/bin/sh\nexit 0\n');
   });
 
+  it('a program path with a `..` after a name is refused where a file of the guard has the name of its last part (`link/../bin/audit`, `link/../audit`): the system goes up from the target of a link, which the text does not show; a name that no file of the guard has is quiet', () => {
+    const f = fixture('dotdot-after-name', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const state = join(f.dir, 'audit');   // the file of the guard: its name is the last part of the program, and its directory is not bin
+    const foreign = 'not the output of the guard\n';
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const start = (command: string) => {
+      writeFileSync(state, foreign, 'utf8');
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    for (const command of ['link/../bin/audit', 'link/../audit']) {
+      expectUnread(start(command), 'state_file', command, /command runs a file that only the session of the hook can find/);
+      expect(readText(state), `${command}: the file of the guard is intact`).toBe(foreign);
+    }
+    expect(start('link/../bin/other').status, 'a name that no file of the guard has is quiet').toBe(0);
+  });
+
   it('a cd that may not run, or that the shell runs where the scan does not follow it, moves nothing that is known: after && or ||, a pipe, in a group, an if or a loop of a command that follows one of them, behind a quoted or escaped operator character alone, behind a redirection, after command -v, in a for or select list, or with a loop in the command, and a cd whose text is not plain (a quote, `$` or `#` before it or in its operand, as in `cd "D"`) moves nothing that is known; a bare name of the file of the guard after such a cd is refused (not read to its end), and a cd that does run still moves the chain', () => {
     const f = fixture('foreign-cd-may-not-run', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
