@@ -420,6 +420,13 @@ describe('diagnoseJev', () => {
     expect(checkOf(checks, 'probe')).toMatchObject({ status: 'skip', message: 'not sent: no point is enabled' });
   });
 
+  it('prints no part of a profile that holds the key, and sends nothing', async () => {
+    const { fetchFn, calls } = fakeFetch(status(200));
+    const checks = await diagnoseJev(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_PROFILE: `minimal-${KEY}` }), fetchFn);
+    expect(calls).toHaveLength(0);
+    expect(JSON.stringify(checks)).not.toContain(KEY);
+  });
+
   it('does not send the key over plain http to a remote host', async () => {
     const { fetchFn, calls } = fakeFetch(status(200));
     const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: 'http://jev.example.test/v1/systemone' }), fetchFn);

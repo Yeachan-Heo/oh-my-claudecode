@@ -102,6 +102,19 @@ describe('the profile in the status', () => {
     expect(renderJevStatus(status)).toMatch(/^Profile: minimal \(unknown, ignored\)$/m);
   });
 
+  it.each([
+    ['equal to the key', KEY],
+    ['holding the key', `minimal-${KEY}`],
+  ])('withholds a profile %s, in the text and in the JSON', (_case, profile) => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV_PROFILE: profile }), NOW);
+    expect(status.profile).toEqual({ name: WITHHELD, known: false });
+    expect(renderJevStatus(status)).toMatch(/^Profile: \[withheld\] \(unknown, ignored\)$/m);
+    const text = renderJevStatus(status) + shownJson(status, KEY);
+    for (const fragment of [KEY, ...fragments(KEY, 8)]) {
+      expect(text).not.toContain(fragment);
+    }
+  });
+
   it('says none when the variable is unset', () => {
     const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY }), NOW);
     expect(status.profile).toBeNull();
