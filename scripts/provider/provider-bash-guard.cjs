@@ -316,15 +316,16 @@ const WILDCARD_MEMBER_MESSAGE = 'a member of a word (between slashes, or the who
 // and $ and a backtick expand in it. Outside quotes an expansion's value is word-split and globbed, so the quoted glob characters of its command are no plain characters then.
 // A # that starts a word is a comment to the end of its line, read as plain text. A here-document sign (<<) or a quote that never closes makes the whole text read again with plain
 // quotes: the body of a here-document is data, and a quote in it must not open a span that hides the glob after it. ${NAME:-word} keeps its word (globbed when the expansion is
-// unquoted); the pattern operators (% # / ^ ,) and the offsets keep no word. A substitution is a scope of its own: its quotes are read there, and its words are judged with the scope it sits in.
+// unquoted); ${NAME/pattern/word} keeps the word after the second slash (the pattern before it is no word); the other pattern operators (% # ^ ,) and the offsets keep no word. A substitution is a scope of its own: its quotes are read there, and its words are judged with the scope it sits in.
 const GLOB_CHARS = '*?[]{}';
 const SCAN_DEPTH = 32; // the substitutions nested deeper than this are refused (the scan is recursive)
 const SCAN_DEPTH_MESSAGE = 'the command nests substitutions deeper than the analysis limit of the guard (32 levels), so the guard cannot read every word; simplify the command';
-const PARAM_HEAD = /[!#]?(?:[A-Za-z_]\w*|\d+|[@*#?$!-])?(?::?[-=?+]|:|[%#\/^,]{1,2})?/y; // the name and the operator of ${...}, read from the text after ${
+const PARAM_HEAD = /[!#]?(?:[A-Za-z_]\w*|\d+|[@*#?$!-])?(?::?[-=?+]|:|\/\/?[#%]?|[%#^,]{1,2})?/y; // the name and the operator of ${...}, read from the text after ${; the slash operators (/, //, /#, /%) are followed by a pattern and a word
 const newScope = () => ({ out: [], quoted: [], bodies: [], expansion: false });
 // Reads the text from index i into the scope up to the closing character close (')' of $(...), '}' of ${...}; '' reads to the end) met outside the quotes the reading began
 // with (dq: it begins inside double quotes). Returns the index after the closing character. A quoted glob character is kept in scope.quoted for the released decision.
-const readShell = (text, i, close, dq, scope, ctx, depth) => {
+// slashWord (the word of ${NAME/pattern/word}): the first unquoted slash at the top level of the reading ends the pattern, and the rest is read into slashWord.
+const readShell = (text, i, close, dq, scope, ctx, depth, slashWord = null) => {
   if (depth > SCAN_DEPTH) { ctx.deep = true; return text.length; }
   const entry = dq;
   const open = close === ')' ? '(' : close === '}' ? '{' : '';
@@ -338,6 +339,14 @@ const readShell = (text, i, close, dq, scope, ctx, depth) => {
     } else if (open && c === open && !dq) {
       level++;
     }
+    if (c === '$' && text[i + 1] === "'" && !dq && !ctx.plain) { // $'...' is ANSI C quoting (not a single-quoted span inside another quote): a backslash escapes the next character, and the span ends at the next unescaped quote
+      let k = i + 2;
+      while (k < text.length && text[k] !== "'") k += text[k] === '\\' ? 2 : 1;
+      if (k >= text.length) { ctx.unclosed = true; put(c, false); i++; continue; }
+      for (let m = i + 2; m < k; m++) put(text[m], true);
+      i = k + 1;
+      continue;
+    }
     if (c === "'" && !dq && !ctx.plain) {
       const end = text.indexOf("'", i + 1);
       if (end < 0) { ctx.unclosed = true; put(c, false); i++; continue; }
@@ -345,6 +354,7 @@ const readShell = (text, i, close, dq, scope, ctx, depth) => {
       i = end + 1;
       continue;
     }
+    if (c === '/' && slashWord && !dq && level === 0) { scope = slashWord; slashWord = null; i++; continue; } // the pattern of ${NAME/pattern/word} ends here; the word is read into the scope of the expansion
     if (c === '"' && !ctx.plain) { dq = !dq; i++; continue; }
     if (c === '\\') {
       const n = text[i + 1];
@@ -373,6 +383,10 @@ const readShell = (text, i, close, dq, scope, ctx, depth) => {
         const from = i + 2 + head.length;
         if (/:?[-=?+]$/.test(head)) {
           i = readShell(text, from, '}', dq, scope, ctx, depth + 1);
+        } else if (head.includes('/')) { // ${NAME/pattern/word}: the pattern is no word; the word after the second slash is read as a word (an unquoted one is globbed)
+          const cut = newScope();
+          i = readShell(text, from, '}', dq, cut, ctx, depth + 1, scope);
+          scope.bodies.push(...cut.bodies);
         } else {
           const cut = newScope(); // a pattern or an offset: its word is no glob, its substitutions still are read
           i = readShell(text, from, '}', dq, cut, ctx, depth + 1);
@@ -847,7 +861,7 @@ function reason(command, config = guardConfig(), depth = 0) {
     const words = decodeAnsiC(joined).replace(/"[^"]*"|'[^']*'/g, (q) => { const inner = q.slice(1, -1); return /[;&|`(){}<>\n]/.test(inner) ? inner : inner.replace(/\s/g, GLUE); }).replace(/\\[ \t]/g, GLUE).replace(/["'\\]/g, '');
     const program = programExpansionDenial(words); if (program) return program;
     // a member of a word that only a glob or a brace builds (dist/*, 1*, {k,k}{i,i}) is refused wherever it stands; in shell text the quotes are taken off first
-    const wild = wildcardMemberDenial(decodeAnsiC(joined)) || (shellTextOf(joined, plain) && (wildcardMemberDenial(plain) || wildcardMemberDenial(plainWin))); if (wild) return wild;
+    const wild = wildcardMemberDenial(joined) || (shellTextOf(joined, plain) && (wildcardMemberDenial(plain) || wildcardMemberDenial(plainWin))); if (wild) return wild;
     if (/(?<![\w.-])enable\s+(?:[^;&|\n]*\s)?-[A-Za-z]*f|command_not_found_handle/.test(plain)) return 'enable -f loads a builtin from a library and command_not_found_handle runs code for every unknown command; the guard cannot read that code, so it refuses it; instead call the program by its path';
   }
   // Only the rule that finds `claude` at the start of a statement reads the text without the message of git commit/tag (-m/-F/-C): a message line that starts with a blocked name is no command.

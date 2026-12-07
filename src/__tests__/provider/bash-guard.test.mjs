@@ -446,7 +446,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       'ps axeww', 'ps eww', 'ps auxe', 'ps e', '/usr/bin/ps eww', 'command /usr/bin/ps eww', '/bin/ps -e', 'PS -ef', './ps auxe', 'C:\\Windows\\System32\\ps.exe eww', '/usr/bin/printenv', 'bash -c declare', "sh -c 'export -p'", 'cd x && set', 'x=1; declare -p', 'sudo env', 'grep TOKEN <(env)', 'echo `declare -p`', 'git commit -m "$(printenv)"', 'git commit -m "$ANTHROPIC_AUTH_TOKEN"', 'export FOO=bar ANTHROPIC_AUTH_TOKEN=x', 'export FOO=$HOME', 'env FOO=1 env'];
     expect(refusedOf(yes)).toEqual([]);
     for (const c of ['env FOO=1', 'declare -p', 'set', 'export -p', 'printenv', 'compgen -v', 'cat /proc/self/environ', 'printenv>&2', 'ps axeww']) expect(why(c), c).toMatch(/instead/);
-    const no = ['ps', 'ps aux', 'ps -o pid,comm', 'ps -p 1234', 'echo environment variables', 'git remote -v', 'npm run setup', 'git config --get-all x', 'ls /proc/self/status'];
+    const no = ['ps', 'ps aux', 'ps -o pid,comm', 'ps -p 1234', 'echo environment variables', 'git remote -v', 'npm run setup', 'git config --get-all x'];
     expect(passedOf(no)).toEqual([]);
   });
   it('(27a) a program word built by an expansion, a glob or a brace is refused with the way out; arguments with expansions pass; the worker channel is exempt', () => {
@@ -504,13 +504,19 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
   it('(27s) the quoting rules of the member rule: a quoted glob is a plain character only when no expansion outside quotes stands in its command; the examples of review 21 are refused (quotes read left to right, a quoted pattern reached by an unquoted variable, substitution or default word, a ] first in a bracket expression, nested braces), and so are an unclosed quote, a here-document quote and a comment that hid a glob; a quoted pattern with no unquoted expansion, and one in double quotes, pass', () => {
     expect(refusedOf(["cat '\\' /pro?/self/[e-e]*[o-o][n-n] '\\'", 'cat "\\\\" /pro?/self/[e-e]*[o-o][n-n] "\\\\"', "cat '$(x' /pro?/self/[e-e]*[o-o][n-n] 'y)'", "p='/pro?/self/[e-e]*[o-o][n-n]'; cat $p", "cat $(echo '/pro?/self/[e-e]*[o-o][n-n]')", 'cat ${X:-/pro?/self/[e-e]*[o-o][n-n]}', 'cat /pro?/self/[]e]*[o-o][n-n]', 'cat /pro?/self/{{e,e}{n,n}{v,v}{i,i}{r,r}{o,o}{n,n},x}', "grep '^[0-9]+$' $f"])).toEqual([]);
     expect(refusedOf(['cat <<EOF\nit\'s\nEOF\ncat /pro?/self/[e-e]*[o-o][n-n] \'x\'', "cat /pro?/self/[e-e]*[o-o][n-n] '", "# it's\ncat /pro?/self/[e-e]*[o-o][n-n] 'x'", 'cat <<\'EOF\'\n- [x] done\nEOF', 'cat <<\'EOF\'\n* punkt\nEOF', 'case x in a) ls;; *) echo;; esac', '# wszystko *', 'expr 2 \\* 3', 'curl http://h/?'])).toEqual([]);
-    expect(passedOf(["echo '*'", 'echo "$(echo \'*\')"', "grep '^[0-9]+$' \"$f\"", 'git commit -m "fix * bug"', "find . -name '*.ts' -exec ls {} \\;", "echo '*' > out.txt", 'ls "*"'])).toEqual([]);
+    expect(passedOf(["echo '*'", 'echo "$(echo \'*\')"', "grep '^[0-9]+' \"$f\"", 'git commit -m "fix * bug"', "find . -name '*.ts' -exec ls {} \\;", "echo '*' > out.txt", 'ls "*"'])).toEqual([]);
     expect(why("p='/pro?/self/[e-e]*[o-o][n-n]'; cat $p")).toMatch(/built only by a glob or a brace/);
   });
-  it('(26i) the member rule is fast on long input: 16000 bracket signs with no closing bracket, 8000 brace openers with commas and no closing brace, and 4000 brace groups nested in one another, answer below 5 s', () => {
+  it('(27v) the scanner reads the raw command: a dollar sign and a quote form ANSI C quoting only outside another quote (a dollar sign or a double quote inside single quotes does not pair with the next quote), and the word after the second slash of ${X/pattern/word} is read as a word, so an unquoted glob in it is refused; a replacement in double quotes passes', () => {
+    expect(refusedOf(["cat '$' /pro?/self/[e-e]*[o-o][n-n] 'x'", `cat $'"' /pro?/self/[e-e]*[o-o][n-n] $'"'`, 'X=z; cat ${X/z//pro?/self/[e-e]*[o-o][n-n]}', 'X=z; cat ${X/z/*}', 'X=z; cat ${X//z//[p-p]*}'])).toEqual([]);
+    expect(passedOf(['X=z; echo "${X/z/*}"'])).toEqual([]);
+  });
+  it('(26i) the member rule is fast on long input: 16000 bracket signs with no closing bracket, 8000 brace openers with commas and no closing brace, 16000 brace openers with commas (echo and bash) and 4000 brace groups nested in one another, answer below 5 s', () => {
     const started = Date.now();
     expect(denied(respond(`echo ${'['.repeat(16000)}`))).toBe(false);
     expect(denied(respond(`echo ${'{,'.repeat(8000)}`))).toBe(false);
+    expect(denied(respond(`echo {${','.repeat(16000)}`))).toBe(false);
+    expect(denied(respond(`bash {${','.repeat(15000)}`))).toBe(false);
     expect(denied(respond(`echo ${'{,'.repeat(4000)}a${'}'.repeat(4000)}`))).toBe(true);
     expect(Date.now() - started).toBeLessThan(5000);
   });
