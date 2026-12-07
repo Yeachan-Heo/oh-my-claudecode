@@ -152,6 +152,8 @@ describe('isJevAppliedLogEnabled', () => {
 });
 
 describe('OMC_JEV_PROFILE and the Jev log directory of the applied lines', () => {
+  const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+
   /** The environment of one hook process: no log directory set, the state directory under the test root. */
   function profileEnv(context, overrides) {
     const env = {
@@ -164,6 +166,7 @@ describe('OMC_JEV_PROFILE and the Jev log directory of the applied lines', () =>
       OMC_JEV_LOG_DIR: undefined,
       OMC_JEV: '',
       OMC_JEV_PROFILE: undefined,
+      OMC_JEV_ENDPOINT: undefined,
       TYPESAFE_API_KEY: 'test-key',
       OMC_JEV_APPLIED_LOG: '1',
       ...overrides,
@@ -197,11 +200,20 @@ describe('OMC_JEV_PROFILE and the Jev log directory of the applied lines', () =>
     expect(fallbackHasLine(context)).toBe(false);
   }, 30_000);
 
+  it('a literal loopback endpoint with no key and a known profile opens the state directory of the log', () => {
+    const context = makeContext();
+    writeApplied(context, profileEnv(context, { TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: LOOPBACK, OMC_JEV_PROFILE: 'evidenced' }));
+    expect(stateAppliedFiles(context)).toHaveLength(1);
+    expect(fallbackHasLine(context)).toBe(false);
+  }, 30_000);
+
   it.each([
     ['an unknown profile with an empty OMC_JEV', { OMC_JEV_PROFILE: 'minimal' }],
     ['a known profile without the key', { OMC_JEV_PROFILE: 'evidenced', TYPESAFE_API_KEY: undefined }],
     ['an empty OMC_JEV and no profile', {}],
     ['OMC_JEV=off with a known profile', { OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'off' }],
+    ['an empty OMC_JEV and no profile, with a literal loopback endpoint and no key', { TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: LOOPBACK }],
+    ['OMC_JEV=off with a known profile, with a literal loopback endpoint and no key', { TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: LOOPBACK, OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'off' }],
   ])('%s opens no Jev log directory: the line goes to the fallback', (_case, overrides) => {
     const context = makeContext();
     writeApplied(context, profileEnv(context, overrides));
