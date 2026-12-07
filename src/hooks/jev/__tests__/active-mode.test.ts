@@ -13,7 +13,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { resetJevResolverState } from '../resolver.js';
 import { recordJudgment } from '../points.js';
 import type { JevAnswer, JevQuestions, JevResponse } from '../types.js';
-import { choiceOf, noulIsYes } from '../../../../scripts/lib/jev-answers.mjs';
 
 const ENV_KEYS = [
   'TYPESAFE_API_KEY',
@@ -84,7 +83,7 @@ describe('resolver non-blocking active wait', () => {
       state: { prompt: 'test', source: 'test' },
       twin: () => ({ size: 'small', reason: 'heuristic', wordCount: 10, hasEscapeHatch: false }),
       mapAnswer: (answer) => ({
-        size: choiceOf(answer) ?? 'medium',
+        size: (answer.choice as string | undefined)?.toLowerCase() ?? 'medium',
         reason: 'jev',
         wordCount: 0,
         hasEscapeHatch: false,
@@ -112,7 +111,7 @@ describe('resolver non-blocking active wait', () => {
       state: { prompt: 'test', source: 'test' },
       twin: () => ({ size: 'small', reason: 'heuristic', wordCount: 10, hasEscapeHatch: false }),
       mapAnswer: (answer) => ({
-        size: choiceOf(answer) ?? 'medium',
+        size: (answer.choice as string | undefined)?.toLowerCase() ?? 'medium',
         reason: 'jev',
         wordCount: 0,
         hasEscapeHatch: false,
@@ -138,7 +137,7 @@ describe('active mode integration', () => {
       twin: () => ({ size: 'small', reason: 'heuristic', wordCount: 10, hasEscapeHatch: false }),
       mapHeuristic: (result, questionSet) => result.size,
       mapAnswer: (answer) => ({
-        size: choiceOf(answer) ?? 'medium',
+        size: (answer.choice as string | undefined)?.toLowerCase() ?? 'medium',
         reason: 'jev-active',
         wordCount: 0,
         hasEscapeHatch: false,
@@ -167,7 +166,7 @@ describe('active mode integration', () => {
     const result = await recordJudgment<boolean>('intent', {
       state: { prompt: 'not an intent command', mode_name: 'intent' },
       twin: () => false, // Heuristic regex says false
-      mapAnswer: (answer) => noulIsYes(answer),
+      mapAnswer: (answer) => answer.noul === true,
       fetchFn,
     });
     
@@ -191,7 +190,7 @@ describe('active mode integration', () => {
       state: { tool_name: 'Tool', source: 'test' },
       twin: () => ({ tier: 'sonnet' }), // Heuristic default
       mapHeuristic: (result, questionSet) => result.tier,
-      mapAnswer: (answer) => ({ tier: choiceOf(answer) || 'sonnet' }),
+      mapAnswer: (answer) => ({ tier: (answer.choice as string) || 'sonnet' }),
       fetchFn,
     });
     
@@ -211,7 +210,7 @@ describe('active mode integration', () => {
       twin: () => 'warn', // Heuristic says warn
       mapAnswer: (answer) => {
         // Jev says stale -> compact
-        const choice = choiceOf(answer);
+        const choice = (answer.choice as string | undefined)?.toLowerCase();
         if (choice === 'stale') return 'compact';
         if (choice === 'aging') return 'warn';
         return 'none';
@@ -235,7 +234,7 @@ describe('active mode integration', () => {
       state: { prompt: 'test', source: 'test' },
       twin: () => ({ size: 'small', reason: 'heuristic', wordCount: 10, hasEscapeHatch: false }),
       mapAnswer: (answer) => ({
-        size: choiceOf(answer) ?? 'medium',
+        size: (answer.choice as string | undefined)?.toLowerCase() ?? 'medium',
         reason: 'jev',
         wordCount: 0,
         hasEscapeHatch: false,
@@ -258,7 +257,7 @@ describe('active mode integration', () => {
     const result = await recordJudgment<boolean>('ralph-verdict', {
       state: { verdict: true, prd_criteria: 'test', claim: 'all done' },
       twin: () => true, // Heuristic says approved
-      mapAnswer: (answer) => noulIsYes(answer),
+      mapAnswer: (answer) => answer.noul === true,
       fetchFn,
     });
     
@@ -278,7 +277,7 @@ describe('active mode integration', () => {
       twin: () => ({ shouldBlock: true, message: 'continue', mode: 'ralph' }),
       mapAnswer: (answer) => {
         // If Jev says complete, don't block
-        if (noulIsYes(answer)) {
+        if (answer.noul === true) {
           return { shouldBlock: false, message: '[jev] complete', mode: 'ralph' };
         }
         return { shouldBlock: true, message: 'continue', mode: 'ralph' };

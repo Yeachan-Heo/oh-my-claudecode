@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetJevResolverState, resolveJudgment } from '../resolver.js';
 import type { JevAnswer, JevQuestions } from '../types.js';
-import { choiceOf } from '../../../../scripts/lib/jev-answers.mjs';
 
 const ENV_KEYS = [
   'TYPESAFE_API_KEY',
@@ -132,7 +131,7 @@ describe('resolveJudgment', () => {
       point: 'model-routing',
       mode: 'active',
       fetchFn,
-      mapAnswer: (a) => ({ tier: choiceOf(a) ?? '' }),
+      mapAnswer: (a) => ({ tier: a.choice ?? '' }),
     });
     expect(result).toEqual({ answer: { tier: 'opus' }, source: 'jev', mode: 'active' });
     const line = JSON.parse(await readLog());
@@ -396,7 +395,7 @@ describe('resolveJudgment', () => {
     const result = await call({
       point: 'model-routing',
       fetchFn,
-      mapAnswer: (a) => ({ tier: choiceOf(a) ?? '' }),
+      mapAnswer: (a) => ({ tier: a.choice ?? '' }),
     });
     expect(result).toEqual({ answer: { tier: 'opus' }, source: 'jev', mode: 'active' });
     expect(calls).toHaveLength(1);
@@ -408,7 +407,7 @@ describe('resolveJudgment', () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
     process.env.OMC_JEV = 'model-routing:active,intent';
     const { fetchFn } = captureFetch(() => jevOk({ choice: 'opus' }));
-    const active = await call({ point: 'model-routing', fetchFn, mapAnswer: (a) => ({ tier: choiceOf(a) ?? '' }) });
+    const active = await call({ point: 'model-routing', fetchFn, mapAnswer: (a) => ({ tier: a.choice ?? '' }) });
     const shadow = await call({ point: 'intent', fetchFn });
     expect(active).toEqual({ answer: { tier: 'opus' }, source: 'jev', mode: 'active' });
     expect(shadow.mode).toBe('shadow');
