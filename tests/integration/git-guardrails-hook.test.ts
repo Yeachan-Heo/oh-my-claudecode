@@ -292,6 +292,10 @@ describe('git-guardrails hook', () => {
     // An unquoted body whose backslash-newline bash joins into the closing line: the body ends on another line for bash, so the text is refused.
     ["cat <<EOF\nEO\\\nF\necho done", 'ambiguous here-document delimiter to inspect'],
     ["cat <<EOF\nab\\\nEOF\necho done", 'ambiguous here-document delimiter to inspect'],
+    // A here-document with no closing line is refused at any depth: in a backtick text, and in the body of another here-document.
+    ["echo `cat <<'EOF'\nhi\n`", 'unterminated here-document to inspect'],
+    ["cat <<EOF\n$(cat <<'X'\nhi\n)\nEOF", 'unterminated here-document to inspect'],
+    ['echo `cat <<A\n\\`cat <<\'B\'\nhi\n\\`\nA\n`', 'unterminated here-document to inspect'],
     // The apostrophe is in a here-document body, so the splitter is blind after it: only the second detector finds these.
     ["cat <<EOF\ndon't\nEOF\necho \"${x:-it's $(git push origin main)}\"", 'git push'],
     ["cat <<EOF\ndon't $[ \"]\" $(git push origin main) ]\nEOF", 'git push'],
@@ -582,16 +586,17 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toContain('blocked "nest too deep to inspect"');
   });
 
-  // The array group takes no nesting level: 64 substitutions in it are read, so the push after them is found; 65 pass the tokenizer limit and are refused.
-  it('blocks a git push after 64 nested substitutions in an array assignment', async () => {
-    const result = await runHook(`a=(${'$('.repeat(64)}x${')'.repeat(64)}); git push origin main`, enabled);
-    expect(result.code).toBe(2);
-    expect(result.stderr).toContain('blocked "git push"');
+  // The array group takes no nesting level: 64 substitutions in it are read, so the text after it is read too and passes; 65 pass the
+  // tokenizer limit and are refused whatever follows (the splitter finds no git command in either text).
+  it('reads the text after 64 nested substitutions in an array assignment', async () => {
+    const result = await runHook(`a=(${'$('.repeat(64)}x${')'.repeat(64)}); echo done`, enabled);
+    expect(result.code).toBe(0);
   });
 
-  it('blocks a git push after 65 nested substitutions in an array assignment, past the tokenizer limit', async () => {
-    const result = await runHook(`a=(${'$('.repeat(65)}x${')'.repeat(65)}); git push origin main`, enabled);
+  it('refuses the text after 65 nested substitutions in an array assignment, past the tokenizer limit', async () => {
+    const result = await runHook(`a=(${'$('.repeat(65)}x${')'.repeat(65)}); echo done`, enabled);
     expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "nest too deep to inspect"');
   });
 
   it('registers the guard script as the Bash PreToolUse hook with a five-second timeout', () => {

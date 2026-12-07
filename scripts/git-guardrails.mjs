@@ -672,17 +672,16 @@ const UNTERMINATED_LABEL = 'unterminated here-document to inspect';
 // restore), and as the text of a shell (bash -c). A word of any other argument is not read, so a commit message with an escape passes.
 const UNDECODED_LABEL = 'ambiguous ANSI-C word to inspect';
 
-// True when a here-document at any depth has no closing line: among the top-level ones, the ones in a backtick text, and the ones in the
-// body of another here-document.
-function hasUnterminatedHeredoc(parsed) {
-  const open = (h) => !h.terminated;
-  if (parsed.heredocs.some(open)) return true;
+// True when a here-document at any depth of a text has no closing line: among the here-documents of the text (the ones in the body of
+// another here-document included) and, recursively, among those of every backtick text in the text, in the tokens and in the bodies.
+function hasUnterminatedHeredoc(tokens, heredocs) {
+  if (heredocs.some((h) => !h.terminated)) return true;
   let found = false;
-  const inBacktick = (part) => {
-    if (part.kind === 'backtick' && part.heredocs.some(open)) found = true;
+  const visit = (part) => {
+    if (!found && part.kind === 'backtick' && hasUnterminatedHeredoc(part.tokens, part.heredocs)) found = true;
   };
-  walkBashParts(parsed.tokens, inBacktick);
-  for (const h of parsed.heredocs) if (h.parts) walkParts(h.parts, inBacktick);
+  walkBashParts(tokens, visit);
+  for (const h of heredocs) if (h.parts) walkParts(h.parts, visit);
   return found;
 }
 
@@ -693,7 +692,7 @@ function parsedDestructiveLabel(command, seen = new Set()) {
   if (parsed.errors.some((e) => e.kind === 'too-deep')) return TOO_DEEP_LABEL;
   const ambiguous = parsed.errors.find((e) => e.kind === 'ambiguous');
   if (ambiguous) return ambiguous.what === '<<' ? DELIMITER_LABEL : AMBIGUOUS_LABEL;
-  if (hasUnterminatedHeredoc(parsed)) return UNTERMINATED_LABEL;
+  if (hasUnterminatedHeredoc(parsed.tokens, parsed.heredocs)) return UNTERMINATED_LABEL;
   for (const words of parsedSubcommands(command, parsed.tokens, parsed.heredocs)) {
     const label = destructiveLabel(words);
     if (label) return label;
