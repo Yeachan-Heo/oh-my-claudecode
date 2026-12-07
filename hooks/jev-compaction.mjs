@@ -3,7 +3,8 @@
  * Jev compaction: a Claude Code hooks module ("mod") for the judgment point `compaction`.
  *
  * Opt-in by name only. `all` and `all:active` never enable this point: it runs only when OMC_JEV
- * names it (`compaction` for shadow, `compaction:active` for active) and TYPESAFE_API_KEY is set.
+ * names it (`compaction` for shadow, `compaction:active` for active) and a key is set (TYPESAFE_API_KEY)
+ * or OMC_JEV_ENDPOINT is a literal loopback address, which needs no key.
  * Without that every handler passes the event on unchanged and the module reads nothing but its
  * configuration: no request, no file, no output (mirror of NAMED_ONLY_POINTS in
  * scripts/jev-resolve.mjs and src/hooks/jev/config.ts).
@@ -664,10 +665,24 @@ const JOIN_DIR = /\.(?:ssh|aws)|(?:^|\/)\.config(?:\/|$)/i;
 const JOIN_ROOT = /[/~$%]|:$|^\.{0,2}$/;
 const JOIN_GH_DIR = /\.config\/gh\/?$/i;
 
-/** Mirror of parseJevEnv(POINT) in scripts/jev-resolve.mjs for a named-only point. */
-export function pointMode(raw, key) {
+/**
+ * Mirror of isLoopbackJevEndpoint in scripts/lib/jev-endpoint.mjs: a literal loopback address (127.0.0.1 or [::1]) over
+ * http or https. Such an endpoint needs no key and never gets one. `localhost` is a remote address.
+ */
+export function isLoopbackJevEndpoint(endpoint) {
+  let url;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  return (url.protocol === 'http:' || url.protocol === 'https:') && (url.hostname === '127.0.0.1' || url.hostname === '[::1]');
+}
+
+/** Mirror of parseJevEnv(POINT) in scripts/jev-resolve.mjs for a named-only point: a key or a loopback endpoint enables it. */
+export function pointMode(raw, key, endpoint) {
   const value = String(raw ?? '').trim();
-  if (!key || value === 'off') return 'off';
+  if ((!key && !isLoopbackJevEndpoint(endpoint)) || value === 'off') return 'off';
   let listed = false;
   let active = false;
   let off = false;
@@ -880,7 +895,7 @@ export async function readConfig($) {
     } catch { /* no settings: the process environment stands */ }
   }
   // Short-circuit: if mode is 'off' after filling from settings, don't read breaker/rpm settings.
-  const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY);
+  const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY, env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT);
   // The options of the stages (every key above but the ones in BASE_ENV_KEYS) are read from the settings too, also when the activation and breaker
   // values all stand in the process environment. Then only they are filled, so a key read before them behaves as it did.
   const breakerGap = env.OMC_JEV_BREAKER === undefined || env.OMC_JEV_MAX_RPM === undefined;
@@ -1019,17 +1034,18 @@ export function mediumThreshold(limit) {
 
 // {breaker, maxRpm, dir} for this endpoint and key, or undefined when neither OMC_JEV_BREAKER=1 nor
 // OMC_JEV_MAX_RPM is set. dir is <base>/<scope>, the scope the first 16 hex digits of the SHA-256 of
-// the endpoint, a newline and the key; the key itself is never written.
+// the endpoint, a newline and the key (empty when there is none, as for a loopback endpoint: the same
+// scope as breakerSettings in jev-breaker.mjs); the key itself is never written.
 async function sharedSettings(env, endpoint, home) {
   const breaker = String(env.OMC_JEV_BREAKER ?? '').trim() === '1';
   const maxRpm = parseMaxRpm(env.OMC_JEV_MAX_RPM);
-  if (!env.TYPESAFE_API_KEY || (!breaker && maxRpm === undefined)) return undefined;
+  if (!breaker && maxRpm === undefined) return undefined;
   // Asked for but not usable (no home directory, no crypto): nothing is shared and the record says so.
   const unavailable = { unavailable: true, breaker: false, maxRpm: undefined, dir: undefined };
   const base = env.OMC_JEV_BREAKER_DIR ? slash(env.OMC_JEV_BREAKER_DIR) : home ? `${slash(home)}/.omc/state/jev/breaker` : undefined;
   if (!base) return unavailable;
   try {
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${endpoint}\n${env.TYPESAFE_API_KEY}`));
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${endpoint}\n${env.TYPESAFE_API_KEY ?? ''}`));
     const scope = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('').slice(0, 16);
     return { breaker, maxRpm, dir: `${base}/${scope}` };
   } catch {
@@ -3873,7 +3889,8 @@ export const wellFormedBody = (value) => JSON.stringify(value, (_key, v) => (typ
 async function askJev($, cfg, state, questions) {
   const response = await $.http.fetch(cfg.endpoint, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}` },
+    // The key goes to a remote endpoint only: a literal loopback address takes none.
+    headers: { 'content-type': 'application/json', ...(cfg.key && !isLoopbackJevEndpoint(cfg.endpoint) ? { authorization: `Bearer ${cfg.key}` } : {}) },
     body: wellFormedBody({ model: cfg.model, state, questions }),
   });
   if (!response.ok) {
@@ -5739,7 +5756,7 @@ async function fillBlockVerdicts($, cfg, messages, ctx) {
   const used = {}; // the usage of the requests of this pass (OMC_JEV_COMPACT_JEV_USAGE)
   let pending; // the requests whose entries are not in the record yet
   try {
-    if (cfg.mode !== 'active' || cfg.blocks === 'off' || cfg.verdicts === 'off' || !cfg.key || !cfg.pasteDir || !Array.isArray(messages)) return { skipped: 'off' };
+    if (cfg.mode !== 'active' || cfg.blocks === 'off' || cfg.verdicts === 'off' || !cfg.pasteDir || !Array.isArray(messages)) return { skipped: 'off' };
     const sessionId = await sessionIdOf($);
     if (!sessionId) return { skipped: 'no_session' };
     const read = await withDeadline($, Promise.resolve().then(() => $.session.messages({ as: 'api' })), HOST_MS);
