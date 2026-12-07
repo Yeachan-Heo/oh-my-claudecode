@@ -379,6 +379,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     // the message of the text rule and of the chained call name the word or the call they refuse
     expect(reasonOf(respond('rg "tmux capture-pane" src', 'Bash', OWN))).toMatch(/instead write the pattern or name so that the word is not whole/);
     expect(reasonOf(respond('echo x; tmux capture-pane -t a -p', 'Bash', OWN))).toMatch(/capture only your own pane, without -t/);
+    expect(reasonOf(respond('env tmux capture-pane -t x -p', 'Bash', OWN))).toMatch(/reads the screen and the history of the pane it names/);
   });
   it('(26a-env) a command that sets TMUX or TMUX_PANE is refused in every form (export, declare, typeset, readonly, local, a plain assignment, a prefix before a command, env, the appending form); the read-only calls and other exports pass', () => {
     const OWN = { ...ENV, TMUX: '/tmp/tmux-1000/default,1,0', TMUX_PANE: '%1' };
@@ -387,6 +388,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(reasonOf(respond('export TMUX_PANE=%3', 'Bash', OWN))).toMatch(/sets TMUX or TMUX_PANE/);
     expect(reasonOf(respond('TMUX_PANE=%3 tmux capture-pane -p', 'Bash', OWN))).toMatch(/sets TMUX or TMUX_PANE/);
     expect(deniedWith(OWN, ['export FOO=bar', 'tmux ls', 'tmux capture-pane -p'])).toEqual([]);
+    expect(reasonOf(respond('grep TMUX_PANE= f', 'Bash', OWN))).toMatch(/a text that only writes TMUX= or TMUX_PANE=/);
   });
   it('(26b) commands without the words pass: neighbours of the refused forms, arguments with expansions, a quiet literal environment assignment alone or chained with && or ;', () => {
     const no = ['git commit -m "fix"', 'git commit -m "update the docs"', 'git status', 'git log --oneline', 'ls', 'ls -la src', 'npm test', 'npm run build', 'echo hi', 'echo $HOME', 'ls "$DIR"', 'ls *.ts', 'cat README.md', 'grep -rn foo src/', 'rm -rf dist/*', 'echo $(date)', 'x=$(date) ls', 'sudo -u root ls', 'cd "$D" && ls', 'sleep 1 &', 'node server.js', 'python3 script.py',
@@ -449,7 +451,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
   });
   it('(27a) a program word built by an expansion, a glob or a brace is refused with the way out; arguments with expansions pass; the worker channel is exempt', () => {
     const yes = ['$CMD -9 -1', '"$T" x', '${K} 1', '$(echo k)ill 1', '`echo k`ill 1', '$EDITOR file', '"$PYTHON" x.py', 'FOO=1 $T go', 'x=1; $T go', 'sudo $T go', 'echo hi | $T go', 'echo $($T go)', 'true && ${K[0]} 1', 'A=1\\ B $T go', "A='1 B' $T go", '>x $T go', '2> x $T go', 'bash -c "$T go"', 'bash -c "echo; $T go"', 'ssh host "$CMD"', 'find . -exec $T {} ;',
-      '/usr/bin/print?nv', '/usr/bin/e[n]v', '{a,b} x', '/bin/k?ll -9 -1', '/bin/k[i]ll 1', 'k*ll 1', 'ki$(printf ll) 1', 'tm{u..u}x ls', './*.sh', 'shopt -s extglob\n/bin/ki!(x)l -9 -1', 'echo k | xargs -I % /bin/%ill -9 -1', 'echo $(case a in a) /bin/k?ll -9 -1;; esac)', 'i686 /bin/k?ll 1', 'numactl -N0 /bin/k?ll 1', 'ls s*', 'ls e[n]v', 'ls src/k*.ts', 'echo $(case a in a) $T go;; esac)', 'i686 $T go', 'numactl -N0 $T go'];
+      '/usr/bin/print?nv', '/usr/bin/e[n]v', '{a,b} x', '/bin/k?ll -9 -1', '/bin/k[i]ll 1', 'k*ll 1', 'ki$(printf ll) 1', 'tm{u..u}x ls', './*.sh', 'shopt -s extglob\n/bin/ki!(x)l -9 -1', 'echo k | xargs -I % /bin/%ill -9 -1', 'echo $(case a in a) /bin/k?ll -9 -1;; esac)', 'i686 /bin/k?ll 1', 'numactl -N0 /bin/k?ll 1', 'ls s*', 'ls e[n]v', 'ls src/k*.ts', 'echo $(case a in a) $T go;; esac)', 'i686 $T go', 'numactl -N0 $T go', 'ls & $X', 'echo x >&2 & $T go', 'sleep 1 &$T go'];
     expect(refusedOf(yes)).toEqual([]);
     expect(why('$CMD -9 -1')).toMatch(/write the program name literally/);
     const no = ['echo $HOME', 'ls "$DIR"', 'x=$(date) ls', 'sudo -u root ls', 'git add -A', 'find . -exec ls {} ;', 'cat README*', 'rm -rf dist/*', 'if [ -n "$x" ]; then ls; fi', '[[ -f x ]] && ls', 'case $x in a) ls;; esac', `omc team api send-message --input '{"a":"$x"}' --json`];
