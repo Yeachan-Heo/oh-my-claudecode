@@ -299,7 +299,7 @@ def run_once():
         for label, path in (('hook', A.hook), ('interpreter', A.python)):
             if not os.path.isfile(path):
                 fail(f'the {label} {path!r} does not exist: the entry would be written but the shell guard of the command would let every call through')
-        if not os.access(A.python, os.X_OK):
+        if not ENTRY.can_run(A.python):
             fail(f'the interpreter {A.python!r} is not executable: the shell guard of the command (`[ -x ... ]`) would let every call through')
         distinct = [('pause file', PAUSE_FILE), ('hook log', HOOK_LOG), ('settings file', SETTINGS), ('hook', A.hook), ('interpreter', A.python), ('configuration file', A.config),
                     ('settings tool script', os.path.abspath(__file__)), ('guard script', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'five-hour-guard.py')),

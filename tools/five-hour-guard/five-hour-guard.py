@@ -467,7 +467,7 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
     for m in PARAMETER.finditer(scan):
         name = m.group(1) or m.group(2) or m.group(5)
         if unknown(m):
-            if os.pathsep in scan[:m.start()] and not any(os.pathsep in out for out in written):   # a literal separator before the parameter (`/dir:$X`, the value of a PATH word): a file of the guard has none, so this piece is no file of the guard whatever the parameter gives, and the program word after it is read on its own (`PATH=/dir:$X audit`, `PATH=/dir:$X` with the parameter last)
+            if ':' in scan[:m.start()] and not any(':' in os.path.splitdrive(out)[1] for out in written):   # a literal separator before the parameter (`/dir:$X`, the value of a PATH word; the shell splits a PATH at ':' on every system, and the colon of a drive is no separator): a file of the guard has none, so this piece is no file of the guard whatever the parameter gives, and the program word after it is read on its own (`PATH=/dir:$X audit`, `PATH=/dir:$X` with the parameter last)
                 continue
             rest = os.path.expandvars(scan[m.end():])
             if not rest or any(out.endswith(key(rest)) for out in written):
@@ -1129,10 +1129,10 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         clear_at = max((i for i, w in enumerate(head) if CLEARS_ENV.fullmatch(w)), default=-1)   # env -i, env -u, exec -c: the environment and the PATH of the settings are cleared, and a PATH= word in front of that option is cleared with them
         head_path = [w[5:] for w in head[clear_at + 1:] if w.startswith('PATH=')]
         path_values = head_path if clear_at >= 0 else (assigned.get('PATH', []) if 'PATH' in settled_at[k][0] else []) + head_path   # the PATH of this simple command: the one that holds for the whole command, and its own PATH= words as written (a PATH= in front of another command is not its PATH; a `$PATH` in one is the PATH before the assignment, which the session has, so session_dependent reads it as a parameter that may have no value here)
-        raw_dirs = [d for v in path_values for variant in parameter_variants(v, assigned) for d in variant.split(os.pathsep)]   # the entries of that PATH, filled in with the values of its parameters
+        raw_dirs = [d for v in path_values for variant in parameter_variants(v, assigned) for d in variant.split(':')]   # the entries of that PATH, filled in with the values of its parameters
         default_path = 'command' in head and any(re.fullmatch(r'-[A-Za-z]*p[A-Za-z]*', w) for w in head)   # command -p searches the default PATH, not the one given
         path_unknown = default_path or code_later or any(d.startswith('~') or '\0' in d or (not os.path.isabs(d) and not here) or '{' in d or '}' in d for d in raw_dirs)   # a relative entry is relative to the directory of the session unless a cd or -C named one (here); `~` is the HOME of the session; a brace in an entry is a list that the shell expands into entries the scan does not read here, so it is not known
-        path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [os.path.expanduser(os.path.expandvars(d)) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in piece[5:].split(os.pathsep)] + [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] + given_path   # a PATH= word is filled in with the values of its parameters first, then split; raw_dirs: every entry of the PATH that holds for this simple command (a prefix, a standalone assignment, export, several assignments in turn, $PATH after a PATH given before it), so that a file of the guard in one of those directories is found or shadowed
+        path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [os.path.expanduser(os.path.expandvars(d)) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in piece[5:].split(':')] + [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] + given_path   # a PATH= word is filled in with the values of its parameters first, then split; raw_dirs: every entry of the PATH that holds for this simple command (a prefix, a standalone assignment, export, several assignments in turn, $PATH after a PATH given before it), so that a file of the guard in one of those directories is found or shadowed
         directories = [''] + path_dirs + [c for d in path_dirs if d and not os.path.isabs(d) for n in named for c in entry_in(n, d)] + named   # a PATH=dir word adds its directories for every word of the simple command; a relative PATH entry is also looked up from each directory that the command names (`cd /dir; PATH=bin prog`)
         search_dirs = [c for d in [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])] if path_values else [os.path.abspath(d) for d in os.environ.get('PATH', os.defpath).split(os.pathsep)]   # the entries of the PATH of this simple command in the order the shell searches them (a relative one from each directory that the command names): a file of the guard is shadowed only in a directory before the program of its name; a command without a PATH of its own searches the PATH of this process (variant B, see session_dependent)
         wrapped = False   # whether the program word has a name that is a wrapper of OPERAND_RUNNERS (`{env,x} audit`, read as `env audit`): the words after it are then programs too, but not a redirection and its file (`{env,x} audit > out`)
@@ -1156,7 +1156,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     raise (UnknownProgram(str(e), search_dirs) if path_values else e)
                 if index == prog:
                     wrapped = any(name in OPERAND_RUNNERS for name in names)
-                    operand_path = [os.path.expanduser(os.path.expandvars(d)) for w in words[prog + 1:] if w.startswith('PATH=') for d in w[5:].split(os.pathsep)]
+                    operand_path = [os.path.expanduser(os.path.expandvars(d)) for w in words[prog + 1:] if w.startswith('PATH=') for d in w[5:].split(':')]
                     if wrapped and operand_path:   # `sudo env PATH=dir audit`, `timeout 5 env PATH=dir audit`: the operand is searched on a PATH that a word after the program gives, which this command does not show as its own (the operand is not read here); its directories are searched as for a name that cannot be read, and the command is not read to its end
                         raise UnknownProgram('command runs an operand of a wrapper on a PATH given after the wrapper (`sudo env PATH=dir prog`), which the scan does not read as the PATH of the command: a file of the guard may be that program in one of its directories', [c for d in operand_path for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])])
             for piece in word_pieces(word, assigned):
@@ -1352,7 +1352,7 @@ def parse_pause_command():
         return []
     if not isinstance(raw, list) or not all(isinstance(x, str) and x and '\0' not in x for x in raw):
         fail('"pause_command" must be a list of strings: the absolute path of a program, then its arguments')
-    if not (os.path.isabs(raw[0]) and os.path.isfile(raw[0]) and os.access(raw[0], os.X_OK)):
+    if not (os.path.isabs(raw[0]) and ENTRY.can_run(raw[0])):
         fail(f'the program of "pause_command" ({raw[0]}) is not the absolute path of an executable file')
     for word in raw:
         for label, path in written_files():
@@ -1446,7 +1446,7 @@ def append_line(path, text):
             st = None
         if st is not None and (stat.S_ISLNK(st.st_mode) or getattr(st, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)):
             raise OSError(f'{path} is a link: nothing is appended to it')
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0), 0o644)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0), 0o644)
     try:
         if stat.S_ISREG(os.fstat(fd).st_mode):
             os.write(fd, text.encode('utf-8', 'replace'))
@@ -2344,6 +2344,8 @@ def pause_document_in_force():
         with os.fdopen(fd) as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 return None
+            if not hasattr(os, 'O_NOFOLLOW') and not stat.S_ISREG(os.lstat(PAUSE_FILE).st_mode):
+                return None   # Windows: a link that replaced the file since the look is seen here
             doc = guard_pause_document(load_json(f))
     except (OSError, ValueError):
         return None
@@ -2818,6 +2820,8 @@ def is_guard_pause(path):
         with os.fdopen(fd) as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 return False
+            if not hasattr(os, 'O_NOFOLLOW') and not stat.S_ISREG(os.lstat(path).st_mode):
+                return False   # Windows: a link that replaced the file since the look is seen here
             return guard_pause_document(load_json(f)) is not None
     except Exception:
         return False
