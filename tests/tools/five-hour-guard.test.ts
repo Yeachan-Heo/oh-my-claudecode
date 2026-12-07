@@ -3426,6 +3426,24 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
+  it('an assignment in the word list of a for or select loop settles no name for the loop body: `for x in ${FHG_PROG:=audit}.sh; do "$FHG_PROG"; done` leaves $FHG_PROG unknown in the body, so the command is not read to its end; the same assignment in a command of its own settles the name for the word after it, and the command is read as before', () => {
+    const f = fixture('loop-list-assignment', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const foreign = 'not the output of the guard\n';
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const start = (command: string) => {
+      writeFileSync(f.state, foreign, 'utf8');
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    for (const command of ['for x in ${FHG_PROG:=audit}.sh; do "$FHG_PROG"; done', 'select x in ${FHG_PROG:=audit}.sh; do "$FHG_PROG"; done']) {
+      expectUnread(start(command), 'state_file', command, /command runs a file that only the session of the hook can find/);
+      expect(readText(f.state), `${command}: the file of the guard is intact`).toBe(foreign);
+    }
+    const settled = start('echo ${FHG_PROG:=audit}.sh; "$FHG_PROG"');
+    expect(settled.status, `${settled.stdout}${settled.stderr}`).toBe(0);
+  });
+
   it('a cd that may not run, or that the shell runs where the scan does not follow it, moves nothing that is known: after && or ||, a pipe, in a group, an if or a loop of a command that follows one of them, behind a quoted or escaped operator character alone, behind a redirection, after command -v, in a for or select list, or with a loop in the command, and a cd whose text is not plain (a quote, `$` or `#` before it or in its operand, as in `cd "D"`) moves nothing that is known; a bare name of the file of the guard after such a cd is refused (not read to its end), and a cd that does run still moves the chain', () => {
     const f = fixture('foreign-cd-may-not-run', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
