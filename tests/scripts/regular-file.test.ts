@@ -3,11 +3,11 @@
 // The named pipe cases run in a child process with a timeout, so a read that waits for a writer ends the child, not the run.
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { openRegularFile, readRegularFile } from '../../scripts/lib/regular-file.mjs';
+import { appendRegularFile, openRegularFile, readRegularFile, writeRegularFile } from '../../scripts/lib/regular-file.mjs';
 
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const MODULE_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'regular-file.mjs')).href;
@@ -88,5 +88,72 @@ describe('regular-file: only a regular file is read', () => {
     expect(result.refusals).toEqual(['ENOTREG']);
     expect(result.readCode).toBe('ENOTREG');
     expect(result.after).toBe(result.before);
+  });
+});
+
+describe('regular-file: the write variants touch only a regular file', () => {
+  it('appends to an existing regular file', () => {
+    const file = join(dir, 'rpm-202612071200');
+    writeFileSync(file, 'first\n', 'utf8');
+    appendRegularFile(file, 'second\n', 0o600);
+    expect(readFileSync(file, 'utf8')).toBe('first\nsecond\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('creates a missing file with the given mode, and appends to it afterwards', () => {
+    const file = join(dir, 'noresp-202612071200');
+    appendRegularFile(file, 'one\n', 0o600);
+    appendRegularFile(file, 'two\n', 0o600);
+    expect(readFileSync(file, 'utf8')).toBe('one\ntwo\n');
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it('replaces the whole content of a regular file', () => {
+    const file = join(dir, 'breaker.json');
+    writeFileSync(file, '{"until":1234567890123,"reason":"an earlier and longer reason"}', 'utf8');
+    writeRegularFile(file, '{}', 0o600);
+    expect(readFileSync(file, 'utf8')).toBe('{}');
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a directory with EISDIR and writes nothing into it', () => {
+    expect(codeOf(() => appendRegularFile(dir, 'x\n'))).toBe('EISDIR');
+    expect(codeOf(() => writeRegularFile(dir, 'x'))).toBe('EISDIR');
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a device with ENOTREG before anything is written to it', () => {
+    expect(codeOf(() => appendRegularFile('/dev/null', 'x\n'))).toBe('ENOTREG');
+    expect(codeOf(() => writeRegularFile('/dev/null', 'x'))).toBe('ENOTREG');
+  });
+
+  it.skipIf(process.platform === 'win32')('follows a link to a regular file: the target receives the text', () => {
+    const target = join(dir, 'target.jsonl');
+    const link = join(dir, 'link.jsonl');
+    writeFileSync(target, 'row\n', 'utf8');
+    symlinkSync(target, link);
+    appendRegularFile(link, 'row two\n');
+    expect(readFileSync(target, 'utf8')).toBe('row\nrow two\n');
+  });
+
+  it.skipIf(process.platform !== 'linux')('closes the descriptor of each refused write: the open descriptors are as many after the refusals', () => {
+    const before = openDescriptors();
+    for (let i = 0; i < REFUSALS; i += 1) expect(codeOf(() => appendRegularFile('/dev/null', 'x\n'))).toBe('ENOTREG');
+    expect(openDescriptors()).toBe(before);
+  });
+
+  it.skipIf(process.platform === 'win32')('a named pipe with no reader is refused at once with ENXIO by both write variants, and stays empty', () => {
+    const fifo = join(dir, 'pipe');
+    execFileSync('mkfifo', [fifo]);
+    const script = [
+      `const { appendRegularFile, writeRegularFile } = await import(${JSON.stringify(MODULE_URL)});`,
+      `const { lstatSync } = await import('node:fs');`,
+      `const code = (write) => { try { write(); return undefined; } catch (error) { return error.code; } };`,
+      `const fifo = ${JSON.stringify(fifo)};`,
+      `const appended = code(() => appendRegularFile(fifo, ${JSON.stringify('x\n')}));`,
+      `const replaced = code(() => writeRegularFile(fifo, 'x'));`,
+      `process.stdout.write(JSON.stringify({ appended, replaced, fifo: lstatSync(fifo).isFIFO() }));`,
+    ].join('\n');
+    const run = spawnSync(process.execPath, ['--input-type=module', '--eval', script], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
+    expect(run.status, `the writes return (a write that waits for a reader never ends): ${run.error?.message ?? run.stderr}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ appended: 'ENXIO', replaced: 'ENXIO', fifo: true });
   });
 });

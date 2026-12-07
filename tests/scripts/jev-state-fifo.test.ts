@@ -1,0 +1,196 @@
+// The Jev state files at a named pipe (FIFO): the breaker file, the per-minute request and no-response files, and the
+// .omc-workspace marker of the state root. A read or an append that waits for the other end of the pipe never ends, so
+// each case runs in a child process with a timeout (the pattern of provider-slots.test.ts): the child is ended, and the
+// test fails with a reason instead of hanging the run. Each case with a pipe is paired with a control on a regular file.
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { minuteKey, readBreaker } from '../../scripts/lib/jev-breaker.mjs';
+
+const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
+const BREAKER_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-breaker.mjs')).href;
+const STATE_ROOT_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'state-root.mjs')).href;
+const STATE_ROOT_CJS = join(REPO, 'scripts', 'lib', 'state-root.cjs');
+const CHILD_TIMEOUT_MS = 30000;
+// A fixed instant, so that the minute files of the tests have known names.
+const NOW = Date.parse('2026-12-07T12:00:30Z');
+const MINUTE_BEFORE = NOW - 60_000;
+
+const J = (value: unknown): string => JSON.stringify(value);
+
+let dir: string;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'jev-state-fifo-'));
+});
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+/**
+ * Run `script` in a child process, as an ES module (or as CommonJS when `commonJs` is set). The child gets only the
+ * variables it needs: `status` is null when it was ended by the timeout, and `detail` says why it failed.
+ */
+function runChild(script: string, env: NodeJS.ProcessEnv = {}, commonJs = false): { status: number | null; stdout: string; detail: string } {
+  const flags = commonJs ? [] : ['--input-type=module'];
+  const run = spawnSync(process.execPath, [...flags, '--eval', script], {
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...env },
+    timeout: CHILD_TIMEOUT_MS,
+  });
+  return { status: run.status, stdout: run.stdout, detail: run.error?.message ?? run.stderr };
+}
+
+/** The settings of jev-breaker.mjs for one state directory, as breakerSettings() builds them, with the request limit on. */
+const settingsOf = (stateDir: string): string => `{ breaker: true, maxRpm: 10, base: ${J(stateDir)}, dir: ${J(stateDir)}, timeoutLow: false }`;
+
+/** The directory name of state-root.mjs for a workspace without a readable identifier (the path hash). */
+const pathIdentity = (root: string): string =>
+  `${basename(root).replace(/[^a-zA-Z0-9_-]/g, '_')}-${createHash('sha256').update(root).digest('hex').slice(0, 16)}`;
+
+/** The directory name of state-root.mjs for a workspace whose `.omc-workspace` names the identifier `id`. */
+const idIdentity = (id: string): string => {
+  const safe = id.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `${safe}-${createHash('sha256').update(safe).digest('hex').slice(0, 16)}`;
+};
+
+describe('jev-breaker: the per-minute request file at a named pipe', () => {
+  it.skipIf(process.platform === 'win32')('a reservation does not wait for the pipe: it is granted without a line, and the pipe stays a pipe', () => {
+    const fifo = join(dir, `rpm-${minuteKey(NOW)}`);
+    execFileSync('mkfifo', [fifo]);
+    const run = runChild(
+      `const lib = await import(${J(BREAKER_URL)});\n` +
+        `const settings = ${settingsOf(dir)};\n` +
+        `const slot = lib.reserveRequest(settings, 'compaction', ${NOW});\n` +
+        `process.stdout.write(JSON.stringify({ slot, granted: lib.grantedThisMinute(settings, ${NOW}) }));`,
+    );
+    expect(run.status, `the reservation returns (an append that waits for a reader never ends): ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ slot: { ok: true }, granted: 0 });
+    expect(lstatSync(fifo).isFIFO(), 'the pipe is not replaced by a file').toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('a regular minute file takes the reservation as before (control)', () => {
+    const file = join(dir, `rpm-${minuteKey(NOW)}`);
+    writeFileSync(file, '', 'utf8');
+    const run = runChild(
+      `const lib = await import(${J(BREAKER_URL)});\n` +
+        `const settings = ${settingsOf(dir)};\n` +
+        `process.stdout.write(JSON.stringify({ slot: lib.reserveRequest(settings, 'compaction', ${NOW}), granted: lib.grantedThisMinute(settings, ${NOW}) }));`,
+    );
+    expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ slot: { ok: true, priority: 'medium', count: 1, threshold: 9, limit: 10 }, granted: 1 });
+  });
+});
+
+describe('jev-breaker: the no-response files at a named pipe', () => {
+  it.skipIf(process.platform === 'win32')('a no-response record does not wait for the pipe of its minute: no breaker opens', () => {
+    const fifo = join(dir, `noresp-${minuteKey(NOW)}`);
+    execFileSync('mkfifo', [fifo]);
+    const run = runChild(
+      `const lib = await import(${J(BREAKER_URL)});\n` +
+        `const settings = ${settingsOf(dir)};\n` +
+        `const opened = lib.recordFailure(settings, { reason: 'no-response', opens: false }, ${NOW}, 'compaction');\n` +
+        `process.stdout.write(JSON.stringify({ opened: opened ?? null, open: lib.readBreaker(settings, ${NOW}) ?? null }));`,
+    );
+    expect(run.status, `the record returns (an append that waits for a reader never ends): ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ opened: null, open: null });
+    expect(lstatSync(fifo).isFIFO(), 'the pipe is not replaced by a file').toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('the count of the earlier minute does not wait for a pipe in that minute', () => {
+    const fifo = join(dir, `noresp-${minuteKey(MINUTE_BEFORE)}`);
+    execFileSync('mkfifo', [fifo]);
+    const run = runChild(
+      `const lib = await import(${J(BREAKER_URL)});\n` +
+        `const settings = ${settingsOf(dir)};\n` +
+        `const opened = lib.recordFailure(settings, { reason: 'no-response', opens: false }, ${NOW}, 'compaction');\n` +
+        `process.stdout.write(JSON.stringify({ opened: opened ?? null }));`,
+    );
+    expect(run.status, `the count returns (a read that waits for a writer never ends): ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ opened: null });
+    expect(lstatSync(fifo).isFIFO(), 'the pipe is not replaced by a file').toBe(true);
+  });
+});
+
+describe('jev-breaker: the breaker file at a named pipe', () => {
+  it.skipIf(process.platform === 'win32')('the breaker is read as closed without waiting for the pipe, and a request is admitted', () => {
+    const fifo = join(dir, 'breaker.json');
+    execFileSync('mkfifo', [fifo]);
+    const run = runChild(
+      `const lib = await import(${J(BREAKER_URL)});\n` +
+        `const settings = ${settingsOf(dir)};\n` +
+        `const open = lib.readBreaker(settings, ${NOW}) ?? null;\n` +
+        `process.stdout.write(JSON.stringify({ open, admitted: lib.admitRequest(settings, 'compaction', ${NOW}) }));`,
+    );
+    expect(run.status, `the breaker is read (a read that waits for a writer never ends): ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ open: null, admitted: { granted: 1 } });
+    expect(lstatSync(fifo).isFIFO(), 'the pipe is not replaced by a file').toBe(true);
+  });
+
+  it('a regular breaker file that is open is read as before (control)', () => {
+    writeFileSync(join(dir, 'breaker.json'), J({ until: NOW + 60_000, reason: 'timeout', since: NOW - 1000 }), 'utf8');
+    expect(readBreaker({ breaker: true, dir }, NOW)).toMatchObject({ until: NOW + 60_000, reason: 'timeout' });
+  });
+});
+
+describe('state-root: the .omc-workspace marker at a named pipe', () => {
+  let workspace: string;
+  let stateDir: string;
+
+  beforeEach(() => {
+    workspace = join(dir, 'workspace');
+    stateDir = join(dir, 'state');
+    mkdirSync(workspace);
+  });
+
+  it.skipIf(process.platform === 'win32')('esm: the root is named by the path when the marker is a pipe, and the pipe is not read', () => {
+    execFileSync('mkfifo', [join(workspace, '.omc-workspace')]);
+    const run = runChild(
+      `const { resolveOmcStateRoot } = await import(${J(STATE_ROOT_URL)});\n` +
+        `process.stdout.write(JSON.stringify(await resolveOmcStateRoot(${J(workspace)})));`,
+      { OMC_STATE_DIR: stateDir },
+    );
+    expect(run.status, `the root is returned (a read that waits for a writer never ends): ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toBe(join(stateDir, pathIdentity(workspace)));
+  });
+
+  it('esm: a regular marker names the root by its identifier (control)', () => {
+    writeFileSync(join(workspace, '.omc-workspace'), J({ id: 'alpha' }), 'utf8');
+    const run = runChild(
+      `const { resolveOmcStateRoot } = await import(${J(STATE_ROOT_URL)});\n` +
+        `process.stdout.write(JSON.stringify(await resolveOmcStateRoot(${J(workspace)})));`,
+      { OMC_STATE_DIR: stateDir },
+    );
+    expect(run.status, `the root is returned: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toBe(join(stateDir, idIdentity('alpha')));
+  });
+
+  it.skipIf(process.platform === 'win32')('cjs: the root is named by the path when the marker is a pipe, and the pipe is not read', () => {
+    execFileSync('mkfifo', [join(workspace, '.omc-workspace')]);
+    const run = runChild(
+      `const { resolveOmcStateRoot } = require(${J(STATE_ROOT_CJS)});\n` +
+        `resolveOmcStateRoot(${J(workspace)}).then((root) => process.stdout.write(JSON.stringify(root)));`,
+      { OMC_STATE_DIR: stateDir },
+      true,
+    );
+    expect(run.status, `the root is returned (a read that waits for a writer never ends): ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toBe(join(stateDir, pathIdentity(workspace)));
+  });
+
+  it('cjs: a regular marker names the root by its identifier (control)', () => {
+    writeFileSync(join(workspace, '.omc-workspace'), J({ id: 'alpha' }), 'utf8');
+    const run = runChild(
+      `const { resolveOmcStateRoot } = require(${J(STATE_ROOT_CJS)});\n` +
+        `resolveOmcStateRoot(${J(workspace)}).then((root) => process.stdout.write(JSON.stringify(root)));`,
+      { OMC_STATE_DIR: stateDir },
+      true,
+    );
+    expect(run.status, `the root is returned: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toBe(join(stateDir, idIdentity('alpha')));
+  });
+});
