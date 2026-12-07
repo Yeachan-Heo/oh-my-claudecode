@@ -532,9 +532,10 @@ function destructiveLabel(tokens) {
   return null;
 }
 
-// The splitter above stays the first detector. The shared parser (scripts/lib/shell-parse.mjs) is the second one and feeds
-// the same destructiveLabel check, so a command that the splitter misses (a redirection glued to a word, an ANSI-C word) is
-// still caught. The two verdicts only add up: a command blocked today stays blocked.
+// The splitter above stays the first detector. The shared parser (scripts/lib/shell-parse.mjs) is the second one and
+// feeds the same destructiveLabel check. A command the splitter misses (a redirection glued to a word, a redirection
+// before the command word, an ANSI-C word) is still caught. The two verdicts only add up: a command blocked today stays
+// blocked.
 function destructiveCommandLabel(command) {
   const commands = shellCommands(command);
   for (let index = 0; index < commands.length; index += 1) {
@@ -547,12 +548,15 @@ function destructiveCommandLabel(command) {
   return parsedDestructiveLabel(command);
 }
 
-// Subcommands in the convention of the shared parser: operators split the list, a word is its value with quotes removed,
-// and the substitutions inside a word are listed after the subcommand that holds them.
+// Subcommands in the convention of the shared parser: operators split the list, a word is its value with quotes
+// removed, and the substitutions inside a word are listed after the subcommand that holds them. The word after a
+// redirection is the target of that redirection, not an argument of the command. A substitution inside it still runs,
+// so it is listed.
 function parsedSubcommands(source, tokens) {
   const subs = [];
   let current = [];
   let pending = [];
+  let target = false;
   const nested = (parts) => {
     for (const part of parts) {
       if (part.tokens) {
@@ -564,13 +568,18 @@ function parsedSubcommands(source, tokens) {
   };
   for (const token of tokens) {
     if (token.type === 'word') {
-      current.push(wordValue(token, source));
+      if (!target) current.push(wordValue(token, source));
+      target = false;
       nested(token.parts);
+    } else if (token.type === 'redir') {
+      // A here-document delimiter is kept by the lexer in token.target, not as a token of its own.
+      target = token.value !== '<<' && token.value !== '<<-';
     } else if (token.type === 'op') {
       if (current.length) subs.push(current);
       subs.push(...pending);
       current = [];
       pending = [];
+      target = false;
     }
   }
   if (current.length) subs.push(current);
@@ -578,13 +587,18 @@ function parsedSubcommands(source, tokens) {
   return subs;
 }
 
-function parsedDestructiveLabel(command) {
+// Each text is checked once per call. A text that appears twice (a bash -c string nested in a substitution) returns
+// null the second time, as it did the first time: a label would have ended the call. Without this, nested bash -c
+// strings double the work at every level.
+function parsedDestructiveLabel(command, seen = new Set()) {
+  if (seen.has(command)) return null;
+  seen.add(command);
   for (const tokens of parsedSubcommands(command, tokenizeBash(command).tokens)) {
     const label = destructiveLabel(tokens);
     if (label) return label;
     const nestedCommand = shellCommand(tokens);
     if (nestedCommand !== null) {
-      const nestedLabel = parsedDestructiveLabel(nestedCommand);
+      const nestedLabel = parsedDestructiveLabel(nestedCommand, seen);
       if (nestedLabel) return nestedLabel;
     }
   }
