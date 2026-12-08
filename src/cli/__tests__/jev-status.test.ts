@@ -1,14 +1,16 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { breakerSettings, minuteKey } from '../../../scripts/lib/jev-breaker.mjs';
 import { parseJevConfig } from '../../hooks/jev/config.js';
+import { resolveJudgment } from '../../hooks/jev/resolver.js';
 import { jevEnvironment } from '../../hooks/jev/live-state.js';
 import { WORKSPACE_MARKER } from '../../lib/worktree-paths.js';
-import { collectJevStatus, holdsPartOfKey, jevStatusCommand, renderJevStatus, shownJson, shownLine, withheldText, withholdKeyFragments, type JevRegistry } from '../commands/jev-status.js';
+import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';
+import { collectJevStatus, jevStatusCommand, renderJevStatus, shownJson, shownLine, withholdKeyFragments, type JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-test-SECRET-KEY-8f3a2c91';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
@@ -168,6 +170,17 @@ describe('collectJevStatus', () => {
     expect(renderJevStatus(status)).not.toContain('\u001b');
   });
 
+  it('withholds a hand-written row whose model is longer than 100 characters and whose key run a cut would split: the raw name is checked before the cut', () => {
+    // The log path never writes such a row (servedModelForLog checks the name before it cuts it, see the test of the log in
+    // jev-private-paths.test.mjs and the end-to-end test below). The status checks it anyway, for a row written by hand.
+    // 95 characters that hold no part of the key, then 12 characters of it: the cut keeps 5, which hold no run of 8 characters.
+    writeLog([`{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow","model":"${'m'.repeat(95)}${KEY.slice(0, 12)}"}`]);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T09:00:00.000Z', model: WITHHELD });
+    expect(renderJevStatus(status, KEY)).not.toContain(KEY.slice(0, 5));
+    expect(shownJson(status, KEY)).not.toContain(KEY.slice(0, 5));
+  });
+
   it('withholds an endpoint or a requested model that holds part of the key, in the text and in the JSON', () => {
     const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: `https://jev.example.test/${KEY}`, OMC_JEV_MODEL: `jev-${KEY}` }), NOW);
     expect(status.endpoint).toBe(WITHHELD);
@@ -176,6 +189,21 @@ describe('collectJevStatus', () => {
     for (const fragment of [KEY, ...fragments(KEY, 8)]) {
       expect(text).not.toContain(fragment);
     }
+  });
+
+  // The first two cases hold the key as written: the raw check finds them, the rewrite would not (it encodes a space as %20). The
+  // third holds the key only once the rewrite lowercases the host, so the check of the rewritten text (withholdKeyFragments) finds it.
+  it.each([
+    ['a key with a space that the rewritten URL would encode as %20', 'API key', 'https://jev.example.test/API key'],
+    ['a key of 8 characters or more split by spaces', 'tsk test key 12', 'https://jev.example.test/tsk test key 12'],
+    ['a key that only the rewritten URL holds, because it lowercases the host', 'tsk-abcdefgh', 'https://JEV.TSK-ABCDEFGH.test/v1'],
+  ])('withholds the endpoint when %s, in the text and in the JSON', (_case, key, endpoint) => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: endpoint }), NOW);
+    expect(status.endpoint).toBe(WITHHELD);
+    expect(renderJevStatus(status, key)).toContain(`Endpoint: ${WITHHELD}`);
+    expect(holdsPartOfKey(renderJevStatus(status, key), key)).toBe(false);
+    expect(shownJson(status, key)).toContain(`"endpoint": "${WITHHELD}"`);
+    expect(shownJson(status, key)).not.toContain('%20');
   });
 
   it('reports off with the reason when no key is set', () => {
@@ -299,6 +327,29 @@ describe('collectJevStatus', () => {
     const text = renderJevStatus(status);
     expect(text).toContain('no served model in the log');
     expect(text).toContain('Last error: none in the log');
+  });
+});
+
+describe('the served model the log path writes, read back by the status', () => {
+  it('withholds the name in the log row and in the status, with no fragment of the key in either', async () => {
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' });
+    // 95 characters that hold no part of the key, then 12 of it: the cut would keep 5, so the log path checks the raw name first.
+    const model = 'm'.repeat(95) + KEY.slice(0, 12);
+    const fetchFn = (async () => ({ ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } }, model }) })) as unknown as typeof fetch;
+    await resolveJudgment({
+      point: 'intent',
+      state: { prompt: 'hi' },
+      questions: { route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } } },
+      twin: () => 'sonnet',
+      fetchFn,
+    });
+    const row = readFileSync(join(dir, 'log', 'shadow.jsonl'), 'utf8');
+    expect(JSON.parse(row).model).toBe(WITHHELD);
+    expect(row).not.toContain(KEY.slice(0, 5));
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW);
+    expect(status.model.lastServed?.model).toBe(WITHHELD);
+    expect(renderJevStatus(status, KEY)).not.toContain(KEY.slice(0, 5));
+    expect(shownJson(status, KEY)).not.toContain(KEY.slice(0, 5));
   });
 });
 
@@ -1257,6 +1308,26 @@ function stringsOf(value: unknown): string[] {
   if (value !== null && typeof value === 'object') return Object.values(value).flatMap(stringsOf);
   return [];
 }
+
+describe('a short key split by white space in the printed status', () => {
+  it('withholds the API key line and the log directory line that hold the key as two words, in the text and in the JSON', () => {
+    const key = 'API key';
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'intent:active', OMC_JEV_LOG_DIR: join(dir, 'API key', 'log') }), NOW);
+    const text = renderJevStatus(status, key);
+    const lines = text.split('\n');
+    expect(lines[1]).toBe(WITHHELD);
+    expect(lines).toContain(`Log directory: ${WITHHELD}`);
+    expect(holdsPartOfKey(text, key)).toBe(false);
+    expect(holdsPartOfKey(JSON.stringify(status), key)).toBe(false);
+  });
+
+  it('withholds the last served model when its name holds the key as two words, in the printed line', () => {
+    writeLog(['{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow","model":"jev   API  key-2026"}']);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'API key', OMC_JEV: 'intent' }), NOW);
+    expect(status.model.lastServed).toEqual({ ts: '2026-12-07T09:00:00.000Z', model: WITHHELD });
+    expect(renderJevStatus(status, 'API key')).toContain(`last served: ${WITHHELD} at 2026-12-07T09:00:00.000Z`);
+  });
+});
 
 describe('a key equal to a word the status prints', () => {
   const statusFor = (key: string) =>

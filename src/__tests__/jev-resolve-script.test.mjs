@@ -442,6 +442,18 @@ describe('resolveRequest', () => {
     expect(line).toMatchObject({ point: 'model-routing', mode: 'shadow', heuristic: 'sonnet', jev: { choice: 'opus' } });
   });
 
+  it('a served model that holds part of the key is withheld in the result and in the log line, where the 100-character cut would split the key run', async () => {
+    const key = 'tsk-test-SECRET-KEY-8f3a2c91';
+    // 95 characters that hold no part of the key, then 12 of it: the cut would keep 5 of them.
+    const model = 'm'.repeat(95) + key.slice(0, 12);
+    const fetchFn = async () => ({ ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } }, model }) });
+    const result = await resolveRequest({ point: 'model-routing', state: { prompt: 'hi' }, questions: QUESTIONS, heuristic: 'sonnet' }, baseEnv({ TYPESAFE_API_KEY: key }), fetchFn);
+    expect(result.jevModel).toBe('[withheld]');
+    const line = JSON.parse(readFileSync(join(tmp, 'shadow.jsonl'), 'utf8').trim().split('\n').pop());
+    expect(line.model).toBe('[withheld]');
+    expect(JSON.stringify(line)).not.toContain(key.slice(0, 5));
+  });
+
   it('active-by-env: Jev decides (mode active, answer returned)', async () => {
     const fetchFn = async () => ({ ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } } }) });
     const result = await resolveRequest({ point: 'model-routing', state: {}, questions: QUESTIONS }, baseEnv({ OMC_JEV: 'model-routing:active' }), fetchFn);

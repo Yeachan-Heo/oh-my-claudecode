@@ -22,8 +22,9 @@ import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { serializeQuestions } from '../../hooks/jev/client.js';
 import type { JevQuestions } from '../../hooks/jev/types.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
+import { holdsPartOfKey } from '../../../scripts/lib/jev-key-check.mjs';
 import { jevEnvironment, type JevSettingsFile } from '../../hooks/jev/live-state.js';
-import { displayEndpoint, EMPTY_KEY_TEXT, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownJson, shownLine, shownUnlessKey, holdsPartOfKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
+import { displayEndpoint, EMPTY_KEY_TEXT, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownJson, shownLine, shownUnlessKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
 
 const PROBE_QUESTIONS: JevQuestions = {
   probe: {
@@ -302,7 +303,7 @@ async function checksOf(config: JevConfig, env: NodeJS.ProcessEnv, fetchFn: type
   const points = jevPointStates(config, registry);
   const enabled = points.filter((point) => point.state !== 'off');
   const active = enabled.filter((point) => point.state === 'active');
-  const shownEndpoint = shownUnlessKey(displayEndpoint(config.endpoint), config.apiKey);
+  const shownEndpoint = shownUnlessKey(displayEndpoint(config.endpoint, config.apiKey), config.apiKey);
   const shownModel = shownUnlessKey(config.model, config.apiKey);
   const problem = endpointProblem(config.endpoint, shownEndpoint);
   const checks: JevCheck[] = [

@@ -568,3 +568,18 @@ describe('a private path in the served model', () => {
     expect(JSON.parse(await readLog()).model).toBe('jev-2026.1 ([private path])');
   });
 });
+
+describe('a key fragment in the served model', () => {
+  const KEY = 'tsk-test-SECRET-KEY-8f3a2c91';
+
+  it('is withheld in the shadow line, and the line holds no fragment of the key, where the 100-character cut would split the key run', async () => {
+    process.env.TYPESAFE_API_KEY = KEY;
+    // 95 characters that hold no part of the key, then 12 of it: the cut would keep 5 of them, so the raw name is checked first.
+    const model = 'm'.repeat(95) + KEY.slice(0, 12);
+    const { fetchFn } = captureFetch(() => ({ ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } }, model }) }) as unknown as Response);
+    await call({ point: 'model-routing', fetchFn });
+    const logged = await readLog();
+    expect(JSON.parse(logged).model).toBe('[withheld]');
+    expect(logged).not.toContain(KEY.slice(0, 5));
+  });
+});

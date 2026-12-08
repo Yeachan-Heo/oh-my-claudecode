@@ -8,8 +8,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseJevConfig } from '../../hooks/jev/config.js';
 import { diagnoseJev, doctorJevCommand, type JevCheck } from '../commands/doctor-jev.js';
+import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';
 import { jevEnvironment, jevEnvironmentFromSettings } from '../../hooks/jev/live-state.js';
-import { holdsPartOfKey, withheldText, type JevRegistry } from '../commands/jev-status.js';
+import type { JevRegistry } from '../commands/jev-status.js';
 
 const KEY = 'tsk-probe-SECRET-KEY-6d5c4b3a';
 const ENDPOINT = 'https://jev.example.test/v1/systemone';
@@ -858,6 +859,30 @@ describe('the whole check line, its mark included, in the doctor text', () => {
     const lines = await seenLines(envFor({ ...enabled, TYPESAFE_API_KEY: key }), '{}');
     expect(lines).toContain(WITHHELD);
     for (const line of lines) expect(holdsPartOfKey(line, key)).toBe(false);
+  });
+
+  it('withholds the value of the model line when the key is a short key with a space that the model name holds, and keeps the label', async () => {
+    const lines = await seenLines(envFor({ ...enabled, TYPESAFE_API_KEY: 'API key', OMC_JEV_MODEL: 'API key' }), '{}');
+    expect(lines).toContain(`  ok   model: ${WITHHELD} accepted by the endpoint (it named no served model, so the calibration is not compared)`);
+    for (const line of lines) expect(holdsPartOfKey(line, 'API key')).toBe(false);
+  });
+
+  it('withholds the endpoint check line when the endpoint holds a short key with a space, which the rewritten URL would encode', async () => {
+    const env = envFor({ ...enabled, TYPESAFE_API_KEY: 'API key', OMC_JEV_ENDPOINT: 'https://jev.example.test/API key' });
+    const lines = await seenLines(env, '{}');
+    expect(lines).toContain(`  ok   endpoint: ${WITHHELD}`);
+    expect(lines.join('\n')).not.toContain('%20');
+    for (const line of lines) expect(holdsPartOfKey(line, 'API key')).toBe(false);
+  });
+
+  it('withholds the endpoint in the JSON when the endpoint holds a key of 8 characters or more split by spaces', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const env = envFor({ ...enabled, TYPESAFE_API_KEY: 'tsk test key 12', OMC_JEV_ENDPOINT: 'https://jev.example.test/tsk test key 12' });
+    expect(await doctorJevCommand({ json: true }, env, fakeFetch(status(200)).fetchFn)).toBe(0);
+    const printed = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(printed).toContain(`"message": "${WITHHELD}"`);
+    expect(printed).not.toContain('%20');
+    expect(holdsPartOfKey(printed, 'tsk test key 12')).toBe(false);
   });
 
   it('withholds the line when the key runs from the id into the start of the model value', async () => {

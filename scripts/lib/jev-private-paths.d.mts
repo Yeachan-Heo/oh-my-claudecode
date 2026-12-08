@@ -10,7 +10,8 @@ export const PRIVATE_PATH_MARKER: string;
 export function privatePathMask(env: Record<string, string | undefined>): ((text: string) => string) | undefined;
 
 /**
- * The model name a response names, for the log and for `omc doctor jev`: private paths hidden, control characters
- * and runs of white space made one space, cut to 100 characters. Null when the value is not a non-empty string.
+ * The model name a response names, for the log and for `omc doctor jev`: a name that holds part of the API key of `env` is
+ * the withheld placeholder, checked before the cut; otherwise private paths hidden, control characters and runs of white
+ * space made one space, cut to 100 characters. Null when the value is not a non-empty string.
  */
 export function servedModelForLog(model: unknown, env: Record<string, string | undefined>): string | null;
