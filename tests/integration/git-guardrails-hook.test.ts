@@ -296,7 +296,26 @@ describe('git-guardrails hook', () => {
     ['gxargs git push', 'git push'],
     ['arch -x86_64 git push', 'git push'],
     ['sg docker -c "git push"', 'git push'],
-    ['parallel git ::: reset', 'command from xargs input to inspect'],
+    // parallel with literal sources: every combination of one value per source is the argv of a job, so the form behind the first source is read with the
+    // values of the others (a source after the first one holds the subcommand or the option).
+    ['parallel git -C ::: . ::: push', 'git push'],
+    ['parallel git ::: push ::: --force', 'git push'],
+    ['parallel git ::: push :::+ --force', 'git push'],
+    ['parallel git ::: reset ::: --hard', 'git reset --hard'],
+    ["parallel sh -c ::: 'git push -f'", 'git push'],
+    // Unknown sources: a file (::::), a source after a file, an option that maps the input differently (-N), a value a shell would expand, and more
+    // combinations than the limit. The command is checked as xargs input: the subcommand or the value after -C can be the input.
+    ['parallel git -C :::: plik', 'command from xargs input to inspect'],
+    ['parallel git ::: status :::: plik', 'command from xargs input to inspect'],
+    ['parallel -N2 git ::: status ::: -s', 'command from xargs input to inspect'],
+    ['parallel git ::: $HOME', 'command from xargs input to inspect'],
+    ['parallel git ::: {push,-f}', 'command from xargs input to inspect'],
+    ['parallel git ::: "status" ::: "$X"', 'command from xargs input to inspect'],
+    ['parallel git ::: ' + Array.from({ length: 65 }, (_, i) => `v${i}`).join(' ') + ' ::: push', 'command from xargs input to inspect'],
+    // A replacement string in a command that may run git: its value is not read here, and it can be the subcommand or an option.
+    ['parallel git reset {} ::: --hard', 'command from xargs input to inspect'],
+    ['parallel git add {} ::: f', 'command from xargs input to inspect'],
+    ['xargs git -C', 'command from xargs input to inspect'],
     ['parallel -I@ git @ ::: reset --hard', 'command from xargs input to inspect'],
     ['parallel -I@ git push @ ::: a', 'git push'],
     ['parallel -I@ git @ push -f ::: x', 'command from xargs input to inspect'],
@@ -617,7 +636,12 @@ describe('git-guardrails hook', () => {
     'parallel echo {} ::: a',
     'parallel gzip {} ::: f',
     'parallel -I@ echo ok ::: a',
-    'parallel git add {} ::: f',
+    // parallel with literal sources: each combination is an argv; none is destructive. echo is a plain program, so a replacement in its arguments is data.
+    'parallel git ::: reset',
+    'parallel git ::: status ::: -s',
+    'parallel git ::: status :::+ -s',
+    'parallel echo ::: A B ::: C D',
+    "parallel sh -c ::: 'echo ok'",
     'parallel echo git ::: x',
     'xargs --rep=@ echo @',
     'xargs -I X echo X',
