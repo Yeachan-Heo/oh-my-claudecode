@@ -3930,7 +3930,9 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     };
     const sh = (command: string) => spawnSync('sh', ['-c', command], { encoding: 'utf8' }).stdout;
     const cont = '\\\n';   // a backslash and a newline
-    expect(sh(`cd ${hooks}; printf %s "$${cont}(pwd)/audit"`), 'the shell removes the continuation first').toBe(audit);
+    // on Windows the shell names the directory in its own form (/tmp/... for the temporary directory, as Git Bash does), so the expected path is that form too
+    const shellAudit = IS_WINDOWS ? `${sh(`cd ${hooks}; pwd`).replace(/\r?\n$/, '')}/audit` : audit;
+    expect(sh(`cd ${hooks}; printf %s "$${cont}(pwd)/audit"`), 'the shell removes the continuation first').toBe(shellAudit);
     // refused, as the same text on one line is: [the command, the reason that the refusal names]
     const refused: Array<[string, RegExp]> = [
       [`cd ${hooks}; python3 "$${cont}(pwd)/audit"`, /command substitution/], [`cd ${hooks}; python3 "$(${cont}pwd)/audit"`, /command substitution/],
