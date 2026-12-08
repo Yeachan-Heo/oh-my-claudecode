@@ -8,7 +8,7 @@ import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSyn
 import { delimiter, relative } from 'node:path';
 import {
   ENV, CONFIG_DIR, HOME_DIR, ENTRY_MODULE, join, GUARD, HOOK, SETTINGS_TOOL, UNIT, PYBIN, generatedCommand, HAS_PYTHON3, IS_WINDOWS, cleanup, fixture, hookHeld, hookInput, hookPasses, now, pauseDoc,
-  readJson, readText, runPyCode, runSync, native as nativePath, shellQuote, sleep, SLOT_HOLD, SLOTS_LIB, spawnPy, spawnPyCode, startHook, waitFor, writeCache, writeCacheFull, writeGoldenCache, writePause, writePauseV3, writeTranscript, GOLDEN, type Fixture, type Proc,
+  readJson, readText, runPyCode, runSync, native as nativePath, pathEntry, shellQuote, sleep, SLOT_HOLD, SLOTS_LIB, spawnPy, spawnPyCode, startHook, waitFor, writeCache, writeCacheFull, writeGoldenCache, writePause, writePauseV3, writeTranscript, GOLDEN, type Fixture, type Proc,
 } from './five-hour-guard-support.js';
 
 afterAll(cleanup);
@@ -844,7 +844,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       await waitFor(() => existsSync(f.pause), 20000, 'test pause file at the upper end of the range');
       expect(readJson(f.pause).resume_at, 'held for 1800 s').toBeGreaterThan(now() + 1790);
     } finally { await stopGuard(tp); }
-    expect(existsSync(f.pause), 'the stopped test pause removes its file').toBe(false);
+    if (!IS_WINDOWS) expect(existsSync(f.pause), 'the stopped test pause removes its file').toBe(false);   // a SIGTERM stop is Unix-only (README)
     expect(tp.out).not.toMatch(/must be/);
   });
 
@@ -885,7 +885,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     } finally { await stopGuard(g); }
   });
 
-  it('an orderly stop releases the sessions; the restarted guard brings the pause back from a fresh reading of the cache, not from a stale one', async () => {
+  it.skipIf(IS_WINDOWS)('an orderly stop releases the sessions; the restarted guard brings the pause back from a fresh reading of the cache, not from a stale one', async () => {
     const f = fixture('restart-after-stop', { cache: { pct: 97, resetMs: Date.now() + HOUR_MS } });
     const g = startGuard(f);
     try {
@@ -1581,7 +1581,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     } finally { await h2.stop(); }
   });
 
-  it('a stop whose unpaused state cannot be written still removes the pause file: sessions are not left waiting for the heartbeat', async () => {
+  it.skipIf(IS_WINDOWS)('a stop whose unpaused state cannot be written still removes the pause file: sessions are not left waiting for the heartbeat', async () => {
     const f = fixture('stop-state-write-fails', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
     const flag = join(f.dir, 'deny-state');
     const code = ['import os, runpy, sys', 'real = os.open', 'flag = sys.argv[1]',
@@ -2066,8 +2066,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
   });
 
   it('a wrapper written with a path in front of the hook of this guard (/opt/env python3 hook) is a program that the entry needs: the high reading does not replace it', () => {
-    for (const [k, build] of [(env: string, pause: string) => `${env} ${PYBIN} -I ${HOOK} --pause-file ${pause}`, (env: string, pause: string) => `[ -f ${pause} ] || exit 0; exec ${env} -i ${PYBIN} -I ${HOOK} --pause-file ${pause}`,
-      (env: string, pause: string) => `FOO=1 ${env} ${PYBIN} -I ${HOOK} --pause-file ${pause}`].entries()) {
+    for (const [k, build] of [(env: string, pause: string) => `${env} ${shellQuote(PYBIN)} -I ${shellQuote(nativePath(HOOK))} --pause-file ${pause}`, (env: string, pause: string) => `[ -f ${pause} ] || exit 0; exec ${env} -i ${shellQuote(PYBIN)} -I ${shellQuote(nativePath(HOOK))} --pause-file ${pause}`,
+      (env: string, pause: string) => `FOO=1 ${env} ${shellQuote(PYBIN)} -I ${shellQuote(nativePath(HOOK))} --pause-file ${pause}`].entries()) {
       const f = fixture(`own-wrapper-${k}`, { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
       const env = join(f.dir, 'env');   // a copy of a wrapper: its path is a program of the entry
       writeFileSync(env, '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
@@ -2409,7 +2409,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       return runSync(GUARD, ['--config', f.cfg, '--once']);
     };
     // (a bare word that is the program is looked up on the PATH of the session, so a PATH of the command settles the directory; without one the guard refuses to read it: see the PATH tests)
-    for (const command of [`cd ${hooks} && PATH=${hooks} audit`, `env -C ${hooks} PATH=${hooks} audit`, `PATH=${hooks} audit --directory ${hooks}`, `cd ${hooks}; PATH=${hooks} python3 audit`]) {
+    for (const command of [`cd ${hooks} && PATH=${pathEntry(hooks)} audit`, `env -C ${hooks} PATH=${pathEntry(hooks)} audit`, `PATH=${pathEntry(hooks)} audit --directory ${hooks}`, `cd ${hooks}; PATH=${pathEntry(hooks)} python3 audit`]) {
       writeFileSync(f.settings, settings(command), 'utf8');
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: script });
@@ -2443,7 +2443,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const g = startGuard(f);
     try {
       await waitFor(() => /guard start/.test(readText(logPath)), 20000, 'the start in the log');
-      writeFileSync(f.settings, settings(`cd ${hooks}; PATH=${hooks} late`), 'utf8');   // (a bare program is looked up on the PATH of the session: with a PATH of the command the directory is known)
+      writeFileSync(f.settings, settings(`cd ${hooks}; PATH=${pathEntry(hooks)} late`), 'utf8');   // (a bare program is looked up on the PATH of the session: with a PATH of the command the directory is known)
       writeFileSync(logPath, program, 'utf8');
       writeCache(f, { pct: 98, resetMs: Date.now() + HOUR_MS });
       await waitFor(() => /ERROR: tick failed.*program of another hook .*late is the log_file of this guard/.test(g.out), 20000, 'the refusal of the pause');
@@ -2480,7 +2480,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       }
     }
     // with a PATH of the command the number is found in its directory: the file of the guard is the same file
-    writeFileSync(f.settings, settings(`PATH=${hooks} 2 > out`), 'utf8');
+    writeFileSync(f.settings, settings(`PATH=${pathEntry(hooks)} 2 > out`), 'utf8');
     for (const key of ['log_file', 'state_file', 'pause_file']) {
       const file = join(hooks, '2');
       const r = start({ [key]: file });
@@ -2491,7 +2491,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     // a number that is the program of its command, on a PATH of the command whose directory holds no file of the guard yet: the file of the guard would be shadowed there
     const inPath = join(f.dir, 'in-path');
     mkdirSync(inPath);
-    writeFileSync(f.settings, settings(`PATH=${inPath} 2 > out`), 'utf8');
+    writeFileSync(f.settings, settings(`PATH=${pathEntry(inPath)} 2 > out`), 'utf8');
     const shadowed = start({ state_file: join(inPath, '2') });
     expect(shadowed.status, `${shadowed.stdout}${shadowed.stderr}`).toBe(2);
     expect(shadowed.stderr, 'a file of the guard in a PATH directory of the command, before the program of its name, is refused at start').toMatch(/comes before the program/);
@@ -3643,7 +3643,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     for (const name of [';audit', '&&audit', '|audit', '>audit', '(audit', 'audit;']) {
       const script = join(hooks, name);
       writeFileSync(script, text, 'utf8');
-      for (const command of [`cd ${hooks}; PATH=${hooks} python3 '${name}'`, `python3 "${script}"`]) {   // (a bare word that is an operand may be a program of the PATH of the session: the PATH of the command settles it)
+      for (const command of [`cd ${hooks}; PATH=${pathEntry(hooks)} python3 '${name}'`, `python3 "${script}"`]) {   // (a bare word that is an operand may be a program of the PATH of the session: the PATH of the command settles it)
         writeFileSync(f.settings, settings(command), 'utf8');
         for (const key of ['log_file', 'state_file', 'pause_file']) {
           const r = start({ [key]: script });
@@ -4111,7 +4111,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       }
     }
     // settled as before: a PATH of the guard, of the settings or of the command that has the directory is the collision of an earlier test
-    const settled: Array<[string, Record<string, string>, NodeJS.ProcessEnv]> = [['audit', { PATH: hooks }, ENV], [`PATH=${hooks} audit`, {}, ENV], [`env PATH=${hooks} audit`, {}, ENV]];
+    const settled: Array<[string, Record<string, string>, NodeJS.ProcessEnv]> = [['audit', { PATH: hooks }, ENV], [`PATH=${pathEntry(hooks)} audit`, {}, ENV], [`env PATH=${pathEntry(hooks)} audit`, {}, ENV]];
     for (const [command, settingsEnv, guardEnv] of settled) {
       const r = start(command, { state_file: audit }, settingsEnv, guardEnv);
       expect(r.status, `${command} with ${JSON.stringify(settingsEnv)}: ${r.stdout}${r.stderr}`).toBe(2);
@@ -4717,7 +4717,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       return runSync(GUARD, ['--config', f.cfg, '--once']);
     };
     // the PATH that the command gives holds the directory of the program: the file of the guard is that program, the same file
-    const same = [`PATH=${hooks}:${usr}; fhg-audit`, `PATH=${hooks}:${usr} fhg-audit`, `export PATH=${hooks}:${usr}; fhg-audit`, `PATH=${usr}; PATH=${hooks}:$PATH; fhg-audit`];
+    const same = [`PATH=${pathEntry(hooks)}:${pathEntry(usr)}; fhg-audit`, `PATH=${pathEntry(hooks)}:${pathEntry(usr)} fhg-audit`, `export PATH=${pathEntry(hooks)}:${pathEntry(usr)}; fhg-audit`, `PATH=${usr}; PATH=${pathEntry(hooks)}:$PATH; fhg-audit`];
     for (const command of same) {
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start(command, { [key]: audit });
@@ -4728,7 +4728,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
     // a file of the guard in a directory of such a PATH that does not exist yet is refused at start: the session would run the file of the guard once it is there
     const missing = join(shadow, 'fhg-audit');
-    for (const command of [`PATH=${shadow}:${usr}; fhg-audit`, `PATH=${shadow}:${usr} fhg-audit`, `cd ${shadow}; PATH=:${usr} fhg-audit`]) {
+    for (const command of [`PATH=${pathEntry(shadow)}:${pathEntry(usr)}; fhg-audit`, `PATH=${pathEntry(shadow)}:${pathEntry(usr)} fhg-audit`, `cd ${shadow}; PATH=:${usr} fhg-audit`]) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: missing });
         expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
@@ -4737,7 +4737,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       }
     }
     // a $PATH that no PATH gives before it is the PATH of the session, which the guard does not have: the program is not read to its end
-    for (const command of [`PATH=$PATH:${hooks}; fhg-audit`, `PATH=${hooks}:$PATH; fhg-audit`, `PATH=$PATH:${hooks} fhg-audit`]) {
+    for (const command of [`PATH=$PATH:${hooks}; fhg-audit`, `PATH=${pathEntry(hooks)}:$PATH; fhg-audit`, `PATH=$PATH:${hooks} fhg-audit`]) {
       for (const key of ['log_file', 'state_file', 'pause_file']) expectUnread(start(command, { [key]: audit }), key, `${command} as ${key}`);
       expect(readText(audit), `${command}: the program is intact`).toBe(text);
     }
@@ -4750,7 +4750,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
     expect(readText(audit), 'the empty entry: the program is intact').toBe(text);
     // a program outside those directories is read as before: another name, or a file of the guard in a directory that no PATH of the command names
-    expect(start(`PATH=${hooks}:${usr}; fhg-other`, { state_file: join(guard, 'fhg-audit') }).status, 'a program that no file of the guard has').toBe(0);
+    expect(start(`PATH=${pathEntry(hooks)}:${pathEntry(usr)}; fhg-other`, { state_file: join(guard, 'fhg-audit') }).status, 'a program that no file of the guard has').toBe(0);
     expect(start(`PATH=${usr}; fhg-audit`, { state_file: join(guard, 'fhg-audit') }).status, 'a file of the guard in a directory that no PATH names').toBe(0);
   });
 
@@ -5303,7 +5303,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
     // an entry of this guard written by hand behind env -i is still the entry: the wiring check finds it
     const f = fixture('wrapper-own-entry', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
-    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: `env -i ${PYBIN} -I ${HOOK} --pause-file ${f.pause}`, timeout: 21600 }] }] } }), 'utf8');
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: `env -i ${shellQuote(PYBIN)} -I ${shellQuote(nativePath(HOOK))} --pause-file ${f.pause}`, timeout: 21600 }] }] } }), 'utf8');
     writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
     const own = runSync(GUARD, ['--config', f.cfg, '--once']);
     expect(own.status, `${own.stdout}${own.stderr}`).toBe(0);
@@ -5341,7 +5341,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(existsSync(idle.pause), 'no pause was published').toBe(false);
   });
 
-  it('an early stop of a test pause retries a failed removal and does not report it as done: a removal that never succeeds is an error with exit 1', async () => {
+  it.skipIf(IS_WINDOWS)('an early stop of a test pause retries a failed removal and does not report it as done: a removal that never succeeds is an error with exit 1', async () => {
     const run = async (name: string, refusals: number) => {
       const f = fixture(name, {});
       const code = ['import os, runpy, sys', 'real = os.rename', 'target = sys.argv[1]', 'left = [int(sys.argv[2])]',
@@ -5366,7 +5366,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(never.log, 'not reported as removed').not.toMatch(/test pause over: pause file removed/);
   });
 
-  it('a stop whose first removal of the pause file fails tries once more: the state is already unpaused and the sessions are not left waiting for the heartbeat', async () => {
+  it.skipIf(IS_WINDOWS)('a stop whose first removal of the pause file fails tries once more: the state is already unpaused and the sessions are not left waiting for the heartbeat', async () => {
     const f = fixture('stop-unlink-fails', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
     const flag = join(f.dir, 'deny-unlink');
     const code = ['import os, runpy, sys', 'real = os.rename', 'flag = sys.argv[1]', 'target = sys.argv[2]',
@@ -5405,7 +5405,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const r = runPyCode(driver, [GUARD, '--config', f.cfg, '--once']);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/are the same file/);
-    expect(runSync(GUARD, ['--config', f.cfg, '--once']).status, 'on a case-sensitive platform they are two files').toBe(0);
+    expect(runSync(GUARD, ['--config', f.cfg, '--once']).status, 'one file on a case-insensitive platform, two on a case-sensitive one').toBe(IS_WINDOWS ? 2 : 0);
   });
 
   it('the program that launches the hook is a protected file too, also without a shell check: a state file or log that is it is refused and the program kept', () => {
@@ -5598,8 +5598,8 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
   it('a NUL character in a path of the registered entry is a wiring warning, not a traceback that the unit restarts for ever', () => {
     const f = fixture('registered-nul', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
-    for (const command of [`exec ${PYBIN} -I /opt/five-hour-guard-hook.py\0 --pause-file ${f.pause} # five-hour-guard-entry`, `[ -x ${PYBIN}\0 ] || exit 0; exec ${PYBIN} -I ${HOOK} --pause-file ${f.pause} # five-hour-guard-entry`,
-      `exec ${PYBIN} -I ${HOOK} --pause-file ${f.pause} --log /opt/hook\0.log # five-hour-guard-entry`]) {
+    for (const command of [`exec ${PYBIN} -I /opt/five-hour-guard-hook.py\0 --pause-file ${f.pause} # five-hour-guard-entry`, `[ -x ${PYBIN}\0 ] || exit 0; exec ${shellQuote(PYBIN)} -I ${shellQuote(nativePath(HOOK))} --pause-file ${f.pause} # five-hour-guard-entry`,
+      `exec ${shellQuote(PYBIN)} -I ${shellQuote(nativePath(HOOK))} --pause-file ${f.pause} --log /opt/hook\0.log # five-hour-guard-entry`]) {
       writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } }), 'utf8');
       const r = runSync(GUARD, guardArgs(f, ['--once']));
       expect(r.status, `${JSON.stringify(command)}: ${r.stdout}${r.stderr}`).toBe(0);
@@ -5618,7 +5618,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
-  it('a stop while the removal of the pause file is still pending makes the final removal attempt (the state is already unpaused)', async () => {
+  it.skipIf(IS_WINDOWS)('a stop while the removal of the pause file is still pending makes the final removal attempt (the state is already unpaused)', async () => {
     const f = fixture('stop-with-pending-removal', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
     const deny = join(f.dir, 'deny-unlink');
     const code = ['import os, runpy, sys', 'real = os.rename', 'flag = sys.argv[1]',
@@ -5686,7 +5686,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const hook = join(dir, 'five-hour-guard-hook.py');
     copyFileSync(HOOK, hook);
     const hookText = readFileSync(hook, 'utf8');
-    const malformed = `exec ${PYBIN} -I ${HOOK} --pause-file '${f.pause}`;
+    const malformed = `exec ${shellQuote(PYBIN)} -I ${shellQuote(nativePath(HOOK))} --pause-file '${f.pause}`;
     const valid = generatedCommand(f.pause, hook, PYBIN);
     for (const commands of [[malformed, valid], [valid, malformed]]) {
       const handlers = commands.map((command) => ({ type: 'command', command, timeout: 21600 }));
@@ -5699,11 +5699,11 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
-  it('a registered hook that became a link to the interpreter of its own entry is refused at the start, while a hook that is run directly (its own launcher) is not', () => {
+  it.skipIf(IS_WINDOWS)('a registered hook that became a link to the interpreter of its own entry is refused at the start, while a hook that is run directly (its own launcher) is not', () => {
     const f = fixture('alias-hook-is-interpreter', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
     const put = (command: string) => writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } }), 'utf8');
-    put(`[ -f ${f.pause} ] && [ -f ${HOOK} ] || exit 0; exec ${HOOK} --pause-file ${f.pause}`);
+    put(`[ -f ${f.pause} ] && [ -f ${shellQuote(nativePath(HOOK))} ] || exit 0; exec ${HOOK} --pause-file ${f.pause}`);
     expect(runSync(GUARD, ['--config', f.cfg, '--once']).status, 'the hook run directly').toBe(0);
     const hook = join(f.dir, 'as-python', 'five-hour-guard-hook.py');
     mkdirSync(join(f.dir, 'as-python'), { recursive: true });
@@ -5746,7 +5746,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
     const put = (...commands: string[]) => writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: commands.map((command) => ({ type: 'command', command, timeout: 21600 })) }] } }), 'utf8');
     const run = () => runSync(GUARD, guardArgs(f, ['--once'])).stdout;
-    const old = `[ -f ${f.pause} ] && [ -f ${HOOK} ] || exit 0; exec ${PYBIN} -I ${HOOK} --pause-file ${f.pause}`;   // written by an earlier version of add: no marker
+    const old = `[ -f ${f.pause} ] && [ -f ${shellQuote(nativePath(HOOK))} ] || exit 0; exec ${shellQuote(PYBIN)} -I ${shellQuote(nativePath(HOOK))} --pause-file ${f.pause}`;   // written by an earlier version of add: no marker
     put(old);
     expect(run(), 'an entry with the exact path of the hook is registered').not.toMatch(/NOT registered/);
     expect(run(), 'and it differs from the generated one: one warning with the entry to paste').toMatch(/is not the entry this guard generates.*# five-hour-guard-entry/);
@@ -5788,7 +5788,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const put = (command: string) => writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } }), 'utf8');
     for (const [name, command] of [
       ['a positional script', `exec ${PYBIN} ${custom} --pause-file ${f.pause} --log ${custom} # five-hour-guard-entry`],
-      ['an argument', `exec ${PYBIN} -I ${HOOK} --pause-file ${f.pause} --other ${custom} --log ${custom} # five-hour-guard-entry`],
+      ['an argument', `exec ${shellQuote(PYBIN)} -I ${shellQuote(nativePath(HOOK))} --pause-file ${f.pause} --other ${custom} --log ${custom} # five-hour-guard-entry`],
     ] as const) {
       put(command);
       const r = runSync(GUARD, ['--config', f.cfg, '--once']);
@@ -5824,16 +5824,16 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     chmodSync(copy, 0o644);
     const exec644 = `[ -f ${f.pause} ] && [ -f ${copy} ] || exit 0; exec ${copy} --pause-file ${f.pause} # five-hour-guard-entry`;
     const cases: Array<{ name: string; command: string; paste: string; also?: RegExp; unread?: boolean }> = [
-      { name: 'no shell check at all', command: `exec ${PYBIN} -I ${HOOK} --pause-file ${f.pause}`, paste: gen() },
-      { name: 'no check of the interpreter', command: `[ -f ${f.pause} ] && [ -f ${HOOK} ] || exit 0; exec ${PYBIN} -I ${HOOK} --pause-file ${f.pause}`, paste: gen() },
+      { name: 'no shell check at all', command: `exec ${shellQuote(PYBIN)} -I ${shellQuote(nativePath(HOOK))} --pause-file ${f.pause}`, paste: gen() },
+      { name: 'no check of the interpreter', command: `[ -f ${f.pause} ] && [ -f ${shellQuote(nativePath(HOOK))} ] || exit 0; exec ${shellQuote(PYBIN)} -I ${shellQuote(nativePath(HOOK))} --pause-file ${f.pause}`, paste: gen() },
       { name: 'a stale pause file in the shell check', command: gen().replace(`[ -f ${f.pause} ]`, '[ -f /old/pause.json ]'), paste: gen() },
-      { name: 'a stale hook in the shell check', command: gen().replace(`[ -f ${HOOK} ]`, '[ -f /old/five-hour-guard-hook.py ]'), paste: gen() },
-      { name: 'an interpreter in the shell check other than the one that runs', command: gen().replace(`[ -x ${PYBIN} ]`, '[ -x /bin/sh ]'), paste: gen() },
+      { name: 'a stale hook in the shell check', command: gen().replace(`[ -f ${shellQuote(nativePath(HOOK))} ]`, '[ -f /old/five-hour-guard-hook.py ]'), paste: gen() },
+      { name: 'an interpreter in the shell check other than the one that runs', command: gen().replace(`[ -x ${shellQuote(PYBIN)} ]`, '[ -x /bin/sh ]'), paste: gen() },
       { name: 'the script run directly (mode 0644)', command: exec644, paste: gen() },
       { name: 'a pause file other than the guard writes', command: gen({ pause: `${f.dir}/old-pause.json` }), paste: gen() },
-      { name: 'no pause file at all', command: `exec ${PYBIN} -I ${HOOK}`, paste: gen() },
-      { name: '--pause-file without a value', command: `exec ${PYBIN} -I ${HOOK} --pause-file`, paste: gen() },
-      { name: 'a hook log and no pause file', command: `exec ${PYBIN} -I ${HOOK} --log ${f.dir}/hook.log`, paste: gen() },
+      { name: 'no pause file at all', command: `exec ${shellQuote(PYBIN)} -I ${shellQuote(nativePath(HOOK))}`, paste: gen() },
+      { name: '--pause-file without a value', command: `exec ${shellQuote(PYBIN)} -I ${shellQuote(nativePath(HOOK))} --pause-file`, paste: gen() },
+      { name: 'a hook log and no pause file', command: `exec ${shellQuote(PYBIN)} -I ${shellQuote(nativePath(HOOK))} --log ${f.dir}/hook.log`, paste: gen() },
       { name: 'a relative pause file', command: gen({ pause: rel(f.pause) }), paste: gen(), unread: true },   // (the bare name of the pause file is a word that the PATH of the session may find: the entry is not read to its end, which is said too)
       { name: 'a poll interval written by hand', command: `${gen()} --poll 3600`, paste: gen() },
     ];
@@ -6483,7 +6483,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     } finally { await stopGuard(alone); }
   });
 
-  it('a guard whose tick is held up in the read of the usage cache, after it looked at its lock files, looks at them again before it leaves the pause: the state and the pause of the guard that holds the new lock files are left alone', async () => {
+  it.skipIf(IS_WINDOWS)('a guard whose tick is held up in the read of the usage cache, after it looked at its lock files, looks at them again before it leaves the pause: the state and the pause of the guard that holds the new lock files are left alone', async () => {
     const f = fixture('lock-files-replaced-in-tick', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const cacheB = join(f.dir, 'usage-cache-b.json');
     const cacheLow = join(f.dir, 'usage-cache-low.json');
@@ -6859,9 +6859,18 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard hook', { timeout: 90000 }, () => 
       expect(h.exited, `--poll ${poll}: held`).toBe(false);
       return { f, h };
     };
+    // a hook that polls the pause file can have it open for a moment, and Windows does not remove a file that is open
+    const unlinkWhenFree = async (path: string) => {
+      for (let tries = 0; ; tries++) {
+        try { unlinkSync(path); return; } catch (e) {
+          if (!IS_WINDOWS || tries > 400 || !['EBUSY', 'EPERM'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;   // on the other systems the first failure is the error, as before
+          await sleep(25);
+        }
+      }
+    };
     for (const poll of ['3600', '1e300']) {   // a finite hour, and a finite number far beyond any pause
       const { f, h } = await heldBy(`hook-poll-cap-removed-${poll}`, poll);
-      unlinkSync(f.pause);
+      await unlinkWhenFree(f.pause);
       await Promise.race([h.done, sleep(25000)]);
       expect(h.exited && h.code === 0, `--poll ${poll}: released within seconds of the removal of the pause file`).toBe(true);
       await h.stop();
@@ -6982,7 +6991,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     const text = '# a hook of another tool\n';
     const file = join(hooks, 'b', 'audit');
     writeFileSync(file, text, 'utf8');
-    for (const command of [`export PATH=${hooks}/{a,b}:/usr/bin; audit`, `PATH=${hooks}/{a,b}:/usr/bin; audit`]) {
+    for (const command of [`export PATH=${pathEntry(hooks)}/{a,b}:/usr/bin; audit`, `PATH=${pathEntry(hooks)}/{a,b}:/usr/bin; audit`]) {
       writeBeside(f, command);
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         writeConfig(f, { [key]: file });
@@ -6999,7 +7008,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     const text = '# a hook of another tool\n';
     const file = join(hooks, 'audit');
     writeFileSync(file, text, 'utf8');
-    const unknown = [`PATH=${hooks}; unset PATH; audit`, 'unset PATH; audit', `(PATH=${hooks}; audit)`, `f() { PATH=${hooks}; audit; }; f`, `PATH=${hooks} command -p audit`, `hash -p ${file} audit; audit`];
+    const unknown = [`PATH=${pathEntry(hooks)}; unset PATH; audit`, 'unset PATH; audit', `(PATH=${pathEntry(hooks)}; audit)`, `f() { PATH=${pathEntry(hooks)}; audit; }; f`, `PATH=${pathEntry(hooks)} command -p audit`, `hash -p ${file} audit; audit`];
     for (const command of unknown) {
       writeBeside(f, command);
       for (const key of ['state_file', 'pause_file', 'log_file']) {
@@ -7008,7 +7017,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
         expect(readText(file), `${command} as ${key}: the file is intact`).toBe(text);
       }
     }
-    for (const command of [`export -n PATH=${hooks}; audit`, `declare PATH=${hooks}; audit`, `{ PATH=${hooks}; audit; }`]) {
+    for (const command of [`export -n PATH=${pathEntry(hooks)}; audit`, `declare PATH=${pathEntry(hooks)}; audit`, `{ PATH=${pathEntry(hooks)}; audit; }`]) {
       writeBeside(f, command);
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         writeConfig(f, { [key]: file });
@@ -7027,7 +7036,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     const text = '# a hook of another tool\n';
     const file = join(hooks, 'audit');
     writeFileSync(file, text, 'utf8');
-    for (const command of [`{ PATH=${hooks}; } | cat; audit`, `{ PATH=${hooks}; } & audit`]) {
+    for (const command of [`{ PATH=${pathEntry(hooks)}; } | cat; audit`, `{ PATH=${pathEntry(hooks)}; } & audit`]) {
       writeBeside(f, command);
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         writeConfig(f, { [key]: file });
@@ -7035,7 +7044,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
         expect(readText(file), `${command} as ${key}: the file is intact`).toBe(text);
       }
     }
-    writeBeside(f, `{ PATH=${hooks}; } && audit`);
+    writeBeside(f, `{ PATH=${pathEntry(hooks)}; } && audit`);
     writeConfig(f, { state_file: file });
     const r = runSync(GUARD, guardArgs(f, ['--once']));
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
@@ -7054,7 +7063,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     const g = startGuard(f);
     try {
       await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
-      writeBeside(f, `PATH=${shadow}:${usr} fhg-audit`);
+      writeBeside(f, `PATH=${pathEntry(shadow)}:${pathEntry(usr)} fhg-audit`);
       setUsage(f, 98);
       await waitFor(() => /tick failed[^\n]*comes before the program/.test(readText(f.log)), 20000, 'the refusal of the write');
       expect(existsSync(f.pause), 'no pause is written').toBe(false);
@@ -7076,11 +7085,11 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
       return runSync(GUARD, guardArgs(f, ['--once']));
     };
     const refused: Array<[string, string]> = [
-      [`PATH=${shadow}:${usr} audit{1,2}`, join(shadow, 'audit1')],
-      [`PATH=${shadow}:${usr} audit{1,2}`, join(shadow, 'audit2')],
-      [`PATH=${shadow}:${usr} {audit,x}`, join(shadow, 'audit')],
-      [`PATH=${shadow}:${usr} a?dit`, join(shadow, 'audit')],
-      [`PATH=${shadow}:${usr} $FHG_UNSET_PROGRAM`, join(shadow, 'audit')],
+      [`PATH=${pathEntry(shadow)}:${pathEntry(usr)} audit{1,2}`, join(shadow, 'audit1')],
+      [`PATH=${pathEntry(shadow)}:${pathEntry(usr)} audit{1,2}`, join(shadow, 'audit2')],
+      [`PATH=${pathEntry(shadow)}:${pathEntry(usr)} {audit,x}`, join(shadow, 'audit')],
+      [`PATH=${pathEntry(shadow)}:${pathEntry(usr)} a?dit`, join(shadow, 'audit')],
+      [`PATH=${pathEntry(shadow)}:${pathEntry(usr)} $FHG_UNSET_PROGRAM`, join(shadow, 'audit')],
     ];
     for (const [command, state] of refused) {
       const r = start(command, state);
@@ -7091,12 +7100,12 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     // the file that exists in that directory is the program of another hook: the state file is the same file
     const existing = join(shadow, 'audit1');
     writeFileSync(existing, '# a program of another hook\n', 'utf8');
-    const same = start(`PATH=${shadow}:${usr} audit{1,2}`, existing);
+    const same = start(`PATH=${pathEntry(shadow)}:${pathEntry(usr)} audit{1,2}`, existing);
     expect(same.status, `${same.stdout}${same.stderr}`).toBe(2);
     expect(same.stderr).toContain(`"state_file" (${existing}) and "program of another hook" (${existing}) are the same file`);
     expect(readText(existing), 'the program is intact').toBe('# a program of another hook\n');
     // a brace in an operand after a PATH of the command is a name that a wrapper may run from it: a and b are looked up there, so the file of the guard named a is refused
-    const operand = start(`PATH=${shadow}:${usr} echo {a,b}`, join(shadow, 'a'));
+    const operand = start(`PATH=${pathEntry(shadow)}:${pathEntry(usr)} echo {a,b}`, join(shadow, 'a'));
     expect(operand.status, `${operand.stdout}${operand.stderr}`).toBe(2);
     expect(operand.stderr, 'the operand a is a name of the PATH of the command').toMatch(/comes before the program/);
     // without a PATH of its own the operands are no names: the command is read as before
@@ -7116,7 +7125,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
       writeConfig(f, { state_file: state });
       return runSync(GUARD, guardArgs(f, ['--once']));
     };
-    for (const command of [`PATH=${shadow}:${usr} timeout 5 audit`, `PATH=${shadow}:${usr} sudo -u root audit`, `PATH=${shadow}:${usr} nice audit`, `PATH=${shadow}:${usr} xargs audit`, `PATH=${shadow}:${usr} stdbuf -o0 audit`, `PATH=${shadow}:${usr} ionice -c3 audit`]) {
+    for (const command of [`PATH=${pathEntry(shadow)}:${pathEntry(usr)} timeout 5 audit`, `PATH=${pathEntry(shadow)}:${pathEntry(usr)} sudo -u root audit`, `PATH=${pathEntry(shadow)}:${pathEntry(usr)} nice audit`, `PATH=${pathEntry(shadow)}:${pathEntry(usr)} xargs audit`, `PATH=${pathEntry(shadow)}:${pathEntry(usr)} stdbuf -o0 audit`, `PATH=${pathEntry(shadow)}:${pathEntry(usr)} ionice -c3 audit`]) {
       const r = start(command, join(shadow, 'audit'));
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, command).toMatch(/comes before the program/);
@@ -7124,7 +7133,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     }
     const existing = join(shadow, 'audit');
     writeFileSync(existing, '# a program of another hook\n', 'utf8');
-    const same = start(`PATH=${shadow}:${usr} timeout 5 audit`, existing);
+    const same = start(`PATH=${pathEntry(shadow)}:${pathEntry(usr)} timeout 5 audit`, existing);
     expect(same.status, `${same.stdout}${same.stderr}`).toBe(2);
     expect(same.stderr).toContain(`"state_file" (${existing}) and "program of another hook" (${existing}) are the same file`);
     expect(readText(existing), 'the program is intact').toBe('# a program of another hook\n');
@@ -7142,7 +7151,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
       writeConfig(f, { state_file: state });
       return runSync(GUARD, guardArgs(f, ['--once']));
     };
-    for (const command of [`sudo env PATH=${shadow}:${usr} audit`, `timeout 5 env PATH=${shadow}:${usr} audit`, `nice PATH=${shadow}:${usr} audit`, `sudo -u root PATH=${shadow}:${usr} audit`]) {
+    for (const command of [`sudo env PATH=${pathEntry(shadow)}:${pathEntry(usr)} audit`, `timeout 5 env PATH=${pathEntry(shadow)}:${pathEntry(usr)} audit`, `nice PATH=${pathEntry(shadow)}:${pathEntry(usr)} audit`, `sudo -u root PATH=${pathEntry(shadow)}:${pathEntry(usr)} audit`]) {
       const r = start(command, join(shadow, 'audit'));
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, command).toMatch(/comes before the program/);
@@ -7183,7 +7192,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     const f = nearLimit('wrapper-redirect-target', 50);
     const shadow = join(f.dir, 'shadow-bin');   // a directory of the PATH of the command that holds no file of the guard yet
     mkdirSync(shadow);
-    writeBeside(f, `PATH=${shadow} {env,x} audit > out`);
+    writeBeside(f, `PATH=${pathEntry(shadow)} {env,x} audit > out`);
     writeConfig(f, { state_file: join(shadow, 'out') });
     const r = runSync(GUARD, guardArgs(f, ['--once']));
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
@@ -7202,7 +7211,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     const g = startGuard(f);
     try {
       await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
-      writeBeside(f, `PATH=${shadow}:${usr} audit{1,2}`);
+      writeBeside(f, `PATH=${pathEntry(shadow)}:${pathEntry(usr)} audit{1,2}`);
       setUsage(f, 98);
       await waitFor(() => /tick failed[^\n]*comes before the program/.test(readText(f.log)), 20000, 'the refusal of the write');
       expect(existsSync(f.pause), 'no pause is written').toBe(false);
@@ -7222,7 +7231,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     const g = startGuard(f);
     try {
       await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
-      writeBeside(f, `PATH=${shadow}:${usr} audit{1,2}`);
+      writeBeside(f, `PATH=${pathEntry(shadow)}:${pathEntry(usr)} audit{1,2}`);
       setUsage(f, 98);
       await waitFor(() => /tick failed[^\n]*comes before the program/.test(readText(f.log)), 20000, 'the refusal of the write');
       expect(existsSync(join(shadow, 'audit2')), 'no pause file is written where the session would run it').toBe(false);
@@ -7269,7 +7278,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     const usr = join(f.dir, 'usr-bin');
     mkdirSync(shadow);
     mkdirSync(usr);
-    for (const command of [`PATH=${shadow}:${usr} {env,x} audit`, `W=env; PATH=${shadow}:${usr} $W audit`]) {
+    for (const command of [`PATH=${pathEntry(shadow)}:${pathEntry(usr)} {env,x} audit`, `W=env; PATH=${pathEntry(shadow)}:${pathEntry(usr)} $W audit`]) {
       writeBeside(f, command);
       writeConfig(f, { state_file: join(shadow, 'audit') });
       const r = runSync(GUARD, guardArgs(f, ['--once']));
@@ -7286,7 +7295,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     mkdirSync(shadow);
     mkdirSync(usr);
     const many = '{a,b}'.repeat(13);   // 8192 variants: more than the scan reads (MAX_COMMAND_PROGRAMS)
-    const cases: Array<[string, string]> = [[`PATH=${shadow}:${usr} audit{1,2}`, 'audit1'], [`PATH=${shadow}:${usr} a?dit`, 'audit'], [`PATH=${shadow}:${usr} audit${many}`, 'audit']];
+    const cases: Array<[string, string]> = [[`PATH=${pathEntry(shadow)}:${pathEntry(usr)} audit{1,2}`, 'audit1'], [`PATH=${pathEntry(shadow)}:${pathEntry(usr)} a?dit`, 'audit'], [`PATH=${pathEntry(shadow)}:${pathEntry(usr)} audit${many}`, 'audit']];
     for (const [command, name] of cases) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         writeBeside(f, command);
@@ -7307,7 +7316,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     mkdirSync(usr);
     const many = '{a,b}'.repeat(13);   // 8192 variants of $F{a,b}...: more than the scan reads
     for (const key of ['state_file', 'pause_file', 'log_file']) {
-      writeBeside(f, `F=audit; PATH=${shadow}:${usr} $F${many}`);
+      writeBeside(f, `F=audit; PATH=${pathEntry(shadow)}:${pathEntry(usr)} $F${many}`);
       writeConfig(f, { [key]: join(shadow, 'audit') });
       const r = runSync(GUARD, guardArgs(f, ['--once']));
       expect(r.status, `${key}: ${r.stdout}${r.stderr}`).toBe(2);
@@ -7329,7 +7338,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
       const g = startGuard(f);
       try {
         await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
-        writeBeside(f, `PATH=${shadow}:${usr} ${program}`);
+        writeBeside(f, `PATH=${pathEntry(shadow)}:${pathEntry(usr)} ${program}`);
         setUsage(f, 98);
         await waitFor(() => /tick failed[^\n]*comes before the program/.test(readText(f.log)), 20000, `the refusal of the write (${program})`);
         expect(existsSync(f.pause), `${program}: no pause is written`).toBe(false);
@@ -7346,7 +7355,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
     const text = '# a hook of another tool\n';
     const file = join(hooks, 'b', 'audit');
     writeFileSync(file, text, 'utf8');
-    writeBeside(f, `PATH=${hooks}/{a,b}:/usr/bin audit`);
+    writeBeside(f, `PATH=${pathEntry(hooks)}/{a,b}:/usr/bin audit`);
     for (const key of ['state_file', 'pause_file', 'log_file']) {
       writeConfig(f, { [key]: file });
       expectUnread(runSync(GUARD, guardArgs(f, ['--once'])), key, `prefix brace as ${key}`);
@@ -7536,7 +7545,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard and an entry of an installation t
       unlinkSync(f.pause);
       unlinkSync(f.state);
       const gone = guardOnce(f);
-      expect(gone.stdout, name).toMatch(/WARNING \(start\): the hook entry in .*: its hook .*old install\/five-hour-guard-hook\.py is missing or cannot be read, so the entry lets every call through during a pause/);
+      expect(gone.stdout, name).toMatch(/WARNING \(start\): the hook entry in .*: its hook .*old install[\\/]five-hour-guard-hook\.py is missing or cannot be read, so the entry lets every call through during a pause/);
     });
   });
 
@@ -7563,7 +7572,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard and an entry of an installation t
     const gone = join(f.dir, 'gone', 'five-hour-guard-hook.py');
     onlyEntry(f, generatedCommand(f.pause, gone, PYBIN));
     const noHook = guardOnce(f);
-    expect(noHook.stdout).toMatch(/its hook .*gone\/five-hour-guard-hook\.py is missing or cannot be read/);
+    expect(noHook.stdout).toMatch(/its hook .*gone[\\/]five-hour-guard-hook\.py is missing or cannot be read/);
     expect(noHook.stdout).not.toMatch(/its interpreter/);
     const plain = join(f.dir, 'not-executable');
     writeFileSync(plain, PROGRAM_TEXT, 'utf8');
@@ -7780,8 +7789,9 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard pause_command', { timeout: 90000 
     const once = guardOnce(f);
     expect(once.stdout).toMatch(/pause_command started[\s\S]*pause_command ended/);
     const g = nearLimit('pause-command-broken');
-    const broken = join(g.dir, 'broken');
-    writeFileSync(broken, '#!/nonexistent-interpreter\n', 'utf8');
+    // Windows runs only an .exe: the broken program is a file that cannot be run as one (on Unix, a script with a missing interpreter)
+    const broken = join(g.dir, IS_WINDOWS ? 'broken.exe' : 'broken');
+    writeFileSync(broken, IS_WINDOWS ? 'not a program\n' : '#!/nonexistent-interpreter\n', 'utf8');
     chmodSync(broken, 0o755);
     writeConfig(g, { pause_command: [broken], settings_file: '' });
     const r = guardOnce(g);
@@ -8605,7 +8615,10 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
     writeGoldenCache(f, 'derived-fable-99');
     const program = join(f.dir, 'pause-command-report');
     writeFileSync(program, '#!/bin/sh\necho started >> pause-command-report.txt\n', { mode: 0o755 });
-    weekly(f, { pause_command: [program] });
+    // Windows runs only an .exe: the same report as a Python script behind the interpreter
+    const script = join(f.dir, 'pause-command-report.py');
+    if (IS_WINDOWS) writeFileSync(script, `open(${JSON.stringify(join(f.dir, 'pause-command-report.txt'))}, 'a').write('started\\n')\n`, 'utf8');
+    weekly(f, { pause_command: IS_WINDOWS ? [PYBIN, '-I', script] : [program] });
     guardOnce(f, ['--heartbeat', '300']);   // long heartbeat: a held hook stays held while the assertions run
     const p = readJson(f.pause);
     expect(p.v).toBe(3);
@@ -9272,7 +9285,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
     ['a five-hour pause', { pct: 98, resetMs: Date.now() + HOUR_MS }, undefined, /RESUMED \(guard stopping\): pause file removed, waiting tool calls continue/],
     ['a weekly pause', undefined, 'derived-weekly-99', /RESUMED \(weekly guard stopping\): pause file removed, waiting tool calls continue/],
   ];
-  it.each(stops)('a stop during %s reports the removal of the pause file once', async (_name, cache, golden, line) => {
+  (IS_WINDOWS ? it.skip : it).each(stops)('a stop during %s reports the removal of the pause file once', async (_name, cache, golden, line) => {
     const f = golden ? fixture('stop-once-weekly') : fixture('stop-once-five-hour', { cache });
     if (golden) {
       writeGoldenCache(f, golden);

@@ -7,7 +7,7 @@ import { chmodSync, copyFileSync, existsSync, rmSync, readFileSync, linkSync, ls
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  ENV, CONFIG_DIR, ENTRY_MODULE, GUARD as GUARD_SCRIPT, HAS_PYTHON3, HOOK, IS_WINDOWS, PYBIN, join, native, SETTINGS_TOOL, TMP, cleanup, fixture, readJson, readText, runCommand, runPyCode, runSync, sleep,
+  ENV, CONFIG_DIR, ENTRY_MODULE, GUARD as GUARD_SCRIPT, HAS_PYTHON3, HOOK, IS_WINDOWS, PYBIN, join, native, SETTINGS_TOOL, TMP, cleanup, fixture, readJson, readText, runCommand, runPyCode, runSync, shStdout, sleep,
   writePause, type Fixture,
 } from './five-hour-guard-support.js';
 
@@ -84,6 +84,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     return `[ -f ${quote(f.pause)} ] && [ -f ${quote(hook)} ] && [ -r ${quote(hook)} ] && [ -x ${quote(py)} ] || exit 0; exec ${quote(py)} -I ${quote(hook)} --pause-file ${quote(f.pause)} --log ${quote(f.hookLog)} # five-hour-guard-entry`;
   };
   const write = (f: Fixture, doc: unknown) => writeFileSync(f.settings, JSON.stringify(doc, null, 2) + '\n', 'utf8');
+  // the hook path as add writes it (native spelling), bare in a command and quoted for the shell (the forward-slash form is a spelling of its own)
+  const HK = native(HOOK), HQ = quote(native(HOOK));
 
   it('check, add, add again, remove: backup, atomic replace, rest of the file unchanged', () => {
     const f = fixture('settings-basic');
@@ -174,8 +176,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     };
     await silentExit0(cmd, 'no pause file');
     writePause(f);
-    await silentExit0(cmd.split(HOOK).join(join(TMP, 'absent-hook.py')), 'pause in force, hook script missing: not exit 2');
-    await silentExit0(cmd.split(PYBIN).join(join(TMP, 'absent-python')), 'pause in force, interpreter missing: not exit 127');
+    await silentExit0(cmd.split(native(HOOK)).join(join(TMP, 'absent-hook.py')), 'pause in force, hook script missing: not exit 2');
+    await silentExit0(cmd.split(native(PYBIN)).join(join(TMP, 'absent-python')), 'pause in force, interpreter missing: not exit 127');
     const c = runCommand(cmd, 'other0001'); // pause in force, everything present
     await sleep(700);
     expect(c.exited, 'held').toBe(false);
@@ -240,7 +242,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const run = (name: string, mode: string) => {
       const f = fixture(name);
       write(f, base());
-      const r = runPyCode(RACE_DRIVER, [mode, f.settings, SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN]);
+      const r = runPyCode(RACE_DRIVER, [mode, f.settings, SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', native(HOOK), '--python', native(PYBIN)]);
       return { f, r };
     };
     const c = run('settings-race-content', 'content'); // the content changes, the modification time is put back: only the content comparison sees it
@@ -271,7 +273,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     write(f, base());
     chmodSync(f.settings, 0o644);
     // the other program tightens the mode when the tool has made its temporary file: the bytes and the modification time stay as they were
-    const r = runPyCode(RACE_DRIVER, ['chmod', f.settings, SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN]);
+    const r = runPyCode(RACE_DRIVER, ['chmod', f.settings, SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', native(HOOK), '--python', native(PYBIN)]);
     expect(r.status, r.stderr).toBe(0);
     expect(r.stderr, 'the change is seen').toMatch(/changed while it was being updated, reading it again/);
     expect(statSync(f.settings).mode & 0o777, 'the tightened mode is kept').toBe(0o600);
@@ -283,7 +285,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
   it('a write that lands while the backup is being made is not lost: the comparison runs after the backup, right before the replace', () => {
     const f = fixture('settings-race-backup');
     write(f, base());
-    const r = runPyCode(RACE_DRIVER, ['backup', f.settings, SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN]);
+    const r = runPyCode(RACE_DRIVER, ['backup', f.settings, SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', native(HOOK), '--python', native(PYBIN)]);
     expect(r.status, r.stderr).toBe(0);
     expect(r.stderr).toMatch(/reading it again/);
     const doc = readJson(f.settings);
@@ -300,7 +302,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
       write(f, base());
       chmodSync(f.settings, 0o644);
       const spyLog = join(f.dir, 'open-calls.json');
-      const r = runPyCode(OPEN_SPY_DRIVER, [spyLog, umask, SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook', HOOK, '--python', PYBIN]);
+      const r = runPyCode(OPEN_SPY_DRIVER, [spyLog, umask, SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook', native(HOOK), '--python', native(PYBIN)]);
       expect(r.status, r.stderr).toBe(0);
       const seen: Array<{ path: string; excl: boolean; mode: number }> = readJson(spyLog);
       expect(seen.map((c) => (c.path.endsWith('.tmp') ? 'tmp' : 'backup')).sort(), `umask ${umask}: both files are created by os.open`).toEqual(['backup', 'tmp']);
@@ -365,7 +367,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     copyFileSync(HOOK, renamed);
     const r = tool(f, 'add', ['--hook', renamed]);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
-    expect(readJson(f.settings).hooks.PreToolUse[1].hooks[0].command).toMatch(/hold\.py .* # five-hour-guard-entry$/);
+    expect(readJson(f.settings).hooks.PreToolUse[1].hooks[0].command).toMatch(/hold\.py'? .* # five-hour-guard-entry$/);
     expect(tool(f, 'check').status, 'found by check, which was not given this hook').toBe(0);
     expect(tool(f, 'remove').stdout, 'and removed').toMatch(/remove: done/);
     expect(readJson(f.settings).hooks.PreToolUse, 'nothing of ours is left').toEqual(base().hooks.PreToolUse);
@@ -376,7 +378,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     for (const key of ['pause_file', 'settings_file', 'hook_log_file']) {
       writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, settings_file: f.settings, hook_log_file: f.hookLog, [key]: 42 }), 'utf8');
       for (const action of ['add', 'check']) {
-        const r = runSync(SETTINGS_TOOL, [action, '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
+        const r = runSync(SETTINGS_TOOL, [action, '--config', f.cfg, '--hook', native(HOOK), '--python', native(PYBIN)]);
         expect(r.status, `${key}, ${action}: ${r.stderr}`).toBe(2);
         expect(r.stderr).toContain(`"${key}" must be a string`);
         expect(r.stderr).not.toContain('Traceback');
@@ -462,7 +464,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
       const text = JSON.stringify({ pause_file: f.pause, settings_file: f.settings, hook_log_file: f.hookLog, [key]: f.cfg });
       writeFileSync(f.cfg, text, 'utf8');
       for (const action of key === 'settings_file' ? ['add', 'remove', 'check'] : ['add']) { // the other two keys are used by add only
-        const r = runSync(SETTINGS_TOOL, [action, '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
+        const r = runSync(SETTINGS_TOOL, [action, '--config', f.cfg, '--hook', native(HOOK), '--python', native(PYBIN)]);
         expect(r.status, `${key}, ${action}: ${r.stdout}${r.stderr}`).toBe(2);
         expect(r.stderr).toMatch(/same file/);
         expect(readText(f.cfg), `${key}, ${action}: the configuration file is untouched`).toBe(text);
@@ -479,7 +481,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     for (const key of ['log_file', 'state_file', 'usage_cache']) {
       writeFileSync(settings, text, 'utf8');
       writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, [key]: settings }), 'utf8');
-      const r = runSync(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', HOOK, '--python', PYBIN], { env: { ...ENV, CLAUDE_CONFIG_DIR: configDir } });
+      const r = runSync(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', native(HOOK), '--python', native(PYBIN)], { env: { ...ENV, CLAUDE_CONFIG_DIR: configDir } });
       expect(r.status, `${key}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr).toMatch(/same file/);
       expect(readText(settings), `${key}: settings.json is untouched`).toBe(text);
@@ -490,7 +492,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const f = fixture('settings-forms');
     for (const key of ['pause_file', 'settings_file', 'hook_log_file']) {
       writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, settings_file: f.settings, hook_log_file: f.hookLog, [key]: `${f.dir}/a\u0000b` }), 'utf8');
-      const r = runSync(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
+      const r = runSync(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', native(HOOK), '--python', native(PYBIN)]);
       expect(r.status, `${key}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr).toMatch(/NUL/);
       expect(r.stderr).not.toMatch(/Traceback/);
@@ -535,7 +537,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     writeFileSync(f.settings, original, 'utf8');
     const cache = join(f.dir, 'usage-cache.json');
     writeFileSync(f.cfg, JSON.stringify({ usage_cache: cache, pause_file: `${cache}.lock`, settings_file: f.settings }), 'utf8');
-    const r = runSync(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
+    const r = runSync(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', native(HOOK), '--python', native(PYBIN)]);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/same file/);
     expect(readText(f.settings)).toBe(original);
@@ -619,9 +621,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
       expect(pre, `${command}: add appends its own entry`).toHaveLength(2);
       expect(pre[0], `${command}: and the handler of the other tool stays`).toEqual(doc.hooks.PreToolUse[0]);
     }
-    const q = quote(HOOK);
-    const real = [`${HOOK} --pause-file /tmp/p`, `exec ${q} --pause-file /tmp/p`, `exec "${HOOK}" --pause-file /tmp/p`, `exec '${HOOK}' --pause-file /tmp/p`, `x; ${HOOK}`, `x;${HOOK};y`,
-      `(${HOOK})`, `x&&${HOOK}`, `x|${HOOK}`, `x\n${HOOK}\ny`, `cat < ${HOOK}`, `cat >${HOOK}`, `sh -c '${HOOK} --pause-file /tmp/p'`, `${HOOK}`];
+    const real = [`${HQ} --pause-file /tmp/p`, `exec ${HQ} --pause-file /tmp/p`, `exec "${HK}" --pause-file /tmp/p`, `exec '${HK}' --pause-file /tmp/p`, `x; ${HQ}`, `x;${HQ};y`,
+      `(${HQ})`, `x&&${HQ}`, `x|${HQ}`, `x\n${HQ}\ny`, `cat < ${HQ}`, `cat >${HQ}`, `sh -c '${HK} --pause-file /tmp/p'`, `${HQ}`];
     for (const command of real) {
       const f = fixture('settings-whole-word-real');
       write(f, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } });
@@ -651,7 +652,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     }
     const f0 = fixture('settings-marker-real');
     const generated = entryCommand(f0, PYBIN);
-    const real = [generated, generated.replace(` --log ${quote(f0.hookLog)}`, ''), `${generated}   `, `${generated}\n`, `${generated}\n\n  `, `true ${marker}`, `exec x\t${marker}`, `[ -f /p ] || exit 0; exec python3 -I ${HOOK} --pause-file /p`];
+    const real = [generated, generated.replace(` --log ${quote(f0.hookLog)}`, ''), `${generated}   `, `${generated}\n`, `${generated}\n\n  `, `true ${marker}`, `exec x\t${marker}`, `[ -f /p ] || exit 0; exec python3 -I ${HQ} --pause-file /p`];
     for (const command of real) {
       const f = fixture('settings-marker-real');
       write(f, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } });
@@ -666,7 +667,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const foreign = [`printf '%s\\n' foo\\ ${marker}`, `printf '%s\\n' foo\\\n${marker}`, `echo foo\\\\\\ ${marker}`, `printf '%s\\n' x\\ ${marker}   \n`];
     for (const command of foreign) {
       // what the shell does: the marker text is an argument, so the command prints it
-      expect(spawnSync('sh', ['-c', command], { encoding: 'utf8' }).stdout, `${JSON.stringify(command)}: the shell takes the marker for an argument`).toMatch(/five-hour-guard-entry/);
+      expect(shStdout(command), `${JSON.stringify(command)}: the shell takes the marker for an argument`).toMatch(/five-hour-guard-entry/);
       const f = fixture('settings-marker-escaped');
       const doc = { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } };
       write(f, doc);
@@ -682,7 +683,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     }
     const real = [`echo foo\\\\ ${marker}`, `echo foo\\\\\\\\ ${marker}`, `echo foo\\  ${marker}`, `echo x\\\n ${marker}`];
     for (const command of real) {
-      expect(spawnSync('sh', ['-c', command], { encoding: 'utf8' }).stdout, `${JSON.stringify(command)}: the shell takes the marker for a comment`).not.toMatch(/five-hour-guard-entry/);
+      expect(shStdout(command), `${JSON.stringify(command)}: the shell takes the marker for a comment`).not.toMatch(/five-hour-guard-entry/);
       const f = fixture('settings-marker-free-blank');
       write(f, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } });
       const check = tool(f, 'check');
@@ -694,7 +695,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const foreign = [`printf '%s\\n' ok # ${HOOK}`, `printf '%s\\n' ok #${HOOK}`, `printf '%s\\n' ok\n# ${HOOK}`, `printf '%s\\n' ok # sh ${HOOK} --pause-file p`, `printf '%s\\n' "a # b" # ${HOOK}`];
     for (const command of foreign) {
       // what the shell does: the comment is not run, the path is not printed or run
-      expect(spawnSync('sh', ['-c', command], { encoding: 'utf8' }).stdout.split('\n').some((line) => line.includes(HOOK)), `${JSON.stringify(command)}: the path is in a comment`).toBe(false);
+      expect(shStdout(command).split('\n').some((line) => line.includes(HOOK)), `${JSON.stringify(command)}: the path is in a comment`).toBe(false);
       const f = fixture('settings-comment-path');
       const doc = { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } };
       write(f, doc);
@@ -709,7 +710,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
       expect(pre, `${JSON.stringify(command)}: add appends its own entry`).toHaveLength(2);
       expect(pre[0], `${JSON.stringify(command)}: and the handler of the other tool stays`).toEqual(doc.hooks.PreToolUse[0]);
     }
-    const real = [`sh ${HOOK} --pause-file p`, `'${HOOK}'`, `printf '%s\\n' "a # b" ${HOOK}`, `sh -c '${HOOK} --pause-file p'`, `sh ${HOOK} --pause-file p # a note`];
+    const real = [`sh ${HQ} --pause-file p`, `'${HK}'`, `printf '%s\\n' "a # b" ${HQ}`, `sh -c '${HK} --pause-file p'`, `sh ${HQ} --pause-file p # a note`];
     for (const command of real) {
       const f = fixture('settings-comment-path-real');
       write(f, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } });
@@ -724,7 +725,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const foreign = [`printf '%s\\n' foo\\ ${HOOK}`, `printf '%s\\n' foo\\;${HOOK}`, `printf '%s\\n' foo\\&${HOOK}`, `printf '%s\\n' foo\\|${HOOK}`, `printf '%s\\n' foo\\\n${HOOK}`, `printf '%s\\n' foo\\\\\\ ${HOOK}`, `printf '%s\\n' foo\\ '${HOOK}'`];
     for (const command of foreign) {
       // what the shell does: the path is joined to the word in front of it, so it is no word of its own and nothing runs it
-      const lines = spawnSync('sh', ['-c', command], { encoding: 'utf8' }).stdout.split('\n');
+      const lines = shStdout(command).split('\n');
       expect(lines.some((line) => line === HOOK), `${JSON.stringify(command)}: the path is no word of its own`).toBe(false);
       expect(lines.some((line) => new RegExp(`^foo.{0,2}${escape(HOOK)}$`).test(line)), `${JSON.stringify(command)}: the path is joined to foo`).toBe(true);
       const f = fixture('settings-escaped-boundary');
@@ -747,7 +748,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(tool(f1, 'check').status, 'a path that a backslash joins to a word after it').toBe(1);
     const real = [`printf '%s\\n' foo\\\\ ${HOOK}`, `printf '%s\\n' foo\\\\\\\\ ${HOOK}`, `sh ${HOOK} --pause-file p`, `'${HOOK}'`, `"${HOOK}"`, `x\\\\;'${HOOK}'`];
     for (const command of real) {
-      if (command.startsWith('printf')) expect(spawnSync('sh', ['-c', command], { encoding: 'utf8' }).stdout.split('\n'), `${JSON.stringify(command)}: the path is a word of its own`).toContain(HOOK);
+      if (command.startsWith('printf')) expect(shStdout(command).split('\n'), `${JSON.stringify(command)}: the path is a word of its own`).toContain(HOOK);
       const f = fixture('settings-escaped-boundary-real');
       write(f, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } });
       const check = tool(f, 'check');
@@ -784,8 +785,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
       expect(pre, `${command}: add appends its own entry`).toHaveLength(2);
       expect(pre[0], `${command}: and the handler of the other tool stays`).toEqual(doc.hooks.PreToolUse[0]);
     }
-    const real = [HOOK, `'${HOOK}'`, `"${HOOK}"`, `exec ${HOOK} --pause-file /tmp/p`, `exec '${HOOK}' --pause-file /tmp/p`, `exec "${HOOK}" --pause-file /tmp/p`, `x; '${HOOK}'`, `x&&"${HOOK}";y`, `('${HOOK}')`, `sh -c '${HOOK} --pause-file /tmp/p'`,
-      `[ -f '/tmp/p' ] && [ -f '${HOOK}' ] || exit 0; exec '${PYBIN}' -I '${HOOK}' --pause-file '/tmp/p'`];
+    const real = [HQ, `'${HK}'`, `"${HK}"`, `exec ${HQ} --pause-file /tmp/p`, `exec '${HK}' --pause-file /tmp/p`, `exec "${HK}" --pause-file /tmp/p`, `x; '${HK}'`, `x&&"${HK}";y`, `('${HK}')`, `sh -c '${HK} --pause-file /tmp/p'`,
+      `[ -f '/tmp/p' ] && [ -f '${HK}' ] || exit 0; exec '${PYBIN}' -I '${HK}' --pause-file '/tmp/p'`];
     for (const command of real) {
       const f = fixture('settings-adjacent-quotes-real');
       write(f, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } });
@@ -813,7 +814,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
       expect(pre[0], `${command}: and the handler of the other tool stays`).toEqual(doc.hooks.PreToolUse[0]);
     }
     // the quoted command of an older entry, after -c or -lc, and the path in quotes of its own, are still the entry
-    for (const command of [`sh -c '${HOOK} --pause-file /tmp/p'`, `bash -lc "${HOOK} --pause-file /tmp/p"`, `sh -c '${HOOK}'`, `x; sh -c '${HOOK} --pause-file /tmp/p'`, `'${HOOK}'`, `"${HOOK}"`]) {
+    for (const command of [`sh -c '${HK} --pause-file /tmp/p'`, `bash -lc "${HK} --pause-file /tmp/p"`, `sh -c '${HK}'`, `x; sh -c '${HK} --pause-file /tmp/p'`, `'${HK}'`, `"${HK}"`]) {
       const f = fixture('settings-quoted-data-real');
       write(f, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } });
       const check = tool(f, 'check');
@@ -840,7 +841,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const cache = join(CONFIG_DIR, 'plugins', 'oh-my-claudecode', '.usage-cache-anthropic.json');
     for (const pause of [cache, `${cache}.lock`]) {
       writeFileSync(f.cfg, JSON.stringify({ pause_file: pause, settings_file: f.settings }), 'utf8');
-      const r = runSync(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
+      const r = runSync(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', native(HOOK), '--python', native(PYBIN)]);
       expect(r.status, `${pause}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr).toMatch(/same file/);
       expect(readText(f.settings)).toBe(original);
@@ -869,7 +870,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
     const driver = ['import os, runpy, sys', 'os.path.normcase = lambda p: p.lower()', 'sys.argv = sys.argv[1:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
-    const args = [SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', join(f.dir, 'Pause-Case.json'), '--hook-log', join(f.dir, 'pause-case.json'), '--hook', HOOK, '--python', PYBIN];
+    const args = [SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', join(f.dir, 'Pause-Case.json'), '--hook-log', join(f.dir, 'pause-case.json'), '--hook', native(HOOK), '--python', native(PYBIN)];
     const r = runPyCode(driver, args);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/are the same file/);
@@ -882,7 +883,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     writeFileSync(f.settings, original, 'utf8');
     for (const key of ['usage_cache', 'state_file', 'log_file']) {
       writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, settings_file: f.settings, [key]: [] }), 'utf8');
-      const r = runSync(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
+      const r = runSync(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', native(HOOK), '--python', native(PYBIN)]);
       expect(r.status, `${key}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, key).toMatch(new RegExp(`"${key}" must be a string`));
       expect(readText(f.settings)).toBe(original);
@@ -914,7 +915,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/without --log|no hook log/);
     expect(readText(f.settings), 'nothing written').toBe(original);
-    const ok = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook', HOOK, '--python', PYBIN]);
+    const ok = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook', native(HOOK), '--python', native(PYBIN)]);
     expect(ok.status, `the real hook without a log: ${ok.stdout}${ok.stderr}`).toBe(0);
   });
 
@@ -941,7 +942,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     for (const [key, value] of [['CLAUDE_MODEL', 'us.anthropic.claude-sonnet-4-6-v1:0'], ['ANTHROPIC_MODEL', 'vertex_ai/claude-sonnet-4-6'],
       ['CLAUDE_CODE_BEDROCK_OPUS_MODEL', 'global.anthropic.claude-opus-4-8-v1:0'], ['CLAUDE_CODE_USE_VERTEX', 'true']]) {
       writeFileSync(f.settings, original, 'utf8');
-      const r = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN], { env: { ...ENV, [key]: value } });
+      const r = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', native(HOOK), '--python', native(PYBIN)], { env: { ...ENV, [key]: value } });
       expect(r.status, `${key}=${value}: ${r.stdout}${r.stderr}`).toBe(0);
     }
   });
@@ -959,7 +960,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(readText(f.settings)).toBe(original);
   });
 
-  it('the registration probe runs the very entry that add writes, through the shell: the command handed to sh is the generated one, with the pause and log of the probe', () => {
+  it.skipIf(IS_WINDOWS)('the registration probe runs the very entry that add writes, through the shell: the command handed to sh is the generated one, with the pause and log of the probe', () => {
     const f = fixture('settings-probe-shell');
     writeFileSync(f.settings, JSON.stringify(base(), null, 2) + '\n', 'utf8');
     const bin = join(f.dir, 'bin');
@@ -1038,7 +1039,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     refused(['--hook', 'tools/five-hour-guard-hook.py'], /not absolute/);
     refused(['--hook', join(f.dir, 'absent-hook.py')], /hook .* does not exist/);
     refused(['--python', join(f.dir, 'absent-python')], /interpreter .* does not exist/);
-    const rel = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', 'pause.json', '--hook', HOOK, '--python', PYBIN]);
+    const rel = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', 'pause.json', '--hook', native(HOOK), '--python', native(PYBIN)]);
     expect(rel.status).toBe(2);
     expect(rel.stderr).toMatch(/pause file path 'pause\.json' is not absolute/);
     for (const [label, doc] of [['hooks null', '{"hooks": null}'], ['PreToolUse not a list', '{"hooks": {"PreToolUse": {}}}'], ['group not an object', '{"hooks": {"PreToolUse": [1]}}'], ['hook not an object', '{"hooks": {"PreToolUse": [{"hooks": [1]}]}}'], ['hook text not an object', '{"hooks": {"PreToolUse": [{"hooks": ["x"]}]}}'], ['command not a string', '{"hooks": {"PreToolUse": [{"hooks": [{"command": 5}]}]}}'], ['command 0', '{"hooks": {"PreToolUse": [{"hooks": [{"command": 0}]}]}}'], ['command false', '{"hooks": {"PreToolUse": [{"hooks": [{"command": false}]}]}}'], ['command null', '{"hooks": {"PreToolUse": [{"hooks": [{"command": null}]}]}}'], ['top level not an object', '[]']]) {

@@ -156,35 +156,57 @@ older than `--max-age` (`cache-stale`), has no `fiveHourPercent` (`cache-no-perc
 ### Tests skipped on Windows
 
 Windows has no POSIX file mode bits, no SIGTERM to another process, no symbolic-link flag at the open and no `fcntl`, and its shell
-has no execute bit. Each test that is skipped there is skipped whole, except where only one assertion needs a mode; the reason is
-in the test's skip line or in the comment above it. The groups, with counts from the source (`it.skipIf(IS_WINDOWS)`: 46 tests in the guard file and 5 in the settings file; the guard file's 46 are split into the groups below by their titles, and the split adds up to 46):
+has no execute bit. Each test that is skipped there is skipped whole, except where only one assertion needs a mode or a signal; the
+reason is in the test's skip line or in the comment above it.
 
-- **POSIX file modes and links** (`five-hour-guard-settings.test.ts`, 5 tests): the hook that cannot be read (`chmod 000`), the
-  interpreter that is a symbolic link, the settings file that is a symbolic link, a settings file whose mode another program changes,
-  and the temporary file and backup created with the mode of the original under two umasks. Where a test has a mode assertion next to
-  other checks, only that assertion is skipped on Windows (`if (!IS_WINDOWS)`): the mode of the settings file after `add` in the test
-  that runs check, add, add again and remove, and after `add` in the test of a missing settings file. The interpreter check of that
-  first test is not skipped: on Windows it is refused by its suffix before it runs, and its assertion says so (`r0`, `r2`).
-- **Signals and links in the guard** (`five-hour-guard.test.ts`, 2 tests): SIGTERM removes the pause file, and a log that is a symbolic
-  link is never written through.
-- **Signals in the guard and in the pause command** (`five-hour-guard.test.ts`, 3 tests): a guard that is stopped with SIGSTOP before it
-  looks at its lock files again, a pause command that is ended with SIGKILL, and a pause command that ends with a status of -9. Node has
-  no SIGSTOP on Windows, and the system does not send SIGKILL to a process there.
-- **A directory that vanishes while the guard runs** (1 test): Windows does not remove a directory that another process has open, and
-  the guard holds the lock file of the pause directory. The start refusal of a missing directory runs on Windows (its test is not skipped);
-  a failed temporary write under `--once` is a test of its own and runs everywhere.
-- **Locks** (5 tests): the test whose driver removes `fcntl` to exercise `msvcrt.locking` (the driver imports `fcntl` itself), the
-  three tests where no lock is available (`pid_alive` is not probed on Windows, so they test nothing there), and the test in which a
-  lock file is removed while a running guard holds it open, or in which a guard that is stopped with SIGTERM cannot look at one of its
-  lock files (Windows does not remove an open file). On Windows the msvcrt lock is always in use. The `pid: 1e20` case without a lock
-  inside the stale-pause test is skipped in its own block (`if (!IS_WINDOWS)`).
-- **PATH written in the text of a command** (35 tests in `five-hour-guard.test.ts`, the largest group, among them the test of a launcher given by its bare name): their fixtures put a
-  PATH with a directory of the test in front of a program, and the directories of that PATH also name `/usr/bin` and other POSIX
-  directories with no meaning on Windows. They are not rewritten for Windows yet: this is a known gap of the test fixtures, not a
-  behavior of the tool. The Windows tests for the drive letter and the MSYS form (`it.skipIf(!IS_WINDOWS)`) cover part of the PATH
-  rules there; they have no result from a run yet.
+The counts below are lines of the source at this commit; they change with the tests. To count them again, run
+`git grep -c "skipIf(IS_WINDOWS)"`, `git grep -c "skipIf(!IS_WINDOWS)"` and `git grep -c "if (!IS_WINDOWS)"` in `tests/tools`.
+
+- `five-hour-guard.test.ts`: 53 `it.skipIf(IS_WINDOWS)` lines, one `(IS_WINDOWS ? it.skip : it).each` (a test for each row of its table),
+  6 `it.skipIf(!IS_WINDOWS)` tests that run only on Windows, and 2 `if (!IS_WINDOWS)` blocks inside tests that run on Windows.
+- `five-hour-guard-settings.test.ts`: 6 `it.skipIf(IS_WINDOWS)` lines, one `it.skipIf(!IS_WINDOWS)` test that runs only on Windows, and
+  3 `if (!IS_WINDOWS)` assertions inside tests that run on Windows.
+
+The 53 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
+
+- **Stop by SIGTERM** (6 lines and the `.each`): the stop helper `stopGuard` sends SIGTERM, which Windows does not deliver to another
+  process. The tests check the removal of the pause file at a stop: an orderly stop and restart, SIGTERM removes the pause file, a stop
+  whose unpaused state cannot be written, an early stop whose removal fails and is retried, a stop whose first removal fails, and a stop
+  while the removal is still pending. The `.each` is a stop for each row of its table, and reports the removal once.
+- **Signals to a pause command** (2 lines): a pause command that ends with a guard that is stopped or killed (SIGKILL is not sent on
+  Windows), and a pause command that ends with a status of -9.
+- **Locks** (7 lines): the test whose driver removes `fcntl` to exercise `msvcrt.locking`, the three tests where no lock is available
+  (`pid_alive` is not probed on Windows, so they test nothing there), the test in which a lock file is removed and created again under
+  a running guard (the file is held open, and Windows does not remove an open file), and the two tests in which a guard gets SIGTERM
+  before it looks at its lock files again, or while one of them cannot be looked at. On Windows the msvcrt lock is always in use.
+- **Symbolic links** (2 lines): a log that is a symbolic link is never written through, and a registered hook that became a link to the
+  interpreter of its own entry is refused at the start.
+- **A directory that vanishes while the guard runs** (1 line): Windows does not remove a directory that another process has open. The
+  start refusal of a missing directory runs on Windows.
+- **A named pipe as the usage cache** (1 line): the tick waits in the open of a named pipe made with `mkfifo`, a Unix facility.
+- **PATH written in the text of a command** (34 lines, the largest group, among them the test of a launcher given by its bare name):
+  their fixtures put a PATH with a directory of the test in front of a program, and the directories of that PATH also name `/usr/bin` and
+  other POSIX directories with no meaning on Windows. They are not rewritten for Windows yet: this is a known gap of the test fixtures,
+  not a behavior of the tool.
+- **Windows-only tests of the drive letter, the Git Bash form and the `;` separator of a PATH** (`it.skipIf(!IS_WINDOWS)`, 6 tests).
 - **Not skipped:** the other tests of the guard file run on Windows. Their results from the first run of the job are read as failures
   to fix or to skip with a reason, and this list is updated with the next run.
+
+The 6 `it.skipIf(IS_WINDOWS)` lines of the settings file: five test POSIX modes and links (the hook that cannot be read, `chmod 000`;
+an interpreter that is another name for the one that runs the tool; a settings file that is a symbolic link; a settings file whose mode
+another program changes; the temporary file and the backup created with the mode of the original under two umasks). The sixth runs the
+registration probe with a shell script named `sh` placed first on the PATH, which Windows cannot run as the shell.
+
+The other assertions that are skipped inside tests that run on Windows, each with its test:
+
+- `five-hour-guard.test.ts`, the range test of the options (line 820): only the removal assertion of the stopped test pause is skipped,
+  because a SIGTERM stop is Unix-only.
+- `five-hour-guard.test.ts`, the unreadable forms of the cache, state and settings files (line 5478): the `pid: 1e20` case without a
+  lock is skipped in its own block, because Windows does not probe the pid.
+- `five-hour-guard-settings.test.ts`, the check, add, add again and remove test (line 90): only the mode of the settings file after `add`.
+- `five-hour-guard-settings.test.ts`, the missing settings file test (line 318): only the mode of the settings file after `add`.
+- `five-hour-guard-settings.test.ts`, the refused interpreters test (line 402): only the `chmod` that makes an interpreter non-executable.
+
 
 On Windows the execute bit is not a rule: an interpreter or a `pause_command` program is accepted when its file has the suffix
 `.exe` or `.com`, the programs that the system starts, and refused otherwise (`is not executable`). A drive letter at the start of a

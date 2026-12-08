@@ -252,6 +252,15 @@ export async function hookPasses(f: Fixture, sid: string, opts?: { env?: NodeJS.
 /** shlex.quote of Python: what the entry command writes around a path. */
 export const shellQuote = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'"'"'`)}'`);
 
+/** A directory as an entry of a PATH in command text: Git Bash splits such a PATH at ':', so on Windows a drive letter is written as /c/ there
+ * (the tool reads that form back as the drive). On the other systems it is the path itself. */
+export const pathEntry = (dir: string): string => (IS_WINDOWS ? dir.replace(/^([A-Za-z]):/, (_m, d: string) => `/${d.toLowerCase()}`) : dir);
+
+/** The stdout of sh for a command text: the oracle of the shell's word rules. On Windows the text goes to sh on stdin, because the command line
+ * that spawn builds for `sh -c` folds the backslashes in front of a blank. */
+export const shStdout = (command: string): string =>
+  (IS_WINDOWS ? spawnSync('sh', [], { input: command, encoding: 'utf8' }) : spawnSync('sh', ['-c', command], { encoding: 'utf8' })).stdout;
+
 /** The hook entry command as `add` writes it, built here from the inputs (not by the code under test). */
 export function generatedCommand(pause: string, hook: string, python: string, hookLog?: string): string {
   const q = shellQuote;
