@@ -5471,12 +5471,52 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(existsSync(join(hooks, 'audit1')), 'audit1 is not written').toBe(false);
   });
 
+  it.skipIf(process.platform === 'win32')('a pattern through a link (`link/audit?`, link -> real) is matched on the link-free directory: the file of the guard that does not exist yet in the real directory and matches it is named by the command (status 2, "may name"); a file of another name is no refusal (status 0)', () => {
+    const f = fixture('pattern-through-link', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
+    const real = join(f.dir, 'real');
+    mkdirSync(real);
+    symlinkSync(real, join(f.dir, 'link'));
+    writeFileSync(join(real, 'audit2'), '#!/bin/sh\nexit 0\n', 'utf8');
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const start = (state: string) => {
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command: `${join(f.dir, 'link')}/audit?` }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    const refused = start(join(real, 'audit1'));
+    expect(refused.status, `${refused.stdout}${refused.stderr}`).toBe(2);
+    expect(refused.stderr, 'the pattern through the link may match audit1 in the real directory').toMatch(/may name/);
+    expect(existsSync(join(real, 'audit1')), 'audit1 is not written').toBe(false);
+    const other = start(join(f.dir, 'state.json'));
+    expect(other.status, `${other.stdout}${other.stderr}`).toBe(0);
+  });
+
+  it('a pattern after a parameter that only the session gives (`$FHG_UNSET_DIR/audit?`) matches a file of the guard that does not exist yet and ends with the pattern: the start is refused (status 2, "may name"); a file of another name is no refusal (status 0)', () => {
+    const f = fixture('pattern-after-parameter', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
+    const hooks = join(f.dir, 'hooks');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'audit2'), '#!/bin/sh\nexit 0\n', 'utf8');
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const start = (state: string) => {
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command: '$FHG_UNSET_DIR/audit?' }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once'], { env: { ...ENV, FHG_UNSET_DIR: '' } });
+    };
+    const refused = start(join(hooks, 'audit1'));
+    expect(refused.status, `${refused.stdout}${refused.stderr}`).toBe(2);
+    expect(refused.stderr, 'the pattern after the parameter may match audit1').toMatch(/may name/);
+    expect(existsSync(join(hooks, 'audit1')), 'audit1 is not written').toBe(false);
+    const other = start(join(f.dir, 'state.json'));
+    expect(other.status, `${other.stdout}${other.stderr}`).toBe(0);
+  });
+
   it('an operand of a wrapper on a PATH with an entry only the session knows (`sudo env PATH=$FHG_SESSION_DIR:/usr/bin audit`, and `env PATH=$FHG_SESSION_DIR:/usr/bin sudo -u root audit`): the file of the guard named audit that does not exist yet is refused (status 2, "may name"); a file named otherwise is no refusal (status 0)', () => {
     const f = fixture('wrapper-operand-unknown-entry', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
     const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
-    for (const form of ['sudo env PATH=$FHG_SESSION_DIR:/usr/bin audit', 'env PATH=$FHG_SESSION_DIR:/usr/bin sudo -u root audit']) {
+    // the second form names audit in its text as well, so the reading of the text refuses it too: it is a control, not a proof of the operand rule (only the first form is strict)
+    for (const [form, reason] of [['sudo env PATH=$FHG_SESSION_DIR:/usr/bin audit', /cannot be read to its end and may name/], ['env PATH=$FHG_SESSION_DIR:/usr/bin sudo -u root audit', /may name|not read to its end/]] as const) {
       const start = (state: string) => {
         writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command: form }] }] } }), 'utf8');
         writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
@@ -5484,7 +5524,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       };
       const refused = start(join(hooks, 'audit'));
       expect(refused.status, `${form}: ${refused.stdout}${refused.stderr}`).toBe(2);
-      expect(refused.stderr, `${form}: the operand audit may run from the entry`).toMatch(/may name|not read to its end/);
+      expect(refused.stderr, `${form}: the operand audit may run from the entry`).toMatch(reason);
       expect(existsSync(join(hooks, 'audit')), `${form}: no file of the guard is written`).toBe(false);
       const other = start(join(hooks, 'other'));
       expect(other.status, `${form}: ${other.stdout}${other.stderr}`).toBe(0);
@@ -5510,7 +5550,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
-  it('a command that the scan cannot read at all (`$(echo audit)` names no program) refuses a file of the guard that does not exist yet in a directory of the PATH of this process, where the session may find `audit`, and whose name is in the text of the command: the start refuses it with "may name" (status 2, UNRESOLVED_PATH); with that file in no such directory the start is allowed (status 0)', () => {
+  it('a command that the scan cannot read at all (`$(echo audit)` names no program) refuses a file of the guard that does not exist yet in a directory of the PATH of this process, where the session may find `audit`, and whose name is in the text of the command: the start refuses it with "may name" (status 2, UNRESOLVED_PATH); a file of the guard of another name, which the text does not name, is allowed in no such directory (status 0)', () => {
     const f = fixture('unread-process-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const bin = join(f.dir, 'hooks');
     mkdirSync(bin);
@@ -5526,7 +5566,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr, 'the file of the guard that does not exist yet may be named by the command').toMatch(/cannot be read to its end and may name/);
     expect(existsSync(inPath), 'no file of the guard is written in the PATH of the session').toBe(false);
-    const ok = start(join(f.dir, 'audit'));
+    const ok = start(join(f.dir, 'other'));   // (a name that the text of the command does not have: the text names `audit` in any directory)
     expect(ok.status, `${ok.stdout}${ok.stderr}`).toBe(0);
   });
 

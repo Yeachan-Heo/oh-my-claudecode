@@ -346,10 +346,11 @@ class UnknownProgram(ScanIncomplete):
     may then be a file of the guard in any directory of that PATH, so the files of the guard that do not exist yet there are refused (SHADOWED,
     absent_in), and the rest of the command is not read to its end (UNSCANNED)."""
 
-    def __init__(self, message, search, paths=()):
+    def __init__(self, message, search, paths=(), name=None):
         super().__init__(message)
         self.search = search
         self.paths = list(paths)   # the files of the guard that do not exist yet, which the name or the path of the word may be (named_by_path)
+        self.name = name   # the name of the program when the word is only a name (bare_name): the files of the guard that do not exist yet are shadowed only when one of them has that name (unknown_entries)
 
 
 class FdWord(str):
@@ -631,7 +632,7 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
     if not path_values or path_unknown or any((m.group(1) or m.group(2) or m.group(5)) not in settled for value in path_values for m in PARAMETER.finditer(value)):
         if program and path_values:   # the name of the program is known and only its PATH is not (`PATH=$X:/opt/hooks audit`, a brace or `~` in an entry): a file of the guard of that name that does not exist yet in a known directory before the program is refused as with a known PATH; an entry that the scan does not know (`$X`, set only by the session) may be the directory of a file of that name too, so that file is refused as a name the command may give (named_by_path); the other files of the guard are not refused for it, and the command is not read to its end
             shadowed(search, True)
-            raise UnknownProgram('command runs a program from a PATH that is not known here, and a file of the guard of its name may be the program in one of its directories', search, named_by_path(piece) if unsettled else [])   # only an entry the session may fill in can be the directory of that file (`command -p` and an absolute entry are known)
+            raise UnknownProgram('command runs a program from a PATH that is not known here, and a file of the guard of its name may be the program in one of its directories', search, named_by_path(piece) if unsettled else [], name=bare_name(piece))   # only an entry the session may fill in can be the directory of that file (`command -p` and an absolute entry are known)
         return True   # the PATH that the session searches is not known here: none is given, an entry is relative where nothing moved, it is `~`, or it has a parameter that nothing gives a value to
     def operand_rule():
         return not any(key(path_key(c)) in written for c in word_files(path, directories, named))
@@ -1009,7 +1010,9 @@ def brace_variants(piece):
         for text in variants:
             matches = [(m, brace_alternatives(m.group(1))) for m in BRACES.finditer(text)]
             options = [alternatives if alternatives is not None else [m.group(0)] for m, alternatives in matches]
-            for choice in itertools.islice(itertools.product(*options), MAX_COMMAND_PROGRAMS + 1):
+            if math.prod(len(alternatives) for alternatives in options) > MAX_COMMAND_PROGRAMS:   # counted before anything is cut: a cut product drops variants without a word (`{audit,x}{,}x13`: its first variants are all `audit`, and `x` is lost)
+                raise ScanIncomplete('command has too many brace expansions to scan')
+            for choice in itertools.product(*options):
                 parts, last = [], 0
                 for (m, _alternatives), value in zip(matches, choice):
                     parts += [text[last:m.start()], value]
@@ -1262,7 +1265,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         wrapped = False   # whether the program word has a name that is a wrapper of OPERAND_RUNNERS (`{env,x} audit`, read as `env audit`): the words after it are then programs too, but not a redirection and its file (`{env,x} audit > out`)
         redirected = redirect_words(words)
         for index, word in enumerate(words):
-            search_dirs = prog_search if index == prog else op_search   # the directories that a word which runs or names a file is looked up in: the program word, or an operand (behind a wrapper)
+            search_dirs = prog_search if index == prog else (op_search if prog is not None and index > prog and index not in redirected else [])   # the directories that a word which runs or names a file is looked up in: the program word, or an operand after it (behind a wrapper); no directory for a word in front of the program (`env --argv0 NAME audit`: NAME is the operand of an option) or for a redirection's target (`> out`), which the shell does not look up on the PATH
             if word in exclude:
                 exclude.remove(word)   # one occurrence of a word of the generated entry is that word of the entry, not a file it names besides
                 continue
@@ -1290,7 +1293,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, settled_at[k][index], path_values, path_unknown, search_dirs, operand, unsettled):
                     if program and path_values and has_unsettled(piece, settled_at[k][index]):   # the program is a name that only the session gives (`PATH=dir $CMD`): a file of the guard that is absent in a directory of that PATH may be it (a known name with a PATH that is not known is refused in session_dependent, as a ScanIncomplete)
                         raise UnknownProgram('command runs a program whose name only the session of the hook can give, and it may be a file the guard writes in a directory of its PATH', search_dirs, named_by_path(piece))
-                    raise UnknownProgram('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)', search_dirs, named_by_path(piece))
+                    raise UnknownProgram('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)', search_dirs, named_by_path(piece) if (os.sep in piece or '$' in piece or unsettled) else [], name=bare_name(piece))
                 for path in word_files(piece, directories, named):
                     if path not in found:
                         found.append(path)
@@ -1359,6 +1362,7 @@ def registered_runtime_files():
         env = {k: [v] for k, v in env.items() if isinstance(k, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k) and isinstance(v, str)} if isinstance(env, dict) else {}
         SCANNED[0] = True   # the document was read and has the shape of a settings file: what the scan below finds is what it holds
         generated = [t for t in command_tokens(ENTRY.entry_command(PAUSE_FILE, BUNDLED_HOOK, sys.executable, hook_log_setting())) if not is_operator(t)]
+        own_text = lambda command: ' '.join(w for w in re.findall(r'\S+', command) if w.strip('\'"') not in generated)   # the entry without the words the guard generates: its own paths name no file that the session may run
         if entries:
             found += [('registered hook', BUNDLED_HOOK), ('registered interpreter', sys.executable)]
         for _group, handler in entries:
@@ -1375,12 +1379,12 @@ def registered_runtime_files():
                     found += unknown_entries(f'{e}: {handler["command"][:60]}', e)
                 except ScanIncomplete as e:
                     words = []
-                    found += unread_entries(f'{e}: {handler["command"][:60]}', handler["command"])
+                    found += unread_entries(f'{e}: {handler["command"][:60]}', own_text(handler["command"]))
                 found += [(ENTRY_FILE, t) for t in words]
                 if marked:   # also where the command is not read to its end: its hook, interpreter and log stay protected
                     found += [('registered hook', t) for t in hooks] + [('registered interpreter', t) for t in interpreters] + [(ENTRY_LOG, t) for t in logs if os.path.isabs(t)]
             except ScanIncomplete as e:
-                found += unread_entries(f'{e}: {handler["command"][:60]}', handler["command"])
+                found += unread_entries(f'{e}: {handler["command"][:60]}', own_text(handler["command"]))
             except Exception:
                 pass
         ours = {id(h) for _g, h in entries}
@@ -1502,8 +1506,18 @@ def unread_entries(message, command):
 
 def unknown_entries(text, e):
     """The entries of a command whose program or path the scan cannot name (UnknownProgram): UNSCANNED, SHADOWED for the files of the guard that
-    do not exist yet in the directories the program is looked up in, and UNRESOLVED_PATH for the files that the path of the word may be."""
-    return [(UNSCANNED, text)] + [(SHADOWED, path) for path in absent_in(e.search)] + [(UNRESOLVED_PATH, path) for path in e.paths]
+    do not exist yet in the directories the program is looked up in, and UNRESOLVED_PATH for the files that the path of the word may be. A
+    program with a known name shadows nothing unless a file of the guard of that name is absent in those directories (a lock of another name
+    or a file of the guard with another name is no program of that name)."""
+    shadowed = absent_in(e.search)
+    if e.name is not None and not any(fnmatch.fnmatchcase(key_name(os.path.basename(path)), key_name(e.name)) for path in shadowed):
+        shadowed = []
+    return [(UNSCANNED, text)] + [(SHADOWED, path) for path in shadowed] + [(UNRESOLVED_PATH, path) for path in e.paths]
+
+
+def bare_name(piece):
+    """The name of a word that has no directory part and no parameter (a name the program or an operand may have), or None."""
+    return None if '$' in piece or os.sep in piece or (os.altsep and os.altsep in piece) else piece
 
 
 def program_collisions():
