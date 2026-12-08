@@ -96,6 +96,7 @@ import {
 } from "./worker-launch-ack.js";
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
 import { readFencedPaneTree } from "./pane-tree-read.js";
+import { providerExitErrorFromPane } from "./provider-exit-errors.js";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const execFileAsync = promisify(execFile);
@@ -3905,8 +3906,18 @@ export async function spawnWorkerInPane(
       );
     }
     if (!(await awaitWorkerLaunchProviderStarted(config.launchAttempt))) {
+      // A provider that exits at once (grok when not signed in) never reports started; its pane still
+      // shows why, until the spawn cleanup removes it. Only a fixed code is added, never the pane text.
+      const providerError = providerExitErrorFromPane(
+        config.launchAttempt.provider,
+        await captureTeamPane(paneId, {
+          joinWrappedLines: true,
+          ...(ownedTmuxIdentity ? { tmuxServerIdentity: ownedTmuxIdentity } : {}),
+        }).catch(() => ""),
+      );
       throw new Error(
-        `worker_start_provider_failed:${config.workerName}:${paneId}:${config.launchAttempt.attempt_id.slice(0, 12)}`,
+        `worker_start_provider_failed:${config.workerName}:${paneId}:${config.launchAttempt.attempt_id.slice(0, 12)}` +
+          (providerError ? ` provider_error=${providerError}` : ""),
       );
     }
   };
@@ -4288,7 +4299,8 @@ export async function captureOwnedTeamPane(
   ownership: WorkerPaneOwnership,
   options: { joinWrappedLines?: boolean } = {},
 ): Promise<string> {
-  if (ownership.provider === "cmux")
+  // herdr ownership carries no tmux server identity and captures by pane id, as getOwnedWorkerLiveness reads it.
+  if (ownership.provider === "cmux" || ownership.provider === "herdr")
     return captureTeamPane(ownership.paneId, options);
   if (
     !isValidTmuxServerIdentity(ownership.tmuxServerIdentity) ||

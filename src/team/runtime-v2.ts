@@ -306,6 +306,7 @@ import type {
   RecoverDeadWorkerV2Result,
   TaskRecoveryAdoptionResult,
 } from "./types.js";
+import { providerExitErrorFromPane } from "./provider-exit-errors.js";
 import {
   waitForRecoveryGateRecord,
   type RecoveryActivationGate,
@@ -1995,30 +1996,6 @@ function textModeClaimFailure(
     } catch {
       // Ignore malformed or incomplete JSON and continue within the fixed bounds.
     }
-  }
-  return undefined;
-}
-
-// Known errors a provider prints before it exits at startup. Only the fixed code is reported, never the
-// pane text, so a credential or path in the provider's message cannot reach the leader output.
-const PROVIDER_EXIT_ERRORS: Partial<Record<CliAgentType, ReadonlyArray<readonly [RegExp, string]>>> = {
-  grok: [
-    [/\bNot signed in\b/i, "grok_not_signed_in"],
-    [/\bCannot use this model\b/i, "grok_model_unavailable"],
-  ],
-};
-
-/** Fixed code for the last known provider error on the owned pane of a provider that exited at startup. */
-export function providerExitErrorFromPane(
-  agentType: CliAgentType,
-  captured: string,
-): string | undefined {
-  const patterns = PROVIDER_EXIT_ERRORS[agentType];
-  if (!patterns) return undefined;
-  const lines = captured.slice(-CLAIM_ERROR_CAPTURE_MAX).split(/\r?\n/);
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const line = normalizePaneLine(lines[index] ?? "");
-    for (const [pattern, code] of patterns) if (pattern.test(line)) return code;
   }
   return undefined;
 }

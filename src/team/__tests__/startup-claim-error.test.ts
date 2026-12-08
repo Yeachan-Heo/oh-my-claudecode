@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { claimErrorLineFromPane, providerExitErrorFromPane } from '../runtime-v2.js';
+import { claimErrorLineFromPane } from '../runtime-v2.js';
+import { providerExitErrorFromPane } from '../provider-exit-errors.js';
 
 const claimLine = JSON.stringify({
   schema_version: '1.0',
@@ -98,6 +99,11 @@ describe('providerExitErrorFromPane', () => {
   it('reports a rejected grok model as a fixed code without echoing the pane text', () => {
     const captured = 'Error: Couldn\'t create session: Invalid params: "Cannot use this model: no-such-model. Available models: default, grok-4.7-low"\n$';
     expect(providerExitErrorFromPane('grok', captured)).toBe('grok_model_unavailable');
+  });
+
+  it('classifies only the last Error: line, not an earlier mention or an earlier error', () => {
+    expect(providerExitErrorFromPane('grok', 'The docs say "Not signed in" means run grok login\n$')).toBeUndefined();
+    expect(providerExitErrorFromPane('grok', 'Error: Not signed in.\nError: connection reset by peer\n$')).toBeUndefined();
   });
 
   it('reports nothing for an unknown error or a provider without known errors', () => {

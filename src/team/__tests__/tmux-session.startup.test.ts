@@ -2033,6 +2033,33 @@ describe('worker pane startup safety', () => {
         expect(isAlive(descendantPid)).toBe(true);
       }
     }, 30_000);
+
+    strictTmuxIt('names a known error of a provider that exits before it reports started', async () => {
+      cwd = await createFixture('omc-startup-provider-error-');
+      process.env.OMC_TEAM_START_ACK_TIMEOUT_MS = '50';
+      processMocks.isProcessIdentityLive.mockResolvedValue('dead');
+      await startPane();
+      tmuxState.paneRoots = [{ pid: paneRoot!.pid!, dead: false }, { pid: paneRoot!.pid!, dead: false }, { pid: paneRoot!.pid!, dead: true }];
+      tmuxState.afterEnter = async attempt => {
+        await markProviderExited(attempt);
+        tmuxState.captures = ['Error: Not signed in. To authenticate without a browser, run:\n  grok login --device-code\n$'];
+      };
+      tmuxState.onKillPane = () => undefined; // the fake reports the pane dead once it is killed
+
+      await expect(spawnOwnedWorkerInPane('startup:0', ownership('%2'), {
+        teamName: 'startup-team',
+        workerName: 'worker-1',
+        instanceId: randomUUID(),
+        envVars: {},
+        launchArgs: ['--version'],
+        launchBinary: '/usr/bin/grok',
+        cwd,
+        provider: 'grok',
+        launchBootstrapPath: '/runtime-cli.js',
+        launchStateCwd: cwd,
+        launchContext: { kind: 'initial' },
+      })).rejects.toThrow(/^worker_start_provider_failed:worker-1:%2:\S+ provider_error=grok_not_signed_in$/);
+    }, 30_000);
   });
 
   it('refuses an owned worker launch without its immutable instance id', async () => {
