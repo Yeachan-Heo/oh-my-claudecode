@@ -1,23 +1,41 @@
 /**
  * `omc setup --skip-hooks` → `install({ skipHooks: true })`.
  *
- * Calls the real `install()` against a throwaway `CLAUDE_CONFIG_DIR` and checks
+ * Calls the real `install()` against a throwaway home (Claude config dir, home,
+ * Codex and OMC roots all point into a temp dir) and checks
  * that skipping hooks leaves the user's `settings.json` hooks untouched and
  * writes no standalone hook scripts, while the rest of setup still runs.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { OMC_PLUGIN_ROOT_ENV } from '../../lib/env-vars.js';
 
-const SAVED_ENV_KEYS = ['CLAUDE_CONFIG_DIR', OMC_PLUGIN_ROOT_ENV, 'CLAUDE_PLUGIN_ROOT', 'OMC_DEV'] as const;
+// install() also syncs the MCP registry into the Codex config and the global
+// OMC roots, so every root it can reach is redirected into the fixture.
+const SAVED_ENV_KEYS = [
+  'CLAUDE_CONFIG_DIR',
+  OMC_PLUGIN_ROOT_ENV,
+  'CLAUDE_PLUGIN_ROOT',
+  'OMC_DEV',
+  'HOME',
+  'USERPROFILE',
+  'CODEX_HOME',
+  'OMC_HOME',
+  'CLAUDE_MCP_CONFIG_PATH',
+  'OMC_MCP_REGISTRY_PATH',
+  'XDG_CONFIG_HOME',
+  'XDG_STATE_HOME',
+  'XDG_DATA_HOME',
+] as const;
 
 const USER_HOOKS = {
   PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo user-hook' }] }],
 };
 
+let testRoot: string;
 let testDir: string;
 let savedEnv: Partial<Record<(typeof SAVED_ENV_KEYS)[number], string | undefined>>;
 
@@ -36,13 +54,22 @@ function hookScripts(): string[] {
 }
 
 beforeEach(() => {
-  testDir = mkdtempSync(join(tmpdir(), 'omc-skip-hooks-'));
+  testRoot = mkdtempSync(join(tmpdir(), 'omc-skip-hooks-'));
+  testDir = join(testRoot, 'claude');
+  const homeDir = join(testRoot, 'home');
+  mkdirSync(testDir, { recursive: true });
+  mkdirSync(homeDir, { recursive: true });
   savedEnv = {};
   for (const key of SAVED_ENV_KEYS) {
     savedEnv[key] = process.env[key];
     delete process.env[key];
   }
   process.env.CLAUDE_CONFIG_DIR = testDir;
+  process.env.HOME = homeDir;
+  process.env.USERPROFILE = homeDir;
+  process.env.CODEX_HOME = join(testRoot, '.codex');
+  process.env.OMC_HOME = join(testRoot, '.omc');
+  expect(homedir()).toBe(homeDir);
   writeFileSync(join(testDir, 'settings.json'), JSON.stringify({ hooks: USER_HOOKS }, null, 2));
 });
 
@@ -52,7 +79,7 @@ afterEach(() => {
     if (prev === undefined) delete process.env[key];
     else process.env[key] = prev;
   }
-  rmSync(testDir, { recursive: true, force: true });
+  rmSync(testRoot, { recursive: true, force: true });
 });
 
 describe('install() — skipHooks', () => {
