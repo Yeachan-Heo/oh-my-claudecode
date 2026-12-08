@@ -101,6 +101,14 @@ vi.mock('../tmux-session.js', async (importOriginal) => {
 
 });
 
+const monitorMocks = vi.hoisted(() => ({ readShutdownAck: vi.fn() }));
+
+vi.mock('../monitor.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../monitor.js')>();
+  monitorMocks.readShutdownAck.mockImplementation(actual.readShutdownAck);
+  return { ...actual, readShutdownAck: monitorMocks.readShutdownAck };
+});
+
 const activeLaunches: Array<{ attempt: WorkerLaunchAttempt; bootstrap: Promise<unknown> }> = [];
 
 async function prepareAcceptedLaunch(
@@ -924,6 +932,33 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
 
     expect(Date.now() - startedAt).toBeLessThan(10_000);
     expect(existsSync(teamRoot)).toBe(false);
+  }, 30_000);
+
+  it('honors a rejection from an exited worker whose ack could not be read once', async () => {
+    tmuxMocks.killOwnedWorkerPane.mockClear();
+    const teamName = 'shutdown-exited-reject';
+    await reserveFixtureInstance(teamName, repoDir);
+    const attempt = await prepareAcceptedLaunch(repoDir, teamName, 'worker-1', '%78', {
+      provider: 'grok', providerScript: 'setTimeout(()=>{},200)',
+    });
+    const { observeWorkerLaunchProvider } = await import('../worker-launch-ack.js');
+    await vi.waitFor(async () => {
+      expect(await observeWorkerLaunchProvider(attempt)).toBe('dead');
+    }, { timeout: 10_000, interval: 50 });
+    const teamRoot = await writePromptModeWorkerConfig(teamName, attempt);
+    writeFileSync(join(teamRoot, 'workers', 'worker-1', 'shutdown-ack.json'), JSON.stringify({
+      status: 'reject', reason: 'still working', updated_at: '2099-01-01T00:00:00.000Z',
+    }));
+    // A transient read failure (EIO) reads as null, exactly like a missing ack.
+    monitorMocks.readShutdownAck.mockResolvedValueOnce(null);
+
+    const { shutdownTeamV2 } = await import('../runtime-v2.js');
+    await expect(shutdownTeamV2(teamName, repoDir, { timeoutMs: 20_000 }))
+      .rejects.toThrow('shutdown_rejected:worker-1:still working');
+    expect(tmuxMocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+    // the once-implementation queued for the kill that did not happen must not reach a later test
+    tmuxMocks.killOwnedWorkerPane.mockReset();
+    tmuxMocks.killOwnedWorkerPane.mockResolvedValue(undefined);
   }, 30_000);
 
   it('still waits out the ack timeout for a worker whose provider is running', async () => {

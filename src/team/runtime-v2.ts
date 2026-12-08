@@ -26,6 +26,7 @@ import {
   readdir,
   readFile,
   rm,
+  stat,
   unlink,
   writeFile,
 } from "fs/promises";
@@ -9707,13 +9708,15 @@ export async function shutdownTeamV2(
   // A worker whose provider has already exited can never write an ack: a prompt-mode provider
   // (grok/gemini/antigravity `-p`) exits after its one turn, while the launch wrapper keeps the pane.
   const exitedWorkers = new Set<string>();
-  const waitAttempts = new Map<string, WorkerLaunchAttempt | null>();
+  const waitAttempts = new Map<string, WorkerLaunchAttempt>();
   const providerExited = async (worker: (typeof startConfig.workers)[number]): Promise<boolean> => {
     const provider = worker.launch_descriptor?.provider ?? worker.worker_cli;
     if (!provider || !worker.pane_id || !worker.launch_attempt_id) return false;
     try {
-      if (!waitAttempts.has(worker.name)) {
-        waitAttempts.set(worker.name, await loadWorkerLaunchAttempt({
+      let attempt = waitAttempts.get(worker.name);
+      if (!attempt) {
+        // A failed load is not cached: the next poll reads the attempt again.
+        const loaded = await loadWorkerLaunchAttempt({
           cwd,
           teamName: sanitized,
           instanceId: shutdownInstance.instance_id,
@@ -9722,48 +9725,61 @@ export async function shutdownTeamV2(
           provider,
           attemptId: worker.launch_attempt_id,
           runtimeCliPath: resolveRuntimeCliPath(),
-        }));
+        });
+        if (!loaded) return false;
+        attempt = loaded;
+        waitAttempts.set(worker.name, attempt);
       }
-      const attempt = waitAttempts.get(worker.name);
-      return !!attempt && (await observeWorkerLaunchProvider(attempt)) === "dead";
-    } catch {
-      return false; // unproven exit: keep waiting for the ack
+      if ((await observeWorkerLaunchProvider(attempt)) !== "dead") return false;
+      // readShutdownAck answers null for a missing file and for a failed read alike. Only a proven
+      // absence, checked after the provider is dead (so no ack can follow), stops the wait: a read error,
+      // a partial write or a stale ack keeps waiting for the ack, as before.
+      await stat(absPath(cwd, TeamPaths.shutdownAck(sanitized, worker.name)));
+      return false;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
     }
   };
 
   while (Date.now() < deadline) {
     // A worker that is waited for keeps running until it exits: what it starts meanwhile is read here, while its pane is live.
     if (treeKillSwitch) await Promise.all(startConfig.workers.map(captureEarlyPaneTree));
+    const unanswered: typeof config.workers = [];
     for (const w of config.workers) {
       if (ackedWorkers.has(w.name) || exitedWorkers.has(w.name)) continue;
-      // Observed before the ack is read, so an ack written just before the provider exited is not missed.
-      const exited = await providerExited(w);
       const ack = await readShutdownAck(
         sanitized,
         w.name,
         cwd,
         shutdownRequestTimes.get(w.name),
       );
-      if (ack) {
-        ackedWorkers.add(w.name);
-        await appendTeamEvent(
-          sanitized,
-          {
-            type: "shutdown_ack",
-            worker: w.name,
-            reason:
-              ack.status === "reject"
-                ? `reject:${ack.reason || "no_reason"}`
-                : "accept",
-          },
-          cwd,
-        ).catch(logEventFailure);
-        if (ack.status === "reject") {
-          rejected.push({ worker: w.name, reason: ack.reason || "no_reason" });
-        }
-      } else if (exited) {
-        exitedWorkers.add(w.name);
+      if (!ack) {
+        unanswered.push(w);
+        continue;
       }
+      ackedWorkers.add(w.name);
+      await appendTeamEvent(
+        sanitized,
+        {
+          type: "shutdown_ack",
+          worker: w.name,
+          reason:
+            ack.status === "reject"
+              ? `reject:${ack.reason || "no_reason"}`
+              : "accept",
+        },
+        cwd,
+      ).catch(logEventFailure);
+      if (ack.status === "reject") {
+        rejected.push({ worker: w.name, reason: ack.reason || "no_reason" });
+      }
+    }
+    // Only workers without an ack are probed, all at once, so one slow probe does not add up per worker.
+    if ((force || rejected.length === 0) && unanswered.length > 0) {
+      const exits = await Promise.all(unanswered.map(providerExited));
+      unanswered.forEach((w, index) => {
+        if (exits[index]) exitedWorkers.add(w.name);
+      });
     }
 
     if (rejected.length > 0 && !force) {
