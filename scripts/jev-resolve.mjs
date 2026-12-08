@@ -45,8 +45,8 @@
  * deliberate mirrors; parity with the TS parse is locked by the test suite.
  */
 
-import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync } from "node:fs";
-import { appendFile, mkdir } from "node:fs/promises";
+import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync, statSync, unlinkSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
@@ -54,6 +54,7 @@ import { pathToFileURL } from "node:url";
 import { privatePathMask, servedModelForLog } from "./lib/jev-private-paths.mjs";
 import { JEV_PROFILE_NAMES, NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS, profilePoints } from "./lib/jev-points.mjs";
 import { resolveOmcStateRoot } from "./lib/state-root.mjs";
+import { appendRegularFile, readRegularFile } from "./lib/regular-file.mjs";
 import { isLoopbackJevEndpoint } from "./lib/jev-endpoint.mjs";
 
 const DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
@@ -647,11 +648,7 @@ async function writeShadowLog(entry, logDir, maxBytes = resolveJevLogMaxBytes())
   try {
     await mkdir(logDir, { recursive: true });
     rotateJevLog(join(logDir, "shadow.jsonl"), maxBytes);
-    await appendFile(
-      join(logDir, "shadow.jsonl"),
-      JSON.stringify(entry) + "\n",
-      "utf8",
-    );
+    appendRegularFile(join(logDir, "shadow.jsonl"), JSON.stringify(entry) + "\n");
   } catch {
     // Best-effort logging: a logging failure must never affect the judgment.
   }
@@ -950,7 +947,7 @@ export function readRequestFile(path) {
   let raw;
   const dir = dirname(resolve(path));
   try {
-    raw = readFileSync(path, "utf8");
+    raw = readRegularFile(path);
   } finally {
     try {
       unlinkSync(path);

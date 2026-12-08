@@ -40,7 +40,10 @@
  * lock section). OMC_JEV_BREAKER=1 turns the breaker on, OMC_JEV_MAX_RPM=<n>
  * the limit. When neither is set, breakerSettings() returns undefined and
  * callers use nothing else here. Every function is fail-open: a file system
- * error never blocks a request and never throws.
+ * error never blocks a request and never throws. The files are read and appended
+ * through regular-file.mjs: a FIFO, a device or a directory at one of these paths
+ * is never waited for; it is read as unreadable or missing and gets no line.
+ * A breaker.json that is not a regular file is unreadable (as a directory was before), so an opener leaves it in place.
  *
  * Failures are classified by HTTP status and by whether a response arrived at
  * all, never by the response body, so any System One compatible endpoint
@@ -54,11 +57,11 @@
  */
 
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { POINT_PRIORITY as REGISTRY_POINT_PRIORITY } from "./jev-points.mjs";
-import { readRegularFile } from "./regular-file.mjs";
+import { appendRegularFile, readRegularFile } from "./regular-file.mjs";
 
 /** Seconds a breaker stays open when the response gives no usable Retry-After. */
 export const BREAKER_SECONDS = {
@@ -256,7 +259,7 @@ function appendToMinute(settings, prefix, line, now) {
       // Best effort.
     }
   }
-  appendFileSync(path, line + "\n", { encoding: "utf8", mode: 0o600 });
+  appendRegularFile(path, line + "\n", 0o600);
   return path;
 }
 
@@ -339,15 +342,20 @@ export function breakerCovers(breaker, point) {
  * minutes.
  */
 function removeStaleTemp(dir, now) {
+  let names;
   try {
-    for (const name of readdirSync(dir)) {
-      const leftover = name.startsWith(".breaker.json.tmp.") || /^breaker\.json\.lock\..+\.removed$/.test(name);
-      if (leftover && now - statSync(join(dir, name)).mtimeMs > 5 * 60_000) {
-        rmSync(join(dir, name), { force: true });
-      }
-    }
+    names = readdirSync(dir);
   } catch {
-    // Best effort.
+    return; // Best effort.
+  }
+  for (const name of names) {
+    const leftover = name.startsWith(".breaker.json.tmp.") || /^breaker\.json\.lock\..+\.removed$/.test(name);
+    if (!leftover) continue;
+    try {
+      if (now - statSync(join(dir, name)).mtimeMs > 5 * 60_000) rmSync(join(dir, name), { force: true });
+    } catch {
+      // Best effort: an entry that cannot be removed (a tombstone of a directory) does not stop the sweep of the others.
+    }
   }
 }
 
@@ -364,22 +372,39 @@ function removeStaleTemp(dir, now) {
 // before it writes (here: before the rename of its temp file) and starts over without it.
 
 /**
- * The lock as it is now: {missing}, {unknown} when it cannot even be stat'ed, else {free, text,
- * mtimeMs, size}. Free: released by the compaction module, or stale. A lock that cannot be read is
- * judged by its mtime (stat needs no right to read the file).
+ * The lock as it is now: {missing}, {unknown} when it cannot be looked at, else {free, text, dev, ino, mtimeMs, size}, where
+ * the identity (dev, ino, mtimeMs, size) is the entry's own, from lstat: takeLock compares it after the move, so a link is compared
+ * as a link. Free: released by the compaction module, or stale. A path that is not a regular file (a pipe, a device, a directory,
+ * a link to one of them, or a link that leads nowhere) is no lock of this breaker: it is free at once, not judged by its mtime,
+ * and removeLockIf moves it aside like a released lock, so the lock can be created. A link to a regular file is judged by the file
+ * it leads to. The judgement comes from stat before any open: a device can refuse the open (ENXIO, a terminal device with no
+ * controlling terminal), and that refusal must not fall back to the mtime of the entry. A regular lock that cannot be read (EACCES
+ * and the like) is judged by its mtime: stat needs no right to read the file, and with no content there is no token to compare.
  */
 function judgeLock(lockPath, now) {
+  let entry;
+  try {
+    entry = lstatSync(lockPath);
+  } catch (error) {
+    return error?.code === "ENOENT" ? { missing: true } : { unknown: true };
+  }
+  // The identity of the entry is its own (lstat), so a link is compared as a link.
+  const identity = { dev: entry.dev, ino: entry.ino, mtimeMs: entry.mtimeMs, size: entry.size };
   let stat;
   try {
     stat = statSync(lockPath);
   } catch (error) {
-    return error?.code === "ENOENT" ? { missing: true } : { unknown: true };
+    // A link that leads nowhere is an entry at the path all the same: no lock of this breaker, free at once.
+    if (error?.code !== "ENOENT") return { unknown: true };
+    return { free: true, text: undefined, ...identity };
   }
+  if (!stat.isFile()) return { free: true, text: undefined, ...identity };
   let text;
   try {
-    text = readFileSync(lockPath, "utf8");
+    text = readRegularFile(lockPath);
   } catch (error) {
     if (error?.code === "ENOENT") return { missing: true };
+    // Unreadable (EACCES and the like): judged by its mtime below, with no content to compare.
   }
   let lock;
   try {
@@ -388,7 +413,7 @@ function judgeLock(lockPath, now) {
     lock = undefined;
   }
   const at = lock && Number.isFinite(lock.ts) ? lock.ts : stat.mtimeMs;
-  return { free: Boolean(lock && lock.released === true) || Math.abs(now - at) > LOCK_STALE_MS, text, mtimeMs: stat.mtimeMs, size: stat.size };
+  return { free: Boolean(lock && lock.released === true) || Math.abs(now - at) > LOCK_STALE_MS, text, ...identity };
 }
 
 /**
@@ -420,7 +445,7 @@ function removeLockIf(lockPath, tag, isSame) {
       // exclusive copy, and the tombstone stays when that fails too (removeStaleTemp sweeps it) rather than losing the only lock.
       if (error?.code !== "EEXIST") {
         try {
-          writeFileSync(lockPath, readFileSync(tomb), { flag: "wx" });
+          writeFileSync(lockPath, readRegularFile(tomb), { flag: "wx" });
         } catch (copyError) {
           if (copyError?.code !== "EEXIST") return "restored";
         }
@@ -438,7 +463,7 @@ function removeLockIf(lockPath, tag, isSame) {
 /** Does the lock hold this token? Checked right before a write. */
 function holdsLock(lockPath, token) {
   try {
-    return JSON.parse(readFileSync(lockPath, "utf8")).token === token;
+    return JSON.parse(readRegularFile(lockPath)).token === token;
   } catch {
     return false;
   }
@@ -490,8 +515,8 @@ function takeLock(lockPath, deadline) {
     if (lock.missing) outcome = code === "EEXIST" ? "gone" : "refused";
     else if (lock.free) {
       outcome = removeLockIf(lockPath, token, (tomb) => {
-        const now = statSync(tomb);
-        return now.mtimeMs === lock.mtimeMs && now.size === lock.size && (lock.text === undefined || readFileSync(tomb, "utf8") === lock.text);
+        const now = lstatSync(tomb);
+        return now.dev === lock.dev && now.ino === lock.ino && now.mtimeMs === lock.mtimeMs && now.size === lock.size && (lock.text === undefined || readRegularFile(tomb) === lock.text);
       });
     }
     if (outcome === "refused") {
@@ -507,7 +532,7 @@ function takeLock(lockPath, deadline) {
 }
 
 function releaseLock(lockPath, token) {
-  removeLockIf(lockPath, token + "-own", (tomb) => JSON.parse(readFileSync(tomb, "utf8")).token === token);
+  removeLockIf(lockPath, token + "-own", (tomb) => JSON.parse(readRegularFile(tomb)).token === token);
 }
 
 /**
@@ -758,7 +783,7 @@ function noteNoResponse(settings, now, important) {
       for (const key of [minuteKey(now - 60_000), minuteKey(now), minuteKey(now + 60_000)]) {
         let text = "";
         try {
-          text = readFileSync(join(settings.dir, prefix + "-" + key), "utf8");
+          text = readRegularFile(join(settings.dir, prefix + "-" + key));
         } catch {
           continue;
         }
