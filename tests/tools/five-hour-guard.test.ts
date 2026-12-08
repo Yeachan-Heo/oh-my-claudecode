@@ -3322,10 +3322,11 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       expect(r.stderr).not.toMatch(/Traceback/);
       expect(readText(audit), `${value}: the file is intact`).toBe(text);
     }
-    // another option, no BASHOPTS, and a value that is no text name nothing: the command is read as before (its pattern does not match the file of the other case)
+    // another option, no BASHOPTS, and a value that is no text name nothing: the command is read as before (its pattern does not match the file of the other case).
+    // On Windows the file system is case-insensitive, so the pattern names `audit` in every case: the tool refuses the command as the file of the state
     for (const env of [{ BASHOPTS: 'extglob' }, {}, { BASHOPTS: 7 }, { OTHER: 'nocaseglob' }]) {
       const r = start(command, env);
-      expect(r.status, `${JSON.stringify(env)}: ${r.stdout}${r.stderr}`).toBe(0);
+      expect(r.status, `${JSON.stringify(env)}: ${r.stdout}${r.stderr}`).toBe(IS_WINDOWS ? 2 : 0);
     }
   });
 
