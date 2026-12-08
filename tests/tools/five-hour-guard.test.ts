@@ -13,6 +13,9 @@ import {
 
 afterAll(cleanup);
 
+// On Windows the tool names the program of another hook with a backslash before its last part (Python joins the parts with \), so the expected text has it too
+const joinedPath = (p: string): string => (IS_WINDOWS ? p.replace(/\/([^/]*)$/, '\\$1') : p);
+
 const HOUR_MS = 3600e3;
 const MAX_RESET_AHEAD_MS = 5 * HOUR_MS + 900e3; // the guard believes no reset time further ahead than a window plus 15 minutes
 // A command of another hook that is not read to its end. A state or pause file that holds something else than the guard writes there
@@ -2355,7 +2358,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: script });
         expect(r.status, `${pattern} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${pattern} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${script}) are the same file`);
+        expect(r.stderr, `${pattern} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${joinedPath(script)}) are the same file`);
         expect(readText(script), `${pattern} as ${key}: the program is intact`).toBe('# the one script that the pattern matches\n');
       }
     }
@@ -2414,7 +2417,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: script });
         expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${script}) are the same file`);
+        expect(r.stderr, `${command} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${joinedPath(script)}) are the same file`);
         expect(readText(script), `${command} as ${key}: the program is intact`).toBe('# the script that the command runs after cd\n');
       }
     }
@@ -2565,7 +2568,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const [redirect, name] of shadows) {
       const dir = join(f.dir, name);
       mkdirSync(dir);
-      const r = start(`PATH=${dir}:${other} ${redirect} audit $'\\x78'`, { state_file: join(dir, 'audit') });
+      const r = start(`PATH=${pathEntry(dir)}:${pathEntry(other)} ${redirect} audit $'\\x78'`, { state_file: join(dir, 'audit') });
       expect(r.status, `${redirect}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, `${redirect}: the file of the guard in the PATH of the command, before its program, is refused`).toMatch(/comes before the program/);
     }
@@ -2576,20 +2579,20 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     mkdirSync(pairLog);
     writeFileSync(join(pairLog, 'audit'), '', 'utf8');
     const pairConfig = { state_file: join(pair, 'audit'), log_file: join(pairLog, 'audit') };
-    const operand = start(`PATH=${pair}:${pairLog} echo audit`, pairConfig);
+    const operand = start(`PATH=${pathEntry(pair)}:${pathEntry(pairLog)} echo audit`, pairConfig);
     expect(operand.status, `${operand.stdout}${operand.stderr}`).toBe(2);
     expect(operand.stderr, 'as an operand the file of the guard in the first directory of the PATH is refused too').toMatch(/comes before the program/);
-    const operandLog = start(`PATH=${pair}:${pairLog} echo audit`, { state_file: join(pair, 'other'), log_file: join(pairLog, 'audit') });
+    const operandLog = start(`PATH=${pathEntry(pair)}:${pathEntry(pairLog)} echo audit`, { state_file: join(pair, 'other'), log_file: join(pairLog, 'audit') });
     expect(operandLog.status, `${operandLog.stdout}${operandLog.stderr}`).toBe(2);
     expect(operandLog.stderr, 'with the state elsewhere, the log in the second directory is the collision of the operand').toContain(`"log_file" (${join(pairLog, 'audit')}) and "program of another hook" (${join(pairLog, 'audit')}) are the same file`);
-    const program = start(`PATH=${pair}:${pairLog} 2>/dev/null audit $'\\x78'`, pairConfig);
+    const program = start(`PATH=${pathEntry(pair)}:${pathEntry(pairLog)} 2>/dev/null audit $'\\x78'`, pairConfig);
     expect(program.status, `${program.stdout}${program.stderr}`).toBe(2);
     expect(program.stderr, 'as the program, the file of the guard in the PATH before the program of its name is refused').toMatch(/comes before the program/);
     expect(program.stderr, 'and it is no collision').not.toMatch(/are the same file/);
     // a file of the guard outside that PATH is no program: the command is read to its end and runs
     writeFileSync(join(outside, 'audit'), text, 'utf8');
     for (const redirect of ['2>/dev/null', '2>&1']) {
-      const r = start(`PATH=${other} ${redirect} audit $'\\x78'`, { state_file: join(outside, 'audit') });
+      const r = start(`PATH=${pathEntry(other)} ${redirect} audit $'\\x78'`, { state_file: join(outside, 'audit') });
       expect(r.status, `${redirect}: ${r.stdout}${r.stderr}`).toBe(0);
       expect(r.stdout, redirect).not.toMatch(/hook-unread/);
     }
@@ -2733,7 +2736,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: script });
         expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${script}) are the same file`);
+        expect(r.stderr, `${command} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${joinedPath(script)}) are the same file`);
         expect(readText(script), `${command} as ${key}: the program is intact`).toBe(text);
       }
     }
@@ -3648,7 +3651,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
         for (const key of ['log_file', 'state_file', 'pause_file']) {
           const r = start({ [key]: script });
           expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-          expect(r.stderr, `${command} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${script}) are the same file`);
+          expect(r.stderr, `${command} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${joinedPath(script)}) are the same file`);
           expect(readText(script), `${command} as ${key}: the program is intact`).toBe(text);
         }
       }
@@ -3681,7 +3684,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start(`cd ${hooks}; python3 '${word}'`, script, key);
         expect(r.status, `${word} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${word} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${script}) are the same file`);
+        expect(r.stderr, `${word} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${joinedPath(script)}) are the same file`);
         expect(readText(script), `${word} as ${key}: the program is intact`).toBe(text);
       }
     }
@@ -3692,7 +3695,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(start(`cd ${hooks}; python3 ';'`, join(other, ';')).status, 'a directory that the command does not name').toBe(0);
   });
 
-  it('the length of a parameter (${#NAME}) is filled in with the length of each value that NAME can have: from the command, from the env of settings.json; a name with no value stays as written and is no reason to refuse', () => {
+  it.skipIf(IS_WINDOWS)('the length of a parameter (${#NAME}) is filled in with the length of each value that NAME can have: from the command, from the env of settings.json; a name with no value stays as written and is no reason to refuse', () => {
     const f = fixture('foreign-parameter-length', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -3831,7 +3834,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
         const r = start({ [key]: file });
         if (made.includes('/')) {
           expect(r.status, `${expression} of ${value} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-          expect(r.stderr, `${expression} as ${key}`).toContain(`"${key}" (${file}) and "program of another hook" (${file}) are the same file`);
+          expect(r.stderr, `${expression} as ${key}`).toContain(`"${key}" (${file}) and "program of another hook" (${joinedPath(file)}) are the same file`);
         } else expectUnread(r, key, `${expression} as ${key}: a bare word is a program that the PATH of the session may find`);   // (no PATH is given: the word is not read, as a collision is not written over)
         expect(readText(file), `${expression} as ${key}: the program is intact`).toBe(text);
       }
@@ -5986,7 +5989,8 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       '    def renameat2(self, *args):', '        return -1 if os.fsdecode(args[3]) == pause_path else self.library.renameat2(*args)', 'ctypes.CDLL = lambda *args, **kw: NoSwap(real_cdll(*args, **kw))'];
     const run = (lines: string[], f2: Fixture) => runPyCode(['import os, runpy, sys', ...lines, 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n'), [f2.pause, GUARD, ...guardArgs(f2, ['--once'])]);
     const r = run(swap, f);
-    expect(r.stdout, `${r.stdout}${r.stderr}`).toMatch(/ERROR: tick failed.*changed since it was validated and is not replaced/);
+    // Windows has no exchange of two paths: the file is replaced after one more look, and the error names that branch
+    expect(r.stdout, `${r.stdout}${r.stderr}`).toMatch(IS_WINDOWS ? /ERROR: tick failed.*changed since it was validated, or is gone, and is not replaced/ : /ERROR: tick failed.*changed since it was validated and is not replaced/);
     expect(readText(f.pause), 'the file that came in after the check is still at the path, untouched').toBe('foreign file\n');
     expect(readdirSync(f.dir).filter((n) => n.endsWith('.tmp')), 'no temporary file is left').toEqual([]);
     // without the exchange the renewal goes through by a plain replace while the file is the one that was validated; a file that came in is still kept
@@ -6031,7 +6035,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(readdirSync(g.dir).filter((n) => n.endsWith('.tmp')), 'no temporary file is left').toEqual([]);
   });
 
-  it('a second foreign file that takes the path of the pause file after the first exchange of a renewal is kept too: the file that the exchange back returns stays under the temporary name, and the log names it', () => {
+  it.skipIf(IS_WINDOWS)('a second foreign file that takes the path of the pause file after the first exchange of a renewal is kept too: the file that the exchange back returns stays under the temporary name, and the log names it', () => {
     const f = fixture('renewal-two-arrivals', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
     guardOnce(f);   // enters the pause; the next run renews it
     // file A takes the path right after the identity check; file B takes it right after the first exchange of the renewal, so the exchange back returns B
@@ -6055,7 +6059,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(readText(f.log), 'the log has the name too').toContain(kept[0]);
   });
 
-  it('a renewal whose exchange back fails keeps the file that came in under the temporary name, leaves the new pause in place, and the error and the log say so', () => {
+  it.skipIf(IS_WINDOWS)('a renewal whose exchange back fails keeps the file that came in under the temporary name, leaves the new pause in place, and the error and the log say so', () => {
     const f = fixture('renewal-exchange-back-fails', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
     guardOnce(f);   // enters the pause; the next run renews it
     const before = readJson(f.pause).valid_until;
@@ -6088,7 +6092,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       'os.link, os.lstat = nolink, swap', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const f = fixture('no-link-late-reservation-swap', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
     const r = runPyCode(driver, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
-    expect(r.stdout, `${r.stdout}${r.stderr}`).toMatch(/ERROR: tick failed.*changed since it was validated and is not replaced/);
+    expect(r.stdout, `${r.stdout}${r.stderr}`).toMatch(IS_WINDOWS ? /ERROR: tick failed.*changed since it was validated, or is gone, and is not replaced/ : /ERROR: tick failed.*changed since it was validated and is not replaced/);
     expect(readText(f.pause), 'the foreign file that came in at the last moment is not replaced').toBe('foreign file\n');
     expect(readdirSync(f.dir).filter((n) => n.endsWith('.tmp')), 'no temporary file is left').toEqual([]);
   });
@@ -6150,7 +6154,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(readdirSync(clean.dir).filter((n) => n.endsWith('.tmp')), 'no temporary file is left').toEqual([]);
   });
 
-  it('where hard links are not supported a file that takes the place of the reservation of the destination, before the pause is moved over it, is kept: the write fails and nothing is lost', () => {
+  it.skipIf(IS_WINDOWS)('where hard links are not supported a file that takes the place of the reservation of the destination, before the pause is moved over it, is kept: the write fails and nothing is lost', () => {
     // the reservation (an empty file made exclusively) is removed and a foreign file put in its place right after it was made
     const driver = ['import errno, os, runpy, sys', 'target, real = sys.argv[1], os.open',
       'def nolink(a, b, *args, **kw):', '    raise OSError(errno.EPERM, "Operation not permitted")',
@@ -7866,7 +7870,7 @@ const HELD_OPEN_DRIVER = [
   '        left[0] -= 1',
   "        if arrival == 'arrival':",
   "            open(pause + '.a', 'w').write('foreign file\\n')",
-  "            os.rename(pause + '.a', pause)",
+  "            real(pause + '.a', pause)",
   "        raise PermissionError(13, 'the file is open in another process')",
   '    return real(source, target, *args, **kw)',
   'setattr(os, what, step)',

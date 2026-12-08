@@ -116,8 +116,17 @@ export function runCommand(command: string, sid: string): Proc {
   return track(spawn('sh', ['-c', command], { env: ENV, stdio: ['pipe', 'pipe', 'pipe'] }), hookInput(sid));
 }
 
+/** On Windows Python writes each line of its output with CR LF; the tests read the output with LF, as on the other systems. */
+const withLf = (r: SpawnSyncReturns<string>): SpawnSyncReturns<string> => {
+  if (IS_WINDOWS) {
+    if (typeof r.stdout === 'string') r.stdout = r.stdout.replace(/\r\n/g, '\n');
+    if (typeof r.stderr === 'string') r.stderr = r.stderr.replace(/\r\n/g, '\n');
+  }
+  return r;
+};
+
 export function runSync(script: string, args: string[], opts: Omit<SpawnSyncOptions, 'encoding'> = {}): SpawnSyncReturns<string> {
-  return spawnSync(PYBIN, ['-I', script, ...args], { encoding: 'utf8', env: ENV, timeout: 60000, ...opts });
+  return withLf(spawnSync(PYBIN, ['-I', script, ...args], { encoding: 'utf8', env: ENV, timeout: 60000, ...opts }));
 }
 
 /** A Python snippet in the background (`python3 -I -c`), for tests that have to reach inside a script: a wrapped function, a clock that steps. */
@@ -126,7 +135,7 @@ export function spawnPyCode(code: string, args: string[], { env = ENV, input = '
 }
 
 export function runPyCode(code: string, args: string[], opts: Omit<SpawnSyncOptions, 'encoding'> = {}): SpawnSyncReturns<string> {
-  return spawnSync(PYBIN, ['-I', '-c', code, ...args], { encoding: 'utf8', env: ENV, timeout: 60000, ...opts });
+  return withLf(spawnSync(PYBIN, ['-I', '-c', code, ...args], { encoding: 'utf8', env: ENV, timeout: 60000, ...opts }));
 }
 
 export interface Fixture {

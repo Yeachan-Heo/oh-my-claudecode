@@ -162,12 +162,12 @@ reason is in the test's skip line or in the comment above it.
 The counts below are lines of the source at this commit; they change with the tests. To count them again, run
 `git grep -c "skipIf(IS_WINDOWS)"`, `git grep -c "skipIf(!IS_WINDOWS)"` and `git grep -c "if (!IS_WINDOWS)"` in `tests/tools`.
 
-- `five-hour-guard.test.ts`: 53 `it.skipIf(IS_WINDOWS)` lines, one `(IS_WINDOWS ? it.skip : it).each` (a test for each row of its table),
+- `five-hour-guard.test.ts`: 57 `it.skipIf(IS_WINDOWS)` lines, one `(IS_WINDOWS ? it.skip : it).each` (a test for each row of its table),
   6 `it.skipIf(!IS_WINDOWS)` tests that run only on Windows, and 2 `if (!IS_WINDOWS)` blocks inside tests that run on Windows.
 - `five-hour-guard-settings.test.ts`: 6 `it.skipIf(IS_WINDOWS)` lines, one `it.skipIf(!IS_WINDOWS)` test that runs only on Windows, and
   3 `if (!IS_WINDOWS)` assertions inside tests that run on Windows.
 
-The 53 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
+The 57 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
 
 - **Stop by SIGTERM** (6 lines and the `.each`): the stop helper `stopGuard` sends SIGTERM, which Windows does not deliver to another
   process. The tests check the removal of the pause file at a stop: an orderly stop and restart, SIGTERM removes the pause file, a stop
@@ -184,6 +184,9 @@ The 53 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
 - **A directory that vanishes while the guard runs** (1 line): Windows does not remove a directory that another process has open. The
   start refusal of a missing directory runs on Windows.
 - **A named pipe as the usage cache** (1 line): the tick waits in the open of a named pipe made with `mkfifo`, a Unix facility.
+- **Two paths exchanged in one step** (2 lines): the renewal tests whose second foreign file or failed exchange back is the case under test. The exchange is `renameat2` of the Linux C library, which Windows does not have, so the replace after one more look is the only path there.
+- **A shell that is not on Windows** (1 line): the length of a parameter runs `/bin/sh` with a PATH of its own, which does not exist on Windows.
+- **A file the test removes while it holds it open** (1 line): the driver of the reservation test removes the destination while its own descriptor is open; Windows does not remove an open file.
 - **PATH written in the text of a command** (34 lines, the largest group, among them the test of a launcher given by its bare name):
   their fixtures put a PATH with a directory of the test in front of a program, and the directories of that PATH also name `/usr/bin` and
   other POSIX directories with no meaning on Windows. They are not rewritten for Windows yet: this is a known gap of the test fixtures,

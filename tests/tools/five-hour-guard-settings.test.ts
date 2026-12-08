@@ -746,9 +746,9 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const f1 = fixture('settings-escaped-after');
     write(f1, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: `printf '%s\\n' ${HOOK}\\ foo`, timeout: 21600 }] }] } });
     expect(tool(f1, 'check').status, 'a path that a backslash joins to a word after it').toBe(1);
-    const real = [`printf '%s\\n' foo\\\\ ${HOOK}`, `printf '%s\\n' foo\\\\\\\\ ${HOOK}`, `sh ${HOOK} --pause-file p`, `'${HOOK}'`, `"${HOOK}"`, `x\\\\;'${HOOK}'`];
+    const real = [`printf '%s\\n' foo\\\\ ${HQ}`, `printf '%s\\n' foo\\\\\\\\ ${HQ}`, `sh ${HQ} --pause-file p`, `'${HK}'`, `"${HK}"`, `x\\\\;'${HK}'`];
     for (const command of real) {
-      if (command.startsWith('printf')) expect(shStdout(command).split('\n'), `${JSON.stringify(command)}: the path is a word of its own`).toContain(HOOK);
+      if (command.startsWith('printf')) expect(shStdout(command).split('\n'), `${JSON.stringify(command)}: the path is a word of its own`).toContain(HK);
       const f = fixture('settings-escaped-boundary-real');
       write(f, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } });
       const check = tool(f, 'check');
