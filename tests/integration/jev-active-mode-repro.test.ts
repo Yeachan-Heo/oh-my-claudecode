@@ -1,7 +1,7 @@
 /** Real script subprocess regressions for issue #4208. */
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -119,6 +119,15 @@ async function runScript(
       child.stdin.end(JSON.stringify(input));
     },
   );
+}
+
+// The hook's Jev sweep refuses a $HOME/.omc the group can write, and HOME is `cwd` here. A recursive mkdir under a 0002
+// umask would leave `.omc` at 0o775, so the test creates it with mode 0o700 and chmod before it writes state under it.
+function makeOmcPrivate(cwd: string): void {
+  const omc = join(cwd, ".omc");
+  if (existsSync(omc)) return;
+  mkdirSync(omc, { mode: 0o700 });
+  chmodSync(omc, 0o700);
 }
 
 describe("jev active-mode subprocess repro", () => {
@@ -282,6 +291,7 @@ describe("jev active-mode subprocess repro", () => {
     fileName: string,
     state: Record<string, unknown>,
   ) {
+    makeOmcPrivate(cwd);
     const sessionStateDir = join(
       cwd,
       ".omc",
