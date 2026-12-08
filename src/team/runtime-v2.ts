@@ -9718,11 +9718,12 @@ export async function shutdownTeamV2(
     }
   };
 
-  while (Date.now() < deadline) {
-    // A worker that is waited for keeps running until it exits: what it starts meanwhile is read here, while its pane is live.
-    if (treeKillSwitch) await Promise.all(startConfig.workers.map(captureEarlyPaneTree));
-    const unanswered: typeof config.workers = [];
-    for (const w of config.workers) {
+  // config is not reassigned while the workers are waited for (only revalidated after the wait).
+  const waitConfig = config;
+  // Reads the acks of the workers still waited for; answers the ones without an ack.
+  const readPendingAcks = async (): Promise<typeof waitConfig.workers> => {
+    const unanswered: typeof waitConfig.workers = [];
+    for (const w of waitConfig.workers) {
       if (ackedWorkers.has(w.name) || exitedWorkers.has(w.name)) continue;
       const ack = await readShutdownAck(
         sanitized,
@@ -9751,35 +9752,54 @@ export async function shutdownTeamV2(
         rejected.push({ worker: w.name, reason: ack.reason || "no_reason" });
       }
     }
-    // Only workers without an ack are probed, all at once, so one slow probe does not add up per worker.
-    if ((force || rejected.length === 0) && unanswered.length > 0) {
-      const exits = await Promise.all(unanswered.map(providerExited));
+    return unanswered;
+  };
+  const stopOnRejection = async (): Promise<void> => {
+    if (rejected.length === 0 || force) return;
+    const detail = rejected.map((r) => `${r.worker}:${r.reason}`).join(",");
+    // no provider was terminated: what was saved for the cleanup that does not happen is removed, but only for the workers that said they
+    // go on; a worker that accepted (or has not answered) may have exited since, and what it started is then recorded in its capture only
+    for (const { worker } of rejected) {
+      const attempt = capturedAttempts.get(worker);
+      if (attempt) await discardWorkerLaunchFencedCapture(attempt).catch(() => undefined);
+    }
+    if (!(await rollbackRejectedShutdownFence(waitConfig))) {
+      throw new Error(`shutdown_rejected_fence_lost:${detail}`);
+    }
+    throw new Error(`shutdown_rejected:${detail}`);
+  };
+  // Resolves null once the wait deadline passes, so neither a probe nor the poll interval runs past it.
+  const untilDeadline = <T,>(work: Promise<T>): Promise<T | null> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), Math.max(0, deadline - Date.now()));
+    });
+    return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+  };
+  const allWorkersDone = (): boolean =>
+    waitConfig.workers.every((w) => ackedWorkers.has(w.name) || exitedWorkers.has(w.name));
+
+  while (Date.now() < deadline) {
+    // A worker that is waited for keeps running until it exits: what it starts meanwhile is read here, while its pane is live.
+    if (treeKillSwitch) await Promise.all(startConfig.workers.map(captureEarlyPaneTree));
+    const unanswered = await readPendingAcks();
+    await stopOnRejection();
+    // Only workers without an ack are probed, all at once and only until the deadline, so a slow probe neither adds up per worker nor
+    // holds the wait past its timeout.
+    if (unanswered.length > 0) {
+      const exits = await untilDeadline(Promise.all(unanswered.map(providerExited)));
       unanswered.forEach((w, index) => {
-        if (exits[index]) exitedWorkers.add(w.name);
+        if (exits?.[index]) exitedWorkers.add(w.name);
       });
     }
-
-    if (rejected.length > 0 && !force) {
-      const detail = rejected.map((r) => `${r.worker}:${r.reason}`).join(",");
-      // no provider was terminated: what was saved for the cleanup that does not happen is removed, but only for the workers that said they
-      // go on; a worker that accepted (or has not answered) may have exited since, and what it started is then recorded in its capture only
-      for (const { worker } of rejected) {
-        const attempt = capturedAttempts.get(worker);
-        if (attempt) await discardWorkerLaunchFencedCapture(attempt).catch(() => undefined);
-      }
-      if (!(await rollbackRejectedShutdownFence(config))) {
-        throw new Error(`shutdown_rejected_fence_lost:${detail}`);
-      }
-      throw new Error(`shutdown_rejected:${detail}`);
-    }
-
-    // Check if all workers have acked or exited
-    const allDone = config.workers.every(
-      (w) => ackedWorkers.has(w.name) || exitedWorkers.has(w.name),
-    );
-    if (allDone) break;
-
-    await new Promise((r) => setTimeout(r, 2_000));
+    if (allWorkersDone()) break;
+    await untilDeadline(new Promise((r) => setTimeout(r, 2_000)));
+  }
+  // An ack written after the last read of the wait (while a probe or the poll interval ran) is read once more before any worker is
+  // terminated: a rejection that arrived within the timeout must still stop a normal shutdown.
+  if (timeoutMs > 0 && !allWorkersDone()) {
+    await readPendingAcks();
+    await stopOnRejection();
   }
 
   // A tree read while the workers were waited for that could not be written (and not at a later read either) is not a reason to stop: the

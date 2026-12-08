@@ -966,13 +966,57 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
     await reserveFixtureInstance(teamName, repoDir);
     const attempt = await prepareAcceptedLaunch(repoDir, teamName, 'worker-1', '%78', { provider: 'grok' });
     await writePromptModeWorkerConfig(teamName, attempt);
+    const readAck = monitorMocks.readShutdownAck.getMockImplementation()!;
+    const readsAt: number[] = [];
+    monitorMocks.readShutdownAck.mockImplementation(async (...args: Parameters<typeof readAck>) => {
+      readsAt.push(Date.now());
+      return readAck(...args);
+    });
 
     const { shutdownTeamV2 } = await import('../runtime-v2.js');
     const startedAt = Date.now();
-    await expect(shutdownTeamV2(teamName, repoDir, { timeoutMs: 2_500 }))
-      .resolves.toEqual({ outcome: 'cleaned' });
+    try {
+      await expect(shutdownTeamV2(teamName, repoDir, { timeoutMs: 2_500 }))
+        .resolves.toEqual({ outcome: 'cleaned' });
+    } finally {
+      monitorMocks.readShutdownAck.mockImplementation(readAck);
+    }
 
     expect(Date.now() - startedAt).toBeGreaterThanOrEqual(2_500);
+    // The wait ends at its deadline (counted from the requests, just before the first read), not a poll interval past it.
+    expect(readsAt.at(-1)! - readsAt[0]!).toBeLessThan(3_000);
+  }, 30_000);
+
+  it('honors a rejection that arrives while the wait is between two reads', async () => {
+    const teamName = 'shutdown-late-reject';
+    await reserveFixtureInstance(teamName, repoDir);
+    const attempt = await prepareAcceptedLaunch(repoDir, teamName, 'worker-1', '%78', { provider: 'grok' });
+    const teamRoot = await writePromptModeWorkerConfig(teamName, attempt);
+    tmuxMocks.killOwnedWorkerPane.mockClear();
+    // The rejection is written right after the second read (~2s into a 3.5s wait). The next 2s poll would come after the deadline, so
+    // only a read at the end of the wait sees it.
+    const readAck = monitorMocks.readShutdownAck.getMockImplementation()!;
+    let reads = 0;
+    monitorMocks.readShutdownAck.mockImplementation(async (...args: Parameters<typeof readAck>) => {
+      const ack = await readAck(...args);
+      if (++reads === 2) {
+        writeFileSync(join(teamRoot, 'workers', 'worker-1', 'shutdown-ack.json'), JSON.stringify({
+          status: 'reject', reason: 'still working', updated_at: new Date().toISOString(),
+        }));
+      }
+      return ack;
+    });
+
+    const { shutdownTeamV2 } = await import('../runtime-v2.js');
+    try {
+      await expect(shutdownTeamV2(teamName, repoDir, { timeoutMs: 3_500 }))
+        .rejects.toThrow('shutdown_rejected:worker-1:still working');
+      expect(tmuxMocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+    } finally {
+      monitorMocks.readShutdownAck.mockImplementation(readAck);
+      tmuxMocks.killOwnedWorkerPane.mockReset();
+      tmuxMocks.killOwnedWorkerPane.mockResolvedValue(undefined);
+    }
   }, 30_000);
 
   it('restores active lifecycle when a worker rejects normal shutdown before pane cleanup', async () => {
