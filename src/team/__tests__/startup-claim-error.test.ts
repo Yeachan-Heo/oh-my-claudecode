@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { claimErrorLineFromPane } from '../runtime-v2.js';
+import { claimErrorLineFromPane, providerExitErrorFromPane } from '../runtime-v2.js';
 
 const claimLine = JSON.stringify({
   schema_version: '1.0',
@@ -80,5 +80,28 @@ describe('claimErrorLineFromPane', () => {
     expect(result).toBe('error operation=claim-task code=invalid_input');
     expect(result).not.toContain(secretDetails);
     expect(result?.length).toBeLessThanOrEqual(240);
+  });
+});
+
+describe('providerExitErrorFromPane', () => {
+  it('reports a grok sign-in failure as a fixed code', () => {
+    const captured = [
+      "$ 'env' OMC_WORKER_LAUNCH_SPEC_FILE=... '--worker-launch'",
+      'Error: Not signed in. To authenticate without a browser, run:',
+      '  grok login --device-code',
+      'Alternatively, set the XAI_API_KEY environment variable or run `grok login` on a machine with a browser.',
+      '$',
+    ].join('\n');
+    expect(providerExitErrorFromPane('grok', captured)).toBe('grok_not_signed_in');
+  });
+
+  it('reports a rejected grok model as a fixed code without echoing the pane text', () => {
+    const captured = 'Error: Couldn\'t create session: Invalid params: "Cannot use this model: no-such-model. Available models: default, grok-4.7-low"\n$';
+    expect(providerExitErrorFromPane('grok', captured)).toBe('grok_model_unavailable');
+  });
+
+  it('reports nothing for an unknown error or a provider without known errors', () => {
+    expect(providerExitErrorFromPane('grok', 'Error: something else went wrong\n$')).toBeUndefined();
+    expect(providerExitErrorFromPane('gemini', 'Error: Not signed in.')).toBeUndefined();
   });
 });

@@ -831,7 +831,20 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
     console.error(`agent_type: ${uniqueTypes}`);
     for (const failure of startupFailures) {
       const claimError = failure.claimError ? ` claim_error=${failure.claimError}` : '';
-      console.error(`startup_failure worker=${failure.worker} reason=${failure.reason}${claimError}`);
+      const providerError = failure.providerError ? ` provider_error=${failure.providerError}` : '';
+      console.error(`startup_failure worker=${failure.worker} reason=${failure.reason}${claimError}${providerError}`);
+    }
+    if (startupFailures.some(failure => failure.providerError === 'grok_not_signed_in')) {
+      console.error(
+        'The grok CLI is not signed in for the worker shell. Run `grok login` (or set XAI_API_KEY in your login shell), '
+        + 'then run omc team again.',
+      );
+    }
+    if (startupFailures.some(failure => failure.providerError === 'grok_model_unavailable')) {
+      console.error(
+        'The grok CLI rejected the worker model. List valid ids with `grok models`, then fix the grok model '
+        + '(team.roleRouting, externalModels.defaults.grokModel, or OMC_GROK_DEFAULT_MODEL).',
+      );
     }
     if (startupFailures.some(failure => /(?:claude_bypass_permissions_consent_required|claude_onboarding_required)$/.test(failure.reason))) {
       console.error(
