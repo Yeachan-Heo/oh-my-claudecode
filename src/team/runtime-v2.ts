@@ -317,6 +317,7 @@ import {
   isValidCurrentWorkerLaunchRecord,
   loadCurrentWorkerLaunchAttempt,
   loadWorkerLaunchAttempt,
+  observeWorkerLaunchProvider,
   retireAndCleanupCurrentWorkerLaunchAttempt,
   withWorkerLaunchAttemptFence,
   type WorkerLaunchAttempt,
@@ -9665,12 +9666,40 @@ export async function shutdownTeamV2(
   const deadline = Date.now() + timeoutMs;
   const rejected: Array<{ worker: string; reason: string }> = [];
   const ackedWorkers = new Set<string>();
+  // A worker whose provider has already exited can never write an ack: a prompt-mode provider
+  // (grok/gemini/antigravity `-p`) exits after its one turn, while the launch wrapper keeps the pane.
+  const exitedWorkers = new Set<string>();
+  const waitAttempts = new Map<string, WorkerLaunchAttempt | null>();
+  const providerExited = async (worker: (typeof startConfig.workers)[number]): Promise<boolean> => {
+    const provider = worker.launch_descriptor?.provider ?? worker.worker_cli;
+    if (!provider || !worker.pane_id || !worker.launch_attempt_id) return false;
+    try {
+      if (!waitAttempts.has(worker.name)) {
+        waitAttempts.set(worker.name, await loadWorkerLaunchAttempt({
+          cwd,
+          teamName: sanitized,
+          instanceId: shutdownInstance.instance_id,
+          workerName: worker.name,
+          paneId: worker.pane_id,
+          provider,
+          attemptId: worker.launch_attempt_id,
+          runtimeCliPath: resolveRuntimeCliPath(),
+        }));
+      }
+      const attempt = waitAttempts.get(worker.name);
+      return !!attempt && (await observeWorkerLaunchProvider(attempt)) === "dead";
+    } catch {
+      return false; // unproven exit: keep waiting for the ack
+    }
+  };
 
   while (Date.now() < deadline) {
     // A worker that is waited for keeps running until it exits: what it starts meanwhile is read here, while its pane is live.
     if (treeKillSwitch) await Promise.all(startConfig.workers.map(captureEarlyPaneTree));
     for (const w of config.workers) {
-      if (ackedWorkers.has(w.name)) continue;
+      if (ackedWorkers.has(w.name) || exitedWorkers.has(w.name)) continue;
+      // Observed before the ack is read, so an ack written just before the provider exited is not missed.
+      const exited = await providerExited(w);
       const ack = await readShutdownAck(
         sanitized,
         w.name,
@@ -9694,6 +9723,8 @@ export async function shutdownTeamV2(
         if (ack.status === "reject") {
           rejected.push({ worker: w.name, reason: ack.reason || "no_reason" });
         }
+      } else if (exited) {
+        exitedWorkers.add(w.name);
       }
     }
 
@@ -9712,7 +9743,9 @@ export async function shutdownTeamV2(
     }
 
     // Check if all workers have acked or exited
-    const allDone = config.workers.every((w) => ackedWorkers.has(w.name));
+    const allDone = config.workers.every(
+      (w) => ackedWorkers.has(w.name) || exitedWorkers.has(w.name),
+    );
     if (allDone) break;
 
     await new Promise((r) => setTimeout(r, 2_000));

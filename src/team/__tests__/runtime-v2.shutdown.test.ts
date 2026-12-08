@@ -103,20 +103,26 @@ vi.mock('../tmux-session.js', async (importOriginal) => {
 
 const activeLaunches: Array<{ attempt: WorkerLaunchAttempt; bootstrap: Promise<unknown> }> = [];
 
-async function prepareAcceptedLaunch(cwd: string, teamName: string, workerName: string, paneId: string): Promise<WorkerLaunchAttempt> {
+async function prepareAcceptedLaunch(
+  cwd: string,
+  teamName: string,
+  workerName: string,
+  paneId: string,
+  options: { provider?: 'claude' | 'grok'; providerScript?: string } = {},
+): Promise<WorkerLaunchAttempt> {
   const attempt = await prepareWorkerLaunchAttempt({
     cwd,
     teamName,
     workerName,
     paneId,
     instanceId: TEAM_INSTANCE_ID,
-    provider: 'claude',
+    provider: options.provider ?? 'claude',
     runtimeCliPath: resolveRuntimeCliPath(),
     context: { kind: 'initial' },
   });
   const bootstrap = runWorkerLaunchBootstrap(buildWorkerLaunchBootstrapSpec(
     attempt,
-    [process.execPath, '-e', 'setInterval(()=>{},1000)'],
+    [process.execPath, '-e', options.providerScript ?? 'setInterval(()=>{},1000)'],
     cwd,
   ));
   activeLaunches.push({ attempt, bootstrap });
@@ -874,6 +880,65 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
     expect(inbox).toContain('rejection does not veto termination');
     expect(inbox).toContain('do not resume task work');
   });
+
+  async function writePromptModeWorkerConfig(teamName: string, attempt: WorkerLaunchAttempt): Promise<string> {
+    const teamRoot = fixtureTeamRoot(repoDir, teamName);
+    mkdirSync(join(teamRoot, 'workers', 'worker-1'), { recursive: true });
+    writeFileSync(join(teamRoot, 'config.json'), JSON.stringify({
+      name: teamName, instance_id: TEAM_INSTANCE_ID, tmux_server_identity: tmuxMocks.tmuxServerIdentity,
+      task: 'demo', agent_type: 'grok', worker_launch_mode: 'interactive',
+      worker_count: 1, max_workers: 20,
+      workers: [{
+        name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], pane_id: '%78',
+        worker_cli: 'grok', launch_attempt_id: attempt.attempt_id,
+        launch_descriptor: { schema_version: 1, provider: 'grok', model: null, binary: '/bin/echo', args: ['-p', 'go'] },
+      }],
+      created_at: new Date().toISOString(), tmux_session: `${teamName}:0`, lifecycle_state: 'active', state_revision: 4,
+      next_task_id: 1,
+    }));
+    // The launch wrapper keeps the pane after the provider exits; it dies only when the leader kills it.
+    tmuxMocks.getWorkerLiveness.mockResolvedValue('alive');
+    tmuxMocks.killOwnedWorkerPane.mockImplementationOnce(async () => {
+      tmuxMocks.getWorkerLiveness.mockResolvedValue('dead');
+    });
+    return teamRoot;
+  }
+
+  it('stops waiting for a shutdown ack from a worker whose provider already exited', async () => {
+    const teamName = 'shutdown-provider-exited';
+    await reserveFixtureInstance(teamName, repoDir);
+    // A prompt-mode provider (`grok -p`) finishes its one turn and exits: it can never write an ack.
+    const attempt = await prepareAcceptedLaunch(repoDir, teamName, 'worker-1', '%78', {
+      provider: 'grok', providerScript: 'setTimeout(()=>{},200)',
+    });
+    const { observeWorkerLaunchProvider } = await import('../worker-launch-ack.js');
+    await vi.waitFor(async () => {
+      expect(await observeWorkerLaunchProvider(attempt)).toBe('dead');
+    }, { timeout: 10_000, interval: 50 });
+    const teamRoot = await writePromptModeWorkerConfig(teamName, attempt);
+
+    const { shutdownTeamV2 } = await import('../runtime-v2.js');
+    const startedAt = Date.now();
+    await expect(shutdownTeamV2(teamName, repoDir, { timeoutMs: 20_000 }))
+      .resolves.toEqual({ outcome: 'cleaned' });
+
+    expect(Date.now() - startedAt).toBeLessThan(10_000);
+    expect(existsSync(teamRoot)).toBe(false);
+  }, 30_000);
+
+  it('still waits out the ack timeout for a worker whose provider is running', async () => {
+    const teamName = 'shutdown-provider-running';
+    await reserveFixtureInstance(teamName, repoDir);
+    const attempt = await prepareAcceptedLaunch(repoDir, teamName, 'worker-1', '%78', { provider: 'grok' });
+    await writePromptModeWorkerConfig(teamName, attempt);
+
+    const { shutdownTeamV2 } = await import('../runtime-v2.js');
+    const startedAt = Date.now();
+    await expect(shutdownTeamV2(teamName, repoDir, { timeoutMs: 2_500 }))
+      .resolves.toEqual({ outcome: 'cleaned' });
+
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(2_500);
+  }, 30_000);
 
   it('restores active lifecycle when a worker rejects normal shutdown before pane cleanup', async () => {
     tmuxMocks.killOwnedWorkerPane.mockClear();
