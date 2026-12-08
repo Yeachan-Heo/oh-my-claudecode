@@ -247,18 +247,26 @@ function getStateFilePath(projectRoot: string): string {
 
 /**
  * Read session state from file.
+ * Session ids come from the hook payload, so the sessions map has no prototype: an id such as
+ * __proto__ or constructor is an entry of its own, and a write never changes the prototype of the map.
  */
 function readSessionState(projectRoot: string): SessionState {
   const stateFile = getStateFilePath(projectRoot);
   try {
     if (existsSync(stateFile)) {
-      const content = readFileSync(stateFile, "utf-8");
-      return JSON.parse(content);
+      const state = JSON.parse(readFileSync(stateFile, "utf-8"));
+      const sessions = Object.assign(
+        Object.create(null),
+        state.sessions && typeof state.sessions === "object" && !Array.isArray(state.sessions)
+          ? state.sessions
+          : {},
+      );
+      return { ...state, sessions };
     }
   } catch {
     // Ignore read/parse errors
   }
-  return { sessions: {} };
+  return { sessions: Object.create(null) };
 }
 
 /**
@@ -282,7 +290,9 @@ export function getInjectedSkillPaths(
   projectRoot: string,
 ): string[] {
   const state = readSessionState(projectRoot);
-  const session = state.sessions[sessionId];
+  const session = Object.hasOwn(state.sessions, sessionId)
+    ? state.sessions[sessionId]
+    : undefined;
 
   if (!session) return [];
 
@@ -313,7 +323,9 @@ export function markSkillsInjected(
   }
 
   // Get existing paths for this session
-  const existing = state.sessions[sessionId]?.injectedPaths ?? [];
+  const existing = Object.hasOwn(state.sessions, sessionId)
+    ? (state.sessions[sessionId]?.injectedPaths ?? [])
+    : [];
 
   // Merge with new paths (dedupe)
   state.sessions[sessionId] = {
