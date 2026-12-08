@@ -4809,6 +4809,33 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final', outcome: 'succeeded' });
   });
 
+  it('ends a grok recovery as not ready with a fixed code when its provider exits on a known error', async () => {
+    let providerExited = false;
+    mocks.probeStartupPaneActivity.mockImplementation(async () => (providerExited ? 'dead' : 'busy'));
+    mocks.captureOwnedTeamPane.mockImplementation(async () => [
+      "$ 'env' OMC_WORKER_LAUNCH_SPEC_FILE='/x/bootstrap.json' '--worker-launch'",
+      'Error: Couldn\'t create session: Invalid params: "Cannot use this model: nope. Available models: default"',
+      '$',
+    ].join('\n'));
+    const { fixture, recovery } = await startGrokOwnerRecovery('provider-error', () => providerExited);
+    setTimeout(() => { providerExited = true; }, 2_000);
+
+    await vi.advanceTimersByTimeAsync(2_500);
+
+    const message = 'worker_startup_not_ready:provider_exited:grok_model_unavailable';
+    await expect(recovery).resolves.toMatchObject({ outcome: 'failed', committed: false, error: 'worker_startup_not_ready', message });
+    // Persisted as the final result the public recover-worker client reads, not a transient failure it would time out on.
+    expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+      kind: 'final',
+      outcome: 'failed',
+      result: { error: 'worker_startup_not_ready', message },
+    });
+    const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
+    expect(config.active_recovery).toBeUndefined();
+    // The replacement pane is torn down, so a later recover (after fixing the model) relaunches the worker.
+    expect(mocks.killOwnedWorkerPane).toHaveBeenCalled();
+  });
+
   it.each(['codex', 'cursor'] as const)(
     'fails closed at the restart pending-dispatch checkpoint for %s before notify or evidence polling',
     async provider => {

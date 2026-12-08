@@ -2042,7 +2042,7 @@ describe('worker pane startup safety', () => {
       tmuxState.paneRoots = [{ pid: paneRoot!.pid!, dead: false }, { pid: paneRoot!.pid!, dead: false }, { pid: paneRoot!.pid!, dead: true }];
       tmuxState.afterEnter = async attempt => {
         await markProviderExited(attempt);
-        tmuxState.captures = ['Error: Not signed in. To authenticate without a browser, run:\n  grok login --device-code\n$'];
+        tmuxState.captures = ["$ 'env' OMC_WORKER_LAUNCH_SPEC_FILE='/x/bootstrap.json' '--worker-launch'\nError: Not signed in. To authenticate without a browser, run:\n  grok login --device-code\n$"];
       };
       tmuxState.onKillPane = () => undefined; // the fake reports the pane dead once it is killed
 

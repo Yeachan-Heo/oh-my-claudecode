@@ -96,7 +96,7 @@ import {
 } from "./worker-launch-ack.js";
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
 import { readFencedPaneTree } from "./pane-tree-read.js";
-import { providerExitErrorFromPane } from "./provider-exit-errors.js";
+import { readProviderExitError } from "./provider-exit-errors.js";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const execFileAsync = promisify(execFile);
@@ -3908,12 +3908,13 @@ export async function spawnWorkerInPane(
     if (!(await awaitWorkerLaunchProviderStarted(config.launchAttempt))) {
       // A provider that exits at once (grok when not signed in) never reports started; its pane still
       // shows why, until the spawn cleanup removes it. Only a fixed code is added, never the pane text.
-      const providerError = providerExitErrorFromPane(
+      const providerError = await readProviderExitError(
         config.launchAttempt.provider,
-        await captureTeamPane(paneId, {
-          joinWrappedLines: true,
-          ...(ownedTmuxIdentity ? { tmuxServerIdentity: ownedTmuxIdentity } : {}),
-        }).catch(() => ""),
+        () =>
+          captureTeamPane(paneId, {
+            joinWrappedLines: true,
+            ...(ownedTmuxIdentity ? { tmuxServerIdentity: ownedTmuxIdentity } : {}),
+          }),
       );
       throw new Error(
         `worker_start_provider_failed:${config.workerName}:${paneId}:${config.launchAttempt.attempt_id.slice(0, 12)}` +
@@ -4299,9 +4300,14 @@ export async function captureOwnedTeamPane(
   ownership: WorkerPaneOwnership,
   options: { joinWrappedLines?: boolean } = {},
 ): Promise<string> {
-  // herdr ownership carries no tmux server identity and captures by pane id, as getOwnedWorkerLiveness reads it.
-  if (ownership.provider === "cmux" || ownership.provider === "herdr")
+  if (ownership.provider === "cmux")
     return captureTeamPane(ownership.paneId, options);
+  // herdr ownership carries no tmux server identity and captures by pane id, as getOwnedWorkerLiveness
+  // reads it. A pane id that is not a herdr id would reach the unguarded tmux capture of another pane.
+  if (ownership.provider === "herdr")
+    return isHerdrPaneId(ownership.paneId)
+      ? captureTeamPane(ownership.paneId, options)
+      : "";
   if (
     !isValidTmuxServerIdentity(ownership.tmuxServerIdentity) ||
     !TMUX_MAILBOX_PANE_ID.test(ownership.paneId)

@@ -220,6 +220,14 @@ describe("captureOwnedTeamPane herdr arm", () => {
     expect(await captureOwnedTeamPane(herdrOwnership())).toBe("Error: Not signed in.\n");
     expect(herdrMocks.captureHerdrWorkerPane).toHaveBeenCalledWith("w2:p5");
   });
+
+  it("captures nothing for herdr ownership whose pane id is not a herdr id", async () => {
+    // A herdr: session with a tmux-shaped id must not reach the unguarded tmux capture of another pane.
+    const { tmuxExecAsync } = await import("../../cli/tmux-utils.js");
+    vi.mocked(tmuxExecAsync).mockResolvedValue({ stdout: "ambient pane", stderr: "" } as never);
+    expect(await captureOwnedTeamPane({ ...herdrOwnership(), paneId: "%3" })).toBe("");
+    expect(tmuxExecAsync).not.toHaveBeenCalled();
+  });
 });
 
 describe("killOwnedWorkerPane herdr arm", () => {

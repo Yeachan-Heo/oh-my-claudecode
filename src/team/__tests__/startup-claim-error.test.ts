@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { claimErrorLineFromPane } from '../runtime-v2.js';
-import { providerExitErrorFromPane } from '../provider-exit-errors.js';
+import { providerExitErrorFromPane, readProviderExitError } from '../provider-exit-errors.js';
 
 const claimLine = JSON.stringify({
   schema_version: '1.0',
@@ -84,10 +84,12 @@ describe('claimErrorLineFromPane', () => {
   });
 });
 
+const LAUNCH = "$ 'env' OMC_WORKER_LAUNCH_SPEC_FILE='/state/launch-attempts/a/bootstrap.json' '/bin/zsh' '-lc' '--worker-launch'";
+
 describe('providerExitErrorFromPane', () => {
   it('reports a grok sign-in failure as a fixed code', () => {
     const captured = [
-      "$ 'env' OMC_WORKER_LAUNCH_SPEC_FILE=... '--worker-launch'",
+      LAUNCH,
       'Error: Not signed in. To authenticate without a browser, run:',
       '  grok login --device-code',
       'Alternatively, set the XAI_API_KEY environment variable or run `grok login` on a machine with a browser.',
@@ -97,17 +99,42 @@ describe('providerExitErrorFromPane', () => {
   });
 
   it('reports a rejected grok model as a fixed code without echoing the pane text', () => {
-    const captured = 'Error: Couldn\'t create session: Invalid params: "Cannot use this model: no-such-model. Available models: default, grok-4.7-low"\n$';
+    const captured = `${LAUNCH}\nError: Couldn't create session: Invalid params: "Cannot use this model: no-such-model. Available models: default, grok-4.7-low"\n$`;
     expect(providerExitErrorFromPane('grok', captured)).toBe('grok_model_unavailable');
   });
 
   it('classifies only the last Error: line, not an earlier mention or an earlier error', () => {
-    expect(providerExitErrorFromPane('grok', 'The docs say "Not signed in" means run grok login\n$')).toBeUndefined();
-    expect(providerExitErrorFromPane('grok', 'Error: Not signed in.\nError: connection reset by peer\n$')).toBeUndefined();
+    expect(providerExitErrorFromPane('grok', `${LAUNCH}\nThe docs say "Not signed in" means run grok login\n$`)).toBeUndefined();
+    expect(providerExitErrorFromPane('grok', `${LAUNCH}\nError: Not signed in.\nError: connection reset by peer\n$`)).toBeUndefined();
+  });
+
+  it('ignores an error printed before the last launch command', () => {
+    // An earlier command in the same pane, then this launch, whose provider failed in an unknown way.
+    const captured = ['$ grok -p hi', 'Error: Not signed in.', `${LAUNCH}`, 'fatal: connection refused', '$'].join('\n');
+    expect(providerExitErrorFromPane('grok', captured)).toBeUndefined();
+    // Without the launch command in view, nothing is attributed to this provider.
+    expect(providerExitErrorFromPane('grok', 'Error: Not signed in.\n$')).toBeUndefined();
   });
 
   it('reports nothing for an unknown error or a provider without known errors', () => {
-    expect(providerExitErrorFromPane('grok', 'Error: something else went wrong\n$')).toBeUndefined();
-    expect(providerExitErrorFromPane('gemini', 'Error: Not signed in.')).toBeUndefined();
+    expect(providerExitErrorFromPane('grok', `${LAUNCH}\nError: something else went wrong\n$`)).toBeUndefined();
+    expect(providerExitErrorFromPane('gemini', `${LAUNCH}\nError: Not signed in.`)).toBeUndefined();
+  });
+});
+
+describe('readProviderExitError', () => {
+  it('does not read the pane of a provider without known errors', async () => {
+    const capture = vi.fn(async () => `${LAUNCH}\nError: Not signed in.`);
+    await expect(readProviderExitError('codex', capture)).resolves.toBeUndefined();
+    expect(capture).not.toHaveBeenCalled();
+  });
+
+  it('gives up on a capture that never answers', async () => {
+    const capture = vi.fn(() => new Promise<string>(() => undefined));
+    await expect(readProviderExitError('grok', capture, 20)).resolves.toBeUndefined();
+  });
+
+  it('answers nothing for a capture that fails', async () => {
+    await expect(readProviderExitError('grok', async () => { throw new Error('boom'); })).resolves.toBeUndefined();
   });
 });

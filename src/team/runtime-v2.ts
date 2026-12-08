@@ -306,7 +306,7 @@ import type {
   RecoverDeadWorkerV2Result,
   TaskRecoveryAdoptionResult,
 } from "./types.js";
-import { providerExitErrorFromPane } from "./provider-exit-errors.js";
+import { readProviderExitError } from "./provider-exit-errors.js";
 import {
   waitForRecoveryGateRecord,
   type RecoveryActivationGate,
@@ -2515,9 +2515,8 @@ async function spawnV2Worker(
         : undefined;
     const providerError =
       dispatchOutcome.reason === "provider_exited"
-        ? providerExitErrorFromPane(
-            opts.agentType,
-            await captureOwnedTeamPane(ownership, { joinWrappedLines: true }),
+        ? await readProviderExitError(opts.agentType, () =>
+            captureOwnedTeamPane(ownership, { joinWrappedLines: true }),
           )
         : undefined;
     try {
@@ -6018,7 +6017,18 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         );
         if (!effects.ok) throw new Error("worker_activation_failed");
         if (!effects.value.ok) {
-          const failure = effects.value.error;
+          let failure = effects.value.error;
+          if (failure === "provider_exited") {
+            // A known provider error (an unknown model, no sign-in) fails every retry the same way. It ends
+            // the recovery as not ready, which tears the replacement down and persists the final result, so
+            // the recover-worker caller reads the code instead of timing out on a retried transient failure.
+            const providerError = await readProviderExitError(
+              pending.agentType,
+              () => captureOwnedTeamPane(pending.ownership, { joinWrappedLines: true }),
+            );
+            if (providerError)
+              failure = `worker_startup_not_ready:provider_exited:${providerError}`;
+          }
           if (failure.startsWith("worker_startup_not_ready:")) {
             // This failure is final, so a later recover (new request) must
             // find the worker dead and relaunch it, not confirm the not-ready
