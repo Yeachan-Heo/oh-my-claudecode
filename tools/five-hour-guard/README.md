@@ -582,6 +582,7 @@ command names. Cases of that, not necessarily all of them:
   there) counts as a stored state: the guard writes its own state over it, and other keys of the object can be lost;
 - at the pause file path every JSON object with `v` 2, `paused` true, an integer `pid` and numbers `since`, `resume_at` and
   `valid_until` counts as a pause document: it can be replaced or removed with whatever else it holds;
+- a pattern that a wrapper takes as its operand (`timeout 5 /opt/hooks/audit?`) is not matched with the files of the guard, unlike a pattern that is the program (refused, see above): the shell expands it to the files that exist when the command runs, so a file of the guard that does not exist yet and matches it is written, and the shell may then run that file first;
 - a log whose first line starts with a date and time written as the guard writes them (`YYYY-MM-DD HH:MM:SS `) is appended to,
   whatever follows.
 
