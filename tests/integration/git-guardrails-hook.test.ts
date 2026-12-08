@@ -319,6 +319,42 @@ describe('git-guardrails hook', () => {
     ['parallel -I@ git @ ::: reset --hard', 'command from xargs input to inspect'],
     ['parallel -I@ git push @ ::: a', 'git push'],
     ['parallel -I@ git @ push -f ::: x', 'command from xargs input to inspect'],
+    // parallel options that map the input to the arguments (several values or lines in one job, a column split, a header, a file for the input): the
+    // sources then do not give one value per job, so the command is not known. Each is refused with the git form that one job would run.
+    ['parallel -vm git ::: reset --hard', 'command from xargs input to inspect'],
+    ['parallel -km git ::: reset --hard', 'command from xargs input to inspect'],
+    ['parallel -l2 git ::: reset --hard', 'command from xargs input to inspect'],
+    ['parallel -n2 git ::: reset --hard', 'command from xargs input to inspect'],
+    ['parallel -L2 git ::: reset --hard', 'command from xargs input to inspect'],
+    ['parallel -m git ::: reset --hard', 'command from xargs input to inspect'],
+    ['parallel -X git ::: reset --hard', 'command from xargs input to inspect'],
+    ['parallel -C : git ::: reset --hard', 'command from xargs input to inspect'],
+    ['parallel -s 100 git ::: reset --hard', 'command from xargs input to inspect'],
+    ['parallel --colsep : git ::: reset --hard', 'command from xargs input to inspect'],
+    ['parallel --header : git ::: reset --hard', 'command from xargs input to inspect'],
+    ['parallel --max-replace-args 2 git ::: reset --hard', 'command from xargs input to inspect'],
+    ['parallel --max-lines=2 git ::: reset --hard', 'command from xargs input to inspect'],
+    ['parallel -ka plik git ::: status', 'command from xargs input to inspect'],
+    ['parallel -a plik git ::: status', 'command from xargs input to inspect'],
+    ['parallel --arg-file plik git ::: status', 'command from xargs input to inspect'],
+    // A replacement definition: -i@ and -kI@ replace @ in the command; --er and --parens define replacements this guard does not read, so every word of
+    // the command is one of them.
+    ['parallel -i@ git @ -f ::: push', 'command from xargs input to inspect'],
+    ['parallel -kI@ git @ -f ::: push', 'command from xargs input to inspect'],
+    ['parallel --er @ git @ ::: x', 'command from xargs input to inspect'],
+    ['parallel --parens git ::: push', 'command from xargs input to inspect'],
+    // A separator that --arg-sep gives replaces ::: as the separator of the sources: the command ends at that separator, and git is the command.
+    ['parallel --arg-sep ,, git ,, push', 'command from xargs input to inspect'],
+    ['parallel --argsep ,, git ,, push', 'command from xargs input to inspect'],
+    ['parallel --arg-file-sep ,, git ,, push', 'command from xargs input to inspect'],
+    ['parallel --argfilesep ,, git ,, push', 'command from xargs input to inspect'],
+    // An option the guard does not know: its value may be the command, so the command may start at any word after the options.
+    ['parallel -Z git ::: reset --hard', 'command from xargs input to inspect'],
+    // -Z may take x as its value, so git is the command: the command is read from every word after the options.
+    ['parallel -Z x git ::: reset --hard', 'command from xargs input to inspect'],
+    ['parallel --unknown-option git ::: reset --hard', 'command from xargs input to inspect'],
+    // sem is parallel --semaphore: the command after its options is read like the command of parallel.
+    ['sem git push -f', 'git push'],
     ['find . -exec git push {} \\;', 'git push'],
     ['find . -execdir git push {} \\;', 'git push'],
     ['find . -ok git push {} \\;', 'git push'],
@@ -640,6 +676,16 @@ describe('git-guardrails hook', () => {
     'parallel git ::: reset',
     'parallel git ::: status ::: -s',
     'parallel git ::: status :::+ -s',
+    // The contrasts of the mapping options and the unknown option: without them the sources give one value per job, and each job is harmless.
+    'parallel git ::: reset --hard',
+    'parallel -k git ::: reset --hard',
+    'parallel -Z gzip ::: f',
+    'parallel --arg-sep ,, echo ,, hi',
+    // 64 combinations is the limit: every one is an argv of a job, and none is destructive.
+    'parallel echo ::: 1 2 3 4 5 6 7 8 ::: a b c d e f g h',
+    // A glob in the source of a program that is not git: the values are not read, and the command is not git.
+    'parallel gzip ::: *.log',
+    'sem gzip f',
     'parallel echo ::: A B ::: C D',
     "parallel sh -c ::: 'echo ok'",
     'parallel echo git ::: x',
