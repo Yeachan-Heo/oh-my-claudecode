@@ -6,7 +6,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -773,7 +773,12 @@ describe('jev-shadow: the sweep throttle marker replaced by a pipe after its che
 
   const oldMarker = (): string => {
     const marker = markerPath();
-    mkdirSync(join(dir, '.omc', 'state'), { recursive: true });
+    // The sweep refuses a $HOME/.omc or $HOME/.omc/state that the group can write (mode & 0o022). Under a 0002 umask mkdir
+    // leaves 0o775, so both are made 0o700 by mkdir and then chmod, which does not depend on the umask.
+    for (const sub of [join(dir, '.omc'), join(dir, '.omc', 'state')]) {
+      mkdirSync(sub, { mode: 0o700 });
+      chmodSync(sub, 0o700);
+    }
     writeFileSync(marker, '', 'utf8');
     const old = new Date(Date.now() - 2 * 3_600_000);
     utimesSync(marker, old, old);
