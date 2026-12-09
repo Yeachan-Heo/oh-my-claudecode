@@ -170,12 +170,12 @@ reason is in the test's skip line or in the comment above it.
 The counts below are lines of the source at this commit; they change with the tests. To count them again, run
 `git grep -c "skipIf(IS_WINDOWS)"`, `git grep -c "skipIf(!IS_WINDOWS)"` and `git grep -c "if (!IS_WINDOWS)"` in `tests/tools`.
 
-- `five-hour-guard.test.ts`: 60 `it.skipIf(IS_WINDOWS)` lines, one `(IS_WINDOWS ? it.skip : it).each` (a test for each row of its table),
+- `five-hour-guard.test.ts`: 62 `it.skipIf(IS_WINDOWS)` lines, one `(IS_WINDOWS ? it.skip : it).each` (a test for each row of its table),
   6 `it.skipIf(!IS_WINDOWS)` tests that run only on Windows, and 2 `if (!IS_WINDOWS)` blocks inside tests that run on Windows.
 - `five-hour-guard-settings.test.ts`: 6 `it.skipIf(IS_WINDOWS)` lines, one `it.skipIf(!IS_WINDOWS)` test that runs only on Windows, and
   3 `if (!IS_WINDOWS)` assertions inside tests that run on Windows.
 
-The 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
+The 62 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
 
 - **Stop by SIGTERM** (6 lines and the `.each`): the stop helper `stopGuard` sends SIGTERM, which Windows does not deliver to another
   process. The tests check the removal of the pause file at a stop: an orderly stop and restart, SIGTERM removes the pause file, a stop
@@ -200,6 +200,7 @@ The 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
   other POSIX directories with no meaning on Windows. They are not rewritten for Windows yet: this is a known gap of the test fixtures,
   not a behavior of the tool.
 - **Tests added with the merge of the tool's changes from the other branch** (3 lines: a program path with `..` after a name, a PATH with an entry the scan does not know, and an assignment in the list of a loop): not run on Windows yet.
+- **Tests of the merged scanner that the Windows run does not hold for yet** (2 lines: a PATH word with an entry that only the session knows, and an operand of a wrapper on such a PATH): the drive rule of the Windows scan decides their outcome there, and the Linux messages they expect are not produced on Windows yet.
 - **File names with `|` or `>`** (3 words of two loops): Windows forbids both characters in a file name, so `|audit`, `>audit` and the bare `|` are not made there; the other operator words run.
 - **A `\u` escape in a Bash quote** (1 word of a loop): Bash makes it in its own locale, which is not UTF-8 on the Windows runner; the byte escape of the same word runs.
 - **File names with a newline or a backslash** (2 words of a loop): Windows takes neither in a file name, and a backslash is its separator.

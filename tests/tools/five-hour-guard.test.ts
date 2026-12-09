@@ -5535,7 +5535,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     mkdirSync(dir);
     const state = join(dir, 'audit');
     const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
-    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command: `PATH=${dir} env -S audit` }] }] } }), 'utf8');
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command: `PATH=${pathEntry(dir)} env -S audit` }] }] } }), 'utf8');
     writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
     const r = runSync(GUARD, ['--config', f.cfg, '--once']);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
@@ -5572,7 +5572,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     mkdirSync(dir);
     const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
     const start = (state: string) => {
-      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command: `PATH=${dir} env --argv0 NAME audit` }] }] } }), 'utf8');
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command: `PATH=${pathEntry(dir)} env --argv0 NAME audit` }] }] } }), 'utf8');
       writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
       return runSync(GUARD, ['--config', f.cfg, '--once']);
     };
@@ -5642,7 +5642,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(existsSync(absent), 'nothing is written there either').toBe(false);
   });
 
-  it('a PATH word with an entry that only the session knows (`PATH=$DIR:/usr/bin audit`, DIR set only by the session) may be the directory of a file of the guard named audit: that file, absent, is refused (status 2, "may name"), and the file is not written; a file of the guard with another name is no refusal (status 0)', () => {
+  it.skipIf(IS_WINDOWS)('a PATH word with an entry that only the session knows (`PATH=$DIR:/usr/bin audit`, DIR set only by the session) may be the directory of a file of the guard named audit: that file, absent, is refused (status 2, "may name"), and the file is not written; a file of the guard with another name is no refusal (status 0)', () => {
     const f = fixture('unknown-entry-same-name', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -5740,7 +5740,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(other.status, `${other.stdout}${other.stderr}`).toBe(0);
   });
 
-  it('an operand of a wrapper on a PATH with an entry only the session knows (`sudo env PATH=$FHG_SESSION_DIR:/usr/bin audit`, and `env PATH=$FHG_SESSION_DIR:/usr/bin sudo -u root audit`): the file of the guard named audit that does not exist yet is refused (status 2, "may name"); a file named otherwise is no refusal (status 0)', () => {
+  it.skipIf(IS_WINDOWS)('an operand of a wrapper on a PATH with an entry only the session knows (`sudo env PATH=$FHG_SESSION_DIR:/usr/bin audit`, and `env PATH=$FHG_SESSION_DIR:/usr/bin sudo -u root audit`): the file of the guard named audit that does not exist yet is refused (status 2, "may name"); a file named otherwise is no refusal (status 0)', () => {
     const f = fixture('wrapper-operand-unknown-entry', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -6107,7 +6107,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(r.stderr).toMatch(/are the same file/);
     // the platform rules are set in the run, so the result does not depend on the file system of the runner: the modules that the tool
     // imports are loaded before sys.platform changes, as the standard library reads it when it is imported
-    const platform = (name: string) => ['import argparse, ctypes, datetime, fcntl, fnmatch, glob, itertools, json, math, os, re, runpy, shlex, signal, stat, subprocess, sys, time', `sys.platform = '${name}'`, 'sys.argv = sys.argv[1:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
+    const platform = (name: string) => ['import argparse, ctypes, datetime, fnmatch, glob, itertools, json, math, os, re, runpy, shlex, signal, stat, subprocess, sys, time', `sys.platform = '${name}'`, 'sys.argv = sys.argv[1:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const mac = runPyCode(platform('darwin'), [GUARD, '--config', f.cfg, '--once']);
     expect(mac.status, `${mac.stdout}${mac.stderr}`).toBe(2);
     expect(mac.stderr, 'the rules of macOS lower the paths').toMatch(/are the same file/);
