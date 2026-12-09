@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { existsSync } from 'fs';
 import { lstat, mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'fs/promises';
 import { join, resolve } from 'path';
 
@@ -4936,17 +4937,29 @@ describe('runtime v2 startup inbox dispatch', () => {
       instanceId: fixture.instanceId,
     });
     void recovery.finally(() => { settled = true; });
-    // The never-launched case runs out the 30s launched wait (and the startup waits around it) on the fake clock.
-    for (let step = 0; step < 2_000 && !settled; step += 1) {
-      await vi.advanceTimersByTimeAsync(100);
-      await flushRealIo();
+    // The recovery mostly waits on real file I/O, so the fake clock is moved by state, not by a step count:
+    // waitFor bounds each phase in real time and moves the fake clock 10ms per check.
+    if (exit === 'never-launched') {
+      // The run record is published just before the 30s launched wait; once that wait's poll timer is
+      // pending, one jump puts the clock past its deadline, and its next check ends it as a timeout.
+      await vi.waitFor(() => {
+        expect(settled).toBe(false);
+        const gateSpec = mocks.spawnWorkerInPane.mock.calls
+          .map(call => (call[2] as { envVars?: Record<string, string> } | undefined)?.envVars?.OMC_RECOVERY_GATE_SPEC)
+          .find((spec): spec is string => typeof spec === 'string');
+        const runPath = gateSpec ? (JSON.parse(gateSpec) as { runPath?: string }).runPath : undefined;
+        expect(runPath && existsSync(runPath)).toBe(true);
+        expect(vi.getTimerCount()).toBeGreaterThan(0);
+      }, { timeout: 10_000, interval: 10 });
+      await vi.advanceTimersByTimeAsync(30_000);
     }
+    await vi.waitFor(() => expect(settled).toBe(true), { timeout: 10_000, interval: 10 });
 
     await expect(recovery).resolves.toMatchObject({ outcome: 'failed', committed: false, error: 'runtime_owner_unavailable', message });
     expect(mocks.captureOwnedTeamPane).not.toHaveBeenCalled();
     expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
     expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
-  });
+  }, 20_000);
 
   it('relaunches the adopted task on a second recover after a grok known-error ended the first', async () => {
     let providerExited = false;
@@ -5514,6 +5527,69 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(mocks.captureOwnedTeamPane.mock.invocationCallOrder[0]).toBeLessThan(
       mocks.killOwnedWorkerPane.mock.invocationCallOrder[0],
     );
+  });
+
+  async function startGrokWorkerWhoseProviderExits(paneError: string, fixtureName: string) {
+    cwd = await mkdtempFixture(`omc-runtime-v2-grok-start-${fixtureName}-`);
+    await useActualModelContractLaunchBuilder();
+    mocks.autoStartupEvidence = false;
+    mocks.startupProviderExited.mockResolvedValue(true);
+    mocks.captureOwnedTeamPane.mockImplementation(async () => [
+      "$ 'env' OMC_WORKER_LAUNCH_SPEC_FILE='/x/launch-attempts/attempt-worker-1/bootstrap.json' '--worker-launch'",
+      paneError,
+      '$',
+    ].join('\n'));
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    return startTeamV2({
+      teamName: 'dispatch-team',
+      workerCount: 1,
+      agentTypes: ['grok'],
+      tasks: [{ subject: 'Dispatch test', description: `Grok provider exits at startup on ${fixtureName}` }],
+      cwd,
+    });
+  }
+
+  const GROK_KNOWN_START_ERRORS = [
+    { providerError: 'grok_not_signed_in', paneError: 'Error: Not signed in.' },
+    {
+      providerError: 'grok_model_unavailable',
+      paneError: 'Error: Couldn\'t create session: Invalid params: "Cannot use this model: nope. Available models: default"',
+    },
+  ] as const;
+
+  it.each(GROK_KNOWN_START_ERRORS)(
+    'reports $providerError for a grok worker whose provider exits on that known error during startup dispatch',
+    async ({ paneError, providerError }) => {
+      const runtime = await startGrokWorkerWhoseProviderExits(paneError, providerError);
+
+      expect(runtime.startupFailures).toEqual([
+        { worker: 'worker-1', reason: 'provider_exited', providerError },
+      ]);
+      expect(runtime.config.workers[0]?.assigned_tasks).toEqual([]);
+    },
+  );
+
+  it.each(GROK_KNOWN_START_ERRORS)(
+    'reads the pane of a grok worker whose provider exits on $providerError during startup dispatch before tearing it down',
+    async ({ paneError, providerError }) => {
+      await startGrokWorkerWhoseProviderExits(paneError, `${providerError}-capture-order`);
+
+      expect(mocks.captureOwnedTeamPane).toHaveBeenCalledTimes(1);
+      expect(mocks.captureOwnedTeamPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }), { joinWrappedLines: true });
+      expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+      expect(mocks.captureOwnedTeamPane.mock.invocationCallOrder[0]).toBeLessThan(
+        mocks.killOwnedWorkerPane.mock.invocationCallOrder[0],
+      );
+    },
+  );
+
+  it('reports a bare provider_exited for a grok worker whose provider exits during startup dispatch on an unknown error', async () => {
+    const runtime = await startGrokWorkerWhoseProviderExits('Error: connection reset by peer', 'unknown-error');
+
+    expect(runtime.startupFailures).toEqual([
+      { worker: 'worker-1', reason: 'provider_exited' },
+    ]);
+    expect(mocks.captureOwnedTeamPane).toHaveBeenCalledTimes(1);
   });
 
 
