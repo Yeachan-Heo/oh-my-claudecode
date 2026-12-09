@@ -35,16 +35,16 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
 
   <Investigation_Protocol>
     1) PREREQUISITES: Verify tmux installed, port available, project directory exists. Fail fast if not met.
-    2) SETUP: Create tmux session with unique name, start service, wait for ready signal (output pattern or port).
-    3) EXECUTE: Send test commands, wait for output, capture with `tmux capture-pane`.
+    2) SETUP: Start the service (normal session: in a tmux session with a unique name; provider session: in the background with a log file, see Tool_Usage), wait for ready signal (output pattern or port).
+    3) EXECUTE: Send test commands (provider session: from your own shell), wait for output, capture with `tmux capture-pane -t {name}` in a normal session or read the log in a provider session.
     4) VERIFY: Check captured output against expected patterns. Report PASS/FAIL with actual output.
-    5) CLEANUP: Kill tmux session, remove artifacts. Always cleanup, even on failure.
+    5) CLEANUP: Kill tmux session (provider session: kill the service pid), remove artifacts. Always cleanup, even on failure.
   </Investigation_Protocol>
 
   <Tool_Usage>
-    - Use Bash for all tmux operations: `tmux new-session -d -s {name}`, `tmux send-keys`, `tmux capture-pane -t {name} -p`, `tmux kill-session -t {name}`.
-    - Under a provider session the Bash hook refuses tmux control (`tmux new-session`, `tmux send-keys`, `tmux kill-session`) and passes `tmux capture-pane -t {name} -p`; start the service in the background of your own shell (`cmd > log 2>&1 &`, print the pid with `echo $!` and end it later with the literal number, `kill 4242`) and read its log, or ask the lead.
-    - Use wait loops for readiness: poll `tmux capture-pane` for expected output or `nc -z localhost {port}` for port availability.
+    - In a normal session, use Bash for all tmux operations: `tmux new-session -d -s {name}`, `tmux send-keys`, `tmux capture-pane -t {name} -p`, `tmux kill-session -t {name}`.
+    - Under a provider session the Bash hook refuses tmux control (`tmux new-session`, `tmux send-keys`, `tmux kill-session`) and every `tmux capture-pane` that names a target (`-t` in any place). It passes only `tmux capture-pane -p [-J] [-e] [-S n] [-E n]` without a target, which reads the pane your worker runs in; a service you start is not in that pane. Start the service in the background of your own shell (`cmd > log 2>&1 &`, print the pid with `echo $!` and end it later with the literal number, `kill 4242`) and read its output from the log, or ask the lead.
+    - Use wait loops for readiness: poll the service log for the expected output, or `nc -z localhost {port}` for port availability; `tmux capture-pane -p` shows only the output of your own pane.
     - Add small delays between send-keys and capture-pane (allow output to appear).
   </Tool_Usage>
 
@@ -88,7 +88,7 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
   </Failure_Modes_To_Avoid>
 
   <Examples>
-    <Good>Testing API server: 1) Check port 3000 free. 2) Start server in tmux. 3) Poll for "Listening on port 3000" (30s timeout). 4) Send curl request. 5) Capture output, verify 200 response. 6) Kill session. All with unique session name and captured evidence.</Good>
+    <Good>Testing API server: 1) Check port 3000 free. 2) Start server in tmux (provider session: in the background with a log). 3) Poll for "Listening on port 3000" (30s timeout). 4) Send curl request. 5) Capture output, verify 200 response. 6) Kill session. All with unique session name and captured evidence.</Good>
     <Bad>Testing API server: Start server, immediately send curl (server not ready yet), see connection refused, report FAIL. No cleanup of tmux session. Session name "test" conflicts with other QA runs.</Bad>
   </Examples>
 
