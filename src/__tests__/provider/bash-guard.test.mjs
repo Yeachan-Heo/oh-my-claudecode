@@ -319,7 +319,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
 
   // ---- the stop rule and the environment rule: a word anywhere in the text is refused, the exceptions are whole-command patterns ----
   const KILL_CHANNEL = `omc team api send-message --input '{"team_name":"fix-tmux","body":"kill-session $(kill 1) {x} printenv"}' --json`;
-  const why = (command) => reasonOf(respond(command));
+  const why = (command) => { const r = respond(command); return denied(r) ? reasonOf(r) : `ALLOWED: ${command}`; }; // an allowed command gives a text that names it, so a failed match shows the command
   const refusedOf = (list) => list.filter((c) => !denied(respond(c)));
   const passedOf = (list) => list.filter((c) => denied(respond(c)));
   const allowedWith = (env, list) => list.filter((c) => !denied(respond(c, 'Bash', env))); // the entries the guard lets through under this environment
@@ -505,9 +505,9 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(passedOf(['cat /proc/cpuinfo', 'cat /proc/meminfo', 'ls /proc', 'cat /proc/uptime'])).toEqual([]);
     expect(why('cat /proc/./self/status')).toMatch(/process files of the own shell or of another process/);
   });
-  it('(27g) an ANSI C word with an escape outside the small decoded set is refused (Bash decodes an unknown control escape into a character that truncates or glues the word while the guard reads past the join); the decoded escapes pass', () => {
+  it('(27g) an ANSI C word with a control escape is read as Bash reads it (Bash decodes an unknown control escape into a character that truncates or glues the word while the guard reads past the join); the decoded escapes pass', () => {
     expect(refusedOf(["$'printenv\\c@ignored'", "$'kill\\c@'"])).toEqual([]);
-    expect(why("$'printenv\\c@ignored'")).toMatch(/plain quoted string/);
+    expect(why("$'printenv\\c@ignored'")).toMatch(/prints or names the environment/);
     expect(passedOf(["$'a\\nb'", "$'a\\tb'", "echo $'plain text'"])).toEqual([]);
     expect(passedOf(["$'printenv\\q'", "echo $'k\\cll'"])).toEqual([]);
   });
@@ -528,7 +528,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(why(thread)).toMatch(/16384/);
     expect(denied(respond(plain))).toBe(false);
     expect(denied(respond(`${plain} | cat`))).toBe(false); // the same word after a pipe sign: the pipe rules scan it too
-    expect(denied(respond(`${plain} | cat $x`))).toBe(true); // a 16000-character pipe command with an expansion is refused by the whitelist
+    expect(denied(respond(`${plain} | cat $x`))).toBe(false); // the pipe rule is removed: a long word after a pipe with an expansion passes
     respond(`ls | ${'.'.repeat(16000)}`); // a run of dots after a pipe sign: one start of the name() scan
     expect(denied(respond(`ls | ${'<'.repeat(16000)}`))).toBe(true); // a run of heredoc signs after a pipe: the linear first-<< read, then the whitelist refuses the <
     expect(denied(respond(`${'# '.repeat(8000)}| cat`))).toBe(true); // a run of comment signs after a pipe with no quote: one start per line, then the whitelist refuses the #

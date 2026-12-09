@@ -482,7 +482,7 @@ function reason(command, config = guardConfig(), depth = 0) {
     const stop = stopTextDenial(raw, plain, plainWin); if (stop) return stop;
     const proc = procProcessDenial(plain) || groupPathDenial(plain); if (proc) return proc; // the process files of /proc/self, /proc/thread-self and /proc/<pid>, by name, also through a brace group with a slash
     if (/(?<![\w.-])enable\s+(?:[^;&|\n]*\s)?-[A-Za-z]*f|command_not_found_handle/.test(plain)) return 'enable -f loads a builtin from a library and command_not_found_handle runs code for every unknown command; the guard cannot read that code, so it refuses it; instead call the program by its path';
-    const program = programDenial(plain); if (program) return program; // a program word that a glob, a brace or an expansion spells as kill, tmux, env or the like
+    const program = programDenial(plain); if (program) return program; const anywhere = builtWordDenial(plain); if (anywhere) return anywhere; // a glob or a brace that spells a stop or environment word is refused in any position: echo 1 > /sys/fs/cgroup/cgroup.k?ll writes cgroup.kill // a program word that a glob, a brace or an expansion spells as kill, tmux, env or the like
   }
   // Only the rule that finds `claude` at the start of a statement reads the text without the message of git commit/tag (-m/-F/-C): a message line that starts with a blocked name is no command.
   // Every rule above reads the whole text, message included.
