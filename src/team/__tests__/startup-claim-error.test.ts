@@ -84,7 +84,9 @@ describe('claimErrorLineFromPane', () => {
   });
 });
 
-const LAUNCH = "$ 'env' OMC_WORKER_LAUNCH_SPEC_FILE='/state/launch-attempts/a/bootstrap.json' '/bin/zsh' '-lc' '--worker-launch'";
+const ATTEMPT = '6f1c2a9e-8d4b-4c3a-9e2f-1a2b3c4d5e6f';
+const OLDER_ATTEMPT = '0b9d8c7e-1f2a-4b3c-8d4e-5f6a7b8c9d0e';
+const LAUNCH = `$ 'env' OMC_WORKER_LAUNCH_SPEC_FILE='/state/launch-attempts/${ATTEMPT}/bootstrap.json' '/bin/zsh' '-lc' '--worker-launch'`;
 
 describe('providerExitErrorFromPane', () => {
   it('reports a grok sign-in failure as a fixed code', () => {
@@ -95,46 +97,71 @@ describe('providerExitErrorFromPane', () => {
       'Alternatively, set the XAI_API_KEY environment variable or run `grok login` on a machine with a browser.',
       '$',
     ].join('\n');
-    expect(providerExitErrorFromPane('grok', captured)).toBe('grok_not_signed_in');
+    expect(providerExitErrorFromPane('grok', ATTEMPT, captured)).toBe('grok_not_signed_in');
   });
 
   it('reports a rejected grok model as a fixed code without echoing the pane text', () => {
     const captured = `${LAUNCH}\nError: Couldn't create session: Invalid params: "Cannot use this model: no-such-model. Available models: default, grok-4.7-low"\n$`;
-    expect(providerExitErrorFromPane('grok', captured)).toBe('grok_model_unavailable');
+    expect(providerExitErrorFromPane('grok', ATTEMPT, captured)).toBe('grok_model_unavailable');
   });
 
   it('classifies only the last Error: line, not an earlier mention or an earlier error', () => {
-    expect(providerExitErrorFromPane('grok', `${LAUNCH}\nThe docs say "Not signed in" means run grok login\n$`)).toBeUndefined();
-    expect(providerExitErrorFromPane('grok', `${LAUNCH}\nError: Not signed in.\nError: connection reset by peer\n$`)).toBeUndefined();
+    expect(providerExitErrorFromPane('grok', ATTEMPT, `${LAUNCH}\nThe docs say "Not signed in" means run grok login\n$`)).toBeUndefined();
+    expect(providerExitErrorFromPane('grok', ATTEMPT, `${LAUNCH}\nError: Not signed in.\nError: connection reset by peer\n$`)).toBeUndefined();
   });
 
   it('ignores an error printed before the last launch command', () => {
     // An earlier command in the same pane, then this launch, whose provider failed in an unknown way.
     const captured = ['$ grok -p hi', 'Error: Not signed in.', `${LAUNCH}`, 'fatal: connection refused', '$'].join('\n');
-    expect(providerExitErrorFromPane('grok', captured)).toBeUndefined();
+    expect(providerExitErrorFromPane('grok', ATTEMPT, captured)).toBeUndefined();
     // Without the launch command in view, nothing is attributed to this provider.
-    expect(providerExitErrorFromPane('grok', 'Error: Not signed in.\n$')).toBeUndefined();
+    expect(providerExitErrorFromPane('grok', ATTEMPT, 'Error: Not signed in.\n$')).toBeUndefined();
+  });
+
+  it('classifies a native Windows launch, which types only the attempt wrapper path', () => {
+    const captured = [
+      `C:\\repo>.omc\\state\\team\\t\\workers\\worker-1\\launch-attempts\\${ATTEMPT}\\launch.cmd`,
+      'Error: Not signed in.',
+      'C:\\repo>',
+    ].join('\r\n');
+    expect(providerExitErrorFromPane('grok', ATTEMPT, captured)).toBe('grok_not_signed_in');
+  });
+
+  it('finds the attempt id split across two pane rows by an unjoined wrap', () => {
+    const captured = [
+      `$ 'env' OMC_WORKER_LAUNCH_SPEC_FILE='/state/launch-attempts/${ATTEMPT.slice(0, 10)}`,
+      `${ATTEMPT.slice(10)}/bootstrap.json' '--worker-launch'`,
+      'Error: Not signed in.',
+    ].join('\n');
+    expect(providerExitErrorFromPane('grok', ATTEMPT, captured)).toBe('grok_not_signed_in');
+  });
+
+  it('attributes nothing to this attempt from an older attempt in the same pane', () => {
+    const older = LAUNCH.replace(ATTEMPT, OLDER_ATTEMPT);
+    expect(providerExitErrorFromPane('grok', ATTEMPT, `${older}\nError: Not signed in.\n$`)).toBeUndefined();
+    // This attempt's launch after the older one's error: only output after this launch counts.
+    expect(providerExitErrorFromPane('grok', ATTEMPT, `${older}\nError: Not signed in.\n${LAUNCH}\nfatal: boom\n$`)).toBeUndefined();
   });
 
   it('reports nothing for an unknown error or a provider without known errors', () => {
-    expect(providerExitErrorFromPane('grok', `${LAUNCH}\nError: something else went wrong\n$`)).toBeUndefined();
-    expect(providerExitErrorFromPane('gemini', `${LAUNCH}\nError: Not signed in.`)).toBeUndefined();
+    expect(providerExitErrorFromPane('grok', ATTEMPT, `${LAUNCH}\nError: something else went wrong\n$`)).toBeUndefined();
+    expect(providerExitErrorFromPane('gemini', ATTEMPT, `${LAUNCH}\nError: Not signed in.`)).toBeUndefined();
   });
 });
 
 describe('readProviderExitError', () => {
   it('does not read the pane of a provider without known errors', async () => {
     const capture = vi.fn(async () => `${LAUNCH}\nError: Not signed in.`);
-    await expect(readProviderExitError('codex', capture)).resolves.toBeUndefined();
+    await expect(readProviderExitError('codex', ATTEMPT, capture)).resolves.toBeUndefined();
     expect(capture).not.toHaveBeenCalled();
   });
 
   it('gives up on a capture that never answers', async () => {
     const capture = vi.fn(() => new Promise<string>(() => undefined));
-    await expect(readProviderExitError('grok', capture, 20)).resolves.toBeUndefined();
+    await expect(readProviderExitError('grok', ATTEMPT, capture, 20)).resolves.toBeUndefined();
   });
 
   it('answers nothing for a capture that fails', async () => {
-    await expect(readProviderExitError('grok', async () => { throw new Error('boom'); })).resolves.toBeUndefined();
+    await expect(readProviderExitError('grok', ATTEMPT, async () => { throw new Error('boom'); })).resolves.toBeUndefined();
   });
 });

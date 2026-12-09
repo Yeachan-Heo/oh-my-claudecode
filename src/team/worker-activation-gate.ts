@@ -50,15 +50,20 @@ async function writeAtomic(path: string, value: object): Promise<void> {
   await rename(temporary, path);
 }
 
-export async function waitForRecoveryGateRecord(path: string, expected: Omit<GateRecord, 'written_at'>, timeoutMs: number, pollIntervalMs = 100): Promise<boolean> {
+/** Waits for the record at `path`; a matching record at `stopPath` (the gate's terminal record) ends the wait unmet. */
+export async function waitForRecoveryGateRecord(path: string, expected: Omit<GateRecord, 'written_at'>, timeoutMs: number, pollIntervalMs = 100, stopPath?: string): Promise<boolean> {
+  const matches = async (recordPath: string): Promise<boolean> => {
+    try {
+      const value = JSON.parse(await readFile(recordPath, 'utf8')) as Partial<GateRecord>;
+      return value.recovery_id === expected.recovery_id && value.worker_name === expected.worker_name
+        && value.replacement_generation === expected.replacement_generation && value.pane_attempt_id === expected.pane_attempt_id
+        && value.launch_attempt_id === expected.launch_attempt_id && value.launch_nonce === expected.launch_nonce;
+    } catch { return false; /* absent or incomplete publication; keep waiting */ }
+  };
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    try {
-      const value = JSON.parse(await readFile(path, 'utf8')) as Partial<GateRecord>;
-      if (value.recovery_id === expected.recovery_id && value.worker_name === expected.worker_name
-        && value.replacement_generation === expected.replacement_generation && value.pane_attempt_id === expected.pane_attempt_id
-        && value.launch_attempt_id === expected.launch_attempt_id && value.launch_nonce === expected.launch_nonce) return true;
-    } catch { /* absent or incomplete publication; keep waiting */ }
+    if (await matches(path)) return true;
+    if (stopPath && await matches(stopPath)) return false;
     await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
   }
   return false;

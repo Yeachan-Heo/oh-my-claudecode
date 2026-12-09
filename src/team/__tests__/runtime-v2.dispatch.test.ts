@@ -174,6 +174,9 @@ const mocks = vi.hoisted(() => {
     spawnSync: vi.fn((..._args: Parameters<typeof import('node:child_process').spawnSync>): Pick<ReturnType<typeof import('node:child_process').spawnSync>, 'status'> => ({ status: 0 })),
     tmuxExecAsync: vi.fn(),
     autoStartupEvidence: true,
+    // How the fake recovery gate publishes its provider: launched (live), exited before its first
+    // liveness check (terminal record only), or launched but already dead.
+    recoveryGateExit: 'none' as 'none' | 'before-launched' | 'after-launched',
     nextStartupTaskId: 1,
     nextSplitPaneId: 2,
     cmuxSplitPaneId: null as string | null,
@@ -1092,6 +1095,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     });
     mocks.spawnWorkerInPane.mockResolvedValue(undefined);
     mocks.autoStartupEvidence = true;
+    mocks.recoveryGateExit = 'none';
     mocks.nextStartupTaskId = 1;
     mocks.nextSplitPaneId = 2;
     mocks.cmuxSplitPaneId = null;
@@ -1214,11 +1218,21 @@ describe('runtime v2 startup inbox dispatch', () => {
         await mkdir(join(gate.readyPath, '..'), { recursive: true });
         await writeFile(gate.readyPath, JSON.stringify(launchAttempt), 'utf8');
         await writeFile(`${gate.readyPath}.adoption-ready`, JSON.stringify(launchAttempt), 'utf8');
-        await writeFile(`${gate.runPath}.launched`, JSON.stringify({
-          ...launchAttempt,
-          provider_pid: process.pid,
-          provider_start_identity: 'fixture-provider-start',
-        }), 'utf8');
+        if (mocks.recoveryGateExit === 'before-launched') {
+          await writeFile(`${gate.runPath}.terminal`, JSON.stringify({
+            ...launchAttempt,
+            outcome: 'exit',
+            exit_code: 1,
+          }), 'utf8');
+        } else {
+          await writeFile(`${gate.runPath}.launched`, JSON.stringify({
+            ...launchAttempt,
+            provider_pid: process.pid,
+            provider_start_identity: mocks.recoveryGateExit === 'after-launched'
+              ? 'exited-provider-start'
+              : 'fixture-provider-start',
+          }), 'utf8');
+        }
 
         const manifestPath = absPath(cwd, TeamPaths.manifest(config.teamName));
         const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
@@ -4813,7 +4827,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     let providerExited = false;
     mocks.probeStartupPaneActivity.mockImplementation(async () => (providerExited ? 'dead' : 'busy'));
     mocks.captureOwnedTeamPane.mockImplementation(async () => [
-      "$ 'env' OMC_WORKER_LAUNCH_SPEC_FILE='/x/bootstrap.json' '--worker-launch'",
+      "$ 'env' OMC_WORKER_LAUNCH_SPEC_FILE='/x/launch-attempts/attempt-worker-1/bootstrap.json' '--worker-launch'",
       'Error: Couldn\'t create session: Invalid params: "Cannot use this model: nope. Available models: default"',
       '$',
     ].join('\n'));
@@ -4834,6 +4848,109 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(config.active_recovery).toBeUndefined();
     // The replacement pane is torn down, so a later recover (after fixing the model) relaunches the worker.
     expect(mocks.killOwnedWorkerPane).toHaveBeenCalled();
+  });
+
+  it.each([
+    ['before-launched', 'Error: Not signed in.', 'worker_startup_not_ready', 'worker_startup_not_ready:provider_exited:grok_not_signed_in'],
+    ['after-launched', 'Error: Not signed in.', 'worker_startup_not_ready', 'worker_startup_not_ready:provider_exited:grok_not_signed_in'],
+    ['before-launched', 'Error: connection reset by peer', 'runtime_owner_unavailable', 'startup_ack_timeout'],
+  ] as const)('ends a grok recovery whose provider exits %s on "%s" with %s', async (exit, paneError, error, message) => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    cwd = await mkdtempFixture(`omc-runtime-v2-owner-grok-${exit}-`);
+    mocks.autoStartupEvidence = false;
+    mocks.recoveryGateExit = exit;
+    const contract = await vi.importActual<typeof import('../model-contract.js')>('../model-contract.js');
+    modelContractMocks.isPromptModeAgent.mockImplementation(contract.isPromptModeAgent);
+    const fixture = await seedOwnerRecoveryFixture('grok', exit);
+    await seedOwnedRecoveryTask(fixture.teamName);
+    configureOwnerPaneLifecycle();
+    mocks.captureOwnedTeamPane.mockImplementation(async () => [
+      "$ 'env' OMC_WORKER_LAUNCH_SPEC_FILE='/x/launch-attempts/attempt-worker-1/bootstrap.json' '--worker-launch'",
+      paneError,
+      '$',
+    ].join('\n'));
+
+    const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+    const startedAt = Date.now();
+    let settledAt: number | undefined;
+    const recovery = executeRecoverDeadWorkerV2Owner({
+      teamName: fixture.teamName,
+      cwd,
+      workerName: 'worker-1',
+      requestId: fixture.requestId,
+      instanceId: fixture.instanceId,
+    });
+    void recovery.finally(() => { settledAt = Date.now(); });
+    // waitFor moves the fake clock 10ms per check, so it reaches at most 20s: the 30s launched wait must end
+    // at the gate's terminal record.
+    await vi.waitFor(() => expect(settledAt).toBeDefined(), { timeout: 20_000, interval: 10 });
+
+    expect(settledAt! - startedAt).toBeLessThan(30_000);
+    await expect(recovery).resolves.toMatchObject({ outcome: 'failed', committed: false, error, message });
+    expect(mocks.startupProviderExited).not.toHaveBeenCalled();
+    if (error === 'worker_startup_not_ready') {
+      expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+        kind: 'final',
+        outcome: 'failed',
+        result: { error, message },
+      });
+      const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
+      expect(config.active_recovery).toBeUndefined();
+      expect(mocks.killOwnedWorkerPane).toHaveBeenCalled();
+    } else {
+      // An unknown exit stays a transient owner failure, as before.
+      expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
+    }
+  });
+
+  it('relaunches the adopted task on a second recover after a grok known-error ended the first', async () => {
+    let providerExited = false;
+    mocks.probeStartupPaneActivity.mockImplementation(async () => (providerExited ? 'dead' : 'busy'));
+    mocks.captureOwnedTeamPane.mockImplementation(async () => [
+      "$ 'env' OMC_WORKER_LAUNCH_SPEC_FILE='/x/launch-attempts/attempt-worker-1/bootstrap.json' '--worker-launch'",
+      'Error: Not signed in.',
+      '$',
+    ].join('\n'));
+    const { fixture, recovery } = await startGrokOwnerRecovery('second-recover', () => providerExited);
+    setTimeout(() => { providerExited = true; }, 2_000);
+    await vi.advanceTimersByTimeAsync(2_500);
+    const message = 'worker_startup_not_ready:provider_exited:grok_not_signed_in';
+    await expect(recovery).resolves.toMatchObject({ error: 'worker_startup_not_ready', message });
+    // The first recovery adopted task 1 under a new claim token; its replacement wrote no checkpoint of its own.
+    const adopted = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+    expect(adopted).toMatchObject({ owner: 'worker-1', recovery_adoption: { recovery_id: fixture.recoveryId } });
+    expect(adopted.claim.token).not.toBe('owned-claim-token');
+
+    // The replacement's provider is dead too: the second recover resumes from the checkpoint the first adopted.
+    launchMocks.observeWorkerLaunchProvider.mockResolvedValue('dead');
+    const secondRequestId = 'owner-grok-second-recover-request-2';
+    const secondRecoveryId = 'owner-grok-second-recover-recovery-2';
+    reserveRecoveryRequest(cwd, secondRequestId, {
+      operation: 'recover-worker',
+      workspaceHash: createHash('sha256').update(cwd).digest('hex'),
+      teamName: fixture.teamName,
+      workerName: 'worker-1',
+      instanceId: fixture.instanceId,
+    }, secondRecoveryId);
+    const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+    const second = executeRecoverDeadWorkerV2Owner({
+      teamName: fixture.teamName,
+      cwd,
+      workerName: 'worker-1',
+      requestId: secondRequestId,
+      instanceId: fixture.instanceId,
+    });
+    await vi.advanceTimersByTimeAsync(2_500);
+
+    const result = await second;
+    expect(result).not.toMatchObject({ error: 'recovery_checkpoint_missing' });
+    expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_startup_not_ready', message });
+    const readopted = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+    expect(readopted.recovery_adoption).toMatchObject({
+      recovery_id: secondRecoveryId,
+      checkpoint_path: adopted.recovery_adoption.checkpoint_path,
+      continuation_sequence: 1,
+    });
   });
 
   it.each(['codex', 'cursor'] as const)(

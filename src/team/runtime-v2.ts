@@ -243,6 +243,7 @@ import {
 import {
   readTaskRecoveryCheckpoint,
   selectTaskRecoveryCheckpoint,
+  taskRecoveryClaimTokenHash,
 } from "./task-recovery-checkpoint.js";
 import { withProcessIdentityFileLock } from "./process-identity-lock.js";
 import {
@@ -2515,8 +2516,10 @@ async function spawnV2Worker(
         : undefined;
     const providerError =
       dispatchOutcome.reason === "provider_exited"
-        ? await readProviderExitError(opts.agentType, () =>
-            captureOwnedTeamPane(ownership, { joinWrappedLines: true }),
+        ? await readProviderExitError(
+            opts.agentType,
+            startupContext.attempt.attempt_id,
+            () => captureOwnedTeamPane(ownership, { joinWrappedLines: true }),
           )
         : undefined;
     try {
@@ -4081,12 +4084,48 @@ async function hasBootstrapActiveRecoveryEvidence(
       checkpoint.checkpoint.team_name !== teamName ||
       checkpoint.checkpoint.task_id !== task.id ||
       checkpoint.checkpoint.worker_name !== verified.old_owner ||
-      checkpoint.checkpoint.task_version !== verified.old_task_version ||
-      checkpoint.checkpoint.claim_token !== verified.old_claim_token ||
       checkpoint.checkpoint.sequence !== verified.continuation_sequence ||
       checkpoint.checkpoint.resume_payload_hash !== verified.checkpoint_hash
     )
       return false;
+    if (
+      checkpoint.checkpoint.task_version !== verified.old_task_version ||
+      checkpoint.checkpoint.claim_token !== verified.old_claim_token
+    ) {
+      // An adopted claim with no checkpoint of its own was requeued from the adoption's checkpoint, which
+      // carries the earlier claim. The sidecar's adopted_from records that adoption (adopting this requeue
+      // overwrites recovery_adoption) and must name this checkpoint and its own claim. The reselect still
+      // proves the requeued claim has no checkpoint of its own; while pending it also checks the live adoption.
+      const from = verified.adopted_from;
+      if (
+        !from ||
+        from.checkpoint_path !== verified.checkpoint_path ||
+        from.checkpoint_hash !== verified.checkpoint_hash ||
+        from.continuation_sequence !== verified.continuation_sequence ||
+        from.claim_token_hash !==
+          taskRecoveryClaimTokenHash(checkpoint.checkpoint.claim_token) ||
+        from.task_version !== checkpoint.checkpoint.task_version ||
+        (!!task.recovery_reservation &&
+          task.recovery_adoption?.recovery_id !== from.recovery_id)
+      )
+        return false;
+      const reselected = await selectTaskRecoveryCheckpoint(
+        teamName,
+        {
+          ...task,
+          owner: verified.old_owner,
+          claim: {
+            owner: verified.old_owner,
+            token: verified.old_claim_token,
+            leased_until: verified.old_claim_leased_until,
+          },
+          version: verified.old_task_version,
+        },
+        cwd,
+      );
+      if (!reselected.ok || reselected.path !== verified.checkpoint_path)
+        return false;
+    }
   }
   for (const task of untouchedClaims) {
     const checkpoint = await selectTaskRecoveryCheckpoint(
@@ -5845,6 +5884,44 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           launch_nonce: startupContext.attempt.nonce,
           written_at: new Date().toISOString(),
         };
+        // A known provider error (an unknown model, no sign-in) fails every retry the same way. Wherever the
+        // provider is found gone, it ends the recovery as not ready, which tears the replacement down and
+        // persists the final result, so the recover-worker caller reads the code instead of timing out on a
+        // retried transient failure. An unknown exit keeps its own failure.
+        const failStartup = async (failure: string, providerGone: boolean): Promise<never> => {
+          const providerError = providerGone
+            ? await readProviderExitError(
+                pending.agentType,
+                startupContext.attempt.attempt_id,
+                () => captureOwnedTeamPane(pending.ownership, { joinWrappedLines: true }),
+              )
+            : undefined;
+          if (providerError)
+            failure = `worker_startup_not_ready:provider_exited:${providerError}`;
+          if (failure.startsWith("worker_startup_not_ready:")) {
+            // This failure is final, so a later recover (new request) must
+            // find the worker dead and relaunch it, not confirm the not-ready
+            // pane as already running. The launch-attempt fence is released
+            // here, which provider cleanup needs. Unverified cleanup is
+            // recorded by cleanupRecoveryPaneAttempt and does not reopen the
+            // retry loop.
+            await withTeamInstanceLifecycleLock(
+              instance.cwd,
+              instance.team_name,
+              async () => {
+                await assertTeamInstanceUnderLock(instance);
+                await cleanupRecoveryPaneAttempt(
+                  input,
+                  recoveryId,
+                  pending,
+                  failure,
+                );
+              },
+            ).catch(() => undefined);
+            pendingRecoveryPanes.delete(sagaInput.recoveryId);
+          }
+          throw new Error(failure);
+        };
         const launchedPath = `${pending.gate.runPath}.launched`;
         let launched = await waitForRecoveryGateRecord(
           launchedPath,
@@ -5867,13 +5944,22 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           );
           if (!runPublished.ok || !runPublished.value)
             throw new Error("worker_activation_failed");
+          // A provider that exits before the gate's first liveness check never
+          // reports launched; the gate's terminal record ends the wait early.
           launched = await waitForRecoveryGateRecord(
             launchedPath,
             record,
             30_000,
+            100,
+            `${pending.gate.runPath}.terminal`,
           );
         }
-        if (!launched) throw new Error("startup_ack_timeout");
+        // A superseded attempt fails without classifying or tearing down: its pane is no longer this attempt's to end.
+        if (!launched) {
+          if (!(await isWorkerLaunchAttemptCurrent(startupContext.attempt)))
+            throw new Error("worker_activation_failed");
+          await failStartup("startup_ack_timeout", true);
+        }
         let providerLive = false;
         try {
           const launchedRecord = JSON.parse(
@@ -5898,13 +5984,11 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         } catch {
           /* malformed or stale provider-start evidence fails closed */
         }
-        if (!providerLive) throw new Error("worker_activation_failed");
-        if (
-          !(await isWorkerLaunchAttemptCurrent(startupContext.attempt)) ||
-          (await getOwnedWorkerLiveness(pending.ownership)) !== "alive"
-        ) {
+        if (!(await isWorkerLaunchAttemptCurrent(startupContext.attempt)))
           throw new Error("worker_activation_failed");
-        }
+        if (!providerLive) await failStartup("worker_activation_failed", true);
+        if ((await getOwnedWorkerLiveness(pending.ownership)) !== "alive")
+          await failStartup("worker_activation_failed", true);
         const effects = await withWorkerLaunchAttemptFence(
           startupContext.attempt,
           async () => {
@@ -6016,43 +6100,11 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           },
         );
         if (!effects.ok) throw new Error("worker_activation_failed");
-        if (!effects.value.ok) {
-          let failure = effects.value.error;
-          if (failure === "provider_exited") {
-            // A known provider error (an unknown model, no sign-in) fails every retry the same way. It ends
-            // the recovery as not ready, which tears the replacement down and persists the final result, so
-            // the recover-worker caller reads the code instead of timing out on a retried transient failure.
-            const providerError = await readProviderExitError(
-              pending.agentType,
-              () => captureOwnedTeamPane(pending.ownership, { joinWrappedLines: true }),
-            );
-            if (providerError)
-              failure = `worker_startup_not_ready:provider_exited:${providerError}`;
-          }
-          if (failure.startsWith("worker_startup_not_ready:")) {
-            // This failure is final, so a later recover (new request) must
-            // find the worker dead and relaunch it, not confirm the not-ready
-            // pane as already running. The launch-attempt fence is released
-            // here, which provider cleanup needs. Unverified cleanup is
-            // recorded by cleanupRecoveryPaneAttempt and does not reopen the
-            // retry loop.
-            await withTeamInstanceLifecycleLock(
-              instance.cwd,
-              instance.team_name,
-              async () => {
-                await assertTeamInstanceUnderLock(instance);
-                await cleanupRecoveryPaneAttempt(
-                  input,
-                  recoveryId,
-                  pending,
-                  failure,
-                );
-              },
-            ).catch(() => undefined);
-            pendingRecoveryPanes.delete(sagaInput.recoveryId);
-          }
-          throw new Error(failure);
-        }
+        if (!effects.value.ok)
+          await failStartup(
+            effects.value.error,
+            effects.value.error === "provider_exited",
+          );
         pendingRecoveryPanes.delete(sagaInput.recoveryId);
       },
       killAttemptPane: async (paneAttemptId) => {
@@ -9717,7 +9769,7 @@ export async function shutdownTeamV2(
         attempt = loaded;
         waitAttempts.set(worker.name, attempt);
       }
-      if ((await observeWorkerLaunchProvider(attempt)) !== "dead") return false;
+      if ((await observeWorkerLaunchProvider(attempt, deadline)) !== "dead") return false;
       // readShutdownAck answers null for a missing file and for a failed read alike. Only a proven
       // absence, checked after the provider is dead (so no ack can follow), stops the wait: a read error,
       // a partial write or a stale ack keeps waiting for the ack, as before.
@@ -9778,7 +9830,7 @@ export async function shutdownTeamV2(
     }
     throw new Error(`shutdown_rejected:${detail}`);
   };
-  // Resolves null once the wait deadline passes, so neither a probe nor the poll interval runs past it.
+  // Resolves null once the wait deadline passes, so a probe that does not stop at the deadline itself does not hold the wait past it.
   const untilDeadline = <T,>(work: Promise<T>): Promise<T | null> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const expired = new Promise<null>((resolve) => {
@@ -9803,10 +9855,10 @@ export async function shutdownTeamV2(
       });
     }
     if (allWorkersDone()) break;
-    await untilDeadline(new Promise((r) => setTimeout(r, 2_000)));
+    await new Promise((r) => setTimeout(r, Math.min(2_000, Math.max(0, deadline - Date.now()))));
   }
   // An ack written after the last read of the wait (while a probe or the poll interval ran) is read once more before any worker is
-  // terminated: a rejection that arrived within the timeout must still stop a normal shutdown.
+  // terminated: a rejection on disk by this final read stops a normal shutdown, even one written just past the deadline.
   if (timeoutMs > 0 && !allWorkersDone()) {
     await readPendingAcks();
     await stopOnRejection();

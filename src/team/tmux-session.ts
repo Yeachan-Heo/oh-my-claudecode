@@ -983,8 +983,12 @@ export function providerForTeamTarget(
 
 async function cmuxExecAsync(
   args: string[],
+  timeoutMs?: number,
 ): Promise<{ stdout: string; stderr: string }> {
-  const result = await execFileAsync("cmux", args, { encoding: "utf-8" });
+  const result = await execFileAsync("cmux", args, {
+    encoding: "utf-8",
+    ...(timeoutMs !== undefined ? { timeout: timeoutMs, killSignal: "SIGKILL" as const } : {}),
+  });
   return {
     stdout:
       typeof result.stdout === "string"
@@ -1043,9 +1047,10 @@ function redactCmuxFailureMessage(
 async function cmuxExecPrimaryWithLegacyFallback(
   primaryArgs: string[],
   legacyArgs: string[],
+  timeoutMs?: number,
 ): Promise<{ stdout: string; stderr: string }> {
   try {
-    return await cmuxExecAsync(primaryArgs);
+    return await cmuxExecAsync(primaryArgs, timeoutMs);
   } catch (primaryError) {
     if (!isCmuxDialectFailure(primaryError)) {
       const primaryMessage = redactCmuxFailureMessage(primaryError, [
@@ -1059,7 +1064,7 @@ async function cmuxExecPrimaryWithLegacyFallback(
     }
 
     try {
-      return await cmuxExecAsync(legacyArgs);
+      return await cmuxExecAsync(legacyArgs, timeoutMs);
     } catch (legacyError) {
       const primaryMessage = redactCmuxFailureMessage(primaryError, [
         primaryArgs,
@@ -1158,9 +1163,11 @@ async function cmuxSendSurfaceKey(
 }
 
 async function cmuxCaptureSurface(surfaceId: string): Promise<string> {
+  // A capture is a read: a hung `cmux read-screen` is killed rather than left running behind a caller that stopped waiting.
   const result = await cmuxExecPrimaryWithLegacyFallback(
     ["read-screen", "--surface", surfaceId],
     ["capture-pane", "--surface", surfaceId, "--scrollback"],
+    5_000,
   );
   return result.stdout;
 }
@@ -3910,6 +3917,7 @@ export async function spawnWorkerInPane(
       // shows why, until the spawn cleanup removes it. Only a fixed code is added, never the pane text.
       const providerError = await readProviderExitError(
         config.launchAttempt.provider,
+        config.launchAttempt.attempt_id,
         () =>
           captureTeamPane(paneId, {
             joinWrappedLines: true,

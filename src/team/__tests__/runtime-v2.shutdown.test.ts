@@ -17,6 +17,7 @@ import { currentProcessStartIdentity } from '../team-owner-epoch.js';
 import { createTeamInstanceBinding, reserveTeamInstance } from '../team-instance.js';
 import * as teamInstanceModule from '../team-instance.js';
 import * as processIdentityLockModule from '../process-identity-lock.js';
+import * as processUtilsModule from '../../platform/process-utils.js';
 import { resolveRuntimeCliPath } from '../runtime-owner-client.js';
 import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -1016,6 +1017,70 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
       monitorMocks.readShutdownAck.mockImplementation(readAck);
       tmuxMocks.killOwnedWorkerPane.mockReset();
       tmuxMocks.killOwnedWorkerPane.mockResolvedValue(undefined);
+    }
+  }, 30_000);
+
+  it('honors a rejection written just past the deadline that is on disk by the final read', async () => {
+    const teamName = 'shutdown-final-read-reject';
+    await reserveFixtureInstance(teamName, repoDir);
+    const attempt = await prepareAcceptedLaunch(repoDir, teamName, 'worker-1', '%78', { provider: 'grok' });
+    const teamRoot = await writePromptModeWorkerConfig(teamName, attempt);
+    const providerPid = (JSON.parse(readFileSync(attempt.startedPath, 'utf-8')) as { pid: number }).pid;
+    tmuxMocks.killOwnedWorkerPane.mockClear();
+    const timeoutMs = 1_000;
+    // The wait's provider probe carries the real wait deadline (counted from the requests). The rejection lands
+    // (and is stamped) only at a read once that deadline has passed, so no read of the wait before it can see it.
+    const probeSpy = vi.spyOn(processUtilsModule, 'isProcessIdentityLive');
+    const waitDeadline = (): number | undefined => probeSpy.mock.calls.find(([pid]) => pid === providerPid)?.[2];
+    const readAck = monitorMocks.readShutdownAck.getMockImplementation()!;
+    let rejectWrittenAt: number | undefined;
+    monitorMocks.readShutdownAck.mockImplementation(async (...args: Parameters<typeof readAck>) => {
+      const deadline = waitDeadline();
+      if (rejectWrittenAt === undefined && deadline !== undefined && Date.now() >= deadline) {
+        rejectWrittenAt = Date.now();
+        writeFileSync(join(teamRoot, 'workers', 'worker-1', 'shutdown-ack.json'), JSON.stringify({
+          status: 'reject', reason: 'still working', updated_at: new Date().toISOString(),
+        }));
+      }
+      return readAck(...args);
+    });
+
+    const { shutdownTeamV2 } = await import('../runtime-v2.js');
+    try {
+      await expect(shutdownTeamV2(teamName, repoDir, { timeoutMs }))
+        .rejects.toThrow('shutdown_rejected:worker-1:still working');
+      expect(rejectWrittenAt).toBeGreaterThanOrEqual(waitDeadline()!);
+      expect(tmuxMocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+    } finally {
+      probeSpy.mockRestore();
+      monitorMocks.readShutdownAck.mockImplementation(readAck);
+      tmuxMocks.killOwnedWorkerPane.mockReset();
+      tmuxMocks.killOwnedWorkerPane.mockResolvedValue(undefined);
+    }
+  }, 30_000);
+
+  it('bounds the provider liveness probe of the ack wait by the wait deadline', async () => {
+    const teamName = 'shutdown-probe-deadline';
+    await reserveFixtureInstance(teamName, repoDir);
+    const attempt = await prepareAcceptedLaunch(repoDir, teamName, 'worker-1', '%78', { provider: 'grok' });
+    await writePromptModeWorkerConfig(teamName, attempt);
+    const providerPid = (JSON.parse(readFileSync(attempt.startedPath, 'utf-8')) as { pid: number }).pid;
+    const probeSpy = vi.spyOn(processUtilsModule, 'isProcessIdentityLive');
+    const timeoutMs = 1_000;
+
+    const { shutdownTeamV2 } = await import('../runtime-v2.js');
+    const startedAt = Date.now();
+    try {
+      await expect(shutdownTeamV2(teamName, repoDir, { timeoutMs }))
+        .resolves.toEqual({ outcome: 'cleaned' });
+      const finishedAt = Date.now();
+      // The first probe of the provider is the wait's, and it carries the wait deadline (counted from the requests, after startedAt).
+      const [waitProbe] = probeSpy.mock.calls.filter(([pid]) => pid === providerPid);
+      expect(waitProbe?.[2]).toEqual(expect.any(Number));
+      expect(waitProbe![2]).toBeGreaterThanOrEqual(startedAt + timeoutMs);
+      expect(waitProbe![2]).toBeLessThanOrEqual(finishedAt);
+    } finally {
+      probeSpy.mockRestore();
     }
   }, 30_000);
 

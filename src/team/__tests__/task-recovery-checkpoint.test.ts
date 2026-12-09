@@ -144,4 +144,31 @@ describe('task recovery checkpoints', () => {
     await publishTaskRecoveryCheckpoint(input(1), cwd, access(task()));
     await expect(selectTaskRecoveryCheckpoint(teamName, { ...task(), version: 4 }, cwd)).resolves.toEqual({ ok: false, error: 'stale' });
   });
+
+  it('falls back to the adopted checkpoint only while the adoption claim has none of its own', async () => {
+    const published = await publishTaskRecoveryCheckpoint(input(1, { cursor: 1 }), cwd, access(task()));
+    if (!published.ok) throw new Error('publish failed');
+    const adoption = {
+      recovery_id: 'r1', request_id: 'q1', continuation_sequence: 1, checkpoint_path: published.path,
+      checkpoint_hash: published.checkpoint.resume_payload_hash, replacement_worker: workerName,
+      replacement_generation: 1, adopted_at: '2026-01-01T00:00:00.000Z',
+    };
+    const adopted = {
+      ...task(), version: 5, recovery_adoption: adoption,
+      claim: { owner: workerName, token: 'adopted-token', leased_until: '2099-01-01T00:00:00.000Z' },
+    } as TeamTaskV2;
+    await expect(selectTaskRecoveryCheckpoint(teamName, adopted, cwd))
+      .resolves.toMatchObject({ ok: true, path: published.path, checkpoint: { sequence: 1 } });
+
+    // Not the adoption's claim, a record that disagrees with the checkpoint, or a path of another task: fail closed.
+    await expect(selectTaskRecoveryCheckpoint(teamName, { ...adopted, recovery_adoption: undefined }, cwd)).resolves.toEqual({ ok: false, error: 'missing' });
+    await expect(selectTaskRecoveryCheckpoint(teamName, { ...adopted, recovery_adoption: { ...adoption, replacement_worker: 'worker-2' } }, cwd)).resolves.toEqual({ ok: false, error: 'missing' });
+    await expect(selectTaskRecoveryCheckpoint(teamName, { ...adopted, recovery_adoption: { ...adoption, checkpoint_hash: 'other' } }, cwd)).resolves.toEqual({ ok: false, error: 'stale' });
+    await expect(selectTaskRecoveryCheckpoint(teamName, { ...adopted, recovery_adoption: { ...adoption, continuation_sequence: 2 } }, cwd)).resolves.toEqual({ ok: false, error: 'stale' });
+    await expect(selectTaskRecoveryCheckpoint(teamName, { ...adopted, id: '2' }, cwd)).resolves.toEqual({ ok: false, error: 'stale' });
+
+    // Once the replacement publishes under its own claim, that checkpoint wins.
+    await publishTaskRecoveryCheckpoint({ ...input(2, { cursor: 2 }), taskVersion: 5, claimToken: 'adopted-token' }, cwd, access(adopted));
+    await expect(selectTaskRecoveryCheckpoint(teamName, adopted, cwd)).resolves.toMatchObject({ ok: true, checkpoint: { sequence: 2, claim_token: 'adopted-token' } });
+  });
 });

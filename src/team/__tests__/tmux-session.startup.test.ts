@@ -2034,7 +2034,10 @@ describe('worker pane startup safety', () => {
       }
     }, 30_000);
 
-    strictTmuxIt('names a known error of a provider that exits before it reports started', async () => {
+    strictTmuxIt.each([
+      ['names a known error of a provider that exits before it reports started', 'current', /^worker_start_provider_failed:worker-1:%2:\S+ provider_error=grok_not_signed_in$/],
+      ['names no error printed after an older attempt\'s launch command', 'older', /^worker_start_provider_failed:worker-1:%2:\S+$/],
+    ] as const)('%s', async (_title, launchLine, expectedEnding) => {
       cwd = await createFixture('omc-startup-provider-error-');
       process.env.OMC_TEAM_START_ACK_TIMEOUT_MS = '50';
       processMocks.isProcessIdentityLive.mockResolvedValue('dead');
@@ -2042,7 +2045,11 @@ describe('worker pane startup safety', () => {
       tmuxState.paneRoots = [{ pid: paneRoot!.pid!, dead: false }, { pid: paneRoot!.pid!, dead: false }, { pid: paneRoot!.pid!, dead: true }];
       tmuxState.afterEnter = async attempt => {
         await markProviderExited(attempt);
-        tmuxState.captures = ["$ 'env' OMC_WORKER_LAUNCH_SPEC_FILE='/x/bootstrap.json' '--worker-launch'\nError: Not signed in. To authenticate without a browser, run:\n  grok login --device-code\n$"];
+        // The pane echoes the command actually typed for this attempt, which names its attempt id.
+        const typed = String(tmuxState.args.filter(args => args[0] === 'send-keys' && args.includes('-l')).at(-1)?.at(-1) ?? '');
+        expect(typed).toContain(attempt.attempt_id);
+        const shown = launchLine === 'current' ? typed : typed.replaceAll(attempt.attempt_id, randomUUID());
+        tmuxState.captures = [`$ ${shown}\nError: Not signed in. To authenticate without a browser, run:\n  grok login --device-code\n$`];
       };
       tmuxState.onKillPane = () => undefined; // the fake reports the pane dead once it is killed
 
@@ -2058,7 +2065,7 @@ describe('worker pane startup safety', () => {
         launchBootstrapPath: '/runtime-cli.js',
         launchStateCwd: cwd,
         launchContext: { kind: 'initial' },
-      })).rejects.toThrow(/^worker_start_provider_failed:worker-1:%2:\S+ provider_error=grok_not_signed_in$/);
+      })).rejects.toThrow(expectedEnding);
     }, 30_000);
   });
 
