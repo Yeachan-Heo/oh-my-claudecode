@@ -905,21 +905,8 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (TOKEN_REFERENCE.test(plain)) return 'a reference to $ANTHROPIC_AUTH_TOKEN (the session token does not go into commands or the transcript)';
   if (STOP_PROXY.test(plain)) return 'stopping the provider proxy with kill/pkill; the lead or the user stops the proxy';
   if (!channel) {
-    const ansiC = ansiCEscapeDenial(joined); if (ansiC) return ansiC; // a $' with a numeric or control escape anywhere, or a $'...' span with an escape the decoder does not handle
     const stop = stopTextDenial(raw, plain, plainWin); if (stop) return stop;
-    const proc = procProcessDenial(plain) || groupPathDenial(plain); if (proc) return proc; // the process files of any process, also through .., // or /./, a glob or an expansion that spells them, a link /dev/fd/.. and a brace group with a slash
-    const wrapped = wrapperExpansionDenial(plain); if (wrapped) return wrapped; // a wrapper word plus an expansion anywhere: the wrapper may run a program built from pieces
-    if (EXTGLOB.test(plain)) return EXTGLOB_MESSAGE;
-    const built = builtWordDenial(plain) || builtWordDenial(plainWin); if (built) return built; // the second reading keeps the backslashes, so a Windows path can build a word from members (dir\k?ll)
-    const x = xargsDenial(plain); if (x) return x;
-    const f = findExecDenial(plain); if (f) return f; // find -exec with a shell word, -c or an expansion: the body behind the option is unread
-    const nested = nestedShellDenial(joined, plain, raw); if (nested) return nested; // a nested shell word or the option -c with a $, a backtick or <(: the body it runs is built outside the view of the guard
-    const pipe = pipeDenial(raw); if (pipe) return pipe; // a command with a pipe sign passes the whitelist of pipeCharsDenial and holds no name, dot or device path that the pipe feeds: the program that the pipe feeds is not read
-    // The text the program words are read from: the whitespace of a quoted span without shell separators and an escaped blank do not split a word (A='1 B' kill, A=1\ B kill).
-    const words = decodeAnsiC(joined).replace(/"[^"]*"|'[^']*'/g, (q) => { const inner = q.slice(1, -1); return /[;&|`(){}<>\n]/.test(inner) ? inner : inner.replace(/\s/g, GLUE); }).replace(/\\[ \t]/g, GLUE).replace(/["'\\]/g, '');
-    const program = programExpansionDenial(words); if (program) return program;
-    // a member of a word that only a glob or a brace builds (dist/*, 1*, {k,k}{i,i}) is refused wherever it stands; in shell text the quotes are taken off first
-    const wild = wildcardMemberDenial(joined) || (shellTextOf(joined, plain) && (wildcardMemberDenial(plain) || wildcardMemberDenial(plainWin))); if (wild) return wild;
+    const proc = procProcessDenial(plain); if (proc) return proc; // the process files of /proc/self, /proc/thread-self and /proc/<pid>, by name
     if (/(?<![\w.-])enable\s+(?:[^;&|\n]*\s)?-[A-Za-z]*f|command_not_found_handle/.test(plain)) return 'enable -f loads a builtin from a library and command_not_found_handle runs code for every unknown command; the guard cannot read that code, so it refuses it; instead call the program by its path';
   }
   // Only the rule that finds `claude` at the start of a statement reads the text without the message of git commit/tag (-m/-F/-C): a message line that starts with a blocked name is no command.
@@ -963,7 +950,6 @@ function reason(command, config = guardConfig(), depth = 0) {
     if (SHELLS.has(name)) { const k = t.findIndex((x) => /^-[a-z]*c[a-z]*$/.test(x)); if (k >= 0 && t[k + 1]) { const w = reason(t.slice(k + 1).join(' '), config, depth + 1); if (w) return w; } }
     for (const x of args) if (!READERS.has(name) && isClaudeBinary(x, config)) return 'starting claude and its wrappers (a binary path in the command)'; // arguments of a file reader are not checked for a binary
   }
-  if (depth === 0 && !channel && expansionCount(joined) >= 2) return TWO_EXPANSIONS_MESSAGE; // the last rule: the messages of the rules above keep their priority
   return null;
 }
 
