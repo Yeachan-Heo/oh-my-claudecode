@@ -8273,7 +8273,9 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
       await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
       writeFileSync(f.pause, 'not a pause file of this guard', 'utf8');
       writeCacheFull(f, reading());
-      await waitFor(() => /ERROR: tick failed/.test(readText(f.log) + g.out), 20000, 'the refused tick');
+      await waitFor(() => /ERROR: tick failed/.test(readText(f.log) + g.out), 20000, 'the refused tick').catch((e: Error) => {
+        throw new Error(`${e.message}\nguard exited: ${g.exited} (code ${g.code})\nguard log:\n${readText(f.log)}\nguard stdout:\n${g.out}\nguard stderr:\n${g.err}`);
+      });
       expect(storedBuckets(f), 'the bucket pause is not remembered').toBeFalsy();
       expect(readText(f.pause), 'the foreign file is left as it is').toBe('not a pause file of this guard');
     } finally { await stopGuard(g); }
