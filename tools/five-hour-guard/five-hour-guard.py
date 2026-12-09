@@ -542,7 +542,7 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
     path = os.path.expanduser(os.path.expandvars(piece))
     if not path or len(path) > MAX_PATH_CHARS or '\0' in path or any(c.isspace() for c in path) or path[0] == '-' or re.match(r'[^/\\$]*=', path):
         return False   # (an option, or a NAME=value word: the value after the `=` is a piece of its own; `${NAME=word}` and `${NAME:=word}` are no such word)
-    key = lambda text: os.path.normcase(text).lower() if sys.platform == 'darwin' else os.path.normcase(text)
+    key = name_key
     written = [key(path_key(out)) for _label, out in written_files()]
     scan = re.sub(r'^~[^/\\]*', '${HOME}', piece)   # (a leading ~ is the HOME of the session)
     unknown = lambda m: (m.group(1) or m.group(2) or m.group(5)) not in settled and not ((m.group(1) or m.group(2) or m.group(5)) == 'PATH' and path_values)   # a parameter that nothing gives a value to at this place, whatever operator follows it (`${A:-word}` is the value of A when the session has one; `$PATH` has a value when a PATH is given: the one before it is the guard's candidate)
@@ -1198,9 +1198,11 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     # `cd "$D"`) makes the cd unknown, because the lexer may cut words there that the shell does not cut.
     plain = True   # every word so far is a plain word or an allowed boundary
     prev_known = False   # the simple command before is a cd that is known: only then may a `&&` before the next cd count
+    src_dir, seen_definer, src_at = None, code_later, []   # for each simple command, `src_at`: the literal absolute directory that the shell is known to be in where a bare name that a `source` or `.` of that command runs is looked up (the one a cd right before it names, see `src_dir`), or None; `seen_definer`: a simple command before it defines code or runs a command the scan cannot read (a `defines` word or an unknown program), so the directory may be moved by it (a loop or a function in the whole command counts from the start, as `code_later`)
     chain, moved_at, entered = moved and not defines, [], []   # for each simple command: `entered`, whether the directory of the shell is known where its words are expanded (before -C, which moves only the program it runs); whether it moves its own working directory (-C, --directory, --chdir) or a cd stands before it in its chain, or the command it is quoted in moved: the shell runs a relative path from there
     for k, words in enumerate(simple):
         join = (words[0] if words and is_operator(words[0]) else '').strip('\n')   # the operator in front of the simple command
+        src_at.append(src_dir if join in ('', ';', '&&') and not seen_definer else None)   # the directory of the shell for a bare name that `source` or `.` runs in this simple command: only an operator that runs it after the cd (`;`, `&&`, a new line) and nothing before it that defines code
         if any(w in SHELL_KEYWORDS or w in BRANCH_WORDS or w in SHELL_GROUPING for w in words):
             plain = False   # a keyword, a group or a branch in this simple command: what follows may not run where the scan says
         if join not in ('', ';', '&&') or any(is_operator(w) and w.strip('\n') not in ('', ';', '&&') for w in words):
@@ -1228,8 +1230,11 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             known = len(operands) == 1 and starts[k] + operands[0] < clean and is_directory(words[operands[0]], assigned) and not (words[run] == 'pushd' and any(w.startswith('-') and not w.startswith('--') and 'n' in w for w in words[run + 1:]))   # (exactly one operand, which stands in the text that is read as it is (`starts[k] + operands[0] < clean`), a directory, and not `pushd -n`, which changes no directory)
             chain = counted and known and not defines   # (a target that is relative, `cd child`, is run from a directory that is not known, so it moves nothing that is known; a cd after `||`, a pipe or `|&` may not run or runs in a pipe, so it counts for nothing; a cd after `&&` counts only after a known cd, as `cd a && cd b` runs the second one only when the first succeeded; one whose target only the session knows, `cd "$DIR"`, moves to a place that is not known: nothing after it, a cd before it included, tells where a relative path is run from)
             prev_known = chain   # the next `&&` counts only after this known cd
+            src_dir = words[operands[0]] if counted and known and os.path.isabs(words[operands[0]]) and not re.search(r'[$`~{}*?\[\\]', words[operands[0]]) else None   # the literal absolute directory that this cd names: the shell is in it for the next simple command (a directory that a parameter, a `~` or a glob gives is not known)
         else:
             prev_known = False   # any other simple command: a `&&` after it does not make a cd known
+            src_dir = None
+        seen_definer = seen_definer or any(w in DEFINERS for w in words) or unknown_run(words)   # what this simple command defines or runs may move the shell for the commands after it
         before = run if run is not None else 0
         stop = before
         if run is not None and any(w in SHELL_WRAPPERS for w in words[:run]):
@@ -1289,6 +1294,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             prog_search = op_search = base   # a file of the guard is shadowed only in a directory before the program of its name
         wrapped = False   # whether the program word has a name that is a wrapper of OPERAND_RUNNERS (`{env,x} audit`, read as `env audit`): the words after it are then programs too, but not a redirection and its file (`{env,x} audit > out`)
         redirected = redirect_words(words)
+        source_index = source_operand_index(words, run, redirected)   # the file name that `source` or `.` runs in this simple command, if any (see source_hits)
         for index, word in enumerate(words):
             search_dirs = prog_search if index == prog or (prog is not None and index < prog and '$' in word and '=' not in word and clears_any) else (op_search if prog is not None and index > prog and index not in redirected else [])   # the directories that a word which runs or names a file is looked up in: the program word, or an operand after it (behind a wrapper); a word in front of the program that holds a parameter may name the PATH the program is looked up on where an option of env clears the PATH (`env -u "$HOOK_VAR" audit`: HOOK_VAR may be PATH); no directory for a literal word in front of the program (`env --argv0 NAME audit`: NAME is the operand of an option) or for a redirection's target (`> out`), which the shell does not look up on the PATH
             if word in exclude:
@@ -1315,10 +1321,13 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                         raise UnknownProgram('command runs an operand of a wrapper on a PATH given after the wrapper (`sudo env PATH=dir prog`), which the scan does not read as the PATH of the command: a file of the guard may be that program in one of its directories', [c for d in operand_path for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])], [path for w in words[prog + 1:] if not w.startswith('PATH=') and not is_operator(w) for path in named_by_path(w)] if operand_unsettled else [])
             for piece in word_pieces(word, assigned):
                 program = piece in names
+                cwd_hits = source_hits(piece, src_at[k]) if index == source_index else []   # a bare name or a glob that `source` or `.` runs: the shell looks it up on the PATH and then in its working directory (see source_hits)
                 if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, shell, settled_at[k][index], path_values, path_unknown, search_dirs, operand, unsettled):
                     if program and path_values and has_unsettled(piece, settled_at[k][index]):   # the program is a name that only the session gives (`PATH=dir $CMD`): a file of the guard that is absent in a directory of that PATH may be it (a known name with a PATH that is not known is refused in session_dependent, as a ScanIncomplete)
                         raise UnknownProgram('command runs a program whose name only the session of the hook can give, and it may be a file the guard writes in a directory of its PATH', search_dirs, named_by_path(piece))
-                    raise UnknownProgram('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)', search_dirs, named_by_path(piece) if (os.sep in piece or '$' in piece or unsettled) else [], name=bare_name(piece))
+                    raise UnknownProgram('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)', search_dirs, (named_by_path(piece) if (os.sep in piece or '$' in piece or unsettled) else []) + cwd_hits, name=bare_name(piece))
+                if cwd_hits and any(c in piece for c in '*?['):   # a glob that `source` or `.` runs is expanded in the working directory of the shell before the PATH is searched: a file of the guard that it matches there is refused as a bare glob is
+                    raise UnknownProgram('command sources a glob that the shell expands in its working directory, and a file of the guard that it matches may be there', search_dirs, cwd_hits, name=bare_name(piece))
                 for path in word_files(piece, directories, named):
                     if path not in found:
                         found.append(path)
@@ -1538,6 +1547,43 @@ def unknown_entries(text, e):
     if e.name is not None and not any(fnmatch.fnmatchcase(key_name(os.path.basename(path)), key_name(e.name)) for path in shadowed):
         shadowed = []
     return [(UNSCANNED, text)] + [(SHADOWED, path) for path in shadowed] + [(UNRESOLVED_PATH, path) for path in e.paths]
+
+
+def name_key(text):
+    """A file name in the case rules of the platform (macOS volumes are mostly case-insensitive)."""
+    return os.path.normcase(text).lower() if sys.platform == 'darwin' else os.path.normcase(text)
+
+
+def source_operand_index(words, run, redirected):
+    """The index of the file name that the builtin `source` or `.` runs in a simple command, or None: the first word after it that is no
+    redirection and no `--`. `builtin source` is the same builtin."""
+    if run is None or run >= len(words):
+        return None
+    if words[run] == 'builtin' and run + 1 < len(words):
+        run += 1
+    if words[run] not in ('source', '.'):
+        return None
+    for i in range(run + 1, len(words)):
+        if i in redirected or words[i] == '--':
+            continue
+        return None if is_operator(words[i]) else i
+    return None
+
+
+def source_hits(piece, shell_dir):
+    """The files of the guard that a word without a directory part (`audit`, `audit?`) may be when `source` or `.` runs it: bash looks a name up
+    on the PATH first and then in the working directory of the shell, and expands a glob in that directory before the PATH is read at all. A
+    PATH entry that holds a file of that name is the caller's business (the collision and shadow rules). The working directory is known only
+    where a cd right before the command named it (shell_dir: a literal absolute directory, see command_programs): there a file of the guard that
+    matches the name and does not exist yet is refused, as a bare glob is (cwd_glob); where that directory is not known, every file of the guard
+    that matches the name is refused, whether it exists or not."""
+    if not piece or '$' in piece or os.sep in piece or (os.altsep and os.altsep in piece):
+        return []   # (a directory part or a parameter is read by the rules of the path and of the parameter)
+    known = {path_key(shell_dir)} if shell_dir else set()
+    pattern = shell_pattern(name_key(piece))
+    return [out for _label, out in written_files()
+            if (not known or (not os.path.lexists(out) and os.path.dirname(path_key(out)) in known))
+            and fnmatch.fnmatchcase(os.path.basename(path_key(out)), pattern)]
 
 
 def bare_name(piece):

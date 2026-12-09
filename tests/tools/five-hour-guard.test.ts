@@ -5645,6 +5645,48 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(existingRelative.stderr, 'the relative pattern expands to the existing state file too').toMatch(/may name/);
   });
 
+  it('a bare name that `source` or `.` runs (`source audit`, `. audit`) is looked up on the PATH and then in the working directory of the shell: an absent file of the guard of that name is refused there (status 2, "may name") where that directory is not known, and where a cd before the command names it; a directory with no file of the guard under the name, and a name with a directory part, are no refusal (status 0)', () => {
+    const f = fixture('source-cwd', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
+    const hooks = join(f.dir, 'hooks');
+    const elsewhere = join(f.dir, 'elsewhere');
+    mkdirSync(hooks);
+    mkdirSync(elsewhere);
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const start = (command: string, state: string) => {
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    // the example of the review: no PATH supplies audit, so bash reads the file from the working directory, which is not known here
+    for (const command of ['source audit', '. audit']) {
+      const unknownDir = start(command, join(elsewhere, 'audit'));
+      expect(unknownDir.status, `${command}: ${unknownDir.stdout}${unknownDir.stderr}`).toBe(2);
+      expect(unknownDir.stderr, `${command}: the working directory is not known`).toMatch(/may name/);
+      expect(existsSync(join(elsewhere, 'audit')), `${command}: the state file is not written`).toBe(false);
+    }
+    // an existing file of the guard of that name is refused too, as a bare glob is where the directory is not known
+    writeFileSync(join(elsewhere, 'audit'), '{}\n', 'utf8');
+    const existing = start('source audit', join(elsewhere, 'audit'));
+    expect(existing.status, `${existing.stdout}${existing.stderr}`).toBe(2);
+    expect(existing.stderr, 'the existing state file may be the file that is sourced').toMatch(/may name/);
+    // a cd before the command names the directory: the absent file there is refused, for the builtin, for `.` and for a glob
+    for (const command of [`cd ${hooks}; source audit`, `cd ${hooks}; . audit`, `cd ${hooks}; builtin source audit`]) {
+      const known = start(command, join(hooks, 'audit'));
+      expect(known.status, `${command}: ${known.stdout}${known.stderr}`).toBe(2);
+      expect(known.stderr, command).toMatch(/may name/);
+      expect(existsSync(join(hooks, 'audit')), `${command}: the state file is not written`).toBe(false);
+    }
+    const glob = start(`cd ${hooks}; source audit?`, join(hooks, 'audit1'));
+    expect(glob.status, `${glob.stdout}${glob.stderr}`).toBe(2);
+    expect(glob.stderr, 'the glob is expanded in the known directory first').toMatch(/may name/);
+    expect(existsSync(join(hooks, 'audit1')), 'audit1 is not written').toBe(false);
+    // the contrast: after the cd, the names that are no file of the guard (the state file is audit) are no refusal, a name with a directory part is read as a relative path
+    const sameDirOther = start(`cd ${hooks}; source ./inny`, join(hooks, 'audit'));
+    expect(sameDirOther.status, `${sameDirOther.stdout}${sameDirOther.stderr}`).toBe(0);
+    const bareOther = start(`cd ${hooks}; source inny`, join(hooks, 'audit'));
+    expect(bareOther.status, `${bareOther.stdout}${bareOther.stderr}`).toBe(0);
+  });
+
   it('a default path that the system does not give (confstr returns None, raises ValueError, or is missing on the platform) still makes an unread command an entry: `$(echo audit)` is not read to its end (status 2, no traceback), and the PATH of the process is searched in its place', () => {
     const f = fixture('confstr-missing', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const bin = join(f.dir, 'hooks');
