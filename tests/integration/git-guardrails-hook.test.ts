@@ -409,6 +409,16 @@ describe('git-guardrails hook', () => {
     ['xargs zsh', 'command from input to inspect'],
     ['xargs fish -x', 'command from input to inspect'],
     ['parallel sh ::: x', 'command from input to inspect'],
+    // parallel with a shell whose -c option is consumed as a value by an earlier option (--rcfile, --init-file, -o, -O)
+    // runs the input as its script file, so the input is not known: refused.
+    ['parallel bash --rcfile -c ::: ./script.sh', 'command from input to inspect'],
+    ['parallel bash --init-file -c ::: ./script.sh', 'command from input to inspect'],
+    ['parallel bash -o -c ::: ./script.sh', 'command from input to inspect'],
+    ['parallel bash +O -c ::: ./script.sh', 'command from input to inspect'],
+    // A shell read both ways: getopt reads -oc as -o with the value c, so no -c text, and the input is the script file.
+    ['parallel ksh -oc ::: ./script.sh', 'command from input to inspect'],
+    ['parallel zsh -oc ::: ./script.sh', 'command from input to inspect'],
+    ['parallel nice bash --rcfile -c ::: ./script.sh', 'command from input to inspect'],
     // The branches the review found without a test: the subcommands of xargs, the replace options, the values of the wrappers' options, the
     // shells with a value option, coproc, and parallel with an option that takes a value or with no command before its input.
     ['xargs git checkout', 'git checkout . (working-tree discard)'],
@@ -692,6 +702,9 @@ describe('git-guardrails hook', () => {
     'parallel gzip -a plik',
     'sem gzip f',
     "parallel sh -c ::: 'echo ok'",
+    // parallel with a shell whose --rcfile or --init-file has a value: the -c script option is properly read.
+    "parallel bash --rcfile /dev/null -c 'echo {}' ::: a",
+    "parallel bash --init-file /dev/null -c 'echo {}' ::: a",
     'xargs --rep=@ echo @',
     'xargs -I X echo X',
     'xargs --replace echo {}',

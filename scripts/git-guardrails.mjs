@@ -90,8 +90,6 @@ const GIT_WORD = /(^|[^A-Za-z0-9_])git(?![A-Za-z0-9_])/i;
 const EXPANDED_COMMAND = /^~|[$`*?[]|\{[^{}]*(,|\.\.)[^{}]*\}/;
 // The same for a source value, where a brace is expanded too.
 const EXPANDED_VALUE = /^~|[$`*?[{}]/;
-// The option of a shell that gives its script: -c, -ec, --command=TEXT.
-const SCRIPT_OPTION = /^-[^-]*c|^--command(=|$)/;
 // A source the guard does not read: the file form (::::), a file or a stream read as the input (-a in a short cluster, --arg-file, --pipe, --pipepart,
 // --spreadstdin), or the separator that --arg-sep gives, which is not read here (its prefixes count).
 const UNKNOWN_SOURCE = /^::::|^-[^-]*a|^--(a|pi|sp)/i;
@@ -631,6 +629,16 @@ function replacementDefinitions(command) {
   return { known, unknown };
 }
 
+// Whether the shell in a parallel command runs a -c text. A value option reads the word after it (bash --rcfile -c: -c is the rc file), so the options are
+// read as readShellOptions reads them. A shell read both ways (ksh -oc) runs its text only when every reading finds one; otherwise it may run its input as
+// its script file.
+function shellHasScriptOption(command) {
+  const index = command.findIndex((word) => SHELL_NAMES.has(commandName(word)));
+  const executable = commandName(command[index]);
+  const spec = SHELL_OPTIONS.get(executable) ?? POSIX_SHELL_OPTIONS;
+  return spec.readings.every((nextValue) => readShellOptions({ index, executable, xargs: false }, command, spec, nextValue).scripted);
+}
+
 // parallel with the sources the guard reads (::: or :::+): each job is the command with one value of each source appended, or with the values substituted for
 // the replacement strings. The command is the words before the first separator; the values are the words after it. A word of the command that a replacement
 // string defines is replaced by the value, so its name is not read: refused. A plain word is read as it stands.
@@ -645,7 +653,7 @@ function parallelKnownLabel(words, command) {
   }
   // A shell with no -c runs its input as its script. A positional parameter of its text takes the words after it, so the values.
   if (command.some((word) => SHELL_NAMES.has(commandName(word)))) {
-    if (!command.some((word) => SCRIPT_OPTION.test(word))) return INPUT_LABEL;
+    if (!shellHasScriptOption(command)) return INPUT_LABEL;
     if (words.some((word) => POSITIONAL.test(word))) return INPUT_LABEL;
   }
   // A wrapper runs its values as a command: a value that names a wrapper or a shell, or that a shell expands, is the text or the command it runs. A replacement
