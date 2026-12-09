@@ -349,6 +349,18 @@ describe('git-guardrails hook', () => {
     ['parallel {} ::: push', 'command from input to inspect'],
     ['parallel nice ::: sh ::: script', 'command from input to inspect'],
     ['parallel -S host {} ::: sh ::: script', 'command from input to inspect'],
+    // Replacement definitions spelled as getopt reads them: a unique prefix and any letter case of a long name, and a value that is the next word.
+    ['parallel --rep=@ echo @ ::: x', 'command from input to inspect'],
+    ['parallel --REPLACE=@ g@ push -f ::: it', 'command from input to inspect'],
+    ['parallel --replace @ echo @ ::: x', 'command from input to inspect'],
+    ['parallel --basenamer @ echo @ ::: x', 'command from input to inspect'],
+    // A separator changed by an option that is a prefix or a case of --arg-sep: the first word is an option, so the input is not known.
+    ['parallel --arg-s @@ echo @@ ::: x', 'command from input to inspect'],
+    ['parallel --ARG-SEP @@ echo @@ ::: x', 'command from input to inspect'],
+    // PARALLEL= (before parallel) and a profile (-J, --profile) set options the guard does not read.
+    ["PARALLEL='-i@' parallel g@ push -f ::: it", 'command from input to inspect'],
+    ['parallel -J prof echo ::: a', 'command from input to inspect'],
+    ['parallel -l 0.5 {} ::: x', 'command from input to inspect'],
     // sem is parallel --semaphore: the command after its options is read like the command of parallel.
     ['sem git push -f', 'git in parallel arguments to inspect'],
     ['find . -exec git push {} \\;', 'git push'],
@@ -663,6 +675,10 @@ describe('git-guardrails hook', () => {
     // The contrasts of the branches above: a replace string in an argument, a value option, a shell with its text read; what runs is not git.
     'parallel echo {} ::: a',
     'parallel -j4 echo {} ::: x',
+    // Options of parallel that define nothing: a number after -P, a long option of its manual. The command is the plain program after them.
+    'parallel -P4 gzip {} ::: f',
+    'parallel --will-cite echo {} ::: a',
+    'parallel --bar gzip {} ::: f',
     'parallel gzip {} ::: f',
     'parallel -I@ echo ok ::: a',
     'parallel -Z gzip ::: f',

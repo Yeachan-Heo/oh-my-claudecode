@@ -94,7 +94,7 @@ const EXPANDED_VALUE = /^~|[$`*?[{}]/;
 const SCRIPT_OPTION = /^-[^-]*c|^--command(=|$)/;
 // A source the guard does not read: the file form (::::), a file or a stream read as the input (-a in a short cluster, --arg-file, --pipe, --pipepart,
 // --spreadstdin), or the separator that --arg-sep gives, which is not read here (its prefixes count).
-const UNKNOWN_SOURCE = /^::::|^-[^-]*a|^--(a|pi|sp)/;
+const UNKNOWN_SOURCE = /^::::|^-[^-]*a|^--(a|pi|sp)/i;
 // A word that runs its operands as a command or as a shell text: a shell, a wrapper, or one of the builtins that run their words.
 const runsText = (word) =>
   SHELL_NAMES.has(commandName(word)) || Object.hasOwn(GIT_WRAPPERS, commandName(word)) || ['eval', 'exec', 'command', 'builtin'].includes(commandName(word));
@@ -620,7 +620,7 @@ function replacementDefinitions(command) {
   let unknown = false;
   for (const word of command) {
     if (word.startsWith('--')) {
-      const name = word.slice(2).split('=')[0];
+      const name = word.slice(2).split('=')[0].toLowerCase(); // getopt ignores the case of a long option
       if (name !== '' && REPLACEMENT_LONG.some((long) => long.startsWith(name))) unknown = true;
     } else if (/^-[^-]*?[Ii]/.test(word)) {
       const value = word.replace(/^-[^-]*?[Ii]/, '');
