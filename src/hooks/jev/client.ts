@@ -163,7 +163,8 @@ type WireQuestion = Omit<JevQuestionDef, 'criteria'> & { criteria: Record<string
  * index. `choice` and `noul` take the map unchanged.
  */
 export function serializeQuestions(questions: JevQuestions): Record<string, WireQuestion> {
-  const out: Record<string, WireQuestion> = {};
+  // Question names are keys from data: no prototype, so a name such as __proto__ is an entry of its own.
+  const out: Record<string, WireQuestion> = Object.create(null);
   for (const [name, question] of Object.entries(questions)) {
     out[name] = question.type === 'score'
       ? { ...question, criteria: Object.values(question.criteria) }

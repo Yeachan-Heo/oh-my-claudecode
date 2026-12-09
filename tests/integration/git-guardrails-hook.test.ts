@@ -190,6 +190,186 @@ describe('git-guardrails hook', () => {
       'git checkout . (working-tree discard)',
     ],
     ['git --no-pager restore .', 'git restore . (working-tree discard)'],
+    // Allowed before the shared parser was added to the guard: a redirection glued to the subcommand or to an option, a
+    // redirection before the command word, between the command word and the subcommand, or before the -c flag, and an
+    // ANSI-C word. Bash runs each of them as the destructive command.
+    ['git push>/dev/null', 'git push'],
+    ['git reset --hard>/dev/null', 'git reset --hard'],
+    ['>/dev/null git push', 'git push'],
+    ['2>&1 git push', 'git push'],
+    ['git >x push', 'git push'],
+    ['bash >out -c "git push"', 'git push'],
+    ["git $'push' origin main", 'git push'],
+    // Allowed before the second detector, blocked now, one entry per class. The splitter cuts at & and | inside a
+    // redirection, takes $"..." and $'...' inside a word for a literal $, ends a quote at \' inside $'...', does not
+    // read a here-document body or an escaped backtick, cuts at the parentheses of a process substitution, and takes a
+    // brace group or a descriptor variable for a command word.
+    ['git reset 2>&1 --hard', 'git reset --hard'],
+    ['git reset >|x --hard', 'git reset --hard'],
+    ['git $"push" origin main', 'git push'],
+    ["git pu$'sh' origin main", 'git push'],
+    ["$'git' push origin main", 'git push'],
+    ["bash -c $'git push'", 'git push'],
+    ["echo $'\\''; git push", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\ngit push origin main", 'git push'],
+    ['echo `echo \\`git push\\``', 'git push'],
+    ['git clean <(true) -fd', 'git clean -f'],
+    ['{ git push; }', 'git push'],
+    ['time { git push; }', 'git push'],
+    // A function whose body is a brace group, called: bash runs git push. The last three rows are blocked as well,
+    // though bash does not run git there (a definition alone; `{` as an argument of command; `{` as a command word after
+    // an assignment), and they stay pinned as blocks.
+    ['f() { git push; }; f', 'git push'],
+    ['f() { git push; }', 'git push'],
+    ['command { git push; }', 'git push'],
+    ['A=1 { git push; }', 'git push'],
+    // A brace group as the command of shell -c text and of an if body: bash runs git push. A quoted `{` and a brace
+    // group under a wrapper (sudo, env, exec, nohup) name a command that fails, so git does not run; they are pinned
+    // as blocks.
+    ["bash -c '{ git push; }'", 'git push'],
+    ['if x; then { git push; }; fi', 'git push'],
+    ['"{" git push', 'git push'],
+    ['sudo { git push; }', 'git push'],
+    ['env { git push; }', 'git push'],
+    ['exec { git push; }', 'git push'],
+    ['nohup { git push; }', 'git push'],
+    ['{fd}>x git push', 'git push'],
+    ['git {fd}>x push', 'git push'],
+    // An ANSI-C word in the command or subcommand position is decoded as bash decodes it: \x70 is p, so each of these runs git push.
+    ["git $'\\x70ush' origin main", 'git push'],
+    ["$'git' push", 'git push'],
+    ["g$'i't push", 'git push'],
+    ["git $'p'ush", 'git push'],
+    // Decoded flags of a destructive subcommand are read as they are: \x2d\x2d is --, so this is git reset --hard.
+    ["git reset $'\\x2d\\x2dhard'", 'git reset --hard'],
+    // A word whose escapes do not decode may be the command, the subcommand or a flag of a destructive subcommand: the guard cannot tell, so it refuses it.
+    ["git $'pu\\tsh' origin main", 'ambiguous ANSI-C word to inspect'],
+    ["git reset $'--hard\\0x'", 'ambiguous ANSI-C word to inspect'],
+    ["bash -c $'git\\tpush'", 'ambiguous ANSI-C word to inspect'],
+    // Blocked today and kept blocked: no allow may replace a block. Some of these blocks come from the splitter's
+    // over-splitting (ANSI-C and double-quote escapes, ${...}, a no-break space, a carriage return), which bash does not
+    // run as git. Keeping them is deliberate, and removing any of them is a decision for the owner.
+    ['bash <<EOF\ngit push origin main\nEOF', 'git push'],
+    ['cat <<EOF\n$(git push origin main)\nEOF', 'git push'],
+    ['echo $(( $(git push origin main) ))', 'git push'],
+    ['(( $(git push origin main) ))', 'git push'],
+    ["echo $'a\\'; git push'", 'git push'],
+    ['git "pu\\sh" origin main', 'git push'],
+    ['echo ${x:-a; git push; }', 'git push'],
+    ['git\u00a0push origin main', 'git push'],
+    ['git push\r', 'git push'],
+    // Unquoted here-document bodies: bash expands $(...), `...`, $((...)), $[...] and ${...} in them, and an apostrophe in
+    // the body is data. The splitter reads the apostrophe as an opening quote and misses the substitution after it; the
+    // second detector reads the expansions of the body. The quoted bodies with the same text are pinned as allows below.
+    ["cat <<EOF\nit's $(git push origin main)\nEOF", 'git push'],
+    ["cat <<-EOF\n\tit's $(git push origin main)\n\tEOF", 'git push'],
+    ["cat <<EOF\nit's `git push origin main`\nEOF", 'git push'],
+    ["echo `cat <<EOF\nit's $(git push origin main)\nEOF\n`", 'git push'],
+    ["cat <<EOF\ndon't $(( $(git push origin main) ))\nEOF", 'git push'],
+    ["cat <<EOF\ndon't $[ $(git push origin main) ]\nEOF", 'git push'],
+    ["cat <<EOF\ndon't ${x:-$(git push origin main)}\nEOF", 'git push'],
+    // An array assignment runs the substitutions of its words; the apostrophe in the body keeps the splitter in quote mode.
+    ["cat <<EOF\ndon't\nEOF\na=($(git push origin main))", 'git push'],
+    // A here-string: the substitution is a word of the redirection, which the second detector already reads.
+    ["cat <<EOF\ndon't\nEOF\nbash <<< \"$(git push origin main)\"", 'git push'],
+    // Already blocked before this change; pinned because they are the assignment and redirection gaps of the brief.
+    ["cat <<EOF\ndon't\nEOF\nx=$(git push origin main)", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\necho x > $(git push origin main)", 'git push'],
+    // A here-document inside a command substitution, and a here-document inside a here-document body: the inner text is read.
+    ['echo "$(cat <<EOF\nit\'s $(git push origin main)\nEOF\n)"', 'git push'],
+    ["cat <<B\nit's $(cat <<EOF\nx\nEOF\n)\nB\necho $(git push origin main)", 'git push'],
+    ["cat <<-EOF\n\tit's $(cat <<-B\n\t\tit's $(git push origin main)\n\t\tB\n\t)\n\tEOF", 'git push'],
+    ["echo $(cat <<-EOF\n\tit's $(git push origin main)\n\tEOF\n)", 'git push'],
+    // The apostrophe is data inside ${...} and $[...] in a here-document body and in a double-quoted string.
+    ["cat <<EOF\n${x:-it's $(git push origin main)}\nEOF", 'git push'],
+    ["cat <<EOF\n${x:-'$(git push origin main)'}\nEOF", 'git push'],
+    // An ANSI-C delimiter is read as bash reads it: E\x4fF is EOF, so the command after the closing line runs. The apostrophe in the body
+    // keeps the splitter in quote mode, so only the second detector reads that command.
+    ["cat <<$'E\\x4fF'\nit's $(echo hi)\nEOF\ngit push origin main", 'git push'],
+    // A delimiter with an escape that does not decode is refused, and so is a quoted body with no closing line: the rest of its text is unknown.
+    ["cat <<$'E\\q'\nhi\nE\\q\ngit status", 'ambiguous here-document delimiter to inspect'],
+    ["cat <<'EOF'\nit's $(git push origin main)", 'unterminated here-document to inspect'],
+    // An unquoted body whose backslash-newline bash joins into the closing line: the body ends on another line for bash, so the text is refused.
+    ["cat <<EOF\nEO\\\nF\necho done", 'ambiguous here-document delimiter to inspect'],
+    ["cat <<EOF\nab\\\nEOF\necho done", 'ambiguous here-document delimiter to inspect'],
+    // A delimiter with a backslash-newline is ambiguous: bash joins it into the word, and the quoting it gets is not decided here. The body
+    // holds an apostrophe, which blinds the splitter, so the delimiter refusal is what blocks the substitution in it.
+    ["cat <<EO\\\nF\ndon't\n$(git push origin main)\nEOF", 'ambiguous here-document delimiter to inspect'],
+    // Inside $( ) 'EO\' and 'F)' join into 'EOF)' for bash, which closes the $( ) there. This guard reads the raw 'F)' and the joined 'EOF)': the readings differ, so the text is refused.
+    ["x=$(cat <<EOF\nEO\\\nF)\necho done", 'ambiguous here-document delimiter to inspect'],
+    // 'ab\' and 'EOF)' close the body on the raw line only: bash joins them into 'abEOF)' and reads on, so the text is refused.
+    ["x=$(cat <<EOF\nab\\\nEOF)\necho done", 'ambiguous here-document delimiter to inspect'],
+    // The text of the review's HIGH: 'ab\' and 'EOF)' close the body on the raw line only, and the apostrophe blinds the splitter, so the
+    // delimiter refusal is the only one that blocks the push in the body.
+    ["x=$(cat <<EOF\nab\\\nEOF)\ndon't\n$(git push origin main)\nEOF\n)", 'ambiguous here-document delimiter to inspect'],
+    // A redirection operator that a backslash-newline splits is '<<' for bash: its body holds an apostrophe, which blinds the splitter.
+    ["cat <\\\n<EOF\ndon't\n$(git push origin main)\nEOF", 'ambiguous here-document delimiter to inspect'],
+    ["cat <<\\\n-EOF\ndon't\n$(git push origin main)\nEOF", 'ambiguous here-document delimiter to inspect'],
+    // A redirection operator that a backslash-newline splits: '>' and '|' are the clobber '>|' for bash, and '<' and '(' a process substitution.
+    ["echo x >\\\n|out", 'ambiguous here-document delimiter to inspect'],
+    ["cat <\\\n(echo a)", 'ambiguous here-document delimiter to inspect'],
+    // A backslash-newline between '<<' and its delimiter: bash reads EOF as the delimiter, so the unquoted body runs $(git push origin main).
+    ["cat <<\\\n EOF\n\nit's $(git push origin main)\nEOF", 'ambiguous here-document delimiter to inspect'],
+    // A delimiter with a backslash-newline is refused after <<-, in quotes, in $( ), in a backtick text and in the body of another here-document.
+    ["cat <<-EO\\\nF\necho done", 'ambiguous here-document delimiter to inspect'],
+    ["cat <<'EO\\\nF'\necho done", 'ambiguous here-document delimiter to inspect'],
+    ['cat <<"EO\\\nF"\necho done', 'ambiguous here-document delimiter to inspect'],
+    ["x=$(cat <<EO\\\nF\necho done)", 'ambiguous here-document delimiter to inspect'],
+    ["echo `cat <<EO\\\nF\necho done`", 'ambiguous here-document delimiter to inspect'],
+    ["cat <<EOF\ndon't $(cat <<EO\\\nF)\n$(git push origin main)\nEOF", 'ambiguous here-document delimiter to inspect'],
+    // A here-document with no closing line is refused at any depth: in a backtick text, and in the body of another here-document.
+    ["echo `cat <<'EOF'\nhi\n`", 'unterminated here-document to inspect'],
+    ["cat <<EOF\n$(cat <<'X'\nhi\n)\nEOF", 'unterminated here-document to inspect'],
+    ['echo `cat <<A\n\\`cat <<\'B\'\nhi\n\\`\nA\n`', 'unterminated here-document to inspect'],
+    // The apostrophe is in a here-document body, so the splitter is blind after it: only the second detector finds these.
+    ["cat <<EOF\ndon't\nEOF\necho \"${x:-it's $(git push origin main)}\"", 'git push'],
+    ["cat <<EOF\ndon't $[ \"]\" $(git push origin main) ]\nEOF", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\necho $(( \"1\" + $(git push origin main) ))", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\necho $[ \"1\" + $(git push origin main) ]", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\necho $[ $(echo ']'; git push origin main) ]", 'git push'],
+    // A process substitution in an array assignment runs its command: the group's words are read, not only the substitutions.
+    ["cat <<EOF\ndon't\nEOF\na=(<(git push origin main))", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(>(git push origin main))", 'git push'],
+    // A process substitution glued to a word of the group is read too: the '<(' follows 'x', 'k=' or '$x', not a blank or '('.
+    ["cat <<EOF\ndon't\nEOF\na=(x<(git push origin main))", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(k=<(git push origin main))", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=($x<(git push origin main))", 'git push'],
+    // A '#' that starts a word of an array assignment is a comment to the end of the line, so its text is not read. A '#' inside a word
+    // (after 'x', after an escaped blank or a carriage return, which bash does not take as a blank) is a character, and so is a '#' in an
+    // extglob group: the substitution after it runs.
+    ['a=(x#$(git push origin main))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(x#$(git push origin main))", 'git push'],
+    ['a=(x\\ #$(git push origin main))', 'git push'],
+    ['a=(x\r# $(git push origin main)\n y)', 'git push'],
+    ['a=(# c\n $(git push origin main))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(# c\n $(git push origin main))", 'git push'],
+    ['echo @(# $(git push origin main))', 'git push'],
+    // A '#' inside a parenthesis nested in an array assignment is a character, as in an extglob group: the comment rule holds at
+    // the group's own level only, so the substitution after the '#' runs. The same holds for each extglob operator, plain or after a heredoc.
+    ['a=(@( # $(git push origin main)\n x))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(@( # $(git push origin main)\n x))", 'git push'],
+    // Two levels: after the inner group closes, the '#' is still inside the outer extglob group, so it is a character.
+    ['a=(@(@(x) # $(git push origin main)\n y))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(@(@(x) # $(git push origin main)\n y))", 'git push'],
+    ['a=(?( # $(git push origin main)\n x))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(?( # $(git push origin main)\n x))", 'git push'],
+    ['a=(*( # $(git push origin main)\n x))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(*( # $(git push origin main)\n x))", 'git push'],
+    ['a=(+( # $(git push origin main)\n x))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(+( # $(git push origin main)\n x))", 'git push'],
+    ['a=(!( # $(git push origin main)\n x))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(!( # $(git push origin main)\n x))", 'git push'],
+    // A '(' in a comment of an array assignment is not counted, so the group closes where bash closes it and the substitution after the comment is read.
+    ['a=(# (\n$(git push origin main))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(# (\n$(git push origin main))", 'git push'],
+    // A backslash-newline does not change where a word starts: after 'x ' the '#' is a comment, after 'x' it is a character.
+    ['a=(x \\\n# (\n$(git push origin main))', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(x \\\n# (\n$(git push origin main))", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\na=(x\\ #$(git push origin main))", 'git push'],
+    // A group that does not close still gives its substitutions: bash rejects this text, and the guard reads it rather than skip it.
+    ["cat <<EOF\ndon't\nEOF\na=(x $(git push origin main)", 'git push'],
+    // A nest deeper than the tokenizer limit is refused: the guard cannot read its end. The label names the reason.
+    [`cat <<EOF\ndon't\nEOF\necho ${'$('.repeat(65)}git push origin main${')'.repeat(65)}`, 'nest too deep to inspect'],
   ];
 
   it.each(destructive)('blocks %s', async (command, label) => {
@@ -213,6 +393,8 @@ describe('git-guardrails hook', () => {
     'echo git push\ngit status',
     'git status\necho "push is ready"',
     'git push --dry-run origin main',
+    'cat <<EOF\na\\\nb\nEOF\necho done',
+    'echo a \\\n> out.txt', 'echo a >\\\nout.txt', 'echo a \\\n| wc -l',
     'git push -n origin main',
     'git pushd',
     'git reset --soft HEAD~1',
@@ -237,13 +419,288 @@ describe('git-guardrails hook', () => {
     'git --no-pager log --oneline -5',
     'git --no-pager push --dry-run origin main',
     'git --git-dir push status',
+    'git checkout main >.',
+    "git commit -m 'git push later'",
+    "echo $'git push'",
     'ls -la',
+    // Incomplete input: an open double quote and an open ANSI-C word. Neither detector may throw.
+    'git status "',
+    "git $'x",
+    // Decoded words that are not git's command or subcommand, and an escape in a commit message, which is not a destructive argument.
+    "git $'status'",
+    "echo $'\\x70ush'",
+    "git commit -m $'fix\\n\\nbody'",
+    // Regressions of the second detector: a descriptor redirection on a command that is not git, and a dry run in a group.
+    'echo {fd}>x git push',
+    '{ git push --dry-run; }',
+    // The same texts with a quoted here-document word: bash does not expand a quoted body, so nothing runs. These are the
+    // controls of the blocks above.
+    "cat <<'EOF'\nit's $(git push origin main)\nEOF",
+    "cat <<\"EOF\"\nit's $(git push origin main)\nEOF",
+    "cat <<\\EOF\nit's $(git push origin main)\nEOF",
+    "cat <<-'EOF'\n\tit's $(git push origin main)\n\tEOF",
+    "cat <<'EOF'\nit's `git push origin main`\nEOF",
+    "echo `cat <<'EOF'\nit's $(git push origin main)\nEOF\n`",
+    "cat <<'EOF'\ndon't $(( $(git push origin main) ))\nEOF",
+    // The usual form of a commit message: a quoted here-document inside a command substitution inside double quotes.
+    "git commit -m \"$(cat <<'EOF'\nit's $(git push origin main)\nEOF\n)\"",
+    "echo \"$(cat <<'EOF'\nit's $(echo hi)\nEOF\n)\"",
+    // The same shape with other quoted delimiters, and with a parenthesis or '#' in the body of a substitution in an array assignment: the body is data.
+    `git commit -m "$(cat <<"EOF"\nit's $(git push origin main)\nEOF\n)"`,
+    `a=("$(cat <<\\EOF\n# it's $(git push origin main)\nEOF\n)")`,
+    `a=("$(cat <<'EOF'\n# (it's) $(git push origin main)\nEOF\n)")`,
+    // A quoted delimiter written in pieces is quoted too: bash removes the quotes of the delimiter word.
+    `cat <<E"O"F\nit's $(git push origin main)\nEOF`,
+    "cat <<$'EOF'\nit's $(git push origin main)\nEOF",
+    // The same with an ANSI-C escape in the delimiter: E\x4fF is EOF. The body is data, and a command after the closing line is read as a command.
+    "cat <<$'E\\x4fF'\nit's $(git push origin main)\nEOF",
+    "cat <<$'E\\x4fF'\nit's $(echo hi)\nEOF\necho ok",
+    // The apostrophe in ${...} of a quoted body is data too: nothing is expanded there.
+    "cat <<'EOF'\n${x:-it's $(git push origin main)}\nEOF",
+    "cat <<\"EOF\"\n${x:-'$(git push origin main)'}\nEOF",
+    // A process substitution in an array assignment is read as a command: only a destructive one is blocked there. The
+    // apostrophe keeps the splitter in quote mode, as in the blocks above, so the second detector decides these.
+    "cat <<EOF\ndon't\nEOF\na=(<(git status))",
+    "cat <<EOF\ndon't\nEOF\na=(x<(git status))",
+    "cat <<EOF\ndon't\nEOF\na=(x<(git push --dry-run))",
+    // A '#' that starts a word of an array assignment (after the '(' or after a blank, the '+=' form included) is a comment: bash runs
+    // nothing in it. The apostrophe keeps the splitter in quote mode, so the rows after a here-document are decided by the second detector.
+    'a=(# $(git push origin main)\n true)',
+    "cat <<EOF\ndon't\nEOF\na=(# $(git push origin main)\n true)",
+    "cat <<EOF\ndon't\nEOF\na=(x #$(git push origin main)\n true)",
+    "cat <<EOF\ndon't\nEOF\na+=(# $(git push origin main)\n true)",
+    // A ')' after the comment mark of an array assignment closes nothing: the comment runs to the end of the line, and the group ends on the next line.
+    'a=(# ) $(git push origin main)\n)',
+    "cat <<EOF\ndon't\nEOF\na=(# ) $(git push origin main)\n)",
+    // A '#' after the closing parenthesis of an extglob group in an array assignment is a comment again: the group's own level is back.
+    'a=(@(x) # $(git push origin main)\n y)',
+    "cat <<EOF\ndon't\nEOF\na=(@(x) # $(git push origin main)\n y)",
+    // Both nested groups closed: the '#' is at the level of the array again, so it starts a comment.
+    'a=(@(@(x)) # $(git push origin main)\n y)',
+    "cat <<EOF\ndon't\nEOF\na=(@(@(x)) # $(git push origin main)\n y)",
+    // The control of the ambiguity rule below: an arithmetic expansion without an apostrophe reads the same way both ways.
+    'echo $[ 1 + 2 ]',
+    // Plain arithmetic: the two readings of the end agree, so these pass as they did before the end was read twice.
+    'echo $((1+2))',
+    '((i++))',
+    'for ((i=0;i<3;i++)); do :; done',
+    'echo $[x+1]',
+    '(cd x && ls)',
+    '( (ls) )',
+    // A backslash-newline after an expression, outside the text read for its end, is not part of the expression: the command passes.
+    'echo $((1+2)) \\\n ls',
+    // A ')' inside a backtick text of an expression is text in both readings: the expression ends at the last '))' and nothing is ambiguous.
+    "echo $(( `echo ')'` ))",
+    // An apostrophe inside a substitution in double quotes is text of the substitution: both readings end at the same '))'.
+    "echo $(( $(echo \"it's\" | wc -c) ))",
+    // The same text in double quotes, in a here-document body and in an arithmetic expansion starts no substitution, so bash runs none of it;
+    // the ordinary expansions of ${...} and $[...] pass as well.
+    'echo "${x:-<(git push origin main)}"',
+    'echo "${x:-<(sort a)}"',
+    "cat <<EOF\ndon't ${x:-<(git push origin main)}\nEOF",
+    'echo $[1<(2)]',
+    'echo $(( ${x:-<(2)} ))',
+    'echo ${x:-default}',
+    'echo $[1+2]',
+    // A $'...' in a parameter operand with no substitution and no structure character reads the same in both readings of its apostrophe.
+    "cat <<EOF\n${l%$'\\r'} ${x:-$'\\n'}\nEOF",
+    'echo "${l%$\'\\r\'} $(echo a)"',
+    // Unquoted, a $'...' in an operand is an ANSI-C word, as in a command; a quoted here-document body is data.
+    "echo ${x:-$'a$b'}",
+    "echo $(( $'()' ))",
+    "cat <<'EOF'\n${x:-$'$(git push origin main)'}\nEOF",
+    "cat <<\"EOF\"\n${x:-$'$(git push origin main)'}\nEOF",
+    // Outside a here-document and quotes, an ANSI-C word is an argument as before.
+    "echo $'a\\nb'",
   ];
 
   it.each(allowed)('allows %s', async (command) => {
     const result = await runHook(command, enabled);
     expect(result.code).toBe(0);
     expect(result.stderr).toBe('');
+  });
+
+  // A single quote is data in $[...], $((...)) and ((...)): bash expands the substitution between two quotes there. The unquoted
+  // here-document bodies below are expanded, so their substitutions run.
+  it.each([
+    ["echo $[ '$(git push origin main)' ]", 'git push'],
+    ["echo $(( '$(git push origin main)' ))", 'git push'],
+    ["(( '$(git push origin main)' ))", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\necho $[ '$(git push origin main)' ]", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\necho $(( '$(git push origin main)' ))", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\n(( '$(git push origin main)' ))", 'git push'],
+    ['git commit -m "$(cat <<EOF\nit\'s $(git push origin main)\nEOF\n)"', 'git push'],
+    ['a=("$(cat <<EOF\n# (it\'s) $(git push origin main)\nEOF\n)")', 'git push'],
+    // A push after a $( or a backtick that the splitter cannot close: the splitter takes nothing after it, the second detector reads it.
+    ["echo \"$(cat <<'EOF'\nit's\nEOF\n)\" \"$(git push origin main)\"", 'git push'],
+    ["echo \"$(cat <<'EOF'\nit's\nEOF\n)\" \"`git push origin main`\"", 'git push'],
+    ["echo \"$(cat <<'EOF'\nfoo (\nEOF\n) $(git push origin main)\"", 'git push'],
+    ["echo \"$(echo hi # it's\n) $(git push origin main)\"", 'git push'],
+    ["echo \"$(echo $'it\\'s') $(git push origin main)\"", 'git push'],
+    // A substitution in a $[...] nested in another one, in double quotes or in ${...}: the apostrophe is data there, so it is read.
+    // An unclosed $[...] has no end, so it is refused as ambiguous.
+    ["echo $[ $[ '$(git push origin main)' ] ]", 'git push'],
+    ['echo "$[ \'$(git push origin main)\' ]"', 'git push'],
+    ["echo ${x:$[ '$(git push origin main)' ]}", 'git push'],
+    ["echo $[ '$(git push origin main)'", 'ambiguous arithmetic end to inspect'],
+    // An apostrophe in $[...] that gives the two readings of the end different ends: bash may close the expression at either ']',
+    // so the guard refuses the command as ambiguous. After a here-document's apostrophe the splitter is blind, so the second detector decides.
+    ["echo $[ ']' ]; git push origin main", 'git push'],
+    ["echo $[ '[' ]; git push origin main", 'git push'],
+    ["cat <<EOF\ndon't\nEOF\necho $[ ']' ]; git push origin main", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\ndon't\nEOF\necho $[ '[' ]; git push origin main", 'ambiguous arithmetic end to inspect'],
+    // The same for $((...)) and (( )): the apostrophe is a quote in one reading of the end and data in the other.
+    ["cat <<EOF\ndon't\nEOF\necho $(( ')' )); git push origin main", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\ndon't\nEOF\n(( ')' )); git push origin main", 'ambiguous arithmetic end to inspect'],
+    // The ambiguity inside backticks reaches the guard: the backtick text is read by its own tokenizer, and its error counts.
+    ["echo `cat <<EOF\ndon't\nEOF\necho $[ ']' ]; git push origin main`", 'ambiguous arithmetic end to inspect'],
+    // An unclosed $[ or an apostrophe that gives the two readings of the end different ends: bash reads no end or two, so refused (no push here).
+    ['echo $[ 1 + 2', 'ambiguous arithmetic end to inspect'],
+    ["echo $[ '[' ]", 'ambiguous arithmetic end to inspect'],
+    ["echo $(( ')' ))", 'ambiguous arithmetic end to inspect'],
+    ["(( ')' ))", 'ambiguous arithmetic end to inspect'],
+    // The scan of $((...)) and (( )) stops at 2000 characters before the end of the text: refused, not read as two subshells.
+    ["echo $(( '$(git push origin main)' " + ' '.repeat(2100) + '))', 'ambiguous arithmetic end to inspect'],
+    ["(( '$(git push origin main)' " + ' '.repeat(2100) + '))', 'ambiguous arithmetic end to inspect'],
+    // Double quotes are read in both readings of the end: the substitution in them is the expression's text and runs.
+    ['echo $(( "a))b \'$(git push origin main)\' c" ))', 'git push'],
+    ['(( "a))b \'$(git push origin main)\' c" ))', 'git push'],
+    // A backslash-newline inside the opener: bash joins it into $[ and reads an expression, this lexer does not, so the text is refused where it is found.
+    ["echo $\\\n[ 1 + 2 ]", 'ambiguous arithmetic end to inspect'],
+    // An expression or a command that reaches the end of the text before its end has no end in either reading, so it is refused.
+    ['echo $((1+2)', 'ambiguous arithmetic end to inspect'],
+    ['((x', 'ambiguous arithmetic end to inspect'],
+    // A backslash-newline between $ and an apostrophe: bash joins them and reads an ANSI-C word, so the substitution after it runs.
+    ["echo $\x5c\n'\x5c'\x5c'' $(git push origin main) \x5c'", 'ambiguous arithmetic end to inspect'],
+    // The same with a backslash-newline inside the openers of $(( and ((, as for $[ above.
+    ['echo $\x5c\n(( 1 ))', 'ambiguous arithmetic end to inspect'],
+    ['(\x5c\n( 1 ))', 'ambiguous arithmetic end to inspect'],
+    // A ')' inside a backtick text of an expression, and a backslash-escaped ')', are read the same in both readings: the substitution after them runs.
+    ["echo $(( `echo ')'` $(git push origin main) ))", 'git push'],
+    ["echo $(( a\x5c)) $(git push origin main) ))", 'git push'],
+    // A backslash-newline between the two ')' that close $(( or (( is joined by bash into '))': the expression ends after the quoted text and the
+    // substitution in it runs. This lexer does not join it, so the text is refused where the end is read (the same for (( ).
+    ["echo $(( '$(git push origin main)' )\\\n)", 'ambiguous arithmetic end to inspect'],
+    ["(( '$(git push origin main)' )\\\n)", 'ambiguous arithmetic end to inspect'],
+    // Over-block, no push here: a backslash-newline inside an expression is refused by the same rule (bash runs nothing in this text).
+    ['echo $((1+\\\n2))', 'ambiguous arithmetic end to inspect'],
+    // A backslash-newline between $ and ( is joined by bash into a command substitution, and the command in it runs. The splitter does
+    // not read a substitution inside double quotes, so the tokenizer reads the joined one (the example of the review thread).
+    ['echo "$\\\n(git push origin main)"', 'git push'],
+    // The next two are controls: the splitter blocks them as well, so they do not show the tokenizer's reading.
+    ['echo "$\\\n{x:-$(git push origin main)}"', 'git push'],
+    ['cat <<EOF\n$\\\n(git push origin main)\nEOF', 'git push'],
+    // A backslash-newline between $ and a double quote is joined into $" by bash, so the quote after it does not close the string: refused where it is found.
+    ['echo "x$\\\n"y"; git push origin main', 'ambiguous arithmetic end to inspect'],
+    // A backslash-newline between $ and a double quote outside quotes: bash reads $" there, and the text holds no command. A cost, not a push.
+    ['echo $\\\n"x"', 'ambiguous arithmetic end to inspect'],
+    // A backslash-newline between < and ( in an extglob group: bash reads a process substitution there. The text holds no command, so this is a cost.
+    ['echo @(<\\\n(x))', 'ambiguous arithmetic end to inspect'],
+    // An unquoted ${...} holds a process substitution that bash runs. The splitter finds the command after its '(' unless an apostrophe in a
+    // here-document body hides the rest of the line from it; then the tokenizer refuses the '<(' or '>(', joined by a backslash-newline or not.
+    ['echo ${x:-<(git push origin main)}', 'git push'],
+    ['echo ${x:->(git push origin main)}', 'git push'],
+    ["cat <<EOF\ndon't\nEOF\necho ${x:-<(git push origin main)}", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\ndon't\nEOF\necho ${x:->(git push origin main)}", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\ndon't\nEOF\necho ${x:-<\\\n(git push origin main)}", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\ndon't\nEOF\necho ${x:-${y:-<(git push origin main)}}", 'ambiguous arithmetic end to inspect'],
+    ['echo ${x:-<(sort a)}', 'ambiguous arithmetic end to inspect'],
+    // A $'...' in a parameter operand of a here-document body or of $[...] is data for bash where its apostrophe is not a quote, so a
+    // substitution in it runs. The splitter reads that apostrophe as a quote and finds nothing, so the second detector refuses the text
+    // as ambiguous, with the arithmetic label that the other $' openers use. The first row is the example of the review.
+    ["cat <<EOF\n${x:-$'$(git push origin main)'}\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x:-$'`git push origin main`'}\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x:=$'$(git push origin main)'}\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x#$'$(git push origin main)'}\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x/$'$(git push origin main)'/y}\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x:-${y:-$'$(git push origin main)'}}\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n$[ $'$(git push origin main)' ]\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n$(( $'$(git push origin main)' ))\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x:+$'$(git push origin main)'}\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x:?$'$(git push origin main)'}\nEOF", 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x%$'$(git push origin main)'}\nEOF", 'ambiguous arithmetic end to inspect'],
+    // A '}' inside the ANSI-C word ends the expansion when the apostrophe is data, not in the ANSI-C reading: the two readings differ, so the text is refused.
+    ['echo "${x:-$\'}\'}"', 'ambiguous arithmetic end to inspect'],
+    ["cat <<EOF\n${x:-$'}'}\nEOF", 'ambiguous arithmetic end to inspect'],
+    // In double quotes a plain apostrophe is text: the substitution between two of them runs, and the splitter finds it.
+    ['echo "${x:-\'$(git push origin main)\'}"', 'git push'],
+    // The text of a back quote is read the same way: a refusal of its ANSI-C word reaches the outer text. The splitter finds no push in it.
+    ["cat <<EOF\n`echo \"${x:-$'}'}\"`\nEOF", 'ambiguous arithmetic end to inspect'],
+    // The splitter reads the push in the back quote text first, so its label is shown. The parser test pins the refusal of the same text.
+    ["cat <<EOF\n`echo \"${x:-$'$(git push origin main)'}\"`\nEOF", 'git push'],
+    // Unquoted, the ANSI-C word of an arithmetic expansion or of (( )) is text, so the substitution in it runs: no refusal, the push is a subcommand.
+    ["echo $(( $'$(git push origin main)' ))", 'git push'],
+    ["(( $'$(git push origin main)' ))", 'git push'],
+    // Over-block, no push here: a structure character in such a word refuses the text too.
+    ['echo "${x:-$\'a$b\'}"', 'ambiguous arithmetic end to inspect'],
+  ])('blocks %s', async (command, label) => {
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain(`blocked "${label}"`);
+    expect(result.stderr).toContain('You do not have authority');
+  });
+
+  // The splitter may find the push inside a double-quoted substitution before the second detector reads the text: either label is a block.
+  it.each([
+    'echo "${x:-$\'$(git push origin main)\'}"',
+    'echo "$(( $\'()\' ))"',
+  ])('blocks %s whichever detector finds it first', async (command) => {
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toMatch(/blocked "(git push|ambiguous arithmetic end to inspect)"/);
+  });
+
+  // The (( ... )) and $((...)) scans of one command share one budget: the expression that runs past it is refused, not read as two subshells.
+  it('refuses a command whose (( ... )) scans run past the budget of the text', async () => {
+    const expression = `$((${' '.repeat(1990)}1)) `;
+    const result = await runHook(`echo ${expression.repeat(60)}`, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "ambiguous arithmetic end to inspect"');
+  });
+
+  // Nested backticks with (( ) and $[ openers: the texts share the budget of the command, so the nest is read in linear time and refused as ambiguous.
+  it('refuses nested backticks with (( and $[ openers as ambiguous', async () => {
+    const escape = (s: string) => s.replace(/[\x5c`]/g, '\x5c$&');
+    let text = 'echo done';
+    for (let level = 0; level < 6; level++) text = '(( $[ '.repeat(8) + '`' + escape(text) + '`';
+    const result = await runHook(text, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "ambiguous arithmetic end to inspect"');
+  });
+
+  // A text nested past the tokenizer limit is refused whatever it holds: the guard cannot read its end, so it cannot tell.
+  it('refuses a substitution nest deeper than the tokenizer limit even when it holds no git command', async () => {
+    const result = await runHook(`echo ${'$('.repeat(70)}true${')'.repeat(70)}`, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "nest too deep to inspect"');
+  });
+
+  // The splitter reads a nest of any depth, so a git command in it is found first and keeps its own label.
+  it('blocks a substitution nest deeper than the tokenizer limit that holds git push with the splitter label', async () => {
+    const result = await runHook(`echo ${'$('.repeat(70)}git push${')'.repeat(70)}`, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git push"');
+  });
+
+  // The apostrophe of a here-document body hides the rest of the line from the splitter, so only the second detector can see
+  // the nest. It must refuse it too, with the same label, instead of letting it through.
+  it('refuses a too-deep nest behind an apostrophe in an unquoted here-document body', async () => {
+    const result = await runHook(`cat <<EOF\ndon't\nEOF\necho ${'$('.repeat(65)}git push origin main${')'.repeat(65)}`, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "nest too deep to inspect"');
+  });
+
+  // The array group takes no nesting level: 64 substitutions in it are read, so the text after it is read too and passes; 65 pass the
+  // tokenizer limit and are refused whatever follows (the splitter finds no git command in either text).
+  it('reads the text after 64 nested substitutions in an array assignment', async () => {
+    const result = await runHook(`a=(${'$('.repeat(64)}x${')'.repeat(64)}); echo done`, enabled);
+    expect(result.code).toBe(0);
+  });
+
+  it('refuses the text after 65 nested substitutions in an array assignment, past the tokenizer limit', async () => {
+    const result = await runHook(`a=(${'$('.repeat(65)}x${')'.repeat(65)}); echo done`, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "nest too deep to inspect"');
   });
 
   it('registers the guard script as the Bash PreToolUse hook with a five-second timeout', () => {

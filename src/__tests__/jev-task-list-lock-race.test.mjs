@@ -43,8 +43,9 @@ let counter = 0;
 //                       holds the lock of the live list and has not moved or judged anything yet
 //   before-moved-adopt  before the moved list file (<root>/.<session>.<hex>.sweeping/<key>.json) is read for the adoption of its base: the merge holds
 //                       the lock of the live list, has found the live list there already and has not adopted or parked the snapshot yet
-//   before-moved-event-check  before the first read of the token of a ".lock" file (the check that the lock is still the process's own): the merge of a moved
-//                       tree holds the lock of the live list and has read the live record, and has not judged or moved any event yet
+//   before-moved-event-check  before the first open for reading of a ".lock" file (the check that the lock is still the process's own takes its token from the
+//                       file it opens: a hold after the open would keep the file the check has already chosen): the merge of a moved tree holds the lock of the
+//                       live list and has read the live record, and has not judged or moved any event yet
 // The process writes PAUSE_MARK and waits until PAUSE_GO exists (with several kinds both names get the suffix ".<kind>").
 const PRELOAD = `
 import fs from 'node:fs';
@@ -61,16 +62,22 @@ const hold = (kind) => {
   for (let i = 0; i < 3000 && !fs.existsSync(PAUSE_GO + suffix); i += 1) Atomics.wait(sleeper, 0, 0, 10);
 };
 const isLock = (p) => typeof p === 'string' && p.endsWith('.lock');
+// The library reads its files through descriptors: a file is opened without waiting for a writer, then read. A descriptor opened for reading
+// keeps the path it was opened on, so a look at or a read of the descriptor is judged as a look at or a read of that path.
+const readPathOf = new Map();
+const isReadOpen = (flags) => flags === undefined || flags === 'r' || (typeof flags === 'number' && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0);
+const openFor = fs.openSync;
+fs.openSync = (p, flags, ...rest) => { const fd = openFor(p, flags, ...rest); if (isReadOpen(flags) && typeof p === 'string') readPathOf.set(fd, p); else readPathOf.delete(fd); return fd; };
+const closeFor = fs.closeSync;
+fs.closeSync = (fd, ...rest) => { readPathOf.delete(fd); return closeFor(fd, ...rest); };
+const pathOfRead = (p) => (typeof p === 'number' ? readPathOf.get(p) : p);
 if (kinds.includes('lock-observed')) {
-  const lockFds = new Set();
-  const open = fs.openSync;
-  fs.openSync = (p, flags, ...rest) => { const fd = open(p, flags, ...rest); if (isLock(p) && (flags === undefined || flags === 'r')) lockFds.add(fd); return fd; };
   for (const name of ['statSync', 'lstatSync']) {
     const real = fs[name];
     fs[name] = (p, ...rest) => { const r = real(p, ...rest); if (isLock(p)) hold('lock-observed'); return r; };
   }
   const fstat = fs.fstatSync;
-  fs.fstatSync = (fd, ...rest) => { const r = fstat(fd, ...rest); if (lockFds.has(fd)) hold('lock-observed'); return r; };
+  fs.fstatSync = (fd, ...rest) => { const r = fstat(fd, ...rest); if (isLock(pathOfRead(fd))) hold('lock-observed'); return r; };
 }
 if (kinds.includes('before-lock-rename') || kinds.includes('after-lock-rename')) {
   const rename = fs.renameSync;
@@ -135,11 +142,11 @@ if (kinds.includes('before-moved-list-step')) {
 }
 if (kinds.includes('before-moved-adopt')) {
   const read = fs.readFileSync;
-  fs.readFileSync = (p, ...rest) => { if (typeof p === 'string' && /\\.sweeping\\/[^/]+\\.json$/.test(p)) hold('before-moved-adopt'); return read(p, ...rest); };
+  fs.readFileSync = (p, ...rest) => { const path = pathOfRead(p); if (typeof path === 'string' && /\\.sweeping\\/[^/]+\\.json$/.test(path)) hold('before-moved-adopt'); return read(p, ...rest); };
 }
 if (kinds.includes('before-moved-event-check')) {
-  const read = fs.readFileSync;
-  fs.readFileSync = (p, ...rest) => { if (isLock(p)) hold('before-moved-event-check'); return read(p, ...rest); };
+  const open = fs.openSync;
+  fs.openSync = (p, flags, ...rest) => { if (isLock(p) && isReadOpen(flags)) hold('before-moved-event-check'); return open(p, flags, ...rest); };
 }
 if (kinds.includes('sweep-observed')) {
   const stat = fs.statSync;

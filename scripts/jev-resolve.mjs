@@ -45,15 +45,16 @@
  * deliberate mirrors; parity with the TS parse is locked by the test suite.
  */
 
-import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync } from "node:fs";
-import { appendFile, mkdir } from "node:fs/promises";
+import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync, statSync, unlinkSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 
 import { privatePathMask, servedModelForLog } from "./lib/jev-private-paths.mjs";
-import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS } from "./lib/jev-points.mjs";
+import { JEV_PROFILE_NAMES, NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS, profilePoints } from "./lib/jev-points.mjs";
 import { resolveOmcStateRoot } from "./lib/state-root.mjs";
+import { appendRegularFile, readRegularFile } from "./lib/regular-file.mjs";
 import { isLoopbackJevEndpoint } from "./lib/jev-endpoint.mjs";
 
 const DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
@@ -203,7 +204,8 @@ export function resolveJevTimeoutMs(env = process.env, bufferMs = 0) {
  * list; `choice`/`noul` take the named map unchanged (#4091).
  */
 export function serializeQuestions(questions) {
-  const out = {};
+  // Question names are keys from data: no prototype, so a name such as __proto__ is an entry of its own.
+  const out = Object.create(null);
   for (const [name, question] of Object.entries(questions ?? {})) {
     out[name] =
       question?.type === "score" &&
@@ -224,6 +226,28 @@ export function serializeQuestions(questions) {
  */
 export const NAMED_ONLY_POINTS = new Set(REGISTRY_NAMED_ONLY_POINTS);
 
+let profileWarned = false;
+
+/**
+ * The points OMC_JEV_PROFILE opts in, in shadow: [] when the variable is unset
+ * or empty. A name that is not a profile adds no points and is reported once per
+ * process, as parseJevCore in src/hooks/jev/config.ts reports it. The value is not
+ * printed: it may hold the API key.
+ */
+export function jevProfilePoints(env = process.env) {
+  const profile = String(env.OMC_JEV_PROFILE ?? "").trim();
+  if (profile === "") return [];
+  const points = profilePoints(profile);
+  if (points !== undefined) return points;
+  if (!profileWarned) {
+    profileWarned = true;
+    if (String(env.OMC_JEV_QUIET ?? "").trim() !== "1") {
+      console.error("[jev] OMC_JEV_PROFILE is not a known profile (" + JEV_PROFILE_NAMES.join(", ") + "): ignored");
+    }
+  }
+  return [];
+}
+
 /**
  * Mirror of parseJevConfig + pointState in src/hooks/jev/config.ts. Returns
  * the tri-state decision the TS resolver makes for one point:
@@ -240,10 +264,12 @@ export const NAMED_ONLY_POINTS = new Set(REGISTRY_NAMED_ONLY_POINTS);
 export function parseJevEnv(point, env = process.env, permissionMode) {
   const raw = (env.OMC_JEV || "").trim();
   if (!jevMayAsk(env) || raw === "off") return "off";
+  // The profile lists its points (shadow) before the OMC_JEV entries, which decide the points they name.
+  const profile = jevProfilePoints(env);
   let sawAll = false;
   let activateAll = false;
   let active = false;
-  let listed = false;
+  let listed = profile.includes(point);
   let off = false;
   let explicitShadow = false; // the last entry naming this point is `point:shadow`
   for (const entry of raw.split(",")) {
@@ -300,7 +326,8 @@ export function boundExcerpts(value, max) {
   if (Array.isArray(value))
     return value.map((item) => boundExcerpts(item, max));
   if (value !== null && typeof value === "object") {
-    const out = {};
+    // State keys are data (tool input, results): no prototype, so a key such as __proto__ stays an entry and sets no prototype.
+    const out = Object.create(null);
     for (const [key, val] of Object.entries(value))
       out[key] = boundExcerpts(val, max);
     return out;
@@ -623,11 +650,7 @@ async function writeShadowLog(entry, logDir, maxBytes = resolveJevLogMaxBytes())
   try {
     await mkdir(logDir, { recursive: true });
     rotateJevLog(join(logDir, "shadow.jsonl"), maxBytes);
-    await appendFile(
-      join(logDir, "shadow.jsonl"),
-      JSON.stringify(entry) + "\n",
-      "utf8",
-    );
+    appendRegularFile(join(logDir, "shadow.jsonl"), JSON.stringify(entry) + "\n");
   } catch {
     // Best-effort logging: a logging failure must never affect the judgment.
   }
@@ -926,7 +949,7 @@ export function readRequestFile(path) {
   let raw;
   const dir = dirname(resolve(path));
   try {
-    raw = readFileSync(path, "utf8");
+    raw = readRegularFile(path);
   } finally {
     try {
       unlinkSync(path);

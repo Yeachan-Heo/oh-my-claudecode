@@ -891,14 +891,29 @@ const HANDOFF_MODULE_URL = new URL('../../scripts/lib/jev-handoff.mjs', import.m
 // Runs overrideUltragoalDenial for the same session in `count` child processes that start together. The read of the handoff
 // state waits 40 ms in every child, so a check that is not held under a lock together with the update that follows it lets
 // every child see the state as it was before any of them recorded its attempt.
+// The state is read through its descriptor (readRegularFile), so the child keeps the path of each descriptor from its open, as the
+// p2 and lock-race preloads do; a read of the descriptor is a read of handoff.json.
 async function overrideInParallel(count, { handoffFile, stateDir, logs, sessionId, command }) {
   const script = `
     import fs from 'node:fs';
     import { syncBuiltinESMExports } from 'node:module';
+    const openSync = fs.openSync;
+    const closeSync = fs.closeSync;
     const read = fs.readFileSync;
-    fs.readFileSync = (path, ...rest) => {
-      const content = read(path, ...rest);
-      if (String(path).endsWith('handoff.json')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);
+    const pathOf = new Map();
+    fs.openSync = function (file, ...rest) {
+      const fd = openSync.call(this, file, ...rest);
+      pathOf.set(fd, String(file));
+      return fd;
+    };
+    fs.closeSync = function (fd) {
+      pathOf.delete(fd);
+      return closeSync.call(this, fd);
+    };
+    fs.readFileSync = function (path, ...rest) {
+      const content = read.call(this, path, ...rest);
+      const file = typeof path === 'number' ? pathOf.get(path) : String(path);
+      if (file !== undefined && file.endsWith('handoff.json')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);
       return content;
     };
     syncBuiltinESMExports();

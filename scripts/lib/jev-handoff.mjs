@@ -14,10 +14,11 @@
 //                             a wrapper on PATH that runs scripts/jev-session.mjs
 //   OMC_JEV_HANDOFF_WARN_MIB  warning threshold in MiB (default 20); OMC_JEV_HANDOFF_STEP_MIB: the growth between warnings (default 1)
 import { createHash } from 'crypto';
-import { existsSync, lstatSync, openSync, readFileSync, readSync, closeSync, statSync } from 'fs';
+import { existsSync, lstatSync, readSync, closeSync, statSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
 import { acquireStateFileLockAtPathSync, atomicWriteFileSync, releaseStateFileLockSync } from './atomic-write.mjs';
 import { jevLogFiles, jevLogGroups, resolveJevTimeoutMs } from '../jev-resolve.mjs';
+import { openRegularFile, readRegularFile } from './regular-file.mjs';
 import { denialLogDir, writeDenialRow } from './jev-denial-counter.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 import { parseUseMarker, USE_MARKER_EFFORTS } from './jev-routing.mjs';
@@ -111,7 +112,7 @@ function predictedContentAfterWrite(toolName, toolInput, path) {
     if (toolName === 'Write') return String(toolInput?.content ?? '');
     if (toolName === 'Edit') {
       let content = '';
-      try { content = readFileSync(path, 'utf8'); } catch { content = ''; }
+      try { content = readRegularFile(path); } catch { content = ''; }
       const oldString = String(toolInput?.old_string ?? '');
       const newString = String(toolInput?.new_string ?? '');
       return toolInput?.replace_all === true ? content.split(oldString).join(newString) : content.replace(oldString, () => newString); // a function: new_string is written as it is, `$&` and `$$` are no patterns
@@ -132,7 +133,7 @@ function hashAfterWrite(toolName, toolInput, path) {
 function isHandedOver(state, path, env) {
   try {
     if (!state?.handoff_path || !state.handoff_hash) return false;
-    const hash = hashContent(readFileSync(path, 'utf8'));
+    const hash = hashContent(readRegularFile(path));
     if (hash === state.handoff_hash || hash === state.handoff_before_hash) return false; // this session's own write, landed or not: not counted
     return readTakeoverLine(path, env).found;
   } catch { return false; }
@@ -147,7 +148,7 @@ function registerHandoffWrite(handoffFile, sessionId, state, toolName, toolInput
     const hash = hashAfterWrite(toolName, toolInput, path);
     if (!hash) return state;
     let before = '';
-    try { before = hashContent(readFileSync(path, 'utf8')); } catch { before = ''; } // a file that does not exist yet has no hash
+    try { before = hashContent(readRegularFile(path)); } catch { before = ''; } // a file that does not exist yet has no hash
     writeHandoffState(handoffFile, sessionId, { ...state, handoff_path: path, handoff_hash: hash, handoff_before_hash: before });
     return readHandoffState(handoffFile);
   } catch { return state; }
@@ -174,7 +175,7 @@ function launcherOutcome({ state, logDir }) {
   let failed = false;
   try {
     for (const file of jevLogFiles(logDir, 'sessions', since)) {
-      const rows = readFileSync(file, 'utf8').split('\n');
+      const rows = readRegularFile(file).split('\n');
       for (let i = rows.length - 1; i >= 0; i--) {
         if (!rows[i].trim()) continue;
         let row;
@@ -262,7 +263,7 @@ function latestSessionRow(group, sessionId) {
   let best;
   let bestAt = -Infinity;
   for (const file of group) {
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
+    for (const line of readRegularFile(file).split('\n')) {
       if (!line.trim()) continue;
       let row;
       try { row = JSON.parse(line); } catch { continue; }
@@ -306,7 +307,7 @@ export function successorUseLine({ sessionId, transcriptPath, stateDir, env = pr
       if (path && lstatSync(path).isFile()) {
         const size = statSync(path).size;
         const from = Math.max(0, size - 256 * 1024);
-        const fd = openSync(path, 'r');
+        const fd = openRegularFile(path);
         try {
           const buffer = Buffer.allocUnsafe(size - from);
           let read = 0;
@@ -383,7 +384,7 @@ export function handedOverText(successorName) {
 export function readHandoffState(handoffFile) {
   try {
     if (!handoffFile || typeof handoffFile !== 'string' || !existsSync(handoffFile)) return {};
-    return JSON.parse(readFileSync(handoffFile, 'utf8')) || {};
+    return JSON.parse(readRegularFile(handoffFile)) || {};
   } catch { return {}; }
 }
 
@@ -421,7 +422,7 @@ function updateHandoffState(handoffFile, fn) {
 export function readTakeoverLine(path, env = process.env) {
   try {
     const marker = takeoverMarker(env);
-    const content = readFileSync(path, 'utf8');
+    const content = readRegularFile(path);
     const line = content.split('\n').find((l) => l.trimStart().startsWith(marker));
     if (!line) return { found: false, name: '' };
     const parts = line.trimStart().slice(marker.length).trim().split(/\s+/).filter(Boolean);

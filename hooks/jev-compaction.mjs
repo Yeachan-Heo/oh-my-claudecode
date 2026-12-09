@@ -171,7 +171,7 @@
  * messages or more is compacted. The first and the newest user message stay as they are in the paste stage.
  *
  * The requests to Jev and their usage: every record of a decision that sent requests carries `jev_usage`, one entry per request, with `model` (as the answer
- * names it, through both secret masks and cut to JEV_MODEL_MAX_CHARS characters) always; `input_tokens`, `output_tokens` and `cost_usd` (always null; a missing
+ * names it, or `[withheld]` when the name holds part of the key; otherwise through both secret masks and cut to JEV_MODEL_MAX_CHARS characters) always; `input_tokens`, `output_tokens` and `cost_usd` (always null; a missing
  * value is null, never 0) and `cost_basis` (`reported` when an answer carries a cost, else `unknown`) only behind OMC_JEV_COMPACT_JEV_USAGE=1 or active. The
  * scoring requests come first, parallel to `jev_ms` and without `purpose`; the others carry `purpose` (pastes, blocks, second_round). When the owner tail makes
  * the compaction decide again, the entries of the decisions that were given up follow with `abandoned: true`. The pass before the
@@ -255,7 +255,7 @@
  * A hooks module reaches files, the network and the environment only through `$`, may import only
  * plain files of its plugin, and its hooks must be functions declared at the top of the file (the host
  * checks this when it loads the module; `claude plugin validate` runs the same check). The masking is
- * shared (scripts/lib/jev-mask.mjs); the questions, the excerpt default and the breaker and priority limits are read from the
+ * shared (scripts/lib/jev-mask.mjs), and so is the check of a key fragment (scripts/lib/jev-key-check.mjs); the questions, the excerpt default and the breaker and priority limits are read from the
  * judgment-point registry (scripts/lib/jev-points.mjs). The HTTP client, the OMC_JEV parse and boundExcerpts are mirrors, and
  * src/__tests__/jev-compaction-module.test.mjs locks their parity.
  */
@@ -263,6 +263,8 @@
 import { maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
 import { RESIDUAL_SECRET, archiveMaskedLong, cleanForJevLong, maskResidualLines } from '../scripts/lib/jev-series-mask.mjs';
 import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS, PRIORITY_SHARE } from '../scripts/lib/jev-points.mjs';
+import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
+import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -685,7 +687,8 @@ export function boundExcerpts(value, max) {
   if (typeof value === 'string') return value.length > max ? value.slice(0, max) : value;
   if (Array.isArray(value)) return value.map((item) => boundExcerpts(item, max));
   if (value !== null && typeof value === 'object') {
-    const out = {};
+    // State keys are data: no prototype, so a key such as __proto__ stays an entry of its own.
+    const out = Object.create(null);
     for (const [k, v] of Object.entries(value)) out[k] = boundExcerpts(v, max);
     return out;
   }
@@ -804,12 +807,12 @@ export const blockedReasonOf = ($, cfg) => blockedReason($, cfg, Date.now(), und
 // settled resolves once the file work queued so far (a give-back runs in that queue without a wait of its caller) is done.
 export const admissionForTests = { admit: admitRequest, giveBack: releaseAdmission, settled: () => session.sharedQueue };
 
-// The keys of readConfig's environment table that it read before the options of the token, agent, notification, paste and reply stages: the activation,
-// the breaker, the endpoint, the model, the state directory, the request limits, the own threshold, the private paths and the home directory.
-const BASE_ENV_KEYS = new Set([
-  'OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT',
-  'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME',
-]);
+// The variables that decide the mode of the point: readConfig fills them from the settings first, and the gap check below leaves them out.
+const MODE_ENV_KEYS = new Set(['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT']);
+// A variable takes the settings value when the process leaves it unset, or sets a Jev variable (OMC_JEV*) to an empty string. The key is not such a
+// variable: TYPESAFE_API_KEY does not start with OMC_JEV, so a blank key stays blank whatever the endpoint is (the same rule as jevEnvironment in
+// src/hooks/jev/live-state.ts, which takes the settings value for every other blank Jev variable).
+const takesSettingsValue = (name, value) => value === undefined || (value === '' && name.startsWith('OMC_JEV'));
 
 // Configuration from the process environment, with the settings' env as a fallback for a host that did
 // not put it into its environment. $.env.get takes literal names only. Without a state directory
@@ -871,32 +874,40 @@ export async function readConfig($) {
     USERPROFILE: await $.env.get('USERPROFILE'),
     HOME: await $.env.get('HOME'),
   };
-  // Read settings to fill activation values (OMC_JEV, TYPESAFE_API_KEY, OMC_JEV_ENDPOINT) and shared settings
-  // (OMC_JEV_BREAKER, OMC_JEV_MAX_RPM), but only if they're needed. With a deadline to prevent stalls.
-  // With a blank key a point is on only for a literal loopback endpoint (pointMode), so the endpoint decides whether it is read.
-  if (env.OMC_JEV === undefined || env.TYPESAFE_API_KEY === undefined || (!env.TYPESAFE_API_KEY && env.OMC_JEV_ENDPOINT === undefined)) {
-    try {
-      const result = await withDeadline($, $.settings.read({ key: 'env' }), CONFIG_TTL_MS);
-      const fromSettings = result && typeof result === 'object' ? (result.value || result) : result;
-      if (fromSettings && typeof fromSettings === 'object') {
-        for (const name of Object.keys(env)) if (env[name] === undefined && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
-      }
-    } catch { /* no settings: the process environment stands */ }
+  // The env block of the settings is read at most once per readConfig: both rounds below take their values from the same read, which
+  // starts with the deadline of the round that needs it first. A read that fails or runs out of time gives no values, and it is not repeated.
+  let settingsRead;
+  const settingsEnv = (deadline) => {
+    if (!settingsRead) {
+      settingsRead = (async () => {
+        try {
+          const result = await withDeadline($, $.settings.read({ key: 'env' }), deadline);
+          const value = result && typeof result === 'object' ? (result.value || result) : result;
+          return value && typeof value === 'object' ? value : undefined;
+        } catch { /* no settings: the process environment stands */ return undefined; }
+      })();
+    }
+    return settingsRead;
+  };
+  // Read settings to fill the mode's values (OMC_JEV, TYPESAFE_API_KEY, OMC_JEV_ENDPOINT), but only if they're needed: an unset or blank OMC_JEV (unless
+  // the process turns every point off), an unset key, or an unset or blank endpoint (a blank key stays blank). With a deadline to prevent stalls.
+  const activation = String(env.OMC_JEV ?? '').trim();
+  if (activation !== 'off' && (!activation || env.TYPESAFE_API_KEY === undefined || !env.OMC_JEV_ENDPOINT)) {
+    const fromSettings = await settingsEnv(CONFIG_TTL_MS);
+    if (fromSettings) {
+      for (const name of Object.keys(env)) if (takesSettingsValue(name, env[name]) && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
+    }
   }
-  // Short-circuit: if mode is 'off' after filling from settings, don't read breaker/rpm settings.
+  // Short-circuit: if mode is 'off' after filling from settings, don't read the other settings.
   const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY, env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT);
-  // The options of the stages (every key above but the ones in BASE_ENV_KEYS) are read from the settings too, also when the activation and breaker
-  // values all stand in the process environment. Then only they are filled, so a key read before them behaves as it did.
-  const breakerGap = env.OMC_JEV_BREAKER === undefined || env.OMC_JEV_MAX_RPM === undefined;
-  const optionGaps = Object.keys(env).filter((name) => env[name] === undefined && !BASE_ENV_KEYS.has(name));
-  if (mode !== 'off' && (breakerGap || optionGaps.length)) {
-    try {
-      const result = await withDeadline($, $.settings.read({ key: 'env' }), 1000);
-      const fromSettings = result && typeof result === 'object' ? (result.value || result) : result;
-      if (fromSettings && typeof fromSettings === 'object') {
-        for (const name of breakerGap ? Object.keys(env) : optionGaps) if (env[name] === undefined && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
-      }
-    } catch { /* no settings: the process environment stands */ }
+  // Every other variable that is a gap (the options of the stages, the breaker and the shared request limit) is read from the settings too, also when
+  // the mode stands in the process environment: the first read may have been skipped for them. The mode's variables are not refilled here.
+  const gaps = Object.keys(env).filter((name) => takesSettingsValue(name, env[name]) && !MODE_ENV_KEYS.has(name));
+  if (mode !== 'off' && gaps.length) {
+    const fromSettings = await settingsEnv(1000);
+    if (fromSettings) {
+      for (const name of gaps) if (typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
+    }
   }
   // Home for shared-state directory: HOME on POSIX (matching jev-breaker.mjs, which uses os.homedir()),
   // USERPROFILE on Windows. On POSIX, do not use USERPROFILE as a fallback when HOME is unset,
@@ -1837,7 +1848,9 @@ function readsFile(input, files) {
 function touchesSecretPath(tool, input, privatePaths) {
   if (!input || typeof input !== 'object') return false;
   const values = [];
-  for (const f of [...PATH_FIELDS, ...(TOOL_PATH_FIELDS[tool] || [])]) if (typeof input[f] === 'string') values.push(input[f]);
+  // The tool name is data: a name such as constructor or __proto__ is no field list, so only an own key counts.
+  const toolFields = Object.hasOwn(TOOL_PATH_FIELDS, tool) ? TOOL_PATH_FIELDS[tool] : [];
+  for (const f of [...PATH_FIELDS, ...toolFields]) if (typeof input[f] === 'string') values.push(input[f]);
   if (Array.isArray(input.paths)) for (const p of input.paths) if (typeof p === 'string') values.push(p);
   if (typeof input.url === 'string' && /^file:/i.test(input.url)) values.push(input.url);
   if (values.some((v) => namesSecretPath(v, privatePaths))) return true;
@@ -4039,7 +4052,7 @@ async function askJev($, cfg, state, questions, deadline, note) {
   return withJevMeta(body.answers, {
     usage: cfg.jevUsage ? sanitizeJevUsage(body.usage) : undefined,
     raw: cfg.jevUsage ? body.usage : undefined,
-    model: usageModel(body.model, cfg.privatePaths),
+    model: usageModel(body.model, cfg.privatePaths, cfg.key),
   });
 }
 
@@ -4051,11 +4064,16 @@ function withJevMeta(answers, meta) {
   return answers;
 }
 const jevMetaOf = (answers) => answers?.[JEV_META_KEY];
-// The model name is text of the server and goes into the record: through both masks (the shared one under the mask of a series), with a line that names a path of
-// OMC_JEV_COMPACT_PRIVATE_PATHS left out (omitSecretLines), on one line, and cut. The masks read a bounded start of it.
+// The model name is text of the server and goes into the record. A name that holds part of the API key is the withheld placeholder, checked on the whole
+// name before the cut (as servedModelForLog checks it for the shadow log). Otherwise: through both masks (the shared one under the mask of a series), with a line
+// that names a path of OMC_JEV_COMPACT_PRIVATE_PATHS left out (omitSecretLines), on one line, and cut. The key check reads the whole name; the masks read only a bounded start of it.
 const JEV_MODEL_MAX_CHARS = 100;
 const JEV_MODEL_SCAN_CHARS = 600;
-const usageModel = (model, privatePaths) => (typeof model === 'string' ? clip(oneLine(cleanForJevLong(maskSecrets(omitSecretLines(model.slice(0, JEV_MODEL_SCAN_CHARS), privatePaths)))), JEV_MODEL_MAX_CHARS) : null);
+const usageModel = (model, privatePaths, key) => {
+  if (typeof model !== 'string') return null;
+  if (holdsPartOfKey(model, key)) return withheldText(key);
+  return clip(oneLine(cleanForJevLong(maskSecrets(omitSecretLines(model.slice(0, JEV_MODEL_SCAN_CHARS), privatePaths)))), JEV_MODEL_MAX_CHARS);
+};
 // Only finite token counts of zero or more; anything else is no data.
 function sanitizeJevUsage(usage) {
   const isCount = (n) => Number.isFinite(n) && n >= 0;
@@ -4150,8 +4168,9 @@ async function drainJevUsage(record, pending, scoring = true, withCosts = false)
 
 // Score 0-1 from an answer on the four levels (0-3), else undefined.
 function scoreOf(answer) {
-  const s = answer && typeof answer === 'object' ? answer.score : undefined;
-  return typeof s === 'number' && Number.isFinite(s) && s >= 0 && s <= COMPACTION_HOOK.main.criteria.length - 1 ? s / (COMPACTION_HOOK.main.criteria.length - 1) : undefined;
+  const max = COMPACTION_HOOK.main.criteria.length - 1;
+  const s = answerScore(answer, 0, max);
+  return s === undefined ? undefined : s / max;
 }
 
 // Every record names the module this process loaded: module_rev is the sha256 of the module file (the digest sha256sum prints), read
@@ -4449,8 +4468,7 @@ async function askPaste($, cfg, text, deadline) {
   const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
   if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
   if (!r.value) { if (!r.queued) noteFailures([classifyFailure(r)], Date.now()); return {}; }
-  const noul = r.value.pasted?.noul;
-  return { p: typeof noul === 'boolean' ? Number(noul) : typeof noul === 'number' && noul >= 0 && noul <= 1 ? noul : undefined };
+  return { p: noulProbability(r.value.pasted) };
 }
 
 // Asks about the tags and marks the cleared ones (`yes`). Never rejects: a tag that cannot be asked about stays.
@@ -6313,7 +6331,8 @@ export function seriesRuns(text, protect = false, archive = false) {
     if (cur && !text.slice(cur.end, sp.start).trim()) { cur.end = sp.end; cur.spans.push(sp); } else { cur = { start: sp.start, end: sp.end, spans: [sp] }; runs.push(cur); }
   }
   return runs.filter((r) => r.spans.length >= SERIES_MIN).map((r) => {
-    const stats = { traces: 0, calls: 0, replies: 0, others: 0, tools: {}, errors: 0, file: false };
+    // Tool names are read from the text of the trace: the count map has no prototype (a tool named constructor is a tool of its own)
+    const stats = { traces: 0, calls: 0, replies: 0, others: 0, tools: Object.create(null), errors: 0, file: false };
     for (const sp of r.spans) {
       const line = text.slice(sp.start, sp.end);
       const note = SERIES_NOTE_RE.exec(line);
@@ -6363,7 +6382,7 @@ const STAT_NAME_HIDDEN = 'masked_tool';
 const MCP_NAME = /^mcp__(.*?)__(.*)$/s;
 function statTools(tools) {
   const plain = (text) => [text, `[compacted] ${text}(`].every((s) => maskSecrets(s) === s && cleanForJevLong(s) === s);
-  const out = {};
+  const out = Object.create(null);
   for (const [name, count] of Object.entries(tools)) {
     const key = name.length <= STAT_NAME_MAX && (MCP_NAME.exec(name)?.slice(1) ?? [name]).every(plain) ? name : STAT_NAME_HIDDEN;
     out[key] = (out[key] || 0) + count;

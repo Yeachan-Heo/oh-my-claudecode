@@ -17,6 +17,7 @@ import type { JevQuestions } from '../types.js';
 const ENV_KEYS = [
   'TYPESAFE_API_KEY',
   'OMC_JEV',
+  'OMC_JEV_PROFILE',
   'OMC_JEV_ENDPOINT',
   'OMC_JEV_LOG_DIR',
   'OMC_JEV_MAX_REQUESTS',

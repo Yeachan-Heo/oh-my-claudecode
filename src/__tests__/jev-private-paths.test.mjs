@@ -151,6 +151,14 @@ describe('servedModelForLog', () => {
   it('cuts the name to 100 characters', () => {
     expect(servedModelForLog('m'.repeat(150), {})).toBe('m'.repeat(100));
   });
+
+  it('withholds a name that holds part of the key of the environment before the cut, and cuts a name without the key as before', () => {
+    const key = 'tsk-test-SECRET-KEY-8f3a2c91';
+    // 95 characters that hold no part of the key, then 12 of it: the cut would keep 5 of them.
+    const name = 'm'.repeat(95) + key.slice(0, 12);
+    expect(servedModelForLog(name, { TYPESAFE_API_KEY: key })).toBe('[withheld]');
+    expect(servedModelForLog(name, {})).toBe('m'.repeat(95) + key.slice(0, 5));
+  });
 });
 
 describe('privatePathMask: time', () => {

@@ -9,6 +9,7 @@ const TEST_KEY = 'test-key-123';
 const ENV_KEYS = [
   'TYPESAFE_API_KEY',
   'OMC_JEV',
+  'OMC_JEV_PROFILE',
   'OMC_JEV_TIMEOUT_MS',
   'OMC_JEV_LOG_DIR',
   'OMC_JEV_ENDPOINT',

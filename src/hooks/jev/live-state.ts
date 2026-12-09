@@ -69,8 +69,8 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
 /**
  * The environment the Jev commands read: the process environment first, then the variables of the env block of the
  * settings object (see isSettingsEnvName). A variable the process environment sets to a non-empty value keeps it; an
- * unset or empty one takes the settings value. Claude Code starts the hooks with the same env block, so both read the
- * same values. The HUD passes the settings object it has already parsed, so the settings file is not read a second time.
+ * unset or empty one takes the settings value, except the key: an empty TYPESAFE_API_KEY stays empty (the hook's
+ * takesSettingsValue does the same). Claude Code starts the hooks with the same env block, so both read the same values. The HUD passes the settings object it has already parsed, so the settings file is not read a second time.
  */
 export function jevEnvironmentFromSettings(processEnv: NodeJS.ProcessEnv, settings: unknown): NodeJS.ProcessEnv {
   let block: Record<string, unknown> = {};
@@ -79,7 +79,7 @@ export function jevEnvironmentFromSettings(processEnv: NodeJS.ProcessEnv, settin
   const env: NodeJS.ProcessEnv = { ...processEnv };
   for (const [name, value] of Object.entries(block)) {
     if (!isSettingsEnvName(name) || (typeof value !== 'string' && typeof value !== 'number')) continue;
-    if (env[name] === undefined || env[name] === '') env[name] = String(value);
+    if (env[name] === undefined || (env[name] === '' && name !== 'TYPESAFE_API_KEY')) env[name] = String(value);
   }
   return env;
 }

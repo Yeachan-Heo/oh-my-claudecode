@@ -17,6 +17,7 @@ import { grantedThisMinute } from '../../../scripts/lib/jev-breaker.mjs';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { openRegularFile } from '../../../scripts/lib/regular-file.mjs';
+import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';
 import { NAMED_ONLY_POINTS, parseJevConfig, type JevConfig, type JevCoreConfig } from '../../hooks/jev/config.js';
 import {
   jevEnvironment,
@@ -68,6 +69,8 @@ export interface JevStatus {
   /** The directory of the Jev logs that this status reads (OMC_JEV_LOG_DIR, else state/jev under the OMC root). */
   logDir: string;
   points: JevPointStatus[];
+  /** The OMC_JEV_PROFILE value, and whether it names a known profile; null when the variable is unset. */
+  profile: { name: string; known: boolean } | null;
   breaker: {
     enabled: boolean;
     /** The open breaker and the time it closes (ISO, UTC). */
@@ -115,8 +118,13 @@ function jevPointStatuses(points: JevPointLiveState[], registry: JevRegistry): J
   });
 }
 
-/** The endpoint for display: the URL without user information, query or fragment. */
-export function displayEndpoint(endpoint: string): string {
+/**
+ * The endpoint for display: the URL without user information, query or fragment, or the withheld placeholder when the endpoint as
+ * written holds part of the API key. The raw text is checked before the URL is rewritten: the rewrite encodes a space as %20, so a
+ * key written with a space would not be found after it. The rewritten text is checked again by the callers (withholdKeyFragments).
+ */
+export function displayEndpoint(endpoint: string, apiKey: string | null): string {
+  if (holdsPartOfKey(endpoint, apiKey)) return withheldText(apiKey);
   try {
     const url = new URL(endpoint);
     url.username = '';
@@ -127,21 +135,6 @@ export function displayEndpoint(endpoint: string): string {
   } catch {
     return 'not a valid URL';
   }
-}
-
-/**
- * The placeholder candidates, in order of preference. A text that holds part of the API key is replaced by the first candidate
- * that holds no part of that key (withheldText). The candidates use different characters.
- */
-const WITHHELD_CANDIDATES = ['[withheld]', '***'];
-
-/**
- * What a text that holds part of the API key shows in place of it: the first candidate that holds no part of the key, or the
- * empty text when none does. The empty text is reachable only when the threshold of holdsPartOfKey changes: at 8 characters, a
- * key that holds '***' is shorter than 8 characters, and no such key holds '[withheld]', so one candidate is always free.
- */
-export function withheldText(apiKey: string | null): string {
-  return WITHHELD_CANDIDATES.find((candidate) => !holdsPartOfKey(candidate, apiKey)) ?? '';
 }
 
 /** The text as it may be shown: the text itself, or the placeholder when it holds part of the API key. */
@@ -215,30 +208,6 @@ export function shownLine(line: string, apiKey: string | null): string {
 export function keyCheckedWarning(env: NodeJS.ProcessEnv): (message: string) => void {
   const apiKey = env.TYPESAFE_API_KEY || null;
   return (message) => console.warn(shownUnlessKey(message, apiKey));
-}
-
-/**
- * Whether `text` holds part of the API key: a run of 8 of its characters, with white space and control characters removed
- * first, so a key split by them is still found. A key shorter than 8 characters is held only as a whole word: its characters
- * in order, with white space and control characters allowed between any two of them, the word boundaries checked on `text` as
- * it is, so a key split by white space is held wherever it stands in the line. A blank key holds nothing.
- */
-export function holdsPartOfKey(text: string, apiKey: string | null): boolean {
-  const key = (apiKey ?? '').replace(/[\s\p{Cc}]+/gu, '');
-  if (key === '') return false;
-  if (key.length < 8) {
-    // The characters of the key in order, with white space and control characters allowed between any two of them, so 'ok model'
-    // printed as 'ok   model', or 'x ab c', is held. The word boundaries are checked on the text as it is, not on the text with
-    // its white space removed, so a word that merely contains the key is shown.
-    const pattern = Array.from(key, (char) => char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[\\s\\p{Cc}]*');
-    return new RegExp(`(?<![\\p{L}\\p{N}])${pattern}(?![\\p{L}\\p{N}])`, 'u').test(text);
-  }
-  const squeezed = text.replace(/[\s\p{Cc}]+/gu, '');
-  const size = Math.min(8, key.length);
-  for (let start = 0; start + size <= key.length; start += 1) {
-    if (squeezed.includes(key.slice(start, start + size))) return true;
-  }
-  return false;
 }
 
 function parseRow(line: string): LogRow | undefined {
@@ -391,15 +360,17 @@ export function collectJevStatus(
   const { served, failed } = findLastRows(config.logDir);
   const status: JevStatus = {
     state,
-    reason: state === 'off' ? offReason(config) : null,
+    reason: state === 'off' ? offReason(config, env) : null,
     apiKey: config.apiKey === null ? 'missing' : 'set',
-    endpoint: displayEndpoint(config.endpoint),
+    endpoint: displayEndpoint(config.endpoint, config.apiKey),
     model: {
       requested: config.model,
+      // servedModelForLog checks the name against the key before it cuts it, so a row that the log path did not write is checked too.
       lastServed: served ? { ts: String(served.ts ?? ''), model: servedModelForLog(String(served.model), env) ?? '' } : null,
     },
     logDir: config.logDir,
     points,
+    profile: config.profile === null ? null : { name: config.profile, known: config.profileKnown },
     breaker: {
       enabled: settings?.breaker === true,
       open: open ? { until: new Date(open.until).toISOString(), reason: open.reason } : null,
@@ -411,10 +382,13 @@ export function collectJevStatus(
   return withholdKeyFragments(status, config.apiKey);
 }
 
-function offReason(config: JevConfig): string {
+/** The key the status and the doctor name when TYPESAFE_API_KEY is set to an empty value: the empty value stays, and it hides any key of the settings. */
+export const EMPTY_KEY_TEXT = 'TYPESAFE_API_KEY is set but empty: the empty value hides any key of the settings';
+
+function offReason(config: JevConfig, env: NodeJS.ProcessEnv): string {
   if (config.masterOff) return 'OMC_JEV=off';
-  if (config.apiKey === null && !isLoopbackJevEndpoint(config.endpoint)) return 'TYPESAFE_API_KEY is not set';
-  return 'no point is enabled (set OMC_JEV)';
+  if (config.apiKey === null && !isLoopbackJevEndpoint(config.endpoint)) return env.TYPESAFE_API_KEY === '' ? EMPTY_KEY_TEXT : 'TYPESAFE_API_KEY is not set';
+  return 'no point is enabled (set OMC_JEV or OMC_JEV_PROFILE)';
 }
 
 /**
@@ -424,6 +398,12 @@ function offReason(config: JevConfig): string {
 function registryColumn(point: JevPointStatus): string {
   if (point.registryStatus === 'retired') return point.state === 'shadow' || point.state === 'active' ? 'retired, enabled' : 'retired';
   return point.registryStatus ?? 'not in the registry';
+}
+
+/** The profile as text: its name, marked when it names no known profile (then ignored), or none when the variable is unset. */
+function profileText(profile: JevStatus['profile']): string {
+  if (profile === null) return 'none';
+  return profile.known ? profile.name : `${profile.name} (unknown, ignored)`;
 }
 
 /** The status as text. `apiKey` is the key the status was read with; each line is checked against it as printed. */
@@ -438,6 +418,7 @@ export function renderJevStatus(status: JevStatus, apiKey: string | null = null)
     `Endpoint: ${status.endpoint}`,
     `Model: ${status.model.requested}${served ? `; last served: ${served.model} at ${served.ts}` : '; no served model in the log'}`,
     `Log directory: ${status.logDir}`,
+    `Profile: ${profileText(status.profile)}`,
     'Points (state, registry status):',
     ...status.points.map((point) => `  ${point.name.padEnd(width)}  ${point.state.padEnd(6)}  ${registryColumn(point)}`),
     status.breaker.enabled
