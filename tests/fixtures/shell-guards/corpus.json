@@ -16,8 +16,8 @@
       "heredoc-parts": 5,
       "repo-tests": 14,
       "destructive-git": 6,
-      "wrappers": 9,
-      "total": 146
+      "wrappers": 12,
+      "total": 149
     },
     "splitDivergence": {
       "shellChecks": {
@@ -9514,6 +9514,159 @@
           [
             "xargs",
             "echo"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "WR10",
+      "source": "wrappers",
+      "shell": "bash",
+      "command": "parallel git ::: push",
+      "expectedSubcommands": [
+        [
+          "parallel",
+          "git",
+          ":::",
+          "push"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 2,
+          "label": "git in parallel arguments to inspect"
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "parallel",
+            "git",
+            ":::",
+            "push"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "parallel",
+            "git",
+            ":::",
+            "push"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "WR11",
+      "source": "wrappers",
+      "shell": "bash",
+      "command": "parallel echo {} ::: a",
+      "expectedSubcommands": [
+        [
+          "parallel",
+          "echo",
+          "{}",
+          ":::",
+          "a"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 0,
+          "label": ""
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "parallel",
+            "echo",
+            "{}",
+            ":::",
+            "a"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "parallel",
+            "echo",
+            "{}",
+            ":::",
+            "a"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "WR12",
+      "source": "wrappers",
+      "shell": "bash",
+      "command": "parallel -a plik gzip ::: x",
+      "expectedSubcommands": [
+        [
+          "parallel",
+          "-a",
+          "plik",
+          "gzip",
+          ":::",
+          "x"
+        ]
+      ],
+      "decisions": {
+        "shellChecks": {
+          "win": "allow",
+          "linux": "allow"
+        },
+        "permissionHandler": {
+          "decision": "none"
+        },
+        "gitGuardrails": {
+          "exit": 2,
+          "label": "command from input to inspect"
+        },
+        "providerBashGuard": {
+          "decision": "allow"
+        }
+      },
+      "splits": {
+        "shellChecks": [
+          [
+            "parallel",
+            "-a",
+            "plik",
+            "gzip",
+            ":::",
+            "x"
+          ]
+        ],
+        "gitGuardrails": [
+          [
+            "parallel",
+            "-a",
+            "plik",
+            "gzip",
+            ":::",
+            "x"
           ]
         ]
       }

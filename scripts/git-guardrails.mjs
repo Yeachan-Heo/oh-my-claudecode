@@ -42,7 +42,7 @@ const LABELS = {
 const UNDECODED = '\u0000';
 // A shell text that the input of xargs or parallel completes: the words of the text are not known, so it is refused.
 const INPUT_TEXT = '\u0001';
-// The executables of the wrappers whose words are scanned (SCANNED) or whose command is fed the input (PARALLEL): not names of commands.
+// The executables of the wrappers whose words are scanned (SCANNED) or read by parallelLabel (PARALLEL): not names of commands.
 const SCANNED = '\u0002scan';
 const PARALLEL = '\u0002parallel';
 const SHELL_NAMES = new Set(['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'mksh', 'rbash', 'yash', 'fish', 'csh', 'tcsh']);
@@ -80,34 +80,34 @@ const SHELL_OPTIONS = new Map([
 // The option of a long list that a word names: the whole name, or a prefix of it with at least one character after the dashes (getopt_long reads an
 // unambiguous prefix as the option it abbreviates).
 const longOption = (list, name) => list.find((v) => v === name || (name.length >= 3 && v.startsWith(name)));
-// parallel's options, from its manual; not checked on a live parallel. A short letter or a long name is a flag (no value), a value (the rest of its word, or
-// the next word when the rest is empty) or an opt (only the rest of its word, as getopt reads an optional argument: -i@, -l2, --max-lines=2). Its effect on
-// the jobs: map, the input is grouped or split, so a job does not take one value per source; source, the input is read from a file or a stream; sep, the
-// separator of the sources changes; replace, the value is a replacement string; replace-other, a replacement definition the guard does not read; rpl, the
-// --rpl definition; plain, none of these. A letter or a name that is not listed is unknown: the guard does not know whether it takes the next word, so the
-// command may start at any later word (see parallelLabel).
-const PARALLEL_SHORT = new Map([
-  ['0', ['flag', 'plain']], ['k', ['flag', 'plain']], ['q', ['flag', 'plain']], ['r', ['flag', 'plain']], ['t', ['flag', 'plain']], ['u', ['flag', 'plain']],
-  ['v', ['flag', 'plain']], ['m', ['flag', 'map']], ['x', ['flag', 'map']], ['X', ['flag', 'map']],
-  ['a', ['value', 'source']], ['B', ['value', 'plain']], ['C', ['value', 'map']], ['d', ['value', 'plain']], ['E', ['value', 'plain']],
-  ['I', ['value', 'replace']], ['i', ['opt', 'replace']], ['j', ['value', 'plain']], ['l', ['opt', 'map']], ['L', ['value', 'map']],
-  ['n', ['value', 'map']], ['N', ['value', 'map']], ['s', ['value', 'map']], ['S', ['value', 'plain']],
-]);
-const PARALLEL_LONG = new Map([
-  ['--arg-file', ['value', 'source']], ['--pipe', ['flag', 'source']], ['--pipepart', ['flag', 'source']], ['--pipe-part', ['flag', 'source']],
-  ['--spreadstdin', ['flag', 'source']], ['--arg-sep', ['value', 'sep']], ['--argsep', ['value', 'sep']], ['--arg-file-sep', ['value', 'sep']],
-  ['--argfilesep', ['value', 'sep']], ['--colsep', ['value', 'map']], ['--col-sep', ['value', 'map']], ['--header', ['value', 'map']],
-  ['--max-args', ['value', 'map']], ['--max-replace-args', ['value', 'map']], ['--max-chars', ['value', 'map']], ['--max-lines', ['opt', 'map']],
-  ['--xargs', ['flag', 'map']], ['--recend', ['value', 'map']], ['--recstart', ['value', 'map']], ['--replace', ['opt', 'replace']],
-  ['--rpl', ['value', 'rpl']], ['--er', ['flag', 'replace-other']], ['--extensionreplace', ['flag', 'replace-other']], ['--bnr', ['flag', 'replace-other']],
-  ['--basenamereplace', ['flag', 'replace-other']], ['--dnr', ['flag', 'replace-other']], ['--dirnamereplace', ['flag', 'replace-other']],
-  ['--bner', ['flag', 'replace-other']], ['--basenameextensionreplace', ['flag', 'replace-other']], ['--seqreplace', ['flag', 'replace-other']],
-  ['--slotreplace', ['flag', 'replace-other']], ['--parens', ['flag', 'replace-other']],
-]);
-for (const name of [
-  '--basefile', '--block', '--delay', '--delimiter', '--env', '--halt', '--jobs', '--joblog', '--load', '--memfree', '--memsuspend', '--nice',
-  '--results', '--retries', '--slf', '--sshlogin', '--sshloginfile', '--sshdelay', '--ssh', '--tagstring', '--timeout', '--tmpdir', '--workdir', '--wd',
-]) PARALLEL_LONG.set(name, ['value', 'plain']);
+// The command name of a word, as commandStart reads it: the last part of a path, in lower case.
+const commandName = (word) => word.split(/[\\/]/).pop().toLowerCase();
+// A word that holds git as a word of its own: git, git.exe, a path that ends in one of them, or git between characters that are not word characters
+// (a column of a value that a split would make a word). A word that holds git as shell text is read as text (holdsGit).
+const GIT_WORD = /(^|[^A-Za-z0-9_])git(?![A-Za-z0-9_])/i;
+// The words a shell expands before parallel gets them (command words): a variable, a substitution, a glob, a tilde, a brace list. A replacement string such
+// as {} or {1} is not a brace list.
+const EXPANDED_COMMAND = /^~|[$`*?[]|\{[^{}]*(,|\.\.)[^{}]*\}/;
+// The same for a source value, where a brace is expanded too.
+const EXPANDED_VALUE = /^~|[$`*?[{}]/;
+// The option of a shell that gives its script: -c, -ec, --command=TEXT.
+const SCRIPT_OPTION = /^-[^-]*c|^--command(=|$)/;
+// A source the guard does not read: the file form (::::), a file or a stream read as the input (-a in a short cluster, --arg-file, --pipe, --pipepart,
+// --spreadstdin), or the separator that --arg-sep gives, which is not read here (its prefixes count).
+const UNKNOWN_SOURCE = /^::::|^-[^-]*a|^--(a|pi|sp)/;
+// A word that runs its operands as a command or as a shell text: a shell, a wrapper, or one of the builtins that run their words.
+const runsText = (word) =>
+  SHELL_NAMES.has(commandName(word)) || Object.hasOwn(GIT_WRAPPERS, commandName(word)) || ['eval', 'exec', 'command', 'builtin'].includes(commandName(word));
+// A separator of the sources: ::: and :::+, and the file form ::::, which begins with the same three colons.
+const isSeparator = (word) => word.startsWith(':::');
+// A number is the value of an option (-j 4, -l 0.5), not a word of the command.
+const NUMBER = /^[-+]?(\d+\.?\d*|\.\d+)$/;
+// A word that can be the command of a call: not a separator, not an option, and not a number.
+const isCommandWord = (word) => !isSeparator(word) && !word.startsWith('-') && !NUMBER.test(word);
+// A brace word alone: a replacement string (or the default {}) that is a value of the call, not part of a name.
+const BRACE_ONLY = /^(\{[^{}]*\})+$/;
+// Long options that define a replacement string. A prefix of one of them counts too (getopt reads a unique prefix as the option it abbreviates).
+const REPLACEMENT_LONG = ['replace', 'rpl', 'er', 'extensionreplace', 'bnr', 'basenamereplace', 'dnr', 'dirnamereplace', 'bner', 'basenameextensionreplace', 'seqreplace', 'slotreplace', 'parens'];
 
 const GUARDED_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
 
@@ -451,9 +451,8 @@ function skipWrapper(tokens, at, name, spec) {
   return { index: i + (spec.skip ?? 0), replace };
 }
 
-// fed: the command is fed an input of its own (parallel), so its words are read as under xargs. inputReplace: the replace string of that input (-I of
-// parallel), when there is one; the default {} is always a replace string.
-function commandStart(tokens, fed = false, inputReplace) {
+// The default {} is always a replace string: under xargs, a word with it is the input.
+function commandStart(tokens) {
   let index = 0;
   while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index] ?? '')) index += 1;
   while (
@@ -464,10 +463,10 @@ function commandStart(tokens, fed = false, inputReplace) {
     index += 1;
   }
 
-  let xargs = fed;
+  let xargs = false;
   let wrapped = false; // a wrapper ran before the command: under xargs its operands can be the input, so the command it runs is not known
   let text; // the shell text the wrappers run, when they run one
-  let replace = inputReplace; // the replace string of xargs (-I, -i, --replace), or of the input of parallel, when one is given
+  let replace; // the replace string of xargs (-I, -i, --replace), when one is given
   while (index < tokens.length) {
     if (tokens[index].includes(UNDECODED)) return { executable: UNDECODED, index };
     // Under xargs the words of the input are arguments of the command, and a replace string can be its command word: what runs is unknown.
@@ -542,8 +541,8 @@ const GIT_GLOBAL_VALUE_OPTIONS = new Set([
   '--shallow-file',
 ]);
 
-function gitInvocation(tokens, fed = false, inputReplace) {
-  const command = commandStart(tokens, fed, inputReplace);
+function gitInvocation(tokens) {
+  const command = commandStart(tokens);
   if (!command) return null;
   if (command.executable === UNDECODED) return { label: UNDECODED_LABEL };
   if (command.label) return { label: command.label };
@@ -557,7 +556,7 @@ function gitInvocation(tokens, fed = false, inputReplace) {
   while (index < tokens.length && tokens[index].startsWith('-')) {
     if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
     if (GIT_GLOBAL_VALUE_OPTIONS.has(tokens[index])) {
-      // Under xargs or parallel the value and the subcommand after it can be the input: `git -C` with the input `. push` is `git -C . push`.
+      // Under xargs the value and the subcommand after it can be the input: `git -C` with the input `. push` is `git -C . push`.
       if (index + 1 >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
       index += 2;
     } else {
@@ -591,205 +590,95 @@ function scanLabel(tokens, from) {
   return null;
 }
 
-// parallel runs its command with one value of each input source appended, or with the value substituted for its replacement strings. The options are read
-// as getopt reads them (parallelOptions), and the command is the word that ends them. The words before the first separator are scanned like those of a
-// scanned wrapper, so a git form behind an option with a value is read. Every combination of one literal value per source (::: and :::+, the linked form
-// is a subset of the product) is an argv of a job: each is checked as a command. A replacement string in a command that may run git or a shell is refused:
-// its value is not read here, and it can be the subcommand, an option or the script. A source that is not read from the text (::::, -a, --pipe, stdin),
-// a value that a shell would expand, an option that maps the input to the arguments, or more combinations than the limit, makes the input unknown: it is
-// appended to the command as xargs input is, and the command is refused where that input can complete it. An option that the guard does not know, or a
-// separator that --arg-sep gives, hides where the command starts: then every word after the options is checked as a command, and the words are scanned.
-const PARALLEL_COMBINATION_LIMIT = 64;
+// parallel runs its command with the values of its sources appended, or with the values substituted for its replacement strings. Its options are not read:
+// every word of the call counts. A word that holds git refuses the call whatever the command is (parallelLabel). The sources are read from the words: a source
+// the guard does not read (::::, -a, --arg-file, --pipe, --arg-sep) makes the input unknown (parallelUnknownLabel).
 
-// The options of parallel, read from the word after the wrapper. first: the index of the word that ends them (the command, a separator, or the end).
-// unparsed: an option the guard does not know, or a separator of --arg-sep, so the command cannot be read from the words. seps: the separator values of
-// --arg-sep and its kin. replace: the replace string the options give ({} by default). unknownReplace: a replacement definition the guard does not read.
-// rpl: --rpl was given.
-function parallelOptions(tokens, from) {
-  const opts = { first: tokens.length, unparsed: false, seps: [], map: false, source: false, replace: '{}', unknownReplace: false, rpl: false };
-  const apply = (effect, value) => {
-    if (effect === 'map') opts.map = true;
-    else if (effect === 'source') opts.source = true;
-    else if (effect === 'sep') {
-      opts.unparsed = true;
-      if (value !== undefined) opts.seps.push(value);
-    } else if (effect === 'replace') opts.replace = value ?? '{}';
-    else if (effect === 'replace-other') opts.unknownReplace = true;
-    else if (effect === 'rpl') opts.rpl = true;
-  };
-  let i = from;
-  while (i < tokens.length) {
-    const word = tokens[i];
-    if (word === '--') {
-      i += 1;
-      break;
-    }
-    if (/^\d+$/.test(word)) {
-      i += 1;
-      continue;
-    }
-    if (word === '-' || !word.startsWith('-')) break;
-    if (word.startsWith('--')) {
-      const eq = word.indexOf('=');
-      const entry = PARALLEL_LONG.get(eq === -1 ? word : word.slice(0, eq));
-      if (!entry) {
-        opts.unparsed = true;
-        i += 1;
-        continue;
-      }
-      const [kind, effect] = entry;
-      const attached = eq === -1 ? null : word.slice(eq + 1);
-      if (kind === 'flag') {
-        if (attached !== null) opts.unparsed = true; // a flag with a value: parallel stops with an error
-        apply(effect, null);
-        i += 1;
-      } else if (kind === 'opt' || attached !== null) {
-        apply(effect, attached);
-        i += 1;
-      } else {
-        apply(effect, tokens[i + 1]); // the value is the next word
-        i += tokens[i + 1] === undefined ? 1 : 2;
-      }
-      continue;
-    }
-    // a cluster of short options: a letter with a value takes the rest of the word, or the next word when the rest is empty
-    let used = 1;
-    for (let k = 1; k < word.length; k += 1) {
-      const entry = PARALLEL_SHORT.get(word[k]);
-      if (!entry) {
-        opts.unparsed = true;
-        continue;
-      }
-      const [kind, effect] = entry;
-      if (kind === 'flag') {
-        apply(effect, null);
-        continue;
-      }
-      const rest = word.slice(k + 1);
-      if (rest !== '' || kind === 'opt') {
-        apply(effect, rest === '' ? null : rest);
-        break;
-      }
-      apply(effect, tokens[i + 1]);
-      if (i + 1 < tokens.length) used = 2;
-      break;
-    }
-    i += used;
-  }
-  opts.first = i;
-  return opts;
+// True when a word names git, or holds it as shell text: the word is decoded as the shell reads it (quotes, escapes, substitutions), and each word it decodes
+// to is checked the same way. A word that decoding does not change is checked as it is.
+function holdsGit(word) {
+  if (GIT_WORD.test(word) || word.includes(UNDECODED)) return true;
+  const parsed = tokenizeBash(word);
+  return parsedSubcommands(word, parsed.tokens, parsed.heredocs).some((words) => words.some((w) => w !== word && holdsGit(w)));
 }
 
-function parallelLabel(tokens, from) {
-  const opts = parallelOptions(tokens, from);
-  const { first } = opts;
-  let end = first;
-  while (end < tokens.length && (opts.seps.length > 0 ? !opts.seps.includes(tokens[end]) : !tokens[end].startsWith(':::'))) end += 1;
-  // The words that are read: all of them when the options are not read, else the words up to the first separator.
-  const words = opts.unparsed ? tokens.slice(from) : tokens.slice(from, end);
-  if (words.some((word) => word.includes(UNDECODED))) return UNDECODED_LABEL;
-  const scanned = scanLabel(words, 0);
-  if (scanned) return scanned;
-  if (first >= end) return INPUT_LABEL; // no command: the input is the command
-  if (opts.rpl) return XARGS_LABEL; // --rpl defines replacement strings this guard does not read: the command is not known
-  // A replacement definition this guard does not read: any word may be the replacement, so every word counts as one (replace '').
-  const replace = opts.unknownReplace ? '' : opts.replace;
-  if (opts.unparsed) {
-    // The command may start at any word after the options (an unknown option may take the next word as its value): each one is checked as the command,
-    // with the input appended as xargs does.
-    for (let j = first; j < end; j += 1) {
-      const label = unknownInputLabel(tokens.slice(j, end), replace);
-      if (label) return label;
+// A word with replacement strings that make a name together: two of them (their values compose any text), or one whose fixed text a value completes to git:
+// git in the fixed text, a text before the string that ends in g, gi or a slash (the value then begins with the rest), or a text after it that begins with t
+// or it (the value then ends with the rest). A lone {} is the value itself, and the values are words of the call, which holdsGit reads.
+function composesName(word) {
+  const groups = word.match(/\{[^{}]*\}/g) ?? [];
+  if (groups.length > 1) return true;
+  if (groups.length === 0) return false;
+  const [before, after] = word.split(/\{[^{}]*\}/);
+  return /git|(\/|g|gi)$/i.test(before) || /git|^(t|it)/i.test(after);
+}
+
+// The replacement strings that the command of parallel defines before its words: the value attached to -I, -i or -kI (known), and whether a definition has its
+// value apart from its word, or is a long option that defines one (unknown: any word of the command may hold the string).
+function replacementDefinitions(command) {
+  const known = [];
+  let unknown = false;
+  for (const word of command) {
+    if (word.startsWith('--')) {
+      const name = word.slice(2).split('=')[0];
+      if (name !== '' && REPLACEMENT_LONG.some((long) => long.startsWith(name))) unknown = true;
+    } else if (/^-[^-]*?[Ii]/.test(word)) {
+      const value = word.replace(/^-[^-]*?[Ii]/, '');
+      if (value === '') unknown = true;
+      else known.push(value);
     }
-    return null;
   }
-  const command = tokens.slice(first, end);
-  if (command.some((word) => isReplaced(word, replace))) return replacedLabel(command, replace);
-  const sources = parallelSources(tokens, end);
-  const jobs = sources === null || opts.map || opts.source ? null : inputCombinations(sources);
-  if (jobs === null) return unknownInputLabel(command, replace);
-  for (const values of jobs) {
-    const argv = command.concat(values);
-    const label = destructiveLabel(argv) ?? (shellRunsFile(argv) ? INPUT_LABEL : null);
-    if (label) return label;
-    const text = shellCommand(argv);
-    const textResult = text === null ? null : textLabel(text);
-    if (textResult) return textResult;
+  return { known, unknown };
+}
+
+// parallel with the sources the guard reads (::: or :::+): each job is the command with one value of each source appended, or with the values substituted for
+// the replacement strings. The command is the words before the first separator; the values are the words after it. A word of the command that a replacement
+// string defines is replaced by the value, so its name is not read: refused. A plain word is read as it stands.
+function parallelKnownLabel(words, command) {
+  const head = command.find(isCommandWord);
+  if (head === undefined || /[{}]/.test(head)) return INPUT_LABEL; // no command word, or a replacement string as the command: the values are the commands
+  const { known, unknown } = replacementDefinitions(command);
+  for (const word of command) {
+    if (word.startsWith('-')) continue;
+    if (EXPANDED_COMMAND.test(word) || composesName(word)) return INPUT_LABEL;
+    if (unknown ? !BRACE_ONLY.test(word) : known.some((replace) => word.includes(replace))) return INPUT_LABEL;
   }
+  // A shell with no -c runs its input as its script. A positional parameter of its text takes the words after it, so the values.
+  if (command.some((word) => SHELL_NAMES.has(commandName(word)))) {
+    if (!command.some((word) => SCRIPT_OPTION.test(word))) return INPUT_LABEL;
+    if (words.some((word) => POSITIONAL.test(word))) return INPUT_LABEL;
+  }
+  // A wrapper runs its values as a command: a value that names a wrapper or a shell, or that a shell expands, is the text or the command it runs. A replacement
+  // in the command can put a value in the head too, after an option that takes a word of its own (-S host {}), so a value that names a shell or a wrapper refuses it.
+  const values = words.slice(command.length).filter((word) => !isSeparator(word));
+  if (command.some(runsText) && values.some((word) => runsText(word) || EXPANDED_VALUE.test(word))) return INPUT_LABEL;
+  if (command.some((word) => /[{}]/.test(word)) && values.some(runsText)) return INPUT_LABEL;
   return null;
 }
 
-// The groups after the first separator, one list of values per source, in order. null when a source is not read from the text: a separator that is not
-// ::: or :::+ (::::, the file form), a source with no value, a value that holds an undecoded word or a word a shell would expand (a variable, a glob, a
-// brace, a tilde), or no source at all (stdin).
-function parallelSources(tokens, start) {
-  const sources = [];
-  let i = start;
-  while (i < tokens.length) {
-    if (!/^:::\+?$/.test(tokens[i])) return null;
-    i += 1;
-    const values = [];
-    while (i < tokens.length && !tokens[i].startsWith(':::')) {
-      values.push(tokens[i]);
-      i += 1;
-    }
-    sources.push(values);
+// parallel whose sources the guard does not read (::::, -a, --pipe, --arg-sep, or none at all): the input is appended to the command as arguments, or it is the
+// command. So the first word must be the command: an option before it may take the input as its value (-a FILE gzip), and then the input is not known.
+// A plain program (gzip, echo) that is not a replacement and runs no text gets the input as its arguments, and runs nothing else.
+function parallelUnknownLabel(words) {
+  const head = words[0];
+  if (head === undefined || !isCommandWord(head)) return INPUT_LABEL; // the input is the command
+  if (/[{}]/.test(head) || runsText(head) || EXPANDED_COMMAND.test(head) || composesName(head)) return INPUT_LABEL;
+  return null;
+}
+
+// The label of a call of parallel. A word that holds git refuses the call (PARALLEL_LABEL), whichever word it is: the command, a value or an option. The
+// environment (PARALLEL=, before parallel) and a profile (--profile, -J) set options the guard does not read: refused. A source the guard does not read makes
+// the input unknown (parallelUnknownLabel).
+function parallelLabel(tokens, from) {
+  const words = tokens.slice(from);
+  if (words.some((word) => word.includes(UNDECODED))) return UNDECODED_LABEL;
+  if (words.some(holdsGit)) return PARALLEL_LABEL;
+  if (tokens.slice(0, from - 1).some((word) => word.startsWith('PARALLEL=')) || words.some((word) => word.startsWith('--prof') || /^-[^-]*J/.test(word))) {
+    return INPUT_LABEL;
   }
-  if (sources.length === 0) return null;
-  const expanded = (value) => value.includes(UNDECODED) || /^~|[$`*?[{}]/.test(value);
-  if (sources.some((values) => values.length === 0 || values.some(expanded))) return null;
-  return sources;
-}
-
-// The argv parts of the jobs: one value from each source, in source order, for every combination. null above the combination limit.
-function inputCombinations(sources) {
-  let combinations = [[]];
-  for (const values of sources) {
-    if (combinations.length * values.length > PARALLEL_COMBINATION_LIMIT) return null;
-    combinations = combinations.flatMap((combination) => values.map((value) => [...combination, value]));
-  }
-  return combinations;
-}
-
-// The command of a job is not known when its input is not: it is checked as xargs checks its input (the input is appended to the words before it).
-function unknownInputLabel(command, replace) {
-  const label = destructiveLabel(command, true, replace);
-  if (label) return label;
-  const text = shellCommand(command, true, replace);
-  return text === null ? null : textLabel(text);
-}
-
-// A command with a replacement string, where the value is not read: refused when its command may run git or a shell (the value can be the subcommand,
-// an option or the script). The static words are checked first, so a push or a reset --hard is refused by its own label. A command whose head is a
-// plain program (echo {}, gzip {}) runs nothing else, so its arguments do not make it git: allowed.
-function replacedLabel(command, replace) {
-  const label = destructiveLabel(command) ?? textLabelOf(command);
-  if (label) return label;
-  const head = commandStart(command, false, replace);
-  if (head === null) return null; // a lookup (command -v) runs nothing
-  const special =
-    SHELL_NAMES.has(head.executable) ||
-    head.executable === 'git' ||
-    head.executable === 'text' ||
-    head.executable === SCANNED ||
-    head.executable === PARALLEL ||
-    head.executable === UNDECODED;
-  const replacedUpToHead = command.slice(0, head.index + 1).some((word) => isReplaced(word, replace));
-  if (!special && !replacedUpToHead) return null;
-  return SHELL_NAMES.has(head.executable) ? INPUT_LABEL : XARGS_LABEL;
-}
-
-function textLabelOf(command) {
-  const text = shellCommand(command);
-  return text === null ? null : textLabel(text);
-}
-
-// True when a shell runs a file its words name, not a script: no reading of its options finds a script (sh x, bash -x file). Its content is not read.
-function shellRunsFile(tokens) {
-  const command = commandStart(tokens);
-  if (!command || !SHELL_NAMES.has(command.executable)) return false;
-  const spec = SHELL_OPTIONS.get(command.executable) ?? POSIX_SHELL_OPTIONS;
-  return spec.readings.every((nextValue) => !readShellOptions(command, tokens, spec, nextValue).scripted);
+  const separator = words.findIndex(isSeparator);
+  if (separator === -1 || words.some((word) => UNKNOWN_SOURCE.test(word))) return parallelUnknownLabel(words);
+  return parallelKnownLabel(words, words.slice(0, separator));
 }
 
 // The label of a shell text read by a wrapper or a shell: the input decides it, an undecoded word cannot be read again, or it is read.
@@ -816,17 +705,16 @@ function shellScript(command, script, followed) {
 }
 
 // The shell text a command runs: the text of its wrappers (eval, env -S, a text option, watch) and the text of a shell's -c, joined with a
-// newline; null when it runs no text. fed: the command is fed an input of its own (parallel), read as under xargs; inputReplace: its replace string.
-function shellCommand(tokens, fed = false, inputReplace) {
-  const command = commandStart(tokens, fed, inputReplace);
+// newline; null when it runs no text.
+function shellCommand(tokens) {
+  const command = commandStart(tokens);
   if (!command) return null;
   const texts = command.text === undefined ? [] : [command.text];
   if (SHELL_NAMES.has(command.executable)) {
     const spec = SHELL_OPTIONS.get(command.executable) ?? POSIX_SHELL_OPTIONS;
     const readings = spec.readings.map((nextValue) => readShellOptions(command, tokens, spec, nextValue));
     for (const reading of readings) texts.push(...reading.texts);
-    // Under xargs or parallel a shell with no script in any reading runs the input: its script, or the files it names (xargs sh, xargs bash -x, xargs
-    // bash file).
+    // Under xargs a shell with no script in any reading runs the input: its script, or the files it names (xargs sh, xargs bash -x, xargs bash file).
     if (command.xargs && !readings.some((reading) => reading.scripted)) texts.push(INPUT_TEXT);
   }
   return texts.length > 0 ? texts.join('\n') : null;
@@ -943,8 +831,8 @@ function containsForceFlag(options, valueOptions = []) {
 // The subcommands whose flags and pathspecs decide the verdict: an undecoded argument of one of them may be such a flag or pathspec.
 const DESTRUCTIVE_SUBCOMMANDS = new Set(['reset', 'clean', 'branch', 'checkout', 'restore']);
 
-function destructiveLabel(tokens, fed = false, inputReplace) {
-  const invocation = gitInvocation(tokens, fed, inputReplace);
+function destructiveLabel(tokens) {
+  const invocation = gitInvocation(tokens);
   if (!invocation) return null;
   if (invocation.label) return invocation.label;
 
@@ -1138,6 +1026,8 @@ const UNDECODED_LABEL = 'ambiguous ANSI-C word to inspect';
 const XARGS_LABEL = 'command from xargs input to inspect';
 // A shell text that the input of xargs or parallel completes (its script, or its positional parameters): not known, refused.
 const INPUT_LABEL = 'command from input to inspect';
+// A git word in the call of parallel, or a shell text it holds that names git: the command, a value or an option (parallelLabel).
+const PARALLEL_LABEL = 'git in parallel arguments to inspect';
 const XARGS_LABELS = new Map([
   ['reset', LABELS.hardReset],
   ['clean', LABELS.clean],

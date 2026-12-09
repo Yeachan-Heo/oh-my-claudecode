@@ -21,7 +21,7 @@ export const wrapperTakesValue = (val, a) => val.includes(a) || (a.startsWith('-
 //   shell: the options that make the words after the options a shell text, joined as sudo joins them (sudo -s, -i, --login, --shell);
 //   input: the command is fed the input of xargs: its command is the first word after the options, and the options are read as xargs' (xargs, gxargs);
 //   replace: the options that name the replace string of the input: -I STR, -i[STR] and --replace[=STR] (xargs, gxargs);
-//   parallel: the command is the first word that is not an option or a number, and it is fed the input (parallel, and its alias sem);
+//   parallel: its words are read as words by parallelLabel (git-guardrails.mjs): no option table, every word counts (parallel, and its alias sem);
 //   scan: the options are not read. Every word after the wrapper is read where it stands (scanLabel in git-guardrails.mjs): a git word starts a git
 //         command, a shell word starts its text, and a word that holds shell syntax is read as the text it holds. The wrappers whose options take a
 //         value (strace, unshare, su) and the wrappers whose operands name a command (find -exec, sg, runuser) are scanned, not read by a table.
