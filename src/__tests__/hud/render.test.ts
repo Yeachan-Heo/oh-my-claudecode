@@ -550,6 +550,21 @@ describe('token usage rendering', () => {
 
     expect(result).not.toContain('tok:');
   });
+
+  it('renders the short session ID in the session slot when sessionDisplay is id (#5293)', async () => {
+    const config = createTokenConfig(false);
+    const idConfig = { ...config, elements: { ...config.elements, sessionDisplay: 'id' as const } };
+    const plain = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, '');
+
+    const shown = plain(await render({ ...createTokenContext(), sessionId: 'abcd1234-5678-90ef' }, idConfig));
+    expect(shown).toContain('session:abcd1234');
+    expect(shown).not.toContain('session:10m');
+
+    const missing = plain(await render({ ...createTokenContext(), sessionId: null }, idConfig));
+    expect(missing).not.toContain('session:');
+
+    expect(plain(await render({ ...createTokenContext(), sessionId: 'abcd1234' }, config))).toContain('session:10m');
+  });
 });
 
 
