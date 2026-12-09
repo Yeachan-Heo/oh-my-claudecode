@@ -4,6 +4,7 @@ import { join } from 'path';
 import {
   HOOK_EVENTS,
   buildHookRegistry,
+  createHookDispatcher,
   validateRegistryAgainstHooksJson,
   selectApplicableEntries,
   parseEntrypointCommand,
@@ -199,12 +200,7 @@ describe('hook registry — selection and ordering', () => {
       'SessionStart',
       'init',
     );
-    expect(
-      sessionStartInit.some((e) => e.entrypoint === 'setup-init.mjs'),
-    ).toBe(true);
-    expect(
-      sessionStartInit.some((e) => e.entrypoint === 'setup-maintenance.mjs'),
-    ).toBe(false);
+    expect(sessionStartInit).toEqual(sessionStartAll);
     const bashPermission = selectApplicableEntries(
       registry,
       'PermissionRequest',
@@ -216,6 +212,14 @@ describe('hook registry — selection and ordering', () => {
     expect(
       selectApplicableEntries(registry, 'PermissionRequest', 'Edit'),
     ).toEqual([]);
+  });
+
+  it.each(['init', 'maintenance'])('dispatches only the installed Setup %s hook', async (trigger) => {
+    const dispatcher = createHookDispatcher(registry);
+    const result = await dispatcher.dispatch('Setup', { hook_event_name: 'Setup', trigger });
+    expect(result.records.map((record) => record.hookId)).toEqual([
+      `Setup:${trigger}:setup-${trigger}.mjs`,
+    ]);
   });
 
   it('treats a pipe-separated matcher as a list of tool names', () => {

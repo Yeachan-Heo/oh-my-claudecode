@@ -141,6 +141,7 @@ import {
 import {
   isFamilyCutoverEnabled,
   hasHookProtocolDeny,
+  hookEventForType,
   recordDispatchTelemetry,
   shouldLoosenOrdinaryEnforcement,
 } from "./registry/cutover.js";
@@ -3395,28 +3396,16 @@ export async function processHook(
   // Cutover telemetry: one bounded privacy-preserving record per invocation
   // when the hook's family is cut over (event-family cutover, advisory default).
   try {
-    const evt = (
-      hookType === 'keyword-detector' ? 'UserPromptSubmit'
-      : hookType === 'session-start' || hookType === 'setup-init' || hookType === 'setup-maintenance' ? 'SessionStart'
-      : hookType === 'pre-tool-use' ? 'PreToolUse'
-      : hookType === 'permission-request' ? 'PermissionRequest'
-      : hookType === 'post-tool-use' ? 'PostToolUse'
-      : hookType === 'subagent-start' ? 'SubagentStart'
-      : hookType === 'subagent-stop' ? 'SubagentStop'
-      : hookType === 'pre-compact' ? 'PreCompact'
-      : hookType === 'stop-continuation' || hookType === 'persistent-mode' || hookType === 'ralph' || hookType === 'code-simplifier' ? 'Stop'
-      : hookType === 'session-end' ? 'SessionEnd'
-      : null
-    ) as unknown as string | null;
-    if (evt && isFamilyCutoverEnabled(evt as never)) {
+    const evt = hookEventForType(hookType);
+    if (evt && isFamilyCutoverEnabled(evt)) {
       const hard = evt === 'PermissionRequest' || evt === 'PreToolUse';
       const hasHardDecision = output.continue === false || hasHookProtocolDeny(output);
       const applied = hasHardDecision ? (hard ? 'hard' : 'advisory') : 'none';
       recordDispatchTelemetry({
         schemaVersion: 1,
-        event: evt as never,
+        event: evt,
         hookType,
-        appliedDecision: applied as never,
+        appliedDecision: applied,
         durationMs: performance.now() - legacyStarted,
         recordedAt: new Date().toISOString(),
       }, projectDirectory);
