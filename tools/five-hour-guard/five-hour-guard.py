@@ -389,7 +389,7 @@ def clears_environment(word):
     return False
 
 
-def unsets_path(words, i):
+def unsets_path(words, i, literal=False):
     """Whether the option words[i] of env unsets the PATH: `-u PATH` and `--unset PATH` (the name is the next word), `--unset=PATH`, `-uPATH` and
     `-iuPATH`, and a name with a parameter (`-u "$V"`), which may be PATH. The name after `-u` is read from `words` as it stands; the scan takes it for the program only where no other word comes first."""
     word = words[i]
@@ -398,31 +398,31 @@ def unsets_path(words, i):
         name, eq, value = word[2:].partition('=')
         if not name or not 'unset'.startswith(name):
             return False
-        return may_be_path(value) if eq else may_be_path(nxt)
+        return may_be_path(value, literal) if eq else may_be_path(nxt, literal)
     if word.startswith('-') and len(word) > 1:
         for k, c in enumerate(word[1:], 1):
             if c == 'u':
                 rest = word[k + 1:]
-                return may_be_path(rest) if rest else may_be_path(nxt)
+                return may_be_path(rest, literal) if rest else may_be_path(nxt, literal)
             if c in 'CSa':
                 return False
     return False
 
 
-def may_be_path(name):
+def may_be_path(name, literal=False):
     """Whether the name that env -u or --unset is given may be PATH: the word PATH, or a word with a parameter that may give it (`env -u "$V"`):
     the scan cannot read its value, so the PATH may be cleared and the default path is searched too."""
-    return name is not None and (name == 'PATH' or PARAMETER.search(name) is not None)
+    return name is not None and (name == 'PATH' or (not literal and PARAMETER.search(name) is not None))
 
 
 def clear_index(words):
     """The index of the last word of `words` that clears the PATH that the program is looked up on, or -1: the options of env that clear the
-    environment (clears_environment) and the ones that unset PATH (unsets_path). `env -u NAME` for another NAME and `exec -c` clear nothing the
+    environment (clears_environment) and the ones that unset the literal name PATH (unsets_path, literal). A name with a parameter (`env -u "$V"`) may be PATH, so it clears nothing here: the PATH before it stays a candidate, and the default path is searched too (clears_any). `env -u NAME` for another NAME and `exec -c` clear nothing the
     lookup uses: the program is looked up on the PATH that the command gives, and `exec -c` only gives the program an empty environment
     (`PATH=/d exec -c prog` runs /d/prog)."""
     at = -1
     for i, word in enumerate(words):
-        if clears_environment(word) or unsets_path(words, i):
+        if clears_environment(word) or unsets_path(words, i, literal=True):
             at = i
     return at
 

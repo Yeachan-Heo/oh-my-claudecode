@@ -5412,6 +5412,29 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(kept.status, `a name that is a literal clears nothing: ${kept.stdout}${kept.stderr}`).toBe(0);
   });
 
+  it.skipIf(process.platform === 'win32')('`env -u "$HOOK_VAR"` keeps the PATH given before it as a candidate (the name may be another variable): `PATH=DIR env -u "$HOOK_VAR" audit` searches DIR too, so an absent file of the guard named audit there refuses the start (status 2, "comes before the program") and nothing is written; `PATH=DIR env -u PATH audit` clears that PATH, so DIR is not searched (status 0)', () => {
+    const f = fixture('env-u-parameter-keeps-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const bin = join(f.dir, 'hooks');
+    mkdirSync(bin);
+    const system = join(f.dir, 'system-bin');
+    mkdirSync(system);
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const driver = ['import os, runpy, sys', 'real, system = os.confstr, sys.argv[1]', "os.confstr = lambda name: system if name == 'CS_PATH' else real(name)", 'sys.argv = sys.argv[2:]', "runpy.run_path(sys.argv[0], run_name='__main__')"].join('\n');
+    const start = (command: string, state: string) => {
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runPyCode(driver, [system, GUARD, '--config', f.cfg, '--once']);
+    };
+    const absent = join(bin, 'audit');
+    const refused = start(`PATH=${bin} env -u "$HOOK_VAR" audit`, absent);
+    expect(refused.status, `${refused.stdout}${refused.stderr}`).toBe(2);
+    expect(refused.stderr, 'the name may be PATH, so the PATH given before it is searched').toMatch(/comes before the program/);
+    expect(existsSync(absent), 'no file of the guard is written in the PATH of the command').toBe(false);
+    const cleared = start(`PATH=${bin} env -u PATH audit`, absent);
+    expect(cleared.status, `a literal PATH clears the directory: ${cleared.stdout}${cleared.stderr}`).toBe(0);
+    expect(existsSync(absent), 'nothing is written there either').toBe(false);
+  });
+
   it('a PATH word with an entry that only the session knows (`PATH=$DIR:/usr/bin audit`, DIR set only by the session) may be the directory of a file of the guard named audit: that file, absent, is refused (status 2, "may name"), and the file is not written; a file of the guard with another name is no refusal (status 0)', () => {
     const f = fixture('unknown-entry-same-name', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
