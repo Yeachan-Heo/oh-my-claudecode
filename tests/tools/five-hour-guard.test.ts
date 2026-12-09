@@ -8266,11 +8266,10 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
 
   it('a bucket pause is not stored when the pause path cannot be published over: a file of somebody else appears there after the start', async () => {
     const f = fixture('bucket-foreign-pause-path');
-    writeCacheFull(f, reading({ scopedWeeklyBuckets: bucket(9) }));
-    modules(f);
+    modules(f);   // no usage cache yet: the first tick warns about it, and that tick runs only after the start check has finished (the start check refuses a foreign file too)
     const g = startGuard(f);
     try {
-      await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
+      await waitFor(() => /WARNING \(cache-missing\)/.test(readText(f.log)), 20000, 'the first tick');
       writeFileSync(f.pause, 'not a pause file of this guard', 'utf8');
       writeCacheFull(f, reading());
       await waitFor(() => /ERROR: tick failed/.test(readText(f.log) + g.out), 20000, 'the refused tick').catch((e: Error) => {
