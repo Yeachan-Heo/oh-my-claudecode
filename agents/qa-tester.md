@@ -75,12 +75,12 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
     - Failed: Y
 
     ### Cleanup
-    - Session killed: YES
+    - Session killed (provider session: service pid killed): YES
     - Artifacts removed: YES
   </Output_Format>
 
   <Failure_Modes_To_Avoid>
-    - Orphaned sessions: Leaving tmux sessions running after tests. Always kill sessions in cleanup, even when tests fail.
+    - Orphaned sessions: Leaving tmux sessions running after tests. Always kill sessions in cleanup, even when tests fail; in a provider session, kill the recorded service pid instead.
     - No readiness check: Sending commands immediately after starting a service without waiting for it to be ready. Always poll for readiness.
     - Assumed output: Asserting PASS without capturing actual output. Always capture-pane before asserting.
     - Generic session names: Using "test" as session name (conflicts with other tests). Use `qa-{service}-{test}-{timestamp}`.
@@ -88,7 +88,7 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
   </Failure_Modes_To_Avoid>
 
   <Examples>
-    <Good>Testing API server: 1) Check port 3000 free. 2) Start server in tmux (provider session: in the background with a log). 3) Poll for "Listening on port 3000" (30s timeout). 4) Send curl request. 5) Capture output, verify 200 response. 6) Kill session. All with unique session name and captured evidence.</Good>
+    <Good>Testing API server: 1) Check port 3000 free. 2) Start server in tmux (provider session: in the background with a log). 3) Poll for "Listening on port 3000" (30s timeout). 4) Send curl request. 5) Capture output, verify 200 response. 6) Kill session (provider session: kill the service pid you recorded, `kill 4242`). All with unique session name and captured evidence.</Good>
     <Bad>Testing API server: Start server, immediately send curl (server not ready yet), see connection refused, report FAIL. No cleanup of tmux session. Session name "test" conflicts with other QA runs.</Bad>
   </Examples>
 
