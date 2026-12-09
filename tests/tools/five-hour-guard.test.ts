@@ -5584,11 +5584,16 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(existsSync(join(f.dir, 'audit1')), 'audit1 is not written').toBe(false);
     const otherName = start('audit?', join(f.dir, 'state.json'));
     expect(otherName.status, `a file of another name is no refusal: ${otherName.stdout}${otherName.stderr}`).toBe(0);
-    const inDir = start(`cd ${hooks}; audit?`, join(hooks, 'audit1'));
+    // a cd before a program that is a glob does not count (the scan cannot read the glob as a program, so no cd of the command is known): the directory stays unknown
+    const afterCd = start(`cd ${hooks}; audit?`, join(elsewhere, 'audit1'));
+    expect(afterCd.status, `${afterCd.stdout}${afterCd.stderr}`).toBe(2);
+    expect(afterCd.stderr, 'the cd is not known, so audit1 may be the name in any directory').toMatch(/may name/);
+    // env -C names the directory the program runs in: it is known, and only a file of the guard in that directory is refused
+    const inDir = start(`env -C ${hooks} audit?`, join(hooks, 'audit1'));
     expect(inDir.status, `${inDir.stdout}${inDir.stderr}`).toBe(2);
-    expect(inDir.stderr, 'after the cd audit1 in the directory of the hook may be the name').toMatch(/may name/);
+    expect(inDir.stderr, 'audit1 in the directory of the program may be the name').toMatch(/may name/);
     expect(existsSync(join(hooks, 'audit1')), 'audit1 is not written').toBe(false);
-    const inOther = start(`cd ${hooks}; audit?`, join(elsewhere, 'audit1'));
+    const inOther = start(`env -C ${hooks} audit?`, join(elsewhere, 'audit1'));
     expect(inOther.status, `audit1 in another directory is no refusal: ${inOther.stdout}${inOther.stderr}`).toBe(0);
   });
 
