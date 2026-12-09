@@ -384,6 +384,8 @@ an input file that is missing, a directory, unreadable or not valid UTF-8, and t
   `wilson_threshold.mjs`; the other columns are not written.
 - A decision is `yes` or `no` for a `noul` answer (a probability of yes at or above 0.5 is `yes`), otherwise the choice or the score.
   A `noul` answer with no boolean or numeric `noul` has no decision: the hook reads it as no, the replay leaves the row undetermined (empty `result`).
+  A `choice` answer that is not a string, and a `score` outside the scale of the first question (0 up to its number of criteria minus one,
+  as the hooks read it), have no decision either: the row is undetermined, so two equal unreadable answers are not counted as agreement.
 - A row whose request to either endpoint failed (HTTP error, timeout, invalid reply or network error) has an empty `result`. The
   `wilson_threshold.mjs` reads an empty `result` as undetermined, outside its denominator. The failures are counted only on standard
   error, so read them before judging the agreement: an endpoint that often fails looks as agreeing as one that never does.
