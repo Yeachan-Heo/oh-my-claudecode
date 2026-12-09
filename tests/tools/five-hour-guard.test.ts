@@ -5612,6 +5612,11 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     // the contrast: a glob that cannot match the name of a file of the guard is no refusal, wherever the expansion runs
     const cannotMatch = start(`env -C ${hooks} other?`, join(hooks, 'audit1'));
     expect(cannotMatch.status, `${cannotMatch.stdout}${cannotMatch.stderr}`).toBe(0);
+    // a file of the guard that already exists and that the glob matches in a directory that is not known is refused too: the shell expands to it and runs the name it gives
+    writeFileSync(join(elsewhere, 'audit1'), '{}\n', 'utf8');
+    const existing = start('audit?', join(elsewhere, 'audit1'));
+    expect(existing.status, `${existing.stdout}${existing.stderr}`).toBe(2);
+    expect(existing.stderr, 'the existing state file may be the name the glob expands to').toMatch(/may name/);
   });
 
   it('a default path that the system does not give (confstr returns None, raises ValueError, or is missing on the platform) still makes an unread command an entry: `$(echo audit)` is not read to its end (status 2, no traceback), and the PATH of the process is searched in its place', () => {

@@ -617,14 +617,15 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
         file of the guard that does not exist yet and matches it in that directory may sort first and become the name that runs. That directory is
         known only where a cd before the command moved the shell to a directory it names (`shell_known`, with the absolute directories of `named`);
         a -C or --chdir moves the program, not the expansion, so it names nothing here. Anywhere else it is the session's, so a matching file of the
-        guard in any directory may be there (refused, as a name the command may give)."""
+        guard in any directory may be there (refused, as a name the command may give). Where that directory is not known, a file of the guard that
+        matches it is refused whether it exists or not: the shell expands the glob to the existing files too, and the name it gives is looked up on the PATH."""
         if not pattern:
             return
         known = {path_key(d) for d in named if os.path.isabs(d)} if shell_known else set()
-        hits = [out for _label, out in written_files() if not os.path.lexists(out) and (not known or os.path.dirname(path_key(out)) in known)
+        hits = [out for _label, out in written_files() if (not known or (not os.path.lexists(out) and os.path.dirname(path_key(out)) in known))
                 and fnmatch.fnmatchcase(os.path.basename(path_key(out)), shell_pattern(key(path)))]
         if hits:
-            raise UnknownProgram('command runs a bare glob that the shell expands in the working directory of the hook first, and a file of the guard that does not exist yet and matches it may be there and sort first', [], hits)
+            raise UnknownProgram('command runs a bare glob that the shell expands in the working directory of the hook first, and a file of the guard that matches it may be there and sort first', [], hits)
 
     def shadowed(directories, existing_ends):
         """Raise ShadowedGuardFile for the first of `directories` where a file of the guard is the program. With `existing_ends`, a file of the
