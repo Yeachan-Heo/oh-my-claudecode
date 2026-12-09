@@ -168,7 +168,12 @@ describe('task recovery checkpoints', () => {
     await expect(selectTaskRecoveryCheckpoint(teamName, { ...adopted, id: '2' }, cwd)).resolves.toEqual({ ok: false, error: 'stale' });
 
     // Once the replacement publishes under its own claim, that checkpoint wins.
-    await publishTaskRecoveryCheckpoint({ ...input(2, { cursor: 2 }), taskVersion: 5, claimToken: 'adopted-token' }, cwd, access(adopted));
+    const ownPublished = await publishTaskRecoveryCheckpoint({ ...input(2, { cursor: 2 }), taskVersion: 5, claimToken: 'adopted-token' }, cwd, access(adopted));
+    if (!ownPublished.ok) throw new Error('publish failed');
     await expect(selectTaskRecoveryCheckpoint(teamName, adopted, cwd)).resolves.toMatchObject({ ok: true, checkpoint: { sequence: 2, claim_token: 'adopted-token' } });
+
+    // Its checkpoint lost while its latest.json receipt survives: missing, never a rewind to the adoption's seq 1.
+    rmSync(ownPublished.path, { force: true });
+    await expect(selectTaskRecoveryCheckpoint(teamName, adopted, cwd)).resolves.toEqual({ ok: false, error: 'missing' });
   });
 });

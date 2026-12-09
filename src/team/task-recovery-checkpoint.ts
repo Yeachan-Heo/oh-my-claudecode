@@ -253,7 +253,13 @@ export async function selectTaskRecoveryCheckpoint(
   let names: string[];
   try { names = await readdir(root); } catch { return { ok: false, error: 'malformed' }; }
   const paths = names.filter((name) => /^\d+\.json$/.test(name)).map((name) => `${root}/${name}`);
-  if (paths.length === 0) return selectAdoptedTaskRecoveryCheckpoint(teamName, task, cwd);
+  if (paths.length === 0) {
+    // A surviving latest.json receipt proves this claim published a checkpoint that is now lost: falling back to
+    // the older adoption checkpoint would silently rewind progress, so only a claim with no receipt may fall back.
+    return names.some((name) => name.startsWith('latest.json'))
+      ? { ok: false, error: 'missing' }
+      : selectAdoptedTaskRecoveryCheckpoint(teamName, task, cwd);
+  }
   const parsed = await Promise.all(paths.map(async (path) => ({ path, checkpoint: await readCheckpoint(path) })));
   if (parsed.some(({ checkpoint }) => !checkpoint)) return { ok: false, error: 'malformed' };
   const valid = parsed as Array<{ path: string; checkpoint: TaskRecoveryCheckpoint }>;

@@ -5137,11 +5137,12 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               launch_attempt_id: pending.startupContext!.attempt.attempt_id,
               launch_nonce: pending.startupContext!.attempt.nonce,
             };
-            const ready = await waitForRecoveryGateRecord(
-              pending.gate.readyPath,
-              expected,
-              1_000,
-            );
+            const ready =
+              (await waitForRecoveryGateRecord(
+                pending.gate.readyPath,
+                expected,
+                1_000,
+              )) === "matched";
             const manifest = await readTeamManifest(input.teamName, input.cwd);
             const projected = manifest?.workers.find(
               (candidate) => candidate.name === sagaInput.workerName,
@@ -5245,7 +5246,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               },
               5_000,
             );
-            return ready
+            return ready === "matched"
               ? {
                   ok: true,
                   paneId: currentLaunch.pane_id,
@@ -5545,7 +5546,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             },
             30_000,
           );
-          if (!ready) throw new Error("startup_ack_timeout");
+          if (ready !== "matched") throw new Error("startup_ack_timeout");
           return {
             ok: true,
             paneId: pending.ownership.paneId,
@@ -5690,7 +5691,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           record,
           30_000,
         );
-        return adoptedReady &&
+        return adoptedReady === "matched" &&
           (await isWorkerLaunchAttemptCurrent(pending.startupContext.attempt))
           ? { ok: true }
           : { ok: false, error: "worker_activation_failed" };
@@ -5929,7 +5930,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           25,
           5,
         );
-        if (!launched) {
+        if (launched !== "matched") {
           const runPublished = await withWorkerLaunchAttemptFence(
             startupContext.attempt,
             async () => {
@@ -5955,12 +5956,15 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           );
         }
         // A superseded attempt fails without classifying or tearing down: its pane is no longer this attempt's to end.
-        if (!launched) {
+        if (launched !== "matched") {
           if (!(await isWorkerLaunchAttemptCurrent(startupContext.attempt)))
             throw new Error("worker_activation_failed");
-          await failStartup("startup_ack_timeout", true);
+          // Only the gate's terminal record proves the provider ended; a plain timeout stays transient.
+          await failStartup("startup_ack_timeout", launched === "stopped");
         }
-        let providerLive = false;
+        // "gone" only on proof the provider ended (its supervisor completion, or its pid dead or reused);
+        // unreadable or unknown evidence still fails closed, but as a transient failure.
+        let provider: "live" | "gone" | "unknown" = "unknown";
         try {
           const launchedRecord = JSON.parse(
             await readFile(launchedPath, "utf8"),
@@ -5969,26 +5973,38 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             provider_start_identity?: unknown;
             supervisor_completion_path?: unknown;
           };
-          providerLive =
+          const completionPath = launchedRecord.supervisor_completion_path;
+          if (
             Number.isInteger(launchedRecord.provider_pid) &&
             typeof launchedRecord.provider_start_identity === "string" &&
-            (launchedRecord.supervisor_completion_path === undefined ||
-              (typeof launchedRecord.supervisor_completion_path === "string" &&
-                launchedRecord.supervisor_completion_path.trim().length > 0 &&
-                !existsSync(launchedRecord.supervisor_completion_path))) &&
-            (await isProcessIdentityLive(
+            (completionPath === undefined ||
+              (typeof completionPath === "string" &&
+                completionPath.trim().length > 0))
+          ) {
+            const identity = await isProcessIdentityLive(
               launchedRecord.provider_pid as number,
               launchedRecord.provider_start_identity,
               Date.now() + 1_000,
-            )) === "live";
+            );
+            provider =
+              (typeof completionPath === "string" && existsSync(completionPath)) ||
+              identity === "dead" ||
+              identity === "mismatch"
+                ? "gone"
+                : identity === "live"
+                  ? "live"
+                  : "unknown";
+          }
         } catch {
           /* malformed or stale provider-start evidence fails closed */
         }
         if (!(await isWorkerLaunchAttemptCurrent(startupContext.attempt)))
           throw new Error("worker_activation_failed");
-        if (!providerLive) await failStartup("worker_activation_failed", true);
-        if ((await getOwnedWorkerLiveness(pending.ownership)) !== "alive")
-          await failStartup("worker_activation_failed", true);
+        if (provider !== "live")
+          await failStartup("worker_activation_failed", provider === "gone");
+        const paneLiveness = await getOwnedWorkerLiveness(pending.ownership);
+        if (paneLiveness !== "alive")
+          await failStartup("worker_activation_failed", paneLiveness === "dead");
         const effects = await withWorkerLaunchAttemptFence(
           startupContext.attempt,
           async () => {

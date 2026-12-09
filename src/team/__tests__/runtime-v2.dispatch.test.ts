@@ -176,7 +176,7 @@ const mocks = vi.hoisted(() => {
     autoStartupEvidence: true,
     // How the fake recovery gate publishes its provider: launched (live), exited before its first
     // liveness check (terminal record only), or launched but already dead.
-    recoveryGateExit: 'none' as 'none' | 'before-launched' | 'after-launched',
+    recoveryGateExit: 'none' as 'none' | 'before-launched' | 'after-launched' | 'identity-unknown' | 'never-launched',
     nextStartupTaskId: 1,
     nextSplitPaneId: 2,
     cmuxSplitPaneId: null as string | null,
@@ -398,7 +398,9 @@ vi.mock('../../platform/process-utils.js', async importOriginal => {
     isProcessIdentityLive: async (pid: number, identity: string) =>
       pid === process.pid && identity === 'fixture-provider-start'
         ? 'live'
-        : actual.isProcessIdentityLive(pid, identity),
+        : pid === process.pid && identity === 'unknown-provider-start'
+          ? 'unknown'
+          : actual.isProcessIdentityLive(pid, identity),
   };
 });
 
@@ -1224,13 +1226,15 @@ describe('runtime v2 startup inbox dispatch', () => {
             outcome: 'exit',
             exit_code: 1,
           }), 'utf8');
-        } else {
+        } else if (mocks.recoveryGateExit !== 'never-launched') {
           await writeFile(`${gate.runPath}.launched`, JSON.stringify({
             ...launchAttempt,
             provider_pid: process.pid,
             provider_start_identity: mocks.recoveryGateExit === 'after-launched'
               ? 'exited-provider-start'
-              : 'fixture-provider-start',
+              : mocks.recoveryGateExit === 'identity-unknown'
+                ? 'unknown-provider-start'
+                : 'fixture-provider-start',
           }), 'utf8');
         }
 
@@ -4901,6 +4905,47 @@ describe('runtime v2 startup inbox dispatch', () => {
       // An unknown exit stays a transient owner failure, as before.
       expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
     }
+  });
+
+  it.each([
+    ['identity-unknown', 'worker_activation_failed'],
+    ['never-launched', 'startup_ack_timeout'],
+  ] as const)('keeps a grok recovery transient on %s, with no proven provider exit, despite a known error on its pane', async (exit, message) => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    cwd = await mkdtempFixture(`omc-runtime-v2-owner-grok-${exit}-`);
+    mocks.autoStartupEvidence = false;
+    mocks.recoveryGateExit = exit;
+    const contract = await vi.importActual<typeof import('../model-contract.js')>('../model-contract.js');
+    modelContractMocks.isPromptModeAgent.mockImplementation(contract.isPromptModeAgent);
+    const fixture = await seedOwnerRecoveryFixture('grok', exit);
+    await seedOwnedRecoveryTask(fixture.teamName);
+    configureOwnerPaneLifecycle();
+    mocks.captureOwnedTeamPane.mockImplementation(async () => [
+      "$ 'env' OMC_WORKER_LAUNCH_SPEC_FILE='/x/launch-attempts/attempt-worker-1/bootstrap.json' '--worker-launch'",
+      'Error: Not signed in.',
+      '$',
+    ].join('\n'));
+
+    const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+    let settled = false;
+    const recovery = executeRecoverDeadWorkerV2Owner({
+      teamName: fixture.teamName,
+      cwd,
+      workerName: 'worker-1',
+      requestId: fixture.requestId,
+      instanceId: fixture.instanceId,
+    });
+    void recovery.finally(() => { settled = true; });
+    // The never-launched case runs out the 30s launched wait (and the startup waits around it) on the fake clock.
+    for (let step = 0; step < 2_000 && !settled; step += 1) {
+      await vi.advanceTimersByTimeAsync(100);
+      await flushRealIo();
+    }
+
+    await expect(recovery).resolves.toMatchObject({ outcome: 'failed', committed: false, error: 'runtime_owner_unavailable', message });
+    expect(mocks.captureOwnedTeamPane).not.toHaveBeenCalled();
+    expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
+    expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
   });
 
   it('relaunches the adopted task on a second recover after a grok known-error ended the first', async () => {

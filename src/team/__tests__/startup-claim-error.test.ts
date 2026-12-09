@@ -105,6 +105,24 @@ describe('providerExitErrorFromPane', () => {
     expect(providerExitErrorFromPane('grok', ATTEMPT, captured)).toBe('grok_model_unavailable');
   });
 
+  it('rejoins a rejected grok model error that an unjoined pane read (cmux) wrapped across rows', () => {
+    const message = 'Error: Couldn\'t create session: Invalid params: "Cannot use this model: no-such-model. Available models: default, grok-4.7-low"';
+    const at = message.indexOf('this model');
+    // Wrapped at the space before "this model" (trimmed by the capture), and inside a word.
+    for (const rows of [[message.slice(0, at).trimEnd(), message.slice(at)], [message.slice(0, at + 2), message.slice(at + 2)]]) {
+      expect(providerExitErrorFromPane('grok', ATTEMPT, [LAUNCH, ...rows, '$'].join('\n'))).toBe('grok_model_unavailable');
+    }
+  });
+
+  it('rejoins only the rows that continue the last Error: line', () => {
+    // A new error, a prompt, or a blank row ends the message: the words after it are not part of it.
+    expect(providerExitErrorFromPane('grok', ATTEMPT, `${LAUNCH}\nError: Couldn't create session: Invalid params: "Cannot use\nError: connection reset by peer\nthis model"\n$`)).toBeUndefined();
+    expect(providerExitErrorFromPane('grok', ATTEMPT, `${LAUNCH}\nError: Couldn't create session: Invalid params: "Cannot use\n$ this model\n`)).toBeUndefined();
+    expect(providerExitErrorFromPane('grok', ATTEMPT, `${LAUNCH}\nError: Couldn't create session: Invalid params: "Cannot use\n\nthis model"\n`)).toBeUndefined();
+    // Prose after an unknown error does not turn it into a known one.
+    expect(providerExitErrorFromPane('grok', ATTEMPT, `${LAUNCH}\nError: connection reset by peer\nNot signed in, run grok login\n$`)).toBeUndefined();
+  });
+
   it('classifies only the last Error: line, not an earlier mention or an earlier error', () => {
     expect(providerExitErrorFromPane('grok', ATTEMPT, `${LAUNCH}\nThe docs say "Not signed in" means run grok login\n$`)).toBeUndefined();
     expect(providerExitErrorFromPane('grok', ATTEMPT, `${LAUNCH}\nError: Not signed in.\nError: connection reset by peer\n$`)).toBeUndefined();

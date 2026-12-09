@@ -50,8 +50,11 @@ async function writeAtomic(path: string, value: object): Promise<void> {
   await rename(temporary, path);
 }
 
-/** Waits for the record at `path`; a matching record at `stopPath` (the gate's terminal record) ends the wait unmet. */
-export async function waitForRecoveryGateRecord(path: string, expected: Omit<GateRecord, 'written_at'>, timeoutMs: number, pollIntervalMs = 100, stopPath?: string): Promise<boolean> {
+/**
+ * Waits for the record at `path`. A matching record at `stopPath` (the gate's terminal record) ends the wait
+ * as `stopped`, distinct from a plain `timeout`: only the former proves the provider ended.
+ */
+export async function waitForRecoveryGateRecord(path: string, expected: Omit<GateRecord, 'written_at'>, timeoutMs: number, pollIntervalMs = 100, stopPath?: string): Promise<'matched' | 'stopped' | 'timeout'> {
   const matches = async (recordPath: string): Promise<boolean> => {
     try {
       const value = JSON.parse(await readFile(recordPath, 'utf8')) as Partial<GateRecord>;
@@ -62,11 +65,11 @@ export async function waitForRecoveryGateRecord(path: string, expected: Omit<Gat
   };
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (await matches(path)) return true;
-    if (stopPath && await matches(stopPath)) return false;
+    if (await matches(path)) return 'matched';
+    if (stopPath && await matches(stopPath)) return 'stopped';
     await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
   }
-  return false;
+  return 'timeout';
 }
 
 /**
@@ -96,10 +99,10 @@ export async function runWorkerActivationGate(gate: RecoveryActivationGate): Pro
   const timeoutMs = gate.timeoutMs ?? 30_000;
   const pollIntervalMs = gate.pollIntervalMs ?? 100;
   await writeAtomic(gate.readyPath, expected);
-  if (!await waitForRecoveryGateRecord(gate.activatePath, expected, timeoutMs, pollIntervalMs)) return { outcome: 'activation_timeout' };
+  if (await waitForRecoveryGateRecord(gate.activatePath, expected, timeoutMs, pollIntervalMs) !== 'matched') return { outcome: 'activation_timeout' };
   // This marker proves the pane is gated and can be safely adopted by the owner.
   await writeAtomic(`${gate.readyPath}.adoption-ready`, { ...expected, written_at: new Date().toISOString() });
-  if (!await waitForRecoveryGateRecord(gate.runPath, expected, timeoutMs, pollIntervalMs)) return { outcome: 'run_timeout' };
+  if (await waitForRecoveryGateRecord(gate.runPath, expected, timeoutMs, pollIntervalMs) !== 'matched') return { outcome: 'run_timeout' };
   const fenced = await withWorkerLaunchAttemptFence(launchAttempt, async () => {
     const {
       OMC_RECOVERY_GATE_SPEC: _recoveryGateSpec,
