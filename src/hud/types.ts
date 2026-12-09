@@ -433,6 +433,9 @@ export interface HudRenderContext {
   /** Session health metrics */
   sessionHealth: SessionHealth | null;
 
+  /** Session ID from Claude Code statusline stdin */
+  sessionId?: string | null;
+
   /** Last-request token usage parsed from transcript message.usage */
   lastRequestTokenUsage?: LastRequestTokenUsage | null;
 
@@ -667,6 +670,7 @@ export interface HudElementConfig {
   missionBoard?: boolean;      // Show opt-in mission board above existing HUD detail lines
   promptTime: boolean;        // Show last prompt submission time (HH:MM:SS)
   sessionHealth: boolean;     // Show session health/duration
+  sessionDisplay?: 'duration' | 'id';  // Session display mode: 'duration' (default) or 'id' to show first 8 chars of session ID
   showSessionDuration?: boolean;  // Show session:19m duration display (default: true if sessionHealth is true)
   showHealthIndicator?: boolean;  // Show 🟢/🟡/🔴 health indicator (default: true if sessionHealth is true)
   showTokens?: boolean;           // Show last-request token usage when enabled (tok:i1.2k/o340)
