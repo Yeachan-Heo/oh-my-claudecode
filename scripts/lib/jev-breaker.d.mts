@@ -63,6 +63,7 @@ export function breakerCovers(breaker: OpenBreaker | undefined, point: string | 
 export function noticeWanted(breaker: OpenBreaker | undefined): boolean;
 export function openingsDirOf(settings: BreakerSettings): string;
 export function minuteKey(now?: number): string;
+export function grantedThisMinute(settings: BreakerSettings, now?: number): number;
 export function reserveRequest(
   settings: BreakerSettings | undefined,
   point: string,

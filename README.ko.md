@@ -487,7 +487,7 @@ omc wait --stop   # 데몬 비활성화
 **Jev**는 OMC 오케스트레이션에 보정된(calibrated) 의사결정을 더합니다. 환경 변수로 켤 수 있습니다:
 
 ```bash
-export TYPESAFE_API_KEY="sk-..."              # Jev API 키 (필수)
+export TYPESAFE_API_KEY="sk-..."              # Jev API 키 (OMC_JEV_ENDPOINT가 127.0.0.1 또는 [::1]이 아니면 필수)
 export OMC_JEV="all:active"                    # 모든 판단 지점 활성화
 export OMC_JEV_TIMEOUT_MS="2000"               # 호출당 타임아웃 (기본값: 2000ms)
 ```
@@ -497,7 +497,7 @@ export OMC_JEV_TIMEOUT_MS="2000"               # 호출당 타임아웃 (기본�
 - `active`: Jev의 답이 휴리스틱보다 우선합니다. 지연이 늘어납니다(`OMC_JEV_TIMEOUT_MS`로 상한 설정)
 - `off`: Jev에 질의를 보내지 않습니다(외부 전송 없음)
 
-Jev는 스킬 트리거, 모델 라우팅, 루프 계속 여부, 컨텍스트 정리, 작업 크기 산정, 완료 판정을 결정합니다. 타임아웃, HTTP 오류, 파싱 실패가 생기면 active 모드도 멈추지 않고 휴리스틱으로 돌아갑니다. 기본값은 외부 전송 없음이므로, 설정하지 않으면 API로 아무것도 보내지 않습니다. 전체 설정 레퍼런스와 판단 지점 목록은 HOOKS.md의 **[Jev Judgment Points](docs/HOOKS.md#jev-judgment-points)** 섹션을 참고하세요.
+Jev는 스킬 트리거, 모델 라우팅, 루프 계속 여부, 컨텍스트 정리, 작업 크기 산정, 완료 판정을 결정합니다. 타임아웃, HTTP 오류, 파싱 실패가 생기면 active 모드도 멈추지 않고 휴리스틱으로 돌아갑니다. 기본값은 외부 전송 없음이므로, `OMC_JEV`와 `OMC_JEV_PROFILE`을 설정하지 않으면 키가 있어도 API로 아무것도 보내지 않습니다. 전체 설정 레퍼런스와 판단 지점 목록은 HOOKS.md의 **[Jev Judgment Points](docs/HOOKS.md#jev-judgment-points)** 섹션을 참고하세요.
 
 ### 알림 태그 설정 (Telegram/Discord/Slack)
 

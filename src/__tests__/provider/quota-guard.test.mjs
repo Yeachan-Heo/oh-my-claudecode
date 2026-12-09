@@ -4,16 +4,17 @@
 // so only those dummies can match the stop pattern. POSIX only (/proc).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { encodeProjectPath } from '../../utils/encode-project-path.js';
 import { makeTmp, writeProfile } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const LIB = fileURLToPath(new URL('../../../scripts/provider/lib/', import.meta.url));
 const GUARD = fileURLToPath(new URL('../../../scripts/provider/provider-quota-guard.cjs', import.meta.url));
-const { stopMatching, sendSigterm, descendantTree, checkCandidate } = require(GUARD);
+const { stopMatching, sendSigterm, descendantTree, checkCandidate, newestSession } = require(GUARD);
 const { levelOf, quotaLevel, poolLevel } = require(join(LIB, 'quota.cjs'));
 
 const QUOTA_URL = 'https://quota.acme.example/api/monitor/usage/quota/limit';
@@ -205,9 +206,9 @@ printf '%s' $! > "$HOME/claude-4d.pid"
 wait
 `, { mode: 0o755 });
     chmodSync(wrapper, 0o755);
-    const escaped = fx.dir.replaceAll(/[/.]/g, '-');
-    mkdirSync(join(fx.home, '.claude', 'projects', escaped), { recursive: true });
-    writeFileSync(join(fx.home, '.claude', 'projects', escaped, 'session-test.jsonl'), '{}\n');
+    const projectDir = join(fx.home, '.claude', 'projects', encodeProjectPath(fx.dir)); // where Claude Code writes the transcript
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(join(projectDir, 'session-test.jsonl'), '{}\n');
     const targetProc = spawn('bash', [wrapper], { argv0: MARKER, detached: true, stdio: 'ignore', cwd: fx.dir, env: { PATH: process.env.PATH, HOME: fx.home } });
     targetProc.unref();
     const quiet = plain(fx.dir);
@@ -592,5 +593,28 @@ wait
     expect(poolLevel({ quota: { pool: { dir, markers } } })).toBe('STOP');
     unlinkSync(join(dir, 'PAUSE'));
     unlinkSync(join(dir, 'STOP'));
+  }, 60_000);
+
+  it('(9) session for --resume: the newest transcript in the project directory Claude Code names for the cwd (underscore, space, non-ASCII, over 200 chars)', () => {
+    const cwds = [
+      '/home/me/proj',
+      '/home/me/my_proj',
+      '/home/me/My Project',
+      '/home/me/프로젝트',
+      '/home/me/' + 'deep/'.repeat(40) + 'proj', // 213 chars: Claude Code cuts the name to 200 and appends a hash
+    ];
+    // One literal name, so the expectation does not only come from the encoder.
+    expect(encodeProjectPath('/home/me/my_proj')).toBe('-home-me-my-proj');
+    cwds.forEach((cwd, i) => {
+      const configDir = join(tmp.dir, `w9-${i}`);
+      const projectDir = join(configDir, 'projects', encodeProjectPath(cwd));
+      mkdirSync(projectDir, { recursive: true });
+      writeFileSync(join(projectDir, 'older-session.jsonl'), '{}\n');
+      writeFileSync(join(projectDir, 'newer-session.jsonl'), '{}\n');
+      utimesSync(join(projectDir, 'older-session.jsonl'), new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
+      expect(newestSession(cwd, { CLAUDE_CONFIG_DIR: configDir }), `cwd ${js(cwd)}`).toBe('newer-session');
+    });
+    expect(newestSession('', { CLAUDE_CONFIG_DIR: join(tmp.dir, 'w9-0') })).toBe('');
+    expect(newestSession('/home/me/no-transcripts', { CLAUDE_CONFIG_DIR: join(tmp.dir, 'w9-0') })).toBe('');
   }, 60_000);
 });

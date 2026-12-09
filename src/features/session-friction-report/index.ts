@@ -1,14 +1,14 @@
 import { execFileSync } from 'child_process';
 import { createReadStream, existsSync, readdirSync, statSync } from 'fs';
-import { dirname, join, normalize, resolve } from 'path';
+import { basename, dirname, join, normalize, resolve } from 'path';
 import { createInterface } from 'readline';
 import { getOmcRoot, resolveToWorktreeRoot, validateSessionId, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
+import { CLAUDE_DEFAULT_CONTEXT_LIMIT } from '../../hooks/preemptive-compaction/constants.js';
 import type { SessionFrictionReport, SessionFrictionReportOptions, SessionFrictionSession, SessionFrictionSignal } from './types.js';
 
 const DEFAULT_LIMIT = 10;
-const DEFAULT_CONTEXT_WINDOW = 200_000;
 const LARGE_MESSAGE_BYTES = 32 * 1024;
 const LARGE_LINE_BYTES = 16 * 1024;
 const ERROR_RATE_WARN = 0.2;
@@ -288,13 +288,46 @@ function getStats(map: Map<string, MutableSessionStats>, sessionId: string): Mut
   return stats;
 }
 
-function updateContextEstimate(stats: MutableSessionStats, record: Record<string, unknown>): void {
-  const windowValue = typeof record.context_window === 'number' ? record.context_window : null;
-  const inputValue = typeof record.input_tokens === 'number' ? record.input_tokens : null;
-  if (windowValue && inputValue !== null) {
-    stats.contextWindowTokens = windowValue;
+function updateContextEstimate(stats: MutableSessionStats, record: Record<string, unknown>, sidechain: boolean): void {
+  // Try top-level input_tokens and context_window first (legacy format)
+  let inputValue = typeof record.input_tokens === 'number' ? record.input_tokens : null;
+  let windowValue = typeof record.context_window === 'number' ? record.context_window : null;
+
+  // If top-level tokens not found, read from message.usage (Claude Code format). A subagent record (isSidechain, from
+  // <session>/subagents/*.jsonl, merged here by its parent's sessionId) has a context window of its own: its usage is not the session's.
+  if (inputValue === null && !sidechain && record.isSidechain !== true) {
+    const message = record.message;
+    if (message !== null && typeof message === 'object' && message !== undefined) {
+      const usage = (message as Record<string, unknown>).usage;
+      if (usage !== null && typeof usage === 'object' && usage !== undefined) {
+        // With an advisor call the top-level fields are the sum of several model iterations, so the window is that of the last
+        // `message` iteration (as tools/diagnostics/compaction_window_drops.py reads it); otherwise the top-level fields.
+        const iterations = (usage as Record<string, unknown>).iterations;
+        const lastMessage = Array.isArray(iterations)
+          ? iterations.filter((item): item is Record<string, unknown> => item !== null && typeof item === 'object' && (item as Record<string, unknown>).type === 'message').at(-1)
+          : undefined;
+        const usageRecord = lastMessage ?? (usage as Record<string, unknown>);
+        const parts = [usageRecord.input_tokens, usageRecord.cache_read_input_tokens, usageRecord.cache_creation_input_tokens]
+          .filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0);
+        // A usage block without any input count (e.g. output_tokens only) says nothing about the context.
+        // A window of 0 is no measurement either (compaction_window_drops.py skips such a call): it must not replace the last estimate.
+        const window = parts.reduce((sum, value) => sum + value, 0);
+        if (window > 0) inputValue = window;
+      }
+    }
+  }
+
+  // Use CLAUDE_DEFAULT_CONTEXT_LIMIT as the window if not provided
+  if (windowValue === null) {
+    windowValue = CLAUDE_DEFAULT_CONTEXT_LIMIT;
+  }
+
+  if (inputValue !== null && windowValue !== null) {
     stats.inputTokens = inputValue;
-    stats.estimatedContextPercent = Math.round((inputValue / windowValue) * 100);
+    stats.contextWindowTokens = windowValue;
+    // Above the assumed window the real window is unknown (a 1M session without the env flag): no estimate,
+    // and an earlier record's percent must not stand for the latest one.
+    stats.estimatedContextPercent = inputValue <= windowValue ? Math.round((inputValue / windowValue) * 100) : null;
   }
 }
 
@@ -358,6 +391,7 @@ async function scanJsonlTarget(target: ScanTarget, sessions: Map<string, Mutable
   projectRoots?: string[];
 }): Promise<void> {
   const fileMtime = existsSync(target.filePath) ? statSync(target.filePath).mtimeMs : 0;
+  const sidechainFile = basename(dirname(target.filePath)) === 'subagents';
   const reader = createInterface({ input: createReadStream(target.filePath, { encoding: 'utf-8' }), crlfDelay: Infinity });
   const lastTimestamps = new Map<string, string>();
 
@@ -405,7 +439,7 @@ async function scanJsonlTarget(target: ScanTarget, sessions: Map<string, Mutable
       stats.toolCalls += countToolUse(content);
       stats.toolResults += countToolResult(content);
       if (isErrorResult(record)) stats.errorResults += 1;
-      updateContextEstimate(stats, record);
+      updateContextEstimate(stats, record, sidechainFile);
 
       if (target.sourceType === 'omc-session-replay') {
         stats.replayEvents += 1;
@@ -482,10 +516,7 @@ export async function generateSessionFrictionReport(rawOptions: SessionFrictionR
   }
 
   const sessionReports: SessionFrictionSession[] = Array.from(sessions.values()).map((stats) => {
-    if (stats.estimatedContextPercent === null && stats.contextWindowTokens === null && stats.inputTokens === null) {
-      const approximatePercent = Math.round((stats.transcriptBytes / DEFAULT_CONTEXT_WINDOW) * 100);
-      stats.estimatedContextPercent = approximatePercent > 0 ? Math.min(100, approximatePercent) : null;
-    }
+    // With no token data, estimatedContextPercent remains null (no fallback to bytes)
     const { score, signals } = computeSignals(stats);
     return {
       ...stats,

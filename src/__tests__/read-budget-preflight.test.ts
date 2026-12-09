@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -44,6 +44,25 @@ describe('read budget preflight: binaries, pages, remedy order, byte budget (iss
     writeFileSync(filePath, `${Array.from({ length: lines }, (_, i) => `line ${i}`).join('\n')}\n`);
     return filePath;
   }
+
+  it('keeps the warned map as plain keys: a state file with __proto__, constructor, toString or hasOwnProperty keeps them and records the new warning', () => {
+    const protoBefore = Object.getOwnPropertyNames(Object.prototype).sort();
+    const big = writeLines('big-plain.ts', 4000);
+    const now = Math.floor(Date.now() / 1000);
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'read-budget-warnings.json'), `{"warned":{"__proto__":${now},"constructor":${now},"toString":${now},"hasOwnProperty":${now}}}`);
+    // mode deny blocks at once and never reads the warned map, so the warn-then-deny mode is the one under test.
+    const config = { mode: 'warn-then-deny', maxBytes: 1_000_000, maxLines: 100 };
+
+    expect(evaluate({ file_path: big }, config)?.decision).toBe('warn');
+    const saved = JSON.parse(readFileSync(join(stateDir, 'read-budget-warnings.json'), 'utf-8'));
+    const keys = Object.keys(saved.warned);
+    expect(keys).toHaveLength(5);
+    expect(keys).toEqual(expect.arrayContaining(['__proto__', 'constructor', 'toString', 'hasOwnProperty']));
+    // The recorded path is read back as a warning already given: the second full read is denied.
+    expect(evaluate({ file_path: big }, config)?.decision).toBe('block');
+    expect(Object.getOwnPropertyNames(Object.prototype).sort()).toEqual(protoBefore);
+  });
 
   it('skips a binary by extension instead of decoding it as UTF-8', () => {
     const pngPath = join(cwd, 'screenshot.png');

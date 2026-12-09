@@ -48,6 +48,18 @@ describe('judgment point wire shape (#4091)', () => {
     expect(scoreQuestions).toBeGreaterThan(0);
   });
 
+  it.each(['__proto__', 'constructor', 'toString', 'hasOwnProperty'])(
+    'keeps a question named %s from data as an entry of its own on the wire',
+    (name) => {
+      const questions = JSON.parse(
+        `{"${name}":{"type":"score","instructions":"Rate it.","criteria":{"low":"Low","high":"High"}}}`,
+      ) as JevQuestions;
+      const wire = serializeQuestions(questions);
+      expect(Object.keys(JSON.parse(JSON.stringify(wire)))).toEqual([name]);
+      expect(wire[name]?.criteria).toEqual(['Low', 'High']);
+    },
+  );
+
   it('defaults the timeout above the observed single-question round-trip', () => {
     expect(parseJevConfig({}).timeoutMs).toBeGreaterThanOrEqual(1000);
     expect(parseJevConfig({ OMC_JEV_TIMEOUT_MS: '8000' }).timeoutMs).toBe(8000);

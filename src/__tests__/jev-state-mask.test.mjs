@@ -110,6 +110,19 @@ describe('maskJevState: JSON semantics', () => {
     expect(maskJevState(null)).toBeNull();
   });
 
+  it('keeps own constructor, toString and hasOwnProperty keys as data, nested too, and sets no prototype', () => {
+    const state = JSON.parse('{"constructor": "a", "toString": {"hasOwnProperty": "b"}, "hasOwnProperty": ["c"], "__proto__": {"constructor": "d"}}');
+    const out = maskJevState(state);
+    expect(Object.keys(out).sort()).toEqual(['__proto__', 'constructor', 'hasOwnProperty', 'toString']);
+    expect(Object.hasOwn(out, 'constructor')).toBe(true);
+    expect(out.constructor).toBe('a');
+    expect(out.toString).toEqual({ hasOwnProperty: 'b' });
+    expect(out.hasOwnProperty).toEqual(['c']);
+    expect(Object.hasOwn(out, '__proto__')).toBe(true);
+    expect(Object.hasOwn(out['__proto__'], 'constructor')).toBe(true);
+    expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+  });
+
   it('keeps an own __proto__ key as data', () => {
     const state = JSON.parse('{"__proto__": {"a": 1}}');
     const out = maskJevState(state);

@@ -6,13 +6,14 @@
  * Cross-platform: Windows, macOS, Linux
  */
 
-import { appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from 'fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from 'fs';
 import { createHash } from 'crypto';
 import { delimiter, dirname, join, resolve, basename, relative, isAbsolute, parse, sep } from 'path';
 import { homedir } from 'os';
 import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateAgentHeavyPreflight } from './lib/pre-tool-enforcer-preflight.mjs';
@@ -20,6 +21,7 @@ import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-prefl
 import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { appendRegularFile } from './lib/regular-file.mjs';
 import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
@@ -533,7 +535,7 @@ function evaluateForbiddenAgentType(toolName, data, stateDir) {
     mkdirSync(dir, { recursive: true });
     const path = join(dir, 'agent-type.jsonl');
     rotateJevLog(path, resolveJevLogMaxBytes(process.env));
-    appendFileSync(path, JSON.stringify({
+    appendRegularFile(path, JSON.stringify({
       ts: new Date().toISOString(),
       point: 'agent-type',
       ...(isJevLogContextEnabled(process.env) ? jevLogContextOf(data && typeof data === 'object' ? data : {}) : {}),
@@ -542,7 +544,7 @@ function evaluateForbiddenAgentType(toolName, data, stateDir) {
       mode,
       ...(modeRaw ? { mode_raw: modeRaw } : {}),
       decision,
-    }) + '\n', 'utf8');
+    }) + '\n');
   } catch {
     // Best-effort logging: a logging failure never affects the call.
   }
@@ -1104,7 +1106,7 @@ function recordModelRoutingOverride(stateDir, row) {
     mkdirSync(dir, { recursive: true });
     // OMC_JEV_LOG_MAX_MB rotates this file like the other Jev logs (no rotation without it).
     rotateJevLog(join(dir, 'overrides.jsonl'), resolveJevLogMaxBytes(process.env));
-    appendFileSync(join(dir, 'overrides.jsonl'), JSON.stringify({ ts: new Date().toISOString(), point: 'model-routing', ...row }) + '\n', 'utf8');
+    appendRegularFile(join(dir, 'overrides.jsonl'), JSON.stringify({ ts: new Date().toISOString(), point: 'model-routing', ...row }) + '\n');
   } catch {
     // Best-effort logging: a logging failure never affects the call.
   }
@@ -1117,7 +1119,7 @@ function recordJevForkSkipRow(data, toolInput, stateDir) {
     const dir = process.env.OMC_JEV_LOG_DIR || join(stateDir, 'jev');
     mkdirSync(dir, { recursive: true });
     rotateJevLog(join(dir, 'shadow.jsonl'), resolveJevLogMaxBytes(process.env));
-    appendFileSync(join(dir, 'shadow.jsonl'), JSON.stringify({
+    appendRegularFile(join(dir, 'shadow.jsonl'), JSON.stringify({
       ts: new Date().toISOString(),
       point: 'model-routing',
       ...(isJevLogContextEnabled(process.env) ? jevLogContextOf(data) : {}),
@@ -1125,7 +1127,7 @@ function recordJevForkSkipRow(data, toolInput, stateDir) {
       skipped: 'fork',
       ...(isJevRowTelemetryEnabled(process.env) ? JEV_ROW_NO_ANSWER : {}),
       durationMs: 0,
-    }) + '\n', 'utf8');
+    }) + '\n');
   } catch {
     // Best-effort logging: a logging failure never affects the call.
   }
@@ -1357,8 +1359,7 @@ function recordModelRoutingShadow(toolName, toolInput, updatedToolInput, permiss
   // field as it was.
   const answers = jevResult && jevResult.mode === 'active' ? jevResult.answers : undefined;
   if (answers && typeof answers === 'object') {
-    const tierChoice = answers['model-tier']?.choice;
-    const jevChoice = typeof tierChoice === 'string' ? tierChoice.toLowerCase() : undefined;
+    const jevChoice = choiceOf(answers['model-tier']);
     // With forceInherit a call without a model deliberately inherits the session model,
     // and a tier alias the provider cannot resolve is denied: set the alias on such a call
     // only when it resolves to a provider model.
@@ -1378,9 +1379,9 @@ function recordModelRoutingShadow(toolName, toolInput, updatedToolInput, permiss
     // Only a score answer inside the declared 0-4 range counts; anything else
     // is treated as a missing effort answer.
     const effortAnswer = answers.effort;
-    const effortScore = effortAnswer?.type === 'score' ? effortAnswer.score : undefined;
+    const effortScore = effortAnswer?.type === 'score' ? scoreOf(effortAnswer, 0, 4) : undefined;
     const currentEffort = (updatedToolInput || toolInput).effort;
-    if (typeof effortScore === 'number' && Number.isFinite(effortScore) && effortScore >= 0 && effortScore <= 4) {
+    if (effortScore !== undefined) {
       ensureUpdated().effort = effortFromScore(effortScore, maxEffort());
     } else if (typeof currentEffort === 'string' && capEffort(currentEffort, maxEffort()) !== currentEffort) {
       ensureUpdated().effort = capEffort(currentEffort, maxEffort());
@@ -1518,7 +1519,7 @@ function noteJevRouting(before, updated, answers, subagentType, teamMember = fal
   pendingJevRouting = undefined;
   if (!updated || !isJevAppliedLogEnabled()) return;
   const applied = {};
-  const choice = answers['model-tier']?.choice;
+  const choice = choiceOf(answers['model-tier']);
   // Compare the models the call actually runs on: a tier alias that resolves to the baseline's
   // concrete model changes nothing, and one that resolves to another version does.
   // The tier default the alias selects, like src/config/models.ts resolveTierModelFromEnv: the first
@@ -1532,11 +1533,11 @@ function noteJevRouting(before, updated, answers, subagentType, teamMember = fal
     // Fall back to built-in default if no env variable is set
     return BUILTIN_TIER_MODEL_DEFAULTS[tier] || id;
   };
-  if (typeof choice === 'string' && updated.model === choice.toLowerCase() && routedModel(updated.model) !== routedModel(before.model)) {
+  if (choice !== undefined && updated.model === choice && routedModel(updated.model) !== routedModel(before.model)) {
     applied.model = { from: before.model ?? null, to: updated.model };
   }
-  const score = answers.effort?.type === 'score' ? answers.effort.score : undefined;
-  if (typeof score === 'number' && Number.isFinite(score) && score >= 0 && score <= 4 && updated.effort !== before.effort) {
+  const score = answers.effort?.type === 'score' ? scoreOf(answers.effort, 0, 4) : undefined;
+  if (score !== undefined && updated.effort !== before.effort) {
     // The confidence of the effort answer (0-1, else null). A call with a name is a team member:
     // Claude Code may not apply a spawn-time effort to it, so the line says the delivery is unknown.
     const confidence = answers.effort.confidence;
@@ -3111,13 +3112,13 @@ function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
     mkdirSync(logDir, { recursive: true });
     const logPath = join(logDir, 'plan-write-guard.jsonl');
     rotateJevLog(logPath, resolveJevLogMaxBytes(process.env));
-    appendFileSync(logPath, JSON.stringify({
+    appendRegularFile(logPath, JSON.stringify({
       ts: new Date().toISOString(),
       point: 'plan-write-guard',
       ...jevLogContextOf(data),
       tool_name: toolName,
       ...row,
-    }) + '\n', 'utf8');
+    }) + '\n');
   } catch { /* logging never breaks the hook */ }
 }
 

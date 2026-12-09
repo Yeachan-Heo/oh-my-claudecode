@@ -13,6 +13,7 @@ import { basename, join, dirname, resolve } from 'path';
 import { homedir, tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
@@ -50,12 +51,10 @@ const STALENESS_LABELS = Object.keys(CONTEXT_PRUNING_QUESTIONS.staleness.criteri
  */
 function stalenessLabelOf(answer) {
   if (answer?.type !== 'score') return undefined;
-  const choice = typeof answer.choice === 'string' ? answer.choice.toLowerCase() : undefined;
+  const choice = choiceOf(answer);
   if (choice !== undefined && STALENESS_LABELS.includes(choice)) return choice;
-  const { score } = answer;
-  if (typeof score !== 'number' || !Number.isFinite(score)) return undefined;
-  if (score < 0 || score > STALENESS_LABELS.length - 1) return undefined;
-  return STALENESS_LABELS[Math.round(score)];
+  const score = scoreOf(answer, 0, STALENESS_LABELS.length - 1);
+  return score === undefined ? undefined : STALENESS_LABELS[Math.round(score)];
 }
 
 function readPositiveIntegerEnv(name, fallback) {
@@ -222,16 +221,32 @@ if (!HOOK_DISABLED) {
   } catch {}
 }
 
+// Maps keyed by ids from the hook payload (session ids, tool names) have no prototype, and an entry is read as an own key only:
+// an id such as __proto__, constructor or toString is an entry of its own, and a write never changes Object.prototype.
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function plainMap(value) {
+  return Object.assign(Object.create(null), isRecord(value) ? value : {});
+}
+
 // Load session statistics
 function loadStats() {
   try {
     if (existsSync(STATE_FILE)) {
-      return JSON.parse(readFileSync(STATE_FILE, 'utf-8'));
+      const stats = JSON.parse(readFileSync(STATE_FILE, 'utf-8'));
+      const sessions = plainMap(stats.sessions);
+      // An entry that is not an object stays as it is: updateStats starts that session afresh, as it did before.
+      for (const id of Object.keys(sessions)) {
+        if (isRecord(sessions[id])) sessions[id] = { ...sessions[id], tool_counts: plainMap(sessions[id].tool_counts) };
+      }
+      return { ...stats, sessions };
     }
   } catch (e) {
     debugLog('Failed to load stats:', e.message);
   }
-  return { sessions: {} };
+  return { sessions: Object.create(null) };
 }
 
 // Save session statistics
@@ -250,9 +265,9 @@ function saveStats(stats) {
 function updateStats(toolName, sessionId) {
   const stats = loadStats();
 
-  if (!stats.sessions[sessionId]) {
+  if (!Object.hasOwn(stats.sessions, sessionId) || !isRecord(stats.sessions[sessionId])) {
     stats.sessions[sessionId] = {
-      tool_counts: {},
+      tool_counts: Object.create(null),
       last_tool: '',
       total_calls: 0,
       started_at: Math.floor(Date.now() / 1000)
@@ -260,7 +275,7 @@ function updateStats(toolName, sessionId) {
   }
 
   const session = stats.sessions[sessionId];
-  session.tool_counts[toolName] = (session.tool_counts[toolName] || 0) + 1;
+  session.tool_counts[toolName] = (Object.hasOwn(session.tool_counts, toolName) ? session.tool_counts[toolName] : 0) + 1;
   session.last_tool = toolName;
   session.total_calls = (session.total_calls || 0) + 1;
   session.updated_at = Math.floor(Date.now() / 1000);
@@ -270,7 +285,7 @@ function updateStats(toolName, sessionId) {
     sessionEntries
       .filter(([id]) => id !== sessionId)
       .sort(([, left], [, right]) =>
-        (right.updated_at || right.started_at || 0) - (left.updated_at || left.started_at || 0)
+        (right?.updated_at || right?.started_at || 0) - (left?.updated_at || left?.started_at || 0)
       )
       .slice(MAX_SESSION_STATS - 1)
       .forEach(([id]) => delete stats.sessions[id]);

@@ -81,8 +81,9 @@ const SIMPLIFIER_TRIGGER_QUESTIONS: JevQuestions = tsQuestionSet('simplifier-tri
 /**
  * Point "compaction": Score per tool result at a conversation compaction - how
  * much further work will still need it. Resolved by the Claude Code hooks
- * module hooks/jev-compaction.mjs (a mod cannot import this file, so it keeps a
- * copy of the question, locked by src/__tests__/jev-compaction-module.test.mjs),
+ * module hooks/jev-compaction.mjs (a mod cannot import this file, so it reads the
+ * question from the registry, scripts/lib/jev-points.mjs; the test in
+ * src/__tests__/jev-compaction-module.test.mjs checks that this question is the registry's),
  * not through recordJudgment. Named-only (NAMED_ONLY_POINTS in config.ts):
  * `all` never enables it.
  */

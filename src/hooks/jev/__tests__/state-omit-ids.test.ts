@@ -8,7 +8,7 @@ import type { PersistentModeResult } from '../../persistent-mode/index.js';
 import { applyLoopContinuationShadow } from '../../persistent-mode/jev-shadow.js';
 import { resetJevResolverState } from '../resolver.js';
 
-const ENV_KEYS = ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_LOG_DIR', 'OMC_JEV_STATE_OMIT_IDS', 'OMC_JEV_LOG_CONTEXT', 'OMC_JEV_QUIET', 'OMC_JEV_ENDPOINT'] as const;
+const ENV_KEYS = ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_PROFILE', 'OMC_JEV_LOG_DIR', 'OMC_JEV_STATE_OMIT_IDS', 'OMC_JEV_LOG_CONTEXT', 'OMC_JEV_QUIET', 'OMC_JEV_ENDPOINT'] as const;
 
 let logDir = '';
 const savedEnv: Record<string, string | undefined> = {};
