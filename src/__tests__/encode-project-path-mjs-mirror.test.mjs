@@ -16,8 +16,18 @@ describe('encode-project-path.mjs (hook-runtime mirror)', () => {
     expect(mjsEncode('/home/me/proj')).toBe('-home-me-proj');
   });
 
+  it('cuts a name longer than 200 chars and appends the hash', () => {
+    expect(mjsEncode('/home/me/projects/' + 'a'.repeat(183))).toBe('-home-me-projects-' + 'a'.repeat(182) + '-2aj7r2');
+  });
+
   it('stays in sync with the canonical TS encoder (src/utils/encode-project-path.ts)', () => {
-    for (const p of ['C:\\Users\\me\\my.app', '/home/me/my.service', 'D:\\a.b\\c', '/x/y/z', '/home/me/00_proj/My App']) {
+    const longPaths = [
+      '/home/me/projects/' + 'a'.repeat(182), // 200 chars: unchanged
+      '/home/me/projects/' + 'a'.repeat(183), // 201 chars: cut + hash
+      '/home/me/projects/' + 'a_'.repeat(92),
+      'C:\\Users\\me\\' + 'Long Folder\\'.repeat(20),
+    ];
+    for (const p of ['C:\\Users\\me\\my.app', '/home/me/my.service', 'D:\\a.b\\c', '/x/y/z', '/home/me/00_proj/My App', ...longPaths]) {
       expect(mjsEncode(p)).toBe(tsEncode(p));
     }
   });
