@@ -3009,6 +3009,8 @@ def test_pause():
 def main():
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
+    for stream in (sys.stdout, sys.stderr):   # the messages reach the session as UTF-8 on every system: a pipe on Windows is written in the ANSI code page otherwise
+        stream.reconfigure(encoding='utf-8', errors='backslashreplace')
     if A.test_pause:
         return test_pause()
     for label, shadowed in registered_runtime_files():

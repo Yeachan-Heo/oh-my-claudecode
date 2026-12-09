@@ -3646,7 +3646,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings, ...config }), 'utf8');
       return runSync(GUARD, ['--config', f.cfg, '--once']);
     };
-    for (const name of [';audit', '&&audit', '|audit', '>audit', '(audit', 'audit;']) {
+    for (const name of [';audit', '&&audit', ...(IS_WINDOWS ? [] : ['|audit', '>audit']), '(audit', 'audit;']) {   // NTFS forbids | and > in a file name
       const script = join(hooks, name);
       writeFileSync(script, text, 'utf8');
       for (const command of [`cd ${hooks}; PATH=${pathEntry(hooks)} python3 '${name}'`, `python3 "${script}"`]) {   // (a bare word that is an operand may be a program of the PATH of the session: the PATH of the command settles it)
@@ -3788,7 +3788,9 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     };
     // [the word as written, the file name that Bash makes of it (below the directory of the hooks)]
     const words: Array<[string, string]> = [
-      [`$'${hooks}/a\\x75dit'`, 'audit'], [`$'${hooks}/a\\165dit'`, 'audit'], [`$'${hooks}/caf\\u00e9'`, 'caf\u00e9'], [`$'${hooks}/caf\\xc3\\xa9'`, 'caf\u00e9'],
+      [`$'${hooks}/a\\x75dit'`, 'audit'], [`$'${hooks}/a\\165dit'`, 'audit'], [`$'${hooks}/caf\\xc3\\xa9'`, 'caf\u00e9'],
+      // a \u escape is made in the locale of Bash, which on Windows is not UTF-8 (the runner's Git Bash): the byte escapes above are the same word there
+      ...(IS_WINDOWS ? [] : [[`$'${hooks}/caf\\u00e9'`, 'caf\u00e9'] as [string, string]]),
       [`$'${hooks}/a\\nb'`, 'a\nb'], [`$'${hooks}/it\\'s'`, "it's"], [`$'${hooks}/a\\qb'`, 'a\\qb'], [`$"${hooks}/audit"`, 'audit'],
     ];
     for (const [word, name] of words) {
@@ -3829,8 +3831,10 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       [`${hooks}/audit`, '${FHG_A##\\/*\\/}', join(hooks, 'audit')], [`${hooks}/audit.py`, '${FHG_A%\\.p\\y}', join(hooks, 'audit')], [`${hooks}/audit.py\\`, '${FHG_A%.py\\\\}', join(hooks, 'audit')],
     ];
     for (const [value, expression, file] of cases) {
-      const made = spawnSync('sh', ['-c', `FHG_A='${value}'; printf %s "${expression}"`], { encoding: 'utf8' }).stdout;
-      expect(made === file || file === join(hooks, made), `sh makes ${made} of ${expression}`).toBe(true);
+      // (the script comes on standard input rather than as an argument, which Windows quotes again; on Windows the case of a trailing backslash gave an empty result, the cause is not established)
+      const shell = spawnSync('sh', [], { input: `FHG_A='${value}'; printf %s "${expression}"\n`, encoding: 'utf8' });
+      const made = shell.stdout;
+      expect(made === file || file === join(hooks, made), `sh makes ${made} of ${expression}: ${shell.status} ${shell.stderr}`).toBe(true);
       writeFileSync(file, text, 'utf8');
       writeFileSync(f.settings, settings(made === file ? `python3 "${expression}"` : `cd ${hooks}; python3 "${expression}"`, { FHG_A: value }), 'utf8');
       for (const key of ['log_file', 'state_file', 'pause_file']) {
@@ -5180,7 +5184,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
     const settings = (command: string) => JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } });
     writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
-    // a scan of 4000 words took 14 s on Windows in one run and more than the default 60 s in others: the time limit is raised, the result is not
+    // a scan of 4000 words took 14 s on Windows in one run, and more than 60 s and more than the 90 s test limit in others: the time limits are raised, the result is not
     const slow = { timeout: 240000 };
     writeFileSync(f.settings, settings(`env ${words(4000)} true`), 'utf8');   // within the limit: the guard pauses
     expect(runSync(GUARD, ['--config', f.cfg, '--once'], slow).status).toBe(0);
@@ -5191,7 +5195,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const r = runSync(GUARD, ['--config', f.cfg, '--once'], slow);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/too many words to scan/);
-  });
+  }, 300000);
 
   it('the options of an interpreter end at its script: python3 audit -c config passes -c to the script, so audit (no suffix, no execute bit) is still a program of another hook; a shell still reads -c behind -o NAME', () => {
     const forms = [(audit: string) => `${PYBIN} ${audit} -c config`, (audit: string) => `${PYBIN} -I ${audit} -e x`, (audit: string) => `${PYBIN} -W ignore ${audit} -m mod`,
