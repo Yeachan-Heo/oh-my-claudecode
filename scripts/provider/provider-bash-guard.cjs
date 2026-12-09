@@ -8,8 +8,8 @@
 // `export -p`, /proc/*/environ); (3) reading credential files (.credentials.json, copies of the --settings file, the profile and key files named in the configuration).
 // It works only when the process env has OMC_PROVIDER set (the marker from the --settings copy); in other processes it does nothing. The parsing is a
 // heuristic: it does not see commands hidden in scripts, interpreters with an expansion (python -c, node -e), variables, or a program that reads its commands from a pipe
-// (ssh host, su, make -f -, a literal sed e or awk program: the pipe rule refuses a command with a pipe sign unless its text is in a whitelist of characters and forms, and then the names, dot words and device paths it reads, but not
-// every such program), so it is not a security boundary.
+// (ssh host, su, make -f -, a literal sed e or awk program, a pipe into a shell), so it is not a security boundary; the forms that need unusual syntax are
+// named residuals in docs/HOOKS.md.
 // Reason: a `claude` process with the provider address in its env but without the provider credentials sends the user's login token to that address;
 // the env from --settings is inherited by child processes.
 // Allowed commands (the guard configuration): the advisor command of the worker. The exception applies only to the bare name (no slash; a shim in
@@ -29,16 +29,12 @@
 // `omc team api`, kill [-SIGNAL] N with literal numbers above 1, one plain read-only tmux call, and literal environment assignments that print nothing (export NAME=value,
 // set -e, env NAME=value command; the exact lower-case spelling only, so SET -e or EXPORT FOO=1 hits the rule and has no exception), alone or chained with && or ; with a command that holds none of the words. A program word built by an expansion, a glob or a brace is refused too.
 // A word that a glob, a brace or an expansion can spell from pieces and that matches one of the two lists (k?ll, print?nv, {printenv,}) is refused wherever it stands (builtWordDenial). A member of a word that only a glob or a brace builds (`dist/*`, `1*`, `{k,k}{i,i}`) is refused wherever it stands too (wildcardMemberDenial).
-// Three refuse-on-doubt rules: a command over MAX_COMMAND_CHARS (16384) characters is refused before the text scan (a long word can push the scan past the 10 s limit of the hook), the quiet exception env NAME=value command needs a real command (a first word without = and without a leading -), and a wrapper word (flock, sudo, stdbuf, xargs and the like) together with an expansion ($, a backtick, <(, >() anywhere refuses the whole command (the wrapper may run a program built from pieces). Three more refuse-on-doubt rules: a command with $' and a numeric escape (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH; Bash drops the NUL of \0 while it joins the word) or \cX anywhere in its text, or an ANSI C word with an escape outside the named set, is refused (an unknown control escape such as \cX truncates or glues the word when Bash runs it, and the decoder would read past the join), and so is a NUL byte in the command text (a shell may drop it); a nested shell word (sh, bash, eval, ssh and the like), the option -c, an interpreter by its name (perl, node, python, ruby and the like), whatever its options, or awk, sed and jq with their program text, with a $, a backtick or <(, refuses the whole command (the outer text builds the body that runs); and xargs together with a replacement option (-I, -i, --replace), a shell or interpreter word or -c refuses the whole command (the input stream, which the guard does not see, decides which program or shell body runs). A fourth of the family: find with -exec, -execdir, -ok or -okdir together with a shell or interpreter word, the option -c or an expansion ($, a backtick, <(, >() refuses the whole command (the body behind the option, which the guard does not see, is what runs).
-// A pipe sign (a | that is no part of a pair ||; a clobber >| or |& counts too) passes only when its whole command is in the whitelist of pipeCharsDenial: letters, digits and the
-// characters _ . / = : , + @ % ^ -, blanks, | and ||, quoted strings with no $, backtick, backslash, ! or double quote inside, and the redirects 2>&1, >/dev/null, 2>/dev/null, > file, >> file
-// and 2> file. Any other character refuses it. A command that passes is refused whole when it holds a program or a stream that the pipe feeds or that the guard cannot read: a shell or
-// interpreter name, a shell-text word (eval, exec, alias, function, coproc, enable, builtin, trap; source and . anywhere), a function definition, a process substitution, the word exe
-// as the last element of a path, a /dev/ or /proc/ path (but not /dev/null), an option that reads the program or a file of awk, sed or jq (-f, the long options by prefix such as
-// --fil and --inc, -E -W -i -l for awk, -L for jq; see stageOptionDenial), or the word - alone in a command that holds awk, sed or jq. The position of the word does not matter.
-// Only the search for `claude` at the start of a statement reads the text without the message of git commit/tag; every other rule reads the whole text.
-// The last rule refuses a command with two or more expansions ($, <(, >(, and a pair of backticks counts once) anywhere in its text, the family where a program name or a launcher argument comes from
-// a parameter expansion and another expansion sits in the same command (eatmydata "$SHELL" "$o" "$b"); a single expansion is not refused by it.
+// Refuse-on-doubt rules that remain: a command over MAX_COMMAND_CHARS (16384) characters is refused before the text scan (a long word can push the scan past the 10 s limit of the hook),
+// a NUL byte in the command text is refused (a shell may drop it), and the quiet exception `env NAME=value command` needs a real command (a first word without = and without a leading -).
+// ANSI C quoting is decoded the way Bash joins the word: numeric escapes (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH) and the control escape \cX; a NUL ends the span for the stop words, so $'kill\c@' is read as kill.
+// A program word that a glob, a brace or an expansion spells as a stop word or an environment word (k?ll, print?nv, {printenv,}, $CMD in the program position) is refused (programDenial).
+// A literal stop word is refused in any position, so a command holding one is refused whole. Generic refusals of globs, braces, expansions, pipes, xargs, find -exec, wrappers with an expansion
+// and nested shells were removed: a command that uses them passes unless it names a stop word or an environment word, and the forms that need unusual syntax are named residuals in docs/HOOKS.md.
 const { basename, dirname, isAbsolute, join, normalize, resolve } = require('node:path');
 const { homedir } = require('node:os');
 const { realpathSync } = require('node:fs');
@@ -158,7 +154,7 @@ const ENV_COMMAND = new RegExp(`^env ${ASSIGNMENT_LIST} ([A-Za-z0-9_./][A-Za-z0-
 // `ps` with the environment option: the word ps in any letter case, with an .exe suffix and also behind a path (/usr/bin/ps, ./ps, C:\Tools\PS.exe), followed in the same
 // statement by an option word that holds the letter e (eww, aux e, -e, -ef, --format e): every such spelling shows the environment of the processes (procps:
 // e "show the environment after command"), which holds the provider key. The option words are the words with a leading dash and the bare letter words; an
-// argument or a word of another statement is not read, so ps -o pid,comm passes (ps aux | grep node is refused by the pipe rule, not by this one). The price is that a harmless option word holding e is refused too, so ps -ef is refused as well.
+// argument or a word of another statement is not read, so ps -o pid,comm passes; ps aux | grep node passes too (no pipe rule). The price is that a harmless option word holding e is refused too, so ps -ef is refused as well.
 const PS_WORD = /(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\s)-[A-Za-z]{1,8}))ps(?:\.exe)?(?![A-Za-z0-9_-])/i;
 const psEnvironmentHit = (text) => {
   for (const statement of text.split(/&&|\|\||[;|&\n()]/)) {
@@ -199,47 +195,6 @@ const stopTextDenial = (raw, plain, plainWin = plain) => {
     if (statements.every((s) => s && (quietEnvStatement(s) || stopHit(s) === null))) return null;
   }
   return TEAM_API_PREFIX.test(whole) ? TEAM_API_INPUT_MESSAGE : hit;
-};
-// A wrapper word (flock, sudo, doas, stdbuf, nice, timeout, xargs, env and the like) together with an expansion anywhere ($, a backtick, <( or >() refuses the
-// whole command: the wrapper may run the program assembled from pieces (a=pri; b=ntenv; flock /dev/null "$a$b" runs printenv) and the operands of every wrapper
-// are not walked (flock FILE COMMAND, sudo -u root, stdbuf -o L). A literal wrapper call (sudo ls, timeout 5 ls, flock /tmp/x ls) passes.
-const WRAPPER_TEXT_WORDS = ['flock', 'sudo', 'doas', 'stdbuf', 'nice', 'ionice', 'nohup', 'timeout', 'chrt', 'taskset', 'setsid', 'unshare', 'nsenter', 'chroot', 'runuser', 'su', 'env', 'command', 'builtin', 'exec', 'time', 'xargs', 'parallel', 'watch', 'script', 'busybox', 'toybox', 'strace', 'ltrace', 'systemd-run', 'daemonize', 'dtach', 'abduco', 'entr'];
-const WRAPPER_TEXT_WORD = new RegExp(`(?<![A-Za-z0-9_-])(?:${WRAPPER_TEXT_WORDS.map(ESCAPE_RE).join('|')})(?![A-Za-z0-9_-])`);
-const WRAPPER_EXPANSION_MARK = /[$`]|<\(|>\(/;
-const WRAPPER_EXPANSION_MESSAGE = 'a wrapper (flock, sudo, doas, stdbuf, nice, timeout, xargs, env, command, exec, watch and the like) stands in the command together with an expansion ($, a backtick, <(, >(), and the wrapper may run a program assembled from pieces ($a$b can spell printenv), so the guard cannot tell which program runs and refuses the whole command; instead write the program literally, without variables or substitutions (flock /tmp/x ls)';
-const wrapperExpansionDenial = (plain) => (WRAPPER_TEXT_WORD.test(plain) && WRAPPER_EXPANSION_MARK.test(plain) ? WRAPPER_EXPANSION_MESSAGE : null);
-// A program word (after assignments, redirects, wrappers, shells and launchers) built, wholly or in part, by an expansion, a glob or a brace is refused: a variable set outside the
-// command can hold kill, and a glob or brace can spell kill or printenv. Words that are only arguments (echo $HOME, ls "$DIR", ls *.ts) are not touched.
-const PROGRAM_MESSAGE = 'the program word is built by an expansion, a glob or a brace ($VAR, ${VAR}, $(...), a backtick, * ? [ {), and a variable or a pattern can spell kill, printenv or another program that ends processes or prints the environment, so the guard cannot tell what runs; instead write the program name literally (ls, kill 4242) and put the variable or the glob in its arguments';
-const SUBSTITUTION = /\$\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)|`([^`]*)`/g;
-const PROGRAM_SKIPPED = new Set([...WRAPPERS, ...SHELLS, 'jobs', 'trap', 'runuser', 'done', 'fi', 'esac', '}']);
-const LAUNCHERS = new Set(['ssh', 'slogin', 'mosh', 'autossh', 'sshpass', 'rsh', 'docker', 'podman', 'kubectl', 'lxc', 'incus', 'nsenter', 'systemd-run', 'systemd-inhibit', 'busybox', 'parallel', 'chroot', 'setpriv', 'sg', 'setarch', 'linux32', 'linux64', 'x86_64', 'i386', 'ssh-agent', 'at', 'i486', 'i586', 'i686', 'athlon', 'uname26', 'numactl', 'prlimit', 'runcon', 'pkexec', 'fakeroot', 'eatmydata', 'bwrap', 'firejail', 'nsjail', 'faketime', 'unbuffer', 'torsocks', 'proxychains', 'cpulimit', 'dtach', 'rush']); // programs that run the command line behind their own words
-const BUILT_WORD = /[\uE002$`*?[{]/;
-const isBuilt = (w) => BUILT_WORD.test(w) && !['[', '[[', '{', '{}'].includes(w);
-const programExpansionDenial = (text, nest = 0) => programExpansionScan(text, nest) || (nest === 0 ? programExpansionScan(text.replace(/\$\(|[`()]/g, ';'), 5) : null); // the second reading cuts at every substitution bracket, so a case pattern inside a substitution cannot hide the word behind it
-const programExpansionScan = (text, nest) => {
-  const subs = [];
-  const masked = text.replace(SUBSTITUTION, (_m, a, b) => { subs.push(a ?? b); return '\uE002'; }).replace(/\$\{[^}]*\}|\$[A-Za-z_0-9@*#?!$-]+/g, '\uE002');
-  // A redirect ampersand (2>&1, >&, <&, &>) is no separator: splitting at it cut `2>&1 "{print}"` into a statement that starts with a brace word.
-  for (const statement of masked.split(/&&|\|\||(?<![<>])&(?!>)|[;|\n()]/)) {
-    const words = statement.trim().split(/\s+/).filter(Boolean);
-    for (let i = 0; i < words.length; i++) {
-      const w = words[i];
-      const name = base(w);
-      if (/^[A-Za-z_]\w*\+?=/.test(w) || SHELL_WORDS.has(w) || PROGRAM_SKIPPED.has(name) || /^[\d.,]+[smhd]?$/.test(w)) continue;
-      if (w === 'for' || w === 'case' || w === 'select') { i++; continue; }
-      if (/^\d*(?:&>>?|>>?|<<<?|>&|<&|<>|>\|)$/.test(w)) { i++; continue; } // a redirect operator and its target
-      if (/^\d*(?:&>|[<>])/.test(w) || w.startsWith('-')) continue;
-      if (isBuilt(w)) return PROGRAM_MESSAGE;
-      const rest = words.slice(i + 1);
-      if (LAUNCHERS.has(name) && rest.some(isBuilt)) return PROGRAM_MESSAGE;
-      for (let j = 0; j < rest.length; j++) if (/^-(?:exec|execdir|ok|okdir)$/.test(rest[j]) && rest[j + 1] !== undefined && isBuilt(rest[j + 1])) return PROGRAM_MESSAGE;
-      break;
-    }
-  }
-  if (nest > 4) return null;
-  for (const inner of subs) { const d = programExpansionScan(inner, nest + 1); if (d) return d; }
-  return null;
 };
 // A word that a glob, a brace or an expansion builds from literal pieces (k?ll, print?nv, e[n]v, ki$(printf ll), tm{u..u}x, {printenv,}) is read as a pattern wherever it stands, also behind a
 // launcher the guard does not list: when it can spell a word of the two lists the command is refused. A word that is only an expansion is no pattern here. A piece that is only wildcards
@@ -305,174 +260,6 @@ const builtWordDenial = (plain, nest = 0) => {
   for (const m of plain.matchAll(/\$\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)|`([^`]*)`/g)) { const inner = builtWordDenial(m[1] ?? m[2], nest + 1); if (inner) return inner; } // the words inside a substitution are read on their own too
   return null;
 };
-// A member of a word (between slashes or backslashes, or the whole word) that only a glob or a brace builds (`*`, `?`, `[..]` and `{a,b}`, in any mix, with no letter beside them;
-// a digit is no letter) can spell any name, a protected path or kill, and the guard cannot tell which name the shell picks, so the word is refused wherever it stands (a wrapper or an
-// argument alike). Examples: `/*/[p-p]*[n-n][v-v]`, `cat /pro?/self/[e-e]*[o-o][n-n]` (the member `[e-e]*[o-o][n-n]`), `cat /pro?/self/[]e]*[o-o][n-n]` (a ] first in a bracket
-// expression is a member character), `cat /pro?/self/{{e,e}{n,n},x}` (braces to a fixed point), `dist/*`, `ls *`, `ls 1*`, `ls [a-z]*`, `flock /tmp/x /bin/{k,k}{i,i}`.
-// A member with a letter beside its wildcards (`*.md`, `src/k*.ts`, `x[0-9]*`) is not refused here: the name rules judge it, and they match a built word only against the names of the stop and environment lists.
-// The text is read by the quoting rules of the shell (readCommandText): a quoted glob character is a plain character only when no expansion outside quotes stands in its command, so
-// `git commit -m "fix * bug"` and `grep '^[0-9]+' "$f"` pass, while `grep '^[0-9]+$' $f` and `p='/pro?/self/[e-e]*[o-o][n-n]'; cat $p` are refused (an unquoted value is globbed).
-// The caller takes the quotes off in shell text (shellTextOf), where the quoted text is run by a shell (bash <<< '{k,k}{i,i}' is refused). A variable is removed before the members are read:
-// `$DIR/*.md` passes, `$DIR/*` is refused, and the word of ${X:-...} is read. The price is listed in docs.
-const WILDCARD_MEMBER_MESSAGE = 'a member of a word (between slashes, or the whole word) is built only by a glob or a brace (*, ?, [..] or {a,b}, in any mix, with no letter beside them; a digit is no letter), and such a member can spell any name, a protected path or a program that ends processes, so the guard cannot tell which file or program the word reaches; instead put a letter beside the wildcards (ls dist/*.js, ls *.md), name the directory literally (ls dist), or give the pattern to a program in quotes outside shell text (grep "^[0-9]+$" f)';
-// The quoting rules of the shell, read left to right in one pass (no regex over the quotes). Outside quotes a backslash escapes the next character, and \' and \" are plain
-// characters; a single quote runs to the next single quote and nothing expands in it; a double quote runs to the next double quote, a backslash in it escapes only " \ $ ` and a newline,
-// and $ and a backtick expand in it. Outside quotes an expansion's value is word-split and globbed, so the quoted glob characters of its command are no plain characters then.
-// A # that starts a word is a comment to the end of its line, read as plain text. A here-document sign (<<) or a quote that never closes makes the whole text read again with plain
-// quotes: the body of a here-document is data, and a quote in it must not open a span that hides the glob after it. ${NAME:-word} keeps its word (globbed when the expansion is
-// unquoted); ${NAME/pattern/word} keeps the word after the second slash (the pattern before it is no word); the other pattern operators (% # ^ ,) and the offsets keep no word. A substitution is a scope of its own: its quotes are read there, and its words are judged with the scope it sits in.
-const GLOB_CHARS = '*?[]{}';
-const SCAN_DEPTH = 32; // the substitutions nested deeper than this are refused (the scan is recursive)
-const SCAN_DEPTH_MESSAGE = 'the command nests substitutions deeper than the analysis limit of the guard (32 levels), so the guard cannot read every word; simplify the command';
-const PARAM_HEAD = /[!#]?(?:[A-Za-z_]\w*|\d+|[@*#?$!-])?(?::?[-=?+]|:|\/\/?[#%]?|[%#^,]{1,2})?/y; // the name and the operator of ${...}, read from the text after ${; the slash operators (/, //, /#, /%) are followed by a pattern and a word
-const newScope = () => ({ out: [], quoted: [], bodies: [], expansion: false });
-// Reads the text from index i into the scope up to the closing character close (')' of $(...), '}' of ${...}; '' reads to the end) met outside the quotes the reading began
-// with (dq: it begins inside double quotes). Returns the index after the closing character. A quoted glob character is kept in scope.quoted for the released decision.
-// slashWord (the word of ${NAME/pattern/word}): the first unquoted slash at the top level of the reading ends the pattern, and the rest is read into slashWord.
-const readShell = (text, i, close, dq, scope, ctx, depth, slashWord = null) => {
-  if (depth > SCAN_DEPTH) { ctx.deep = true; return text.length; }
-  const entry = dq;
-  const open = close === ')' ? '(' : close === '}' ? '{' : '';
-  const put = (ch, quoted) => { if (quoted && GLOB_CHARS.includes(ch)) scope.quoted.push(scope.out.length); scope.out.push(ch); };
-  let level = 0; // the brackets of the same kind opened inside this reading
-  while (i < text.length) {
-    const c = text[i];
-    if (close && c === close && dq === entry) {
-      if (level === 0) return i + 1;
-      level--;
-    } else if (open && c === open && !dq) {
-      level++;
-    }
-    if (c === '$' && text[i + 1] === "'" && !dq && !ctx.plain) { // $'...' is ANSI C quoting (not a single-quoted span inside another quote): a backslash escapes the next character, and the span ends at the next unescaped quote
-      let k = i + 2;
-      while (k < text.length && text[k] !== "'") k += text[k] === '\\' ? 2 : 1;
-      if (k >= text.length) { ctx.unclosed = true; put(c, false); i++; continue; }
-      for (let m = i + 2; m < k; m++) put(text[m], true);
-      i = k + 1;
-      continue;
-    }
-    if (c === "'" && !dq && !ctx.plain) {
-      const end = text.indexOf("'", i + 1);
-      if (end < 0) { ctx.unclosed = true; put(c, false); i++; continue; }
-      for (let k = i + 1; k < end; k++) put(text[k], true);
-      i = end + 1;
-      continue;
-    }
-    if (c === '/' && slashWord && !dq && level === 0) { scope = slashWord; slashWord = null; i++; continue; } // the pattern of ${NAME/pattern/word} ends here; the word is read into the scope of the expansion
-    if (c === '"' && !ctx.plain) { dq = !dq; i++; continue; }
-    if (c === '\\') {
-      const n = text[i + 1];
-      if (n === undefined) { put(c, false); i++; continue; }
-      if (dq) {
-        if (n === '\n') { i += 2; continue; }
-        if ('"\\$`'.includes(n)) { put(n, false); i += 2; continue; }
-        put(c, false); i++; continue;
-      }
-      if (n === "'" || n === '"') { put(n, false); i += 2; continue; }
-      put(c, false); put(n, false); i += 2; continue; // an unquoted escaped character keeps its wildcard (the price of the rule)
-    }
-    if (c === '$' && i + 1 < text.length) {
-      const n = text[i + 1];
-      if (n === '(' && text[i + 2] === '(') { // $((...)) is arithmetic: the text is no pathname (its * is a product, not a glob), but a substitution inside it still runs and is read
-        if (!dq) scope.expansion = true;
-        const arithmetic = newScope();
-        i = readShell(text, i + 3, ')', false, arithmetic, ctx, depth + 1);
-        if (text[i] === ')') i++; // the second closing parenthesis of the pair
-        scope.bodies.push(...arithmetic.bodies);
-        continue;
-      }
-      if (n === '(') {
-        if (!dq) scope.expansion = true;
-        const body = newScope();
-        scope.bodies.push(body);
-        i = readShell(text, i + 2, ')', false, body, ctx, depth + 1);
-        continue;
-      }
-      if (n === '{') {
-        if (!dq) scope.expansion = true;
-        PARAM_HEAD.lastIndex = i + 2;
-        const head = PARAM_HEAD.exec(text)[0];
-        const from = i + 2 + head.length;
-        if (/:?[-=?+]$/.test(head)) {
-          i = readShell(text, from, '}', dq, scope, ctx, depth + 1);
-        } else if (head.includes('/')) { // ${NAME/pattern/word}: the pattern is no word; the word after the second slash is read as a word (an unquoted one is globbed)
-          const cut = newScope();
-          i = readShell(text, from, '}', dq, cut, ctx, depth + 1, scope);
-          scope.bodies.push(...cut.bodies);
-        } else {
-          const cut = newScope(); // a pattern or an offset: its word is no glob, its substitutions still are read
-          i = readShell(text, from, '}', dq, cut, ctx, depth + 1);
-          scope.bodies.push(...cut.bodies);
-        }
-        continue;
-      }
-      if (/[A-Za-z_]/.test(n)) { if (!dq) scope.expansion = true; i += 2; while (i < text.length && /\w/.test(text[i])) i++; continue; }
-      if (/[0-9@*#?!$-]/.test(n)) { if (!dq) scope.expansion = true; i += 2; continue; }
-      if (n === '[') { if (!dq) scope.expansion = true; const e = text.indexOf(']', i + 2); i = e < 0 ? text.length : e + 1; continue; } // an arithmetic expansion
-    }
-    if (c === '`') {
-      if (!dq) scope.expansion = true;
-      const end = text.indexOf('`', i + 1);
-      if (end < 0) ctx.unclosed = true;
-      const body = newScope();
-      scope.bodies.push(body);
-      readShell(text.slice(i + 1, end < 0 ? text.length : end), 0, '', false, body, ctx, depth + 1);
-      i = end < 0 ? text.length : end + 1;
-      continue;
-    }
-    if (c === '#' && !dq && (i === 0 || /[\s;&|()<>]/.test(text[i - 1]))) { // a comment: to the end of its line, read as plain text
-      const end = text.indexOf('\n', i);
-      const stop = end < 0 ? text.length : end;
-      for (let k = i; k < stop; k++) put(text[k], false);
-      i = stop;
-      continue;
-    }
-    if (c === '<' && text[i + 1] === '<' && !dq) {
-      if (text[i + 2] === '<') { put(c, false); put(c, false); put(c, false); i += 3; continue; } // a here-string is no here-document
-      ctx.heredoc = true;
-      put(c, false); put(c, false); i += 2;
-      continue;
-    }
-    put(c, dq);
-    i++;
-  }
-  if (close || dq) ctx.unclosed = true;
-  return text.length;
-};
-// The first reading keeps the quotes; a reading that met a quote which never closes or a here-document sign is read again with every quote plain.
-const readWord = (text, plain) => {
-  const ctx = { plain, unclosed: false, heredoc: false, deep: false };
-  const scope = newScope();
-  readShell(text, 0, '', false, scope, ctx, 0);
-  return { ctx, scope };
-};
-const readCommandText = (text) => {
-  const first = readWord(text, false);
-  return first.ctx.unclosed || first.ctx.heredoc ? readWord(text, true) : first;
-};
-// The members of the words of one scope (the glob characters masked by maskGlobs): a member with a wildcard and no letter is refused.
-const memberDenial = (text) => {
-  for (const word of maskGlobs(text).split(/[\s;&|()<>{}]+/)) {
-    for (const member of word.split(/[\/\\]/)) {
-      if (/[\uE000\uE001]/.test(member) && !/\p{L}/u.test(member)) return WILDCARD_MEMBER_MESSAGE;
-    }
-  }
-  return null;
-};
-// The glob rule of one scope (a command or a substitution body): a quoted glob character stays a plain character only when neither this scope nor a scope it sits in holds an
-// expansion outside quotes (released); the words of the scope are then judged by memberDenial, and so are the words of its substitution bodies.
-const scopeDenial = (scope, released) => {
-  const rel = released && !scope.expansion;
-  if (rel) for (const k of scope.quoted) scope.out[k] = '_';
-  const denial = memberDenial(scope.out.join(''));
-  if (denial) return denial;
-  for (const body of scope.bodies) { const inner = scopeDenial(body, rel); if (inner) return inner; }
-  return null;
-};
-const wildcardMemberDenial = (text) => {
-  const { ctx, scope } = readCommandText(text);
-  return ctx.deep ? SCAN_DEPTH_MESSAGE : scopeDenial(scope, true);
-};
 // The process files of the own shell and of any other process (/proc/self, /proc/thread-self, /proc/<pid>) hold its environment, its command line and its files, and no name rule
 // cuts them to the files the guard allows. The path is read as the kernel reads it: // and /./ are removed and .. goes up, so /proc//self, /proc/./self and /proc/x/../self are refused too.
 // A segment that a glob, a brace or an expansion can spell counts as every name it can spell: a star for any text, a masked character for one character, so /pro?/self, /pro{c,x}/self and
@@ -535,24 +322,6 @@ const credentialGlobDenial = (plain) => {
   }
   return null;
 };
-const EXTGLOB = /extglob|[\w/.][+@!?*]\(/;
-const EXTGLOB_MESSAGE = 'an extended glob group (+( @( !( ?( *( ) or extglob builds the name of a program from a pattern, so the guard cannot tell which program runs; instead write the name of the program literally';
-const XARGS_MESSAGE = 'xargs stands in the command together with a replacement option (-I, -i, --replace), a shell or interpreter word (sh, bash, zsh, dash, ksh, fish, pwsh, powershell, cmd, eval, python, python3, node, perl, ruby, env), a wrapper word (nice, nohup, timeout, sudo, stdbuf, setsid and the like), a launcher word (setarch, prlimit, setpriv, runcon, numactl, fakeroot, eatmydata, linux64, i386 and the like) or the option -c, and then the text xargs reads from its input stream decides which program or shell body runs, a stream the guard does not see (printf with pri ntenv piped into xargs -I % sh -c % runs printenv); instead give xargs one literal program and no shell, wrapper or launcher (xargs ls, xargs grep foo), or ask the lead';
-const XARGS_WORD = /(?<![A-Za-z0-9_-])xargs(?![A-Za-z0-9_-])/;
-const SHELL_BODY_WORD = '(?:sh|bash|zsh|dash|ksh|fish|pwsh|powershell|cmd|eval|python3|python|node|perl|ruby|env)';
-const XARGS_TRIGGER = new RegExp(`(?<![\\w-])(?:-[IiJ]|--replace)(?:=[^\\s]*)?|(?<![\\w-])-c(?![\\w-])|(?<![A-Za-z0-9_-])${SHELL_BODY_WORD}(?![A-Za-z0-9_-])`);
-// A wrapper word in the words that follow xargs (up to the next separator) counts like a shell word: the wrapper runs the program that the input stream names.
-const XARGS_ARGUMENTS = /(?<![A-Za-z0-9_-])xargs(?![A-Za-z0-9_-])([^;&|\n()`]*)/g;
-// The runner words after xargs: the wrapper words and the launchers (setarch, prlimit, setpriv, runcon, numactl, fakeroot, eatmydata, linux64, i386 and the like) run the program
-// that the input stream names, so both lists count.
-const XARGS_RUNNER_WORD = new RegExp(`(?<![A-Za-z0-9_-])(?:${[...WRAPPER_TEXT_WORDS, ...LAUNCHERS].map(ESCAPE_RE).join('|')})(?![A-Za-z0-9_-])`);
-const xargsDenial = (visible) => (XARGS_WORD.test(visible) && (XARGS_TRIGGER.test(visible) || [...visible.matchAll(XARGS_ARGUMENTS)].some((m) => XARGS_RUNNER_WORD.test(m[1]))) ? XARGS_MESSAGE : null);
-// find with -exec, -execdir, -ok or -okdir runs the command behind the option, so when the same text holds a shell or interpreter word, the option -c or an expansion ($, a backtick, <(, >(), the body that runs is written outside the view of the guard and the whole command is refused (the thread: cmd=$(printf '\x6b\x69\x6c\x6c -9 -1'); find . -maxdepth 0 -exec bash -c "$cmd" \; runs the decoded kill); a literal program (find . -name '*.ts' -exec ls {} \;) passes.
-const FIND_WORD = /(?<![A-Za-z0-9_-])find(?![A-Za-z0-9_-])/;
-const FIND_EXEC_OPTION = /(?<![\w-])-(?:exec|execdir|ok|okdir)(?![\w-])/;
-const FIND_TRIGGER = new RegExp(`(?<![\\w-])-c(?![\\w-])|(?<![A-Za-z0-9_-])${SHELL_BODY_WORD}(?![A-Za-z0-9_-])`);
-const FIND_EXEC_MESSAGE = 'find stands in the command together with -exec, -execdir, -ok or -okdir and a shell or interpreter word (sh, bash, zsh, dash, ksh, fish, pwsh, powershell, cmd, eval, python, python3, node, perl, ruby, env), the option -c or an expansion ($, a backtick, <(, >(), and the program behind the option runs the shell body, which the guard cannot read (find . -exec bash -c "$body" \\; runs the body); instead give find one literal program (find . -name "*.ts" -exec ls {} \\;), or ask the lead';
-const findExecDenial = (visible) => (FIND_WORD.test(visible) && FIND_EXEC_OPTION.test(visible) && (FIND_TRIGGER.test(visible) || WRAPPER_EXPANSION_MARK.test(visible)) ? FIND_EXEC_MESSAGE : null);
 
 // ANSI C quoting ($'...') decodes the escapes before the shell sees them, so a command name can hide there ($'\x6b\x69\x6c\x6c' is kill): the span is decoded in the text the word rule reads.
 const ANSI_C_SPAN = /\$'((?:[^'\\]|\\[\s\S])*)'/g; // every escape is read, also a backslash before a line terminator, so a span always runs to its closing quote
@@ -639,19 +408,6 @@ const tmuxRuleDenial = (command, config) => {
 // decodeAnsiCCut keeps for the stop words: $'kill\c@' runs kill, and $'printenv\0ignored' runs printenv.
 const decodeAnsiC = (text) => text.replace(ANSI_C_SPAN, (_, span) => decodeAnsiCBody(span)).replace(/\u0000/g, '');
 const decodeAnsiCCut = (text) => text.replace(ANSI_C_SPAN, (_, span) => decodeAnsiCBody(span).replace(/\u0000[\s\S]*$/, ''));
-// An escape of ANSI C quoting that the decoder does not handle is refused on doubt: Bash decodes an unknown control escape (\cX and the like, \c@ is NUL) into a control
-// character that truncates or glues the word when the command runs ($'printenv\c@ignored' execs printenv), while the decoder keeps the two letters and the word rule reads
-// past the join (printenvc@ignored). Every $'...' span with an escape outside the named set (\n \t \r \\ \' \" \a \b \e \E \f \v) is refused, and so is every numeric escape (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH) without computing its value; the plain quoted spelling of the same text passes.
-const ANSI_C_DECODED_ESCAPE = /\\[ntrabefvE'\\"]/g;
-const ANSI_C_ESCAPE_MESSAGE = "the command holds $' and an escape the guard does not read: a numeric escape (\\0 to \\777, \\xHH, \\uHHHH, \\UHHHHHHHH) or \\cX anywhere in the command, or an escape outside the named set (\\n \\t \\r \\\\ \\' \\\" \\a \\b \\e \\E \\f \\v). Bash drops the NUL of a \\0 escape while it joins the word (dec$'\\0'lare runs declare) and turns an unknown control escape (\\cX) into a control character that truncates or glues the word ($'printenv\\c@ignored' runs printenv), so the word the guard reads is not the word that runs; instead write the text as a plain quoted string ('...')";
-const ansiCEscapeDenial = (text) => {
-  // the pairing of ANSI_C_SPAN is not trusted: a quote spliced as '\'' or a backslash doubled in double quotes moves an escape out of the span that the regex pairs
-  if (/\$'/.test(text) && /\\[0-7xXuUc]/.test(text)) return ANSI_C_ESCAPE_MESSAGE; // a $' anywhere and an escape anywhere in the command
-  for (const span of text.matchAll(ANSI_C_SPAN)) {
-    if (span[1].replace(ANSI_C_DECODED_ESCAPE, '').includes('\\')) return ANSI_C_ESCAPE_MESSAGE;
-  }
-  return null;
-};
 
 // A command longer than MAX_COMMAND_CHARS is refused before any text scan: the word rules read every position of the text, and a long word (echo followed by
 // 60000 letters and kill -9 -1) can push the scan past the 10 s limit of the hook, so the denial would arrive too late and the command would run. The way out
@@ -660,238 +416,6 @@ const MAX_COMMAND_CHARS = 16384;
 const COMMAND_TOO_LONG_MESSAGE = 'the command is longer than 16384 characters, and the guard reads every command as text before it answers, so a command this long can outlast the 10 s limit of the hook and run unchecked; instead save the script in a file with the Write tool and run it with a short command (bash script.sh)';
 // A NUL byte in the command text (a JSON \u0000 in the input) is refused: the shell drops a NUL from the text it reads, so the word that runs differs from the word the guard reads.
 const NUL_MESSAGE = 'the command holds a NUL byte, which a shell drops from the text it reads (a NUL between dec and lare runs declare), so the word that runs is not the word the guard reads; instead remove the byte and write the text as a plain quoted string';
-// A nested shell (or a builtin such as trap or source that runs shell text) runs a body that the outer command builds: the outer shell turns $, quotes and backslashes into the
-// inner text (bash -c "k\$'\\0'ill" gives the inner shell k$'\0'ill), and a substitution builds any text. The guard reads only the outer text, so a nested shell word with
-// a dollar sign, a backtick or <( in the command is refused whole: a dollar sign is the only way the outer text builds a $' for the inner shell (the quotes and the backslashes can come
-// from printf or a variable, so they are not tested); a literal body (bash -c 'echo hi') passes. The option -c counts as a nested shell word: any option with one dash, letters only and a lower-case c (-lc, -ec, -cx; also -czf or -ctime, a price), read linearly.
-const SHELL_NAMES = 'sh|bash|zsh|dash|ksh|ash|mksh|yash|rbash|fish|pwsh|powershell|tcsh|csh|elvish|nu|xonsh|posh|oksh|lksh';
-const NESTED_SHELL_WORD = new RegExp(`(?<![A-Za-z0-9_.-])(?:${SHELL_NAMES}|eval|ssh|trap|source)[-0-9.]*(?![A-Za-z0-9_-])`);
-// The option -c that hands a command body to a shell or to a launcher the guard does not list (eatmydata "$SHELL" -c "..."), in a cluster too; linear: a dash starts it only after a blank or a punctuation mark
-const NESTED_SHELL_OPTION = /(?<![\w-])-(?=[A-Za-z]*c)[A-Za-z]+(?![\w-])/;
-const NESTED_SPLICE_MESSAGE = "a nested shell or a builtin that runs shell text (sh, bash, zsh, dash, ksh, ash, mksh, yash, rbash, fish, pwsh, powershell, tcsh, csh, elvish, nu, xonsh, posh, oksh, lksh, eval, ssh, trap, source and . in the position of a command), the option -c (also in a cluster such as -lc), an interpreter (perl, node, python, ruby, php, lua, tclsh and the like, also with a version or a path), or a program text (awk, gawk, sed, gsed, jq and the like) stands in the command together with a dollar sign, a backtick, <( or >(: the outer text builds the body that the inner one runs (bash -c \"k\\$'\\\\0'ill\" gives the inner shell k$'\\0'ill), and the guard reads only the outer text, so it cannot tell which program runs; instead write the body of the nested shell without $ (bash -c 'echo hi'), run the program directly (ls, not bash -c 'ls'), keep the variable out of the command, or give a question to provider-advisor on standard input (provider-advisor < question.md)";
-// An interpreter runs the text it is given, and the text can come from any option (-e, -0777ne, -M, -m, -R, --import), from its input (<<, <<<) or from a file. The rule does not list
-// the options that carry the body: the name decides. An interpreter name (by its base name, behind a path or a launcher, with a version: python3.12, perl5.36) with a dollar sign,
-// a backtick or <( anywhere in the command is refused, whatever the options. A call without an expansion passes (perl -e 'print 1', python3 script.py), and so does a literal file name.
-const INTERPRETER_NAMES = 'python|pypy|ipython|perl|ruby|php|lua|luajit|node|nodejs|deno|bun|tclsh|raku|julia|Rscript|groovy|runghc|ghci|scala|tsx|ts-node|jruby|micropython|bpython|pythonw|octave|emacs|elixir|erl|sbcl|racket|jshell|ed|dc|sqlite3|gdb';
-const INTERPRETER_WORD = new RegExp(`(?<![A-Za-z0-9_.-])(?:${INTERPRETER_NAMES})[-0-9.]*(?![A-Za-z0-9_-])`);
-// awk, sed, jq and their variants take their program text from the first argument, or after an option such as -n: with an expansion in the command that text is a body the guard cannot read
-const PROGRAM_TEXT_WORD = /(?<![A-Za-z0-9_.-])(?:g?awk|mawk|nawk|sed|gsed|jq|gojq)[-0-9.]*(?![A-Za-z0-9_-])/;
-// A comment (# after a blank, a start or a separator) or a heredoc (<<) with a quote after it: the scanner reads the quote of the comment or of the heredoc body as a quote, so
-// the statements and stages after it are cut in the wrong place (printf p | # it's, then awk -F';' -f prog.awk; A='1 2' . after such a comment). In nestedShellDenial such a text counts a dot or source anywhere as a command; a command with a pipe sign is refused by the whitelist of the pipe rule instead.
-// Linear reads of the two tests (a regex with [^\n]* or [\s\S]* after each start is quadratic on a text of many # or << with no quote after them). The first << of the text has the
-// most text after it, so a quote after any << is a quote after the first one; a # starts a comment after a start, a line break or a separator, and the first such # of a line has the most
-// text after it, so the line holds a quote after one of them when the first one has one.
-const COMMENT_START = /(?:^|[\s;&|()])#/;
-const commentOrHeredocQuote = (text) => {
-  const heredoc = text.indexOf('<<');
-  if (heredoc >= 0 && /["']/.test(text.slice(heredoc))) return true;
-  return text.split('\n').some((line) => {
-    const start = COMMENT_START.exec(line);
-    return start !== null && /["']/.test(line.slice(start.index));
-  });
-};
-// The word . or source anywhere in the text (a dot or source that the scan above cannot place, read on the text with the quotes taken off).
-const DOT_OR_SOURCE_ANYWHERE = /(?:^|[\s;&|()`{])(?:\.|source)(?=\s|$)/;
-// A backslash before a line break is removed from joined, so a comment that ends in a backslash would run on into the next line in this reading. bash ends a comment at the
-// line break, so a dot or source on that line is a command: a comment with a backslash at a line end and a dot or source anywhere is refused.
-const CONTINUED_COMMENT_MESSAGE = 'a comment (#) in a command whose line ends with a backslash, with a dot or source in the same command: the guard joins the next line to the comment, but bash ends a comment at the line break, so the dot or source on the next line is a command of its own; instead drop the comment, or write the command on one line without the backslash';
-// A word that only wildcards build: `*`, `?` and `[..]` with the separators `.`, `/` and `\` between them and no letter or digit (`*`, `/???/[k-k][i-i][l-l][l-l]`, `[0-9.]*`); a word with
-// a letter (`*.md`) is no such word. A nested shell or a dot that runs text with such a word expands it into a program name that the guard cannot read.
-const WILDCARD_ONLY_WORD = /^(?:[*?./\\]|\[[^\]\s[]+\])+$/;
-const wildcardOnlyWord = (text) => text.split(/[\s;&|()<>{}`]+/).some((w) => /[*?[]/.test(w) && WILDCARD_ONLY_WORD.test(w));
-const NESTED_WILDCARD_MESSAGE = 'a nested shell or a builtin that runs shell text (sh, bash, zsh, dash, ksh, ssh, eval, trap, source or . in the position of a command) stands in the command together with a word that only wildcards build (*, ?, [..] with . or / between them, such as * or /???/[k-k][i-i][l-l][l-l]): the shell expands that word into a program name the guard cannot read, and wildcards can spell kill or printenv; instead write the program name literally, give the pattern a letter (ls *.md), or keep the pattern out of the shell text';
-// The shell text of a command: a nested shell word, the option -c (its argument is a body that a shell runs: flock x -c 'rm dist/*', script -qc, su -c, runuser -c), or a dot or source in the
-// position of a command. The quotes of such a command are read as shell text (bash <<< '...' runs the text, and so does the argument of -c).
-const shellTextOf = (joined, plain) => NESTED_SHELL_WORD.test(plain) || NESTED_SHELL_OPTION.test(plain) || dotOrSourceCommand(decodeAnsiC(joined)) || dotOrSourceCommand(plain);
-const nestedShellDenial = (joined, plain, raw) => {
-  if (raw.includes('#') && /\\\n/.test(raw) && DOT_OR_SOURCE_ANYWHERE.test(raw.replace(/["'\\]/g, ''))) return CONTINUED_COMMENT_MESSAGE;
-  const body = NESTED_SHELL_WORD.test(plain) || NESTED_SHELL_OPTION.test(plain) || PROGRAM_TEXT_WORD.test(plain) || INTERPRETER_WORD.test(plain) || dotOrSourceCommand(decodeAnsiC(joined)) || dotOrSourceCommand(plain) || (commentOrHeredocQuote(joined) && DOT_OR_SOURCE_ANYWHERE.test(plain)); // . in the position of a command counts like source; behind a comment or heredoc with a quote, a dot or source anywhere counts
-  if (!body) return null;
-  if (joined.includes('$') || /`|<\(|>\(/.test(joined)) return NESTED_SPLICE_MESSAGE; // a process substitution in either direction hands its text to the nested shell
-  const shellText = shellTextOf(joined, plain);
-  return shellText && wildcardOnlyWord(plain) ? NESTED_WILDCARD_MESSAGE : null;
-};
-// The pipe rule. A command whose text holds a pipe sign (a | that is no part of a pair ||, a pair with a backslash before it counts too; a | in quotes, the clobber >| and |& count too) passes only when its whole raw text is in
-// the whitelist of pipeCharsDenial: the characters A-Z a-z 0-9 _ . / = : , + @ % ^ -, blanks and tabs; the signs | and ||; a single-quoted string with no apostrophe inside; a
-// double-quoted string with no dollar sign, backtick, backslash, ! or double quote inside; and the redirects 2>&1, >/dev/null, 2>/dev/null, > file, >> file and 2> file, the file a
-// word of the same characters. Anything else refuses the command, so a passing text has no expansion, comment, heredoc, glob, group, background, separator or line break outside
-// quotes: its stages are the pieces between the pipe signs. Then, with the quotes and the backslashes taken off, the command is refused for a name of a shell or an interpreter
-// (the lists of the name rule, with a version or a path), a word that runs shell text in this shell (eval, exec, alias, function, coproc, enable, builtin, trap and source
-// anywhere), a function definition (name()), a process substitution (<( or >( inside quotes), the word exe as the last element of a path (/proc/self/exe, ./exe), the word .
-// anywhere, a /dev/ or /proc/ path (but not /dev/null), an option of awk, sed or jq that reads the program or a file (stageOptionDenial), and the word - alone
-// in a command that holds awk, sed or jq. The guard does not read the program that a pipe feeds, so none of these passes. A name takes its version (python3.12, perl5.36)
-// and a .exe suffix; a dot that starts another word ends it, so ed.txt, node.log and bun.lockb are files, not names.
-const PIPE_NAME = new RegExp(`(?<![A-Za-z0-9_.-])(?:${SHELL_NAMES}|${INTERPRETER_NAMES})[-0-9.]*(?:\\.exe)?(?![A-Za-z0-9_.-])`);
-const PIPE_KEYWORD = /(?<![A-Za-z0-9_.-])(?:eval|exec|alias|function|coproc|enable|builtin|trap|source)(?![A-Za-z0-9_.-])/;
-// name() after a pipe sign: the match starts at the first character of a run of word, dot and dash characters (the lookbehind), so 1foo(), x.foo(), .f() and -f() all count,
-// and the scan stays linear on a long run: a run starts once, and a start inside the run is no start
-const PIPE_FUNCTION_DEFINITION = /(?<![\w.-])[\w.-]*\w\s*\(\s*\)/;
-const PIPE_SUBSTITUTION = /<\(|>\(/;
-// The word exe as the last element of a path (/proc/self/exe, ./exe, /proc//self/exe, /proc/self/task/1/exe). The match is the path form (?:\S*/)?exe with the lookbehind
-// on the word start; the path prefix is not matched, because a bounded lookbehind keeps the scan linear on a long path.
-const PIPE_EXE_WORD = /(?<![\w.-])exe(?![\w-])/;
-// The words a shell reads before the word that names the command of a statement: they do not end the position of a command.
-const COMMAND_PREFIX_WORD = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', 'time', 'command']);
-const REDIRECT_OPERATOR = /^\d*(?:&>>?|>>?|<<?<?|>&|<&|<>|>\|)$/; // the operator alone; its target is the next word
-const REDIRECT_ATTACHED = /^\d*(?:&>|[<>])/;
-const DOT_OR_SOURCE_WORD = /^(?:\.|source)$/;
-// The text cut at the separators that stand outside quotes and backslash escapes: a quoted span keeps its separators in its piece, and an escaped character is no separator.
-// separatorAt(text, i) gives the length of the separator at i (0 for none). Each piece comes with `end`, the index of the separator that ends it (text.length for the last piece).
-const splitOutsideQuotes = (text, separatorAt) => {
-  const pieces = [];
-  let start = 0;
-  let quote = '';
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (quote) {
-      if (ch === quote) quote = '';
-      else if (ch === '\\' && quote === '"') i++;
-      continue;
-    }
-    if (ch === '\\') { i++; continue; }
-    if (ch === '"' || ch === "'") { quote = ch; continue; }
-    const n = separatorAt(text, i);
-    if (n > 0) { pieces.push({ piece: text.slice(start, i), end: i }); start = i + n; i += n - 1; }
-  }
-  pieces.push({ piece: text.slice(start), end: text.length });
-  return pieces;
-};
-// The separators of a pipe stage: a pipe sign, a semicolon and a line break, and a background & (not the & of 2>&1, >&, <& and &>). The | of the clobber operator >| is no separator.
-const stageSeparatorAt = (text, i) => {
-  const ch = text[i];
-  if (ch === '|') return text[i - 1] === '>' ? 0 : 1;
-  if (ch === ';' || ch === '\n') return 1;
-  return ch === '&' && text[i - 1] !== '<' && text[i - 1] !== '>' && text[i + 1] !== '>' ? 1 : 0;
-};
-// The separators of a statement: the stage separators and the group, subshell and backtick signs.
-const statementSeparatorAt = (text, i) => ('(){}`'.includes(text[i]) ? 1 : stageSeparatorAt(text, i));
-// The words of a piece: a blank outside quotes and escapes splits, a quoted or escaped blank does not; the quotes and the backslashes are taken off each word.
-const quotedWords = (piece) => splitOutsideQuotes(piece, (text, i) => (/\s/.test(text[i]) ? 1 : 0)).map(({ piece: w }) => w.replace(/["'\\]/g, '')).filter(Boolean);
-// The word . or source in the position of a command: the first word of a statement, after the prefixes above.
-const dotOrSourceCommand = (text) => {
-  for (const { piece } of splitOutsideQuotes(text, statementSeparatorAt)) {
-    const words = quotedWords(piece);
-    for (let i = 0; i < words.length; i++) {
-      const w = words[i];
-      if (REDIRECT_OPERATOR.test(w)) { i++; continue; } // a redirect operator and its target
-      if (REDIRECT_ATTACHED.test(w) || w.startsWith('-') || /^[A-Za-z_]\w*=/.test(w) || COMMAND_PREFIX_WORD.has(w)) continue;
-      if (DOT_OR_SOURCE_WORD.test(w)) return true;
-      break;
-    }
-  }
-  return false;
-};
-const PIPE_STAGE_SEPARATOR = /\|\||(?<!>)\||[;&\n()]/;
-// The long options that read a program or a source file. GNU getopt_long (awk and sed) takes an unambiguous prefix of a long option too: --fil is --file, --inc is --include and
-// --e is --exec, so a word --X (with or without =value, X at least one letter) names the option when X is a prefix of one of these names. One list serves the three programs: sed --e
-// is refused too (a prefix of exec), while --exp and --in-place pass. jq matches its long options by exact name (its isoption is a strcmp), so its names count whole: --rawfile,
-// --slurpfile and --argfile read files and --library-path names the module directory; --slurp, --raw-output, --arg and --args are other options and pass. jq's --run-tests runs the
-// programs of a file or, without a file, of the standard input, so a pipe feeds it: it is in the prefix list, and each prefix of it (--r, --run) is refused with it, the price of one list.
-const LONG_SOURCE_PREFIXES = ['file', 'from-file', 'include', 'exec', 'load', 'run-tests'];
-const LONG_SOURCE_EXACT = ['rawfile', 'slurpfile', 'argfile', 'library-path'];
-const longOptionDenial = (word) => {
-  const name = /^--([A-Za-z][\w-]*)(?:=|$)/.exec(word)?.[1];
-  return name !== undefined && (LONG_SOURCE_PREFIXES.some((option) => option.startsWith(name)) || LONG_SOURCE_EXACT.includes(name));
-};
-// The short options of awk and sed that take an argument (or a suffix, as sed -i does): the rest of the word is that argument, so a letter after one of them is no option.
-const PIPE_ARGUMENT_LETTERS = 'eFvWLli';
-// The short option of jq that takes an argument: -L takes the directory of the modules, and the jq 1.8 manual lists no other short option with an argument.
-// The letters of a jq cluster are read in full, so -ef, -nf and -nef hold f, and a letter after -L is its argument.
-const JQ_ARGUMENT_LETTERS = 'L';
-// A short option in a word, read as getopt reads a cluster: -nf and -fprog hold f; -vfoo=1 is -v with the argument foo=1 and holds no f.
-const shortOptionIn = (word, letters, argumentLetters) => { // argumentLetters: the letters of the program that take an argument; a letter after one of them ends the cluster
-  if (!/^-[A-Za-z]/.test(word)) return false;
-  for (const ch of word.slice(1)) {
-    if (letters.includes(ch)) return true;
-    if (argumentLetters.includes(ch)) return false;
-  }
-  return false;
-};
-const PIPE_NAME_MESSAGE = 'a command whose text holds a pipe sign (|, |&, also inside quotes; || is no pipe, a `||` with a backslash before it counts as a pipe) and, anywhere in its text, the name of a shell or an interpreter (sh, bash, python3, node, perl, sqlite3 and the like, with a version or a path), a word that runs shell text in this shell (eval, exec, alias, function, coproc, enable, builtin, trap and source anywhere, and the word . anywhere, quoted or not), a function definition (name()), a process substitution (<( or >(), or the word exe as the last element of a path (/proc/self/exe, ./exe), is refused whole: the guard does not read the program that the pipe feeds, so printf x | sh, curl x | python3 -, cat x | python3 script.py, ps aux | grep node, echo x | tee log.txt && python3 a.py and source env.sh && ls | wc -l are refused alike; instead write the output of the first command to a file (ps aux > ps.txt) and run the second command alone (grep node ps.txt), or give a script its input as a redirect (python3 script.py < x.txt)';
-const PIPE_TEXT_MESSAGE = 'awk, sed or jq reads its program, or a file that an option names, from a file after a pipe (-f, --file, --from-file; for awk -E, -W, -i, -l, --exec, --include, --load and @include in the program; for jq -L, --library-path, --rawfile, --slurpfile, --argfile and --run-tests; a prefix of a long option counts as GNU getopt reads it, so --fil=p.awk and --inc=lib.awk are refused too), and the guard does not read that file; instead give the program as a literal argument (echo x | awk "{print}"), or write the program with the Write tool and run it in a command of its own (awk -f prog.awk < x)';
-// The names are read in the raw text and in the same text with the quotes and the backslashes taken off, so a
-// name that quotes or a backslash split (pe''rl, p\erl) is read as the name.
-const pipeWordHit = (text) => PIPE_NAME.test(text) || PIPE_KEYWORD.test(text) || PIPE_FUNCTION_DEFINITION.test(text) || PIPE_SUBSTITUTION.test(text) || PIPE_EXE_WORD.test(text);
-// A stage holds an option that reads the program of its awk, sed or jq from a file or from the pipe. The words are read with the quotes and the backslashes taken off, so a
-// quoted blank may split a word, which only adds words to read. From the program word on: -f and the long options of longOptionDenial; for awk also -E, -W, -i, -l and @include
-// anywhere in the program; for jq also -L, and -f in any place of a cluster of short options (-nf, -ef).
-const stageOptionDenial = (stage) => {
-  const words = stage.replace(/["'\\]/g, '').split(/\s+/);
-  const program = words.findIndex((w) => PROGRAM_TEXT_WORD.test(w));
-  if (program < 0) return false;
-  const rest = words.slice(program);
-  const awk = rest.some((w) => AWK_WORD.test(w)); // an awk among the words of the program, not only the first program word (A=sed gawk -i and jq.txt gawk -l are read too)
-  const jq = rest.some((w) => JQ_WORD.test(w)); // the -L of jq takes the directory its modules come from (the -L of awk is the lint option and passes)
-  return rest.some((w) => longOptionDenial(w) || shortOptionIn(w, jq ? 'fL' : 'f', jq ? JQ_ARGUMENT_LETTERS : PIPE_ARGUMENT_LETTERS)) || (awk && rest.some((w) => shortOptionIn(w, 'EWil', PIPE_ARGUMENT_LETTERS) || w.includes('@include')));
-};
-// A /dev/ or /proc/ path anywhere in the quote-stripped text, except the word /dev/null: a program reads the standard input (/dev/stdin, /dev/fd/N), a process file or a terminal
-// through such a path. /dev/null is no stream and passes.
-const PIPE_DEVICE_PATH = /\/(?:dev|proc)\/(?!null(?![A-Za-z0-9_.\/=:,+@%^-]))/;
-// The word . (quoted or not) anywhere in the quote-stripped text: the dot command reads the file it is given, and the guard does not read that file.
-const PIPE_DOT_WORD = /(?:^|[\s|])\.(?=[\s|]|$)/;
-// The word - alone in a command that holds awk, sed or jq: it names the standard input as the program or the input. A - as the value of an option (-f-, -f -, --file=-, -nf-) is refused by the option rule
-// of stageOptionDenial, and a - inside a quoted program ('.a - .b') is part of that program, not a word of its own.
-const STDIN_PROGRAM_WORD = /^-$/;
-// awk and its variants (gawk, mawk, nawk, busybox awk, with a version): the awk-only options are read when one of them stands among the words of the program.
-const AWK_WORD = /(?<![A-Za-z0-9_.-])(?:g|m|n)?awk[-0-9.]*(?![A-Za-z0-9_-])/;
-const JQ_WORD = /(?<![A-Za-z0-9_.-])(?:jq|gojq)[-0-9.]*(?![A-Za-z0-9_-])/;
-const PIPE_STREAM_MESSAGE = 'a command with a pipe sign that holds the word - alone (quoted or not) and awk, sed or jq anywhere in its text: the - names the standard input, and the guard does not read what a pipe feeds into it, so a program or data that comes through it passes unseen; the position of the word does not matter, and the quotes around the word change nothing; instead write the output of the first command to a file (ps aux > ps.txt) and run the second command with the file as its argument (grep node ps.txt, wc -c ps.txt), or give the program as a literal argument (echo x | awk "{print}")';
-// The pipe sign: a | that is no part of a pair ||. A pair is blanked unless a backslash stands before it: \|| is an escaped | and then a pipe sign (printf x \|| sh), so the
-// pair stays in the text and the whitelist of pipeCharsDenial refuses the backslash. A command with a pipe sign passes that whitelist; pipeSignAt gives the position of the first sign.
-const blankPairs = (text) => text.replace(/(?<!\\)\|\|/g, '**'); // a pair || is no pipe; the blanks keep the positions of the text
-const hasPipeSign = (raw) => blankPairs(raw).includes('|');
-// The tokens of a raw text: a single-quoted or double-quoted span, a run of unquoted characters, blanks and a pipe sign. A lone quote matches no token and is caught by the length check.
-const PIPE_TOKEN = /'[^']*'|"[^"]*"|[^ \t'"|]+|[ \t]+|\|/g;
-const PIPE_WORD = /^[A-Za-z0-9_.\/=:,+@%^-]+$/; // an unquoted run of the whitelist; a redirect file is one too
-const PIPE_BLANK = /^[ \t]+$/;
-const PIPE_SPAN_TEXT = /^[\t\x20-\x7e]*$/; // printable ASCII and tabs: a line break, a carriage return or any other character refuses
-const PIPE_DOUBLE_TEXT = /[$`\\!]/; // what a double-quoted span may not hold besides a double quote, which cannot stand inside the span
-const PIPE_REDIRECT_JOINED = new Set(['2>&1', '>/dev/null', '2>/dev/null']);
-const PIPE_REDIRECT_OPERATOR = new Set(['>', '>>', '2>']); // the file is the next word, after a blank
-const PIPE_CHARS_MESSAGE = 'a command whose text holds a pipe sign (|, also in quotes and in >| or |&; || is no pipe, a `||` with a backslash before it counts as a pipe) and a character or form outside the whitelist of such a command: its text may hold only the letters and digits, the characters _ . / = : , + @ % ^ -, blanks and tabs, the signs | and ||, single-quoted strings with no apostrophe inside, double-quoted strings with no dollar sign, backtick, backslash, ! or double quote inside, and the redirects 2>&1, >/dev/null, 2>/dev/null, > file, >> file and 2> file (the file a word of the same characters); every other character or form is refused, among them a dollar sign or a backtick outside single quotes, a backslash, #, ;, &, parentheses, braces, < and > (apart from the redirects), a glob (* ? [), ~, ! and a line break; instead write the output of the first command to a file (cmd > out.txt) and give the next command that file (wc -l out.txt), or write the script with the Write tool and run it in a command of its own';
-const PIPE_DEVICE_MESSAGE = 'a command with a pipe sign names a device or process path (a path that holds /dev/ or /proc/, also glued to an option such as -f/dev/stdin, except the word /dev/null: /dev/stdin, /dev/fd/0, /dev/tty, /proc/self/fd/0, /proc/cpuinfo), and the guard cannot tell which stream or file the program takes through it, the standard input of the pipe included; instead write the output of the first command to a file (ps aux > ps.txt) and give the second command that file as its argument (grep foo ps.txt), or name the file itself (sort x.txt)';
-// The whitelist of a raw text with a pipe sign: every token is a quoted span, a word of the whitelist, a pipe sign, a blank or a redirect (a redirect operator takes the file after a blank).
-const pipeCharsDenial = (raw) => {
-  const tokens = raw.match(PIPE_TOKEN) ?? [];
-  if (tokens.join('') !== raw) return PIPE_CHARS_MESSAGE; // a lone quote with no closing quote matches no token
-  for (let k = 0; k < tokens.length; k++) {
-    const t = tokens[k];
-    if (t[0] === "'") { if (!PIPE_SPAN_TEXT.test(t.slice(1, -1))) return PIPE_CHARS_MESSAGE; }
-    else if (t[0] === '"') { const body = t.slice(1, -1); if (!PIPE_SPAN_TEXT.test(body) || PIPE_DOUBLE_TEXT.test(body)) return PIPE_CHARS_MESSAGE; }
-    else if (t === '|' || PIPE_BLANK.test(t) || PIPE_WORD.test(t) || PIPE_REDIRECT_JOINED.has(t)) continue;
-    else if (PIPE_REDIRECT_OPERATOR.has(t) && PIPE_BLANK.test(tokens[k + 1] ?? '') && PIPE_WORD.test(tokens[k + 2] ?? '')) k += 2;
-    else return PIPE_CHARS_MESSAGE;
-  }
-  return null;
-};
-// The position of the first pipe sign of a text (the pairs are blanked as in hasPipeSign).
-const pipeSignAt = (text) => blankPairs(text).indexOf('|');
-const blankOrPipeAt = (text, i) => (text[i] === '|' || /\s/.test(text[i]) ? 1 : 0); // the separators of the words of a stage: a blank or a pipe sign outside quotes
-const pipeDenial = (raw) => {
-  if (!hasPipeSign(raw)) return null;
-  const chars = pipeCharsDenial(raw);
-  if (chars) return chars;
-  const plain = raw.replace(/["'\\]/g, '');
-  if (pipeWordHit(raw) || pipeWordHit(plain) || PIPE_DOT_WORD.test(plain)) return PIPE_NAME_MESSAGE; // the word . is refused anywhere, quoted or not
-  const at = pipeSignAt(raw);
-  // The stages after the first sign are read in two readings, and the command is refused when an option of its program reads the program from a file or from the pipe: the
-  // pieces cut outside quotes (a quoted sign, blank or semicolon is no separator), and the pieces of the text with the quotes taken off (a quote cannot hide an option).
-  const stages = [...splitOutsideQuotes(raw, stageSeparatorAt).filter(({ end }) => end > at).map(({ piece }) => piece), ...raw.slice(at).replace(/["'\\]/g, '').split(PIPE_STAGE_SEPARATOR)];
-  if (stages.some(stageOptionDenial)) return PIPE_TEXT_MESSAGE;
-  // The position-free rules: a /dev/ or /proc/ path, and the word - alone in a command that holds awk, sed or jq, refuse the command wherever they stand; the quotes around the - change
-  // nothing (a quoted - is a word of its own), while a - inside a quoted span is part of that span.
-  if (PIPE_DEVICE_PATH.test(plain)) return PIPE_DEVICE_MESSAGE;
-  if (PROGRAM_TEXT_WORD.test(plain) && splitOutsideQuotes(raw, blankOrPipeAt).some(({ piece }) => STDIN_PROGRAM_WORD.test(piece.replace(/["']/g, '')))) return PIPE_STREAM_MESSAGE;
-  return null;
-};
-// Two or more expansions in one command are refused whole. The family: a program name, or the argument of a launcher (an unknown one, eatmydata too), comes from a
-// parameter expansion and the same command holds another expansion (eatmydata "$SHELL" "$o" "$b" runs a shell whose program and body the variables hold). Every $,
-// <( and >( count, a pair of backticks counts once, also in single quotes and in a message: the price of the rule is listed in docs. The count reads the text with a backslash before a
-// newline removed (<\<newline>(cmd) is a process substitution). It is the last rule and reads the top-level command only: the bodies of substitutions are part of its text.
-// A single expansion is not counted here; its residual shapes are named in docs.
-// A pair of backticks is one expansion, as $(...) is: the backtick count rounds up to pairs, so one pair counts once and two pairs count twice.
-const expansionCount = (text) => (text.match(/\$|[<>]\(/g) ?? []).length + Math.ceil((text.match(/`/g) ?? []).length / 2);
-const TWO_EXPANSIONS_MESSAGE = 'the command holds two or more expansions ($, <( or >(, and a pair of backticks counts once; a word such as "$a$b" counts twice), and the guard cannot tell which of them builds a program name or the argument of a launcher that the other one completes (eatmydata "$SHELL" "$o" "$b" runs a shell with the body the variables hold); instead split the command so that each command holds one expansion in its arguments, write the arguments literally, or give a long question to provider-advisor on standard input (provider-advisor < question.md)';
 // The program words of a text: the first word of each statement after its assignments, shell words, wrappers and options. A glob, a brace or an expansion that can spell
 // a name of the lists is refused only in the program position (k?ll 1, {k,k}{i,i} 1, ki$x 1); an argument (ls s*, rm -rf dist/*) is not read. A wrapper option with an argument
 // (flock /x k?ll) leaves the program unread: a residual named in docs/HOOKS.md.
