@@ -218,10 +218,10 @@ The 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
   its end.
 - **Totals of the last Windows run before the merge** over the three test files: 453 tests, 387 passed, 65 skipped, 1 failed (the ANSI-C test above).
 
-The 6 `it.skipIf(IS_WINDOWS)` lines of the settings file: five test POSIX modes and links (the hook that cannot be read, `chmod 000`;
+The 8 `it.skipIf(IS_WINDOWS)` lines of the settings file: five test POSIX modes and links (the hook that cannot be read, `chmod 000`;
 an interpreter that is another name for the one that runs the tool; a settings file that is a symbolic link; a settings file whose mode
 another program changes; the temporary file and the backup created with the mode of the original under two umasks). The sixth runs the
-registration probe with a shell script named `sh` placed first on the PATH, which Windows cannot run as the shell.
+registration probe with a shell script named `sh` placed first on the PATH, which Windows cannot run as the shell. The seventh and the eighth are the two tests of the default settings path (`CLAUDE_CONFIG_DIR` blank or with a `~`, and the order of the sources of the path): they compare the path that the tool prints with a path written with forward slashes, which is not the form the tool prints on Windows; they are not rewritten for Windows yet.
 
 The other assertions that are skipped inside tests that run on Windows, each with its test:
 

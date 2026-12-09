@@ -1422,7 +1422,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
   });
 
   // on Windows the lock is always there (msvcrt.locking), so the pid probe that these tests exercise is not reached: they are skipped there
-  it.skipIf(IS_WINDOWS)('where no lock is available a guard that finds a live guard\'s pause when it enters a pause leaves it alone: the pause stays with its owner and its stop does not remove it', async () => {
+  it.skipIf(IS_WINDOWS)('where no lock is available a guard that finds a live guard\'s pause when it enters a pause leaves it alone: the pause stays with the guard that wrote it and its stop does not remove it', async () => {
     // both guards start while the pause file is absent, so both pass the check of the start; the first one then publishes
     const noLocks = ['import runpy, sys', 'sys.modules["fcntl"] = None', 'sys.modules["msvcrt"] = None', 'sys.argv = sys.argv[1:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const a = fixture('nolock-owner-a', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });

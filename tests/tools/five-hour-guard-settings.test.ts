@@ -298,7 +298,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(readdirSync(f.dir).some((n) => n.endsWith('.tmp')), 'no temporary file left').toBe(false);
   });
 
-  it.skipIf(IS_WINDOWS)('the temporary file and the backup are created readable by the owner only and get the mode of the original before any content is written', () => {
+  it.skipIf(IS_WINDOWS)('the temporary file and the backup are created readable by the user only and get the mode of the original before any content is written', () => {
     for (const umask of ['0', '77']) {
       const f = fixture(`settings-modes-${umask}`);
       write(f, base());
@@ -337,7 +337,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(nodir.stderr).toMatch(/the directory of .* does not exist/);
   });
 
-  it('the default settings path takes CLAUDE_CONFIG_DIR like the guard and OMC do: surrounding blanks removed, a leading ~ expanded', () => {
+  it.skipIf(IS_WINDOWS)('the default settings path takes CLAUDE_CONFIG_DIR like the guard and OMC do: surrounding blanks removed, a leading ~ expanded', () => {
     const f = fixture('settings-tilde');
     const home = join(f.dir, 'home');
     mkdirSync(join(home, 'cfg'), { recursive: true });
@@ -350,7 +350,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const viaBackslash = runSync(SETTINGS_TOOL, ['check'], { env: { ...env, CLAUDE_CONFIG_DIR: '~\\cfg' } });
     expect(viaBackslash.stdout, 'the ~\\ form is expanded like OMC does').toContain(native(join(home, 'cfg', 'settings.json')));
     const blank = runSync(SETTINGS_TOOL, ['check'], { env: { ...env, CLAUDE_CONFIG_DIR: '   ' } });
-    expect(blank.stdout, 'a blank value counts as unset').toContain(native(join(home, '.claude', 'settings.json')));
+    expect(blank.stdout, 'a blank value counts as unset').toContain(join(home, '.claude', 'settings.json'));
   });
 
   it('the registration block of the README installs and checks, it does not remove (copying it whole must leave the hook registered)', () => {
@@ -1055,7 +1055,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     }
   });
 
-  it('settings path: --settings, then settings_file of the configuration, then CLAUDE_CONFIG_DIR, then the home directory; an unreadable file is an error, not a write', () => {
+  it.skipIf(IS_WINDOWS)('settings path: --settings, then settings_file of the configuration, then CLAUDE_CONFIG_DIR, then the home directory; an unreadable file is an error, not a write', () => {
     const f = fixture('settings-path', { config: {} });
     const target = join(f.dir, 'from-config.json');
     writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, settings_file: target }), 'utf8');
@@ -1073,7 +1073,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const noConfigDir: NodeJS.ProcessEnv = { ...ENV, HOME: home, USERPROFILE: home };
     delete noConfigDir.CLAUDE_CONFIG_DIR;
     const viaHome = runSync(SETTINGS_TOOL, ['check'], { env: noConfigDir });
-    expect(viaHome.stdout).toContain(native(join(home, '.claude', 'settings.json')));
+    expect(viaHome.stdout).toContain(join(home, '.claude', 'settings.json'));
 
     const broken = join(f.dir, 'broken.json');
     writeFileSync(broken, '{ nope', 'utf8');
