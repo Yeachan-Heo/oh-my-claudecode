@@ -3,7 +3,8 @@
  * Jev compaction: a Claude Code hooks module ("mod") for the judgment point `compaction`.
  *
  * Opt-in by name only. `all` and `all:active` never enable this point: it runs only when OMC_JEV
- * names it (`compaction` for shadow, `compaction:active` for active) and TYPESAFE_API_KEY is set.
+ * names it (`compaction` for shadow, `compaction:active` for active) and a key is set (TYPESAFE_API_KEY)
+ * or OMC_JEV_ENDPOINT is a literal loopback address, which needs no key.
  * Without that every handler passes the event on unchanged and the module reads nothing but its
  * configuration: no request, no file, no output (mirror of NAMED_ONLY_POINTS in
  * scripts/jev-resolve.mjs and src/hooks/jev/config.ts).
@@ -170,7 +171,7 @@
  * messages or more is compacted. The first and the newest user message stay as they are in the paste stage.
  *
  * The requests to Jev and their usage: every record of a decision that sent requests carries `jev_usage`, one entry per request, with `model` (as the answer
- * names it, through both secret masks and cut to JEV_MODEL_MAX_CHARS characters) always; `input_tokens`, `output_tokens` and `cost_usd` (always null; a missing
+ * names it, or `[withheld]` when the name holds part of the key; otherwise through both secret masks and cut to JEV_MODEL_MAX_CHARS characters) always; `input_tokens`, `output_tokens` and `cost_usd` (always null; a missing
  * value is null, never 0) and `cost_basis` (`reported` when an answer carries a cost, else `unknown`) only behind OMC_JEV_COMPACT_JEV_USAGE=1 or active. The
  * scoring requests come first, parallel to `jev_ms` and without `purpose`; the others carry `purpose` (pastes, blocks, second_round). When the owner tail makes
  * the compaction decide again, the entries of the decisions that were given up follow with `abandoned: true`. The pass before the
@@ -254,7 +255,7 @@
  * A hooks module reaches files, the network and the environment only through `$`, may import only
  * plain files of its plugin, and its hooks must be functions declared at the top of the file (the host
  * checks this when it loads the module; `claude plugin validate` runs the same check). The masking is
- * shared (scripts/lib/jev-mask.mjs); the questions, the excerpt default and the breaker and priority limits are read from the
+ * shared (scripts/lib/jev-mask.mjs), and so is the check of a key fragment (scripts/lib/jev-key-check.mjs); the questions, the excerpt default and the breaker and priority limits are read from the
  * judgment-point registry (scripts/lib/jev-points.mjs). The HTTP client, the OMC_JEV parse and boundExcerpts are mirrors, and
  * src/__tests__/jev-compaction-module.test.mjs locks their parity.
  */
@@ -262,6 +263,8 @@
 import { maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
 import { RESIDUAL_SECRET, archiveMaskedLong, cleanForJevLong, maskResidualLines } from '../scripts/lib/jev-series-mask.mjs';
 import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS, PRIORITY_SHARE } from '../scripts/lib/jev-points.mjs';
+import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
+import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -636,10 +639,24 @@ const JOIN_DIR = /\.(?:ssh|aws)|(?:^|\/)\.config(?:\/|$)/i;
 const JOIN_ROOT = /[/~$%]|:$|^\.{0,2}$/;
 const JOIN_GH_DIR = /\.config\/gh\/?$/i;
 
-/** Mirror of parseJevEnv(POINT) in scripts/jev-resolve.mjs for a named-only point. */
-export function pointMode(raw, key) {
+/**
+ * Mirror of isLoopbackJevEndpoint in scripts/lib/jev-endpoint.mjs: a literal loopback address (127.0.0.1 or [::1]) over
+ * http or https. Such an endpoint needs no key and never gets one. `localhost` is a remote address.
+ */
+export function isLoopbackJevEndpoint(endpoint) {
+  let url;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  return (url.protocol === 'http:' || url.protocol === 'https:') && (url.hostname === '127.0.0.1' || url.hostname === '[::1]');
+}
+
+/** Mirror of parseJevEnv(POINT) in scripts/jev-resolve.mjs for a named-only point: a key or a loopback endpoint enables it. */
+export function pointMode(raw, key, endpoint) {
   const value = String(raw ?? '').trim();
-  if (!key || value === 'off') return 'off';
+  if ((!key && !isLoopbackJevEndpoint(endpoint)) || value === 'off') return 'off';
   let listed = false;
   let active = false;
   let off = false;
@@ -670,7 +687,8 @@ export function boundExcerpts(value, max) {
   if (typeof value === 'string') return value.length > max ? value.slice(0, max) : value;
   if (Array.isArray(value)) return value.map((item) => boundExcerpts(item, max));
   if (value !== null && typeof value === 'object') {
-    const out = {};
+    // State keys are data: no prototype, so a key such as __proto__ stays an entry of its own.
+    const out = Object.create(null);
     for (const [k, v] of Object.entries(value)) out[k] = boundExcerpts(v, max);
     return out;
   }
@@ -698,6 +716,8 @@ export function classifyFailure(result, now = Date.now()) {
   // A request that never left the queue of the concurrency limit was skipped before it went out: a skip like a timeout for the caller, but no miss of the server (no pause, no no-response count).
   if (result.queued) return { kind: 'timeout' };
   if (result.error?.invalid) return { kind: 'invalid_response' };
+  // A redirect that the answer shows: a failed request with no status, so no pause and no count against the endpoint.
+  if (result.error?.redirect) return { kind: 'redirect' };
   const status = result.error && Number.isInteger(result.error.status) ? result.error.status : undefined;
   if (status === undefined) return { kind: 'no_response', noResponse: true };
   const header = retryAfterMs(result.error.retryAfter, now);
@@ -783,13 +803,16 @@ export const parallelGateOf = () => ({ open: session.parallelOpen, waiting: sess
 export const failedInRowOf = () => session.failedInRow;
 // The reason the next compaction is held back (undefined when none), for the tests of the queue.
 export const blockedReasonOf = ($, cfg) => blockedReason($, cfg, Date.now(), undefined);
+// The admission of one request and its give-back (the only path that returns the process cap and the slot of the minute), for the tests of the request limit.
+// settled resolves once the file work queued so far (a give-back runs in that queue without a wait of its caller) is done.
+export const admissionForTests = { admit: admitRequest, giveBack: releaseAdmission, settled: () => session.sharedQueue };
 
-// The keys of readConfig's environment table that it read before the options of the token, agent, notification, paste and reply stages: the activation,
-// the breaker, the endpoint, the model, the state directory, the request limits, the own threshold, the private paths and the home directory.
-const BASE_ENV_KEYS = new Set([
-  'OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT',
-  'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME',
-]);
+// The variables that decide the mode of the point: readConfig fills them from the settings first, and the gap check below leaves them out.
+const MODE_ENV_KEYS = new Set(['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT']);
+// A variable takes the settings value when the process leaves it unset, or sets a Jev variable (OMC_JEV*) to an empty string. The key is not such a
+// variable: TYPESAFE_API_KEY does not start with OMC_JEV, so a blank key stays blank whatever the endpoint is (the same rule as jevEnvironment in
+// src/hooks/jev/live-state.ts, which takes the settings value for every other blank Jev variable).
+const takesSettingsValue = (name, value) => value === undefined || (value === '' && name.startsWith('OMC_JEV'));
 
 // Configuration from the process environment, with the settings' env as a fallback for a host that did
 // not put it into its environment. $.env.get takes literal names only. Without a state directory
@@ -851,31 +874,40 @@ export async function readConfig($) {
     USERPROFILE: await $.env.get('USERPROFILE'),
     HOME: await $.env.get('HOME'),
   };
-  // Read settings to fill activation values (OMC_JEV, TYPESAFE_API_KEY) and shared settings
-  // (OMC_JEV_BREAKER, OMC_JEV_MAX_RPM), but only if they're needed. With a deadline to prevent stalls.
-  if (env.OMC_JEV === undefined || env.TYPESAFE_API_KEY === undefined) {
-    try {
-      const result = await withDeadline($, $.settings.read({ key: 'env' }), CONFIG_TTL_MS);
-      const fromSettings = result && typeof result === 'object' ? (result.value || result) : result;
-      if (fromSettings && typeof fromSettings === 'object') {
-        for (const name of Object.keys(env)) if (env[name] === undefined && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
-      }
-    } catch { /* no settings: the process environment stands */ }
+  // The env block of the settings is read at most once per readConfig: both rounds below take their values from the same read, which
+  // starts with the deadline of the round that needs it first. A read that fails or runs out of time gives no values, and it is not repeated.
+  let settingsRead;
+  const settingsEnv = (deadline) => {
+    if (!settingsRead) {
+      settingsRead = (async () => {
+        try {
+          const result = await withDeadline($, $.settings.read({ key: 'env' }), deadline);
+          const value = result && typeof result === 'object' ? (result.value || result) : result;
+          return value && typeof value === 'object' ? value : undefined;
+        } catch { /* no settings: the process environment stands */ return undefined; }
+      })();
+    }
+    return settingsRead;
+  };
+  // Read settings to fill the mode's values (OMC_JEV, TYPESAFE_API_KEY, OMC_JEV_ENDPOINT), but only if they're needed: an unset or blank OMC_JEV (unless
+  // the process turns every point off), an unset key, or an unset or blank endpoint (a blank key stays blank). With a deadline to prevent stalls.
+  const activation = String(env.OMC_JEV ?? '').trim();
+  if (activation !== 'off' && (!activation || env.TYPESAFE_API_KEY === undefined || !env.OMC_JEV_ENDPOINT)) {
+    const fromSettings = await settingsEnv(CONFIG_TTL_MS);
+    if (fromSettings) {
+      for (const name of Object.keys(env)) if (takesSettingsValue(name, env[name]) && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
+    }
   }
-  // Short-circuit: if mode is 'off' after filling from settings, don't read breaker/rpm settings.
-  const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY);
-  // The options of the stages (every key above but the ones in BASE_ENV_KEYS) are read from the settings too, also when the activation and breaker
-  // values all stand in the process environment. Then only they are filled, so a key read before them behaves as it did.
-  const breakerGap = env.OMC_JEV_BREAKER === undefined || env.OMC_JEV_MAX_RPM === undefined;
-  const optionGaps = Object.keys(env).filter((name) => env[name] === undefined && !BASE_ENV_KEYS.has(name));
-  if (mode !== 'off' && (breakerGap || optionGaps.length)) {
-    try {
-      const result = await withDeadline($, $.settings.read({ key: 'env' }), 1000);
-      const fromSettings = result && typeof result === 'object' ? (result.value || result) : result;
-      if (fromSettings && typeof fromSettings === 'object') {
-        for (const name of breakerGap ? Object.keys(env) : optionGaps) if (env[name] === undefined && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
-      }
-    } catch { /* no settings: the process environment stands */ }
+  // Short-circuit: if mode is 'off' after filling from settings, don't read the other settings.
+  const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY, env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT);
+  // Every other variable that is a gap (the options of the stages, the breaker and the shared request limit) is read from the settings too, also when
+  // the mode stands in the process environment: the first read may have been skipped for them. The mode's variables are not refilled here.
+  const gaps = Object.keys(env).filter((name) => takesSettingsValue(name, env[name]) && !MODE_ENV_KEYS.has(name));
+  if (mode !== 'off' && gaps.length) {
+    const fromSettings = await settingsEnv(1000);
+    if (fromSettings) {
+      for (const name of gaps) if (typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
+    }
   }
   // Home for shared-state directory: HOME on POSIX (matching jev-breaker.mjs, which uses os.homedir()),
   // USERPROFILE on Windows. On POSIX, do not use USERPROFILE as a fallback when HOME is unset,
@@ -1004,17 +1036,18 @@ export function mediumThreshold(limit) {
 
 // {breaker, maxRpm, dir} for this endpoint and key, or undefined when neither OMC_JEV_BREAKER=1 nor
 // OMC_JEV_MAX_RPM is set. dir is <base>/<scope>, the scope the first 16 hex digits of the SHA-256 of
-// the endpoint, a newline and the key; the key itself is never written.
+// the endpoint, a newline and the key (empty when there is none, as for a loopback endpoint: the same
+// scope as breakerSettings in jev-breaker.mjs); the key itself is never written.
 async function sharedSettings(env, endpoint, home) {
   const breaker = String(env.OMC_JEV_BREAKER ?? '').trim() === '1';
   const maxRpm = parseMaxRpm(env.OMC_JEV_MAX_RPM);
-  if (!env.TYPESAFE_API_KEY || (!breaker && maxRpm === undefined)) return undefined;
+  if (!breaker && maxRpm === undefined) return undefined;
   // Asked for but not usable (no home directory, no crypto): nothing is shared and the record says so.
   const unavailable = { unavailable: true, breaker: false, maxRpm: undefined, dir: undefined };
   const base = env.OMC_JEV_BREAKER_DIR ? slash(env.OMC_JEV_BREAKER_DIR) : home ? `${slash(home)}/.omc/state/jev/breaker` : undefined;
   if (!base) return unavailable;
   try {
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${endpoint}\n${env.TYPESAFE_API_KEY}`));
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${endpoint}\n${env.TYPESAFE_API_KEY ?? ''}`));
     const scope = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('').slice(0, 16);
     return { breaker, maxRpm, dir: `${base}/${scope}` };
   } catch {
@@ -1333,7 +1366,7 @@ async function writeSharedFailure($, cfg, result) {
     const error = result.error;
     let failure;
     if (result.timeout) failure = { noResponse: true };
-    else if (error?.invalid) failure = undefined;
+    else if (error?.invalid || error?.redirect) failure = undefined;
     else if (error && Number.isInteger(error.status)) failure = { status: error.status, retryAfter: error.retryAfter, body: error.body };
     else failure = { noResponse: true };
     const now = Date.now();
@@ -1360,10 +1393,13 @@ function foldMinute(text, token) {
 }
 
 // Reserves one request in the current UTC minute: refused without writing anything when the minute
-// already reached the threshold; otherwise the line is added and the file folded again. ok is true
-// without a limit and whenever the files cannot be used. A read that outlives the decision deadline
-// returns {expired: true} without writing: the caller already gave up, so no request will use the slot.
-async function reserveRequest($, shared, now, deadline) {
+// already reached the threshold; otherwise the line is added and the file folded again. The token of the
+// line is stored in `admission` before the line is written, so a give-back that comes meanwhile takes the
+// slot back, even when the caller stopped waiting for this step. ok is true without a limit and whenever
+// the files cannot be used. A read that outlives the decision deadline, or a read after the admission was
+// given back, returns {expired: true} without writing: the caller already gave up, so no request will use
+// the slot.
+async function reserveRequest($, shared, now, deadline, admission) {
   const limit = shared.maxRpm;
   if (limit === undefined) return { ok: true };
   const threshold = mediumThreshold(limit);
@@ -1371,21 +1407,22 @@ async function reserveRequest($, shared, now, deadline) {
     if (Date.now() >= deadline) return { expired: true };
     const path = `${shared.dir}/rpm-${minuteKey(now)}`;
     const readResult = await readTextSafe($, path);
-    if (Date.now() >= deadline) return { expired: true };
+    if (Date.now() >= deadline || admission.released) return { expired: true };
     // Fail-open on unreadable: an error reading the RPM file is not grounds to block a request.
     if (readResult.unreadable) return { ok: true };
     const before = foldMinute(readResult.text ?? '');
     if (before.granted >= threshold) return { ok: false, count: before.granted, threshold, limit };
     const token = randomId();
+    admission.token = token;
     const { granted, ok } = foldMinute(await appendLine($, path, `${token} ${threshold}`), token);
-    if (ok === undefined) return { ok: true, token };
-    return { ok, count: granted, threshold, limit, token };
+    if (ok === undefined) return { ok: true };
+    return { ok, count: granted, threshold, limit };
   } catch {
     return { ok: true };
   }
 }
 
-// Gives a slot of the minute back that a request which gave up in the queue had reserved: the line
+// Gives a slot of the minute back that an admission reserved for a request that did not go out: the line
 // names the token whose grant the fold takes back, in the same per-minute file reserveRequest writes.
 // The minute may have rolled over since, and a line naming a token the file never granted is a no-op.
 // Never rejects.
@@ -1394,44 +1431,54 @@ async function releaseRpmSlot($, shared, token) {
   await sharedStep($, () => appendLine($, `${shared.dir}/rpm-${minuteKey(Date.now())}`, `-${token} 0`), undefined);
 }
 
-// Admission of one request, right before the HTTP call: reserve the process cap atomically before
-// awaiting shared state, and release it if the breaker or shared limit refuses the request. A request
-// that later gives up in the queue of the concurrency limit never goes out and gives both back
-// (releaseAdmission). Returns {skip: {mode: 'circuit-open', breaker}} or
-// {skip: {mode: 'cap', count, threshold, limit}} when the request must not go out, {} or {token} (the
-// slot of the minute, for the give-back) otherwise.
+// Admission of one request, right before the HTTP call: the process cap is taken before the shared state
+// is awaited. Whatever keeps the request from going out (the breaker or the shared limit refuses it, the
+// deadline passes, or the request later gives up in the queue of the concurrency limit, see askJevQueued)
+// gives both back through releaseAdmission, which takes back the slot of the minute too when the minute
+// file took one for this admission: its token is stored in the admission object before the file is written,
+// so the give-back also covers a write that lands after the shared step gave up on it.
+// Returns {skip: {mode: 'circuit-open', breaker}}, {skip: {mode: 'cap', count, threshold, limit}} or
+// {skip: {mode: 'deadline'}} when the request must not go out, else the admission to give back if the
+// request does not go out.
 async function admitRequest($, cfg, deadline) {
   if (Date.now() >= deadline) return { skip: { mode: 'deadline' } };
   if (cfg.maxRequests && session.requests >= cfg.maxRequests) return { skip: { mode: 'process-cap' } };
   session.requests++;
-  const admission = cfg.shared ? await sharedStep($, () => admitNow($, cfg.shared, deadline), {}, Math.min(SHARED_OP_MS, deadline - Date.now())) : {};
-  if (Date.now() >= deadline) {
-    session.requests--;
-    return { skip: { mode: 'deadline' } };
+  const admission = {};
+  const outcome = cfg.shared ? await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), {}, Math.min(SHARED_OP_MS, deadline - Date.now())) : {};
+  // The deadline comes first: a refusal of the shared step that is answered after the deadline has passed is a deadline, so decide falls back to the timeout.
+  const skip = Date.now() >= deadline ? { mode: 'deadline' } : outcome.skip;
+  if (skip) {
+    void releaseAdmission($, cfg, admission);
+    return { skip };
   }
-  if (admission.skip) session.requests--;
   return admission;
 }
-async function admitNow($, shared, deadline) {
+async function admitNow($, shared, deadline, admission) {
   const now = Date.now();
   const open = await readSharedBreaker($, shared, now);
-  if (holdsBack(open)) return { skip: { mode: 'circuit-open', breaker: open } };
-  // Recheck deadline after I/O to avoid writing reservations after the compaction deadline has passed.
+  // Recheck deadline after I/O to avoid writing reservations after the compaction deadline has passed. The deadline comes before a refusal, as in admitRequest.
   if (Date.now() >= deadline) return { skip: { mode: 'deadline' } };
-  const slot = await reserveRequest($, shared, now, deadline);
-  if (slot.expired) return { skip: { mode: 'deadline' } };
+  if (holdsBack(open)) return { skip: { mode: 'circuit-open', breaker: open } };
+  const slot = await reserveRequest($, shared, now, deadline, admission);
+  if (slot.expired || Date.now() >= deadline) return { skip: { mode: 'deadline' } };
   if (!slot.ok) return { skip: { mode: 'cap', count: slot.count, threshold: slot.threshold, limit: slot.limit } };
-  return slot.token ? { token: slot.token } : {};
+  return {};
 }
 
-// Takes back what admission of a request took when it gave up in the queue of the concurrency limit and
-// never went out: the place of the process cap and, when shared RPM is on, the slot of the minute. Runs
-// once per admission.
+// Takes back what admission of a request took when the request never went out: refused after the
+// admission, the deadline passed, the wait in the queue of the concurrency limit ended without a send, or
+// a failure came before the fetch. The place of the process cap and, when shared RPM is on, the slot of the
+// minute go back here, the only path that gives them back. Runs once per admission. The callers do not wait for it:
+// the process cap goes back at once and the slot of the minute follows in the shared queue, bounded by SHARED_OP_MS,
+// so a give-back never holds a caller past its deadline. A failure of the give-back never throws into the request.
 async function releaseAdmission($, cfg, admission) {
   if (!admission || admission.released) return;
   admission.released = true;
   session.requests--;
-  await releaseRpmSlot($, cfg.shared, admission.token);
+  try {
+    await releaseRpmSlot($, cfg.shared, admission.token);
+  } catch { /* the slot of the minute stays taken until the minute ends */ }
 }
 
 // Check if RPM capacity is available without reserving it (non-reserving peek).
@@ -1801,7 +1848,9 @@ function readsFile(input, files) {
 function touchesSecretPath(tool, input, privatePaths) {
   if (!input || typeof input !== 'object') return false;
   const values = [];
-  for (const f of [...PATH_FIELDS, ...(TOOL_PATH_FIELDS[tool] || [])]) if (typeof input[f] === 'string') values.push(input[f]);
+  // The tool name is data: a name such as constructor or __proto__ is no field list, so only an own key counts.
+  const toolFields = Object.hasOwn(TOOL_PATH_FIELDS, tool) ? TOOL_PATH_FIELDS[tool] : [];
+  for (const f of [...PATH_FIELDS, ...toolFields]) if (typeof input[f] === 'string') values.push(input[f]);
   if (Array.isArray(input.paths)) for (const p of input.paths) if (typeof p === 'string') values.push(p);
   if (typeof input.url === 'string' && /^file:/i.test(input.url)) values.push(input.url);
   if (values.some((v) => namesSecretPath(v, privatePaths))) return true;
@@ -3856,7 +3905,7 @@ export function pairingOk(original, built) {
   return subset(b.orphanResults, a.orphanResults) && subset(b.openCalls, a.openCalls) && subset(adjacencyBreaks(built), adjacencyBreaks(original));
 }
 
-// Resolves {value}, {timeout: true}, {queued: true} or {error}; never rejects. $.clock.after is a timer, not the
+// Resolves {value}, {timeout: true}, {queued: true} or {error}; a failure of a request that never went out (before its fetch) comes as {error, queued: true}. Never rejects. $.clock.after is a timer, not the
 // hook's own time (only $.clock.sleep would be), and $.http.fetch time does not count either. A promise marked
 // as queued (askJevQueued) that has no slot when this timer fires is answered as {queued: true}, not as a timeout
 // of the server, and is abandoned: it never sends later. A request already sent and still open when this timer fires is abandoned too: it gives its
@@ -3878,7 +3927,7 @@ function withDeadline($, promise, ms) {
     } catch { /* no timer: the request alone decides */ }
     promise.then(
       (value) => { if (!settled) { settled = true; try { timer?.cancel(); } catch { /* gone */ } resolve({ value }); } },
-      (error) => { if (!settled) { settled = true; try { timer?.cancel(); } catch { /* gone */ } resolve({ error }); } },
+      (error) => { if (!settled) { settled = true; try { timer?.cancel(); } catch { /* gone */ } resolve(promise?.queued === true ? { error, queued: true } : { error }); } },
     );
   });
 }
@@ -3901,6 +3950,18 @@ function askJevQueued($, cfg, state, questions, deadline) {
   Object.defineProperty(pending, 'queued', { get: () => !note.sent });
   Object.defineProperty(pending, 'abandon', { value: () => { note.abandoned = true; note.release?.(); } });
   return pending;
+}
+
+// An answer that shows a redirect: the host followed a 3xx reply itself (`redirected`, or a url other than the one requested) or hid it
+// (an opaque redirect, a status 0). A 3xx status the host left unfollowed is not one: askJev fails it by its status, as any other reply that is not ok.
+function answerShowsRedirect(response, endpoint) {
+  if (response.status === 0 || response.type === 'opaqueredirect' || response.redirected === true) return true;
+  if (typeof response.url !== 'string' || response.url === '') return false;
+  try {
+    return new URL(response.url).href !== new URL(endpoint).href;
+  } catch {
+    return true;
+  }
 }
 
 async function askJev($, cfg, state, questions, deadline, note) {
@@ -3943,18 +4004,31 @@ async function askJev($, cfg, state, questions, deadline, note) {
     gate.parallelWake = [];
     for (const resolve of wake) resolve();
   };
+  // The body is made before the request counts as sent: a failure before the fetch call leaves note.sent unset, so the caller gives its admission back.
+  const requestBody = wellFormedBody({ model: cfg.model, state, questions });
   gate.parallelOpen++;
-  note.sent = true;
-  note.release = release;
   let response;
   try {
-    response = await $.http.fetch(cfg.endpoint, {
+    const answer = $.http.fetch(cfg.endpoint, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}` },
-      body: wellFormedBody({ model: cfg.model, state, questions }),
+      // The key goes to a remote endpoint only: a literal loopback address takes none.
+      headers: { 'content-type': 'application/json', ...(cfg.key && !isLoopbackJevEndpoint(cfg.endpoint) ? { authorization: `Bearer ${cfg.key}` } : {}) },
+      body: requestBody,
+      // 'manual' asks the host not to follow a 3xx reply. The transport is the host's, so an answer that shows a redirect anyway is rejected below.
+      redirect: 'manual',
     });
+    note.sent = true;
+    note.release = release;
+    response = await answer;
   } finally {
     release();
+  }
+  // Not read. When the host followed the redirect, the status and body are those of the address it went to; an opaque answer has none to read.
+  // Either way the failure carries no status, so the address the redirect names is never counted as the endpoint.
+  if (answerShowsRedirect(response, cfg.endpoint)) {
+    const redirect = new Error('the answer shows a redirect, which is not followed');
+    redirect.redirect = true;
+    throw redirect;
   }
   if (!response.ok) {
     const failure = new Error(`HTTP ${response.status}`);
@@ -3978,7 +4052,7 @@ async function askJev($, cfg, state, questions, deadline, note) {
   return withJevMeta(body.answers, {
     usage: cfg.jevUsage ? sanitizeJevUsage(body.usage) : undefined,
     raw: cfg.jevUsage ? body.usage : undefined,
-    model: usageModel(body.model, cfg.privatePaths),
+    model: usageModel(body.model, cfg.privatePaths, cfg.key),
   });
 }
 
@@ -3990,11 +4064,16 @@ function withJevMeta(answers, meta) {
   return answers;
 }
 const jevMetaOf = (answers) => answers?.[JEV_META_KEY];
-// The model name is text of the server and goes into the record: through both masks (the shared one under the mask of a series), with a line that names a path of
-// OMC_JEV_COMPACT_PRIVATE_PATHS left out (omitSecretLines), on one line, and cut. The masks read a bounded start of it.
+// The model name is text of the server and goes into the record. A name that holds part of the API key is the withheld placeholder, checked on the whole
+// name before the cut (as servedModelForLog checks it for the shadow log). Otherwise: through both masks (the shared one under the mask of a series), with a line
+// that names a path of OMC_JEV_COMPACT_PRIVATE_PATHS left out (omitSecretLines), on one line, and cut. The key check reads the whole name; the masks read only a bounded start of it.
 const JEV_MODEL_MAX_CHARS = 100;
 const JEV_MODEL_SCAN_CHARS = 600;
-const usageModel = (model, privatePaths) => (typeof model === 'string' ? clip(oneLine(cleanForJevLong(maskSecrets(omitSecretLines(model.slice(0, JEV_MODEL_SCAN_CHARS), privatePaths)))), JEV_MODEL_MAX_CHARS) : null);
+const usageModel = (model, privatePaths, key) => {
+  if (typeof model !== 'string') return null;
+  if (holdsPartOfKey(model, key)) return withheldText(key);
+  return clip(oneLine(cleanForJevLong(maskSecrets(omitSecretLines(model.slice(0, JEV_MODEL_SCAN_CHARS), privatePaths)))), JEV_MODEL_MAX_CHARS);
+};
 // Only finite token counts of zero or more; anything else is no data.
 function sanitizeJevUsage(usage) {
   const isCount = (n) => Number.isFinite(n) && n >= 0;
@@ -4012,13 +4091,19 @@ function jevUsageOf(answers) {
 function noteJevUsage(cfg, purpose, r) {
   const record = cfg.usageRecord;
   if (!record) return;
-  if (r.queued) { releaseJevUsage(cfg, r); return; } // its slot leaves the tracker, so no drain adds an entry either
+  if (r.queued) { noteLocalError(record, r); releaseJevUsage(cfg, r); return; } // its slot leaves the tracker, so no drain adds an entry either
   (record.jev_usage ??= []).push({ ...jevUsageOf(r.value), purpose });
   if (cfg.jevUsage) {
     if (costBasisOf(jevMetaOf(r.value)?.raw) === 'reported') record.cost_basis = 'reported';
     else record.cost_basis ??= 'unknown';
   }
   releaseJevUsage(cfg, r); // the entry is in the record, so its slot must not be drained again
+}
+// A request that failed before its fetch never went out (queued: true, with its error), so it is no failure of the endpoint. The record keeps the first
+// such error, masked and cut like the record's own error, so a local fault that repeats in every compaction shows in the record.
+function noteLocalError(record, r) {
+  if (!r.queued || r.error === undefined || record.local_error !== undefined) return;
+  record.local_error = clip(oneLine(maskSecrets(String(r.error?.message ?? r.error))), 200);
 }
 
 // The exception path: the requests whose entries are not in the record yet ride in a tracker of the decision (cfg.usagePending). A slot settles once and carries its order among the settled; it leaves the tracker when its entry is added, so no entry is
@@ -4083,8 +4168,9 @@ async function drainJevUsage(record, pending, scoring = true, withCosts = false)
 
 // Score 0-1 from an answer on the four levels (0-3), else undefined.
 function scoreOf(answer) {
-  const s = answer && typeof answer === 'object' ? answer.score : undefined;
-  return typeof s === 'number' && Number.isFinite(s) && s >= 0 && s <= COMPACTION_HOOK.main.criteria.length - 1 ? s / (COMPACTION_HOOK.main.criteria.length - 1) : undefined;
+  const max = COMPACTION_HOOK.main.criteria.length - 1;
+  const s = answerScore(answer, 0, max);
+  return s === undefined ? undefined : s / max;
 }
 
 // Every record names the module this process loaded: module_rev is the sha256 of the module file (the digest sha256sum prints), read
@@ -4370,19 +4456,19 @@ function planPastes(messages, api, keepFrom, cfg, sessionId, stats, queued = new
 // The probability that no part of the tag is the user's own writing, from Jev's answer; undefined when there is none.
 // The tag goes whole (never cut, so every character that moves was read), as one request within the module's limits.
 async function askPaste($, cfg, text, deadline) {
+  const fragment = { text, chars: text.length };
   const admission = await admitRequest($, cfg, deadline);
   if (admission.skip) return { held: true };
   const t0 = Date.now();
-  if (t0 >= deadline) { session.requests--; return { held: true }; }
+  if (t0 >= deadline) { void releaseAdmission($, cfg, admission); return { held: true }; }
   const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
-  const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJevQueued($, cfg, { fragment: { text, chars: text.length } }, COMPACTION_HOOK.pastes, Math.min(deadline, t0 + timeoutMs)), timeoutMs));
-  if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
+  const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJevQueued($, cfg, { fragment }, COMPACTION_HOOK.pastes, Math.min(deadline, t0 + timeoutMs)), timeoutMs));
+  if (r.queued) void releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
   noteJevUsage(cfg, 'pastes', r);
   const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
   if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
   if (!r.value) { if (!r.queued) noteFailures([classifyFailure(r)], Date.now()); return {}; }
-  const noul = r.value.pasted?.noul;
-  return { p: typeof noul === 'boolean' ? Number(noul) : typeof noul === 'number' && noul >= 0 && noul <= 1 ? noul : undefined };
+  return { p: noulProbability(r.value.pasted) };
 }
 
 // Asks about the tags and marks the cleared ones (`yes`). Never rejects: a tag that cannot be asked about stays.
@@ -5447,9 +5533,9 @@ async function askBlockVerdicts($, cfg, items, opts) {
         if (admission.skip) { results[k] = { held: admission.skip }; continue; }
         const t0 = Date.now();
         const timeoutMs = Math.min(opts.requestMs, opts.deadline - t0);
-        if (timeoutMs < 500) { session.requests--; results[k] = { skipped: true }; continue; }
+        if (timeoutMs < 500) { void releaseAdmission($, cfg, admission); results[k] = { skipped: true }; continue; }
         const r = await trackJevUsage(cfg, 'blocks', withDeadline($, askJevQueued($, cfg, requests[k].state, requests[k].questions, Math.min(opts.deadline, t0 + timeoutMs)), timeoutMs));
-        if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
+        if (r.queued) void releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
         noteJevUsage(cfg, 'blocks', r);
         // Shared failure bookkeeping may finish later, but cannot extend the deadline.
         const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
@@ -5814,7 +5900,8 @@ async function fillBlockVerdicts($, cfg, messages, ctx) {
   const used = {}; // the usage of the requests of this pass (OMC_JEV_COMPACT_JEV_USAGE)
   let pending; // the requests whose entries are not in the record yet
   try {
-    if (cfg.mode !== 'active' || cfg.blocks === 'off' || cfg.verdicts === 'off' || !cfg.key || !cfg.pasteDir || !Array.isArray(messages)) return { skipped: 'off' };
+    // No key and no literal loopback endpoint: no request leaves (the same rule as pointMode).
+    if (cfg.mode !== 'active' || (!cfg.key && !isLoopbackJevEndpoint(cfg.endpoint)) || cfg.blocks === 'off' || cfg.verdicts === 'off' || !cfg.pasteDir || !Array.isArray(messages)) return { skipped: 'off' };
     const sessionId = await sessionIdOf($);
     if (!sessionId) return { skipped: 'no_session' };
     const read = await withDeadline($, Promise.resolve().then(() => $.session.messages({ as: 'api' })), HOST_MS);
@@ -6092,19 +6179,19 @@ async function askTie($, cfg, group, ctx) {
     while (next < requests.length) {
       const req = requests[next++];
       if (Date.now() >= ctx.deadline) continue;
-      const admission = await admitRequest($, cfg, ctx.deadline);
-      if (admission.skip) continue;
-      const t0 = Date.now();
-      const timeoutMs = Math.min(REQUEST_MS, ctx.deadline - t0);
-      if (timeoutMs < 500) { session.requests--; continue; }
       const items = {};
       const questions = {};
       for (const { n, fields } of req.items) {
         items[n.name] = fields;
         questions[n.name] = { type: 'score', instructions: `${F2_QUESTION} The item is \`items.${n.name}\`.`, criteria: COMPACTION_HOOK.blocks.levels.map((what) => ({ what })) };
       }
+      const admission = await admitRequest($, cfg, ctx.deadline);
+      if (admission.skip) continue;
+      const t0 = Date.now();
+      const timeoutMs = Math.min(REQUEST_MS, ctx.deadline - t0);
+      if (timeoutMs < 500) { void releaseAdmission($, cfg, admission); continue; }
       const r = await trackJevUsage(cfg, 'second_round', withDeadline($, askJevQueued($, cfg, { ...header, items, block_rules: COMPACTION_HOOK.blocks.rules }, questions, Math.min(ctx.deadline, t0 + timeoutMs)), timeoutMs));
-      if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
+      if (r.queued) void releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
       noteJevUsage(cfg, 'second_round', r);
       const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
       if (Date.now() < ctx.deadline) await withDeadline($, recording, ctx.deadline - Date.now());
@@ -6244,7 +6331,8 @@ export function seriesRuns(text, protect = false, archive = false) {
     if (cur && !text.slice(cur.end, sp.start).trim()) { cur.end = sp.end; cur.spans.push(sp); } else { cur = { start: sp.start, end: sp.end, spans: [sp] }; runs.push(cur); }
   }
   return runs.filter((r) => r.spans.length >= SERIES_MIN).map((r) => {
-    const stats = { traces: 0, calls: 0, replies: 0, others: 0, tools: {}, errors: 0, file: false };
+    // Tool names are read from the text of the trace: the count map has no prototype (a tool named constructor is a tool of its own)
+    const stats = { traces: 0, calls: 0, replies: 0, others: 0, tools: Object.create(null), errors: 0, file: false };
     for (const sp of r.spans) {
       const line = text.slice(sp.start, sp.end);
       const note = SERIES_NOTE_RE.exec(line);
@@ -6294,7 +6382,7 @@ const STAT_NAME_HIDDEN = 'masked_tool';
 const MCP_NAME = /^mcp__(.*?)__(.*)$/s;
 function statTools(tools) {
   const plain = (text) => [text, `[compacted] ${text}(`].every((s) => maskSecrets(s) === s && cleanForJevLong(s) === s);
-  const out = {};
+  const out = Object.create(null);
   for (const [name, count] of Object.entries(tools)) {
     const key = name.length <= STAT_NAME_MAX && (MCP_NAME.exec(name)?.slice(1) ?? [name]).every(plain) ? name : STAT_NAME_HIDDEN;
     out[key] = (out[key] || 0) + count;
@@ -7587,8 +7675,6 @@ async function decide($, e, cfg, record, started, pending) {
   const runs = [];
   let held;
   for (let b = 0; b * BATCH < asked.length; b++) {
-    const admission = await admitRequest($, cfg, deadline);
-    if (admission.skip) { held = admission.skip; break; }
     const batch = asked.slice(b * BATCH, (b + 1) * BATCH);
     const results = {};
     const questions = {};
@@ -7604,12 +7690,14 @@ async function decide($, e, cfg, record, started, pending) {
       questions[c.question] = scoreQuestion(c.question, cfg.questionNamed);
     });
     const state = boundExcerpts({ task: user.task, ...(user.instructions ? { compact_instructions: user.instructions } : {}), results }, cfg.excerptChars);
+    const admission = await admitRequest($, cfg, deadline);
+    if (admission.skip) { held = admission.skip; break; }
     const t0 = Date.now();
-    if (t0 >= deadline) { session.requests--; held = { mode: 'deadline' }; break; }
+    if (t0 >= deadline) { void releaseAdmission($, cfg, admission); held = { mode: 'deadline' }; break; }
     const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
     runs.push(trackJevUsage(cfg, undefined,
       withDeadline($, askJevQueued($, cfg, state, questions, Math.min(deadline, t0 + timeoutMs)), timeoutMs).then(async (r) => {
-        if (r.queued) await releaseAdmission($, cfg, admission); // the request gave up in the queue and never went out
+        if (r.queued) void releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
         // Shared failure bookkeeping may finish later, but cannot extend this decision's budget.
         const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
         if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
@@ -7664,7 +7752,8 @@ async function decide($, e, cfg, record, started, pending) {
       else { c.score = s; c.answered = true; answered++; }
     }
     // A request that gave up in the queue never went out: it is no failure of the endpoint, and its questions stay out of the share below.
-    if (!r.value && !r.queued) failures.push(classifyFailure(r));
+    if (r.queued) noteLocalError(record, r); // never went out: no failure of the endpoint, but the record names a local error
+    else if (!r.value) failures.push(classifyFailure(r));
   }
   record.requests_ok = results.filter((r) => r.value).length;
   record.answered = answered;

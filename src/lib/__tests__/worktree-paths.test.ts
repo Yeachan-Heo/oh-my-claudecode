@@ -1010,6 +1010,25 @@ describe('worktree-paths', () => {
         rmSync(repo, { recursive: true, force: true });
       }
     });
+
+    it.skipIf(process.platform === 'win32')('does not wait for a pipe as the local project settings either: the state root lookup returns the legacy root', () => {
+      const repo = mkdtempSync(join(tmpdir(), 'omc-local-settings-fifo-'));
+      try {
+        execFileSync('git', ['init', '-q'], { cwd: repo });
+        mkdirSync(join(repo, '.claude'));
+        execFileSync('mkfifo', [join(repo, '.claude', 'settings.local.json')]);
+        const run = runChild(
+          `const { getOmcRoot } = await import(${JSON.stringify(WORKTREE_PATHS_URL)});\n` +
+            `process.stdout.write(JSON.stringify(getOmcRoot(${JSON.stringify(repo)}, process.env, () => {})));`,
+          childEnv({ CLAUDE_CONFIG_DIR: join(repo, 'no-config') }),
+          repo,
+        );
+        expect(run.status, `the root is returned (a read that waits for a writer never ends): ${run.detail}`).toBe(0);
+        expect(JSON.parse(run.stdout)).toBe(join(repo, '.omc'));
+      } finally {
+        rmSync(repo, { recursive: true, force: true });
+      }
+    });
   });
 
   describe('warnSiblingRetrofit + clearSiblingRetrofitWarnings', () => {

@@ -6,7 +6,7 @@
  * Cross-platform: Windows, macOS, Linux
  */
 
-import { appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from 'fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from 'fs';
 import { createHash } from 'crypto';
 import { delimiter, dirname, join, resolve, basename, relative, isAbsolute, parse, sep } from 'path';
 import { homedir } from 'os';
@@ -21,6 +21,7 @@ import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-prefl
 import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { appendRegularFile } from './lib/regular-file.mjs';
 import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
@@ -534,7 +535,7 @@ function evaluateForbiddenAgentType(toolName, data, stateDir) {
     mkdirSync(dir, { recursive: true });
     const path = join(dir, 'agent-type.jsonl');
     rotateJevLog(path, resolveJevLogMaxBytes(process.env));
-    appendFileSync(path, JSON.stringify({
+    appendRegularFile(path, JSON.stringify({
       ts: new Date().toISOString(),
       point: 'agent-type',
       ...(isJevLogContextEnabled(process.env) ? jevLogContextOf(data && typeof data === 'object' ? data : {}) : {}),
@@ -543,7 +544,7 @@ function evaluateForbiddenAgentType(toolName, data, stateDir) {
       mode,
       ...(modeRaw ? { mode_raw: modeRaw } : {}),
       decision,
-    }) + '\n', 'utf8');
+    }) + '\n');
   } catch {
     // Best-effort logging: a logging failure never affects the call.
   }
@@ -1105,7 +1106,7 @@ function recordModelRoutingOverride(stateDir, row) {
     mkdirSync(dir, { recursive: true });
     // OMC_JEV_LOG_MAX_MB rotates this file like the other Jev logs (no rotation without it).
     rotateJevLog(join(dir, 'overrides.jsonl'), resolveJevLogMaxBytes(process.env));
-    appendFileSync(join(dir, 'overrides.jsonl'), JSON.stringify({ ts: new Date().toISOString(), point: 'model-routing', ...row }) + '\n', 'utf8');
+    appendRegularFile(join(dir, 'overrides.jsonl'), JSON.stringify({ ts: new Date().toISOString(), point: 'model-routing', ...row }) + '\n');
   } catch {
     // Best-effort logging: a logging failure never affects the call.
   }
@@ -1118,7 +1119,7 @@ function recordJevForkSkipRow(data, toolInput, stateDir) {
     const dir = process.env.OMC_JEV_LOG_DIR || join(stateDir, 'jev');
     mkdirSync(dir, { recursive: true });
     rotateJevLog(join(dir, 'shadow.jsonl'), resolveJevLogMaxBytes(process.env));
-    appendFileSync(join(dir, 'shadow.jsonl'), JSON.stringify({
+    appendRegularFile(join(dir, 'shadow.jsonl'), JSON.stringify({
       ts: new Date().toISOString(),
       point: 'model-routing',
       ...(isJevLogContextEnabled(process.env) ? jevLogContextOf(data) : {}),
@@ -1126,7 +1127,7 @@ function recordJevForkSkipRow(data, toolInput, stateDir) {
       skipped: 'fork',
       ...(isJevRowTelemetryEnabled(process.env) ? JEV_ROW_NO_ANSWER : {}),
       durationMs: 0,
-    }) + '\n', 'utf8');
+    }) + '\n');
   } catch {
     // Best-effort logging: a logging failure never affects the call.
   }
@@ -3111,13 +3112,13 @@ function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
     mkdirSync(logDir, { recursive: true });
     const logPath = join(logDir, 'plan-write-guard.jsonl');
     rotateJevLog(logPath, resolveJevLogMaxBytes(process.env));
-    appendFileSync(logPath, JSON.stringify({
+    appendRegularFile(logPath, JSON.stringify({
       ts: new Date().toISOString(),
       point: 'plan-write-guard',
       ...jevLogContextOf(data),
       tool_name: toolName,
       ...row,
-    }) + '\n', 'utf8');
+    }) + '\n');
   } catch { /* logging never breaks the hook */ }
 }
 

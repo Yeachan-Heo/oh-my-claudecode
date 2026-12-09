@@ -8,6 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -111,6 +112,17 @@ function sessionStateFile(cwd: string, stateDir: string, sessionId: string, file
     else process.env.OMC_STATE_DIR = saved;
     clearWorktreeCache();
   }
+}
+
+/**
+ * The hook's Jev sweep refuses a $HOME/.omc the group can write, and HOME is `cwd` in these tests. A recursive mkdir under a
+ * 0002 umask would leave `.omc` at 0o775, so the test creates it with mode 0o700 and chmod before it writes state under it.
+ */
+function makeOmcPrivate(cwd: string): void {
+  const omc = join(cwd, ".omc");
+  if (existsSync(omc)) return;
+  mkdirSync(omc, { mode: 0o700 });
+  chmodSync(omc, 0o700);
 }
 
 describe("jev advisory points: opt-in actions", () => {
@@ -378,6 +390,7 @@ describe("jev advisory points: opt-in actions", () => {
       const sessionId = "sess-learner-block";
       const now = new Date().toISOString();
       const ralphPath = sessionStateFile(cwd, String(env.OMC_STATE_DIR), sessionId, "ralph-state.json");
+      makeOmcPrivate(cwd);
       mkdirSync(dirname(ralphPath), { recursive: true });
       writeFileSync(
         ralphPath,
@@ -500,6 +513,7 @@ describe("jev advisory points: opt-in actions", () => {
 
     function write(sessionId: string, file: string, content: Record<string, unknown>): string {
       const path = sessionStateFile(cwd, String(env.OMC_STATE_DIR), sessionId, file);
+      makeOmcPrivate(cwd);
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, JSON.stringify(content, null, 2));
       return path;

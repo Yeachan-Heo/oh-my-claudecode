@@ -13,32 +13,29 @@
 
 import { closeSync, fstatSync, lstatSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
-import { breakerSettings, grantedThisMinute, readBreaker } from '../../../scripts/lib/jev-breaker.mjs';
-import { openRegularFile, readRegularFile } from '../../../scripts/lib/regular-file.mjs';
+import { grantedThisMinute } from '../../../scripts/lib/jev-breaker.mjs';
+import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
-import { ACTIVATED_POINTS, NAMED_ONLY_POINTS, parseJevConfig, pointState, type JevConfig } from '../../hooks/jev/config.js';
+import { openRegularFile } from '../../../scripts/lib/regular-file.mjs';
+import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';
+import { NAMED_ONLY_POINTS, parseJevConfig, type JevConfig, type JevCoreConfig } from '../../hooks/jev/config.js';
+import {
+  jevEnvironment,
+  readJevLiveState,
+  readPointStates,
+  type JevPointLiveState,
+  type JevPointState,
+  type JevSettingsFile,
+} from '../../hooks/jev/live-state.js';
 import { JUDGMENT_POINTS } from '../../hooks/jev/points.js';
-import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { JEV_POINTS } from '../../../scripts/lib/jev-points.mjs';
 import type { JevPointStatus as RegistryStatus } from '../../../scripts/lib/jev-points.mjs';
-
-export type JevPointState = 'off' | 'shadow' | 'active';
 
 /** The fields of the judgment-point registry this command reads; `JEV_POINTS` has them. */
 export type JevRegistry = Readonly<Partial<Record<string, { status: RegistryStatus; calibrationModel: string }>>>;
 
 /** The calibration version the registry records when it has none. */
 export const NOT_RECORDED = 'not recorded';
-
-/**
- * The settings file the Jev variables of its env block were read from, and what was found there: `read`, `not found`
- * (no file), or `unreadable`: the file cannot be read, is not valid JSON, is not a JSON object, or its env block is present
- * and is not an object. An unreadable file leaves the configuration unknown, so the doctor stops on it (doctorJevCommand).
- */
-export interface JevSettingsFile {
-  path: string;
-  state: 'read' | 'not found' | 'unreadable';
-}
 
 export interface JevPointStatus {
   name: string;
@@ -72,6 +69,8 @@ export interface JevStatus {
   /** The directory of the Jev logs that this status reads (OMC_JEV_LOG_DIR, else state/jev under the OMC root). */
   logDir: string;
   points: JevPointStatus[];
+  /** The OMC_JEV_PROFILE value, and whether it names a known profile; null when the variable is unset. */
+  profile: { name: string; known: boolean } | null;
   breaker: {
     enabled: boolean;
     /** The open breaker and the time it closes (ISO, UTC). */
@@ -103,20 +102,29 @@ export function jevPointNames(): string[] {
   return [...declared, ...[...NAMED_ONLY_POINTS].filter((name) => !declared.includes(name))];
 }
 
-export function jevPointStates(config: JevConfig, registry: JevRegistry = JEV_POINTS): JevPointStatus[] {
-  return jevPointNames().map((name) => {
-    const entry = registry[name];
+export function jevPointStates(config: JevCoreConfig, registry: JevRegistry = JEV_POINTS): JevPointStatus[] {
+  return jevPointStatuses(readPointStates(config, jevPointNames()), registry);
+}
+
+function jevPointStatuses(points: JevPointLiveState[], registry: JevRegistry): JevPointStatus[] {
+  return points.map((point) => {
+    const entry = registry[point.name];
     return {
-      name,
-      state: pointState(name, config, ACTIVATED_POINTS),
+      name: point.name,
+      state: point.state,
       registryStatus: entry?.status ?? null,
       calibrationModel: entry?.calibrationModel ?? NOT_RECORDED,
     };
   });
 }
 
-/** The endpoint for display: the URL without user information, query or fragment. */
-export function displayEndpoint(endpoint: string): string {
+/**
+ * The endpoint for display: the URL without user information, query or fragment, or the withheld placeholder when the endpoint as
+ * written holds part of the API key. The raw text is checked before the URL is rewritten: the rewrite encodes a space as %20, so a
+ * key written with a space would not be found after it. The rewritten text is checked again by the callers (withholdKeyFragments).
+ */
+export function displayEndpoint(endpoint: string, apiKey: string | null): string {
+  if (holdsPartOfKey(endpoint, apiKey)) return withheldText(apiKey);
   try {
     const url = new URL(endpoint);
     url.username = '';
@@ -127,21 +135,6 @@ export function displayEndpoint(endpoint: string): string {
   } catch {
     return 'not a valid URL';
   }
-}
-
-/**
- * The placeholder candidates, in order of preference. A text that holds part of the API key is replaced by the first candidate
- * that holds no part of that key (withheldText). The candidates use different characters.
- */
-const WITHHELD_CANDIDATES = ['[withheld]', '***'];
-
-/**
- * What a text that holds part of the API key shows in place of it: the first candidate that holds no part of the key, or the
- * empty text when none does. The empty text is reachable only when the threshold of holdsPartOfKey changes: at 8 characters, a
- * key that holds '***' is shorter than 8 characters, and no such key holds '[withheld]', so one candidate is always free.
- */
-export function withheldText(apiKey: string | null): string {
-  return WITHHELD_CANDIDATES.find((candidate) => !holdsPartOfKey(candidate, apiKey)) ?? '';
 }
 
 /** The text as it may be shown: the text itself, or the placeholder when it holds part of the API key. */
@@ -215,78 +208,6 @@ export function shownLine(line: string, apiKey: string | null): string {
 export function keyCheckedWarning(env: NodeJS.ProcessEnv): (message: string) => void {
   const apiKey = env.TYPESAFE_API_KEY || null;
   return (message) => console.warn(shownUnlessKey(message, apiKey));
-}
-
-/**
- * Whether `text` holds part of the API key: a run of 8 of its characters, with white space and control characters removed
- * first, so a key split by them is still found. A key shorter than 8 characters is held only as a whole word: its characters
- * in order, with white space and control characters allowed between any two of them, the word boundaries checked on `text` as
- * it is, so a key split by white space is held wherever it stands in the line. A blank key holds nothing.
- */
-export function holdsPartOfKey(text: string, apiKey: string | null): boolean {
-  const key = (apiKey ?? '').replace(/[\s\p{Cc}]+/gu, '');
-  if (key === '') return false;
-  if (key.length < 8) {
-    // The characters of the key in order, with white space and control characters allowed between any two of them, so 'ok model'
-    // printed as 'ok   model', or 'x ab c', is held. The word boundaries are checked on the text as it is, not on the text with
-    // its white space removed, so a word that merely contains the key is shown.
-    const pattern = Array.from(key, (char) => char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[\\s\\p{Cc}]*');
-    return new RegExp(`(?<![\\p{L}\\p{N}])${pattern}(?![\\p{L}\\p{N}])`, 'u').test(text);
-  }
-  const squeezed = text.replace(/[\s\p{Cc}]+/gu, '');
-  const size = Math.min(8, key.length);
-  for (let start = 0; start + size <= key.length; start += 1) {
-    if (squeezed.includes(key.slice(start, start + size))) return true;
-  }
-  return false;
-}
-
-/**
- * The variables taken from the env block: TYPESAFE_API_KEY, every OMC_JEV* name, and the two variables outside the Jev
- * names that place the OMC root of a Jev directory: OMC_STATE_DIR (the centralized root) and OMC_DISABLE_MULTIREPO (the
- * switch that turns off the workspace marker the root is taken from). The log directory is state/jev under that root (getOmcRoot).
- */
-function isSettingsEnvName(name: string): boolean {
-  return name === 'TYPESAFE_API_KEY' || name === 'OMC_STATE_DIR' || name === 'OMC_DISABLE_MULTIREPO' || name.startsWith('OMC_JEV');
-}
-
-/** A JSON object: not null and not an array. The settings file and its env block must both have this shape. */
-function isJsonObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-/**
- * The environment the Jev commands read: the process environment first, then the variables of the env block of the
- * settings file (settings.json in the Claude Code configuration directory, the file the rest of the CLI reads; see
- * isSettingsEnvName). A variable the process environment sets to a non-empty value keeps it; an unset or empty one
- * takes the settings value. The Jev commands pass this merged environment to parseJevConfig, which the TypeScript hooks
- * call with the process environment. Project settings (.claude/settings.json) are not read. A settings file that is not a JSON object, or
- * whose env block is present and not an object, is unreadable: none of its variables are read, and its state says so.
- */
-export function jevEnvironment(
-  processEnv: NodeJS.ProcessEnv,
-  settingsPath: string = join(getClaudeConfigDir(), 'settings.json'),
-): { env: NodeJS.ProcessEnv; settingsFile: JevSettingsFile } {
-  let block: Record<string, unknown> = {};
-  let state: JevSettingsFile['state'] = 'read';
-  try {
-    const settings: unknown = JSON.parse(readRegularFile(settingsPath));
-    if (!isJsonObject(settings)) {
-      state = 'unreadable';
-    } else if (settings.env !== undefined) {
-      const envBlock = settings.env;
-      if (isJsonObject(envBlock)) block = envBlock;
-      else state = 'unreadable';
-    }
-  } catch (error) {
-    state = (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'not found' : 'unreadable';
-  }
-  const env: NodeJS.ProcessEnv = { ...processEnv };
-  for (const [name, value] of Object.entries(block)) {
-    if (!isSettingsEnvName(name) || (typeof value !== 'string' && typeof value !== 'number')) continue;
-    if (env[name] === undefined || env[name] === '') env[name] = String(value);
-  }
-  return { env, settingsFile: { path: settingsPath, state } };
 }
 
 function parseRow(line: string): LogRow | undefined {
@@ -430,23 +351,26 @@ export function collectJevStatus(
   settingsFile: JevSettingsFile | null = null,
 ): JevStatus {
   const config = parseJevConfig(env, keyCheckedWarning(env));
-  const points = jevPointStates(config, registry);
+  const live = readJevLiveState(env, config, jevPointNames(), now);
+  const points = jevPointStatuses(live.points, registry);
   const state = points.reduce<JevPointState>((top, point) => (STATE_RANK[point.state] > STATE_RANK[top] ? point.state : top), 'off');
-  const settings = breakerSettings(env, config.endpoint, config.apiKey);
-  const open = readBreaker(settings, now);
+  const settings = live.breaker;
+  const open = live.open;
   const limit = settings?.maxRpm;
   const { served, failed } = findLastRows(config.logDir);
   const status: JevStatus = {
     state,
-    reason: state === 'off' ? offReason(config) : null,
+    reason: state === 'off' ? offReason(config, env) : null,
     apiKey: config.apiKey === null ? 'missing' : 'set',
-    endpoint: displayEndpoint(config.endpoint),
+    endpoint: displayEndpoint(config.endpoint, config.apiKey),
     model: {
       requested: config.model,
+      // servedModelForLog checks the name against the key before it cuts it, so a row that the log path did not write is checked too.
       lastServed: served ? { ts: String(served.ts ?? ''), model: servedModelForLog(String(served.model), env) ?? '' } : null,
     },
     logDir: config.logDir,
     points,
+    profile: config.profile === null ? null : { name: config.profile, known: config.profileKnown },
     breaker: {
       enabled: settings?.breaker === true,
       open: open ? { until: new Date(open.until).toISOString(), reason: open.reason } : null,
@@ -458,10 +382,13 @@ export function collectJevStatus(
   return withholdKeyFragments(status, config.apiKey);
 }
 
-function offReason(config: JevConfig): string {
+/** The key the status and the doctor name when TYPESAFE_API_KEY is set to an empty value: the empty value stays, and it hides any key of the settings. */
+export const EMPTY_KEY_TEXT = 'TYPESAFE_API_KEY is set but empty: the empty value hides any key of the settings';
+
+function offReason(config: JevConfig, env: NodeJS.ProcessEnv): string {
   if (config.masterOff) return 'OMC_JEV=off';
-  if (config.apiKey === null) return 'TYPESAFE_API_KEY is not set';
-  return 'no point is enabled (set OMC_JEV)';
+  if (config.apiKey === null && !isLoopbackJevEndpoint(config.endpoint)) return env.TYPESAFE_API_KEY === '' ? EMPTY_KEY_TEXT : 'TYPESAFE_API_KEY is not set';
+  return 'no point is enabled (set OMC_JEV or OMC_JEV_PROFILE)';
 }
 
 /**
@@ -471,6 +398,12 @@ function offReason(config: JevConfig): string {
 function registryColumn(point: JevPointStatus): string {
   if (point.registryStatus === 'retired') return point.state === 'shadow' || point.state === 'active' ? 'retired, enabled' : 'retired';
   return point.registryStatus ?? 'not in the registry';
+}
+
+/** The profile as text: its name, marked when it names no known profile (then ignored), or none when the variable is unset. */
+function profileText(profile: JevStatus['profile']): string {
+  if (profile === null) return 'none';
+  return profile.known ? profile.name : `${profile.name} (unknown, ignored)`;
 }
 
 /** The status as text. `apiKey` is the key the status was read with; each line is checked against it as printed. */
@@ -485,6 +418,7 @@ export function renderJevStatus(status: JevStatus, apiKey: string | null = null)
     `Endpoint: ${status.endpoint}`,
     `Model: ${status.model.requested}${served ? `; last served: ${served.model} at ${served.ts}` : '; no served model in the log'}`,
     `Log directory: ${status.logDir}`,
+    `Profile: ${profileText(status.profile)}`,
     'Points (state, registry status):',
     ...status.points.map((point) => `  ${point.name.padEnd(width)}  ${point.state.padEnd(6)}  ${registryColumn(point)}`),
     status.breaker.enabled

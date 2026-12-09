@@ -1431,6 +1431,7 @@ Examples:
       verbose: !options.quiet,
       skipClaudeCheck: true,
       forceHooks: !!options.forceHooks,
+      skipHooks: !!options.skipHooks,
       noPlugin: useLocalBundledSkills,
       pluginDirMode,
     });

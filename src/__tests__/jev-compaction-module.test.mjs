@@ -1,4 +1,4 @@
-/* global setTimeout, clearTimeout, performance */
+/* global setTimeout, clearTimeout, performance, URL */
 /**
  * Tests for hooks/jev-compaction.mjs, the Claude Code hooks module of the named-only Jev point
  * `compaction`.
@@ -25,6 +25,9 @@ import { boundExcerpts as tsBoundExcerpts, excerptCharsFor, parseJevConfig } fro
 import { JUDGMENT_POINTS } from '../hooks/jev/points.ts';
 import { apiOf, assistantRow, frozen, hostUsage, jevAnswers, ownerRow, para, pastedTag, until, withRows, conversation as tailConversation } from './jev-compaction-tail-harness.mjs';
 import { JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS } from '../../scripts/lib/jev-points.mjs';
+import { jevEnvironmentFromSettings } from '../hooks/jev/live-state.ts';
+import { collectJevStatus, displayEndpoint } from '../cli/commands/jev-status.ts';
+import { diagnoseJev } from '../cli/commands/doctor-jev.ts';
 
 const DEFAULT_EXCERPT_CHARS = POINT_DEFAULT_EXCERPT_CHARS.compaction;
 const QUESTION_INSTRUCTIONS = JEV_POINTS.compaction.variants.hook.main.instructions;
@@ -2866,6 +2869,40 @@ describe('jev-compaction module: mirrors and mods API', () => {
     expect(pointMode('compaction:off,compaction:active', 'k')).toBe('active');
   });
 
+  it('pointMode with an endpoint matches parseJevEnv: a literal loopback endpoint enables the point without a key', () => {
+    for (const endpoint of ['http://127.0.0.1:9/v1', 'http://[::1]:9/v1', 'http://localhost:9/v1', undefined]) {
+      for (const value of ['compaction:active', 'compaction', 'all:active', 'compaction:off', 'off']) {
+        for (const key of [undefined, 'k']) {
+          const env = { OMC_JEV: value, TYPESAFE_API_KEY: key, OMC_JEV_ENDPOINT: endpoint };
+          expect(pointMode(value, key, endpoint), `${endpoint} / ${value} / ${key}`).toBe(parseJevEnv('compaction', env));
+        }
+      }
+    }
+    expect(pointMode('compaction:active', undefined, 'http://127.0.0.1:9/v1')).toBe('active');
+    expect(pointMode('compaction:active', undefined, 'http://localhost:9/v1')).toBe('off');
+    expect(pointMode('compaction:active', undefined)).toBe('off');
+  });
+
+  it('sends no Authorization header to a literal loopback endpoint, with or without a key; localhost with a key gets it', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    for (const env of [
+      { OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: LOOPBACK, HOME: '/home/u' },
+      { OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: LOOPBACK, TYPESAFE_API_KEY: 'test-key', HOME: '/home/u' },
+    ]) {
+      const { calls } = await compactOnce(conversation(300, { chars: 400 }), { env });
+      expect(calls.fetch.length).toBeGreaterThan(0);
+      for (const call of calls.fetch) {
+        expect(call.url).toBe(LOOPBACK);
+        expect(call.init.headers).not.toHaveProperty('authorization');
+      }
+    }
+    const local = await compactOnce(conversation(300, { chars: 400 }), { env: { OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: 'http://localhost:9/v1/systemone', TYPESAFE_API_KEY: 'test-key', HOME: '/home/u' } });
+    expect(local.calls.fetch.length).toBeGreaterThan(0);
+    expect(local.calls.fetch[0].init.headers.authorization).toBe('Bearer test-key');
+    const noKeyLocal = await compactOnce(conversation(30), { env: { OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: 'http://localhost:9/v1/systemone', HOME: '/home/u' } });
+    expect(noKeyLocal.calls.fetch).toHaveLength(0);
+  }, 60000);
+
   it('the question is the registry\'s compaction question; boundExcerpts matches config.ts', () => {
     const [question] = Object.values(JUDGMENT_POINTS.compaction.questions[0]);
     expect(question.type).toBe('score');
@@ -2873,6 +2910,15 @@ describe('jev-compaction module: mirrors and mods API', () => {
     expect(QUESTION_CRITERIA).toEqual(Object.values(question.criteria));
     const sample = { a: 'x'.repeat(30), b: ['y'.repeat(5), 'z'.repeat(40), 7, null], c: { d: 'w'.repeat(12), e: true } };
     for (const max of [1, 10, 50]) expect(boundExcerpts(sample, max)).toEqual(tsBoundExcerpts(sample, max));
+    // State keys from data: a key such as __proto__ is an own key of both copies, with its bounded value.
+    const named = JSON.parse('{"__proto__":{"text":"abcdef"},"constructor":"ghijkl","toString":["mnopqr"],"hasOwnProperty":"stuvwx"}');
+    for (const max of [3, 50]) {
+      const ours = boundExcerpts(named, max);
+      const theirs = tsBoundExcerpts(named, max);
+      expect(Object.keys(ours)).toEqual(['__proto__', 'constructor', 'toString', 'hasOwnProperty']);
+      expect(Object.keys(theirs)).toEqual(['__proto__', 'constructor', 'toString', 'hasOwnProperty']);
+      expect(JSON.stringify(ours)).toBe(JSON.stringify(theirs));
+    }
   });
 
   it('masks common secrets', () => {
@@ -2902,8 +2948,8 @@ describe('jev-compaction module: mirrors and mods API', () => {
     const envReads = [...source.matchAll(/\$\.env\.get\(([^)]*)\)/g)].map((m) => m[1].trim());
     expect(envReads.length).toBeGreaterThan(5);
     for (const arg of envReads) expect(arg).toMatch(/^'[A-Z_]+'$/);
-    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs']);
-    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
+    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs']);
+    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
     expect(source).not.toMatch(/\bimport\s*\(|\brequire\s*\(|\bprocess\.(?:env|argv|cwd|exit|platform)\b/);
     expect(source).not.toMatch(/\$\.ui\.log\s*\(|\$\.clock\.sleep\s*\(/);
   });
@@ -2957,6 +3003,175 @@ describe('jev-compaction module: settings fallback for the options of the stages
   const READ_BEFORE = ['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME'];
   const configFor = (env, settingsEnv) => { const fake = fakeDollar({ env, settingsEnv }); return readConfig(fake.$).then((cfg) => ({ cfg, calls: fake.calls })); };
 
+  it('the shared breaker of a literal loopback endpoint with no key is the directory breakerSettings gives for that endpoint, and differs from the keyed one', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    const breaker = { OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: '/home/u/jev-breaker-test' };
+    const { cfg } = await configFor({ OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: LOOPBACK, HOME: '/home/u', ...breaker });
+    expect(cfg.mode).toBe('active');
+    expect(cfg.key).toBeUndefined();
+    expect(cfg.shared).toMatchObject({ breaker: true });
+    expect(cfg.shared.dir).toBe(breakerSettings(breaker, LOOPBACK, undefined).dir);
+    expect(cfg.shared.dir).toBe(breakerSettings(breaker, LOOPBACK, '').dir);
+    const keyed = await configFor({ OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: LOOPBACK, TYPESAFE_API_KEY: 'test-key', HOME: '/home/u', ...breaker });
+    expect(keyed.cfg.shared.dir).not.toBe(cfg.shared.dir);
+    expect(keyed.cfg.shared.dir).toBe(breakerSettings(breaker, LOOPBACK, 'test-key').dir);
+  });
+
+  it('a blank key with the loopback endpoint only in settings: the point is on and the requests go to that endpoint with no key', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    const blank = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: '', HOME: '/home/u' };
+    // The settings hold a key as well: a blank key in the process environment stays blank, so no key is sent.
+    const settingsEnv = { OMC_JEV_ENDPOINT: LOOPBACK, TYPESAFE_API_KEY: 'k' };
+    const { cfg } = await configFor(blank, settingsEnv);
+    expect(cfg.mode).toBe('active');
+    expect(cfg.endpoint).toBe(LOOPBACK);
+    expect(cfg.key).toBe('');
+    const { calls } = await compactOnce(conversation(300, { chars: 400 }), { env: blank, settingsEnv });
+    expect(calls.fetch.length).toBeGreaterThan(0);
+    for (const call of calls.fetch) {
+      expect(call.url).toBe(LOOPBACK);
+      expect(call.init.headers).not.toHaveProperty('authorization');
+    }
+  });
+
+  it('a blank key keeps the endpoint rule: a remote endpoint in settings or none at all is off, and the endpoint in the process environment wins over the settings', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    const REMOTE = 'https://api.typesafe.ai/v1/systemone';
+    const blank = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: '', HOME: '/home/u' };
+    // A blank key reads the settings for the endpoint (one read), and a remote endpoint or none stays off.
+    const remote = await configFor(blank, { OMC_JEV_ENDPOINT: REMOTE });
+    expect(remote.cfg.mode).toBe('off');
+    expect(remote.calls.settings).toBe(1);
+    const none = await configFor(blank);
+    expect(none.cfg.mode).toBe('off');
+    expect(none.calls.settings).toBe(1);
+    const fromProcess = await configFor({ ...blank, OMC_JEV_ENDPOINT: LOOPBACK }, { OMC_JEV_ENDPOINT: REMOTE });
+    expect(fromProcess.cfg.mode).toBe('active');
+    expect(fromProcess.cfg.endpoint).toBe(LOOPBACK);
+  });
+
+  it('a blank OMC_JEV in the process takes the activation from the settings', async () => {
+    const { cfg } = await configFor({ OMC_JEV: '', TYPESAFE_API_KEY: 'k', HOME: '/home/u' }, { OMC_JEV: 'compaction:active' });
+    expect(cfg.mode).toBe('active');
+  });
+
+  it('an endpoint only in the settings is the target of the requests, with the key and the activation in the process', async () => {
+    const REMOTE = 'https://gateway.example/v1/systemone';
+    const env = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', HOME: '/home/u' };
+    const settingsEnv = { OMC_JEV_ENDPOINT: REMOTE };
+    const { cfg } = await configFor(env, settingsEnv);
+    expect(cfg.endpoint).toBe(REMOTE);
+    const { calls } = await compactOnce(conversation(300, { chars: 400 }), { env, settingsEnv });
+    expect(calls.fetch.length).toBeGreaterThan(0);
+    for (const call of calls.fetch) {
+      expect(call.url).toBe(REMOTE);
+      expect(call.init.headers.authorization).toBe('Bearer test-key');
+    }
+  });
+
+  it('a blank endpoint in the process takes the endpoint from the settings, and a loopback one gets no key', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    const env = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k', OMC_JEV_ENDPOINT: '', HOME: '/home/u' };
+    const settingsEnv = { OMC_JEV_ENDPOINT: LOOPBACK };
+    const { cfg } = await configFor(env, settingsEnv);
+    expect(cfg.endpoint).toBe(LOOPBACK);
+    const { calls } = await compactOnce(conversation(300, { chars: 400 }), { env, settingsEnv });
+    expect(calls.fetch.length).toBeGreaterThan(0);
+    for (const call of calls.fetch) {
+      expect(call.url).toBe(LOOPBACK);
+      expect(call.init.headers).not.toHaveProperty('authorization');
+    }
+  });
+
+  it('a blank option takes the settings value also when the breaker variables stand in the process', async () => {
+    // The endpoint is in the process, so the first read is not due: only the second read can fill the blank options.
+    const breakerInProcess = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k', OMC_JEV_ENDPOINT: 'https://gateway.example/v1/systemone', HOME: '/home/u', OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '10' };
+    const model = await configFor({ ...breakerInProcess, OMC_JEV_MODEL: '' }, { OMC_JEV_MODEL: 'jev-2026.2' });
+    expect(model.cfg.model).toBe('jev-2026.2');
+    const blocks = await configFor({ ...breakerInProcess, OMC_JEV_COMPACT_BLOCKS: '' }, { OMC_JEV_COMPACT_BLOCKS: 'active' });
+    expect(blocks.cfg.blocks).toBe('active');
+  });
+
+  it('reads the settings once per config, also when the mode and an option both need them', async () => {
+    // The endpoint and the model are missing from the process: the mode needs the first round, the model the second one. One read serves both.
+    const on = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k', HOME: '/home/u' };
+    const settingsEnv = { OMC_JEV_ENDPOINT: 'https://gateway.example/v1/systemone', OMC_JEV_MODEL: 'jev-2026.2' };
+    const unset = await configFor(on, settingsEnv);
+    expect(unset.calls.settings).toBe(1);
+    expect(unset.cfg.endpoint).toBe('https://gateway.example/v1/systemone');
+    expect(unset.cfg.model).toBe('jev-2026.2');
+    const blank = await configFor({ ...on, OMC_JEV_ENDPOINT: '', OMC_JEV_MODEL: '' }, settingsEnv);
+    expect(blank.calls.settings).toBe(1);
+    expect(blank.cfg.endpoint).toBe('https://gateway.example/v1/systemone');
+    expect(blank.cfg.model).toBe('jev-2026.2');
+  });
+
+  it('a settings read that rejects is not repeated: the mode and the endpoint stand in the process, and nothing is filled from the settings', async () => {
+    const env = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k', OMC_JEV_ENDPOINT: '', HOME: '/home/u' };
+    const fake = fakeDollar({ env, settingsEnv: { OMC_JEV_ENDPOINT: 'https://gateway.example/v1/systemone', OMC_JEV_MODEL: 'jev-2026.2' } });
+    fake.$.settings.read = async () => { fake.calls.settings++; throw new Error('settings unreadable'); };
+    const cfg = await readConfig(fake.$);
+    expect(fake.calls.settings).toBe(1);
+    expect(cfg.mode).toBe('active');
+    expect(cfg.key).toBe('k');
+    expect(cfg.endpoint).toBe('https://api.typesafe.ai/v1/systemone');
+    expect(cfg.model).toBe('jev-latest');
+  });
+
+  it('the endpoint the status, the doctor and the hook show is the same for each settings and process combination', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    const GATEWAY = 'https://gateway.example/v1/systemone';
+    const KEY = 'parity-key-9f3a7c21';
+    const NOW = Date.parse('2026-12-07T09:00:00.000Z');
+    const ON = { OMC_JEV: 'compaction:active', HOME: '/home/u' };
+    const cases = [
+      [{ ...ON, TYPESAFE_API_KEY: KEY }, { OMC_JEV_ENDPOINT: GATEWAY }],
+      [{ ...ON, TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: '' }, { OMC_JEV_ENDPOINT: GATEWAY }],
+      [{ ...ON, TYPESAFE_API_KEY: KEY, OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '10' }, { OMC_JEV_ENDPOINT: GATEWAY }],
+      [{ ...ON, TYPESAFE_API_KEY: '' }, { OMC_JEV_ENDPOINT: LOOPBACK }],
+      [{ ...ON, TYPESAFE_API_KEY: '', OMC_JEV_ENDPOINT: '' }, { OMC_JEV_ENDPOINT: LOOPBACK, TYPESAFE_API_KEY: KEY }],
+      [{ ...ON, TYPESAFE_API_KEY: KEY }, {}],
+      // the endpoint in the process differs from the one in the settings: the process wins
+      [{ ...ON, TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: LOOPBACK }, { OMC_JEV_ENDPOINT: GATEWAY }],
+      // a loopback endpoint in the process and the key only in the settings: the key is filled, and the doctor probe sends no key to the loopback address
+      [{ ...ON, OMC_JEV_ENDPOINT: LOOPBACK }, { TYPESAFE_API_KEY: KEY }],
+      // the key and the endpoint only in the settings
+      [{ ...ON }, { TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: GATEWAY }],
+      // an empty value in the settings: an empty endpoint falls back to the default one
+      [{ ...ON, TYPESAFE_API_KEY: KEY }, { OMC_JEV_ENDPOINT: '' }],
+      // an empty key in the settings: the key stays missing, and the remote endpoint with no key sends nothing
+      [{ ...ON }, { TYPESAFE_API_KEY: '', OMC_JEV_ENDPOINT: GATEWAY }],
+    ];
+    for (const [processEnv, settingsEnv] of cases) {
+      const { cfg } = await configFor(processEnv, settingsEnv);
+      const tsEnv = jevEnvironmentFromSettings(processEnv, { env: settingsEnv });
+      const probes = [];
+      const checks = await diagnoseJev(tsEnv, async (url, init) => { probes.push({ url, init }); throw new Error('no network in the test'); });
+      const status = collectJevStatus(tsEnv, NOW);
+      expect(status.endpoint).toBe(displayEndpoint(cfg.endpoint));
+      expect(status.apiKey).toBe(cfg.key ? 'set' : 'missing');
+      expect(checks.find((check) => check.id === 'endpoint').message).toBe(displayEndpoint(cfg.endpoint));
+      const sent = checks.find((check) => check.id === 'probe').status !== 'skip';
+      expect(probes.map((probe) => probe.url)).toEqual(sent ? [cfg.endpoint] : []);
+      // The key goes to a remote endpoint only: a literal loopback address gets none, whichever side the key came from.
+      const loopback = ['127.0.0.1', '[::1]'].includes(new URL(cfg.endpoint).hostname);
+      for (const probe of probes) {
+        if (loopback) expect(JSON.stringify(probe.init.headers)).not.toContain(KEY);
+        else expect(probe.init.headers.Authorization).toBe(`Bearer ${KEY}`);
+      }
+    }
+  });
+
+  it('a blank key is not filled from the settings: a key held only in the settings, with no endpoint, is off and sends nothing', async () => {
+    const blank = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: '', HOME: '/home/u' };
+    const settingsEnv = { TYPESAFE_API_KEY: 'k' };
+    const { cfg } = await configFor(blank, settingsEnv);
+    expect(cfg.key).toBe('');
+    expect(cfg.mode).toBe('off');
+    const { calls } = await compactOnce(conversation(300, { chars: 400 }), { env: blank, settingsEnv });
+    expect(calls.fetch).toHaveLength(0);
+  });
+
   it('blockTraces (the lines of moved blocks read as traces by the long replies, the direct replies, the estimate and the words of the user) is on only for the blocks switch active with the point active', async () => {
     const point = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key' };
     const traces = async (env) => { const { cfg } = await configFor(env); expect(cfg.rates.blockTraces).toBe(cfg.blockTraces); return cfg.blockTraces; };
@@ -2988,16 +3203,18 @@ describe('jev-compaction module: settings fallback for the options of the stages
     expect(field(both.cfg), 'from the environment').not.toEqual(expected);
   });
 
-  it('keeps the older options as they were: the extra read fills only the options of the stages', async () => {
+  it('an unset variable the process leaves out takes the settings value with the key and the activation in the process, the endpoint included', async () => {
     const { cfg } = await configFor(GATES, { OMC_JEV_COMPACT_TOAST: '1', OMC_JEV_COMPACT_AT_PERCENT: '10', OMC_JEV_ENDPOINT: 'https://example.test/x', OMC_JEV_COMPACT_PRIVATE_PATHS: '/secret', OMC_JEV_COMPACT_AGENT_TRIM: '1' });
-    expect(cfg).toMatchObject({ toast: false, atPercent: undefined, endpoint: expect.not.stringContaining('example.test'), privatePaths: [], agentTrim: true });
+    expect(cfg).toMatchObject({ toast: true, endpoint: 'https://example.test/x', privatePaths: ['/secret'], agentTrim: true });
+    expect(cfg.atPercent).toBeDefined();
   });
 
   it('reads the settings only while the point is on, and not at all when every option is in the process environment', async () => {
     const off = await configFor({ ...GATES, OMC_JEV: 'off' }, { OMC_JEV_COMPACT_AGENT_TRIM: '1' });
     expect(off.calls.settings).toBe(0);
     expect(off.cfg.agentTrim).toBe(false);
-    const every = Object.fromEntries(OPTIONS.map((o) => [o[0], '0']));
+    // Every variable readConfig reads is in the process environment (the options and the rest), so no settings read is due.
+    const every = Object.fromEntries([...OPTIONS.map((o) => o[0]), ...READ_BEFORE].filter((name) => !(name in GATES)).map((name) => [name, '0']));
     const full = await configFor({ ...GATES, ...every }, { OMC_JEV_COMPACT_AGENT_TRIM: '1' });
     expect(full.calls.settings).toBe(0);
     expect(full.cfg.agentTrim).toBe(false);
@@ -3477,6 +3694,20 @@ describe('jev-compaction module: refused batches, unrated results, well-formed b
     expect(Date.now() - t1).toBeLessThan(1500);
   });
 
+  it('a score that is a boolean or outside 0-3 leaves its result unrated: only the numbers in range are answers', async () => {
+    const scores = new Map();
+    const answers = (body) => Object.fromEntries(Object.keys(body.questions).map((q, k) => {
+      const score = [4, true, 3][k % 3];
+      scores.set(q, score);
+      return [q, { type: 'score', score, confidence: 0.9 }];
+    }));
+    const run = await compactOnce(conversation(30, { chars: 600 }), { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_TARGET: '0.2' }, respond: (body) => okResponse({ answers: answers(body) }) });
+    const threes = [...scores.values()].filter((s) => s === 3).length;
+    expect(threes).toBeGreaterThan(0);
+    expect(threes).toBeLessThan(scores.size);
+    expect(run.records()[0]).toMatchObject({ asked: scores.size, answered: threes, unanswered: scores.size - threes });
+  });
+
   it('an answer that lacks some of the asked results leaves them unrated: they may be kept short, the rated-0 ones are traces', async () => {
     const answers = (body) => Object.fromEntries(Object.keys(body.questions).filter((q, k) => k % 2 === 0).map((q) => [q, { type: 'score', score: 0, confidence: 0.9 }]));
     const run = await compactOnce(conversation(30, { chars: 600 }), { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_TARGET: '0.2' }, respond: (body) => okResponse({ answers: answers(body) }) });
@@ -3910,6 +4141,17 @@ describe('jev-compaction module: pasted text (OMC_JEV_COMPACT_PASTES)', () => {
     expect(userRow(run.out, OUTSIDE).text).toBe(text);
     expect(run.written).toHaveLength(0);
     expect(run.record.pastes).toMatchObject({ asked: 1, yes: 0, moved: 0, installed: false });
+  });
+
+  it('reads a boolean Noul as 1 for yes and 0 for no, and moves the tag by it like any probability', async () => {
+    const text = `${OUTSIDE} ${sized(3000)}`;
+    const yes = await compactPastes(withPastes([text]), { jev: jevSays(true) });
+    expect(yes.record.pastes).toMatchObject({ yes: 1, no: 0, moved: 1 });
+    expect(yes.record.pastes.answers).toMatchObject([{ p: 1 }]);
+    const no = await compactPastes(withPastes([text]), { jev: jevSays(false) });
+    expect(no.record.pastes).toMatchObject({ yes: 0, no: 1, unanswered: 0, moved: 0 });
+    expect(no.record.pastes.answers).toMatchObject([{ p: 0 }]);
+    expect(userRow(no.out, OUTSIDE).text).toBe(text);
   });
 
   it('moves a tag at 0.7 and keeps it when the request fails or times out', async () => {
@@ -5307,6 +5549,49 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
       await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages: conversation(30) }), summaryNext());
       const compacts = fake.records().filter((r) => r.event === 'compact');
       expect(compacts[compacts.length - 1], 'the next compaction runs under the cap and the minute as they stand after the releases').toMatchObject({ result: 'jev' });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    }
+  }, 20000);
+
+  it('with the limit 1 and a literal loopback endpoint with no key: the requests go out one at a time with no Authorization header, and the three that expire in the queue give their RPM grant back', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'jev-compaction-loopback-queued-'));
+    const diskPrefix = tmp.replace(/\\/g, '/');
+    try {
+      const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+      const dir = `${diskPrefix}/loopback-queued`;
+      const settings = breakerSettings({ OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir }, LOOPBACK, undefined);
+      // No key variable: the endpoint is literal loopback, so the module sends with no key and the limit still holds one request at a time.
+      const env = { ...LIMIT1, TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: LOOPBACK, OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir, OMC_JEV_MAX_RPM: '5' };
+      const handlers = load();
+      const t = { started: 0 };
+      let release;
+      const messages = conversation(160, { chars: 600 });
+      const fake = fakeDollar({
+        env, diskPrefix, messages,
+        respond: async (body) => {
+          t.started++;
+          if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+          return okResponse({ answers: jevAnswers(body) });
+        },
+      });
+      const clock = dueClock(fake);
+      const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 3, 10000), 'one request goes out and three wait for the slot').toBe(true);
+      await expireQueue(clock, run);
+      const record = fake.records().find((r) => r.event === 'compact');
+      expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 4, requests_ok: 0 }); // one request went out, three expired in the queue
+      release(); // the late answer of the request that went out is dropped
+      await flush();
+      expect(fake.calls.fetch.length).toBeGreaterThan(0);
+      for (const call of fake.calls.fetch) {
+        expect(call.url).toBe(LOOPBACK);
+        expect(call.init.headers, 'no key is sent to a literal loopback endpoint').not.toHaveProperty('authorization');
+      }
+      // The three queue expirations gave their reservations back: the minute of RPM holds the grant of the sent request only.
+      const granted = () => (existsSync(settings.dir) ? readdirSync(settings.dir).filter((n) => n.startsWith('rpm-'))
+        .map((n) => readFileSync(join(settings.dir, n), 'utf8')).reduce((sum, text) => sum + grantedOf(text), 0) : 0);
+      expect(granted(), 'the minute of RPM holds the slot of the sent request only').toBe(1);
     } finally {
       rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
     }

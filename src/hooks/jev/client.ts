@@ -7,6 +7,7 @@
  * Throws JevClientError on any failure; the resolver catches and degrades.
  */
 
+import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import type { JevAnswer, JevQuestionDef, JevQuestions, JevResponse } from './types.js';
 import { NOUL_YES_THRESHOLD, noulIsYes } from '../../../scripts/lib/jev-answers.mjs';
 
@@ -42,7 +43,8 @@ export class JevClientError extends Error {
 
 export interface JevClientOptions {
   endpoint: string;
-  apiKey: string;
+  /** Null only for a literal loopback endpoint, which takes no key; the key is never sent to one. */
+  apiKey: string | null;
   timeoutMs: number;
   /**
    * Opt-in shared breaker: for a 429, called with the Retry-After header; when it
@@ -79,9 +81,11 @@ export async function queryJev(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${options.apiKey}`,
+        ...(options.apiKey !== null && !isLoopbackJevEndpoint(options.endpoint) ? { Authorization: `Bearer ${options.apiKey}` } : {}),
       },
       body: JSON.stringify({ state, questions: serializeQuestions(questions), model: options.model ?? JEV_MODEL }),
+      // 'manual' hands back a 3xx reply, which is not ok: it fails the request (HTTP <status>) and is never followed to another address.
+      redirect: 'manual',
       signal: controller.signal,
     }), timeoutPromise]);
     responded = true;
@@ -159,7 +163,8 @@ type WireQuestion = Omit<JevQuestionDef, 'criteria'> & { criteria: Record<string
  * index. `choice` and `noul` take the map unchanged.
  */
 export function serializeQuestions(questions: JevQuestions): Record<string, WireQuestion> {
-  const out: Record<string, WireQuestion> = {};
+  // Question names are keys from data: no prototype, so a name such as __proto__ is an entry of its own.
+  const out: Record<string, WireQuestion> = Object.create(null);
   for (const [name, question] of Object.entries(questions)) {
     out[name] = question.type === 'score'
       ? { ...question, criteria: Object.values(question.criteria) }
