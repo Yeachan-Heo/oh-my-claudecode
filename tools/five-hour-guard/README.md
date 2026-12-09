@@ -193,6 +193,7 @@ The 57 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
   not a behavior of the tool.
 - **File names with `|` or `>`** (3 words of two loops): Windows forbids both characters in a file name, so `|audit`, `>audit` and the bare `|` are not made there; the other operator words run.
 - **A `\u` escape in a Bash quote** (1 word of a loop): Bash makes it in its own locale, which is not UTF-8 on the Windows runner; the byte escape of the same word runs.
+- **File names with a newline or a backslash** (2 words of a loop): Windows takes neither in a file name, and a backslash is its separator.
 - **Windows-only tests of the drive letter, the Git Bash form and the `;` separator of a PATH** (`it.skipIf(!IS_WINDOWS)`, 6 tests).
 - **Not skipped, still failing on Windows** (1 test of the guard file, one case in it): the variable case that a command of another hook
   builds (`DIR=...; cd "$DIR" && PATH=$DIR audit`) with the log file as the `audit` file. Windows does not treat a file without an

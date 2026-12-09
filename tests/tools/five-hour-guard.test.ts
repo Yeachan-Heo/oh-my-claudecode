@@ -8,7 +8,7 @@ import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSyn
 import { delimiter, relative } from 'node:path';
 import {
   ENV, CONFIG_DIR, HOME_DIR, ENTRY_MODULE, join, GUARD, HOOK, SETTINGS_TOOL, UNIT, PYBIN, generatedCommand, HAS_PYTHON3, IS_WINDOWS, cleanup, fixture, hookHeld, hookInput, hookPasses, now, pauseDoc,
-  readJson, readText, runPyCode, runSync, native as nativePath, pathEntry, shellQuote, sleep, SLOT_HOLD, SLOTS_LIB, spawnPy, spawnPyCode, startHook, waitFor, writeCache, writeCacheFull, writeGoldenCache, writePause, writePauseV3, writeTranscript, GOLDEN, type Fixture, type Proc,
+  readJson, readText, runPyCode, runSync, native as nativePath, pathEntry, shellQuote, sleep, SLOT_HOLD, SLOTS_LIB, spawnPy, spawnPyCode, startHook, waitFor, WAIT_MS, writeCache, writeCacheFull, writeGoldenCache, writePause, writePauseV3, writeTranscript, GOLDEN, type Fixture, type Proc,
 } from './five-hour-guard-support.js';
 
 afterAll(cleanup);
@@ -3801,7 +3801,8 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       [`$'${hooks}/a\\x75dit'`, 'audit'], [`$'${hooks}/a\\165dit'`, 'audit'], [`$'${hooks}/caf\\xc3\\xa9'`, 'caf\u00e9'],
       // a \u escape is made in the locale of Bash, which on Windows is not UTF-8 (the runner's Git Bash): the byte escapes above are the same word there
       ...(IS_WINDOWS ? [] : [[`$'${hooks}/caf\\u00e9'`, 'caf\u00e9'] as [string, string]]),
-      [`$'${hooks}/a\\nb'`, 'a\nb'], [`$'${hooks}/it\\'s'`, "it's"], [`$'${hooks}/a\\qb'`, 'a\\qb'], [`$"${hooks}/audit"`, 'audit'],
+      ...(IS_WINDOWS ? [] : [[`$'${hooks}/a\\nb'`, 'a\nb'], [`$'${hooks}/a\\qb'`, 'a\\qb']] as Array<[string, string]>),   // NTFS forbids a newline in a file name, and a backslash is a separator there
+      [`$'${hooks}/it\\'s'`, "it's"], [`$"${hooks}/audit"`, 'audit'],
     ];
     for (const [word, name] of words) {
       const made = spawnSync('bash', ['-c', `printf %s ${word}`], { encoding: 'utf8' }).stdout;
@@ -9245,10 +9246,10 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
     modules(f);
     const g = startGuard(f);
     try {
-      await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
+      await waitFor(() => /guard start/.test(readText(f.log)), WAIT_MS, 'the start');
       writeFileSync(f.pause, 'not a pause file of this guard', 'utf8');
       writeCacheFull(f, reading());
-      await waitFor(() => /ERROR: tick failed/.test(readText(f.log) + g.out), 20000, 'the refused tick');
+      await waitFor(() => /ERROR: tick failed/.test(readText(f.log) + g.out), WAIT_MS, 'the refused tick');
       expect(storedBuckets(f), 'the bucket pause is not remembered').toBeFalsy();
       expect(readText(f.pause), 'the foreign file is left as it is').toBe('not a pause file of this guard');
     } finally { await stopGuard(g); }
