@@ -5332,7 +5332,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(existsSync(absent), 'no file of the guard is written there').toBe(false);
   });
 
-  it.skipIf(process.platform === 'win32')('the default path of the system (CS_PATH: what `command -p` searches, and what the C library searches when PATH is unset) is the lookup list of `command -p audit`, `env -i audit`, `env -u PATH audit` (the name in the same word or in the next one), `env --unset PATH audit`, `env -u X -u PATH audit`; a file of the guard that does not exist yet in it refuses the start (status 2, "comes before the program"); a file of the guard in the PATH of the command only is no refusal for `command -p audit` (status 0)', () => {
+  it.skipIf(process.platform === 'win32')('the default path of the system (CS_PATH: what `command -p` searches, and what the C library searches when PATH is unset) is the lookup list of `command -p audit`, `env -i audit`, `env -u PATH audit` (the name in the same word or in the next one), `env --unset PATH audit`, `env -u X -u PATH audit`, and a clearing option behind an option whose operand is an option word (`env -u -u -i audit`: -i is no operand); a file of the guard that does not exist yet in it refuses the start (status 2, "comes before the program"); a file of the guard in the PATH of the command only is no refusal for `command -p audit` (status 0)', () => {
     const f = fixture('system-path-lookup', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const system = join(f.dir, 'system-bin');   // the default path, as the driver below gives it to the guard
     const hooks = join(f.dir, 'hooks');
@@ -5347,7 +5347,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: file, log_file: f.log, settings_file: f.settings }), 'utf8');
       return runPyCode(driver, [system, GUARD, '--config', f.cfg, '--once']);
     };
-    for (const command of [`PATH=${hooks} command -p audit`, 'env -i audit', `PATH=${hooks} env -u PATH audit`, `PATH=${hooks} env --unset PATH audit`, `PATH=${hooks} env -u X -u PATH audit`]) {
+    for (const command of [`PATH=${hooks} command -p audit`, 'env -i audit', `PATH=${hooks} env -u PATH audit`, `PATH=${hooks} env --unset PATH audit`, `PATH=${hooks} env -u X -u PATH audit`, `PATH=${hooks} env -u -u -i audit`, `PATH=${hooks} env -C -u -i audit`, `PATH=${hooks} exec -a -a -i audit`]) {
       const r = start(command, state);
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, command).toMatch(/comes before the program/);
