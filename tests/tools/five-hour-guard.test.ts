@@ -2127,7 +2127,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: audit, log_file: f.log, settings_file: f.settings }), 'utf8');
       const r = runSync(GUARD, ['--config', f.cfg, '--once'], onGuardPath ? { env: { ...ENV, PATH: `${bin}:${process.env.PATH}` } } : {});
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
-      if (refused) expect(r.stderr, command).toMatch(/not read to its end/);
+      if (refused) expect(r.stderr, command).toMatch(/not read to its end|may name/);   // (a bare name that . runs is also looked up in the working directory, where the file of the guard in the PATH of the process is named: "may name")
       else expect(r.stderr, command).toContain(`"state_file" (${audit}) and "program of another hook" (${audit}) are the same file`);
       expect(readText(audit), `${command}: the file is intact`).toBe('# a program of another tool\n');
       expect(existsSync(f.pause), `${command}: no pause was published`).toBe(false);
