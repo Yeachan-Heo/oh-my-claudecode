@@ -40,9 +40,12 @@ for (const key of ['OMC_FIVE_HOUR_GUARD_CONFIG', 'CLAUDE_CODE_OAUTH_TOKEN', ...P
 export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 export const now = () => Date.now() / 1000;
 
+/** Scales every wait of waitFor. The macOS job sets FIVE_HOUR_GUARD_WAIT_SCALE (its shared runners stall for seconds at a time); elsewhere it is 1. */
+const WAIT_SCALE = Number(process.env.FIVE_HOUR_GUARD_WAIT_SCALE) || 1;
+
 /** Poll until `fn` returns something truthy. The budget is generous: a busy machine slows the scripts, and the tests check behaviour, not speed. */
 export async function waitFor<T>(fn: () => T, ms = 20000, what = 'condition'): Promise<NonNullable<T>> {
-  const end = Date.now() + ms;
+  const end = Date.now() + ms * WAIT_SCALE;
   for (;;) {
     const v = fn();
     if (v) return v as NonNullable<T>;

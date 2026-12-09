@@ -80,11 +80,13 @@ jobs:
           locale
           [ "$(printf '%s' $'\u00e9' | od -An -tx1 | tr -d ' ')" = c3a9 ]
 
+      # the macOS runners stall for seconds at a time: the waits of the tests are three times longer here, and a test may run for 120 s
       - name: Run five-hour guard tool tests
         env:
           LC_ALL: en_US.UTF-8
+          FIVE_HOUR_GUARD_WAIT_SCALE: '3'
         run: >-
-          npx vitest run
+          npx vitest run --testTimeout=120000
           tests/tools/five-hour-guard.test.ts
           tests/tools/five-hour-guard-settings.test.ts
           tests/tools/python3-in-ci.test.ts
