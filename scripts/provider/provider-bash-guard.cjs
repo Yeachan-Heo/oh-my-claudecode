@@ -556,11 +556,14 @@ const findExecDenial = (visible) => (FIND_WORD.test(visible) && FIND_EXEC_OPTION
 
 // ANSI C quoting ($'...') decodes the escapes before the shell sees them, so a command name can hide there ($'\x6b\x69\x6c\x6c' is kill): the span is decoded in the text the word rule reads.
 const ANSI_C_SPAN = /\$'((?:[^'\\]|\\[\s\S])*)'/g; // every escape is read, also a backslash before a line terminator, so a span always runs to its closing quote
-const ANSI_C_ESCAPE = /\\([\s\S])/g;
-// Only the named escapes are decoded. A numeric escape (\0, \101, \x41, \u0041, \U00000041) stays as written: ansiCEscapeDenial refuses such a command, so the decoder never produces a NUL.
-const decodeAnsiCBody = (body) => body.replace(ANSI_C_ESCAPE, (_, e) => { // the characters the process receives for the body of one $'...' span
-  const named = { n: '\n', t: '\t', r: '\r', e: '\x1b', a: '\x07', b: '\b', f: '\f', v: '\v' };
-  return e in named ? named[e] : `\\${e}`;
+const ANSI_C_ESCAPE = /\\(?:([0-7]{1,3})|x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|([\s\S]))/g;
+// The numeric escapes (\0, \101, \x41, \u0041, \U00000041) are decoded to the character they name, and a NUL is dropped: Bash drops it while it joins the word (k$'\0'ill runs kill).
+// A control escape (\cX) and a value above U+10FFFF stay as written; the residuals are named in docs/HOOKS.md.
+const ANSI_C_NAMED = { n: '\n', t: '\t', r: '\r', e: '\x1b', a: '\x07', b: '\b', f: '\f', v: '\v' };
+const decodeAnsiCBody = (body) => body.replace(ANSI_C_ESCAPE, (whole, oct, hex, u4, u8, e) => { // the characters the process receives for the body of one $'...' span
+  const code = oct !== undefined ? parseInt(oct, 8) : hex !== undefined ? parseInt(hex, 16) : u4 !== undefined ? parseInt(u4, 16) : u8 !== undefined ? parseInt(u8, 16) : -1;
+  if (code >= 0) return code === 0 ? '' : code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+  return e in ANSI_C_NAMED ? ANSI_C_NAMED[e] : `\\${e}`;
 });
 // The worker channel of the team mode, as OMC renders it to a worker (src/team/worker-bootstrap.ts, src/team/runtime-v2.ts): the whole instruction is `omc` or `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs`,
 // `team api`, one verb of the closed list of the verbs a worker is told to call, `--input` with ONE word (in single quotes, or in double quotes without $ and backtick, a backslash only before " or \) and
@@ -886,6 +889,40 @@ const pipeDenial = (raw) => {
 // A pair of backticks is one expansion, as $(...) is: the backtick count rounds up to pairs, so one pair counts once and two pairs count twice.
 const expansionCount = (text) => (text.match(/\$|[<>]\(/g) ?? []).length + Math.ceil((text.match(/`/g) ?? []).length / 2);
 const TWO_EXPANSIONS_MESSAGE = 'the command holds two or more expansions ($, <( or >(, and a pair of backticks counts once; a word such as "$a$b" counts twice), and the guard cannot tell which of them builds a program name or the argument of a launcher that the other one completes (eatmydata "$SHELL" "$o" "$b" runs a shell with the body the variables hold); instead split the command so that each command holds one expansion in its arguments, write the arguments literally, or give a long question to provider-advisor on standard input (provider-advisor < question.md)';
+// The program words of a text: the first word of each statement after its assignments, shell words, wrappers and options. A glob, a brace or an expansion that can spell
+// a name of the lists is refused only in the program position (k?ll 1, {k,k}{i,i} 1, ki$x 1); an argument (ls s*, rm -rf dist/*) is not read. A wrapper option with an argument
+// (flock /x k?ll) leaves the program unread: a residual named in docs/HOOKS.md.
+const programWords = (text) => {
+  const out = [];
+  for (const statement of text.split(/&&|\|\||[;&|\n()]/)) {
+    const t = statement.trim().split(/\s+/).filter(Boolean);
+    const i = t.findIndex((w) => !(/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || SHELL_WORDS.has(w) || WRAPPERS.has(base(w)) || w.startsWith('-') || /^\d+[smhd]?$/.test(w)));
+    if (i >= 0) out.push(t[i]);
+  }
+  return out;
+};
+// The alternatives of the brace lists of a word ({a,b}c{d,e}); null past the cap, so the word is refused whole.
+const braceAlternatives = (word, cap = 256) => {
+  const m = /\{([^{}]*,[^{}]*)\}/.exec(word);
+  if (!m) return [word];
+  const out = [];
+  for (const alt of m[1].split(',')) {
+    const rest = braceAlternatives(word.slice(0, m.index) + alt + word.slice(m.index + m[0].length), cap);
+    if (rest === null) return null;
+    out.push(...rest);
+    if (out.length > cap) return null;
+  }
+  return out;
+};
+const programDenial = (text) => {
+  const words = programWords(text);
+  for (const word of words) {
+    if (!word.includes('{')) continue;
+    const alts = braceAlternatives(word);
+    if (alts === null || alts.some((alt) => alt !== word && BUILT_NAMES.includes(alt))) return BUILT_MESSAGE(word);
+  }
+  return builtWordDenial(words.join(' '));
+};
 // Returns the reason of a denial (text) or null.
 function reason(command, config = guardConfig(), depth = 0) {
   const raw = String(command);
@@ -906,8 +943,9 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (STOP_PROXY.test(plain)) return 'stopping the provider proxy with kill/pkill; the lead or the user stops the proxy';
   if (!channel) {
     const stop = stopTextDenial(raw, plain, plainWin); if (stop) return stop;
-    const proc = procProcessDenial(plain); if (proc) return proc; // the process files of /proc/self, /proc/thread-self and /proc/<pid>, by name
+    const proc = procProcessDenial(plain) || groupPathDenial(plain); if (proc) return proc; // the process files of /proc/self, /proc/thread-self and /proc/<pid>, by name, also through a brace group with a slash
     if (/(?<![\w.-])enable\s+(?:[^;&|\n]*\s)?-[A-Za-z]*f|command_not_found_handle/.test(plain)) return 'enable -f loads a builtin from a library and command_not_found_handle runs code for every unknown command; the guard cannot read that code, so it refuses it; instead call the program by its path';
+    const program = programDenial(plain); if (program) return program; // a program word that a glob, a brace or an expansion spells as kill, tmux, env or the like
   }
   // Only the rule that finds `claude` at the start of a statement reads the text without the message of git commit/tag (-m/-F/-C): a message line that starts with a blocked name is no command.
   // Every rule above reads the whole text, message included.

@@ -68,7 +68,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -154,7 +154,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -235,7 +235,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -319,7 +319,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -399,7 +399,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -479,7 +479,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -551,7 +551,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -635,7 +635,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -721,7 +721,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -805,7 +805,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -893,7 +893,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -968,7 +968,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -1028,7 +1028,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -1081,7 +1081,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -1133,7 +1133,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -1190,7 +1190,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -1259,7 +1259,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -1340,7 +1340,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -1429,7 +1429,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -1518,7 +1518,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -1609,7 +1609,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -1700,7 +1700,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -1793,7 +1793,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -1892,7 +1892,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -1977,7 +1977,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -2059,7 +2059,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -2149,7 +2149,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -2235,7 +2235,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -2312,7 +2312,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -2376,7 +2376,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -2426,7 +2426,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -2472,7 +2472,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -2643,7 +2643,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -2923,7 +2923,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -3098,7 +3098,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -3224,7 +3224,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -3694,7 +3694,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -3815,7 +3815,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -3879,7 +3879,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -3951,7 +3951,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -4009,7 +4009,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -4063,7 +4063,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -4271,7 +4271,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -4460,7 +4460,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -4694,7 +4694,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -5205,7 +5205,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -5806,7 +5806,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -5927,7 +5927,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -6012,7 +6012,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -6382,7 +6382,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -6603,7 +6603,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -7281,7 +7281,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -7792,7 +7792,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -7844,7 +7844,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -7890,7 +7890,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -7952,7 +7952,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -8654,7 +8654,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -8717,7 +8717,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
@@ -8794,7 +8794,7 @@
           "label": ""
         },
         "providerBashGuard": {
-          "decision": "deny"
+          "decision": "allow"
         }
       },
       "splits": {
