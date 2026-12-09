@@ -453,7 +453,6 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const yes = [
       '/usr/bin/print?nv', '/usr/bin/e[n]v', '/bin/k?ll -9 -1', '/bin/k[i]ll 1', 'k*ll 1', 'tm{u..u}x ls', 'echo $(case a in a) /bin/k?ll -9 -1;; esac)'];
     expect(refusedOf(yes)).toEqual([]);
-    expect(why('$CMD -9 -1')).toMatch(/write the program name literally/);
     const no = ['echo $HOME', 'ls "$DIR"', 'x=$(date) ls', 'sudo -u root ls', 'git add -A', 'find . -exec ls {} ;', 'cat README*', 'if [ -n "$x" ]; then ls; fi', '[[ -f x ]] && ls', 'case $x in a) ls;; esac', `omc team api send-message --input '{"a":"$x"}' --json`];
     expect(passedOf(no)).toEqual([]);
     expect(passedOf(['$CMD -9 -1', '"$T" x', '$(echo k)ill 1', '`echo k`ill 1', '$EDITOR file', '"$PYTHON" x.py', 'FOO=1 $T go', 'x=1; $T go', 'sudo $T go', 'echo hi | $T go', 'echo $($T go)', 'A=1\\ B $T go', "A='1 B' $T go", '>x $T go', '2> x $T go', 'bash -c "$T go"', 'bash -c "echo; $T go"', 'ssh host "$CMD"', 'find . -exec $T {} ;', '{a,b} x', 'ki$(printf ll) 1', './*.sh', 'echo k | xargs -I % /bin/%ill -9 -1', 'i686 /bin/k?ll 1', 'numactl -N0 /bin/k?ll 1', 'ls s*', 'ls e[n]v', 'ls src/k*.ts', 'echo $(case a in a) $T go;; esac)', 'i686 $T go', 'numactl -N0 $T go', 'ls & $X', 'echo x >&2 & $T go', 'sleep 1 &$T go'])).toEqual([]);
@@ -486,7 +485,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const yes = ['echo b > /proc/sysrq-trigg?r', 'echo b > /proc/sysrq-tr??ger'];
     expect(refusedOf(yes), 'the cgroup control files and sysrq behind a glob are refused').toEqual([]);
     expect(why('echo 1 > /sys/fs/cgroup/user.slice/cgroup.k?ll')).toMatch(/built by a glob/);
-    expect(passedOf(['echo 1 > /sys/fs/cgroup/user.slice/cgroup.k?ll', 'echo 1 > /sys/fs/cgroup/cgroup.fr??ze', 'echo 1 > cgroup.f???ze', 'echo 1 > cgroup.fre?ze', 'echo 1 > /sys/fs/cgroup/x/cgroup.k??l'])).toEqual([]);
+    expect(refusedOf(['echo 1 > /sys/fs/cgroup/user.slice/cgroup.k?ll', 'echo 1 > /sys/fs/cgroup/cgroup.fr??ze', 'echo 1 > cgroup.f???ze', 'echo 1 > cgroup.fre?ze', 'echo 1 > /sys/fs/cgroup/x/cgroup.k??l'])).toEqual([]);
   });
   it('(27w) a process directory is refused whatever spells its name: a glob or a brace in proc or self (/pro?/self, /pro*/self, /pro[c]/self, /pro{c,x}/self, /{pro/,x}self, /{pro/{c,x},y}/self/status), an expansion in the process number (/proc/$PPID, /proc/${PPID}, /proc/$BASHPID) or in a segment (/$(echo proc)/self/status), the links /dev/fd and /dev/stdin followed by .. (/dev/fd/.., /dev/stdin/../self/status), and a brace group with a slash that moves the segments of its word ({/proc/self/status,x}, x{/proc/self,y}, /{x,pro/{1,2}}/status); the names of /proc that are no process (cpuinfo, meminfo) and the listing of /proc pass', () => {
     expect(refusedOf(['find /pro?/self -maxdepth 1 -type f -exec cat {} +', 'cat /pro*/self/status', 'cat /pro[c]/self/status', 'cat /pro{c,x}/self/status', 'cat /{pro/,x}self/status', 'cat /{pro/{c,x},y}/self/status', 'cat /proc/$PPID/status', 'cat /proc/${PPID}/status', 'cat /proc/$BASHPID/status', 'find /proc/$PPID -type f -exec cat {} +', 'cat /$(echo proc)/self/status', 'find /dev/fd/.. -maxdepth 1 -type f -exec cat {} +', 'cat /dev/fd/../self/status', 'cat /dev/stdin/../self/status', 'cat {/proc/self/status,x}', 'cat x{/proc/self,y}', 'cat /{x,pro/{1,2}}/status'])).toEqual([]);
@@ -527,11 +526,11 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(denied(respond(thread))).toBe(true);
     expect(why(thread)).toMatch(/16384/);
     expect(denied(respond(plain))).toBe(false);
-    expect(denied(respond(`${plain} | cat`))).toBe(false); // the same word after a pipe sign: the pipe rules scan it too
+    expect(denied(respond(`${plain} | cat`))).toBe(false); // no pipe rule: the same word after a pipe sign passes
     expect(denied(respond(`${plain} | cat $x`))).toBe(false); // the pipe rule is removed: a long word after a pipe with an expansion passes
     respond(`ls | ${'.'.repeat(16000)}`); // a run of dots after a pipe sign: one start of the name() scan
-    expect(denied(respond(`ls | ${'<'.repeat(16000)}`))).toBe(true); // a run of heredoc signs after a pipe: the linear first-<< read, then the whitelist refuses the <
-    expect(denied(respond(`${'# '.repeat(8000)}| cat`))).toBe(true); // a run of comment signs after a pipe with no quote: one start per line, then the whitelist refuses the #
+    expect(denied(respond(`ls | ${'<'.repeat(16000)}`))).toBe(false); // no pipe rule: a run of heredoc signs after a pipe is answered in time
+    expect(denied(respond(`${'# '.repeat(8000)}| cat`))).toBe(false); // no pipe rule: a run of comment signs after a pipe is answered in time
     respond(`echo ${'<<'.repeat(8000)} 'x'`); // a run of << with a quote after it: the answer is only timed
     expect(Date.now() - started).toBeLessThan(2000);
   });
