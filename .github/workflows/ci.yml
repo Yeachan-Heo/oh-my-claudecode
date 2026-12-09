@@ -17,6 +17,40 @@ permissions:
   contents: read
 
 jobs:
+  # TEMPORARY (removed in the next commit): the Windows job of five-hour-guard-windows.yml, run from this branch
+  five-hour-guard-windows-temp:
+    name: Five-hour guard tool tests (Windows, informational)
+    runs-on: windows-2022
+    continue-on-error: true
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Show the shells and Python
+        shell: bash
+        run: |
+          command -v bash
+          bash --version
+          bash -c '[ "${BASH_VERSINFO[0]}" -ge 5 ]'
+          python3 --version
+      - name: Run five-hour guard tool tests
+        shell: bash
+        env:
+          CI: 'true'
+        run: >-
+          npx vitest run
+          tests/tools/five-hour-guard.test.ts
+          tests/tools/five-hour-guard-settings.test.ts
+          tests/tools/python3-in-ci.test.ts
+
   lint-and-typecheck:
     name: Lint & Type Check
     if: github.event_name != 'push' || github.ref_type != 'tag'
