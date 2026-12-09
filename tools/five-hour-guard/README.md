@@ -195,18 +195,19 @@ The 57 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
 - **A `\u` escape in a Bash quote** (1 word of a loop): Bash makes it in its own locale, which is not UTF-8 on the Windows runner; the byte escape of the same word runs.
 - **File names with a newline or a backslash** (2 words of a loop): Windows takes neither in a file name, and a backslash is its separator.
 - **Windows-only tests of the drive letter, the Git Bash form and the `;` separator of a PATH** (`it.skipIf(!IS_WINDOWS)`, 6 tests).
-- **Not skipped, still failing on Windows** (2 tests of the guard file, each with its cause):
+- **Still failing on Windows** (1 test of the guard file, with its cause):
   - the ANSI-C quote test, the case `\$'...'` (an escaped dollar sign before a quote). The escape is read as the text it is on every system,
     but on Windows the scan takes the `$` before a drive letter for a parameter and refuses the command. This is an over-refusal (the
     guard keeps the file), which is the safe side; the expected status 0 does not hold there.
-  - the test of a bucket pause whose pause path a foreign file takes after the start: the guard does not write its tick error within the
-    wait budget on Windows. The cause is not established.
+- **Failed on one Windows run and passed on the next** (1 test of the guard file, no change to it between the two runs): the test of a
+  bucket pause whose pause path a foreign file takes after the start. On the run that failed the guard did not write its tick error
+  within the wait budget. The cause is not established, so the test is left as it is.
 - **Not skipped, with a Windows behavior of its own:** the variable test of a command of another hook (`DIR=...; cd "$DIR" && PATH=$DIR audit`)
   runs on Windows with the log file as the `audit` file. The drive entry of its PATH (`C:/...`) is split at the colon, so that PATH is not
   known there and the command is not read to its end. The start then does not refuse a log file beside it, and the log refuses the appends
   at run time, with a notice on stdout. A state file and a pause file are refused at the start, as beside any command that is not read to
   its end.
-- **Not skipped:** the other 385 tests of the guard file and the settings file run on Windows and pass there.
+- **Totals of the last Windows run** over the three test files: 453 tests, 387 passed, 65 skipped, 1 failed (the ANSI-C test above).
 
 The 6 `it.skipIf(IS_WINDOWS)` lines of the settings file: five test POSIX modes and links (the hook that cannot be read, `chmod 000`;
 an interpreter that is another name for the one that runs the tool; a settings file that is a symbolic link; a settings file whose mode
