@@ -16,6 +16,16 @@ afterAll(cleanup);
 // On Windows the tool joins a directory and a name with a backslash (os.path.join) when it finds a file by a glob or a PATH, and writes a file named in the text of a command as the text has it: the message is read with slashes, as the expected paths are written
 const slashes = (text: string): string => (IS_WINDOWS ? text.replace(/\\/g, '/') : text);
 
+// a hook that polls the pause file can have it open for a moment, and Windows does not remove a file that is open
+const unlinkWhenFree = async (path: string): Promise<void> => {
+  for (let tries = 0; ; tries++) {
+    try { unlinkSync(path); return; } catch (e) {
+      if (!IS_WINDOWS || tries > 400 || !['EBUSY', 'EPERM'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;   // on the other systems the first failure is the error, as before
+      await sleep(25);
+    }
+  }
+};
+
 const HOUR_MS = 3600e3;
 const MAX_RESET_AHEAD_MS = 5 * HOUR_MS + 900e3; // the guard believes no reset time further ahead than a window plus 15 minutes
 // A command of another hook that is not read to its end. A state or pause file that holds something else than the guard writes there
@@ -6842,7 +6852,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard hook', { timeout: 90000 }, () => 
       await sleep(250);
       expect(h.exited, `still held after ${i * 250} ms`).toBe(false);
     }
-    unlinkSync(f.pause);
+    await unlinkWhenFree(f.pause);
     await Promise.race([h.done, sleep(20000)]);
     expect(h.exited && h.code === 0, 'released with exit 0 once the pause file is gone').toBe(true);
     expect(readText(h.log)).toMatch(/hold-start other000 Bash/);
@@ -6873,15 +6883,6 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard hook', { timeout: 90000 }, () => 
       await waitFor(() => /hold-start/.test(readText(log)) || h.exited, 20000, 'hold-start');
       expect(h.exited, `--poll ${poll}: held`).toBe(false);
       return { f, h };
-    };
-    // a hook that polls the pause file can have it open for a moment, and Windows does not remove a file that is open
-    const unlinkWhenFree = async (path: string) => {
-      for (let tries = 0; ; tries++) {
-        try { unlinkSync(path); return; } catch (e) {
-          if (!IS_WINDOWS || tries > 400 || !['EBUSY', 'EPERM'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;   // on the other systems the first failure is the error, as before
-          await sleep(25);
-        }
-      }
     };
     for (const poll of ['3600', '1e300']) {   // a finite hour, and a finite number far beyond any pause
       const { f, h } = await heldBy(`hook-poll-cap-removed-${poll}`, poll);

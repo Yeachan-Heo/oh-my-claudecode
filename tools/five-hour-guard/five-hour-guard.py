@@ -137,7 +137,7 @@ def load_config(path):
     if not path:
         return {}
     try:
-        with open(path) as f:
+        with open(path, encoding='utf-8') as f:
             cfg = load_json(f)
     except Exception as e:
         fail(f'cannot read configuration {path}: {e!r}')
@@ -1291,7 +1291,7 @@ def registered_runtime_files():
     file cannot be read."""
     found = []   # the files of the entries first: a collision is reported with the label of the entry
     try:
-        with open(SETTINGS or default_settings()) as f:
+        with open(SETTINGS or default_settings(), encoding='utf-8') as f:
             data = load_json(f)
         entries = command_hooks(data.get('hooks', {}).get('PreToolUse', []))
         env = data.get('env')   # the top-level env of settings.json reaches the hook processes, not this one: its values are values of the parameters of the commands
@@ -1718,7 +1718,7 @@ def write_json(path, obj, no_clobber=False, replaces=None):
     # exclusive and without following links: another account that can write to the directory cannot redirect the write
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o644)
     try:
-        with os.fdopen(fd, 'w') as f:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump(obj, f)
         mine = file_identity(os.lstat(tmp))   # the new file, before anything is exchanged with it
         if no_clobber:
@@ -1780,7 +1780,7 @@ def load_state():
     pause kind is validated on its own (a weekly reset time can sit seven days ahead; the five-hour one not) and is kept
     only when it has the shape this guard writes. The entry lines of pauses not announced yet are kept the same way while the pause they name is in force in the loaded state too; a line of a pause the state does not hold (a leftover of an older build that kept the line past its pause) is dropped at the load, so a later pause of the same kind announces no line of a pause that never blocked calls."""
     try:
-        with open(STATE) as f:
+        with open(STATE, encoding='utf-8') as f:
             st = load_json(f)
         now = time.time()
         out = {'paused': False}
@@ -1876,7 +1876,7 @@ def load_cache():
     failure is raised. A file that is missing or cannot be opened is not repeated."""
     for attempt in range(CACHE_READ_TRIES):
         try:
-            with open(CACHE) as f:
+            with open(CACHE, encoding='utf-8') as f:
                 return load_json(f)
         except ValueError:
             if attempt == CACHE_READ_TRIES - 1:
@@ -1992,7 +1992,7 @@ def check_wiring(where):
         return
     LAST_WIRING_CHECK[0] = time.monotonic()
     try:
-        with open(SETTINGS) as f:
+        with open(SETTINGS, encoding='utf-8') as f:
             data = load_json(f)
         groups = data.get('hooks', {}).get('PreToolUse', [])
         entries = command_hooks(groups)
@@ -2036,7 +2036,7 @@ def live_owner():
     if LOCKING:
         return None
     try:
-        with open(PAUSE_FILE) as f:
+        with open(PAUSE_FILE, encoding='utf-8') as f:
             doc = load_json(f)
         owner, valid_until = doc.get('pid'), doc.get('valid_until') or 0
         return owner if owner != os.getpid() and valid_until > time.time() and pid_alive(owner) else None
@@ -2342,7 +2342,7 @@ def snapshot_usage(doc):
         text = json.dumps(strip_identity(doc), indent=2)
         name = f'usage-snapshot-{time.strftime("%Y%m%d-%H%M%S")}-{os.getpid()}-{os.urandom(4).hex()}'
         tmp = f'{directory}/{name}.tmp'
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), 'w') as f:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), 'w', encoding='utf-8') as f:
             f.write(text)
         os.replace(tmp, f'{directory}/{name}.json')
         snapshots = sorted(glob.glob(f'{directory}/usage-snapshot-*.json'))
@@ -2406,7 +2406,7 @@ def pause_document_in_force():
         if not stat.S_ISREG(os.lstat(PAUSE_FILE).st_mode):
             return None
         fd = os.open(PAUSE_FILE, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
-        with os.fdopen(fd) as f:
+        with os.fdopen(fd, encoding='utf-8') as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 return None
             if not hasattr(os, 'O_NOFOLLOW') and not stat.S_ISREG(os.lstat(PAUSE_FILE).st_mode):
@@ -2882,7 +2882,7 @@ def is_guard_pause(path):
         if not stat.S_ISREG(os.lstat(path).st_mode):
             return False
         fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
-        with os.fdopen(fd) as f:
+        with os.fdopen(fd, encoding='utf-8') as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 return False
             if not hasattr(os, 'O_NOFOLLOW') and not stat.S_ISREG(os.lstat(path).st_mode):
@@ -2988,7 +2988,7 @@ def test_pause():
             time.sleep(0.5)
     finally:
         try:
-            with open(PAUSE_FILE) as f:
+            with open(PAUSE_FILE, encoding='utf-8') as f:
                 ours = load_json(f).get('pid') == os.getpid()
         except Exception:
             ours = False
