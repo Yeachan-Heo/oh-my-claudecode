@@ -90,8 +90,6 @@ const GIT_WORD = /(^|[^A-Za-z0-9_])git(?![A-Za-z0-9_])/i;
 const EXPANDED_COMMAND = /^~|[$`*?[]|\{[^{}]*(,|\.\.)[^{}]*\}/;
 // The same for a source value, where a brace is expanded too.
 const EXPANDED_VALUE = /^~|[$`*?[{}]/;
-// The option of a shell that gives its script: -c, -ec, --command=TEXT.
-const SCRIPT_OPTION = /^-[^-]*c|^--command(=|$)/;
 // A source the guard does not read: the file form (::::), a file or a stream read as the input (-a in a short cluster, --arg-file, --pipe, --pipepart,
 // --spreadstdin), or the separator that --arg-sep gives, which is not read here (its prefixes count).
 const UNKNOWN_SOURCE = /^::::|^-[^-]*a|^--(a|pi|sp)/i;
@@ -632,6 +630,19 @@ function replacementDefinitions(command) {
 }
 
 // parallel with the sources the guard reads (::: or :::+): each job is the command with one value of each source appended, or with the values substituted for
+// Check if a shell in the command actually has a -c script option. If the shell has a -c option that is not consumed
+// as a value by an earlier option (like --rcfile or --init-file), then it runs a script. Otherwise, it runs the input
+// as its script file (the bypass case), so return INPUT_LABEL.
+function shellHasScriptOption(command) {
+  const shellIndex = command.findIndex((word) => SHELL_NAMES.has(commandName(word)));
+  if (shellIndex === -1) return true; // no shell found
+  const shell = commandName(command[shellIndex]);
+  const spec = SHELL_OPTIONS.get(shell) ?? POSIX_SHELL_OPTIONS;
+  // Check all readings to see if any reading makes the shell scripted.
+  const readings = spec.readings.map((nextValue) => readShellOptions({ index: shellIndex, executable: shell, xargs: false }, command, spec, nextValue));
+  return readings.some((reading) => reading.scripted);
+}
+
 // the replacement strings. The command is the words before the first separator; the values are the words after it. A word of the command that a replacement
 // string defines is replaced by the value, so its name is not read: refused. A plain word is read as it stands.
 function parallelKnownLabel(words, command) {
@@ -645,7 +656,7 @@ function parallelKnownLabel(words, command) {
   }
   // A shell with no -c runs its input as its script. A positional parameter of its text takes the words after it, so the values.
   if (command.some((word) => SHELL_NAMES.has(commandName(word)))) {
-    if (!command.some((word) => SCRIPT_OPTION.test(word))) return INPUT_LABEL;
+    if (!shellHasScriptOption(command)) return INPUT_LABEL;
     if (words.some((word) => POSITIONAL.test(word))) return INPUT_LABEL;
   }
   // A wrapper runs its values as a command: a value that names a wrapper or a shell, or that a shell expands, is the text or the command it runs. A replacement
