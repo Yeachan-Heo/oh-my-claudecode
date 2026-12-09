@@ -81,6 +81,16 @@ describe('JEV_USAGE: every request to Jev has an entry', () => {
     expect(record.cost_basis).toBe('unknown');
   });
 
+  it('a model name that holds part of the key is withheld in every entry, where the 100-character cut would split the key run', async () => {
+    const key = 'tsk-test-SECRET-KEY-8f3a2c91';
+    const model = 'm'.repeat(95) + key.slice(0, 12);
+    const run = await compactOnce(withRows([], 50), { env: { ...ACTIVE_ENV, ...USAGE, TYPESAFE_API_KEY: key }, respond: metered({ extra: { model } }) });
+    const record = compactRecord(run);
+    expect(record.jev_usage.length).toBeGreaterThan(0);
+    for (const entry of record.jev_usage) expect(entry.model).toBe('[withheld]');
+    expect(JSON.stringify(record)).not.toContain(key.slice(0, 5));
+  });
+
   it('the questions about blocks and about a tie follow the scoring entries, each with its purpose', async () => {
     const run = await compactOnce(session(), { env: { ...SECOND_ROUND, ...USAGE }, respond: metered(), usage: high });
     const record = compactRecord(run);
@@ -286,7 +296,7 @@ describe('JEV_USAGE: the exception path (the entries of the requests still open)
   // The scoring entries are added in one step after every answer is collected; a throw at that point keeps all of them, in batch order.
   it('an exception after the answers are collected but before the entries are added keeps all of them, in batch order', async () => {
     const mod = await moduleCopy(
-      'record.jev_ms = results.map((r) => r.ms);',
+      'record.jev_ms = sent.map((r) => r.ms);',
       "  throw new Error('injected: the answers are in, the entries are not added');",
       true,
     );

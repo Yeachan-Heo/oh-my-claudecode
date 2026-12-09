@@ -50,6 +50,7 @@ import { renderUpdateHints } from "./elements/update-hint.js";
 import { renderMissionBoard } from "./mission-board.js";
 import { renderSessionSummary } from "./elements/session-summary.js";
 import { renderLastTool } from "./elements/last-tool.js";
+import { renderJev } from "./elements/jev.js";
 
 /**
  * ANSI escape sequence regex (matches SGR and other CSI sequences).
@@ -542,6 +543,11 @@ export async function render(
   if (enabledElements.sessionSummary && context.sessionSummary) {
     const summary = renderSessionSummary(context.sessionSummary);
     if (summary) rendered.set("sessionSummary", summary);
+  }
+
+  if (enabledElements.jev && context.jevState) {
+    const jev = renderJev(context.jevState);
+    if (jev) rendered.set("jev", jev);
   }
 
   // -- detail-group elements --

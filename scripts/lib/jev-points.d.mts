@@ -91,3 +91,7 @@ export const BREAKER_MAX_SECONDS: number;
 export const NOUL_YES_THRESHOLD: number;
 export const JEV_POINTS: Record<string, JevPoint>;
 export const JEV_POINT_NAMES: string[];
+/** The OMC_JEV_PROFILE names. */
+export const JEV_PROFILE_NAMES: string[];
+/** The points a profile opts in, in registry order; undefined for a name that is not a profile. */
+export function profilePoints(profile: string): string[] | undefined;

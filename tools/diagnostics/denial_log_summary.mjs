@@ -109,6 +109,10 @@ const percentile = (data, p) => {
   return s[Math.min(s.length, Math.max(1, Math.ceil((p / 100) * s.length))) - 1];
 };
 
+// A count per value read from the journal (a degree or a result): the value is the key, so the object has no prototype
+// (a value such as __proto__ or constructor is plain data) and a count is read as an own property only.
+const countOf = (counts, value) => (Object.hasOwn(counts, value) ? counts[value] : 0);
+
 const subjectOf = (w) => (w.session_id ? `session ${w.session_id}${w.agent_id ? `/${w.agent_id}` : ''}` : 'no-subject');
 
 /** Aggregation of one group of rows (a kind group or a subject group). */
@@ -126,11 +130,11 @@ export function summarizeRows(rows) {
   // Second pass: process all rows and match outcomes to decisions
   for (const w of rows) {
     for (const [map, g] of [[byKind, w.kind || '?'], [bySubject, subjectOf(w)]]) {
-      if (!map.has(g)) map.set(g, { count: 0, degree: {}, result: {}, keys: new Set() });
+      if (!map.has(g)) map.set(g, { count: 0, degree: Object.create(null), result: Object.create(null), keys: new Set() });
       const group = map.get(g);
       group.count += 1;
-      if (w.degree !== undefined) group.degree[w.degree] = (group.degree[w.degree] || 0) + 1;
-      if (w.result !== undefined) group.result[w.result] = (group.result[w.result] || 0) + 1;
+      if (w.degree !== undefined) group.degree[w.degree] = countOf(group.degree, w.degree) + 1;
+      if (w.result !== undefined) group.result[w.result] = countOf(group.result, w.result) + 1;
       if (typeof w.key === 'string' && w.key) group.keys.add(w.key);
     }
     if (w.kind === 'outcome' && typeof w.ref === 'string' && decisions.has(w.ref) && typeof w.ts_ms === 'number') {

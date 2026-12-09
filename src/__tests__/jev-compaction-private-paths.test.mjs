@@ -138,6 +138,14 @@ describe('private paths in the file and search tools', () => {
   });
 });
 
+describe('a tool named like a property of an object', () => {
+  // A tool name comes from the transcript. It is an unknown tool (no field list of its own), so its input is checked in every field; the call
+  // of a name such as constructor must not fail the compaction.
+  it.each(['__proto__', 'constructor', 'toString', 'hasOwnProperty'])('checks the input of a tool named %s for a secret path and sends a public one', async (tool) => {
+    await expectHeld([call(tool, { pattern: '/home/u/.ssh/id_rsa' }), call(tool, { query: 'public words' })], [0]);
+  });
+});
+
 describe('without OMC_JEV_COMPACT_PRIVATE_PATHS', () => {
   it('reads no directory, sends every result and writes the traces as before', async () => {
     const calls = [bash('cd /data/clients'), bash('cat list.csv'), call('Grep', { pattern: '/data/clients' }), call('Read', { file_path: 'a.txt' }), call('Agent', { description: 'x', prompt: 'y' })];

@@ -3,7 +3,8 @@
  * Jev judgment points: questions per sending path, per-point status, excerpt
  * limits, request priorities and the machine-level request thresholds.
  *
- * This file is DATA ONLY: it must never import anything (locked by
+ * This file is data plus the pure rule that derives a profile's points from
+ * it (profilePoints). It must never import anything (locked by
  * src/hooks/jev/__tests__/points-registry-parity.test.ts). Senders keep their
  * own copies until they import this module; until then every copy is locked to
  * the registry by the same test, so importing it cannot change what any path
@@ -15,15 +16,14 @@
  * - `script` - the plain-Node hook scripts (scripts/*.mjs) that send through
  *              scripts/lib/jev-shadow.mjs and scripts/jev-resolve.mjs;
  * - `hook`   - the hooks-host module hooks/jev-compaction.mjs, which cannot
- *              import Node and keeps its own question shapes (score criteria as
+ *              import Node and reads its question shapes here (score criteria as
  *              an ordered list, the endpoint's {question, compare, focus} form
  *              for named questions).
  *
  * A question set is the object sent as `questions` of one resolver call, in
  * resolver-call order (`questionSets`). Points whose copies are identical
- * today share one literal between their variants; points with differing copies
- * (skill-trigger) or paths with extra sets (loop-continuation, compaction)
- * carry their own.
+ * share one literal between their variants; paths with extra sets
+ * (loop-continuation, compaction) carry their own.
  *
  * Statuses (`experimental | opt-in-evidenced | retired`) and the calibration
  * model version are recorded per point; the calibration model is "not
@@ -127,40 +127,11 @@ const LOOP_CONTINUATION_SCORE_QUESTIONS = {
   },
 };
 
-// The TypeScript variant derives its criteria from KEYWORD_PRIORITY (without
-// `team`), so this literal is locked to that derivation by the parity test.
-const SKILL_TRIGGER_TS_QUESTIONS = {
-  'skill-trigger': {
-    type: 'choice',
-    instructions: 'Which skill or mode should this user prompt trigger?',
-    criteria: {
-      cancel: 'The prompt explicitly invokes the cancel trigger.',
-      ralph: 'The prompt explicitly invokes the ralph trigger.',
-      autopilot: 'The prompt explicitly invokes the autopilot trigger.',
-      ralplan: 'The prompt explicitly invokes the ralplan trigger.',
-      tdd: 'The prompt explicitly invokes the tdd trigger.',
-      'code-review': 'The prompt explicitly invokes the code-review trigger.',
-      'security-review': 'The prompt explicitly invokes the security-review trigger.',
-      ultrathink: 'The prompt explicitly invokes the ultrathink trigger.',
-      deepsearch: 'The prompt explicitly invokes the deepsearch trigger.',
-      analyze: 'The prompt explicitly invokes the analyze trigger.',
-      'deep-interview': 'The prompt explicitly invokes the deep-interview trigger.',
-      ultragoal: 'The prompt explicitly invokes the ultragoal trigger.',
-      'ai-slop-cleaner': 'The prompt explicitly invokes the ai-slop-cleaner trigger.',
-      wiki: 'The prompt explicitly invokes the wiki trigger.',
-      codex: 'The prompt explicitly invokes the codex trigger.',
-      gemini: 'The prompt explicitly invokes the gemini trigger.',
-      cursor: 'The prompt explicitly invokes the cursor trigger.',
-      antigravity: 'The prompt explicitly invokes the antigravity trigger.',
-      none: 'No trigger fires; handle the prompt without a mode or skill.',
-    },
-  },
-};
-
-// The script literal differs: it has no gemini, cursor or antigravity, and
-// orders codex before ultragoal. The difference is a per-path variant until a
-// decision removes it; both variants must send exactly what they send today.
-const SKILL_TRIGGER_SCRIPT_QUESTIONS = {
+// One list for both paths. gemini, cursor and antigravity are not in it: the
+// script path has no detector and no action for them, so neither path asks Jev
+// about them. TypeScript detection and action for them are unchanged. codex
+// stays as the script list had it, although the script has no detector for it.
+const SKILL_TRIGGER_QUESTIONS = {
   'skill-trigger': {
     type: 'choice',
     instructions: 'Which skill or mode should this user prompt trigger?',
@@ -437,8 +408,8 @@ export const JEV_POINTS = {
     hook: 'keyword-detector',
     summary: 'Which skill or mode should this prompt trigger?',
     variants: {
-      ts: { questionSets: [SKILL_TRIGGER_TS_QUESTIONS] },
-      script: { questionSets: [SKILL_TRIGGER_SCRIPT_QUESTIONS] },
+      ts: { questionSets: [SKILL_TRIGGER_QUESTIONS] },
+      script: { questionSets: [SKILL_TRIGGER_QUESTIONS] },
     },
   },
   'model-routing': {
@@ -570,3 +541,26 @@ export const JEV_POINTS = {
 
 /** Every registered point name, in registry order. */
 export const JEV_POINT_NAMES = Object.keys(JEV_POINTS);
+
+/**
+ * The OMC_JEV_PROFILE names. A profile opts a set of points in, in shadow
+ * only: no profile enables active, a named-only point or a retired point.
+ */
+export const JEV_PROFILE_NAMES = ['evidenced', 'all-shadow'];
+
+/**
+ * The points a profile opts in, in registry order; undefined for a name that is
+ * not a profile. The sets come from the point statuses, so a point joins or
+ * leaves a profile by its status alone:
+ * - evidenced: the points whose status is opt-in-evidenced;
+ * - all-shadow: every point except the named-only ones and the retired ones.
+ */
+export function profilePoints(profile) {
+  if (profile === 'evidenced') {
+    return JEV_POINT_NAMES.filter((name) => JEV_POINTS[name].status === 'opt-in-evidenced');
+  }
+  if (profile === 'all-shadow') {
+    return JEV_POINT_NAMES.filter((name) => !NAMED_ONLY_POINTS.includes(name) && JEV_POINTS[name].status !== 'retired');
+  }
+  return undefined;
+}
