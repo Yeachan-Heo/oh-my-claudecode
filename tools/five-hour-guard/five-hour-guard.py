@@ -580,7 +580,7 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
             name = key(os.path.basename(tail_pattern))
             matched = []
             for _label, out in written_files():
-                if not out or os.path.lexists(out):
+                if not out or (heads and os.path.lexists(out)):   # (an existing file in a known directory is a file that word_files finds; where no directory is known the shell expands to existing files too, and the name it gives is looked up on the PATH)
                     continue
                 if heads:
                     hits = any(fnmatch.fnmatchcase(key(path_key(out)), p) or fnmatch.fnmatchcase(key(os.path.normpath(out)), l) for p, l in zip(patterns, lexical))

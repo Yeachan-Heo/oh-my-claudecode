@@ -5617,6 +5617,9 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const existing = start('audit?', join(elsewhere, 'audit1'));
     expect(existing.status, `${existing.stdout}${existing.stderr}`).toBe(2);
     expect(existing.stderr, 'the existing state file may be the name the glob expands to').toMatch(/may name/);
+    const existingRelative = start(`env -C ${hooks} ./audit?`, join(elsewhere, 'audit1'));
+    expect(existingRelative.status, `${existingRelative.stdout}${existingRelative.stderr}`).toBe(2);
+    expect(existingRelative.stderr, 'the relative pattern expands to the existing state file too').toMatch(/may name/);
   });
 
   it('a default path that the system does not give (confstr returns None, raises ValueError, or is missing on the platform) still makes an unread command an entry: `$(echo audit)` is not read to its end (status 2, no traceback), and the PATH of the process is searched in its place', () => {
