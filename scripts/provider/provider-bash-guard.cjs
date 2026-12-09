@@ -556,13 +556,13 @@ const findExecDenial = (visible) => (FIND_WORD.test(visible) && FIND_EXEC_OPTION
 
 // ANSI C quoting ($'...') decodes the escapes before the shell sees them, so a command name can hide there ($'\x6b\x69\x6c\x6c' is kill): the span is decoded in the text the word rule reads.
 const ANSI_C_SPAN = /\$'((?:[^'\\]|\\[\s\S])*)'/g; // every escape is read, also a backslash before a line terminator, so a span always runs to its closing quote
-const ANSI_C_ESCAPE = /\\(?:([0-7]{1,3})|x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|([\s\S]))/g;
+const ANSI_C_ESCAPE = /\\(?:([0-7]{1,3})|x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|c([\s\S])|([\s\S]))/g;
 // The numeric escapes (\0, \101, \x41, \u0041, \U00000041) are decoded to the character they name, and a NUL is dropped: Bash drops it while it joins the word (k$'\0'ill runs kill).
 // A control escape (\cX) and a value above U+10FFFF stay as written; the residuals are named in docs/HOOKS.md.
 const ANSI_C_NAMED = { n: '\n', t: '\t', r: '\r', e: '\x1b', a: '\x07', b: '\b', f: '\f', v: '\v' };
-const decodeAnsiCBody = (body) => body.replace(ANSI_C_ESCAPE, (whole, oct, hex, u4, u8, e) => { // the characters the process receives for the body of one $'...' span
-  const code = oct !== undefined ? parseInt(oct, 8) : hex !== undefined ? parseInt(hex, 16) : u4 !== undefined ? parseInt(u4, 16) : u8 !== undefined ? parseInt(u8, 16) : -1;
-  if (code >= 0) return code === 0 ? '' : code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+const decodeAnsiCBody = (body) => body.replace(ANSI_C_ESCAPE, (whole, oct, hex, u4, u8, cc, e) => { // the characters the process receives for the body of one $'...' span; a NUL stays as a NUL char
+  const code = oct !== undefined ? parseInt(oct, 8) : hex !== undefined ? parseInt(hex, 16) : u4 !== undefined ? parseInt(u4, 16) : u8 !== undefined ? parseInt(u8, 16) : cc !== undefined ? cc.charCodeAt(0) & 0x1f : -1;
+  if (code >= 0) return code <= 0x10ffff ? String.fromCodePoint(code) : whole;
   return e in ANSI_C_NAMED ? ANSI_C_NAMED[e] : `\\${e}`;
 });
 // The worker channel of the team mode, as OMC renders it to a worker (src/team/worker-bootstrap.ts, src/team/runtime-v2.ts): the whole instruction is `omc` or `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs`,
@@ -635,7 +635,10 @@ const tmuxRuleDenial = (command, config) => {
   return /^\s*tmux(?![\w-])/i.test(text) ? TMUX_CALL_MESSAGE : TMUX_TEXT_MESSAGE;
 };
 
-const decodeAnsiC = (text) => text.replace(ANSI_C_SPAN, (_, span) => decodeAnsiCBody(span));
+// Bash drops a NUL from the word it joins, so the text the word rules read has none: k$'\0'ill is kill. A NUL ends a $'...' span in another reading (the word is cut there), which
+// decodeAnsiCCut keeps for the stop words: $'kill\c@' runs kill, and $'printenv\0ignored' runs printenv.
+const decodeAnsiC = (text) => text.replace(ANSI_C_SPAN, (_, span) => decodeAnsiCBody(span)).replace(/\u0000/g, '');
+const decodeAnsiCCut = (text) => text.replace(ANSI_C_SPAN, (_, span) => decodeAnsiCBody(span).replace(/\u0000[\s\S]*$/, ''));
 // An escape of ANSI C quoting that the decoder does not handle is refused on doubt: Bash decodes an unknown control escape (\cX and the like, \c@ is NUL) into a control
 // character that truncates or glues the word when the command runs ($'printenv\c@ignored' execs printenv), while the decoder keeps the two letters and the word rule reads
 // past the join (printenvc@ignored). Every $'...' span with an escape outside the named set (\n \t \r \\ \' \" \a \b \e \E \f \v) is refused, and so is every numeric escape (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH) without computing its value; the plain quoted spelling of the same text passes.
@@ -942,6 +945,8 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (TOKEN_REFERENCE.test(plain)) return 'a reference to $ANTHROPIC_AUTH_TOKEN (the session token does not go into commands or the transcript)';
   if (STOP_PROXY.test(plain)) return 'stopping the provider proxy with kill/pkill; the lead or the user stops the proxy';
   if (!channel) {
+    const cut = decodeAnsiCCut(joined).replace(/["'\\]/g, ''); // the word as Bash runs it when a NUL ends a $'...' span
+    if (cut !== plain) { const cutHit = stopHit(cut); if (cutHit) return cutHit; }
     const stop = stopTextDenial(raw, plain, plainWin); if (stop) return stop;
     const proc = procProcessDenial(plain) || groupPathDenial(plain); if (proc) return proc; // the process files of /proc/self, /proc/thread-self and /proc/<pid>, by name, also through a brace group with a slash
     if (/(?<![\w.-])enable\s+(?:[^;&|\n]*\s)?-[A-Za-z]*f|command_not_found_handle/.test(plain)) return 'enable -f loads a builtin from a library and command_not_found_handle runs code for every unknown command; the guard cannot read that code, so it refuses it; instead call the program by its path';
