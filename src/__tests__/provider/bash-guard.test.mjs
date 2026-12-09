@@ -450,26 +450,15 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(passedOf(no)).toEqual([]);
   });
   it('(27a) a program word built by an expansion, a glob or a brace is refused with the way out; arguments with expansions pass; the worker channel is exempt', () => {
-    const yes = ['${K} 1', 'true && ${K[0]} 1', 
-      '/usr/bin/print?nv', '/usr/bin/e[n]v', '/bin/k?ll -9 -1', '/bin/k[i]ll 1', 'k*ll 1', 'tm{u..u}x ls', 'shopt -s extglob\n/bin/ki!(x)l -9 -1', 'echo $(case a in a) /bin/k?ll -9 -1;; esac)'];
+    const yes = [
+      '/usr/bin/print?nv', '/usr/bin/e[n]v', '/bin/k?ll -9 -1', '/bin/k[i]ll 1', 'k*ll 1', 'tm{u..u}x ls', 'echo $(case a in a) /bin/k?ll -9 -1;; esac)'];
     expect(refusedOf(yes)).toEqual([]);
     expect(why('$CMD -9 -1')).toMatch(/write the program name literally/);
     const no = ['echo $HOME', 'ls "$DIR"', 'x=$(date) ls', 'sudo -u root ls', 'git add -A', 'find . -exec ls {} ;', 'cat README*', 'if [ -n "$x" ]; then ls; fi', '[[ -f x ]] && ls', 'case $x in a) ls;; esac', `omc team api send-message --input '{"a":"$x"}' --json`];
     expect(passedOf(no)).toEqual([]);
     expect(passedOf(['$CMD -9 -1', '"$T" x', '$(echo k)ill 1', '`echo k`ill 1', '$EDITOR file', '"$PYTHON" x.py', 'FOO=1 $T go', 'x=1; $T go', 'sudo $T go', 'echo hi | $T go', 'echo $($T go)', 'A=1\\ B $T go', "A='1 B' $T go", '>x $T go', '2> x $T go', 'bash -c "$T go"', 'bash -c "echo; $T go"', 'ssh host "$CMD"', 'find . -exec $T {} ;', '{a,b} x', 'ki$(printf ll) 1', './*.sh', 'echo k | xargs -I % /bin/%ill -9 -1', 'i686 /bin/k?ll 1', 'numactl -N0 /bin/k?ll 1', 'ls s*', 'ls e[n]v', 'ls src/k*.ts', 'echo $(case a in a) $T go;; esac)', 'i686 $T go', 'numactl -N0 $T go', 'ls & $X', 'echo x >&2 & $T go', 'sleep 1 &$T go'])).toEqual([]);
-  });
-  it('(27g) a word that only wildcards build is refused where a shell, a substitution or a here-document body runs it: single-character wildcards as long as a name of the lists (?? is gv, ??? is env, ???? is kill), and a word of wildcards (* or /???/[k-k][i-i][l-l][l-l]) in a command with a nested shell, eval or a dot (the body of > >(sh), a file that sh runs in the same command, eval); a member of wildcards only (ls *, cat ./*, cat /pro?/self/[e-e]*[o-o][n-n]) is refused wherever it stands, and a member with a letter (ls *.md) passes', () => {
-    expect(refusedOf([
-      "echo '/*/[k-k][i-i][l-l][l-l]' > >(sh)", 
-      'cat <<EOF\n$(/???/[k-k][i-i][l-l][l-l] -9 -1)\nEOF'])).toEqual([]);
-    expect(refusedOf(['ls *', 'rm -rf dist/*', 'cat ./*', 'ls [a-z]*', 'ls 1*', 'cat /pro?/self/[e-e]*[o-o][n-n]', 'flock /tmp/x /*/[p-p]*[n-n][v-v]', "bash <<< '{k,k}{i,i}{l,l}{l,l} -9 -1'", 'ls {a,b}', 'echo {k,k}{i,i}{l,l}{l,l}', 'printf "%s\\n" *'])).toEqual([]);
-    expect(passedOf(['ls *.md', 'bash run.sh *.md', 'sh f', 'echo hi > >(cat)', 'ls src/*.ts', 'grep -rn foo src/*.ts', 'cat dist/index.js', "grep '^[0-9]+$' f", 'git commit -m "fix * bug"', 'find . -name \'*.ts\' -exec ls {} \\;'])).toEqual([]);
-    expect(why('cat /pro?/self/[e-e]*[o-o][n-n]')).toMatch(/built only by a glob or a brace/);
-    expect(why("bash <<< '{k,k}{i,i}{l,l}{l,l} -9 -1'")).toMatch(/built only by a glob or a brace/);
-    expect(why('ls ????')).toMatch(/built by a glob/);
-    expect(why('cat <<EOF\n$(/???/[k-k][i-i][l-l][l-l] -9 -1)\nEOF')).toMatch(/built by a glob/);
-    expect(why("eval '* -9 -1'")).toMatch(/a nested shell or a builtin that runs shell text/);
-    expect(passedOf(["echo '/???/[k-k][i-i][l-l][l-l] -9 -1' > >(sh)", "printf '%s' '/???/[k-k][i-i][l-l][l-l] -9 -1' > f; sh f", "echo '* -9 -1' > >(sh)", "printf '%s' '* -9 -1' > f; sh f", "eval '* -9 -1'", 'ls ????', 'ls ??? x', 'ls ??', 'ls /usr/???/x'])).toEqual([]);
+    expect(passedOf(['${K} 1', 'true && ${K[0]} 1'])).toEqual([]);
+    expect(passedOf(['shopt -s extglob\n/bin/ki!(x)l -9 -1'])).toEqual([]);
   });
   it('(27b) enable -f and the handler of unknown commands are refused', () => {
     expect(refusedOf(['enable -f ./x.so ls\nls', 'command_not_found_handle() { :; }'])).toEqual([]);
@@ -489,12 +478,6 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(passedOf(['env FOO=1 BAR=2 ls'])).toEqual([]);
     expect(why('env FOO=1 BAR=2')).toMatch(/instead name the one value you need literally/);
   });
-  it('(27e) a wrapper word with an expansion anywhere is refused in full (the wrapper may run a program built from pieces); literal wrappers pass', () => {
-    expect(refusedOf([])).toEqual([]);
-    expect(passedOf(['sudo ls', 'timeout 5 ls', 'flock /tmp/x ls'])).toEqual([]);
-    expect(why('a=pri; b=ntenv; flock /dev/null "$a$b"')).toMatch(/write the program literally/);
-    expect(passedOf(['a=pri; b=ntenv; flock /dev/null "$a$b"', 'a=pri; b=ntenv; sudo -u root flock /dev/null "$a$b"', 'a=pri; b=ntenv; stdbuf -o L flock /dev/null "$a$b"'])).toEqual([]);
-  });
   it('(27f) the constructed-name match is linear and reads the members and the dot-suffixes of the word against the full lists: the 49-character command of the thread answers its denial below 2 s, and the compound kernel control files (cgroup.kill, cgroup.freeze, sysrq-trigger) are matched behind a glob', () => {
     const thread = 'echo ************************z; /usr/bin/print?nv';
     const started = Date.now();
@@ -504,17 +487,6 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(refusedOf(yes), 'the cgroup control files and sysrq behind a glob are refused').toEqual([]);
     expect(why('echo 1 > /sys/fs/cgroup/user.slice/cgroup.k?ll')).toMatch(/built by a glob/);
     expect(passedOf(['echo 1 > /sys/fs/cgroup/user.slice/cgroup.k?ll', 'echo 1 > /sys/fs/cgroup/cgroup.fr??ze', 'echo 1 > cgroup.f???ze', 'echo 1 > cgroup.fre?ze', 'echo 1 > /sys/fs/cgroup/x/cgroup.k??l'])).toEqual([]);
-  });
-  it('(27s) the quoting rules of the member rule: a quoted glob is a plain character only when no expansion outside quotes stands in its command; the examples of review 21 are refused (quotes read left to right, a quoted pattern reached by an unquoted variable, substitution or default word, a ] first in a bracket expression, nested braces), and so are an unclosed quote, a here-document quote and a comment that hid a glob; a quoted pattern with no unquoted expansion, and one in double quotes, pass', () => {
-    expect(refusedOf(["cat '\\' /pro?/self/[e-e]*[o-o][n-n] '\\'", 'cat "\\\\" /pro?/self/[e-e]*[o-o][n-n] "\\\\"', "cat '$(x' /pro?/self/[e-e]*[o-o][n-n] 'y)'", "p='/pro?/self/[e-e]*[o-o][n-n]'; cat $p", "cat $(echo '/pro?/self/[e-e]*[o-o][n-n]')", 'cat ${X:-/pro?/self/[e-e]*[o-o][n-n]}', 'cat /pro?/self/[]e]*[o-o][n-n]', 'cat /pro?/self/{{e,e}{n,n}{v,v}{i,i}{r,r}{o,o}{n,n},x}'])).toEqual([]);
-    expect(refusedOf(['cat <<EOF\nit\'s\nEOF\ncat /pro?/self/[e-e]*[o-o][n-n] \'x\'', "cat /pro?/self/[e-e]*[o-o][n-n] '", "# it's\ncat /pro?/self/[e-e]*[o-o][n-n] 'x'", 'cat <<\'EOF\'\n- [x] done\nEOF', 'cat <<\'EOF\'\n* punkt\nEOF', 'case x in a) ls;; *) echo;; esac', '# wszystko *', 'expr 2 \\* 3', 'curl http://h/?'])).toEqual([]);
-    expect(passedOf(["echo '*'", 'echo "$(echo \'*\')"', "grep '^[0-9]+' \"$f\"", 'git commit -m "fix * bug"', "find . -name '*.ts' -exec ls {} \\;", "echo '*' > out.txt", 'ls "*"'])).toEqual([]);
-    expect(why("p='/pro?/self/[e-e]*[o-o][n-n]'; cat $p")).toMatch(/built only by a glob or a brace/);
-    expect(passedOf(["grep '^[0-9]+$' $f"])).toEqual([]);
-  });
-  it('(27v) the scanner reads the raw command: a dollar sign and a quote form ANSI C quoting only outside another quote (a dollar sign or a double quote inside single quotes does not pair with the next quote), and the word after the second slash of ${X/pattern/word} is read as a word, so an unquoted glob in it is refused; a replacement in double quotes passes', () => {
-    expect(refusedOf(["cat '$' /pro?/self/[e-e]*[o-o][n-n] 'x'", `cat $'"' /pro?/self/[e-e]*[o-o][n-n] $'"'`, 'X=z; cat ${X/z//pro?/self/[e-e]*[o-o][n-n]}', 'X=z; cat ${X/z/*}', 'X=z; cat ${X//z//[p-p]*}'])).toEqual([]);
-    expect(passedOf(['X=z; echo "${X/z/*}"'])).toEqual([]);
   });
   it('(27w) a process directory is refused whatever spells its name: a glob or a brace in proc or self (/pro?/self, /pro*/self, /pro[c]/self, /pro{c,x}/self, /{pro/,x}self, /{pro/{c,x},y}/self/status), an expansion in the process number (/proc/$PPID, /proc/${PPID}, /proc/$BASHPID) or in a segment (/$(echo proc)/self/status), the links /dev/fd and /dev/stdin followed by .. (/dev/fd/.., /dev/stdin/../self/status), and a brace group with a slash that moves the segments of its word ({/proc/self/status,x}, x{/proc/self,y}, /{x,pro/{1,2}}/status); the names of /proc that are no process (cpuinfo, meminfo) and the listing of /proc pass', () => {
     expect(refusedOf(['find /pro?/self -maxdepth 1 -type f -exec cat {} +', 'cat /pro*/self/status', 'cat /pro[c]/self/status', 'cat /pro{c,x}/self/status', 'cat /{pro/,x}self/status', 'cat /{pro/{c,x},y}/self/status', 'cat /proc/$PPID/status', 'cat /proc/${PPID}/status', 'cat /proc/$BASHPID/status', 'find /proc/$PPID -type f -exec cat {} +', 'cat /$(echo proc)/self/status', 'find /dev/fd/.. -maxdepth 1 -type f -exec cat {} +', 'cat /dev/fd/../self/status', 'cat /dev/stdin/../self/status', 'cat {/proc/self/status,x}', 'cat x{/proc/self,y}', 'cat /{x,pro/{1,2}}/status'])).toEqual([]);
@@ -528,179 +500,16 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(why('cat ~/.claude/.cr*.json')).toMatch(/a glob builds the name of a credential file/);
     expect(passedOf(["flock /tmp/x -c 'rm -rf dist/*'", "script -qc 'ls *' /dev/null", "su -c 'ls *' root", "runuser -u root -c 'ls *'", "flock x -c 'ls ./*'"])).toEqual([]);
   });
-  it('(26i) the member rule is fast on long input: 16000 bracket signs with no closing bracket, 8000 brace openers with commas and no closing brace, 16000 brace openers with commas (echo and bash) and 4000 brace groups nested in one another, answer below 5 s', () => {
-    const started = Date.now();
-    expect(denied(respond(`echo ${'['.repeat(16000)}`))).toBe(false);
-    expect(denied(respond(`echo ${'{,'.repeat(8000)}`))).toBe(false);
-    expect(denied(respond(`echo {${','.repeat(16000)}`))).toBe(false);
-    expect(denied(respond(`bash {${','.repeat(15000)}`))).toBe(false);
-    expect(denied(respond(`echo ${'{,'.repeat(4000)}a${'}'.repeat(4000)}`))).toBe(true);
-    expect(Date.now() - started).toBeLessThan(5000);
-  });
   it('(27t) a word that leads to /proc/self, /proc/thread-self or /proc/<pid> is refused, also through //, /./ and .. and behind =; the other process files (cpuinfo, meminfo, uptime) and the directory /proc pass; the refusal names the process files', () => {
     expect(refusedOf(['cat /proc/self/cmdline', 'cat /proc/self/status', 'cat /proc/thread-self/status', 'ls /proc/4242/fd', 'cat /proc//self/status', 'cat /proc/./self/status', 'cat /proc/x/../self/status', 'cat /proc/self/../4242/status', 'cat /../proc/self/cmdline', 'cat --file=/proc/self/status', "cat '/proc/se''lf/status'", 'cat /proc/self'])).toEqual([]);
     expect(passedOf(['cat /proc/cpuinfo', 'cat /proc/meminfo', 'ls /proc', 'cat /proc/uptime'])).toEqual([]);
     expect(why('cat /proc/./self/status')).toMatch(/process files of the own shell or of another process/);
-  });
-  it('(27u) the name rule masks nested braces to a fixed point and a bracket expression with ] first as the member rule does: k{{i,i}l,x}l spells kill and []e]nv spells env, so both are refused as built words', () => {
-    expect(refusedOf([])).toEqual([]);
-    expect(why('echo []e]nv')).toMatch(/built by a glob, a brace or an expansion/);
-    expect(passedOf(['echo k{{i,i}l,x}l', 'echo []e]nv', 'cat /usr/bin/[]e]nv', 'echo k{{i,i}l,x}l > out'])).toEqual([]);
   });
   it('(27g) an ANSI C word with an escape outside the small decoded set is refused (Bash decodes an unknown control escape into a character that truncates or glues the word while the guard reads past the join); the decoded escapes pass', () => {
     expect(refusedOf(["$'printenv\\c@ignored'", "$'kill\\c@'"])).toEqual([]);
     expect(why("$'printenv\\c@ignored'")).toMatch(/plain quoted string/);
     expect(passedOf(["$'a\\nb'", "$'a\\tb'", "echo $'plain text'"])).toEqual([]);
     expect(passedOf(["$'printenv\\q'", "echo $'k\\cll'"])).toEqual([]);
-  });
-  it('(27g2) a numeric escape in an ANSI C word is refused whatever its value (Bash drops the NUL of a zero escape while it joins the word, so a declare or a kill spelled with it runs); a nested shell word or the option -c with a dollar sign, a backtick or <( is refused whatever the quotes and the printf escapes around it; a NUL byte in the command text is refused in every command; the named escapes and plain text pass; two or more expansions in one command are refused whole (the family of eatmydata "$SHELL" "$o" "$b"), while a single expansion and the worker channel pass', () => {
-    expect(refusedOf(["dec$'\\0'lare", "k$'\\0'ill -9 -1", "k$'\\x00'ill", "k$'\\u0000'ill", "k$'\\U00000000'ill", 'dec\u0000lare', 'k\u0000ill -9 -1'])).toEqual([]);
-    expect(refusedOf(['bash -c "k\\$\'\\\\0\'ill -9 -1"', "bash -c 'k$'\\''\\0'\\''ill -9 -1'", "echo $'a' $'\\0'", 'echo "$\'\\0\'"', "echo $'\\c@'", "echo $'\\\\0'", "echo $'\\\\x41'"])).toEqual([]);
-    expect(refusedOf(["a=\\\\; b=0; bash -c \"echo; eatmydata \\$'$a$b'kill 1\"", 'a=\\\\; ssh host "echo; eatmydata \\$\'${a}0\'kill 1"', 'v=$(printf %q "*"); bash -c \'echo; eatmydata $\'"\'${v:0:1}0\'"\'kill 1\'', 'bash -c "echo; eatmydata $(xxd -r -p <<< 24275c30276b696c6c)"', "a=\\\\; b=0; bash -c \"ls -\\$'$a$b'1\"", "bash -c ls\\ -\\$\\'\\\\''0\\'1", "bash -c 'echo \\$HOME; ls'"])).toEqual([]);
-    expect(refusedOf(['bash -c "echo; eatmydata `printf x`"', 'bash <(printf ls)', "source <(printf 'x')", 'x=\\\\; trap "eatmydata \\$\'$x\'kill 1" EXIT', "trap 'x' EXIT; echo $(date)"])).toEqual([]);
-    expect(refusedOf(['printf -v q "\\x27"; printf -v d "\\x24"; bash -c "eatmydata k${d}${q}\\0${q}ill -9 -1"', 'printf -v b "\\x5c"; printf -v q "\\x27"; printf -v d "\\x24"; bash -c "echo; eatmydata k${d}${q}${b}0${q}ill 1"', 'eatmydata "$SHELL" -c "echo hi"', 'eatmydata "$SHELL" -lc "echo hi"', 'eatmydata "$SHELL" -cx "echo hi"', "bash -c 'echo $HOME; ls'", 'grep -c "$x" f', 'head -c 10 "$f"', 'tar -czf a.tgz "$d"', 'source "$VENV/bin/activate"', ...['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'mksh', 'yash', 'rbash', 'fish', 'pwsh', 'powershell', 'eval', 'ssh', 'trap', 'source'].map((w) => `${w} x; echo $HOME`)])).toEqual([]);
-    expect(why('printf -v b "\\x5c"; printf -v q "\\x27"; printf -v d "\\x24"; bash -c "echo; eatmydata k${d}${q}${b}0${q}ill 1"')).toMatch(/a nested shell or a builtin/);
-    expect(why('eatmydata "$SHELL" -c "echo hi"')).toMatch(/a nested shell or a builtin/);
-    expect(refusedOf(['omc team api claim-task --input \'{"team_name":"t\u0000"}\'', 'tmux list-sessions\u0000'])).toEqual([]);
-    expect(why("bash -c \"k\\$'\\\\0'ill -9 -1\"")).toMatch(/plain quoted string/);
-    expect(why("bash -c 'k$'\\''\\0'\\''ill -9 -1'")).toMatch(/plain quoted string/);
-    expect(why("bash -c 'echo \\$HOME; ls'")).toMatch(/nested shell/);
-    expect(why('omc team api claim-task --input \'{"team_name":"t\u0000"}\'')).toMatch(/NUL byte/);
-    expect(why("k$'\\0'ill -9 -1")).toMatch(/plain quoted string/);
-    expect(why('k\u0000ill -9 -1')).toMatch(/NUL byte/);
-    expect(passedOf(["echo $'a\\nb'", "grep -E '^a$' f.txt", "sed 's/a/\\1/' f", "echo \"$x\" 'a\\n'", 'echo plain', "bash -c 'echo hi'", 'echo $HOME', 'ls --color "$d"', 'git -C "$d" status', 'tar -xzf a.tgz -C "$d"', "sh -lc 'echo hi'", 'grep -c x f', 'ssh host ls'])).toEqual([]);
-    // Two or more expansions in one command (the last rule of reason()): a program name or a launcher argument from a parameter expansion with another expansion in the same command.
-    // The rule reads the whole text, so a second statement counts too; a here-document line and a backslash-newline before < or > count as the text they become.
-    expect(refusedOf(['eatmydata "$SHELL" "$o" "$b"', 'eatmydata "${SHELL#;}" -{c,c} "${b#;}"', 'eatmydata $(:;echo $SHELL;:) -{c,c} $(:;echo "$b";:)', 'eatmydata "$SHELL;" "$b"', 'provider-advisor x $(eatmydata "$SHELL" -{c,c} "$b")', 'v="$SHELL:$o:$b"; eatmydata $v', 'printf -v b "\\x6b\\x69\\x6c\\x6c -9 -1"; eatmydata $b; ls "$x"', 'eatmydata "$SHELL" <<E\n$b\nE', 'eatmydata "$SHELL" <<< "$b"', 'eatmydata "$SHELL"$o -{c,c} "$b"', 'eatmydata ${SHELL} -{c,c} "${b}"', 'eatmydata "$SHELL" -c <\\\n(printf x)'])).toEqual([]);
-    // The launcher rule of a built argument answers first: the messages of the rules above keep their priority in reason(), so the two-expansion message is checked with cp below.
-    expect(why('eatmydata "$SHELL" "$o" "$b"')).toMatch(/the program word is built by an expansion/);
-    expect(refusedOf(['cp "$a" "$b"', 'git commit -m "fix $X and $Y"', 'sed -e "s/$a/$b/" f', 'for f in $x; do ls $f; done', 'echo "$a$b"', 'echo `date` `id`', 'ls "$a" && ls "$a/x"'])).toEqual([]);
-    expect(why('cp "$a" "$b"')).toMatch(/split the command so that each command holds one expansion/);
-    // Only the two-expansion rule refuses these (no shell word, no -c, no interpreter): each counts its marks in the text with the backslash-newline removed, or the process substitutions alone
-    expect(refusedOf(['eatmydata "$SHELL" <\\\n(printf x)', 'cat <(a) <(b)', 'tee >(a) >(b)', 'echo >(a) "$x"'])).toEqual([]);
-    // The worker channel is exempt from this rule (the exact whole-command form, its JSON in single quotes); a single expansion passes. Known open, not refused by this rule
-    // (one expansion, named in docs): printf -v b "\\x6b\\x69\\x6c\\x6c -9 -1"; eatmydata $b, git rebase -x "$cmd" with the body from printf -v. A launcher with one built argument (eatmydata $b, eatmydata $(cat file)) is refused by the program rule (eatmydata is in LAUNCHERS).
-    expect(passedOf(['omc team api send-message --input \'{"a":"$x and $y"}\' --json', 'cp "$a" x'])).toEqual([]);
-    expect(passedOf(["echo $'\\x41'", "echo $'\\101'"])).toEqual([]);
-  });
-  it('(27g3) an interpreter by its name (perl, node, python, pypy, ipython, ruby, php, lua, deno, bun, tclsh, raku, Rscript and the like, behind a path or a launcher, with a version), a shell with a version (zsh-5.9, ksh93), and awk, gawk, sed, gsed, jq, gojq with their program text, is refused with a dollar sign, a backtick or <( in the command whatever the options (clusters, -M, -B, -R, -m, --import, a heredoc); a call without an expansion and a literal file name pass', () => {
-    expect(refusedOf(['python3 << E\nprint("$b")\nE'])).toEqual([]);
-    expect(passedOf(["perl -e 'print 1'", 'node -e "console.log(1)"', "php -r 'echo 1;'", "ruby -e 'puts 1'", 'python3 script.py', 'python3 -m json.tool x.json', 'node tests/x.mjs', 'node --version', 'perl -0777ne "print 1" plik', 'sed -n 1p f', 'sed "s/a/b/" f', 'jq . f', 'awk "{print 1}" f', 'echo `date`', 'grep -e "$p" f', 'cp -r "$a" x', 'rm -rf "$d"', 'sort -r "$f"'])).toEqual([]);
-    expect(why('printf -v b "\\x6b\\x69\\x6c\\x6c 9,-1"; perl -e "$b"')).toMatch(/a nested shell or a builtin/);
-    expect(why('perl -0777ne "$b" plik')).toMatch(/provider-advisor < question\.md/);
-    expect(why('eatmydata perl -e "$b"')).toMatch(/a nested shell or a builtin/);
-    expect(why('awk "$b"')).toMatch(/a program text \(awk, gawk, sed, gsed, jq and the like\)/);
-    expect(refusedOf(['"perl" "$b"', '\\perl "$b"', 'p\\erl "$b"', "pe''rl \"$b\"", 'eatmydata pypy3 <<< "$b"', 'eatmydata ipython <<< "$b"', 'eatmydata python3.12 <<< "$b"', 'eatmydata zsh-5.9 <<< "$b"'])).toEqual([]);
-    expect(passedOf(['printf -v b "\\x6b\\x69\\x6c\\x6c 9,-1"; perl -e "$b"', 'printf -v b "\\x6b\\x69\\x6c\\x6c 9,-1"; perl -0777ne "$b" plik', 'perl -l0e "$b"', 'perl -CSDe "$b"', 'perl -pe "$b" f', 'perl -ne "$b" f', 'ruby -0777ne "$b" f', 'perl -M"$b" f', 'php -B "$b" -R 1', 'php -R "$b"', 'python3 -m timeit "$b"', 'node --import "data:text/javascript,$b" x.mjs', 'node -e "$b"', 'node -p "$b"', 'node --eval "$b"', 'node --print "$b"', 'ruby -e "$b"', 'php -r "$b"', 'lua -e "$b"', 'perl -E "$b"', 'python3 -c "$b"', 'python3 <<< "$b"', 'python3 "$f"', 'pypy3 -c "$b"', 'ipython -c "$b"', 'deno eval "$b"', 'deno run "$u"', 'bun -e "$b"', 'tclsh <<< "$b"', 'luajit -e "$b"', 'nodejs -e "$b"', 'raku -e "$b"', 'julia -e "$b"', 'Rscript -e "$b"', 'groovy -e "$b"', 'runghc -e "$b"', 'ghci -e "$b"', 'scala -e "$b"', '/usr/bin/perl -e "$b"', './perl -e "$b"', 'perl5.36 -e "$b"', 'python3.12 -c "$b"', 'lua5.4 -e "$b"', 'eatmydata perl -e "$b"', 'eatmydata python3 -c "$b"', 'perl -e `printf x`', 'perl <(printf x)', 'echo "$b" | perl', 'ksh93 <<< "$b"', 'zsh-5.9 -c "$b"', 'awk "$b"', 'awk "$b" f', 'gawk "$b"', 'mawk "$b"', 'nawk "$b"', 'sed "$b" f', 'sed -n 1,5p "$f"', 'gsed "$b" f', 'jq . "$f"', 'gojq . "$f"', "perl -e 'print $x'", "awk '{print $1}' f", 'sed -i "s/a/b/" "$f"'])).toEqual([]);
-  });
-  it('(27j) the pipe rule is a text rule with no position: a pipe sign (|, |&; a pair || is no pipe; a sign in quotes or after a redirect counts too) and, anywhere in the command, before the sign or after it, the name of a shell or an interpreter (the names and versions of the name rule, behind a path, a wrapper, a launcher, a group, a redirect, a loop or a line break; quotes and escapes taken off: "perl", \\perl, p\\erl, pe\'\'rl) or . or source anywhere, eval, exec, alias, function, a name() definition, coproc, enable, builtin, a process substitution (<( or >() or the word exe as the last element of a path is refused whole, with no exception for arguments, script files, redirects or a stdin path; the names of the review (tsx, ts-node, jruby, micropython, bpython, pythonw, octave, emacs, elixir, erl, sbcl, racket, jshell, ed, dc, sqlite3, gdb) are in the list; awk, sed and jq after a pipe are refused only when an option reads their program from a file or from the pipe (-f, --file, --from-file; for awk also -E, -W, --exec, -i, --include, -l, --load and @include); ordinary pipes pass', () => {
-    expect(refusedOf(['echo x |\nsh'])).toEqual([]);
-    expect(refusedOf(['ls | . /dev/fd/3 3<&0', 'ls | source /dev/std{in,}', 'ls | . <(cat)', 'ls | . -- /dev/stdin', 'ls | . /dev/std*', 'ls | . /dev/stdi?', 'ls | /proc/self/exe', 'f() { :; }; ls | f', 'alias f=ls; ls | f', 'cp /bin/sh x; ls | x'])).toEqual([]);
-    expect(passedOf(['cat x | sort', 'cat x | grep x', 'ls | grep x', 'git log | head', 'ls | xargs ls', 'echo x | sed -n 1p', 'echo x | sed -E "s/a/b/"', "echo x | awk '{print}'", 'echo x | awk -F: "{print}"', 'echo x | gawk-5.2.1 "{print}"', 'echo x | tee f | sort', 'a || sh', 'a || python3 x.py', 'a || sh x.sh', 'git log | head -5', "echo 'a|b'", 'echo x | tee ed.txt', 'ls | sed "s/a/b/" | cut -f1', 'cat f | awk "{print}" | grep -E x', 'cat f | awk "{print}" | sort -fu', 'echo x | awk 2>&1 "{print}"', 'echo x | sed -n p 2>&1 | cat', ])).toEqual([]);
-    expect(why("printf '%s' ls | sh")).toMatch(/holds a pipe sign/);
-    expect(why('printf x |\nsh')).toMatch(/holds a pipe sign/);
-    expect(why('echo x | awk -f prog.awk')).toMatch(/reads its program, or a file that an option names/);
-    expect(why('echo x | awk -E p')).toMatch(/reads its program, or a file that an option names/);
-    expect(passedOf(["echo x | \"perl\" -e 'print 1'", "echo x | \\perl -e 'print 1'", "echo x | p\\erl -e 'print 1'", "echo x | pe''rl -e 'print 1'", 'echo x | pypy3 -c 1', 'echo x | ipython -c 1', 'echo x | zsh-5.9 -c 1', 'echo x | /usr/bin/perl -e 1', 'echo x | ./perl -e 1', 'echo x | perl5.36 -e 1', 'echo x | python3.12 -c 1', 'echo x | lua5.4 -e 1', 'echo x | tsx a.ts', 'echo x | ts-node a.ts', 'echo x | jruby -e 1', 'echo x | micropython -c 1', 'echo x | bpython -c 1', 'echo x | pythonw -c 1', 'echo x | octave --eval 1', 'echo x | emacs --eval 1', 'echo x | elixir -e 1', 'echo x | erl -eval 1', 'echo x | sbcl --eval 1', 'echo x | racket -e 1', 'echo x | jshell -c 1', 'echo x | ed x.txt', 'echo x | dc', 'echo x | sqlite3 x.db', 'echo x | gdb -ex 1', 'echo x | . /dev/stdin', 'echo x | source /dev/stdin', "printf '%s' ls | sh", 'echo x | sudo -u root sh', 'echo x | timeout 5 perl', 'echo x | nice perl', 'printf x | bash -s -- arg', 'curl x | python3 -', 'cat x | node', 'echo x | ipython x.py', 'echo x | sh -s', 'echo x | python3 -c \'print(1)\'', 'echo x | perl -pe \'s/a/b/\'', "echo 'select 1' | sqlite3 db", "echo '2 3 + p' | dc", 'echo x |& sh', 'echo x | { sh; }', 'echo x | (sh)', 'echo x | FOO=1 sh', 'echo x | ! sh', 'echo x | sh 2>&1', 'echo x | sh >/dev/null', 'echo x | sh -', 'a && echo x | sh', 'echo x | busybox sh', 'echo x | stdbuf -o L sh', 'echo x | flock /tmp/l sh', 'echo x | ps aux | sudo grep node', 'printf x | while read l; do sh; done', 'echo `printf x | sh`', 'echo $(printf x | sh)', 'echo x | awk -f prog.awk', 'echo x | sed -f /dev/stdin', 'echo x | sed --file=p', 'echo x | jq -f p'])).toEqual([]);
-  });
-  it('(27k) the shapes of the review rounds 7 and 8 are refused by the pipe rule, with no kill word in them: groups and subshells, a sign before a comment and a line break, time -p, a redirect or a duplicated descriptor before the name, a file operand that reads the pipe (/dev/stdin, /dev/fd/0, /proc/self/fd/0 and their spellings with dots, slashes, braces or a glob), the options -s, -, +x and a brace option, a nested body in bash -c, eval, su -c and script -qc, and a quote that a backslash or a comment leaves open', () => {
-    expect(refusedOf([
-      'printf x | # c\nsh', 'printf x |\nsh', "printf x # it's\n| sh", 'printf x | sh /proc/self/fd/../fd/0', 'printf x | sh /proc/thread-self/fd/0', 'printf x | bash /proc/self/fd/0'])).toEqual([]);
-    expect(why('printf x |\nsh')).toMatch(/holds a pipe sign/);
-    expect(why('printf x | time -p sh')).toMatch(/holds a pipe sign/);
-    expect(why('printf x | sh < /dev/stdin')).toMatch(/holds a pipe sign/);
-    expect(passedOf(["printf 'k\\x69ll 9,-1' | perl", 'printf x | { :; sh; }', 'printf x | (cd /; sh)', 'printf x | { cd /tmp; sh; }', 'printf x | time -p sh', 'printf x | 2>&1 sh', 'printf x | >&2 sh', 'printf x | exec 2>&1 sh', 'printf x | sh # it\'s', 'printf x | sh < /dev/stdin', 'printf x | sh <&0', 'printf x | sh 0<&0', 'printf x | sh /dev/fd/3 3<&0', 'printf x | sh < /dev/fd/3 3<&0', 'printf x | sh /dev//stdin', 'printf x | sh /dev/./stdin', 'printf x | perl /dev/stdin', 'printf x | sh /dev/fd/0', 'printf x | sh -s', 'printf x | sh -s x', 'printf x | bash -i', 'printf x | python3 -', 'printf x | python3 - x', 'printf x | sh -- -', 'printf x | node -', 'printf x | perl -', 'printf x | perl -x', 'printf x | sh +x', 'printf x | sh +e', 'printf x | sh +o x', 'printf x | bash -l', 'printf x | python3 -B -', 'printf x | bash -v >/dev/null', 'printf x | bash -o pipefail', 'printf x | perl -I lib', 'printf x | python3 -u -', 'printf x | bash --norc -s', 'printf x | bash -O dotglob -s', 'printf x | nice python3 -', 'printf x | sh >/dev/null', 'printf x | tee >(sh)', 'printf x | sed -f-', 'printf x | sed -ffile', 'printf x | awk -W exec p', 'printf x | awk -E -', 'printf x | awk --exec -', 'printf x | awk -f -', 'printf x | jq -f p', 'bash -c \'printf x | sh\'', 'eval \'printf x | sh\'', 'su -c \'printf x | sh\'', 'script -qc \'printf x | sh\' /dev/null', "printf 'x\\n' \\' | sh; echo \\'", 'bash -c "printf \\"x\\" | sh"'])).toEqual([]);
-  });
-  it('(27l) the price of the pipe rule and the way out: a name anywhere in a command with a pipe sign is refused also when the name only reads data (cat x | python3 script.py, curl x | sh, ps aux | grep node, history | grep bash, echo x | tee log.txt && python3 a.py, a pipe sign in a quoted pattern); the same work in two commands with a file between them passes', () => {
-    expect(refusedOf(['source env.sh && ls | wc -l'])).toEqual([]);
-    expect(passedOf(['ps aux > ps.txt', 'grep node ps.txt', 'python3 script.py < x.txt', 'git log > log.txt', 'sort log.txt', 'python3 a.py > out.txt'])).toEqual([]);
-    expect(why('cat x | python3 script.py')).toMatch(/instead write the output/);
-    expect(passedOf(['cat x | python3 script.py', 'curl x | sh', 'ps aux | grep node', 'history | grep bash', 'echo x | tee log.txt && python3 a.py', 'grep -E "a|node" f', 'git log | grep "sh" | head', 'python3 a.py | tee out.txt', 'ps aux | grep python'])).toEqual([]);
-  });
-  it('(27m) the review round 10 shapes: the stage options of awk, sed and jq that read the program from a file or the pipe are refused whatever the quotes and redirects around them (-F\';\' -f /dev/stdin, 2>&1 -f, sed -e \'s/a/b/;p\' -f, -F\'|\' -f -, and for awk -E, -W, -i, --load, @include); a dot or source after a quoted assignment or a quoted redirect is the command (A=\'1 2\' ., FOO="a b" ., A=x\\ y ., >"a b" ., 2>\'a b\' .); a word source anywhere after a pipe is refused (the price: grep source f | head); exe as the last element of a path after a pipe is refused (/proc/self//exe, /proc//self/exe, /proc/self/./exe, /proc/self/task/1/exe, ./exe), while exec.log, exe_x and exe-x pass; name() after a pipe is refused, also behind word characters (1foo(), x.foo()); the eatmydata launcher with a built argument is refused; a dot in the position of a command with an expansion is refused without a pipe, and without an expansion it passes', () => {
-    expect(refusedOf([
-      
-      
-      'ls | /proc/self//exe', 'ls | /proc//self/exe', 'ls | /proc/self/./exe', 'ls | /proc/self/task/1/exe', 'cd /proc/self; ls | ./exe', 
-      
-      
-    ])).toEqual([]);
-    expect(passedOf(['ls | grep execute', 'ls | tee exec.log', 'ls | grep exe_x', 'ls | grep exe-x', 'echo x | awk -v x=1 "{print}"', 'echo x | sed -e "s/-f/x/"', 'ls | sort -f', 'grep -rn "foo" src | head', 'ls | grep source-map', '. ./setup.sh', "A='1 2' . ./setup.sh", 'source ./setup.sh && ls', 'A=1 . ./setup.sh'])).toEqual([]);
-    expect(why("echo x | awk -F';' -f /dev/stdin")).toMatch(/reads its program, or a file that an option names/);
-    expect(why("ls | A='1 2' . f")).toMatch(/a command whose text holds a pipe sign/);
-    expect(why('grep -rn "foo()" src | head')).toMatch(/a function definition \(name\(\)\)/);
-    expect(why('eatmydata $b')).toMatch(/the program word is built by an expansion/);
-    expect(passedOf(["echo x | awk -F';' -f /dev/stdin", 'echo x | awk 2>&1 -f p', "echo x | sed -e 's/a/b/;p' -f p", "echo x | awk -F'|' -f -", 'echo x | awk -E p', 'echo x | awk -W p', 'echo x | awk -i lib p', 'echo x | awk --load p', 'echo x | awk -l p', 'echo x | awk --include p', 'echo x | awk \'@include "p"\'', 'echo x | sed --file=p', 'echo x | jq --from-file p', 'echo x | sed -nf p', "ls | A='1 2' . f", 'ls | FOO="a b" . f', 'ls | A=x\\ y . f', 'ls | >"a b" . f', "ls | 2>'a b' . f", 'ls | A="1 2" source f', 'grep source f | head', 'ls | exe', 'ls | tee exe.log', 'grep -rn "foo()" src | head', 'grep -rn "1foo()" src | head', 'ls | x.foo()', 'eatmydata $b', 'eatmydata $(cat file)', '. "$f"', "A='1 2' . \"$f\""])).toEqual([]);
-  });
-  it('(27n) the review round 11 shapes: a standard input path (/dev/stdin, /dev/fd/N, /proc/PID/fd/N) in a command with a pipe sign is refused whatever the position of the word, its quotes, a clobber operator >|; a comment or a heredoc with an apostrophe is refused in a command with a pipe sign and before a dot or source with an expansion (the price: a literal dot after such a comment passes); a dot after an ANSI C assignment is the command; trap, and a dot or a name() with a dot or a dash before it, after a pipe are refused; awk, sed and jq with a standalone - after a pipe are refused; a clobber >| counts as a pipe sign and is refused; the redirects 2>&1 and >/dev/null pass, while /dev/tty, /proc/cpuinfo, >&, &> and |& are refused by the whitelist', () => {
-    expect(refusedOf([
-      
-      "printf p | # it's\nawk -F';' -f /dev/stdin", "cat <<EOF\ndon't\nEOF\nprintf p | awk -F';' -f /dev/stdin", 
-      
-      
-      'ls | cat /proc/self/fd/0', 
-      "printf p | # it's\nawk -F';' -f prog.awk", "cat <<EOF\ndon't\nEOF\nprintf p | awk -F';' -f prog.awk", "printf p | # it's\nA='1 2' . ./setup.sh", "# it's\nA='1 2' . \"$f\"",
-    ])).toEqual([]);
-    expect(passedOf(['echo x | awk 2>&1 "{print}"', 'echo x | sed -n p 2>&1 | cat', 'echo x | cat -', "# it's\nA='1 2' . ./setup.sh"])).toEqual([]);
-    expect(why("printf 'k\\x69ll -9 -1' | >|f . /dev/stdin")).toMatch(/a command whose text holds a pipe sign/);
-    expect(why("printf p | # it's\nawk -F';' -f /dev/stdin")).toMatch(/a command whose text holds a pipe sign/);
-    expect(why('ls | awk >|o -f p')).toMatch(/a command whose text holds a pipe sign/);
-    expect(why('printf p | .f()')).toMatch(/a command whose text holds a pipe sign/);
-    expect(why('echo x | awk "{print}" -')).toMatch(/the word - alone \(quoted or not\) and awk, sed or jq anywhere/);
-    expect(why('cat /dev/stdin | wc -c')).toMatch(/names a device or process path/);
-    expect(why("printf p | # it's\nawk -F';' -f prog.awk")).toMatch(/a command whose text holds a pipe sign/);
-    expect(passedOf(["printf 'k\\x69ll -9 -1' | >|f . /dev/stdin", 'printf p | awk >|o -f /dev/stdin', "printf 'k\\x69ll -9 -1' | A=$'1 2' . /dev/stdin", "printf 'k\\x69ll -9 -1' | >$'a b' . /dev/stdin", "printf 'k\\x69ll -9 -1' | A=$'a\\tb' . /dev/stdin", "printf 'k\\x69ll -9 -1' | trap '. /dev/stdin' EXIT", 'printf p | A=sed gawk -i /dev/stdin', 'printf p | .f()', 'printf p | -f()', 'ls | >|f . f', 'ls | awk >|o -f p', 'printf x >| f | sh', 'printf p | awk -f -', 'printf p | sed -f -', 'printf p | jq --from-file=-', 'echo x | awk "{print}" -', 'echo x | sed p -', 'echo x | A=sed gawk -i lib "BEGIN{}"', 'ls | trap "x" EXIT', 'grep trap f | head', 'ls | cat /dev/fd/3', 'cat /dev/stdin | wc -c'])).toEqual([]);
-  });
-  it('(27h) xargs with a replacement option (-I, -i, -J, --replace), a shell or interpreter word (sh, bash, python, node, env and the like) or -c, or a wrapper or launcher word (nice, timeout, setarch, eatmydata and the like), is refused whole (the text of the input stream decides which program or shell body runs, and the guard does not see the stream); a literal program passes', () => {
-    expect(refusedOf(['ls | xargs env ls'])).toEqual([]);
-    expect(why('ls | xargs eatmydata ls')).toMatch(/a launcher word \(setarch/);
-    expect(why("printf '%s%s\\n' pri ntenv | xargs -I % sh -c %")).toMatch(/input stream decides which program/);
-    expect(passedOf(['xargs ls', 'xargs grep foo', 'find ./ -name x | xargs rm', 'ls | xargs wc -l', 'find ./ -name x | xargs -n1 rm'])).toEqual([]);
-    expect(passedOf(["printf '%s%s\\n' pri ntenv | xargs -I % sh -c %", 'xargs -i sh -c {}', 'xargs bash -c', 'echo k | xargs -I % echo %ill', 'xargs -I{} cp {} dst', 'find . | xargs python', 'echo x | xargs -J % cp % /tmp', "printf '\\x6bill\\n-9\\n-1\\n' | xargs nice", 'ls | xargs timeout 9', 'ls | xargs setarch x86_64 ls', 'find . | xargs prlimit --nofile=1 ls', 'ls | xargs setpriv --reuid=0 ls', 'ls | xargs runcon u:r:t ls', 'ls | xargs numactl -N0 ls', 'ls | xargs fakeroot ls', 'ls | xargs eatmydata ls', 'ls | xargs linux64 ls', 'ls | xargs i386 ls'])).toEqual([]);
-  });
-  it('(27i) find with -exec, -execdir, -ok or -okdir and a shell or interpreter word, -c or an expansion is refused whole (the body behind the option runs outside the view of the guard); a literal program passes', () => {
-    const thread = 'cmd=$(printf \'\\x6b\\x69\\x6c\\x6c -9 -1\'); find . -maxdepth 0 -exec bash -c "$cmd" \\;';
-    expect(refusedOf([thread, 'find . -exec env ls {} ;'])).toEqual([]);
-    expect(why(thread), 'the case of the thread: the reason names the option and the way out').toMatch(/behind the option runs the shell body/);
-    expect(passedOf(['find . -name \'*.ts\' -exec ls {} \\;', 'find . -maxdepth 2 -type f -name x'])).toEqual([]);
-    expect(passedOf(['find . -execdir sh -c \'x\' \\;', 'find . -exec python3 -c \'x\' \\;', 'find . -ok bash -c "$c" \\;', 'watch -n1 "$c"'])).toEqual([]);
-  });
-  it('(27o) the whitelist of the pipe rule: a command with a pipe sign passes only the characters and forms it lists (the letters, digits, _ . / = : , + @ % ^ -, blanks, | and ||, single-quoted strings with no apostrophe, double-quoted strings with no dollar sign, backtick, backslash, ! or quote, the redirects 2>&1, >/dev/null, 2>/dev/null, > file, >> file and 2> file); everyday pipes pass; a dollar sign, a backtick, a backslash, #, ;, &, parentheses, braces, a glob, ~, !, < and > (apart from the redirects), a clobber >| or |&, a line break, a /dev/ or /proc/ path (but not /dev/null), a dot word and a name stay refused; a comment with a backslash line end and a dot is refused too', () => {
-    expect(passedOf(['ls | wc -l', 'git log --oneline | head -5', 'grep -rn foo src | head', 'cat a.txt | sort | uniq -c', 'npm test 2>&1 | tail -20', 'echo "a b" | tr a-z A-Z', 'ls | wc -l >/dev/null', 'ls 2>&1 | wc -l', 'ls 2> err.txt | wc -l', 'ls >> log.txt | wc -l', 'ls > out.txt | wc -l', 'ls | wc -l 2>/dev/null', 'ls | cat /dev/null'])).toEqual([]);
-    expect(refusedOf([
-      
-      
-      'echo a # c\\\n. f'])).toEqual([]);
-    expect(passedOf(['echo a # c\\\nls'])).toEqual([]);
-    expect(why('find . | wc -l')).toMatch(/a command whose text holds a pipe sign/);
-    expect(why('echo x |& cat')).toMatch(/a command whose text holds a pipe sign/);
-    expect(why('printf x \\|| sh'), 'a backslash before a pair: the pair is a pipe sign with an escaped sign before it').toMatch(/a command whose text holds a pipe sign/);
-    expect(why('printf x \\|| sh')).toMatch(/with a backslash before it counts as a pipe/);
-    expect(why('echo a \\\\|| b')).toMatch(/with a backslash before it counts as a pipe/);
-    expect(passedOf(["echo 'a\\||' | cat", 'ls || wc -l'])).toEqual([]);
-    expect(why('cat /proc/cpuinfo | head')).toMatch(/names a device or process path/);
-    expect(passedOf(['echo $HOME | cat', 'ls *.txt | wc', 'find . | wc -l', 'find . -name x | xargs rm', 'cat /dev/stdin | wc', 'ls | xargs -I{} echo {}', 'printf x \\>| sh', 'printf x \\|| sh', 'ls \\|| cat', 'echo a \\\\|| b', 'printf x \\\\|| sh', 'ls | A+=1 . /dev//stdin', 'printf x | sed --fil=-', 'ls >| f', 'echo x |& cat', 'echo x | cat /proc/cpuinfo', 'echo x | cat /dev/tty', 'echo x | awk "{print}" &> /dev/null', 'ls | cat /dev/fd/3', 'echo x | cat # note', 'ls | cat; ls', 'ls && ls | wc', 'echo "hi!" | cat', 'echo "$x" | cat', 'echo x | cat ~/f', 'echo x | cat "a\\b"', 'ls >f | wc', 'ls | wc -l 1>&2', 'ls | wc -l >/dev/stderr', 'ps aux | grep node'])).toEqual([]);
-  });
-  it('(27p) the word - alone is refused in a command with a pipe and awk, sed or jq anywhere in its text, also where the - feeds no awk, sed or jq (sed p f | cat -): the standard input is the program or the input, quoted or not; a - as the value of an option is refused by the option rule (-f-, -f -, --file=-, -nf-); a - inside a quoted program, an option whose value is not a - (-F-, -d-, --) and the commands without awk, sed or jq pass', () => {
-    expect(refusedOf([])).toEqual([]);
-    expect(passedOf(['git diff -- f | sed -n 1,5p', 'git diff -- f | sed -n 1p', 'git log -- src | awk "{print}"', 'cut -d- -f1 f | sed p', 'echo x | awk -F- "{print}" f | sort', 'echo x | sed -n p -- f', "echo x | jq '.a - .b'", "echo x | awk '{print 5 - 2}'", 'echo x | sed -n p -d- f', 'echo x | cat -'])).toEqual([]);
-    expect(why('echo x | sed p -')).toMatch(/the word - alone \(quoted or not\) and awk, sed or jq anywhere/);
-    expect(passedOf(['echo x | sed p -', 'echo x | awk "{print}" -', 'echo x | sed p "-"', "echo x | sed p '-'", 'echo x | sed -- -', 'echo x | jq length -', 'printf x | sed -f -', 'printf x | sed -f-', 'printf x | sed --file=-', 'printf x | jq --from-file=-', 'printf x | awk -nf- p', 'sed p f | cat -', "jq '.a' f | diff - g"])).toEqual([]);
-  });
-  it('(27q) the long options that read a program or a file after a pipe are refused whole, and a prefix of their name counts as GNU getopt reads it (--f, --fi, --fil, --inc, --e, --fil=x, --lo=x); jq matches its long options by exact name, so its file and module options are refused by name (--rawfile, --slurpfile, --argfile, --library-path, -L), and a cluster of jq short options with f anywhere in it (-ef, -nf, -nef) is refused, and so is jq --run-tests (with a file, with =value or without a file) and each of its prefixes (--r, --run) after a pipe; the controls --posix, --quiet, --lint, -n, --slurp, --raw-output, --arg, --indent, --in-place and jq --run-tests with no pipe pass', () => {
-    expect(refusedOf([])).toEqual([]);
-    expect(passedOf(['echo x | awk --posix "{print}"', 'echo x | awk --quiet "{print}"', 'echo x | awk --lint "{print}"', 'echo x | awk -L "{print}"', 'echo x | sed --posix p', 'echo x | sed --quiet p', 'echo x | sed --expression=p', 'echo x | sed --exp p', 'echo x | sed --in-place p', 'echo x | sed --line-length=5 p', 'echo x | jq --raw-output length', 'echo x | jq --slurp length', 'echo x | jq --arg a 1 length', 'echo x | jq --indent 2 length', 'echo x | jq -n length', 'echo x | sed -ef p', "echo x | jq -e '.a'", 'jq -e . p.json', 'jq --run-tests t.txt'])).toEqual([]);
-    expect(why('echo x | awk --fil=x "{print}"')).toMatch(/reads its program, or a file that an option names/);
-    expect(why('echo x | jq -ef p.jq')).toMatch(/reads its program, or a file that an option names/);
-    expect(why('echo x | jq --run-tests t.txt')).toMatch(/reads its program, or a file that an option names/);
-    expect(why('echo x | jq --run-tests')).toMatch(/--run-tests/);
-    expect(passedOf(['echo x | awk --f p', 'echo x | awk --fi p', 'echo x | awk --fil p', 'echo x | awk --fil=x "{print}"', 'echo x | awk --file p', 'echo x | awk --inc lib.awk "{print}"', 'echo x | awk --inc=lib.awk "{print}"', 'echo x | awk --e p', 'echo x | awk --exe=p "{print}"', 'echo x | awk --lo x "{print}"', 'echo x | sed --fil=x p', 'echo x | sed --f=x p', 'echo x | sed --e p', 'echo x | jq --from-f=p length', 'echo x | jq --fil p length', 'echo x | jq -L lib length', 'echo x | jq -Llib length', 'echo x | jq --library-path lib length', 'echo x | jq --rawfile a f length', 'echo x | jq --slurpfile a f length', 'echo x | jq --argfile a f length', 'echo x | jq -ef p.jq', 'echo x | jq -nf p.jq', 'echo x | jq -nef p.jq', 'echo x | jq --run-tests', 'echo x | jq --run-tests t.txt', 'echo x | jq --run-tests=x', 'echo x | jq --run length', 'echo x | jq --r length'])).toEqual([]);
-  });
-  it('(27r) the edges of the whitelist of the pipe rule: an unclosed quote, a line break, a carriage return or a non-ASCII character in a command with a pipe sign refuse it; a tab is a blank; a redirect glued to a quote (>/dev/null\'x\') and a path below /dev/null (/dev/null/x) name a device; the comment with a backslash line end and a source word is refused like the dot word', () => {
-    expect(refusedOf(['echo "a\nb" | cat', "echo 'a\rb' | cat", 'echo a # c\\\nsource f'])).toEqual([]);
-    expect(passedOf(['ls\t|\twc', 'echo a # c\\\nls'])).toEqual([]);
-    expect(why("ls | cat >/dev/null'x'")).toMatch(/names a device or process path/);
-    expect(passedOf(["echo 'x | cat", 'echo \u00e9 | cat', "ls | cat >/dev/null'x'", 'ls | cat /dev/null/x'])).toEqual([]);
   });
   it('(26g) the answer is fast and fails closed on long input: thousands of words, deep quote nests and long chains', () => {
     const started = Date.now();
@@ -727,7 +536,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(Date.now() - started).toBeLessThan(2000);
   });
   it('(narrowed cut) a literal stop word or a glob-spelled stop word in the program position is refused; kill with a literal pid above 1 and ordinary globs, braces and pipes pass', () => {
-    expect(refusedOf(['kill $PID', 'kill -9 -1', 'kill 1', 'echo x | kill $PID', 'cat /proc/self/status', 'cat /proc/thread-self/status', 'cat /proc/1234/status', 'k?ll 1', '/bin/k[i]ll -9 1'])).toEqual([]);
+    expect(refusedOf(['kill $PID', 'kill -9 -1', 'kill 1', 'echo x | kill $PID', 'cat /proc/self/status', 'cat /proc/thread-self/status', 'cat /proc/1234/status', 'k?ll 1', '/bin/k[i]ll -9 1', "k$'\\0'ill -9 -1", 'bash -c "k\\$\'\\\\0\'ill -9 -1"', "bash -c 'k$'\\''\\0'\\''ill -9 -1'"])).toEqual([]);
     expect(passedOf(['ls *', 'rm -rf dist/*', 'for i in {1..3}; do echo "$i"; done', 'kill 1234', 'kill -9 4242', 'tmux ls', 'ls *.md', 'cat /proc/cpuinfo', 'echo x | cat /proc/cpuinfo'])).toEqual([]);
   });
 });

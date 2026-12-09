@@ -471,6 +471,14 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (!channel) {
     const cut = decodeAnsiCCut(joined).replace(/["'\\]/g, ''); // the word as Bash runs it when a NUL ends a $'...' span
     if (cut !== plain) { const cutHit = stopHit(cut); if (cutHit) return cutHit; }
+    // The text as an inner shell reads it: a nested body is quoted once by the outer text (\$ and \\ inside double quotes, the '\'' idiom inside single quotes), so
+    // bash -c "k\$'\\0'ill -9 -1" and bash -c 'k$'\''\0'\''ill' run kill after the NUL is dropped. The stop and environment words are read on that text too.
+    const inner = joined.replace(/\\([$\\"`])/g, '$1').replace(/'\\''/g, "'");
+    if (inner !== joined) {
+      const innerPlain = decodeAnsiC(inner).replace(/["'\\]/g, '');
+      const innerHit = stopHit(innerPlain); if (innerHit) return innerHit;
+      if (ENV_WORD.test(innerPlain)) return ENV_MESSAGE;
+    }
     const stop = stopTextDenial(raw, plain, plainWin); if (stop) return stop;
     const proc = procProcessDenial(plain) || groupPathDenial(plain); if (proc) return proc; // the process files of /proc/self, /proc/thread-self and /proc/<pid>, by name, also through a brace group with a slash
     if (/(?<![\w.-])enable\s+(?:[^;&|\n]*\s)?-[A-Za-z]*f|command_not_found_handle/.test(plain)) return 'enable -f loads a builtin from a library and command_not_found_handle runs code for every unknown command; the guard cannot read that code, so it refuses it; instead call the program by its path';
