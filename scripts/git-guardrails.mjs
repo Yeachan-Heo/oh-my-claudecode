@@ -629,20 +629,17 @@ function replacementDefinitions(command) {
   return { known, unknown };
 }
 
-// parallel with the sources the guard reads (::: or :::+): each job is the command with one value of each source appended, or with the values substituted for
-// Check if a shell in the command actually has a -c script option. If the shell has a -c option that is not consumed
-// as a value by an earlier option (like --rcfile or --init-file), then it runs a script. Otherwise, it runs the input
-// as its script file (the bypass case), so return INPUT_LABEL.
+// Whether the shell in a parallel command runs a -c text. A value option reads the word after it (bash --rcfile -c: -c is the rc file), so the options are
+// read as readShellOptions reads them. A shell read both ways (ksh -oc) runs its text only when every reading finds one; otherwise it may run its input as
+// its script file.
 function shellHasScriptOption(command) {
-  const shellIndex = command.findIndex((word) => SHELL_NAMES.has(commandName(word)));
-  if (shellIndex === -1) return true; // no shell found
-  const shell = commandName(command[shellIndex]);
-  const spec = SHELL_OPTIONS.get(shell) ?? POSIX_SHELL_OPTIONS;
-  // Check all readings to see if any reading makes the shell scripted.
-  const readings = spec.readings.map((nextValue) => readShellOptions({ index: shellIndex, executable: shell, xargs: false }, command, spec, nextValue));
-  return readings.some((reading) => reading.scripted);
+  const index = command.findIndex((word) => SHELL_NAMES.has(commandName(word)));
+  const executable = commandName(command[index]);
+  const spec = SHELL_OPTIONS.get(executable) ?? POSIX_SHELL_OPTIONS;
+  return spec.readings.every((nextValue) => readShellOptions({ index, executable, xargs: false }, command, spec, nextValue).scripted);
 }
 
+// parallel with the sources the guard reads (::: or :::+): each job is the command with one value of each source appended, or with the values substituted for
 // the replacement strings. The command is the words before the first separator; the values are the words after it. A word of the command that a replacement
 // string defines is replaced by the value, so its name is not read: refused. A plain word is read as it stands.
 function parallelKnownLabel(words, command) {

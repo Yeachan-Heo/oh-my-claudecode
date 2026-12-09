@@ -415,6 +415,10 @@ describe('git-guardrails hook', () => {
     ['parallel bash --init-file -c ::: ./script.sh', 'command from input to inspect'],
     ['parallel bash -o -c ::: ./script.sh', 'command from input to inspect'],
     ['parallel bash +O -c ::: ./script.sh', 'command from input to inspect'],
+    // A shell read both ways: getopt reads -oc as -o with the value c, so no -c text, and the input is the script file.
+    ['parallel ksh -oc ::: ./script.sh', 'command from input to inspect'],
+    ['parallel zsh -oc ::: ./script.sh', 'command from input to inspect'],
+    ['parallel nice bash --rcfile -c ::: ./script.sh', 'command from input to inspect'],
     // The branches the review found without a test: the subcommands of xargs, the replace options, the values of the wrappers' options, the
     // shells with a value option, coproc, and parallel with an option that takes a value or with no command before its input.
     ['xargs git checkout', 'git checkout . (working-tree discard)'],
