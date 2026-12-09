@@ -195,11 +195,16 @@ The 57 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
 - **A `\u` escape in a Bash quote** (1 word of a loop): Bash makes it in its own locale, which is not UTF-8 on the Windows runner; the byte escape of the same word runs.
 - **File names with a newline or a backslash** (2 words of a loop): Windows takes neither in a file name, and a backslash is its separator.
 - **Windows-only tests of the drive letter, the Git Bash form and the `;` separator of a PATH** (`it.skipIf(!IS_WINDOWS)`, 6 tests).
-- **Not skipped, still failing on Windows** (1 test of the guard file, one case in it): the variable case that a command of another hook
-  builds (`DIR=...; cd "$DIR" && PATH=$DIR audit`) with the log file as the `audit` file. Windows does not treat a file without an
-  executable suffix as a program, so the start does not refuse it, while the log refuses the appends at run time. Whether such a file is a
-  program that the session runs on Windows is open: the owner decides, the test expects the start refusal.
-- **Not skipped:** the other tests of the guard file run on Windows and pass there.
+- **Not skipped, still failing on Windows** (3 tests of the guard file, each with its cause):
+  - the variable test of a command of another hook (`DIR=...; cd "$DIR" && PATH=$DIR audit`) with the log file as the `audit` file. A
+    decision, not a fault of the fixture: Windows does not treat a file without an executable suffix as a program, so the start does not
+    refuse it, while the log refuses the appends at run time. Whether such a file is a program that the session runs on Windows is open.
+  - the ANSI-C quote test, the case `\$'...'` (an escaped dollar sign before a quote). The escape is read as the text it is on every system,
+    but on Windows the scan takes the `$` before a drive letter for a parameter and refuses the command. This is an over-refusal (the
+    guard keeps the file), which is the safe side; the expected status 0 does not hold there.
+  - the test of a bucket pause whose pause path a foreign file takes after the start: the guard does not write its tick error within the
+    wait budget on Windows. The cause is not established.
+- **Not skipped:** the other 385 tests of the guard file and the settings file run on Windows and pass there.
 
 The 6 `it.skipIf(IS_WINDOWS)` lines of the settings file: five test POSIX modes and links (the hook that cannot be read, `chmod 000`;
 an interpreter that is another name for the one that runs the tool; a settings file that is a symbolic link; a settings file whose mode
