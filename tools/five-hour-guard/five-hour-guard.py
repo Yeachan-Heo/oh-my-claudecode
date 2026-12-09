@@ -419,9 +419,12 @@ def clear_index(words):
     """The index of the last word of `words` that clears the PATH that the program is looked up on, or -1: the options of env that clear the
     environment (clears_environment) and the ones that unset the literal name PATH (unsets_path, literal). A name with a parameter (`env -u "$V"`) may be PATH, so it clears nothing here: the PATH before it stays a candidate, and the default path is searched too (clears_any). `env -u NAME` for another NAME and `exec -c` clear nothing the
     lookup uses: the program is looked up on the PATH that the command gives, and `exec -c` only gives the program an empty environment
-    (`PATH=/d exec -c prog` runs /d/prog)."""
+    (`PATH=/d exec -c prog` runs /d/prog). The word after an option that takes an operand (ENV_TAKES: -u, -C, -a, -P) is not a clearing option: it is the operand of that option."""
     at = -1
     for i, word in enumerate(words):
+        # Skip word i if it is the operand of an option in ENV_TAKES that precedes it
+        if i > 0 and takes_operand(words[i - 1]):
+            continue
         if clears_environment(word) or unsets_path(words, i, literal=True):
             at = i
     return at
@@ -1280,7 +1283,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         default_at = [i + 1 for i in range(len(words) - 1) if words[i] == 'command' and re.fullmatch(r'-[A-Za-z]*p[A-Za-z]*', words[i + 1]) and (prog is None or i + 1 < prog)]   # the -p that `command` takes: directly after it and in front of the program (`time -p command audit`: that -p is time's)
         default_path = bool(default_at)   # command -p searches the default PATH, not the one given
         default_prog = prog is not None and prog - 1 in default_at   # the program word itself follows `command -p` (`command -p audit`): it is looked up in the default path only; a program behind another wrapper (`command -p env audit`) is looked up on the PATH of the command, which env uses
-        clears_any = any(clears_environment(w) or unsets_path(words, i) for i, w in enumerate(words))   # an option of env that clears the environment or the PATH anywhere in the command, also behind a wrapper that the scan does not take for the program (`timeout 5 env -i audit`): the default path is searched too
+        clears_any = any((clears_environment(w) or unsets_path(words, i)) for i, w in enumerate(words) if not (i > 0 and takes_operand(words[i - 1])))   # an option of env that clears the environment or the PATH anywhere in the command, also behind a wrapper that the scan does not take for the program (`timeout 5 env -i audit`): the default path is searched too; skip words that are operands of ENV_TAKES options
         unsettled = any(unsettled_entry(d, here, settled_at[k][prog if prog is not None else 0]) for d in raw_dirs)   # an entry of the PATH that the scan cannot fill in: this is what a file of the guard may name through (named_by_path), not the default path of `command -p`
         path_unknown = default_path or code_later or unsettled   # a relative entry is relative to the directory of the session unless a cd or -C named one (here); `~` is the HOME of the session; a brace in an entry is a list that the shell expands into entries the scan does not read here, so it is not known
         path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [os.path.expanduser(os.path.expandvars(d)) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in piece[5:].split(os.pathsep)] + [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] + given_path   # a PATH= word is filled in with the values of its parameters first, then split; raw_dirs: every entry of the PATH that holds for this simple command (a prefix, a standalone assignment, export, several assignments in turn, $PATH after a PATH given before it), so that a file of the guard in one of those directories is found or shadowed
