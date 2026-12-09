@@ -364,9 +364,9 @@ def takes_operand(word):
     if word in ENV_TAKES:
         return True
     if word.startswith('-') and not word.startswith('--') and len(word) > 1:
-        for c in word[1:]:
+        for k, c in enumerate(word[1:], 1):
             if c in 'uCa':
-                return c == word[-1]
+                return k == len(word) - 1
             if c == 'S':
                 return False   # -S: the word after it is the command, read as the program
     return False
@@ -376,8 +376,9 @@ def operand_indices(words):
     """The indices of the words of `words` that are the operand of the option before them (takes_operand), read from the left: an operand is no
     option itself, so `env -u -u -i audit` unsets the name -u and then clears the environment."""
     operands = set()
+    redirected = redirect_words(words)
     for i, word in enumerate(words[:-1]):
-        if i not in operands and takes_operand(word):
+        if i not in operands and i not in redirected and takes_operand(word):
             operands.add(i + 1)
     return operands
 
@@ -432,8 +433,9 @@ def clear_index(words):
     (`PATH=/d exec -c prog` runs /d/prog). The word after an option that takes an operand (ENV_TAKES: -u, -C, -a, -P) is not a clearing option: it is the operand of that option."""
     at = -1
     operands = operand_indices(words)
+    redirected = redirect_words(words)
     for i, word in enumerate(words):
-        if i in operands:
+        if i in operands or i in redirected:
             continue
         if clears_environment(word) or unsets_path(words, i, literal=True):
             at = i
@@ -1294,7 +1296,8 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         default_path = bool(default_at)   # command -p searches the default PATH, not the one given
         default_prog = prog is not None and prog - 1 in default_at   # the program word itself follows `command -p` (`command -p audit`): it is looked up in the default path only; a program behind another wrapper (`command -p env audit`) is looked up on the PATH of the command, which env uses
         operands = operand_indices(words)
-        clears_any = any((clears_environment(w) or unsets_path(words, i)) for i, w in enumerate(words) if i not in operands)   # an option of env that clears the environment or the PATH anywhere in the command, also behind a wrapper that the scan does not take for the program (`timeout 5 env -i audit`): the default path is searched too; an operand of an option (`exec -a -i`) clears nothing
+        redirected = redirect_words(words)
+        clears_any = any((clears_environment(w) or unsets_path(words, i)) for i, w in enumerate(words) if i not in operands and i not in redirected)   # an option of env that clears the environment or the PATH anywhere in the command, also behind a wrapper that the scan does not take for the program (`timeout 5 env -i audit`): the default path is searched too; an operand of an option (`exec -a -i`) clears nothing
         unsettled = any(unsettled_entry(d, here, settled_at[k][prog if prog is not None else 0]) for d in raw_dirs)   # an entry of the PATH that the scan cannot fill in: this is what a file of the guard may name through (named_by_path), not the default path of `command -p`
         path_unknown = default_path or code_later or unsettled   # a relative entry is relative to the directory of the session unless a cd or -C named one (here); `~` is the HOME of the session; a brace in an entry is a list that the shell expands into entries the scan does not read here, so it is not known
         path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [os.path.expanduser(os.path.expandvars(d)) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in piece[5:].split(os.pathsep)] + [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] + given_path   # a PATH= word is filled in with the values of its parameters first, then split; raw_dirs: every entry of the PATH that holds for this simple command (a prefix, a standalone assignment, export, several assignments in turn, $PATH after a PATH given before it), so that a file of the guard in one of those directories is found or shadowed
@@ -1307,7 +1310,6 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         else:
             prog_search = op_search = base   # a file of the guard is shadowed only in a directory before the program of its name
         wrapped = False   # whether the program word has a name that is a wrapper of OPERAND_RUNNERS (`{env,x} audit`, read as `env audit`): the words after it are then programs too, but not a redirection and its file (`{env,x} audit > out`)
-        redirected = redirect_words(words)
         source_index = source_operand_index(words, run, redirected)   # the file name that `source` or `.` runs in this simple command, if any (see source_hits)
         for index, word in enumerate(words):
             search_dirs = prog_search if index == prog or (prog is not None and index < prog and '$' in word and '=' not in word and clears_any) else (op_search if prog is not None and index > prog and index not in redirected else [])   # the directories that a word which runs or names a file is looked up in: the program word, or an operand after it (behind a wrapper); a word in front of the program that holds a parameter may name the PATH the program is looked up on where an option of env clears the PATH (`env -u "$HOOK_VAR" audit`: HOOK_VAR may be PATH); no directory for a literal word in front of the program (`env --argv0 NAME audit`: NAME is the operand of an option) or for a redirection's target (`> out`), which the shell does not look up on the PATH

@@ -5408,6 +5408,42 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     }
   });
 
+  it.skipIf(process.platform === 'win32')('Correct attached-operand detection (fix #5301): `-uu` unsets the name `u`, not an operand of the first `-u`; the second `u` takes its operand from the next word. `PATH=dir env -uu -i audit` clears the environment (the program is looked up on the default path, where an absent file of the guard refuses the start, status 2)', () => {
+    const f = fixture('attached-operand-uu', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const system = join(f.dir, 'system-bin');
+    mkdirSync(system);
+    const state = join(system, 'audit');
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const driver = ['import os, runpy, sys', 'real, system = os.confstr, sys.argv[1]', "os.confstr = lambda name: system if name == 'CS_PATH' else real(name)", 'sys.argv = sys.argv[2:]', "runpy.run_path(sys.argv[0], run_name='__main__')"].join('\n');
+    const start = (command: string, file: string) => {
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: file, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runPyCode(driver, [system, GUARD, '--config', f.cfg, '--once']);
+    };
+    const r = start(`PATH=/bin env -uu -i audit`, state);
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr).toMatch(/comes before the program/);
+    expect(existsSync(state), 'no file of the guard is written in the default path').toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('Exclude redirections before consuming option operands (fix #5301): `>` redirects to `-u`, which is not an option; `-i` is then correctly identified as clearing the environment. `PATH=dir env > -u -i audit` clears the environment (the program is looked up on the default path, where an absent file of the guard refuses the start, status 2)', () => {
+    const f = fixture('redirect-operand-u', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const system = join(f.dir, 'system-bin');
+    mkdirSync(system);
+    const state = join(system, 'audit');
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const driver = ['import os, runpy, sys', 'real, system = os.confstr, sys.argv[1]', "os.confstr = lambda name: system if name == 'CS_PATH' else real(name)", 'sys.argv = sys.argv[2:]', "runpy.run_path(sys.argv[0], run_name='__main__')"].join('\n');
+    const start = (command: string, file: string) => {
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: file, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runPyCode(driver, [system, GUARD, '--config', f.cfg, '--once']);
+    };
+    const r = start(`PATH=/bin env > -u -i audit`, state);
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr).toMatch(/comes before the program/);
+    expect(existsSync(state), 'no file of the guard is written in the default path').toBe(false);
+  });
+
   it('a word that the scan cannot read to its end and that names a file of the guard by a path with a fixed name at its end (`"$FHG_UNSET_DIR/audit"`, `${FHG_UNSET_DIR}audit`) refuses the absent file of that name (status 2, "may name"); a last part that is only a parameter (`"$AUDIT"`, as a program or as an argument) names no file of the guard by its name, so with an absent file that is no refusal (status 0); a file of the guard with a name that the path does not end in is no refusal (status 0)', () => {
     const f = fixture('unread-path-word', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
