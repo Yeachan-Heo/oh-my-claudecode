@@ -2743,12 +2743,20 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings, ...config }), 'utf8');
       return runSync(GUARD, ['--config', f.cfg, '--once']);
     };
-    for (const command of [`DIR=${hooks}; python3 "$DIR/audit"`, `DIR=${hooks}; python3 \${DIR}/audit`, `A=/x B=${hooks}; FILE=audit; python3 "$B/$FILE"`, `DIR=${hooks}; cd "$DIR" && PATH=$DIR audit`, `DIR=${hooks}; sh -c 'python3 $DIR/audit'`]) {
+    // On Windows the PATH of the fourth command is a drive entry (`C:/...`): the shell splits it at the colon, the scan does not know that PATH
+    // and the command is not read to its end there. Beside such a command a log file is not refused at the start (the guard appends nothing to
+    // a program and says so on stdout), while a state file and a pause file are refused as beside any command that is not read to its end.
+    const viaPath = `DIR=${hooks}; cd "$DIR" && PATH=$DIR audit`;
+    for (const command of [`DIR=${hooks}; python3 "$DIR/audit"`, `DIR=${hooks}; python3 \${DIR}/audit`, `A=/x B=${hooks}; FILE=audit; python3 "$B/$FILE"`, viaPath, `DIR=${hooks}; sh -c 'python3 $DIR/audit'`]) {
       writeFileSync(f.settings, settings(command), 'utf8');
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: script });
-        expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(slashes(r.stderr), `${command} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${script}) are the same file`);
+        if (IS_WINDOWS && command === viaPath) {
+          expectUnread(r, key, `${command} as ${key}`);
+        } else {
+          expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
+          expect(slashes(r.stderr), `${command} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${script}) are the same file`);
+        }
         expect(readText(script), `${command} as ${key}: the program is intact`).toBe(text);
       }
     }
