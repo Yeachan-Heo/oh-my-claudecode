@@ -194,8 +194,11 @@ The 57 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
 - **File names with `|` or `>`** (3 words of two loops): Windows forbids both characters in a file name, so `|audit`, `>audit` and the bare `|` are not made there; the other operator words run.
 - **A `\u` escape in a Bash quote** (1 word of a loop): Bash makes it in its own locale, which is not UTF-8 on the Windows runner; the byte escape of the same word runs.
 - **Windows-only tests of the drive letter, the Git Bash form and the `;` separator of a PATH** (`it.skipIf(!IS_WINDOWS)`, 6 tests).
-- **Not skipped:** the other tests of the guard file run on Windows. Their results from the first run of the job are read as failures
-  to fix or to skip with a reason, and this list is updated with the next run.
+- **Not skipped, still failing on Windows** (1 test of the guard file, one case in it): the variable case that a command of another hook
+  builds (`DIR=...; cd "$DIR" && PATH=$DIR audit`) with the log file as the `audit` file. Windows does not treat a file without an
+  executable suffix as a program, so the start does not refuse it, while the log refuses the appends at run time. Whether such a file is a
+  program that the session runs on Windows is open: the owner decides, the test expects the start refusal.
+- **Not skipped:** the other tests of the guard file run on Windows and pass there.
 
 The 6 `it.skipIf(IS_WINDOWS)` lines of the settings file: five test POSIX modes and links (the hook that cannot be read, `chmod 000`;
 an interpreter that is another name for the one that runs the tool; a settings file that is a symbolic link; a settings file whose mode

@@ -31,6 +31,11 @@ of the same meaning wins over the file. No path is built into the code except th
 """
 import argparse, ctypes, datetime, fnmatch, glob, itertools, json, math, os, re, shlex, signal, stat, sys, time
 
+# the messages reach the session as UTF-8 on every system: a pipe on Windows is written in the ANSI code page otherwise, and a refusal at
+# the module level is printed before main() runs
+sys.stdout.reconfigure(encoding='utf-8', errors='backslashreplace')
+sys.stderr.reconfigure(encoding='utf-8', errors='backslashreplace')
+
 try:
     import fcntl
 except ImportError:   # Windows: msvcrt.locking is the lock between two guards
@@ -3009,8 +3014,6 @@ def test_pause():
 def main():
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
-    for stream in (sys.stdout, sys.stderr):   # the messages reach the session as UTF-8 on every system: a pipe on Windows is written in the ANSI code page otherwise
-        stream.reconfigure(encoding='utf-8', errors='backslashreplace')
     if A.test_pause:
         return test_pause()
     for label, shadowed in registered_runtime_files():
