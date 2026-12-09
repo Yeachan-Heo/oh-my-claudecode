@@ -2,10 +2,10 @@ name: Five-hour guard macOS tests
 
 # The tool tests on macOS. The job runs only when the tool, its test files, the provider slot scripts the tests
 # run, the test runner configuration, the lockfile or this workflow change, so the macOS runner is not used for
-# the other pull requests and pushes. The push trigger has no branch filter, so a push of these paths to any branch runs
-# the job; the pull request trigger covers pull requests into main and dev.
+# the other pull requests and pushes.
 on:
   push:
+    branches: [main, dev]
     paths:
       - 'tools/five-hour-guard/**'
       - 'tests/tools/five-hour-guard*'
