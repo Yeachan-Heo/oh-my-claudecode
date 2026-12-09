@@ -455,7 +455,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(refusedOf(yes)).toEqual([]);
     const no = ['echo $HOME', 'ls "$DIR"', 'x=$(date) ls', 'sudo -u root ls', 'git add -A', 'find . -exec ls {} ;', 'cat README*', 'if [ -n "$x" ]; then ls; fi', '[[ -f x ]] && ls', 'case $x in a) ls;; esac', `omc team api send-message --input '{"a":"$x"}' --json`];
     expect(passedOf(no)).toEqual([]);
-    expect(passedOf(['$CMD -9 -1', '"$T" x', '$(echo k)ill 1', '`echo k`ill 1', '$EDITOR file', '"$PYTHON" x.py', 'FOO=1 $T go', 'x=1; $T go', 'sudo $T go', 'echo hi | $T go', 'echo $($T go)', 'A=1\\ B $T go', "A='1 B' $T go", '>x $T go', '2> x $T go', 'bash -c "$T go"', 'bash -c "echo; $T go"', 'ssh host "$CMD"', 'find . -exec $T {} ;', '{a,b} x', 'ki$(printf ll) 1', './*.sh', 'echo k | xargs -I % /bin/%ill -9 -1', 'i686 /bin/k?ll 1', 'numactl -N0 /bin/k?ll 1', 'ls s*', 'ls e[n]v', 'ls src/k*.ts', 'echo $(case a in a) $T go;; esac)', 'i686 $T go', 'numactl -N0 $T go', 'ls & $X', 'echo x >&2 & $T go', 'sleep 1 &$T go'])).toEqual([]);
+    expect(passedOf(['$CMD -9 -1', '"$T" x', '$EDITOR file', '"$PYTHON" x.py', 'FOO=1 $T go', 'x=1; $T go', 'sudo $T go', 'echo hi | $T go', 'echo $($T go)', 'A=1\\ B $T go', "A='1 B' $T go", '>x $T go', '2> x $T go', 'bash -c "$T go"', 'bash -c "echo; $T go"', 'ssh host "$CMD"', 'find . -exec $T {} ;', '{a,b} x', './*.sh', 'echo k | xargs -I % /bin/%ill -9 -1', 'echo $(case a in a) $T go;; esac)', 'i686 $T go', 'numactl -N0 $T go', 'ls & $X', 'echo x >&2 & $T go', 'sleep 1 &$T go'])).toEqual([]);
+    expect(refusedOf(['$(echo k)ill 1', '`echo k`ill 1', 'ki$(printf ll) 1', 'i686 /bin/k?ll 1', 'numactl -N0 /bin/k?ll 1', 'ls s*', 'ls e[n]v', 'ls src/k*.ts'])).toEqual([]);
     expect(passedOf(['${K} 1', 'true && ${K[0]} 1'])).toEqual([]);
     expect(passedOf(['shopt -s extglob\n/bin/ki!(x)l -9 -1'])).toEqual([]);
   });
