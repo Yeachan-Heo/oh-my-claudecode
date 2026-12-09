@@ -3,7 +3,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
-  appendFileSync,
   closeSync,
   constants,
   fstatSync,
@@ -13,7 +12,6 @@ import {
   mkdtempSync,
   openSync,
   readdirSync,
-  readFileSync,
   rmSync,
   unlinkSync,
   writeFileSync,
@@ -21,12 +19,15 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { appendRegularFile, readRegularFile } from "./regular-file.mjs";
 import {
   isJevLogContextEnabled,
   isJevRowTelemetryEnabled,
   isJevStateOmitIdsEnabled,
   JEV_ROW_NO_ANSWER,
   jevLogContextOf,
+  jevMayAsk,
+  jevProfilePoints,
   parseJevEnv,
   resolveJevEndpoint,
   resolveJevLogDir,
@@ -35,6 +36,7 @@ import {
   rotateJevLog,
 } from "../jev-resolve.mjs";
 import { privatePathMask } from "./jev-private-paths.mjs";
+import { noulProbability } from "./jev-answers.mjs";
 
 const SWEEP_THROTTLE_MS = 60 * 60 * 1000; // 1 hour
 const ACTIVE_RESOLVER_TIMEOUT_BUFFER_MS = 500;
@@ -147,7 +149,7 @@ function recordResolverEnded(point, result, durationMs) {
     if (Number.isInteger(result?.status)) how.exit_status = result.status;
     if (typeof result?.signal === "string") how.exit_signal = result.signal;
     if (typeof code === "string" && code !== "ETIMEDOUT") how.spawn_error = code;
-    appendFileSync(
+    appendRegularFile(
       join(logDir, "shadow.jsonl"),
       JSON.stringify({
         ts: new Date().toISOString(),
@@ -158,7 +160,6 @@ function recordResolverEnded(point, result, durationMs) {
         ...how,
         durationMs,
       }) + "\n",
-      "utf8",
     );
   } catch {
     // A logging failure must never affect the hook.
@@ -232,9 +233,11 @@ function updateSweepMarker(markerPath) {
   if (!markerPath) return false;
 
   const noFollow = constants.O_NOFOLLOW ?? 0;
+  // O_NONBLOCK: a FIFO at the marker has no reader here, so the open fails at once (ENXIO) instead of waiting for one.
+  const nonBlock = constants.O_NONBLOCK ?? 0;
   let descriptor;
   try {
-    descriptor = openSync(markerPath, constants.O_WRONLY | noFollow);
+    descriptor = openSync(markerPath, constants.O_WRONLY | nonBlock | noFollow);
   } catch (error) {
     if (error?.code !== "ENOENT") return false;
   }
@@ -336,14 +339,17 @@ function removeExpiredSweepLocks(markerPath, now = Date.now()) {
   }
 }
 
-function hasActivePreviousSweepLock(markerPath, now = Date.now()) {
+// A pipe, a device, a directory or a link at the path is no sweep lock: Jev creates its locks with O_EXCL and O_NOFOLLOW,
+// so none of those is one of them, and it does not hold the sweep back.
+export function hasActivePreviousSweepLock(markerPath, now = Date.now()) {
   if (!markerPath) return true;
   const currentBucket = Math.floor(now / SWEEP_THROTTLE_MS);
   const previousPath = `${markerPath}.lock-${currentBucket - 1}`;
   try {
     const stats = lstatSync(previousPath);
+    if (!stats.isFile()) return false;
     if (!isOwnedMarkerFile(stats)) return true;
-    const pid = Number(readFileSync(previousPath, "utf8"));
+    const pid = Number(readRegularFile(previousPath));
     if (!Number.isSafeInteger(pid) || pid <= 0) {
       return now - stats.mtimeMs < SWEEP_THROTTLE_MS;
     }
@@ -354,7 +360,8 @@ function hasActivePreviousSweepLock(markerPath, now = Date.now()) {
       return error?.code !== "ESRCH";
     }
   } catch (error) {
-    return error?.code !== "ENOENT";
+    // A regular file that became a pipe between the lstat and the read is no lock either (ENOTREG).
+    return error?.code !== "ENOENT" && error?.code !== "ENOTREG";
   }
 }
 
@@ -445,9 +452,7 @@ export function jevNoulOf(result, questionName) {
         : undefined
       : result.answer;
   if (answer?.type !== "noul") return undefined;
-  const noul = answer.noul;
-  if (typeof noul === "boolean") return noul ? 1 : 0;
-  return typeof noul === "number" && Number.isFinite(noul) && noul >= 0 && noul <= 1 ? noul : undefined;
+  return noulProbability(answer);
 }
 
 /**
@@ -670,10 +675,10 @@ export function jevStateIds(ids) {
   return isJevStateOmitIdsEnabled(process.env) ? {} : ids;
 }
 
-/** True when this configuration can send a Jev request at all (a key and OMC_JEV entries). */
+/** True when this configuration can send a Jev request at all (a key or a loopback endpoint, and OMC_JEV entries or a known OMC_JEV_PROFILE). */
 function mayRequestJev(env) {
   const raw = (env.OMC_JEV || "").trim();
-  return Boolean(env.TYPESAFE_API_KEY) && raw !== "" && raw !== "off";
+  return jevMayAsk(env) && raw !== "off" && (raw !== "" || jevProfilePoints(env).length > 0);
 }
 
 /**
@@ -813,7 +818,7 @@ export function appendJevLogLine(fileName, entry, fallbackLogDir = undefined) {
     mkdirSync(logDir, { recursive: true });
     const path = join(logDir, fileName);
     rotateJevLog(path, resolveJevLogMaxBytes(process.env));
-    appendFileSync(path, JSON.stringify(entry) + "\n", "utf8");
+    appendRegularFile(path, JSON.stringify(entry) + "\n");
   } catch {
     // Best-effort logging: a logging failure must never affect the hook.
   }

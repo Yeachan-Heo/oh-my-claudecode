@@ -148,13 +148,15 @@ older than `--max-age` (`cache-stale`), has no `fiveHourPercent` (`cache-no-perc
 - The hook entry is a shell command line (`[ -f ... ] && ... || exit 0; exec python3 ...`). Claude Code runs it with
   `sh -c` on Linux and macOS and with Git Bash on Windows, and with PowerShell when Git Bash is not installed (its hooks
   documentation, read on 2026-11-21). The entry needs a POSIX `sh`; how it behaves under PowerShell was not checked.
-- Tested on Linux. The guard and the hook send no signals to other processes. The renewal of the pause file and the replacing
-  of the state file use an exchange of two paths in one step (Linux `renameat2` with `RENAME_EXCHANGE`, so that the path is
-  never empty and a file that came in late is never destroyed): where the system, the C library or the file system has none
-  (macOS, Windows, some network file systems) they use a plain replace after one more look at the file, which is atomic for
-  one file, and a program that comes in at that path in the microseconds between the look and the replace is replaced. Only
-  the plain replace was tested, on Linux, by making the exchange unavailable, together with the repetition of a replace that is refused
-  with an access error, by making the replace refuse; Windows and macOS themselves are not tested.
+- Tested on Linux and macOS (the tool tests run in CI on both; on macOS they run with Bash 5 from Homebrew, and the Bash 3.2 that macOS ships as `/bin/bash` and zsh are not tested; Windows is not tested). The guard and the hook send no signals
+  to other processes. The renewal of the pause file and the replacing of the state file use an exchange of two paths in one
+  step (Linux `renameat2` with `RENAME_EXCHANGE`, so that the path is never empty and a file that came in late is never
+  destroyed): where the system, the C library or the file system has none (macOS, Windows, some network file systems) they use
+  a plain replace after one more look at the file, which is atomic for one file, and a program that comes in at that path in
+  the microseconds between the look and the replace is replaced. The tests run the plain replace on Linux and macOS, by making the
+  exchange unavailable. The exchange branch runs against the kernel call (`renameat2` of the C library) on Linux, and against a
+  simulation of the call (three renames) on macOS, where the C library has no `renameat2`. The repetition of a replace that is
+  refused with an access error is tested by making the replace refuse. Windows is not tested.
 - The unit file is for Linux with systemd. It is an example, not a requirement: any way to keep a process running
   works.
 
@@ -518,7 +520,10 @@ A line the guard keeps when it loads the state is one the pause it names backs: 
 - The weekly modules are off by default; on, they act only on what the cache shows. The hook reads the model of the
   session from the tail of the transcript: a transcript the session has not written (or has written somewhere the hook
   cannot read) is held by no bucket pause.
-- The unit file is Linux only. The scripts were tested on Linux only.
+- The unit file is Linux only. The scripts' tests run on Linux and macOS (CI; on macOS with Bash 5 from Homebrew, the Bash 3.2 of `/bin/bash` and zsh are not tested); Windows is not tested.
+- A bare program name that a command runs with a relative PATH it sets after a `cd` into a directory that does not exist is decided by the
+  directories of the guard, not by those of the command. When that name is also a system program (such as `audit` on macOS), the guard can
+  let such a command through (fail-open). This is a known limit of the tool, not fixed here.
 
 ## False alarms
 
@@ -607,6 +612,10 @@ npx vitest run tests/tools/five-hour-guard.test.ts tests/tools/five-hour-guard-s
 The tests run the scripts with `python3 -I` on a fake usage cache, a fake pause file and a copy of `settings.json` in
 a temporary directory; `HOME` and `CLAUDE_CONFIG_DIR` point there too, so nothing outside it is read or written. In CI
 the tests fail when `python3` is missing.
+
+The macOS tests run in their own workflow, `.github/workflows/five-hour-guard-macos.yml`, on pull requests and on pushes
+to `dev` and `main` only when the tool, its test files, the provider slot scripts the tests run, the test runner
+configuration, the lockfile or that workflow change, and on manual dispatch once the workflow is on the default branch.
 
 The weekly limit and the model buckets are tested on real data from `tests/tools/five-hour-guard-golden/`: the usage
 cache of one morning of an account that had hit its weekly limit (with the field that identifies the credentials

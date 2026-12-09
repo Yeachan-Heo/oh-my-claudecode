@@ -208,6 +208,24 @@ ls -la "$C"/skills/ 2>/dev/null
 
 ---
 
+### Step 8: Check Jev Configuration
+
+Run this step only when the user asks about Jev, or when `OMC_JEV` or `TYPESAFE_API_KEY` is set and the user reports a Jev problem. Jev is the judgment service: `OMC_JEV` switches its points, and `TYPESAFE_API_KEY` is its key. If the `omc` command is not on `PATH`, report that Jev was not checked and why.
+
+Run `omc jev status --json` first: it reads the state of the points, the breaker, the request count and the last error from local files (the shadow log and its rotated archives, at most 256 KiB read in all) and sends no request. Then run `omc doctor jev --json`: it reads the same configuration and sends one probe request to the configured endpoint, with a fixed question and no user data. It sends nothing when Jev is off, no point is enabled, the endpoint is not https (plain http is probed only for localhost, 127.0.0.1 and [::1]), or the key is missing and the endpoint is not a literal loopback address (127.0.0.1 or [::1]; localhost needs the key). If either `--json` command prints the literal `null` instead of an object, a field name of its output holds part of the key: report that the output is withheld and do not report the points or the checks as missing.
+
+Report what the commands print and nothing more:
+- A check with status `warn` is a WARN with its message. A rejected key (HTTP 401 or 403) is a WARN; never repeat the key.
+- A check with status `info` is INFO with its message (a calibration version the registry does not record, or a body that is not read).
+- A check with status `skip` is INFO with the reason it was not sent.
+- Every check `ok` is OK.
+
+The variables are read from the process environment first, then from the `env` block of the settings file of the configuration directory; project settings are not read. Say so when a key is reported missing. If `omc doctor jev` exits 1 with `[OMC] Failed to load Jev configuration: settings file ...`, that settings file cannot be read or is not a JSON object: report it as a WARN naming the file, and do not report the key or the points as missing.
+
+Never print the key, a part of it, or the body of an endpoint response, and never write the key into a file. The served model name that `omc doctor jev` shows is the only part of an endpoint response it prints; it is shown only when the command shows it as a plain name. Jev has no automatic fix: changing `OMC_JEV`, the key or the endpoint is the user's decision. State the change; do not make it.
+
+---
+
 ## Report Format
 
 After running all checks, output a report:
@@ -227,6 +245,7 @@ After running all checks, output a report:
 | Legacy Scripts (~/.claude/hooks/) | OK/WARN | ... |
 | CLAUDE.md | OK/INFO/WARN/CRITICAL | ... |
 | Ralph Runtime Prerequisites (Node, config dir) | OK/CRITICAL | ... |
+| Jev configuration (Step 8, only when run) | OK/INFO/WARN | ... |
 | Plugin Cache | OK/WARN | ... |
 | Legacy Agents (~/.claude/agents/) | OK/WARN | ... |
 | Legacy Commands (~/.claude/commands/) | OK/WARN | ... |

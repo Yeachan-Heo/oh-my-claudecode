@@ -48,7 +48,8 @@ export function apiOf(messages) {
   return api;
 }
 
-export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messages = [], api, usage, failWrite, compactResult } = {}) {
+/** delayWrite(path, text): the milliseconds a write waits before it lands (0 for none), for the tests of a slow file. */
+export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messages = [], api, usage, failWrite, delayWrite, compactResult } = {}) {
   const files = new Map();
   const calls = { fetch: [], compact: 0, usage: 0 };
   const form = api ?? apiOf(messages);
@@ -59,7 +60,7 @@ export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messa
       read: async (p) => { if (!files.has(p)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); return files.get(p); },
       exists: async (p) => files.has(p),
       stat: async (p) => { if (!files.has(p)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); return { kind: 'file', size: files.get(p).length, mtimeMs: Date.now(), isLink: false }; },
-      write: async (p, text) => { if (failWrite?.(p)) throw new Error('EACCES'); files.set(p, text); },
+      write: async (p, text) => { if (failWrite?.(p)) throw new Error('EACCES'); const ms = delayWrite?.(p, text) ?? 0; if (ms) await new Promise((resolve) => setTimeout(resolve, ms)); files.set(p, text); },
       list: async () => [],
     },
     http: {
@@ -172,14 +173,18 @@ export async function outcomeOfScenario(scenario, extraEnv = {}) {
 // settled. The tests therefore put a throw where such an exception would land mid decision. The copy goes to a fresh temporary directory of its
 // own and its relative imports are rewritten to the absolute URLs of the real files, so the copy loads anywhere. The anchor must match exactly one
 // place; a missing or repeated match fails the run that asked for the copy.
-export async function moduleCopy(anchor, injection, before = false) {
+export async function moduleCopy(anchor, injection, before = false, more = []) {
   let source = readFileSync(new NodeUrl('../../hooks/jev-compaction.mjs', import.meta.url), 'utf8');
   // The copy keeps its relative imports resolvable by naming the real files by their absolute URL.
   source = source.replace(/(from\s+')(\.[^']+)(')/g, (_m, head, spec, tail) => head + new NodeUrl(spec, new NodeUrl('../../hooks/jev-compaction.mjs', import.meta.url)).href + tail);
-  const hits = source.split(anchor).length - 1;
-  if (hits !== 1) throw new Error(`the anchor of the injected throw matches ${hits} places, not one`);
+  // `more` adds further edits of the same copy, as [anchor, injection, before] triples with the rules of the first one.
+  for (const [at, text, first] of [[anchor, injection, before], ...more]) {
+    const hits = source.split(at).length - 1;
+    if (hits !== 1) throw new Error(`the anchor of the injected throw matches ${hits} places, not one`);
+    source = source.replace(at, first ? `${text}\n${at}` : `${at}${text}`);
+  }
   const dir = mkdtempSync(join(tmpdir(), 'jev-compaction-usage-'));
   const path = join(dir, 'jev-compaction.mjs');
-  writeFileSync(path, before ? source.replace(anchor, `${injection}\n${anchor}`) : source.replace(anchor, `${anchor}${injection}`));
+  writeFileSync(path, source);
   return await import(pathToFileURL(path).href);
 }

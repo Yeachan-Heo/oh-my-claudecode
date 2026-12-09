@@ -83,6 +83,7 @@ function hookEnv(context, point, overrides = {}) {
     OMC_STATE_DIR: '',
     TYPESAFE_API_KEY: 'test-key',
     OMC_JEV: point + ':active',
+    OMC_JEV_PROFILE: undefined,
     OMC_JEV_LOG_DIR: context.logDir,
     OMC_JEV_ENDPOINT: endpoint,
     OMC_JEV_TIMEOUT_MS: '10000',
@@ -148,6 +149,77 @@ describe('isJevAppliedLogEnabled', () => {
   ])('%j -> %s', (env, expected) => {
     expect(isJevAppliedLogEnabled(env)).toBe(expected);
   });
+});
+
+describe('OMC_JEV_PROFILE and the Jev log directory of the applied lines', () => {
+  const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+
+  /** The environment of one hook process: no log directory set, the state directory under the test root. */
+  function profileEnv(context, overrides) {
+    const env = {
+      ...process.env,
+      HOME: context.home,
+      USERPROFILE: context.home,
+      CLAUDE_CONFIG_DIR: join(context.home, '.claude'),
+      CLAUDE_PLUGIN_ROOT: '',
+      OMC_STATE_DIR: join(context.root, 'state'),
+      OMC_JEV_LOG_DIR: undefined,
+      OMC_JEV: '',
+      OMC_JEV_PROFILE: undefined,
+      OMC_JEV_ENDPOINT: undefined,
+      TYPESAFE_API_KEY: 'test-key',
+      OMC_JEV_APPLIED_LOG: '1',
+      ...overrides,
+    };
+    for (const [key, value] of Object.entries(env)) if (value === undefined) delete env[key];
+    return env;
+  }
+
+  /** One applied line, written as a hook writes it: setJevHookContext, then recordJevApplied with the fallback directory. */
+  function writeApplied(context, env) {
+    const script = `
+      import { recordJevApplied, setJevHookContext } from ${JSON.stringify(JEV_SHADOW_URL)};
+      await setJevHookContext({ session_id: 'session-9', cwd: '/work' });
+      recordJevApplied('context-pruning', { action: { from: 'warn', to: 'none' } }, undefined, {}, ${JSON.stringify(join(context.root, 'fallback'))});
+    `;
+    execFileSync(NODE, ['--input-type=module', '-e', script], { cwd: context.cwd, env, timeout: 30_000, stdio: 'pipe' });
+  }
+
+  function stateAppliedFiles(context) {
+    const stateDir = join(context.root, 'state');
+    if (!existsSync(stateDir)) return [];
+    return readdirSync(stateDir, { recursive: true }).map(String).filter((file) => file.endsWith('applied.jsonl'));
+  }
+
+  const fallbackHasLine = (context) => existsSync(join(context.root, 'fallback', 'applied.jsonl'));
+
+  it.each(['evidenced', 'all-shadow'])('the known profile %s with the key opens the state directory of the log', (profile) => {
+    const context = makeContext();
+    writeApplied(context, profileEnv(context, { OMC_JEV_PROFILE: profile }));
+    expect(stateAppliedFiles(context)).toHaveLength(1);
+    expect(fallbackHasLine(context)).toBe(false);
+  }, 30_000);
+
+  it('a literal loopback endpoint with no key and a known profile opens the state directory of the log', () => {
+    const context = makeContext();
+    writeApplied(context, profileEnv(context, { TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: LOOPBACK, OMC_JEV_PROFILE: 'evidenced' }));
+    expect(stateAppliedFiles(context)).toHaveLength(1);
+    expect(fallbackHasLine(context)).toBe(false);
+  }, 30_000);
+
+  it.each([
+    ['an unknown profile with an empty OMC_JEV', { OMC_JEV_PROFILE: 'minimal' }],
+    ['a known profile without the key', { OMC_JEV_PROFILE: 'evidenced', TYPESAFE_API_KEY: undefined }],
+    ['an empty OMC_JEV and no profile', {}],
+    ['OMC_JEV=off with a known profile', { OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'off' }],
+    ['an empty OMC_JEV and no profile, with a literal loopback endpoint and no key', { TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: LOOPBACK }],
+    ['OMC_JEV=off with a known profile, with a literal loopback endpoint and no key', { TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: LOOPBACK, OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'off' }],
+  ])('%s opens no Jev log directory: the line goes to the fallback', (_case, overrides) => {
+    const context = makeContext();
+    writeApplied(context, profileEnv(context, overrides));
+    expect(stateAppliedFiles(context)).toEqual([]);
+    expect(fallbackHasLine(context)).toBe(true);
+  }, 30_000);
 });
 
 describe('recordJevApplied', () => {
@@ -576,6 +648,14 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     expect(line).toMatchObject({ point: 'skill-trigger', applied: { keywords: { from: ['ralph'], to: [] }, choice: 'none' } });
   }, 60_000);
 
+  it('skill-trigger: a choice that is not a string leaves the keywords the detector found', async () => {
+    stubAnswers = { 'skill-trigger': { type: 'choice', choice: 42 } };
+    const context = makeContext();
+    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: '/oh-my-claudecode:ralph fix the regression' }, 'skill-trigger');
+    expect(JSON.stringify(output)).toContain('[MAGIC KEYWORD: RALPH]');
+    expect(readLog(context, 'applied.jsonl')).toEqual([]);
+  }, 60_000);
+
   it('skill-trigger: no line when the follow-up routing of a ralplan session ends the hook without the keywords', async () => {
     stubAnswers = { 'skill-trigger': { type: 'choice', choice: 'none' } };
     const input = (context) => ({ cwd: context.cwd, session_id: 'session-1', prompt: '/ralph' });
@@ -601,6 +681,55 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     const [line] = readLog(context, 'applied.jsonl');
     expect(line).toMatchObject({ point: 'task-size', applied: { size: 'small', confidence: 0.95, suppressed: ['ralph'] } });
   }, 60_000);
+
+  it('task-size: an active answer without a readable choice keeps the classifier, and a winning size prefix still drops ralph', async () => {
+    // The classifier decides the size; the prefix drops ralph as it does for any active answer, and it writes no applied line.
+    const prompt = 'quick: ralph fix the typo in the readme';
+    const env = { OMC_JEV_TASK_SIZE_PREFIX_WINS: '1', OMC_JEV_TASK_SIZE_NOTICE: '1' };
+    stubAnswers = { 'task-size': { type: 'choice', confidence: 0.95 } };
+    const context = makeContext();
+    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt }, 'task-size', env);
+    // The suppression notice is the non-empty part of the output: it names the cut mode and the reason.
+    expect(JSON.stringify(output)).toContain('[TASK-SIZE: SMALL] Heavy orchestration mode(s) suppressed: ralph');
+    expect(JSON.stringify(output)).toContain('Reason: size prefix \\"quick:\\" (the Jev answer had no readable choice)');
+    expect(JSON.stringify(output)).not.toContain('MAGIC KEYWORD: RALPH');
+    expect(readLog(context, 'applied.jsonl')).toEqual([]);
+  }, 90_000);
+
+  it('task-size: an active answer without a readable choice leaves the size to the classifier, which drops ralph for a small prompt with no prefix', async () => {
+    // "typo" is a small signal, so the classifier rates the prompt small; the TypeScript bridge drops ralph for it too.
+    const prompt = 'ralph fix a typo';
+    const env = { OMC_JEV_TASK_SIZE_NOTICE: '1' };
+    const unreadable = [{ type: 'choice', confidence: 0.95 }, { type: 'choice', choice: false, confidence: 0.95 }, { type: 'choice', choice: null, confidence: 0.95 }, { type: 'choice', choice: 0, confidence: 0.95 }, { type: 'choice', choice: {}, confidence: 0.95 }, { type: 'choice', choice: 42, confidence: 0.95 }];
+    for (const answer of unreadable) {
+      stubAnswers = { 'task-size': answer };
+      const context = makeContext();
+      const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt }, 'task-size', env);
+      expect(JSON.stringify(output)).toContain('[TASK-SIZE: SMALL] Heavy orchestration mode(s) suppressed: ralph');
+      expect(JSON.stringify(output)).toContain('Reason: the Jev answer had no readable choice; heuristic:');
+      expect(JSON.stringify(output)).not.toContain('MAGIC KEYWORD: RALPH');
+      expect(readLog(context, 'applied.jsonl')).toEqual([]);
+    }
+  }, 90_000);
+
+  it('task-size: a readable large answer keeps ralph for the same small prompt', async () => {
+    stubAnswers = { 'task-size': { type: 'choice', choice: 'large', confidence: 0.95 } };
+    const context = makeContext();
+    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: 'ralph fix a typo' }, 'task-size', { OMC_JEV_TASK_SIZE_NOTICE: '1' });
+    expect(JSON.stringify(output)).not.toContain('suppressed: ralph');
+    expect(JSON.stringify(output)).toContain('[MAGIC KEYWORD: RALPH]');
+  }, 90_000);
+
+  it('task-size: a prompt the classifier rates medium keeps ralph when the active answer has no readable choice', async () => {
+    // 73 words (over the 50-word small limit) and no size signals: the classifier rates it medium, so nothing is cut.
+    const prompt = 'Please use ralph to read the notes the team wrote about the spring release, then list every open question that still needs an answer from the people who own each part of the plan, with the name of the person who was asked and the date the question was raised in the meeting, so the next review starts from a complete list instead of memory and nobody has to search old emails again.';
+    stubAnswers = { 'task-size': { type: 'choice', confidence: 0.95 } };
+    const context = makeContext();
+    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt }, 'task-size', { OMC_JEV_TASK_SIZE_NOTICE: '1' });
+    expect(JSON.stringify(output)).toContain('[MAGIC KEYWORD: RALPH]');
+    expect(JSON.stringify(output)).not.toContain('suppressed: ralph');
+    expect(readLog(context, 'applied.jsonl')).toEqual([]);
+  }, 90_000);
 
   it('task-size: no line for heavy modes that a winning size prefix dropped (OMC_JEV_TASK_SIZE_PREFIX_WINS)', async () => {
     const prompt = 'quick: ralph fix the typo in the readme';

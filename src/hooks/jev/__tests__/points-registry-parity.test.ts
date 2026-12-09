@@ -9,8 +9,8 @@
  *   with the registry in scope; these assertions lock each script's binding to
  *   the registry set the script sends.
  * - The compaction hooks module (hooks/jev-compaction.mjs): read out of the
- *   file source the same way; its assertions are grouped separately and go
- *   away together with the module's own copies.
+ *   file source the same way; its assertions check that the module builds its
+ *   questions from the registry, and stay while the module has those functions.
  *
  * The docs status block is checked against the registry with the same command
  * the repository gate uses (`npm run jev-points:check`).
@@ -28,7 +28,7 @@ import {
   NAMED_ONLY_POINTS as TS_NAMED_ONLY_POINTS,
   POINT_DEFAULT_EXCERPT_CHARS as TS_POINT_EXCERPT_CHARS,
 } from '../config.js';
-import { KEYWORD_PRIORITY } from '../../keyword-detector/index.js';
+import { getAllKeywords, KEYWORD_PRIORITY } from '../../keyword-detector/index.js';
 import { JUDGMENT_POINTS } from '../points.js';
 import {
   BREAKER_MAX_SECONDS,
@@ -184,6 +184,10 @@ function tsQuestionSets(point: JudgmentPointName): unknown[] {
 
 const STATUSES = ['experimental', 'opt-in-evidenced', 'retired'];
 
+// Triggers that TypeScript detects and acts on but that neither path asks Jev about:
+// the script path has no detector and no action for them (codex stays in the list as it was before).
+const SKILL_TRIGGER_NOT_ASKED = ['gemini', 'cursor', 'antigravity'];
+
 describe('registry shape', () => {
   it('declares the 13 judgment points with a status of the three allowed values', () => {
     expect(JEV_POINT_NAMES).toHaveLength(13);
@@ -236,15 +240,40 @@ describe('TypeScript runtime parity', () => {
     expect(compared).toBe(12); // loop-continuation declares two question sets
   });
 
-  it('locks the skill-trigger criteria to the KEYWORD_PRIORITY derivation', () => {
-    const derived: Record<string, string> = {};
-    for (const type of KEYWORD_PRIORITY) {
-      if (type === 'team') continue;
-      derived[type] = `The prompt explicitly invokes the ${type} trigger.`;
+  it('sends the same skill-trigger question from the TypeScript path and the script path, in the same order', () => {
+    const scriptSet = extractDeclarations('scripts/keyword-detector.mjs', ['SKILL_TRIGGER_QUESTIONS']).SKILL_TRIGGER_QUESTIONS as JevQuestions;
+    const tsSet = tsQuestionSets('skill-trigger')[0] as JevQuestions;
+    // The order goes on the wire and into questions_version, and toEqual ignores key order, so the order is pinned here.
+    const order = [
+      'cancel', 'ralph', 'autopilot', 'ralplan', 'tdd', 'code-review', 'security-review', 'ultrathink',
+      'deepsearch', 'analyze', 'deep-interview', 'codex', 'ultragoal', 'ai-slop-cleaner', 'wiki', 'none',
+    ];
+    expect(Object.keys(tsSet['skill-trigger'].criteria ?? {})).toEqual(order);
+    expect(Object.keys(scriptSet['skill-trigger'].criteria ?? {})).toEqual(order);
+    expect(tsSet).toEqual(scriptSet);
+  });
+
+  it('declares one skill-trigger question object for both paths, not a copy per path', () => {
+    expect(tsVariant('skill-trigger').questionSets[0]).toBe(scriptVariant('skill-trigger').questionSets[0]);
+  });
+
+  it('keeps the one skill-trigger criteria list in step with KEYWORD_PRIORITY', () => {
+    // The list omits `team` (never detected) and the triggers that neither path asks about (see the next test).
+    const expected = KEYWORD_PRIORITY.filter((type) => type !== 'team' && !SKILL_TRIGGER_NOT_ASKED.includes(type));
+    const criteria = tsQuestionSets('skill-trigger')[0] as JevQuestions;
+    expect(Object.keys(criteria['skill-trigger'].criteria ?? {}).sort()).toEqual([...expected, 'none'].sort());
+  });
+
+  it('does not ask Jev about gemini, cursor or antigravity in either path, while TypeScript detection still acts on them', () => {
+    const tsCriteria = (tsQuestionSets('skill-trigger')[0] as JevQuestions)['skill-trigger'].criteria;
+    const scriptCriteria = scriptVariant('skill-trigger').questionSets[0]['skill-trigger'].criteria;
+    for (const trigger of SKILL_TRIGGER_NOT_ASKED) {
+      expect(tsCriteria, trigger).not.toHaveProperty(trigger);
+      expect(scriptCriteria, trigger).not.toHaveProperty(trigger);
     }
-    derived.none = 'No trigger fires; handle the prompt without a mode or skill.';
-    expect(tsVariant('skill-trigger').questionSets[0]['skill-trigger'].criteria).toEqual(derived);
-    expect((tsQuestionSets('skill-trigger')[0] as JevQuestions)['skill-trigger'].criteria).toEqual(derived);
+    expect(getAllKeywords('use gemini for UI')).toContain('gemini');
+    expect(getAllKeywords('use cursor for edits')).toContain('cursor');
+    expect(getAllKeywords('use antigravity for UI')).toContain('antigravity');
   });
 
   it('matches the excerpt defaults and the shared constants of the TS config and client', () => {
@@ -330,20 +359,11 @@ describe('script-side parity (the scripts bind these constants to the registry)'
   });
 });
 
-describe('compaction hooks module parity (these assertions go away together with the module copies)', () => {
+describe('compaction module builds its questions from the registry', () => {
   const compaction = extractDeclarations('hooks/jev-compaction.mjs', [
-    'DEFAULT_EXCERPT_CHARS',
-    'BREAKER_SECONDS',
-    'BREAKER_MAX_SECONDS',
-    'PASTE_QUESTIONS',
-    'QUESTION_INSTRUCTIONS',
-    'QUESTION_CRITERIA',
-    'scoreQuestion',
     'BLOCK_HEAD_CHARS',
-    'BLOCK_LEVELS',
-    'BLOCK_QUESTION',
-    'BLOCK_FOCUS',
-    'BLOCK_RULES',
+    'COMPACTION_HOOK',
+    'scoreQuestion',
     'BLOCK_LEVEL_NAMES',
     'blockQuestion',
   ]);
@@ -353,11 +373,6 @@ describe('compaction hooks module parity (these assertions go away together with
 
   it('matches the main score question in both the unnamed and the named shape', () => {
     const hook = compactionHook();
-    expect(hook.main).toEqual({
-      type: 'score',
-      instructions: compaction.QUESTION_INSTRUCTIONS,
-      criteria: compaction.QUESTION_CRITERIA,
-    });
     expect(hook.main).toEqual(scoreQuestion('r1', false));
     const template = hook.mainNamedTemplate;
     expect({
@@ -371,16 +386,8 @@ describe('compaction hooks module parity (these assertions go away together with
     }).toEqual(scoreQuestion('r1', true));
   });
 
-  it('matches the pasted-text question', () => {
-    expect(compactionHook().pastes).toEqual(compaction.PASTE_QUESTIONS);
-  });
-
   it('matches the block-verdict question in the full and the shared shape', () => {
     const blocks = compactionHook().blocks;
-    expect(blocks.question).toBe(compaction.BLOCK_QUESTION);
-    expect(blocks.focus).toBe(compaction.BLOCK_FOCUS);
-    expect(blocks.levels).toEqual(compaction.BLOCK_LEVELS);
-    expect(blocks.rules).toBe(compaction.BLOCK_RULES);
     expect({
       type: 'score',
       instructions: {
@@ -394,10 +401,11 @@ describe('compaction hooks module parity (these assertions go away together with
     expect((blocks.levels as string[]).map((level) => level.split(':')[0])).toEqual(compaction.BLOCK_LEVEL_NAMES);
   });
 
-  it('matches the excerpt default and the breaker constants of the module', () => {
-    expect(compaction.DEFAULT_EXCERPT_CHARS).toBe(POINT_DEFAULT_EXCERPT_CHARS.compaction);
-    expect(compaction.BREAKER_SECONDS).toEqual(BREAKER_SECONDS);
-    expect(compaction.BREAKER_MAX_SECONDS).toBe(BREAKER_MAX_SECONDS);
+  it('the level and rule texts name the head length that the module keeps in block traces', () => {
+    const head = compaction.BLOCK_HEAD_CHARS as number;
+    const blocks = compactionHook().blocks;
+    expect((blocks.levels as string[])[1]).toContain(`(${head} characters)`);
+    expect(blocks.rules).toContain(`(${head} characters)`);
   });
 });
 

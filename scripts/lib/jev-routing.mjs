@@ -3,8 +3,9 @@
 // registry (scripts/lib/jev-points.mjs); src/__tests__/jev-routing.test.mjs evaluates the hook's blocks
 // out of the pre-tool-enforcer source and fails when the hook and this library diverge. Used by
 // scripts/jev-session.mjs (the launcher of background sessions) and scripts/lib/jev-handoff.mjs (the
-// `use` line of a successor). Only node built-ins are imported here besides the registry.
+// `use` line of a successor). Only node built-ins are imported here besides the registry and the answer readers.
 import { JEV_POINTS } from './jev-points.mjs';
+import { choiceOf, scoreOf } from './jev-answers.mjs';
 
 const MODEL_ROUTING_QUESTIONS_BASE = JEV_POINTS['model-routing'].variants.script.questionSets[0];
 
@@ -115,12 +116,11 @@ export function parseUseMarker(prompt) {
 export const ROUTING_TIERS = ['haiku', 'sonnet', 'opus'];
 export function decideRoutingFromAnswers(answers, { maxEffort } = {}) {
   const cap = maxEffort ?? resolveMaxEffort();
-  const tierChoice = answers?.['model-tier']?.choice;
-  const jevChoice = typeof tierChoice === 'string' ? tierChoice.toLowerCase() : undefined;
+  const jevChoice = choiceOf(answers?.['model-tier']);
   const model = jevChoice && ROUTING_TIERS.includes(jevChoice) ? jevChoice : undefined;
   const effortAnswer = answers?.effort;
-  const effortScore = effortAnswer?.type === 'score' ? effortAnswer.score : undefined;
-  const scoreUsed = typeof effortScore === 'number' && Number.isFinite(effortScore) && effortScore >= 0 && effortScore <= 4;
+  const effortScore = effortAnswer?.type === 'score' ? scoreOf(effortAnswer, 0, 4) : undefined;
+  const scoreUsed = effortScore !== undefined;
   const effort = scoreUsed ? effortFromScore(effortScore, cap) : undefined;
   const rawConfidence = effortAnswer?.confidence;
   const confidence = typeof rawConfidence === 'number' && rawConfidence >= 0 && rawConfidence <= 1 ? rawConfidence : null;

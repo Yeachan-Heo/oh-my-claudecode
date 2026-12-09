@@ -14,6 +14,27 @@ import {
 afterAll(cleanup);
 
 const HOUR_MS = 3600e3;
+// The exchange of two paths in one step (renameat2 with RENAME_EXCHANGE, which the tool calls through ctypes) goes through kernel_call in the
+// drivers below: the C library's renameat2 on Linux, and three renames (exchange_sim) where the library has no renameat2 (macOS)
+// (README: the plain replace is the branch the tool takes where the exchange is missing).
+const EXCHANGE_SIM_DEF = [
+  'real_cdll = ctypes.CDLL',
+  'def exchange_sim(a, b):',
+  '    a, b = os.fsdecode(a), os.fsdecode(b)',
+  '    if not (os.path.lexists(a) and os.path.lexists(b)):',
+  '        return -1',
+  '    tmp = "%s.swap-%d-%s" % (a, os.getpid(), os.urandom(4).hex())',
+  '    os.rename(a, tmp)',
+  '    os.rename(b, a)',
+  '    os.rename(tmp, b)',
+  '    return 0',
+  'def kernel_call(*args):',
+  '    library = real_cdll(None)',
+  '    if sys.platform == "linux" or hasattr(library, "renameat2"):',
+  '        return library.renameat2(*args)',
+  '    return exchange_sim(args[1], args[3])',
+];
+const EXCHANGE_SIM = ['import ctypes, os, sys', ...EXCHANGE_SIM_DEF, 'class Kernel:', '    def renameat2(self, dirfd, a, dirfd2, b, flags):', '        return kernel_call(dirfd, a, dirfd2, b, flags)', 'ctypes.CDLL = lambda *args, **kw: Kernel()'];
 const MAX_RESET_AHEAD_MS = 5 * HOUR_MS + 900e3; // the guard believes no reset time further ahead than a window plus 15 minutes
 // A command of another hook that is not read to its end. A state or pause file that holds something else than the guard writes there
 // stops the start; a log file of that kind does not (the guard starts and appends nothing to it). The caller checks that the file is
@@ -3274,7 +3295,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(readdirSync(h.dir).filter((n) => n.endsWith('.tmp')), 'no temporary file is left').toEqual([]);
   });
 
-  it('a relative entry of a PATH (of the command, of the env of settings.json) is looked up from each directory that the command names (cd DIR; PATH=bin audit), also with env -C, an entry of . or an empty one; a directory that does not exist adds nothing; a `..` in an entry is also read as written, as the system reads it through a link (cd LINK; PATH=../bin audit)', () => {
+  it('a relative entry of a PATH (of the command, of the env of settings.json) is looked up from each directory that the command names (cd DIR; PATH=bin fhg-relprog), also with env -C, an entry of . or an empty one; a directory that does not exist adds nothing; a `..` in an entry is also read as written, as the system reads it through a link (cd LINK; PATH=../bin audit)', () => {
     const f = fixture('foreign-relative-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(join(hooks, 'bin'), { recursive: true });
@@ -3285,21 +3306,22 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: file, log_file: f.log, settings_file: f.settings }), 'utf8');
       return runSync(GUARD, ['--config', f.cfg, '--once']);
     };
-    const inBin = join(hooks, 'bin', 'audit');
-    const inHooks = join(hooks, 'audit');
+    // the name is no program of the system: macOS has /usr/sbin/audit, and the default PATH of a macOS shell has /usr/sbin
+    const inBin = join(hooks, 'bin', 'fhg-relprog');
+    const inHooks = join(hooks, 'fhg-relprog');
     // what the shell runs: the script in bin below the directory that cd made the working directory
     const ran = (command: string, env: Record<string, string> = {}) => spawnSync('/bin/sh', ['-c', command], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', ...env } }).stdout;
     writeFileSync(inBin, '#!/bin/sh\necho bin\n', { mode: 0o755 });
     writeFileSync(inHooks, '#!/bin/sh\necho here\n', { mode: 0o755 });
-    expect(ran(`cd ${hooks}; PATH=bin audit`), 'a relative entry after cd').toBe('bin\n');
-    expect(ran(`cd ${hooks}; PATH=. audit`), 'an entry of .').toBe('here\n');
-    expect(ran('cd ' + hooks + '; audit', { PATH: 'bin' }), 'a relative entry of the environment after cd').toBe('bin\n');
+    expect(ran(`cd ${hooks}; PATH=bin fhg-relprog`), 'a relative entry after cd').toBe('bin\n');
+    expect(ran(`cd ${hooks}; PATH=. fhg-relprog`), 'an entry of .').toBe('here\n');
+    expect(ran('cd ' + hooks + '; fhg-relprog', { PATH: 'bin' }), 'a relative entry of the environment after cd').toBe('bin\n');
     writeFileSync(inBin, text, { mode: 0o755 });
     writeFileSync(inHooks, text, { mode: 0o755 });
     const refused: Array<[string, string, Record<string, string>]> = [
-      [`cd ${hooks}; PATH=bin audit`, inBin, {}], [`env -C ${hooks} PATH=bin audit`, inBin, {}], [`cd ${hooks}; audit`, inBin, { PATH: 'bin' }],
-      [`cd ${hooks}; audit`, inBin, { PATH: '/usr/bin:bin' }], [`cd ${hooks}; PATH=. audit`, inHooks, {}], [`cd ${hooks}; PATH=:bin audit`, inBin, {}],
-      [`cd ${hooks}; PATH=./bin audit`, inBin, {}],
+      [`cd ${hooks}; PATH=bin fhg-relprog`, inBin, {}], [`env -C ${hooks} PATH=bin fhg-relprog`, inBin, {}], [`cd ${hooks}; fhg-relprog`, inBin, { PATH: 'bin' }],
+      [`cd ${hooks}; fhg-relprog`, inBin, { PATH: '/usr/bin:bin' }], [`cd ${hooks}; PATH=. fhg-relprog`, inHooks, {}], [`cd ${hooks}; PATH=:bin fhg-relprog`, inBin, {}],
+      [`cd ${hooks}; PATH=./bin fhg-relprog`, inBin, {}],
     ];
     for (const [command, file, env] of refused) {
       const r = start(command, file, env);
@@ -3308,7 +3330,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       expect(readText(file), `${command}: the program is intact`).toBe(text);
     }
     // a directory that does not exist is no directory of the command: nothing is added
-    const missing = start(`cd ${join(f.dir, 'nonexistent')}; PATH=bin audit`, inBin);
+    const missing = start(`cd ${join(f.dir, 'nonexistent')}; PATH=bin fhg-relprog`, inBin);
     expect(missing.status, `no such directory: the program is not found, and the session may find it: ${missing.stdout}${missing.stderr}`).toBe(2);
     expect(missing.stderr).toMatch(/not read to its end/);
     // a link that the cd enters: the system goes up from the target of the link, so ../bin is real/bin, not the bin next to the link
@@ -4460,9 +4482,11 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       return runSync(GUARD, ['--config', f.cfg, '--once']);
     };
     const shellRuns = (command: string) => spawnSync('sh', ['-c', command], { encoding: 'utf8', cwd: f.dir, env: { ...process.env, FHG_DIR: project } }).stdout.includes('ran');
-    const unknown = [`cd "$FHG_DIR/other"; ./audit ${unrelated}`, `env -C "$FHG_DIR/other" ./audit ${unrelated}`, `env --chdir="$FHG_DIR/other" ./audit ${unrelated}`, `cd "\${FHG_DIR:-/nonexistent}/other"; ./audit ${unrelated}`, `cd ${unrelated}; cd "$FHG_DIR/other"; ./audit ${unrelated}`];
+    const unknown = [`cd "$FHG_DIR/other"; ./audit ${unrelated}`, `env -C "$FHG_DIR/other" ./audit ${unrelated}`, `cd "\${FHG_DIR:-/nonexistent}/other"; ./audit ${unrelated}`, `cd ${unrelated}; cd "$FHG_DIR/other"; ./audit ${unrelated}`];
+    // the long option is GNU coreutils env only (macOS env has no --chdir): the shell is not asked for it, and the guard refuses it everywhere
+    const gnuOnly = [`env --chdir="$FHG_DIR/other" ./audit ${unrelated}`];
     for (const command of unknown) expect(shellRuns(command), `${command}: the shell runs the file that the session finds`).toBe(true);
-    for (const command of [...unknown, `pushd "$FHG_DIR/other"; ./audit ${unrelated}`]) {
+    for (const command of [...unknown, ...gnuOnly, `pushd "$FHG_DIR/other"; ./audit ${unrelated}`]) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
         expectUnread(r, key, `${command} as ${key}`);
@@ -4504,10 +4528,12 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       return runSync(GUARD, ['--config', f.cfg, '--once']);
     };
     const shellRuns = (command: string) => spawnSync('sh', ['-c', command], { encoding: 'utf8', cwd: project }).stdout.includes('ran');
-    const relative = [`cd child; ./audit ${unrelated}`, `cd ${project}; cd child; ./audit ${unrelated}`, `env -C child ./audit ${unrelated}`, `env --chdir=child ./audit ${unrelated}`, `env --chdir child ./audit ${unrelated}`,
+    const relative = [`cd child; ./audit ${unrelated}`, `cd ${project}; cd child; ./audit ${unrelated}`, `env -C child ./audit ${unrelated}`,
       `cd -P child; ./audit ${unrelated}`, `cd ./child; ./audit ${unrelated}`];
+    // the long options are GNU env only (macOS env has no --chdir): the guard refuses them everywhere, the shell is asked for the other forms
+    const gnuOnly = [`env --chdir=child ./audit ${unrelated}`, `env --chdir child ./audit ${unrelated}`];
     for (const command of relative) expect(shellRuns(command), `${command}: the shell runs the file under the directory of the session`).toBe(true);
-    for (const command of [...relative, `cd child; python3 ./audit ${unrelated}`, `env --directory child ./audit ${unrelated}`, `pushd child; ./audit ${unrelated}`, `cd; ./audit ${unrelated}`, `cd -; ./audit ${unrelated}`]) {
+    for (const command of [...relative, ...gnuOnly, `cd child; python3 ./audit ${unrelated}`, `env --directory child ./audit ${unrelated}`, `pushd child; ./audit ${unrelated}`, `cd; ./audit ${unrelated}`, `cd -; ./audit ${unrelated}`]) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
         expectUnread(r, key, `${command} as ${key}`);
@@ -4757,9 +4783,11 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     };
     const sessionEnv = { ...process.env, PATH: `${project}:${process.env.PATH}` };
     // what the shell does: the wrapper starts the word after its operands from the PATH of the session
-    expect(spawnSync('sh', ['-c', 'timeout 5 audit'], { encoding: 'utf8', env: sessionEnv }).stdout, 'the session finds the file').toBe('session\n');
+    // timeout is GNU coreutils and is not on macOS, so the oracles use env and nice, which are in /usr/bin on both systems. The oracle
+    // without the session PATH looks the name up in /usr/bin:/bin, where neither system has an audit (macOS has /usr/sbin/audit)
+    expect(spawnSync('sh', ['-c', 'env audit'], { encoding: 'utf8', env: sessionEnv }).stdout, 'the session finds the file').toBe('session\n');
     expect(spawnSync('sh', ['-c', 'nice -n 5 audit'], { encoding: 'utf8', env: sessionEnv }).stdout).toBe('session\n');
-    expect(spawnSync('sh', ['-c', 'timeout 5 audit'], { encoding: 'utf8', env: ENV }).stdout, 'the guard does not').toBe('');
+    expect(spawnSync('sh', ['-c', 'nice -n 5 audit'], { encoding: 'utf8', env: { ...ENV, PATH: '/usr/bin:/bin' } }).stdout, 'the guard does not').toBe('');
     for (const command of ['timeout 5 audit', 'nice -n 5 audit', 'stdbuf -oL audit', 'sudo audit', 'setsid audit', 'xargs audit', 'timeout 5 env audit', 'true; timeout 5 audit --flag']) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
@@ -5898,7 +5926,15 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const r = runPyCode(driver, [GUARD, '--config', f.cfg, '--once']);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/are the same file/);
-    expect(runSync(GUARD, ['--config', f.cfg, '--once']).status, 'on a case-sensitive platform they are two files').toBe(0);
+    // the platform rules are set in the run, so the result does not depend on the file system of the runner: the modules that the tool
+    // imports are loaded before sys.platform changes, as the standard library reads it when it is imported
+    const platform = (name: string) => ['import argparse, ctypes, datetime, fcntl, fnmatch, glob, itertools, json, math, os, re, runpy, shlex, signal, stat, subprocess, sys, time', `sys.platform = '${name}'`, 'sys.argv = sys.argv[1:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
+    const mac = runPyCode(platform('darwin'), [GUARD, '--config', f.cfg, '--once']);
+    expect(mac.status, `${mac.stdout}${mac.stderr}`).toBe(2);
+    expect(mac.stderr, 'the rules of macOS lower the paths').toMatch(/are the same file/);
+    // --dry-run: with the lock of each name taken, a case-insensitive volume has one lock file for both names and the second lock is refused;
+    // the start check that this part is about runs before the locks, so the result still shows that the rules see two files
+    expect(runPyCode(platform('linux'), [GUARD, '--config', f.cfg, '--once', '--dry-run']).status, 'with case-sensitive rules they are two files').toBe(0);
   });
 
   it('the program that launches the hook is a protected file too, also without a shell check: a state file or log that is it is refused and the program kept', () => {
@@ -6475,7 +6511,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const noExchange = ['import ctypes', 'real_cdll, pause_path = ctypes.CDLL, sys.argv[1]', 'class NoSwap:', '    def __init__(self, library):', '        self.library = library',
       '    def renameat2(self, *args):', '        return -1 if os.fsdecode(args[3]) == pause_path else self.library.renameat2(*args)', 'ctypes.CDLL = lambda *args, **kw: NoSwap(real_cdll(*args, **kw))'];
     const run = (lines: string[], f2: Fixture) => runPyCode(['import os, runpy, sys', ...lines, 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n'), [f2.pause, GUARD, ...guardArgs(f2, ['--once'])]);
-    const r = run(swap, f);
+    const r = run([...EXCHANGE_SIM, ...swap], f);
     expect(r.stdout, `${r.stdout}${r.stderr}`).toMatch(/ERROR: tick failed.*changed since it was validated and is not replaced/);
     expect(readText(f.pause), 'the file that came in after the check is still at the path, untouched').toBe('foreign file\n');
     expect(readdirSync(f.dir).filter((n) => n.endsWith('.tmp')), 'no temporary file is left').toEqual([]);
@@ -6525,16 +6561,16 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const f = fixture('renewal-two-arrivals', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
     guardOnce(f);   // enters the pause; the next run renews it
     // file A takes the path right after the identity check; file B takes it right after the first exchange of the renewal, so the exchange back returns B
-    const driver = ['import ctypes, os, runpy, sys', 'real_lstat, real_cdll, pause, looks, calls = os.lstat, ctypes.CDLL, sys.argv[1], [], []',
+    const driver = ['import ctypes, os, runpy, sys', 'real_lstat, pause, looks, calls = os.lstat, sys.argv[1], [], []',
       'def swap(path, *args, **kw):', '    found = real_lstat(path, *args, **kw)',
       '    if str(path) == pause and sys._getframe(1).f_code.co_name == "write_json" and not looks:', '        looks.append(1)',
       '        open(pause + ".a", "w").write("foreign file A\\n")', '        os.replace(pause + ".a", pause)',
       '    return found',
-      'class Library:', '    def __init__(self, library):', '        self.library = library',
-      '    def renameat2(self, *args):', '        if os.fsdecode(args[3]) != pause:', '            return self.library.renameat2(*args)', '        done = self.library.renameat2(*args)', '        calls.append(1)',
+      ...EXCHANGE_SIM_DEF,
+      'class Library:', '    def renameat2(self, *args):', '        done = kernel_call(*args)', '        if os.fsdecode(args[3]) != pause:', '            return done', '        calls.append(1)',
       '        if len(calls) == 1:', '            open(pause + ".b", "w").write("foreign file B\\n")', '            os.replace(pause + ".b", pause)',
       '        return done',
-      'os.lstat, ctypes.CDLL = swap, lambda *args, **kw: Library(real_cdll(*args, **kw))', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
+      'os.lstat, ctypes.CDLL = swap, lambda *args, **kw: Library()', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const r = runPyCode(driver, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
     expect(r.stdout, `${r.stdout}${r.stderr}`).toMatch(/ERROR: tick failed.*the file that came in is kept as .*\.tmp/);
     expect(readText(f.pause), 'the first file is back at the path').toBe('foreign file A\n');
@@ -6550,14 +6586,14 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     guardOnce(f);   // enters the pause; the next run renews it
     const before = readJson(f.pause).valid_until;
     // file A takes the path right after the identity check, so the first exchange takes it out; the exchange back (the second call) does not happen
-    const driver = ['import ctypes, os, runpy, sys', 'real_lstat, real_cdll, pause, looks, calls = os.lstat, ctypes.CDLL, sys.argv[1], [], []',
+    const driver = ['import ctypes, os, runpy, sys', 'real_lstat, pause, looks, calls = os.lstat, sys.argv[1], [], []',
       'def swap(path, *args, **kw):', '    found = real_lstat(path, *args, **kw)',
       '    if str(path) == pause and sys._getframe(1).f_code.co_name == "write_json" and not looks:', '        looks.append(1)',
       '        open(pause + ".a", "w").write("foreign file A\\n")', '        os.replace(pause + ".a", pause)',
       '    return found',
-      'class Library:', '    def __init__(self, library):', '        self.library = library',
-      '    def renameat2(self, *args):', '        if os.fsdecode(args[3]) != pause:', '            return self.library.renameat2(*args)', '        calls.append(1)', '        return self.library.renameat2(*args) if len(calls) == 1 else -1',
-      'os.lstat, ctypes.CDLL = swap, lambda *args, **kw: Library(real_cdll(*args, **kw))', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
+      ...EXCHANGE_SIM_DEF,
+      'class Library:', '    def renameat2(self, *args):', '        if os.fsdecode(args[3]) != pause:', '            return kernel_call(*args)', '        calls.append(1)', '        return kernel_call(*args) if len(calls) == 1 else -1',
+      'os.lstat, ctypes.CDLL = swap, lambda *args, **kw: Library()', 'sys.argv = sys.argv[2:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const r = runPyCode(driver, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
     const kept = readdirSync(f.dir).filter((n) => n.endsWith('.tmp'));
     expect(kept, 'the file that came in is kept under the temporary name').toHaveLength(1);
@@ -6569,7 +6605,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
   });
 
   it('where hard links are not supported a foreign file that takes the place of the reservation after the check of its identity, right before the pause is put in place, is kept: the write fails and nothing is lost', () => {
-    const driver = ['import errno, os, runpy, sys', 'target, real, looks = sys.argv[1], os.lstat, []',
+    const driver = ['import errno, os, runpy, sys', ...EXCHANGE_SIM, 'target, real, looks = sys.argv[1], os.lstat, []',
       'def nolink(a, b, *args, **kw):', '    raise OSError(errno.EPERM, "Operation not permitted")',
       'def swap(path, *args, **kw):', '    found = real(path, *args, **kw)',
       '    if str(path) == target and sys._getframe(1).f_code.co_name == "write_json" and not looks:', '        looks.append(1)',
@@ -6965,8 +7001,10 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const alone = startGuard(g);
     try {
       await waitFor(() => existsSync(g.pause) && readJson(g.pause).pid === alone.child.pid, 20000, 'the pause of the single guard');
+      alone.child.kill('SIGSTOP');   // as in the first part: the guard does not write into its state directory while it is removed
       rmSync(dir, { recursive: true });
       alone.child.kill('SIGTERM');
+      alone.child.kill('SIGCONT');
       await Promise.race([alone.done, sleep(10000)]);
       expect(alone.exited, 'the single guard stopped').toBe(true);
       expect(existsSync(g.pause), 'its pause is taken down').toBe(false);
@@ -9702,14 +9740,15 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
 
   it('a bucket pause is not stored when the pause path cannot be published over: a file of somebody else appears there after the start', async () => {
     const f = fixture('bucket-foreign-pause-path');
-    writeCacheFull(f, reading({ scopedWeeklyBuckets: bucket(9) }));
-    modules(f);
+    modules(f);   // no usage cache yet: the first tick warns about it, and that tick runs only after the start check has finished (the start check refuses a foreign file too)
     const g = startGuard(f);
     try {
-      await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
+      await waitFor(() => /WARNING \(cache-missing\)/.test(readText(f.log)), 20000, 'the first tick');
       writeFileSync(f.pause, 'not a pause file of this guard', 'utf8');
       writeCacheFull(f, reading());
-      await waitFor(() => /ERROR: tick failed/.test(readText(f.log) + g.out), 20000, 'the refused tick');
+      await waitFor(() => /ERROR: tick failed/.test(readText(f.log) + g.out), 20000, 'the refused tick').catch((e: Error) => {
+        throw new Error(`${e.message}\nguard exited: ${g.exited} (code ${g.code})\nguard log:\n${readText(f.log)}\nguard stdout:\n${g.out}\nguard stderr:\n${g.err}`);
+      });
       expect(storedBuckets(f), 'the bucket pause is not remembered').toBeFalsy();
       expect(readText(f.pause), 'the foreign file is left as it is').toBe('not a pause file of this guard');
     } finally { await stopGuard(g); }

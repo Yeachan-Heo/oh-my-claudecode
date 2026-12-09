@@ -12,10 +12,11 @@
 import { createHash } from 'crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'child_process';
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, readdirSync, writeFileSync, unlinkSync, statSync } from 'fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, readSync, realpathSync, readdirSync, writeFileSync, unlinkSync, statSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { resolve, normalize, relative, sep, join, isAbsolute, basename, dirname } from 'path';
 import { pathToFileURL } from 'url';
+import { openRegularFile, readRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
 
@@ -125,9 +126,11 @@ interface WorkspaceMarkerConfig {
  *
  * Walking stops at the home directory to prevent accidentally treating a
  * stray marker in $HOME or above as a workspace anchor.
+ *
+ * @param env - The environment OMC_DISABLE_MULTIREPO is read from (default: the process environment)
  */
-export function findWorkspaceRoot(startDir?: string): string | null {
-  if (process.env.OMC_DISABLE_MULTIREPO === '1') return null;
+export function findWorkspaceRoot(startDir?: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  if (env.OMC_DISABLE_MULTIREPO === '1') return null;
   const effectiveStart = startDir || process.cwd();
   let current: string;
   try {
@@ -176,7 +179,7 @@ export function findWorkspaceRoot(startDir?: string): string | null {
  */
 export function readWorkspaceMarkerConfig(workspaceRoot: string): WorkspaceMarkerConfig {
   try {
-    const raw = readFileSync(join(workspaceRoot, WORKSPACE_MARKER), 'utf-8').trim();
+    const raw = readRegularFile(join(workspaceRoot, WORKSPACE_MARKER)).trim();
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -341,10 +344,10 @@ function resolveNonGitFallbackRoot(): string {
  * Legacy cwd-local `.omc/` trees are never adopted implicitly; callers must
  * use the explicit migration surface to copy owner-matched session state.
  */
-export function resolveNonGitStateAnchor(startDir?: string): string {
+export function resolveNonGitStateAnchor(startDir?: string, env: NodeJS.ProcessEnv = process.env): string {
   try {
     const current = resolve(startDir || process.cwd());
-    const workspaceRoot = findWorkspaceRoot(current);
+    const workspaceRoot = findWorkspaceRoot(current, env);
     if (workspaceRoot && !isSensitiveStateLocation(workspaceRoot)) return workspaceRoot;
     if (isSensitiveStateLocation(current)) return resolveNonGitFallbackRoot();
     return resolveNonGitFallbackRoot();
@@ -358,9 +361,9 @@ export function resolveNonGitStateAnchor(startDir?: string): string {
  * Explicit git-backed directories retain the historical literal contract;
  * non-git directories use the stable non-git anchor.
  */
-function resolveStateAnchorRoot(worktreeRoot?: string): string {
+function resolveStateAnchorRoot(worktreeRoot?: string, env: NodeJS.ProcessEnv = process.env): string {
   if (worktreeRoot) return resolveSuperprojectRoot(worktreeRoot) || worktreeRoot;
-  return getWorktreeRoot() || resolveNonGitStateAnchor();
+  return getWorktreeRoot() || resolveNonGitStateAnchor(undefined, env);
 }
 
 /**
@@ -720,7 +723,7 @@ function readGitMarker(path: string): string | null {
   let descriptor: number | undefined;
   try {
     if (!lstatSync(path).isFile()) return null;
-    descriptor = openSync(path, 'r');
+    descriptor = openRegularFile(path);
     const buffer = Buffer.alloc(MAX_GIT_MARKER_BYTES);
     const bytesRead = readSync(descriptor, buffer, 0, buffer.length, 0);
     return buffer.toString('utf8', 0, bytesRead);
@@ -1027,7 +1030,7 @@ function discoverCentralizedDirFromSettings(): string | null {
   } catch { /* ignore */ }
   for (const p of candidates) {
     try {
-      const raw = readFileSync(p, 'utf-8');
+      const raw = readRegularFile(p);
       const parsed = JSON.parse(raw) as Record<string, unknown>;
       const env = parsed?.env as Record<string, unknown> | undefined;
       const val = env?.OMC_STATE_DIR;
@@ -1148,9 +1151,10 @@ export function clearDualDirWarnings(): void {
  * Example: `my-project-a1b2c3d4e5f6g7h8`
  *
  * @param worktreeRoot - Optional worktree root path
+ * @param env - The environment OMC_DISABLE_MULTIREPO is read from (default: the process environment)
  * @returns A stable project identifier string
  */
-export function getProjectIdentifier(worktreeRoot?: string): string {
+export function getProjectIdentifier(worktreeRoot?: string, env: NodeJS.ProcessEnv = process.env): string {
   // NOTE: intentionally does NOT apply the submodule→superproject climb. The
   // project identifier is a state *identity* (used for OMC_STATE_DIR centralized
   // dirs, which never live inside the working tree), and a submodule must keep
@@ -1176,7 +1180,7 @@ export function getProjectIdentifier(worktreeRoot?: string): string {
 
   // Workspace marker can supply a stable, user-controlled identifier.
   // This wins over git remote so multi-repo workspaces have one consistent ID.
-  const workspaceRoot = findWorkspaceRoot(root);
+  const workspaceRoot = findWorkspaceRoot(root, env);
   if (workspaceRoot) {
     const cfg = readWorkspaceMarkerConfig(workspaceRoot);
     if (cfg.id && typeof cfg.id === 'string' && cfg.id.trim()) {
@@ -1259,10 +1263,17 @@ export function getProjectIdentifier(worktreeRoot?: string): string {
  * survives worktree deletion.
  *
  * @param worktreeRoot - Optional worktree root
+ * @param env - The environment OMC_STATE_DIR and OMC_DISABLE_MULTIREPO are read from (default: the process environment)
+ * @param warn - Receives the notice that the legacy and the centralized state directory both exist (default: console.warn).
+ *   The Jev commands pass a sink that checks the notice against the API key before it is printed.
  * @returns Absolute path to the omc root directory
  */
-export function getOmcRoot(worktreeRoot?: string): string {
-  const customDir = process.env.OMC_STATE_DIR;
+export function getOmcRoot(
+  worktreeRoot?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  warn: (message: string) => void = console.warn,
+): string {
+  const customDir = env.OMC_STATE_DIR;
   if (customDir) {
     // Centralized state lives at $OMC_STATE_DIR/{projectId} — outside the
     // working tree — so the #3349 stray-`.omc`-in-submodule problem does not
@@ -1271,9 +1282,9 @@ export function getOmcRoot(worktreeRoot?: string): string {
     // an explicit worktreeRoot keeps its own centralized id rather than merging
     // into the parent project's (preserves submodule identity).
     const root = worktreeRoot || getGitTopLevel() || process.cwd();
-    const workspaceRoot = findWorkspaceRoot(root);
+    const workspaceRoot = findWorkspaceRoot(root, env);
     const gitTopLevel = getGitTopLevel(root);
-    const projectId = !gitTopLevel && !workspaceRoot ? 'non-git' : getProjectIdentifier(root);
+    const projectId = !gitTopLevel && !workspaceRoot ? 'non-git' : getProjectIdentifier(root, env);
     const centralizedPath = join(customDir, projectId);
 
     // Log notice if both legacy .omc/ and new centralized dir exist
@@ -1281,7 +1292,7 @@ export function getOmcRoot(worktreeRoot?: string): string {
     const warningKey = `${legacyPath}:${centralizedPath}`;
     if (!dualDirWarnings.has(warningKey) && existsSync(legacyPath) && existsSync(centralizedPath)) {
       dualDirWarnings.add(warningKey);
-      console.warn(
+      warn(
         `[omc] Both legacy state dir (${legacyPath}) and centralized state dir (${centralizedPath}) exist. ` +
         `Using centralized dir. Consider migrating data from the legacy dir and removing it.`
       );
@@ -1293,7 +1304,7 @@ export function getOmcRoot(worktreeRoot?: string): string {
   // Workspace marker overrides git root resolution. This enables multi-repo
   // workspaces where the parent dir is not itself a git repo: all sub-repos
   // share the same .omc/ at the marker location.
-  const workspaceAnchor = findWorkspaceRoot(worktreeRoot);
+  const workspaceAnchor = findWorkspaceRoot(worktreeRoot, env);
   if (workspaceAnchor && !isSensitiveStateLocation(workspaceAnchor)) {
     // Symmetric diagnostic: the legacy branch was previously silent.
     // If a centralized sibling already exists (best-effort discovery via
@@ -1314,7 +1325,7 @@ export function getOmcRoot(worktreeRoot?: string): string {
         const warningKeyW = `${legacyPathW}:${centralizedPathW}`;
         if (!dualDirWarnings.has(warningKeyW) && existsSync(legacyPathW) && existsSync(centralizedPathW)) {
           dualDirWarnings.add(warningKeyW);
-          console.warn(
+          warn(
             `[omc] Both legacy state dir (${legacyPathW}) and centralized state dir (${centralizedPathW}) exist. ` +
               `Using legacy dir (OMC_STATE_DIR not set in this process). Set OMC_STATE_DIR via settings.json env to use centralized dir consistently.`
           );
@@ -1324,9 +1335,9 @@ export function getOmcRoot(worktreeRoot?: string): string {
     return join(workspaceAnchor, OmcPaths.ROOT);
   }
 
-  const root = resolveStateAnchorRoot(worktreeRoot);
+  const root = resolveStateAnchorRoot(worktreeRoot, env);
   if (!getGitTopLevel(root)) {
-    return join(resolveNonGitStateAnchor(root), OmcPaths.ROOT);
+    return join(resolveNonGitStateAnchor(root, env), OmcPaths.ROOT);
   }
   // Symmetric diagnostic for git-anchored projects: the legacy branch was
   // previously silent. If a centralized sibling already exists (discoverable
@@ -1335,12 +1346,12 @@ export function getOmcRoot(worktreeRoot?: string): string {
     const legacyPath = join(root, OmcPaths.ROOT);
     const discoveredCentral = discoverCentralizedDirFromSettings();
     if (discoveredCentral) {
-      const projectId = getProjectIdentifier(root);
+      const projectId = getProjectIdentifier(root, env);
       const centralizedPath = join(discoveredCentral, projectId);
       const warningKey = `${legacyPath}:${centralizedPath}`;
       if (!dualDirWarnings.has(warningKey) && existsSync(legacyPath) && existsSync(centralizedPath)) {
         dualDirWarnings.add(warningKey);
-        console.warn(
+        warn(
           `[omc] Both legacy state dir (${legacyPath}) and centralized state dir (${centralizedPath}) exist. ` +
             `Using legacy dir (OMC_STATE_DIR not set in this process). Set OMC_STATE_DIR via settings.json env to use centralized dir consistently.`
         );
