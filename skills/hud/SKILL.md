@@ -192,6 +192,7 @@ You can manually edit the config file. Each option can be set individually - any
     "profile": true,
     "promptTime": true,
     "sessionHealth": true,
+    "sessionDisplay": "duration",
     "useBars": true,
     "showCallCounts": true,
     "callCountsFormat": "auto",
@@ -222,6 +223,12 @@ Controls the call-count badge icon style:
 - `"auto"` (default): emoji on macOS/Linux, ASCII on Windows/WSL
 - `"emoji"`: force `🔧 🤖 ⚡`
 - `"ascii"`: force `T: A: S:`
+
+### sessionDisplay
+
+What the `session:` field shows (requires `sessionHealth`):
+- `"duration"` (default): elapsed time, e.g. `session:12m`
+- `"id"`: first 8 characters of the current status-line `session_id`, e.g. `session:abcd1234`; omitted when Claude Code sends no ID
 
 ### safeMode
 
