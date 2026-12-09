@@ -5566,6 +5566,32 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(otherParam.status, `${param}: a file of another name is no refusal: ${otherParam.stdout}${otherParam.stderr}`).toBe(0);
   });
 
+  it('a bare glob (`audit?`) is expanded in the working directory of the hook before the PATH lookup: an absent file of the guard that it matches there is refused (status 2, "may name") where that directory is not known; after a cd that names the directory only a file of the guard in that directory is refused, and a file of the guard in another directory or with another name is no refusal (status 0)', () => {
+    const f = fixture('bare-glob-cwd', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
+    const hooks = join(f.dir, 'hooks');
+    const elsewhere = join(f.dir, 'elsewhere');
+    mkdirSync(hooks);
+    mkdirSync(elsewhere);
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const start = (command: string, state: string) => {
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    const unknownDir = start('audit?', join(f.dir, 'audit1'));
+    expect(unknownDir.status, `the working directory of the hook is not known: ${unknownDir.stdout}${unknownDir.stderr}`).toBe(2);
+    expect(unknownDir.stderr, 'audit1 may be the name the glob expands to').toMatch(/may name/);
+    expect(existsSync(join(f.dir, 'audit1')), 'audit1 is not written').toBe(false);
+    const otherName = start('audit?', join(f.dir, 'state.json'));
+    expect(otherName.status, `a file of another name is no refusal: ${otherName.stdout}${otherName.stderr}`).toBe(0);
+    const inDir = start(`cd ${hooks}; audit?`, join(hooks, 'audit1'));
+    expect(inDir.status, `${inDir.stdout}${inDir.stderr}`).toBe(2);
+    expect(inDir.stderr, 'after the cd audit1 in the directory of the hook may be the name').toMatch(/may name/);
+    expect(existsSync(join(hooks, 'audit1')), 'audit1 is not written').toBe(false);
+    const inOther = start(`cd ${hooks}; audit?`, join(elsewhere, 'audit1'));
+    expect(inOther.status, `audit1 in another directory is no refusal: ${inOther.stdout}${inOther.stderr}`).toBe(0);
+  });
+
   it('a default path that the system does not give (confstr returns None, raises ValueError, or is missing on the platform) still makes an unread command an entry: `$(echo audit)` is not read to its end (status 2, no traceback), and the PATH of the process is searched in its place', () => {
     const f = fixture('confstr-missing', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const bin = join(f.dir, 'hooks');

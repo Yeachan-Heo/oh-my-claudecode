@@ -612,6 +612,19 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
         candidate = os.path.join(directory, path)
         return candidate if key(path_key(candidate)) in written else None
 
+    def cwd_glob():
+        """A bare glob (`audit?`) is expanded by the shell in the working directory of the hook before the program is looked up on the PATH, so a
+        file of the guard that does not exist yet and matches it in that directory may sort first and become the name that runs. That directory is
+        known only where a cd or -C moved the command to a directory it names (`moved`, with the absolute directories of `named`); anywhere else it
+        is the session's, so a matching file of the guard in any directory may be there (refused, as a name the command may give)."""
+        if not pattern:
+            return
+        known = {path_key(d) for d in named if os.path.isabs(d)} if moved else set()
+        hits = [out for _label, out in written_files() if not os.path.lexists(out) and (not known or os.path.dirname(path_key(out)) in known)
+                and fnmatch.fnmatchcase(os.path.basename(path_key(out)), shell_pattern(key(path)))]
+        if hits:
+            raise UnknownProgram('command runs a bare glob that the shell expands in the working directory of the hook first, and a file of the guard that does not exist yet and matches it may be there and sort first', [], hits)
+
     def shadowed(directories, existing_ends):
         """Raise ShadowedGuardFile for the first of `directories` where a file of the guard is the program. With `existing_ends`, a file of the
         program's name that exists in a directory is the program that runs: the search ends there, and nothing is shadowed (False)."""
@@ -628,11 +641,14 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
 
     if not path_values and program and not path_unknown:   # variant B: a command without a PATH of its own is run with the PATH of this process, which the guard takes for the session's (a stated assumption, see the README): a file of the guard in one of its directories is refused, as one before the program; none is, and the command stays unread as before
         shadowed(search, False)
+        cwd_glob()
         return True
     if not path_values or path_unknown or any((m.group(1) or m.group(2) or m.group(5)) not in settled for value in path_values for m in PARAMETER.finditer(value)):
         if program and path_values:   # the name of the program is known and only its PATH is not (`PATH=$X:/opt/hooks audit`, a brace or `~` in an entry): a file of the guard of that name that does not exist yet in a known directory before the program is refused as with a known PATH; an entry that the scan does not know (`$X`, set only by the session) may be the directory of a file of that name too, so that file is refused as a name the command may give (named_by_path); the other files of the guard are not refused for it, and the command is not read to its end
             shadowed(search, True)
+            cwd_glob()
             raise UnknownProgram('command runs a program from a PATH that is not known here, and a file of the guard of its name may be the program in one of its directories', search, named_by_path(piece) if unsettled else [], name=bare_name(piece))   # only an entry the session may fill in can be the directory of that file (`command -p` and an absolute entry are known)
+        cwd_glob()
         return True   # the PATH that the session searches is not known here: none is given, an entry is relative where nothing moved, it is `~`, or it has a parameter that nothing gives a value to
     def operand_rule():
         return not any(key(path_key(c)) in written for c in word_files(path, directories, named))
@@ -640,10 +656,16 @@ def session_dependent(piece, runs, program, directories, named, moved, settled, 
     if not program:   # an operand: a file of the working directory of the session or of a directory that the command names, or a program that a wrapper runs
         return operand_rule()
     if operand:   # a bare word after the program on a known PATH is a name the program may have: a file of the guard in front of that name is refused (shadowed); with none there, the word is an operand again, and the operand rule decides (the session may run it from its working directory)
-        return shadowed(search, True) or operand_rule()
+        if shadowed(search, True):
+            return True
+        cwd_glob()
+        return operand_rule()
 
     # the directories that the command searches for the program, in order: a file the guard writes there that does not exist yet is refused where it comes before the program of that name (the first file of that name that exists is the program: word_files finds it, and a collision is reported)
-    return shadowed(search, True)
+    if shadowed(search, True):
+        return True
+    cwd_glob()
+    return False
 
 
 def word_files(word, directories, named=()):
