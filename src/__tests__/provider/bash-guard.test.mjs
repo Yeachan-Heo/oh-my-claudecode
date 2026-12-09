@@ -726,4 +726,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     respond(`echo ${'<<'.repeat(8000)} 'x'`); // a run of << with a quote after it: the answer is only timed
     expect(Date.now() - started).toBeLessThan(2000);
   });
+  it('(narrowed cut) a literal stop word or a glob-spelled stop word in the program position is refused; kill with a literal pid above 1 and ordinary globs, braces and pipes pass', () => {
+    expect(refusedOf(['kill $PID', 'kill -9 -1', 'kill 1', 'echo x | kill $PID', 'cat /proc/self/status', 'cat /proc/thread-self/status', 'cat /proc/1234/status', 'k?ll 1', '/bin/k[i]ll -9 1'])).toEqual([]);
+    expect(passedOf(['ls *', 'rm -rf dist/*', 'for i in {1..3}; do echo "$i"; done', 'kill 1234', 'kill -9 4242', 'tmux ls', 'ls *.md', 'cat /proc/cpuinfo', 'echo x | cat /proc/cpuinfo'])).toEqual([]);
+  });
 });
