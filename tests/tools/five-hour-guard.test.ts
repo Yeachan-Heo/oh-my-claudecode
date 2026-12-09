@@ -5566,7 +5566,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(otherParam.status, `${param}: a file of another name is no refusal: ${otherParam.stdout}${otherParam.stderr}`).toBe(0);
   });
 
-  it('a bare glob (`audit?`) is expanded in the working directory of the hook before the PATH lookup: an absent file of the guard that it matches there is refused (status 2, "may name") where that directory is not known; after a cd that names the directory only a file of the guard in that directory is refused, and a file of the guard in another directory or with another name is no refusal (status 0)', () => {
+  it('a bare glob (`audit?`) is expanded in the working directory of the hook before the PATH lookup: an absent file of the guard that it matches there is refused (status 2, "may name") where that directory is not known; a `-C` option does not name that directory (it moves the program, not the expansion), and neither does a cd before a glob program; a cd before a glob operand of a wrapper does name it; a file of the guard in a directory that is not the one of the expansion, or under a name the glob cannot match, is no refusal (status 0)', () => {
     const f = fixture('bare-glob-cwd', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     const elsewhere = join(f.dir, 'elsewhere');
@@ -5588,13 +5588,30 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const afterCd = start(`cd ${hooks}; audit?`, join(elsewhere, 'audit1'));
     expect(afterCd.status, `${afterCd.stdout}${afterCd.stderr}`).toBe(2);
     expect(afterCd.stderr, 'the cd is not known, so audit1 may be the name in any directory').toMatch(/may name/);
-    // env -C names the directory the program runs in: it is known, and only a file of the guard in that directory is refused
+    // env -C moves the program that runs, not the expansion of the glob, which the shell runs in the directory of the hook (not known here): audit1 is refused in any directory
     const inDir = start(`env -C ${hooks} audit?`, join(hooks, 'audit1'));
     expect(inDir.status, `${inDir.stdout}${inDir.stderr}`).toBe(2);
     expect(inDir.stderr, 'audit1 in the directory of the program may be the name').toMatch(/may name/);
     expect(existsSync(join(hooks, 'audit1')), 'audit1 is not written').toBe(false);
     const inOther = start(`env -C ${hooks} audit?`, join(elsewhere, 'audit1'));
-    expect(inOther.status, `audit1 in another directory is no refusal: ${inOther.stdout}${inOther.stderr}`).toBe(0);
+    expect(inOther.status, `${inOther.stdout}${inOther.stderr}`).toBe(2);
+    expect(inOther.stderr, 'audit1 in another directory may be the name too: the expansion is not in the directory of the program').toMatch(/may name/);
+    expect(existsSync(join(elsewhere, 'audit1')), 'audit1 is not written').toBe(false);
+    // a relative pattern is expanded by the shell in the same directory, so -C names nothing for it either
+    const relative = start(`env -C ${hooks} ./audit?`, join(elsewhere, 'audit1'));
+    expect(relative.status, `${relative.stdout}${relative.stderr}`).toBe(2);
+    expect(relative.stderr, 'the relative pattern may match audit1 in any directory').toMatch(/may name/);
+    expect(existsSync(join(elsewhere, 'audit1')), 'audit1 is not written').toBe(false);
+    // a cd before a glob operand of a wrapper names the directory the shell expands it in: only a file of the guard there is refused
+    const cdIn = start(`cd ${hooks}; timeout 5 audit?`, join(hooks, 'audit1'));
+    expect(cdIn.status, `${cdIn.stdout}${cdIn.stderr}`).toBe(2);
+    expect(cdIn.stderr, 'audit1 in the directory of the cd may be the name').toMatch(/may name/);
+    expect(existsSync(join(hooks, 'audit1')), 'audit1 is not written').toBe(false);
+    const cdOther = start(`cd ${hooks}; timeout 5 audit?`, join(elsewhere, 'audit1'));
+    expect(cdOther.status, `audit1 in a directory the cd does not name is no refusal: ${cdOther.stdout}${cdOther.stderr}`).toBe(0);
+    // the contrast: a glob that cannot match the name of a file of the guard is no refusal, wherever the expansion runs
+    const cannotMatch = start(`env -C ${hooks} other?`, join(hooks, 'audit1'));
+    expect(cannotMatch.status, `${cannotMatch.stdout}${cannotMatch.stderr}`).toBe(0);
   });
 
   it('a default path that the system does not give (confstr returns None, raises ValueError, or is missing on the platform) still makes an unread command an entry: `$(echo audit)` is not read to its end (status 2, no traceback), and the PATH of the process is searched in its place', () => {
