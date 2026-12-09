@@ -154,6 +154,28 @@ describe('providerExitErrorFromPane', () => {
     expect(providerExitErrorFromPane('grok', ATTEMPT, captured)).toBe('grok_not_signed_in');
   });
 
+  it('finds the attempt id hard-wrapped across three or more rows of a narrow pane', () => {
+    // An unjoined read (cmux) of a narrow surface returns each screen row; the id can span three or more.
+    const hardWrap = (line: string, width: number) => line.match(new RegExp(`.{1,${width}}`, 'g'))!;
+    const launch = `$ 'env' OMC_WORKER_LAUNCH_SPEC_FILE='/repo/.omc/state/team/t/workers/worker-1/launch-attempts/${ATTEMPT}/bootstrap.json' '/bin/zsh' '-lc' 'exec "$@"' '--' '/usr/local/bin/node' '/omc/bridge/runtime-cli.cjs' '--worker-launch'`;
+    const modelError = 'Error: Couldn\'t create session: Invalid params: "Cannot use this model: no-such-model."';
+    for (const width of [20, 12]) {
+      const rows = hardWrap(launch, width);
+      const start = launch.indexOf(ATTEMPT);
+      expect(Math.floor((start + ATTEMPT.length - 1) / width) - Math.floor(start / width) + 1).toBeGreaterThanOrEqual(3);
+      const captured = [...rows, ...hardWrap('Error: Not signed in.', width), '$'].join('\n');
+      expect(providerExitErrorFromPane('grok', ATTEMPT, captured)).toBe('grok_not_signed_in');
+    }
+    const rows = [...hardWrap(launch, 20), ...hardWrap(modelError, 20), '$'];
+    expect(providerExitErrorFromPane('grok', ATTEMPT, rows.join('\n'))).toBe('grok_model_unavailable');
+  });
+
+  it('attributes nothing to this attempt from an older attempt wrapped across rows', () => {
+    const older = `$ 'env' OMC_WORKER_LAUNCH_SPEC_FILE='/state/launch-attempts/${OLDER_ATTEMPT}/bootstrap.json' '--worker-launch'`;
+    const rows = older.match(/.{1,16}/g)!;
+    expect(providerExitErrorFromPane('grok', ATTEMPT, [...rows, 'Error: Not signed in.', '$'].join('\n'))).toBeUndefined();
+  });
+
   it('attributes nothing to this attempt from an older attempt in the same pane', () => {
     const older = LAUNCH.replace(ATTEMPT, OLDER_ATTEMPT);
     expect(providerExitErrorFromPane('grok', ATTEMPT, `${older}\nError: Not signed in.\n$`)).toBeUndefined();
