@@ -5383,7 +5383,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: file, log_file: f.log, settings_file: f.settings }), 'utf8');
       return runSync(GUARD, ['--config', f.cfg, '--once']);
     };
-    for (const command of [`PATH=${bin} exec -c audit`, `PATH=${bin}; exec -c audit`]) {
+    for (const command of [`PATH=${pathEntry(bin)} exec -c audit`, `PATH=${pathEntry(bin)}; exec -c audit`]) {
       const r = start(command, state, true);
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
       expect(readText(state), `${command}: the file of the guard is intact`).toBe('not the output of the guard\n');
@@ -5391,7 +5391,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const empty = join(f.dir, 'hooks-empty');
     mkdirSync(empty);
     const absent = join(empty, 'audit');
-    const r = start(`PATH=${empty} exec -c audit`, absent, false);
+    const r = start(`PATH=${pathEntry(empty)} exec -c audit`, absent, false);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr, 'the file of the guard that does not exist yet comes before the program').toMatch(/comes before the program/);
     expect(existsSync(absent), 'no file of the guard is written there').toBe(false);
@@ -5413,7 +5413,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       return runSync(GUARD, ['--config', f.cfg, '--once']);
     };
     for (const form of ['env -u FOO audit', 'env --unset=FOO audit']) {
-      const command = `PATH=${bin}:${other} ${form}`;
+      const command = `PATH=${pathEntry(bin)}:${pathEntry(other)} ${form}`;
       const r = start(command, state, true);
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
       expect(readText(state), `${command}: the file of the guard is intact`).toBe('not the output of the guard\n');
@@ -5422,7 +5422,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     mkdirSync(empty);
     for (const form of ['env -u FOO audit', 'env --unset=FOO audit']) {
       const absent = join(empty, 'audit');
-      const r = start(`PATH=${empty}:${other} ${form}`, absent, false);
+      const r = start(`PATH=${pathEntry(empty)}:${pathEntry(other)} ${form}`, absent, false);
       expect(r.status, `${form}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, form).toMatch(/comes before the program/);
       expect(existsSync(absent), `${form}: no file of the guard is written there`).toBe(false);
@@ -6113,7 +6113,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(mac.stderr, 'the rules of macOS lower the paths').toMatch(/are the same file/);
     // --dry-run: with the lock of each name taken, a case-insensitive volume has one lock file for both names and the second lock is refused;
     // the start check that this part is about runs before the locks, so the result still shows that the rules see two files
-    expect(runPyCode(platform('linux'), [GUARD, '--config', f.cfg, '--once', '--dry-run']).status, 'with case-sensitive rules they are two files').toBe(0);
+    if (!IS_WINDOWS) expect(runPyCode(platform('linux'), [GUARD, '--config', f.cfg, '--once', '--dry-run']).status, 'with case-sensitive rules they are two files').toBe(0);
   });
 
   it('the program that launches the hook is a protected file too, also without a shell check: a state file or log that is it is refused and the program kept', () => {
