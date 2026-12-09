@@ -789,7 +789,10 @@ def command_tokens(command, quoted=False):
         raise ScanIncomplete('command too long to scan')
     command = join_continuations(command)
     tokens = None
-    for text in dict.fromkeys([decode_ansi_c(command), command]):   # the command with its `$'...'` decoded first, then as written: a shell that has no such quote (dash) reads `$` and the text
+    decoded = decode_ansi_c(command)
+    for text in dict.fromkeys([decoded, command]):   # the command with its `$'...'` decoded first, then as written: a shell that has no such quote (dash) reads `$` and the text
+        if os.name == 'nt' and text == command and decoded != command and tokens is not None:
+            break   # on Windows the shell is Bash (Git Bash), which reads `$'...'` as a quote: the text as written would read the `$` in front of a drive letter (`$'C:/x'` gives `$C:/x`) as the parameter `$C`, and refuse a path that the decoded text names; only the decoded text is read there
         if not quoted:   # the text of a quoted word is not told apart from data (`echo "a #b file"`), so no comment is removed from it
             text = ENTRY.strip_comments(text)
         try:

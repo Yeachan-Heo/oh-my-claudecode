@@ -191,6 +191,7 @@ The 57 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
   their fixtures put a PATH with a directory of the test in front of a program, and the directories of that PATH also name `/usr/bin` and
   other POSIX directories with no meaning on Windows. They are not rewritten for Windows yet: this is a known gap of the test fixtures,
   not a behavior of the tool.
+- **A file named `|`** (1 word of a loop): Windows forbids `|` in a file name, so the operator-only words test of the file names runs `;`, `&&` and `&` there.
 - **Windows-only tests of the drive letter, the Git Bash form and the `;` separator of a PATH** (`it.skipIf(!IS_WINDOWS)`, 6 tests).
 - **Not skipped:** the other tests of the guard file run on Windows. Their results from the first run of the job are read as failures
   to fix or to skip with a reason, and this list is updated with the next run.

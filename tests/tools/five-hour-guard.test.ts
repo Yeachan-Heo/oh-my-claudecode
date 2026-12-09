@@ -13,8 +13,8 @@ import {
 
 afterAll(cleanup);
 
-// On Windows the tool names the program of another hook with a backslash before its last part (Python joins the parts with \), so the expected text has it too
-const joinedPath = (p: string): string => (IS_WINDOWS ? p.replace(/\/([^/]*)$/, '\\$1') : p);
+// On Windows the tool joins a directory and a name with a backslash (os.path.join) when it finds a file by a glob or a PATH, and writes a file named in the text of a command as the text has it: the message is read with slashes, as the expected paths are written
+const slashes = (text: string): string => (IS_WINDOWS ? text.replace(/\\/g, '/') : text);
 
 const HOUR_MS = 3600e3;
 const MAX_RESET_AHEAD_MS = 5 * HOUR_MS + 900e3; // the guard believes no reset time further ahead than a window plus 15 minutes
@@ -2358,7 +2358,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: script });
         expect(r.status, `${pattern} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${pattern} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${joinedPath(script)}) are the same file`);
+        expect(slashes(r.stderr), `${pattern} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${script}) are the same file`);
         expect(readText(script), `${pattern} as ${key}: the program is intact`).toBe('# the one script that the pattern matches\n');
       }
     }
@@ -2381,15 +2381,17 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(kept.stderr).toMatch(/too many files to scan/);
     expect(readText(join(many, 'f1'))).toBe('#!/bin/sh\n');
 
-    // a settings rewrite after the start: the pattern now matches the log file
+    // a settings rewrite after the start: the pattern now matches the log file (in a file of its own: on Windows a shorter JSON written over
+    // the longer settings above was read with trailing data after it, "Extra data"; the cause is not established)
     const logPath = join(hooks, 'late-log.py');
-    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours] } }), 'utf8');
-    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: logPath, settings_file: f.settings }), 'utf8');
+    const lateSettings = join(f.dir, 'late-settings.json');
+    writeFileSync(lateSettings, JSON.stringify({ hooks: { PreToolUse: [ours] } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: logPath, settings_file: lateSettings }), 'utf8');
     const program = '# a hook of another tool\nprint("audit")\n';
     const g = startGuard(f);
     try {
       await waitFor(() => /guard start/.test(readText(logPath)), 20000, 'the start in the log');
-      writeFileSync(f.settings, settings(`${PYBIN} ${hooks}/late-*.py`), 'utf8');
+      writeFileSync(lateSettings, settings(`${PYBIN} ${hooks}/late-*.py`), 'utf8');
       writeFileSync(logPath, program, 'utf8');
       writeCache(f, { pct: 98, resetMs: Date.now() + HOUR_MS });
       await waitFor(() => /ERROR: tick failed.*program of another hook .*late-log\.py is the log_file of this guard/.test(g.out), 20000, 'the refusal of the pause');
@@ -2417,7 +2419,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: script });
         expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${joinedPath(script)}) are the same file`);
+        expect(slashes(r.stderr), `${command} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${script}) are the same file`);
         expect(readText(script), `${command} as ${key}: the program is intact`).toBe('# the script that the command runs after cd\n');
       }
     }
@@ -2584,7 +2586,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(operand.stderr, 'as an operand the file of the guard in the first directory of the PATH is refused too').toMatch(/comes before the program/);
     const operandLog = start(`PATH=${pathEntry(pair)}:${pathEntry(pairLog)} echo audit`, { state_file: join(pair, 'other'), log_file: join(pairLog, 'audit') });
     expect(operandLog.status, `${operandLog.stdout}${operandLog.stderr}`).toBe(2);
-    expect(operandLog.stderr, 'with the state elsewhere, the log in the second directory is the collision of the operand').toContain(`"log_file" (${join(pairLog, 'audit')}) and "program of another hook" (${join(pairLog, 'audit')}) are the same file`);
+    expect(slashes(operandLog.stderr), 'with the state elsewhere, the log in the second directory is the collision of the operand').toContain(`"log_file" (${join(pairLog, 'audit')}) and "program of another hook" (${join(pairLog, 'audit')}) are the same file`);
     const program = start(`PATH=${pathEntry(pair)}:${pathEntry(pairLog)} 2>/dev/null audit $'\\x78'`, pairConfig);
     expect(program.status, `${program.stdout}${program.stderr}`).toBe(2);
     expect(program.stderr, 'as the program, the file of the guard in the PATH before the program of its name is refused').toMatch(/comes before the program/);
@@ -2736,7 +2738,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: script });
         expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${command} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${joinedPath(script)}) are the same file`);
+        expect(slashes(r.stderr), `${command} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${script}) are the same file`);
         expect(readText(script), `${command} as ${key}: the program is intact`).toBe(text);
       }
     }
@@ -3652,7 +3654,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
         for (const key of ['log_file', 'state_file', 'pause_file']) {
           const r = start({ [key]: script });
           expect(r.status, `${command} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-          expect(r.stderr, `${command} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${joinedPath(script)}) are the same file`);
+          expect(slashes(r.stderr), `${command} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${script}) are the same file`);
           expect(readText(script), `${command} as ${key}: the program is intact`).toBe(text);
         }
       }
@@ -3678,14 +3680,14 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings, [key]: file }), 'utf8');
       return runSync(GUARD, ['--config', f.cfg, '--once']);
     };
-    for (const word of [';', '&&', '|', '&']) {
+    for (const word of [';', '&&', ...(IS_WINDOWS ? [] : ['|']), '&']) {   // a file named | cannot be made on Windows
       const script = join(hooks, word);
       writeFileSync(script, text, 'utf8');
       expect(spawnSync('sh', ['-c', `cd ${hooks}; printf %s '${word}'; true`], { encoding: 'utf8' }).stdout, `the shell passes ${word} as an operand`).toBe(word);
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start(`cd ${hooks}; python3 '${word}'`, script, key);
         expect(r.status, `${word} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-        expect(r.stderr, `${word} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${joinedPath(script)}) are the same file`);
+        expect(slashes(r.stderr), `${word} as ${key}`).toContain(`"${key}" (${script}) and "program of another hook" (${script}) are the same file`);
         expect(readText(script), `${word} as ${key}: the program is intact`).toBe(text);
       }
     }
@@ -3835,7 +3837,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
         const r = start({ [key]: file });
         if (made.includes('/')) {
           expect(r.status, `${expression} of ${value} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-          expect(r.stderr, `${expression} as ${key}`).toContain(`"${key}" (${file}) and "program of another hook" (${joinedPath(file)}) are the same file`);
+          expect(slashes(r.stderr), `${expression} as ${key}`).toContain(`"${key}" (${file}) and "program of another hook" (${file}) are the same file`);
         } else expectUnread(r, key, `${expression} as ${key}: a bare word is a program that the PATH of the session may find`);   // (no PATH is given: the word is not read, as a collision is not written over)
         expect(readText(file), `${expression} as ${key}: the program is intact`).toBe(text);
       }
@@ -5178,13 +5180,15 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
     const settings = (command: string) => JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } });
     writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
+    // a scan of 4000 words took 14 s on Windows in one run and more than the default 60 s in others: the time limit is raised, the result is not
+    const slow = { timeout: 240000 };
     writeFileSync(f.settings, settings(`env ${words(4000)} true`), 'utf8');   // within the limit: the guard pauses
-    expect(runSync(GUARD, ['--config', f.cfg, '--once']).status).toBe(0);
+    expect(runSync(GUARD, ['--config', f.cfg, '--once'], slow).status).toBe(0);
     expect(readJson(f.pause).paused, 'a command of 4001 words is read to its end').toBe(true);
     rmSync(f.pause);
     writeFileSync(f.state, JSON.stringify({ v: 1 }), 'utf8');
     writeFileSync(f.settings, settings(`env ${words(4100)} true`), 'utf8');
-    const r = runSync(GUARD, ['--config', f.cfg, '--once']);
+    const r = runSync(GUARD, ['--config', f.cfg, '--once'], slow);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/too many words to scan/);
   });
@@ -5832,7 +5836,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const cases: Array<{ name: string; command: string; paste: string; also?: RegExp; unread?: boolean }> = [
       { name: 'no shell check at all', command: `exec ${shellQuote(PYBIN)} -I ${shellQuote(nativePath(HOOK))} --pause-file ${f.pause}`, paste: gen() },
       { name: 'no check of the interpreter', command: `[ -f ${f.pause} ] && [ -f ${shellQuote(nativePath(HOOK))} ] || exit 0; exec ${shellQuote(PYBIN)} -I ${shellQuote(nativePath(HOOK))} --pause-file ${f.pause}`, paste: gen() },
-      { name: 'a stale pause file in the shell check', command: gen().replace(`[ -f ${f.pause} ]`, '[ -f /old/pause.json ]'), paste: gen() },
+      { name: 'a stale pause file in the shell check', command: gen().replace(`[ -f ${shellQuote(f.pause)} ]`, '[ -f /old/pause.json ]'), paste: gen() },
       { name: 'a stale hook in the shell check', command: gen().replace(`[ -f ${shellQuote(nativePath(HOOK))} ]`, '[ -f /old/five-hour-guard-hook.py ]'), paste: gen() },
       { name: 'an interpreter in the shell check other than the one that runs', command: gen().replace(`[ -x ${shellQuote(PYBIN)} ]`, '[ -x /bin/sh ]'), paste: gen() },
       { name: 'the script run directly (mode 0644)', command: exec644, paste: gen() },
@@ -7872,7 +7876,7 @@ const HELD_OPEN_DRIVER = [
   "    if str(target if what == 'replace' else source) == pause and left[0] > 0:",
   '        left[0] -= 1',
   "        if arrival == 'arrival':",
-  "            open(pause + '.a', 'w').write('foreign file\\n')",
+  "            open(pause + '.a', 'wb').write(b'foreign file\\n')",
   "            real(pause + '.a', pause)",
   "        raise PermissionError(13, 'the file is open in another process')",
   '    return real(source, target, *args, **kw)',
