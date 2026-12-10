@@ -208,12 +208,12 @@ export const DEFAULT_CONFIG: PluginConfig = buildDefaultConfig();
 /**
  * Configuration file locations
  */
-export function getConfigPaths(): { user: string; project: string } {
+export function getConfigPaths(workingDirectory = process.cwd()): { user: string; project: string } {
   const userConfigDir = getConfigDir();
 
   return {
     user: join(userConfigDir, "claude-omc", "config.jsonc"),
-    project: join(process.cwd(), ".claude", "omc.jsonc"),
+    project: join(workingDirectory, ".claude", "omc.jsonc"),
   };
 }
 
@@ -839,8 +839,8 @@ function parseTeamRoleOverridesFromEnv(): Record<string, TeamRoleAssignmentSpec>
   }
 }
 
-export function loadConfig(): PluginConfig {
-  const paths = getConfigPaths();
+export function loadConfig(workingDirectory?: string): PluginConfig {
+  const paths = getConfigPaths(workingDirectory);
 
   // Start with fresh defaults so env-based model overrides are resolved at call time
   let config = buildDefaultConfig();
