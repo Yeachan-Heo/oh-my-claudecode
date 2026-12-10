@@ -4,6 +4,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
+import {
+  addWorkingMemoryEntry,
+  setPriorityContext,
+} from "../hooks/notepad/index.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const NODE = process.execPath;
@@ -100,6 +104,25 @@ describe("session-start.mjs notepad Priority Context", () => {
 
       expect(context).toContain(PRIORITY_TEXT);
       expect(context).not.toMatch(/^#+$/m);
+      expect(context).not.toContain(WORKING_MEMORY_TEXT);
+    },
+  );
+
+  it.each(HOOK_SCRIPTS)(
+    "%s hook injects a saved note with ## headings whole",
+    (_label, script) => {
+      const previousStateDir = process.env.OMC_STATE_DIR;
+      delete process.env.OMC_STATE_DIR;
+      try {
+        addWorkingMemoryEntry(project, WORKING_MEMORY_TEXT);
+        setPriorityContext(project, "## Rules\n- never\n\n## MANUAL\n- always");
+      } finally {
+        if (previousStateDir !== undefined) process.env.OMC_STATE_DIR = previousStateDir;
+      }
+
+      const context = runHook(script, project, home).replace(/\t/g, " ");
+
+      expect(context).toContain("## Rules\n- never\n\n## MANUAL\n- always");
       expect(context).not.toContain(WORKING_MEMORY_TEXT);
     },
   );
