@@ -457,13 +457,14 @@ export function pruneOldEntries(
         }
       }
 
-      // Calculate cutoff date
+      // Calculate cutoff date. Days are counted in UTC, like the entry times.
       const cutoff = new Date();
-      cutoff.setDate(cutoff.getDate() - daysOld);
+      cutoff.setUTCDate(cutoff.getUTCDate() - daysOld);
 
       // Filter entries
       const kept = entries.filter((entry) => {
-        const entryDate = new Date(entry.timestamp);
+        // Without the "Z" the time would be read as local time.
+        const entryDate = new Date(`${entry.timestamp}Z`);
         return entryDate >= cutoff;
       });
 
