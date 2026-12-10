@@ -95,7 +95,7 @@ export interface OrchestratorConfig {
 }
 
 export interface OrchestratorHandle {
-  /** Seed lastSha from the current branch HEAD (no fan-out on first observation). */
+  /** Seed the observed SHA and reconcile it with the leader branch. */
   registerWorker(workerName: string): Promise<void>;
   /** Stop tracking a worker. Idempotent. */
   unregisterWorker(workerName: string): Promise<void>;
@@ -131,7 +131,7 @@ interface WorkerEntry {
   workerWorktreePath: string;
   /** Most-recent SHA we've observed at refs/heads/{branch}. */
   lastObservedSha: string;
-  /** SHA that was actually merged (used by drain to find unmerged). */
+  /** Worker SHA known to be in the leader branch (used by drain to find unmerged work). */
   lastMergedSha: string;
   /** Backoff multiplier used to slow polling for chronically-failing workers. */
   consecutiveFailures: number;
@@ -751,20 +751,35 @@ export async function startMergeOrchestrator(
       // the naming scheme can't accidentally bypass this guard.
       validateBranchName(workerBranch);
       const wtPath = getWorktreePath(config.repoRoot, config.teamName, workerName);
-      let seedSha = persisted.lastShas[workerName] ?? '';
-      if (!seedSha) {
+      const savedSha = persisted.lastShas[workerName] ?? '';
+      let headSha = savedSha;
+      try {
+        headSha = gitRevParseHead(config.repoRoot, workerBranch) || savedSha;
+      } catch {
+        // Fall back to the saved observation if the branch is unavailable.
+      }
+      let mergedSha = '';
+      if (headSha) {
+        // The live tip can already be integrated when the state file is stale.
+        const leaderRef = `refs/heads/${config.leaderBranch.replace(/^refs\/heads\//, '')}`;
         try {
-          seedSha = gitRevParseHead(config.repoRoot, workerBranch);
+          execFileSync('git', ['merge-base', '--is-ancestor', '--', headSha, leaderRef], {
+            cwd: config.repoRoot,
+            stdio: 'pipe',
+            windowsHide: true,
+          });
+          mergedSha = headSha;
         } catch {
-          seedSha = '';
+          // Leave the commit pending unless Git confirms reachability.
         }
       }
       workers.set(workerName, {
         workerName,
         workerBranch,
         workerWorktreePath: wtPath,
-        lastObservedSha: seedSha,
-        lastMergedSha: seedSha,
+        // Keep the saved observation for polling to detect any unmerged advance.
+        lastObservedSha: mergedSha || savedSha || headSha,
+        lastMergedSha: mergedSha,
         consecutiveFailures: 0,
       });
       try {

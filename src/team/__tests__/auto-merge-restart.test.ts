@@ -3,8 +3,10 @@
 // Integration tests for M6: restart recovery.
 // Uses real git via git-fixture helper.
 
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, readFileSync, mkdirSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import {
@@ -17,28 +19,61 @@ import {
   startMergeOrchestrator,
   recoverFromRestart,
   type OrchestratorConfig,
+  type OrchestratorHandle,
 } from '../merge-orchestrator.js';
 import { atomicWriteJson } from '../fs-utils.js';
 
-beforeAll(() => {
-  process.env.OMC_RUNTIME_V2 = '1';
-});
-
-afterEach(() => {
-  // Ensure env is set for each test
-  process.env.OMC_RUNTIME_V2 = '1';
-});
-
 describe('M6: restart recovery', () => {
   let fixture: GitFixture;
+  let config: OrchestratorConfig;
+  let persistedPath: string;
+  let active: OrchestratorHandle | undefined;
+
+  async function start(): Promise<OrchestratorHandle> {
+    active = await startMergeOrchestrator(config);
+    return active;
+  }
+
+  async function drain(handle: OrchestratorHandle) {
+    const result = await handle.drainAndStop();
+    active = undefined;
+    return result;
+  }
+
+  function ancestryStatus(sha: string): number | null {
+    return spawnSync('git', [
+      'merge-base', '--is-ancestor', sha, `refs/heads/${fixture.leaderBranch}`,
+    ], { cwd: fixture.repoRoot }).status;
+  }
+
+  function events() {
+    return readEventLog(orchestratorEventLogPath(fixture.repoRoot, fixture.teamName));
+  }
 
   beforeEach(async () => {
-    fixture = await createGitFixture({ workerCount: 2 });
-    process.env.OMC_RUNTIME_V2 = '1';
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    fixture = await createGitFixture({
+      workerCount: 2,
+      teamName: `restart-${randomUUID()}`,
+      keepLeaderBranchCheckedOut: true,
+    });
+    const { teamName, leaderBranch } = fixture;
+    const repoRoot = realpathSync(fixture.repoRoot);
+    config = { teamName, repoRoot, leaderBranch, cwd: repoRoot, pollIntervalMs: 60_000 };
+    persistedPath = join(repoRoot, '.omc', 'state', 'team', teamName, 'auto-merge-state.json');
   });
 
   afterEach(async () => {
-    await fixture.cleanup();
+    try {
+      await active?.drainAndStop();
+    } finally {
+      active = undefined;
+      vi.unstubAllEnvs();
+      await fixture.cleanup();
+    }
   });
 
   it('recoverFromRestart delivers orphan-rebase mailbox to affected worker', async () => {
@@ -48,14 +83,6 @@ describe('M6: restart recovery', () => {
     expect(readFileSync(join(fixture.workers[0].worktreePath, '.git'), 'utf-8')).toMatch(/^gitdir:/);
     expect(existsSync(join(fixture.workers[0].worktreePath, '.git', 'rebase-merge'))).toBe(false);
     expect(existsSync(rebaseDir)).toBe(true);
-
-    const config: OrchestratorConfig = {
-      teamName: fixture.teamName,
-      repoRoot: fixture.repoRoot,
-      leaderBranch: fixture.leaderBranch,
-      cwd: fixture.repoRoot,
-      pollIntervalMs: 50,
-      };
 
     const result = await recoverFromRestart(config);
 
@@ -74,12 +101,7 @@ describe('M6: restart recovery', () => {
     expect(inboxContent).toContain('mid-rebase');
   });
 
-  it('recoverFromRestart loads persisted SHA state (no false fan-out on first poll after restart)', async () => {
-    // Seed persisted state with SHAs for both workers
-    const stateDir = join(fixture.repoRoot, '.omc', 'state', 'team', fixture.teamName);
-    mkdirSync(stateDir, { recursive: true });
-    const persistedPath = join(stateDir, 'auto-merge-state.json');
-
+  it('recoverFromRestart loads persisted SHA state and records recovery', async () => {
     const worker1Sha = fixture.getBranchSha(fixture.workers[0].branch);
     const worker2Sha = fixture.getBranchSha(fixture.workers[1].branch);
 
@@ -90,80 +112,94 @@ describe('M6: restart recovery', () => {
       },
     });
 
-    const config: OrchestratorConfig = {
-      teamName: fixture.teamName,
-      repoRoot: fixture.repoRoot,
-      leaderBranch: fixture.leaderBranch,
-      cwd: fixture.repoRoot,
-      pollIntervalMs: 50,
-      };
-
     const result = await recoverFromRestart(config);
 
-    // Should load 2 persisted SHAs
     expect(result.persistedShasLoaded).toBe(2);
-
-    // A restart_recovery event should be in the event log
-    const eventLog = orchestratorEventLogPath(fixture.repoRoot, fixture.teamName);
-    // Give async writes a moment
-    await new Promise((r) => setTimeout(r, 100));
-    if (existsSync(eventLog)) {
-      const events = readEventLog(eventLog);
-      expect(events.some((e) => e.type === 'restart_recovery')).toBe(true);
-    }
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'restart_recovery' }));
   });
 
   it('falls back gracefully when persisted state file is absent', async () => {
-    const config: OrchestratorConfig = {
-      teamName: fixture.teamName,
-      repoRoot: fixture.repoRoot,
-      leaderBranch: fixture.leaderBranch,
-      cwd: fixture.repoRoot,
-      pollIntervalMs: 50,
-      };
-
     // No auto-merge-state.json exists — should not throw
     const result = await recoverFromRestart(config);
     expect(result.persistedShasLoaded).toBe(0);
     expect(result.orphanedRebases).toEqual([]);
   });
 
-  it('orchestrator seeds from persisted SHAs so it does not re-merge already-seen commits', async () => {
-    // Commit something on worker-1 first
-    const sha = await fixture.commitFile('worker-1', 'worker-1/seed.ts', '// seeded\n');
+  it('reports the same conflicted worker commit before and after restarting', async () => {
+    const initial = await start();
+    await initial.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'README.md', '# worker edit\n');
+    writeFileSync(join(fixture.repoRoot, 'README.md'), '# leader edit\n');
+    execFileSync('git', ['commit', '-m', 'Leader edit', '--', 'README.md'], {
+      cwd: fixture.repoRoot, stdio: 'pipe',
+    });
 
-    // Write persisted state that already has this SHA
-    const stateDir = join(fixture.repoRoot, '.omc', 'state', 'team', fixture.teamName);
-    mkdirSync(stateDir, { recursive: true });
-    const persistedPath = join(stateDir, 'auto-merge-state.json');
-    atomicWriteJson(persistedPath, { lastShas: { 'worker-1': sha } });
+    const unmerged = [{ workerName: 'worker-1', reason: 'merge-conflict' }];
+    expect(await drain(initial)).toEqual({ unmerged });
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(JSON.parse(readFileSync(persistedPath, 'utf-8'))).toMatchObject({
+      lastShas: { 'worker-1': sha },
+    });
 
-    const config: OrchestratorConfig = {
-      teamName: fixture.teamName,
-      repoRoot: fixture.repoRoot,
-      leaderBranch: fixture.leaderBranch,
-      cwd: fixture.repoRoot,
-      pollIntervalMs: 50,
-        drainTimeoutMs: 1000,
-    };
+    const restarted = await start();
+    await restarted.registerWorker('worker-1');
+    await restarted.pollOnce();
+    expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
+    const restartedDrain = await drain(restarted);
+    expect(fixture.getBranchSha(fixture.workers[0].branch)).toBe(sha);
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(restartedDrain).toEqual({ unmerged });
+  });
 
-    const handle = await startMergeOrchestrator(config);
-    await handle.registerWorker('worker-1');
+  it.each(['current', 'stale'])('skips a repeated merge with a %s observation on disk', async (state) => {
+    const initial = await start();
+    await initial.registerWorker('worker-1');
+    await initial.pollOnce();
+    expect(events()).toEqual([]);
+    const baseSha = fixture.getBranchSha(fixture.leaderBranch);
 
-    // The orchestrator should have seeded lastSha from persisted state.
-    // Since the current branch HEAD == persisted SHA, no merge should be triggered.
-    const state = handle.getState();
-    expect(state.lastShas['worker-1']).toBe(sha);
+    const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
+    await initial.registerWorker('worker-1');
+    await initial.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+    const mergedHead = fixture.getBranchSha(fixture.leaderBranch);
+    expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
 
-    // Wait a couple of poll cycles
-    await new Promise((r) => setTimeout(r, 200));
+    if (state === 'stale') {
+      // Recreate the older disk view of a worker whose Git merge survived.
+      atomicWriteJson(persistedPath, { lastShas: { 'worker-1': baseSha } });
+    }
+    const restarted = await start();
+    await restarted.registerWorker('worker-1');
+    await restarted.pollOnce();
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(mergedHead);
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
+  });
 
-    const eventLog = orchestratorEventLogPath(fixture.repoRoot, fixture.teamName);
-    const events = readEventLog(eventLog);
-    // Should have no merge_attempted events (no new commits since the persisted SHA)
-    const mergeAttempts = events.filter((e) => e.type === 'merge_attempted' && e.worker === 'worker-1');
-    expect(mergeAttempts).toHaveLength(0);
+  it('drains unintegrated work already on a newly registered branch', async () => {
+    const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
+    expect(ancestryStatus(sha)).toBe(1);
 
-    await handle.drainAndStop();
+    const initial = await start();
+    await initial.registerWorker('worker-1');
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it('picks up a worker commit made while stopped on the first poll after restart', async () => {
+    const initial = await start();
+    await initial.registerWorker('worker-1');
+    await drain(initial);
+    const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
+    expect(ancestryStatus(sha)).toBe(1);
+
+    const restarted = await start();
+    await restarted.registerWorker('worker-1');
+    await restarted.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
   });
 });
