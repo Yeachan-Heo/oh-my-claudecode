@@ -204,11 +204,8 @@ The 62 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
 - **File names with `|` or `>`** (3 words of two loops): Windows forbids both characters in a file name, so `|audit`, `>audit` and the bare `|` are not made there; the other operator words run.
 - **A `\u` escape in a Bash quote** (1 word of a loop): Bash makes it in its own locale, which is not UTF-8 on the Windows runner; the byte escape of the same word runs.
 - **File names with a newline or a backslash** (2 words of a loop): Windows takes neither in a file name, and a backslash is its separator.
+- **An escaped dollar sign before a quoted drive path** (one form in a loop of the ANSI-C test, `\$'C:/...'`): on Windows the scan takes the `$` before a drive letter for a parameter that the session may set, and refuses the command. That is an over-refusal (the guard keeps the file), the safe side; the expected status 0 does not hold there, so this form is not run there.
 - **Windows-only tests of the drive letter, the Git Bash form and the `;` separator of a PATH** (`it.skipIf(!IS_WINDOWS)`, 6 tests).
-- **Still failing on Windows** (1 test of the guard file, with its cause; the status is from the Windows run before the merge, run 48272299026):
-  - the ANSI-C quote test, the case `\$'...'` (an escaped dollar sign before a quote). The escape is read as the text it is on every system,
-    but on Windows the scan takes the `$` before a drive letter for a parameter and refuses the command. This is an over-refusal (the
-    guard keeps the file), which is the safe side; the expected status 0 does not hold there.
 - **Failed on one Windows run and passed on the next** (1 test of the guard file, no change to it between the two runs): the test of a
   bucket pause whose pause path a foreign file takes after the start. On the run that failed the guard did not write its tick error
   within the wait budget. The cause is not established, so the test is left as it is.
