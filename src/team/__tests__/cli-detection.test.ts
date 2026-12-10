@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync } from 'fs';
 import { spawnSync } from 'child_process';
-import { detectCli, detectAllClis, probeCli } from '../cli-detection.js';
+import { detectCli, detectAllClis, probeCli, probeTeamCli } from '../cli-detection.js';
 
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
@@ -63,6 +63,23 @@ describe('cli-detection', () => {
     restorePlatform = undefined;
     vi.unstubAllEnvs();
     mockExistsSync.mockReset();
+  });
+
+  it('probes only the path accepted for this launch and revalidates it on the next check', () => {
+    const windows = process.platform === 'win32';
+    const cliPath = windows ? 'C:\\Tools\\grok.exe' : '/usr/local/bin/grok';
+    mockSpawnSync
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: cliPath }))
+      .mockReturnValueOnce(spawnResult({ status: 1 }))
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: './grok' }));
+
+    expect(probeTeamCli('grok')).toEqual({ found: true, path: cliPath, error: 'version probe failed' });
+    expect(probeTeamCli('grok')).toEqual({ found: false, error: "Resolved CLI binary 'grok' to relative path" });
+
+    const lookup = windows ? ['where', ['$PATH:grok']] : ['which', ['grok']];
+    expect(mockSpawnSync.mock.calls.map(([command, args]) => [command, args])).toEqual([
+      lookup, [cliPath, ['--version']], lookup,
+    ]);
   });
 
   it('resolves and enriches a POSIX CLI with the first absolute result', () => {

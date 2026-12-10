@@ -1282,7 +1282,7 @@ const doctorCmd = program
   .command('doctor')
   .description('Diagnostic tools for troubleshooting OMC installation')
   .option('--plugin-dir <path>', 'Override OMC plugin root directory (sets OMC_PLUGIN_ROOT)')
-  .option('--team-routing', 'Probe CLI presence for every provider referenced by team.roleRouting')
+  .option('--team-routing', 'Check configured provider CLI paths against team startup requirements')
   .option('--json', 'Output as JSON (used with --team-routing)')
   .addHelpText('after', `
 Examples:
@@ -1305,7 +1305,7 @@ Examples:
 
 doctorCmd
   .command('team-routing')
-  .description('Probe CLI presence for every provider referenced by team.roleRouting')
+  .description('Check configured provider CLI paths against team startup requirements')
   .option('--json', 'Output as JSON')
   .addHelpText('after', `
 Examples:
