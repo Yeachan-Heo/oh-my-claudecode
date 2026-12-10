@@ -424,9 +424,9 @@ export async function startMergeOrchestrator(
     atomicWriteJson(persistedPath, payload);
   }
 
-  function leaderContains(sha: string): boolean {
+  function isAncestor(ancestor: string, descendant: string): boolean {
     try {
-      execFileSync('git', ['merge-base', '--is-ancestor', '--', sha, leaderRef], {
+      execFileSync('git', ['merge-base', '--is-ancestor', '--', ancestor, descendant], {
         cwd: config.repoRoot,
         stdio: 'pipe',
         windowsHide: true,
@@ -437,11 +437,18 @@ export async function startMergeOrchestrator(
     }
   }
 
+  function isWorkerBaseline(sha: string, baseCommit?: string, inheritedSha?: string): boolean {
+    if (!sha) return false;
+    return sha === baseCommit || sha === inheritedSha
+      || (inheritedSha !== undefined && isAncestor(sha, inheritedSha))
+      || (baseCommit !== undefined && isAncestor(sha, baseCommit));
+  }
+
   function recordInheritedTip(entry: WorkerEntry): void {
     try {
       const workerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
       if (
-        workerSha && leaderContains(workerSha) &&
+        workerSha && isAncestor(workerSha, leaderRef) &&
         ownsService() && workers.get(entry.workerName) === entry
       ) {
         inheritedShas.set(entry.workerName, workerSha);
@@ -799,15 +806,15 @@ export async function startMergeOrchestrator(
         // Fall back to the saved observation if the branch is unavailable.
       }
       // The live tip can already be integrated when the state file is stale.
-      const mergedSha = headSha && leaderContains(headSha) ? headSha : '';
+      const mergedSha = headSha && isAncestor(headSha, leaderRef) ? headSha : '';
       workers.set(workerName, {
         workerName,
         workerBranch,
         workerWorktreePath: wtPath,
         baseCommit,
-        // Observe a creation base or inherited rebase tip directly.
-        lastObservedSha: headSha === baseCommit || headSha === inheritedSha
-          ? headSha : mergedSha || savedSha || headSha,
+        // Observe a rewind within known leader history directly.
+        lastObservedSha: mergedSha || (isWorkerBaseline(headSha, baseCommit, inheritedSha)
+          ? headSha : savedSha || headSha),
         lastMergedSha: mergedSha,
         consecutiveFailures: 0,
       });
@@ -853,13 +860,13 @@ export async function startMergeOrchestrator(
         const inheritedSha = inheritedShas.get(entry.workerName);
         const pending = entry.lastObservedSha && entry.lastObservedSha !== entry.lastMergedSha;
         // A paused worker keeps its observation. Read its named ref only to
-        // confirm whether it still points at its creation or inherited tip.
+        // confirm whether it still belongs to the creation or inherited history.
         if (paused && (!pending || (!entry.baseCommit && !inheritedSha))) {
           continue;
         }
         try {
           const currentSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
-          if (currentSha && (currentSha === entry.baseCommit || currentSha === inheritedSha)) workersAtBase.add(entry);
+          if (isWorkerBaseline(currentSha, entry.baseCommit, inheritedSha)) workersAtBase.add(entry);
           if (paused) continue;
           if (currentSha && currentSha !== entry.lastObservedSha) {
             entry.lastObservedSha = currentSha;
