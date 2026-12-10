@@ -167,7 +167,7 @@ export function getWorktreeInfo(cwd?: string): WorktreeDetection {
 export function renderGitRepo(cwd?: string): string | null {
   const repo = getGitRepoName(cwd);
   if (!repo) return null;
-  return `${dim('repo:')}${cyan(repo)}`;
+  return `${dim('repo:[')}${cyan(repo)}${dim(']')}`;
 }
 
 /**

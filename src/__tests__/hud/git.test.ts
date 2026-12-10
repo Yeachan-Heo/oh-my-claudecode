@@ -106,6 +106,7 @@ describe('git elements', () => {
       const result = renderGitRepo();
       expect(result).toContain('repo:');
       expect(result).toContain('my-repo');
+      expect(result!.replace(/\x1b\[[0-9;]*m/g, '')).toBe('repo:[my-repo]');
     });
 
     it('returns null when repo not available', () => {
