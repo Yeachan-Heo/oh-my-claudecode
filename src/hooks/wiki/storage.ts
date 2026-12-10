@@ -13,6 +13,7 @@
  *   └── ...
  */
 
+import { createHash } from 'crypto';
 import { existsSync, readFileSync, readdirSync, unlinkSync, mkdirSync } from 'fs';
 import { join, resolve, sep } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -400,7 +401,8 @@ export function appendLog(root: string, entry: WikiLogEntry): void {
 // ============================================================================
 
 const MAX_SLUG_LENGTH = 64;
-const HASH_SUFFIX_LENGTH = 9; // "-" + 8 hex digits
+// 64 bits: for 10,000 pages with the same prefix, the chance of any collision is below 1 in 10^11.
+const TITLE_HASH_LENGTH = 16;
 
 /** The ASCII letters and digits of a title, joined with hyphens. Empty when there are none. */
 function asciiSlugBase(title: string): string {
@@ -411,6 +413,7 @@ function asciiSlugBase(title: string): string {
     .slice(0, MAX_SLUG_LENGTH);
 }
 
+/** Only for the names of titles without ASCII letters or digits. Similar titles can collide. */
 function hashHex(text: string): string {
   let hash = 0;
   for (let i = 0; i < text.length; i++) {
@@ -443,8 +446,9 @@ export function titleToSlug(title: string): string {
   // would both be "jwt.md". Add a hash of all the words. Case and punctuation
   // do not count, the same as for ASCII titles.
   const words = normalized.replace(/[^\p{L}\p{M}\p{N}]+/gu, '-').replace(/^-|-$/g, '');
-  const prefix = base.slice(0, MAX_SLUG_LENGTH - HASH_SUFFIX_LENGTH).replace(/-$/, '');
-  return `${prefix}-${hashHex(words)}.md`;
+  const hash = createHash('sha256').update(words).digest('hex').slice(0, TITLE_HASH_LENGTH);
+  const prefix = base.slice(0, MAX_SLUG_LENGTH - TITLE_HASH_LENGTH - 1).replace(/-$/, '');
+  return `${prefix}-${hash}.md`;
 }
 
 type PageLookup = (filename: string) => WikiPage | null | undefined;
@@ -483,7 +487,7 @@ export function extractWikiLinkNames(content: string): string[] {
  * Get the links of a page, with legacy names replaced by the current ones.
  *
  * Links are stored as filenames, so "[[JWT 만료 정책]]" can be stored as "jwt.md"
- * while its page is now "jwt-7e8f9949.md". The titles are still in the content.
+ * while its page is now "jwt-e139ecc177c37cb5.md". The titles are still in the content.
  * A stored link is dropped only when it has no page and every title behind it
  * has one under another name.
  */

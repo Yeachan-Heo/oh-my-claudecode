@@ -40,8 +40,8 @@ describe('titleToSlug titles that mix ASCII and other letters', () => {
   });
 
   it('keeps the ASCII part as a readable prefix', () => {
-    expect(titleToSlug('JWT 만료 정책')).toMatch(/^jwt-[0-9a-f]{8}\.md$/);
-    expect(titleToSlug('Café menu')).toMatch(/^caf-menu-[0-9a-f]{8}\.md$/);
+    expect(titleToSlug('JWT 만료 정책')).toBe('jwt-e139ecc177c37cb5.md');
+    expect(titleToSlug('Café menu')).toMatch(/^caf-menu-[0-9a-f]{16}\.md$/);
   });
 
   it('ignores case, punctuation and Unicode normalization, as ASCII slugs ignore case and punctuation', () => {
@@ -50,13 +50,29 @@ describe('titleToSlug titles that mix ASCII and other letters', () => {
     expect(titleToSlug('JWT 만료 정책'.normalize('NFD'))).toBe(slug);
   });
 
+  it.each([
+    // These pairs collide with a hash that multiplies by 31: the first character goes up, the second down by 31 times that.
+    ['Authentication and authorization rollout strategy plan AN 정책', 'Authentication and authorization rollout strategy plan C0 정책'],
+    ['API 가은', 'API 각육'],
+    ['API 가적', 'API 간입'],
+  ])('%s and %s do not collide in the hash', (a, b) => {
+    expect(titleToSlug(a)).not.toBe(titleToSlug(b));
+  });
+
+  it('gives all two-syllable words of 64 neighboring syllables their own slug', () => {
+    const syllables = Array.from({ length: 64 }, (_, i) => String.fromCharCode('가'.charCodeAt(0) + i));
+    const slugs = syllables.flatMap(a => syllables.map(b => titleToSlug(`API ${a}${b}`)));
+    expect(new Set(slugs).size).toBe(64 * 64);
+  });
+
   it('ignores case when lowercasing leaves a letter decomposed', () => {
     // 'ΐ' has no single uppercase letter, so its uppercase form comes back as three code points.
     expect(titleToSlug('Μαΐου API'.toUpperCase())).toBe(titleToSlug('Μαΐου API'));
   });
 
   it('stays within 64 characters and maps its own name back to itself', () => {
-    for (const title of ['JWT 만료 정책', `${'a'.repeat(54)} ${'b'.repeat(30)} 정책`]) {
+    for (let length = 1; length <= 70; length++) {
+      const title = `${'a'.repeat(length)} ${'b'.repeat(30)} 정책`;
       const stem = titleToSlug(title).replace(/\.md$/, '');
       expect(stem.length).toBeLessThanOrEqual(64);
       expect(titleToSlug(stem)).toBe(`${stem}.md`);

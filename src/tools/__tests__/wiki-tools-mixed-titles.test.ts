@@ -77,7 +77,7 @@ describe('wiki tools with titles that mix ASCII and other letters', () => {
 
   it('wiki_read shows the current name of a link stored under its legacy name', async () => {
     await add('Source', `See [[${EXPIRY}]].`);
-    const [linked] = readFileSync(wikiPath('source.md'), 'utf-8').match(/jwt-[0-9a-f]{8}\.md/)!;
+    const [linked] = readFileSync(wikiPath('source.md'), 'utf-8').match(/jwt-[0-9a-f]+\.md/)!;
     writeFileSync(wikiPath('source.md'), readFileSync(wikiPath('source.md'), 'utf-8').replace(linked, 'jwt.md'));
     const links = async () => {
       const result = await wikiReadTool.handler({ page: 'source', workingDirectory: root });

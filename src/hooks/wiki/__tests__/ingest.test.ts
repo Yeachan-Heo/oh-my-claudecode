@@ -252,6 +252,13 @@ describe('Wiki Ingest', () => {
       expect(readPage(tempDir, first.created[0])!.content).not.toContain(ROTATION);
     });
 
+    it('keeps long titles that differ after the cut in separate pages', () => {
+      const start = 'Authentication and authorization rollout strategy plan';
+      ingest(`${start} AN 정책`);
+      expect(ingest(`${start} C0 정책`).updated).toEqual([]);
+      expect(listPages(tempDir)).toHaveLength(2);
+    });
+
     it('merges a repeated title into its page', () => {
       const { created } = ingest(EXPIRY);
       expect(ingest(EXPIRY).updated).toEqual(created);
