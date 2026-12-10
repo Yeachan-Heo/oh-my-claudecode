@@ -222,6 +222,7 @@ describe('git elements', () => {
       expect(result).toContain('feature-x');
       expect(result).toContain('wt:');
       expect(result).toContain('my-wt');
+      expect(result!.replace(/\x1b\[[0-9;]*m/g, '')).toBe('branch:[feature-x] wt:[my-wt]');
     });
 
     it('does not show worktree suffix in normal repo', () => {
