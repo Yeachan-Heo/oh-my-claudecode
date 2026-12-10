@@ -399,24 +399,65 @@ export function appendLog(root: string, entry: WikiLogEntry): void {
 // Slug Utilities
 // ============================================================================
 
-/** Convert a title to a filename slug. */
-export function titleToSlug(title: string): string {
-  const base = title
+const MAX_SLUG_LENGTH = 64;
+const HASH_SUFFIX_LENGTH = 9; // "-" + 8 hex digits
+
+/** The ASCII letters and digits of a title, joined with hyphens. Empty when there are none. */
+function asciiSlugBase(title: string): string {
+  return title
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '')
-    .slice(0, 64);
+    .slice(0, MAX_SLUG_LENGTH);
+}
+
+function hashHex(text: string): string {
+  let hash = 0;
+  for (let i = 0; i < text.length; i++) {
+    hash = ((hash << 5) - hash + text.charCodeAt(i)) | 0;
+  }
+  return Math.abs(hash).toString(16).padStart(8, '0');
+}
+
+/**
+ * Convert a title to a filename slug.
+ *
+ * To find the page of a title, use resolvePageFilename: pages saved by older
+ * versions can have another name.
+ */
+export function titleToSlug(title: string): string {
+  const base = asciiSlugBase(title);
 
   if (!base) {
     // Non-ASCII-only titles (CJK, Cyrillic, etc.) produce an empty base.
     // Generate a deterministic hash-based fallback to avoid all such titles
     // colliding on the same ".md" hidden dotfile.
-    let hash = 0;
-    for (let i = 0; i < title.length; i++) {
-      hash = ((hash << 5) - hash + title.charCodeAt(i)) | 0;
-    }
-    return `page-${Math.abs(hash).toString(16).padStart(8, '0')}.md`;
+    return `page-${hashHex(title)}.md`;
   }
 
-  return `${base}.md`;
+  const normalized = title.normalize('NFC').toLowerCase();
+  if (!/(?![a-z0-9])[\p{L}\p{N}]/u.test(normalized)) return `${base}.md`;
+
+  // The base drops the non-ASCII letters, so "JWT 만료 정책" and "JWT 서명 키 교체"
+  // would both be "jwt.md". Add a hash of all the words. Case and punctuation
+  // do not count, the same as for ASCII titles.
+  const words = normalized.replace(/[^\p{L}\p{M}\p{N}]+/gu, '-').replace(/^-|-$/g, '');
+  const prefix = base.slice(0, MAX_SLUG_LENGTH - HASH_SUFFIX_LENGTH).replace(/-$/, '');
+  return `${prefix}-${hashHex(words)}.md`;
+}
+
+/**
+ * Get the filename of the page with this title, whether or not it exists yet.
+ *
+ * Titles that mix ASCII and other letters used to be saved under the ASCII part
+ * alone ("jwt.md"). Such a page keeps its name as long as it has this title.
+ */
+export function resolvePageFilename(root: string, title: string): string {
+  const slug = titleToSlug(title);
+  const base = asciiSlugBase(title);
+  const legacy = `${base}.md`;
+  if (!base || legacy === slug || RESERVED_FILES.has(legacy)) return slug;
+
+  const page = readPage(root, legacy);
+  return page && titleToSlug(page.frontmatter.title) === slug ? legacy : slug;
 }

@@ -18,7 +18,7 @@ import {
   readIndex,
   deletePage,
   appendLog,
-  titleToSlug,
+  resolvePageFilename,
 } from '../hooks/wiki/index.js';
 import { ingestKnowledge } from '../hooks/wiki/ingest.js';
 import { queryWiki } from '../hooks/wiki/query.js';
@@ -296,7 +296,7 @@ export const wikiAddTool: ToolDefinition<{
         };
       }
       const root = resolved.root;
-      const slug = titleToSlug(args.title);
+      const slug = resolvePageFilename(root, args.title);
 
       // Guard: reject if page already exists — use wiki_ingest to merge
       if (readPage(root, slug)) {

@@ -36,6 +36,7 @@ export {
   deletePage,
   appendLog,
   titleToSlug,
+  resolvePageFilename,
   parseFrontmatter,
   serializePage,
   // Unsafe variants (for use inside withWikiLock)
