@@ -254,6 +254,7 @@ jobs:
         run: >-
           npx vitest run
           src/hooks/__tests__/precompact-restore.test.ts
+          src/hooks/__tests__/precompact-session-modes.test.ts
           src/__tests__/session-start-precompact-restore.test.ts
 
       - name: Run Unix state-lock tests
