@@ -1989,6 +1989,28 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
+  it.skipIf(!IS_WINDOWS)('on Windows a pattern program written with a Git Bash drive (/c/...) is read as the drive it names: an absent state file that the pattern may match is refused as the same pattern with a drive letter is (status 2, "may name")', () => {
+    const f = fixture('msys-pattern-program', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
+    const hooks = join(f.dir, 'hooks');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'audit2'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    // the directory as the shell spells it (the drive as /c/...); the pattern is not quoted, since a quoted `?` is no pattern
+    const msysHooks = `/${hooks[0].toLowerCase()}${hooks.slice(2)}`;
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const start = (state: string) => {
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command: `${msysHooks}/audit?` }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    const refused = start(join(hooks, 'audit1'));
+    expect(refused.status, `${refused.stdout}${refused.stderr}`).toBe(2);
+    expect(refused.stderr, 'the pattern may match audit1 first').toMatch(/may name/);
+    expect(existsSync(join(hooks, 'audit1')), 'audit1 is not written').toBe(false);
+    expect(readText(join(hooks, 'audit2')), 'the program is intact').toBe('#!/bin/sh\nexit 0\n');
+    const other = start(f.state);
+    expect(other.status, `${other.stdout}${other.stderr}`).toBe(0);
+  });
+
   it('the commands of other hooks are read without a failure and at a bounded cost: hostile text, wrong shapes and very long commands, and a program after them is still protected', () => {
     const f = fixture('foreign-hostile', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const victim = join(f.dir, 'later-hook.py');
