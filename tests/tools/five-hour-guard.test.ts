@@ -5657,7 +5657,6 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     };
     const audit = join(hooks, 'audit');
     const refused = start(audit);
-    console.log('DBGTEST1 ' + JSON.stringify({ status: refused.status, out: refused.stdout, err: refused.stderr }));
     expect(refused.status, `${refused.stdout}${refused.stderr}`).toBe(2);
     expect(refused.stderr, 'the entry the session gives may be hooks').toMatch(/may name/);
     expect(existsSync(audit), 'no file of the guard is written where the command may run it').toBe(false);
@@ -5757,7 +5756,6 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
         return runSync(GUARD, ['--config', f.cfg, '--once'], { env: { ...ENV, FHG_SESSION_DIR: '' } });
       };
       const refused = start(join(hooks, 'audit'));
-      console.log('DBGTEST2 ' + JSON.stringify({ form, status: refused.status, out: refused.stdout, err: refused.stderr }));
       expect(refused.status, `${form}: ${refused.stdout}${refused.stderr}`).toBe(2);
       expect(refused.stderr, `${form}: the operand audit may run from the entry`).toMatch(reason);
       expect(existsSync(join(hooks, 'audit')), `${form}: no file of the guard is written`).toBe(false);
