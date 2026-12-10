@@ -100,6 +100,7 @@ describe('titleToSlug titles that mix ASCII and other letters', () => {
     ['Node.js 24 / npm', 'node-js-24-npm.md'],
     ['Auth — “token” flow', 'auth-token-flow.md'],
     ['⚠️ Deploy notes 🚀', 'deploy-notes.md'],
+    ['1️⃣ Setup', '1-setup.md'],
     [`${'a'.repeat(63)} b`, `${'a'.repeat(63)}-.md`],
   ])('does not change %s, which has no non-ASCII letter or digit', (title, slug) => {
     expect(titleToSlug(title)).toBe(slug);
