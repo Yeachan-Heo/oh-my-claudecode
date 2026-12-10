@@ -202,6 +202,20 @@ describe('omc ralph from-map command', () => {
     expect(note).toContain('Excluded #71 from launch because current acceptance criteria are unavailable.');
   });
 
+  it('reports exclusions as JSON when the spawned child has no PID', async () => {
+    stubMap([research(71), research(72)], { removeCriteria: 71 });
+    spawnMock.mockReturnValueOnce({ unref: vi.fn() });
+
+    const result = await launch('--json');
+
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe(1);
+    expect(result.errors).toContain('no child process was created');
+    expect(JSON.parse(result.output)).toMatchObject({
+      note: 'Excluded #71 from launch because current acceptance criteria are unavailable.',
+    });
+  });
+
   it.each([
     { name: 'an empty frontier' },
     { name: 'a claim with an empty criteria section', section: '## Acceptance criteria\n\nTBD' },
