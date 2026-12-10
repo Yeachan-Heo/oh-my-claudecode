@@ -920,13 +920,14 @@ function resolveSlopWarningThreshold(env = process.env) {
   return DEFAULT_SLOP_WARNING_THRESHOLD;
 }
 
-function recordSlopWarningShadow(toolName, toolInput, warned, permissionMode) {
+function recordSlopWarningShadow(toolName, toolInput, warned, permissionMode, waitForAnswer) {
   return recordJevShadow({
     point: 'slop-warning',
     state: { toolName, toolInput },
     questions: SLOP_WARNING_QUESTIONS,
     heuristic: warned,
     permissionMode,
+    waitForAnswer,
   });
 }
 
@@ -1594,8 +1595,9 @@ function generateSlopWarning(data, toolName) {
     .join('\n');
   let warned = shouldWarnForSlopFallbackLanguage(data, toolName, inspectedText);
   let appliedAction = null;
-  const jevResult = recordSlopWarningShadow(toolName, data.toolInput || data.tool_input || {}, warned, data.permission_mode);
-  if (isSlopWarningApplyEnabled()) {
+  const applyAnswer = isSlopWarningApplyEnabled();
+  const jevResult = recordSlopWarningShadow(toolName, toolInput, warned, data.permission_mode, applyAnswer);
+  if (applyAnswer) {
     // Only an active answer decides; shadow, degraded and missing answers keep the heuristic.
     const noul = jevNoulOf(jevResult, 'slop_advisory');
     if (noul !== undefined) {
