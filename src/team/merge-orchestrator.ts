@@ -120,6 +120,8 @@ export interface OrchestratorHandle {
 
 interface PersistedState {
   lastShas: Record<string, string>;
+  /** Worker tips proven equal to the leader at the end of a fan-out rebase. */
+  inheritedShas?: Record<string, string>;
   service?: { generation: number; attemptId: string };
 }
 
@@ -366,6 +368,7 @@ export async function startMergeOrchestrator(
   const pollIntervalMs = config.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   const drainTimeoutMs = config.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
   const mergerPath = mergerWorktreePathFor(config.repoRoot, config.teamName);
+  const leaderBranchName = config.leaderBranch.replace(/^refs\/heads\//, '');
 
   // Validate paths stay under the shared OMC team root (defence-in-depth).
   // mergerPath lives under getOmcRoot(...)/team, which in a .omc-workspace
@@ -404,6 +407,7 @@ export async function startMergeOrchestrator(
     && liveServiceOwners.get(config.teamName)?.attemptId === service.attemptId;
 
   const workers = new Map<string, WorkerEntry>();
+  const inheritedShas = new Map(Object.entries(persisted.inheritedShas ?? {}));
   const pausedWorkers = new Set<string>(); // workers mid-rebase (cadence paused)
   const mutex = createMutex();
   let stopped = false;
@@ -413,6 +417,7 @@ export async function startMergeOrchestrator(
       lastShas: Object.fromEntries(
         Array.from(workers.values()).map((w) => [w.workerName, w.lastObservedSha]),
       ),
+      ...(inheritedShas.size > 0 ? { inheritedShas: Object.fromEntries(inheritedShas) } : {}),
       ...(service ? { service } : {}),
     };
     atomicWriteJson(persistedPath, payload);
@@ -459,7 +464,21 @@ export async function startMergeOrchestrator(
           stdio: 'pipe',
           windowsHide: true,
         });
-        // Clean rebase — resume immediately.
+        try {
+          const workerSha = gitRevParseHead(config.repoRoot, other.workerBranch);
+          if (
+            workerSha && workerSha === gitRevParseHead(config.repoRoot, leaderBranchName) &&
+            ownsService() && workers.get(other.workerName) === other
+          ) {
+            inheritedShas.set(other.workerName, workerSha);
+            other.lastObservedSha = workerSha;
+            other.lastMergedSha = workerSha;
+            persistState();
+          }
+        } catch {
+          // Best-effort bookkeeping after a successful rebase.
+        }
+
         await resumeHookViaSentinel(wtPath);
         pausedWorkers.delete(other.workerName);
         await appendEvent(config.repoRoot, config.teamName, {
@@ -754,6 +773,7 @@ export async function startMergeOrchestrator(
       validateBranchName(workerBranch);
       const wtPath = getWorktreePath(config.repoRoot, config.teamName, workerName);
       const baseCommit = getWorkerWorktreeBaseCommit(config.teamName, config.repoRoot, workerName, workerBranch);
+      const inheritedSha = inheritedShas.get(workerName);
       const savedSha = persisted.lastShas[workerName] ?? '';
       let headSha = savedSha;
       try {
@@ -764,7 +784,7 @@ export async function startMergeOrchestrator(
       let mergedSha = '';
       if (headSha) {
         // The live tip can already be integrated when the state file is stale.
-        const leaderRef = `refs/heads/${config.leaderBranch.replace(/^refs\/heads\//, '')}`;
+        const leaderRef = `refs/heads/${leaderBranchName}`;
         try {
           execFileSync('git', ['merge-base', '--is-ancestor', '--', headSha, leaderRef], {
             cwd: config.repoRoot,
@@ -781,8 +801,9 @@ export async function startMergeOrchestrator(
         workerBranch,
         workerWorktreePath: wtPath,
         baseCommit,
-        // Observe an untouched base directly. Keep the saved observation to detect an unmerged advance.
-        lastObservedSha: headSha === baseCommit ? headSha : mergedSha || savedSha || headSha,
+        // Observe a creation base or inherited rebase tip directly.
+        lastObservedSha: headSha === baseCommit || headSha === inheritedSha
+          ? headSha : mergedSha || savedSha || headSha,
         lastMergedSha: mergedSha,
         consecutiveFailures: 0,
       });
@@ -796,6 +817,7 @@ export async function startMergeOrchestrator(
     async unregisterWorker(workerName: string): Promise<void> {
       if (!ownsService()) return;
       workers.delete(workerName);
+      inheritedShas.delete(workerName);
       pausedWorkers.delete(workerName);
       try {
         persistState();
@@ -821,14 +843,16 @@ export async function startMergeOrchestrator(
       // skip work that the periodic poller has not observed yet.
       for (const entry of workers.values()) {
         const paused = pausedWorkers.has(entry.workerName);
+        const inheritedSha = inheritedShas.get(entry.workerName);
+        const pending = entry.lastObservedSha && entry.lastObservedSha !== entry.lastMergedSha;
         // A paused worker keeps its observation. Read its named ref only to
-        // confirm whether its pending entry still points at the recorded base.
-        if (paused && (!entry.baseCommit || !entry.lastObservedSha || entry.lastObservedSha === entry.lastMergedSha)) {
+        // confirm whether it still points at its creation or inherited tip.
+        if (paused && (!pending || (!entry.baseCommit && !inheritedSha))) {
           continue;
         }
         try {
           const currentSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
-          if (currentSha && currentSha === entry.baseCommit) workersAtBase.add(entry);
+          if (currentSha && (currentSha === entry.baseCommit || currentSha === inheritedSha)) workersAtBase.add(entry);
           if (paused) continue;
           if (currentSha && currentSha !== entry.lastObservedSha) {
             entry.lastObservedSha = currentSha;
