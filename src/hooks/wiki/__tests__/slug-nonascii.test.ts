@@ -65,6 +65,22 @@ describe('titleToSlug titles that mix ASCII and other letters', () => {
     expect(new Set(slugs).size).toBe(64 * 64);
   });
 
+  it.each([
+    ['NFC and NFD', 'Café menu', 'Café menu'.normalize('NFD')],
+    ['an emoji with a variation selector', 'JWT 만료 정책', 'JWT ⚠️ 만료 정책'],
+    ['the case of a word that ends in sigma', 'Οδος.api', 'ΟΔΟΣ.API'],
+  ])('ignores %s', (_, a, b) => {
+    expect(titleToSlug(b)).toBe(titleToSlug(a));
+  });
+
+  it('does not merge words that only a full case folding would equate', () => {
+    expect(titleToSlug('Maße 정책')).not.toBe(titleToSlug('Masse 정책'));
+  });
+
+  it('has a prefix when normalizing leaves no ASCII letter', () => {
+    expect(titleToSlug('É'.normalize('NFD'))).toMatch(/^page-[0-9a-f]{16}\.md$/);
+  });
+
   it('ignores case when lowercasing leaves a letter decomposed', () => {
     // 'ΐ' has no single uppercase letter, so its uppercase form comes back as three code points.
     expect(titleToSlug('Μαΐου API'.toUpperCase())).toBe(titleToSlug('Μαΐου API'));

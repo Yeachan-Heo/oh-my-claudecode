@@ -438,17 +438,22 @@ export function titleToSlug(title: string): string {
     return `page-${hashHex(title)}.md`;
   }
 
-  // NFC comes last because lowercasing can decompose a letter (uppercase "ΐ").
-  const normalized = title.toLowerCase().normalize('NFC');
-  if (!/(?![a-z0-9])[\p{L}\p{N}]/u.test(normalized)) return `${base}.md`;
+  // All words of the title. Case and punctuation do not count, the same as for
+  // ASCII titles. The order matters: punctuation after a word can change how its
+  // last letter is lowercased ("Σ"), and lowercasing can decompose a letter ("ΐ").
+  // Marks go with the character before them, such as the variation selector in "⚠️".
+  const words = title
+    .replace(/(?:[^\p{L}\p{M}\p{N}]\p{M}*)+/gu, '-')
+    .replace(/^-|-$/g, '')
+    .toLowerCase()
+    .normalize('NFC');
+  if (!/(?![a-z0-9])[\p{L}\p{N}]/u.test(words)) return `${base}.md`;
 
   // The base drops the non-ASCII letters, so "JWT 만료 정책" and "JWT 서명 키 교체"
-  // would both be "jwt.md". Add a hash of all the words. Case and punctuation
-  // do not count, the same as for ASCII titles.
-  const words = normalized.replace(/[^\p{L}\p{M}\p{N}]+/gu, '-').replace(/^-|-$/g, '');
+  // would both be "jwt.md". Add a hash of all the words.
   const hash = createHash('sha256').update(words).digest('hex').slice(0, TITLE_HASH_LENGTH);
-  const prefix = base.slice(0, MAX_SLUG_LENGTH - TITLE_HASH_LENGTH - 1).replace(/-$/, '');
-  return `${prefix}-${hash}.md`;
+  const prefix = asciiSlugBase(words).slice(0, MAX_SLUG_LENGTH - TITLE_HASH_LENGTH - 1).replace(/-$/, '');
+  return `${prefix || 'page'}-${hash}.md`;
 }
 
 type PageLookup = (filename: string) => WikiPage | null | undefined;
