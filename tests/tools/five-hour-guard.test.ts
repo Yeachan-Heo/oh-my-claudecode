@@ -5347,7 +5347,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: file, log_file: f.log, settings_file: f.settings }), 'utf8');
       return runPyCode(driver, [system, GUARD, '--config', f.cfg, '--once']);
     };
-    for (const command of [`PATH=${hooks} command -p audit`, 'env -i audit', `PATH=${hooks} env -u PATH audit`, `PATH=${hooks} env --unset PATH audit`, `PATH=${hooks} env -u X -u PATH audit`, `PATH=${hooks} env -u -u -i audit`, `PATH=${hooks} env -C -u -i audit`, `PATH=${hooks} exec -a -a -i audit`]) {
+    for (const command of [`PATH=${hooks} command -p audit`, 'env -i audit', `PATH=${hooks} env -u PATH audit`, `PATH=${hooks} env --unset PATH audit`, `PATH=${hooks} env -u X -u PATH audit`, `PATH=${hooks} env -u -u -i audit`, `PATH=${hooks} env -u > out -u -i audit`, `PATH=${hooks} env -u 2>/dev/null -u -i audit`, `PATH=${hooks} env -C -u -i audit`, `PATH=${hooks} exec -a -a -i audit`]) {
       const r = start(command, state);
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, command).toMatch(/comes before the program/);

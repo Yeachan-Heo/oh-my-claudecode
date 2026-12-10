@@ -374,12 +374,19 @@ def takes_operand(word):
 
 def operand_indices(words):
     """The indices of the words of `words` that are the operand of the option before them (takes_operand), read from the left: an operand is no
-    option itself, so `env -u -u -i audit` unsets the name -u and then clears the environment."""
+    option itself, so `env -u -u -i audit` unsets the name -u and then clears the environment. The shell removes redirections before env reads
+    its arguments, so they are skipped: in `env -u > out -u -i audit` the operand of the first -u is the second -u."""
     operands = set()
     redirected = redirect_words(words)
-    for i, word in enumerate(words[:-1]):
-        if i not in operands and i not in redirected and takes_operand(word):
-            operands.add(i + 1)
+    pending = False   # the next word that is no redirection is the operand of the option before it
+    for i, word in enumerate(words):
+        if i in redirected:
+            continue
+        if pending:
+            operands.add(i)
+            pending = False
+        else:
+            pending = takes_operand(word)
     return operands
 
 
