@@ -754,11 +754,10 @@ jobs:
           bash --version
           python3 --version
 
-      - name: Run the non-ASCII settings test
+      - name: Run the settings tool tests
         shell: bash
         env:
           CI: 'true'
         run: >-
           npx vitest run
           tests/tools/five-hour-guard-settings.test.ts
-          -t "non-ASCII letters"
