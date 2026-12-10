@@ -3905,9 +3905,9 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const audit = join(hooks, 'audit');
     for (const command of [`python3 '$a\\x75dit'`, `python3 "$'${hooks}/a\\x75dit'"`, `python3 \\$'${hooks}/a\\x75dit'`, `python3 $FHG_NOBODY'${hooks}/a\\x75dit'`]) {
       // on Windows a parameter in front of a quoted drive path (`\$'C:/...'` is the word `$C:/...`, `$FHG_NOBODY'C:/...'`) is refused by the scan, which cannot
-      // tell what the parameter is; the safe side, but not the status 0 of the POSIX forms, so these forms are not run on Windows
-      if (IS_WINDOWS && (command.includes("\\$'") || command.includes("$FHG_NOBODY'"))) continue;
-      expect(start(command, audit).status, command).toBe(0);
+      // tell what the parameter is: the safe side, so these two forms expect status 2 there instead of the status 0 of the POSIX forms
+      const refusedOnWindows = IS_WINDOWS && (command.includes("\\$'") || command.includes("$FHG_NOBODY'"));
+      expect(start(command, audit).status, command).toBe(refusedOnWindows ? 2 : 0);
     }
   });
 
@@ -5645,7 +5645,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(existsSync(absent), 'nothing is written there either').toBe(false);
   });
 
-  it.skipIf(IS_WINDOWS)('a PATH word with an entry that only the session knows (`PATH=$DIR:/usr/bin audit`, DIR set only by the session) may be the directory of a file of the guard named audit: that file, absent, is refused (status 2, "may name"), and the file is not written; a file of the guard with another name is no refusal (status 0)', () => {
+  it('a PATH word with an entry that only the session knows (`PATH=$DIR:/usr/bin audit`, DIR set only by the session) may be the directory of a file of the guard named audit: that file, absent, is refused (status 2, "may name"), and the file is not written; a file of the guard with another name is no refusal (status 0)', () => {
     const f = fixture('unknown-entry-same-name', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
@@ -5743,7 +5743,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(other.status, `${other.stdout}${other.stderr}`).toBe(0);
   });
 
-  it.skipIf(IS_WINDOWS)('an operand of a wrapper on a PATH with an entry only the session knows (`sudo env PATH=$FHG_SESSION_DIR:/usr/bin audit`, and `env PATH=$FHG_SESSION_DIR:/usr/bin sudo -u root audit`): the file of the guard named audit that does not exist yet is refused (status 2, "may name"); a file named otherwise is no refusal (status 0)', () => {
+  it('an operand of a wrapper on a PATH with an entry only the session knows (`sudo env PATH=$FHG_SESSION_DIR:/usr/bin audit`, and `env PATH=$FHG_SESSION_DIR:/usr/bin sudo -u root audit`): the file of the guard named audit that does not exist yet is refused (status 2, "may name"); a file named otherwise is no refusal (status 0)', () => {
     const f = fixture('wrapper-operand-unknown-entry', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');
     mkdirSync(hooks);
