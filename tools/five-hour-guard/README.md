@@ -195,7 +195,7 @@ The 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
 - **Two paths exchanged in one step** (2 lines): the renewal tests whose second foreign file or failed exchange back is the case under test. The exchange is `renameat2` of the Linux C library, which Windows does not have, so the replace after one more look is the only path there.
 - **A shell that is not on Windows** (1 line): the length of a parameter runs `/bin/sh` with a PATH of its own, which does not exist on Windows.
 - **A file the test removes while it holds it open** (1 line): the driver of the reservation test removes the destination while its own descriptor is open; Windows does not remove an open file.
-- **PATH written in the text of a command** (34 lines, the largest group, among them the test of a launcher given by its bare name):
+- **PATH written in the text of a command** (the largest group, among them the test of a launcher given by its bare name):
   their fixtures put a PATH with a directory of the test in front of a program, and the directories of that PATH also name `/usr/bin` and
   other POSIX directories with no meaning on Windows. They are not rewritten for Windows yet: this is a known gap of the test fixtures,
   not a behavior of the tool.
@@ -212,7 +212,7 @@ The 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
   known there and the command is not read to its end. The start then does not refuse a log file beside it, and the log refuses the appends
   at run time, with a notice on stdout. A state file and a pause file are refused at the start, as beside any command that is not read to
   its end.
-- **Totals of the last Windows run before the merge** over the three test files: 453 tests, 387 passed, 65 skipped, 1 failed (the ANSI-C test above).
+- **Totals of the Windows run 48474351765** (commit fe2aaf41b) over the three test files: 479 tests, 402 passed, 77 skipped, 0 failed.
 
 The 8 `it.skipIf(IS_WINDOWS)` lines of the settings file: five test POSIX modes and links (the hook that cannot be read, `chmod 000`;
 an interpreter that is another name for the one that runs the tool; a settings file that is a symbolic link; a settings file whose mode
