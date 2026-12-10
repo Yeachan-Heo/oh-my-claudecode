@@ -727,37 +727,3 @@ jobs:
           prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') || contains(github.ref, 'rc') }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  five-hour-guard-windows-tmp:
-    name: Five-hour guard Windows (temporary)
-    runs-on: windows-2022
-    continue-on-error: true
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Show the shells and Python
-        shell: bash
-        run: |
-          command -v bash
-          bash --version
-          python3 --version
-
-      - name: Run the settings tool tests
-        shell: bash
-        env:
-          CI: 'true'
-        run: >-
-          npx vitest run
-          tests/tools/five-hour-guard-settings.test.ts
