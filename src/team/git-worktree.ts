@@ -363,9 +363,7 @@ export function restoreWorktreeRootAgents(
   return { restored: true };
 }
 
-/** Read worktree metadata, including legacy metadata for cleanup compatibility. */
-function readMetadataResult(repoRoot: string, teamName: string): WorktreeMetadataReadResult {
-  const paths = [getMetadataPath(repoRoot, teamName), getLegacyMetadataPath(repoRoot, teamName)];
+function readWorktreeMetadata(paths: string[]): WorktreeMetadataReadResult {
   const byWorker = new Map<string, WorktreeInfo>();
   const issues: WorktreeMetadataReadIssue[] = [];
   for (const metaPath of paths) {
@@ -381,6 +379,11 @@ function readMetadataResult(repoRoot: string, teamName: string): WorktreeMetadat
     }
   }
   return { entries: [...byWorker.values()], issues };
+}
+
+/** Read worktree metadata, including legacy metadata for cleanup compatibility. */
+function readMetadataResult(repoRoot: string, teamName: string): WorktreeMetadataReadResult {
+  return readWorktreeMetadata([getMetadataPath(repoRoot, teamName), getLegacyMetadataPath(repoRoot, teamName)]);
 }
 
 function readMetadata(repoRoot: string, teamName: string): WorktreeInfo[] {
@@ -693,6 +696,17 @@ export function listTeamWorktrees(
   repoRoot: string
 ): WorktreeInfo[] {
   return readMetadata(repoRoot, teamName);
+}
+
+/** Read a named worker's recorded base, preferring native metadata. */
+export function getWorkerWorktreeBaseCommit(
+  teamName: string,
+  repoRoot: string,
+  workerName: string,
+  branch: string,
+): string | undefined {
+  const { entries } = readWorktreeMetadata([getLegacyMetadataPath(repoRoot, teamName), getMetadataPath(repoRoot, teamName)]);
+  return entries.find((entry) => entry.workerName === workerName && entry.branch === branch)?.baseCommit;
 }
 
 

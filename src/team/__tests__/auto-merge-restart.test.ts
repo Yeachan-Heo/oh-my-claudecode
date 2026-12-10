@@ -22,6 +22,7 @@ import {
   type OrchestratorHandle,
 } from '../merge-orchestrator.js';
 import { atomicWriteJson } from '../fs-utils.js';
+import { createWorkerWorktree } from '../git-worktree.js';
 
 describe('M6: restart recovery', () => {
   let fixture: GitFixture;
@@ -48,6 +49,27 @@ describe('M6: restart recovery', () => {
 
   function events() {
     return readEventLog(orchestratorEventLogPath(fixture.repoRoot, fixture.teamName));
+  }
+
+  async function createWorkerBeforeLeaderReset() {
+    const { repoRoot, leaderBranch, teamName } = config;
+    const resetSha = fixture.getBranchSha(leaderBranch);
+    writeFileSync(join(repoRoot, 'leader-only.txt'), 'discarded leader change\n');
+    execFileSync('git', ['add', '--', 'leader-only.txt'], { cwd: repoRoot, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'Discarded leader change'], {
+      cwd: repoRoot, stdio: 'pipe',
+    });
+    const discardedSha = fixture.getBranchSha(leaderBranch);
+    const worker = createWorkerWorktree(teamName, 'worker-reset', repoRoot, leaderBranch);
+    expect(worker.baseCommit).toBe(discardedSha);
+
+    const initial = await start();
+    await initial.registerWorker('worker-1');
+    await initial.registerWorker(worker.workerName);
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+    execFileSync('git', ['reset', '--hard', resetSha], { cwd: repoRoot, stdio: 'pipe' });
+    expect(ancestryStatus(discardedSha)).toBe(1);
+    return { worker, resetSha, discardedSha };
   }
 
   beforeEach(async () => {
@@ -201,5 +223,69 @@ describe('M6: restart recovery', () => {
     await restarted.pollOnce();
     expect(ancestryStatus(sha)).toBe(0);
     expect(await drain(restarted)).toEqual({ unmerged: [] });
+  });
+
+  it.each(['current observation', 'stale observation', 'legacy metadata'])(
+    'keeps the leader reset with a worker at its base and %s',
+    async (state) => {
+      const { worker, resetSha, discardedSha } = await createWorkerBeforeLeaderReset();
+      if (state === 'stale observation') {
+        atomicWriteJson(persistedPath, { lastShas: { [worker.workerName]: resetSha } });
+      }
+      if (state === 'legacy metadata') {
+        const legacyPath = join(config.repoRoot, '.omc', 'state', 'team-bridge', config.teamName, 'worktrees.json');
+        atomicWriteJson(legacyPath, [{ ...worker, baseCommit: undefined }]);
+      }
+
+      const restarted = await start();
+      await restarted.registerWorker(worker.workerName);
+      await restarted.pollOnce();
+      const leaderAfterPoll = fixture.getBranchSha(fixture.leaderBranch);
+      const result = await drain(restarted);
+
+      expect(leaderAfterPoll).toBe(resetSha);
+      expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(resetSha);
+      expect(ancestryStatus(discardedSha)).toBe(1);
+      expect(fixture.getBranchSha(worker.branch)).toBe(discardedSha);
+      expect(result).toEqual({ unmerged: [] });
+    },
+  );
+
+  it('drains worker work beyond its recorded base after a leader reset', async () => {
+    const { worker } = await createWorkerBeforeLeaderReset();
+    writeFileSync(join(worker.path, 'worker.txt'), 'worker result\n');
+    execFileSync('git', ['add', '--', 'worker.txt'], { cwd: worker.path, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'Worker result'], { cwd: worker.path, stdio: 'pipe' });
+    const workerSha = fixture.getBranchSha(worker.branch);
+    expect(ancestryStatus(workerSha)).toBe(1);
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.workerName);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(workerSha)).toBe(0);
+  });
+
+  it('reports work paused in a rebase before the first poll observes it', async () => {
+    const { worker } = await createWorkerBeforeLeaderReset();
+    const firstWorkerSha = await fixture.commitFile('worker-1', 'README.md', '# first worker edit\n');
+    writeFileSync(join(worker.path, 'README.md'), '# paused worker edit\n');
+    execFileSync('git', ['commit', '-m', 'Paused worker edit', '--', 'README.md'], {
+      cwd: worker.path, stdio: 'pipe',
+    });
+    const pausedWorkerSha = fixture.getBranchSha(worker.branch);
+
+    const restarted = await start();
+    await restarted.registerWorker('worker-1');
+    await restarted.registerWorker(worker.workerName);
+    await restarted.pollOnce();
+    expect(ancestryStatus(firstWorkerSha)).toBe(0);
+    expect(execFileSync('git', ['status', '--porcelain'], {
+      cwd: worker.path, encoding: 'utf-8',
+    })).toMatch(/^UU README\.md$/m);
+
+    const result = await drain(restarted);
+    expect(fixture.getBranchSha(worker.branch)).toBe(pausedWorkerSha);
+    expect(ancestryStatus(pausedWorkerSha)).toBe(1);
+    expect(result.unmerged).toEqual([{ workerName: worker.workerName, reason: 'merge-conflict' }]);
   });
 });

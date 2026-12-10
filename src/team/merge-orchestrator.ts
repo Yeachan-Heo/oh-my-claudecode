@@ -63,7 +63,7 @@ import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-u
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
-import { listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
+import { listTeamWorktrees, getWorktreePath, getBranchName, getWorkerWorktreeBaseCommit } from './git-worktree.js';
 import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
@@ -129,6 +129,8 @@ interface WorkerEntry {
   workerName: string;
   workerBranch: string;
   workerWorktreePath: string;
+  /** Starting commit recorded when the named worktree was created. */
+  baseCommit?: string;
   /** Most-recent SHA we've observed at refs/heads/{branch}. */
   lastObservedSha: string;
   /** Worker SHA known to be in the leader branch (used by drain to find unmerged work). */
@@ -751,6 +753,7 @@ export async function startMergeOrchestrator(
       // the naming scheme can't accidentally bypass this guard.
       validateBranchName(workerBranch);
       const wtPath = getWorktreePath(config.repoRoot, config.teamName, workerName);
+      const baseCommit = getWorkerWorktreeBaseCommit(config.teamName, config.repoRoot, workerName, workerBranch);
       const savedSha = persisted.lastShas[workerName] ?? '';
       let headSha = savedSha;
       try {
@@ -770,15 +773,16 @@ export async function startMergeOrchestrator(
           });
           mergedSha = headSha;
         } catch {
-          // Leave the commit pending unless Git confirms reachability.
+          // Record a merged SHA only when Git confirms reachability.
         }
       }
       workers.set(workerName, {
         workerName,
         workerBranch,
         workerWorktreePath: wtPath,
-        // Keep the saved observation for polling to detect any unmerged advance.
-        lastObservedSha: mergedSha || savedSha || headSha,
+        baseCommit,
+        // Observe an untouched base directly. Keep the saved observation to detect an unmerged advance.
+        lastObservedSha: headSha === baseCommit ? headSha : mergedSha || savedSha || headSha,
         lastMergedSha: mergedSha,
         consecutiveFailures: 0,
       });
@@ -811,13 +815,21 @@ export async function startMergeOrchestrator(
 
       const start = Date.now();
       const unmerged: Array<{ workerName: string; reason: string }> = [];
+      const workersAtBase = new Set<WorkerEntry>();
       // The final worker commit can land between poll ticks. Refresh branch
       // heads before choosing drain candidates so shutdown does not silently
       // skip work that the periodic poller has not observed yet.
       for (const entry of workers.values()) {
-        if (pausedWorkers.has(entry.workerName)) continue;
+        const paused = pausedWorkers.has(entry.workerName);
+        // A paused worker keeps its observation. Read its named ref only to
+        // confirm whether its pending entry still points at the recorded base.
+        if (paused && (!entry.baseCommit || !entry.lastObservedSha || entry.lastObservedSha === entry.lastMergedSha)) {
+          continue;
+        }
         try {
           const currentSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
+          if (currentSha && currentSha === entry.baseCommit) workersAtBase.add(entry);
+          if (paused) continue;
           if (currentSha && currentSha !== entry.lastObservedSha) {
             entry.lastObservedSha = currentSha;
             try {
@@ -836,6 +848,7 @@ export async function startMergeOrchestrator(
             }
           }
         } catch (err) {
+          if (paused) continue;
           entry.consecutiveFailures += 1;
           const reason = err instanceof Error ? err.message : String(err);
           try {
@@ -851,7 +864,7 @@ export async function startMergeOrchestrator(
       }
 
       const candidates = Array.from(workers.values()).filter(
-        (w) => w.lastObservedSha && w.lastObservedSha !== w.lastMergedSha,
+        (w) => w.lastObservedSha && w.lastObservedSha !== w.lastMergedSha && !workersAtBase.has(w),
       );
 
       for (const entry of candidates) {
