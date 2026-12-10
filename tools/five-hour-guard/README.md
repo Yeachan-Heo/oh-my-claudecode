@@ -212,7 +212,7 @@ The 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
   known there and the command is not read to its end. The start then does not refuse a log file beside it, and the log refuses the appends
   at run time, with a notice on stdout. A state file and a pause file are refused at the start, as beside any command that is not read to
   its end.
-- **Totals of the Windows run 48474351765** (commit fe2aaf41b) over the three test files: 479 tests, 402 passed, 77 skipped, 0 failed.
+- **Totals of the Windows run 48490904501** (a temporary copy of the job on commit 23061fe37, the test code of the final commit) over the three test files: 485 tests, 406 passed, 79 skipped, 0 failed.
 
 The 8 `it.skipIf(IS_WINDOWS)` lines of the settings file: five test POSIX modes and links (the hook that cannot be read, `chmod 000`;
 an interpreter that is another name for the one that runs the tool; a settings file that is a symbolic link; a settings file whose mode
