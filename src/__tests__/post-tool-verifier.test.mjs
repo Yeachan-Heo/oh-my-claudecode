@@ -1483,3 +1483,40 @@ describe('background operation detection (issue #3578)', () => {
     }
   });
 });
+
+describe('headings inside <remember> notes in the template hook', () => {
+  it('keeps them in their section', () => {
+    withTempDir((tempDir) => {
+      const remember = (text) => runHookScript(TEMPLATE_HOOK_PATH, {
+        tool_name: 'Task',
+        tool_input: {},
+        tool_response: text,
+        cwd: tempDir,
+      });
+      const working = 'Intro\n## Findings\n- one\n### MANUAL\n- two\n### 2020-01-01 10:00\n- three';
+
+      remember('<remember priority>## Rules\n- never\n## Working Memory\n- always</remember>');
+      remember(`<remember>${working}</remember>`);
+      remember('<remember>second note</remember>');
+
+      const notepad = () => readFileSync(join(tempDir, '.omc', 'notepad.md'), 'utf-8');
+      const section = (from, to) => notepad().split(`\n${from}\n`)[1].split(`\n${to}\n`)[0].replace(/\t/g, ' ');
+      expect(notepad().match(/^## .*$/gm)).toEqual(['## Priority Context', '## Working Memory', '## MANUAL']);
+      expect(notepad().match(/^### \d.*$/gm)).toHaveLength(2);
+      expect(section('## Priority Context', '## Working Memory')).toContain('\n## Rules\n- never\n## Working Memory\n- always\n');
+      expect(section('## Working Memory', '## MANUAL')).toContain(`\n${working}\n\n### `);
+      expect(section('## Working Memory', '## MANUAL')).toContain('\nsecond note\n');
+
+      remember('<remember priority>plain</remember>');
+      expect(notepad()).not.toContain('Rules');
+      expect(notepad()).not.toContain('- always');
+    });
+  });
+
+  it('uses the same pattern as the notepad module', () => {
+    const pattern = (file) => readFileSync(join(process.cwd(), file), 'utf-8').match(/NOTE_STRUCTURE_SPACES =\s+(\/.+\/gm);/)?.[1];
+
+    expect(pattern('templates/hooks/post-tool-use.mjs')).toBeTruthy();
+    expect(pattern('templates/hooks/post-tool-use.mjs')).toBe(pattern('src/hooks/notepad/index.ts'));
+  });
+});
