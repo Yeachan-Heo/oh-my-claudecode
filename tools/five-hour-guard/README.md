@@ -170,12 +170,12 @@ reason is in the test's skip line or in the comment above it.
 The counts below are lines of the source at this commit; they change with the tests. To count them again, run
 `git grep -c "skipIf(IS_WINDOWS)"`, `git grep -c "skipIf(!IS_WINDOWS)"` and `git grep -c "if (!IS_WINDOWS)"` in `tests/tools`.
 
-- `five-hour-guard.test.ts`: 62 `it.skipIf(IS_WINDOWS)` lines, one `(IS_WINDOWS ? it.skip : it).each` (a test for each row of its table),
+- `five-hour-guard.test.ts`: 60 `it.skipIf(IS_WINDOWS)` lines, one `(IS_WINDOWS ? it.skip : it).each` (a test for each row of its table),
   6 `it.skipIf(!IS_WINDOWS)` tests that run only on Windows, and 3 `if (!IS_WINDOWS)` blocks inside tests that run on Windows.
 - `five-hour-guard-settings.test.ts`: 8 `it.skipIf(IS_WINDOWS)` lines, one `it.skipIf(!IS_WINDOWS)` test that runs only on Windows, and
   3 `if (!IS_WINDOWS)` assertions inside tests that run on Windows.
 
-The 62 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
+The 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
 
 - **Stop by SIGTERM** (6 lines and the `.each`): the stop helper `stopGuard` sends SIGTERM, which Windows does not deliver to another
   process. The tests check the removal of the pause file at a stop: an orderly stop and restart, SIGTERM removes the pause file, a stop
@@ -200,11 +200,9 @@ The 62 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
   other POSIX directories with no meaning on Windows. They are not rewritten for Windows yet: this is a known gap of the test fixtures,
   not a behavior of the tool.
 - **Tests added with the merge of the tool's changes from the other branch** (3 lines: a program path with `..` after a name, a PATH with an entry the scan does not know, and an assignment in the list of a loop): not run on Windows yet.
-- **A PATH word with an entry that only the session knows** (2 lines: `PATH=$DIR:/usr/bin audit`, and an operand of a wrapper on such a PATH): on Windows the scanner reports a warning and exits 0 where these tests expect the refusal, so they are skipped there.
 - **File names with `|` or `>`** (3 words of two loops): Windows forbids both characters in a file name, so `|audit`, `>audit` and the bare `|` are not made there; the other operator words run.
 - **A `\u` escape in a Bash quote** (1 word of a loop): Bash makes it in its own locale, which is not UTF-8 on the Windows runner; the byte escape of the same word runs.
 - **File names with a newline or a backslash** (2 words of a loop): Windows takes neither in a file name, and a backslash is its separator.
-- **Two forms with a `$` before a quoted drive path** (in one loop of the ANSI-C test: `\$'C:/...'` and `$FHG_NOBODY'C:/...'`): the scan cannot tell what a parameter in front of a drive path is, and refuses the command (status 2), the safe side. The expected status 0 of the POSIX forms does not hold there, so these two forms are not run on Windows.
 - **Windows-only tests of the drive letter, the Git Bash form and the `;` separator of a PATH** (`it.skipIf(!IS_WINDOWS)`, 6 tests).
 - **Failed on one Windows run and passed on the next** (1 test of the guard file, no change to it between the two runs): the test of a
   bucket pause whose pause path a foreign file takes after the start. On the run that failed the guard did not write its tick error
@@ -234,7 +232,7 @@ The other assertions that are skipped inside tests that run on Windows, each wit
 
 On Windows the execute bit is not a rule: an interpreter or a `pause_command` program is accepted when its file has the suffix
 `.exe` or `.com`, the programs that the system starts, and refused otherwise (`is not executable`). A drive letter at the start of a
-word, or of a PATH entry after a colon, is no separator there (`C:/dir`, `C:$X/audit`). A parameter written right after a drive (`C:$X/audit`) is refused as a file of the guard when the rest of the word names one (`/audit` here; a bare `C:$X` is refused too), as a parameter in any other path is. A colon right after a parameter (`$X:/dir/audit`) and a colon after a letter that is no drive (`a:b$X`) are refused whatever follows them, because on Windows the colon cannot be told from a separator there. A name relative to the working directory of a drive (`C:audit`, `C:sub/audit`, `C:sub\audit`, `C:..\hooks\sub\audit`) is refused as a file of the guard when its last parts name one; a `..` in front of such a name is dropped before the comparison, so `C:..\inny\audit` names no file of a guard that is `hooks\audit`. Every form with a backslash (`C:sub\audit`, `C:..\hooks\audit`, and the extended-length and device prefixes `\\?\C:\dir`, `\\.\C:\dir`) is read as written only when the word is quoted in the command (`'C:sub\audit'`): unquoted, the shell takes each backslash as an escape and the word names another file.
+word, or of a PATH entry after a colon, is no separator there (`C:/dir`, `C:$X/audit`). A parameter written right after a drive (`C:$X/audit`) is refused as a file of the guard when the rest of the word names one (`/audit` here; a bare `C:$X` is refused too), as a parameter in any other path is. A colon right after a parameter (`$X:/dir/audit`) is refused when what follows it names a file of the guard, a parameter, or nothing (`$X:/usr/bin` is no refusal; the PATH that holds it is unknown instead, see below), and a colon after a letter that is no drive (`a:b$X`) is refused whatever follows it, because on Windows the colon cannot be told from a separator there. The forms of the ANSI-C test with a parameter in front of a quoted drive path (`\$'C:/...'`, `$FHG_NOBODY'C:/...'`) are refused as well (status 2): an over-refusal, the safe side, which the test expects on Windows. A name relative to the working directory of a drive (`C:audit`, `C:sub/audit`, `C:sub\audit`, `C:..\hooks\sub\audit`) is refused as a file of the guard when its last parts name one; a `..` in front of such a name is dropped before the comparison, so `C:..\inny\audit` names no file of a guard that is `hooks\audit`. Every form with a backslash (`C:sub\audit`, `C:..\hooks\audit`, and the extended-length and device prefixes `\\?\C:\dir`, `\\.\C:\dir`) is read as written only when the word is quoted in the command (`'C:sub\audit'`): unquoted, the shell takes each backslash as an escape and the word names another file.
 
 A PATH that settings.json gives (its `env`) is split at `;`, the form the system writes it in, and each drive entry is read as the
 drive, so `C:\Windows;C:\bin` gives two directories. An entry with a drive but no separator after it (`C:`, `C:bin`) names the working directory of that drive, which only the session knows: it is written with a backslash in front, and the PATH is then unknown (the same refusal as an entry that starts with a backslash). A PATH in the text of a command is split at `:`, as the shell splits it on every
