@@ -77,6 +77,7 @@ You know something needs doing; you do not know which skill owns it. Find the jo
 | A measured target needs climbing over multiple rounds | `hillclimb` |
 | A long session's lessons should be banked as skill edits | `reflect`; extraction: `skillify` |
 | A cross-project personal behavior profile is wanted | `personal-mode`; single facts: `remember` |
+| A whole task should run in poteto's concise, evidence-first style | `poteto-mode` — run `/oh-my-claudecode:poteto-mode` manually |
 
 ## Rules
 

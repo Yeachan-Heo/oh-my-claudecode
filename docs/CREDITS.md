@@ -23,6 +23,7 @@ are summarized once per upstream source here rather than file-by-file.
 | ----------- | ---- | ------ | ----- |
 | `pr` summary visuals | idea | [show-me](https://github.com/humanlayer/skills/blob/main/plugins/show-me/skills/show-me/SKILL.md) (Dex Horthy, Humanlayer) | smallest visual that proves the change |
 | `pr` merge-danger framing | idea | [mattpocock/skills](https://github.com/mattpocock/skills) | |
+| `poteto-mode` skill | text | pstack poteto-mode | opt-in agent style and 22-playbook router adapted to OMC's Agent tool, team, and skills; MIT source, notice at `skills/poteto-mode/UPSTREAM-LICENSE` |
 | `arena` skill | idea | pstack arena | N-candidate bakeoff re-expressed on OMC's Task fan-out and `omc team` worktree isolation |
 | `interrogate` skill | idea | pstack interrogate | adversarial multi-reviewer panel re-expressed on OMC agents and providers |
 | `babysit` skill | idea | pstack babysit | PR watch-and-fix loop; merge authority stays with the human |
