@@ -602,9 +602,10 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
                 if re.search(r'\$(?:\w+|\{[^{}]*\}):', prefix):
                     return True   # a colon right after a parameter that is in front of this one (`$DRV:$X/audit`): the colon may be the drive colon that DRV gives, and what follows it is not decided here
                 if rest.startswith(':'):
-                    if rest == ':' or '$' in rest or '..' in rest:
-                        return True   # a colon right after a parameter is the drive colon that the parameter gives or a separator: on Windows it cannot be told apart, so what follows it is compared below only when it is a plain path
-                    rest = rest[1:]   # the text after the colon names the file either way (`$X:/dir/audit`, a drive `C:/dir/audit`), so it is compared as on the other systems: `$X:/usr/bin` names no file of the guard and is no refusal here (a PATH with such an entry is unknown instead, see path_unknown)
+                    tail = rest[1:]
+                    if not tail or re.search(r'[$\\\'"*?\[\]{}]|\.\.|(?:^|:)[A-Za-z]:', tail):
+                        return True   # a colon right after a parameter is the drive colon that the parameter gives or a separator: what follows it is compared below only when it is a plain path (no quote, backslash, parameter, pattern, `..` or drive colon, which the scan cannot read the way the shell does)
+                    rest = tail   # a plain path after the colon names the file either way (`$X:/dir/audit`, a drive `C:/dir/audit`), so it is compared as on the other systems: `$X:/usr/bin` names no file of the guard and is no refusal here (a PATH with such an entry is unknown instead, see path_unknown)
                 if re.search(r'(?:^|:)[A-Za-z]:[^/\\$]', prefix):
                     return True   # a colon after a letter that is no drive (`a:b$X`) cannot be told from a separator on Windows either: refused, as the rule for an undecidable colon
                 prefix = WINDOWS_DRIVE.sub('', prefix)   # a drive at the start of the piece or of a PATH entry is no separator, whatever follows it (`C:$X/audit`); a colon that is left after it still is one, the shell splits a PATH there
