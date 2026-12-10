@@ -1002,14 +1002,14 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const settings = join(dir, 'settings.json');
     writeFileSync(settings, JSON.stringify(base(), null, 2) + '\n', 'utf8');
     writeFileSync(cfg, JSON.stringify({ pause_file: f.pause, settings_file: settings, hook_log_file: f.hookLog }), 'utf8');
-    // -X utf8=0 keeps the locale encoding for files and the standard streams (-I alone would not: it ignores PYTHONUTF8), as on a Windows
-    // machine whose locale is not UTF-8; the environment is the one of the tests otherwise
+    // -X utf8=0 keeps the locale encoding for files and the standard streams even where UTF-8 mode would be the default (Python 3.15+,
+    // the C locale), as on a Windows machine whose locale is not UTF-8; -I keeps PYTHON* variables of the environment out
     const env: NodeJS.ProcessEnv = { ...ENV };
-    delete env.PYTHONIOENCODING;
     const py = (args: string[]) => spawnSync(PYBIN, ['-X', 'utf8=0', '-I', SETTINGS_TOOL, ...args], { encoding: 'utf8', env, timeout: 60000 });
     if (IS_WINDOWS) {
-      const locale = spawnSync(PYBIN, ['-X', 'utf8=0', '-I', '-c', 'import locale; print(locale.getpreferredencoding(False))'], { encoding: 'utf8', env });
-      expect(locale.stdout.trim().toLowerCase(), 'the premise: the process does not read files as UTF-8').not.toBe('utf-8');
+      // the codec name, not the alias: a UTF-8 code page is reported as cp65001
+      const locale = spawnSync(PYBIN, ['-X', 'utf8=0', '-I', '-c', 'import codecs, locale; print(codecs.lookup(locale.getpreferredencoding(False)).name)'], { encoding: 'utf8', env });
+      expect(locale.stdout.trim(), 'the premise: the process does not read files as UTF-8').not.toBe('utf-8');
     }
     const args = ['--config', cfg, '--hook', native(HOOK), '--python', native(PYBIN)];
     const added = py(['add', ...args]);
