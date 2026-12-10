@@ -345,6 +345,28 @@ describe('M6: restart recovery', () => {
     }));
   });
 
+  it('drains a local worker commit replayed by a fan-out rebase', async () => {
+    const worker = fixture.workers[1];
+    const pendingSha = await fixture.commitFile(worker.name, 'pending.txt', 'pending worker result\n');
+    const initial = await start();
+    // The receiving worker is observed before worker-1 triggers the fan-out.
+    await initial.registerWorker(worker.name);
+    await initial.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'trigger.txt', 'first worker result\n');
+    await initial.pollOnce();
+
+    const rebasedSha = fixture.getBranchSha(worker.branch);
+    expect(rebasedSha).not.toBe(pendingSha);
+    const rebasedParent = execFileSync('git', ['rev-parse', `${rebasedSha}^`], {
+      cwd: config.repoRoot, encoding: 'utf-8',
+    }).trim();
+    expect(rebasedParent).toBe(fixture.getBranchSha(config.leaderBranch));
+    expect(ancestryStatus(rebasedSha)).toBe(1);
+
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(rebasedSha)).toBe(0);
+  });
+
   it('keeps the leader reset after an inherited rebase and partial worker registration', async () => {
     const { worker, resetSha, inheritedSha, discardedSha } = await prepareInheritedWorkerAfterLeaderReset();
 
@@ -367,6 +389,34 @@ describe('M6: restart recovery', () => {
     await restarted.unregisterWorker(worker.workerName);
     expect(JSON.parse(readFileSync(persistedPath, 'utf-8')).inheritedShas ?? {})
       .not.toHaveProperty(worker.workerName);
+  });
+
+  it('keeps the leader reset when a worker returns to its inherited tip after a later observation', async () => {
+    const { initial, worker, resetSha, inheritedSha, discardedSha } = await prepareInheritedWorker();
+    await initial.unregisterWorker('worker-1');
+    writeFileSync(join(worker.path, 'README.md'), '# later worker result\n');
+    execFileSync('git', ['commit', '-m', 'Later worker result', '--', 'README.md'], {
+      cwd: worker.path, stdio: 'pipe',
+    });
+    const laterSha = fixture.getBranchSha(worker.branch);
+    await initial.pollOnce();
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(laterSha)).toBe(0);
+    expect(JSON.parse(readFileSync(persistedPath, 'utf-8'))).toMatchObject({
+      lastShas: { [worker.workerName]: laterSha },
+      inheritedShas: { [worker.workerName]: inheritedSha },
+    });
+
+    execFileSync('git', ['reset', '--hard', inheritedSha], { cwd: worker.path, stdio: 'pipe' });
+    execFileSync('git', ['reset', '--hard', resetSha], { cwd: config.repoRoot, stdio: 'pipe' });
+    expect(ancestryStatus(discardedSha)).toBe(1);
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.workerName);
+    await restarted.pollOnce();
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(resetSha);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(discardedSha)).toBe(1);
   });
 
   it('drains a worker commit beyond its inherited rebase tip', async () => {
