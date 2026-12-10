@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync } from 'fs';
+import { mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { wikiAddTool, wikiDeleteTool, wikiReadTool } from '../wiki-tools.js';
@@ -73,5 +73,19 @@ describe('wiki tools with titles that mix ASCII and other letters', () => {
     expect(deleted.isError).toBeUndefined();
     expect(pages()).toHaveLength(1);
     expect(readFileSync(wikiPath(pages()[0]), 'utf-8')).toContain(ROTATION);
+  });
+
+  it('wiki_read shows the current name of a link stored under its legacy name', async () => {
+    await add('Source', `See [[${EXPIRY}]].`);
+    const [linked] = readFileSync(wikiPath('source.md'), 'utf-8').match(/jwt-[0-9a-f]{8}\.md/)!;
+    writeFileSync(wikiPath('source.md'), readFileSync(wikiPath('source.md'), 'utf-8').replace(linked, 'jwt.md'));
+    const links = async () => {
+      const result = await wikiReadTool.handler({ page: 'source', workingDirectory: root });
+      return result.content[0].text.match(/\*\*Links:\*\* (.*)/)?.[1];
+    };
+
+    expect(await links()).toBe('jwt.md');
+    await add(EXPIRY);
+    expect(await links()).toBe(linked);
   });
 });

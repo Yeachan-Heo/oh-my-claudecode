@@ -37,6 +37,7 @@ export {
   appendLog,
   titleToSlug,
   resolvePageFilename,
+  resolveStoredLinks,
   parseFrontmatter,
   serializePage,
   // Unsafe variants (for use inside withWikiLock)

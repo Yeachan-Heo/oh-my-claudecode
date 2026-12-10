@@ -19,6 +19,7 @@ import {
   updateIndexUnsafe,
   appendLogUnsafe,
   resolvePageFilename,
+  extractWikiLinkNames,
 } from './storage.js';
 
 /**
@@ -126,12 +127,7 @@ function mergePage(existing: WikiPage, input: WikiIngestInput, links: string[], 
   };
 }
 
-/** Extract [[wiki-link]] references from content. */
+/** Get the filenames of the [[wiki-link]] references in content. */
 function extractWikiLinks(root: string, content: string): string[] {
-  const matches = content.match(/\[\[([^\]]+)\]\]/g);
-  if (!matches) return [];
-  return [...new Set(matches.map(m => {
-    const name = m.slice(2, -2).trim();
-    return resolvePageFilename(root, name);
-  }))];
+  return [...new Set(extractWikiLinkNames(content).map(name => resolvePageFilename(root, name)))];
 }

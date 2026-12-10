@@ -446,6 +446,22 @@ export function titleToSlug(title: string): string {
   return `${prefix}-${hashHex(words)}.md`;
 }
 
+type PageLookup = (filename: string) => WikiPage | null | undefined;
+
+/** The name a page with this title had when only the ASCII part was used. */
+function legacyFilename(title: string): string {
+  return `${asciiSlugBase(title)}.md`;
+}
+
+function findPageFilename(title: string, getPage: PageLookup): string {
+  const slug = titleToSlug(title);
+  const legacy = legacyFilename(title);
+  if (legacy === '.md' || legacy === slug || RESERVED_FILES.has(legacy)) return slug;
+
+  const page = getPage(legacy);
+  return page && titleToSlug(page.frontmatter.title) === slug ? legacy : slug;
+}
+
 /**
  * Get the filename of the page with this title, whether or not it exists yet.
  *
@@ -453,11 +469,38 @@ export function titleToSlug(title: string): string {
  * alone ("jwt.md"). Such a page keeps its name as long as it has this title.
  */
 export function resolvePageFilename(root: string, title: string): string {
-  const slug = titleToSlug(title);
-  const base = asciiSlugBase(title);
-  const legacy = `${base}.md`;
-  if (!base || legacy === slug || RESERVED_FILES.has(legacy)) return slug;
+  return findPageFilename(title, filename => readPage(root, filename));
+}
 
-  const page = readPage(root, legacy);
-  return page && titleToSlug(page.frontmatter.title) === slug ? legacy : slug;
+/** Get the names in the [[wiki-link]] references of a text. */
+export function extractWikiLinkNames(content: string): string[] {
+  const matches = content.match(/\[\[([^\]]+)\]\]/g) ?? [];
+  return [...new Set(matches.map(m => m.slice(2, -2).trim()))];
+}
+
+/**
+ * Get the links of a page, with legacy names replaced by the current ones.
+ *
+ * Links are stored as filenames, so "[[JWT 만료 정책]]" can be stored as "jwt.md"
+ * while its page is now "jwt-7e8f9949.md". The titles are still in the content.
+ * A stored link is dropped only when it has no page and every title behind it
+ * has one under another name.
+ */
+export function resolveStoredLinks(page: WikiPage, getPage: PageLookup): string[] {
+  const namesByLegacy = new Map<string, string[]>();
+  for (const name of extractWikiLinkNames(page.content)) {
+    const legacy = legacyFilename(name);
+    const names = namesByLegacy.get(legacy);
+    if (names) names.push(name);
+    else namesByLegacy.set(legacy, [name]);
+  }
+
+  return [...new Set(page.frontmatter.links.flatMap(link => {
+    const names = namesByLegacy.get(link) ?? [];
+    const moved = names
+      .map(name => findPageFilename(name, getPage))
+      .filter(filename => filename !== link && getPage(filename));
+    const isReplaced = names.length > 0 && moved.length === names.length && !getPage(link);
+    return isReplaced ? moved : [link, ...moved];
+  }))];
 }
