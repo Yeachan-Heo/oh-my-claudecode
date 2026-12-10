@@ -529,7 +529,7 @@ def has_unsettled(text, settled):
 def is_directory(text, assigned):
     """Whether the text is an existing absolute directory in every way its parameters can be filled in (parameter_variants): a cd, pushd, -C,
     --directory or --chdir to anything else moves nothing that is known (it fails, or the command runs from another directory)."""
-    return all(os.path.isabs(variant) and os.path.isdir(variant) for variant in parameter_variants(text, assigned))
+    return all(os.path.isabs(path) and os.path.isdir(path) for path in map(msys_drive, parameter_variants(text, assigned)))
 
 
 def unsettled_entry(entry, here, settled):
@@ -547,19 +547,22 @@ def path_known(path_values, path_unknown, settled):
     return bool(path_values) and not path_unknown and not any((m.group(1) or m.group(2) or m.group(5)) not in settled for value in path_values for m in PARAMETER.finditer(value))
 
 
+def msys_drive(text):
+    """The text with a Git Bash drive read as the drive it names: the shell writes the drive C as /c/x (and /c alone), and Python reads /c/x on Windows
+    as a root-relative path, so it becomes C:/x (C:/ for /c). The same for every path that a word of a command or an entry of a PATH names
+    (word_files, the directories a command names, is_directory, path_entries). Any other text, and every text on the other systems, is unchanged."""
+    if os.name != 'nt':
+        return text
+    m = re.fullmatch(r'/([A-Za-z])(/.*)?', text)
+    return f'{m.group(1).upper()}:{m.group(2) or "/"}' if m else text
+
+
 def path_entries(text):
     """The entries of a PATH written in the text of a command or of settings.json (in the form settings_path gives it), split at ':' as the shell
     splits them on every system. On
     Windows the shell (Git Bash) writes a drive as /c/...: that entry is read as C:/... here, the form Python reads. Any other entry is kept
     as it is, and unreadable_entry refuses the ones that start with a slash."""
-    entries = text.split(':')
-    if os.name != 'nt':
-        return entries
-    out = []
-    for d in entries:
-        m = re.fullmatch(r'/([A-Za-z])(/.*)?', d)
-        out.append(f'{m.group(1).upper()}:{m.group(2) or "/"}' if m else d)
-    return out
+    return [msys_drive(d) for d in text.split(':')]
 
 
 def settings_path(text):
@@ -767,7 +770,7 @@ def word_files(word, directories, named=()):
     A word with `*`, `?` or `[` is also every file that the shell would expand it to (glob, at most MAX_COMMAND_PROGRAMS + 1 results: more is
     ScanIncomplete in the caller), as the word with a directory part or in each of `directories`. A word with a relative directory part (`./prog`,
     `sub/prog`) is also that path in each of `named`, the directories that the command names (the shell may run it from there)."""
-    word = os.path.expanduser(os.path.expandvars(word))
+    word = msys_drive(os.path.expanduser(os.path.expandvars(word)))   # (a Git Bash drive is the drive it names: msys_drive)
     if not word or len(word) > MAX_PATH_CHARS or '\0' in word:
         return []
     pattern = any(c in word for c in '*?[')
@@ -1324,7 +1327,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             known = len(operands) == 1 and starts[k] + operands[0] < clean and is_directory(words[operands[0]], assigned) and not (words[run] == 'pushd' and any(w.startswith('-') and not w.startswith('--') and 'n' in w for w in words[run + 1:]))   # (exactly one operand, which stands in the text that is read as it is (`starts[k] + operands[0] < clean`), a directory, and not `pushd -n`, which changes no directory)
             chain = counted and known and not defines   # (a target that is relative, `cd child`, is run from a directory that is not known, so it moves nothing that is known; a cd after `||`, a pipe or `|&` may not run or runs in a pipe, so it counts for nothing; a cd after `&&` counts only after a known cd, as `cd a && cd b` runs the second one only when the first succeeded; one whose target only the session knows, `cd "$DIR"`, moves to a place that is not known: nothing after it, a cd before it included, tells where a relative path is run from)
             prev_known = chain   # the next `&&` counts only after this known cd
-            src_dir = words[operands[0]] if counted and known and os.path.isabs(words[operands[0]]) and not re.search(r'[$`~{}*?\[\\]', words[operands[0]]) else None   # the literal absolute directory that this cd names: the shell is in it for the next simple command (a directory that a parameter, a `~` or a glob gives is not known)
+            src_dir = msys_drive(words[operands[0]]) if counted and known and os.path.isabs(msys_drive(words[operands[0]])) and not re.search(r'[$`~{}*?\[\\]', words[operands[0]]) else None   # the literal absolute directory that this cd names: the shell is in it for the next simple command (a directory that a parameter, a `~` or a glob gives is not known)
         else:
             prev_known = False   # any other simple command: a `&&` after it does not make a cd known
             src_dir = None
@@ -1356,7 +1359,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             except ScanIncomplete:
                 continue   # more brace expansions than the scan reads: the word names no directory here; the program loop below reads it as its program (UnknownProgram, its name cannot be computed) or as an argument (ScanIncomplete)
             for piece in pieces:
-                directory = os.path.expanduser(os.path.expandvars(piece))
+                directory = msys_drive(os.path.expanduser(os.path.expandvars(piece)))
                 if directory and len(directory) <= MAX_PATH_CHARS and '\0' not in directory and os.path.isdir(directory):
                     for spelled in dict.fromkeys([directory, os.path.normpath(directory)]):   # (as written, and with its `..` cut lexically: bash does that for a cd, the system does not)
                         if spelled not in named and os.path.isdir(spelled):
