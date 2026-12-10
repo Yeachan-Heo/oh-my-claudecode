@@ -190,6 +190,12 @@ describe('git elements', () => {
       expect(result).toContain('main');
     });
 
+    it('wraps the branch name in brackets so double-click selects only the name', () => {
+      mockExecFileSync.mockReturnValue('feature/x-1\n');
+      const plain = renderGitBranch()!.replace(/\x1b\[[0-9;]*m/g, '');
+      expect(plain).toBe('branch:[feature/x-1]');
+    });
+
     it('returns null when branch not available', () => {
       mockExecFileSync.mockImplementation(() => {
         throw new Error('Not a git repository');

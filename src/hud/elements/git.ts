@@ -173,7 +173,7 @@ export function renderGitRepo(cwd?: string): string | null {
 /**
  * Render git branch element.
  * When inside a linked worktree, appends the worktree name as suffix:
- *   branch:feature-x (wt:my-wt)
+ *   branch:[feature-x] (wt:my-wt)
  *
  * @param cwd - Working directory
  * @returns Formatted branch name or null
@@ -184,10 +184,10 @@ export function renderGitBranch(cwd?: string): string | null {
 
   const wtInfo = getWorktreeInfo(cwd);
   if (wtInfo.isWorktree && wtInfo.worktreeName) {
-    return `${dim('branch:')}${cyan(branch)} ${dim('(wt:')}${cyan(wtInfo.worktreeName)}${dim(')')}`;
+    return `${dim('branch:[')}${cyan(branch)}${dim(']')} ${dim('(wt:')}${cyan(wtInfo.worktreeName)}${dim(')')}`;
   }
 
-  return `${dim('branch:')}${cyan(branch)}`;
+  return `${dim('branch:[')}${cyan(branch)}${dim(']')}`;
 }
 
 /**
