@@ -423,6 +423,23 @@ export async function startMergeOrchestrator(
     atomicWriteJson(persistedPath, payload);
   }
 
+  function recordInheritedTip(entry: WorkerEntry): void {
+    try {
+      const workerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
+      if (
+        workerSha && workerSha === gitRevParseHead(config.repoRoot, leaderBranchName) &&
+        ownsService() && workers.get(entry.workerName) === entry
+      ) {
+        inheritedShas.set(entry.workerName, workerSha);
+        entry.lastObservedSha = workerSha;
+        entry.lastMergedSha = workerSha;
+        persistState();
+      }
+    } catch {
+      // A failed ref read or checkpoint write must not hold cadence paused.
+    }
+  }
+
   async function fanOutRebase(triggeringWorker: string): Promise<void> {
     for (const other of workers.values()) {
       if (other.workerName === triggeringWorker) continue;
@@ -464,21 +481,7 @@ export async function startMergeOrchestrator(
           stdio: 'pipe',
           windowsHide: true,
         });
-        try {
-          const workerSha = gitRevParseHead(config.repoRoot, other.workerBranch);
-          if (
-            workerSha && workerSha === gitRevParseHead(config.repoRoot, leaderBranchName) &&
-            ownsService() && workers.get(other.workerName) === other
-          ) {
-            inheritedShas.set(other.workerName, workerSha);
-            other.lastObservedSha = workerSha;
-            other.lastMergedSha = workerSha;
-            persistState();
-          }
-        } catch {
-          // Best-effort bookkeeping after a successful rebase.
-        }
-
+        recordInheritedTip(other);
         await resumeHookViaSentinel(wtPath);
         pausedWorkers.delete(other.workerName);
         await appendEvent(config.repoRoot, config.teamName, {
@@ -665,7 +668,6 @@ export async function startMergeOrchestrator(
       // git rebase state has gone away, audit & resume.
       if (pausedWorkers.has(entry.workerName)) {
         if (!isRebaseInProgress(entry.workerWorktreePath)) {
-          // Resolved (--continue or --abort).
           await handleRebaseResolution(entry);
           // Fall through — also check for new commits.
         } else {
@@ -717,6 +719,7 @@ export async function startMergeOrchestrator(
   }
 
   async function handleRebaseResolution(entry: WorkerEntry): Promise<void> {
+    recordInheritedTip(entry);
     pausedWorkers.delete(entry.workerName);
     // M4: dirty-tree audit before resuming cadence.
     try {

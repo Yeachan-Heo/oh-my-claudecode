@@ -391,6 +391,44 @@ describe('M6: restart recovery', () => {
       .not.toHaveProperty(worker.workerName);
   });
 
+  it('keeps the leader reset after a paused rebase resolves at the leader tip', async () => {
+    const worker = fixture.workers[1];
+    const initial = await start();
+    await initial.registerWorker('worker-1');
+    await initial.registerWorker(worker.name);
+
+    writeFileSync(join(config.repoRoot, 'discarded.txt'), 'later discarded by the leader\n');
+    execFileSync('git', ['add', '--', 'discarded.txt'], { cwd: config.repoRoot, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'Leader-only change'], { cwd: config.repoRoot, stdio: 'pipe' });
+    const discardedSha = fixture.getBranchSha(config.leaderBranch);
+    const resetSha = await fixture.commitFile('worker-1', 'README.md', '# retained worker result\n');
+    await fixture.commitFile(worker.name, 'README.md', '# competing worker result\n');
+    await initial.pollOnce();
+
+    const inheritedSha = fixture.getBranchSha(config.leaderBranch);
+    expect(ancestryStatus(resetSha)).toBe(0);
+    expect(execFileSync('git', ['status', '--porcelain'], {
+      cwd: worker.worktreePath, encoding: 'utf-8',
+    })).toMatch(/^UU README\.md$/m);
+    execFileSync('git', ['rebase', '--skip'], { cwd: worker.worktreePath, stdio: 'pipe' });
+    expect(fixture.getBranchSha(worker.branch)).toBe(inheritedSha);
+    await initial.pollOnce();
+    expect(events()).toContainEqual(expect.objectContaining({
+      type: 'rebase_resolved', worker: worker.name,
+    }));
+
+    await initial.unregisterWorker('worker-1');
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+    execFileSync('git', ['reset', '--hard', resetSha], { cwd: config.repoRoot, stdio: 'pipe' });
+    expect(ancestryStatus(discardedSha)).toBe(1);
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(discardedSha)).toBe(1);
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(resetSha);
+  });
+
   it('keeps the leader reset when a worker returns to its inherited tip after a later observation', async () => {
     const { initial, worker, resetSha, inheritedSha, discardedSha } = await prepareInheritedWorker();
     await initial.unregisterWorker('worker-1');
