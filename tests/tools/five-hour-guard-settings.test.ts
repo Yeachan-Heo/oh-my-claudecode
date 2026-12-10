@@ -994,6 +994,36 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(g.stdout, 'the entry that add wrote').not.toMatch(/WARNING/);
   });
 
+  it('a configuration file and a settings file whose paths have non-ASCII letters are read and written as UTF-8, whatever the locale of the process: add, check and remove work', () => {
+    const f = fixture('settings-cfg-utf8');
+    const dir = join(f.dir, 'za\u017c\u00f3\u0142\u0107');   // a directory named with non-ASCII letters
+    mkdirSync(dir, { recursive: true });
+    const cfg = join(dir, 'config.json');
+    const settings = join(dir, 'settings.json');
+    writeFileSync(settings, JSON.stringify(base(), null, 2) + '\n', 'utf8');
+    writeFileSync(cfg, JSON.stringify({ pause_file: f.pause, settings_file: settings, hook_log_file: f.hookLog }), 'utf8');
+    // -X utf8=0 keeps the locale encoding for files and the standard streams (-I alone would not: it ignores PYTHONUTF8), as on a Windows
+    // machine whose locale is not UTF-8; the environment is the one of the tests otherwise
+    const env: NodeJS.ProcessEnv = { ...ENV };
+    delete env.PYTHONIOENCODING;
+    const py = (args: string[]) => spawnSync(PYBIN, ['-X', 'utf8=0', '-I', SETTINGS_TOOL, ...args], { encoding: 'utf8', env, timeout: 60000 });
+    if (IS_WINDOWS) {
+      const locale = spawnSync(PYBIN, ['-X', 'utf8=0', '-I', '-c', 'import locale; print(locale.getpreferredencoding(False))'], { encoding: 'utf8', env });
+      expect(locale.stdout.trim().toLowerCase(), 'the premise: the process does not read files as UTF-8').not.toBe('utf-8');
+    }
+    const args = ['--config', cfg, '--hook', native(HOOK), '--python', native(PYBIN)];
+    const added = py(['add', ...args]);
+    expect(added.status, `${added.stdout}${added.stderr}`).toBe(0);
+    expect(added.stdout).toMatch(/add: done/);
+    expect(readText(settings)).toContain('# five-hour-guard-entry');
+    const checked = py(['check', ...args]);
+    expect(checked.status, `${checked.stdout}${checked.stderr}`).toBe(0);
+    const removed = py(['remove', ...args]);
+    expect(removed.status, `${removed.stdout}${removed.stderr}`).toBe(0);
+    expect(removed.stdout).toMatch(/remove: done/);
+    expect(readJson(settings).hooks.PreToolUse, 'nothing of ours is left').toEqual(base().hooks.PreToolUse);
+  });
+
   it('add refuses a timeout that does not cover a pause (21600 s): Claude Code cancels the hook when it runs longer and the tool call goes on', () => {
     const f = fixture('settings-timeout');
     const original = JSON.stringify(base(), null, 2) + '\n';
