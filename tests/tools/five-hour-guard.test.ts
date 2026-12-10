@@ -5445,14 +5445,14 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: file, log_file: f.log, settings_file: f.settings }), 'utf8');
       return runSync(GUARD, ['--config', f.cfg, '--once']);
     };
-    for (const command of [`PATH=${bin} exec -a -i audit`, `PATH=${bin} exec -a - audit`]) {
+    for (const command of [`PATH=${pathEntry(bin)} exec -a -i audit`, `PATH=${pathEntry(bin)} exec -a - audit`]) {
       const r = start(command, state, true);
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
       expect(readText(state), `${command}: the file of the guard is intact`).toBe('not the output of the guard\n');
     }
     const empty = join(f.dir, 'hooks-empty');
     mkdirSync(empty);
-    for (const command of [`PATH=${empty} exec -a -i audit`, `PATH=${empty} exec -a - audit`]) {
+    for (const command of [`PATH=${pathEntry(empty)} exec -a -i audit`, `PATH=${pathEntry(empty)} exec -a - audit`]) {
       const absent = join(empty, 'audit');
       const r = start(command, absent, false);
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
@@ -5474,14 +5474,14 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: file, log_file: f.log, settings_file: f.settings }), 'utf8');
       return runSync(GUARD, ['--config', f.cfg, '--once']);
     };
-    const command = `PATH=${bin} env --argv0 -i audit`;
+    const command = `PATH=${pathEntry(bin)} env --argv0 -i audit`;
     const r = start(command, state, true);
     expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
     expect(readText(state), `${command}: the file of the guard is intact`).toBe('not the output of the guard\n');
     const empty = join(f.dir, 'hooks-empty');
     mkdirSync(empty);
     const absent = join(empty, 'audit');
-    const r2 = start(`PATH=${empty} env --argv0 -i audit`, absent, false);
+    const r2 = start(`PATH=${pathEntry(empty)} env --argv0 -i audit`, absent, false);
     expect(r2.status, `${r2.stdout}${r2.stderr}`).toBe(2);
     expect(r2.stderr, 'the file of the guard comes before the program').toMatch(/comes before the program/);
     expect(existsSync(absent), 'no file of the guard is written there').toBe(false);
@@ -5501,14 +5501,40 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: file, log_file: f.log, settings_file: f.settings }), 'utf8');
       return runSync(GUARD, ['--config', f.cfg, '--once']);
     };
-    const command = `PATH=${bin} env -C -i audit`;
+    const command = `PATH=${pathEntry(bin)} env -C -i audit`;
     const r = start(command, state, true);
     expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
     expect(readText(state), `${command}: the file of the guard is intact`).toBe('not the output of the guard\n');
     const empty = join(f.dir, 'hooks-empty');
     mkdirSync(empty);
     const absent = join(empty, 'audit');
-    const r2 = start(`PATH=${empty} env -C -i audit`, absent, false);
+    const r2 = start(`PATH=${pathEntry(empty)} env -C -i audit`, absent, false);
+    expect(r2.status, `${r2.stdout}${r2.stderr}`).toBe(2);
+    expect(r2.stderr, 'the file of the guard comes before the program').toMatch(/comes before the program/);
+    expect(existsSync(absent), 'no file of the guard is written there').toBe(false);
+  });
+
+  it('a `~` inside a segment of a PATH is a plain character, as in bash: a directory named RUNNER~1 is searched like any other, so the program in it runs (status 0) and a file of the guard that does not exist yet in front of that program refuses the start (status 2)', () => {
+    const f = fixture('tilde-inside-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const bin = join(f.dir, 'RUNNER~1', 'hooks');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'audit'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const state = join(f.dir, 'audit');
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const start = (command: string, file: string, foreign: boolean) => {
+      if (foreign) writeFileSync(file, 'not the output of the guard\n', 'utf8');
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: file, log_file: f.log, settings_file: f.settings }), 'utf8');
+      return runSync(GUARD, ['--config', f.cfg, '--once']);
+    };
+    const command = `PATH=${pathEntry(bin)} exec -a -i audit`;
+    const r = start(command, state, true);
+    expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
+    expect(readText(state), `${command}: the file of the guard is intact`).toBe('not the output of the guard\n');
+    const empty = join(f.dir, 'RUNNER~1', 'empty');
+    mkdirSync(empty);
+    const absent = join(empty, 'audit');
+    const r2 = start(`PATH=${pathEntry(empty)} exec -a -i audit`, absent, false);
     expect(r2.status, `${r2.stdout}${r2.stderr}`).toBe(2);
     expect(r2.stderr, 'the file of the guard comes before the program').toMatch(/comes before the program/);
     expect(existsSync(absent), 'no file of the guard is written there').toBe(false);
