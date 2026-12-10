@@ -50,6 +50,11 @@ describe('titleToSlug titles that mix ASCII and other letters', () => {
     expect(titleToSlug('JWT 만료 정책'.normalize('NFD'))).toBe(slug);
   });
 
+  it('ignores case when lowercasing leaves a letter decomposed', () => {
+    // 'ΐ' has no single uppercase letter, so its uppercase form comes back as three code points.
+    expect(titleToSlug('Μαΐου API'.toUpperCase())).toBe(titleToSlug('Μαΐου API'));
+  });
+
   it('stays within 64 characters and maps its own name back to itself', () => {
     for (const title of ['JWT 만료 정책', `${'a'.repeat(54)} ${'b'.repeat(30)} 정책`]) {
       const stem = titleToSlug(title).replace(/\.md$/, '');

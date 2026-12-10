@@ -435,7 +435,8 @@ export function titleToSlug(title: string): string {
     return `page-${hashHex(title)}.md`;
   }
 
-  const normalized = title.normalize('NFC').toLowerCase();
+  // NFC comes last because lowercasing can decompose a letter (uppercase "ΐ").
+  const normalized = title.toLowerCase().normalize('NFC');
   if (!/(?![a-z0-9])[\p{L}\p{N}]/u.test(normalized)) return `${base}.md`;
 
   // The base drops the non-ASCII letters, so "JWT 만료 정책" and "JWT 서명 키 교체"
