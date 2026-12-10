@@ -1389,6 +1389,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             for piece in word_pieces(word, assigned):
                 program = piece in names
                 cwd_hits = source_hits(piece, src_at[k]) if index == source_index else []   # a bare name or a glob that `source` or `.` runs: the shell looks it up on the PATH and then in its working directory (see source_hits)
+                sys.stderr.write(f'DBGTMP piece={piece!r} word={word!r} index={index} prog={prog} program={program} names={sorted(names)!r} unsettled={unsettled} path_unknown={path_unknown} path_values={path_values!r} raw_dirs={raw_dirs!r} operand={operand} settled={sorted(settled_at[k][index])!r}\n')
                 if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, shell, settled_at[k][index], path_values, path_unknown, search_dirs, operand, unsettled):
                     if program and path_values and has_unsettled(piece, settled_at[k][index]):   # the program is a name that only the session gives (`PATH=dir $CMD`): a file of the guard that is absent in a directory of that PATH may be it (a known name with a PATH that is not known is refused in session_dependent, as a ScanIncomplete)
                         raise UnknownProgram('command runs a program whose name only the session of the hook can give, and it may be a file the guard writes in a directory of its PATH', search_dirs, named_by_path(piece))
