@@ -599,8 +599,12 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
             prefix = scan[:m.start()]
             rest = os.path.expandvars(scan[m.end():])
             if os.name == 'nt':
-                if rest.startswith(':') or re.search(r'\$(?:\w+|\{[^{}]*\}):', prefix):
-                    return True   # a colon right after a parameter may be the colon of a drive that the parameter gives (`$X:/dir/audit`, `$DRV:$X/audit`): on Windows it cannot be told from a separator, so the piece is refused
+                if re.search(r'\$(?:\w+|\{[^{}]*\}):', prefix):
+                    return True   # a colon right after a parameter that is in front of this one (`$DRV:$X/audit`): the colon may be the drive colon that DRV gives, and what follows it is not decided here
+                if rest.startswith(':'):
+                    if rest == ':' or '$' in rest or '..' in rest:
+                        return True   # a colon right after a parameter is the drive colon that the parameter gives or a separator: on Windows it cannot be told apart, so what follows it is compared below only when it is a plain path
+                    rest = rest[1:]   # the text after the colon names the file either way (`$X:/dir/audit`, a drive `C:/dir/audit`), so it is compared as on the other systems: `$X:/usr/bin` names no file of the guard and is no refusal here (a PATH with such an entry is unknown instead, see path_unknown)
                 if re.search(r'(?:^|:)[A-Za-z]:[^/\\$]', prefix):
                     return True   # a colon after a letter that is no drive (`a:b$X`) cannot be told from a separator on Windows either: refused, as the rule for an undecidable colon
                 prefix = WINDOWS_DRIVE.sub('', prefix)   # a drive at the start of the piece or of a PATH entry is no separator, whatever follows it (`C:$X/audit`); a colon that is left after it still is one, the shell splits a PATH there
@@ -1389,7 +1393,6 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             for piece in word_pieces(word, assigned):
                 program = piece in names
                 cwd_hits = source_hits(piece, src_at[k]) if index == source_index else []   # a bare name or a glob that `source` or `.` runs: the shell looks it up on the PATH and then in its working directory (see source_hits)
-                sys.stderr.write(f'DBGTMP piece={piece!r} word={word!r} index={index} prog={prog} program={program} names={sorted(names)!r} unsettled={unsettled} path_unknown={path_unknown} path_values={path_values!r} raw_dirs={raw_dirs!r} operand={operand} settled={sorted(settled_at[k][index])!r}\n')
                 if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, shell, settled_at[k][index], path_values, path_unknown, search_dirs, operand, unsettled):
                     if program and path_values and has_unsettled(piece, settled_at[k][index]):   # the program is a name that only the session gives (`PATH=dir $CMD`): a file of the guard that is absent in a directory of that PATH may be it (a known name with a PATH that is not known is refused in session_dependent, as a ScanIncomplete)
                         raise UnknownProgram('command runs a program whose name only the session of the hook can give, and it may be a file the guard writes in a directory of its PATH', search_dirs, named_by_path(piece))
