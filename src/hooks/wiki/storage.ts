@@ -413,8 +413,12 @@ function asciiSlugBase(title: string): string {
     .slice(0, MAX_SLUG_LENGTH);
 }
 
-/** Only for the names of titles without ASCII letters or digits. Similar titles can collide. */
-function hashHex(text: string): string {
+function hashTitle(text: string): string {
+  return createHash('sha256').update(text).digest('hex').slice(0, TITLE_HASH_LENGTH);
+}
+
+/** The hash in the old page-<hash>.md names. Similar titles can collide, so use it only to find old pages. */
+function legacyHashTitle(text: string): string {
   let hash = 0;
   for (let i = 0; i < text.length; i++) {
     hash = ((hash << 5) - hash + text.charCodeAt(i)) | 0;
@@ -435,7 +439,7 @@ export function titleToSlug(title: string): string {
     // Non-ASCII-only titles (CJK, Cyrillic, etc.) produce an empty base.
     // Generate a deterministic hash-based fallback to avoid all such titles
     // colliding on the same ".md" hidden dotfile.
-    return `page-${hashHex(title)}.md`;
+    return `page-${hashTitle(title)}.md`;
   }
 
   // All words of the title. Case and punctuation do not count, the same as for
@@ -451,22 +455,25 @@ export function titleToSlug(title: string): string {
 
   // The base drops the non-ASCII letters, so "JWT 만료 정책" and "JWT 서명 키 교체"
   // would both be "jwt.md". Add a hash of all the words.
-  const hash = createHash('sha256').update(words).digest('hex').slice(0, TITLE_HASH_LENGTH);
   const prefix = asciiSlugBase(words).slice(0, MAX_SLUG_LENGTH - TITLE_HASH_LENGTH - 1).replace(/-$/, '');
-  return `${prefix || 'page'}-${hash}.md`;
+  return `${prefix || 'page'}-${hashTitle(words)}.md`;
 }
 
 type PageLookup = (filename: string) => WikiPage | null | undefined;
 
-/** The name a page with this title had when only the ASCII part was used. */
-function legacyFilename(title: string): string {
-  return `${asciiSlugBase(title)}.md`;
+/**
+ * The names older versions gave a page, latest first: the ASCII part of the title,
+ * or a weaker hash when there is none. v4.11.0 used ".md" instead of that hash.
+ */
+function legacyFilenames(title: string): string[] {
+  const base = asciiSlugBase(title);
+  return base ? [`${base}.md`] : [`page-${legacyHashTitle(title)}.md`, '.md'];
 }
 
 function findPageFilename(title: string, getPage: PageLookup): string {
   const slug = titleToSlug(title);
-  const legacy = legacyFilename(title);
-  if (legacy === '.md' || legacy === slug || RESERVED_FILES.has(legacy)) return slug;
+  const [legacy] = legacyFilenames(title);
+  if (legacy === slug || RESERVED_FILES.has(legacy)) return slug;
 
   const page = getPage(legacy);
   return page && titleToSlug(page.frontmatter.title) === slug ? legacy : slug;
@@ -476,7 +483,8 @@ function findPageFilename(title: string, getPage: PageLookup): string {
  * Get the filename of the page with this title, whether or not it exists yet.
  *
  * Titles that mix ASCII and other letters used to be saved under the ASCII part
- * alone ("jwt.md"). Such a page keeps its name as long as it has this title.
+ * alone ("jwt.md"), and titles without ASCII letters or digits under a shorter
+ * hash ("page-569e44af.md"). Such a page keeps its name as long as it has this title.
  */
 export function resolvePageFilename(root: string, title: string): string {
   return findPageFilename(title, filename => readPage(root, filename));
@@ -499,10 +507,11 @@ export function extractWikiLinkNames(content: string): string[] {
 export function resolveStoredLinks(page: WikiPage, getPage: PageLookup): string[] {
   const namesByLegacy = new Map<string, string[]>();
   for (const name of extractWikiLinkNames(page.content)) {
-    const legacy = legacyFilename(name);
-    const names = namesByLegacy.get(legacy);
-    if (names) names.push(name);
-    else namesByLegacy.set(legacy, [name]);
+    for (const legacy of legacyFilenames(name)) {
+      const names = namesByLegacy.get(legacy);
+      if (names) names.push(name);
+      else namesByLegacy.set(legacy, [name]);
+    }
   }
 
   return [...new Set(page.frontmatter.links.flatMap(link => {
