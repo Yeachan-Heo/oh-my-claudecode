@@ -391,11 +391,16 @@ describe('M6: restart recovery', () => {
       .not.toHaveProperty(worker.workerName);
   });
 
-  it('keeps the leader reset after a paused rebase resolves at the leader tip', async () => {
+  it.each([
+    { scenario: 'the rebase target stays at the leader tip' },
+    { scenario: 'the leader advances during the pause', advance: true },
+    { scenario: 'the service restarts during the pause', restart: true },
+    { scenario: 'drain follows a recovered rebase before polling', restart: true, drainBeforePoll: true },
+  ])('keeps the leader reset after a paused rebase when $scenario', async ({ advance, restart, drainBeforePoll }) => {
     const worker = fixture.workers[1];
-    const initial = await start();
-    await initial.registerWorker('worker-1');
-    await initial.registerWorker(worker.name);
+    let service = await start();
+    await service.registerWorker('worker-1');
+    await service.registerWorker(worker.name);
 
     writeFileSync(join(config.repoRoot, 'discarded.txt'), 'later discarded by the leader\n');
     execFileSync('git', ['add', '--', 'discarded.txt'], { cwd: config.repoRoot, stdio: 'pipe' });
@@ -403,22 +408,37 @@ describe('M6: restart recovery', () => {
     const discardedSha = fixture.getBranchSha(config.leaderBranch);
     const resetSha = await fixture.commitFile('worker-1', 'README.md', '# retained worker result\n');
     await fixture.commitFile(worker.name, 'README.md', '# competing worker result\n');
-    await initial.pollOnce();
+    await service.pollOnce();
 
     const inheritedSha = fixture.getBranchSha(config.leaderBranch);
     expect(ancestryStatus(resetSha)).toBe(0);
     expect(execFileSync('git', ['status', '--porcelain'], {
       cwd: worker.worktreePath, encoding: 'utf-8',
     })).toMatch(/^UU README\.md$/m);
+
+    if (advance) {
+      writeFileSync(join(config.repoRoot, 'advance.txt'), 'leader progress during the pause\n');
+      execFileSync('git', ['add', '--', 'advance.txt'], { cwd: config.repoRoot, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Advance the leader', '--', 'advance.txt'], {
+        cwd: config.repoRoot, stdio: 'pipe',
+      });
+      expect(fixture.getBranchSha(config.leaderBranch)).not.toBe(inheritedSha);
+      expect(ancestryStatus(inheritedSha)).toBe(0);
+    }
+    if (restart) {
+      expect(await drain(service)).toEqual({ unmerged: [] });
+      expect((await recoverFromRestart(config)).orphanedRebases).toContain(worker.name);
+      service = await start();
+      await service.registerWorker('worker-1');
+      await service.registerWorker(worker.name);
+    }
+
     execFileSync('git', ['rebase', '--skip'], { cwd: worker.worktreePath, stdio: 'pipe' });
     expect(fixture.getBranchSha(worker.branch)).toBe(inheritedSha);
-    await initial.pollOnce();
-    expect(events()).toContainEqual(expect.objectContaining({
-      type: 'rebase_resolved', worker: worker.name,
-    }));
+    if (!drainBeforePoll) await service.pollOnce();
 
-    await initial.unregisterWorker('worker-1');
-    expect(await drain(initial)).toEqual({ unmerged: [] });
+    await service.unregisterWorker('worker-1');
+    expect(await drain(service)).toEqual({ unmerged: [] });
     execFileSync('git', ['reset', '--hard', resetSha], { cwd: config.repoRoot, stdio: 'pipe' });
     expect(ancestryStatus(discardedSha)).toBe(1);
 
