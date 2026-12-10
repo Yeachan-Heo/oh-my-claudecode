@@ -171,7 +171,7 @@ The counts below are lines of the source at this commit; they change with the te
 `git grep -c "skipIf(IS_WINDOWS)"`, `git grep -c "skipIf(!IS_WINDOWS)"` and `git grep -c "if (!IS_WINDOWS)"` in `tests/tools`.
 
 - `five-hour-guard.test.ts`: 60 `it.skipIf(IS_WINDOWS)` lines, one `(IS_WINDOWS ? it.skip : it).each` (a test for each row of its table),
-  6 `it.skipIf(!IS_WINDOWS)` tests that run only on Windows, and 3 `if (!IS_WINDOWS)` blocks inside tests that run on Windows.
+  7 `it.skipIf(!IS_WINDOWS)` tests that run only on Windows, and 3 `if (!IS_WINDOWS)` blocks inside tests that run on Windows.
 - `five-hour-guard-settings.test.ts`: 8 `it.skipIf(IS_WINDOWS)` lines, one `it.skipIf(!IS_WINDOWS)` test that runs only on Windows, and
   3 `if (!IS_WINDOWS)` assertions inside tests that run on Windows.
 
@@ -203,7 +203,7 @@ The 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
 - **File names with `|` or `>`** (3 words of two loops): Windows forbids both characters in a file name, so `|audit`, `>audit` and the bare `|` are not made there; the other operator words run.
 - **A `\u` escape in a Bash quote** (1 word of a loop): Bash makes it in its own locale, which is not UTF-8 on the Windows runner; the byte escape of the same word runs.
 - **File names with a newline or a backslash** (2 words of a loop): Windows takes neither in a file name, and a backslash is its separator.
-- **Windows-only tests of the drive letter, the Git Bash form and the `;` separator of a PATH** (`it.skipIf(!IS_WINDOWS)`, 6 tests).
+- **Windows-only tests of the drive letter, the Git Bash form (in a PATH and in a word of a command) and the `;` separator of a PATH** (`it.skipIf(!IS_WINDOWS)`, 7 tests).
 - **Failed on one Windows run and passed on the next** (1 test of the guard file, no change to it between the two runs): the test of a
   bucket pause whose pause path a foreign file takes after the start. On the run that failed the guard did not write its tick error
   within the wait budget. The cause is not established, so the test is left as it is.
@@ -212,7 +212,7 @@ The 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
   known there and the command is not read to its end. The start then does not refuse a log file beside it, and the log refuses the appends
   at run time, with a notice on stdout. A state file and a pause file are refused at the start, as beside any command that is not read to
   its end.
-- **Totals of the Windows run 48490904501** (a temporary copy of the job on commit 23061fe37) over the three test files: 485 tests, 406 passed, 79 skipped, 0 failed. The settings test file after the UTF-8 test was added (run 48570070505): 47 passed, 8 skipped, 0 failed.
+- **Totals of the Windows run 48661970380** (a temporary copy of the job on commit 0e4534008, which has the code of this change) over the three test files: 487 tests, 408 passed, 79 skipped, 0 failed. The settings test file after the UTF-8 test was added (run 48570070505): 47 passed, 8 skipped, 0 failed.
 
 The 8 `it.skipIf(IS_WINDOWS)` lines of the settings file: five test POSIX modes and links (the hook that cannot be read, `chmod 000`;
 an interpreter that is another name for the one that runs the tool; a settings file that is a symbolic link; a settings file whose mode
@@ -236,7 +236,7 @@ word, or of a PATH entry after a colon, is no separator there (`C:/dir`, `C:$X/a
 
 A PATH that settings.json gives (its `env`) is split at `;`, the form the system writes it in, and each drive entry is read as the
 drive, so `C:\Windows;C:\bin` gives two directories. An entry with a drive but no separator after it (`C:`, `C:bin`) names the working directory of that drive, which only the session knows: it is written with a backslash in front, and the PATH is then unknown (the same refusal as an entry that starts with a backslash). A PATH in the text of a command is split at `:`, as the shell splits it on every
-system. The form that Git Bash writes for a drive (`/c/Users/...`) is read as the drive `C:`. An entry of a PATH on Windows that
+system. The form that Git Bash writes for a drive (`/c/Users/...`) is read as the drive `C:`, in an entry of a PATH and in a word of a command (a file that another hook names that way is the file of the guard, a redirection target too). An entry of a PATH on Windows that
 starts with a slash (a directory of the MSYS tree, such as `/usr/bin`) or a backslash, or that has a colon which is no drive separator (`C:\a:rel`), makes the PATH unknown: the guard then refuses a bare name it cannot place, and a name of a file of the guard that a command runs from such a
 PATH is refused, not read past.
 
