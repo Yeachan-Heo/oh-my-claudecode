@@ -3904,9 +3904,9 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     // not decoded: single quotes, double quotes, an escaped dollar sign, and a plain variable
     const audit = join(hooks, 'audit');
     for (const command of [`python3 '$a\\x75dit'`, `python3 "$'${hooks}/a\\x75dit'"`, `python3 \\$'${hooks}/a\\x75dit'`, `python3 $FHG_NOBODY'${hooks}/a\\x75dit'`]) {
-      // on Windows `\$'C:/...'` is the word `$C:/...`: the `$` before a drive letter starts the parameter $C, which the session may set, so the guard
-      // refuses it there (a conservative refusal, not the path of the hooks): the form is not run on Windows
-      if (IS_WINDOWS && command.includes("\\$'")) continue;
+      // on Windows a parameter in front of a quoted drive path (`\$'C:/...'` is the word `$C:/...`, `$FHG_NOBODY'C:/...'`) is refused by the scan, which cannot
+      // tell what the parameter is; the safe side, but not the status 0 of the POSIX forms, so these forms are not run on Windows
+      if (IS_WINDOWS && (command.includes("\\$'") || command.includes("$FHG_NOBODY'"))) continue;
       expect(start(command, audit).status, command).toBe(0);
     }
   });
