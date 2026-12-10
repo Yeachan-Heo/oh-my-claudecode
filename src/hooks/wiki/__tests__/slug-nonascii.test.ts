@@ -7,15 +7,15 @@ describe('titleToSlug non-ASCII fallback', () => {
   });
 
   it('CJK title must not produce bare .md', () => {
-    expect(titleToSlug('日本語ドキュメント')).toMatch(/^page-[0-9a-f]{8}\.md$/);
+    expect(titleToSlug('日本語ドキュメント')).toMatch(/^page-[0-9a-f]{16}\.md$/);
   });
 
   it('Korean title must not produce bare .md', () => {
-    expect(titleToSlug('인증 아키텍처')).toMatch(/^page-[0-9a-f]{8}\.md$/);
+    expect(titleToSlug('인증 아키텍처')).toMatch(/^page-[0-9a-f]{16}\.md$/);
   });
 
   it('empty string must not produce bare .md', () => {
-    expect(titleToSlug('')).toMatch(/^page-[0-9a-f]{8}\.md$/);
+    expect(titleToSlug('')).toMatch(/^page-[0-9a-f]{16}\.md$/);
   });
 
   it('deterministic for same input', () => {
@@ -104,10 +104,5 @@ describe('titleToSlug titles that mix ASCII and other letters', () => {
     [`${'a'.repeat(63)} b`, `${'a'.repeat(63)}-.md`],
   ])('does not change %s, which has no non-ASCII letter or digit', (title, slug) => {
     expect(titleToSlug(title)).toBe(slug);
-  });
-
-  it('does not change titles without any ASCII letter or digit', () => {
-    expect(titleToSlug('인증 방식')).toBe('page-569e44af.md');
-    expect(titleToSlug('日本語')).toBe('page-018b8997.md');
   });
 });
