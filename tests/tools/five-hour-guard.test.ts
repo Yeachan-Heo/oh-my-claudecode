@@ -2017,7 +2017,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const f = fixture('msys-cd-collision', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
     const msysDir = `/${f.dir[0].toLowerCase()}${f.dir.slice(2)}`;
-    // no state file is written: the name after the cd is compared with the file in that directory whether or not it exists (the absent case has its own test)
+    // the state file exists: with no file the quoted check below is not refused (the guard starts), so the file is written
+    writeFileSync(f.state, '{}\n', 'utf8');
     // the cd operand is bare: a quoted operand is not read as a known directory, so the name after it is refused as not read to its end (the second check)
     const bare = `cd ${msysDir} && node ./state.json --check`;
     writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command: bare }] }] } }), 'utf8');
