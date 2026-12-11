@@ -177,7 +177,7 @@ function isWorktreeDirty(wtPath: string): boolean {
   return isWorktreeDirtyExcept(wtPath).dirty;
 }
 
-export function commitExists(repoRoot: string, sha: string): boolean {
+function commitExists(repoRoot: string, sha: string): boolean {
   try {
     git(repoRoot, ['cat-file', '-e', `${sha}^{commit}`]);
     return true;
@@ -363,7 +363,9 @@ export function restoreWorktreeRootAgents(
   return { restored: true };
 }
 
-function readWorktreeMetadata(paths: string[]): WorktreeMetadataReadResult {
+/** Read worktree metadata, including legacy metadata for cleanup compatibility. */
+function readMetadataResult(repoRoot: string, teamName: string): WorktreeMetadataReadResult {
+  const paths = [getMetadataPath(repoRoot, teamName), getLegacyMetadataPath(repoRoot, teamName)];
   const byWorker = new Map<string, WorktreeInfo>();
   const issues: WorktreeMetadataReadIssue[] = [];
   for (const metaPath of paths) {
@@ -379,11 +381,6 @@ function readWorktreeMetadata(paths: string[]): WorktreeMetadataReadResult {
     }
   }
   return { entries: [...byWorker.values()], issues };
-}
-
-/** Read worktree metadata, including legacy metadata for cleanup compatibility. */
-function readMetadataResult(repoRoot: string, teamName: string): WorktreeMetadataReadResult {
-  return readWorktreeMetadata([getMetadataPath(repoRoot, teamName), getLegacyMetadataPath(repoRoot, teamName)]);
 }
 
 function readMetadata(repoRoot: string, teamName: string): WorktreeInfo[] {
@@ -696,26 +693,6 @@ export function listTeamWorktrees(
   repoRoot: string
 ): WorktreeInfo[] {
   return readMetadata(repoRoot, teamName);
-}
-
-/** Read a named worker's creation base from metadata or Git's creation record. */
-export function getWorkerWorktreeBaseCommit(
-  teamName: string,
-  repoRoot: string,
-  workerName: string,
-  branch: string,
-): string | undefined {
-  const { entries } = readWorktreeMetadata([getLegacyMetadataPath(repoRoot, teamName), getMetadataPath(repoRoot, teamName)]);
-  const recordedBase = entries.find((entry) => entry.workerName === workerName && entry.branch === branch)?.baseCommit;
-  if (recordedBase) return recordedBase;
-  try {
-    return git(repoRoot, [
-      'reflog', 'show', '-1', '--no-show-signature', '--format=%H', '--basic-regexp',
-      '--grep-reflog=^branch: Created from ', `refs/heads/${branch}`, '--',
-    ]) || undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 

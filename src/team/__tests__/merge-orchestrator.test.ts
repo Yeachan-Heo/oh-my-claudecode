@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 
 // ---------------------------------------------------------------------------
@@ -149,6 +149,9 @@ function on(match: (args: readonly string[], cwd?: string) => boolean, handler: 
 const leaderHeadSha = 'leader-head-sha';
 
 function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
+  let leaderTip = leaderHeadSha;
+  const leaderHistory = new Set([leaderTip]);
+  const leaderRef = `refs/heads/${leaderBranch}`;
   // git worktree add — succeeds.
   on(
     (args) => args[0] === 'worktree' && args[1] === 'add',
@@ -159,10 +162,10 @@ function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
     (args) => args[0] === 'worktree' && args[1] === 'list',
     () => '',
   );
-  // git rev-parse refs/heads/{leaderBranch} — return a stable head sha.
+  // Return the leader tip before and after the mocked merge.
   on(
-    (args, _cwd) => args[0] === 'rev-parse' && args[1] === `refs/heads/${leaderBranch}`,
-    () => `${leaderHeadSha}\n`,
+    (args) => args[0] === 'rev-parse' && (args[1] === leaderRef || args[1] === 'HEAD'),
+    () => `${leaderTip}\n`,
   );
   // git fetch — succeed silently.
   on(
@@ -184,11 +187,29 @@ function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
     (args) => args[0] === 'checkout',
     () => '',
   );
-  // Workers start at the leader tip. Later mock commits have no known ancestry.
+  on(
+    (args) => args[0] === 'symbolic-ref' && args[args.length - 1] === 'HEAD',
+    (_args, cwd) => cwd?.includes('worktrees')
+      ? `refs/heads/omc-team/demo-team/${basename(cwd)}\n` : leaderRef,
+  );
+  on(
+    (args) => args[0] === 'merge' && args[1] === '--no-ff',
+    (args) => {
+      leaderHistory.add(args[args.length - 1]);
+      leaderTip = `merged-${leaderHistory.size}-sha`;
+      leaderHistory.add(leaderTip);
+      return '';
+    },
+  );
+  // Worker commits share the starting commit. Only a merge adds them to leader history.
   on(
     (args) => args[0] === 'merge-base' && args[1] === '--is-ancestor',
-    (args) => args[3] === args[4] || (args[3] === leaderHeadSha && args[4] === `refs/heads/${leaderBranch}`)
-      ? '' : { throwStatus: 1 },
+    (args) => {
+      const [, , , ancestor, descendant] = args;
+      if (ancestor === descendant || ancestor === leaderHeadSha) return '';
+      if ((descendant === leaderRef || descendant === leaderTip) && leaderHistory.has(ancestor)) return '';
+      return { throwStatus: 1 };
+    },
   );
   // git merge-base
   on(
@@ -203,6 +224,10 @@ let previousOmcStateDir: string | undefined;
 
 beforeEach(() => {
   mocks.reset();
+  on(
+    (args) => args[0] === 'rev-parse' && args[1] === '--absolute-git-dir',
+    (_args, cwd) => join(cwd ?? '', '.git'),
+  );
   previousHome = process.env.HOME;
   previousUserProfile = process.env.USERPROFILE;
   previousOmcStateDir = process.env.OMC_STATE_DIR;
@@ -399,7 +424,10 @@ describe('commit watcher + auto-merge', () => {
       const mergeAttempts = mocks.calls.filter(
         (c) => c.cmd === 'git' && c.args[0] === 'merge' && c.args[1] === '--no-ff',
       );
-      expect(mergeAttempts.length).toBeGreaterThanOrEqual(1);
+      expect(mergeAttempts.map((call) => call.args.at(-1))).toEqual(['sha-B']);
+      expect(mocks.calls).toContainEqual(expect.objectContaining({
+        args: ['merge-tree', '--write-tree', leaderHeadSha, 'sha-B'],
+      }));
 
       await handle.drainAndStop();
     } finally {
@@ -1203,8 +1231,7 @@ describe('drainAndStop suppresses fan-out rebase', () => {
 
       const branchA = `omc-team/demo-team/${sanitizeName('alice')}`;
       const branchB = `omc-team/demo-team/${sanitizeName('bob')}`;
-      // Alice's branch advances during drain (lastObservedSha != lastMergedSha
-      // when we call drainAndStop).
+      // Alice's new commit is first observed during drain.
       let aliceCount = 0;
       on(
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
@@ -1232,9 +1259,10 @@ describe('drainAndStop suppresses fan-out rebase', () => {
       await handle.registerWorker('alice');
       await handle.registerWorker('bob');
 
-      // Force lastObservedSha to differ from lastMergedSha by triggering one
-      // rev-parse cycle on alice.
-      await handle.drainAndStop();
+      expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
+      expect(mocks.calls).toContainEqual(expect.objectContaining({
+        args: ['merge', '--no-ff', '-m', `Merge ${branchA} into ${cfg.leaderBranch}`, 'a-1'],
+      }));
 
       // Read the orchestrator event log: there must be no rebase_triggered or
       // rebase_succeeded events emitted (fan-out is suppressed after stop).
