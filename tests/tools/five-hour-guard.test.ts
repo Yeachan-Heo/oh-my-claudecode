@@ -2035,6 +2035,38 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(existsSync(f.pause), `${quoted}: no pause was published`).toBe(false);
   });
 
+  it.skipIf(IS_WINDOWS)('a relative name after a known cd names the state file in that directory before it exists: `cd DIR && node ./state.json` with no state file is refused as the same path written absolutely (status 2, are the same file)', () => {
+    const f = fixture('cd-absent-state', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const command = `cd ${f.dir} && node ./${relative(f.dir, f.state)} --check`;
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
+    expect(existsSync(f.state)).toBe(false);
+    const r = runSync(GUARD, ['--config', f.cfg, '--once']);
+    expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr, command).toContain(`"state_file" (${f.state}) and "program of another hook"`);
+    expect(r.stderr, command).toMatch(/are the same file/);
+    expect(r.stderr, command).not.toMatch(/Traceback/);
+    expect(existsSync(f.state), `${command}: nothing written`).toBe(false);
+    expect(existsSync(f.pause), `${command}: no pause was published`).toBe(false);
+  });
+
+  it.skipIf(!IS_WINDOWS)('on Windows a relative name after a cd to a Git Bash drive path (/c/...) names the state file before it exists: `cd /c/DIR && node ./state.json` with no state file is refused as with a drive letter (status 2, are the same file)', () => {
+    const f = fixture('msys-cd-absent-state', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const msysDir = `/${f.dir[0].toLowerCase()}${f.dir.slice(2)}`;
+    const command = `cd ${msysDir} && node ./${relative(f.dir, f.state).replace(/\\/g, '/')} --check`;
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
+    expect(existsSync(f.state)).toBe(false);
+    const r = runSync(GUARD, ['--config', f.cfg, '--once']);
+    expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr, command).toMatch(/"state_file" \(.*state\.json\) and "program of another hook" \(.*state\.json\) are the same file/);
+    expect(r.stderr, command).not.toMatch(/Traceback/);
+    expect(existsSync(f.state), `${command}: nothing written`).toBe(false);
+    expect(existsSync(f.pause), `${command}: no pause was published`).toBe(false);
+  });
+
   it('the commands of other hooks are read without a failure and at a bounded cost: hostile text, wrong shapes and very long commands, and a program after them is still protected', () => {
     const f = fixture('foreign-hostile', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const victim = join(f.dir, 'later-hook.py');
