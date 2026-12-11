@@ -212,7 +212,7 @@ The 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
   known there and the command is not read to its end. The start then does not refuse a log file beside it, and the log refuses the appends
   at run time, with a notice on stdout. A state file and a pause file are refused at the start, as beside any command that is not read to
   its end.
-- **Totals of the Windows run 48661970380** (a temporary copy of the job on commit 0e4534008, which has the code of this change) over the three test files: 487 tests, 408 passed, 79 skipped, 0 failed. The settings test file after the UTF-8 test was added (run 48570070505): 47 passed, 8 skipped, 0 failed.
+- **Totals of the Windows run 48704524812** (a temporary copy of the job in the CI workflow on commit 78e0e24d3, which has the code of this change) over the three test files: 489 tests, 410 passed, 79 skipped, 0 failed. Per file: the guard file 433 tests (362 passed, 71 skipped), the settings file 55 tests (47 passed, 8 skipped), the Python check 1 test.
 
 The 8 `it.skipIf(IS_WINDOWS)` lines of the settings file: five test POSIX modes and links (the hook that cannot be read, `chmod 000`;
 an interpreter that is another name for the one that runs the tool; a settings file that is a symbolic link; a settings file whose mode
