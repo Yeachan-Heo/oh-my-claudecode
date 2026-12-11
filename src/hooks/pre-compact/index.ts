@@ -17,10 +17,13 @@ import {
   readdirSync,
   statSync,
 } from "fs";
-import { promises as fsPromises } from "fs";
+import { createHash } from "crypto";
 import { join } from "path";
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { readModeState } from '../../lib/mode-state-io.js';
 import { initJobDb, getActiveJobs, getRecentJobs, getJobStats } from '../../lib/job-state-db.js';
+import type { AutopilotState } from '../autopilot/types.js';
+import type { RalphLoopState } from '../ralph/loop.js';
 import { findPrdPath, getPrdStatus, readPrdFromPath } from '../ralph/prd.js';
 import { readBoulderState, getPlanProgress } from '../../features/boulder-state/index.js';
 import { loadContextText } from '../../../scripts/lib/context-text-loader.mjs';
@@ -99,12 +102,12 @@ const CHECKPOINT_DIR = "checkpoints";
 
 /**
  * Per-directory in-flight compaction promises.
- * When a compaction is already running for a directory, new callers
- * await the existing promise instead of running concurrently.
+ * Callers in the same session share the result. Other sessions wait for
+ * it to settle before producing their own checkpoint.
  * This prevents race conditions when multiple subagent results
  * arrive simultaneously (ultrawork/team).
  */
-const inflightCompactions = new Map<string, Promise<HookOutput>>();
+const inflightCompactions = new Map<string, { sessionId: string; promise: Promise<HookOutput> }>();
 
 /**
  * Queue depth counter per directory for diagnostics.
@@ -186,54 +189,30 @@ export async function exportWisdomToNotepad(
  */
 export async function saveModeSummary(
   directory: string,
+  sessionId?: string,
 ): Promise<Record<string, unknown>> {
-  const stateDir = join(getOmcRoot(directory), "state");
-  const modes: Record<string, unknown> = {};
-
-  const stateFiles = [
-    {
-      file: "autopilot-state.json",
-      key: "autopilot",
-      extract: (s: any) =>
-        s.active
-          ? { phase: s.phase || "unknown", originalIdea: s.originalIdea || "" }
-          : null,
-    },
-    {
-      file: "ralph-state.json",
-      key: "ralph",
-      extract: (s: any) =>
-        s.active
-          ? {
-              iteration: s.iteration || 0,
-              prompt: s.originalPrompt || s.prompt || "",
-            }
-          : null,
-    },
-  ];
-
-  const reads = stateFiles.map(async (config) => {
-    const path = join(stateDir, config.file);
-    try {
-      const content = await fsPromises.readFile(path, "utf-8");
-      const state = JSON.parse(content);
-      const extracted = config.extract(state);
-      return extracted ? { key: config.key, value: extracted } : null;
-    } catch (error: unknown) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        return null;
-      }
-      console.error(`[PreCompact] Error reading ${config.file}:`, error);
-      return null;
-    }
+  const modes: CompactCheckpoint["active_modes"] = {};
+  const autopilot = readModeState<AutopilotState>("autopilot", directory, sessionId, (error) => {
+    console.error("[PreCompact] Error reading autopilot-state.json:", error);
   });
+  if (autopilot?.active) {
+    modes.autopilot = {
+      phase: autopilot.phase || autopilot.current_phase || "unknown",
+      originalIdea: autopilot.originalIdea || "",
+    };
+  }
 
-  const results = await Promise.all(reads);
-
-  for (const result of results) {
-    if (result) {
-      modes[result.key] = result.value;
-    }
+  const ralph = readModeState<RalphLoopState & { originalPrompt?: string }>(
+    "ralph",
+    directory,
+    sessionId,
+    (error) => console.error("[PreCompact] Error reading ralph-state.json:", error),
+  );
+  if (ralph?.active) {
+    modes.ralph = {
+      iteration: ralph.iteration || 0,
+      prompt: ralph.originalPrompt || ralph.prompt || "",
+    };
   }
 
   return modes;
@@ -390,7 +369,7 @@ export async function createCompactCheckpoint(
   trigger: "manual" | "auto",
   sessionId?: string,
 ): Promise<CompactCheckpoint> {
-  const activeModes = await saveModeSummary(directory);
+  const activeModes = await saveModeSummary(directory, sessionId);
   const todoSummary = readTodoSummary(directory);
   const jobsSummary = await getActiveJobsSummary(directory);
   const planRefs = collectPlanRefs(directory, sessionId);
@@ -565,7 +544,11 @@ async function doProcessPreCompact(
   // Save checkpoint
   const checkpointPath = getCheckpointPath(directory);
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const checkpointFile = join(checkpointPath, `checkpoint-${timestamp}.json`);
+  // Keep different sessions' snapshots distinct even when saved in the same millisecond.
+  const stamp = input.session_id
+    ? `${timestamp}-${createHash("sha256").update(input.session_id).digest("hex").slice(0, 16)}`
+    : timestamp;
+  const checkpointFile = join(checkpointPath, `checkpoint-${stamp}.json`);
 
   try {
     writeFileSync(checkpointFile, JSON.stringify(checkpoint, null, 2), "utf-8");
@@ -575,7 +558,7 @@ async function doProcessPreCompact(
 
   // Save wisdom separately if exported
   if (exported && wisdom) {
-    const wisdomFile = join(checkpointPath, `wisdom-${timestamp}.md`);
+    const wisdomFile = join(checkpointPath, `wisdom-${stamp}.md`);
     try {
       writeFileSync(wisdomFile, wisdom, "utf-8");
     } catch (error) {
@@ -598,23 +581,24 @@ async function doProcessPreCompact(
  * Main handler for PreCompact hook.
  *
  * Uses a per-directory mutex to prevent concurrent compaction.
- * When multiple subagent results arrive simultaneously (ultrawork/team),
- * only the first call runs the compaction; subsequent calls await
- * the in-flight result. This fixes issue #453.
+ * Overlapping calls in a single session share the first result (issue #453).
+ * Each other session waits its turn to write and receive its own snapshot.
  */
 export async function processPreCompact(
   input: PreCompactInput,
 ): Promise<HookOutput> {
   const directory = input.cwd;
 
-  // If compaction is already in progress for this directory, coalesce
   const inflight = inflightCompactions.get(directory);
   if (inflight) {
     const depth = (compactionQueueDepth.get(directory) ?? 0) + 1;
     compactionQueueDepth.set(directory, depth);
     try {
-      // Await the existing compaction result
-      return await inflight;
+      if (inflight.sessionId === input.session_id) {
+        return await inflight.promise;
+      }
+      // A different session's failed compaction does not block this one.
+      await inflight.promise.catch(() => {});
     } finally {
       const current = compactionQueueDepth.get(directory) ?? 1;
       if (current <= 1) {
@@ -623,11 +607,12 @@ export async function processPreCompact(
         compactionQueueDepth.set(directory, current - 1);
       }
     }
+    return processPreCompact(input);
   }
 
   // No in-flight compaction — run it and register the promise
   const compactionPromise = doProcessPreCompact(input);
-  inflightCompactions.set(directory, compactionPromise);
+  inflightCompactions.set(directory, { sessionId: input.session_id, promise: compactionPromise });
 
   try {
     return await compactionPromise;
