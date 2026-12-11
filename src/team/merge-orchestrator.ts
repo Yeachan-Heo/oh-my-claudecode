@@ -463,10 +463,11 @@ export async function startMergeOrchestrator(
   }
 
   function recordIntegratedWorkerBase(entry: WorkerEntry, liveSha: string): boolean {
-    if (!liveSha || hasKnownWorkerBase(entry) || !ownsService() || workers.get(entry.workerName) !== entry) return false;
+    if (!liveSha || !ownsService() || workers.get(entry.workerName) !== entry) return false;
     if (!isAncestor(liveSha, leaderRef)) return false;
     entry.lastObservedSha = liveSha;
     entry.lastMergedSha = liveSha;
+    entry.consecutiveFailures = 0;
     rememberInheritedBase(entry, liveSha);
     try {
       persistState();
@@ -619,15 +620,14 @@ export async function startMergeOrchestrator(
     return mutex(async () => {
       // Snapshot the SHA at the time the lock is taken — this is the merge target.
       const targetSha = entry.lastObservedSha;
-      if (!hasKnownWorkerBase(entry)) {
-        try {
-          const liveSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
-          if (liveSha === targetSha && recordIntegratedWorkerBase(entry, liveSha)) return;
-        } catch {
-          // A missing worker ref cannot establish a baseline.
-        }
-        return 'worker-base-unknown';
+      // A manually advanced worker can already be part of the leader's history.
+      try {
+        const liveSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
+        if (liveSha === targetSha && recordIntegratedWorkerBase(entry, liveSha)) return;
+      } catch {
+        // A missing worker ref cannot establish a baseline.
       }
+      if (!hasKnownWorkerBase(entry)) return 'worker-base-unknown';
 
       await appendEvent(config.repoRoot, config.teamName, {
         type: 'merge_attempted',
@@ -797,7 +797,7 @@ export async function startMergeOrchestrator(
             reason: `merge_threw:${reason}`,
           });
         }
-      } else if (currentSha) {
+      } else if (currentSha && !hasKnownWorkerBase(entry)) {
         // A manual merge can make an unchanged legacy tip safe to use as a baseline.
         recordIntegratedWorkerBase(entry, currentSha);
       }
@@ -872,7 +872,8 @@ export async function startMergeOrchestrator(
       }
       const headSha = liveSha || savedSha;
       // The live tip can already be integrated when the state file is stale.
-      const mergedSha = (baseCommit || inheritedBases.length > 0) && headSha && isAncestor(headSha, leaderRef) ? headSha : '';
+      const mergedSha = (liveSha || baseCommit || inheritedBases.length > 0) && headSha && isAncestor(headSha, leaderRef)
+        ? headSha : '';
       const entry: WorkerEntry = {
         workerName,
         workerBranch,
@@ -886,7 +887,7 @@ export async function startMergeOrchestrator(
       };
       workers.set(workerName, entry);
       if (isHookPaused(wtPath)) pausedWorkers.add(workerName);
-      if (recordIntegratedWorkerBase(entry, liveSha)) return;
+      if (mergedSha && mergedSha === liveSha) rememberInheritedBase(entry, mergedSha);
       try {
         persistState();
       } catch {

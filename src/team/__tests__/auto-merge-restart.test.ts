@@ -393,6 +393,42 @@ describe('M6: restart recovery', () => {
     expect(await drain(restarted)).toEqual({ unmerged: [] });
   });
 
+  it.each(['poll', 'drain', 'registration'])('keeps a leader reset after %s observes a worker fast-forward', async (operation) => {
+    const { repoRoot, leaderBranch, teamName } = config;
+    const resetSha = fixture.getBranchSha(leaderBranch);
+    const worker = createWorkerWorktree(teamName, 'worker-fast-forward', repoRoot, leaderBranch);
+    expect(worker.baseCommit).toBe(resetSha);
+
+    const initial = await start();
+    if (operation !== 'registration') await initial.registerWorker(worker.workerName);
+    writeFileSync(join(repoRoot, 'discarded.txt'), 'leader-only work\n');
+    execFileSync('git', ['add', '--', 'discarded.txt'], { cwd: repoRoot, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'Leader-only change'], { cwd: repoRoot, stdio: 'pipe' });
+    const inheritedSha = fixture.getBranchSha(leaderBranch);
+    execFileSync('git', ['merge', '--ff-only', leaderBranch], { cwd: worker.path, stdio: 'pipe' });
+    expect(fixture.getBranchSha(worker.branch)).toBe(inheritedSha);
+    execFileSync('git', ['commit', '--allow-empty', '-m', 'Advance leader again'], { cwd: repoRoot, stdio: 'pipe' });
+    const advancedLeader = fixture.getBranchSha(leaderBranch);
+    expect(advancedLeader).not.toBe(inheritedSha);
+    expect(ancestryStatus(inheritedSha)).toBe(0);
+
+    if (operation === 'poll') await initial.pollOnce();
+    if (operation === 'registration') await initial.registerWorker(worker.workerName);
+    if (operation === 'drain') expect(await drain(initial)).toEqual({ unmerged: [] });
+    expect(JSON.parse(readFileSync(persistedPath, 'utf-8')).inheritedShas?.[worker.workerName]).toBe(inheritedSha);
+    if (operation !== 'drain') expect(await drain(initial)).toEqual({ unmerged: [] });
+    expect(fixture.getBranchSha(leaderBranch)).toBe(advancedLeader);
+
+    execFileSync('git', ['reset', '--hard', resetSha], { cwd: repoRoot, stdio: 'pipe' });
+    const restarted = await start();
+    await restarted.registerWorker(worker.workerName);
+    await restarted.pollOnce();
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    expect(fixture.getBranchSha(leaderBranch)).toBe(resetSha);
+    expect(fixture.getBranchSha(worker.branch)).toBe(inheritedSha);
+    expect(ancestryStatus(inheritedSha)).toBe(1);
+  });
+
   it('drains worker work beyond its recorded base after a leader reset', async () => {
     const { worker } = await createWorkerBeforeLeaderReset();
     writeFileSync(join(worker.path, 'worker.txt'), 'worker result\n');

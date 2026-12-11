@@ -146,6 +146,8 @@ function on(match: (args: readonly string[], cwd?: string) => boolean, handler: 
   mocks.handlers.push({ match, handler });
 }
 
+const leaderHeadSha = 'leader-head-sha';
+
 function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
   // git worktree add — succeeds.
   on(
@@ -160,7 +162,7 @@ function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
   // git rev-parse refs/heads/{leaderBranch} — return a stable head sha.
   on(
     (args, _cwd) => args[0] === 'rev-parse' && args[1] === `refs/heads/${leaderBranch}`,
-    () => 'leader-head-sha\n',
+    () => `${leaderHeadSha}\n`,
   );
   // git fetch — succeed silently.
   on(
@@ -182,10 +184,11 @@ function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
     (args) => args[0] === 'checkout',
     () => '',
   );
-  // Worker seeds start in the leader history. Distinct mock SHAs have no known ancestry.
+  // Workers start at the leader tip. Later mock commits have no known ancestry.
   on(
     (args) => args[0] === 'merge-base' && args[1] === '--is-ancestor',
-    (args) => args[3] === args[4] || args[4] === `refs/heads/${leaderBranch}` ? '' : { throwStatus: 1 },
+    (args) => args[3] === args[4] || (args[3] === leaderHeadSha && args[4] === `refs/heads/${leaderBranch}`)
+      ? '' : { throwStatus: 1 },
   );
   // git merge-base
   on(
@@ -370,8 +373,7 @@ describe('commit watcher + auto-merge', () => {
       const cfg = defaultConfig(repoRoot);
       defaultHappyPath(repoRoot, cfg.leaderBranch);
 
-      // Seed: worker branch HEAD reads as sha-A initially, then sha-B on the
-      // next call.
+      // The worker starts at the leader tip and then makes its own commit.
       const workerName = 'alice';
       const branchName = `omc-team/demo-team/${sanitizeName(workerName)}`;
       let revParseCount = 0;
@@ -379,7 +381,7 @@ describe('commit watcher + auto-merge', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
         () => {
           revParseCount += 1;
-          return revParseCount === 1 ? 'sha-A\n' : 'sha-B\n';
+          return revParseCount === 1 ? `${leaderHeadSha}\n` : 'sha-B\n';
         },
       );
       // merge-tree returns clean (exit 0).
@@ -418,7 +420,7 @@ describe('commit watcher + auto-merge', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
         () => {
           revParseCount += 1;
-          return revParseCount === 1 ? 'seed-sha\n' : 'next-sha\n';
+          return revParseCount === 1 ? `${leaderHeadSha}\n` : 'next-sha\n';
         },
       );
       on(
@@ -463,14 +465,14 @@ describe('commit watcher + auto-merge', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
         () => {
           aCount += 1;
-          return aCount === 1 ? 'a-sha-0\n' : 'a-sha-1\n';
+          return aCount === 1 ? `${leaderHeadSha}\n` : 'a-sha-1\n';
         },
       );
       on(
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
         () => {
           // Bob never advances — stays at the same sha.
-          return 'b-sha-0\n';
+          return `${leaderHeadSha}\n`;
         },
       );
       on(
@@ -513,7 +515,7 @@ describe('commit watcher + auto-merge', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
         () => {
           count += 1;
-          return count === 1 ? 'sha-A\n' : 'sha-B\n';
+          return count === 1 ? `${leaderHeadSha}\n` : 'sha-B\n';
         },
       );
       on(
@@ -553,14 +555,14 @@ describe('commit watcher + auto-merge', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
         () => {
           aCount += 1;
-          return aCount === 1 ? 'a-0\n' : 'a-1\n';
+          return aCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
         },
       );
       on(
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
         () => {
           bCount += 1;
-          return bCount === 1 ? 'b-0\n' : 'b-1\n';
+          return bCount === 1 ? `${leaderHeadSha}\n` : 'b-1\n';
         },
       );
       on(
@@ -605,7 +607,7 @@ describe('commit watcher + auto-merge', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
         () => {
           count += 1;
-          return count === 1 ? 'old\n' : 'new\n';
+          return count === 1 ? `${leaderHeadSha}\n` : 'new\n';
         },
       );
       // merge-tree returns conflict (exit 1 with stdout listing CONFLICT).
@@ -714,12 +716,12 @@ describe('M1 existing-rebase short-circuit', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
         () => {
           aCount += 1;
-          return aCount === 1 ? 'a-0\n' : 'a-1\n';
+          return aCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
         },
       );
       on(
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
-        () => 'b-0\n',
+        () => `${leaderHeadSha}\n`,
       );
       on(
         (args) => args[0] === 'merge-tree',
@@ -789,12 +791,12 @@ describe('rebase conflict report', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
         () => {
           aCount += 1;
-          return aCount === 1 ? 'a-0\n' : 'a-1\n';
+          return aCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
         },
       );
       on(
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
-        () => 'b-0\n',
+        () => `${leaderHeadSha}\n`,
       );
       on((args) => args[0] === 'merge-tree', () => '');
       on(
@@ -876,12 +878,12 @@ describe('M4 dirty-tree audit', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
         () => {
           aCount += 1;
-          return aCount === 1 ? 'a-0\n' : 'a-1\n';
+          return aCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
         },
       );
       on(
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
-        () => 'b-0\n',
+        () => `${leaderHeadSha}\n`,
       );
       on(
         (args) => args[0] === 'merge-tree',
@@ -1073,7 +1075,7 @@ describe('drainAndStop', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
         () => {
           count += 1;
-          return count === 1 ? 'old\n' : 'new\n';
+          return count === 1 ? `${leaderHeadSha}\n` : 'new\n';
         },
       );
       on(
@@ -1151,7 +1153,7 @@ describe('worker registration', () => {
 
       on(
         (args) => args[0] === 'rev-parse' && args[1].startsWith('refs/heads/omc-team'),
-        () => 'sha\n',
+        () => `${leaderHeadSha}\n`,
       );
 
       const handle = await startMergeOrchestrator(cfg);
@@ -1173,7 +1175,7 @@ describe('worker registration', () => {
 
       on(
         (args) => args[0] === 'rev-parse' && args[1].startsWith('refs/heads/omc-team'),
-        () => 'sha\n',
+        () => `${leaderHeadSha}\n`,
       );
 
       const handle = await startMergeOrchestrator(cfg);
@@ -1208,12 +1210,12 @@ describe('drainAndStop suppresses fan-out rebase', () => {
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
         () => {
           aliceCount += 1;
-          return aliceCount === 1 ? 'a-0\n' : 'a-1\n';
+          return aliceCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
         },
       );
       on(
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
-        () => 'b-0\n',
+        () => `${leaderHeadSha}\n`,
       );
       on(
         (args) => args[0] === 'merge-tree',
