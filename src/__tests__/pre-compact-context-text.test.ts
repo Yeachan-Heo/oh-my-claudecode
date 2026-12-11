@@ -10,6 +10,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 
 const SANITIZER = '../../scripts/lib/context-text-sanitize.mjs';
 const SWITCH = 'OMC_CONTEXT_TEXT_SANITIZE';
+const SESSION_ID = 'session-text';
 const RTL = String.fromCodePoint(0x202E);
 // Text with line breaks, a bidi override and envelope tags, longer than the limit of 500 characters.
 const hostile = (start: string): string =>
@@ -25,7 +26,7 @@ let project = '';
 beforeAll(() => {
   project = mkdtempSync(join(tmpdir(), 'pre-compact-context-text-'));
   execFileSync('git', ['init', '-q'], { cwd: project });
-  const state = join(project, '.omc', 'state');
+  const state = join(project, '.omc', 'state', 'sessions', SESSION_ID);
   mkdirSync(state, { recursive: true });
   writeFileSync(join(state, 'autopilot-state.json'), JSON.stringify({ active: true, phase: 'execution', originalIdea: IDEA }));
   writeFileSync(join(state, 'ralph-state.json'), JSON.stringify({ active: true, iteration: 2, prompt: PROMPT }));
@@ -53,7 +54,7 @@ async function summaryWith(value: string | undefined): Promise<string> {
   vi.stubEnv(SWITCH, value);
   const { processPreCompact } = await import('../hooks/pre-compact/index.js');
   const out = await processPreCompact({
-    session_id: 'session-text',
+    session_id: SESSION_ID,
     transcript_path: join(project, 'transcript.jsonl'),
     cwd: project,
     permission_mode: 'default',
