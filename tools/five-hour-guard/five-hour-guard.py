@@ -566,6 +566,22 @@ def path_entries(text):
     return [msys_drive(d) for d in text.split(':')]
 
 
+def canon_name(name):
+    """The name of a variable as the scan keeps it: on Windows the names are case-insensitive, so every spelling of PATH (`Path`, `path`) is PATH; elsewhere the name is unchanged (on POSIX `Path` and `PATH` are two variables)."""
+    return 'PATH' if os.name == 'nt' and name.upper() == 'PATH' else name
+
+
+def hook_env(env):
+    """The `env` of settings.json as command_programs reads it: each name that is a shell name, with a list of its values. The PATH is settings_path of its
+    value. Each spelling that canon_name takes for PATH joins that PATH, so a PATH written as Path on Windows is the PATH of the hook too."""
+    found = {}
+    for k, v in (env.items() if isinstance(env, dict) else []):
+        if isinstance(k, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k) and isinstance(v, str):
+            name = canon_name(k)
+            found.setdefault(name, []).append(settings_path(v) if name == 'PATH' else v)
+    return found
+
+
 def settings_path(text):
     """The PATH that settings.json gives, in the form path_entries reads. On Windows its entries are split at os.pathsep (';', the form the system
     writes), and each drive entry with a separator after the drive is written as /c/... as the shell writes it in the text of a command.
@@ -1242,8 +1258,9 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         for word in words:
             name, equals, value = word.partition('=')
             if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
-                if own_value(name, value) not in assigned.setdefault(name, []):
-                    assigned[name].append(own_value(name, value))
+                variable = canon_name(name)   # (a NAME=value word of the command sets the variable that the name is: Path is PATH on Windows)
+                if own_value(name, value) not in assigned.setdefault(variable, []):
+                    assigned[variable].append(own_value(name, value))
     for words in simple:
         for word in words:
             for m in PARAMETER.finditer(word):
@@ -1402,7 +1419,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             if re.search(r'[ \t\n]', word) and not is_operator(word):   # (the blanks of the lexer, and a new line inside quotes; a carriage return is a character of a word, not a blank, so a word that holds one is read as a word; a newline outside quotes is an operator: not a command to read)
                 if depth >= 2:
                     raise ScanIncomplete('quoted commands nested too deeply to scan')
-                here_names = {w.partition('=')[0] for w in words if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL)}   # the quoted command gets what is set for the whole command and what stands in front of it in its own simple command (`env A=x sh -c '...'`)
+                here_names = {canon_name(w.partition('=')[0]) for w in words if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL)}   # the quoted command gets what is set for the whole command and what stands in front of it in its own simple command (`env A=x sh -c '...'`)
                 found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines) if t not in found]
             names = set()   # the names that this word can have as the program: the program word (every name of it, see program_names); a word after it that may be a program too: on a known PATH every word with no directory part and no option (an operand of a wrapper, or any argument: a stated over-approximation), and on a PATH that is not known or none, the words after a wrapper of OPERAND_RUNNERS (`{env,x} audit`); a redirection and its file are no name
             known = path_known(path_values, path_unknown, settled_at[k][index])
@@ -1491,8 +1508,7 @@ def registered_runtime_files():
         with open(SETTINGS or default_settings(), encoding='utf-8') as f:
             data = load_json(f)
         entries = command_hooks(data.get('hooks', {}).get('PreToolUse', []))
-        env = data.get('env')   # the top-level env of settings.json reaches the hook processes, not this one: its values are values of the parameters of the commands
-        env = {k: [settings_path(v) if k == 'PATH' else v] for k, v in env.items() if isinstance(k, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k) and isinstance(v, str)} if isinstance(env, dict) else {}
+        env = hook_env(data.get('env'))   # the top-level env of settings.json reaches the hook processes, not this one: its values are values of the parameters of the commands
         SCANNED[0] = True   # the document was read and has the shape of a settings file: what the scan below finds is what it holds
         generated = [t for t in command_tokens(ENTRY.entry_command(PAUSE_FILE, BUNDLED_HOOK, sys.executable, hook_log_setting())) if not is_operator(t)]
         own_text = lambda command: ' '.join(w for w in re.findall(r'\S+', command) if w.strip('\'"') not in generated)   # the entry without the words the guard generates: its own paths name no file that the session may run
