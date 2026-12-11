@@ -2013,6 +2013,23 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(other.status, `${other.stdout}${other.stderr}`).toBe(0);
   });
 
+  it.skipIf(!IS_WINDOWS)('DIAG cd variants', () => {
+    const rows: string[] = [];
+    for (const form of ['msys', 'drive']) for (const quoted of [false, true]) for (const exists of [true, false]) {
+      const f = fixture(`diag-${form}-${quoted}-${exists}`, { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+      const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+      const dir = form === 'msys' ? `/${f.dir[0].toLowerCase()}${f.dir.slice(2)}` : f.dir;
+      const cd = quoted ? `cd "${dir}"` : `cd ${dir}`;
+      const command = `${cd} && node ./state.json --check`;
+      if (exists) writeFileSync(f.state, '{}\n', 'utf8');
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      const r = runSync(GUARD, ['--config', f.cfg, '--once']);
+      rows.push(`${form} quoted=${quoted} exists=${exists}: status ${r.status} :: ${(r.stdout + r.stderr).replace(/\s+/g, ' ').slice(-330)}`);
+    }
+    throw new Error('DIAGROWS\n' + rows.join('\n'));
+  });
+
   it.skipIf(!IS_WINDOWS)('on Windows a cd to a Git Bash drive path (/c/...) names the directory of the state file: a relative program after it that is the state file is a collision, as with a drive letter', () => {
     const f = fixture('msys-cd-collision', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
