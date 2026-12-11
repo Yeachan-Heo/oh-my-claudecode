@@ -779,7 +779,7 @@ def word_files(word, directories, named=()):
     if os.sep in word or (os.altsep and os.altsep in word):
         found = [word]
         for path in [word] + ([] if os.path.isabs(word) else [os.path.join(d, word) for d in named]):
-            if path != word and os.path.lexists(path):
+            if path != word:   # (a relative word after a directory that the command names is that file in it whether or not it exists yet: a file of the guard that is not written yet is refused as the same path written absolutely)
                 found.append(path)
             if pattern:
                 found += list(itertools.islice(glob.iglob(path), cap))
