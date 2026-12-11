@@ -659,7 +659,18 @@ export async function startMergeOrchestrator(
 
         if (status === 'eligible') {
           await logEvent({ type: 'merge_attempted', worker: entry.workerName, data: { targetSha: workerSha } });
-          if (!canProcess(entry, deadline)) return 'drain-timeout';
+          if (!tipsMatch(entry, tips) || gitOutput(mergerPath, 'symbolic-ref', '--quiet', 'HEAD') !== leaderRef) {
+            return 'worker-base-unknown';
+          }
+        }
+        if (!canProcess(entry, deadline)) return 'drain-timeout';
+
+        // The conflict preview reads attributes from the merger worktree.
+        if (status === 'eligible') {
+          gitOutput(mergerPath, 'reset', '--hard', leaderRef);
+        } else {
+          // Refresh the scratch index and files without writing the shared leader ref.
+          gitOutput(mergerPath, 'read-tree', '--reset', '-u', tips.leaderSha);
         }
 
         // Check the same commits even for unknown work, so drain can hand off actual conflicts.
@@ -681,10 +692,8 @@ export async function startMergeOrchestrator(
           return 'worker-base-unknown';
         }
         if (!canProcess(entry, deadline)) return 'drain-timeout';
-        gitOutput(mergerPath, 'reset', '--hard', leaderRef);
 
         // Checkout can run a hook. Check the worker phase again at the actual merge.
-        if (!canProcess(entry, deadline)) return 'drain-timeout';
         const result = mergeWorkerBranch(entry.workerBranch, config.leaderBranch, mergerPath, {
           ...tips,
           canMerge: () => !isHookPaused(wtPath) && !rebaseStateDir(wtPath)

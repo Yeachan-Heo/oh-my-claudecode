@@ -196,6 +196,39 @@ describe('M6: restart recovery', () => {
     expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
   });
 
+  it.each(['poll', 'drain', 'restart'])('uses the current leader merge attributes during %s', async (mode) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const initial = await start();
+    await initial.registerWorker(worker.name);
+    if (mode === 'restart') expect(await drain(initial)).toEqual({ unmerged: [] });
+
+    const workerSha = await fixture.commitFile(worker.name, 'README.md', '# worker edit\n');
+    commit(repoRoot, 'README.md', '# leader edit\n');
+    const leaderSha = commit(repoRoot, '.gitattributes', 'README.md merge=ours\n');
+    expect(ancestryStatus(workerSha)).toBe(1);
+
+    if (mode === 'restart') {
+      const restarted = await start();
+      await restarted.registerWorker(worker.name);
+      expect(await drain(restarted)).toEqual({
+        unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+      });
+      expect(fixture.getBranchSha(leaderBranch)).toBe(leaderSha);
+      expect(fixture.getBranchSha(worker.branch)).toBe(workerSha);
+      expect(ancestryStatus(workerSha)).toBe(1);
+      return;
+    }
+
+    if (mode === 'poll') {
+      await initial.pollOnce();
+      expect(ancestryStatus(workerSha)).toBe(0);
+    }
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(workerSha)).toBe(0);
+    expect(git(repoRoot, 'show', `${leaderBranch}:README.md`)).toBe('# leader edit');
+  });
+
   it.each(['current', 'stale'])('skips a repeated merge with a %s observation on disk', async (state) => {
     const initial = await start();
     await initial.registerWorker('worker-1');
