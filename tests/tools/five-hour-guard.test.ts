@@ -2305,6 +2305,22 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(readText(audit), 'the program is intact').toBe(program);
   });
 
+  it.skipIf(!IS_WINDOWS)('on Windows the PATH of settings.json under the spelling Path (the one Windows writes) is the PATH of the hook as well: a bare program that a file of the guard in one of its directories names is the same file, as with PATH', () => {
+    const f = fixture('win-path-key-spelling', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const dir = join(f.dir, 'hooks');
+    mkdirSync(dir);
+    const audit = join(dir, 'audit');
+    const program = '# the program of another hook\n';
+    writeFileSync(audit, program, 'utf8');
+    const native = dir.replace(/\//g, String.fromCharCode(92));
+    writeFileSync(f.settings, JSON.stringify({ env: { Path: native }, hooks: { PreToolUse: [guardEntry(f), { matcher: 'Bash', hooks: [{ type: 'command', command: 'audit' }] }] } }), 'utf8');
+    writeConfig(f, { state_file: audit });
+    const r = runSync(GUARD, guardArgs(f, ['--once']));
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr, 'the Path key gives the PATH of the hook, so the directory holds the file of the guard').toMatch(/are the same file/);
+    expect(readText(audit), 'the program is intact').toBe(program);
+  });
+
   it.skipIf(!IS_WINDOWS)('on Windows a PATH in the form Git Bash writes (/c/...) is read as the drive, and an entry of the MSYS tree (/usr/bin) makes the PATH unknown: a file of the guard named by a bare word is refused where the directory of the drive holds it before the program, and not read past where the PATH is unknown', () => {
     const f = fixture('win-msys-path', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     // the directory of the test in the form the shell writes it on Windows: /c/... (the drive letter is the one of the test directory)
