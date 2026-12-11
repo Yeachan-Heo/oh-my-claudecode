@@ -696,6 +696,8 @@ export async function startMergeOrchestrator(
           return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
         }
 
+        // A post-merge hook can undo the merge before Git returns.
+        entry.baseSha = undefined;
         const mergedLeaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
         if (!isAncestor(workerSha, mergedLeaderSha)) return 'worker-base-unknown';
         entry.baseSha = workerSha;

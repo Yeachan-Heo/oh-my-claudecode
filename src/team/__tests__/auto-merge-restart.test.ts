@@ -41,9 +41,9 @@ describe('M6: restart recovery', () => {
     return result;
   }
 
-  function ancestryStatus(sha: string): number | null {
+  function ancestryStatus(sha: string, descendant = `refs/heads/${fixture.leaderBranch}`): number | null {
     return spawnSync('git', [
-      'merge-base', '--is-ancestor', sha, `refs/heads/${fixture.leaderBranch}`,
+      'merge-base', '--is-ancestor', sha, descendant,
     ], { cwd: fixture.repoRoot }).status;
   }
 
@@ -66,11 +66,13 @@ describe('M6: restart recovery', () => {
     return JSON.parse(readFileSync(persistedPath, 'utf-8')) as { lastShas: Record<string, string> };
   }
 
-  function installCheckoutHook(command: string) {
+  function installGitHook(name: string, command: string): string {
     const hooks = join(config.repoRoot, 'fixture-hooks');
     mkdirSync(hooks);
     git(config.repoRoot, 'config', 'core.hooksPath', hooks);
-    writeFileSync(join(hooks, 'post-checkout'), ['#!/bin/sh', command, 'exit 0', ''].join('\n'), { mode: 0o755 });
+    const path = join(hooks, name);
+    writeFileSync(path, ['#!/bin/sh', command, 'exit 0', ''].join('\n'), { mode: 0o755 });
+    return path;
   }
 
   beforeEach(async () => {
@@ -557,7 +559,7 @@ describe('M6: restart recovery', () => {
     const replacement = commit(worker.worktreePath, 'replacement.txt', 'moved worker ref\n');
     git(worker.worktreePath, 'checkout', worker.branch);
     const branchRef = 'refs/heads/' + worker.branch;
-    installCheckoutHook(['git update-ref', branchRef, replacement, observed].join(' '));
+    installGitHook('post-checkout', ['git update-ref', branchRef, replacement, observed].join(' '));
 
     await handle.pollOnce();
     expect(fixture.getBranchSha(worker.branch)).toBe(replacement);
@@ -582,7 +584,7 @@ describe('M6: restart recovery', () => {
     const handle = await start();
     await handle.registerWorker(worker.workerName);
     const sha = commit(worker.path, 'worker.txt', 'worker work\n');
-    installCheckoutHook('git reset --hard ' + reset);
+    installGitHook('post-checkout', 'git reset --hard ' + reset);
 
     expect(await drain(handle)).toEqual({
       unmerged: [{ workerName: worker.workerName, reason: 'worker-base-unknown' }],
@@ -591,6 +593,67 @@ describe('M6: restart recovery', () => {
     expect(fixture.getBranchSha(worker.branch)).toBe(sha);
     expect(ancestryStatus(base)).toBe(1);
     expect(ancestryStatus(sha)).toBe(1);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it.each([
+    { phase: 'pause marker', reason: 'worker-base-unknown' },
+    { phase: 'apply rebase', reason: 'rebase-in-progress' },
+  ])('holds worker work when a $phase starts during the merger checkout', async ({ phase, reason }) => {
+    const [worker, other] = fixture.workers;
+    const leader = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'README.md', '# pending worker edit\n');
+    vi.stubEnv('OMC_TEST_CHECKOUT_WORKER_PATH', worker.worktreePath);
+
+    if (phase === 'pause marker') {
+      installGitHook('post-checkout', ': > "$OMC_TEST_CHECKOUT_WORKER_PATH/.hook-paused"');
+    } else {
+      const onto = await fixture.commitFile(other.name, 'README.md', '# conflicting rebase target\n');
+      installGitHook('post-checkout', [
+        'unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX',
+        'git -c core.hooksPath="$0.no-hooks" -C "$OMC_TEST_CHECKOUT_WORKER_PATH" rebase --apply ' + onto,
+      ].join('\n'));
+    }
+
+    const result = await drain(handle);
+    if (phase === 'pause marker') {
+      expect(existsSync(join(worker.worktreePath, '.hook-paused'))).toBe(true);
+    } else {
+      expect(git(worker.worktreePath, 'status', '--porcelain')).toMatch(/^UU README\.md$/m);
+    }
+    expect(result).toEqual({ unmerged: [{ workerName: worker.name, reason }] });
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(leader);
+    expect(fixture.getBranchSha(worker.branch)).toBe(sha);
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('keeps a merge reversed by a post-merge hook pending through poll and drain', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'discarded.txt', 'worker work withdrawn from the leader\n');
+    const hook = installGitHook('post-merge', [
+      'if test ! -f "$0.merged"; then',
+      '  git rev-parse HEAD > "$0.merged"',
+      '  git reset --hard ' + reset,
+      'fi',
+    ].join('\n'));
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha, readFileSync(hook + '.merged', 'utf-8').trim())).toBe(0);
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(reset);
+
+    await handle.pollOnce();
+    const result = await drain(handle);
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(reset);
+    expect(fixture.getBranchSha(worker.branch)).toBe(sha);
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(result).toEqual({ unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }] });
+    expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 });
