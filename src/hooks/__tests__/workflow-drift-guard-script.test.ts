@@ -431,6 +431,7 @@ describe('workflow-drift-guard Stop hook', () => {
     '문제의 일부를 해결했습니다. 나머지는 이어서 하겠습니다.',
     '완료했나요?',
     '고쳤어요?',
+    '**고쳤어요**?',
     '미완료.',
     '못 고쳤습니다. 원인을 더 찾겠습니다.',
     '못 **고쳤습니다**. 원인을 더 찾겠습니다.',
@@ -443,5 +444,23 @@ describe('workflow-drift-guard Stop hook', () => {
     writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
 
     expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }));
+  });
+
+  it('checks a Korean claim after long underscore rule lines well within the hook timeout', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+    const rule = '_'.repeat(120);
+    const env = { ...process.env };
+    delete env.DISABLE_OMC;
+    delete env.OMC_SKIP_HOOKS;
+
+    const output = execFileSync(process.execPath, [SCRIPT], {
+      input: JSON.stringify({ hook_event_name: 'Stop', last_assistant_message: `${rule}\n\n${rule}\n\n고쳤습니다.`, cwd }),
+      encoding: 'utf8',
+      env,
+      timeout: 2500,
+    });
+
+    expect((JSON.parse(output) as GuardResult).decision).toBe('block');
   });
 });
