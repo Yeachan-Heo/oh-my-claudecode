@@ -7355,7 +7355,11 @@ export async function startTeamV2(
         // when autoMerge is on, so worker branches exist). A single failed
         // registration makes the auto-merge contract unsafe, so fail loudly.
         for (const w of workersInfo) {
-          await orchestrator.registerWorker(w.name);
+          const worktree = workerWorktrees.get(w.name);
+          await orchestrator.registerWorker(
+            w.name,
+            worktree?.created ? worktree.baseCommit : undefined,
+          );
         }
       } catch (orchErr) {
         await stopTeamCadence(sanitized);
