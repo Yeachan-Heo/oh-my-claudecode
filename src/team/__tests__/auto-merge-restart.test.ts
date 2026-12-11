@@ -22,7 +22,8 @@ import {
   type OrchestratorHandle,
 } from '../merge-orchestrator.js';
 import { atomicWriteJson } from '../fs-utils.js';
-import { createWorkerWorktree } from '../git-worktree.js';
+import { createWorkerWorktree, ensureWorkerWorktree, type WorktreeInfo } from '../git-worktree.js';
+import { pauseHookViaSentinel } from '../worker-commit-cadence.js';
 
 describe('M6: restart recovery', () => {
   let fixture: GitFixture;
@@ -70,6 +71,34 @@ describe('M6: restart recovery', () => {
     execFileSync('git', ['reset', '--hard', resetSha], { cwd: repoRoot, stdio: 'pipe' });
     expect(ancestryStatus(discardedSha)).toBe(1);
     return { worker, resetSha, discardedSha };
+  }
+
+  function reuseLegacyWorker(worker: WorktreeInfo) {
+    const { repoRoot, leaderBranch, teamName } = config;
+    const statePath = join(repoRoot, '.omc', 'state');
+    const nativePath = join(statePath, 'team', teamName, 'worktrees.json');
+    const entries = JSON.parse(readFileSync(nativePath, 'utf-8')) as WorktreeInfo[];
+    atomicWriteJson(nativePath, entries.filter((entry) => entry.workerName !== worker.workerName));
+    atomicWriteJson(join(statePath, 'team-bridge', teamName, 'worktrees.json'), [{ ...worker, baseCommit: undefined }]);
+
+    const reused = ensureWorkerWorktree(teamName, worker.workerName, repoRoot, { mode: 'named', baseRef: leaderBranch });
+    expect(reused).toMatchObject({ reused: true, path: worker.path });
+    expect(reused?.baseCommit).toBeUndefined();
+  }
+
+  async function createLegacyWorkWithoutBaseline() {
+    const { worker, discardedSha } = await createWorkerBeforeLeaderReset();
+    reuseLegacyWorker(worker);
+    writeFileSync(join(worker.path, 'legacy-work.txt'), 'legacy worker result\n');
+    execFileSync('git', ['add', '--', 'legacy-work.txt'], { cwd: worker.path, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'Legacy worker result'], { cwd: worker.path, stdio: 'pipe' });
+    const workerSha = fixture.getBranchSha(worker.branch);
+    const workerRef = `refs/heads/${worker.branch}`;
+    execFileSync('git', ['reflog', 'delete', `${workerRef}@{1}`], { cwd: config.repoRoot, stdio: 'pipe' });
+    expect(execFileSync('git', ['reflog', 'show', '--format=%H', workerRef], {
+      cwd: config.repoRoot, encoding: 'utf-8',
+    }).trim()).toBe(workerSha);
+    return { worker, workerSha, discardedSha };
   }
 
   async function prepareInheritedWorker() {
@@ -284,6 +313,86 @@ describe('M6: restart recovery', () => {
     },
   );
 
+  it('keeps the leader reset for a reused legacy worktree with a creation reflog', async () => {
+    const { worker, resetSha, discardedSha } = await createWorkerBeforeLeaderReset();
+    reuseLegacyWorker(worker);
+    execFileSync('git', ['config', 'grep.patternType', 'fixed'], { cwd: config.repoRoot, stdio: 'pipe' });
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.workerName);
+    await restarted.pollOnce();
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(resetSha);
+    expect(fixture.getBranchSha(worker.branch)).toBe(discardedSha);
+    expect(ancestryStatus(discardedSha)).toBe(1);
+  });
+
+  it('leaves legacy work without a creation baseline for manual integration', async () => {
+    const { worker, workerSha, discardedSha } = await createLegacyWorkWithoutBaseline();
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.workerName);
+    await restarted.registerWorker('worker-1');
+    const otherSha = await fixture.commitFile('worker-1', 'other-work.txt', 'worker result with known history\n');
+    await restarted.pollOnce();
+
+    expect(ancestryStatus(discardedSha)).toBe(1);
+    expect(ancestryStatus(otherSha)).toBe(0);
+    expect(await drain(restarted)).toEqual({ unmerged: [{ workerName: worker.workerName, reason: 'worker-base-unknown' }] });
+    expect(ancestryStatus(discardedSha)).toBe(1);
+    expect(ancestryStatus(workerSha)).toBe(1);
+    expect(fixture.getBranchSha(worker.branch)).toBe(workerSha);
+    expect(existsSync(join(worker.path, 'legacy-work.txt'))).toBe(true);
+  });
+
+  it('holds legacy work after aborting a recovered rebase with no known baseline', async () => {
+    const { worker, workerSha, discardedSha } = await createLegacyWorkWithoutBaseline();
+    const { repoRoot, leaderBranch } = config;
+    const resetSha = fixture.getBranchSha(leaderBranch);
+    writeFileSync(join(repoRoot, 'legacy-work.txt'), 'competing leader change\n');
+    execFileSync('git', ['add', '--', 'legacy-work.txt'], { cwd: repoRoot, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'Competing leader change'], { cwd: repoRoot, stdio: 'pipe' });
+    await pauseHookViaSentinel(worker.path);
+    expect(spawnSync('git', ['rebase', leaderBranch], { cwd: worker.path }).status).toBe(1);
+    expect(execFileSync('git', ['status', '--porcelain'], { cwd: worker.path, encoding: 'utf-8' }))
+      .toMatch(/^AA legacy-work\.txt$/m);
+    atomicWriteJson(persistedPath, { lastShas: { [worker.workerName]: workerSha } });
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.workerName);
+    execFileSync('git', ['reset', '--hard', resetSha], { cwd: repoRoot, stdio: 'pipe' });
+    execFileSync('git', ['rebase', '--abort'], { cwd: worker.path, stdio: 'pipe' });
+
+    expect(await drain(restarted)).toEqual({ unmerged: [{ workerName: worker.workerName, reason: 'worker-base-unknown' }] });
+    expect(fixture.getBranchSha(leaderBranch)).toBe(resetSha);
+    expect(fixture.getBranchSha(worker.branch)).toBe(workerSha);
+    expect(ancestryStatus(workerSha)).toBe(1);
+    expect(ancestryStatus(discardedSha)).toBe(1);
+  });
+
+  it.each(['poll', 'drain', 'registration'])('resumes legacy auto-merge after %s observes a manual merge', async (operation) => {
+    const { worker, workerSha } = await createLegacyWorkWithoutBaseline();
+    const initial = await start();
+    if (operation !== 'registration') await initial.registerWorker(worker.workerName);
+    execFileSync('git', ['merge', '--ff-only', worker.branch], { cwd: config.repoRoot, stdio: 'pipe' });
+    expect(ancestryStatus(workerSha)).toBe(0);
+
+    if (operation === 'poll') await initial.pollOnce();
+    if (operation === 'drain') expect(await drain(initial)).toEqual({ unmerged: [] });
+    if (operation === 'registration') await initial.registerWorker(worker.workerName);
+    expect(JSON.parse(readFileSync(persistedPath, 'utf-8')).inheritedShas?.[worker.workerName]).toBe(workerSha);
+    if (operation !== 'drain') expect(await drain(initial)).toEqual({ unmerged: [] });
+
+    writeFileSync(join(worker.path, 'legacy-work.txt'), 'next legacy worker result\n');
+    execFileSync('git', ['commit', '-m', 'Next legacy work', '--', 'legacy-work.txt'], { cwd: worker.path, stdio: 'pipe' });
+    const nextSha = fixture.getBranchSha(worker.branch);
+    const restarted = await start();
+    await restarted.registerWorker(worker.workerName);
+    await restarted.pollOnce();
+    expect(ancestryStatus(nextSha)).toBe(0);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+  });
+
   it('drains worker work beyond its recorded base after a leader reset', async () => {
     const { worker } = await createWorkerBeforeLeaderReset();
     writeFileSync(join(worker.path, 'worker.txt'), 'worker result\n');
@@ -496,9 +605,22 @@ describe('M6: restart recovery', () => {
     expect(events()).not.toContainEqual(expect.objectContaining({
       type: 'merge_attempted', worker: worker.workerName,
     }));
-    await restarted.unregisterWorker(worker.workerName);
-    expect(JSON.parse(readFileSync(persistedPath, 'utf-8')).inheritedShas ?? {})
-      .not.toHaveProperty(worker.workerName);
+  });
+
+  it('keeps the leader reset after unregistering and reusing an inherited worker', async () => {
+    const { repoRoot, leaderBranch, teamName } = config;
+    config = { ...config, serviceGeneration: 1, serviceAttemptId: 'reuse-inherited-worker' };
+    const { initial, worker, resetSha, inheritedSha, discardedSha } = await prepareInheritedWorker();
+    await initial.unregisterWorker(worker.workerName);
+    execFileSync('git', ['reset', '--hard', resetSha], { cwd: repoRoot, stdio: 'pipe' });
+    const reused = ensureWorkerWorktree(teamName, worker.workerName, repoRoot, { mode: 'named', baseRef: leaderBranch });
+    expect(reused).toMatchObject({ reused: true, path: worker.path });
+
+    await initial.registerWorker(worker.workerName);
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+    expect(fixture.getBranchSha(leaderBranch)).toBe(resetSha);
+    expect(fixture.getBranchSha(worker.branch)).toBe(inheritedSha);
+    expect(ancestryStatus(discardedSha)).toBe(1);
   });
 
   async function preparePausedRebase() {

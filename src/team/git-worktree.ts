@@ -698,7 +698,7 @@ export function listTeamWorktrees(
   return readMetadata(repoRoot, teamName);
 }
 
-/** Read a named worker's recorded base, preferring native metadata. */
+/** Read a named worker's creation base from metadata or Git's creation record. */
 export function getWorkerWorktreeBaseCommit(
   teamName: string,
   repoRoot: string,
@@ -706,7 +706,16 @@ export function getWorkerWorktreeBaseCommit(
   branch: string,
 ): string | undefined {
   const { entries } = readWorktreeMetadata([getLegacyMetadataPath(repoRoot, teamName), getMetadataPath(repoRoot, teamName)]);
-  return entries.find((entry) => entry.workerName === workerName && entry.branch === branch)?.baseCommit;
+  const recordedBase = entries.find((entry) => entry.workerName === workerName && entry.branch === branch)?.baseCommit;
+  if (recordedBase) return recordedBase;
+  try {
+    return git(repoRoot, [
+      'reflog', 'show', '-1', '--no-show-signature', '--format=%H', '--basic-regexp',
+      '--grep-reflog=^branch: Created from ', `refs/heads/${branch}`, '--',
+    ]) || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 

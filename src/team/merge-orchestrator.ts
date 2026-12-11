@@ -442,6 +442,10 @@ export async function startMergeOrchestrator(
     return typeof saved === 'string' ? [saved] : saved ?? [];
   }
 
+  function hasKnownWorkerBase(entry: WorkerEntry): boolean {
+    return Boolean(entry.baseCommit || inheritedBasesFor(entry.workerName).length > 0);
+  }
+
   function isWorkerBaseline(sha: string, baseCommit: string | undefined, inheritedBases: readonly string[]): boolean {
     if (!sha) return false;
     return sha === baseCommit || inheritedBases.includes(sha)
@@ -458,11 +462,29 @@ export async function startMergeOrchestrator(
     return true;
   }
 
+  function recordIntegratedWorkerBase(entry: WorkerEntry, liveSha: string): boolean {
+    if (!liveSha || hasKnownWorkerBase(entry) || !ownsService() || workers.get(entry.workerName) !== entry) return false;
+    if (!isAncestor(liveSha, leaderRef)) return false;
+    entry.lastObservedSha = liveSha;
+    entry.lastMergedSha = liveSha;
+    rememberInheritedBase(entry, liveSha);
+    try {
+      persistState();
+    } catch {
+      // Best-effort persistence.
+    }
+    return true;
+  }
+
   function recordInheritedBase(entry: WorkerEntry): void {
     if (!ownsService() || workers.get(entry.workerName) !== entry) return;
     try {
       const workerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
       if (!workerSha) return;
+      if (!hasKnownWorkerBase(entry)) {
+        recordIntegratedWorkerBase(entry, workerSha);
+        return;
+      }
       const sharedSha = execFileSync('git', ['merge-base', '--', workerSha, leaderRef], {
         cwd: config.repoRoot,
         encoding: 'utf-8',
@@ -485,7 +507,7 @@ export async function startMergeOrchestrator(
 
   async function fanOutRebase(triggeringWorker: string): Promise<void> {
     for (const other of workers.values()) {
-      if (other.workerName === triggeringWorker) continue;
+      if (other.workerName === triggeringWorker || !hasKnownWorkerBase(other)) continue;
       const wtPath = other.workerWorktreePath;
 
       // M1: existing rebase short-circuit.
@@ -593,10 +615,20 @@ export async function startMergeOrchestrator(
     }
   }
 
-  async function attemptMergeForWorker(entry: WorkerEntry): Promise<void> {
-    await mutex(async () => {
+  async function attemptMergeForWorker(entry: WorkerEntry): Promise<'worker-base-unknown' | void> {
+    return mutex(async () => {
       // Snapshot the SHA at the time the lock is taken — this is the merge target.
       const targetSha = entry.lastObservedSha;
+      if (!hasKnownWorkerBase(entry)) {
+        try {
+          const liveSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
+          if (liveSha === targetSha && recordIntegratedWorkerBase(entry, liveSha)) return;
+        } catch {
+          // A missing worker ref cannot establish a baseline.
+        }
+        return 'worker-base-unknown';
+      }
+
       await appendEvent(config.repoRoot, config.teamName, {
         type: 'merge_attempted',
         worker: entry.workerName,
@@ -765,6 +797,9 @@ export async function startMergeOrchestrator(
             reason: `merge_threw:${reason}`,
           });
         }
+      } else if (currentSha) {
+        // A manual merge can make an unchanged legacy tip safe to use as a baseline.
+        recordIntegratedWorkerBase(entry, currentSha);
       }
     }
   }
@@ -829,15 +864,16 @@ export async function startMergeOrchestrator(
       const baseCommit = getWorkerWorktreeBaseCommit(config.teamName, config.repoRoot, workerName, workerBranch);
       const inheritedBases = inheritedBasesFor(workerName);
       const savedSha = persisted.lastShas[workerName] ?? '';
-      let headSha = savedSha;
+      let liveSha = '';
       try {
-        headSha = gitRevParseHead(config.repoRoot, workerBranch) || savedSha;
+        liveSha = gitRevParseHead(config.repoRoot, workerBranch);
       } catch {
         // Fall back to the saved observation if the branch is unavailable.
       }
+      const headSha = liveSha || savedSha;
       // The live tip can already be integrated when the state file is stale.
-      const mergedSha = headSha && isAncestor(headSha, leaderRef) ? headSha : '';
-      workers.set(workerName, {
+      const mergedSha = (baseCommit || inheritedBases.length > 0) && headSha && isAncestor(headSha, leaderRef) ? headSha : '';
+      const entry: WorkerEntry = {
         workerName,
         workerBranch,
         workerWorktreePath: wtPath,
@@ -847,8 +883,10 @@ export async function startMergeOrchestrator(
           ? headSha : savedSha || headSha),
         lastMergedSha: mergedSha,
         consecutiveFailures: 0,
-      });
+      };
+      workers.set(workerName, entry);
       if (isHookPaused(wtPath)) pausedWorkers.add(workerName);
+      if (recordIntegratedWorkerBase(entry, liveSha)) return;
       try {
         persistState();
       } catch {
@@ -858,8 +896,8 @@ export async function startMergeOrchestrator(
 
     async unregisterWorker(workerName: string): Promise<void> {
       if (!ownsService()) return;
+      // Keep inherited bases for workers that may reuse their worktrees.
       workers.delete(workerName);
-      inheritedShas.delete(workerName);
       pausedWorkers.delete(workerName);
       try {
         persistState();
@@ -941,24 +979,17 @@ export async function startMergeOrchestrator(
           unmerged.push({ workerName: entry.workerName, reason: 'drain-timeout' });
           continue;
         }
-        const merged = await Promise.race([
-          (async () => {
-            try {
-              await attemptMergeForWorker(entry);
-              return true;
-            } catch {
-              return false;
-            }
-          })(),
-          new Promise<boolean>((resolve) => {
-            const t = setTimeout(() => resolve(false), remaining);
+        const reason = await Promise.race([
+          attemptMergeForWorker(entry).catch(() => 'drain-timeout' as const),
+          new Promise<'drain-timeout'>((resolve) => {
+            const t = setTimeout(() => resolve('drain-timeout'), remaining);
             if (typeof t.unref === 'function') t.unref();
           }),
         ]);
-        if (!merged || entry.lastMergedSha !== entry.lastObservedSha) {
+        if (reason || entry.lastMergedSha !== entry.lastObservedSha) {
           unmerged.push({
             workerName: entry.workerName,
-            reason: merged ? 'merge-conflict' : 'drain-timeout',
+            reason: reason ?? 'merge-conflict',
           });
         }
       }

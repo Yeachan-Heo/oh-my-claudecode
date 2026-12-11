@@ -182,6 +182,11 @@ function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
     (args) => args[0] === 'checkout',
     () => '',
   );
+  // Worker seeds start in the leader history. Distinct mock SHAs have no known ancestry.
+  on(
+    (args) => args[0] === 'merge-base' && args[1] === '--is-ancestor',
+    (args) => args[3] === args[4] || args[4] === `refs/heads/${leaderBranch}` ? '' : { throwStatus: 1 },
+  );
   // git merge-base
   on(
     (args) => args[0] === 'merge-base',
