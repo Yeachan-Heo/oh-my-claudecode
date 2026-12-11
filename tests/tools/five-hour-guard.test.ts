@@ -1981,7 +1981,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const forward = f.state.replace(/\\/g, '/');
     const msys = `/${forward[0].toLowerCase()}${forward.slice(2)}`;
     const drive = `${forward[0].toUpperCase()}:${forward.slice(2)}`;
-    for (const command of [`node ${msys} --check`, `echo renewed > ${msys}`]) {
+    for (const command of [`node "${msys}" --check`, `echo renewed > "${msys}"`]) {
       writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
       writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
       const r = runSync(GUARD, ['--config', f.cfg, '--once']);
@@ -2011,6 +2011,19 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(readText(join(hooks, 'audit2')), 'the program is intact').toBe('#!/bin/sh\nexit 0\n');
     const other = start(f.state);
     expect(other.status, `${other.stdout}${other.stderr}`).toBe(0);
+  });
+
+  it.skipIf(!IS_WINDOWS)('on Windows a cd to a Git Bash drive path (/c/...) names the directory of the state file: a relative program after it that is the state file is a collision, as with a drive letter', () => {
+    const f = fixture('msys-cd-collision', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const msysDir = `/${f.dir[0].toLowerCase()}${f.dir.slice(2)}`;
+    const command = `cd "${msysDir}" && node ./state.json --check`;
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
+    const r = runSync(GUARD, ['--config', f.cfg, '--once']);
+    expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr, command).toMatch(/"state_file" \(.*state\.json\) and "program of another hook" \(.*state\.json\) are the same file/);
+    expect(existsSync(f.pause), `${command}: no pause was published`).toBe(false);
   });
 
   it('the commands of other hooks are read without a failure and at a bounded cost: hostile text, wrong shapes and very long commands, and a program after them is still protected', () => {
