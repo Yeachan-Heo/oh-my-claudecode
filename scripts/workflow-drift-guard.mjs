@@ -67,10 +67,11 @@ const BLOCKER_PATTERNS = [
 // forms count, so the negatives that follow the verb (완료하지 못했다, 끝나지 않았다)
 // never match; 수정했다 (edited) is left out because it reports progress. A claim
 // prefixed by 미, negated by a word such as 안/못 right before it, softened by a word
-// such as 거의/일부/대부분 within two words, or asked ("끝났나요?", "고쳤어요?") does
+// such as 거의/일부/대부분 within two words (markdown emphasis such as **
+// between them does not hide the word), or asked ("끝났나요?", "고쳤어요?") does
 // not count. Korean compounds without spaces (구현완료), so there is no leading word
 // boundary; \b is ASCII-only in JS anyway.
-const KOREAN_COMPLETION_CLAIM_RE = /(?<!미)(?<!(?<![\p{L}\p{N}_])(?:안|못|덜)\s+)(?<!(?<![\p{L}\p{N}_])(?:거의|일부분|일부|부분적으로|부분|절반|반쯤|반만|대부분)(?:만|을|를|은|는|의|이|가)?\s+(?:[\p{L}\p{N}_-]+\s+){0,2})(?:(?:완료|완성|구현|해결|마무리)(?:했|하였|됐|되었)(?:습니다|어요|다|음)|(?:완료|완성|구현|해결|마무리)됨|(?:끝났|끝냈|마쳤|고쳤)(?:습니다|어요|다|음)|(?<![\p{L}\p{N}_])다\s+(?:됐|되었)(?:습니다|어요|다|음)|(?:(?:리뷰|검토|QA)\s*|(?:병합|머지|배포|릴리스|출시)\s*(?:할\s+)?)준비가?\s*(?:됐|되었|끝났)(?:습니다|어요|다|음)|완료(?:입니다)?(?=(?:[\s*_~]|\p{Extended_Pictographic}|️)*(?:[.!]|$)))(?![\p{L}\p{N}_])(?![\s.…]*[?？])/imu;
+const KOREAN_COMPLETION_CLAIM_RE = /(?<!미)(?<!(?<![\p{L}\p{N}_])(?:안|못|덜)[*_~]*\s+[*_~]*)(?<!(?<![\p{L}\p{N}_])(?:거의|일부분|일부|부분적으로|부분|절반|반쯤|반만|대부분)(?:만|을|를|은|는|의|이|가)?[*_~]*\s+(?:[*_~]*[\p{L}\p{N}_-]+[*_~]*\s+){0,2}[*_~]*)(?:(?:완료|완성|구현|해결|마무리)(?:했|하였|됐|되었)(?:습니다|어요|다|음)|(?:완료|완성|구현|해결|마무리)됨|(?:끝났|끝냈|마쳤|고쳤)(?:습니다|어요|다|음)|(?<![\p{L}\p{N}_])다\s+(?:됐|되었)(?:습니다|어요|다|음)|(?:(?:리뷰|검토|QA)\s*|(?:병합|머지|배포|릴리스|출시)\s*(?:할\s+)?)준비가?\s*(?:됐|되었|끝났)(?:습니다|어요|다|음)|완료(?:입니다)?(?=(?:[\s*_~]|\p{Extended_Pictographic}|️)*(?:[.!]|$)))(?![\p{L}\p{N}_])(?![\s.…]*[?？])/imu;
 
 function skippedByEnv() {
   if (process.env.DISABLE_OMC === '1' || process.env.DISABLE_OMC === 'true') return true;
