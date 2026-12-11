@@ -121,8 +121,8 @@ export interface OrchestratorHandle {
 
 interface PersistedState {
   lastShas: Record<string, string>;
-  /** Worker tips already reachable from the leader when a rebase finishes. */
-  inheritedShas?: Record<string, string>;
+  /** Common bases after rebases. A list is needed only for divergent histories. */
+  inheritedShas?: Record<string, string | string[]>;
   service?: { generation: number; attemptId: string };
 }
 
@@ -437,25 +437,44 @@ export async function startMergeOrchestrator(
     }
   }
 
-  function isWorkerBaseline(sha: string, baseCommit?: string, inheritedSha?: string): boolean {
+  function inheritedBasesFor(workerName: string): readonly string[] {
+    const saved = inheritedShas.get(workerName);
+    return typeof saved === 'string' ? [saved] : saved ?? [];
+  }
+
+  function isWorkerBaseline(sha: string, baseCommit: string | undefined, inheritedBases: readonly string[]): boolean {
     if (!sha) return false;
-    return sha === baseCommit || sha === inheritedSha
-      || (inheritedSha !== undefined && isAncestor(sha, inheritedSha))
+    return sha === baseCommit || inheritedBases.includes(sha)
+      || inheritedBases.some((base) => isAncestor(sha, base))
       || (baseCommit !== undefined && isAncestor(sha, baseCommit));
   }
 
-  function recordInheritedTip(entry: WorkerEntry): void {
+  function recordInheritedBase(entry: WorkerEntry): void {
+    if (!ownsService() || workers.get(entry.workerName) !== entry) return;
     try {
       const workerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
-      if (
-        workerSha && isAncestor(workerSha, leaderRef) &&
-        ownsService() && workers.get(entry.workerName) === entry
-      ) {
-        inheritedShas.set(entry.workerName, workerSha);
+      if (!workerSha) return;
+      const sharedSha = execFileSync('git', ['merge-base', '--', workerSha, leaderRef], {
+        cwd: config.repoRoot,
+        encoding: 'utf-8',
+        stdio: 'pipe',
+        windowsHide: true,
+      }).trim();
+      const inheritedBases = inheritedBasesFor(entry.workerName);
+      const alreadyKnown = isWorkerBaseline(sharedSha, entry.baseCommit, inheritedBases);
+      if (!alreadyKnown) {
+        // Keep earlier evidence unless the new base already covers it.
+        const retained = inheritedBases.filter((base) => !isAncestor(base, sharedSha));
+        inheritedShas.set(entry.workerName, retained.length > 0 ? [...retained, sharedSha] : sharedSha);
+      }
+
+      if (workerSha === sharedSha) {
         entry.lastObservedSha = workerSha;
         entry.lastMergedSha = workerSha;
-        persistState();
+      } else if (alreadyKnown) {
+        return;
       }
+      persistState();
     } catch {
       // A failed ref read or checkpoint write must not hold cadence paused.
     }
@@ -502,7 +521,7 @@ export async function startMergeOrchestrator(
           stdio: 'pipe',
           windowsHide: true,
         });
-        recordInheritedTip(other);
+        recordInheritedBase(other);
         await resumeHookViaSentinel(wtPath);
         pausedWorkers.delete(other.workerName);
         await appendEvent(config.repoRoot, config.teamName, {
@@ -740,7 +759,7 @@ export async function startMergeOrchestrator(
   }
 
   async function handleRebaseResolution(entry: WorkerEntry): Promise<void> {
-    recordInheritedTip(entry);
+    recordInheritedBase(entry);
     pausedWorkers.delete(entry.workerName);
     // M4: dirty-tree audit before resuming cadence.
     try {
@@ -797,7 +816,7 @@ export async function startMergeOrchestrator(
       validateBranchName(workerBranch);
       const wtPath = getWorktreePath(config.repoRoot, config.teamName, workerName);
       const baseCommit = getWorkerWorktreeBaseCommit(config.teamName, config.repoRoot, workerName, workerBranch);
-      const inheritedSha = inheritedShas.get(workerName);
+      const inheritedBases = inheritedBasesFor(workerName);
       const savedSha = persisted.lastShas[workerName] ?? '';
       let headSha = savedSha;
       try {
@@ -813,7 +832,7 @@ export async function startMergeOrchestrator(
         workerWorktreePath: wtPath,
         baseCommit,
         // Observe a rewind within known leader history directly.
-        lastObservedSha: mergedSha || (isWorkerBaseline(headSha, baseCommit, inheritedSha)
+        lastObservedSha: mergedSha || (isWorkerBaseline(headSha, baseCommit, inheritedBases)
           ? headSha : savedSha || headSha),
         lastMergedSha: mergedSha,
         consecutiveFailures: 0,
@@ -856,17 +875,17 @@ export async function startMergeOrchestrator(
       for (const entry of workers.values()) {
         const wasPaused = pausedWorkers.has(entry.workerName);
         const paused = wasPaused && isRebaseInProgress(entry.workerWorktreePath);
-        if (wasPaused && !paused) recordInheritedTip(entry);
-        const inheritedSha = inheritedShas.get(entry.workerName);
+        if (wasPaused && !paused) recordInheritedBase(entry);
+        const inheritedBases = inheritedBasesFor(entry.workerName);
         const pending = entry.lastObservedSha && entry.lastObservedSha !== entry.lastMergedSha;
         // A paused worker keeps its observation. Read its named ref only to
         // confirm whether it still belongs to the creation or inherited history.
-        if (paused && (!pending || (!entry.baseCommit && !inheritedSha))) {
+        if (paused && (!pending || (!entry.baseCommit && inheritedBases.length === 0))) {
           continue;
         }
         try {
           const currentSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
-          if (isWorkerBaseline(currentSha, entry.baseCommit, inheritedSha)) workersAtBase.add(entry);
+          if (isWorkerBaseline(currentSha, entry.baseCommit, inheritedBases)) workersAtBase.add(entry);
           if (paused) continue;
           if (currentSha && currentSha !== entry.lastObservedSha) {
             entry.lastObservedSha = currentSha;
