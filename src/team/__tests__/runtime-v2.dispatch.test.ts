@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { lstat, mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'fs/promises';
+import { lstat, mkdtemp, mkdir, readFile, realpath, rename, rm, writeFile } from 'fs/promises';
 import { join, resolve } from 'path';
 
 import { execFileSync } from 'child_process';
@@ -2409,6 +2409,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     execFileSync('git', ['add', 'README.md'], { cwd, stdio: 'pipe' });
     execFileSync('git', ['commit', '-m', 'initial'], { cwd, stdio: 'pipe' });
     execFileSync('git', ['checkout', '-b', 'feature-auto-merge'], { cwd, stdio: 'pipe' });
+    const base = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf-8' }).trim();
     mergeMocks.registerWorker.mockRejectedValueOnce(new Error('registration exploded'));
 
     const { startTeamV2 } = await import('../runtime-v2.js');
@@ -2423,7 +2424,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     })).rejects.toThrow('worker_cleanup_incomplete');
 
     expect(mergeMocks.startMergeOrchestrator).toHaveBeenCalledTimes(1);
-    expect(mergeMocks.registerWorker).toHaveBeenCalledWith('worker-1');
+    expect(mergeMocks.registerWorker).toHaveBeenCalledWith('worker-1', base);
     expect(cadenceMocks.installCommitCadence).toHaveBeenCalledWith(expect.objectContaining({
       teamName: 'dispatch-team',
       workerName: 'worker-1',
@@ -2438,6 +2439,47 @@ describe('runtime v2 startup inbox dispatch', () => {
       'utf8',
     )) as { error?: string };
     expect(startupFailure.error).toContain('registration exploded');
+  });
+
+  it('passes a startup base only for newly created auto-merge worktrees', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-auto-merge-fresh-');
+    execFileSync('git', ['init', '-b', 'feature-auto-merge'], { cwd, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd, stdio: 'pipe' });
+    execFileSync('git', ['commit', '--allow-empty', '-m', 'initial'], { cwd, stdio: 'pipe' });
+    const base = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf-8' }).trim();
+    const { createWorkerWorktree } = await import('../git-worktree.js');
+    const reused = createWorkerWorktree('dispatch-team', 'worker-2', cwd);
+    expect(reused.baseCommit).toBe(base);
+    // Retain the saved base without reserving the new team's state directory.
+    const legacyState = join(getOmcRoot(cwd), 'state', 'team-bridge', 'dispatch-team');
+    await mkdir(legacyState, { recursive: true });
+    await rename(teamStatePath(cwd, 'dispatch-team', 'worktrees.json'), join(legacyState, 'worktrees.json'));
+    execFileSync('git', ['commit', '--allow-empty', '-m', 'work from an earlier run'], {
+      cwd: reused.path, stdio: 'pipe',
+    });
+    const freshPath = teamWorktreePath(cwd, 'dispatch-team', 'worker-1');
+    cadenceMocks.installCommitCadence.mockImplementationOnce(async () => {
+      expect(mergeMocks.registerWorker).not.toHaveBeenCalled();
+      execFileSync('git', ['commit', '--allow-empty', '-m', 'work during startup'], {
+        cwd: freshPath, stdio: 'pipe',
+      });
+      return { method: 'hook' };
+    });
+
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    await startTeamV2({
+      teamName: 'dispatch-team',
+      workerCount: 2,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Early work', description: 'Commit as cadence starts', owner: 'worker-1' }],
+      cwd,
+      autoMerge: true,
+    });
+
+    expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: freshPath, encoding: 'utf-8' }).trim()).not.toBe(base);
+    expect(mergeMocks.registerWorker).toHaveBeenNthCalledWith(1, 'worker-1', base);
+    expect(mergeMocks.registerWorker).toHaveBeenNthCalledWith(2, 'worker-2', undefined);
   });
 
   it('wires auto-merge worker cadence and drains before unregistering on shutdown', async () => {

@@ -96,8 +96,8 @@ export interface OrchestratorConfig {
 }
 
 export interface OrchestratorHandle {
-  /** Seed the observed SHA and reconcile it with the leader branch. */
-  registerWorker(workerName: string): Promise<void>;
+  /** Reconcile live tips, with an optional base from a worktree created by this startup. */
+  registerWorker(workerName: string, freshWorktreeBaseSha?: string): Promise<void>;
   /** Stop tracking a worker. Idempotent. */
   unregisterWorker(workerName: string): Promise<void>;
   /**
@@ -133,7 +133,7 @@ interface WorkerEntry {
   lastObservedSha: string;
   /** The leader tip checked against the last observation. */
   lastCheckedLeaderSha?: string;
-  /** Established by live reachability or a verified rebase during this registration. */
+  /** Verified against live refs during this registration. */
   baseSha?: string;
   /** Upstream seen during our own rebase, which the worker did not contribute. */
   rebaseBaseSha?: string;
@@ -471,7 +471,11 @@ export async function startMergeOrchestrator(
     }
   }
 
-  function workerStatus(entry: WorkerEntry, tips: WorkerTips): 'integrated' | 'inherited' | 'eligible' | 'unknown' {
+  function workerStatus(
+    entry: WorkerEntry,
+    tips: WorkerTips,
+    freshWorktreeBaseSha?: string,
+  ): 'integrated' | 'inherited' | 'eligible' | 'unknown' {
     const { workerSha, leaderSha } = tips;
     if (isAncestor(workerSha, leaderSha)) {
       entry.baseSha = workerSha;
@@ -479,7 +483,9 @@ export async function startMergeOrchestrator(
       return 'integrated';
     }
     if (isInheritedTip(entry, workerSha)) return 'inherited';
-    if (entry.baseSha && isAncestor(entry.baseSha, workerSha) && isAncestor(entry.baseSha, leaderSha)) {
+    const baseSha = freshWorktreeBaseSha ?? entry.baseSha;
+    if (baseSha && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
+      entry.baseSha = baseSha;
       return 'eligible';
     }
     return 'unknown';
@@ -789,7 +795,7 @@ export async function startMergeOrchestrator(
 
   // ----- Public handle -----
   return {
-    async registerWorker(workerName: string): Promise<void> {
+    async registerWorker(workerName: string, freshWorktreeBaseSha?: string): Promise<void> {
       if (stopped || !ownsService() || workers.has(workerName)) return;
       const workerBranch = getBranchName(config.teamName, workerName);
       validateBranchName(workerBranch);
@@ -805,8 +811,13 @@ export async function startMergeOrchestrator(
         entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
         if (!rebaseStateDir(workerWorktreePath)) {
           const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
-          workerStatus(entry, { workerSha: entry.lastObservedSha, leaderSha });
-          entry.lastCheckedLeaderSha = leaderSha;
+          const status = workerStatus(
+            entry,
+            { workerSha: entry.lastObservedSha, leaderSha },
+            freshWorktreeBaseSha,
+          );
+          // Leave any eligible work observed during registration for the first poll.
+          if (status !== 'eligible') entry.lastCheckedLeaderSha = leaderSha;
         }
       } catch {
         // A live tip can be reconciled on a later poll or drain when Git is readable.

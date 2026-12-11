@@ -233,6 +233,38 @@ describe('M6: restart recovery', () => {
     expect(ancestryStatus(sha)).toBe(0);
   });
 
+  it.each(['both branches', 'worker only', 'leader only'])(
+    'checks work made before registration when the fresh base is in %s',
+    async (baseIn) => {
+      const { repoRoot, teamName, leaderBranch } = config;
+      const reset = fixture.getBranchSha(leaderBranch);
+      const base = commit(repoRoot, 'leader-start.txt', 'leader work at worktree creation\n');
+      const worker = createWorkerWorktree(teamName, 'worker-fresh', repoRoot, leaderBranch);
+      expect(worker).toMatchObject({ created: true, baseCommit: base });
+      if (baseIn === 'leader only') git(worker.path, 'reset', '--hard', reset);
+      const sha = commit(worker.path, 'early-work.txt', 'worker work while the team starts\n');
+      if (baseIn === 'worker only') git(repoRoot, 'reset', '--hard', reset);
+      const leaderBeforePoll = fixture.getBranchSha(leaderBranch);
+
+      const handle = await start();
+      await handle.registerWorker(worker.workerName, worker.baseCommit);
+      expect(ancestryStatus(sha)).toBe(1);
+      await handle.pollOnce();
+
+      if (baseIn === 'both branches') {
+        expect(ancestryStatus(sha)).toBe(0);
+        expect(await drain(handle)).toEqual({ unmerged: [] });
+      } else {
+        expect(await drain(handle)).toEqual({
+          unmerged: [{ workerName: worker.workerName, reason: 'worker-base-unknown' }],
+        });
+        expect(fixture.getBranchSha(leaderBranch)).toBe(leaderBeforePoll);
+        expect(fixture.getBranchSha(worker.branch)).toBe(sha);
+        expect(ancestryStatus(sha)).toBe(1);
+      }
+    },
+  );
+
   it.each(['missing', 'stale', 'inherited'])(
     'reports a clean tip first seen at registration with %s state and keeps it on the worker',
     async (state) => {
