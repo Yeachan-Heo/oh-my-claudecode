@@ -175,7 +175,7 @@ The counts below are lines of the source at this commit; they change with the te
 - `five-hour-guard-settings.test.ts`: 8 `it.skipIf(IS_WINDOWS)` lines, one `it.skipIf(!IS_WINDOWS)` test that runs only on Windows, and
   3 `if (!IS_WINDOWS)` assertions inside tests that run on Windows.
 
-The 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
+The 61 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
 
 - **Stop by SIGTERM** (6 lines and the `.each`): the stop helper `stopGuard` sends SIGTERM, which Windows does not deliver to another
   process. The tests check the removal of the pause file at a stop: an orderly stop and restart, SIGTERM removes the pause file, a stop
@@ -203,7 +203,7 @@ The 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
 - **File names with `|` or `>`** (3 words of two loops): Windows forbids both characters in a file name, so `|audit`, `>audit` and the bare `|` are not made there; the other operator words run.
 - **A `\u` escape in a Bash quote** (1 word of a loop): Bash makes it in its own locale, which is not UTF-8 on the Windows runner; the byte escape of the same word runs.
 - **File names with a newline or a backslash** (2 words of a loop): Windows takes neither in a file name, and a backslash is its separator.
-- **Windows-only tests of the drive letter, the Git Bash form (in a PATH and in a word of a command) and the `;` separator of a PATH** (`it.skipIf(!IS_WINDOWS)`, 9 tests).
+- **Windows-only tests of the drive letter, the Git Bash form (in a PATH, in a word of a command and after a `cd`), the `;` separator of a PATH and the name `Path` of the PATH in settings.json** (`it.skipIf(!IS_WINDOWS)`, 11 tests).
 - **Failed on one Windows run and passed on the next** (1 test of the guard file, no change to it between the two runs): the test of a
   bucket pause whose pause path a foreign file takes after the start. On the run that failed the guard did not write its tick error
   within the wait budget. The cause is not established, so the test is left as it is.
@@ -212,7 +212,7 @@ The 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need:
   known there and the command is not read to its end. The start then does not refuse a log file beside it, and the log refuses the appends
   at run time, with a notice on stdout. A state file and a pause file are refused at the start, as beside any command that is not read to
   its end.
-- **Totals of the Windows run 48704524812** (a temporary copy of the job in the CI workflow on commit 78e0e24d3, which has the code of this change) over the three test files: 489 tests, 410 passed, 79 skipped, 0 failed. Per file: the guard file 433 tests (362 passed, 71 skipped), the settings file 55 tests (47 passed, 8 skipped), the Python check 1 test.
+- **Totals of the CI run 48736457251** (a temporary copy of the job in the CI workflow, which runs the three test files, with the code of this change): Windows, 492 tests, 412 passed, 80 skipped, 0 failed; Ubuntu, 492 tests, 480 passed, 12 skipped, 0 failed.
 
 The 8 `it.skipIf(IS_WINDOWS)` lines of the settings file: five test POSIX modes and links (the hook that cannot be read, `chmod 000`;
 an interpreter that is another name for the one that runs the tool; a settings file that is a symbolic link; a settings file whose mode
@@ -236,7 +236,7 @@ word, or of a PATH entry after a colon, is no separator there (`C:/dir`, `C:$X/a
 
 A PATH that settings.json gives (its `env`) is split at `;`, the form the system writes it in, and each drive entry is read as the
 drive, so `C:\Windows;C:\bin` gives two directories. An entry with a drive but no separator after it (`C:`, `C:bin`) names the working directory of that drive, which only the session knows: it is written with a backslash in front, and the PATH is then unknown (the same refusal as an entry that starts with a backslash). A PATH in the text of a command is split at `:`, as the shell splits it on every
-system. The form that Git Bash writes for a drive (`/c/Users/...`, and `/c` alone) is read as the drive `C:` in three places: the words of a command that name a file (its program, including a program path that is a pattern, its operands and the target of a redirection), the directories that a command names (the target of `cd` or `pushd`, the directory of `-C`, `--directory` or `--chdir`, and any word that is an existing directory), and the entries of a PATH (in the text of a command and in settings.json). A word such as `/tmp/...` or `/usr/...` is not mapped as Git Bash maps it (Git Bash puts `/tmp` in `%TEMP%` and `/usr` and `/bin` in the installation directory): on Windows the guard reads it as a root-relative path of the drive of the session, so a collision with a file of the guard under such a path is not seen. A relative name in a directory that a `cd` names (`cd DIR && node ./state.json`) is compared with the files of the guard only where that file exists; the same path written as an absolute name is compared also when the file does not exist yet. A `cd` whose operand is quoted (`cd "DIR"`) is not read as a known directory, so a relative name after it is refused as not read to its end: a refusal, not a pass. An entry of a PATH on Windows that
+system. The form that Git Bash writes for a drive (`/c/Users/...`, and `/c` alone) is read as the drive `C:` in three places: the words of a command that name a file (its program, including a program path that is a pattern, its operands and the target of a redirection), the directories that a command names (the target of `cd` or `pushd`, the directory of `-C`, `--directory` or `--chdir`, and any word that is an existing directory), and the entries of a PATH (in the text of a command and in settings.json). A word such as `/tmp/...` or `/usr/...` is not mapped as Git Bash maps it (Git Bash puts `/tmp` in `%TEMP%` and `/usr` and `/bin` in the installation directory): on Windows the guard reads it as a root-relative path of the drive of the session, so a collision with a file of the guard under such a path is not seen. A relative name in a directory that a `cd` names (`cd DIR && node ./state.json`) is compared with the files of the guard whether or not that file exists yet, as the same path written as an absolute name is. A `cd` whose operand is quoted (`cd "DIR"`) is not read as a known directory, so a relative name after it is refused as not read to its end: a refusal, not a pass. An entry of a PATH on Windows that
 starts with a slash (a directory of the MSYS tree, such as `/usr/bin`) or a backslash, or that has a colon which is no drive separator (`C:\a:rel`), makes the PATH unknown: the guard then refuses a bare name it cannot place, and a name of a file of the guard that a command runs from such a
 PATH is refused, not read past.
 
