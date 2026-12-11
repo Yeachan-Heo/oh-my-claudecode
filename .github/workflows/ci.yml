@@ -8,11 +8,6 @@ on:
   pull_request:
     branches: [main, dev]
   workflow_dispatch:
-    inputs:
-      guard_filter:
-        description: 'TEMPORARY PROOF: test-name filter for the Windows guard job (empty: the three guard files)'
-        required: false
-        default: ''
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -732,42 +727,3 @@ jobs:
           prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') || contains(github.ref, 'rc') }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  guard-windows-proof:
-    name: TEMPORARY guard tests on Windows (proof job)
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: windows-2022
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Show the shells and Python
-        shell: bash
-        run: |
-          command -v bash
-          bash --version
-          python3 --version
-
-      - name: Run guard tests
-        shell: bash
-        env:
-          CI: 'true'
-          GUARD_FILTER: ${{ inputs.guard_filter }}
-        run: |
-          FILES='tests/tools/five-hour-guard.test.ts tests/tools/five-hour-guard-settings.test.ts tests/tools/python3-in-ci.test.ts'
-          if [ -n "$GUARD_FILTER" ]; then
-            npx vitest run $FILES -t "$GUARD_FILTER"
-          else
-            npx vitest run $FILES
-          fi
