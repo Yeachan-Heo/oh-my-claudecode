@@ -185,6 +185,25 @@ describe('M6: restart recovery', () => {
     expect(inboxContent).toContain('mid-rebase');
   });
 
+  it('leaves a standalone git am conflict out of rebase recovery', async () => {
+    const incoming = await fixture.commitFile('worker-1', 'README.md', '# incoming patch\n');
+    const worker = fixture.workers[1];
+    await fixture.commitFile(worker.name, 'README.md', '# competing worker edit\n');
+    const patch = execFileSync('git', ['format-patch', '-1', '--stdout', incoming], {
+      cwd: config.repoRoot,
+    });
+    const apply = spawnSync('git', ['am', '-3'], { cwd: worker.worktreePath, input: patch, stdio: 'pipe' });
+    expect(apply.status).toBeGreaterThan(0);
+    const applyingPath = execFileSync('git', ['rev-parse', '--git-path', 'rebase-apply/applying'], {
+      cwd: worker.worktreePath, encoding: 'utf-8',
+    }).trim();
+    expect(existsSync(applyingPath)).toBe(true);
+    expect(execFileSync('git', ['status', '--porcelain'], {
+      cwd: worker.worktreePath, encoding: 'utf-8',
+    })).toMatch(/^UU README\.md$/m);
+    expect((await recoverFromRestart(config)).orphanedRebases).toEqual([]);
+  });
+
   it('recoverFromRestart loads persisted SHA state and records recovery', async () => {
     const worker1Sha = fixture.getBranchSha(fixture.workers[0].branch);
     const worker2Sha = fixture.getBranchSha(fixture.workers[1].branch);
@@ -443,7 +462,14 @@ describe('M6: restart recovery', () => {
     expect(ancestryStatus(workerSha)).toBe(0);
   });
 
-  it('keeps the leader reset when a worker rewinds behind its creation base', async () => {
+  function pruneUnreferencedBase(sha: string) {
+    const options = { cwd: config.repoRoot, stdio: 'pipe' as const };
+    execFileSync('git', ['reflog', 'expire', '--expire=all', '--all'], options);
+    execFileSync('git', ['gc', '--prune=now'], options);
+    expect(spawnSync('git', ['cat-file', '-e', `${sha}^{commit}`], options).status).toBeGreaterThan(0);
+  }
+
+  it.each(['available', 'pruned'])('keeps the leader reset after a worker rewind when the creation base is %s', async (state) => {
     const { repoRoot, leaderBranch, teamName } = config;
     const resetSha = fixture.getBranchSha(leaderBranch);
     writeFileSync(join(repoRoot, 'discarded.txt'), 'later discarded by the leader\n');
@@ -455,6 +481,8 @@ describe('M6: restart recovery', () => {
     });
     const worker = createWorkerWorktree(teamName, 'worker-rewound', repoRoot, leaderBranch);
     expect(worker.baseCommit).not.toBe(discardedSha);
+    const creationSha = fixture.getBranchSha(worker.branch);
+    expect(worker.baseCommit).toBe(creationSha);
     const initial = await start();
     await initial.registerWorker(worker.workerName);
     execFileSync('git', ['reset', '--hard', discardedSha], { cwd: worker.path, stdio: 'pipe' });
@@ -462,12 +490,66 @@ describe('M6: restart recovery', () => {
     expect(await drain(initial)).toEqual({ unmerged: [] });
 
     execFileSync('git', ['reset', '--hard', resetSha], { cwd: repoRoot, stdio: 'pipe' });
+    if (state === 'pruned') pruneUnreferencedBase(creationSha);
     expect(ancestryStatus(discardedSha)).toBe(1);
     const restarted = await start();
     await restarted.registerWorker(worker.workerName);
-    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    const unmerged = state === 'pruned' ? [{ workerName: worker.workerName, reason: 'worker-base-unknown' }] : [];
+    expect(await drain(restarted)).toEqual({ unmerged });
     expect(ancestryStatus(discardedSha)).toBe(1);
     expect(fixture.getBranchSha(leaderBranch)).toBe(resetSha);
+    expect(fixture.getBranchSha(worker.branch)).toBe(discardedSha);
+  });
+
+  it.each(['manual merge', 'registration', 'poll', 'manual merge after active GC'])('re-establishes proof after inherited-base GC through %s', async (recovery) => {
+    const creationSha = fixture.getBranchSha(config.leaderBranch);
+    const { initial, worker, resetSha, inheritedSha, discardedSha } = await prepareInheritedWorker();
+    expect(worker.baseCommit).toBe(creationSha);
+    await initial.unregisterWorker('worker-1');
+    execFileSync('git', ['reset', '--hard', discardedSha], { cwd: worker.path, stdio: 'pipe' });
+    await initial.pollOnce();
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+    execFileSync('git', ['reset', '--hard', resetSha], { cwd: config.repoRoot, stdio: 'pipe' });
+    const activeGc = recovery === 'manual merge after active GC';
+    const running = activeGc ? await start() : undefined;
+    if (running) {
+      expect(ancestryStatus(inheritedSha)).toBe(1);
+      await running.registerWorker(worker.workerName);
+    }
+    pruneUnreferencedBase(inheritedSha);
+    expect(ancestryStatus(creationSha)).toBe(0);
+
+    if (!running) {
+      const restarted = await start();
+      await restarted.registerWorker(worker.workerName);
+      expect(await drain(restarted)).toEqual({
+        unmerged: [{ workerName: worker.workerName, reason: 'worker-base-unknown' }],
+      });
+    }
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(resetSha);
+    expect(fixture.getBranchSha(worker.branch)).toBe(discardedSha);
+
+    const manualMerge = recovery === 'manual merge' || activeGc;
+    if (!manualMerge) {
+      execFileSync('git', ['reset', '--hard', creationSha], { cwd: config.repoRoot, stdio: 'pipe' });
+    }
+    const recovered = running ?? await start();
+    const resetWorker = () => execFileSync('git', ['reset', '--hard', creationSha], { cwd: worker.path, stdio: 'pipe' });
+    if (recovery === 'registration') resetWorker();
+    if (!running) await recovered.registerWorker(worker.workerName);
+    if (recovery === 'poll') resetWorker();
+    if (manualMerge) {
+      execFileSync('git', ['merge', '--no-edit', worker.branch], { cwd: config.repoRoot, stdio: 'pipe' });
+    }
+    if (recovery !== 'registration') await recovered.pollOnce();
+    writeFileSync(join(worker.path, 'after-recovery.txt'), 'new worker work\n');
+    execFileSync('git', ['add', '--', 'after-recovery.txt'], { cwd: worker.path, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'New worker work'], { cwd: worker.path, stdio: 'pipe' });
+    const workerSha = fixture.getBranchSha(worker.branch);
+    expect(await drain(recovered)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(workerSha)).toBe(0);
+    const recoveredBase = manualMerge ? discardedSha : creationSha;
+    expect(JSON.parse(readFileSync(persistedPath, 'utf-8')).inheritedShas?.[worker.workerName]).toContain(recoveredBase);
   });
 
   it('reports work paused in a rebase before the first poll observes it', async () => {
@@ -659,18 +741,20 @@ describe('M6: restart recovery', () => {
     expect(ancestryStatus(discardedSha)).toBe(1);
   });
 
-  async function preparePausedRebase() {
+  async function preparePausedRebase(receiverHasWorkAtRegistration = false) {
     const worker = fixture.workers[1];
     const initial = await start();
-    await initial.registerWorker('worker-1');
-    await initial.registerWorker(worker.name);
+    const commitCompetingWork = () => fixture.commitFile(worker.name, 'README.md', '# competing worker result\n');
+    if (receiverHasWorkAtRegistration) await commitCompetingWork();
+    const order = receiverHasWorkAtRegistration ? [worker.name, 'worker-1'] : ['worker-1', worker.name];
+    for (const name of order) await initial.registerWorker(name);
 
     writeFileSync(join(config.repoRoot, 'discarded.txt'), 'later discarded by the leader\n');
     execFileSync('git', ['add', '--', 'discarded.txt'], { cwd: config.repoRoot, stdio: 'pipe' });
     execFileSync('git', ['commit', '-m', 'Leader-only change'], { cwd: config.repoRoot, stdio: 'pipe' });
     const discardedSha = fixture.getBranchSha(config.leaderBranch);
     const resetSha = await fixture.commitFile('worker-1', 'README.md', '# retained worker result\n');
-    await fixture.commitFile(worker.name, 'README.md', '# competing worker result\n');
+    if (!receiverHasWorkAtRegistration) await commitCompetingWork();
     await initial.pollOnce();
 
     const inheritedSha = fixture.getBranchSha(config.leaderBranch);
@@ -680,6 +764,32 @@ describe('M6: restart recovery', () => {
     })).toMatch(/^UU README\.md$/m);
     return { initial, worker, inheritedSha, resetSha, discardedSha };
   }
+
+  it.each(['drains immediately', 'polls while paused'])(
+    'keeps the leader reset after an apply-backend rebase when the service %s',
+    async (scenario) => {
+      const { repoRoot, leaderBranch } = config;
+      execFileSync('git', ['config', 'rebase.backend', 'apply'], { cwd: repoRoot, stdio: 'pipe' });
+      const { initial, worker, inheritedSha, resetSha, discardedSha } = await preparePausedRebase(true);
+      const ontoPath = execFileSync('git', ['rev-parse', '--git-path', 'rebase-apply/onto'], {
+        cwd: worker.worktreePath, encoding: 'utf-8',
+      }).trim();
+      expect(readFileSync(ontoPath, 'utf-8').trim()).toBe(inheritedSha);
+
+      if (scenario === 'polls while paused') {
+        await initial.pollOnce();
+        expect(existsSync(join(worker.worktreePath, '.hook-paused'))).toBe(true);
+        expect((await recoverFromRestart(config)).orphanedRebases).toContain(worker.name);
+      }
+
+      execFileSync('git', ['reset', '--hard', resetSha], { cwd: repoRoot, stdio: 'pipe' });
+      execFileSync('git', ['rebase', '--skip'], { cwd: worker.worktreePath, stdio: 'pipe' });
+      expect(fixture.getBranchSha(worker.branch)).toBe(inheritedSha);
+      expect(await drain(initial)).toEqual({ unmerged: [] });
+      expect(fixture.getBranchSha(leaderBranch)).toBe(resetSha);
+      expect(ancestryStatus(discardedSha)).toBe(1);
+    },
+  );
 
   it.each([
     { scenario: 'the rebase target stays at the leader tip' },

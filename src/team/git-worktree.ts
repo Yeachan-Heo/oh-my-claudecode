@@ -177,7 +177,7 @@ function isWorktreeDirty(wtPath: string): boolean {
   return isWorktreeDirtyExcept(wtPath).dirty;
 }
 
-function commitExists(repoRoot: string, sha: string): boolean {
+export function commitExists(repoRoot: string, sha: string): boolean {
   try {
     git(repoRoot, ['cat-file', '-e', `${sha}^{commit}`]);
     return true;

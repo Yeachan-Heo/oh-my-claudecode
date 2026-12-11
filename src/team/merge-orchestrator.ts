@@ -14,7 +14,7 @@
 //     audit row + leader-inbox audit message for any worker we couldn't merge.
 //
 // Hardening flags wired in:
-//   M1: existing rebase short-circuit (gitdir-aware `rebase-merge`).
+//   M1: existing rebase short-circuit (gitdir-aware).
 //   M3: refuse main/master leader branch.
 //   M4: dirty-tree audit on rebase resolution.
 //   M5: v2 gate via default-on runtime-v2 flag semantics.
@@ -63,7 +63,7 @@ import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-u
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
-import { listTeamWorktrees, getWorktreePath, getBranchName, getWorkerWorktreeBaseCommit } from './git-worktree.js';
+import { listTeamWorktrees, getWorktreePath, getBranchName, getWorkerWorktreeBaseCommit, commitExists } from './git-worktree.js';
 import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
@@ -121,7 +121,7 @@ export interface OrchestratorHandle {
 
 interface PersistedState {
   lastShas: Record<string, string>;
-  /** Known leader bases for each worker. A list is needed only for divergent histories. */
+  /** Known leader bases retained for each worker. */
   inheritedShas?: Record<string, string | string[]>;
   service?: { generation: number; attemptId: string };
 }
@@ -138,6 +138,8 @@ interface WorkerEntry {
   lastObservedSha: string;
   /** Worker SHA known to be in the leader branch (used by drain to find unmerged work). */
   lastMergedSha: string;
+  /** Changed-tip polls still processing this worker. */
+  observationsInFlight: number;
   /** Backoff multiplier used to slow polling for chronically-failing workers. */
   consecutiveFailures: number;
 }
@@ -284,8 +286,16 @@ function gitPath(worktreePath: string, gitPathName: string): string {
   return join(worktreePath, '.git', gitPathName);
 }
 
+function rebaseStateDir(worktreePath: string): string | undefined {
+  const mergeDir = resolve(worktreePath, gitPath(worktreePath, 'rebase-merge'));
+  if (existsSync(mergeDir)) return mergeDir;
+  const applyDir = resolve(worktreePath, gitPath(worktreePath, 'rebase-apply'));
+  // git am also uses rebase-apply and only creates the applying marker.
+  return existsSync(join(applyDir, 'rebasing')) ? applyDir : undefined;
+}
+
 function isRebaseInProgress(worktreePath: string): boolean {
-  return existsSync(gitPath(worktreePath, 'rebase-merge'));
+  return rebaseStateDir(worktreePath) !== undefined;
 }
 
 function isWorktreeRegistered(repoRoot: string, wtPath: string): boolean {
@@ -442,8 +452,13 @@ export async function startMergeOrchestrator(
     return typeof saved === 'string' ? [saved] : saved ?? [];
   }
 
-  function hasKnownWorkerBase(entry: WorkerEntry): boolean {
-    return Boolean(entry.baseCommit || inheritedBasesFor(entry.workerName).length > 0);
+  function hasUsableWorkerBase(entry: WorkerEntry, tip = `refs/heads/${entry.workerBranch}`): boolean {
+    const inheritedBases = inheritedBasesFor(entry.workerName);
+    const bases = entry.baseCommit ? [entry.baseCommit, ...inheritedBases] : inheritedBases;
+    if (bases.length === 0) return false;
+    if (bases.every((base) => commitExists(config.repoRoot, base))) return true;
+    // An older creation base does not prove provenance past a missing inherited base.
+    return inheritedBases.some((base) => isAncestor(base, tip));
   }
 
   function isWorkerBaseline(sha: string, baseCommit: string | undefined, inheritedBases: readonly string[]): boolean {
@@ -453,9 +468,11 @@ export async function startMergeOrchestrator(
       || (baseCommit !== undefined && isAncestor(sha, baseCommit));
   }
 
-  function rememberInheritedBase(entry: WorkerEntry, sha: string): boolean {
+  function rememberInheritedBase(entry: WorkerEntry, sha: string, exactLiveTip = false): boolean {
     const inheritedBases = inheritedBasesFor(entry.workerName);
-    if (isWorkerBaseline(sha, entry.baseCommit, inheritedBases)) return false;
+    // Exact leader reachability can replace proof lost to garbage collection.
+    if (isWorkerBaseline(sha, entry.baseCommit, inheritedBases)
+        && (!exactLiveTip || hasUsableWorkerBase(entry, sha))) return false;
     // Keep earlier evidence unless the new base already covers it.
     const retained = inheritedBases.filter((base) => !isAncestor(base, sha));
     inheritedShas.set(entry.workerName, retained.length > 0 ? [...retained, sha] : sha);
@@ -468,7 +485,7 @@ export async function startMergeOrchestrator(
     entry.lastObservedSha = liveSha;
     entry.lastMergedSha = liveSha;
     entry.consecutiveFailures = 0;
-    rememberInheritedBase(entry, liveSha);
+    rememberInheritedBase(entry, liveSha, true);
     try {
       persistState();
     } catch {
@@ -477,12 +494,12 @@ export async function startMergeOrchestrator(
     return true;
   }
 
-  function recordInheritedBase(entry: WorkerEntry): void {
+  function recordInheritedBase(entry: WorkerEntry, startedWithUsableBase = false): void {
     if (!ownsService() || workers.get(entry.workerName) !== entry) return;
     try {
       const workerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
       if (!workerSha) return;
-      if (!hasKnownWorkerBase(entry)) {
+      if (!startedWithUsableBase && !hasUsableWorkerBase(entry, workerSha)) {
         recordIntegratedWorkerBase(entry, workerSha);
         return;
       }
@@ -508,7 +525,7 @@ export async function startMergeOrchestrator(
 
   async function fanOutRebase(triggeringWorker: string): Promise<void> {
     for (const other of workers.values()) {
-      if (other.workerName === triggeringWorker || !hasKnownWorkerBase(other)) continue;
+      if (other.workerName === triggeringWorker || !hasUsableWorkerBase(other)) continue;
       const wtPath = other.workerWorktreePath;
 
       // M1: existing rebase short-circuit.
@@ -554,7 +571,7 @@ export async function startMergeOrchestrator(
           stdio: 'pipe',
           windowsHide: true,
         });
-        recordInheritedBase(other);
+        recordInheritedBase(other, true);
         await resumeHookViaSentinel(wtPath);
         pausedWorkers.delete(other.workerName);
         await appendEvent(config.repoRoot, config.teamName, {
@@ -564,8 +581,8 @@ export async function startMergeOrchestrator(
       } catch {
         // Conflict — leave worktree mid-rebase, parse UU files, deliver mailbox.
         try {
-          const ontoPath = resolve(wtPath, gitPath(wtPath, 'rebase-merge/onto'));
-          const onto = readFileSync(ontoPath, 'utf-8').trim();
+          const stateDir = rebaseStateDir(wtPath);
+          const onto = stateDir && readFileSync(join(stateDir, 'onto'), 'utf-8').trim();
           // A different rebase may have started since the earlier worktree check.
           if (onto && (onto === baseSha || isAncestor(onto, leaderRef))) {
             baseSha = onto;
@@ -627,7 +644,7 @@ export async function startMergeOrchestrator(
       } catch {
         // A missing worker ref cannot establish a baseline.
       }
-      if (!hasKnownWorkerBase(entry)) return 'worker-base-unknown';
+      if (!hasUsableWorkerBase(entry)) return 'worker-base-unknown';
 
       await appendEvent(config.repoRoot, config.teamName, {
         type: 'merge_attempted',
@@ -776,29 +793,34 @@ export async function startMergeOrchestrator(
       if (currentSha && currentSha !== entry.lastObservedSha) {
         // SHA advanced → record + persist + try to merge.
         entry.lastObservedSha = currentSha;
+        entry.observationsInFlight += 1;
         try {
-          persistState();
-        } catch {
-          // best-effort persistence
-        }
-        await appendEvent(config.repoRoot, config.teamName, {
-          type: 'commit_observed',
-          worker: entry.workerName,
-          data: { sha: currentSha },
-        });
-        try {
-          await attemptMergeForWorker(entry);
-        } catch (err) {
-          entry.consecutiveFailures += 1;
-          const reason = err instanceof Error ? err.message : String(err);
+          try {
+            persistState();
+          } catch {
+            // best-effort persistence
+          }
           await appendEvent(config.repoRoot, config.teamName, {
-            type: 'merge_conflict',
+            type: 'commit_observed',
             worker: entry.workerName,
-            reason: `merge_threw:${reason}`,
+            data: { sha: currentSha },
           });
+          try {
+            await attemptMergeForWorker(entry);
+          } catch (err) {
+            entry.consecutiveFailures += 1;
+            const reason = err instanceof Error ? err.message : String(err);
+            await appendEvent(config.repoRoot, config.teamName, {
+              type: 'merge_conflict',
+              worker: entry.workerName,
+              reason: `merge_threw:${reason}`,
+            });
+          }
+        } finally {
+          entry.observationsInFlight -= 1;
         }
-      } else if (currentSha && !hasKnownWorkerBase(entry)) {
-        // A manual merge can make an unchanged legacy tip safe to use as a baseline.
+      } else if (currentSha && currentSha !== entry.lastMergedSha && entry.observationsInFlight === 0) {
+        // A manual merge can establish a baseline for an unresolved worker tip.
         recordIntegratedWorkerBase(entry, currentSha);
       }
     }
@@ -883,11 +905,12 @@ export async function startMergeOrchestrator(
         lastObservedSha: mergedSha || (isWorkerBaseline(headSha, baseCommit, inheritedBases)
           ? headSha : savedSha || headSha),
         lastMergedSha: mergedSha,
+        observationsInFlight: 0,
         consecutiveFailures: 0,
       };
       workers.set(workerName, entry);
       if (isHookPaused(wtPath)) pausedWorkers.add(workerName);
-      if (mergedSha && mergedSha === liveSha) rememberInheritedBase(entry, mergedSha);
+      if (mergedSha && mergedSha === liveSha) rememberInheritedBase(entry, mergedSha, true);
       try {
         persistState();
       } catch {
@@ -1067,8 +1090,7 @@ export async function recoverFromRestart(
     }
   }
 
-  // Walk every known worker worktree (from worktrees.json metadata) and look
-  // for orphaned gitdir-aware `rebase-merge` dirs.
+  // Walk the known worktrees and look for orphaned rebase state.
   const orphanedRebases: string[] = [];
   let entries: Array<{ workerName: string; path: string }> = [];
   try {
