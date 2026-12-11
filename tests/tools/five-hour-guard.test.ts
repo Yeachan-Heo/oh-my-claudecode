@@ -970,8 +970,10 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     writeFileSync(f.state, JSON.stringify({ paused: true, since: now() - 21000, resume_at: now() + 2 }), 'utf8');
     const g = startGuard(f);
     try {
-      await waitFor(() => /reset slipped/.test(readText(f.log)), 20000, 'slip line');
+      // the slip line and the warning are two appends (the same tick): wait for the warning itself, not for the first line
+      await waitFor(() => /WARNING \(pause-beyond-timeout\)/.test(readText(f.log)), 20000, 'the pause-beyond-timeout warning line');
       const log = readText(f.log);
+      expect(log).toMatch(/reset slipped/);
       expect(log).toMatch(/WARNING \(pause-beyond-timeout\): the pause now lasts .* longer than the 21600 s minimum timeout of the hook entry/);
       expect(existsSync(f.pause), 'the pause goes on').toBe(true);
       // the slip is logged before the pause file is rewritten: wait for the write (under load a read right after the line sees the old file)
