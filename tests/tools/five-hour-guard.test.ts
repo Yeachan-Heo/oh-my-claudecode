@@ -2017,14 +2017,15 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const f = fixture('msys-cd-collision', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
     const msysDir = `/${f.dir[0].toLowerCase()}${f.dir.slice(2)}`;
-    const command = `cd "${msysDir}" && node ./state.json --check`;
     writeFileSync(f.state, '{}\n', 'utf8');   // (a relative name in a directory that a cd names is a file of the guard where the file exists)
-    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
-    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
-    const r = runSync(GUARD, ['--config', f.cfg, '--once']);
-    expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
-    expect(r.stderr, command).toMatch(/"state_file" \(.*state\.json\) and "program of another hook" \(.*state\.json\) are the same file/);
-    expect(existsSync(f.pause), `${command}: no pause was published`).toBe(false);
+    for (const command of [`cd ${msysDir} && node ./state.json --check`]) {
+      writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+      writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
+      const r = runSync(GUARD, ['--config', f.cfg, '--once']);
+      expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, command).toMatch(/"state_file" \(.*state\.json\) and "program of another hook" \(.*state\.json\) are the same file/);
+      expect(existsSync(f.pause), `${command}: no pause was published`).toBe(false);
+    }
   });
 
   it('the commands of other hooks are read without a failure and at a bounded cost: hostile text, wrong shapes and very long commands, and a program after them is still protected', () => {
