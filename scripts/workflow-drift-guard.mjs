@@ -60,6 +60,18 @@ const BLOCKER_PATTERNS = [
   { kind: 'placeholder implementation', pattern: /\b(?:stub|placeholder|not implemented|unimplemented)\s+(?:implementation|branch|path|test|coverage)\b/i },
 ];
 
+// Korean completion claims mirror the English list, e.g. 완료했다/완성했다 (done,
+// complete), 끝났다/마쳤다 (finished), 구현했다 (implemented), 고쳤다 (fixed), 해결했다
+// (resolved), 다 됐다 (all set), 리뷰 준비가 됐다/병합할 준비가 됐다 (ready for
+// review/merge), and 완료 at the end of a sentence or line. Only declarative past
+// forms count, so the negatives that follow the verb (완료하지 못했다, 끝나지 않았다)
+// never match; 수정했다 (edited) is left out because it reports progress. A claim
+// prefixed by 미, negated by a word such as 안/못 right before it, softened by a word
+// such as 거의/일부/대부분 within two words, or asked ("끝났나요?", "고쳤어요?") does
+// not count. Korean compounds without spaces (구현완료), so there is no leading word
+// boundary; \b is ASCII-only in JS anyway.
+const KOREAN_COMPLETION_CLAIM_RE = /(?<!미)(?<!(?<![\p{L}\p{N}_])(?:안|못|덜)\s+)(?<!(?<![\p{L}\p{N}_])(?:거의|일부분|일부|부분적으로|부분|절반|반쯤|반만|대부분)(?:만|을|를|은|는|의|이|가)?\s+(?:[\p{L}\p{N}_-]+\s+){0,2})(?:(?:완료|완성|구현|해결|마무리)(?:했|하였|됐|되었)(?:습니다|어요|다|음)|(?:완료|완성|구현|해결|마무리)됨|(?:끝났|끝냈|마쳤|고쳤)(?:습니다|어요|다|음)|(?<![\p{L}\p{N}_])다\s+(?:됐|되었)(?:습니다|어요|다|음)|(?:(?:리뷰|검토|QA)\s*|(?:병합|머지|배포|릴리스|출시)\s*(?:할\s+)?)준비가?\s*(?:됐|되었|끝났)(?:습니다|어요|다|음)|완료(?:입니다)?(?=(?:[\s*_~]|\p{Extended_Pictographic}|️)*(?:[.!]|$)))(?![\p{L}\p{N}_])(?![\s.…]*[?？])/imu;
+
 function skippedByEnv() {
   if (process.env.DISABLE_OMC === '1' || process.env.DISABLE_OMC === 'true') return true;
   return (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim()).includes(HOOK_NAME);
@@ -923,7 +935,7 @@ async function main() {
   }
 
   const cwd = typeof input.cwd === 'string' ? input.cwd : (typeof input.directory === 'string' ? input.directory : process.cwd());
-  if (message && COMPLETION_CLAIM_RE.test(message)) {
+  if (message && (COMPLETION_CLAIM_RE.test(message) || KOREAN_COMPLETION_CLAIM_RE.test(message))) {
     const blockers = findCompletionBlockers(cwd);
     if (blockers.length > 0) {
       const details = blockers.map(b => `${b.path}:${b.line} ${b.kind} — ${b.text}`).join('\n');

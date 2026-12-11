@@ -407,4 +407,38 @@ describe('workflow-drift-guard Stop hook', () => {
 
     expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd }));
   });
+
+  it.each([
+    '작업을 모두 완료했습니다.',
+    '버그를 고쳤습니다.',
+    '구현을 마쳤어요.',
+    '**구현 완료** ✅',
+    '리뷰 준비가 됐습니다.',
+    '이제 다 됐습니다.',
+    '해결됨',
+    '## 작업 완료\n\n변경 사항을 정리했습니다.',
+  ])('blocks a TODO when the reply claims completion in Korean: %s', (message) => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    expect(runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }).decision).toBe('block');
+  });
+
+  it.each([
+    '아직 완료하지 못했습니다.',
+    '거의 완료했습니다. 테스트를 보강하고 있습니다.',
+    '문제의 일부를 해결했습니다. 나머지는 이어서 하겠습니다.',
+    '완료했나요?',
+    '고쳤어요?',
+    '미완료.',
+    '못 고쳤습니다. 원인을 더 찾겠습니다.',
+    '완료했다면 알려 주세요.',
+    '파일을 수정했습니다. 이제 테스트를 실행하겠습니다.',
+    '이제 테스트할 준비가 됐습니다.',
+  ])('does not treat a negated, asked, partial, conditional or progress Korean reply as a completion claim: %s', (message) => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }));
+  });
 });
