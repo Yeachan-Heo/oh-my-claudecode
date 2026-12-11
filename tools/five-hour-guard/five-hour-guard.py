@@ -550,7 +550,8 @@ def path_known(path_values, path_unknown, settled):
 def msys_drive(text):
     """The text with a Git Bash drive read as the drive it names: the shell writes the drive C as /c/x (and /c alone), and Python reads /c/x on Windows
     as a root-relative path, so it becomes C:/x (C:/ for /c). The same for every path that a word of a command or an entry of a PATH names
-    (word_files, the directories a command names, is_directory, path_entries). Any other text, and every text on the other systems, is unchanged."""
+    (word_files, session_dependent, the directories a command names, is_directory, path_entries, the PATH= words of a command). Any other text,
+    and every text on the other systems, is unchanged."""
     if os.name != 'nt':
         return text
     m = re.fullmatch(r'/([A-Za-z])(/.*)?', text)
@@ -611,7 +612,7 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
     `env A=x cmd` give A to `cmd` alone, and `unset A` takes it away): it is refused when what follows it in the word is empty or ends the path of a file the
     guard writes (`"$AUDIT"`, `$DIR/audit`); a word with something else after it is read as before. A piece that holds blanks is a quoted command
     (read as one), one that still holds a `$` has a parameter that is not decided here."""
-    path = os.path.expanduser(os.path.expandvars(piece))
+    path = msys_drive(os.path.expanduser(os.path.expandvars(piece)))   # (a Git Bash drive is the drive it names: msys_drive, as in word_files)
     if not path or len(path) > MAX_PATH_CHARS or '\0' in path or any(c.isspace() for c in path) or path[0] == '-' or re.match(r'[^/\\$]*=', path):
         return False   # (an option, or a NAME=value word: the value after the `=` is a piece of its own; `${NAME=word}` and `${NAME:=word}` are no such word)
     key = name_key
@@ -1382,7 +1383,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         clears_any = any((clears_environment(w) or unsets_path(words, i)) for i, w in enumerate(words) if i not in operands and i not in redirected)   # an option of env that clears the environment or the PATH anywhere in the command, also behind a wrapper that the scan does not take for the program (`timeout 5 env -i audit`): the default path is searched too; an operand of an option (`exec -a -i`) clears nothing
         unsettled = any(unsettled_entry(d, here, settled_at[k][prog if prog is not None else 0]) for d in raw_dirs)   # an entry of the PATH that the scan cannot fill in: this is what a file of the guard may name through (named_by_path), not the default path of `command -p`
         path_unknown = default_path or code_later or unsettled or any(unreadable_entry(d) for d in raw_dirs + given_path)   # a relative entry is relative to the directory of the session unless a cd or -C named one (here); `~` is the HOME of the session; a brace in an entry is a list that the shell expands into entries the scan does not read here, so it is not known
-        path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [os.path.expanduser(os.path.expandvars(d)) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in piece[5:].split(os.pathsep)] + [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] + given_path   # a PATH= word is filled in with the values of its parameters first, then split; raw_dirs: every entry of the PATH that holds for this simple command (a prefix, a standalone assignment, export, several assignments in turn, $PATH after a PATH given before it), so that a file of the guard in one of those directories is found or shadowed
+        path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [msys_drive(os.path.expanduser(os.path.expandvars(d))) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in piece[5:].split(os.pathsep)] + [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] + given_path   # a PATH= word is filled in with the values of its parameters first, then split; raw_dirs: every entry of the PATH that holds for this simple command (a prefix, a standalone assignment, export, several assignments in turn, $PATH after a PATH given before it), so that a file of the guard in one of those directories is found or shadowed
         directories = [''] + path_dirs + [c for d in path_dirs if d and not os.path.isabs(d) for n in named for c in entry_in(n, d)] + named   # a PATH=dir word adds its directories for every word of the simple command; a relative PATH entry is also looked up from each directory that the command names (`cd /dir; PATH=bin prog`)
         base = ([c for d in [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])] if path_values else ([] if clear_at >= 0 else process_search_dirs()))   # the entries of the PATH of this simple command in the order the shell searches them (a relative one from each directory that the command names); without a PATH of its own the PATH of this process (variant B, see session_dependent), and none after env has cleared the environment
         if default_prog:   # `command -p audit`: the program is looked up in the default path of the system only
