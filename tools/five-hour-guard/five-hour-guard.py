@@ -567,7 +567,7 @@ def path_entries(text):
 
 
 def canon_name(name):
-    """The name of a variable as the scan keeps it: on Windows the names are case-insensitive, so every spelling of PATH (`Path`, `path`) is PATH; elsewhere the name is unchanged (on POSIX `Path` and `PATH` are two variables)."""
+    """The name that a key of the env of settings.json has in the environment of the hook process: on Windows every spelling of PATH (`Path`, `path`) is PATH, since MSYS maps such a key of the environment block to PATH when a process starts; elsewhere the name is unchanged (on POSIX `Path` and `PATH` are two variables). A NAME=value word of a command is not canonized: the shell that runs the command keeps the name as written."""
     return 'PATH' if os.name == 'nt' and name.upper() == 'PATH' else name
 
 
@@ -1258,9 +1258,8 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         for word in words:
             name, equals, value = word.partition('=')
             if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
-                variable = canon_name(name)   # (a NAME=value word of the command sets the variable that the name is: Path is PATH on Windows)
-                if own_value(name, value) not in assigned.setdefault(variable, []):
-                    assigned[variable].append(own_value(name, value))
+                if own_value(name, value) not in assigned.setdefault(name, []):
+                    assigned[name].append(own_value(name, value))
     for words in simple:
         for word in words:
             for m in PARAMETER.finditer(word):
@@ -1419,7 +1418,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             if re.search(r'[ \t\n]', word) and not is_operator(word):   # (the blanks of the lexer, and a new line inside quotes; a carriage return is a character of a word, not a blank, so a word that holds one is read as a word; a newline outside quotes is an operator: not a command to read)
                 if depth >= 2:
                     raise ScanIncomplete('quoted commands nested too deeply to scan')
-                here_names = {canon_name(w.partition('=')[0]) for w in words if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL)}   # the quoted command gets what is set for the whole command and what stands in front of it in its own simple command (`env A=x sh -c '...'`)
+                here_names = {w.partition('=')[0] for w in words if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL)}   # the quoted command gets what is set for the whole command and what stands in front of it in its own simple command (`env A=x sh -c '...'`)
                 found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines) if t not in found]
             names = set()   # the names that this word can have as the program: the program word (every name of it, see program_names); a word after it that may be a program too: on a known PATH every word with no directory part and no option (an operand of a wrapper, or any argument: a stated over-approximation), and on a PATH that is not known or none, the words after a wrapper of OPERAND_RUNNERS (`{env,x} audit`); a redirection and its file are no name
             known = path_known(path_values, path_unknown, settled_at[k][index])
