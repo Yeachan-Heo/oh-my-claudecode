@@ -501,16 +501,11 @@ describe('M6: restart recovery', () => {
       .not.toHaveProperty(worker.workerName);
   });
 
-  it.each([
-    { scenario: 'the rebase target stays at the leader tip' },
-    { scenario: 'the leader advances during the pause', advance: true },
-    { scenario: 'the service restarts during the pause', restart: true },
-    { scenario: 'drain follows a recovered rebase before polling', restart: true, drainBeforePoll: true },
-  ])('keeps the leader reset after a paused rebase when $scenario', async ({ advance, restart, drainBeforePoll }) => {
+  async function preparePausedRebase() {
     const worker = fixture.workers[1];
-    let service = await start();
-    await service.registerWorker('worker-1');
-    await service.registerWorker(worker.name);
+    const initial = await start();
+    await initial.registerWorker('worker-1');
+    await initial.registerWorker(worker.name);
 
     writeFileSync(join(config.repoRoot, 'discarded.txt'), 'later discarded by the leader\n');
     execFileSync('git', ['add', '--', 'discarded.txt'], { cwd: config.repoRoot, stdio: 'pipe' });
@@ -518,13 +513,24 @@ describe('M6: restart recovery', () => {
     const discardedSha = fixture.getBranchSha(config.leaderBranch);
     const resetSha = await fixture.commitFile('worker-1', 'README.md', '# retained worker result\n');
     await fixture.commitFile(worker.name, 'README.md', '# competing worker result\n');
-    await service.pollOnce();
+    await initial.pollOnce();
 
     const inheritedSha = fixture.getBranchSha(config.leaderBranch);
     expect(ancestryStatus(resetSha)).toBe(0);
     expect(execFileSync('git', ['status', '--porcelain'], {
       cwd: worker.worktreePath, encoding: 'utf-8',
     })).toMatch(/^UU README\.md$/m);
+    return { initial, worker, inheritedSha, resetSha, discardedSha };
+  }
+
+  it.each([
+    { scenario: 'the rebase target stays at the leader tip' },
+    { scenario: 'the leader advances during the pause', advance: true },
+    { scenario: 'the service restarts during the pause', restart: true },
+    { scenario: 'drain follows a recovered rebase before polling', restart: true, drainBeforePoll: true },
+  ])('keeps the leader reset after a paused rebase when $scenario', async ({ advance, restart, drainBeforePoll }) => {
+    const { initial, worker, inheritedSha, resetSha, discardedSha } = await preparePausedRebase();
+    let service = initial;
 
     if (advance) {
       writeFileSync(join(config.repoRoot, 'advance.txt'), 'leader progress during the pause\n');
@@ -558,6 +564,31 @@ describe('M6: restart recovery', () => {
     expect(ancestryStatus(discardedSha)).toBe(1);
     expect(fixture.getBranchSha(config.leaderBranch)).toBe(resetSha);
   });
+
+  it.each(['in the same service', 'after a service restart'])(
+    'drains a rebase resolved after the leader reset %s',
+    async (scenario) => {
+      config = { ...config, serviceGeneration: 1, serviceAttemptId: 'before-reset' };
+      const { initial, worker, inheritedSha, resetSha, discardedSha } = await preparePausedRebase();
+      let service = initial;
+      execFileSync('git', ['reset', '--hard', resetSha], { cwd: config.repoRoot, stdio: 'pipe' });
+      expect(ancestryStatus(discardedSha)).toBe(1);
+
+      if (scenario === 'after a service restart') {
+        expect(await drain(service)).toEqual({ unmerged: [] });
+        config = { ...config, serviceGeneration: 2, serviceAttemptId: 'after-reset' };
+        service = await start();
+        await service.registerWorker('worker-1');
+        await service.registerWorker(worker.name);
+      }
+
+      execFileSync('git', ['rebase', '--skip'], { cwd: worker.worktreePath, stdio: 'pipe' });
+      expect(fixture.getBranchSha(worker.branch)).toBe(inheritedSha);
+      expect(await drain(service)).toEqual({ unmerged: [] });
+      expect(ancestryStatus(discardedSha)).toBe(1);
+      expect(fixture.getBranchSha(config.leaderBranch)).toBe(resetSha);
+    },
+  );
 
   it('keeps the leader reset when a worker returns to its inherited tip after a later observation', async () => {
     const { initial, worker, resetSha, inheritedSha, discardedSha } = await prepareInheritedWorker();

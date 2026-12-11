@@ -55,9 +55,9 @@
 //      deletes the sentinel is already inside the trust boundary.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
@@ -121,7 +121,7 @@ export interface OrchestratorHandle {
 
 interface PersistedState {
   lastShas: Record<string, string>;
-  /** Common bases after rebases. A list is needed only for divergent histories. */
+  /** Known leader bases for each worker. A list is needed only for divergent histories. */
   inheritedShas?: Record<string, string | string[]>;
   service?: { generation: number; attemptId: string };
 }
@@ -369,7 +369,8 @@ export async function startMergeOrchestrator(
   const pollIntervalMs = config.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   const drainTimeoutMs = config.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
   const mergerPath = mergerWorktreePathFor(config.repoRoot, config.teamName);
-  const leaderRef = `refs/heads/${config.leaderBranch.replace(/^refs\/heads\//, '')}`;
+  const leaderBranchName = config.leaderBranch.replace(/^refs\/heads\//, '');
+  const leaderRef = `refs/heads/${leaderBranchName}`;
 
   // Validate paths stay under the shared OMC team root (defence-in-depth).
   // mergerPath lives under getOmcRoot(...)/team, which in a .omc-workspace
@@ -391,7 +392,6 @@ export async function startMergeOrchestrator(
   let persisted: PersistedState = { lastShas: {} };
   if (existsSync(persistedPath)) {
     try {
-      const { readFileSync } = await import('node:fs');
       persisted = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
     } catch {
       persisted = { lastShas: {} };
@@ -449,6 +449,15 @@ export async function startMergeOrchestrator(
       || (baseCommit !== undefined && isAncestor(sha, baseCommit));
   }
 
+  function rememberInheritedBase(entry: WorkerEntry, sha: string): boolean {
+    const inheritedBases = inheritedBasesFor(entry.workerName);
+    if (isWorkerBaseline(sha, entry.baseCommit, inheritedBases)) return false;
+    // Keep earlier evidence unless the new base already covers it.
+    const retained = inheritedBases.filter((base) => !isAncestor(base, sha));
+    inheritedShas.set(entry.workerName, retained.length > 0 ? [...retained, sha] : sha);
+    return true;
+  }
+
   function recordInheritedBase(entry: WorkerEntry): void {
     if (!ownsService() || workers.get(entry.workerName) !== entry) return;
     try {
@@ -460,18 +469,12 @@ export async function startMergeOrchestrator(
         stdio: 'pipe',
         windowsHide: true,
       }).trim();
-      const inheritedBases = inheritedBasesFor(entry.workerName);
-      const alreadyKnown = isWorkerBaseline(sharedSha, entry.baseCommit, inheritedBases);
-      if (!alreadyKnown) {
-        // Keep earlier evidence unless the new base already covers it.
-        const retained = inheritedBases.filter((base) => !isAncestor(base, sharedSha));
-        inheritedShas.set(entry.workerName, retained.length > 0 ? [...retained, sharedSha] : sharedSha);
-      }
+      const baseAdded = rememberInheritedBase(entry, sharedSha);
 
       if (workerSha === sharedSha) {
         entry.lastObservedSha = workerSha;
         entry.lastMergedSha = workerSha;
-      } else if (alreadyKnown) {
+      } else if (!baseAdded) {
         return;
       }
       persistState();
@@ -515,6 +518,13 @@ export async function startMergeOrchestrator(
         // offline OK
       }
 
+      let baseSha = 'unknown';
+      try {
+        baseSha = gitRevParseHead(config.repoRoot, leaderBranchName);
+      } catch {
+        // Git still validates the upstream when the rebase runs.
+      }
+
       try {
         execFileSync('git', ['rebase', config.leaderBranch], {
           cwd: wtPath,
@@ -530,6 +540,20 @@ export async function startMergeOrchestrator(
         });
       } catch {
         // Conflict — leave worktree mid-rebase, parse UU files, deliver mailbox.
+        try {
+          const ontoPath = resolve(wtPath, gitPath(wtPath, 'rebase-merge/onto'));
+          const onto = readFileSync(ontoPath, 'utf-8').trim();
+          // A different rebase may have started since the earlier worktree check.
+          if (onto && (onto === baseSha || isAncestor(onto, leaderRef))) {
+            baseSha = onto;
+            if (ownsService() && workers.get(other.workerName) === other && rememberInheritedBase(other, onto)) {
+              persistState();
+            }
+          }
+        } catch {
+          // A rebase can fail before writing its target. Checkpointing is best effort.
+        }
+
         let conflictingFiles: string[] = [];
         try {
           const status = execFileSync('git', ['status', '--porcelain'], {
@@ -542,19 +566,6 @@ export async function startMergeOrchestrator(
         } catch {
           conflictingFiles = ['(rebase status unavailable)'];
         }
-
-        const baseSha = (() => {
-          try {
-            return execFileSync('git', ['rev-parse', `refs/heads/${config.leaderBranch}`], {
-              cwd: config.repoRoot,
-              encoding: 'utf-8',
-              stdio: 'pipe',
-              windowsHide: true,
-            }).trim();
-          } catch {
-            return 'unknown';
-          }
-        })();
 
         const message = formatRebaseConflictForWorker({
           workerName: other.workerName,
@@ -1017,7 +1028,6 @@ export async function recoverFromRestart(
   let persistedShasLoaded = 0;
   if (existsSync(persistedPath)) {
     try {
-      const { readFileSync } = await import('node:fs');
       const persisted = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
       persistedShasLoaded = Object.keys(persisted.lastShas ?? {}).length;
     } catch {
