@@ -56,9 +56,10 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
-import { dirname, join, normalize } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
+import { canonicalTeamCwd } from './state-paths.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
@@ -305,15 +306,13 @@ function isWorktreeRegistered(repoRoot: string, wtPath: string): boolean {
       stdio: 'pipe',
       windowsHide: true,
     });
-    for (const line of out.split('\n')) {
-      if (line.startsWith('worktree ')) {
-        if (normalize(line.slice('worktree '.length).trim()) === wtPath) return true;
-      }
-    }
+    // Git can list a long Windows path when the team started under an 8.3 alias.
+    const target = canonicalTeamCwd(wtPath);
+    return out.split('\n').some(line => line.startsWith('worktree ')
+      && canonicalTeamCwd(line.slice('worktree '.length).trim()) === target);
   } catch {
-    // best-effort
+    return false;
   }
-  return false;
 }
 
 function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch: string): void {
