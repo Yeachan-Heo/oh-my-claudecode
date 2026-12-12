@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { execFileSync } from "child_process";
 import {
   mkdtempSync,
   readFileSync,
@@ -160,6 +161,59 @@ describe("HUD payload estimate", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  describe("markers at the start of the last 64 KiB chunk", () => {
+    const padding = 64 * 1024 - 'compact_boundary"}\n'.length;
+    const boundary = `${JSON.stringify({ type: "compact_boundary" })}\n`;
+    const message = (delta: number) =>
+      JSON.stringify({
+        type: "user",
+        text: "quick compact_boundary" + " ".repeat(padding + delta),
+      }) + "\n";
+
+    // A synchronous scan that stops making progress also blocks Vitest's timer.
+    function estimateInChild(transcript: string): number {
+      const dir = mkdtempSync(join(tmpdir(), "omc-payload-est-"));
+      try {
+        const path = join(dir, "transcript.jsonl");
+        writeFileSync(path, transcript);
+        const output = execFileSync(
+          process.execPath,
+          [
+            "--import",
+            "tsx",
+            "--input-type=module",
+            "-e",
+            `import { estimatePayloadFromTranscriptPath } from "./src/hud/payload-estimate.ts";
+             console.log(estimatePayloadFromTranscriptPath(process.argv[1])?.estimatedBytes);`,
+            path,
+          ],
+          { encoding: "utf8", timeout: 10_000 },
+        );
+        return Number(output);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    it.each([-1, 0, 1])(
+      "counts the whole message with padding delta %i",
+      (delta) => {
+        const text = message(delta);
+        expect(estimateInChild(text)).toBe(Buffer.byteLength(text));
+      },
+    );
+
+    it("accepts a real boundary at chunk offset zero", () => {
+      const live = '{"type":"user","text":"live"}'.padEnd(padding - 1) + "\n";
+      expect(estimateInChild(boundary + live)).toBe(Buffer.byteLength(live));
+    });
+
+    it("searches earlier chunks after rejecting a message at offset zero", () => {
+      const live = message(0);
+      expect(estimateInChild(boundary + live)).toBe(Buffer.byteLength(live));
+    });
   });
 
   it("subtracts bytes before and including the last compact boundary", () => {
