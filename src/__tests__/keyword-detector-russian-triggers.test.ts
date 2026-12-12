@@ -43,7 +43,9 @@ function detectedModes(prompt: string, detectorPath = SCRIPT_PATH): string[] {
     timeout: 15000,
   }).trim();
   const context = (JSON.parse(raw) as { hookSpecificOutput?: { additionalContext?: string } }).hookSpecificOutput?.additionalContext ?? '';
-  return [...context.matchAll(/\[MAGIC KEYWORD(?:: |S DETECTED: )([A-Z-]+(?:, [A-Z-]+)*)\]/g)].flatMap((match) => match[1].split(', '));
+  const modes = [...context.matchAll(/\[MAGIC KEYWORD(?:: |S DETECTED: )([A-Z-]+(?:, [A-Z-]+)*)\]/g)].flatMap((match) => match[1].split(', '));
+  if (context.includes('[TDD MODE ACTIVATED]')) modes.push('TDD');
+  return modes;
 }
 
 // Command forms addressed to the agent start the mode.
@@ -164,6 +166,37 @@ const NOT_COMMANDS = [
   'сделай расчёт стоимости сайта под ключ',
   'сайты под ключ — наше основное направление',
 ];
+
+describe.each([SCRIPT_PATH, TEMPLATE_PATH])('Russian routing in %s', (path) => {
+  it.each([
+    'не делай целиком сам',
+    'не работай без остановки',
+    'переведи на английский: стоп режим',
+    'напиши сообщение: не останавливайся',
+    'напиши сообщение:\nделай целиком сам',
+    'после запуска автопилота тесты сломались',
+    'я запустил автопилот вчера',
+    'не запускай автопилот',
+    'autopilot: сравни ralph и autopilot',
+  ])('ignores non-commands: %s', (prompt) => {
+    expect(detectedModes(prompt, path)).toEqual([]);
+  });
+
+  it.each([
+    ['запусти автопилот', 'AUTOPILOT'],
+    ['включите ральфа', 'RALPH'],
+    ['autopilot: сравни два конфига и исправь различия', 'AUTOPILOT'],
+    ['autopilot: напиши пример, как использовать API', 'AUTOPILOT'],
+    ['доведи, пожалуйста, до конца', 'RALPH'],
+    ['доведи, плиз до конца', 'RALPH'],
+  ])('preserves explicit tasks: %s', (prompt, mode) => {
+    expect(detectedModes(prompt, path)).toEqual([mode]);
+  });
+
+  it('still routes TDD after a long failed polite gap', () => {
+    expect(detectedModes(`доведи, пожалуйста${' '.repeat(100_000)}x\ntdd`, path)).toEqual(['TDD']);
+  });
+});
 
 describe('keyword detector: Russian mode triggers', () => {
   it.each(COMMANDS)('starts the mode for a Russian command: %s', (prompt, mode) => {

@@ -978,7 +978,8 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     // request («ralph: что такое ralph?», «autopilot: расскажи, как устроен») or a
     // Russian question with no imperative stays informational.
     if (omcRuIsModeKeyword(keywordText) &&
-      (OMC_RU_INFORMATIONAL_PATTERN.test(requestLine) || omcRuIsBareQuestion(requestLine, 0, 0))) {
+      (OMC_RU_INFORMATIONAL_PATTERN.test(requestLine) || omcRuIsBareQuestion(requestLine, 0, 0)) &&
+      !omcRuIsExplicitTask(text.slice(position + keywordLength))) {
       return true;
     }
     return INFORMATIONAL_INTENT_PATTERNS.slice(1).some((pattern) => pattern.test(requestLine)) ||
@@ -2257,7 +2258,7 @@ const OMC_RU_END_NOUN = 'до\\s+(?:самого\\s+|полного\\s+)?(?:ко
 // «от начала до конца» is a span («сделай сам от начала до конца»), not «finish it».
 const OMC_RU_END_TARGET = `(?<!‹от\\s+(?:самого\\s+)?начала\\s+)${OMC_RU_END_NOUN}`;
 // Between the verb and its words: a space, or «, пожалуйста,» («доведи, пожалуйста, до конца»).
-const OMC_RU_GAP = '(?:\\s*,\\s*(?:пожалуйста|плиз)\\s*,?\\s*|\\s+)';
+const OMC_RU_GAP = '(?:\\s*,\\s*(?:пожалуйста|плиз)\\s*(?:,\\s*)?|\\s+)';
 const OMC_RU_FINISH_IMP = '(?:довед(?:и|ите|ем)|довод(?:и|ите|им)|добей(?:те)?|добивай(?:те)?|дожми(?:те)?|дожимай(?:те)?|дотащи(?:те)?|дотяни(?:те)?|доделай(?:те)?|доделывай(?:те)?|сделай(?:те)?|делай(?:те)?|продолжай(?:те)?|продолжи(?:те)?|работай(?:те)?|чини(?:те)?|фикси(?:те)?|иди(?:те)?|копай(?:те)?|жми(?:те)?|гони(?:те)?)';
 const OMC_RU_FINISH_INF = '(?:довести|доводить|добить|добивать|дожать|дожимать|дотащить|дотянуть|доделать|доделывать|сделать|делать|работать|чинить)';
 const OMC_RU_SELF = '(?:сам|сама|сами|самостоятельно|автономно|без\\s+меня|без\\s+моего\\s+участия)';
@@ -2295,6 +2296,7 @@ function omcRuContentVeto(...ownVerbs) {
   const verbs = OMC_RU_CONTENT_VERBS.split('|').filter((verb) => !ownVerbs.includes(verb));
   return omcRuRe(`‹(?:${verbs.join('|')})(?:те)?›`, 'u');
 }
+const OMC_RU_CONTENT_VETO = omcRuContentVeto();
 const OMC_RU_COMMAND = {
   turnkey: {
     lead: omcRuRe(`${OMC_RU_NOT_NEGATED}(?:${OMC_RU_TURNKEY_VERB}|${OMC_RU_WANT}|${OMC_RU_POLITE_VERB}\\s+${OMC_RU_TURNKEY_INF})(?:\\s+${OMC_RU_FILLER_WORD}){0,5}?\\s+$`, 'u'),
@@ -2378,7 +2380,15 @@ const OMC_RU_NEGATED_BEFORE = /(?:^|[^\p{L}\p{N}_])(?:не|нет|без)(?:\s+(
 // «под ключ не надо», «план втроём не нужен»: negated right after, with no comma.
 const OMC_RU_NEGATED_AFTER = /^\s+(?:не\s+(?:надо|нужно|нужен|нужна|нужны|стоит|будем|требуется)|отменяется)(?![\p{L}\p{N}_])/u;
 const OMC_RU_MODAL = omcRuRe('‹(?:надо|нужно|необходимо|хочу|хотим|хочется|давай|давайте|попробуй|попробуйте|постарайся|постарайтесь|прошу|требуется|пора|можешь|можете|сможешь|сможете|мог(?:ла|ли)?\\s+бы|важно|главное|задача)›', 'u');
-const OMC_RU_ACTIVATION = omcRuRe('(?<!‹не\\s+)‹(?:запуст|запуск|включ|вруб|активир|используй|юзай|стартуй|начни|начинай|подключ|давай|поехали|го›)\\p{L}*', 'u');
+const OMC_RU_ACTIVATION = omcRuRe(`${OMC_RU_NOT_NEGATED}(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|поехали|го)›`, 'u');
+const OMC_RU_MODE_REFERENCE = omcRuRe(`‹${OMC_RU_MODE_NAMES}›`, 'u');
+
+// A comparison or embedded how-to can be the task rather than a mode query.
+function omcRuIsExplicitTask(afterKeyword) {
+  const task = afterKeyword.replace(/^\s*[:：]?\s*/u, '').split('\n', 1)[0];
+  return !/[?？]/u.test(task) && !OMC_RU_MODE_REFERENCE.test(task) &&
+    (OMC_RU_IMPERATIVE_PATTERN.exec(task)?.index === 0 || /^сравни(?:те)?\s/u.test(task));
+}
 const OMC_RU_NAME_PREFIX = omcRuRe('‹(?:через|в\\s+режиме|режимом|режим)\\s+$', 'u');
 
 // «…» and "…" spans, found once per prompt: sorted and disjoint, as matchAll returns them.
@@ -2413,7 +2423,6 @@ function omcRuIsRequestedContent(text, index, sentenceFrom, veto) {
 }
 
 function omcRuIsCommand(text, index, end, clause, sentence, trigger) {
-  if (omcRuIsRequestedContent(text, index, sentence.from, trigger.veto)) return false;
   if (trigger.object && trigger.object.test(text.slice(clause.from, clause.to))) return false;
   if (trigger.lead && trigger.lead.test(text.slice(clause.from, index))) return true;
   if (trigger.trail && trigger.trail.test(text.slice(end, clause.to))) return true;
@@ -2431,6 +2440,7 @@ function omcRuIsActionable(text, index, length, trigger, quoted) {
   if (OMC_RU_INFORMATIONAL_PATTERN.test(clauseText)) return false;
   const sentence = omcRuSpan(text, index, end, OMC_RU_SENTENCE_BREAK);
   const sentenceText = text.slice(sentence.from, sentence.to);
+  if (omcRuIsRequestedContent(text, index, sentence.from, trigger.veto ?? OMC_RU_CONTENT_VETO)) return false;
   const polite = OMC_RU_POLITE_PATTERN.test(sentenceText);
   const isQuestion = text.slice(sentence.to, sentence.to + 2).includes('?');
   if (isQuestion && trigger.kind !== 'imperative' && !polite && !OMC_RU_IMPERATIVE_PATTERN.test(sentenceText)) {
@@ -2440,8 +2450,10 @@ function omcRuIsActionable(text, index, length, trigger, quoted) {
   switch (trigger.kind) {
     case 'infinitive':
       return before.trim() === '' || OMC_RU_MODAL.test(before);
-    case 'phrase+imp':
-      return polite || OMC_RU_IMPERATIVE_PATTERN.test(clauseText);
+    case 'phrase+imp': {
+      const verb = OMC_RU_IMPERATIVE_PATTERN.exec(clauseText);
+      return verb ? !OMC_RU_NEGATED_BEFORE.test(clauseText.slice(0, verb.index)) : polite;
+    }
     case 'name':
       return OMC_RU_ACTIVATION.test(clauseText) ||
         OMC_RU_NAME_PREFIX.test(before) ||
