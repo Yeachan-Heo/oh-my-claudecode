@@ -156,20 +156,20 @@ function overlappingFiles(baseDiff: string, workerDiff: string): string[] {
   return workerDiff.split('\n').filter(f => baseFiles.has(f));
 }
 
-export async function checkDrainConflicts(
+export async function previewDrainMerge(
   workerSha: string,
   leaderSha: string,
   repoRoot: string,
   git: DrainGit,
-): Promise<string[]> {
+): Promise<{ conflicts: string[]; tree?: string }> {
   validateBranchName(workerSha);
   validateBranchName(leaderSha);
   try {
-    await git(repoRoot, 'merge-tree', '--write-tree', leaderSha, workerSha);
-    return [];
+    const tree = await git(repoRoot, 'merge-tree', '--write-tree', leaderSha, workerSha);
+    return { conflicts: [], tree };
   } catch (err) {
     const { status, stdout } = err as { status?: number; stdout?: string };
-    if (status === 1 && typeof stdout === 'string') return parseMergeConflicts(stdout);
+    if (status === 1 && typeof stdout === 'string') return { conflicts: parseMergeConflicts(stdout) };
     // Only a usage error on older Git justifies the overlap heuristic.
     if (status !== 129) throw err;
   }
@@ -177,7 +177,7 @@ export async function checkDrainConflicts(
   const mergeBase = await git(repoRoot, 'merge-base', leaderSha, workerSha);
   const baseDiff = await git(repoRoot, 'diff', '--name-only', mergeBase, leaderSha);
   const workerDiff = await git(repoRoot, 'diff', '--name-only', mergeBase, workerSha);
-  return overlappingFiles(baseDiff, workerDiff);
+  return { conflicts: overlappingFiles(baseDiff, workerDiff) };
 }
 
 interface PinnedMergeTarget<T = boolean> {

@@ -66,7 +66,7 @@ import { sanitizeName } from './tmux-session.js';
 import { listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
 import { createDrainGit, DrainTimeout, recoverDrainReservation } from './drain-git.js';
 import {
-  checkDrainConflicts, checkMergeConflicts, configureHarnessMergeAttributes,
+  checkMergeConflicts, configureHarnessMergeAttributes, previewDrainMerge,
   mergeWorkerBranch, mergeWorkerBranchDuringDrain, validateBranchName,
 } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
@@ -698,9 +698,9 @@ export async function startMergeOrchestrator(
         }
 
         // Check the same commits even for unknown work, so drain can hand off actual conflicts.
-        const conflicts = drain
-          ? await checkDrainConflicts(workerSha, tips.leaderSha, mergerPath, drain.git)
-          : checkMergeConflicts(workerSha, tips.leaderSha, mergerPath);
+        const { conflicts, tree } = drain
+          ? await previewDrainMerge(workerSha, tips.leaderSha, mergerPath, drain.git)
+          : { conflicts: checkMergeConflicts(workerSha, tips.leaderSha, mergerPath), tree: undefined };
         if (conflicts.length > 0) {
           if (!await tipsMatch(entry, tips, drain)) return 'worker-base-unknown';
           if (status === 'eligible' && await rebaseDir()) return 'rebase-in-progress';
@@ -712,6 +712,8 @@ export async function startMergeOrchestrator(
         if (status === 'unknown') return 'worker-base-unknown';
 
         await fetchLeaderBranch(mergerPath, config.leaderBranch, drain);
+        // Older Git cannot preview a tree, so use the pinned worker tip.
+        if (drain) await drain.prepareCheckout(tips.leaderSha, tree ?? workerSha);
         if (await rebaseDir()) return 'rebase-in-progress';
         if (isHookPaused(wtPath) || !await tipsMatch(entry, tips, drain) || !await onLeader()) {
           return 'worker-base-unknown';

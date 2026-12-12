@@ -106,11 +106,44 @@ export function recoverDrainReservation(dir: string, leaderRef: string): void {
   }
 }
 
+// Never follow a directory symlink out of the merger when inspecting an
+// incoming Git path. A blocked path cannot be a new checkout file.
+function checkoutFile(root: string, name: string): string | undefined {
+  const parts = name.split('/');
+  if (parts.some(part => !part || part === '.' || part === '..')) return;
+  let parent = root;
+  for (const part of parts.slice(0, -1)) {
+    parent = join(parent, part);
+    const stat = lstatSync(parent, { throwIfNoEntry: false });
+    if (stat && !stat.isDirectory()) return;
+  }
+  return join(root, name);
+}
+
+// A cancelled smudge can leave new files on disk before Git installs the
+// index. Move those paths out of the way, retaining any concurrent edits.
+function setAsideCheckout(merger: string, additions: string[]): void {
+  let saved: string | undefined;
+  for (const name of additions) {
+    const path = checkoutFile(merger, name);
+    if (!path) continue;
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat?.isFile() && !stat?.isSymbolicLink()) continue;
+    saved ??= mkdtempSync(merger + '-interrupted-');
+    const target = join(saved, name);
+    mkdirSync(dirname(target), { recursive: true });
+    renameSync(path, target);
+  }
+  if (saved) console.warn(`[team/merge-orchestrator] Interrupted checkout files preserved in ${saved}`);
+}
+
 /** Drain serializes Git commands. One timer covers both the mutex wait and every child. */
 export function createDrainGit(deadline: number, mergerPath: string, leaderRef: string) {
   let hooksPath: string | undefined;
   let leaderLock: string | undefined;
   let scratch: string | undefined;
+  let additions: string[] = [];
+  let checkout: string[] = [];
   let active: ChildProcessWithoutNullStreams | undefined;
   let windows: ReturnType<typeof startWindowsDrainGit> | undefined;
   let expired = false;
@@ -206,6 +239,15 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     });
   }
 
+  async function prepareCheckout(leaderSha: string, tree: string): Promise<void> {
+    if (!scratch) return;
+    // Resolve candidates under the same deadline, before the final merge guards.
+    const names = await run(mergerPath, [
+      'diff', '--name-only', '--no-renames', '--diff-filter=A', '-z', leaderSha, tree, '--',
+    ]);
+    additions = names.split('\0').filter(Boolean);
+  }
+
   const git: DrainGit = async (cwd, ...args) => {
     if (!scratch && cwd === mergerPath && (args[0] === 'reset' || args[0] === 'read-tree')) {
       const dir = await run(cwd, ['rev-parse', '--absolute-git-dir']);
@@ -232,6 +274,27 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
         throw err;
       }
     }
+    if (scratch && cwd === mergerPath && args[0] === 'merge' && args[1] === '--no-ff') {
+      const missing = additions.filter(name => {
+        const path = checkoutFile(cwd, name);
+        return path && !lstatSync(path, { throwIfNoEntry: false });
+      });
+      if (missing.length) {
+        // Git may replace the index with identical bytes while refreshing it.
+        // Pin the original so only a cancellation needs to compare contents.
+        const before = join(scratch, 'before-merge');
+        linkSync(join(scratch, 'index'), before);
+        checkout = missing;
+        try {
+          return await run(cwd, args);
+        } finally {
+          if (!expired) {
+            checkout = [];
+            unlinkSync(before);
+          }
+        }
+      }
+    }
     return run(cwd, args);
   };
 
@@ -242,6 +305,9 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     try {
       const dir = dirname(scratch);
       if (!sameFile(join(scratch, 'owner'), join(dir, 'index.lock'))) return;
+      if (checkout.length && readFileSync(join(scratch, 'before-merge')).equals(readFileSync(join(scratch, 'index')))) {
+        setAsideCheckout(mergerPath, checkout);
+      }
       linkSharedIndexes(scratch, dir);
       renameSync(join(scratch, 'index'), join(dir, 'index'));
     } finally {
@@ -249,5 +315,5 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     }
   }
 
-  return { deadline, git, run, timeout, dispose };
+  return { deadline, git, run, timeout, prepareCheckout, dispose };
 }

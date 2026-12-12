@@ -7,8 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 import {
   createGitFixture,
@@ -417,7 +417,7 @@ describe('M6: restart recovery', () => {
     }
   });
 
-  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'fetch', 'merge'])(
+  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'fetch', 'merge', 'merge checkout'])(
     'bounds Git %s by the remaining drain budget and preserves the worker for restart',
     async (step) => {
       const { repoRoot, leaderBranch } = config;
@@ -429,7 +429,9 @@ describe('M6: restart recovery', () => {
       const handle = await start();
       await handle.registerWorker(worker.name);
       await handle.registerWorker('worker-2');
-      const sha = await fixture.commitFile(worker.name, 'pending.txt', 'pending work\n');
+      const checkout = step === 'merge checkout';
+      if (checkout) await fixture.commitFile(worker.name, 'a-first.txt', 'first\n');
+      const sha = await fixture.commitFile(worker.name, checkout ? 'z-slow.bin' : 'pending.txt', 'pending work\n');
       const queued = await fixture.commitFile('worker-2', 'queued.txt', 'queued work\n');
       const merger = handle.getState().mergerWorktreePath;
       const leaderRef = 'refs/heads/' + leaderBranch;
@@ -457,12 +459,17 @@ describe('M6: restart recovery', () => {
           `[ "$1" = prepared ] && grep -q ' ${ref}$' || exit 0`,
           forceKill,
         ].join('\n'));
-      } else if (step === 'reset') {
-        // A smudge filter runs while reset holds the merger index lock.
-        writeFileSync(pidFile + '.filter', '#!/bin/sh\ncat\n' + forceKill, { mode: 0o755 });
+      } else if (step === 'reset' || checkout) {
+        // Only signal that checkout is blocked after Git has written the first new file.
+        writeFileSync(pidFile + '.filter', [
+          '#!/bin/sh', 'cat',
+          checkout ? 'grep -q "^first" a-first.txt || exit 1' : '',
+          forceKill,
+        ].join('\n'), { mode: 0o755 });
         git(repoRoot, 'config', 'filter.slow.smudge', 'exec "$OMC_TEST_PID_FILE.filter"');
-        writeFileSync(join(merger, '.gitattributes'), 'README.md filter=slow\n');
-        rmSync(join(merger, 'README.md'));
+        writeFileSync(join(merger, '.gitattributes'), (checkout ? 'z-slow.bin' : 'README.md') + ' filter=slow\n');
+        if (checkout) writeFileSync(join(merger, 'notes.txt'), 'untracked notes\n');
+        else rmSync(join(merger, 'README.md'));
       } else {
         writeFileSync(pidFile + '.upload', [
           '#!/bin/sh',
@@ -524,7 +531,14 @@ describe('M6: restart recovery', () => {
       expect(ancestryStatus(sha)).toBe(1);
       expect(ancestryStatus(queued)).toBe(1);
       expect(events().some(event => event.type === 'merge_conflict')).toBe(false);
-      if (step === 'reset') git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
+      if (checkout) {
+        expect(existsSync(join(merger, 'a-first.txt'))).toBe(false);
+        const saved = readdirSync(dirname(merger)).filter(name => name.startsWith('merger-interrupted-'));
+        expect(saved).toHaveLength(1);
+        expect(readFileSync(join(dirname(merger), saved[0], 'a-first.txt'), 'utf-8').trim()).toBe('first');
+        expect(readFileSync(join(merger, 'notes.txt'), 'utf-8')).toBe('untracked notes\n');
+      }
+      if (step === 'reset' || checkout) git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
       if (step === 'fetch' || step === 'merge') git(repoRoot, 'remote', 'remove', 'origin');
       if (step === 'merge' || step === 'ORIG_HEAD' || step === 'leader ref') git(repoRoot, 'config', '--unset-all', 'core.hooksPath');
       const gitDir = git(merger, 'rev-parse', '--absolute-git-dir');
@@ -542,6 +556,11 @@ describe('M6: restart recovery', () => {
       await restarted.registerWorker(worker.name, base);
       expect(await drain(restarted)).toEqual({ unmerged: [] });
       expect(ancestryStatus(sha)).toBe(0);
+      if (checkout) {
+        expect(git(repoRoot, 'show', leaderRef + ':a-first.txt')).toBe('first');
+        expect(git(repoRoot, 'show', leaderRef + ':z-slow.bin')).toBe('pending work');
+        expect(readFileSync(join(merger, 'notes.txt'), 'utf-8')).toBe('untracked notes\n');
+      }
       expect(git(merger, 'diff', '--cached', '--name-only', 'HEAD')).toBe('');
     },
   );
