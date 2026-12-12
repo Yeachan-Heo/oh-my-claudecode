@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import {
@@ -632,7 +632,12 @@ describe('M6: restart recovery', () => {
   });
 
   it('drains a new commit on a registered worker without waiting for a poll', async () => {
+    if (process.platform !== 'win32') git(config.repoRoot, 'config', 'core.preferSymlinkRefs', 'true');
     const handle = await start();
+    if (process.platform !== 'win32') {
+      const dir = git(handle.getState().mergerWorktreePath, 'rev-parse', '--absolute-git-dir');
+      expect(readlinkSync(join(dir, 'HEAD'))).toBe('refs/heads/' + config.leaderBranch);
+    }
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
 

@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
-  copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  copyFileSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
   renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { hostname } from 'node:os';
@@ -261,7 +261,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
         writeFileSync(join(temp, 'git-pid'), String(windows?.pid ?? process.pid));
         linkSync(owner, join(dir, 'index.lock'));
         writeFileSync(join(temp, 'commondir'), common + '\n');
-        copyFileSync(join(dir, 'HEAD'), join(temp, 'HEAD'));
+        cpSync(join(dir, 'HEAD'), join(temp, 'HEAD'), { verbatimSymlinks: true });
         const config = join(dir, 'config.worktree');
         if (existsSync(config)) copyFileSync(config, join(temp, 'config.worktree'));
         const sparse = join(dir, 'info', 'sparse-checkout');
