@@ -97,27 +97,28 @@ function parseFrontmatter(source, fence) {
   let quote;
   for (const line of match[1].split(/\r?\n/)) {
     if (!line.trim()) continue;
-    if (!quote && line.trimStart().startsWith("#")) continue;
+    if (!quote && /^[ \t]*#/.test(line)) continue;
     const kv = line.match(/^([A-Za-z][\w-]*):\s*(.*)$/);
     if (kv) {
-      // Only an empty `extends:` can introduce a block sequence.
-      collectingBases = fence === PLAYBOOK_FENCE && kv[1] === "extends" && kv[2] === "";
+      // A separated comment leaves the mapping value empty.
+      collectingBases = fence === PLAYBOOK_FENCE && /^extends:(?:[ \t]+(?:#.*)?)?$/.test(line);
       itemIndent = undefined;
       quote = undefined;
       fields[kv[1]] = collectingBases ? [] : kv[2];
     } else if (collectingBases) {
-      const item = !quote && line.match(/^( *)- +(.*)$/);
+      const item = !quote && line.match(/^( *)-(?:[ \t]+(.*))?$/);
       const startsItem = item && (itemIndent === undefined || item[1] === itemIndent);
-      let text = (startsItem ? item[2] : line).trim();
+      let text = (startsItem ? item[2] ?? "" : line).replace(/^[ \t]+|[ \t]+$/g, "");
       // A separated hash starts a comment only outside a quoted scalar.
       // Carry the quote across folded lines, including literal hash lines.
-      if (startsItem && /^["']/.test(text)) quote = text[0];
-      for (let i = startsItem && quote ? 1 : 0; i < text.length; i++) {
+      const opensQuote = (startsItem || fields.extends.at(-1) === "") && /^["']/.test(text);
+      if (opensQuote) quote = text[0];
+      for (let i = opensQuote ? 1 : 0; i < text.length; i++) {
         if (quote) {
           if (quote === '"' && text[i] === "\\") i++;
           else if (quote === "'" && text.startsWith("''", i)) i++;
           else if (text[i] === quote) quote = undefined;
-        } else if (text[i] === "#" && (!i || /\s/.test(text[i - 1]))) {
+        } else if (text[i] === "#" && (!i || /[ \t]/.test(text[i - 1]))) {
           text = text.slice(0, i).trimEnd();
           break;
         }

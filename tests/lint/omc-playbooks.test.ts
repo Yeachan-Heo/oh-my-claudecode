@@ -351,6 +351,25 @@ describe('check-omc-playbooks', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it.each([
+    'extends:\n  -\n    tdd',
+    'extends:\n  - # base\n    "tdd" # skill',
+    'extends: # base skills\n  - tdd',
+  ])('reads block bases after empty YAML indicators: %s', (bases) => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'base.md', `---\n${bases}\nwhen: Base skill.\n---\n\nBody.\n`);
+    expect(runChecker(root, skillsRoot).status).toBe(0);
+  });
+
+  it('does not treat a non-breaking space as YAML comment separation', () => {
+    const { root, skillsRoot } = buildProject();
+    const base = 'tdd\u00a0# missing';
+    writePlaybook(root, 'hash.md', `---\nextends:\n- ${base}\nwhen: Base.\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(`invalid extended skill name "${base}"`);
+  });
+
   it('keeps literal hashes while stripping trailing block comments', () => {
     const { root, skillsRoot } = buildProject();
     writePlaybook(root, 'hash.md', '---\nextends:\n- "tdd # literal" # note\n- tdd#suffix # note\nwhen: Bases.\n---\n\nBody.\n');
